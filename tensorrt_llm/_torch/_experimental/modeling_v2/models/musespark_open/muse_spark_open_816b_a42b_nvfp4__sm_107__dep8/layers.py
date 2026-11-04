@@ -94,6 +94,49 @@ def install_preattn_prep(
     return op
 
 
+def install_attention_norm_gate(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``attention_norm_gate``: every layer's output norm + gate runs as ``norm_gate_retiled``
+    (1..128 rows) or ``rmsnorm_gate`` (above), the built-in model's two bands, bitwise.
+
+    Every layer is checked before any is re-classed; the refusal is agreed over the TP group.
+    Returns the two ops.
+
+    Raises:
+        ValueError: if a layer's output gate is not the one the ops reproduce.
+    """
+    from .attention import Dep8Attention
+    from .ops.attention.norm_gate_retiled import norm_gate_retiled
+    from .ops.attention.rmsnorm_gate import rmsnorm_gate
+
+    attentions = _attentions(model)
+
+    def install():
+        refusals = [
+            f"layer {a.layer_idx}: {why}"
+            for a in attentions
+            if (why := Dep8Attention.norm_gate_refusal(a)) is not None
+        ]
+        if refusals:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 attention_norm_gate cannot replace the output gate of "
+                + "; ".join(refusals)
+            )
+        for attention in attentions:
+            Dep8Attention.adopt(attention)
+            attention._d8_norm_gate = (norm_gate_retiled, rmsnorm_gate)
+        return norm_gate_retiled, rmsnorm_gate
+
+    ops = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 attention_norm_gate installed: the output norm + gate of all "
+        f"{len(attentions)} layers runs as norm_gate_retiled at 1..{_attention_module().NORM_GATE_SPLIT}"
+        " rows and as rmsnorm_gate above (bitwise the built-in bands)"
+    )
+    return ops
+
+
 def _attention_module():
     from . import attention
 
@@ -106,7 +149,10 @@ def _attention_module():
 CONSTRUCT_INSTALLERS: Tuple[
     Tuple[str, Callable[[MuseSparkOpenModel, "_dispatch.Plan", Optional[Tuple[int, int]]], Any]],
     ...,
-] = (("preattn_prep", install_preattn_prep),)
+] = (
+    ("preattn_prep", install_preattn_prep),
+    ("attention_norm_gate", install_attention_norm_gate),
+)
 
 
 @dataclasses.dataclass

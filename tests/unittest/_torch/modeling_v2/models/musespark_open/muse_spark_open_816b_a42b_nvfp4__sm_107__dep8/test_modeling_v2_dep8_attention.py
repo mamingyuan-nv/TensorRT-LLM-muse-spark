@@ -16,6 +16,13 @@ What is proven, per fast path:
   CUDA-graph bucket captured and replayed equals eager (T-BCG-1, single GPU: the bucket's
   body captured with ``torch.cuda.CUDAGraph``, not the engine's breakable runner); decode
   rows inside a prefill bucket equal the same rows through a decode-sized graph (T-BCG-2).
+* ``attention_norm_gate``: the installer refuses before changing any layer; the
+  re-classed ``apply_output_gate`` is bitwise the built-in one at 1..8000 rows (its
+  one-row Triton kernel at 1..128, its torch composition above); the batch variance of a
+  row between the bands (rows 0..127 of a T-row output vs the same rows as a 128-row
+  output) is exactly the built-in model's set (DESIGN 6.5 a); a bucket captured and
+  replayed equals eager (T-BCG-1); decode rows replayed inside a bucket differ from the
+  decode graph exactly where the built-in model's bands differ (T-BCG-2, the record).
 """
 
 from __future__ import annotations
@@ -229,3 +236,129 @@ def test_preattn_prep_decode_rows_in_a_bucket_equal_the_decode_graph(rope, bucke
     bucket_graph.replay()
     assert torch.equal(bucket_out[:32], decode_out)
     assert torch.equal(bucket_gate[:32], decode_gate)
+
+
+# --------------------------------------------------------------------------
+# attention_norm_gate
+# --------------------------------------------------------------------------
+
+_GATE_PAIRS: dict = {}
+
+
+def norm_gate_pair():
+    """(built-in, dep8 attention_norm_gate) attention modules; the gate is layer-independent."""
+    if not _GATE_PAIRS:
+        builtin, ours = builtin_attention(True), builtin_attention(True)
+        assert not builtin._large_norm_gate_enabled, "MUSESPARK_OPEN_LARGE_NORM_GATE is set"
+        layers.install_attention_norm_gate(
+            stand_in_model(ours), dispatch.plan_of("attention_norm_gate")
+        )
+        _GATE_PAIRS["pair"] = (builtin, ours)
+    return _GATE_PAIRS["pair"]
+
+
+def attention_output(rows: int, seed: int):
+    """An attention output and the gate the prep split off, per-head scales over four decades."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(rows, HEADS, HEAD_DIM, generator=g, device="cuda")
+    x = x * torch.pow(10.0, torch.empty(rows, HEADS, 1, device="cuda").uniform_(-2, 2, generator=g))
+    gate = torch.randn(rows, HEADS * HEAD_DIM, generator=g, device="cuda") * 3.0
+    return x.reshape(rows, HEADS * HEAD_DIM).to(torch.bfloat16), gate.to(torch.bfloat16)
+
+
+def _bits(t):
+    return t.contiguous().view(torch.int16)
+
+
+def test_norm_gate_install_refuses_before_changing_any_layer():
+    good, bad = builtin_attention(False), builtin_attention(True)
+    bad._fuse_qk_norm_rope_gate = True
+    with pytest.raises(ValueError, match="MUSESPARK_OPEN_FUSED_PREATTN"):
+        layers.install_attention_norm_gate(
+            stand_in_model(good, bad), dispatch.plan_of("attention_norm_gate")
+        )
+    assert type(good) is not d8_attention.Dep8Attention
+    assert getattr(good, "_d8_norm_gate", None) is None
+
+
+@pytest.mark.parametrize("rows", (1, 32, 128, 129, 256, 1600, 1792, 8000))
+def test_norm_gate_is_bitwise_the_builtin_gate(rows):
+    builtin, ours = norm_gate_pair()
+    x, gate = attention_output(rows, _seed(f"gate {rows}"))
+    expected = builtin.apply_output_gate(x.clone(), gate.clone())
+    got = ours.apply_output_gate(x.clone(), gate.clone())
+    assert torch.equal(_bits(got), _bits(expected)), (
+        f"{int((_bits(got) != _bits(expected)).sum())} of {got.numel()} elements differ"
+    )
+
+
+def _band_variance(attention, x, gate):
+    """Elements of rows 0..127 that differ between the T-row call and a 128-row call."""
+    whole = attention.apply_output_gate(x, gate)[:128]
+    small = attention.apply_output_gate(x[:128].clone(), gate[:128].clone())
+    return _bits(whole) != _bits(small)
+
+
+@pytest.mark.parametrize("rows", (129, 256, 1600, 1792, 3072, 8000))
+def test_norm_gate_band_variance_is_the_builtin_set(rows):
+    """DESIGN 6.5 (a) for the output gate: the only allowed differences between a row's
+    result in a large step and in a step of at most 128 rows are the built-in model's own
+    (its one-row kernel's sum order vs its composition's); dep8 reproduces exactly that set."""
+    builtin, ours = norm_gate_pair()
+    x, gate = attention_output(rows, _seed(f"variance {rows}"))
+    ours_set = _band_variance(ours, x, gate)
+    builtin_set = _band_variance(builtin, x, gate)
+    assert torch.equal(ours_set, builtin_set), (
+        f"dep8 differs on {int(ours_set.sum())} elements, the built-in on {int(builtin_set.sum())}"
+    )
+    print(
+        f"norm-gate band variance at {rows} rows: {int(ours_set.sum())} of {ours_set.numel()} "
+        "elements of rows 0..127 (the built-in's set, exactly)"
+    )
+
+
+@pytest.mark.parametrize("bucket", (128, 256, 1792))
+def test_norm_gate_bucket_replay_equals_eager(bucket):
+    """T-BCG-1 for the output gate, both bands: a captured bucket replayed on new rows equals eager."""
+    _, ours = norm_gate_pair()
+    x_s, gate_s = attention_output(bucket, 3)
+    ours.apply_output_gate(x_s, gate_s)  # the CuTe kernel compiles outside the capture
+    graph, out_s = _graph(lambda x, g: ours.apply_output_gate(x, g), x_s, gate_s)
+    for step in range(3):
+        x, gate = attention_output(bucket, _seed(f"gate replay {bucket} {step}"))
+        x_s.copy_(x)
+        gate_s.copy_(gate)
+        graph.replay()
+        assert torch.equal(_bits(out_s), _bits(ours.apply_output_gate(x, gate))), f"step {step}"
+
+
+@pytest.mark.parametrize("bucket", (256, 1792))
+def test_norm_gate_decode_rows_in_a_bucket_differ_only_where_the_builtin_bands_do(bucket):
+    """T-BCG-2 for the output gate: a decode-only rank's 32 rows replayed inside a prefill
+    bucket run the large band; the difference to the 32-row decode graph is recorded and
+    must be the built-in model's band difference on the same rows."""
+    builtin, ours = norm_gate_pair()
+    x, gate = attention_output(32, _seed(f"decode gate {bucket}"))
+    decode_x, decode_gate = x.clone(), gate.clone()
+    decode_graph, decode_out = _graph(
+        lambda a, g: ours.apply_output_gate(a, g), decode_x, decode_gate
+    )
+    bucket_x = torch.zeros(bucket, HEADS * HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    bucket_gate = torch.zeros_like(bucket_x)
+    ours.apply_output_gate(bucket_x, bucket_gate)
+    bucket_graph, bucket_out = _graph(
+        lambda a, g: ours.apply_output_gate(a, g), bucket_x, bucket_gate
+    )
+    bucket_x[:32].copy_(x)
+    bucket_gate[:32].copy_(gate)
+    decode_graph.replay()
+    bucket_graph.replay()
+    ours_set = _bits(bucket_out[:32]) != _bits(decode_out)
+    builtin_large = builtin.apply_output_gate(bucket_x.clone(), bucket_gate.clone())[:32]
+    builtin_small = builtin.apply_output_gate(x.clone(), gate.clone())
+    builtin_set = _bits(builtin_large) != _bits(builtin_small)
+    assert torch.equal(ours_set, builtin_set)
+    print(
+        f"norm-gate decode rows in bucket {bucket}: {int(ours_set.sum())} of {ours_set.numel()} "
+        "elements differ from the decode graph (the built-in's band difference, exactly)"
+    )

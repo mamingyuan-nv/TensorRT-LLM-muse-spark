@@ -9,7 +9,12 @@ passes anything. Each method decides from what it is handed:
 
 * ``preprocess_qkv`` (``preattn_prep``) from the rows of the projection it is given --
   under breakable prefill CUDA graphs the bucket's rows, a constant of the capture -- and
-  runs the catalog ``preattn_prep``, bitwise the built-in prep at every row count.
+  runs the catalog ``preattn_prep``, bitwise the built-in prep at every row count;
+* ``apply_output_gate`` (``attention_norm_gate``) from the rows of the attention output --
+  the bucket's under a prefill graph -- and runs ``norm_gate_retiled`` at 1..128 rows and
+  ``rmsnorm_gate`` above, bitwise the built-in model's two bands (its one-row Triton
+  kernel, its torch composition), so a row's result differs between the bands on exactly
+  the elements where the built-in model's does.
 
 A call a fast path does not take runs the built-in method and is logged once.
 """
@@ -29,6 +34,10 @@ from .dispatch import TAG
 
 #: Head width the catalog ``preattn_prep`` is written for (its ``HEAD_DIM``).
 PREP_HEAD_DIM = 64
+#: The output norm-gate's band split (the built-in model's): up to this many rows
+#: ``norm_gate_retiled``, above it ``rmsnorm_gate``.
+NORM_GATE_SPLIT = 128
+
 #: Most rows a projection may carry for ``preattn_prep`` to run: the largest step a
 #: ``max_num_tokens`` of 8192 admits (the eager 8,000-token context step of this workload
 #: and every prefill CUDA-graph bucket are below it). The op's certified cells go to 8,000
@@ -208,6 +217,101 @@ class Dep8Attention(MuseSparkOpenAttention):
                 key="musespark_open.dep8.preattn_prep.decline",
             )
         return fits
+
+
+    # ------------------------------------------------------------------
+    # attention_norm_gate
+    # ------------------------------------------------------------------
+
+    #: ``attention_norm_gate``: the ops of the two bands, ``(1..128 rows, above)``.
+    _d8_norm_gate: Any = None
+
+    @staticmethod
+    def norm_gate_refusal(attention: MuseSparkOpenAttention) -> Optional[str]:
+        """Why ``attention_norm_gate`` cannot replace this module's output gate, or None."""
+        if type(attention) not in (MuseSparkOpenAttention, Dep8Attention):
+            return f"not the built-in MuseSparkOpenAttention ({type(attention).__name__})"
+        reasons = [
+            reason
+            for failed, reason in (
+                (not attention.attn_output_gate, "the attention has no output gate"),
+                (
+                    attention._fuse_qk_norm_rope_gate,
+                    "MUSESPARK_OPEN_FUSED_PREATTN selects another gate arithmetic above 128 rows",
+                ),
+                (attention.head_dim != 64, "head_dim is not 64"),
+                (attention.num_heads % 16, "the head count is not a multiple of 16"),
+                (
+                    any(True for _ in attention.o_head_norm.parameters()),
+                    "the output norm carries weights",
+                ),
+            )
+            if failed
+        ]
+        return "; ".join(reasons) if reasons else None
+
+    def apply_output_gate(self, attention_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        ops = self._d8_norm_gate
+        if ops is None or not self._fits_norm_gate(attention_output, gate):
+            return super().apply_output_gate(attention_output, gate)
+        retiled, large = ops
+        eps = self.o_head_norm.variance_epsilon
+        if attention_output.shape[0] <= NORM_GATE_SPLIT:
+            return retiled(attention_output, gate, eps, attention_output.shape[1] // self.head_dim)
+        return large(attention_output, gate, eps)
+
+    def _fits_norm_gate(self, attention_output: torch.Tensor, gate: torch.Tensor) -> bool:
+        """The built-in ``apply_output_gate``'s own conditions for its two fused kernels,
+        with the large band always on; a pure function of shapes, strides and alignment
+        (constants of a CUDA-graph capture)."""
+        fits = (
+            isinstance(attention_output, torch.Tensor)
+            and isinstance(gate, torch.Tensor)
+            and attention_output.is_cuda
+            and attention_output.dtype == torch.bfloat16
+            and attention_output.ndim == 2
+            and attention_output.stride(-1) == 1
+            and attention_output.shape[0] > 0
+            and (
+                attention_output.shape[0] <= NORM_GATE_SPLIT
+                or (
+                    not torch.compiler.is_compiling()
+                    and attention_output.stride(0) % 8 == 0
+                    and attention_output.data_ptr() % 16 == 0
+                    and gate.data_ptr() % 16 == 0
+                    and gate.stride(0) % 8 == 0
+                    and (gate.ndim != 3 or gate.stride(1) % 8 == 0)
+                )
+            )
+            and self.head_dim == 64
+            and attention_output.shape[1] % 64 == 0
+            and (attention_output.shape[1] // 64) % 16 == 0
+            and gate.is_cuda
+            and gate.dtype == torch.bfloat16
+            and gate.ndim in (2, 3)
+            and gate.stride(-1) == 1
+            and gate.shape[0] == attention_output.shape[0]
+            and gate.numel() == attention_output.numel()
+            and (gate.ndim == 2 or gate.shape[-1] == 64)
+        )
+        if not fits:
+            logger.warning_once(
+                f"{TAG} dep8 attention_norm_gate: an attention output the ops do not take "
+                f"(layer {self.layer_idx}); running the built-in output gate (the same bits)",
+                key="musespark_open.dep8.attention_norm_gate.decline",
+            )
+        return fits
+
+
+def cute_dsl_available() -> bool:
+    """Whether the CuTe DSL (``cutlass``, ``cuda.bindings``) imports here: the kernels of the
+    output norm-gate above 128 rows and of the global decode attention are CuTe-DSL."""
+    for name in ("cutlass", "cutlass.cute", "cuda.bindings.driver"):
+        try:
+            importlib.import_module(name)
+        except Exception:  # an import error or a broken toolchain alike
+            return False
+    return True
 
 
 def _is_rope_table(cos_sin: Optional[torch.Tensor]) -> bool:

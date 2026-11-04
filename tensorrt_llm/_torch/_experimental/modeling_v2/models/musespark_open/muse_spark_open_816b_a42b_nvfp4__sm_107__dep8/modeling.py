@@ -50,7 +50,9 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``adp_context_admission`` (``runtime``), the executor hook that holds context requests
   on every attention-DP rank until each rank has a full context step;
 * ``preattn_prep`` (``attention``), the pre-attention prep of every layer in one launch,
-  bitwise the built-in unfused prep.
+  bitwise the built-in unfused prep;
+* ``attention_norm_gate`` (``attention``), the output norm + gate of every layer as two
+  target-owned ops, bitwise the built-in model's bands at and above 128 rows.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -299,7 +301,9 @@ class DecodeTarget:
 #: The fast paths served at (sm107, no speculation), each added here in its own commit.
 #: adp_context_admission is armed by default for DEP8 (a leadership decision), so a
 #: context burst runs as one full context step per rank.
-DEP8_PATHS: frozenset = frozenset({"adp_context_admission", "preattn_prep"})
+DEP8_PATHS: frozenset = frozenset(
+    {"adp_context_admission", "preattn_prep", "attention_norm_gate"}
+)
 
 #: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast
 #: paths served, the GPU topology they were validated on, and the composition's own

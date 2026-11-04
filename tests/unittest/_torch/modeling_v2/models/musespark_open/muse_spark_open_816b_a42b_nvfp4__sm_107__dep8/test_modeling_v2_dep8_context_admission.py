@@ -1099,6 +1099,7 @@ def _served(monkeypatch):
     )
 
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
+    monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
     return SimpleNamespace(layers=[layer] * 62), config
 
 

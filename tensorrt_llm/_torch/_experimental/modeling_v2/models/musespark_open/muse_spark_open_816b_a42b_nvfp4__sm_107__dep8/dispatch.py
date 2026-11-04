@@ -97,6 +97,14 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(attention.Dep8Attention.preprocess_qkv)",
         "construct",
     ),
+    FastPath(
+        "attention_norm_gate",
+        "the attention output's per-head RMSNorm and BF16 sigmoid gate as two target-owned ops, "
+        "the built-in model's bands bitwise: norm_gate_retiled (16 (row, head) pairs per program) "
+        "at 1..128 rows, rmsnorm_gate (the built-in CuTe kernel) above "
+        "(attention.Dep8Attention.apply_output_gate)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
@@ -553,8 +561,14 @@ def _default_qkv_weight_layout(text_model, model_config) -> bool:
     )
 
 
+def _cute_dsl(text_model, model_config) -> bool:
+    from .attention import cute_dsl_available
+
+    return cute_dsl_available()
+
+
 #: The attention fast paths (``attention.Dep8Attention``).
-_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep",)
+_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate")
 
 #: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
 #: cache the decode path reads are this backend's.
@@ -579,6 +593,13 @@ DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
     needed_by=("preattn_prep",),
 )
 
+#: The CuTe DSL (``cutlass``, ``cuda.bindings``) imports: the CuTe-DSL kernels build here.
+CUTE_DSL = Precondition(
+    "the CuTe DSL (cutlass and cuda.bindings import)",
+    _cute_dsl,
+    needed_by=("attention_norm_gate",),
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
@@ -587,6 +608,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     TRTLLM_ATTENTION_BACKEND,
     BUILTIN_PREP_KERNELS,
     DEFAULT_QKV_WEIGHT_LAYOUT,
+    CUTE_DSL,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

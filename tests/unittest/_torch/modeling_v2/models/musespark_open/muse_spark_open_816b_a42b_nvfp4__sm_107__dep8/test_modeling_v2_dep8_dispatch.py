@@ -219,6 +219,7 @@ def _device_preconditions_hold(monkeypatch):
     the built-in prep runs flashinfer's CuTe-DSL norm (``attention.builtin_prep_kernel_mismatch``,
     which asks the GPU). Their own refusals are tested by setting them back."""
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
+    monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
 
 
 @pytest.fixture
@@ -285,6 +286,13 @@ def test_a_builtin_prep_off_the_reproduced_kernels_raises_under_every_mode(
 ):
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: "the CUDA-JIT norm")
     with pytest.raises(ValueError, match="CuTe-DSL RMSNorm"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_no_cute_dsl_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    monkeypatch.setattr(attention, "cute_dsl_available", lambda: False)
+    with pytest.raises(ValueError, match="CuTe DSL"):
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
 
 
