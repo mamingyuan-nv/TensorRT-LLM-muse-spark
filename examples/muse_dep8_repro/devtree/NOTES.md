@@ -984,3 +984,28 @@ kernels (`_preattn_prep(_rows)_kernel`, `_norm_gate_retiled_kernel`, `_decode_ap
 names and the GQA pattern the CuTe class name; no S1 nsys report exists yet to confirm them (the flashinfer-module GQA name
 and the RmsNormGate name were read from 951310 / 957547). The S1 served gates (boot, decode / prefill A/B under rule (a),
 GSM8K + canary) are not run; S1 is not accepted.
+
+## S1 served gates (2026-11-04): `V/gates_s1/` (README, pre-registered CRITERIA.md)
+
+Tag `v2s1` = `fe562f6` served in four 2-node blocks; every v2 number has a VALID `provenance.json` (`provenance_check.py`
+b28d2472: the GQA evidence pattern now matches the served, truncated CuTe kernel name by the D8 module path).
+
+- Gate 1 boot (`dep8v2s1_probe`, 960025, hecate0061/0063 A/A): **PASS** (4-path composition line on 8 ranks, one install line
+  per attention path, split-KV in use, no capture warning, 20 BCG buckets + 32 decode graphs, smoke 8/8).
+- Gate 2 GSM8K (960025): **PASS**, v2s1 94.769 % vs v1s1 95.148 %, McNemar p = 0.442 (b 11, c 16).
+- Gate 2b canary (6.5 b, shared KV cache): **FAIL**, 2/60 pairs equal; the v1s1 server returned byte-identical answers
+  (120/120). Added diagnostic (960723, A/A): with isolated cache chains 60/60 on v2s1 and v1s1, byte-identical across arms.
+  The failure is the stack's reuse step-shape asymmetry (the second request recomputes 1 prompt token), not the D8 paths
+  or the streaming path; the shared-mode canary cannot pass on this stack. **S1 is not accepted until the user decides the
+  canary protocol.**
+- Gate 3 decode (A B C C B A, 960029, hecate0009/0018 **B/B**): **PASS**, v2s1 24.701 ms vs v1s1 25.659 ms (-3.73 %);
+  S1 - S0 = -2.659 ms on the same nodes (v2s0 27.360 ms).
+- Gate 4 prefill (v2 v1 v1 v2, 960031, hecate0069/0072 A/A): **PASS under rule (a)** (post-hoc relaxation, user 11-04;
+  strict rule INVALID): v2s1 526.250 ms vs v1s1 563.787 ms (-6.658 %), 20/20 valid bursts in all four runs, no JIT in the
+  window (`static_client.py --warm-odd 1599`).
+- Gate 5 `dep8v2s1_gen_g` (960031): 8/8 nsys reports; rank-0 decode modules vs S0: global attention -1,544 us (split-KV
+  kernel 703 vs 784 us/layer), SWA attention -718 us (prep chain -622, norm-gate -101), step period 24,786 vs 27,269 us.
+- PDL: the served prep cubins (4 distinct SASS, all 8 v2s1 arms) execute `ACQBULK` at instruction 4, with no global
+  memory access or branch before it.
+- Versus references: decode r5 22.46 ms (+2.24 ms, A/A vs this B/B), DLSim 15.99 (64.7 %); prefill r4c 507 ms (+3.8 %),
+  DLSim 281.9 (53.6 %; 2,300 W 310.8: 59.1 %).
