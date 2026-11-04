@@ -62,6 +62,7 @@ def _model_config(
         spec_config=spec_config,
         quant_config=SimpleNamespace(quant_algo=quant_algo, kv_cache_quant_algo=kv_cache_quant_algo),
         attn_backend=attn_backend,
+        pretrained_config=SimpleNamespace(vocab_size=202048, tie_word_embeddings=False),
     )
 
 
@@ -94,6 +95,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "global_decode_splitkv",
             "dense_gemm_table",
             "fused_softcap",
+            "vocab_parallel_head",
         }
     )
 
@@ -241,6 +243,8 @@ def _device_preconditions_hold(monkeypatch):
     which asks the GPU). Their own refusals are tested by setting them back."""
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
+    monkeypatch.setattr(head, "jit_toolchain_available", lambda: True)
+    monkeypatch.setattr(head, "mnnvl_available", lambda: True)
 
 
 @pytest.fixture
@@ -378,6 +382,30 @@ def test_agreed_refusal_and_install(monkeypatch):
     assert dispatch.agreed_install(mapping, lambda: "installed") == "installed"
 
 
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+@pytest.mark.parametrize(
+    "helper, missing",
+    [("jit_toolchain_available", "ninja and nvcc"), ("mnnvl_available", "MNNVL fabric memory")],
+)
+def test_a_missing_head_toolchain_or_fabric_raises_under_every_mode(eight_ranks, monkeypatch, mode, helper, missing):
+    monkeypatch.setattr(head, helper, lambda: False)
+    with pytest.raises(ValueError, match=missing):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
 
-def test_the_logits_processor_path_is_a_head_installer():
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_a_tied_or_odd_vocabulary_raises_under_every_mode(eight_ranks, mode):
+    for pretrained in (
+        SimpleNamespace(vocab_size=202048, tie_word_embeddings=True),
+        SimpleNamespace(vocab_size=202050, tie_word_embeddings=False),
+    ):
+        config = _model_config()
+        config.pretrained_config = pretrained
+        with pytest.raises(ValueError, match="multiple of 64"):
+            dispatch.compose(_text_model(), config, mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_vocab_parallel_head_builds_on_fused_softcap():
+    assert dispatch.closure({"vocab_parallel_head"}) == {"vocab_parallel_head", "fused_softcap"}
+    assert dispatch._BY_NAME["vocab_parallel_head"].hook == "load"
     assert [name for name, _ in layers.HEAD_INSTALLERS] == ["fused_softcap"]

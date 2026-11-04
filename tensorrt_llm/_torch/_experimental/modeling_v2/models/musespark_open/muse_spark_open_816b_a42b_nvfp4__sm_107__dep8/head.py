@@ -83,3 +83,50 @@ class Dep8LogitsProcessor(MuseSparkOpenLogitsProcessor):
             logits = lm_head(hidden_states)
         return self._d8_softcap(logits, self.logit_multiplier, self.soft_cap)
 
+
+# --------------------------------------------------------------------------
+# What vocab_parallel_head's preconditions read (dispatch.JIT_TOOLCHAIN, MNNVL_FABRIC,
+# VOCAB_PARALLEL_CONFIG); module functions, so a CPU test can stand them in.
+# --------------------------------------------------------------------------
+
+
+def jit_toolchain_available() -> bool:
+    """``ninja`` and ``nvcc`` (``CUDA_HOME/bin/nvcc``), which torch's extension loader builds with."""
+    import pathlib
+
+    from torch.utils import cpp_extension
+
+    home = cpp_extension.CUDA_HOME
+    return bool(
+        cpp_extension.is_ninja_available() and home and (pathlib.Path(home) / "bin" / "nvcc").is_file()
+    )
+
+
+def mnnvl_available() -> bool:
+    """Whether MNNVL fabric memory is supported here (the check the NVLinkOneSided MoE path uses)."""
+    try:
+        from tensorrt_llm._mnnvl_utils import MnnvlMemory
+
+        return bool(MnnvlMemory.supports_mnnvl())
+    except Exception:  # noqa: BLE001 - no fabric support is an answer, not an error
+        return False
+
+
+#: The vocabulary must split into shards of whole 8-element vectors over the eight ranks.
+VOCAB_MULTIPLE = 64
+
+
+def vocab_parallel_config_refusal(model_config: Any) -> Any:
+    """Why the configured head cannot be vocab-parallel, or None: tied embeddings, a LoRA head, or a
+    vocabulary that is not a multiple of 64. Read off the config; the built head is checked at load."""
+    pretrained = getattr(model_config, "pretrained_config", None)
+    if pretrained is None:
+        return "no pretrained config"
+    if getattr(pretrained, "tie_word_embeddings", False):
+        return "the word embeddings are tied to the head"
+    vocab = int(getattr(pretrained, "vocab_size", 0) or 0)
+    if vocab <= 0 or vocab % VOCAB_MULTIPLE:
+        return f"vocab {vocab} is not a multiple of {VOCAB_MULTIPLE}"
+    if getattr(model_config, "lora_config", None) is not None:
+        return "a LoRA config (the head may carry LoRA)"
+    return None

@@ -129,6 +129,16 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "the built-in five ops on every BF16 value (ops/head/softcap; head.Dep8LogitsProcessor)",
         "construct",
     ),
+    FastPath(
+        "vocab_parallel_head",
+        "the LM head's vocabulary split over the eight ranks, the full head freed at load: per "
+        "round a gather of every rank's head rows (MNNVL), one cuBLAS GEMM of the 8 ranks' rows "
+        "against the rank's 25,256-row shard (catalog cublas_mm), a push exchange through the "
+        "fused_softcap epilogue table; rounds agreed from all_rank_num_tokens or one host "
+        "all-gather (kernels/vocab_parallel_head; JIT library ops/head/_lm_head)",
+        "load",
+        depends_on=("fused_softcap",),
+    ),
 )
 
 #: The name of every fast path.
@@ -637,6 +647,47 @@ CUTE_DSL = Precondition(
     needed_by=("attention_norm_gate", "global_decode_splitkv", "dense_gemm_table"),
 )
 
+
+def _jit_toolchain(text_model, model_config) -> bool:
+    from .head import jit_toolchain_available
+
+    return jit_toolchain_available()
+
+
+def _mnnvl(text_model, model_config) -> bool:
+    from .head import mnnvl_available
+
+    return mnnvl_available()
+
+
+def _vocab_parallel_config(text_model, model_config) -> bool:
+    from .head import vocab_parallel_config_refusal
+
+    return vocab_parallel_config_refusal(model_config) is None
+
+
+#: ninja and nvcc, which torch's extension loader builds the head's CUDA library with.
+JIT_TOOLCHAIN = Precondition(
+    "ninja and nvcc for the JIT-built CUDA libraries (torch.utils.cpp_extension)",
+    _jit_toolchain,
+    needed_by=("vocab_parallel_head",),
+)
+
+#: MNNVL fabric memory on the eight-rank group: the head's gather and exchange buffers.
+MNNVL_FABRIC = Precondition(
+    "MNNVL fabric memory across the eight ranks (MnnvlMemory.supports_mnnvl)",
+    _mnnvl,
+    needed_by=("vocab_parallel_head",),
+)
+
+#: The head the vocab-parallel path is written for: untied, no LoRA, a vocabulary that splits
+#: into whole 8-element vectors over eight ranks.
+VOCAB_PARALLEL_CONFIG = Precondition(
+    "an untied LM head without LoRA whose vocabulary is a multiple of 64",
+    _vocab_parallel_config,
+    needed_by=("vocab_parallel_head",),
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
@@ -647,6 +698,9 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     DEFAULT_QKV_WEIGHT_LAYOUT,
     CUTE_DSL,
     FP8_KV_CACHE,
+    JIT_TOOLCHAIN,
+    MNNVL_FABRIC,
+    VOCAB_PARALLEL_CONFIG,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

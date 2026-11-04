@@ -16,3 +16,5 @@ models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention
 models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/preattn_prep_append.py
 models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/multi_request_prep_append.py
 models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/kernels/swa_block/attention.py
+# S3: the catalog cublas_mm gains SM_107 and the dep8 vocab-parallel head's cells (DESIGN.md 3.4: the head GEMM).
+catalog/gemm/cublas_mm.py

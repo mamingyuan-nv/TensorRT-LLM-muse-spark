@@ -59,7 +59,11 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``dense_gemm_table`` (``kernels/dense_gemm_table``), every layer's four dense projections
   at 1..32 rows on the kernel the table names for (site, rows), the same on every rank,
   bitwise the round-5 v1 stack's picks;
-* ``fused_softcap`` (``head``), the logits epilogue as one kernel, bitwise the built-in.
+* ``fused_softcap`` (``head``), the logits epilogue as one kernel, bitwise the built-in;
+* ``vocab_parallel_head`` (``weights``, ``kernels/vocab_parallel_head``), the LM head's
+  vocabulary split over the eight ranks (gather, one GEMM over the 8 ranks' rows, push
+  exchange through the epilogue table), the full head freed at load; bitwise the built-in
+  head at 8..32 rows per rank.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -316,6 +320,7 @@ DEP8_PATHS: frozenset = frozenset(
         "global_decode_splitkv",
         "dense_gemm_table",
         "fused_softcap",
+        "vocab_parallel_head",
     }
 )
 
