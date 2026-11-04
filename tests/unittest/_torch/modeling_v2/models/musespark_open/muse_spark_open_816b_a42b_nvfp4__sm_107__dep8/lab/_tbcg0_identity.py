@@ -41,8 +41,9 @@ Cases (DESIGN 2.5 (c), 6.7 T-BCG-0; workload: decode 32 req/rank at ~141.6k KV, 
 * ``A_eager``  : the same step with the decode graphs disabled (``no_cuda_graph``): ``DecodeTarget`` runs eagerly.
 * ``B_bcg``    : rank 0 one fresh 1,600-token context, ranks 1..7 the 32 decode rows of A; max 1,600 -> every rank pads
                  to bucket 1,792 and replays the breakable prefill graph (decode ranks run their rows through
-                 ``PrefillTarget``). Per arm the graphs are cleared and bucket 1,792 is captured exactly as the engine's
-                 ``_capture_prefill_cuda_graphs`` does; ``boot`` replays the start-up graph. Layer fingerprints include
+                 ``PrefillTarget``). Per arm the graphs are cleared and bucket 1,792 is captured as the engine's
+                 ``_capture_prefill_cuda_graphs`` does (its warm-up batch built directly: the engine's capacity probe
+                 is defined only on an empty KV manager); ``boot`` replays the start-up graph. Layer fingerprints include
                  the padded rows here (the captured body is bucket-shaped), so they are recorded, not asserted.
 * ``C_eager``  : every rank 5 fresh 1,600-token contexts = 8,000 tokens (> 3,072: eager).
 * ``Bp_bcg``, ``Cp_eager`` (after the main verdict): B and C with each context over a 139,008-token cached prefix
@@ -514,10 +515,23 @@ def _main() -> None:
                 eng.forward(batch, rm)
         torch.cuda.synchronize()
 
+    def warmup_ctx_batch(num_tokens):
+        """The batch the engine's ``_create_warmup_request(rm, num_tokens, 0)`` builds for one bucket -- one context
+        dummy of ``num_tokens`` tokens (``least_requests``), request id 0 -- without its capacity probes: those call
+        ``get_num_free_blocks``, which the KV manager defines only while no request holds a cache, and the case's
+        requests are resident here."""
+        reqs = mgr.add_dummy_requests([0], token_nums=[num_tokens], is_gen=False,
+                                      max_num_draft_tokens=runner._config.max_total_draft_tokens,
+                                      kv_reserve_draft_tokens=runner._config.max_draft_loop_tokens,
+                                      use_mrope=runner._config.use_mrope, draft_kv_cache_manager=None)
+        return None if reqs is None else batch_of(ctx=reqs)
+
     def capture_bcg(num_tokens):
+        """Bucket ``num_tokens`` captured as ``_capture_prefill_cuda_graphs`` does (warm-up flag, steady-state MoE
+        all-to-all budget, decode graphs off, a context batch of exactly the bucket on every rank)."""
         with eng.set_warmup_flag(), moe_a2a_steady_state_budget_for_capture(), cgr.allow_capture(), \
                 runner.no_cuda_graph(), torch.inference_mode():
-            wb = runner._create_warmup_request(rm, num_tokens, 0)
+            wb = warmup_ctx_batch(num_tokens)
             assert agree(wb is not None), f"no KV room for the {num_tokens}-token BCG capture batch"
             with runner._release_batch_context(wb, rm) as batch:
                 runner._assert_all_tp_ranks_have_warmup_batch(batch, num_tokens)
@@ -714,8 +728,7 @@ def _main() -> None:
         # ---- A: 32 decode rows per rank at long KV ----------------------------------------------------------------
         WD.arm("alloc A", WATCHDOG["step"])
         gen, record["decode_kv_lens"] = alloc_decode_rows(range(WORLD))
-        log("A: 32 decode rows, kv", record["decode_kv_lens"][0], "..", record["decode_kv_lens"][-1],
-            "free blocks", mgr.get_num_free_blocks())
+        log("A: 32 decode rows, kv", record["decode_kv_lens"][0], "..", record["decode_kv_lens"][-1])
         batch_a = batch_of(gen=gen)
 
         # the graphs the engine captured at start-up, before anything is cleared: decode B = 32 and bucket 1,792
