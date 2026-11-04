@@ -1,4 +1,4 @@
-# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix) and, on branch `s1`, stage S1
+# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a
 
 Git repository (local, no remote) mirroring the package paths of TensorRT-LLM image fc6d7acc84:
 
@@ -984,3 +984,220 @@ kernels (`_preattn_prep(_rows)_kernel`, `_norm_gate_retiled_kernel`, `_decode_ap
 names and the GQA pattern the CuTe class name; no S1 nsys report exists yet to confirm them (the flashinfer-module GQA name
 and the RmsNormGate name were read from 951310 / 957547). The S1 served gates (boot, decode / prefill A/B under rule (a),
 GSM8K + canary) are not run; S1 is not accepted.
+
+## Stage S2a: the MoE chain (DESIGN.md 7 row S2a; 2.1-2.2, 3.1 #4-#9 and #13, 3.2, 3.4, 4.2, 6.1, 6.3, 6.5, 6.7 T-SYM-4)
+
+Built on branch `s2a` (worktree `V/tree_s2a`, created from tag `v2s1` = `fe562f6`: the tag existed after the S1 prep, so
+the base is that tag, which is also the head of `s1`). `main`, `s1` and the tags `pristine`, `pristine-engine`, `v2s0`,
+`v2s1-cand`, `v2s1` are untouched. Tag `v2s2a-cand` sits on the NOTES commit after the code commits. Nothing was served
+and no perf gate was run (the S2a brief stops at the candidate).
+
+User decisions 11-04 (2026-11-04; recorded above in "User decisions 11-04", unchanged): (a) the prefill perf-gate
+validity rule is relaxed, post hoc, to every one of the 8 ranks running 7,990-8,000 context tokens in one step, >= 16 of
+20 bursts valid, metric = rank-median GPU busy per step, and every prefill gate reported under it says that the rule was
+relaxed after the S0 runs (the strict 7,999-8,000 rule was unreachable with this client: r4c 11/20, v1s0 13/20, v2s0
+12/20); (b) Q5: the preattn_prep catalog promotion proceeds locally, no push or upstreaming until the TEP owner agrees.
+S2a extends a second catalog entry (`fp4_block_scale_moe_runner`, below) under the same rule: local only.
+
+### Commits (one per fast path; the catalog extension before its use)
+
+| commit | what |
+|---|---|
+| `47b23a4` | `flat_moe`: `D8/moe.py` (`Dep8MoE`: the NVFP4 layers' MoE block as one call chain on the built-in module's parameters and `experts.comm`; agreed decline), `D8/kernels/flat_moe` (install refusal, the leaf's expert-call arguments), `layers.install_flat_moe`, preconditions `NVFP4_LEAF_ON_EVERY_NVFP4_LAYER`, `NO_MOE_LOAD_BALANCER` |
+| `72d594a` | `router_bf16x3`: `ops/moe/router_bf16x3.py` (the dep8_router BF16x3 split-K Triton kernel + fixed-order PDL reduce, 3..32 rows), `ops/moe/router_bf16x3_large.py` (the built-in CuTe `bf16x3_router_gemm(min_split_k=4)`, > 128 rows) |
+| `4eb95ae` | `fast_route`: `ops/moe/fast_route.py` (dep8_moe_small top-8, 8 max-reductions, BF16 scale store of dep8_moe_tail; 1..128 rows) |
+| `f768c66` | `preexpert_quant`: `ops/moe/preexpert_quant.py` + `preexpert_quant_kernel.py` (flashinfer `RMSNormFP4QuantKernel` with the dep8_moe_small hoisted loads); precondition `FUSED_PRE_EXPERT_QUANT` (built-in switch on) |
+| `0a7b2ca` | `router_pool_overlap`: pool + quant on the current stream, router + top-8 on the layer's prepare stream at 1..128 local rows |
+| `e52fe58` | catalog `fp4_block_scale_moe_runner`: optional `tactic` (None = the autotuned custom op, unchanged; a pair calls `FP4BlockScaleMoERunner.run_moe` with it), `is_valid` checks the pair against the runner's list for the shape, 13 sm_107 Muse dep8 cells, `ARCHS += SM_107` (the cells passed first, dev jobs 960338 / 960464); `INTENDED_PATHS` += the entry |
+| `c72a537` | `expert_tactics` (load hook): `kernels/expert_tactics/table.py` (`EXPERT_TACTICS` = rank 0's r5 picks for buckets 1..8192, bucket 32 `[32, 236]`; `bucket_rule` = the engine's `map_to_tuning_buckets`; `check_table`; `agreed_tactic` = `tactic_agreement`, BROADCAST under op key `musespark_dep8::fp4_expert_runner`) |
+| `29c578e` | `finalize_in_workspace`: `ops/moe/finalize_bf16.py` (tile / sparse / hoisted-sparse kernels of dep8_moe_tail + dep8_moe_small, BF16 store); the chain writes into `comm.get_combine_payload_tensor_in_workspace` when the round allows and sets `payload_in_workspace` for that combine only |
+| `2d4e423` | `static_expert_placement` (load hook): `weights.load_text_placed` / `load_layer_placed` (copies of the built-in text loader / `load_layer`, only the router / bias / expert block changed), `read_placement`, `placement_refusal`; `D8/placement/ep8_pooled_nogen.json` (byte copy of the r5 file, md5 `a0f729c5...`, sha256 `2eb9b7f8...`); `NO_MOE_LOAD_BALANCER` needed by it |
+| `e40314f` | flat_moe fix: a zero-token rank's pre-expert norm launches no kernel (see Deviations 29) |
+| the NOTES commit after it (tag `v2s2a-cand`) | this section |
+
+`tools/tree_check.sh e40314f`: 42 package files differ from the image's, all committed and in `INTENDED_PATHS`; 2 of 2
+engine files changed (unchanged since S0b). `git diff --check v2s1 e40314f`: clean. 32 files, +4,329 / -18.
+
+### The composition at S2a
+
+`DEP8_PATHS` = the four S1 paths + `flat_moe`, `router_bf16x3`, `fast_route`, `preexpert_quant`, `router_pool_overlap`,
+`expert_tactics`, `finalize_in_workspace`, `static_expert_placement` (12; pinned exactly in the dispatch test). Log:
+`... speculation none: 12 fast paths: adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv,
+flat_moe, router_bf16x3, fast_route, preexpert_quant, router_pool_overlap, expert_tactics, finalize_in_workspace,
+static_expert_placement`; one `dep8 <path> installed:` line per MoE path (construct paths at construction, the two load
+paths after `load_weights`; `static_expert_placement` logs `placement 2eb9b7f8... relabelled 62 MoE layers (0..61)`).
+
+How each step decides (DESIGN 2.4 / 2.5 a): agreed facts -- the decline (`calculate_num_chunks(all_rank_num_tokens) > 1`,
+all ranks empty, no metadata, the sequence-parallel argument), the zero-token pad and with it the unfused quant, the
+tactic (bucket of `ep x max(all_rank_num_tokens)`), the finalize band and the in-workspace write (dispatched rows,
+`runtime_max_tokens_per_rank`, CFT / low-precision combine); local rows of the call (the bucket's under a prefill graph,
+bucket-pure) -- the router band, the fast-route band, the stream placement. Host state the captured body mutates
+(`payload_in_workspace`) is restored inside the forward; the routing memo is cleared as the built-in does.
+
+PDL edges added by S2a (cuFlow ownership/progress proof, source level; the deployed-SASS pre-wait map of the precompiled
+consumers is not done, see Open):
+
+| producer (PDL) | pre-wait global reads | trigger | consumer the chain launches next |
+|---|---|---|---|
+| router_bf16x3 split-K | the FP32 router weight (constant) | before its partials store | its reduce (waits before reading partials) |
+| router_bf16x3 reduce | none | before its logits store | fast_route (waits before reading logits; bias pre-wait, constant), or the built-in routing / zero-pad `torch.cat` (no PDL attribute: full order). The chain routes before it pools, so no other kernel sits between them |
+| fast_route | expert bias (constant) | at completion | the side-stream join (event) |
+| preexpert_quant | gain `bf16(1 + w)` (derived once on the first eager call, before any capture; never rewritten) | after its last store | `moeA2APrepareDispatchKernel`, whose first statement is `cudaGridDependencySynchronize()` (P `cpp/.../moeAlltoAllKernels.cu:440-445`; the dispatch kernel waits before reading ids / payloads, :490-505) |
+| finalize hoisted | post-expert norm weight (constant) | at completion | `moeA2APrepareCombineKernel` / combine, which wait first (:1701-1708, :1764-1790) |
+
+Every D8 PDL kernel executes its wait on every CTA path before any global read of produced data (Triton / CuTe top-level
+`gdc_wait` / `griddepcontrol_wait`), so transitivity holds through them; none stores before its wait.
+
+### Tests (in the tree) and dev checks
+
+| file | what |
+|---|---|
+| `.../sm_107__dep8/test_modeling_v2_dep8_moe.py` (CPU) + `_moe_stand_in.py` | the chain with recording stand-in steps: call order and arguments (dispatch counts, sanitize kwarg, int32 ids, BF16 scales, finalize on dispatched rows, combine max, trim, unpool), the zero-token pad (logits + normed rows padded to the max, `[max]*ep` with DP padding, trim; the empty rank launches no norm), `payload_in_workspace` restored also when the combine raises, the row-count check, the five agreed decline reasons running the built-in forward, the installer refusing before re-classing any layer; per path: router bands by rows, fast-route band, fused quant only without a zero-token rank (gain derived once, Fp4QuantizedTensor to the leaf), finalize into the workspace region only when the round allows (CFT / low-precision rounds stage) |
+| `.../test_modeling_v2_dep8_moe_streams.py` (GPU) | router + top-8 on the side stream, pool + norm on the current one, output bitwise single-stream; padded / > 128-row steps on one stream; the overlapped chain captured in a CUDA graph and replayed on new inputs = eager |
+| `.../ops/moe/test_modeling_v2_router_bf16x3.py`, `_large.py` | cells 3/8/17/32 and 129/256/1792/8000 vs FP64 within 2^-18 of sum|xw| (a TF32 product or a dropped residual term errs at 2^-11 / 2^-9); small: rows invariant across 3..32 (bitwise), PDL on and off; large: bitwise the built-in expression |
+| `.../ops/moe/test_modeling_v2_fast_route.py` | 1/32/128 rows + tie rows (8 equal biased scores across the boundary, +0 ranks): bitwise the built-in `_full_routing_kernel` + cast to BF16, ids and weights; vs the torch reference |
+| `.../ops/moe/test_modeling_v2_preexpert_quant.py` | 1/32/256/8000 rows: codes and scales bitwise flashinfer's `rmsnorm_fp4quant`; vs the IEEE reference (scales within one E4M3 step, <= 1 % codes); rows independent |
+| `.../ops/moe/test_modeling_v2_finalize_bf16.py` | 8/159/160/256/512/513/65536 rows, pad rows, the tile band at 256 with LARGE_FINALIZE_SPARSE off: bitwise the built-in finalize + cast (fresh and caller buffer), hoisted == sparse bitwise, vs FP64 within 2 / 1 ulp; the band choice |
+| `.../test_modeling_v2_dep8_expert_tactics.py` | the bucket rule = a verbatim copy of the engine's for x = 1..65,536; the table covers exactly buckets 1..8192; every entry valid at its profiled size; the chain passes the bucket's tactic and asks for the agreed one outside the table |
+| `.../test_modeling_v2_dep8_placement.py` (CPU) | the shipped file (62 layers, permutations, 32 per rank ascending); malformed refused; identity placement = the built-in `load_layer` bitwise on every target + consumed keys (NVFP4 and BF16 layers, ranks 0/5); shipped placement: router rows / bias permuted, non-MoE targets equal, every expert tensor and all 256 scales from `new_to_old[j]`; EP4 refused; unlisted layer loads as the built-in |
+| `.../test_modeling_v2_dep8_dispatch.py`, `..._context_admission.py` | exact pin of the 12 paths; stand-in layers carry the NVFP4 leaf and no balancer; the leaf / balancer preconditions failing under auto and require; the BF16 layers = the quant exclusions |
+| `tests/.../moe/test_modeling_v2_fp4_block_scale_moe_runner.py` (catalog) | the 13 sm_107 cells (dispatched rows 8 / 256 / 2048 / 8192 / 32768 / 65536 with the table's tactic at window offsets 0 and 224, plus 256 rows with `tactic=None`): unfinalized triple combined in torch vs the entry's reference through `_compare` (16 ulp element / 2 ulp RMS); `is_valid` (tactic in the runner's list) armed by `certifying` |
+
+Dev checks (working copies under `V/out/dev/`, not gates): 960162 (`s2a_dev1`, the first four paths: 205 passed, 9
+preexpert_quant failures -- the CuTe DSL resolves kernel names in module globals; fixed by `preexpert_quant_kernel.py`),
+960336 (`s2a_dev2`: 232 passed, 2 expert-tactics test failures, fixed), 960338 (`s2a_dev2`, catalog `-k muse`: 13
+passed), 960464 (`s2a_dev3`, the whole D8 test dir + the whole catalog MoE runner test: 403 passed).
+
+### Suite results (S2a)
+
+Job 960498 (hecate0257, class A) on the snapshot of `e40314f` (`V/out/suites/snap_e40314f828ca`; the NOTES commit after
+it changes no exported file), same arms as S1, smoke `jobs/smoke_s2a.py` (`SMOKE_SCRIPT`):
+
+| arm | tests | passed | failed | error | skipped |
+|---|---|---|---|---|---|
+| baseline: image package + engine, pristine-export tests | 2717 | 2696 | 20 | 0 | 1 |
+| tree: tree package + engine files, tree tests | 3224 | 3202 | 21 | 0 | 1 |
+
+- Tree failures the baseline does not also have: 1 in the first pass, the known nondeterministic qwen4_exp cell
+  (`test_modeling_v2_qsa_prefill_compress.py::test_certified_cells[every row twice ...]`); re-run in both arms on GPUs 0 and
+  1: failed 8/8 in both arms -> `SHARED`. **New tree failures (NEW): 0.** The 20 common failures are the S0 / S1 set (2 comm
+  op matrices, 14 gpt_oss mxe4m3/mxe2m1 MoE-runner cells, 4 qwen4_exp GDN tests).
+- Tree-only tests: 507, all pass (382 of S1 + 125 new: the D8 MoE / stream / expert-tactics / placement tests, the five MoE
+  op tests, the 13 sm_107 catalog cells, the new dispatch cases). Claims (18), no-stale, routing, target-contract,
+  musespark routing, the TEP tests and the whole catalog MoE runner test (its sm103-era cells included) pass in the tree arm.
+- Smoke (`smoke_s2a.py`, `smoke_s1.py` with the S2a composition: the 12-path line, stand-in layers with the NVFP4 leaf, the
+  `MUSESPARK_OPEN_FUSED_PRE_EXPERT_QUANT=0` refusal, check 10: the tiny one-rank model built through the shell with the S2a
+  MoE plan is refused by flat_moe naming the communication, no layer re-classed): **22/22 PASS**.
+- No `__pycache__` in the snapshot.
+
+### Lab (DESIGN 6.3 parity, 6.7 T-SYM-4, 6.5 batch-variance record, 6.1 loader)
+
+`V/jobs/s2a/{lab_s2a.sbatch,parity_s2a.py,loader_s2a.py,variance_s2a.py,probe.sbatch,probe_tactics.py}` (each job dir
+holds its script copy). Parity harness: per layer, modules built from the checkpoint config, loaded through the built-in
+`load_layer` + the loader's post-load walk (identical weights, no placement): V = the v1 dep8_r5 `MuseSparkOpenMoE`
+(overlay modeling file loaded read-only as a separate module, the r5 `moe_scheduler.py` / `trtllm_nvfp4.py` mounted for
+the lab job only, the S2a levers' v1 flags on); D = the built-in module re-classed by the D8 installers with the explicit
+test plan without placement (6 paths at EP4, + expert_tactics at EP8); D0 = flat_moe alone; B = the built-in forward;
+every rank loads a copy of the S2a seed (rank 0's r5 picks), so V's autotuned custom op and D's named tactics are the
+same kernels. Harness shim: V's and B's pre-expert norm return an empty tensor for 0 rows (their empty-grid CuTe launch
+fails, Deviations 29); every call with rows is the module's own.
+
+| job (nodes, class) | plan / package | result |
+|---|---|---|
+| 960489 (hecate0257, A), EP4 | 6 paths (no expert_tactics: the 64-expert window has no table or seed entries, so V and D both take the autotuner's fallback); dev copy `s2a_dev4`, package byte-identical to the `e40314f` export | layer 30: **D == V bitwise on all 4 ranks** at decode M = 1..32, the zero-token step [32, 0, 7, 19], buckets 256 / 1792, the 8,000-token step and [8000, 1, 1600, 32]; D deterministic; **D0 == B** (flat_moe alone = the built-in) at M 1 / 3 / 16 / 32, zero-token, 256, 8000; CUDA graph at decode 32 and buckets 256 / 1792 replayed on 2 new inputs each == eager; **T-SYM-4** (moe_max_num_tokens 4096, [1100] x 4 = 2 chunks): every rank declines with the same reason, Ds == Bs bitwise, no hang. `all_pass: true` |
+| 960499 (hecate0193 + hecate0195, A / A), EP8 2-node | 7 paths (+ expert_tactics); the read-only export `out/s2alab/snap_e40314f828ca` (`TREE_COMMIT` e40314f) | the same cases at EP8 (zero-token step [32, 0, 7, 1, 19, 0, 5, 3], skew [8000, 1, 1600, 32] x 2): **D == V bitwise on all 8 ranks** in every case (32/32 decode sizes, including M = 16..31 whose tactic the runner does not list), D0 == B, graph replays == eager, T-SYM-4 (3 chunks) declined everywhere and == the built-in. `all_pass: true` |
+| 960462 (hecate0243, B), EP4, first attempt | as 960489 before `e40314f` | decode M = 1..32 passed as above; then the **v1 module** died at the zero-token step (`CUDA_LAUNCH_INVALID_CONFIG` in flashinfer's CuTe norm on 0 rows, rank 1) and the job was cancelled; led to `e40314f` and the shim |
+
+Batch-variance record (DESIGN 6.5). Module level (the lab runs above): a rank's 32 decode rows computed inside a 256-row
+step differ from the same rows as a 32-row step on 15,603-62,598 of 262,144 output elements per rank at EP8 (30,913-63,222
+at EP4) -- **identical counts for D and V**, i.e. the v1 class unchanged (router band 3..32 vs > 128, top-8 band, tactic
+of bucket 32 vs 256, finalize hoisted vs tile). Op level, job 960500 (hecate0243, B; layer 30's real router weight and
+bias, the `e40314f` export): 32 rows' FP32 logits differ between `router_bf16x3` and the built-in tensor-core band (33..128)
+on 89.4 % of elements and against `router_bf16x3_large` inside a 256-row call on 76.6 %; the large band itself inside 256 vs
+8,000 rows on 99.1 % (its split-K follows the row count); the top-8 ids of those rows are the same in every band.
+`fast_route` vs the built-in torch routing on the same 128 rows: the same expert set on 128/128 rows, the k order differs on
+128/128, the BF16 weight per (row, expert) identical (0 differ). Finalize tile vs sparse: 1.1e-5 / 6.7e-6 / 9.8e-6 of
+elements at 256 / 512 / 2,048 rows; hoisted == sparse. `preexpert_quant`: 0 code / scale bytes differ between a row alone
+and inside 8,000 rows. Accepted as rounding-class variance of the v1 kind (6.5): router bands and the fast-route k order
+(the two DESIGN expected), plus finalize tile / sparse.
+
+Loader equivalence on the real checkpoint, job 960472 (CPU work on hecate0159, class A): layers 13 (EP8 ranks 0, 5), 26
+(r3), 30 (r7), 0 BF16 (r2), 61 BF16 (r7): identity placement == the built-in `load_layer` bitwise on every load target with
+the same consumed keys; shipped placement == the v1 dep8_r5 weight mapper with `MUSESPARK_DEP_EPLB_PLACEMENT` (bitwise,
+same consumed keys); router rows / bias permuted, non-MoE targets equal, 0 expert-tensor mismatches against
+`new_to_old[j]` read directly (28-31 of a rank's 32 experts come from other ranks); EP4 with the EP8 file refused; the
+shipped file is byte-identical to the r5 file. `all_pass: true`.
+
+Expert tactics vs the runner's valid list, probe 960403 (hecate0159, A): every table tactic is valid at its bucket's
+profiled row count (the bucket value), but under attention DP a bucket's calls carry 8x that many rows and the list
+narrows: `[8, 317]` is not listed at 127 rows (bucket 8), `[8, 145]` not at 128..255 (bucket 16: decode batch 16..31 per
+rank), `[32, 236]` not at 511 (valid at 256 and 259), `[16, 136]` not at 512..1023 (bucket 64: the prefill CUDA-graph
+bucket 64). The C++ runner launches the named pair without a validity check (`fp4BlockScaleMoe.cpp:586-640`), and r5
+served exactly these pairs through the autotuner cache. D8 reproduces r5 (table tactic per bucket) and checks the table
+only at the profiled sizes; correctness of those launches is covered by the parity runs at decode M = 16..31 (V == D,
+not against a reference) -- see Open.
+
+### Env, arms, seed (GEN, Mac `pipeline/si/dep8/gen_dep8.py`, md5 `f4475807...`)
+
+- `dep8v2s2a_{probe,gen,gen_g,gen_rep,ctx,ctx_rep,acc}`: variant `v2s2a` = the `v2s1` env with
+  `MUSESPARK_OPEN_BF16X3_ROUTER` popped in `build()` (DESIGN 5.3: dropped with `router_bf16x3`, which runs the same CuTe
+  router above 128 rows; ADD_ENV sets it, so the pop is in `build()`, with an assert that LARGE_NORM_GATE stays absent); the
+  placement is the package's data file (no `/si_eplb` mount on the v2 side); `modeling_v2: require`; acc +
+  `TRTLLM_MODELING_V2_VALIDATE=1` + the canary (stage >= 1); `gen_g` waits for the 8 nsys reports.
+- `dep8v1s2a_{gen,gen_rep,ctx,ctx_rep,acc}`: variant `v1s2a` = the S1 v1 stack (r5 files + the dep8_adp_ctx_batch
+  executor, ADP_CTX_WAIT / NORM_GATE_RETILE / CUTE_DECODE, BF16X3_ROUTER kept as the v1 large band) + the S2a lever flags:
+  ROUTER=bf16x3, OVERLAP_ROUTER_POOL, SWAP_ROUTER_POOL, FAST_ROUTE, ROUTING_SCALES_BF16, FUSED_PREEXPERT_QUANT,
+  PREEXPERT_QUANT_HOIST, FINALIZE_BF16, FINALIZE_IN_WORKSPACE, FINALIZE_HOIST, EPLB_PLACEMENT=/si_eplb/... with the r5
+  placements mount; expert_tactics' v1 side is the seed's unified MoE picks (the same tactics).
+- Seed `R/cache/_tuned/dep8_v2s2a_seed.json` = byte copy of `dep8_v2s1_seed.json` (sha256 `d991c306...`; DESIGN 4.2: S2a+
+  keeps the low-M and MoE entries, the MoE ones serving the decline path and the v1 arm).
+- Re-render: the 65 pre-existing configs byte-identical before / after (the concurrent S3 lines included); 12 new S2a
+  configs uploaded to `R/configs`, md5-identical to the Mac copies.
+- Dry run: `DRY_RUN=1 tools/submit_arm.sh` on the 5 `dep8v1s2a_*` arms: cache dirs made, seed `d991c306...` in all 5, every
+  `extra_mount` source exists. The 7 `dep8v2s2a_*` arms need git tag `v2s2a` (`submit_arm.sh` exports and tree-checks the
+  tag; only `v2s2a-cand` exists); `tree_check.sh e40314f` passes. Nothing was submitted.
+
+### Deviations from DESIGN.md (S2a)
+
+27. The chain routes before it pools (DESIGN 3.2 lists pool first): same bits; it keeps the router reduce's early PDL
+    trigger followed only by a kernel that waits or launches without PDL. With `router_pool_overlap` (1..128 local rows)
+    pool + quant are captured first on the current stream as DESIGN 3.1 #5 says.
+28. `preexpert_quant` runs only on steps without a zero-token rank (the v1 overlay's condition `min(art) > 0`); such a step
+    keeps the BF16 norm, pads, and the leaf quantizes (DESIGN 3.2 steps 1-2 read as pad-then-fuse; that would not be
+    bitwise r5 there).
+29. A zero-token rank's pre-expert norm returns its no rows without a launch (`e40314f`). The built-in and the v1 r5 module
+    launch flashinfer's CuTe norm with an empty grid there and fail with `CUDA_LAUNCH_INVALID_CONFIG` (lab 960462, the v1
+    module, rank 1); unreachable in serving (ADP pads an empty rank with a dummy request while another rank works).
+30. `expert_tactics`' table check is at each bucket's profiled row count, not at the DP-dispatched row counts, where four
+    entries are not in the runner's list (probe 960403); the runtime uses the table tactic there as r5 did.
+31. `static_expert_placement` relabels all 62 layers the file lists, the BF16 layers 0 / 61 included, as the r5 serving
+    did; a layer the placement cannot apply to raises at load (r5 loaded it pristine with a warning). DESIGN 6.1's "BF16
+    layers 0/61 and an EP4 mapping load pristine" is read as: BF16 layers load equivalently (identity) and EP4 is refused.
+32. `router_pool_overlap` uses the layer's built-in prepare stream (`_prepare_stream`, created with the model, the stream
+    the v1 overlay used), not a new one.
+33. The chain replicates the scheduler's optional hooks (route capture, expert statistics, calibrator, dummy all-reduce)
+    instead of declining on them; `determine_communication_method` is skipped (NVLinkOneSided is always feasible).
+34. The catalog MoE test stays at its existing path `tests/unittest/_torch/modeling_v2/moe/` (not `UT/catalog/moe`).
+35. T-SYM-4 and the parity cases run at module level (one MoE layer per rank, real weights and comm), not on the 62-layer
+    model through the engine's runners; T-BCG-1/2 for the MoE levers are the CUDA-graph replays of the lab and the in-tree
+    stream test, not `BreakableCUDAGraphRunner`.
+36. In-tree flat_moe tests use stand-in steps (no single-GPU oracle exists: the built-in's comm path needs >= 2 ranks); the
+    real-kernel bitwise evidence is the lab.
+37. The EP8 lab ran layer 30 only (`sbatch --export` split `LAYERS=30,13` at the comma).
+
+### Not verified / open (S2a)
+
+- Nothing served: boot gate with the 12 paths, decode / prefill A/B vs `dep8v1s2a` (prefill under user decision (a),
+  disclosed as post hoc), GSM8K pair (router, quant and placement are not bitwise), the canary re-run DESIGN 6.5 asks for at
+  S2a, nsys evidence of the new kernels (`_router_bf16x3_kernel`, `_router_bf16x3_reduce_kernel`, `_fast_route_kernel`,
+  `PreexpertQuantKernel`, `_finalize_bf16_*_kernel`). Tag `v2s2a` (acceptance) not set.
+- `tools/provenance_check.py` has no `v2s2a` stage (env table without BF16X3_ROUTER, the 12-path line, the MoE install lines,
+  the kernel names): fails closed until the S2a gates workflow adds it.
+- cuFlow S2a obligations (ADOPTION.md 7): the deployed-SASS pre-wait read map of the trtllm-gen FC1/FC2 cubins and the A2A
+  kernels is not done (the table above is source level); graph replays used new inputs each replay but no delayed-producer
+  arm; the epoch-wrap and padded-p2t items belong to S2b (#11 / A2A v2).
+- Tactics outside the runner's valid list at DP row counts (probe 960403): the v1 serving ran them; whether those launches are
+  correct against a reference (not only V == D) is unmeasured -- a catalog cell would need `is_valid` relaxed or a lab-only
+  call; decide before S2a acceptance whether D8 keeps r5's pairs there or falls back to the runner's default.
+- Batch variance is recorded, not gated: the class equals v1's (identical counts D vs V).
+- Perf: none measured (no microbenchmark of the chain vs v1); the module-level parity says nothing about time.
