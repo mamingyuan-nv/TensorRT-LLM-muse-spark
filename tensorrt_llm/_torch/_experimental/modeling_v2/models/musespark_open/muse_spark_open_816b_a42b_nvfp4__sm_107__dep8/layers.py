@@ -21,6 +21,8 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, Callable, Dict, Optional, Tuple
 
+import torch
+
 from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenModel
 from tensorrt_llm.logger import logger
 
@@ -240,6 +242,61 @@ def install_flat_moe(
     return indices
 
 
+def _flat_moes(model: MuseSparkOpenModel, path: str) -> list:
+    """The layers ``flat_moe`` re-classed, for a MoE fast path that builds on it.
+
+    Raises:
+        ValueError: if ``flat_moe`` re-classed no layer (a plan closed under ``depends_on``
+            installs it first).
+    """
+    from .moe import Dep8MoE
+
+    found = [(index, moe) for index, moe in _nvfp4_moes(model) if isinstance(moe, Dep8MoE)]
+    if not found:
+        raise ValueError(f"{_dispatch.TAG} dep8 {path}: no layer runs the flat MoE chain")
+    return found
+
+
+def install_router_bf16x3(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``router_bf16x3``: the flat chain's router runs ``router_bf16x3`` at 3..32 rows and
+    ``router_bf16x3_large`` above 128 rows.
+
+    Raises:
+        ValueError: if a layer's router is not the FP32 ``[256, 8192]`` linear the ops take.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .ops.moe.router_bf16x3 import router_bf16x3
+    from .ops.moe.router_bf16x3_large import router_bf16x3_large
+
+    moes = _flat_moes(model, "router_bf16x3")
+
+    def install():
+        refusals = [
+            f"layer {index}: router {moe.router.in_features} -> {moe.router.out_features} {moe.router.dtype}"
+            for index, moe in moes
+            if (moe.router.in_features, moe.router.out_features, moe.router.dtype)
+            != (8192, 256, torch.float32)
+        ]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 router_bf16x3 cannot serve " + "; ".join(refusals))
+        pdl = bool(get_env_enable_pdl())
+        for _, moe in moes:
+            moe._d8_router_ops = (router_bf16x3, router_bf16x3_large)
+            moe._d8_pdl = pdl
+        return router_bf16x3, router_bf16x3_large
+
+    ops = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 router_bf16x3 installed: the router of the {len(moes)} flat MoE layers "
+        "runs router_bf16x3 at 3..32 rows and router_bf16x3_large (CuTe BF16x3, split-K >= 4) "
+        "above 128 rows; the built-in router elsewhere"
+    )
+    return ops
+
+
 def _attention_module():
     from . import attention
 
@@ -257,6 +314,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("attention_norm_gate", install_attention_norm_gate),
     ("global_decode_splitkv", install_global_decode_splitkv),
     ("flat_moe", install_flat_moe),
+    ("router_bf16x3", install_router_bf16x3),
 )
 
 

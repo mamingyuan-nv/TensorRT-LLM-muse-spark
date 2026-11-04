@@ -15,7 +15,9 @@ the one-sided NVLink workspace). Each step is the call the scheduler would make 
 layer's single-chunk path, with the same arguments, so with no other MoE fast path installed
 the chain is bitwise the built-in layer. Each MoE fast path then replaces one step, through
 one plain attribute its installer (``layers``) sets, a construction fact; a step whose
-attribute is unset is the built-in step.
+attribute is unset is the built-in step:
+
+* ``router_bf16x3`` (``_d8_router_ops``) the router at 3..32 rows and above 128 rows.
 
 What the scheduler's path does that the chain reproduces, and from which facts:
 
@@ -54,6 +56,11 @@ from .dispatch import TAG
 
 class Dep8MoE(MuseSparkOpenMoE):
     """The built-in NVFP4 MoE layer, its forward run as the explicit chain of this module."""
+
+    #: router_bf16x3: ``(small, large)`` -- the 3..32-row op and the above-128-row op.
+    _d8_router_ops: Optional[Tuple[Any, Any]] = None
+    #: Programmatic dependent launch for the target's own kernels (a composition precondition).
+    _d8_pdl: bool = False
 
     @classmethod
     def adopt(cls, moe: MuseSparkOpenMoE) -> "Dep8MoE":
@@ -171,7 +178,22 @@ class Dep8MoE(MuseSparkOpenMoE):
     # ------------------------------------------------------------------ steps
 
     def _d8_router(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """FP32 router logits times the metap multiplier: the built-in ``router_logits``."""
+        """FP32 router logits times the metap multiplier. ``router_bf16x3``: the BF16x3 split-K
+        router at 3..32 rows and the CuTe BF16x3 router above 128 rows, decided from the rows
+        of the call (the bucket's under a prefill graph); every other row count, and a call
+        the ops do not take, the built-in ``router_logits``."""
+        ops = self._d8_router_ops
+        rows = hidden_states.shape[0]
+        if (
+            ops is not None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and (ROUTER_SMALL_ROWS[0] <= rows <= ROUTER_SMALL_ROWS[1] or rows > ROUTER_LARGE_ABOVE)
+        ):
+            small, large = ops
+            if rows <= ROUTER_SMALL_ROWS[1]:
+                return small(hidden_states, self.router.weight, self.metap_multiplier, self._d8_pdl)
+            return large(hidden_states, self.router.weight, self.metap_multiplier)
         return self.router_logits(hidden_states)
 
     def _d8_routing(self, logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -230,6 +252,11 @@ class Dep8MoE(MuseSparkOpenMoE):
         rows = scales.shape[0]
         combined = self.finalize(gemm2_output, index, scales, rows, ids)
         return combined.to(output_dtype), False
+
+
+#: ``router_bf16x3``'s two bands: the 3..32-row op and the op above 128 rows.
+ROUTER_SMALL_ROWS = (3, 32)
+ROUTER_LARGE_ABOVE = 128
 
 
 def run_experts(op, arguments, x_fp4, x_sf, ids, scales, *, tactic) -> List[torch.Tensor]:

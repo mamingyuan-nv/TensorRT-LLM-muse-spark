@@ -59,6 +59,9 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``flat_moe`` (``moe``, ``kernels/flat_moe``), the MoE block of the 60 NVFP4 layers as one
   explicit call sequence on the built-in modules, bitwise the built-in layer (the BF16-expert
   layers keep the built-in call).
+* ``router_bf16x3`` (``ops/moe``), the flat chain's router on a BF16x3 split-K kernel at
+  3..32 rows and the CuTe BF16x3 router above 128 rows (not bitwise the built-in TF32x3
+  router; accuracy-gated).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -314,6 +317,7 @@ DEP8_PATHS: frozenset = frozenset(
         "attention_norm_gate",
         "global_decode_splitkv",
         "flat_moe",
+        "router_bf16x3",
     }
 )
 

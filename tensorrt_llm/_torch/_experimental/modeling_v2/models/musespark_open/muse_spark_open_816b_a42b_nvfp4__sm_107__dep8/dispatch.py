@@ -123,6 +123,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "forward (moe.Dep8MoE)",
         "construct",
     ),
+    FastPath(
+        "router_bf16x3",
+        "the flat MoE chain's router: a BF16x3 tensor-core split-K kernel and a fixed-order PDL "
+        "reduce at 3..32 rows (ops/moe/router_bf16x3), the built-in CuTe BF16x3 router GEMM "
+        "with split-K >= 4 above 128 rows (ops/moe/router_bf16x3_large); not bitwise the "
+        "built-in TF32x3 router (accuracy-gated)",
+        "construct",
+        depends_on=("flat_moe",),
+    ),
 )
 
 #: The name of every fast path.
@@ -628,7 +637,7 @@ DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
 CUTE_DSL = Precondition(
     "the CuTe DSL (cutlass and cuda.bindings import)",
     _cute_dsl,
-    needed_by=("attention_norm_gate", "global_decode_splitkv"),
+    needed_by=("attention_norm_gate", "global_decode_splitkv", "router_bf16x3"),
 )
 
 def _bf16_expert_layers(text_model, model_config) -> List[int]:

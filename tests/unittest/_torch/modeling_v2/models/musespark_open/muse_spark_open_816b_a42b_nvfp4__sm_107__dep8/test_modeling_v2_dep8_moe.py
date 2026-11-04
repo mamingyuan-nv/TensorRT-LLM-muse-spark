@@ -265,3 +265,25 @@ def test_the_installer_refuses_before_reclassing_any_layer(monkeypatch):
     monkeypatch.setattr(flat_moe, "refusal", lambda m: None)
     assert layers.install_flat_moe(model, dispatch.plan_of("flat_moe")) == (0, 1, 2, 3)
     assert all(type(m) is moe.Dep8MoE for m in moes)
+
+
+@pytest.mark.parametrize("rows, band", [(0, "builtin"), (1, "builtin"), (2, "builtin"), (3, "small"),
+                                        (32, "small"), (33, "builtin"), (128, "builtin"), (129, "large"),
+                                        (8000, "large")])
+def test_router_bf16x3_bands_follow_the_rows_of_the_call(rows, band):
+    m, calls, _ = _stand_in([rows] * 8)
+    seen = []
+    m.__dict__.update(
+        _d8_router_ops=(
+            lambda h, w, scale, pdl: seen.append(("small", h.shape[0], pdl)) or torch.zeros(h.shape[0], 256),
+            lambda h, w, scale: seen.append(("large", h.shape[0])) or torch.zeros(h.shape[0], 256),
+        ),
+        _d8_pdl=True,
+        router=SimpleNamespace(weight="w"),
+        metap_multiplier=2.0,
+    )
+    m._d8_router(_hidden(rows))
+    if band == "builtin":
+        assert seen == [] and calls == [("router", rows)]
+    else:
+        assert seen[0][:2] == (band, rows) and calls == []
