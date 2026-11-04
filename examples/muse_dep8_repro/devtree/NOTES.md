@@ -1201,3 +1201,62 @@ not against a reference) -- see Open.
   call; decide before S2a acceptance whether D8 keeps r5's pairs there or falls back to the runner's default.
 - Batch variance is recorded, not gated: the class equals v1's (identical counts D vs V).
 - Perf: none measured (no microbenchmark of the chain vs v1); the module-level parity says nothing about time.
+
+## Review of S2a (independent review, 2026-11-04; verdict needs_fix -- no code defect found, contract/doc items)
+
+Reviewer's export: `tools/tree_check.sh v2s2a-cand` -> `V/review_S2a/snap_cand` (package + engine files byte-identical
+to the author's lab snapshot `out/s2alab/snap_e40314f828ca`; tests identical to the suite snapshot). Jobs, scripts and
+outputs: `V/review_S2a/{jobs,out}`. No package or engine file changed by the review; tags untouched.
+
+### Verified
+
+- Scope: `git diff v2s1 v2s2a-cand` touches only the package, its tests, INTENDED_PATHS, NOTES; the two engine files are
+  unchanged since `v2s1`; tree_check 42 intended package files; v1 overlays (dep8_r5, router, moe_small, moe_tail,
+  preexpert_quant, eplb, r3, r4) have no file newer than 2026-11-03 12:00 and the lab's sha256s still match.
+- EP8 parity, job 961185 (hecate0218 class A + hecate0234 class B), `jobs/parity_review.py`: layers 1, 13, 30, 60 x 65
+  step shapes (decode 1..32; 33/48/63/64/65/96/127/128 rows; BCG 256..3072; eager 129/200/4096/8000/8192; four
+  zero-token shapes incl. [0,..,0,1] and [0,0,0,2048,0,..]; two skews; identical-row steps 8..256 that put every token
+  on the same 8 experts): **260/260 D == V bitwise** (int16 views) with this rank's combine region poisoned (0xFF)
+  before every D run, deterministic, finite, no decline; D0 == B 52/52; graph capture + 4 replays alternating two input
+  sets at 1/16/32/64/128/256/512/1792/3072 == eager 36/36 (poisoned before each replay); T-SYM-4 (incl. a ragged
+  6-chunk step) 8/8; batch-variance counts D == V 16/16 (32-in-64: 0; 32-in-128/256/1792: up to 77k of 262k).
+  Instrumented D confirmed each path in its band: router built-in at 1-2 and 33..128 rows, small 3..32, large >128;
+  fast_route <=128; overlap <=128 unpadded; fused quant unless a zero-token rank; finalize tile <160 / hoisted
+  160..512 / sparse >512 dispatched rows; in-workspace on every case (no CFT on hecate).
+- Op level, job 961209 (hecate0234, B), `jobs/ops_review.py`: PDL delayed-producer arms 15/15 (router_bf16x3 3/16/32,
+  fast_route 1/32/128, preexpert_quant 1/32/256, hoisted finalize 160/256/512 for gemm2/index/weights); delayed reader
+  on the finalize's caller buffer: no store before the wait; controls: a load before `gdc_wait` saw the poison 5/5, after
+  it 0/5. SASS of the Triton PDL kernels (deployed compile): before the first ACQBULK only constant-parameter LDGs
+  (router weight, fast_route bias, finalize norm weight); no store before a wait; router split-K and reduce PREEXIT
+  before their last store (documented; their consumers wait).
+- Suite, job 961186 (hecate0288, B), tree arm on the reviewer's export: 3224 tests, 3203 passed, 20 failed -- all 20 in
+  the 960498 baseline; 0 new (the flaky qwen4_exp qsa cell passed this time).
+- Configs: the 12 S2a configs are md5-identical Mac / `R/configs`; re-rendering with the current Mac gen_dep8.py leaves
+  all 79 configs byte-identical.
+
+### Findings
+
+1. **expert_tactics vs the catalog contract (author's open item 1), with evidence.** At every DP row count (multiples
+   of 8) the table's pair is unlisted at bucket 8: 7/8 counts (72..120), 16: 16/16 (128..248, decode B 16..31), 32:
+   31/32 (264..504), 64: 64/64 (512..1016, BCG bucket 64); every r5 rank's own pick is unlisted at exactly the same
+   counts (the stock autotuner profiles a use_dp bucket at the bucket's row count), so this is inherited, not
+   introduced. 961209: 60/60 sampled unlisted launches (lo/mid/hi rows, offsets 0/224, uniform / all-rows-on-8-experts /
+   one-hot-expert routing) pass the entry's reference (`_compare`), and 126/126 sampled launches are bitwise the runner
+   default `[-1,-1]`: the output is tactic-invariant here, so the choice is perf-only. But S2a's own catalog
+   `is_valid` declares such calls "answered wrongly" and the SM_107 cells certify only 8 x bucket: the served use is
+   outside the entry's declared domain. Fix before acceptance: decide (keep r5 pairs, or name `[-1,-1]` / a listed pair
+   there), and make the entry's claim match (cells at the DP upper ends and an `is_valid` that states the real domain,
+   or a D8-side fallback). Reviewer commit 933e335 pins the evidence as tests (catalog `test_muse_dep8_unlisted_*`).
+2. **NOTES corrections.** The probe's "127 rows" is not a DP row count; use the multiples-of-8 sets above. The Mac
+   gen_dep8.py md5 is now 90cf19b1 (changed 03:11, after S2a); the S2a configs are unaffected (finding above).
+3. **cuFlow, still open.** preexpert_quant (CuTe DSL) and the A2A prepare-dispatch / prepare-combine consumers are
+   pre-wait-audited at source level only (gain before the wait; `cudaGridDependencySynchronize` first); trtllm-gen
+   FC1/FC2 pre-wait map (ADOPTION 7, #11) not done. Module-level delayed-producer arms are op-level only.
+4. **Zero-token rank.** e40314f guards only the NVFP4 chain: the BF16 layers 0/61 and the decline path still run the
+   built-in norm, which fails on 0 rows; serving relies on ADP padding (not re-verified against S0b's idle-hold).
+5. Unchanged opens: provenance_check has no v2s2a stage; boot, decode/prefill A/B (prefill under decision (a), post hoc),
+   GSM8K pair, canary re-run, nsys kernel evidence. Perf watch: the catalog runner with a tactic builds a
+   `FP4BlockScaleMoERunner` per call (host cost on eager steps only).
+
+Reviewer commit (tests only, branch `s2a`): `933e335` -- `test_modeling_v2_dep8_moe_pdl.py` (16 tests) and 12
+catalog cases; job 961240 (hecate0071, A): those + the whole catalog MoE test + claims + no-stale, 85 passed.
