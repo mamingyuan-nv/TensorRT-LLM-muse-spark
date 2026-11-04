@@ -187,6 +187,38 @@ def install_global_decode_splitkv(
     return indices
 
 
+def install_dense_gemm_table(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``dense_gemm_table``: every layer's qkv+gate, attention output, pooler and unpooler ``Linear``
+    runs its 1..32-row calls on the kernel ``DENSE_GEMM_TABLE`` names (``kernels/dense_gemm_table``).
+
+    Every projection is checked before any is re-classed; the refusal is agreed over the TP
+    group. Returns the census of the text model's ``Linear`` modules outside the table that the
+    built-in low-M dispatch can still reach (logged).
+
+    Raises:
+        ValueError: if a projection is not the built-in BF16 ``Linear`` of the table's shape.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .kernels.dense_gemm_table import linear as _linear
+    from .kernels.dense_gemm_table import table as _table
+
+    def install():
+        return _linear.install(model, bool(get_env_enable_pdl()))
+
+    count = _dispatch.agreed_install(_mapping(model), install)
+    found = _linear.census(model)
+    logger.info(
+        f"{_dispatch.TAG} dep8 dense_gemm_table installed: {count} projections ({len(model.layers)} layers x "
+        f"qkv, o_proj, pool, unpool) run their 1..{_table.MAX_ROWS}-row calls on named kernels, the same on "
+        f"every rank ({_table.describe()}); text-model Linears the built-in low-M dispatch can still "
+        f"reach: {_linear.describe_census(found)}"
+    )
+    return found
+
+
 def _attention_module():
     from . import attention
 
@@ -203,6 +235,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("preattn_prep", install_preattn_prep),
     ("attention_norm_gate", install_attention_norm_gate),
     ("global_decode_splitkv", install_global_decode_splitkv),
+    ("dense_gemm_table", install_dense_gemm_table),
 )
 
 

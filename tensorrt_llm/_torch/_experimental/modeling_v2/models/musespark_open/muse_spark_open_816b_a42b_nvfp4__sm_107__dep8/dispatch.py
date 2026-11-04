@@ -114,6 +114,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(global_decode_splitkv.SPLITS_BY_BATCH; attention.Dep8Attention._attn_impl)",
         "construct",
     ),
+    FastPath(
+        "dense_gemm_table",
+        "every layer's qkv+gate, attention output, pooler and unpooler projections at 1..32 rows on "
+        "the kernel DENSE_GEMM_TABLE names for (site, rows), the same on every rank, no autotuner: "
+        "the built-in low-M runners by name (ops/gemm/low_m_named) and, for qkv+gate at 8..32 rows, "
+        "the row-balanced one-wave kernel (ops/gemm/rowk_gemm); above 32 rows the built-in Linear "
+        "(kernels/dense_gemm_table.Dep8DenseLinear)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
@@ -619,7 +628,7 @@ DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
 CUTE_DSL = Precondition(
     "the CuTe DSL (cutlass and cuda.bindings import)",
     _cute_dsl,
-    needed_by=("attention_norm_gate", "global_decode_splitkv"),
+    needed_by=("attention_norm_gate", "global_decode_splitkv", "dense_gemm_table"),
 )
 
 #: Every public precondition of a fast path, in the order they are reported.

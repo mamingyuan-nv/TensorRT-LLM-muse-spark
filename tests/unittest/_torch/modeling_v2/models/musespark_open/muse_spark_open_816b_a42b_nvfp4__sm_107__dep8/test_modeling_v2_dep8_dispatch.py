@@ -86,7 +86,13 @@ def test_the_served_composition_is_exactly_this_stages_paths():
     """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}); a later stage
     that adds a fast path changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
-        {"adp_context_admission", "preattn_prep", "attention_norm_gate", "global_decode_splitkv"}
+        {
+            "adp_context_admission",
+            "preattn_prep",
+            "attention_norm_gate",
+            "global_decode_splitkv",
+            "dense_gemm_table",
+        }
     )
 
 
@@ -368,3 +374,5 @@ def test_agreed_refusal_and_install(monkeypatch):
         dispatch.agreed_install(mapping, lambda: "installed")
     ranks.contributions = None
     assert dispatch.agreed_install(mapping, lambda: "installed") == "installed"
+
+
