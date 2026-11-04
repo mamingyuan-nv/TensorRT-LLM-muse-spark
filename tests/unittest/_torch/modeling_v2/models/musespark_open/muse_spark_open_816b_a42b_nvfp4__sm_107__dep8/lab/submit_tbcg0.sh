@@ -2,7 +2,8 @@
 # submit_tbcg0.sh [<lab rev>] : submits T-BCG-0 (run_tbcg0.sbatch) for one lab commit against one stage tag.
 #   <lab rev>  a commit of the lab worktree (default HEAD of $LABTREE, default _an/dep8_v2/tree_lab)
 #   STAGE      the stage tag whose package and engine files are tested (default v2s0)
-# Makes two read-only inputs under out/lab/tbcg0/ and submits the sbatch from the lab export (committed bytes only):
+# Makes two read-only inputs under out/lab/tbcg0/ (each built aside and renamed into place; an existing one is reused only
+# when identical to a fresh export, never rewritten) and submits the sbatch from the lab export (committed bytes only):
 #   snap_<lab sha12>/            git archive of <lab rev>: tests/ (the harness + this launcher)
 #   v2tree_<stage>_<sha12>/      tools/tree_check.sh <STAGE> export: the modeling_v2 package + declared engine files
 # Refuses when <lab rev> changes anything but tests/ relative to the stage tag (the lab branch adds tests only, so the
@@ -24,15 +25,26 @@ fi
 bad=$(git -C $LT diff --name-only $stsha $sha | grep -v '^tests/' || true)
 [ -z "$bad" ] || { echo "submit_tbcg0: refusing, $rev changes non-test paths vs $STAGE: $bad" >&2; exit 1; }
 B=$V/out/lab/tbcg0; mkdir -p $B
+# Both inputs are built in a private temporary directory and renamed into place in one step, and an existing one is never
+# rewritten: a queued or running job mounts them (tree_check.sh <tag> <dest> alone deletes and re-copies <dest> in place,
+# which raced a resubmission against a running job's read-only package mount). An existing input is reused only when a
+# fresh export is byte-identical to it; otherwise the submission is refused.
+TMP=$(mktemp -d $B/.submit_tbcg0.XXXXXX)
+trap 'chmod -R u+w $TMP 2>/dev/null; rm -rf $TMP' EXIT
+place() {  # place <fresh dir> <final dir>: rename into place, or reuse an identical existing one
+  if mv -T "$1" "$2" 2>/dev/null; then echo "submit_tbcg0: created $2"; return 0; fi
+  if diff -r "$1" "$2" > /dev/null; then echo "submit_tbcg0: reusing $2 (identical to a fresh export)"; return 0; fi
+  echo "submit_tbcg0: refusing, $2 exists and differs from a fresh export (in use by an earlier job?)" >&2; exit 1
+}
 SNAP=$B/snap_$s12
-if [ ! -d $SNAP ]; then
-  mkdir -p $SNAP
-  git -C $LT archive $sha tests | tar -x -C $SNAP
-  echo "$sha $rev" > $SNAP/LAB_COMMIT
-  chmod -R a-w $SNAP
-fi
+mkdir -p $TMP/snap
+git -C $LT archive $sha tests | tar -x -C $TMP/snap
+echo "$sha $rev" > $TMP/snap/LAB_COMMIT
+chmod -R a-w $TMP/snap/tests $TMP/snap/LAB_COMMIT
+place $TMP/snap $SNAP
 V2T=$B/v2tree_${STAGE}_${stsha:0:12}
-$R/tools/tree_check.sh $STAGE $V2T
+$R/tools/tree_check.sh $STAGE $TMP/v2t
+place $TMP/v2t $V2T
 [ "$(cut -d' ' -f1 $V2T/TREE_COMMIT)" = "$stsha" ] || { echo "submit_tbcg0: TREE_COMMIT mismatch" >&2; exit 1; }
 if find $SNAP $V2T \( -name __pycache__ -o -name '*.pyc' \) | grep -q .; then
   echo "submit_tbcg0: bytecode in the exports" >&2; exit 1
