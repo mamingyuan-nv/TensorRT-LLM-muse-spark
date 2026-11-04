@@ -84,6 +84,8 @@ Job 954533 on the snapshot of `296a919` (package and tests identical to every la
   requantization recipe is not certified on sm_107"), 4 qwen4_exp GDN tests (numeric mismatch / child process exit /
   flashinfer GDN decode branch not taken on sm_107). One skip: thop_attention's MLA-generation cell, by design.
 - Smoke (`jobs/smoke_s0a.py`): 13/13 PASS (also 13/13 in job 954499).
+- Re-run on the snapshot of tag `v2s0` at `ade872e` (job 954675): the same counts, the same 20 common failures, 0 new
+  failures, 51/51 tree-only tests passed, smoke 13/13.
 
 ## Arms, seed cache, tree check
 
