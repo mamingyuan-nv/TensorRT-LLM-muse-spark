@@ -1075,9 +1075,16 @@ def _served(monkeypatch):
     monkeypatch.delenv("MUSESPARK_OPEN_FUSED_RESIDUAL", raising=False)
     monkeypatch.delenv("MUSESPARK_OPEN_FUSED_PREATTN", raising=False)
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_nvfp4 import TrtllmTrtllmGenNvfp4Impl
 
     layer = SimpleNamespace(
-        feed_forward=SimpleNamespace(experts=SimpleNamespace(comm=object.__new__(NVLinkOneSided)))
+        feed_forward=SimpleNamespace(
+            experts=SimpleNamespace(
+                comm=object.__new__(NVLinkOneSided),
+                backend=object.__new__(TrtllmTrtllmGenNvfp4Impl),
+                layer_load_balancer=None,
+            )
+        )
     )
     config = SimpleNamespace(
         mapping=Mapping(

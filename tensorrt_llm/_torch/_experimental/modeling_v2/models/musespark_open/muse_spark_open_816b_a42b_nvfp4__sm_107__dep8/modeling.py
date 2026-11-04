@@ -56,6 +56,9 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``global_decode_splitkv`` (``attention``, ``kernels/global_decode_splitkv``), the 16
   global layers' pure decode steps on a split-KV CuTe-DSL kernel over the KV cache in
   place (not bitwise: another softmax split and the fp8-P scale; accuracy-gated).
+* ``flat_moe`` (``moe``, ``kernels/flat_moe``), the MoE block of the 60 NVFP4 layers as one
+  explicit call sequence on the built-in modules, bitwise the built-in layer (the BF16-expert
+  layers keep the built-in call).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -305,7 +308,13 @@ class DecodeTarget:
 #: adp_context_admission is armed by default for DEP8 (a leadership decision), so a
 #: context burst runs as one full context step per rank.
 DEP8_PATHS: frozenset = frozenset(
-    {"adp_context_admission", "preattn_prep", "attention_norm_gate", "global_decode_splitkv"}
+    {
+        "adp_context_admission",
+        "preattn_prep",
+        "attention_norm_gate",
+        "global_decode_splitkv",
+        "flat_moe",
+    }
 )
 
 #: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast

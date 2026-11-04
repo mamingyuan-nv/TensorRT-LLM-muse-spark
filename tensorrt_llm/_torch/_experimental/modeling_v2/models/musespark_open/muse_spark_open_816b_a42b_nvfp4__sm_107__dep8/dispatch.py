@@ -114,6 +114,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(global_decode_splitkv.SPLITS_BY_BATCH; attention.Dep8Attention._attn_impl)",
         "construct",
     ),
+    FastPath(
+        "flat_moe",
+        "the MoE block of every NVFP4 layer as one explicit call sequence on the built-in module's "
+        "parameters and communication object -- router, top-8, pool, pre-expert norm, dispatch, "
+        "expert runner, finalize, combine, unpool -- instead of ConfigurableMoE's scheduler, "
+        "bitwise the built-in layer; a step needing more than one MoE chunk runs the built-in "
+        "forward (moe.Dep8MoE)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
@@ -622,6 +631,58 @@ CUTE_DSL = Precondition(
     needed_by=("attention_norm_gate", "global_decode_splitkv"),
 )
 
+def _bf16_expert_layers(text_model, model_config) -> List[int]:
+    """The decoder layers whose experts the checkpoint leaves unquantized (BF16): the built-in
+    constructor's own test, ``quant_config.is_module_excluded_from_quantization``."""
+    from .kernels.flat_moe import bf16_expert_layer
+
+    return [
+        index
+        for index in range(len(getattr(text_model, "layers", ())))
+        if bf16_expert_layer(index, getattr(model_config, "quant_config", None))
+    ]
+
+
+def _nvfp4_leaf_on_every_nvfp4_layer(text_model, model_config) -> bool:
+    from .kernels.flat_moe import nvfp4_leaf_class
+
+    bf16 = set(_bf16_expert_layers(text_model, model_config))
+    layers = list(getattr(text_model, "layers", ()))
+    nvfp4 = [layer for index, layer in enumerate(layers) if index not in bf16]
+    leaf = nvfp4_leaf_class()
+    return bool(nvfp4) and all(
+        type(getattr(getattr(getattr(layer, "feed_forward", None), "experts", None), "backend", None))
+        is leaf
+        for layer in nvfp4
+    )
+
+
+def _no_moe_load_balancer(text_model, model_config) -> bool:
+    if getattr(model_config, "moe_load_balancer", None) is not None:
+        return False
+    return all(
+        getattr(getattr(getattr(layer, "feed_forward", None), "experts", None), "layer_load_balancer", None)
+        is None
+        for layer in getattr(text_model, "layers", ())
+    )
+
+
+#: The TRTLLM-Gen NVFP4 MoE leaf on every MoE layer the checkpoint quantizes (the BF16-expert
+#: layers keep the built-in call): the leaf whose expert call the flat chain makes.
+NVFP4_LEAF_ON_EVERY_NVFP4_LAYER = Precondition(
+    "the TRTLLM-Gen NVFP4 MoE leaf on every NVFP4 MoE layer (moe_config.backend TRTLLM)",
+    _nvfp4_leaf_on_every_nvfp4_layer,
+    needed_by=("flat_moe",),
+)
+
+#: No MoE load balancer: the flat chain has no load-balancer hooks, and a static expert
+#: placement relabels the experts the balancer would move.
+NO_MOE_LOAD_BALANCER = Precondition(
+    "no MoE load balancer (moe_config.load_balancer unset)",
+    _no_moe_load_balancer,
+    needed_by=("flat_moe",),
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
@@ -632,6 +693,8 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     DEFAULT_QKV_WEIGHT_LAYOUT,
     CUTE_DSL,
     FP8_KV_CACHE,
+    NVFP4_LEAF_ON_EVERY_NVFP4_LAYER,
+    NO_MOE_LOAD_BALANCER,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

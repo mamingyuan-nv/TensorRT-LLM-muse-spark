@@ -86,7 +86,13 @@ def test_the_served_composition_is_exactly_this_stages_paths():
     """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}); a later stage
     that adds a fast path changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
-        {"adp_context_admission", "preattn_prep", "attention_norm_gate", "global_decode_splitkv"}
+        {
+            "adp_context_admission",
+            "preattn_prep",
+            "attention_norm_gate",
+            "global_decode_splitkv",
+            "flat_moe",
+        }
     )
 
 
@@ -204,13 +210,19 @@ class _EightRanks:
 
 
 def _text_model(comm_class=None):
-    """A stand-in text model: 62 layers whose MoE carries ``comm_class`` (NVLinkOneSided default)."""
+    """A stand-in text model: 62 layers whose MoE carries ``comm_class`` (NVLinkOneSided default),
+    the TRTLLM-Gen NVFP4 leaf (the stand-in config quantizes every layer) and no load balancer."""
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.trtllm_nvfp4 import TrtllmTrtllmGenNvfp4Impl
 
     comm_class = comm_class or NVLinkOneSided
 
     def layer():
-        experts = SimpleNamespace(comm=object.__new__(comm_class))
+        experts = SimpleNamespace(
+            comm=object.__new__(comm_class),
+            backend=object.__new__(TrtllmTrtllmGenNvfp4Impl),
+            layer_load_balancer=None,
+        )
         return SimpleNamespace(feed_forward=SimpleNamespace(experts=experts))
 
     return SimpleNamespace(layers=[layer() for _ in range(62)])
@@ -342,6 +354,42 @@ def test_a_layer_off_nvlink_one_sided_raises_under_every_mode(eight_ranks, mode)
     model.layers[61].feed_forward.experts.comm = OtherComm()
     with pytest.raises(ValueError, match="NVLinkOneSided"):
         dispatch.compose(model, _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_an_nvfp4_layer_off_the_trtllm_gen_leaf_raises_under_every_mode(eight_ranks, mode):
+    model = _text_model()
+    model.layers[30].feed_forward.experts.backend = SimpleNamespace()
+    with pytest.raises(ValueError, match="TRTLLM-Gen NVFP4 MoE leaf"):
+        dispatch.compose(model, _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_a_moe_load_balancer_raises_under_every_mode(eight_ranks, mode):
+    model = _text_model()
+    model.layers[5].feed_forward.experts.layer_load_balancer = object()
+    with pytest.raises(ValueError, match="no MoE load balancer"):
+        dispatch.compose(model, _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_the_bf16_expert_layers_are_the_quant_config_exclusions():
+    """The NVFP4-leaf precondition skips exactly the layers the built-in constructor builds BF16:
+    the checkpoint's exclusions, through ``is_module_excluded_from_quantization``."""
+    from tensorrt_llm._torch.models.modeling_musespark_open import normalize_exclude_modules
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    quant_config = QuantConfig(
+        quant_algo=QuantAlgo.NVFP4,
+        exclude_modules=normalize_exclude_modules(["self_attn", "lm_head", "layers.0.", "layers.61."]),
+    )
+    config = SimpleNamespace(quant_config=quant_config)
+    assert dispatch._bf16_expert_layers(_text_model(), config) == [0, 61]
+    model = _text_model()
+    for index in (0, 61):
+        model.layers[index].feed_forward.experts.backend = SimpleNamespace()
+    assert dispatch._nvfp4_leaf_on_every_nvfp4_layer(model, config)
+    model.layers[1].feed_forward.experts.backend = SimpleNamespace()
+    assert not dispatch._nvfp4_leaf_on_every_nvfp4_layer(model, config)
 
 
 def test_a_precondition_one_rank_misses_is_raised_on_every_rank_naming_it(monkeypatch):

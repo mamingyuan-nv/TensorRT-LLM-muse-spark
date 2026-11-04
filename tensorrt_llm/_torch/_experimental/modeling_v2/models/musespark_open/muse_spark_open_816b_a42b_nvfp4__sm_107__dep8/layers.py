@@ -187,6 +187,59 @@ def install_global_decode_splitkv(
     return indices
 
 
+def _nvfp4_moes(model: MuseSparkOpenModel) -> list:
+    """``(layer index, MoE)`` of every decoder layer whose experts the checkpoint quantizes."""
+    from .kernels.flat_moe import bf16_expert_layer
+
+    quant_config = getattr(getattr(model, "model_config", None), "quant_config", None)
+    return [
+        (index, layer.feed_forward)
+        for index, layer in enumerate(model.layers)
+        if not bf16_expert_layer(index, quant_config)
+    ]
+
+
+def install_flat_moe(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``flat_moe``: every NVFP4 layer's MoE block runs as the explicit chain of ``moe.Dep8MoE``.
+
+    The BF16-expert layers keep the built-in call. Every NVFP4 layer is checked before any is
+    re-classed and the refusal is agreed over the TP group. Returns the layers' indices.
+
+    Raises:
+        ValueError: if the model has no NVFP4 MoE layer or a layer is not the one the chain
+            reproduces (``kernels.flat_moe.refusal``).
+    """
+    from .kernels import flat_moe as _flat_moe
+    from .moe import Dep8MoE
+
+    moes = _nvfp4_moes(model)
+
+    def install():
+        if not moes:
+            raise ValueError(f"{_dispatch.TAG} dep8 flat_moe: the model has no NVFP4 MoE layer")
+        refusals = [
+            f"layer {index}: {why}"
+            for index, moe in moes
+            if (why := _flat_moe.refusal(moe)) is not None
+        ]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 flat_moe cannot serve " + "; ".join(refusals))
+        for _, moe in moes:
+            Dep8MoE.adopt(moe)
+        return tuple(index for index, _ in moes)
+
+    indices = _dispatch.agreed_install(_mapping(model), install)
+    others = [index for index in range(len(model.layers)) if index not in indices]
+    logger.info(
+        f"{_dispatch.TAG} dep8 flat_moe installed: the MoE block of the {len(indices)} NVFP4 layers "
+        f"{indices[0]}..{indices[-1]} runs as one call chain on the built-in modules (moe.Dep8MoE); "
+        f"the BF16-expert layers {others} keep the built-in call"
+    )
+    return indices
+
+
 def _attention_module():
     from . import attention
 
@@ -203,6 +256,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("preattn_prep", install_preattn_prep),
     ("attention_norm_gate", install_attention_norm_gate),
     ("global_decode_splitkv", install_global_decode_splitkv),
+    ("flat_moe", install_flat_moe),
 )
 
 

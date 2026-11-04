@@ -1,0 +1,301 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The MoE block of the NVFP4 layers as one explicit call sequence (``flat_moe``).
+
+``Dep8MoE`` is the built-in ``MuseSparkOpenMoE`` with its ``forward`` written out: instead of
+``self.experts(...)`` -- ``ConfigurableMoE`` -> ``ExternalCommMoEScheduler`` -> the TRTLLM-Gen
+NVFP4 leaf, with the model's finalize registered as the scheduler's unfinalized combine --
+the layer calls, in order:
+
+    router -> top-8 -> pool -> norm (+ NVFP4 quant) -> dispatch -> expert runner
+           -> finalize -> combine -> trim -> unpool
+
+on the built-in module's own parameters and its own communication object (``experts.comm``,
+the one-sided NVLink workspace). Each step is the call the scheduler would make on this
+layer's single-chunk path, with the same arguments, so with no other MoE fast path installed
+the chain is bitwise the built-in layer. Each MoE fast path then replaces one step, through
+one plain attribute its installer (``layers``) sets, a construction fact; a step whose
+attribute is unset is the built-in step.
+
+What the scheduler's path does that the chain reproduces, and from which facts:
+
+* the zero-token fix (``ExternalCommMoEScheduler.forward``): when some rank has no tokens and
+  another has some, every rank pads its rows -- and its router logits -- with zero rows to
+  ``max(all_rank_num_tokens)`` before routing and quantizing, and the combine's output is
+  trimmed back to the rank's own rows;
+* the routing-scale cast to the leaf's ``routing_scales_dtype`` (BF16), the route capture,
+  the expert statistics and the layer-wise calibrator hooks, the optional dummy all-reduce;
+* the post-quant dispatch with the four payloads (NVFP4 rows, their block scales, ids,
+  scales) and the dispatched row count ``ep_size x max(all_rank_num_tokens)``;
+* the model's finalize on the dispatched rows, cast to the activation dtype, before the
+  combine, with the combine's ``payload_in_workspace`` flag False unless the payload was
+  written into the workspace (restored before ``forward`` returns: replay skips host code);
+* the trim to the rank's rows and the row-count check of the built-in ``forward``.
+
+Decline, on agreed facts only (DESIGN 3.2): the layer runs the built-in ``forward`` when the
+step needs more than one MoE chunk (``experts.calculate_num_chunks`` over every rank's token
+count), when every rank has 0 tokens, without attention metadata, or with the sequence-parallel
+argument. Every rank sees the same facts, so every rank declines together; the built-in path
+issues the same dispatch / combine pair on the same communication object.
+"""
+
+from __future__ import annotations
+
+from typing import Any, List, Optional, Tuple
+
+import torch
+
+from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenMoE
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor
+from tensorrt_llm.logger import logger
+
+from .dispatch import TAG
+
+
+class Dep8MoE(MuseSparkOpenMoE):
+    """The built-in NVFP4 MoE layer, its forward run as the explicit chain of this module."""
+
+    @classmethod
+    def adopt(cls, moe: MuseSparkOpenMoE) -> "Dep8MoE":
+        """Re-class one built-in NVFP4 MoE layer (idempotent).
+
+        Raises:
+            TypeError: if ``moe`` is neither the built-in ``MuseSparkOpenMoE`` nor this class.
+        """
+        if type(moe) not in (MuseSparkOpenMoE, cls):
+            raise TypeError(f"{TAG} dep8 flat_moe adopts the built-in MuseSparkOpenMoE, got {type(moe).__name__}")
+        moe.__class__ = cls
+        return moe
+
+    # ------------------------------------------------------------------ forward
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attn_metadata: Any,
+        *,
+        sp_num_tokens: Optional[int] = None,
+    ) -> torch.Tensor:
+        all_rank_num_tokens = getattr(attn_metadata, "all_rank_num_tokens", None)
+        reason = self._d8_decline_reason(all_rank_num_tokens, sp_num_tokens)
+        if reason is not None:
+            logger.info_once(
+                f"{TAG} dep8 flat_moe declines a step to the built-in MoE forward: {reason}",
+                key=("dep8_flat_moe_decline", reason.split(" (")[0]),
+            )
+            return super().forward(hidden_states, attn_metadata, sp_num_tokens=sp_num_tokens)
+        return self._d8_chain(hidden_states, list(all_rank_num_tokens))
+
+    def _d8_decline_reason(self, all_rank_num_tokens, sp_num_tokens) -> Optional[str]:
+        """Why this step runs the built-in forward, or None. Agreed facts only."""
+        if sp_num_tokens is not None:
+            return "the prefill sequence-parallel argument"
+        if not all_rank_num_tokens:
+            return "no all_rank_num_tokens in the attention metadata"
+        experts = self.experts
+        if len(all_rank_num_tokens) != experts.comm.ep_size:
+            return f"{len(all_rank_num_tokens)} rank token counts for EP {experts.comm.ep_size}"
+        if max(all_rank_num_tokens) == 0:
+            return "every rank has 0 tokens"
+        chunks = experts.calculate_num_chunks(list(all_rank_num_tokens))
+        if chunks > 1:
+            return (
+                f"{chunks} MoE chunks ({experts.comm.ep_size} x {max(all_rank_num_tokens)} rows over "
+                f"moe_max_num_tokens {experts.moe_max_num_tokens})"
+            )
+        return None
+
+    def _d8_chain(self, hidden_states: torch.Tensor, all_rank_num_tokens: List[int]) -> torch.Tensor:
+        experts = self.experts
+        backend = experts.backend
+        comm = experts.comm
+        rank = experts.mapping.tp_rank
+        num_tokens = hidden_states.shape[0]
+        if num_tokens != all_rank_num_tokens[rank]:
+            raise RuntimeError(
+                f"{TAG} dep8 flat_moe: rank {rank} holds {num_tokens} rows, all_rank_num_tokens "
+                f"says {all_rank_num_tokens[rank]}"
+            )
+        max_tokens = max(all_rank_num_tokens)
+        # ExternalCommMoEScheduler's zero-token fix: every rank pads to the maximum.
+        padded = any(t == 0 for t in all_rank_num_tokens)
+        dispatched_counts = [max_tokens] * len(all_rank_num_tokens) if padded else all_rank_num_tokens
+
+        with self.nvtx("router"):
+            logits = self._d8_router(hidden_states)
+            if padded:
+                logits = _pad_rows(logits, max_tokens)
+            router_ids, router_scales = self._d8_routing(logits)
+        with self.nvtx("pool"):
+            x = self._d8_expert_input(self._d8_pool(hidden_states), fused=not padded)
+            if padded:
+                x = _pad_rows(x, max_tokens)
+
+        with self.nvtx("experts"):
+            ids, scales = self._d8_routing_hooks(router_ids, router_scales)
+            if experts.enable_dummy_allreduce:
+                experts.dummy_allreduce()
+            # Post-quant dispatch: quantize (a pass-through for the fused quant's output), then
+            # send the NVFP4 rows, their block scales, the ids and the scales.
+            x_fp4, x_sf = backend.quantize_input(x)
+            x_fp4, x_sf, ids, scales = comm.dispatch(
+                hidden_states=x_fp4,
+                hidden_states_sf=x_sf,
+                token_selected_slots=ids,
+                token_final_scales=scales,
+                all_rank_num_tokens=dispatched_counts,
+                use_dp_padding=padded,
+                **_dispatch_kwargs(experts),
+            )
+            triple = self._d8_experts(x_fp4, x_sf, ids, scales)
+            payload, in_workspace = self._d8_finalize_rows(triple, ids, scales, hidden_states.dtype)
+            if experts.enable_dummy_allreduce:
+                experts.dummy_allreduce()
+            saved = comm.payload_in_workspace
+            comm.payload_in_workspace = in_workspace
+            try:
+                combined = comm.combine(payload, all_rank_max_num_tokens=max_tokens)
+            finally:
+                comm.payload_in_workspace = saved
+            combined = combined[: all_rank_num_tokens[rank]]
+        experts.routing_method.clear_routing_memo()
+        if combined.shape[0] != num_tokens:
+            raise RuntimeError(
+                f"The MoE communication combine returned {combined.shape[0]} rows for {num_tokens} "
+                "local tokens."
+            )
+        combined = combined.to(hidden_states.dtype)
+        with self.nvtx("unpool"):
+            return self._replicated_projection(self.unpooler, combined, self._unpool_gather_workspace)
+
+    # ------------------------------------------------------------------ steps
+
+    def _d8_router(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """FP32 router logits times the metap multiplier: the built-in ``router_logits``."""
+        return self.router_logits(hidden_states)
+
+    def _d8_routing(self, logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Top-8 ids (int32) and their renormalized weights in the leaf's routing-scale dtype:
+        the built-in routing method, then the scheduler's cast."""
+        ids, scales = self.experts.routing_method.apply(logits)
+        return ids.to(torch.int32), _to_scales_dtype(self.experts, scales)
+
+    def _d8_pool(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self._replicated_projection(self.pooler, hidden_states, self._pool_gather_workspace)
+
+    def _d8_expert_input(self, pooled: torch.Tensor, fused: bool):
+        """The pre-expert norm: the built-in's unfused ``pre_expert_norm`` under a MoE
+        communication (its ``prepare_expert_input``); the leaf quantizes it before dispatch."""
+        return self.pre_expert_norm(pooled)
+
+    def _d8_routing_hooks(self, ids: torch.Tensor, scales: torch.Tensor):
+        """The scheduler's hooks between routing and dispatch, in its order: route capture,
+        expert statistics, the layer-wise calibrator (each inert unless configured)."""
+        from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
+        from tensorrt_llm._torch.route_capture import get_active_route_capture
+        from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
+
+        route_capture = get_active_route_capture()
+        if route_capture is not None:
+            route_capture.capture(self.layer_idx, ids, 0)
+        num_slots = self.experts.num_slots
+        ExpertStatistic.set_layer(self.layer_idx)
+        ExpertStatistic.maybe_add_info(num_slots, ids)
+        ids = get_calibrator().maybe_collect_or_replay_slots(num_slots, ids)
+        return ids, scales
+
+    def _d8_experts(self, x_fp4, x_sf, ids, scales) -> List[torch.Tensor]:
+        """The leaf's expert call, unfinalized: ``(gemm2_output, expert_weights,
+        expanded_idx_to_permuted_idx)`` over this rank's slot window."""
+        from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
+            fp4_block_scale_moe_runner,
+        )
+
+        from .kernels.flat_moe import expert_arguments
+
+        return run_experts(
+            fp4_block_scale_moe_runner,
+            expert_arguments(self.experts.backend),
+            x_fp4,
+            x_sf,
+            ids,
+            scales,
+            tactic=None,
+        )
+
+    def _d8_finalize_rows(self, triple, ids, scales, output_dtype) -> Tuple[torch.Tensor, bool]:
+        """The model's finalize on the dispatched rows, cast to the activation dtype (the
+        scheduler's ``_finalize_before_combine``); the payload is staged, not in the workspace."""
+        gemm2_output, _expert_weights, index = triple
+        rows = scales.shape[0]
+        combined = self.finalize(gemm2_output, index, scales, rows, ids)
+        return combined.to(output_dtype), False
+
+
+def run_experts(op, arguments, x_fp4, x_sf, ids, scales, *, tactic) -> List[torch.Tensor]:
+    """``op`` (the catalog ``fp4_block_scale_moe_runner``) over the dispatched rows, unfinalized,
+    with the leaf's arguments; ``tactic`` None asks the autotuner, as the leaf does."""
+    a = arguments
+    return op(
+        None,
+        None,
+        x_fp4,
+        x_sf.flatten().view(torch.float8_e4m3fn),
+        a["gemm1_weights"],
+        a["gemm1_weights_scale"],
+        a["gemm1_bias"],
+        a["gemm1_alpha"],
+        a["gemm1_beta"],
+        a["gemm1_clamp_limit"],
+        a["gemm2_weights"],
+        a["gemm2_weights_scale"],
+        a["gemm2_bias"],
+        a["output1_scale_scalar"],
+        a["output1_scale_gate_scalar"],
+        a["output2_scale_scalar"],
+        a["num_experts"],
+        ids.shape[-1],
+        None,
+        None,
+        a["intermediate_size"],
+        a["local_expert_offset"],
+        a["local_num_experts"],
+        None,
+        a["routing_method_type"],
+        False,
+        a["act_type"],
+        topk_weights=scales,
+        topk_ids=ids,
+        output=None,
+        tune_max_num_tokens=a["tune_max_num_tokens"],
+        use_dp=a["use_dp"],
+        **({} if tactic is None else {"tactic": tactic}),
+    )
+
+
+def _pad_rows(tensor, rows: int):
+    """``tensor`` with zero rows appended up to ``rows`` (the scheduler's ``torch.cat`` with
+    ``new_zeros``)."""
+    if isinstance(tensor, Fp4QuantizedTensor):
+        raise RuntimeError(f"{TAG} dep8 flat_moe pads before quantizing")
+    if tensor.shape[0] >= rows:
+        return tensor
+    return torch.cat([tensor, tensor.new_zeros((rows - tensor.shape[0], tensor.shape[1]))], dim=0)
+
+
+def _dispatch_kwargs(experts) -> dict:
+    """The scheduler's extra dispatch arguments: the sanitize request of a backend that asks for
+    sanitized expert ids, a W4AFP8 pre-quant scale (absorbed by the one-sided communication)."""
+    kwargs = {}
+    if experts.backend.input_requirement.requires_sanitized_expert_ids:
+        kwargs["enable_sanitize_expert_ids"] = True
+    quant_scales = getattr(experts, "quant_scales", None)
+    if quant_scales is not None and hasattr(quant_scales, "pre_quant_scale_1"):
+        kwargs["pre_quant_scale"] = quant_scales.pre_quant_scale_1
+    return kwargs
+
+
+def _to_scales_dtype(experts, scales: torch.Tensor) -> torch.Tensor:
+    """The scheduler's routing-scale cast to the backend's ``routing_scales_dtype``."""
+    dtype = experts.backend.input_requirement.routing_scales_dtype
+    return scales if dtype is None else scales.to(dtype)
