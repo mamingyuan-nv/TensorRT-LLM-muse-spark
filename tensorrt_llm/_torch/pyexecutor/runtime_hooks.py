@@ -20,9 +20,12 @@ nothing gets ``DEFAULT_RUNTIME_HOOKS``: the step loop, the samplers and the
 attention metadata then run exactly as they do without this module. Every
 engine call site of a hook runs its original statement when the hook is off.
 
-The hooks change *where* and *how* the step loop moves data, never what a
-forward computes. The protocols below state only the methods an engine call
-site needs; the objects that implement them are owned by the model.
+The step-input and sampler hooks change *where* and *how* the step loop moves
+data, never what a forward computes. The context-admission hook changes only
+which of the scheduled context requests a step runs under attention data
+parallelism; it never holds a generation request. The protocols below state
+only the methods an engine call site needs; the objects that implement them
+are owned by the model.
 """
 
 from __future__ import annotations
@@ -134,6 +137,28 @@ class SamplerStoreWriter(Protocol):
         """
 
 
+class ContextAdmission(Protocol):
+    """Which scheduled context requests a step runs, under attention data parallelism.
+
+    The executor calls ``admit`` once per ``_schedule`` on every attention-DP rank,
+    after attention-DP balancing (when enabled) and before batch waiting, with the
+    context requests scheduled so far and the scheduler output; the step runs the
+    context requests ``admit`` returns. Generation requests stay the scheduler
+    output's. Every rank calls ``admit`` at the same point of every schedule, so it
+    may run collectives over the TP group.
+
+    ``idle_hold`` is True when the last ``admit`` on ``executor`` held every rank
+    with no step to run: the executor then leaves an empty scheduled batch unpadded
+    (``_pad_empty_attention_dp_batch``), so no rank runs a forward this iteration.
+    """
+
+    def admit(self, executor: Any, context_requests: list, scheduler_output: Any) -> list:
+        """The context requests this rank's step runs."""
+
+    def idle_hold(self, executor: Any) -> bool:
+        """Whether the last ``admit`` on ``executor`` held every rank idle."""
+
+
 @dataclass(frozen=True)
 class RuntimeHooks:
     """The step-loop hooks a model opts into. All off by default."""
@@ -143,6 +168,8 @@ class RuntimeHooks:
     step_input_stager: Optional[StepInputStagerSource] = None
     # The speculative sampler's store update and host copy in one launch (see SamplerStoreWriter).
     sampler_store_writer: Optional[SamplerStoreWriter] = None
+    # Which scheduled context requests each attention-DP step runs (see ContextAdmission).
+    context_admission: Optional[ContextAdmission] = None
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()

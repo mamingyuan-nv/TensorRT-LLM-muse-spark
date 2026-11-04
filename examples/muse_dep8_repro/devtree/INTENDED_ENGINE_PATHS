@@ -1,0 +1,7 @@
+# Engine files, relative to the repository root, that this tree may change against the image. Each is a declared engine
+# edit (DESIGN.md 4.5, 5.1): the ADP context-admission hook, RuntimeHooks.context_admission and its one call site in
+# PyExecutor._schedule (plus the idle-hold early return in _pad_empty_attention_dp_batch). tools/tree_check.sh requires
+# the tree's `pristine-engine` commit to hold byte-identical image copies of these files, refuses any other tracked file
+# under tensorrt_llm/ outside the modeling_v2 package, and exports these beside the package for the v2 arms to mount.
+tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
+tensorrt_llm/_torch/pyexecutor/py_executor.py
