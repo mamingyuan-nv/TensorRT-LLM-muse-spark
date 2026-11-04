@@ -439,9 +439,14 @@ def _main() -> None:
                                       max_beam_width=runner._config.max_beam_width)
         if reqs is None:
             return None
-        for r, t in zip(reqs, rand_tokens(len(reqs))):
-            r.set_generated_tokens([[t]])
-            assert r.get_last_tokens(0) == t
+        for r, n, t in zip(reqs, lens, rand_tokens(len(reqs))):
+            # The dummy's input token (the last of its n tokens, read via get_last_tokens) becomes a random one:
+            # drop it (set_generated_tokens keeps the prompt_len = n - 1 history) and add it back with add_new_token,
+            # which is what moves the request's last-token record; the length stays n.
+            r.set_generated_tokens([[]])
+            r.add_new_token(t, 0)
+            assert r.get_last_tokens(0) == t and r.max_beam_num_tokens == n, (r.get_last_tokens(0), t,
+                                                                              r.max_beam_num_tokens, n)
         return reqs
 
     def ctx_request(rid, n_new, prefix=0):
