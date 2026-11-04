@@ -200,6 +200,8 @@ def _main() -> None:
     WD.arm("boot", WATCHDOG["boot"])
     import torch
 
+    device_id = RANK % torch.cuda.device_count()  # as the worker (executor/base_worker.py _get_comm_ranks_device_id)
+    torch.cuda.set_device(device_id)
     record = {"rank": RANK, "world": WORLD, "host": os.uname().nodename, "cases": {}, "env": {}}
     for k, v in sorted(os.environ.items()):
         if k.startswith(("MUSESPARK_", "TRTLLM_", "TLLM_", "TRT_LLM_", "NCCL_", "UCX_", "PYTHON", "LD_PRELOAD",
@@ -224,8 +226,6 @@ def _main() -> None:
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
     from tensorrt_llm.llmapi.utils import configure_cpu_affinity
 
-    device_id = RANK % torch.cuda.device_count()  # as the worker (executor/base_worker.py _get_comm_ranks_device_id)
-    torch.cuda.set_device(device_id)
     W.allgather(device_id)
     configure_cpu_affinity(device_id)
 
@@ -319,6 +319,16 @@ def _main() -> None:
         return _orig_execute(num_tokens, outer_forward)
 
     bcg.execute = _counting_execute
+    targets = {"decode": 0, "prefill": 0}
+
+    def _counting_target(name, fn):
+        def wrapped(*a, **k):
+            targets[name] += 1
+            return fn(*a, **k)
+        return wrapped
+
+    core._decode.forward = _counting_target("decode", core._decode.forward)
+    core._prefill.forward = _counting_target("prefill", core._prefill.forward)
 
     # ---- hooks: core output tap, per-layer fingerprints, the negative-control perturbation -----------------------
     hidden = int(shell.config.hidden_size)
@@ -507,6 +517,7 @@ def _main() -> None:
             a["hidden"] = hid
             res["arms"][name] = {
                 "ms": a["ms"], "replays": a["replays"], "bcg_executes": a["bcg_executes"],
+                "target_calls": a.get("targets"),
                 "hidden_rows_tapped": int(a["hidden_all"].shape[0]),
                 "logits_shape": list(a["logits"].shape),
                 "hidden_sha256": sha256_tensor(hid) if name != "boot" or a.get("hidden_valid") else None,
@@ -616,9 +627,23 @@ def _main() -> None:
                 else:
                     ok_path &= a["replays"] == [] and a["bcg_executes"] == []
         v["path_" + exp + "_all_ranks_all_arms"] = ok_path
+        ok_target = True
+        want = "decode" if exp in ("decode_graph",) or case.startswith("A_") else "prefill"
+        for rr in allres:
+            for name, a in rr["arms"].items():
+                tc = a.get("target_calls")
+                if tc is None:  # boot: no harness host call
+                    continue
+                if name == "builtin":
+                    ok_target &= tc["decode"] == 0 and tc["prefill"] == 0
+                else:
+                    other = "prefill" if want == "decode" else "decode"
+                    ok_target &= tc[want] > 0 and tc[other] == 0
+        v["d8_arms_ran_" + ("DecodeTarget" if want == "decode" else "PrefillTarget") + "_builtin_none"] = ok_target
         v["finite"] = all(a["hidden_nonfinite"] == 0 and a["logits_nonfinite"] == 0
                           for rr in allres for a in rr["arms"].values())
-        v["pass"] = bool(v["identity_d8_vs_builtin"] and v["determinism_d8_vs_d8_rep"] and ok_path and v["finite"]
+        v["pass"] = bool(v["identity_d8_vs_builtin"] and v["determinism_d8_vs_d8_rep"] and ok_path and ok_target
+                         and v["finite"]
                          and v.get("neg_bf16_detected_all_ranks", False))
         print("VERDICT " + json.dumps(v), flush=True)
         return v
@@ -629,6 +654,7 @@ def _main() -> None:
             arms["boot"] = boot
         for arm in arms_list:
             WD.arm(f"{case}:{arm}", WATCHDOG["step"])
+            t0 = dict(targets)
             set_arm(arm)
             if kind == "decode_graph":
                 clear_graphs()
@@ -638,6 +664,7 @@ def _main() -> None:
                 clear_graphs()
                 capture_bcg(BUCKET)
             arms[arm] = forward(batch, real_rows if kind != "bcg" else None, eager=(kind == "eager_decode"))
+            arms[arm]["targets"] = {k: targets[k] - t0[k] for k in targets}  # host calls, capture included
             set_arm("d8")
             log(f"{case}:{arm} done ({arms[arm]['ms']} ms, replays {arms[arm]['replays']}, "
                 f"bcg {arms[arm]['bcg_executes']})")
