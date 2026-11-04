@@ -66,6 +66,11 @@ def _seed(text: str) -> int:
     return zlib.crc32(text.encode())
 
 
+def _b16(t: torch.Tensor) -> torch.Tensor:
+    """BF16 bits: equality of bits, not of values (-0 vs +0 and NaN payloads count)."""
+    return t.contiguous().view(torch.int16)
+
+
 def _projection(rows: int, heads: int, kv_heads: int, seed: int) -> torch.Tensor:
     """A BF16 QKV projection ``[rows, 2 * (H + G) * 64]`` in checkpoint order.
 
@@ -184,8 +189,8 @@ def test_cell_against_reference(spec, certifying):
     out, gate = op(*args)
     ref_out, ref_gate = op.reference(*args)
     qk = (spec["heads"] + spec["kv_heads"]) * HEAD_DIM
-    assert torch.equal(out[:, qk:], ref_out[:, qk:]), "value heads are not passed through"
-    assert torch.equal(gate, ref_gate), "the gate is not passed through"
+    assert torch.equal(_b16(out[:, qk:]), _b16(ref_out[:, qk:])), "value heads are not passed through"
+    assert torch.equal(_b16(gate), _b16(ref_gate)), "the gate is not passed through"
     assert_within_ulp(out[:, :qk], ref_out[:, :qk], element_ulp=2.0, rms_ulp=1.0)
 
 
@@ -197,10 +202,10 @@ def test_cell_is_bitwise_the_builtin_chain(spec):
     qkv, positions = _inputs(spec)
     out, gate = op(*_op_args(attention, qkv, positions))
     builtin_out, builtin_gate = _builtin_prep(attention, qkv.clone(), positions.clone())
-    assert torch.equal(out, builtin_out), (
+    assert torch.equal(_b16(out), _b16(builtin_out)), (
         f"{int((out != builtin_out).sum())} of {out.numel()} fused-QKV elements differ"
     )
-    assert torch.equal(gate, builtin_gate), "the gate differs from the built-in split"
+    assert torch.equal(_b16(gate), _b16(builtin_gate)), "the gate differs from the built-in split"
 
 
 #: Step sizes whose rows the invariance test recomputes in smaller steps: above the 128-row
@@ -221,13 +226,13 @@ def test_rows_are_batch_invariant(rows, rope):
         for start in range(0, rows, step):
             part = slice(start, min(start + step, rows))
             out, gate = op(*_op_args(attention, qkv[part], positions[part]))
-            assert torch.equal(out, whole_out[part]), f"rows {part} in steps of {step}"
-            assert torch.equal(gate, whole_gate[part]), f"gate rows {part} in steps of {step}"
+            assert torch.equal(_b16(out), _b16(whole_out[part])), f"rows {part} in steps of {step}"
+            assert torch.equal(_b16(gate), _b16(whole_gate[part])), f"gate rows {part} in steps of {step}"
     for row in (0, 1, rows // 2, rows - 2, rows - 1):
         part = slice(row, row + 1)
         out, gate = op(*_op_args(attention, qkv[part], positions[part]))
-        assert torch.equal(out, whole_out[part]), f"row {row} alone"
-        assert torch.equal(gate, whole_gate[part]), f"gate row {row} alone"
+        assert torch.equal(_b16(out), _b16(whole_out[part])), f"row {row} alone"
+        assert torch.equal(_b16(gate), _b16(whole_gate[part])), f"gate row {row} alone"
 
 
 def test_the_cells_cover_both_targets_and_the_architectures_they_ran_on():

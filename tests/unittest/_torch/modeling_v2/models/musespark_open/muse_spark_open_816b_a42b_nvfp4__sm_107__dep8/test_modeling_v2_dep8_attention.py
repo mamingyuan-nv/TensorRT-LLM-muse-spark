@@ -175,8 +175,8 @@ def test_preattn_prep_is_bitwise_the_builtin_prep(rope, rows):
     qkv, pos = projection(rows, _seed(f"prep {rope} {rows}")), positions(rows)
     expected = prep(builtin, qkv.clone(), pos.clone())
     got = prep(ours, qkv.clone(), pos.clone())
-    assert torch.equal(got[0], expected[0]), f"{int((got[0] != expected[0]).sum())} differ"
-    assert torch.equal(got[1], expected[1])
+    assert torch.equal(_bits(got[0]), _bits(expected[0])), f"{int((got[0] != expected[0]).sum())} differ"
+    assert torch.equal(_bits(got[1]), _bits(expected[1]))
 
 
 def test_preattn_prep_above_its_row_bound_runs_the_builtin_prep(monkeypatch):
@@ -190,7 +190,7 @@ def test_preattn_prep_above_its_row_bound_runs_the_builtin_prep(monkeypatch):
     got = prep(ours, qkv.clone(), pos.clone())
     expected = prep(builtin, qkv.clone(), pos.clone())
     assert not calls
-    assert torch.equal(got[0], expected[0]) and torch.equal(got[1], expected[1])
+    assert torch.equal(_bits(got[0]), _bits(expected[0])) and torch.equal(_bits(got[1]), _bits(expected[1]))
 
 
 def _graph(fn, *static):
@@ -220,7 +220,7 @@ def test_preattn_prep_bucket_replay_equals_eager(rope, bucket):
         pos_s.copy_(pos)
         graph.replay()
         eager = prep(ours, qkv, pos)
-        assert torch.equal(out_s, eager[0]) and torch.equal(gate_s, eager[1]), f"step {step}"
+        assert torch.equal(_bits(out_s), _bits(eager[0])) and torch.equal(_bits(gate_s), _bits(eager[1])), f"step {step}"
 
 
 @pytest.mark.parametrize("rope", (False, True), ids=("NoPE", "RoPE"))
@@ -245,8 +245,8 @@ def test_preattn_prep_decode_rows_in_a_bucket_equal_the_decode_graph(rope, bucke
     bucket_pos[:32].copy_(pos)
     decode_graph.replay()
     bucket_graph.replay()
-    assert torch.equal(bucket_out[:32], decode_out)
-    assert torch.equal(bucket_gate[:32], decode_gate)
+    assert torch.equal(_bits(bucket_out[:32]), _bits(decode_out))
+    assert torch.equal(_bits(bucket_gate[:32]), _bits(decode_gate))
 
 
 # --------------------------------------------------------------------------
