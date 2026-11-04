@@ -123,6 +123,12 @@ The targets, as `models/<family>/<target>`:
   host code is a package under the target's `kernels/<path>/` and its op entries are under `ops/`.
   `TARGET_PATHS` in `modeling.py` names the paths each (SM, tensor-parallel size) runs, `dispatch.py`
   selects them at construction and `layers.py` composes them into the built-in decoder layers.
+* `musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep8`: MuseSparkOpen 816B-A42B NVFP4
+  high-concurrency decode and prefill with attention data-parallel and the experts expert-parallel
+  over the same eight ranks on two nodes (DEP8), on sm_107. Each fast path's host code is a package
+  under the target's `kernels/<path>/` and its op entries are under `ops/`. `TARGET_PATHS` in
+  `modeling.py` names the paths each (SM, speculative mode) runs, `dispatch.py` selects them at
+  construction and `layers.py` composes them into the built-in decoder layers.
 * `qwen4_exp/qwen3_8_flash_next_nvfp4__sm_103__tp1`
 
 An entry, shared or owned, is one `OpWrapper` subclass: `__call__` is the op

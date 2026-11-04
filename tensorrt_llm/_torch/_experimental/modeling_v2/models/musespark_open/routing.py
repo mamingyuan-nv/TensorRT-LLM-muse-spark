@@ -3,9 +3,11 @@
 """Where a MuseSparkOpenOmniForCausalLM config lands. Read this file and you know.
 
 ``route`` is one forward-reading decision on three facts: the GPU, the model
-and the parallel layout (TEP). When they do not fit, ``route`` raises ``NoTarget``
-stating every fact it read. In ``auto`` the engine then uses the built-in
-MuseSparkOpen implementation; in ``require`` it raises that error.
+and the parallel layout. Two targets: TEP (attention tensor-parallel) and DEP8
+(attention data-parallel over eight ranks, experts EP8). When the facts fit
+neither, ``route`` raises ``NoTarget`` stating every fact it read. In ``auto``
+the engine then uses the built-in MuseSparkOpen implementation; in ``require``
+it raises that error.
 
 The checkpoint publishes ``MuseSparkForConditionalGeneration`` with
 ``model_type: muse_spark``; the config loader translates that layout into the
@@ -13,8 +15,9 @@ flat ``MuseSparkOpenConfig`` and writes ``MuseSparkOpenOmniForCausalLM`` as its
 architecture, so ``_router_index`` keys on that name and every criterion below is
 read off the flat config.
 
-The target claims every tensor-parallel size of its layout. Which fast paths a
-deployment runs is the target's own decision at construction
+The TEP target claims every tensor-parallel size of its layout; the DEP8 target
+claims its one layout. Which fast paths a deployment runs is the target's own
+decision at construction
 (``dispatch.compose``): the composition of its GPU architecture and
 tensor-parallel size when the GPU topology and the speculative decoding mode
 are the ones the compositions are written for, and the built-in forward
@@ -40,6 +43,8 @@ from ..._router_index import NoTarget
 # compositions (``modeling.TARGET_PATHS``); the sm107 ones need the built-in fused
 # kernels opted in (``dispatch.SM107_FUSED_KERNELS``).
 _SMS = ((10, 3), (10, 7))
+#: The DEP8 target's architecture: its fast paths are sm107 kernels (tables measured on VR).
+_DEP8_SMS = ((10, 7),)
 
 # The checkpoint's config shape, read off the flat config; see the gpt_oss routing
 # module for what shape-sniffing does and does not pin. The attention fields fix
@@ -80,6 +85,24 @@ def _tep(m: Any) -> bool:
     )
 
 
+def _dep8(m: Any) -> bool:
+    """Attention data-parallel over eight ranks, experts expert-parallel over the same eight.
+
+    Attention DP decides which attention weights a rank loads (all 128/16 heads on every
+    rank; the built-in model refuses sharded projections under it), so it selects a
+    target, as in the deepseek dep4 routing (``models/deepseek_v3/routing.py``).
+    """
+    return (
+        m.world_size == 8
+        and m.tp_size == 8
+        and m.moe_ep_size == 8
+        and m.moe_tp_size == 1
+        and m.pp_size == 1
+        and m.cp_size == 1
+        and m.enable_attention_dp
+    )
+
+
 def route(
     pretrained_config: Any,
     mapping: Any,
@@ -95,28 +118,39 @@ def route(
     # A config without one of these fields is another assembly: it reads as None
     # and the shape does not match.
     shape = tuple(getattr(pretrained_config, name, None) for name in _SHAPE_FIELDS)
+    cc = tuple(compute_capability)
+
+    # Each import below is one line, and at this depth, on purpose: the claims suite
+    # reads the routed targets off `from .<target>.modeling import <Class>` lines, so
+    # the import cannot be wrapped to fit the line limit.
 
     # Muse-Spark-Open-816B-A42B on sm103 or sm107, tensor-parallel attention and
     # expert-parallel MoE over the same ranks.
-    served = tuple(compute_capability) in _SMS and shape == _SHAPE and _tep(mapping)
-    if not served:
-        raise NoTarget(
-            f"compute capability {compute_capability}, "
-            f"config shape {shape}, parallel ws={mapping.world_size} tp={mapping.tp_size} "
-            f"pp={mapping.pp_size} cp={mapping.cp_size} moe_ep={mapping.moe_ep_size} "
-            f"moe_tp={mapping.moe_tp_size} attention_dp={mapping.enable_attention_dp}; the one "
-            "musespark_open target is Muse-Spark-Open-816B-A42B on sm103 or sm107, attention "
-            "tensor-parallel and the experts expert-parallel over the same ranks at any size "
-            "(moe_tp 1, pp 1, cp 1, no attention DP)"
-        )
+    if shape == _SHAPE and cc in _SMS and _tep(mapping):
+        # fmt: off
+        # isort: off
+        from .muse_spark_open_816b_a42b_nvfp4__sm_103__tep.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep
+        # isort: on
+        # fmt: on
+        return ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep
 
-    # One line, and at this depth, on purpose: the claims suite reads the routed
-    # targets off `from .<target>.modeling import <Class>` lines, so the import
-    # cannot be wrapped to fit the line limit.
-    # fmt: off
-    # isort: off
-    from .muse_spark_open_816b_a42b_nvfp4__sm_103__tep.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep
-    # isort: on
-    # fmt: on
+    # Muse-Spark-Open-816B-A42B on sm107, data-parallel attention over eight ranks and
+    # expert-parallel MoE over the same eight.
+    if shape == _SHAPE and cc in _DEP8_SMS and _dep8(mapping):
+        # fmt: off
+        # isort: off
+        from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
+        # isort: on
+        # fmt: on
+        return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
 
-    return ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep
+    raise NoTarget(
+        f"compute capability {compute_capability}, "
+        f"config shape {shape}, parallel ws={mapping.world_size} tp={mapping.tp_size} "
+        f"pp={mapping.pp_size} cp={mapping.cp_size} moe_ep={mapping.moe_ep_size} "
+        f"moe_tp={mapping.moe_tp_size} attention_dp={mapping.enable_attention_dp}; the "
+        "musespark_open targets are Muse-Spark-Open-816B-A42B as TEP (sm103 or sm107, attention "
+        "tensor-parallel and the experts expert-parallel over the same ranks at any size, "
+        "moe_tp 1, pp 1, cp 1, no attention DP) and DEP8 (sm107, attention DP over 8 ranks, "
+        "experts EP8, moe_tp 1, pp 1, cp 1)"
+    )
