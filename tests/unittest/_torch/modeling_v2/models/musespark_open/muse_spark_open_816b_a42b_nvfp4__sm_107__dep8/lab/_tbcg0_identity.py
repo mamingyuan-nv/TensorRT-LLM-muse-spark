@@ -22,9 +22,11 @@ What it compares. On the same adopted ``Dep8Core`` instance and the same inputs:
 * ``builtin`` : ``MuseSparkOpenModel.forward`` bound to that instance (an instance attribute ``forward``, so the
                 engine, the graph runners and the shell call it where they call the core);
 * ``d8_rep``  : ``d8`` again (run-to-run determinism; without it a mismatch could not be attributed to the target);
-* ``neg_bf16``: ``d8`` with a test-only forward hook on decoder layer ``NEG_LAYER`` that adds 1 ulp to element [0, 0]
-                of the BF16 attention input that layer hands to the next one (bit pattern + 1);
-* ``neg_fp32``: the same on element [0, 0] of the layer's FP32 residual output.
+* ``neg_bf16``: ``d8`` with a test-only forward hook on decoder layer ``NEG_LAYER`` that adds 1 ulp to every element of
+                row 0 of the BF16 attention input that layer hands to the next one (bit pattern + 1). (One element
+                is not enough everywhere: the next layer quantizes Q/K/V to e4m3, which can absorb a 1-ulp BF16
+                change of a single input element -- job 958950, one rank per case.)
+* ``neg_fp32``: the same on row 0 of the layer's FP32 residual output.
   The hook is armed only while a negative arm runs (and therefore only in the graphs captured for it).
 
 Per arm and rank it records the core output (the final-norm hidden states, BF16, real rows only), the logits the
@@ -361,9 +363,9 @@ def _main() -> None:
             return None
         hs, nxt = (out if isinstance(out, tuple) else (out, None))
         if state.perturb == "bf16":
-            nxt.view(torch.int16)[0, 0].add_(1)
+            nxt[0].view(torch.int16).add_(1)  # every element of row 0: bit pattern + 1 = 1 ulp
         elif state.perturb == "fp32":
-            hs.view(torch.int32)[0, 0].add_(1)
+            hs[0].view(torch.int32).add_(1)
         return None
 
     def make_fp_hook(i):
