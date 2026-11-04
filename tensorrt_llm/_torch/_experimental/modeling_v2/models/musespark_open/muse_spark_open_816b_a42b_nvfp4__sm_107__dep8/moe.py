@@ -24,7 +24,9 @@ attribute is unset is the built-in step:
   take the scheduler's zero-row padding, so such a step keeps the BF16 norm and the leaf's quant);
 * ``router_pool_overlap`` (``_d8_overlap``) where the steps run at 1..128 local rows: pool and
   quant on the current stream, captured first (so the pool GEMM is the previous kernel's
-  in-stream successor), router and top-8 on the side stream, joined before the dispatch.
+  in-stream successor), router and top-8 on the side stream, joined before the dispatch;
+* ``expert_tactics`` (``_d8_tactics``) the expert runner's tactic, named per tuning bucket of the
+  dispatched rows (an agreed fact: ``ep_size x max(all_rank_num_tokens)``).
 
 What the scheduler's path does that the chain reproduces, and from which facts:
 
@@ -75,6 +77,8 @@ class Dep8MoE(MuseSparkOpenMoE):
     _d8_quant_gain: Optional[torch.Tensor] = None
     #: router_pool_overlap: the side stream router and top-8 run on.
     _d8_overlap: Optional[torch.cuda.Stream] = None
+    #: expert_tactics: ``kernels.expert_tactics.table.ExpertTactics`` (set at load).
+    _d8_tactics: Any = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
     _d8_pdl: bool = False
 
@@ -308,14 +312,25 @@ class Dep8MoE(MuseSparkOpenMoE):
 
         from .kernels.flat_moe import expert_arguments
 
+        arguments = expert_arguments(self.experts.backend)
+        tactic = None
+        if self._d8_tactics is not None:
+            # expert_tactics: the tactic of the call's bucket; outside the table, the agreed one.
+            tactic = self._d8_tactics.tactic(x_fp4.shape[0])
+            if tactic is None:
+                from .kernels.expert_tactics.table import agreed_tactic
+
+                tactic = agreed_tactic(
+                    arguments, runner_inputs(arguments, x_fp4, x_sf, ids, scales), ids.shape[-1]
+                )
         return run_experts(
             fp4_block_scale_moe_runner,
-            expert_arguments(self.experts.backend),
+            arguments,
             x_fp4,
             x_sf,
             ids,
             scales,
-            tactic=None,
+            tactic=tactic,
         )
 
     def _d8_finalize_rows(self, triple, ids, scales, output_dtype) -> Tuple[torch.Tensor, bool]:
@@ -337,6 +352,31 @@ FAST_ROUTE_MAX_ROWS = 128
 #: ``router_bf16x3``'s two bands: the 3..32-row op and the op above 128 rows.
 ROUTER_SMALL_ROWS = (3, 32)
 ROUTER_LARGE_ABOVE = 128
+
+
+def runner_inputs(arguments, x_fp4, x_sf, ids, scales) -> list:
+    """The expert runner's 18 tensors in its order (``FP4BlockScaleMoEInputs``)."""
+    a = arguments
+    return [
+        None,
+        None,
+        x_fp4,
+        x_sf.flatten().view(torch.float8_e4m3fn),
+        a["gemm1_weights"],
+        a["gemm1_weights_scale"],
+        a["gemm1_bias"],
+        a["gemm1_alpha"],
+        a["gemm1_beta"],
+        a["gemm1_clamp_limit"],
+        a["gemm2_weights"],
+        a["gemm2_weights_scale"],
+        a["gemm2_bias"],
+        a["output1_scale_scalar"],
+        a["output1_scale_gate_scalar"],
+        a["output2_scale_scalar"],
+        scales,
+        ids,
+    ]
 
 
 def run_experts(op, arguments, x_fp4, x_sf, ids, scales, *, tactic) -> List[torch.Tensor]:

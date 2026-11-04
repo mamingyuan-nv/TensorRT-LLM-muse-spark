@@ -69,6 +69,9 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   accuracy-gated).
 * ``router_pool_overlap`` (``moe``), router + top-8 on a side stream beside pool + quant at
   1..128 local rows (placement only, bitwise).
+* ``expert_tactics`` (``kernels/expert_tactics``, load hook), the expert runner's tactic named
+  per tuning bucket, the same on every rank (the catalog ``fp4_block_scale_moe_runner`` with
+  ``tactic``).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -328,6 +331,7 @@ DEP8_PATHS: frozenset = frozenset(
         "fast_route",
         "preexpert_quant",
         "router_pool_overlap",
+        "expert_tactics",
     }
 )
 
