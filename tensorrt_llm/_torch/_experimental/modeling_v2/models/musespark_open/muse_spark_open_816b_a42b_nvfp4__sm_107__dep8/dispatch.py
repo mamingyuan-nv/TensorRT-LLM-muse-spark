@@ -149,6 +149,14 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         depends_on=("flat_moe",),
     ),
+    FastPath(
+        "router_pool_overlap",
+        "at 1..128 local rows the flat MoE chain runs pool + pre-expert quant on the current stream "
+        "(the previous kernel's in-stream PDL successor) and router + top-8 on the layer's side "
+        "stream, joined before the dispatch; placement only, bitwise (moe.Dep8MoE)",
+        "construct",
+        depends_on=("flat_moe", "preexpert_quant"),
+    ),
 )
 
 #: The name of every fast path.

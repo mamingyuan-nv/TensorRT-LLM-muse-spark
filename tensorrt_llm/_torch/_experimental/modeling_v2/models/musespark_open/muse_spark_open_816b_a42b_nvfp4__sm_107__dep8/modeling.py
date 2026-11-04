@@ -67,6 +67,8 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``preexpert_quant`` (``ops/moe``), the flat chain's pre-expert norm and NVFP4 quant in one
   kernel (not bitwise the built-in BF16 norm + quant under the MoE communication;
   accuracy-gated).
+* ``router_pool_overlap`` (``moe``), router + top-8 on a side stream beside pool + quant at
+  1..128 local rows (placement only, bitwise).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -325,6 +327,7 @@ DEP8_PATHS: frozenset = frozenset(
         "router_bf16x3",
         "fast_route",
         "preexpert_quant",
+        "router_pool_overlap",
     }
 )
 

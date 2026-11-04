@@ -391,6 +391,39 @@ def install_preexpert_quant(
     return op
 
 
+def install_router_pool_overlap(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``router_pool_overlap``: at 1..128 local rows the flat chain runs pool + quant on the
+    current stream and router + top-8 on the layer's side stream (the built-in prepare stream,
+    created with the model, never inside a capture).
+
+    Raises:
+        ValueError: if a layer was built without the side stream.
+    """
+    moes = _flat_moes(model, "router_pool_overlap")
+
+    def install():
+        refusals = [
+            f"layer {index}: no side stream (built without aux_stream)"
+            for index, moe in moes
+            if getattr(moe, "_prepare_stream", None) is None
+        ]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 router_pool_overlap cannot serve " + "; ".join(refusals))
+        for _, moe in moes:
+            moe._d8_overlap = moe._prepare_stream
+        return len({id(moe._prepare_stream) for _, moe in moes})
+
+    streams = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 router_pool_overlap installed: at 1..128 local rows the {len(moes)} flat "
+        f"MoE layers run pool + quant on the current stream and router + top-8 on {streams} side "
+        "stream(s), joined before the dispatch"
+    )
+    return streams
+
+
 def _attention_module():
     from . import attention
 
@@ -411,6 +444,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("router_bf16x3", install_router_bf16x3),
     ("fast_route", install_fast_route),
     ("preexpert_quant", install_preexpert_quant),
+    ("router_pool_overlap", install_router_pool_overlap),
 )
 
 

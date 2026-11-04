@@ -21,7 +21,10 @@ attribute is unset is the built-in step:
 * ``fast_route`` (``_d8_fast_route``) the top-8 at 1..128 rows, with the BF16 routing scales;
 * ``preexpert_quant`` (``_d8_quant``) the pre-expert norm fused with the NVFP4 quantization, on
   every step without a zero-token rank (the v1 overlay's condition: its quantized rows cannot
-  take the scheduler's zero-row padding, so such a step keeps the BF16 norm and the leaf's quant).
+  take the scheduler's zero-row padding, so such a step keeps the BF16 norm and the leaf's quant);
+* ``router_pool_overlap`` (``_d8_overlap``) where the steps run at 1..128 local rows: pool and
+  quant on the current stream, captured first (so the pool GEMM is the previous kernel's
+  in-stream successor), router and top-8 on the side stream, joined before the dispatch.
 
 What the scheduler's path does that the chain reproduces, and from which facts:
 
@@ -70,6 +73,8 @@ class Dep8MoE(MuseSparkOpenMoE):
     #: preexpert_quant: the gain the op reads, ``bf16(1 + pre_expert_norm.weight)``, derived on
     #: the first eager call (after the weights load, before any graph capture).
     _d8_quant_gain: Optional[torch.Tensor] = None
+    #: router_pool_overlap: the side stream router and top-8 run on.
+    _d8_overlap: Optional[torch.cuda.Stream] = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
     _d8_pdl: bool = False
 
@@ -139,15 +144,19 @@ class Dep8MoE(MuseSparkOpenMoE):
         padded = any(t == 0 for t in all_rank_num_tokens)
         dispatched_counts = [max_tokens] * len(all_rank_num_tokens) if padded else all_rank_num_tokens
 
-        with self.nvtx("router"):
-            logits = self._d8_router(hidden_states)
-            if padded:
-                logits = _pad_rows(logits, max_tokens)
-            router_ids, router_scales = self._d8_routing(logits)
-        with self.nvtx("pool"):
-            x = self._d8_expert_input(self._d8_pool(hidden_states), fused=not padded)
-            if padded:
-                x = _pad_rows(x, max_tokens)
+        # Placement only: the same calls on the same rows, so the same bits either way.
+        if self._d8_overlap is not None and not padded and 0 < num_tokens <= OVERLAP_MAX_ROWS:
+            x, router_ids, router_scales = self._d8_prepare_overlapped(hidden_states)
+        else:
+            with self.nvtx("router"):
+                logits = self._d8_router(hidden_states)
+                if padded:
+                    logits = _pad_rows(logits, max_tokens)
+                router_ids, router_scales = self._d8_routing(logits)
+            with self.nvtx("pool"):
+                x = self._d8_expert_input(self._d8_pool(hidden_states), fused=not padded)
+                if padded:
+                    x = _pad_rows(x, max_tokens)
 
         with self.nvtx("experts"):
             ids, scales = self._d8_routing_hooks(router_ids, router_scales)
@@ -187,6 +196,26 @@ class Dep8MoE(MuseSparkOpenMoE):
             return self._replicated_projection(self.unpooler, combined, self._unpool_gather_workspace)
 
     # ------------------------------------------------------------------ steps
+
+    def _d8_prepare_overlapped(self, hidden_states: torch.Tensor):
+        """``router_pool_overlap``: pool + quant on the current stream, captured first (a graph
+        continues the parent stream with the first child node, so the pool GEMM stays the
+        previous kernel's in-stream PDL successor); router + top-8 on the side stream; the
+        current stream waits for both before the dispatch."""
+        main = torch.cuda.current_stream()
+        side = self._d8_overlap
+        side.wait_stream(main)
+        with self.nvtx("pool"):
+            x = self._d8_expert_input(self._d8_pool(hidden_states), fused=True)
+        with torch.cuda.stream(side), self.nvtx("router"):
+            logits = self._d8_router(hidden_states)
+            ids, scales = self._d8_routing(logits)
+        main.wait_stream(side)
+        if not torch.cuda.is_current_stream_capturing():
+            hidden_states.record_stream(side)
+            for tensor in (logits, ids, scales):
+                tensor.record_stream(main)
+        return x, ids, scales
 
     def _d8_router(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """FP32 router logits times the metap multiplier. ``router_bf16x3``: the BF16x3 split-K
@@ -297,6 +326,10 @@ class Dep8MoE(MuseSparkOpenMoE):
         combined = self.finalize(gemm2_output, index, scales, rows, ids)
         return combined.to(output_dtype), False
 
+
+#: ``router_pool_overlap``'s band (the built-in prepare overlap's ``_PREPARE_OVERLAP_MAX_TOKENS``):
+#: router and pool on two streams at 1..128 local rows.
+OVERLAP_MAX_ROWS = 128
 
 #: ``fast_route``'s band (the built-in fused routing kernel's): 1..128 rows.
 FAST_ROUTE_MAX_ROWS = 128
