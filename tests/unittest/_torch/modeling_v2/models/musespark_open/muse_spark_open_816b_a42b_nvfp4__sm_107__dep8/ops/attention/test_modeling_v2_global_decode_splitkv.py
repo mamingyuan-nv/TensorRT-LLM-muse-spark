@@ -6,9 +6,12 @@ Every cell of ``GlobalDecodeSplitKV.CELLS`` -- one batch size per class of the s
 uniform and varied KV lengths up to the workload's 141,632 -- runs the op on a paged FP8
 pool in the KV cache manager V2's layout and gates it against the entry's ``reference``
 (fp64 softmax attention over the same e4m3 cache and queries): relative L2 at most 3 %
-over the batch and 6 % for any request. The kernel's error at these shapes was measured at
-0.3-1.4 % (queries of RMS 2.5 per head, the fp8-P scale on); 3 % is about twice the worst,
-and an unscaled P (2.3-2.9 %) or a wrong page, split or reduction lands far outside.
+over the batch and 6 % for any request. The kernel's error at these cells was measured at
+0.83-1.48 % (worst request 1.79 %; queries of RMS 2.5 per head, the fp8-P scale on; dev job
+957795); 3 % is about twice the worst, and a wrong page, split or reduction lands far outside.
+An unscaled P does not (1.17-3.31 %, worst request 3.89 %: inside the band on 11 of 12 cells,
+review job 958153), so the scale is gated on its own: on every cell the shipped scale's error
+is at most 0.8 x the same plan's error with ``p_log2_scale = 0`` (measured 0.45-0.74 x).
 
 Also, on representative cells:
 
@@ -118,6 +121,23 @@ def test_cell(cell, certifying):
     worst = max(rel_l2(out[b], ref[b]) for b in range(batch))
     print(f"{cell.why}: rel-L2 vs fp64 {total:.4%} (worst request {worst:.4%})")
     assert total <= 0.03 and worst <= 0.06, (total, worst)
+
+
+@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why for c in op.CELLS])
+def test_the_fp8_p_scale_is_in_effect(cell):
+    """The shipped P scale lowers the error vs the fp64 reference to at most 0.8 x the error of
+    the same plan built with ``p_log2_scale = 0`` (the band of ``test_cell`` alone admits an
+    unscaled P on 11 of its 12 cells)."""
+    assert module.P_LOG2_SCALE != 0.0
+    batch, uniform = cell.spec["batch"], cell.spec["uniform"]
+    halves, block_offsets, kv_lens, q = step(batch, uniform, zlib.crc32(cell.why.encode()))
+    scaled = run(plan_for(batch, block_offsets, kv_lens), q, halves)
+    unscaled = run(plan_for(batch, block_offsets, kv_lens, 0.0), q, halves)
+    k_view, v_view = views(halves)
+    ref = op.reference(plan_for(batch, block_offsets, kv_lens), q, k_view, v_view, scaled, SM_SCALE, 1.0, True)
+    ours, without = rel_l2(scaled, ref), rel_l2(unscaled, ref)
+    print(f"{cell.why}: rel-L2 vs fp64 {ours:.4%} with the P scale, {without:.4%} without")
+    assert ours <= 0.8 * without, (ours, without)
 
 
 @pytest.mark.parametrize("batch", (32, 16, 24))
