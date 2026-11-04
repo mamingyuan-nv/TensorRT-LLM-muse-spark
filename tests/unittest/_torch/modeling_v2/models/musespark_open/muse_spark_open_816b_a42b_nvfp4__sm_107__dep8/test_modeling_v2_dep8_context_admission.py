@@ -17,13 +17,15 @@ Ported from the policy tests of the v1 ``dep8_adp_ctx_batch`` executor overlay (
 * the composition: the fast path, its installer and the two preconditions.
 
 The step-time models fit two round-1 DEP8 context steps (B1-B9) or a single node (the
-v4 checks); they only order events. Clocks are fake: nothing here sleeps.
+v4 checks); they only order events. Clocks are fake: nothing here sleeps. A wall-clock
+watchdog (``WATCHDOG_S``) turns a harness hang into a failure.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +46,9 @@ pytestmark = pytest.mark.cpu_only
 L = runtime.AdmissionLimits
 #: The limits of the v1 unit tests (min_tokens 8,000; 150 ms stall and mixed bound).
 CFG = L(8000, 1000, 2000.0, 150.0, 2.0, 150.0, None)
+#: Wall-clock bound (s) on one simulated run and on one rank's wait at the all-gather
+#: barrier: a harness that stops making progress fails instead of hanging the suite.
+WATCHDOG_S = 120.0
 
 
 # ==========================================================================
@@ -255,7 +260,7 @@ class Sim:
     ):
         self.clock = FakeClock()
         self.world, self.limits = world, limits
-        self.shared = {"buf": [None] * world, "barrier": threading.Barrier(world)}
+        self.shared = {"buf": [None] * world, "barrier": threading.Barrier(world, timeout=WATCHDOG_S)}
         self.ex = [StubExecutor(FakeDist(world, r, self.shared)) for r in range(world)]
         self.adm = (
             None
@@ -416,17 +421,35 @@ def same_decision_every_iter(sim):
     return all(len({idle for _, idle in d}) == 1 for d in sim.decisions)
 
 
-def run_until_done(sim, arrivals, max_iters=20000):
-    """arrivals: (t_offset_s, rank, Req); each is fed when the simulated clock passes it."""
+def run_until_done(sim, arrivals, max_iters=20000, wall_s=WATCHDOG_S):
+    """arrivals: (t_offset_s, rank, Req); each is fed when the simulated clock passes it.
+
+    An idle server jumps the clock to the next arrival and feeds every arrival due by
+    then directly: ``(t0 + x) - t0 >= x`` is false for most ``x`` at ``t0 = 1000.0``
+    (float rounding), so re-testing the clock after the jump never fed it and the loop
+    spun without a step. Raises AssertionError when the loop runs longer than ``wall_s``
+    seconds of wall clock (the watchdog), whatever the cause.
+    """
     t0 = sim.clock.now
     pending = sorted(arrivals, key=lambda a: a[0])
+    deadline = time.monotonic() + wall_s
     i = 0
     while (pending or sim.live()) and i < max_iters:
+        if time.monotonic() > deadline:
+            raise AssertionError(
+                f"run_until_done: no end after {wall_s:.0f} s of wall clock (watchdog): {i} steps, "
+                f"{len(pending)} arrivals pending, {sim.live()} live, simulated "
+                f"{(sim.clock.now - t0) * 1e3:.3f} ms"
+            )
         while pending and sim.clock.now - t0 >= pending[0][0]:
             _, r, q = pending.pop(0)
             sim.arrive(r, q)
         if not sim.live():
-            sim.clock.now = t0 + pending[0][0]  # idle server: jump to the next arrival
+            due = pending[0][0]  # idle server: jump to the next arrival and feed it
+            sim.clock.now = max(sim.clock.now, t0 + due)
+            while pending and pending[0][0] <= due:
+                _, r, q = pending.pop(0)
+                sim.arrive(r, q)
             continue
         sim.step()
         i += 1
@@ -767,7 +790,7 @@ def _one_schedule(world, limits, log, ctx_of, paused_on=(), v2=True):
     """One admit on every rank, in threads; returns each rank's admitted context and the
     executors."""
     clock = FakeClock()
-    shared = {"buf": [None] * world, "barrier": threading.Barrier(world)}
+    shared = {"buf": [None] * world, "barrier": threading.Barrier(world, timeout=WATCHDOG_S)}
     exs = [StubExecutor(FakeDist(world, r, shared)) for r in range(world)]
     adms = [make_admission(limits, clock, r, log) for r in range(world)]
     for ex in exs:
@@ -969,6 +992,39 @@ def test_the_dep8_limits_run_an_r4c_burst_as_one_full_step():
     f = ctx_forwards(s)
     assert len(f) == 1 and f[0]["ctx_tokens"] == [8000] * 8
     assert any("reason=full" in m for m in log.releases())
+
+
+#: First-arrival offsets (s) on an idle server: the first three do not survive
+#: ``(t0 + x) - t0`` at t0 = 1000.0 (the harness spun on them before the fix), the last
+#: two do.
+IDLE_JUMP_OFFSETS = ((0.010, True), (0.025, True), (0.3, True), (0.1, False), (1.7, False))
+
+
+@pytest.mark.parametrize("offset_s, rounds_below", IDLE_JUMP_OFFSETS)
+def test_the_harness_feeds_an_arrival_an_idle_jump_rounds_below(offset_s, rounds_below):
+    """The harness itself: a first arrival on an idle server is fed at its offset and
+    served, whether or not the offset survives ``(t0 + x) - t0``."""
+    s = Sim(CFG, CapLogger(), world=4, step_ms=_single_node_step)
+    t0 = s.clock.now
+    assert ((t0 + offset_s) - t0 < offset_s) is rounds_below
+    q = Req(1600)
+    assert run_until_done(s, [(offset_s, 1, q)], wall_s=30.0)
+    assert [(x is q, rank) for x, rank, _ in s.finished] == [(True, 1)]
+    assert q.t_arrive == t0 + offset_s and q.t_first_fwd >= q.t_arrive
+
+
+def test_the_watchdog_fails_a_harness_that_makes_no_progress():
+    class Stuck(Sim):
+        def live(self):  # never empties, and step never runs out of iterations
+            return 1
+
+        def step(self):
+            time.sleep(0.01)
+            return False
+
+    s = Stuck(CFG, CapLogger(), world=4)
+    with pytest.raises(AssertionError, match="watchdog"):
+        run_until_done(s, [], max_iters=10**9, wall_s=0.2)
 
 
 # ==========================================================================
