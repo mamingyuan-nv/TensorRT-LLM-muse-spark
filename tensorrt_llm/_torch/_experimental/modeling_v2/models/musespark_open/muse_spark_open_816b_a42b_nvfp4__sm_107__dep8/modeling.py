@@ -58,7 +58,8 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   place (not bitwise: another softmax split and the fp8-P scale; accuracy-gated);
 * ``dense_gemm_table`` (``kernels/dense_gemm_table``), every layer's four dense projections
   at 1..32 rows on the kernel the table names for (site, rows), the same on every rank,
-  bitwise the round-5 v1 stack's picks.
+  bitwise the round-5 v1 stack's picks;
+* ``fused_softcap`` (``head``), the logits epilogue as one kernel, bitwise the built-in.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -314,6 +315,7 @@ DEP8_PATHS: frozenset = frozenset(
         "attention_norm_gate",
         "global_decode_splitkv",
         "dense_gemm_table",
+        "fused_softcap",
     }
 )
 
@@ -392,6 +394,8 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
         # The built-in constructor returns early when it is re-entered; adopt once.
         if not isinstance(self.llm.model, Dep8Core):
             Dep8Core.adopt(self.llm.model, plan, capability)
+            # The head-side construct paths (the logits processor) live on the causal LM.
+            _layers.adopt_head(self.llm, plan, capability)
 
     def load_weights(self, weights, weight_mapper=None):
         """The built-in load, then the plan's load-hook fast paths (``weights``).

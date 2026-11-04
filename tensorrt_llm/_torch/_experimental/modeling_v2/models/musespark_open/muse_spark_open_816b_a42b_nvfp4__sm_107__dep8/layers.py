@@ -239,6 +239,52 @@ CONSTRUCT_INSTALLERS: Tuple[
 )
 
 
+def install_fused_softcap(lm: Any, plan: "_dispatch.Plan", compute_capability=None) -> Any:
+    """``fused_softcap``: the causal LM's logits processor runs its epilogue as ``ops/head/softcap``.
+
+    ``lm`` is the built-in causal LM that owns ``logits_processor`` (the shell's ``llm``). The
+    refusal is agreed over the TP group. Returns the op.
+
+    Raises:
+        TypeError: if the processor is not the built-in ``MuseSparkOpenLogitsProcessor``.
+    """
+    from .head import Dep8LogitsProcessor
+    from .ops.head.softcap import softcap
+
+    processor = getattr(lm, "logits_processor", None)
+
+    def install():
+        Dep8LogitsProcessor.adopt(processor)
+        processor._d8_softcap = softcap
+        return softcap
+
+    op = _dispatch.agreed_install(_mapping(lm.model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 fused_softcap installed: the logits epilogue (FP32 cast, metap multiplier "
+        f"{processor.logit_multiplier}, tanh soft cap {processor.soft_cap}) runs as one kernel"
+    )
+    return op
+
+
+#: ``(fast path, install(causal_lm, plan, compute_capability) -> handle)`` for the construct-hook
+#: fast paths that install on the causal LM's head side (its ``logits_processor``) rather than on
+#: the text model, in install order; ``adopt_head`` runs them after ``adopt_model``.
+HEAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan", Optional[Tuple[int, int]]], Any]], ...] = (
+    ("fused_softcap", install_fused_softcap),
+)
+
+
+def adopt_head(
+    lm: Any, plan: "_dispatch.Plan", compute_capability: Optional[Tuple[int, int]] = None
+) -> Dict[str, Any]:
+    """Install ``plan``'s head-side construct fast paths on the causal LM, in install order."""
+    installed = {}
+    for name, install in HEAD_INSTALLERS:
+        if plan.enabled(name):
+            installed[name] = install(lm, plan, compute_capability)
+    return installed
+
+
 @dataclasses.dataclass
 class AdoptedLayers:
     """What ``adopt_model`` installed: each construct-hook fast path's handle, by name."""
@@ -263,7 +309,7 @@ def adopt_model(
             f"{_dispatch.TAG} dep8 installs on the built-in MuseSparkOpenModel, got "
             f"{type(model).__name__}"
         )
-    missing = _dispatch.uninstallable(plan.paths, "construct", CONSTRUCT_INSTALLERS)
+    missing = _dispatch.uninstallable(plan.paths, "construct", CONSTRUCT_INSTALLERS + HEAD_INSTALLERS)
     if missing:
         raise ValueError(f"{_dispatch.TAG} dep8: no construct installer for {missing}")
     adopted = AdoptedLayers()

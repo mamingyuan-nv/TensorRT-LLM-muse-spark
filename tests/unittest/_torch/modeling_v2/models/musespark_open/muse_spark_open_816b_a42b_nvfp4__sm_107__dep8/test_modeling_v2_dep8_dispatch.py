@@ -27,6 +27,7 @@ from tensorrt_llm._torch._experimental.modeling_v2._router_index import Modeling
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
     attention,
     dispatch,
+    head,
     layers,
     modeling,
     runtime,
@@ -41,7 +42,7 @@ _SM107 = (10, 7)
 _SM103 = (10, 3)
 _DEP8 = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1, enable_attention_dp=True)
 _INSTALLERS = {
-    "construct": layers.CONSTRUCT_INSTALLERS,
+    "construct": layers.CONSTRUCT_INSTALLERS + layers.HEAD_INSTALLERS,
     "load": weights.LOAD_INSTALLERS,
     "executor": runtime.EXECUTOR_INSTALLERS,
 }
@@ -92,6 +93,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "attention_norm_gate",
             "global_decode_splitkv",
             "dense_gemm_table",
+            "fused_softcap",
         }
     )
 
@@ -376,3 +378,6 @@ def test_agreed_refusal_and_install(monkeypatch):
     assert dispatch.agreed_install(mapping, lambda: "installed") == "installed"
 
 
+
+def test_the_logits_processor_path_is_a_head_installer():
+    assert [name for name, _ in layers.HEAD_INSTALLERS] == ["fused_softcap"]

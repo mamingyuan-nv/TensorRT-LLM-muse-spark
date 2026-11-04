@@ -123,6 +123,12 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(kernels/dense_gemm_table.Dep8DenseLinear)",
         "construct",
     ),
+    FastPath(
+        "fused_softcap",
+        "the logits epilogue (FP32 cast, metap multiplier, tanh soft cap) as one kernel, bitwise "
+        "the built-in five ops on every BF16 value (ops/head/softcap; head.Dep8LogitsProcessor)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
