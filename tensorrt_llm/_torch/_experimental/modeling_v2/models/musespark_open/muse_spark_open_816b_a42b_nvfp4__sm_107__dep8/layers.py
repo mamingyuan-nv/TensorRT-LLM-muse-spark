@@ -424,6 +424,48 @@ def install_router_pool_overlap(
     return streams
 
 
+def install_finalize_in_workspace(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``finalize_in_workspace``: the flat chain's finalize runs ``finalize_bf16`` and, when the
+    round allows it, writes the combine's payload in place in the one-sided workspace.
+
+    Raises:
+        ValueError: if a layer's finalize is not the top-8, 4096-wide weight-first norm the op
+            reproduces, or its communication combines at low precision.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .ops.moe.finalize_bf16 import HIDDEN, TOP_K, finalize_bf16
+
+    moes = _flat_moes(model, "finalize_in_workspace")
+
+    def refusal(moe) -> Optional[str]:
+        if (moe.top_k, moe.expert_hidden_size) != (TOP_K, HIDDEN):
+            return f"top-{moe.top_k} over {moe.expert_hidden_size}"
+        if getattr(moe.experts.comm, "use_low_precision_combine", False):
+            return "the communication combines at low precision"
+        return None
+
+    def install():
+        refusals = [f"layer {index}: {why}" for index, moe in moes if (why := refusal(moe)) is not None]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 finalize_in_workspace cannot serve " + "; ".join(refusals))
+        pdl = bool(get_env_enable_pdl())
+        for _, moe in moes:
+            moe._d8_finalize = finalize_bf16
+            moe._d8_pdl = pdl
+        return finalize_bf16
+
+    op = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 finalize_in_workspace installed: the finalize of the {len(moes)} flat MoE "
+        "layers stores BF16 once (tile / sparse kernels as the built-in, the sparse band hoisted at "
+        "160..512 rows) into the one-sided combine workspace when the round allows it"
+    )
+    return op
+
+
 def _attention_module():
     from . import attention
 
@@ -445,6 +487,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("fast_route", install_fast_route),
     ("preexpert_quant", install_preexpert_quant),
     ("router_pool_overlap", install_router_pool_overlap),
+    ("finalize_in_workspace", install_finalize_in_workspace),
 )
 
 

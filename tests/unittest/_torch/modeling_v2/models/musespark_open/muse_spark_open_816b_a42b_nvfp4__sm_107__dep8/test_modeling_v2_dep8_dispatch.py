@@ -97,6 +97,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "preexpert_quant",
             "router_pool_overlap",
             "expert_tactics",
+            "finalize_in_workspace",
         }
     )
 

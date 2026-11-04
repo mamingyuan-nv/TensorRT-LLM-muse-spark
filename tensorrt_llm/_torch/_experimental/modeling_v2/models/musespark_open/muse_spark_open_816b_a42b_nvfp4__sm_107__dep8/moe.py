@@ -26,7 +26,10 @@ attribute is unset is the built-in step:
   quant on the current stream, captured first (so the pool GEMM is the previous kernel's
   in-stream successor), router and top-8 on the side stream, joined before the dispatch;
 * ``expert_tactics`` (``_d8_tactics``) the expert runner's tactic, named per tuning bucket of the
-  dispatched rows (an agreed fact: ``ep_size x max(all_rank_num_tokens)``).
+  dispatched rows (an agreed fact: ``ep_size x max(all_rank_num_tokens)``);
+* ``finalize_in_workspace`` (``_d8_finalize``) the finalize, stored once as BF16 straight into
+  the one-sided combine's workspace region, the combine then reading it in place
+  (``payload_in_workspace`` set for that combine only).
 
 What the scheduler's path does that the chain reproduces, and from which facts:
 
@@ -79,6 +82,8 @@ class Dep8MoE(MuseSparkOpenMoE):
     _d8_overlap: Optional[torch.cuda.Stream] = None
     #: expert_tactics: ``kernels.expert_tactics.table.ExpertTactics`` (set at load).
     _d8_tactics: Any = None
+    #: finalize_in_workspace: the BF16 finalize op.
+    _d8_finalize: Any = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
     _d8_pdl: bool = False
 
@@ -335,11 +340,53 @@ class Dep8MoE(MuseSparkOpenMoE):
 
     def _d8_finalize_rows(self, triple, ids, scales, output_dtype) -> Tuple[torch.Tensor, bool]:
         """The model's finalize on the dispatched rows, cast to the activation dtype (the
-        scheduler's ``_finalize_before_combine``); the payload is staged, not in the workspace."""
+        scheduler's ``_finalize_before_combine``); the payload is staged, not in the workspace.
+
+        ``finalize_in_workspace``: the BF16 finalize writes the rows once, rounded, into this
+        rank's combine region of the one-sided workspace when the round allows it -- a 16-bit
+        payload, the dispatched rows exactly ``ep_size x`` this round's
+        ``runtime_max_tokens_per_rank``, no low-precision or CFT combine (agreed facts) -- and
+        into a fresh BF16 buffer otherwise. The kernel follows the built-in finalize's choice of
+        band from the dispatched rows (agreed) and the module's own switches."""
         gemm2_output, _expert_weights, index = triple
         rows = scales.shape[0]
-        combined = self.finalize(gemm2_output, index, scales, rows, ids)
-        return combined.to(output_dtype), False
+        op = self._d8_finalize
+        if op is None or output_dtype not in (torch.bfloat16, torch.float16):
+            combined = self.finalize(gemm2_output, index, scales, rows, ids)
+            return combined.to(output_dtype), False
+        from .ops.moe.finalize_bf16 import kernel_for
+
+        comm = self.experts.comm
+        runtime_max = rows // comm.ep_size
+        out, in_workspace = None, False
+        if (
+            runtime_max > 0
+            and rows == comm.ep_size * runtime_max
+            and runtime_max == comm._dispatch_state.get("runtime_max_tokens_per_rank")
+            and not comm.use_low_precision_combine
+            and not comm.use_cft_for_combine(runtime_max)
+        ):
+            out = comm.get_combine_payload_tensor_in_workspace(
+                runtime_max, self.expert_hidden_size, output_dtype
+            ).view(rows, self.expert_hidden_size)
+            in_workspace = True
+        elif output_dtype != torch.bfloat16:
+            out = torch.empty((rows, self.expert_hidden_size), dtype=output_dtype, device=gemm2_output.device)
+        kernel, num_warps = kernel_for(rows, self._large_finalize_sparse, self._large_finalize_4warps)
+        payload = op(
+            gemm2_output,
+            index,
+            scales,
+            self.post_expert_norm_weight,
+            self.post_expert_norm_eps,
+            out,
+            kernel,
+            num_warps,
+            self._d8_pdl,
+        )
+        if in_workspace and payload.data_ptr() != out.data_ptr():
+            raise RuntimeError(f"{TAG} dep8 finalize_in_workspace: the finalize did not write the combine region")
+        return payload, in_workspace
 
 
 #: ``router_pool_overlap``'s band (the built-in prepare overlap's ``_PREPARE_OVERLAP_MAX_TOKENS``):

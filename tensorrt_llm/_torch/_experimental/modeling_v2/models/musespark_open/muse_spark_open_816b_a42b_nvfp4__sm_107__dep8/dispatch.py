@@ -166,6 +166,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "load",
         depends_on=("flat_moe",),
     ),
+    FastPath(
+        "finalize_in_workspace",
+        "the flat MoE chain's finalize stores its FP32 sum once as BF16 (the built-in's tile / "
+        "sparse kernels, the sparse band hoisted at 160..512 dispatched rows) straight into the "
+        "one-sided combine's workspace region, which the combine then reads in place; bitwise "
+        "the built-in finalize + cast + staging copy (ops/moe/finalize_bf16)",
+        "construct",
+        depends_on=("flat_moe",),
+    ),
 )
 
 #: The name of every fast path.

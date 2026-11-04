@@ -72,6 +72,8 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``expert_tactics`` (``kernels/expert_tactics``, load hook), the expert runner's tactic named
   per tuning bucket, the same on every rank (the catalog ``fp4_block_scale_moe_runner`` with
   ``tactic``).
+* ``finalize_in_workspace`` (``ops/moe``), the flat chain's finalize stored once as BF16 into
+  the one-sided combine's workspace, bitwise the built-in finalize, cast and staging copy.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -332,6 +334,7 @@ DEP8_PATHS: frozenset = frozenset(
         "preexpert_quant",
         "router_pool_overlap",
         "expert_tactics",
+        "finalize_in_workspace",
     }
 )
 

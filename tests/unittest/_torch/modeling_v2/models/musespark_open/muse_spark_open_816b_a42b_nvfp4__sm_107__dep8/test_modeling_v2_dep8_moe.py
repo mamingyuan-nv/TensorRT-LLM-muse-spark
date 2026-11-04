@@ -233,3 +233,41 @@ def test_preexpert_quant_runs_on_steps_without_a_zero_token_rank():
             assert m._d8_quant_gain is not None
         else:
             assert seen == [] and not isinstance(inputs[0], Fp4QuantizedTensor)
+
+
+@pytest.mark.parametrize("cft, low_precision, in_workspace", [(False, False, True), (True, False, False), (False, True, False)])
+def test_finalize_in_workspace_writes_the_combine_region_when_the_round_allows(cft, low_precision, in_workspace):
+    """The finalize writes the workspace view the communication hands out (rows = ep x the
+    dispatched max), the combine reads it with payload_in_workspace set for that combine only;
+    a CFT or low-precision combine round stages a fresh BF16 payload instead."""
+    art = [4] * 8
+    m, calls, comm = _stand_in(art)
+    region = torch.zeros(4, E_H, dtype=torch.bfloat16)
+    comm._dispatch_state = {"runtime_max_tokens_per_rank": 4}
+    comm.use_low_precision_combine = low_precision
+    comm.use_cft_for_combine = lambda runtime_max: cft
+    comm.get_combine_payload_tensor_in_workspace = lambda runtime_max, hidden, dtype: region
+    comm.ep_size = 1  # the stand-in dispatch hands back one rank's rows
+    seen = []
+
+    def finalize_op(gemm2, index, scales, gain, eps, out, kernel, warps, pdl):
+        seen.append((out is not None and out.data_ptr() == region.data_ptr(), kernel))
+        result = out if out is not None else torch.empty(scales.shape[0], E_H, dtype=torch.bfloat16)
+        result.fill_(1.0)
+        return result
+
+    m.__dict__.update(
+        _d8_finalize=finalize_op,
+        _d8_pdl=True,
+        _large_finalize_sparse=True,
+        _large_finalize_4warps=False,
+        expert_hidden_size=E_H,
+        post_expert_norm_weight=torch.zeros(E_H),
+        post_expert_norm_eps=1e-6,
+    )
+    m._d8_decline_reason = lambda art, sp: None
+    m.forward(_hidden(4), _md(art))
+    combine = [c for c in comm.calls if c[0] == "combine"][0]
+    assert seen == [(in_workspace, "tile")]
+    assert combine[3] is in_workspace and (combine[1].data_ptr() == region.data_ptr()) == in_workspace
+    assert comm.payload_in_workspace is False
