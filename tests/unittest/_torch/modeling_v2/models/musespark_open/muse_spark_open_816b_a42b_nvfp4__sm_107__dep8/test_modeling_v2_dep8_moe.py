@@ -307,3 +307,38 @@ def test_fast_route_band_follows_the_rows_of_the_call(rows, fast):
         assert seen == [(rows, "bias", 1e-20, True)] and not [c for c in calls if c[0] == "route"]
     else:
         assert seen == [] and [c[0] for c in calls] == ["route"]
+
+
+def test_preexpert_quant_runs_on_steps_without_a_zero_token_rank():
+    """The fused quant's rows reach the leaf's quantize_input as an Fp4QuantizedTensor; a step
+    with a zero-token rank keeps the BF16 norm (padded) and the leaf's quant."""
+    from tensorrt_llm._torch.utils import Fp4QuantizedTensor
+
+    seen = []
+
+    def quant(x, gain, eps, scale, pdl):
+        seen.append((x.shape[0], gain.dtype, eps, float(scale), pdl))
+        return torch.zeros(x.shape[0], 2, dtype=torch.uint8), torch.zeros(x.shape[0], 1, dtype=torch.uint8)
+
+    for art, fused in (([4] * 8, True), ([4, 0, 4, 4, 4, 4, 4, 4], False)):
+        m, calls, comm = _stand_in(art)
+        seen.clear()
+        m.__dict__.update(
+            _d8_quant=quant,
+            _d8_quant_gain=None,
+            _d8_pdl=True,
+            pre_expert_norm=SimpleNamespace(weight=torch.zeros(E_H), variance_epsilon=1e-6),
+        )
+        m.experts.backend.w3_w1_weight = torch.zeros(1, 1, E_H // 2)
+        m.experts.backend.fc31_input_scale = torch.tensor(2.0)
+        inputs = []
+        m.experts.backend.quantize_input = lambda x: inputs.append(x) or (torch.zeros(4, 1), torch.zeros(4, 1))
+        if not fused:
+            m.pre_expert_norm = lambda pooled: pooled + 1.0
+        m.forward(_hidden(4), _md(art))
+        if fused:
+            assert seen == [(4, torch.bfloat16, 1e-6, 2.0, True)]
+            assert isinstance(inputs[0], Fp4QuantizedTensor) and not inputs[0].is_sf_swizzled
+            assert m._d8_quant_gain is not None
+        else:
+            assert seen == [] and not isinstance(inputs[0], Fp4QuantizedTensor)

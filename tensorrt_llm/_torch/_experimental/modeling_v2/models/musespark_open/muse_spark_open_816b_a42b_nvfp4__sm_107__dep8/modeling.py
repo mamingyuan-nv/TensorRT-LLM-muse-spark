@@ -64,6 +64,9 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   router; accuracy-gated).
 * ``fast_route`` (``ops/moe``), the flat chain's top-8 at 1..128 rows in one launch with the
   BF16 routing scales, bitwise the built-in routing and cast.
+* ``preexpert_quant`` (``ops/moe``), the flat chain's pre-expert norm and NVFP4 quant in one
+  kernel (not bitwise the built-in BF16 norm + quant under the MoE communication;
+  accuracy-gated).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -321,6 +324,7 @@ DEP8_PATHS: frozenset = frozenset(
         "flat_moe",
         "router_bf16x3",
         "fast_route",
+        "preexpert_quant",
     }
 )
 

@@ -18,7 +18,10 @@ one plain attribute its installer (``layers``) sets, a construction fact; a step
 attribute is unset is the built-in step:
 
 * ``router_bf16x3`` (``_d8_router_ops``) the router at 3..32 rows and above 128 rows;
-* ``fast_route`` (``_d8_fast_route``) the top-8 at 1..128 rows, with the BF16 routing scales.
+* ``fast_route`` (``_d8_fast_route``) the top-8 at 1..128 rows, with the BF16 routing scales;
+* ``preexpert_quant`` (``_d8_quant``) the pre-expert norm fused with the NVFP4 quantization, on
+  every step without a zero-token rank (the v1 overlay's condition: its quantized rows cannot
+  take the scheduler's zero-row padding, so such a step keeps the BF16 norm and the leaf's quant).
 
 What the scheduler's path does that the chain reproduces, and from which facts:
 
@@ -62,6 +65,11 @@ class Dep8MoE(MuseSparkOpenMoE):
     _d8_router_ops: Optional[Tuple[Any, Any]] = None
     #: fast_route: the 1..128-row top-8 op.
     _d8_fast_route: Any = None
+    #: preexpert_quant: the fused pre-expert RMSNorm + NVFP4 quant op.
+    _d8_quant: Any = None
+    #: preexpert_quant: the gain the op reads, ``bf16(1 + pre_expert_norm.weight)``, derived on
+    #: the first eager call (after the weights load, before any graph capture).
+    _d8_quant_gain: Optional[torch.Tensor] = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
     _d8_pdl: bool = False
 
@@ -218,8 +226,33 @@ class Dep8MoE(MuseSparkOpenMoE):
 
     def _d8_expert_input(self, pooled: torch.Tensor, fused: bool):
         """The pre-expert norm: the built-in's unfused ``pre_expert_norm`` under a MoE
-        communication (its ``prepare_expert_input``); the leaf quantizes it before dispatch."""
-        return self.pre_expert_norm(pooled)
+        communication (its ``prepare_expert_input``); the leaf quantizes it before dispatch.
+        ``preexpert_quant`` (``fused``: no zero-token rank this step, an agreed fact): the norm
+        and the NVFP4 quant in one kernel, handed to the dispatch as the quantized rows."""
+        if self._d8_quant is None or not fused or pooled.shape[0] == 0:
+            return self.pre_expert_norm(pooled)
+        backend = self.experts.backend
+        gain = self._d8_quant_gain
+        if gain is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"{TAG} dep8 preexpert_quant: layer {self.layer_idx}'s first call is inside a "
+                    "CUDA-graph capture; its gain is derived on an eager call first"
+                )
+            if backend.w3_w1_weight.shape[-1] * 2 != pooled.shape[-1]:
+                raise RuntimeError(
+                    f"{TAG} dep8 preexpert_quant: the experts take {backend.w3_w1_weight.shape[-1] * 2} "
+                    f"columns, the pooled rows have {pooled.shape[-1]}"
+                )
+            gain = self._d8_quant_gain = (self.pre_expert_norm.weight.float() + 1).to(pooled.dtype)
+        codes, scales = self._d8_quant(
+            pooled,
+            gain,
+            self.pre_expert_norm.variance_epsilon,
+            backend.fc31_input_scale.reshape(1),
+            self._d8_pdl,
+        )
+        return Fp4QuantizedTensor(codes.view(torch.uint8), scales.view(torch.uint8), is_sf_swizzled=False)
 
     def _d8_routing_hooks(self, ids: torch.Tensor, scales: torch.Tensor):
         """The scheduler's hooks between routing and dispatch, in its order: route capture,

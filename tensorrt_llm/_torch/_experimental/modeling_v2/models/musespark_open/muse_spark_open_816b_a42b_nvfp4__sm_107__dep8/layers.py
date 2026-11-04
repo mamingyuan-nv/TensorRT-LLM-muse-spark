@@ -343,6 +343,54 @@ def install_fast_route(
     return op
 
 
+def install_preexpert_quant(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``preexpert_quant``: the flat chain's pre-expert norm and the leaf's NVFP4 quant run as one
+    kernel (``preexpert_quant``) on every step without a zero-token rank.
+
+    Raises:
+        ValueError: if a layer's norm is not the weight-offset RMSNorm over 4096 the kernel
+            folds, or its experts' input quantization is not the plain NVFP4 one.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+    from tensorrt_llm._torch.moe.fused_moe.moe_op_backend import TRTLLMOpBackend
+
+    from .ops.moe.preexpert_quant import HIDDEN, preexpert_quant
+
+    moes = _flat_moes(model, "preexpert_quant")
+
+    def refusal(moe) -> Optional[str]:
+        norm = moe.pre_expert_norm
+        backend = moe.experts.backend
+        if not getattr(norm, "use_gemma", False) or tuple(norm.weight.shape) != (HIDDEN,):
+            return "the pre-expert norm is not the weight-offset (1 + w) RMSNorm over 4096"
+        if not isinstance(getattr(backend, "op_backend", None), TRTLLMOpBackend):
+            return f"the leaf's op backend is {type(getattr(backend, 'op_backend', None)).__name__}"
+        if getattr(backend, "scaling_vector_size", 16) != 16:
+            return f"NVFP4 block size {backend.scaling_vector_size}"
+        return None
+
+    def install():
+        refusals = [f"layer {index}: {why}" for index, moe in moes if (why := refusal(moe)) is not None]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 preexpert_quant cannot serve " + "; ".join(refusals))
+        pdl = bool(get_env_enable_pdl())
+        for _, moe in moes:
+            moe._d8_quant = preexpert_quant
+            moe._d8_quant_gain = None
+            moe._d8_pdl = pdl
+        return preexpert_quant
+
+    op = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 preexpert_quant installed: the pre-expert norm + NVFP4 quant of the "
+        f"{len(moes)} flat MoE layers runs as one kernel (gain loaded before the PDL wait) on every "
+        "step without a zero-token rank; such a step keeps the BF16 norm and the leaf's quant"
+    )
+    return op
+
+
 def _attention_module():
     from . import attention
 
@@ -362,6 +410,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("flat_moe", install_flat_moe),
     ("router_bf16x3", install_router_bf16x3),
     ("fast_route", install_fast_route),
+    ("preexpert_quant", install_preexpert_quant),
 )
 
 

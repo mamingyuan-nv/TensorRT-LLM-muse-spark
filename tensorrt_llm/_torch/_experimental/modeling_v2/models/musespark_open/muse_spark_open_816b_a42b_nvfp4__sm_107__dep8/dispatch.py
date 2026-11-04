@@ -140,6 +140,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         depends_on=("flat_moe",),
     ),
+    FastPath(
+        "preexpert_quant",
+        "the flat MoE chain's pre-expert RMSNorm fused with the NVFP4 quantization in one CuTe-DSL "
+        "kernel (flashinfer's, the gain loaded before the PDL wait), handed to the dispatch as the "
+        "quantized rows on every step without a zero-token rank; not bitwise the built-in BF16 "
+        "norm + quant under a MoE communication (accuracy-gated; ops/moe/preexpert_quant)",
+        "construct",
+        depends_on=("flat_moe",),
+    ),
 )
 
 #: The name of every fast path.
@@ -645,7 +654,7 @@ DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
 CUTE_DSL = Precondition(
     "the CuTe DSL (cutlass and cuda.bindings import)",
     _cute_dsl,
-    needed_by=("attention_norm_gate", "global_decode_splitkv", "router_bf16x3"),
+    needed_by=("attention_norm_gate", "global_decode_splitkv", "router_bf16x3", "preexpert_quant"),
 )
 
 def _bf16_expert_layers(text_model, model_config) -> List[int]:
@@ -700,6 +709,16 @@ NO_MOE_LOAD_BALANCER = Precondition(
     needed_by=("flat_moe",),
 )
 
+#: The built-in pre-expert norm + NVFP4 quant fusion on (its default): the built-in's own
+#: fusion leg, which ``preexpert_quant`` extends to the layers with a MoE communication; a
+#: deployment that turns it off asks for the unfused numerics and is refused.
+FUSED_PRE_EXPERT_QUANT = Precondition(
+    "the built-in pre-expert norm + NVFP4 quant fusion (MUSESPARK_OPEN_FUSED_PRE_EXPERT_QUANT on, "
+    "its default)",
+    _builtin_switch("_fused_pre_expert_quant_enabled", True),
+    needed_by=("preexpert_quant",),
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
@@ -712,6 +731,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     FP8_KV_CACHE,
     NVFP4_LEAF_ON_EVERY_NVFP4_LAYER,
     NO_MOE_LOAD_BALANCER,
+    FUSED_PRE_EXPERT_QUANT,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

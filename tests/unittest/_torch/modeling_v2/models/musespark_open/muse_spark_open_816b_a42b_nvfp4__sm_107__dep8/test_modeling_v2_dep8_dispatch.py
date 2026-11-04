@@ -94,6 +94,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "flat_moe",
             "router_bf16x3",
             "fast_route",
+            "preexpert_quant",
         }
     )
 
