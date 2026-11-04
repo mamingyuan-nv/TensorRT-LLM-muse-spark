@@ -12,8 +12,9 @@ What it builds. Every rank calls the engine's own ``create_py_executor`` with th
 (``ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8``) is constructed by the loader with the stage's real
 ``TARGET_PATHS``, the checkpoint is loaded, the KV cache is sized and the engine warms up and captures its decode CUDA
 graphs (B = 1..32) and breakable prefill graphs (default buckets), exactly as serving does. The one harness change to
-the engine: ``PyExecutor.start_worker`` is replaced by a no-op before the executor is built, so no executor loop
-thread runs; the harness drives ``model_engine.forward`` itself with hand-built ``ScheduledRequests`` on all 8 ranks.
+the engine: ``PyExecutor.start_worker`` is wrapped so that the final executor's loop is not started (the KV-capacity
+profiling executor, which runs its dummy requests through its loop, starts and stops as in serving); the harness
+drives ``model_engine.forward`` itself with hand-built ``ScheduledRequests`` on all 8 ranks.
 
 What it compares. On the same adopted ``Dep8Core`` instance and the same inputs:
 
@@ -215,10 +216,19 @@ def _main() -> None:
 
     from tensorrt_llm._torch.pyexecutor import py_executor as _pxm
 
-    start_calls = []
+    _orig_start_worker = _pxm.PyExecutor.start_worker
+    start_calls = {"started": 0, "suppressed": 0}
 
-    def _harness_start_worker(self):  # test-only: the harness drives model_engine.forward itself
-        start_calls.append(1)
+    def _harness_start_worker(self):
+        """Test-only. The KV-capacity profiling executor runs its dummy requests through its own loop
+        (``KvCacheCreator.configure_kv_cache_capacity`` sets ``is_warmup``, starts the loop, then shuts the executor
+        down): that one runs as in serving. Only the final executor's loop is not started, so the harness can drive
+        ``model_engine.forward`` itself."""
+        if getattr(self, "is_warmup", False):
+            start_calls["started"] += 1
+            return _orig_start_worker(self)
+        start_calls["suppressed"] += 1
+        return None
 
     _pxm.PyExecutor.start_worker = _harness_start_worker
 
@@ -249,8 +259,11 @@ def _main() -> None:
     tb = time.time()
     ex = create_py_executor(llm_args=llm_args, checkpoint_dir=MODEL, tokenizer=None)
     record["boot_s"] = round(time.time() - tb, 1)
-    record["start_worker_calls"] = len(start_calls)
-    log("executor ready", record["boot_s"], "s; start_worker calls suppressed:", len(start_calls))
+    record["start_worker_calls"] = dict(start_calls)
+    record["final_executor_worker_started"] = bool(getattr(ex, "worker_started", None))
+    log("executor ready", record["boot_s"], "s; start_worker calls:", start_calls,
+        "final executor loop running:", record["final_executor_worker_started"])
+    assert not record["final_executor_worker_started"], "the final executor's loop must not run"
 
     eng = ex.model_engine
     runner = eng._runner
