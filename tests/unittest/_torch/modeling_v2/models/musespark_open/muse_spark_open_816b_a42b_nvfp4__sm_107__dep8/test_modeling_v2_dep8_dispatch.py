@@ -88,8 +88,12 @@ def test_the_one_composition_is_sm107_without_speculation_on_two_trays():
     served = modeling.TARGET_PATHS[107, dispatch.NO_SPECULATION]
     assert served.served == modeling.DEP8_PATHS
     assert served.topology is dispatch.TWO_TRAYS_OF_4
-    assert dispatch.SM107_FUSED_KERNELS in served.preconditions
-    assert dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER in served.preconditions
+    assert set(served.preconditions) == {
+        dispatch.SM107_FUSED_KERNELS,
+        dispatch.FUSED_RESIDUAL,
+        dispatch.UNFUSED_PREATTENTION,
+        dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER,
+    }
 
 
 def test_every_precondition_names_only_fast_paths():
@@ -195,12 +199,21 @@ def _text_model(comm_class=None):
     return SimpleNamespace(layers=[layer() for _ in range(62)])
 
 
+def _served_env(monkeypatch):
+    """The environment the composition's switch preconditions hold in: PDL and the sm107
+    fused kernels on, the fused residual join and the unfused pre-attention prep at their
+    defaults (whatever the calling shell has set)."""
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setenv("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "1")
+    monkeypatch.delenv("MUSESPARK_OPEN_FUSED_RESIDUAL", raising=False)
+    monkeypatch.delenv("MUSESPARK_OPEN_FUSED_PREATTN", raising=False)
+
+
 @pytest.fixture
 def eight_ranks(monkeypatch):
     ranks = _EightRanks()
     monkeypatch.setattr(dispatch.Distributed, "get", staticmethod(lambda mapping: ranks))
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
-    monkeypatch.setenv("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "1")
+    _served_env(monkeypatch)
     return ranks
 
 
@@ -230,6 +243,8 @@ def test_no_composition_is_the_builtin_modules_under_auto_and_an_error_under_req
     [
         ("TRTLLM_ENABLE_PDL", "0", "programmatic dependent launch"),
         ("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "0", "fused kernels on sm107"),
+        ("MUSESPARK_OPEN_FUSED_RESIDUAL", "0", "MUSESPARK_OPEN_FUSED_RESIDUAL on"),
+        ("MUSESPARK_OPEN_FUSED_PREATTN", "1", "MUSESPARK_OPEN_FUSED_PREATTN off"),
     ],
 )
 def test_a_missing_precondition_raises_under_every_mode(
@@ -256,8 +271,7 @@ def test_a_precondition_one_rank_misses_is_raised_on_every_rank_naming_it(monkey
     requirement = dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER.requirement
     ranks = _EightRanks([None, None, None, [requirement], None, None, None, None])
     monkeypatch.setattr(dispatch.Distributed, "get", staticmethod(lambda mapping: ranks))
-    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
-    monkeypatch.setenv("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "1")
+    _served_env(monkeypatch)
     with pytest.raises(ValueError, match=r"on TP ranks \[3\] of 8"):
         dispatch.compose(
             _text_model(), _model_config(), ModelingV2Mode.AUTO, modeling.TARGET_PATHS, _SM107

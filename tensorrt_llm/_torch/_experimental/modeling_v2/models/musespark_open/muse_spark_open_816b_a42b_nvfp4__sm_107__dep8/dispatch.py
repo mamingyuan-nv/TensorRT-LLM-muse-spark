@@ -463,6 +463,23 @@ SM107_FUSED_KERNELS = Precondition(
     _builtin_switch("_sm107_fused_kernels_enabled", True),
 )
 
+#: The built-in fused residual join (its default): every decoder layer's gated residual
+#: join runs as the built-in's one Triton kernel, the rounding every composition of
+#: this target is written and measured against.
+FUSED_RESIDUAL = Precondition(
+    "the built-in fused residual join (MUSESPARK_OPEN_FUSED_RESIDUAL on, its default)",
+    _builtin_switch("_fused_residual_enabled", True),
+)
+
+#: The built-in unfused pre-attention prep (its default). The built-in's opt-in fused
+#: pre-attention (MUSESPARK_OPEN_FUSED_PREATTN) stays off by the built-in's own account
+#: until its open streamed-versus-unstreamed canary failure is traced; a deployment that
+#: sets it is refused, not served, whatever fast paths the composition carries.
+UNFUSED_PREATTENTION = Precondition(
+    "the built-in unfused pre-attention prep (MUSESPARK_OPEN_FUSED_PREATTN off, its default)",
+    _builtin_switch("_fused_preattention_enabled", False),
+)
+
 #: The one-sided NVLink MoE communication on every MoE layer: the communication factory's
 #: choice under attention DP with moe_tp 1 when TRTLLM_FORCE_COMM_METHOD does not name
 #: another. Every dispatch and combine of this target goes through those objects.

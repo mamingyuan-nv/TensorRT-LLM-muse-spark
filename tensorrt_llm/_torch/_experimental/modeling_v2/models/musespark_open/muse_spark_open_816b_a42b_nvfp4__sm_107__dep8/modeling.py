@@ -303,6 +303,8 @@ TARGET_PATHS = {
         topology=_dispatch.TWO_TRAYS_OF_4,
         preconditions=(
             _dispatch.SM107_FUSED_KERNELS,
+            _dispatch.FUSED_RESIDUAL,
+            _dispatch.UNFUSED_PREATTENTION,
             _dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER,
         ),
     ),
