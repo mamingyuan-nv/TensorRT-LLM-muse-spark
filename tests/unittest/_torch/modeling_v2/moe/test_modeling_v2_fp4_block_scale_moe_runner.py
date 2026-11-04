@@ -2313,6 +2313,9 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     """
     certifying(moe)
     spec = cell.spec
+    if spec.get("geometry") == "muse_dep8":
+        _certify_muse_dep8(cell)
+        return
     args, ref = _GEOMETRIES[(spec["num_experts"], spec["hidden"], spec["intermediate"])]()
     off, n = spec["local_expert_offset"], spec["local_num_experts"]
     num_experts, hidden, top_k = spec["num_experts"], spec["hidden"], spec["top_k"]
@@ -2358,3 +2361,71 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     )[0]
     assert y.shape == (spec["tokens"], hidden), y.shape
     _compare(y, entry_ref.to(torch.bfloat16))
+
+
+# Muse Spark Open's dep8 window: 32 local experts of H 4096 / I 4096, built once. The kernel
+# reads only the window, so the window is the whole built stack wherever it sits.
+_MUSE_WINDOW = None
+
+
+def _muse_window():
+    global _MUSE_WINDOW
+    if _MUSE_WINDOW is None:
+        _MUSE_WINDOW = _build(32, 4096, 4096, seed=4096)
+    return _MUSE_WINDOW
+
+
+def _certify_muse_dep8(cell) -> None:
+    """One sm_107 Muse dep8 cell: the dispatched rows of eight ranks routed over all 256
+    experts, this rank's 32-expert window at the cell's offset, ``do_finalize=False`` with the
+    cell's tactic (named, or None for the autotuner) and the dep8 call's ``use_dp`` and bucket
+    hint. The unfinalized triple is combined here -- each local slot's ``gemm2`` row weighted by
+    its routing weight, non-local slots (index -1) contributing nothing -- and gated against the
+    entry's reference with ``_compare``. The named tactic is also checked against the runner's
+    own list for the shape (``is_valid``, armed by ``certifying``)."""
+    spec = cell.spec
+    args, ref = _muse_window()
+    off, n, tokens = spec["local_expert_offset"], spec["local_num_experts"], spec["tokens"]
+    gen = torch.Generator(device=DEV).manual_seed(zlib.crc32(cell.why.encode()) % 2**31)
+    g1 = 137.0
+    data, sf, x = _rand_activation(tokens, spec["hidden"], g1, gen)
+    # Vectorized routing: 8 distinct global experts per row, uniform weights.
+    ids = (
+        torch.rand(tokens, spec["num_experts"], device=DEV, generator=gen)
+        .argsort(dim=1)[:, : spec["top_k"]]
+        .to(torch.int32)
+        .contiguous()
+    )
+    wts = torch.rand(tokens, spec["top_k"], device=DEV, generator=gen).to(torch.bfloat16)
+    local_ids = torch.where((ids >= off) & (ids < off + n), ids - off, torch.full_like(ids, -1))
+    g2 = _calibrate_g2(x, local_ids, ref)
+    s1, sg, s2 = _scalars(n, g1, g2)
+
+    entry_ref = moe.reference(
+        x, ids, wts, ref["up"], ref["gate"], ref["down"], g2, local_expert_offset=off, local_num_experts=n
+    )
+    triple = _call(
+        data,
+        sf,
+        args,
+        spec["num_experts"],
+        spec["top_k"],
+        local_expert_offset=off,
+        local_num_experts=n,
+        topk_ids=ids,
+        topk_weights=wts,
+        do_finalize=False,
+        use_dp=spec["use_dp"],
+        tune_max_num_tokens=spec["tune_max_num_tokens"],
+        tactic=spec["tactic"],
+        output1_scale_scalar=s1,
+        output1_scale_gate_scalar=sg,
+        output2_scale_scalar=s2,
+    )
+    gemm2, _expert_weights, index = triple
+    index = index.reshape(tokens, spec["top_k"]).long()
+    local = (index >= 0) & (index < gemm2.shape[0])
+    rows = gemm2[index.clamp(min=0)][..., : spec["hidden"]].float()
+    out = (rows * (wts.float() * local)[..., None]).sum(dim=1)
+    assert torch.isfinite(out).all()
+    _compare(out.to(torch.bfloat16), entry_ref.to(torch.bfloat16))

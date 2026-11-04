@@ -6,7 +6,7 @@ FC2 GEMM + routing-weighted combine, in one trtllm-gen call."""
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 
@@ -92,6 +92,53 @@ def dequantize_nvfp4(codes: torch.Tensor, block_scales: torch.Tensor) -> torch.T
     return table[codes.long()] * block_scales.float().repeat_interleave(SF_VEC_SIZE, dim=1)
 
 
+# Muse Spark Open's routed geometry under the dep8 target (attention DP + EP8 on sm_107):
+# hidden 4096, intermediate 4096, 256 experts, top-8, this rank's 32 experts at offset
+# 32 * rank, called with the dispatched rows (8 x the step's largest per-rank token count)
+# and ``do_finalize=False`` (the model normalizes each expert row before the combine).
+_MUSE_DEP8 = dict(
+    hidden=4096,
+    intermediate=4096,
+    num_experts=256,
+    top_k=8,
+    local_num_experts=32,
+    do_finalize=False,
+    use_dp=True,
+    tune_max_num_tokens=8192,
+    geometry="muse_dep8",
+)
+# (tuning bucket, dispatched rows = 8 x bucket, the tactic the dep8 target names for it).
+_MUSE_DEP8_BUCKETS = (
+    (1, 8, (8, 284)),
+    (32, 256, (32, 236)),
+    (256, 2048, (128, 20)),
+    (1024, 8192, (128, 11)),
+    (4096, 32768, (256, 7)),
+    (8192, 65536, (256, 5)),
+)
+
+
+def _muse_dep8_cells() -> Tuple[Cell, ...]:
+    """The sm_107 cells: every tuning bucket's named tactic at both window ends, and one
+    autotuned (tactic None) call."""
+    cells = tuple(
+        Cell(
+            why=f"muse dep8 sm107: {tokens} dispatched rows (tuning bucket {bucket}), window at "
+            f"{offset}, unfinalized, named tactic {list(tactic)}",
+            spec=dict(tokens=tokens, local_expert_offset=offset, tactic=tactic, **_MUSE_DEP8),
+        )
+        for bucket, tokens, tactic in _MUSE_DEP8_BUCKETS
+        for offset in (0, 224)
+    )
+    return cells + (
+        Cell(
+            why="muse dep8 sm107: 256 dispatched rows, window at 0, unfinalized, tactic left to "
+            "the autotuner (tactic=None is the call the entry made before the argument existed)",
+            spec=dict(tokens=256, local_expert_offset=0, tactic=None, **_MUSE_DEP8),
+        ),
+    )
+
+
 class Fp4BlockScaleMoeRunner(OpWrapper):
     """One NVFP4-weight MoE layer over NVFP4 (e2m1 + e4m3 block-scale)
     activations, entered pre-routed.
@@ -109,7 +156,7 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     unwritten scale buffer, and the expanded-index -> permuted-row map.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # DeepSeek-R1-0528's routed geometry. The dep4 target gathers four ranks'
     # tokens before the expert call and issues one call per 64-wide window, so
@@ -165,7 +212,7 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
             "of the certified column",
             spec=dict(tokens=8192, **_QWEN4_EXP),
         ),
-    )
+    ) + _muse_dep8_cells()
 
     note = """
     Certified pre-routed only: `routing_logits` is `None` at every cell, so the
@@ -181,6 +228,16 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
     bitwise identical to 1 there. It picks its permutation kernel by row count
     instead: a static-block kernel up to 4 rows, a dynamic-block one up to 16
     rows only at <= 256 experts, a single-cluster one up to 8192 rows.
+
+    `tactic` names the kernel configuration instead of asking the autotuner:
+    `None` is the autotuned custom op, unchanged; a `[tile, config]` pair calls the
+    same C++ runner (`FP4BlockScaleMoERunner.run_moe`) with exactly that pair, which
+    is what the custom op does when the autotuner's cache holds it. A pair must be one
+    of the runner's valid configurations for the call's shape (`is_valid`). The
+    sm_107 cells are the Muse dep8 geometry over the dispatched-row column 8..65,536
+    (8 x the tuning bucket under attention DP), unfinalized, with the tactics that
+    target names; the 65,536-row cell is above the 8192 of a stock single-rank call
+    because the dispatched rows of eight ranks arrive in one call.
 
     `act_type` 0 (SwiGlu) only. `gemm1_bias`, `gemm1_alpha`, `gemm1_beta`,
     `gemm1_clamp_limit` and `gemm2_bias` are `None`. `hidden_states_scale` is
@@ -238,7 +295,55 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        tactic: Optional[Sequence[int]] = None,
     ) -> list[torch.Tensor]:
+        if tactic is not None:
+            from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+            runner = FP4BlockScaleMoERunner(
+                num_experts,
+                top_k,
+                n_group,
+                topk_group,
+                intermediate_size,
+                local_expert_offset,
+                local_num_experts,
+                routed_scaling_factor,
+                routing_method_type,
+                do_finalize,
+                act_type,
+                tune_max_num_tokens=tune_max_num_tokens,
+                use_dp=use_dp,
+            )
+            result = runner(
+                [
+                    routing_logits,
+                    routing_bias,
+                    hidden_states,
+                    hidden_states_scale,
+                    gemm1_weights,
+                    gemm1_weights_scale,
+                    gemm1_bias,
+                    gemm1_alpha,
+                    gemm1_beta,
+                    gemm1_clamp_limit,
+                    gemm2_weights,
+                    gemm2_weights_scale,
+                    gemm2_bias,
+                    output1_scale_scalar,
+                    output1_scale_gate_scalar,
+                    output2_scale_scalar,
+                    topk_weights,
+                    topk_ids,
+                ],
+                tactic=list(tactic),
+                output=output,
+            )
+            # The custom op's return convention: a caller-supplied output of a finalized
+            # call is returned through `output`, not aliased in the result.
+            if output is not None and do_finalize:
+                return [torch.empty(0, device=output.device, dtype=output.dtype)]
+            return result
         return torch.ops.trtllm.fp4_block_scale_moe_runner(
             routing_logits,
             routing_bias,
@@ -360,8 +465,9 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
         output: Optional[torch.Tensor] = None,
         tune_max_num_tokens: int = 8192,
         use_dp: bool = False,
+        tactic: Optional[Sequence[int]] = None,
     ) -> None:
-        """The two ways this op takes an input and answers it wrongly.
+        """The ways this op takes an input and answers it wrongly.
 
         Everything else a caller can get wrong here the op rejects loudly: a
         mismatched `intermediate_size`, a `top_k` outside `(0, num_experts)`, a
@@ -408,6 +514,34 @@ class Fp4BlockScaleMoeRunner(OpWrapper):
             "hidden size (gemm1_weights.shape[-1] * 2) must be a multiple of 256; "
             "the prepared block-scale layout is silently misread otherwise"
         )
+
+        # A named tactic must be one the runner lists for the call's shape; nothing on the
+        # way to the kernel is known to refuse another one.
+        if tactic is not None:
+            from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+            runner = FP4BlockScaleMoERunner(
+                num_experts,
+                top_k,
+                n_group,
+                topk_group,
+                intermediate_size,
+                local_expert_offset,
+                local_num_experts,
+                routed_scaling_factor,
+                routing_method_type,
+                do_finalize,
+                act_type,
+                tune_max_num_tokens=tune_max_num_tokens,
+                use_dp=use_dp,
+            )
+            valid = runner.get_valid_tactics(
+                [None, None, hidden_states, hidden_states_scale] + [None] * 14, None
+            )
+            assert list(tactic) in [list(t) for t in valid], (
+                f"tactic {list(tactic)} is not a valid configuration of the runner for "
+                f"{hidden_states.shape[0]} rows"
+            )
 
 
 fp4_block_scale_moe_runner = Fp4BlockScaleMoeRunner()
