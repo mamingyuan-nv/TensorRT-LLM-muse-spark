@@ -85,11 +85,12 @@ def test_a_zero_token_rank_pads_every_rank_to_the_maximum_and_trims_back():
     assert out.shape[0] == 3
 
 
-def test_the_empty_rank_dispatches_max_zero_rows():
+def test_the_empty_rank_dispatches_max_zero_rows_without_a_norm_launch():
     art = [3, 0, 5, 1, 1, 1, 1, 1]
     m, calls, comm = _stand_in(art, rank=1)
     out = m.forward(_hidden(0), _md(art))
     assert next(c for c in calls if c[0] == "quantize")[1] == 5
+    assert not [c for c in calls if c[0] == "norm"], "the empty rank launched the norm"
     assert out.shape[0] == 0
 
 

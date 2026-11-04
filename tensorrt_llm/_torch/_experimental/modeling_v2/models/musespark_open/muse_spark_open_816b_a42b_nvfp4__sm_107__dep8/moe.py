@@ -266,8 +266,16 @@ class Dep8MoE(MuseSparkOpenMoE):
         """The pre-expert norm: the built-in's unfused ``pre_expert_norm`` under a MoE
         communication (its ``prepare_expert_input``); the leaf quantizes it before dispatch.
         ``preexpert_quant`` (``fused``: no zero-token rank this step, an agreed fact): the norm
-        and the NVFP4 quant in one kernel, handed to the dispatch as the quantized rows."""
-        if self._d8_quant is None or not fused or pooled.shape[0] == 0:
+        and the NVFP4 quant in one kernel, handed to the dispatch as the quantized rows.
+
+        A rank with no rows this step (the zero-token fix pads it after this call) gets its no
+        rows back without a kernel launch: the built-in launches flashinfer's CuTe-DSL norm with an
+        empty grid there, which fails (``CUDA_LAUNCH_INVALID_CONFIG``) -- in serving no rank reaches
+        the MoE empty while another has rows, because attention DP pads empty ranks with a dummy
+        request."""
+        if pooled.shape[0] == 0:
+            return pooled
+        if self._d8_quant is None or not fused:
             return self.pre_expert_norm(pooled)
         backend = self.experts.backend
         gain = self._d8_quant_gain
