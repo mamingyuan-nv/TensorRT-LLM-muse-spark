@@ -1,0 +1,8 @@
+# Paths, relative to tensorrt_llm/_torch/_experimental/modeling_v2, that this tree may change against the image's package
+# (fnmatch globs; '*' also matches '/'). tools/tree_check.sh refuses an export whose `diff -rq` against the image's package
+# lists any other path, or lists a path the tree's commits did not change. A stage that changes another package path adds
+# it here in the same commit (DESIGN.md 5.1: routing.py, README.md, the dep8 directory, the catalog changes of 3.4 and the
+# TEP import lines of the preattn_prep promotion).
+README.md
+models/musespark_open/routing.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/*
