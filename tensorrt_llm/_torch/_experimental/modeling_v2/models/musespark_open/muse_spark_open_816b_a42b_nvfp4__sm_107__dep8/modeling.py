@@ -74,6 +74,10 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   ``tactic``).
 * ``finalize_in_workspace`` (``ops/moe``), the flat chain's finalize stored once as BF16 into
   the one-sided combine's workspace, bitwise the built-in finalize, cast and staging copy.
+* ``static_expert_placement`` (``weights``, load hook), the experts of every MoE layer relabelled
+  at load so that each EP rank holds the experts of the shipped placement
+  (``placement/ep8_pooled_nogen.json``; not bitwise: the combine's per-rank BF16 partial sums
+  regroup; accuracy-gated).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -335,6 +339,7 @@ DEP8_PATHS: frozenset = frozenset(
         "router_pool_overlap",
         "expert_tactics",
         "finalize_in_workspace",
+        "static_expert_placement",
     }
 )
 
@@ -420,7 +425,7 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
         Collective when the plan has a load-hook fast path; every rank reaches it before
         any CUDA graph is captured. Under a plan without one this is the built-in load.
         """
-        result = _weights.load(self, weights, weight_mapper)
+        result = _weights.load(self, weights, weight_mapper, self._plan)
         _weights.install_loaded_features(self, self._plan)
         return result
 

@@ -175,6 +175,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         depends_on=("flat_moe",),
     ),
+    FastPath(
+        "static_expert_placement",
+        "every MoE layer's experts relabelled at load by the shipped placement (new expert id j "
+        "is checkpoint expert new_to_old[j]: router rows, expert bias, this rank's expert tensors "
+        "and every per-expert scale), so that each EP rank holds the experts the placement assigns "
+        "it; the target's own text loader (weights.load_text_placed), not bitwise (the combine's "
+        "per-rank partial sums regroup; accuracy-gated)",
+        "load",
+    ),
 )
 
 #: The name of every fast path.
@@ -732,7 +741,7 @@ NVFP4_LEAF_ON_EVERY_NVFP4_LAYER = Precondition(
 NO_MOE_LOAD_BALANCER = Precondition(
     "no MoE load balancer (moe_config.load_balancer unset)",
     _no_moe_load_balancer,
-    needed_by=("flat_moe",),
+    needed_by=("flat_moe", "static_expert_placement"),
 )
 
 #: The built-in pre-expert norm + NVFP4 quant fusion on (its default): the built-in's own
