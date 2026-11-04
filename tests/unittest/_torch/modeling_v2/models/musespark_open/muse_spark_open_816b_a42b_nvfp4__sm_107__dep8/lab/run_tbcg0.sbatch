@@ -31,7 +31,9 @@ H=$LAB/tests/unittest/_torch/modeling_v2/models/musespark_open/muse_spark_open_8
 SITE=/usr/local/lib/python3.12/dist-packages; PKG=tensorrt_llm/_torch/_experimental/modeling_v2
 PX=tensorrt_llm/_torch/pyexecutor
 cp $SEEDJ $OUT/cache/final-autotuner.json
-HEAD=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -1); HEADIP=$(getent hosts $HEAD | awk '{print $1; exit}')
+# IPv4: `getent hosts` answers the compute nodes' IPv6 link-local address first (958950 / 959209 ran with fe80::...)
+HEAD=$(scontrol show hostnames $SLURM_JOB_NODELIST | head -1); HEADIP=$(getent ahostsv4 $HEAD | awk '{print $1; exit}')
+[ -n "$HEADIP" ] || { echo "no IPv4 address for $HEAD"; exit 2; }
 { printf 'job %s nodes %s\nlab commit %s (%s)\nstage %s export %s (%s)\nrecipe %s\nmodel %s\nseed %s\n' \
     "$SLURM_JOB_ID" "$SLURM_JOB_NODELIST" "$LABSHA" "$LAB" "$STAGE" "$V2T" "$(cat $V2T/TREE_COMMIT)" "$RECIPE" "$MODEL" \
     "$SEEDJ"; md5sum $RECIPE $SEEDJ; } | tee $OUT/meta.txt
