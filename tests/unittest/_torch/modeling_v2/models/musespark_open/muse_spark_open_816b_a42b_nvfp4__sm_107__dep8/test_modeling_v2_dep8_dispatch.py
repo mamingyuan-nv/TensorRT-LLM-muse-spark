@@ -1,0 +1,278 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The dep8 target's composition machinery, driven with synthetic configs and a stand-in model.
+
+What is proven here, without a GPU or a checkpoint:
+
+* every fast path has exactly one installer, under the hook it names, and every
+  composition and plan is closed under ``depends_on`` (the registries the shell walks);
+* ``composition`` serves exactly the structural deployment it names -- sm107, the DEP8
+  layout on two nodes of four, an NVFP4 checkpoint, no speculation -- and nothing else;
+* ``require`` raises before construction without a composition, ``auto`` runs the
+  built-in modules through the target (``NO_PATHS``);
+* a missing precondition raises under every mode, agreed over the eight ranks, and the
+  message names the ranks that miss it.
+
+The eight ranks are a stand-in ``Distributed`` whose all-gather hands back what each
+rank would contribute, so the agreement logic runs exactly as it does on eight ranks.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm._torch._experimental.modeling_v2._router_index import ModelingV2Mode
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+    dispatch,
+    layers,
+    modeling,
+    runtime,
+    weights,
+)
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+pytestmark = pytest.mark.cpu_only
+
+_SM107 = (10, 7)
+_SM103 = (10, 3)
+_DEP8 = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1, enable_attention_dp=True)
+_INSTALLERS = {
+    "construct": layers.CONSTRUCT_INSTALLERS,
+    "load": weights.LOAD_INSTALLERS,
+    "executor": runtime.EXECUTOR_INSTALLERS,
+}
+
+
+def _model_config(spec_config=None, quant_algo=QuantAlgo.NVFP4, gpus_per_node=4, **layout):
+    mapping = Mapping(gpus_per_node=gpus_per_node, **(layout or _DEP8))
+    return SimpleNamespace(
+        mapping=mapping,
+        spec_config=spec_config,
+        quant_config=SimpleNamespace(quant_algo=quant_algo),
+    )
+
+
+# --------------------------------------------------------------------------
+# Registries: fast paths, installers, compositions
+# --------------------------------------------------------------------------
+
+
+def test_every_fast_path_has_exactly_one_installer_under_its_hook():
+    for hook, installers in _INSTALLERS.items():
+        names = [name for name, _ in installers]
+        assert len(names) == len(set(names)), f"{hook}: an installer is listed twice"
+        for name in names:
+            assert name in dispatch.FAST_PATH_NAMES, f"{hook} installer {name!r} is not a fast path"
+            assert dispatch._BY_NAME[name].hook == hook, f"{name} is installed under {hook}"
+    for path in dispatch.FAST_PATHS:
+        assert path.name in {name for name, _ in _INSTALLERS[path.hook]}, (
+            f"fast path {path.name!r} has no {path.hook} installer"
+        )
+
+
+def test_every_served_path_is_a_fast_path_and_every_composition_is_closed():
+    assert modeling.DEP8_PATHS <= dispatch.FAST_PATH_NAMES
+    for key, served in modeling.TARGET_PATHS.items():
+        assert dispatch.closure(served.served) == served.served, key
+        for name in served.served:
+            assert not dispatch.uninstallable(
+                {name}, dispatch._BY_NAME[name].hook, _INSTALLERS[dispatch._BY_NAME[name].hook]
+            )
+
+
+def test_the_one_composition_is_sm107_without_speculation_on_two_trays():
+    assert set(modeling.TARGET_PATHS) == {(107, dispatch.NO_SPECULATION)}
+    served = modeling.TARGET_PATHS[107, dispatch.NO_SPECULATION]
+    assert served.served == modeling.DEP8_PATHS
+    assert served.topology is dispatch.TWO_TRAYS_OF_4
+    assert dispatch.SM107_FUSED_KERNELS in served.preconditions
+    assert dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER in served.preconditions
+
+
+def test_every_precondition_names_only_fast_paths():
+    for precondition in dispatch.PRECONDITIONS:
+        assert set(precondition.needed_by) <= dispatch.FAST_PATH_NAMES, precondition.requirement
+
+
+def test_compositions_and_plans_refuse_names_that_are_not_fast_paths():
+    with pytest.raises(ValueError, match="not fast paths"):
+        dispatch.TargetPaths(served=frozenset({"no_such_path"}), topology=dispatch.TWO_TRAYS_OF_4)
+    with pytest.raises(ValueError, match="not fast paths"):
+        dispatch.Plan(frozenset({"no_such_path"}))
+    with pytest.raises(KeyError):
+        dispatch.NO_PATHS.enabled("no_such_path")
+    with pytest.raises(ValueError, match="hook"):
+        dispatch.FastPath("x", "a path with no hook", "nowhere")
+
+
+def test_the_installers_refuse_a_plan_path_they_cannot_install(monkeypatch):
+    """A plan path without an installer raises instead of silently running the built-in."""
+    path = dispatch.FastPath("probe_path", "a construct path with no installer", "construct")
+    monkeypatch.setattr(dispatch, "FAST_PATHS", (path,))
+    monkeypatch.setattr(dispatch, "FAST_PATH_NAMES", frozenset({"probe_path"}))
+    monkeypatch.setattr(dispatch, "_BY_NAME", {"probe_path": path})
+    plan = dispatch.Plan(frozenset({"probe_path"}))
+    assert dispatch.uninstallable(plan.paths, "construct", layers.CONSTRUCT_INSTALLERS) == [
+        "probe_path"
+    ]
+    assert dispatch.uninstallable(plan.paths, "load", weights.LOAD_INSTALLERS) == []
+
+
+# --------------------------------------------------------------------------
+# composition / require_served
+# --------------------------------------------------------------------------
+
+
+def test_the_served_deployment_has_its_composition():
+    served = dispatch.composition(_model_config(), modeling.TARGET_PATHS, _SM107)
+    assert served is modeling.TARGET_PATHS[107, "none"]
+
+
+_SPEC = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="DFLASH"), max_draft_len=7)
+
+
+@pytest.mark.parametrize(
+    "config, capability",
+    [
+        (_model_config(), _SM103),
+        (_model_config(), None),
+        (_model_config(spec_config=_SPEC), _SM107),
+        (_model_config(quant_algo=None), _SM107),
+        (_model_config(gpus_per_node=8), _SM107),
+        (
+            _model_config(
+                world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1, enable_attention_dp=True
+            ),
+            _SM107,
+        ),
+        (_model_config(**dict(_DEP8, enable_attention_dp=False)), _SM107),
+    ],
+    ids=["sm103", "no-device", "dflash7", "bf16-checkpoint", "one-node-of-8", "dep4", "tep8"],
+)
+def test_every_other_deployment_has_no_composition(config, capability):
+    assert dispatch.composition(config, modeling.TARGET_PATHS, capability) is None
+    dispatch.require_served(config, ModelingV2Mode.AUTO, modeling.TARGET_PATHS, capability)
+    with pytest.raises(ValueError, match="has no composition"):
+        dispatch.require_served(config, ModelingV2Mode.REQUIRE, modeling.TARGET_PATHS, capability)
+
+
+def test_the_speculation_key():
+    assert dispatch.speculation_of(None) == "none"
+    assert dispatch.speculation_of(_SPEC) == "dflash7"
+
+
+# --------------------------------------------------------------------------
+# compose: preconditions agreed over eight ranks
+# --------------------------------------------------------------------------
+
+
+class _EightRanks:
+    """A stand-in ``Distributed``: rank r contributes ``contributions[r]`` (None: this rank's)."""
+
+    def __init__(self, contributions=None):
+        self.contributions = contributions
+
+    def tp_allgather(self, obj, small_payload=False):
+        assert small_payload
+        if self.contributions is None:
+            return [obj] * 8
+        return [obj if c is None else c for c in self.contributions]
+
+
+def _text_model(comm_class=None):
+    """A stand-in text model: 62 layers whose MoE carries ``comm_class`` (NVLinkOneSided default)."""
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+
+    comm_class = comm_class or NVLinkOneSided
+
+    def layer():
+        experts = SimpleNamespace(comm=object.__new__(comm_class))
+        return SimpleNamespace(feed_forward=SimpleNamespace(experts=experts))
+
+    return SimpleNamespace(layers=[layer() for _ in range(62)])
+
+
+@pytest.fixture
+def eight_ranks(monkeypatch):
+    ranks = _EightRanks()
+    monkeypatch.setattr(dispatch.Distributed, "get", staticmethod(lambda mapping: ranks))
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setenv("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "1")
+    return ranks
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_the_served_composition_composes_its_paths(eight_ranks, mode):
+    plan = dispatch.compose(
+        _text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107, 32
+    )
+    assert plan.paths == modeling.DEP8_PATHS
+
+
+def test_no_composition_is_the_builtin_modules_under_auto_and_an_error_under_require(eight_ranks):
+    config = _model_config(spec_config=_SPEC)
+    plan = dispatch.compose(
+        _text_model(), config, ModelingV2Mode.AUTO, modeling.TARGET_PATHS, _SM107
+    )
+    assert plan is dispatch.NO_PATHS
+    with pytest.raises(ValueError, match="has no composition"):
+        dispatch.compose(
+            _text_model(), config, ModelingV2Mode.REQUIRE, modeling.TARGET_PATHS, _SM107
+        )
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+@pytest.mark.parametrize(
+    "env, value, missing",
+    [
+        ("TRTLLM_ENABLE_PDL", "0", "programmatic dependent launch"),
+        ("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "0", "fused kernels on sm107"),
+    ],
+)
+def test_a_missing_precondition_raises_under_every_mode(
+    eight_ranks, monkeypatch, mode, env, value, missing
+):
+    monkeypatch.setenv(env, value)
+    with pytest.raises(ValueError, match=missing):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_a_layer_off_nvlink_one_sided_raises_under_every_mode(eight_ranks, mode):
+    class OtherComm:
+        pass
+
+    model = _text_model()
+    model.layers[61].feed_forward.experts.comm = OtherComm()
+    with pytest.raises(ValueError, match="NVLinkOneSided"):
+        dispatch.compose(model, _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_a_precondition_one_rank_misses_is_raised_on_every_rank_naming_it(monkeypatch):
+    """Rank 3's model lacks NVLinkOneSided; every rank (here: rank 0) raises, naming rank 3."""
+    requirement = dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER.requirement
+    ranks = _EightRanks([None, None, None, [requirement], None, None, None, None])
+    monkeypatch.setattr(dispatch.Distributed, "get", staticmethod(lambda mapping: ranks))
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setenv("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "1")
+    with pytest.raises(ValueError, match=r"on TP ranks \[3\] of 8"):
+        dispatch.compose(
+            _text_model(), _model_config(), ModelingV2Mode.AUTO, modeling.TARGET_PATHS, _SM107
+        )
+
+
+def test_agreed_refusal_and_install(monkeypatch):
+    mapping = _model_config().mapping
+    ranks = _EightRanks()
+    monkeypatch.setattr(dispatch.Distributed, "get", staticmethod(lambda mapping: ranks))
+    assert dispatch.agreed_refusal(mapping, None) is None
+    assert dispatch.agreed_refusal(mapping, "why") == "why"
+    ranks.contributions = [None, "why", None, None, None, None, None, None]
+    assert dispatch.agreed_refusal(mapping, None) == "why (on TP ranks [1] of 8)"
+    with pytest.raises(ValueError, match=r"why \(on TP ranks \[1\] of 8\)"):
+        dispatch.agreed_install(mapping, lambda: "installed")
+    ranks.contributions = None
+    assert dispatch.agreed_install(mapping, lambda: "installed") == "installed"
