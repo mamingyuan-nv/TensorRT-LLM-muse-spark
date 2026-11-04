@@ -25,6 +25,7 @@ import pytest
 
 from tensorrt_llm._torch._experimental.modeling_v2._router_index import ModelingV2Mode
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+    attention,
     dispatch,
     layers,
     modeling,
@@ -46,12 +47,15 @@ _INSTALLERS = {
 }
 
 
-def _model_config(spec_config=None, quant_algo=QuantAlgo.NVFP4, gpus_per_node=4, **layout):
+def _model_config(
+    spec_config=None, quant_algo=QuantAlgo.NVFP4, gpus_per_node=4, attn_backend="TRTLLM", **layout
+):
     mapping = Mapping(gpus_per_node=gpus_per_node, **(layout or _DEP8))
     return SimpleNamespace(
         mapping=mapping,
         spec_config=spec_config,
-        quant_config=SimpleNamespace(quant_algo=quant_algo),
+        quant_config=SimpleNamespace(quant_algo=quant_algo, kv_cache_quant_algo="FP8"),
+        attn_backend=attn_backend,
     )
 
 
@@ -207,6 +211,14 @@ def _served_env(monkeypatch):
     monkeypatch.setenv("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "1")
     monkeypatch.delenv("MUSESPARK_OPEN_FUSED_RESIDUAL", raising=False)
     monkeypatch.delenv("MUSESPARK_OPEN_FUSED_PREATTN", raising=False)
+    _device_preconditions_hold(monkeypatch)
+
+
+def _device_preconditions_hold(monkeypatch):
+    """The preconditions read off the device's libraries, made to hold on a CPU stand-in:
+    the built-in prep runs flashinfer's CuTe-DSL norm (``attention.builtin_prep_kernel_mismatch``,
+    which asks the GPU). Their own refusals are tested by setting them back."""
+    monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
 
 
 @pytest.fixture
@@ -253,6 +265,35 @@ def test_a_missing_precondition_raises_under_every_mode(
     monkeypatch.setenv(env, value)
     with pytest.raises(ValueError, match=missing):
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_another_attention_backend_raises_under_every_mode(eight_ranks, mode):
+    with pytest.raises(ValueError, match="TRTLLM attention backend"):
+        dispatch.compose(
+            _text_model(),
+            _model_config(attn_backend="FLASHINFER"),
+            mode,
+            modeling.TARGET_PATHS,
+            _SM107,
+        )
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_a_builtin_prep_off_the_reproduced_kernels_raises_under_every_mode(
+    eight_ranks, monkeypatch, mode
+):
+    monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: "the CUDA-JIT norm")
+    with pytest.raises(ValueError, match="CuTe-DSL RMSNorm"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_the_low_latency_qkv_layout_raises_under_every_mode(eight_ranks, mode):
+    text_model = _text_model()
+    text_model.layers[7].self_attn = SimpleNamespace(_qkv_weight_layout=True)
+    with pytest.raises(ValueError, match="QKV weight layout"):
+        dispatch.compose(text_model, _model_config(), mode, modeling.TARGET_PATHS, _SM107)
 
 
 @pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])

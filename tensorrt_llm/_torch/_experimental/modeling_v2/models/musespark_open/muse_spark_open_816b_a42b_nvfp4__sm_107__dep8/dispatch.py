@@ -89,6 +89,14 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "per rank: the engine's RuntimeHooks.context_admission (runtime.AdpContextAdmission)",
         "executor",
     ),
+    FastPath(
+        "preattn_prep",
+        "the pre-attention prep (Q/gate split, weightless Q/K RMSNorms, query pre-scale, GPT-J "
+        "RoPE on the sliding-window layers, fused-QKV concat) in one launch per layer, bitwise "
+        "the built-in unfused prep at every row count: the catalog preattn_prep "
+        "(attention.Dep8Attention.preprocess_qkv)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
@@ -526,11 +534,59 @@ CONTEXT_ADMISSION_HOOK = Precondition(
     needed_by=("adp_context_admission",),
 )
 
+def _trtllm_attention_backend(text_model, model_config) -> bool:
+    return getattr(model_config, "attn_backend", None) == "TRTLLM"
+
+
+def _builtin_prep_kernels(text_model, model_config) -> bool:
+    from .attention import builtin_prep_kernel_mismatch
+
+    return builtin_prep_kernel_mismatch() is None
+
+
+def _default_qkv_weight_layout(text_model, model_config) -> bool:
+    """The built-in attention keeps the checkpoint's QKV weight layout on every layer."""
+    return all(
+        not getattr(getattr(layer, "self_attn", None), "_qkv_weight_layout", False)
+        and getattr(getattr(layer, "self_attn", None), "_qkv_layout_inverse", None) is None
+        for layer in getattr(text_model, "layers", ())
+    )
+
+
+#: The attention fast paths (``attention.Dep8Attention``).
+_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep",)
+
+#: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
+#: cache the decode path reads are this backend's.
+TRTLLM_ATTENTION_BACKEND = Precondition(
+    "the TRTLLM attention backend (attn_backend TRTLLM)",
+    _trtllm_attention_backend,
+    needed_by=_ATTENTION_PATHS,
+)
+
+#: The built-in prep's kernels are the ones ``preattn_prep`` reproduces bit for bit.
+BUILTIN_PREP_KERNELS = Precondition(
+    "the built-in prep on flashinfer's CuTe-DSL RMSNorm and cos/sin-cache RoPE (flashinfer "
+    "available, FLASHINFER_USE_CUDA_NORM unset)",
+    _builtin_prep_kernels,
+    needed_by=("preattn_prep",),
+)
+
+#: The checkpoint's QKV weight layout (the low-latency layout permutes the projection).
+DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
+    "the checkpoint's QKV weight layout (MUSESPARK_OPEN_LL_QKV_WEIGHT_LAYOUT off, its default)",
+    _default_qkv_weight_layout,
+    needed_by=("preattn_prep",),
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
     KV_CACHE_MANAGER_V2,
     CONTEXT_ADMISSION_HOOK,
+    TRTLLM_ATTENTION_BACKEND,
+    BUILTIN_PREP_KERNELS,
+    DEFAULT_QKV_WEIGHT_LAYOUT,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

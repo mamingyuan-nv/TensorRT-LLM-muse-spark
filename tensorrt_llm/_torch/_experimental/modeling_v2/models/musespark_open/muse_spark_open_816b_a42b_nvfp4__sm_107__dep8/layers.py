@@ -11,8 +11,9 @@ inside a capture). Each installer checks every layer before it adopts any, so a 
 leaves the model untouched, and agrees its refusal over the eight ranks
 (``dispatch.agreed_install``).
 
-No fast path is installed at construction yet, so ``CONSTRUCT_INSTALLERS`` is empty and
-``adopt_model`` changes nothing: the core runs the built-in modules.
+The attention fast paths re-class every layer's built-in ``MuseSparkOpenAttention`` as
+``attention.Dep8Attention`` and set one attribute per path on the layers it applies to; the
+op modules are imported here, inside the installers, so the target imports without a GPU.
 """
 
 from __future__ import annotations
@@ -21,8 +22,83 @@ import dataclasses
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenModel
+from tensorrt_llm.logger import logger
 
 from . import dispatch as _dispatch
+
+def _mapping(model: MuseSparkOpenModel) -> Any:
+    """The model's mapping, whose TP group is all eight ranks under attention DP (the group
+    every install refusal is agreed over); None for a stand-in without one."""
+    mapping = getattr(getattr(model, "model_config", None), "mapping", None)
+    if mapping is None and len(getattr(model, "layers", ())):
+        mapping = getattr(model.layers[0], "mapping", None)
+    return mapping
+
+
+def _attentions(model: MuseSparkOpenModel) -> list:
+    return [layer.self_attn for layer in model.layers]
+
+
+def install_preattn_prep(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``preattn_prep``: every layer's pre-attention prep runs as the catalog ``preattn_prep``.
+
+    Every layer is checked before any is re-classed, and the refusal is agreed over the
+    eight ranks. Returns the op.
+
+    Raises:
+        ValueError: if a layer's prep is not the chain the op reproduces, or the built-in
+            prep does not run the kernels it reproduces (agreed over the TP group).
+    """
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+        preattn_prep,
+    )
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .attention import Dep8Attention, builtin_prep_kernel_mismatch
+
+    attentions = _attentions(model)
+
+    def install():
+        mismatch = builtin_prep_kernel_mismatch()
+        if mismatch is not None:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 preattn_prep reproduces flashinfer's CuTe-DSL RMSNorm and "
+                f"cos/sin-cache RoPE, which the built-in prep does not run here: {mismatch}"
+            )
+        refusals = [
+            f"layer {a.layer_idx}: {why}"
+            for a in attentions
+            if (why := Dep8Attention.prep_refusal(a)) is not None
+        ]
+        if refusals:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 preattn_prep cannot replace the prep of "
+                + "; ".join(refusals)
+            )
+        pdl = bool(get_env_enable_pdl())
+        for attention in attentions:
+            Dep8Attention.adopt(attention)
+            attention._d8_prep = preattn_prep
+            attention._d8_pdl = pdl
+        return preattn_prep
+
+    op = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 preattn_prep installed: the pre-attention prep of all "
+        f"{len(attentions)} layers runs as the catalog preattn_prep (one launch, bitwise the "
+        "built-in unfused prep) on projections of 1 to "
+        f"{_attention_module().PREP_MAX_ROWS} rows"
+    )
+    return op
+
+
+def _attention_module():
+    from . import attention
+
+    return attention
+
 
 #: ``(fast path, install(text_model, plan, compute_capability) -> handle)`` for every fast
 #: path the ``construct`` hook installs, in install order. The handle is what the core
@@ -30,7 +106,7 @@ from . import dispatch as _dispatch
 CONSTRUCT_INSTALLERS: Tuple[
     Tuple[str, Callable[[MuseSparkOpenModel, "_dispatch.Plan", Optional[Tuple[int, int]]], Any]],
     ...,
-] = ()
+] = (("preattn_prep", install_preattn_prep),)
 
 
 @dataclasses.dataclass

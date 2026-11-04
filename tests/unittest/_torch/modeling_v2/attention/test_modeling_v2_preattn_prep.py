@@ -30,6 +30,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch
 from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
     HEAD_DIM,
 )
@@ -54,32 +55,11 @@ def _cell(heads, kv_heads, rope, rows, base, why):
     return dict(why=why, heads=heads, kv_heads=kv_heads, rope=rope, rows=rows, base=base)
 
 
-#: TEP: 16 / 2 heads per rank (TEP8) and 32 / 4 (TEP4), at its decode row counts (up to 128
-#: requests x 8 rows of a DFlash verify block), across the 512-row kernel switch, and a
-#: context step of 8192 rows.
-_TEP_CELLS = [
-    _cell(h, g, rope, rows, 0, f"TEP {h}/{g} heads, {'RoPE' if rope else 'NoPE'}, {rows} rows")
-    for h, g in ((16, 2), (32, 4))
-    for rope in (False, True)
-    for rows in (1, 8, 512, 513, 8192)
-]
-#: DEP8: 128 / 16 heads, NoPE and GPT-J RoPE layers; one decode row, a decode step of 32
-#: requests, the 128 / 129 boundary, a 1,600-token context chunk and the 8,000-token step
-#: (5 x 1,600 per rank); positions from 0 and from the workload's 142k.
-_DEP8_CELLS = [
-    _cell(
-        128,
-        16,
-        rope,
-        rows,
-        base,
-        f"DEP8 128/16 heads, {'RoPE' if rope else 'NoPE'}, {rows} rows from position {base}",
-    )
-    for rope in (False, True)
-    for rows in (1, 32, 128, 129, 1600, 8000)
-    for base in (0, _LONG)
-]
-CELLS = _TEP_CELLS + _DEP8_CELLS
+#: The entry's certified cells (``PreattnPrep.CELLS``): the TEP target's head counts per
+#: rank (16 / 2 at TEP8, 32 / 4 at TEP4) at its decode and context row counts, and the DEP8
+#: target's (128 / 16) on NoPE and GPT-J layers at 1, 32, 128, 129, 1,600 and 8,000 rows,
+#: from position 0 and from the workload's 142k.
+CELLS = [dict(c.spec, why=c.why) for c in op.CELLS]
 
 
 def _seed(text: str) -> int:
@@ -248,3 +228,10 @@ def test_rows_are_batch_invariant(rows, rope):
         out, gate = op(*_op_args(attention, qkv[part], positions[part]))
         assert torch.equal(out, whole_out[part]), f"row {row} alone"
         assert torch.equal(gate, whole_gate[part]), f"gate row {row} alone"
+
+
+def test_the_cells_cover_both_targets_and_the_architectures_they_ran_on():
+    """The DEP8 cells were driven on sm_107 before the entry claimed it (TEP's on sm_103)."""
+    heads = {(c["heads"], c["kv_heads"]) for c in CELLS}
+    assert heads == {(16, 2), (32, 4), (128, 16)}
+    assert op.ARCHS == frozenset({Arch.SM_103, Arch.SM_107})

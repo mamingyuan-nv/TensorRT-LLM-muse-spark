@@ -1036,7 +1036,7 @@ def test_the_watchdog_fails_a_harness_that_makes_no_progress():
 
 
 def test_the_composition_serves_the_admission_as_an_executor_hook():
-    assert modeling.DEP8_PATHS == frozenset({"adp_context_admission"})
+    assert "adp_context_admission" in modeling.DEP8_PATHS
     assert dispatch._BY_NAME["adp_context_admission"].hook == "executor"
     hooks = runtime.make_runtime_hooks(object(), dispatch.plan_of("adp_context_admission"))
     assert isinstance(hooks, runtime_hooks.RuntimeHooks)
@@ -1089,8 +1089,16 @@ def _served(monkeypatch):
             gpus_per_node=4,
         ),
         spec_config=None,
-        quant_config=SimpleNamespace(quant_algo=QuantAlgo.NVFP4),
+        quant_config=SimpleNamespace(quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo="FP8"),
+        attn_backend="TRTLLM",
     )
+    # The preconditions of the composition's other fast paths that ask the device's
+    # libraries hold here (they are tested in the dispatch test).
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+        attention,
+    )
+
+    monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     return SimpleNamespace(layers=[layer] * 62), config
 
 
@@ -1100,7 +1108,7 @@ def test_an_engine_without_the_hook_is_refused_under_every_mode(monkeypatch, mod
     composition is refused naming the hook, instead of failing at RuntimeHooks(**fields)."""
     text_model, config = _served(monkeypatch)
     plan = dispatch.compose(text_model, config, mode, modeling.TARGET_PATHS, (10, 7), 32)
-    assert plan.paths == frozenset({"adp_context_admission"})
+    assert plan.paths == modeling.DEP8_PATHS
 
     @dataclasses.dataclass(frozen=True)
     class ImageRuntimeHooks:

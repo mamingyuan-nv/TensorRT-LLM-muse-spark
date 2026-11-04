@@ -45,13 +45,16 @@ was validated on and its own preconditions; ``dispatch.compose``), decided once 
 the shell is constructed: all of them, or none (``dispatch.NO_PATHS``) when the
 deployment has no composition, and the target then runs only the built-in modules as
 described above. A missing precondition of a composition is an error, whatever the
-mode. The composition at (sm107, no speculation) serves one fast path, and it is not a
-module: ``adp_context_admission`` (``runtime``), the executor hook that holds context
-requests on every attention-DP rank until each rank has a full context step. Every
-module is still the built-in model's, run through ``PrefillTarget`` and ``DecodeTarget``:
-the identity every later module fast path is measured against. Each fast path enters
-``DEP8_PATHS`` in its own commit, with its installer (``layers``, ``weights`` or
-``runtime``, by its hook).
+mode. The composition at (sm107, no speculation) serves these fast paths:
+
+* ``adp_context_admission`` (``runtime``), the executor hook that holds context requests
+  on every attention-DP rank until each rank has a full context step;
+* ``preattn_prep`` (``attention``), the pre-attention prep of every layer in one launch,
+  bitwise the built-in unfused prep.
+
+Every other module is the built-in model's, run through ``PrefillTarget`` and
+``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
+installer (``layers``, ``weights`` or ``runtime``, by its hook).
 """
 
 from __future__ import annotations
@@ -296,7 +299,7 @@ class DecodeTarget:
 #: The fast paths served at (sm107, no speculation), each added here in its own commit.
 #: adp_context_admission is armed by default for DEP8 (a leadership decision), so a
 #: context burst runs as one full context step per rank.
-DEP8_PATHS: frozenset = frozenset({"adp_context_admission"})
+DEP8_PATHS: frozenset = frozenset({"adp_context_admission", "preattn_prep"})
 
 #: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast
 #: paths served, the GPU topology they were validated on, and the composition's own
