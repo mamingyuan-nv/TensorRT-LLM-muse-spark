@@ -48,13 +48,18 @@ _INSTALLERS = {
 
 
 def _model_config(
-    spec_config=None, quant_algo=QuantAlgo.NVFP4, gpus_per_node=4, attn_backend="TRTLLM", **layout
+    spec_config=None,
+    quant_algo=QuantAlgo.NVFP4,
+    gpus_per_node=4,
+    attn_backend="TRTLLM",
+    kv_cache_quant_algo="FP8",
+    **layout,
 ):
     mapping = Mapping(gpus_per_node=gpus_per_node, **(layout or _DEP8))
     return SimpleNamespace(
         mapping=mapping,
         spec_config=spec_config,
-        quant_config=SimpleNamespace(quant_algo=quant_algo, kv_cache_quant_algo="FP8"),
+        quant_config=SimpleNamespace(quant_algo=quant_algo, kv_cache_quant_algo=kv_cache_quant_algo),
         attn_backend=attn_backend,
     )
 
@@ -287,6 +292,22 @@ def test_a_builtin_prep_off_the_reproduced_kernels_raises_under_every_mode(
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: "the CUDA-JIT norm")
     with pytest.raises(ValueError, match="CuTe-DSL RMSNorm"):
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+@pytest.mark.parametrize("kv", ["NVFP4", None])
+def test_a_kv_cache_other_than_fp8_raises_under_every_mode(eight_ranks, mode, kv):
+    with pytest.raises(ValueError, match="FP8 KV cache"):
+        dispatch.compose(
+            _text_model(), _model_config(kv_cache_quant_algo=kv), mode, modeling.TARGET_PATHS, _SM107
+        )
+
+
+def test_the_fp8_kv_cache_precondition_reads_the_enum_and_its_value():
+    from tensorrt_llm.quantization.mode import QuantAlgo as Algo
+
+    for algo in (Algo.FP8, Algo.FP8.value):
+        assert dispatch.FP8_KV_CACHE.holds(None, _model_config(kv_cache_quant_algo=algo))
 
 
 @pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])

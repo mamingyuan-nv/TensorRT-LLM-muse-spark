@@ -137,6 +137,56 @@ def install_attention_norm_gate(
     return ops
 
 
+def install_global_decode_splitkv(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``global_decode_splitkv``: the global (NoPE) layers' pure decode steps run the K/V append
+    and the split-KV CuTe decode kernel (``kernels/global_decode_splitkv``).
+
+    Installed on the global layers only; every one is checked before any is re-classed and
+    the refusal is agreed over the TP group. Returns the global layers' indices.
+
+    Raises:
+        ValueError: if the model has no global layer or one cannot be served.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .attention import Dep8Attention
+    from .kernels.global_decode_splitkv import decode as _decode
+    from .ops.attention.decode_append_q8 import decode_append_q8
+    from .ops.attention.global_decode_splitkv import global_decode_splitkv
+
+    attentions = [a for a in _attentions(model) if not a.is_sliding]
+
+    def install():
+        if not attentions:
+            raise ValueError(f"{_dispatch.TAG} dep8 global_decode_splitkv: the model has no global layer")
+        refusals = [
+            f"layer {a.layer_idx}: {why}"
+            for a in attentions
+            if (why := Dep8Attention.type_refusal(a) or _decode.decode_refusal(a)) is not None
+        ]
+        if refusals:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 global_decode_splitkv cannot serve " + "; ".join(refusals)
+            )
+        pdl = bool(get_env_enable_pdl())
+        for attention in attentions:
+            Dep8Attention.adopt(attention)
+            attention._d8_decode = _decode.LayerDecode(
+                attention, decode_append_q8, global_decode_splitkv, pdl
+            )
+        return tuple(a.layer_idx for a in attentions)
+
+    indices = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 global_decode_splitkv installed: the pure decode steps of the "
+        f"{len(indices)} global layers {list(indices)} run the K/V append and the split-KV CuTe "
+        "decode kernel (kv splits per batch size from SPLITS_BY_BATCH, fp8-P scale 2^8)"
+    )
+    return indices
+
+
 def _attention_module():
     from . import attention
 
@@ -152,6 +202,7 @@ CONSTRUCT_INSTALLERS: Tuple[
 ] = (
     ("preattn_prep", install_preattn_prep),
     ("attention_norm_gate", install_attention_norm_gate),
+    ("global_decode_splitkv", install_global_decode_splitkv),
 )
 
 

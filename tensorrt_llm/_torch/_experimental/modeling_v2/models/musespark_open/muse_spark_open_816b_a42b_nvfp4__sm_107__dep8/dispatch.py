@@ -105,6 +105,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(attention.Dep8Attention.apply_output_gate)",
         "construct",
     ),
+    FastPath(
+        "global_decode_splitkv",
+        "the 16 global (NoPE) layers' pure decode steps: one Triton launch appends the step's "
+        "K/V to the paged FP8 cache and quantizes Q to e4m3 (decode_append_q8), then the "
+        "split-KV CuTe-DSL paged GQA kernel (flashinfer's, copied with the fp8-P scale) reads "
+        "the KV cache manager V2 pool in place, kv splits per batch size "
+        "(global_decode_splitkv.SPLITS_BY_BATCH; attention.Dep8Attention._attn_impl)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
@@ -525,7 +534,7 @@ def _context_admission_hook(text_model, model_config) -> bool:
 KV_CACHE_MANAGER_V2 = Precondition(
     "KV cache manager V2 (the built-in model's requires_kv_cache_manager_v2)",
     _kv_cache_manager_v2,
-    needed_by=("adp_context_admission",),
+    needed_by=("adp_context_admission", "global_decode_splitkv"),
 )
 
 #: The engine's context-admission hook: RuntimeHooks.context_admission and the executor
@@ -567,8 +576,21 @@ def _cute_dsl(text_model, model_config) -> bool:
     return cute_dsl_available()
 
 
+def _fp8_kv_cache(text_model, model_config) -> bool:
+    """The KV cache is FP8 (on sm107 an NVFP4 request falls back to FP8 before construction)."""
+    algo = getattr(getattr(model_config, "quant_config", None), "kv_cache_quant_algo", None)
+    return str(getattr(algo, "value", algo)) == "FP8"
+
+
 #: The attention fast paths (``attention.Dep8Attention``).
-_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate")
+_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate", "global_decode_splitkv")
+
+#: The FP8 KV cache the decode kernel and the append are written for.
+FP8_KV_CACHE = Precondition(
+    "the FP8 KV cache (kv_cache_quant_algo FP8)",
+    _fp8_kv_cache,
+    needed_by=("global_decode_splitkv",),
+)
 
 #: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
 #: cache the decode path reads are this backend's.
@@ -597,7 +619,7 @@ DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
 CUTE_DSL = Precondition(
     "the CuTe DSL (cutlass and cuda.bindings import)",
     _cute_dsl,
-    needed_by=("attention_norm_gate",),
+    needed_by=("attention_norm_gate", "global_decode_splitkv"),
 )
 
 #: Every public precondition of a fast path, in the order they are reported.
@@ -609,6 +631,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     BUILTIN_PREP_KERNELS,
     DEFAULT_QKV_WEIGHT_LAYOUT,
     CUTE_DSL,
+    FP8_KV_CACHE,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

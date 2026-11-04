@@ -14,7 +14,12 @@ passes anything. Each method decides from what it is handed:
   the bucket's under a prefill graph -- and runs ``norm_gate_retiled`` at 1..128 rows and
   ``rmsnorm_gate`` above, bitwise the built-in model's two bands (its one-row Triton
   kernel, its torch composition), so a row's result differs between the bands on exactly
-  the elements where the built-in model's does.
+  the elements where the built-in model's does;
+* ``_attn_impl`` (``global_decode_splitkv``, the 16 global layers only) from the live
+  attention metadata -- it runs eagerly between the segments of a breakable prefill graph,
+  so a decode-only rank whose rows ride a prefill bucket is served as in its decode graph
+  -- and runs the K/V append and the split-KV CuTe decode kernel on a pure decode step
+  (``kernels/global_decode_splitkv``).
 
 A call a fast path does not take runs the built-in method and is logged once.
 """
@@ -26,6 +31,7 @@ from typing import Any, Optional
 
 import torch
 
+from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenAttention
 from tensorrt_llm.logger import logger
@@ -104,6 +110,13 @@ class Dep8Attention(MuseSparkOpenAttention):
             )
         attention.__class__ = cls
         return attention
+
+    @staticmethod
+    def type_refusal(attention: Any) -> Optional[str]:
+        """Why ``adopt`` would refuse this module, or None."""
+        if type(attention) in (MuseSparkOpenAttention, Dep8Attention):
+            return None
+        return f"not the built-in MuseSparkOpenAttention ({type(attention).__name__})"
 
     # ------------------------------------------------------------------
     # preattn_prep
@@ -301,6 +314,69 @@ class Dep8Attention(MuseSparkOpenAttention):
                 key="musespark_open.dep8.attention_norm_gate.decline",
             )
         return fits
+
+
+    # ------------------------------------------------------------------
+    # global_decode_splitkv
+    # ------------------------------------------------------------------
+
+    #: ``global_decode_splitkv``: the layer's decode path (``kernels.global_decode_splitkv``
+    #: ``LayerDecode``); set on the global layers only.
+    _d8_decode: Any = None
+
+    def _attn_impl(
+        self,
+        q,
+        k,
+        v,
+        attn_metadata,
+        attention_mask,
+        mrope_rotary_cos_sin,
+        mrope_position_deltas,
+        attention_window_size,
+        attention_mask_data,
+        output=None,
+        output_sf=None,
+        attention_sinks=None,
+        relative_attention_bias=None,
+        relative_attention_max_distance=0,
+        has_lora=False,
+    ):
+        decode = self._d8_decode
+        if (
+            decode is not None
+            and k is None
+            and v is None
+            and output_sf is None
+            and not has_lora
+            and mrope_rotary_cos_sin is None
+            and mrope_position_deltas is None
+            and attention_window_size is None
+            and attention_mask_data is None
+            and attention_sinks is None
+            and relative_attention_bias is None
+            and attention_mask == PredefinedAttentionMask.CAUSAL
+        ):
+            out = decode.forward(self, q, attn_metadata, output)
+            if out is not None:
+                return out, None
+        return super()._attn_impl(
+            q,
+            k,
+            v,
+            attn_metadata,
+            attention_mask,
+            mrope_rotary_cos_sin,
+            mrope_position_deltas,
+            attention_window_size,
+            attention_mask_data,
+            output=output,
+            output_sf=output_sf,
+            attention_sinks=attention_sinks,
+            relative_attention_bias=relative_attention_bias,
+            relative_attention_max_distance=relative_attention_max_distance,
+            has_lora=has_lora,
+        )
 
 
 def cute_dsl_available() -> bool:

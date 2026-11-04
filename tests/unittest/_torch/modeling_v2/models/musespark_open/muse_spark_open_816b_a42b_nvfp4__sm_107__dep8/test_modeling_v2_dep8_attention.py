@@ -23,6 +23,10 @@ What is proven, per fast path:
   output) is exactly the built-in model's set (DESIGN 6.5 a); a bucket captured and
   replayed equals eager (T-BCG-1); decode rows replayed inside a bucket differ from the
   decode graph exactly where the built-in model's bands differ (T-BCG-2, the record).
+* ``global_decode_splitkv``: installed on the global (NoPE) layers only, each holding its
+  own decode path; refused, before any layer changes, without an FP8 KV cache. Its decode
+  steps on a real KV cache manager are the lab parity job's (against the built-in attention
+  and the v1 overlay it ports, one process); its kernels are the op tests'.
 """
 
 from __future__ import annotations
@@ -53,7 +57,7 @@ def _seed(text: str) -> int:
     return zlib.crc32(text.encode())
 
 
-def builtin_attention(rope: bool):
+def builtin_attention(rope: bool, fp8_kv: bool = False):
     """A fresh built-in ``MuseSparkOpenAttention`` (no weights) of the checkpoint geometry."""
     from tensorrt_llm._torch.configs.musespark_open import MuseSparkOpenConfig
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -62,11 +66,18 @@ def builtin_attention(rope: bool):
 
     config = MuseSparkOpenConfig(num_hidden_layers=4, max_position_embeddings=1 << 18)
     layer = next(i for i, uses in enumerate(config.use_rope_per_layer) if uses == rope)
+    extra = {}
+    if fp8_kv:
+        from tensorrt_llm.models.modeling_utils import QuantConfig
+        from tensorrt_llm.quantization.mode import QuantAlgo
+
+        extra["quant_config"] = QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8)
     model_config = ModelConfig(
         pretrained_config=config,
         mapping=Mapping(world_size=1, rank=0, tp_size=1),
         attn_backend="TRTLLM",
         skip_create_weights_in_init=True,
+        **extra,
     )
     with torch.device("cuda"):
         attention = MuseSparkOpenAttention(model_config, layer)
@@ -362,3 +373,50 @@ def test_norm_gate_decode_rows_in_a_bucket_differ_only_where_the_builtin_bands_d
         f"norm-gate decode rows in bucket {bucket}: {int(ours_set.sum())} of {ours_set.numel()} "
         "elements differ from the decode graph (the built-in's band difference, exactly)"
     )
+
+
+# --------------------------------------------------------------------------
+# global_decode_splitkv
+# --------------------------------------------------------------------------
+
+
+def test_global_decode_installs_on_the_global_layers_only():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_decode_splitkv import (  # noqa: E501
+        decode,
+    )
+
+    nope, rope = builtin_attention(False, fp8_kv=True), builtin_attention(True, fp8_kv=True)
+    indices = layers.install_global_decode_splitkv(
+        stand_in_model(rope, nope), dispatch.plan_of("global_decode_splitkv")
+    )
+    assert indices == (nope.layer_idx,)
+    assert type(nope) is d8_attention.Dep8Attention
+    assert isinstance(nope._d8_decode, decode.LayerDecode)
+    assert type(rope) is not d8_attention.Dep8Attention
+
+
+def test_global_decode_install_reads_no_weight_time_state_and_the_call_refuses_non_fp8():
+    """The install holds before the engine creates the weights (skip_create_weights_in_init,
+    as these modules are built); the KV cache's quantization is the first call's check."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_decode_splitkv import (  # noqa: E501
+        decode,
+    )
+
+    fp8, other = builtin_attention(False, fp8_kv=True), builtin_attention(False)
+    layers.install_global_decode_splitkv(
+        stand_in_model(fp8, other), dispatch.plan_of("global_decode_splitkv")
+    )
+    assert type(fp8) is type(other) is d8_attention.Dep8Attention
+    other.create_weights()
+    fp8.create_weights()
+    assert decode.runtime_refusal(other) == "the KV cache is not FP8"
+    assert decode.runtime_refusal(fp8) is None
+
+
+def test_global_decode_refuses_a_sliding_window_layer_named_global():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_decode_splitkv import (  # noqa: E501
+        decode,
+    )
+
+    rope = builtin_attention(True, fp8_kv=True)
+    assert decode.decode_refusal(rope) == "not a global NoPE layer"
