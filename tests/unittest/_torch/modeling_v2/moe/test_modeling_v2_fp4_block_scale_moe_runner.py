@@ -2429,3 +2429,65 @@ def _certify_muse_dep8(cell) -> None:
     out = (rows * (wts.float() * local)[..., None]).sum(dim=1)
     assert torch.isfinite(out).all()
     _compare(out.to(torch.bfloat16), entry_ref.to(torch.bfloat16))
+
+
+# Under attention DP the dep8 call carries 8 x its tuning bucket's rows, and the runner's list of valid
+# configurations narrows as the rows grow: for buckets 8, 16, 32 and 64 the named tactic is not listed at most of
+# the row counts the bucket covers (the autotuner profiled each bucket at the bucket's own row count, so the v1
+# serving ran the same unlisted pairs on every rank). The C++ runner launches a named pair without checking it.
+# These cases pin what such a launch computes, outside `is_valid` (which refuses the pair before the launch): the
+# entry's reference through `_compare`, and the bits of the runner's default ([-1, -1], chosen from the valid list).
+_MUSE_DEP8_UNLISTED = (
+    (8, (8, 317), 120),
+    (16, (8, 145), 128),
+    (16, (8, 145), 248),
+    (32, (32, 236), 504),
+    (64, (16, 136), 512),
+    (64, (16, 136), 1016),
+)
+
+
+@pytest.mark.parametrize("routing", ["uniform", "same8"])
+@pytest.mark.parametrize("bucket,tactic,tokens", _MUSE_DEP8_UNLISTED)
+def test_muse_dep8_unlisted_tactics_compute_the_reference(bucket, tactic, tokens, routing, monkeypatch):
+    import contextlib
+    import sys
+
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+    listed = FP4BlockScaleMoERunner(
+        256, 8, None, None, 4096, 0, 32, None, 5, False, 0, tune_max_num_tokens=8192, use_dp=True
+    ).get_runner().get_valid_configs(8, 4096, 4096, 32, tokens)
+    assert list(tactic) not in [list(t) for t in listed], "the case is about a pair the runner does not list"
+    monkeypatch.setattr(sys.modules[__name__], "validating", lambda op: contextlib.nullcontext())
+
+    args, ref = _muse_window()
+    gen = torch.Generator(device=DEV).manual_seed(zlib.crc32(f"unlisted/{bucket}/{tokens}/{routing}".encode()) % 2**31)
+    g1 = 137.0
+    data, sf, x = _rand_activation(tokens, 4096, g1, gen)
+    if routing == "uniform":
+        ids = torch.rand(tokens, 256, device=DEV, generator=gen).argsort(dim=1)[:, :8]
+    else:  # every row on the same 8 window experts: the largest per-expert load the row count allows
+        ids = torch.arange(8, device=DEV).expand(tokens, 8)
+    ids = ids.to(torch.int32).contiguous()
+    wts = torch.rand(tokens, 8, device=DEV, generator=gen).to(torch.bfloat16)
+    local_ids = torch.where(ids < 32, ids, torch.full_like(ids, -1))
+    g2 = _calibrate_g2(x, local_ids, ref)
+    s1, sg, s2 = _scalars(32, g1, g2)
+    entry_ref = moe.reference(x, ids, wts, ref["up"], ref["gate"], ref["down"], g2, local_expert_offset=0,
+                              local_num_experts=32)
+    outs = []
+    for named in (list(tactic), [-1, -1]):
+        gemm2, _expert_weights, index = _call(
+            data, sf, args, 256, 8, local_expert_offset=0, local_num_experts=32, topk_ids=ids, topk_weights=wts,
+            do_finalize=False, use_dp=True, tune_max_num_tokens=8192, tactic=named, routing_method_type=5,
+            output1_scale_scalar=s1, output1_scale_gate_scalar=sg, output2_scale_scalar=s2,
+        )
+        index = index.reshape(tokens, 8).long()
+        local = (index >= 0) & (index < gemm2.shape[0])
+        rows = gemm2[index.clamp(min=0)][..., :4096].float()
+        out = (rows * (wts.float() * local)[..., None]).sum(dim=1)
+        assert torch.isfinite(out).all()
+        _compare(out.to(torch.bfloat16), entry_ref.to(torch.bfloat16))
+        outs.append(out)
+    assert torch.equal(outs[0].view(torch.int32), outs[1].view(torch.int32)), "the named pair and the default differ"
