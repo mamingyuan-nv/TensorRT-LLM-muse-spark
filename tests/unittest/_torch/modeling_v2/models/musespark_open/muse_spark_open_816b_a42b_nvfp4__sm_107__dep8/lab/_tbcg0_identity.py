@@ -238,6 +238,12 @@ def _main() -> None:
     trc = args.pop("trust_remote_code", True)
     llm_args = TorchLlmArgs(model=MODEL, tokenizer=None, trust_remote_code=trc, tensor_parallel_size=tp,
                             backend=backend, **args)
+    # The LLM front end's preparation of the args its workers receive (llmapi CachedModelLoader, pytorch backend):
+    # the pre-quantized checkpoint's hf_quant_config.json applied to llm_args.quant_config.
+    from tensorrt_llm.llmapi.llm_utils import ModelLoader as _FrontEndModelLoader
+
+    record["prequantized"] = bool(_FrontEndModelLoader(llm_args)._update_from_hf_quant_config())
+    record["quant_config"] = str(llm_args.quant_config)
     record["llm_args_keys"] = sorted(rec["roles"]["agg"]["args"].keys())
     log0("creating the executor (model load, KV sizing, warm-up, graph capture)")
     tb = time.time()
