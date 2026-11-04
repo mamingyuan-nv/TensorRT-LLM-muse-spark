@@ -1,0 +1,391 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""ModelingV2 target: muse-spark-open-816b-a42b-nvfp4 / sm_107 / dep8.
+
+Muse Spark Open, NVFP4 export: 62 decoder layers, hidden 8192, 128 query and 16
+key-value heads of width 64; every fourth layer counted from the last is a
+full-attention NoPE layer and every other layer a 2048-token sliding-window RoPE
+layer; the MoE routes each token to 8 of 256 experts at half the residual width, with
+BF16 experts on the first and last layer. ``dep8`` is the attention data-parallel over
+eight ranks -- every rank holds every attention weight and its own requests -- and the
+experts expert-parallel over the same eight ranks, 32 per rank, on two nodes of four
+GPUs. Speculation: none.
+
+The shell is the built-in ``MuseSparkOpenOmniForConditionalGeneration``: the same
+module tree, the same weights and loader, the same engine preferences (KV cache
+manager V2, transceiver, model defaults), the same logits processor and the same
+breakable prefill CUDA graph support. Construction builds the built-in model, decides
+the composition (``dispatch.compose``), then adopts its text model as ``Dep8Core``,
+whose forward hands each step to ``PrefillTarget`` or ``DecodeTarget`` on one host read
+of the step's context count:
+
+* ``PrefillTarget`` is the general case -- context rows, possibly with generation rows
+  beside them -- and runs the built-in text-model forward on the adopted core. Under
+  breakable prefill CUDA graphs it is also what each prefill bucket captures, and a
+  rank with only decode rows replays it whenever another rank's context step fits a
+  bucket, so anything it runs on the host must be a pure function of the bucket.
+* ``DecodeTarget`` is the specialization, routed to only when a step has no context
+  rows: the built-in forward's decode path written out over the built-in modules (the
+  token embedding, the weightless embedding norm and ``m_emb``, the FP32 residual
+  stream, the decoder layers each given the next layer's pre-QKV norm, the final
+  norm), with no sequence-parallel branch, which needs context rows. It is the
+  built-in decode forward, bitwise; a decode op that replaces a built-in call
+  replaces it here.
+
+Neither target arms anything per step. Every later switch is decided where it is
+used, from the rows of the call, from facts all eight ranks agree on
+(``max(attn_metadata.all_rank_num_tokens)``, the layer index, construction facts), or,
+inside an attention layer's ``_attn_impl``, from the live attention metadata, so that a
+rank in ``PrefillTarget`` and a rank in ``DecodeTarget`` in one step issue the same
+collectives in the same order (``comm``).
+
+The fast paths a model is built with are fixed by its composition (``TARGET_PATHS``,
+keyed by the GPU architecture and the speculative mode, each with the GPU topology it
+was validated on and its own preconditions; ``dispatch.compose``), decided once when
+the shell is constructed: all of them, or none (``dispatch.NO_PATHS``) when the
+deployment has no composition, and the target then runs only the built-in modules as
+described above. A missing precondition of a composition is an error, whatever the
+mode. The composition at (sm107, no speculation) serves no fast path yet: the target is
+the built-in model run through ``PrefillTarget`` and ``DecodeTarget``, the identity
+every later fast path is measured against. Each fast path enters ``DEP8_PATHS`` in its
+own commit, with its installer (``layers``, ``weights`` or ``runtime``, by its hook).
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import torch
+
+from tensorrt_llm._torch._experimental.modeling_v2._router_index import (
+    resolved_max_batch_size,
+    resolved_mode,
+    step_contract_enabled,
+)
+from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenModel
+from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
+    MuseSparkOpenOmniForConditionalGeneration,
+)
+
+from . import dispatch as _dispatch
+from . import layers as _layers
+from . import weights as _weights
+
+
+class Dep8Core(MuseSparkOpenModel):
+    """The text model: the built-in ``MuseSparkOpenModel``, whose forward picks a target per step.
+
+    Never constructed directly: ``adopt`` re-classes the built-in text model the shell
+    has already built, so the module tree, the parameters and their names stay the
+    built-in model's. The class adds methods and plain attributes only.
+    """
+
+    _prefill: "PrefillTarget"
+    _decode: "DecodeTarget"
+    _plan: "_dispatch.Plan"
+    _adopted: "_layers.AdoptedLayers"
+
+    @classmethod
+    def adopt(
+        cls,
+        model: MuseSparkOpenModel,
+        plan: "_dispatch.Plan" = _dispatch.NO_PATHS,
+        compute_capability: Optional[Tuple[int, int]] = None,
+    ) -> "Dep8Core":
+        """Re-class the built-in text model as this core and build its two targets.
+
+        ``plan`` is the model's composition (``dispatch.compose``); with no fast path the
+        core runs the built-in modules only. ``compute_capability`` is the architecture
+        the plan was composed for.
+
+        Raises:
+            TypeError: if ``model`` is not exactly the built-in ``MuseSparkOpenModel``.
+            ValueError: if a fast path of the plan cannot run on this model.
+        """
+        if type(model) is not MuseSparkOpenModel:
+            raise TypeError(
+                f"{cls.__name__} adopts the built-in MuseSparkOpenModel, got {type(model).__name__}"
+            )
+        adopted = _layers.adopt_model(model, plan, compute_capability)
+        model.__class__ = cls
+        model._plan = plan
+        model._adopted = adopted
+        model._prefill = PrefillTarget(model)
+        model._decode = DecodeTarget(model)
+        return model
+
+    def _select_target(self, attn_metadata) -> "PrefillTarget | DecodeTarget":
+        """Which target runs this step.
+
+        One host-side integer read and nothing else: a decode-only CUDA graph is a
+        per-capture constant environment. A mixed batch -- context and generation rows in
+        one step -- goes to prefill, so prefill is the general case and decode the
+        specialization that may assume it has no context rows.
+        """
+        return self._decode if attn_metadata.num_contexts == 0 else self._prefill
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor] = None,
+        position_ids: Optional[torch.IntTensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        return self._select_target(attn_metadata).forward(
+            attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+
+class PrefillTarget:
+    """The general case: context rows, and possibly generation rows beside them.
+
+    Runs the built-in text-model forward on the adopted core. Under breakable prefill
+    CUDA graphs this forward is what each bucket captures; on a replay none of its host
+    code runs.
+    """
+
+    def __init__(self, core: Dep8Core) -> None:
+        self.core = core
+        # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than
+        # per forward. Each target owns its own flag: the two `step_args` projections
+        # differ, so probing one does not prove the other's fields exist.
+        self._contract_pending = step_contract_enabled()
+
+    def _check_step_contract(self, md) -> None:
+        """Opt-in first-forward fail-fast, run when TRTLLM_MODELING_V2_VALIDATE asks for it:
+        the metadata fields this target consumes must exist (they are private trtllm
+        surface). Calling `step_args` is the check -- it reads every field this target
+        consumes, so a rename upstream surfaces here rather than mid-forward. Everything
+        checked is fixed at engine construction, so once per target instance is sound,
+        and it is off in a served engine."""
+        if not self._contract_pending:
+            return
+        try:
+            self.step_args(md)
+        except AttributeError as exc:
+            raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        self._contract_pending = False
+
+    def step_args(self, md: AttentionMetadata) -> dict:
+        """The step facts this target reads: the context counts that split a mixed step, and
+        the attention-DP token counts of all eight ranks, which every MoE layer's dispatch
+        and combine read (the built-in MoE scheduler's)."""
+        return dict(
+            num_contexts=md.num_contexts,
+            num_ctx_tokens=md.num_ctx_tokens,
+            all_rank_num_tokens=md.all_rank_num_tokens,
+        )
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor] = None,
+        position_ids: Optional[torch.IntTensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        self._check_step_contract(attn_metadata)
+        return MuseSparkOpenModel.forward(
+            self.core,
+            attn_metadata,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+
+class DecodeTarget:
+    """The specialization: routed to only when there are no context rows.
+
+    The built-in forward's decode path over the built-in modules, written out: the token
+    embedding, the weightless embedding norm and ``m_emb``, the FP32 residual stream,
+    the decoder layers -- each given the next layer's pre-QKV norm so it can hand over
+    that layer's attention input -- and the final norm. Every keyword the step carries
+    reaches every layer, as in the built-in forward. The built-in forward's sequence-
+    parallel branch needs context rows and is absent; with it absent the two forwards
+    run the same calls on the same tensors.
+    """
+
+    def __init__(self, core: Dep8Core) -> None:
+        self.core = core
+        # Off unless TRTLLM_MODELING_V2_VALIDATE asks for it; read once here rather than
+        # per forward. Each target owns its own flag: the two `step_args` projections
+        # differ, so probing one does not prove the other's fields exist.
+        self._contract_pending = step_contract_enabled()
+
+    def _check_step_contract(self, md) -> None:
+        """Opt-in first-forward fail-fast, run when TRTLLM_MODELING_V2_VALIDATE asks for it:
+        the metadata fields this target consumes must exist (they are private trtllm
+        surface). Calling `step_args` is the check -- it reads every field this target
+        consumes, so a rename upstream surfaces here rather than mid-forward. Everything
+        checked is fixed at engine construction, so once per target instance is sound,
+        and it is off in a served engine."""
+        if not self._contract_pending:
+            return
+        try:
+            self.step_args(md)
+        except AttributeError as exc:
+            raise AssertionError(f"attention metadata surface drifted: {exc}") from exc
+        self._contract_pending = False
+
+    def step_args(self, md: AttentionMetadata) -> dict:
+        """The step facts this target reads.
+
+        States the two context counts instead of reading them back: this target runs only
+        when ``num_contexts`` is zero, so reading them would ask the metadata to confirm
+        what the dispatch already decided. The attention-DP token counts of all eight
+        ranks are what every MoE layer's dispatch and combine read.
+        """
+        return dict(
+            num_contexts=0,
+            num_ctx_tokens=0,
+            all_rank_num_tokens=md.all_rank_num_tokens,
+        )
+
+    def forward(
+        self,
+        attn_metadata: AttentionMetadata,
+        input_ids: Optional[torch.IntTensor] = None,
+        position_ids: Optional[torch.IntTensor] = None,
+        inputs_embeds: Optional[torch.FloatTensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        self._check_step_contract(attn_metadata)
+        core = self.core
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("Specify exactly one of input_ids and inputs_embeds")
+        if inputs_embeds is None:
+            inputs_embeds = core.embed_tokens(input_ids)
+        embeds = core.embed_norm(inputs_embeds.to(core.dtype))
+        if core.m_emb != 1.0:
+            embeds = embeds * core.m_emb
+        # FP32 residual stream, entered once.
+        hidden_states = embeds.to(torch.float32)
+
+        layers = core.layers
+        precomputed_attn_input = None
+        for index, decoder_layer in enumerate(layers):
+            next_norm = layers[index + 1].pre_qkv_proj_norm if index + 1 < len(layers) else None
+            result = decoder_layer(
+                position_ids=position_ids,
+                hidden_states=hidden_states,
+                attn_metadata=attn_metadata,
+                precomputed_attn_input=precomputed_attn_input,
+                next_layer_norm=next_norm,
+                sp_num_tokens=None,
+                **kwargs,
+            )
+            if next_norm is None:
+                hidden_states = result
+            else:
+                hidden_states, precomputed_attn_input = result
+        return core.norm(hidden_states.to(core.dtype))
+
+
+#: The fast paths served at (sm107, no speculation). None yet: each fast path is added
+#: here, in its own commit, once its gates have passed.
+DEP8_PATHS: frozenset = frozenset()
+
+#: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast
+#: paths served, the GPU topology they were validated on, and the composition's own
+#: preconditions; every other deployment runs the built-in modules only.
+TARGET_PATHS = {
+    (107, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
+        served=DEP8_PATHS,
+        topology=_dispatch.TWO_TRAYS_OF_4,
+        preconditions=(
+            _dispatch.SM107_FUSED_KERNELS,
+            _dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER,
+        ),
+    ),
+}
+
+
+def device_compute_capability() -> Optional[Tuple[int, int]]:
+    """This rank's compute capability, the fact ``route`` routes on; None without a CUDA device.
+
+    Read once, when the shell is constructed; the composition is keyed by it
+    (``TARGET_PATHS``), and a deployment without a device has none.
+    """
+    if not torch.cuda.is_available():
+        return None
+    return tuple(torch.cuda.get_device_capability())
+
+
+class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditionalGeneration):
+    """Muse-Spark-Open-816B-A42B-NVFP4 on sm_107 at dep8: the built-in model with the dep8 core."""
+
+    #: The fast paths this model is built with (``dispatch.compose``).
+    _plan: "_dispatch.Plan" = _dispatch.NO_PATHS
+    #: The executor hooks this model declares (``runtime.make_runtime_hooks``); None declares none.
+    _runtime_hooks = None
+
+    @property
+    def runtime_hooks(self):
+        """The executor hooks this model declares, read by ``runtime_hooks_of``: those of the
+        plan's executor fast paths (``runtime.make_runtime_hooks``), None without one."""
+        return self._runtime_hooks
+
+    def __init__(self, model_config: ModelConfig, *args, **kwargs):
+        """Build the built-in model, decide its composition, and adopt its text model.
+
+        Under ``modeling_v2="require"`` a deployment without a composition fails before
+        the built-in constructor runs. The preconditions read the built model, so the
+        plan is decided right after it, before anything is installed
+        (``dispatch.compose``, agreed over the eight ranks).
+
+        Raises:
+            ValueError: under ``require`` without a composition; under any mode with a
+                precondition of the composition missing (``dispatch.compose``).
+        """
+        mode = resolved_mode(type(self))
+        capability = device_compute_capability()
+        _dispatch.require_served(model_config, mode, TARGET_PATHS, capability)
+        super().__init__(model_config, *args, **kwargs)
+        plan = _dispatch.compose(
+            self.llm.model,
+            model_config,
+            mode,
+            TARGET_PATHS,
+            capability,
+            max_batch_size=resolved_max_batch_size(type(self)),
+        )
+        self._plan = plan
+        if self._runtime_hooks is None and _dispatch.hook_paths(plan.paths, "executor"):
+            # Imported only when the plan has an executor fast path.
+            from . import runtime as _runtime
+
+            self._runtime_hooks = _runtime.make_runtime_hooks(self, plan)
+        # The built-in constructor returns early when it is re-entered; adopt once.
+        if not isinstance(self.llm.model, Dep8Core):
+            Dep8Core.adopt(self.llm.model, plan, capability)
+
+    def load_weights(self, weights, weight_mapper=None):
+        """The built-in load, then the plan's load-hook fast paths (``weights``).
+
+        Collective when the plan has a load-hook fast path; every rank reaches it before
+        any CUDA graph is captured. Under a plan without one this is the built-in load.
+        """
+        result = _weights.load(self, weights, weight_mapper)
+        _weights.install_loaded_features(self, self._plan)
+        return result
+
+    def post_load_weights(self) -> None:
+        """The load-hook installs again, for load paths that skip ``load_weights``.
+
+        The loader's post-load walk visits this root module on every load path; the
+        installs are idempotent, so after ``load_weights`` this changes nothing.
+        """
+        _weights.install_loaded_features(self, self._plan)
+
+    def cache_derived_state(self) -> None:
+        """``post_load_weights`` for the loader paths whose walk calls only this stage."""
+        _weights.install_loaded_features(self, self._plan)

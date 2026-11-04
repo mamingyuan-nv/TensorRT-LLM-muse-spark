@@ -1,0 +1,657 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Which fast paths a model of this target is built with, decided once at construction.
+
+``FAST_PATHS`` names every fast path of the target, the shell hook that installs it
+and the fast paths it builds on (``depends_on``). A composition (``TargetPaths``) is
+the set of fast paths served at one ``CompositionKey`` -- the GPU architecture and the
+speculative-decoding mode -- closed under ``depends_on``, with the GPU topology it was
+validated on and the preconditions of the composition itself. The parallel layout is
+fixed by the target's identity (attention data-parallel over eight ranks, experts
+expert-parallel over the same eight), so it is not a key; ``composition`` still checks
+it, with the topology, the speculative mode and the NVFP4 checkpoint. Those facts are
+structural: a deployment that misses one has no composition, and runs the built-in
+modules through the target under ``modeling_v2="auto"`` (``NO_PATHS``) or raises under
+``require``. Nothing reads the environment to pick or trim a composition.
+
+``compose`` then checks the public preconditions the planned fast paths and the
+composition are written against (``PRECONDITIONS`` and the composition's own), once,
+agreed over the TP group, which under attention data parallelism is all eight ranks. A
+missing one, on any rank, raises ``ValueError`` naming each one, under ``auto`` as
+under ``require``: a composition is never served in part and never dropped because of
+a setting. The installers ask the resulting ``Plan`` per fast path (``Plan.enabled``).
+
+A fast path enters a composition in its own commit, once its gates have passed; a
+composition with no fast path is served (the built-in modules run through the
+target's ``PrefillTarget`` and ``DecodeTarget``) and is the identity every later
+fast path is measured against.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Type,
+    TypeVar,
+)
+
+from tensorrt_llm._torch._experimental.modeling_v2._router_index import ModelingV2Mode
+from tensorrt_llm._torch.distributed.communicator import Distributed
+from tensorrt_llm.logger import logger
+
+#: The log tag of this family.
+TAG = "[musespark_open]"
+
+#: The shell hooks a fast path can be installed from: ``construct`` (the shell's
+#: constructor, on the built model: ``layers.CONSTRUCT_INSTALLERS``), ``load`` (after the
+#: target weights load: ``weights.LOAD_INSTALLERS``) and ``executor`` (the executor
+#: hooks the shell declares: ``runtime.EXECUTOR_INSTALLERS``).
+HOOKS: Tuple[str, ...] = ("construct", "load", "executor")
+
+
+@dataclasses.dataclass(frozen=True)
+class FastPath:
+    """One fast path: what it replaces, the shell hook that installs it, the paths it builds on.
+
+    Raises:
+        ValueError: at construction, for a hook that is not one of ``HOOKS``.
+    """
+
+    name: str
+    summary: str
+    hook: str
+    depends_on: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.hook not in HOOKS:
+            raise ValueError(
+                f"{TAG} fast path {self.name!r}: hook {self.hook!r} is not one of {HOOKS}"
+            )
+
+
+#: Every fast path of this target. None yet: the identity composition runs the built-in
+#: modules through the target, and each fast path is added here, with its installer,
+#: in the commit that adds it to a composition.
+FAST_PATHS: Tuple[FastPath, ...] = ()
+
+#: The name of every fast path.
+FAST_PATH_NAMES: FrozenSet[str] = frozenset(path.name for path in FAST_PATHS)
+
+_BY_NAME: Dict[str, FastPath] = {path.name: path for path in FAST_PATHS}
+
+
+def closure(names: Iterable[str]) -> FrozenSet[str]:
+    """``names`` and every fast path they build on, transitively.
+
+    Raises:
+        KeyError: for a name that is not a fast path.
+    """
+    seen = set()
+    stack = list(names)
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        stack.extend(_BY_NAME[name].depends_on)
+    return frozenset(seen)
+
+
+def dependents(names: Iterable[str]) -> FrozenSet[str]:
+    """``names`` and every fast path that builds on one of them, transitively."""
+    names = frozenset(names)
+    return frozenset(path for path in FAST_PATH_NAMES if closure((path,)) & names)
+
+
+def hook_paths(paths: Iterable[str], hook: str) -> FrozenSet[str]:
+    """The fast paths of ``paths`` that ``hook`` installs."""
+    return frozenset(name for name in paths if _BY_NAME[name].hook == hook)
+
+
+def uninstallable(
+    paths: Iterable[str], hook: str, installers: Sequence[Tuple[str, Callable[..., Any]]]
+) -> List[str]:
+    """The fast paths of ``paths`` installed by ``hook`` that ``installers`` has no entry for."""
+    have = {name for name, _ in installers}
+    return sorted(hook_paths(paths, hook) - have)
+
+
+# --------------------------------------------------------------------------
+# Topology, layout and the composition key
+# --------------------------------------------------------------------------
+
+#: GPUs per node: one compute tray of an NVL72 rack, whose GPUs all share one NVLink domain.
+GPUS_PER_TRAY = 4
+
+
+def tp_group_nodes(mapping: Any) -> int:
+    """How many nodes ``mapping``'s TP group spans (the built-in model's own count)."""
+    return len({rank // mapping.gpus_per_node for rank in mapping.tp_group})
+
+
+def describe_topology(mapping: Any) -> str:
+    """The topology facts ``Topology.holds`` reads, in words."""
+    if mapping is None:
+        return "no mapping"
+    return (
+        f"{mapping.gpus_per_node} GPUs per node, the TP group over "
+        f"{tp_group_nodes(mapping)} node(s)"
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class Topology:
+    """Where the ranks of a TP group sit: ``nodes`` nodes of four GPUs.
+
+    The nodes are compute trays of one NVLink domain: the MNNVL allocations the fast
+    paths need hold only there.
+    """
+
+    description: str
+    nodes: int
+
+    def holds(self, mapping: Any) -> bool:
+        """Whether ``mapping``'s TP group spans exactly ``nodes`` nodes of four GPUs."""
+        return (
+            getattr(mapping, "gpus_per_node", None) == GPUS_PER_TRAY
+            and tp_group_nodes(mapping) == self.nodes
+        )
+
+
+#: The TP group over two nodes of four GPUs in one NVLink domain.
+TWO_TRAYS_OF_4 = Topology("two nodes of 4 in one NVLink domain", 2)
+
+
+def dep8_layout(mapping: Any) -> bool:
+    """Attention data-parallel over eight ranks, experts expert-parallel over the same eight.
+
+    The layout this target's identity names (its routing branch checks the same facts);
+    read again here so a class built without routing does not compose on another layout.
+    """
+    return (
+        mapping is not None
+        and mapping.world_size == 8
+        and mapping.tp_size == 8
+        and mapping.moe_ep_size == 8
+        and mapping.moe_tp_size == 1
+        and mapping.pp_size == 1
+        and mapping.cp_size == 1
+        and bool(mapping.enable_attention_dp)
+    )
+
+
+def describe_layout(mapping: Any) -> str:
+    """The layout facts ``dep8_layout`` reads, in words."""
+    if mapping is None:
+        return "no mapping"
+    return (
+        f"ws={mapping.world_size} tp={mapping.tp_size} moe_ep={mapping.moe_ep_size} "
+        f"moe_tp={mapping.moe_tp_size} pp={mapping.pp_size} cp={mapping.cp_size} "
+        f"attention_dp={mapping.enable_attention_dp}"
+    )
+
+
+#: The speculative-decoding key of a deployment without speculation.
+NO_SPECULATION = "none"
+
+#: What a composition is keyed by: the GPU architecture as an SM number (``sm_of``: 107
+#: for sm_107) and the speculative-decoding mode (``speculation_of``).
+CompositionKey = Tuple[int, str]
+
+
+def sm_of(compute_capability: Optional[Tuple[int, int]]) -> Optional[int]:
+    """The SM number of ``compute_capability`` (``(10, 7)`` -> 107), or None without one."""
+    if compute_capability is None:
+        return None
+    major, minor = compute_capability
+    return 10 * int(major) + int(minor)
+
+
+def speculation_of(spec_config: Any) -> str:
+    """The speculative-decoding key: ``"none"`` without speculation, else the mode and draft length.
+
+    The mode is the config's ``spec_dec_mode`` name in lower case (its class name when it
+    has none), followed by ``max_draft_len`` when the config states one, e.g. ``dflash7``.
+    """
+    if spec_config is None:
+        return NO_SPECULATION
+    mode = getattr(spec_config, "spec_dec_mode", None)
+    name = str(getattr(mode, "name", None) or type(spec_config).__name__).lower()
+    draft_len = getattr(spec_config, "max_draft_len", None)
+    return f"{name}{draft_len}" if draft_len else name
+
+
+def describe_quantization(model_config: Any) -> str:
+    """The checkpoint quantization ``nvfp4_checkpoint`` reads, in words."""
+    quant_config = getattr(model_config, "quant_config", None)
+    algo = getattr(quant_config, "quant_algo", None)
+    return str(getattr(algo, "name", algo))
+
+
+def nvfp4_checkpoint(model_config: Any) -> bool:
+    """Whether the checkpoint is NVFP4 (``hf_quant_config.json`` ``quant_algo``)."""
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    quant_config = getattr(model_config, "quant_config", None)
+    return getattr(quant_config, "quant_algo", None) == QuantAlgo.NVFP4
+
+
+# --------------------------------------------------------------------------
+# Compositions and plans
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class TargetPaths:
+    """A composition: the fast paths served at one ``CompositionKey``, closed under
+    ``depends_on``, the topology they were validated on, and the preconditions of the
+    composition beyond its paths' own (``PRECONDITIONS``).
+
+    Raises:
+        ValueError: at construction, for a name that is not a fast path or a fast
+            path whose dependency is not served.
+    """
+
+    served: FrozenSet[str]
+    topology: Topology
+    preconditions: Tuple["Precondition", ...] = ()
+
+    def __post_init__(self) -> None:
+        unknown = sorted(set(self.served) - FAST_PATH_NAMES)
+        if unknown:
+            raise ValueError(f"{TAG} not fast paths: {unknown}")
+        missing = sorted(closure(self.served) - set(self.served))
+        if missing:
+            raise ValueError(f"{TAG} a served fast path builds on unserved {missing}")
+
+
+@dataclasses.dataclass(frozen=True)
+class Plan:
+    """The fast paths a model is built with: a whole composition, or none (``NO_PATHS``).
+
+    Closed under ``depends_on`` like a composition (``plan_of`` closes a set). A test
+    harness builds a ``Plan`` itself and hands it to the installers; serving always
+    builds the shell, whose plan is ``compose``'s.
+
+    Raises:
+        ValueError: at construction, for a name that is not a fast path or a fast
+            path whose dependency is not in the plan.
+    """
+
+    paths: FrozenSet[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        unknown = sorted(set(self.paths) - FAST_PATH_NAMES)
+        if unknown:
+            raise ValueError(f"{TAG} not fast paths: {unknown}")
+        missing = sorted(closure(self.paths) - set(self.paths))
+        if missing:
+            raise ValueError(f"{TAG} a fast path of the plan builds on {missing}, not in it")
+
+    def enabled(self, path: str) -> bool:
+        """Whether ``path`` is one of the plan's fast paths.
+
+        Raises:
+            KeyError: for a name that is not a fast path.
+        """
+        if path not in FAST_PATH_NAMES:
+            raise KeyError(f"{TAG} not a fast path: {path!r}")
+        return path in self.paths
+
+    def __bool__(self) -> bool:
+        return bool(self.paths)
+
+    def describe(self) -> str:
+        """The plan's fast paths in ``FAST_PATHS`` order, for the log line."""
+        names = [path.name for path in FAST_PATHS if path.name in self.paths]
+        if not names:
+            return "0 fast paths (the built-in modules run through the target)"
+        return f"{len(names)} fast paths: {', '.join(names)}"
+
+
+#: The plan of a deployment with no composition; also the plan of a composition that
+#: serves no fast path yet.
+NO_PATHS = Plan()
+
+
+def plan_of(*names: str) -> Plan:
+    """The plan of ``names`` and every fast path they build on."""
+    return Plan(closure(names))
+
+
+def served_compositions(compositions: Mapping[CompositionKey, TargetPaths]) -> str:
+    """The compositions this target serves, in words."""
+    keys = (
+        ", ".join(
+            f"sm{sm} speculation {spec} on {compositions[sm, spec].topology.description}"
+            for sm, spec in sorted(compositions)
+        )
+        or "none"
+    )
+    return (
+        f"{keys}, each with an NVFP4 checkpoint and attention data-parallel over 8 ranks with "
+        "the experts expert-parallel over the same 8 (moe_tp 1, pp 1, cp 1)"
+    )
+
+
+def composition(
+    model_config: Any,
+    compositions: Mapping[CompositionKey, TargetPaths],
+    compute_capability: Optional[Tuple[int, int]],
+) -> Optional[TargetPaths]:
+    """The composition this deployment is served with, or None. Pure: reads its arguments only.
+
+    Every fact read here is structural: the GPU architecture (``compute_capability``,
+    read once from the device by the caller, as ``route`` gets it), the parallel
+    layout (``dep8_layout``), where its ranks sit (``Topology``), the speculative
+    mode (``speculation_of``) and the checkpoint quantization. An architecture or a
+    speculative mode without an entry has no composition.
+    """
+    mapping = getattr(model_config, "mapping", None)
+    if mapping is None or not dep8_layout(mapping) or not nvfp4_checkpoint(model_config):
+        return None
+    key = (sm_of(compute_capability), speculation_of(getattr(model_config, "spec_config", None)))
+    served = compositions.get(key)
+    if served is None or not served.topology.holds(mapping):
+        return None
+    return served
+
+
+def unserved_reason(
+    model_config: Any,
+    compositions: Mapping[CompositionKey, TargetPaths],
+    compute_capability: Optional[Tuple[int, int]],
+) -> str:
+    """Why ``composition`` found none for this deployment, naming every fact it read."""
+    mapping = getattr(model_config, "mapping", None)
+    spec = speculation_of(getattr(model_config, "spec_config", None))
+    arch = "no CUDA device" if compute_capability is None else f"sm{sm_of(compute_capability)}"
+    return (
+        f"{arch}, {describe_layout(mapping)}, {describe_topology(mapping)}, speculation {spec}, "
+        f"checkpoint quantization {describe_quantization(model_config)}; the compositions are "
+        + served_compositions(compositions)
+    )
+
+
+def require_served(
+    model_config: Any,
+    mode: ModelingV2Mode,
+    compositions: Mapping[CompositionKey, TargetPaths],
+    compute_capability: Optional[Tuple[int, int]],
+) -> None:
+    """Raise under ``require`` when the deployment has no composition; before any construction.
+
+    Raises:
+        ValueError: under ``modeling_v2="require"`` when ``composition`` is None.
+    """
+    if (
+        mode is ModelingV2Mode.REQUIRE
+        and composition(model_config, compositions, compute_capability) is None
+    ):
+        raise ValueError(
+            f"modeling_v2='require': {TAG} the dep8 target has no composition for this "
+            "deployment: " + unserved_reason(model_config, compositions, compute_capability)
+        )
+
+
+# --------------------------------------------------------------------------
+# Preconditions
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Precondition:
+    """A public setting the fast paths are written against, and how a built model shows it.
+
+    ``holds(text_model, model_config)`` reads the built text model and its config, or
+    the public helper the built-in model reads the setting through; never the
+    environment directly. ``needed_by`` names the fast paths written against it; empty
+    means every composition.
+    """
+
+    requirement: str
+    holds: Callable[[Any, Any], bool]
+    needed_by: Tuple[str, ...] = ()
+
+    def needed(self, paths: FrozenSet[str]) -> bool:
+        """Whether a model built with ``paths`` needs this precondition."""
+        return not self.needed_by or bool(set(self.needed_by) & set(paths))
+
+
+def _pdl_enabled(text_model, model_config) -> bool:
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    return bool(get_env_enable_pdl())
+
+
+def _builtin_switch(name: str, on: bool) -> Callable[[Any, Any], bool]:
+    """A built-in model switch, read through the built-in module's own helper ``name``."""
+
+    def holds(text_model, model_config) -> bool:
+        from tensorrt_llm._torch.models import modeling_musespark_open as builtin
+
+        return bool(getattr(builtin, name)()) == on
+
+    return holds
+
+
+def _nvlink_one_sided_on_every_moe_layer(text_model, model_config) -> bool:
+    from .comm import every_moe_layer_on_nvlink_one_sided
+
+    return every_moe_layer_on_nvlink_one_sided(text_model)
+
+
+#: Every public precondition of a fast path, in the order they are reported.
+PRECONDITIONS: Tuple[Precondition, ...] = (
+    Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
+)
+
+#: On sm107, the built-in model's SM103-measured fused kernels, which this target's
+#: compositions run (the built-in boundary kernels) and build on.
+SM107_FUSED_KERNELS = Precondition(
+    "the built-in fused kernels on sm107 (MUSESPARK_OPEN_SM107_FUSED_KERNELS=1)",
+    _builtin_switch("_sm107_fused_kernels_enabled", True),
+)
+
+#: The one-sided NVLink MoE communication on every MoE layer: the communication factory's
+#: choice under attention DP with moe_tp 1 when TRTLLM_FORCE_COMM_METHOD does not name
+#: another. Every dispatch and combine of this target goes through those objects.
+NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER = Precondition(
+    "the NVLinkOneSided MoE communication on every MoE layer (attention DP, moe_tp 1, "
+    "TRTLLM_FORCE_COMM_METHOD unset)",
+    _nvlink_one_sided_on_every_moe_layer,
+)
+
+
+def preconditions(paths: FrozenSet[str], served: TargetPaths) -> Tuple[Precondition, ...]:
+    """The preconditions of a model built with ``paths`` from composition ``served``."""
+    return tuple(p for p in PRECONDITIONS if p.needed(paths)) + tuple(served.preconditions)
+
+
+def missing_preconditions(
+    text_model: Any, model_config: Any, required: Iterable[Precondition]
+) -> List[str]:
+    """The requirements of ``required`` this rank's built model does not meet. Changes nothing."""
+    return [p.requirement for p in required if not p.holds(text_model, model_config)]
+
+
+# --------------------------------------------------------------------------
+# Capacity gates (machinery; no fast path of this target is capacity-gated)
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class CapacityGate:
+    """A served fast path left out above a request capacity, because of what it costs.
+
+    ``path`` (and every fast path built on it) is in the plan only when the engine's
+    ``max_batch_size`` is at most ``most_requests``; an unknown ``max_batch_size``
+    leaves it out. ``cost`` says in words what the path takes from the deployment.
+    """
+
+    path: str
+    most_requests: int
+    cost: str
+
+
+#: The fast paths a plan carries only at a few concurrent requests: none.
+CAPACITY_GATES: Tuple[CapacityGate, ...] = ()
+
+
+def capacity_gated(
+    paths: FrozenSet[str], max_batch_size: Optional[int]
+) -> Tuple[FrozenSet[str], List[CapacityGate]]:
+    """``paths`` without the gates closed at ``max_batch_size``, and the gates that closed.
+
+    A gate closes when its path is in ``paths`` and ``max_batch_size`` is None or above
+    its ``most_requests``; the path and its dependents leave the set, which stays closed
+    under ``depends_on``. Changes nothing.
+    """
+    closed = [
+        gate
+        for gate in CAPACITY_GATES
+        if gate.path in paths and (max_batch_size is None or max_batch_size > gate.most_requests)
+    ]
+    if not closed:
+        return paths, closed
+    return paths - dependents(gate.path for gate in closed), closed
+
+
+def compose(
+    text_model: Any,
+    model_config: Any,
+    mode: ModelingV2Mode,
+    compositions: Mapping[CompositionKey, TargetPaths],
+    compute_capability: Optional[Tuple[int, int]],
+    max_batch_size: Optional[int] = None,
+) -> Plan:
+    """The plan this model is built with: its composition's fast paths, or ``NO_PATHS``.
+
+    Call after the built-in constructor and before anything is installed. A deployment
+    without a composition (``composition``, structural) gets ``NO_PATHS`` under
+    ``auto`` and raises under ``require``. Otherwise the plan is the composition's fast
+    paths less those a capacity gate closes at the engine's ``max_batch_size`` (none
+    is gated), and the preconditions of those paths and of the composition are checked
+    once, agreed over the TP group (collective; every rank returns the same plan or
+    raises the same error). The composition line is logged either way.
+
+    Raises:
+        ValueError: under ``modeling_v2="require"`` when the deployment has no
+            composition; under any mode when a precondition is missing on some rank.
+    """
+    served = composition(model_config, compositions, compute_capability)
+    if served is None:
+        require_served(model_config, mode, compositions, compute_capability)
+        reason = unserved_reason(model_config, compositions, compute_capability)
+        logger.info(
+            f"{TAG} dep8: no composition for this deployment ({reason}); running the built-in "
+            "modules through the target"
+        )
+        return NO_PATHS
+    mapping = getattr(model_config, "mapping", None)
+    paths, gated = capacity_gated(frozenset(served.served), max_batch_size)
+    local = missing_preconditions(text_model, model_config, preconditions(paths, served))
+    missing = agreed_union(mapping, local)
+    composed = (
+        f"{TAG} sm{sm_of(compute_capability)} dep{mapping.tp_size} on "
+        f"{served.topology.description}, speculation "
+        f"{speculation_of(getattr(model_config, 'spec_config', None))}"
+    )
+    if missing:
+        raise ValueError(f"{composed}: the composition needs " + "; ".join(missing))
+    plan = Plan(paths)
+    for gate in gated:
+        composed += (
+            f" without {gate.path} (max_batch_size {max_batch_size} above {gate.most_requests};"
+            f" it costs {gate.cost})"
+        )
+    logger.info(f"{composed}: {plan.describe()}")
+    return plan
+
+
+# --------------------------------------------------------------------------
+# Install refusals agreed over the TP group (all eight ranks under attention DP)
+# --------------------------------------------------------------------------
+_T = TypeVar("_T")
+
+
+def group_size(mapping) -> int:
+    """The TP group size of ``mapping`` (1 for None or an object without ``tp_size``)."""
+    return int(getattr(mapping, "tp_size", 1) or 1) if mapping is not None else 1
+
+
+def agreed_refusal(mapping, local: Optional[str]) -> Optional[str]:
+    """``local`` (this rank's reason to refuse, or None) as all of ``mapping``'s TP group agrees.
+
+    Collective over the TP group when it has more than one rank: every rank of the
+    group must call it at the same point, whatever its own reason. A group of one
+    returns ``local``. Returns None when no rank refuses; the reason itself when every
+    rank gives the same one; otherwise the distinct reasons, followed by the TP ranks
+    that gave one. Changes nothing.
+    """
+    if group_size(mapping) <= 1:
+        return local
+    everyone = Distributed.get(mapping).tp_allgather(local, small_payload=True)
+    refused = [(rank, why) for rank, why in enumerate(everyone) if why is not None]
+    if not refused:
+        return None
+    reasons = sorted({why for _, why in refused})
+    if len(refused) == len(everyone) and len(reasons) == 1:
+        return reasons[0]
+    ranks = [rank for rank, _ in refused]
+    return f"{'; '.join(reasons)} (on TP ranks {ranks} of {len(everyone)})"
+
+
+def agreed_install(
+    mapping,
+    install: Callable[[], _T],
+    refusals: Tuple[Type[Exception], ...] = (ValueError,),
+) -> _T:
+    """``install()``'s result, or its refusal raised on every rank of ``mapping``'s TP group.
+
+    For an installer that runs no collective itself: a ``refusals`` exception it raises
+    on this rank is held, every rank's outcome is agreed (``agreed_refusal``, collective
+    when the group has more than one rank, so every rank calls this at the same point),
+    and every rank raises the agreed reason as a ``ValueError`` when any rank refused.
+    An exception outside ``refusals`` propagates unagreed.
+    """
+    result = None
+    held: Optional[Exception] = None
+    try:
+        result = install()
+    except refusals as error:
+        held = error
+    reason = agreed_refusal(mapping, None if held is None else (str(held) or type(held).__name__))
+    if reason is not None:
+        raise ValueError(reason) from held
+    return result
+
+
+def agreed_union(mapping, local: Sequence[str]) -> List[str]:
+    """Every item some rank of ``mapping``'s TP group lists, the same list on every rank.
+
+    Collective over the TP group when it has more than one rank: every rank of the group
+    must call it at the same point, whatever it lists. An item only some ranks list
+    names those ranks. Changes nothing.
+    """
+    if group_size(mapping) <= 1:
+        return list(dict.fromkeys(local))
+    everyone = Distributed.get(mapping).tp_allgather(list(local), small_payload=True)
+    ranks: dict = {}
+    for rank, items in enumerate(everyone):
+        for item in items:
+            ranks.setdefault(item, []).append(rank)
+    return [
+        item if len(seen) == len(everyone) else f"{item} (on TP ranks {seen} of {len(everyone)})"
+        for item, seen in ranks.items()
+    ]
