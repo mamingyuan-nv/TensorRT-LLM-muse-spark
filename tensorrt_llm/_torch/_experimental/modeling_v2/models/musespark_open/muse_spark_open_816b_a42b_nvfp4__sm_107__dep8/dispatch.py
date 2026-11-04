@@ -79,10 +79,17 @@ class FastPath:
             )
 
 
-#: Every fast path of this target. None yet: the identity composition runs the built-in
-#: modules through the target, and each fast path is added here, with its installer,
-#: in the commit that adds it to a composition.
-FAST_PATHS: Tuple[FastPath, ...] = ()
+#: Every fast path of this target. Each is added here, with its installer, in the commit
+#: that adds it to a composition.
+FAST_PATHS: Tuple[FastPath, ...] = (
+    FastPath(
+        "adp_context_admission",
+        "every attention-DP rank holds its context requests (never a generation request) until "
+        "each rank has a full context step or a limit is hit, so a burst runs as one full step "
+        "per rank: the engine's RuntimeHooks.context_admission (runtime.AdpContextAdmission)",
+        "executor",
+    ),
+)
 
 #: The name of every fast path.
 FAST_PATH_NAMES: FrozenSet[str] = frozenset(path.name for path in FAST_PATHS)
@@ -451,9 +458,46 @@ def _nvlink_one_sided_on_every_moe_layer(text_model, model_config) -> bool:
     return every_moe_layer_on_nvlink_one_sided(text_model)
 
 
+def _kv_cache_manager_v2(text_model, model_config) -> bool:
+    from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
+        MuseSparkOpenOmniForConditionalGeneration,
+    )
+
+    pretrained = getattr(model_config, "pretrained_config", None)
+    return bool(MuseSparkOpenOmniForConditionalGeneration.requires_kv_cache_manager_v2(pretrained))
+
+
+def _context_admission_hook(text_model, model_config) -> bool:
+    from tensorrt_llm._torch.pyexecutor import runtime_hooks
+
+    return "context_admission" in {f.name for f in dataclasses.fields(runtime_hooks.RuntimeHooks)}
+
+
+#: The KV cache manager V2, which the built-in model requires: the admission's held
+#: requests keep the capacity scheduling grew, and its router-parity latch reads the V2
+#: cursor.
+KV_CACHE_MANAGER_V2 = Precondition(
+    "KV cache manager V2 (the built-in model's requires_kv_cache_manager_v2)",
+    _kv_cache_manager_v2,
+    needed_by=("adp_context_admission",),
+)
+
+#: The engine's context-admission hook: RuntimeHooks.context_admission and its call in
+#: PyExecutor._schedule, a declared edit of the two engine files this target is delivered
+#: with (tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and py_executor.py). Read off
+#: runtime_hooks.py; the executor's own "armed" log line shows py_executor.py calls it.
+CONTEXT_ADMISSION_HOOK = Precondition(
+    "the engine's context-admission hook (RuntimeHooks.context_admission: the declared edit of "
+    "tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and py_executor.py delivered with this target)",
+    _context_admission_hook,
+    needed_by=("adp_context_admission",),
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
+    KV_CACHE_MANAGER_V2,
+    CONTEXT_ADMISSION_HOOK,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's
