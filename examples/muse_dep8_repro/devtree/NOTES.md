@@ -417,3 +417,20 @@ A first submission (955654) died in the mutation set-up (the copied snapshot was
   949708, single node) and r4c serving (950260, 2 nodes) with the same logic.
 - `test_py_executor.py`'s full coverage of `_schedule` / `_pad_empty_attention_dp_batch` under the edit is whatever the
   image's tests cover; they pass identically in both arms (suite results above).
+- The full chain shell -> `runtime_hooks` -> executor with a composed plan was not built: a composition needs the 8-rank
+  DEP8 mapping, and the one-GPU smoke's tiny model has none (`runtime_hooks` None there). That the serving engine's
+  `model_engine.model` is the D8 shell (so `__init__` finds the hook) is expected from the loader (the runner reads its
+  hooks off the same object) but unverified; the per-executor `armed` line in the boot gate is the check.
+
+### For the gates workflow (S0b)
+
+- Provenance (DESIGN 6.8): a v2 arm now mounts, besides the package, `cache/<tag>/v2tree/tensorrt_llm/_torch/pyexecutor/
+  {runtime_hooks,py_executor}.py` (from the same `tree_check.sh` export, `TREE_COMMIT` there). The mount allowlist of the
+  provenance check must accept exactly these two; no v1 overlay path appears in a v2 arm.
+- Boot evidence of the hook: the composition line `... speculation none: 1 fast paths: adp_context_admission` and two
+  `[musespark_open] dep8 adp_context_admission armed on this executor: min_tokens=7800 max_wait_iters=2000
+  max_wait_ms=1500 stall_ms=300 idle_sleep_ms=2 max_wait_ms_mixed=0 empty_rank_ms=off` lines per rank (KV-estimation
+  executor + serving executor), on all 8 ranks. Release lines (rank 0): `... adp_context_admission release reason=...`.
+- Prefill protocol (DESIGN 6.6, Q1 "yes"): GPU busy per 8,000-token step, rank median over the 20 bursts; arm validity:
+  in >= 16 of 20 bursts all 8 ranks ran one context step of 7,999-8,000 compute tokens. Both `dep8v2s0_ctx` and
+  `dep8v1s0_ctx` now run the hold.
