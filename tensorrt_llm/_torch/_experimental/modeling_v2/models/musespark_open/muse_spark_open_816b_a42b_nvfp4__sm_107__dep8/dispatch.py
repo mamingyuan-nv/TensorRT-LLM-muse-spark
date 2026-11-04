@@ -132,6 +132,14 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         depends_on=("flat_moe",),
     ),
+    FastPath(
+        "fast_route",
+        "the flat MoE chain's top-8 at 1..128 rows in one PDL launch (8 exact max-reductions over "
+        "64-bit (rank, 255 - id) keys, the built-in weight-sum tree) writing the BF16 routing "
+        "scales, bitwise the built-in routing kernel + the scheduler's cast (ops/moe/fast_route)",
+        "construct",
+        depends_on=("flat_moe",),
+    ),
 )
 
 #: The name of every fast path.

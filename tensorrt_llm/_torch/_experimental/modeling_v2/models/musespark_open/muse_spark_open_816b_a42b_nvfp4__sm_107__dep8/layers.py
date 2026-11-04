@@ -297,6 +297,52 @@ def install_router_bf16x3(
     return ops
 
 
+def install_fast_route(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``fast_route``: the flat chain's top-8 at 1..128 rows runs ``fast_route``, which writes the
+    BF16 routing scales the leaf takes.
+
+    Raises:
+        ValueError: if a layer's routing is not the top-8 of 256 with FP32 weights the op
+            reproduces, or its leaf takes routing scales other than BF16.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .ops.moe.fast_route import fast_route
+
+    moes = _flat_moes(model, "fast_route")
+
+    def refusal(moe) -> Optional[str]:
+        routing = moe.experts.routing_method
+        if (routing.top_k, routing.num_experts) != (8, 256):
+            return f"top-{routing.top_k} of {routing.num_experts}"
+        if routing.output_dtype != torch.float32:
+            return f"routing weights in {routing.output_dtype}"
+        scales = moe.experts.backend.input_requirement.routing_scales_dtype
+        if scales != torch.bfloat16:
+            return f"the leaf takes {scales} routing scales"
+        return None
+
+    def install():
+        refusals = [f"layer {index}: {why}" for index, moe in moes if (why := refusal(moe)) is not None]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 fast_route cannot serve " + "; ".join(refusals))
+        pdl = bool(get_env_enable_pdl())
+        for _, moe in moes:
+            moe._d8_fast_route = fast_route
+            moe._d8_pdl = pdl
+        return fast_route
+
+    op = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 fast_route installed: the top-8 of the {len(moes)} flat MoE layers runs "
+        "fast_route at 1..128 rows (one launch, BF16 scales, bitwise the built-in routing + cast); "
+        "the built-in routing above"
+    )
+    return op
+
+
 def _attention_module():
     from . import attention
 
@@ -315,6 +361,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("global_decode_splitkv", install_global_decode_splitkv),
     ("flat_moe", install_flat_moe),
     ("router_bf16x3", install_router_bf16x3),
+    ("fast_route", install_fast_route),
 )
 
 

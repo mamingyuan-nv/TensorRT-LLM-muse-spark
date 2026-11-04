@@ -93,6 +93,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "global_decode_splitkv",
             "flat_moe",
             "router_bf16x3",
+            "fast_route",
         }
     )
 

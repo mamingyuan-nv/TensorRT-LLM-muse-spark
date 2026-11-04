@@ -62,6 +62,8 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``router_bf16x3`` (``ops/moe``), the flat chain's router on a BF16x3 split-K kernel at
   3..32 rows and the CuTe BF16x3 router above 128 rows (not bitwise the built-in TF32x3
   router; accuracy-gated).
+* ``fast_route`` (``ops/moe``), the flat chain's top-8 at 1..128 rows in one launch with the
+  BF16 routing scales, bitwise the built-in routing and cast.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -318,6 +320,7 @@ DEP8_PATHS: frozenset = frozenset(
         "global_decode_splitkv",
         "flat_moe",
         "router_bf16x3",
+        "fast_route",
     }
 )
 

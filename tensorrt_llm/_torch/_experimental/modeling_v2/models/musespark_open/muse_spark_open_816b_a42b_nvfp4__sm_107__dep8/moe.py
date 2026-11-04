@@ -17,7 +17,8 @@ the chain is bitwise the built-in layer. Each MoE fast path then replaces one st
 one plain attribute its installer (``layers``) sets, a construction fact; a step whose
 attribute is unset is the built-in step:
 
-* ``router_bf16x3`` (``_d8_router_ops``) the router at 3..32 rows and above 128 rows.
+* ``router_bf16x3`` (``_d8_router_ops``) the router at 3..32 rows and above 128 rows;
+* ``fast_route`` (``_d8_fast_route``) the top-8 at 1..128 rows, with the BF16 routing scales.
 
 What the scheduler's path does that the chain reproduces, and from which facts:
 
@@ -59,6 +60,8 @@ class Dep8MoE(MuseSparkOpenMoE):
 
     #: router_bf16x3: ``(small, large)`` -- the 3..32-row op and the above-128-row op.
     _d8_router_ops: Optional[Tuple[Any, Any]] = None
+    #: fast_route: the 1..128-row top-8 op.
+    _d8_fast_route: Any = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
     _d8_pdl: bool = False
 
@@ -198,8 +201,16 @@ class Dep8MoE(MuseSparkOpenMoE):
 
     def _d8_routing(self, logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-8 ids (int32) and their renormalized weights in the leaf's routing-scale dtype:
-        the built-in routing method, then the scheduler's cast."""
-        ids, scales = self.experts.routing_method.apply(logits)
+        the built-in routing method, then the scheduler's cast. ``fast_route``: at 1..128 rows
+        (the call's rows; the bucket's under a prefill graph) one kernel writes both, the
+        weights already BF16, bitwise the built-in pair."""
+        routing = self.experts.routing_method
+        rows = logits.shape[0]
+        if self._d8_fast_route is not None and 0 < rows <= FAST_ROUTE_MAX_ROWS and logits.is_contiguous():
+            return self._d8_fast_route(
+                logits, routing.e_score_correction_bias, routing.renorm_eps, self._d8_pdl
+            )
+        ids, scales = routing.apply(logits)
         return ids.to(torch.int32), _to_scales_dtype(self.experts, scales)
 
     def _d8_pool(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -253,6 +264,9 @@ class Dep8MoE(MuseSparkOpenMoE):
         combined = self.finalize(gemm2_output, index, scales, rows, ids)
         return combined.to(output_dtype), False
 
+
+#: ``fast_route``'s band (the built-in fused routing kernel's): 1..128 rows.
+FAST_ROUTE_MAX_ROWS = 128
 
 #: ``router_bf16x3``'s two bands: the 3..32-row op and the op above 128 rows.
 ROUTER_SMALL_ROWS = (3, 32)

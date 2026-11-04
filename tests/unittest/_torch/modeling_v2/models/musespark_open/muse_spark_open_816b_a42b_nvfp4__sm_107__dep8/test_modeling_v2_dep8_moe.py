@@ -287,3 +287,23 @@ def test_router_bf16x3_bands_follow_the_rows_of_the_call(rows, band):
         assert seen == [] and calls == [("router", rows)]
     else:
         assert seen[0][:2] == (band, rows) and calls == []
+
+
+@pytest.mark.parametrize("rows, fast", [(1, True), (128, True), (129, False), (0, False)])
+def test_fast_route_band_follows_the_rows_of_the_call(rows, fast):
+    m, calls, _ = _stand_in([max(rows, 1)] * 8)
+    seen = []
+    routing = m.experts.routing_method
+    routing.e_score_correction_bias = "bias"
+    routing.renorm_eps = 1e-20
+    m.__dict__.update(
+        _d8_fast_route=lambda logits, bias, eps, pdl: seen.append((logits.shape[0], bias, eps, pdl))
+        or (torch.zeros(logits.shape[0], 8, dtype=torch.int32), torch.zeros(logits.shape[0], 8, dtype=torch.bfloat16)),
+        _d8_pdl=True,
+    )
+    ids, scales = m._d8_routing(torch.zeros(rows, 256))
+    assert ids.dtype == torch.int32 and scales.dtype == torch.bfloat16
+    if fast:
+        assert seen == [(rows, "bias", 1e-20, True)] and not [c for c in calls if c[0] == "route"]
+    else:
+        assert seen == [] and [c[0] for c in calls] == ["route"]
