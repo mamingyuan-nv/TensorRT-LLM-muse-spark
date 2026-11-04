@@ -24,6 +24,7 @@ watchdog (``WATCHDOG_S``) turns a harness hang into a failure.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import threading
 import time
 from types import SimpleNamespace
@@ -36,7 +37,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     modeling,
     runtime,
 )
-from tensorrt_llm._torch.pyexecutor import runtime_hooks
+from tensorrt_llm._torch.pyexecutor import py_executor, runtime_hooks
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -1107,3 +1108,30 @@ def test_an_engine_without_the_hook_is_refused_under_every_mode(monkeypatch, mod
     monkeypatch.setattr(runtime_hooks, "RuntimeHooks", ImageRuntimeHooks)
     with pytest.raises(ValueError, match="context-admission hook"):
         dispatch.compose(text_model, config, mode, modeling.TARGET_PATHS, (10, 7), 32)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_an_executor_that_does_not_read_the_hooks_is_refused_under_every_mode(monkeypatch, mode):
+    """The delivered runtime_hooks.py with the image's py_executor.py (which never imports
+    runtime_hooks_of, so no executor would call the admission): refused, naming the hook."""
+    text_model, config = _served(monkeypatch)
+    assert dispatch.CONTEXT_ADMISSION_HOOK.holds(None, config)
+    monkeypatch.delattr(py_executor, "runtime_hooks_of")
+    assert not dispatch.CONTEXT_ADMISSION_HOOK.holds(None, config)
+    with pytest.raises(ValueError, match="context-admission hook"):
+        dispatch.compose(text_model, config, mode, modeling.TARGET_PATHS, (10, 7), 32)
+
+
+@pytest.mark.parametrize(
+    "method, call", dispatch._EXECUTOR_HOOK_SITES, ids=[m for m, _ in dispatch._EXECUTOR_HOOK_SITES]
+)
+def test_an_executor_without_a_hook_site_is_refused(monkeypatch, method, call):
+    """Each executor method that reads or calls the admission, replaced by one that does not."""
+    assert dispatch.CONTEXT_ADMISSION_HOOK.holds(None, None)
+    assert call in inspect.getsource(getattr(PyExecutor, method))
+
+    def stand_in(self, *args, **kwargs):  # the method without the admission
+        return None
+
+    monkeypatch.setattr(PyExecutor, method, stand_in)
+    assert not dispatch.CONTEXT_ADMISSION_HOOK.holds(None, None)

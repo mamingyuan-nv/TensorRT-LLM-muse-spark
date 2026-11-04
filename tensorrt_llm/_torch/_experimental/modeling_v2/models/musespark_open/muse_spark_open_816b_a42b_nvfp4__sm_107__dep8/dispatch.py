@@ -467,10 +467,40 @@ def _kv_cache_manager_v2(text_model, model_config) -> bool:
     return bool(MuseSparkOpenOmniForConditionalGeneration.requires_kv_cache_manager_v2(pretrained))
 
 
-def _context_admission_hook(text_model, model_config) -> bool:
-    from tensorrt_llm._torch.pyexecutor import runtime_hooks
+#: Where the delivered py_executor.py reads and calls the hook: each method's source must
+#: name ``_context_admission`` and the text after it (the image's names neither).
+_EXECUTOR_HOOK_SITES: Tuple[Tuple[str, str], ...] = (
+    ("__init__", "runtime_hooks_of("),
+    ("_schedule", ".admit("),
+    ("_pad_empty_attention_dp_batch", ".idle_hold("),
+)
 
-    return "context_admission" in {f.name for f in dataclasses.fields(runtime_hooks.RuntimeHooks)}
+
+def _context_admission_hook(text_model, model_config) -> bool:
+    """Both delivered engine files are the loaded ones.
+
+    ``runtime_hooks.py``: ``RuntimeHooks`` has the ``context_admission`` field.
+    ``py_executor.py``: the executor module reads the model's hooks through this
+    ``runtime_hooks_of`` (the image's neither imports it nor reads any hook), and its
+    ``__init__``, ``_schedule`` and ``_pad_empty_attention_dp_batch`` read and call the
+    admission (``_EXECUTOR_HOOK_SITES``). Without the source to read, it does not hold.
+    """
+    import inspect
+
+    from tensorrt_llm._torch.pyexecutor import py_executor, runtime_hooks
+
+    if "context_admission" not in {f.name for f in dataclasses.fields(runtime_hooks.RuntimeHooks)}:
+        return False
+    if getattr(py_executor, "runtime_hooks_of", None) is not runtime_hooks.runtime_hooks_of:
+        return False
+    for method, call in _EXECUTOR_HOOK_SITES:
+        try:
+            source = inspect.getsource(getattr(py_executor.PyExecutor, method))
+        except (AttributeError, OSError, TypeError):
+            return False
+        if "_context_admission" not in source or call not in source:
+            return False
+    return True
 
 
 #: The KV cache manager V2, which the built-in model requires: the admission's held
@@ -482,13 +512,16 @@ KV_CACHE_MANAGER_V2 = Precondition(
     needed_by=("adp_context_admission",),
 )
 
-#: The engine's context-admission hook: RuntimeHooks.context_admission and its call in
-#: PyExecutor._schedule, a declared edit of the two engine files this target is delivered
-#: with (tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and py_executor.py). Read off
-#: runtime_hooks.py; the executor's own "armed" log line shows py_executor.py calls it.
+#: The engine's context-admission hook: RuntimeHooks.context_admission and the executor
+#: that reads it (runtime_hooks_of in PyExecutor.__init__) and calls it (_schedule,
+#: _pad_empty_attention_dp_batch), a declared edit of the two engine files this target is
+#: delivered with (tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and py_executor.py).
+#: Read off both loaded modules (``_context_admission_hook``); the executor's own "armed"
+#: log line shows the call ran.
 CONTEXT_ADMISSION_HOOK = Precondition(
-    "the engine's context-admission hook (RuntimeHooks.context_admission: the declared edit of "
-    "tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and py_executor.py delivered with this target)",
+    "the engine's context-admission hook (RuntimeHooks.context_admission, read by PyExecutor.__init__ "
+    "through runtime_hooks_of and called in _schedule and _pad_empty_attention_dp_batch: the declared "
+    "edit of tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and py_executor.py delivered with this target)",
     _context_admission_hook,
     needed_by=("adp_context_admission",),
 )
