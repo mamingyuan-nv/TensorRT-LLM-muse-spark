@@ -6,3 +6,13 @@
 README.md
 models/musespark_open/routing.py
 models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/*
+# S1: the preattn_prep promotion (DESIGN.md 3.4, Q5): the entry moved byte-for-byte from the TEP target's ops/ to the
+# catalog (the TEP path is deleted), and the TEP import lines of its six importers rewritten to the catalog module.
+catalog/attention/preattn_prep.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/preattn_prep.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/attention.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/modeling.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/swa_block.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/preattn_prep_append.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/multi_request_prep_append.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/kernels/swa_block/attention.py

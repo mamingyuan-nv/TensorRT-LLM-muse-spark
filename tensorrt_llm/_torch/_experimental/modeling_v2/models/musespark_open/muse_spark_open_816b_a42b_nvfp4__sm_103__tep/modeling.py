@@ -424,7 +424,10 @@ from . import layers as _layers
 from . import weights as _weights
 from .attention import DecodeAttentionPlan
 from .layers import _NO_ALLREDUCE, PostAttnHopCall
-from .ops.attention.preattn_prep import PreattnPrep, preattn_prep
+from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+    PreattnPrep,
+    preattn_prep,
+)
 
 
 class MuseSparkOpenTepModelingV2(MuseSparkOpenModel):

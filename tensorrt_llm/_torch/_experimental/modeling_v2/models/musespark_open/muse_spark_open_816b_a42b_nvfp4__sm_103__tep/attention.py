@@ -27,8 +27,13 @@ from .ops.attention.paged_decode_attention import HEAD_DIM as _DECODE_HEAD_DIM
 from .ops.attention.paged_decode_attention import MAX_ROWS as _DECODE_MAX_ROWS
 from .ops.attention.paged_decode_attention import Q_PER_KV as _DECODE_Q_PER_KV
 from .ops.attention.paged_decode_attention import paged_decode_attention, window_splits
-from .ops.attention.preattn_prep import HEAD_DIM as _PREP_HEAD_DIM
-from .ops.attention.preattn_prep import PreattnPrep, is_rope_table
+from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+    HEAD_DIM as _PREP_HEAD_DIM,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+    PreattnPrep,
+    is_rope_table,
+)
 
 #: Rows a decode step may carry for ``preattn_prep`` to run: 128 requests of a
 #: last accepted token and 7 drafts each (a generation worker of ``max_batch_size``

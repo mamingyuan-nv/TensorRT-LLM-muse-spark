@@ -60,8 +60,14 @@ from .paged_decode_attention import (
 )
 from .paged_decode_attention import HEAD_DIM as _HEAD_DIM
 from .paged_decode_attention import paged_decode_attention as _paged_decode_attention
-from .preattn_prep import _normalize, _rotate, _rsqrt_approx_ftz
-from .preattn_prep import preattn_prep as _preattn_prep
+from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+    _normalize,
+    _rotate,
+    _rsqrt_approx_ftz,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+    preattn_prep as _preattn_prep,
+)
 
 HEAD_DIM = _HEAD_DIM
 #: Stages of the split kernel's key loop: it runs at most once per program.
