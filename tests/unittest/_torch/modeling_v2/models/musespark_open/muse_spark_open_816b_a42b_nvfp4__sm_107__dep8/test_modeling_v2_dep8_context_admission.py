@@ -23,8 +23,10 @@ watchdog (``WATCHDOG_S``) turns a harness hang into a failure.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import inspect
+import textwrap
 import threading
 import time
 from types import SimpleNamespace
@@ -1135,3 +1137,40 @@ def test_an_executor_without_a_hook_site_is_refused(monkeypatch, method, call):
 
     monkeypatch.setattr(PyExecutor, method, stand_in)
     assert not dispatch.CONTEXT_ADMISSION_HOOK.holds(None, None)
+
+
+def _executor_admission(model_engine, enable_attention_dp=True):
+    """``PyExecutor.__init__``'s own expression for ``self._context_admission`` (parsed out
+    of its source, not a copy), evaluated in the executor module on ``model_engine``."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(PyExecutor.__init__)))
+    values = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(t, ast.Attribute)
+            and t.attr == "_context_admission"
+            and isinstance(t.value, ast.Name)
+            and t.value.id == "self"
+            for t in node.targets
+        )
+    ]
+    assert len(values) == 1, "PyExecutor.__init__ assigns self._context_admission once"
+    code = compile(ast.Expression(values[0]), "<PyExecutor.__init__>", "eval")
+    me = SimpleNamespace(enable_attention_dp=enable_attention_dp)
+    return eval(code, vars(py_executor), {"self": me, "model_engine": model_engine})
+
+
+def test_the_executor_reads_the_admission_off_the_shell_it_runs():
+    """The shell's ``runtime_hooks`` property -> ``runtime_hooks_of`` -> the executor's read
+    (CPU; jobs/smoke_s0b.py builds the real tiny model with a composed plan)."""
+    shell = object.__new__(modeling.ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8)
+    assert shell.runtime_hooks is None  # the class default: no executor hook
+    assert _executor_admission(SimpleNamespace(model=shell)) is None
+    hooks = runtime.make_runtime_hooks(shell, dispatch.plan_of("adp_context_admission"))
+    shell.__dict__["_runtime_hooks"] = hooks
+    assert runtime_hooks.runtime_hooks_of(shell) is hooks
+    admission = _executor_admission(SimpleNamespace(model=shell))
+    assert isinstance(admission, runtime.AdpContextAdmission) and admission is hooks.context_admission
+    assert _executor_admission(SimpleNamespace(model=shell), enable_attention_dp=False) is None
+    assert _executor_admission(SimpleNamespace()) is None  # an engine without a model
