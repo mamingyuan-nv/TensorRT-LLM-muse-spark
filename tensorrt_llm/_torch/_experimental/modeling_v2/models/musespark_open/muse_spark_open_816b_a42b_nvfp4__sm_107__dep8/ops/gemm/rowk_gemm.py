@@ -68,11 +68,6 @@ def takes(x: torch.Tensor, weight: torch.Tensor) -> bool:
     )
 
 
-def prepare(weight: torch.Tensor, ctas: int) -> None:
-    """Encode the weight's tensor maps for every candidate geometry (eager only; idempotent)."""
-    _kernel()._dep8_ensure_descs(weight, ctas)
-
-
 class RowKGemm(OpWrapper):
     """``x [M, K] @ weight [N, K].T -> [M, N]`` BF16 on the row-balanced kernel at ``tactic``."""
 
@@ -109,8 +104,8 @@ class RowKGemm(OpWrapper):
 
     note = """
     Metadata consumed: none. The weight's tensor maps (128 B each, per weight and box
-    height) are encoded on the host at the first eager call (``prepare``), copied to the
-    device once and never modified or freed; a call inside a CUDA-graph capture that finds
+    height) are encoded on the host by the first eager call (``__call__`` encodes them inline),
+    copied to the device once and never modified or freed; a call inside a CUDA-graph capture that finds
     no map for its weight runs ``torch.mm`` instead (logged once; not this kernel's bits),
     so the first call per weight must be eager -- the engine's eager warm-up forwards
     before every capture are. The kernel JIT-compiles per (tile, stages, PDL, layouts) on
