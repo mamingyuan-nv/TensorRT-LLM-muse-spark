@@ -34,6 +34,9 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     runtime,
     weights,
 )
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.context_gen_fmha import (  # noqa: E501
+    route as ctx_route,
+)
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -86,8 +89,9 @@ def test_every_fast_path_has_exactly_one_installer_under_its_hook():
 
 
 def test_the_served_composition_is_exactly_this_stages_paths():
-    """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}); a later stage
-    that adds a fast path changes this set in the same commit."""
+    """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}, S1 added the
+    three attention paths, S4 context_gen_fmha); a later stage that adds a fast path changes
+    this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
         {
             "adp_context_admission",
@@ -107,6 +111,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "vocab_parallel_head",
             "a2a_decode",
             "a2a_context_combine",
+            "context_gen_fmha",
         }
     )
 
@@ -264,6 +269,7 @@ def _device_preconditions_hold(monkeypatch):
     monkeypatch.setattr(head, "mnnvl_available", lambda: True)
     monkeypatch.setattr(comm, "jit_toolchain_available", lambda: True)
     monkeypatch.setattr(comm, "mnnvl_available", lambda: True)
+    monkeypatch.setattr(ctx_route, "engine_entries_missing", lambda: None)
 
 
 @pytest.fixture
@@ -354,6 +360,21 @@ def test_no_cute_dsl_raises_under_every_mode(eight_ranks, monkeypatch, mode):
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: False)
     with pytest.raises(ValueError, match="CuTe DSL"):
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_missing_context_route_entries_raise_under_every_mode(eight_ranks, monkeypatch, mode):
+    monkeypatch.setattr(ctx_route, "engine_entries_missing", lambda: "the thop binding lacks x")
+    with pytest.raises(ValueError, match="trtllm-gen context route"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_the_context_route_precondition_is_needed_by_context_gen_fmha_only():
+    assert dispatch.TRTLLM_GEN_CONTEXT_ROUTE.needed_by == ("context_gen_fmha",)
+    assert "context_gen_fmha" in dispatch.FP8_KV_CACHE.needed_by
+    assert "context_gen_fmha" in dispatch.TRTLLM_ATTENTION_BACKEND.needed_by
+    assert dispatch._BY_NAME["context_gen_fmha"].hook == "construct"
+    assert dispatch._BY_NAME["context_gen_fmha"].depends_on == ()
 
 
 @pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])

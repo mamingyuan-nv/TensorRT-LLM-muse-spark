@@ -2430,3 +2430,231 @@ diagnostic task calls it directly; the two rendered scripts were re-rendered fro
   conflict-free outside NOTES (they touch tests, the catalog entry and NOTES).
 - The BF16 layers keep the stock decode kernels (8,240 B rows); DESIGN's `MIN_TOKENS=1` idea for them (lab -6.2 us per
   combine) is not taken.
+
+## Stage S4: context_gen_fmha (DESIGN.md 7 row S4; 3.1 #17, 4.3, 2.5 b, 6.1, 6.7 T-BCG-1)
+
+Built on branch `s4` (worktree `V/tree_s4`, created from tag `v2s1` = `fe562f6`; `main`, `s1`, `s2a`, `s3` and every
+existing tag untouched). One code commit (`e5c884a`, one fast path), then this NOTES commit, which carries tag
+`v2s4-cand`; the exported paths (`tensorrt_llm/`, `tests/`) of the two commits are identical. **Nothing has run on a GPU
+yet**: every GPU test is in one queued lab-pool task (below). The code was checked only statically (AST parse of every
+changed file, the no-stale patterns on the package files, `tools/tree_check.sh`).
+
+### Option A, by code reading; its verification is the first part of the lab task
+
+DESIGN 4.3 asks for a Python-reachable call of a trtllm-gen generation kernel for chunked-context rows, verified first.
+
+- TensorRT-LLM itself offers none: the image's thop bindings (`P/cpp/tensorrt_llm/nanobind/thop/bindings.cpp`) expose the
+  whole C++ op (`attention`, FmhaDispatcher inside), `trtllm_gen_context_preprocess` / `_postprocess`,
+  `trtllm_gen_generation_preprocess` and workspace layouts; no FMHA-runner entry.
+- flashinfer in the image does: `flashinfer.decode.trtllm_batch_decode_with_kv_cache` takes `max_q_len` +
+  `cum_seq_lens_q` (variable query lengths, trtllm-gen backend only), `uses_shared_paged_kv_idx=False` (TensorRT-LLM's
+  `[B, 2, pages]` K/V table), `bmm1_scale_log2` and `multi_ctas_kv_counter_buffer` (read from the image's
+  `flashinfer/decode.py`, extracted with `unsquashfs` to `V/out/s4/img/`). Its trtllm-gen artifact carries the same 32
+  sm107a option names for this shape as TensorRT-LLM (`ctx_fmha/alternatives/README.md` (a)); job 954482 ran
+  `fmhaSm107aKernel_QkvE4m3OBfloat16H64PagedKvCausalP32VarSeqQ128Kv256PersistentGroupedKeepsAbForGen` through this entry
+  (uniform `q_len_per_req=1600`) at 14,165.5 us for 5x1600@139008, against 14,170.7 us for the v1 overlay (951798).
+- The engine's `FlashInferTrtllmGenFmha.run_context` (`P/.../attention/backends/fmha/flashinfer_trtllm_gen.py:959-1118`)
+  is the call sequence: context preprocess, FMHA, context postprocess. Its public availability check admits SM100 / SM103
+  only (`_is_available`), which is why the built-in runs thop on sm107.
+- Known differences from the overlay's call, which the verification measures: flashinfer's launcher asks for the
+  multi-CTA-KV mode on every generation call (`use_multi_block = true` in `trtllm_fmha_kernel_launcher.cu`), so a call with
+  fewer CTAs than SMs (5x16@139008: 80) may split each request's KV over CTAs, where the overlay sets
+  `mMultiCtasKvMode = false`; the overlay also sets `mUseGenKernelForPrefill` and selects through TensorRT-LLM's runner,
+  flashinfer through its own open selection code (`fmhaKernels.cuh`). Where both take the same cubin with the same
+  parameters, bitwise equality is expected [est]; elsewhere DESIGN 4.3's bar is equal error vs FP64.
+
+**Option B spec** (if the verification fails, before S4 is served): mount `OV/dep8_ctx_fmha/tensorrt_llm/libs/libtensorrt_llm.so`
+(sha256 `7e7fc7e2...`, its README) over the image's library in the v2 arms, a declared engine-level library swap, never
+with another rebuilt library; the installer sets `TRTLLM_FMHA_CTX_GEN_KERNEL=1` in the process environment before the
+first attention call (the C++ dispatcher reads it once per process) and the precondition requires the library's log marker
+`[overlay dep8:TRTLLM_FMHA_CTX_GEN_KERNEL] enabled (mode=auto, min_gain=0.015)` on a probe call. The `_attn_impl` seam of
+this commit stays: S6's owned kernel needs it either way.
+
+### Commit `e5c884a`
+
+| file (under D8 unless stated) | what |
+|---|---|
+| `ops/attention/context_gen_fmha.py` | op entry `ContextGenFmha`: the generation cubin through flashinfer's entry on the context preprocess's operands (e4m3 Q `[T, H, D]`, the layer's pool view, the `[B, 2, pages]` table, `cu_q_seqlens`, the preprocess's `[2]` bmm1 word `{s, s * log2 e}` with the log2 word handed to the kernel, bmm2), a caller scratch `scratch_bytes(SMs)` = the engine's multi-CTA-KV bound (`AttentionOp::getFmhaMultiCtasKvScratchSize`: 256 rows per CTA per SM, two fp32 statistics and a 16-bit partial row each) x 2; `reference` (true fp32 products, rounded once); `is_valid` (workspace below the bound, scale words that disagree, a request with more new tokens than KV, maxima below a request's lengths, a short page table); 12 `CELLS`; `ARCHS={SM_107}` |
+| `kernels/context_gen_fmha/route.py` | `prefers_generation_kernel` = the overlay's `overlayCtxGenPreferred` on the same host maxima (longest chunk, longest KV) in the same double arithmetic; `context_refusal` (construct facts: global NoPE layer, TRTLLM backend, no MLA / sparse / RoPE-in-op / chunked attention / skip-correction / helix, head dim 64, 8 query heads per KV head); `runtime_refusal` (FP8 KV, not FP4, no Marlin); `LayerContextFmha.eligible` / `choose` (live metadata, below) and `armed` |
+| `kernels/context_gen_fmha/library.py` | `Dep8ContextFmha`: the engine's `FlashInferTrtllmGenFmha` with `run_context` = `kernel.prepare` + `kernel.attend` + the engine postprocess; `_is_supported` False (never selected publicly); `run_generation` raises. `engine_context_preprocess` / `engine_context_postprocess`: `run_context`'s two thop calls copied argument for argument. `GenRouteKernel`: prepare = the engine preprocess, attend = the op entry with a per-device scratch. `Dep8FmhaManager`: the layer's `FmhaManager` re-classed; `select` returns the context library only while a call is armed. `arm_manager` (idempotent; re-applied on every armed call because the backend rebuilds its manager in `update_quant_config`, i.e. at weight creation). `missing_engine_entries`, `warm_module` |
+| `attention.py` | `Dep8Attention._d8_ctx_fmha`; `_attn_impl`: the decode path first (unchanged), then the context route; any call neither takes runs the built-in method unchanged |
+| `layers.py` | `install_context_gen_fmha`: global layers only, every layer checked before any is re-classed, the engine entries checked, flashinfer's trtllm-gen FMHA module built and loaded (`get_trtllm_gen_fmha_module`: JIT launcher + cubin index), refusal agreed over the TP group; appended to `CONSTRUCT_INSTALLERS` |
+| `dispatch.py` | `FastPath("context_gen_fmha", ..., "construct")`; precondition `TRTLLM_GEN_CONTEXT_ROUTE` (the thop fused context ops and flashinfer's entry with the parameters above); `FP8_KV_CACHE` and `TRTLLM_ATTENTION_BACKEND` also needed by it |
+| `modeling.py` | `DEP8_PATHS` += `context_gen_fmha`; module docstring |
+| tests | see "Tests" |
+
+`tools/tree_check.sh e5c884a`: 33 package files differ from the image's (S1's 29 + 4 new), all committed and in
+`INTENDED_PATHS` (the D8 glob); 2 of 2 engine files changed since `pristine-engine` (unchanged since S0b).
+
+### The composition at S4, log lines
+
+`DEP8_PATHS = {adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, context_gen_fmha}`;
+composition line `[musespark_open] sm107 dep8 on two nodes of 4 in one NVLink domain, speculation none: 5 fast paths:
+adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, context_gen_fmha`. Install line (INFO,
+every rank): `[musespark_open] dep8 context_gen_fmha installed: the pure context steps of the 16 global layers [...] run
+the trtllm-gen generation kernel where the cost model predicts a gain of at least 0.015 (a prefix of at least 4 x the
+chunk), the built-in context kernel otherwise`. First routed call (INFO, once): `[musespark_open] dep8 context_gen_fmha in
+use: layer L, N requests, longest chunk Q, longest KV K, kernel gen_route`. Refusal at the first call (WARNING):
+`... dep8 context_gen_fmha: layer L runs the built-in attention: <reason>`. An armed call that did not reach the library
+raises `RuntimeError(... an armed call did not run the context library ...)`.
+
+### How a call is decided (DESIGN 2.4, 2.5 b)
+
+`Dep8Attention._attn_impl` runs eagerly between the segments of a breakable prefill graph and reads only the live
+metadata: a pure context step (contexts only, `num_tokens == num_ctx_tokens`), beam 1, not cross, no helix / sparse
+top-k / encoder override, pages of 32, the fused BF16 QKV operand of every head (rows >= the real tokens, so a bucket's
+padded operand is taken), BF16 output, no quantized output, not inside a stream capture; then the cost model on
+`max(prompt_lens_cpu_runtime[:n])` (the chunk lengths: the runner's `prompt_lengths` for a context request are the
+current chunk's tokens, `RU:3303`) and `max(kv_lens_runtime[:n])` (cached + new). The cost model reproduces the
+overlay's choice on all 33 cases of 951798 (Mac check against its summary's `auto` column: 19 generation, 14 context, 0
+mismatches; pinned in-tree). A chosen call runs the built-in `_attn_impl` with the layer's manager armed: the engine's
+`TrtllmAttention.forward` (output, window, KV scales, workspace) and `PhasedFmha.forward` (workspace sizing, the
+multi-CTA counter, the phase split) are unchanged; only the FMHA call differs. The FMHA manager's selection cache is not
+used for armed calls, so the per-call choice never enters a cache keyed without lengths.
+
+Not bitwise against the context kernel (the overlay measured rel-L2 0.0023-0.0059 between routed and production outputs
+on the 19 cases its cost model routes, 0.0023-0.0067 with the route forced on all 33); user decision (c) applies: kernel error <= production on all accuracy sets (lab task, criteria §2), GSM8K
+McNemar n.s. and >= 93.0 with the served gates; reported as non-bitwise.
+
+### The seam for S6's FUSE kernel (not ported, by instruction)
+
+A kernel choice is `name` + `prepare(lib, params) -> Prepared` + `attend(lib, params, prepared)`. FUSE
+(`p2/pf_fmha_fuse`: the `rsm.cu -DFUSE=1` kernel, FHADD2 down-convert) reads queries `e4m3(Q * c)` with `c = bmm1[1]`
+(the log2-form softmax scale, `s * log2 e / 8`) and `bmm1 = {bmm1[0] / c, 1}` (its CRITERIA and `pff_bench.py`): its `prepare` is the engine
+preprocess (K/V append, page table, cu_seqlens) plus a query store from the BF16 operand with the folded scale (or
+pf_fmha_fuse's `pff_prep`, whose K/V bytes are bitwise the production append, P1 of 960516), its `attend` the FUSE launch.
+It enters as its own fast path in its own commit, setting the global layers' `LayerContextFmha.kernel` (or a second choice
+tried first), with its own cost predicate and user decision (c)'s accuracy gate.
+
+### Tests (in the tree)
+
+| file | what |
+|---|---|
+| `.../sm_107__dep8/ops/attention/test_modeling_v2_context_gen_fmha.py` | every `ContextGenFmha.CELLS` cell (5x1600 / 1x1600 / 2x1600 / 5x1664 / 5x16 / 5x64 / 5x240 @139008, 5x1600@16384, 5x480@16000, the mixed batch, 3x1001@4097, 1x8192@0) on a V2-layout pool (e4m3 Q of RMS 2, N(0,1) cache) under `certifying`: rel-L2 vs `reference` <= 4 % over the call, 6 % per request (the cubin measured 1.82 % on this distribution, 954482); the causal mask exactly (448 in each request's last key/value changes no bit of any row but the last); stale page tails exactly (448 in the unused slots of each last page change no bit); repeat calls bitwise; the guard |
+| `.../sm_107__dep8/test_modeling_v2_dep8_context_fmha.py` | the cost model = the overlay's choice on the 33 cases (pure function) and its bounds; on a real built-in NoPE `MuseSparkOpenAttention` (checkpoint geometry, FP8 KV, weights created) with a KV cache manager holding that layer (V1, `layer_mask`) and chunked-prefill metadata: a routed call (2x64@4096, 2x300@4096, 1x800@20000) runs the library once, appends the K/V bytes of the built-in bitwise (chunk slots poisoned before each call), is within 1.25 x the built-in's error vs the reference, deterministic; declined calls (2x256@512, 1x1024@0) and a decode step are the built-in bitwise and never reach the library; **T-BCG-1** single GPU (buckets 256 / 768: captured segments before and after the eager attention, bucket-padded junk rows, two replays with fresh queries == the eager unpadded call on every real row); the installer (global layers only, "no global layer" refusal) and the manager re-class |
+| `test_modeling_v2_dep8_dispatch.py` | the S4 pin of `DEP8_PATHS`; the new precondition under every mode; who needs it; the stand-in device preconditions hold it |
+| `test_modeling_v2_dep8_context_admission.py` | its served stand-in also holds the new precondition (hermetic) |
+
+### The lab-pool task (queued, not waited for)
+
+`5_20261104-183548_s4_lab_e5c884a` (pool `lab`, need 70 min, 1 node; `V/pool/tools/enqueue.sh`). Script
+`V/jobs/s4/s4_lab_task.sh` (sha256 `206249f2...`), criteria written before queueing `V/jobs/s4/CRITERIA_s4_lab.md`
+(`04a64001...`), harness `ctx_s4.py` (`1c7a4b71...`), verdicts `cmp_s4.py` (`f16c6479...`), smoke `smoke_s4.py`
+(`bd48ef41...`; `smoke_s1.py` with the S4 composition and check 9 also asserting the context route on the global layers).
+Export: `V/out/suites/snap_e5c884a3c3c4` (git archive of `e5c884a`, 434 files, read-only, no bytecode; its package equals
+the `tree_check` export `V/out/s4/export_e5c884a3c3c4`). Output: `V/out/s4lab/<task id>.<holder job>/` with `VERDICT.json`
+(idempotent: a second run on the same holder exits). flashinfer cubins seeded per step from `V/out/s4/fi_seed/cubins`
+(the alternatives job's cache: the Q128 / Q64 Persistent, Static and MultiCtasKv generation cubins, `checksums.txt`, the
+meta header; others download at first use); `FLASHINFER_WORKSPACE_BASE` per step in the container's `/tmp`.
+
+| GPU | runs |
+|---|---|
+| 0 | the export's whole `_torch/modeling_v2` + `_torch/executor` suite (tree package + engine files) |
+| 1 | the baseline suite (image package, pristine-export tests), then `smoke_s4.py`; then `junit_compare.py` and re-runs of new tree failures on GPU 0 / 1 (run_suites' procedure) |
+| 2 | `ctx_s4.py --mode image`: the 33 cases of 951798 (its data, seed 4321): prod vs the D8 route forced (kernel names, CUPTI time, FP64 errors with e4m3 / BF16 queries, the append bytes, determinism) and the auto choice; saved outputs; then `--mode acc`: harness, sinks 1.5:1 / 2:1 / 2:1:0.5, seven smoke cases |
+| 3 | `ctx_s4.py --mode v1` with the dep8_ctx_fmha library mounted, `TRTLLM_FMHA_CTX_GEN_KERNEL=force` then `=1`; then `--mode real`: the pff_acc dumps of the 16 global layers (the first context step of ranks 0-3; the long prompt's two chunks, the second on its prefix appended by a production context call of the first) |
+
+### Prefill bands of S1 / S2 at 8,000 rows and in BCG buckets
+
+S1's bands are re-run on the S4 package inside the task's tree suite: the catalog `preattn_prep` cells (1..8000 rows,
+batch invariance at 129..8000 incl. 1792 / 3072), `test_modeling_v2_dep8_attention.py` (prep and norm-gate bitwise the
+built-in at 1..8000 rows, the norm-gate band-variance set, T-BCG-1 / T-BCG-2 at buckets 128 / 256 / 1792), the
+`norm_gate_retiled` / `rmsnorm_gate` cells (129 / 1600 / 1792 / 8000). S2's bands (router, fast-route, pre-expert quant,
+finalize) live on branch `s2a`, which this branch does not contain (S4 was built from `v2s1` as instructed); S4 changes only
+the global layers' context attention, which none of them reads. Their 8,000-row and bucket cells passed on the S2a fix head
+(`s2a` NOTES: task `5_20261104-181549_s2afix_tests`, VERDICT PASS, D8 383/383). Re-verifying them on a tree that composes
+S2a with S4 is open (the merge of the stage branches).
+
+### Arm / env / provenance spec (Mac `gen_dep8.py` and `R/tools/provenance_check.py` not edited here)
+
+- `dep8v2s4_{probe,gen,gen_g,ctx,acc}`: variant `v2s4` = `v2s1`'s env unchanged (the route is a composition fact; no
+  model flag is added or dropped), the v2tree export of tag `v2s4` mounted as for S1, plus a per-arm flashinfer cache:
+  `FLASHINFER_WORKSPACE_BASE=<arm cache>/flashinfer` (made before submit, like `TORCH_EXTENSIONS_DIR`), seeded by copying
+  `V/out/s4/fi_seed/cubins` to `<arm cache>/flashinfer/.cache/flashinfer/cubins`, so the ranks find the generation cubins and
+  the cubin index without a download (a missing cubin is downloaded at its first launch). `TRTLLM_FMHA_CTX_GEN_KERNEL` must
+  be unset and no `libtensorrt_llm.so` mounted.
+- `dep8v1s4_{gen,ctx,acc}`: variant `v1s4` = `v1s1` + `OV/dep8_ctx_fmha/tensorrt_llm/libs/libtensorrt_llm.so` mounted over
+  the image's (DESIGN 6.6: "dep8_ctx_fmha's libtensorrt_llm.so from S4"; never with another rebuilt library) +
+  `TRTLLM_FMHA_CTX_GEN_KERNEL=1`.
+- Seed `R/cache/_tuned/dep8_v2s4_seed.json` = byte copy of the S1 seed (S4 owns no GEMM or MoE op).
+- Gates: boot (the 5-path composition and one install line per rank, same text on all 8); prefill A/B `dep8v2s4_ctx` vs
+  `dep8v1s4_ctx` under user decision (a)'s validity rule (disclosed post hoc), expected about -17.4 ms per 8,000-token step
+  vs the S1/S0 identity (16 x (15,256.8 - 14,170.7 us), the overlay's 951798; ROADMAP's in-situ estimate -16.3) and about 0
+  vs `dep8v1s4_ctx` [est]; decode unchanged (the route never takes a pure decode step); GSM8K pair (`dep8v2s4_acc` vs
+  `dep8v1s4_acc` and the 93.0 floor; user decision (c)). Pair class recorded for every run; final V2 results on both an
+  A-TS6/A-TS6 and a B/B pair (user decision (d)).
+- Provenance stage `v2s4` (to add to `provenance_check.py`): stage env table = `v2s1`'s, with `FLASHINFER_WORKSPACE_BASE`
+  classified as a cache path (no behaviour) and `TRTLLM_FMHA_CTX_GEN_KERNEL` refused; expected composition the 5 paths;
+  check `attention_paths` + per rank exactly one `dep8 context_gen_fmha installed:` line (same text on all ranks), on ctx
+  arms at least one `dep8 context_gen_fmha in use:` line, no `context_gen_fmha: layer ... runs the built-in attention` and no
+  `armed call did not run the context library`; no mount of a `libtensorrt_llm.so`; nsys evidence on the ctx arms:
+  `fmhaSm107aKernel_*GroupedKeepsAbForGen` kernels in the context steps of every rank whose window holds a routed step, the
+  context cubin `*PersistentContext` only where the cost model declines.
+
+### Deviations from DESIGN.md (S4)
+
+S4-1. The route takes pure context steps only; the overlay routes the context part of mixed steps too (inside the C++
+op). The TRTLLM backend serves a mixed step in one thop call; splitting it would move the decode rows to another kernel.
+A mixed step runs the built-in (no gain there, no change either).
+S4-2. The mixin does not issue the three calls itself (PLAN 8's wording); it arms the layer's FMHA manager so that the
+engine's `TrtllmAttention.forward` and `PhasedFmha.forward` run unchanged around a library whose `run_context` has the
+kernel seam: the same three calls, less copied host code. The manager is an engine object re-classed per layer (as the
+DESIGN re-classes the MoE comm objects).
+S4-3. `is_valid` names inputs answered wrongly (workspace, scale words, lengths, page table), not "prefix < 4q" (DESIGN 6.1
+column): a short prefix is answered correctly, only slower, and the cost model owns that.
+S4-4. The op's `CELLS` are 12 cells; the 33 cases of 951798 are the lab verification (it needs the v1 library, lab only).
+S4-5. T-BCG-1 is a single-GPU test (captured segments around the eager attention), as S1's deviation 25; the engine's
+breakable runner on 62 layers and 2 nodes is lab / served work.
+S4-6. flashinfer's trtllm-gen FMHA module is built in the construct installer, agreed, not at the first routed call.
+S4-7. The op's `reference` accumulates in true fp32 and rounds once (the catalog contract), not fp64; the lab's error
+numbers use the 951798 harness's fp64 rows.
+S4-8. The multi-CTA-KV scratch is a caller buffer sized by the engine's bound x 2; flashinfer would otherwise take the rest
+of the context preprocess's FMHA workspace, which the engine sizes without a multi-CTA scratch for non-sparse attention.
+
+### Not verified (S4)
+
+- Everything on a GPU (the queued task): the in-tree tests, the suites, the smoke, the Option A verification, the accuracy
+  sets, the real-activation rows, T-BCG-1.
+- A context step with a cached prefix on the KV cache manager V2 at module level: the in-tree and lab harnesses use the V1
+  manager like the overlay's harness (S1's lab saw an illegal address with hand-built V2 chunked-prefill metadata on the
+  built-in path); the served arms run V2.
+- Served: boot, prefill A/B, GSM8K; cubin availability on the served nodes; first-use JIT time per rank.
+- flashinfer's actual multi-CTA scratch use against the bound (not measured).
+- Option B is not built (spec above).
+
+### S4 lab task: first results (read from the task's logs while it ran; `VERDICT.json` is the record)
+
+Task `5_20261104-183548_s4_lab_e5c884a` started at 18:35:58 on holder 964222, hecate0161 (class A, A-TS6 board
+`699-2G558-2202-TS6`, `V/nodeclass/classes.csv`); out dir `V/out/s4lab/5_20261104-183548_s4_lab_e5c884a.964222/`. When this
+was written (18:40) the `image`, `v1force`, `v1auto` and `acc` steps had finished; `real`, the suites, the smoke and
+`cmp_s4.py` were still running. Counts below compare the outputs' sha256 prefixes from the RESULT lines (`cmp_s4.py`
+compares the saved tensors).
+
+**Option A (criteria §1): every criterion met on the 33 cases of 951798.**
+- d8force is bitwise equal to v1force on 33 / 33 cases (same output sha), and d8auto to v1auto on 33 / 33.
+- Every d8force call ran a trtllm-gen generation cubin: `fmhaSm107aKernel_QkvE4m3OBfloat16H64PagedKvCausalP32VarSeqQ128Kv256PersistentGroupedKeepsAbForGen`
+  on 32 cases, `...P32MultiCtasKvVarSeqQ128Kv256StaticGroupedKeepsAbForGen` on 5x16@139008, the same names v1force ran;
+  the context library ran exactly once per armed call (33 / 33).
+- The D8 cost model chose the generation kernel on exactly the 19 cases where v1auto ran a `ForGen` cubin (33 / 33 agree).
+- The appended K/V bytes equal the production append on 33 / 33 (whole pool, chunk slots poisoned first); d8force
+  deterministic with no NaN on 33 / 33; the 66 v1 runs deterministic.
+- Kernel time, CUPTI median of 5 (us): 5x1600@139008 prod 15,259.2, d8 14,173.4, v1force 14,166.6, v1auto 14,166.3
+  (951798: 15,256.8 / 14,170.7). d8 vs v1force: -0.004 % to +0.14 % on 32 cases, +1.4 % on 5x16@139008 (199.8 vs 197.0).
+- vs FP64 with e4m3 queries, d8force (= v1force) is below prod on 33 / 33 cases (5x1600@139008: 0.00553 vs 0.00666), and
+  with BF16 queries on 33 / 33.
+
+**Accuracy G1 (criteria §2): pass on every set.** e8 rel-L2 prod -> d8: harness 0.00666 -> 0.00553; sink 1.5:1 0.00744 ->
+0.00606; sink 2:1 0.00610 -> 0.00482; sink 2:1:0.5 0.00807 -> 0.00529; smoke 1x8192@0 0.00774 -> 0.00666, 5x16@139008
+0.00549 -> 0.00509, 5x64@139008 0.00407 -> 0.00395, 3x1001@4097 0.00831 -> 0.00719, mixed 0.00817 -> 0.00730,
+1x1600@139008 0.00674 -> 0.00552, 5x1600@16384 0.00793 -> 0.00659. Largest per-row e8 rel-L2 on the sink sets (gated):
+0.0097 -> 0.0083, 0.0093 -> 0.0071, 0.0096 -> 0.0068. Max-abs (reported, not gated): equal or lower on 10 of 11 sets,
+higher on 5x16@139008 (0.01560 -> 0.01565, as the overlay's README reported for that case). All deterministic, no NaN.
+(On 1x8192@0 the largest per-row error is 0.01005 in both, d8 higher in the sixth digit; that set is not gated on it.)
+
+**Accuracy G2, real activations (criteria §2): pass** (finished 18:40). 96 items (`gsm8k_first`: the first context step of
+ranks 0-3, 16 global layers; `long`: the long prompt's two chunks, 16 layers each, the second on its appended prefix), the
+D8 route forced on every item. Aggregated e8 rel-L2 prod -> d8: `gsm8k_first` 0.007537 -> 0.007367, `long` 0.006376 ->
+0.006232 (e4m3-free BF16-query references: 0.020977 -> 0.020909, 0.020852 -> 0.020815); max-abs equal (1.9454, 1.8565);
+d8 at or below prod on 96 / 96 items; no NaN.
+
+Pending at writing: the tree and baseline suites with the re-run classification, `smoke_s4.py`, and `VERDICT.json`.

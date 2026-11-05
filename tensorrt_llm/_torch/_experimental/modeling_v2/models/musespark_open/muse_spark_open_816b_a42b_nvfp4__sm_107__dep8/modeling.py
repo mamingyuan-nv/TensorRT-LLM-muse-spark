@@ -93,6 +93,10 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``a2a_context_combine`` (``comm``, ``kernels/a2a_context_combine``, load hook), the stock
   protocol's rounds of >= 129 tokens per rank combined by one persistent-grid kernel when the
   payload is in the workspace (JIT-built; bitwise and wire-compatible with the stock combine).
+* ``context_gen_fmha`` (``attention``, ``kernels/context_gen_fmha``), the 16 global layers'
+  pure context steps on a long cached prefix on the trtllm-gen generation kernel, where a
+  cost model predicts a gain over the context kernel (not bitwise: another tiling of the
+  softmax; accuracy-gated).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -360,6 +364,7 @@ DEP8_PATHS: frozenset = frozenset(
         "vocab_parallel_head",
         "a2a_decode",
         "a2a_context_combine",
+        "context_gen_fmha",
     }
 )
 
