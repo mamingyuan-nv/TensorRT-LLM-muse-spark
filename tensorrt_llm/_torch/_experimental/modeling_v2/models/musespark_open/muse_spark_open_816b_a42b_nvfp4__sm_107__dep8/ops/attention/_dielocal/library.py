@@ -9,8 +9,9 @@ build root (``TORCH_EXTENSIONS_DIR``) with the flags the kernels were measured w
 (``NVCC_FLAGS``: the kernel's register allocation, and so its speed, depends on them). The library
 name carries a digest of the sources and the flags, so a changed source never loads a stale build.
 The C ABI is bound with ``ctypes`` and checked against the library's own report (ABI version, the
-argument block's size, the stage layout); the kernel's compiled resources (registers, local memory,
-static shared memory) are read back once and must be the built kernel's (``check_kernel``).
+argument block's size, the stage layout); the compiled resources (registers, local memory) of both
+served kernels (``KERNELS``: ``k2::k_attnK`` without and with the L2 prefetch) are read back once and
+must be the measured builds' (``check_kernel``).
 """
 
 from __future__ import annotations
@@ -30,11 +31,19 @@ SOURCES: Tuple[str, ...] = ("dep8_dielocal.cu", "dielocal.cuh")
 NVCC_FLAGS: Tuple[str, ...] = ("-O3", "-std=c++20", "-lineinfo", "-Xptxas=-v")
 #: Host compiler flags of the same builds.
 CFLAGS: Tuple[str, ...] = ("-O2", "-std=c++20")
-#: ABI version the bindings below are written for (``kAbi`` in the translation unit).
-ABI = 1
+#: ABI version the bindings below are written for (``kAbi`` in the translation unit). 2 since S7b: the
+#: served launch is one k_attnK node (the merge is its epilogue) and takes the ``fm`` counters and ``pf``.
+ABI = 2
 LIBRARY_NAME = "musespark_open_dep8_dielocal"
-#: The served kernel's compiled resources: 96 registers (the 576-thread, one-CTA-per-SM bound), no local
-#: memory (the instrumented build of the same kernel spills and is about 44 us/layer slower).
+#: The served kernels by their producer's L2 prefetch distance (``DlArgs.pf``) -> (``kernel_info``'s
+#: index, name). The K2 study's FM1 (no prefetch) and FM1PF2 (prefetch two blocks ahead).
+KERNELS = {
+    0: (0, "k2::k_attnK<4, 0, 0, 0, 0, 1, 1, 0, 0>"),
+    2: (1, "k2::k_attnK<4, 2, 0, 0, 0, 1, 1, 0, 0>"),
+}
+#: Both served kernels' compiled resources: 96 registers (the 576-thread, one-CTA-per-SM bound), no local
+#: memory (the K2 study's builds of both: 96 / 0 / 2,048 B static; an instrumented build of the same
+#: family spills and is about 44 us/layer slower).
 KERNEL_REGISTERS = 96
 KERNEL_LOCAL_BYTES = 0
 #: Names of the doubles ``learn`` returns, in the ABI's order.
@@ -52,19 +61,20 @@ class DlArgs(ctypes.Structure):
     _fields_ = [
         ("pool", ctypes.c_void_p), ("table", ctypes.c_void_p), ("kv_lens", ctypes.c_void_p),
         ("q", ctypes.c_void_p), ("out", ctypes.c_void_p), ("par", ctypes.c_void_p), ("dtab", ctypes.c_void_p),
-        ("tickets", ctypes.c_void_p), ("done", ctypes.c_void_p), ("err", ctypes.c_void_p),
+        ("tickets", ctypes.c_void_p), ("done", ctypes.c_void_p), ("err", ctypes.c_void_p), ("fm", ctypes.c_void_p),
         ("part_o", ctypes.c_void_p), ("part_ml", ctypes.c_void_p),
         ("entry_bytes", ctypes.c_longlong), ("koff", ctypes.c_longlong), ("voff", ctypes.c_longlong),
         ("part_o_numel", ctypes.c_longlong), ("part_ml_numel", ctypes.c_longlong),
-        ("done_numel", ctypes.c_longlong), ("tickets_numel", ctypes.c_longlong),
+        ("done_numel", ctypes.c_longlong), ("tickets_numel", ctypes.c_longlong), ("fm_numel", ctypes.c_longlong),
         ("gmask_bits", ctypes.c_ulonglong), ("sm_scale", ctypes.c_double),
         ("B", ctypes.c_int), ("row_stride", ctypes.c_int), ("nbcap", ctypes.c_int), ("chunk", ctypes.c_int),
-        ("mode", ctypes.c_int), ("steal", ctypes.c_int), ("hint", ctypes.c_int),
+        ("mode", ctypes.c_int), ("steal", ctypes.c_int), ("hint", ctypes.c_int), ("pf", ctypes.c_int),
     ]
 
 
 #: The define of the test build (``build(test=True)``): adds the delayed-producer entry
-#: ``dep8_dielocal_attn_delayed`` (the DBG kernel and the no-wait merge); never served.
+#: ``dep8_dielocal_attn_delayed`` (the DBG kernels with and without the epilogue's wait) and S6a's two-kernel
+#: form ``dep8_dielocal_attn_s6a`` (the served kernel's bitwise reference); never served.
 TEST_DEFINE = "-DDEP8_DIELOCAL_TEST_KERNELS"
 
 
@@ -122,10 +132,13 @@ def _bind(path: str) -> SimpleNamespace:
     if hasattr(lib, "dep8_dielocal_attn_delayed"):
         lib.dep8_dielocal_attn_delayed.restype = c_i
         lib.dep8_dielocal_attn_delayed.argtypes = [ctypes.POINTER(DlArgs), c_vp, c_ll, c_i]
+    if hasattr(lib, "dep8_dielocal_attn_s6a"):
+        lib.dep8_dielocal_attn_s6a.restype = c_i
+        lib.dep8_dielocal_attn_s6a.argtypes = [ctypes.POINTER(DlArgs), c_vp]
 
     def kernel_info(which: int) -> Tuple[int, ...]:
-        """(registers, local bytes, static smem, max dynamic smem, opt-in smem, max threads, SMs) of
-        k_attnD (0) or k_merge11<5> (1) on the current device."""
+        """(registers, local bytes, static smem, max dynamic smem, opt-in smem, max threads, SMs) of the
+        served kernel without (0) or with (1) the L2 prefetch (``KERNELS``) on the current device."""
         out = (c_i64 * 7)()
         if lib.dep8_dielocal_kernel_info(which, out, 7):
             raise RuntimeError(f"dep8 dielocal kernel_info: {error()}")
@@ -155,11 +168,13 @@ def test_library() -> SimpleNamespace:
 
 
 def check_kernel(lib: SimpleNamespace) -> Optional[str]:
-    """Why the loaded k_attnD is not the measured build (registers, local memory), or None."""
-    regs, local, *_ = lib.kernel_info(0)
-    if regs != KERNEL_REGISTERS or local != KERNEL_LOCAL_BYTES:
-        return (
-            f"k_attnD compiled to {regs} registers and {local} B of local memory, the measured build to "
-            f"{KERNEL_REGISTERS} and {KERNEL_LOCAL_BYTES}"
-        )
+    """Why a loaded served kernel (either prefetch distance) is not the measured build (registers, local
+    memory), or None."""
+    for _, (which, name) in sorted(KERNELS.items()):
+        regs, local, *_ = lib.kernel_info(which)
+        if regs != KERNEL_REGISTERS or local != KERNEL_LOCAL_BYTES:
+            return (
+                f"{name} compiled to {regs} registers and {local} B of local memory, the measured build to "
+                f"{KERNEL_REGISTERS} and {KERNEL_LOCAL_BYTES}"
+            )
     return None

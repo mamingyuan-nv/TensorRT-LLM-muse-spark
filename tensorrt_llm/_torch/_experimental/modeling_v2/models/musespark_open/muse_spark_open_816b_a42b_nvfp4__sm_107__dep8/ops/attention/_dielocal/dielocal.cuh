@@ -7,9 +7,16 @@
 // Provenance of the device code (byte copies, so the compiled kernels are the measured ones):
 //  * k_attnD<DP, RD, REL, FB, CL, ST0, ST1, LEAN, DBG, PD, XT>, producerD, consumerD and every helper they call, and
 //    k_merge11<W>: the campaign's attention study (attn_combo, ac_kernels.cuh lines 43-190, 599-1071, 1112-1198).
-//    The served instantiation is k_attnD<0,1,1,1,1,4,3,1,0,1,1> ("DX0s7L": bulk copies, lane-rotated V rows, early stage
-//    release, fused common stage, compact block list, 4 + 3 stages, lean build) and k_merge11<5> (PDL launch, per
-//    (request, head-class) arrival counters, griddepcontrol.wait in the last CTA only).
+//    S6a served k_attnD<0,1,1,1,1,4,3,1,0,1,1> ("DX0s7L": bulk copies, lane-rotated V rows, early stage release, fused
+//    common stage, compact block list, 4 + 3 stages, lean build) and k_merge11<5> (PDL launch, per (request, head-class)
+//    arrival counters, griddepcontrol.wait in the last CTA only); since S7b both are built only into the test library
+//    (dep8_dielocal_attn_s6a: the bitwise reference of the served kernel).
+//  * k2::k_attnK<ST0, PF, PB, MX, DR, FM, FMW, DBG, TL, LA> with its producer and merge epilogue: the K2 study
+//    (p4/K2_decode_attn_hw, src3/k2_kernels.cuh lines 27-589). Served since S7b: k_attnK<4, PF, 0, 0, 0, 1, 1, 0, 0> with
+//    PF 2 ("FM1PF2": the producer warp issues prefetch.global.L2 for the K and V granules two blocks ahead) on class-A
+//    boards and PF 0 ("FM1") on class-B boards (chosen per GPU at boot by the board part number, host code), one kernel
+//    node per layer: S6a's consumer, items, partial layout and summation order, and k_merge11<5>'s merge arithmetic and
+//    order as an in-kernel epilogue, so its output is bitwise S6a's two-kernel form.
 //  * the latency probes (k_probe_pages, k_probe_census, k_probe_pairs, k_census_sm, k_flush): the die-local
 //    attention study (dl_attn.cu lines 90-170).
 //
@@ -21,7 +28,12 @@
 //    (dep8_dielocal_learn). Every block is covered once whatever the tables say (roles c ^ s): a wrong SM table
 //    changes only the speed (an item read from the far die costs about 2x); a wrong page-parity table also moves
 //    blocks between the two roles' partials (another grouping of the same sums, not bitwise);
-//  * block capacity nbcap = max_seq_len / 32 <= 4,608 (36 chunks of 128 blocks = 72 partials = k_merge11's kNPM).
+//  * block capacity nbcap = max_seq_len / 32 <= 4,608 (36 chunks of 128 blocks = 72 partials = k_merge11's kNPM; the
+//    k_attnK epilogue stages at most kNPM partials per (request, head class) in the CTA's stage shared memory);
+//  * k_attnK only: the counter block (tickets [96] int64, done [2 x batch] int32, fm [64 + 2 x batch] int32) is zero
+//    before the first launch; every launch that runs to completion leaves it zero again (done[r][c] is cleared by the
+//    eighth merge task of (r, c) after all eight have passed their wait, the ticket / task / exit counters by the last
+//    CTA to finish). A launch that does not complete (a fault) leaves it undefined.
 // V rows at or past kv_len in a partial last block are zeroed in registers before the PV MMA (NaN-safe V tails); K
 // rows past kv_len are masked to -inf.
 #pragma once
@@ -759,6 +771,581 @@ __global__ void __launch_bounds__(512, 1) k_merge11(const float* part_o, const f
   if (W == 2) asm volatile("griddepcontrol.wait;" ::: "memory");
   if (W == 5 && blockIdx.x == gridDim.x - 1 && blockIdx.y == gridDim.y - 1) asm volatile("griddepcontrol.wait;" ::: "memory");
 }
+
+// ---------------------------------------------------- K2 study k2_kernels.cuh (src3) lines 27-589 (verbatim)
+// The served kernel since S7b: k2::k_attnK<4, PF, 0, 0, 0, 1, 1, 0, 0> = S6a's consumer (consumerD<0,1,1,1,S,1,DBG,1>
+// above, unchanged) + a producer that may prefetch to L2 (PF 2: block j + 2 while stage j is issued; PF 0: none) + the
+// in-kernel merge epilogue (FM 1: k_merge11<5>'s per-element arithmetic and order, counters reset in-kernel, no memset
+// node, no merge kernel, no PDL edge). The K2 sources name this header's namespace `ac` (their byte copy of attn_combo's
+// ac_kernels.cuh, of which the definitions above are byte copies); the alias below lets their text compile unchanged.
+// Only k_attnK<4, {0, 2}, 0, 0, 0, 1, 1, 0, 0> is served; the DBG / FMW 0 forms exist in the test build only; the other
+// template arguments (PB, MX, DR, TL, LA: killed or lab-only arms of the study) are never instantiated, nor is k_ldgK
+// (not copied).
+namespace ac = ::dep8_dielocal;
+namespace k2 {
+using ac::AP;
+using ac::c_cls;
+using ac::get_smid;
+using ac::issue_bulk;
+using ac::kD;
+using ac::kEnd;
+using ac::kG;
+using ac::kHkv;
+using ac::kNcw;
+using ac::kNPM;
+using ac::kStageBytes;
+using ac::kTerm;
+using ac::kTok;
+using ac::ld_acquire;
+using ac::mbar_arrive;
+using ac::mbar_expect_tx;
+using ac::mbar_init;
+using ac::mbar_wait;
+using ac::Meta;
+using ac::NP;
+using ac::page_label;
+using ac::PipeSm;
+using ac::smem_u32;
+
+struct KX {
+  int ord;                 // 0 chunk-major (S6a), 1 request-major
+  int* fm;                 // FM: [0] task counter, [1] exit counter, [64 + 2r + c] passed-wait count
+  __nv_bfloat16* out;      // FM: output [B][128][64]
+  unsigned long long* tl;  // TL: [4 blk + 0..3] = CTA start, pipe-0 end, pipe-1 end, CTA end (globaltimer ns)
+};
+
+__device__ __forceinline__ uint64_t make_pol(int h) {
+  uint64_t p = 0ull;
+  if (h == 1) asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+  else if (h == 2) asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+  else if (h == 3) asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(p));
+  return p;
+}
+__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+__device__ __forceinline__ void bulk_pf(const void* p, uint32_t n) {
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(n) : "memory");
+}
+__device__ __forceinline__ void cpa16(uint32_t dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cpa_arrive(uint64_t* bar) {
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(bar)) : "memory");
+}
+__device__ __forceinline__ void cpa_wait_all() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+__device__ __forceinline__ unsigned long long gtimer() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)::"memory");
+  return t;
+}
+__device__ __forceinline__ void bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
+
+// the 4 granules (4 KiB) of class c of one 32 KiB page: lane prefetches one 128 B line of each
+__device__ __forceinline__ void pf_half(const uint8_t* pg, int c, int lane) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) pf_l2(pg + c_cls[c][i] * 4096 + lane * 128);
+}
+// same runs as ac::issue_bulk
+__device__ __forceinline__ void pb_half(const uint8_t* pg, int c) {
+  if (c == 0) { bulk_pf(pg, 4096); bulk_pf(pg + 3 * 4096, 8192); bulk_pf(pg + 7 * 4096, 4096); }
+  else { bulk_pf(pg + 4096, 8192); bulk_pf(pg + 5 * 4096, 8192); }
+}
+// half-stage (16 KiB, positions 0..3 <- granules c_cls[c][0..3]) by 32 lanes x 32 LDGSTS of 16 B (512 B per warp instr.)
+__device__ __forceinline__ void sts_half(uint32_t dst, const uint8_t* pg, int c, int lane) {
+#pragma unroll 8
+  for (int i = 0; i < 32; ++i) {
+    const int k = lane + 32 * i, p = k >> 8, o = (k & 255) * 16;
+    cpa16(dst + p * 4096 + o, pg + c_cls[c][p] * 4096 + o);
+  }
+}
+
+template <int S, int PF, int PB, int MX, int TL>
+__device__ __forceinline__ void producerK(const AP& a, const KX& x, const PipeSm& P, int lane, int die, int pipe) {
+  uint32_t* blist = reinterpret_cast<uint32_t*>(P.blist);
+  uint16_t* bidx = reinterpret_cast<uint16_t*>(P.bidx);
+  uint64_t* full = P.full;
+  uint64_t* empty = P.empty;
+  Meta* meta = P.meta;
+  uint8_t* sbase = P.sbase;
+  const int nitems = a.B * a.nchunks * 2;
+  const int nc2 = a.nchunks * 2;
+  const uint64_t pol = make_pol(a.hint);
+  const int hint = a.hint != 0;
+  uint32_t k = 0, st = 0, ph = 0;
+  const int own_q = a.mode == 1 ? 2 : (a.mode == 2 ? (die ^ 1) : die);
+  bool stealing = false;
+  constexpr bool WIDE = (PF > 0) || (MX > 0);
+  auto next_stage = [&]() {
+    if (k >= (uint32_t)S) mbar_wait(&empty[st], ph ^ 1);
+  };
+  auto adv = [&]() { ++k; if (++st == (uint32_t)S) { st = 0; ph ^= 1; } };
+  for (;;) {
+    unsigned long long tk = 0;
+    int item = 0, s = 0;
+    bool ok = false;
+    for (;;) {
+      const int qsel = stealing ? (own_q ^ 1) : own_q;
+      if (lane == 0) tk = atomicAdd(a.tickets + 32 * qsel, 1ull);
+      tk = __shfl_sync(0xffffffffu, tk, 0);
+      if (a.mode == 1) { if (tk < (unsigned long long)nitems * 2) { item = (int)(tk >> 1); s = (int)(tk & 1); ok = true; } break; }
+      if (tk < (unsigned long long)nitems) { item = (int)tk; s = qsel; ok = true; break; }
+      if (!a.steal || stealing) break;
+      stealing = true;
+    }
+    if (!ok) break;
+    if (x.ord == 1) {  // request-major order over the same item ids
+      const int rr = item / nc2, rem = item - rr * nc2;
+      item = (((rem >> 1) * a.B + rr) << 1) | (rem & 1);
+    }
+    const int c = item & 1, rc = item >> 1, r = rc % a.B, ch = rc / a.B;
+    const int kvr = a.kvlen[r];
+    int nb = (kvr + kTok - 1) / kTok;
+    if (nb > a.nbcap) {
+      if (lane == 0 && a.err) atomicOr(a.err, 1);
+      nb = a.nbcap;
+    }
+    const int b0 = ch * a.chunk, b1 = min(b0 + a.chunk, nb);
+    const int want = c ^ s;
+    int n = 0;
+    for (int bb = b0; bb < b1; bb += 32) {
+      const int b = bb + lane;
+      unsigned long long ka = 0;
+      long long slot = 0;
+      int match = 0;
+      if (b < b1) {
+        slot = a.slots[(size_t)r * a.nbmax + b];
+        ka = (unsigned long long)(a.pool + slot * a.slot_bytes + a.koff);
+        match = page_label(a, ka) == want;
+      }
+      const unsigned m = __ballot_sync(0xffffffffu, match);
+      if (match) {
+        const int pos = n + __popc(m & ((1u << lane) - 1u));
+        blist[pos] = (uint32_t)slot;
+        bidx[pos] = (uint16_t)b;
+      }
+      n += __popc(m);
+    }
+    __syncwarp();
+    if constexpr (!WIDE) {
+      if (lane == 0) {
+        for (int j = 0; j <= n; ++j) {
+          const bool hasK = j < n, hasV = j >= 1;
+          unsigned long long ek = 0ull, ev = 0ull;
+          if (hasK) ek = (unsigned long long)(a.pool + (long long)blist[j] * a.slot_bytes + a.koff);
+          if (hasV) ev = (unsigned long long)(a.pool + (long long)blist[j - 1] * a.slot_bytes + a.koff);
+          const int bk = hasK ? (int)bidx[j] : 0;
+          next_stage();
+          meta[st] = Meta{item, j, hasK ? min(kTok, kvr - bk * kTok) : 0, s | ((int)hasK << 3) | ((int)hasV << 4)};
+          mbar_expect_tx(&full[st], (hasK ? 16384u : 0u) + (hasV ? 16384u : 0u));
+          uint8_t* dst = sbase + (size_t)st * kStageBytes;
+          if (hasK) issue_bulk(dst, (const uint8_t*)ek, c, &full[st], hint, pol);
+          if (hasV) issue_bulk(dst + 16384, (const uint8_t*)ev + a.voff, c, &full[st], hint, pol);
+          if constexpr (PB > 0) {
+            if (j + PB < n) pb_half(a.pool + (long long)blist[j + PB] * a.slot_bytes + a.koff, c);
+            if (j + PB - 1 < n) pb_half(a.pool + (long long)blist[j + PB - 1] * a.slot_bytes + a.koff + a.voff, c);
+          }
+          adv();
+        }
+        next_stage();
+        meta[st] = Meta{item, kEnd, 0, s};
+        mbar_arrive(&full[st]);
+        adv();
+      }
+      k = __shfl_sync(0xffffffffu, k, 0);
+      st = __shfl_sync(0xffffffffu, st, 0);
+      ph = __shfl_sync(0xffffffffu, ph, 0);
+      __syncwarp();
+    } else {
+      for (int j = 0; j <= n; ++j) {  // every lane walks the stages
+        const bool hasK = j < n, hasV = j >= 1;
+        const uint8_t* kp = hasK ? a.pool + (long long)blist[j] * a.slot_bytes + a.koff : a.pool;
+        const uint8_t* vp = hasV ? a.pool + (long long)blist[j - 1] * a.slot_bytes + a.koff + a.voff : a.pool;
+        const int bk = hasK ? (int)bidx[j] : 0;
+        next_stage();
+        uint8_t* dst = sbase + (size_t)st * kStageBytes;
+        if (lane == 0) {
+          meta[st] = Meta{item, j, hasK ? min(kTok, kvr - bk * kTok) : 0, s | ((int)hasK << 3) | ((int)hasV << 4)};
+          const uint32_t tx = ((MX < 2 && hasK) ? 16384u : 0u) + ((MX < 1 && hasV) ? 16384u : 0u);
+          if (tx) mbar_expect_tx(&full[st], tx);
+          else mbar_arrive(&full[st]);
+          if (MX < 2 && hasK) issue_bulk(dst, kp, c, &full[st], hint, pol);
+          if (MX < 1 && hasV) issue_bulk(dst + 16384, vp, c, &full[st], hint, pol);
+        }
+        if constexpr (MX >= 1) {
+          if (MX >= 2 && hasK) sts_half(smem_u32(dst), kp, c, lane);
+          if (hasV) sts_half(smem_u32(dst + 16384), vp, c, lane);
+          cpa_arrive(&full[st]);
+        }
+        if constexpr (PF > 0) {
+          if (j + PF < n) pf_half(a.pool + (long long)blist[j + PF] * a.slot_bytes + a.koff, c, lane);
+          if (j + PF - 1 < n) pf_half(a.pool + (long long)blist[j + PF - 1] * a.slot_bytes + a.koff + a.voff, c, lane);
+        }
+        if constexpr (PB > 0) {
+          if (lane == 0) {
+            if (j + PB < n) pb_half(a.pool + (long long)blist[j + PB] * a.slot_bytes + a.koff, c);
+            if (j + PB - 1 < n) pb_half(a.pool + (long long)blist[j + PB - 1] * a.slot_bytes + a.koff + a.voff, c);
+          }
+        }
+        adv();
+      }
+      next_stage();
+      if (lane == 0) {
+        meta[st] = Meta{item, kEnd, 0, s};
+        mbar_arrive(&full[st]);
+      }
+      if constexpr (MX >= 1) cpa_arrive(&full[st]);
+      adv();
+      __syncwarp();
+    }
+  }
+  if constexpr (!WIDE) {
+    if (lane == 0) {
+      next_stage();
+      meta[st] = Meta{-1, kTerm, 0, 0};
+      mbar_arrive(&full[st]);
+    }
+  } else {
+    next_stage();
+    if (lane == 0) {
+      meta[st] = Meta{-1, kTerm, 0, 0};
+      mbar_arrive(&full[st]);
+    }
+    if constexpr (MX >= 1) cpa_arrive(&full[st]);
+  }
+  if constexpr (TL) {
+    if (lane == 0) x.tl[blockIdx.x * 4 + 1 + pipe] = gtimer();
+  }
+}
+
+// producerL<S, PF, TL> (LA 1): S6a's producer with the per-item list build taken off the DRAM stream's critical path.
+// S6a builds item i+1's compacted block list only after issuing item i's last stage: ticket atomic -> kvlen -> slot-table
+// loads -> page-parity loads -> ballot, a chain of dependent L2 round trips during which the pipe issues no copies. Here
+// the next ticket is drawn at stage max(0, n-6) of the current item, its slot loads at max(.., n-4), its parity loads at
+// max(.., n-2), and the ballot compaction runs right after the current item's last copy is issued (the list buffer is
+// free then). Items, die roles, lists and stage contents are S6a's; only the time a pipe claims its next ticket moves
+// (about 6 stages earlier). Mode 0 (die-local queues + steal) only. PF k > 0: as producerK, plus the first k blocks of
+// the next item right after its list is built.
+template <int S, int PF, int TL>
+__device__ __forceinline__ void producerL(const AP& a, const KX& x, const PipeSm& P, int lane, int die, int pipe) {
+  uint32_t* blist = reinterpret_cast<uint32_t*>(P.blist);
+  uint16_t* bidx = reinterpret_cast<uint16_t*>(P.bidx);
+  uint64_t* full = P.full;
+  uint64_t* empty = P.empty;
+  Meta* meta = P.meta;
+  uint8_t* sbase = P.sbase;
+  const int nitems = a.B * a.nchunks * 2;
+  const int nc2 = a.nchunks * 2;
+  const uint64_t pol = make_pol(a.hint);
+  const int hint = a.hint != 0;
+  uint32_t k = 0, st = 0, ph = 0;
+  const int own_q = die;
+  bool stealing = false;
+  auto next_stage = [&]() {
+    if (k >= (uint32_t)S) mbar_wait(&empty[st], ph ^ 1);
+  };
+  auto adv = [&]() { ++k; if (++st == (uint32_t)S) { st = 0; ph ^= 1; } };
+  auto map_item = [&](int it) -> int {
+    if (x.ord == 1) {
+      const int rr = it / nc2, rem = it - rr * nc2;
+      return (((rem >> 1) * a.B + rr) << 1) | (rem & 1);
+    }
+    return it;
+  };
+  auto draw_blocking = [&](int& itm, int& ss) -> bool {
+    for (;;) {
+      const int qsel = stealing ? (own_q ^ 1) : own_q;
+      unsigned long long tk = 0;
+      if (lane == 0) tk = atomicAdd(a.tickets + 32 * qsel, 1ull);
+      tk = __shfl_sync(0xffffffffu, tk, 0);
+      if (tk < (unsigned long long)nitems) { itm = map_item((int)tk); ss = qsel; return true; }
+      if (!a.steal || stealing) return false;
+      stealing = true;
+    }
+  };
+  struct NI { int item, s, r, c, b0, kvr; };
+  auto prep_loads = [&](NI& ni, uint32_t (&sl)[4]) {
+    const int rc = ni.item >> 1, ch = rc / a.B;
+    ni.c = ni.item & 1;
+    ni.r = rc % a.B;
+    ni.b0 = ch * a.chunk;
+    const int bmax = min(ni.b0 + a.chunk, a.nbcap);
+    ni.kvr = a.kvlen[ni.r];
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const int b = ni.b0 + lane + 32 * kk;
+      sl[kk] = b < bmax ? (uint32_t)a.slots[(size_t)ni.r * a.nbmax + b] : 0u;
+    }
+  };
+  auto prep_labels = [&](const NI& ni, uint32_t (&sl)[4]) -> uint32_t {  // only entries below the request's length
+    const int b1 = min(ni.b0 + a.chunk, min((ni.kvr + kTok - 1) / kTok, a.nbcap));
+    uint32_t lab = 0;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      if (ni.b0 + lane + 32 * kk >= b1) sl[kk] = 0u;
+      lab |= (uint32_t)page_label(a, (unsigned long long)(a.pool + (long long)sl[kk] * a.slot_bytes + a.koff)) << kk;
+    }
+    return lab;
+  };
+  auto compact = [&](const NI& ni, const uint32_t (&sl)[4], uint32_t lab) -> int {
+    int nb = (ni.kvr + kTok - 1) / kTok;
+    if (nb > a.nbcap) {
+      if (lane == 0 && a.err) atomicOr(a.err, 1);
+      nb = a.nbcap;
+    }
+    const int b1 = min(ni.b0 + a.chunk, nb);
+    const int want = ni.c ^ ni.s;
+    int nn = 0;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const int b = ni.b0 + lane + 32 * kk;
+      const int match = (b < b1) && ((int)((lab >> kk) & 1u) == want);
+      const unsigned m = __ballot_sync(0xffffffffu, match);
+      if (match) {
+        const int pos = nn + __popc(m & ((1u << lane) - 1u));
+        blist[pos] = sl[kk];
+        bidx[pos] = (uint16_t)b;
+      }
+      nn += __popc(m);
+    }
+    __syncwarp();
+    return nn;
+  };
+  NI cur{}, nxt{};
+  uint32_t csl[4], nsl[4];
+  bool cur_ok = draw_blocking(cur.item, cur.s);
+  int n = 0;
+  if (cur_ok) {
+    prep_loads(cur, csl);
+    const uint32_t lab0 = prep_labels(cur, csl);
+    n = compact(cur, csl, lab0);
+  }
+  while (cur_ok) {
+    const int c = cur.c, kvr = cur.kvr, item = cur.item, s = cur.s;
+    const int jA = max(0, n - 6), jB = max(jA, n - 4), jC = max(jB, n - 2);
+    unsigned long long tkn = 0;
+    bool nxt_ok = false;
+    uint32_t nlab = 0;
+    for (int j = 0; j <= n; ++j) {
+      const bool hasK = j < n, hasV = j >= 1;
+      const uint8_t* kp = hasK ? a.pool + (long long)blist[j] * a.slot_bytes + a.koff : a.pool;
+      const uint8_t* vp = hasV ? a.pool + (long long)blist[j - 1] * a.slot_bytes + a.koff + a.voff : a.pool;
+      const int bk = hasK ? (int)bidx[j] : 0;
+      next_stage();
+      uint8_t* dst = sbase + (size_t)st * kStageBytes;
+      if (lane == 0) {
+        meta[st] = Meta{item, j, hasK ? min(kTok, kvr - bk * kTok) : 0, s | ((int)hasK << 3) | ((int)hasV << 4)};
+        mbar_expect_tx(&full[st], (hasK ? 16384u : 0u) + (hasV ? 16384u : 0u));
+        if (hasK) issue_bulk(dst, kp, c, &full[st], hint, pol);
+        if (hasV) issue_bulk(dst + 16384, vp, c, &full[st], hint, pol);
+      }
+      if constexpr (PF > 0) {
+        if (j + PF < n) pf_half(a.pool + (long long)blist[j + PF] * a.slot_bytes + a.koff, c, lane);
+        if (j + PF - 1 < n) pf_half(a.pool + (long long)blist[j + PF - 1] * a.slot_bytes + a.koff + a.voff, c, lane);
+      }
+      if (j == jA && lane == 0) tkn = atomicAdd(a.tickets + 32 * (stealing ? (own_q ^ 1) : own_q), 1ull);
+      if (j == jB) {
+        const unsigned long long t = __shfl_sync(0xffffffffu, tkn, 0);
+        if (t < (unsigned long long)nitems) {
+          nxt.item = map_item((int)t);
+          nxt.s = stealing ? (own_q ^ 1) : own_q;
+          nxt_ok = true;
+        } else if (a.steal && !stealing) {
+          stealing = true;
+          nxt_ok = draw_blocking(nxt.item, nxt.s);
+        }
+        if (nxt_ok) prep_loads(nxt, nsl);
+      }
+      if (j == jC && nxt_ok) nlab = prep_labels(nxt, nsl);
+      adv();
+    }
+    int nn = 0;
+    if (nxt_ok) {
+      nn = compact(nxt, nsl, nlab);
+      if constexpr (PF > 0) {
+#pragma unroll
+        for (int jj = 0; jj < PF; ++jj) {
+          if (jj < nn) pf_half(a.pool + (long long)blist[jj] * a.slot_bytes + a.koff, nxt.c, lane);
+          if (jj >= 1 && jj - 1 < nn) pf_half(a.pool + (long long)blist[jj - 1] * a.slot_bytes + a.koff + a.voff, nxt.c, lane);
+        }
+      }
+    }
+    next_stage();
+    if (lane == 0) {
+      meta[st] = Meta{item, kEnd, 0, s};
+      mbar_arrive(&full[st]);
+    }
+    adv();
+    __syncwarp();
+    cur = nxt;
+    n = nn;
+    cur_ok = nxt_ok;
+  }
+  next_stage();
+  if (lane == 0) {
+    meta[st] = Meta{-1, kTerm, 0, 0};
+    mbar_arrive(&full[st]);
+  }
+  if constexpr (TL) {
+    if (lane == 0) x.tl[blockIdx.x * 4 + 1 + pipe] = gtimer();
+  }
+}
+
+template <int S>
+__device__ __forceinline__ void drainK(const PipeSm& P) {
+  uint32_t st = 0, ph = 0;
+  for (;;) {
+    mbar_wait(&P.full[st], ph);
+    if (P.meta[st].blk == kTerm) break;
+    mbar_arrive(&P.empty[st]);
+    if (++st == (uint32_t)S) { st = 0; ph ^= 1; }
+  }
+}
+
+// merge epilogue: k_merge11<5>'s arithmetic per element, same order; partials staged in smem by LDGSTS
+template <int FMW>
+__device__ __forceinline__ void merge_epi(const AP& a, const KX& x, uint8_t* smem) {
+  __shared__ int s_task;
+  float* buf = reinterpret_cast<float*>(smem);  // [np][512]
+  float* ml = buf + kNPM * 512;                  // [np][16]: m rows 0..7, l rows 0..7
+  float* sfa = ml + kNPM * 16;                   // [np][8]
+  float* sfb = sfa + kNPM * 8;                   // [np][8]
+  const int tid = threadIdx.x, nthr = blockDim.x;
+  const int np_ = a.nchunks * 2, ntask = a.B * kHkv, target = 2 * a.nchunks * kNcw;
+  int* mtask = x.fm;
+  int* exitc = x.fm + 1;
+  int* mcnt = x.fm + 64;
+  for (;;) {
+    if (tid == 0) s_task = atomicAdd(mtask, 1);
+    __syncthreads();
+    const int t = s_task;
+    __syncthreads();
+    if (t >= ntask) break;
+    const int r = t >> 4, c = (t >> 3) & 1, w = t & 7;
+    const int h = 2 * c_cls[c][w >> 1] + (w & 1);
+    if constexpr (FMW) {
+      if (tid == 0) {
+        while (ld_acquire(a.done + r * 2 + c) < target) __nanosleep(128);
+        if (atomicAdd(mcnt + r * 2 + c, 1) == kNcw - 1) {  // 8th task of (r, c): every waiter has passed -> reset
+          a.done[r * 2 + c] = 0;
+          mcnt[r * 2 + c] = 0;
+        }
+      }
+      __syncthreads();
+    }
+    for (int k = tid; k < np_ * 128; k += nthr) {
+      const int pi = k >> 7, o = k & 127, ch = pi >> 1, s = pi & 1;
+      const size_t q = ((((size_t)(ch * a.B + r) * 2 + c) * 2 + s) * kNcw + w);
+      cpa16(smem_u32(buf + pi * 512 + o * 4), a.part_o + q * 512 + o * 4);
+    }
+    for (int k = tid; k < np_ * 4; k += nthr) {
+      const int pi = k >> 2, o = k & 3, ch = pi >> 1, s = pi & 1;
+      const size_t q = ((((size_t)(ch * a.B + r) * 2 + c) * 2 + s) * kNcw + w);
+      cpa16(smem_u32(ml + pi * 16 + o * 4), a.part_ml + q * 16 + o * 4);
+    }
+    cpa_wait_all();
+    __syncthreads();
+    {
+      const int wr = tid >> 5, ln = tid & 31;
+      if (wr < 8) {
+        float carry = -INFINITY;
+        for (int base = 0; base < np_; base += 32) {
+          const int pi = base + ln;
+          const bool valid = pi < np_ && ml[pi * 16 + 8 + wr] > 0.f;
+          const float mi = pi < np_ ? ml[pi * 16 + wr] : -INFINITY;
+          float v = valid ? mi : -INFINITY;
+#pragma unroll
+          for (int o = 1; o < 32; o <<= 1) {
+            const float u = __shfl_up_sync(0xffffffffu, v, o);
+            if (ln >= o) v = fmaxf(v, u);
+          }
+          const float incl = fmaxf(carry, v);
+          float prev = __shfl_up_sync(0xffffffffu, incl, 1);
+          if (ln == 0) prev = carry;
+          if (valid) {
+            sfa[pi * 8 + wr] = exp2f(prev - incl);
+            sfb[pi * 8 + wr] = exp2f(mi - incl);
+          }
+          carry = __shfl_sync(0xffffffffu, incl, 31);
+        }
+      }
+    }
+    __syncthreads();
+    if (tid < 512) {
+      const int i = tid;
+      const int e = i & 3, tt = (i >> 2) & 3, mt = (i >> 4) & 3, gg = i >> 6;
+      const int dim = 8 * gg + 2 * mt + (e >> 1), row = 2 * tt + (e & 1);
+      float L = 0.f, acc = 0.f;
+      for (int pi = 0; pi < np_; ++pi) {
+        const float li = ml[pi * 16 + 8 + row];
+        if (li > 0.f) {
+          const float fa = sfa[pi * 8 + row], fb = sfb[pi * 8 + row];
+          acc = __fmaf_rn(acc, fa, __fmul_rn(buf[pi * 512 + i], fb));
+          L = __fmaf_rn(L, fa, __fmul_rn(li, fb));
+        }
+      }
+      x.out[((size_t)r * 128 + h * kG + row) * kD + dim] = __float2bfloat16(acc / L);
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    if (atomicAdd(exitc, 1) == (int)gridDim.x - 1) {  // every CTA has made its last ticket and task draw
+      a.tickets[0] = 0ull;
+      a.tickets[32] = 0ull;
+      a.tickets[64] = 0ull;
+      *mtask = 0;
+      *exitc = 0;
+    }
+  }
+}
+
+template <int ST0, int PF, int PB, int MX, int DR, int FM, int FMW, int DBG, int TL, int LA = 0>
+__global__ void __launch_bounds__((kNcw + 1) * NP * 32, 1) k_attnK(AP a, KX x) {
+  constexpr int ST1 = 3;
+  constexpr int MS = ST0 > ST1 ? ST0 : ST1;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  __shared__ __align__(8) uint64_t full_[NP][MS], empty_[NP][MS];
+  __shared__ Meta meta_[NP][MS];
+  __shared__ uint32_t blist_[NP][128];
+  __shared__ uint16_t bidx_[NP][128];
+  const int lane = threadIdx.x & 31, pipe = (threadIdx.x >> 5) / (kNcw + 1), warp = (threadIdx.x >> 5) % (kNcw + 1);
+  if constexpr (TL) {
+    if (threadIdx.x == 0) x.tl[blockIdx.x * 4] = gtimer();
+  }
+  const uint32_t sm = get_smid();
+  const int die = a.dtab ? (int)a.dtab[sm & 1023] : 0;
+  if (a.pdl && threadIdx.x == 0) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  if (threadIdx.x == 0) {
+    for (int s = 0; s < ST0; ++s) { mbar_init(&full_[0][s], MX ? 33 : 1); mbar_init(&empty_[0][s], kNcw * 32); }
+    for (int s = 0; s < ST1; ++s) { mbar_init(&full_[1][s], MX ? 33 : 1); mbar_init(&empty_[1][s], kNcw * 32); }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  const PipeSm P{full_[pipe], empty_[pipe], meta_[pipe], (void*)blist_[pipe], (void*)bidx_[pipe],
+                 smem + (size_t)(pipe ? ST0 : 0) * kStageBytes};
+  if (warp == kNcw) {
+    if constexpr (LA != 0) {
+      if (pipe == 0) producerL<ST0, PF, TL>(a, x, P, lane, die, 0);
+      else producerL<ST1, PF, TL>(a, x, P, lane, die, 1);
+    } else {
+      if (pipe == 0) producerK<ST0, PF, PB, MX, TL>(a, x, P, lane, die, 0);
+      else producerK<ST1, PF, PB, MX, TL>(a, x, P, lane, die, 1);
+    }
+  } else if constexpr (DR != 0) {
+    if (pipe == 0) drainK<ST0>(P);
+    else drainK<ST1>(P);
+  } else {
+    if (pipe == 0) ac::consumerD<0, 1, 1, 1, ST0, 1, DBG, 1>(a, P, warp, lane);
+    else ac::consumerD<0, 1, 1, 1, ST1, 1, DBG, 1>(a, P, warp, lane);
+  }
+  if constexpr (FM) {
+    __syncthreads();
+    merge_epi<FMW>(a, x, smem);
+  }
+  if constexpr (TL) {
+    if constexpr (!FM) __syncthreads();
+    if (threadIdx.x == 0) x.tl[blockIdx.x * 4 + 3] = gtimer();
+  }
+}
+}  // namespace k2
 
 // ---------------------------------------------------- dielocal dl_attn.cu lines 90-170 (verbatim)
 // ------------------------------------------------------------------------------------------------ latency probes

@@ -9,15 +9,21 @@
 //   dep8_dielocal_sizes(out, n)                sizeof(DlArgs), kNPM, stage bytes, stages per pipe, threads per CTA,
 //                                              dynamic smem, max chunk, max batch the buffers below are sized for
 //   dep8_dielocal_kernel_info(which, out, n)   registers, local bytes, static smem, max dynamic smem, opt-in smem of
-//                                              k_attnD (0) or k_merge11<5> (1)
-//   dep8_dielocal_attn(args, stream)           one layer: memset tickets + counters, k_attnD (plain launch: a full edge
-//                                              from its predecessor), k_merge11<5> (PDL launch, its first wait is the
-//                                              per-(request, class) arrival counter; the last CTA waits on the grid)
+//                                              k_attnK<4, 0, ...> (which 0: no prefetch) or k_attnK<4, 2, ...> (1: the
+//                                              L2 prefetch two blocks ahead)
+//   dep8_dielocal_attn(args, stream)           one layer: k2::k_attnK<4, args->pf, 0, 0, 0, 1, 1, 0, 0>, one plain launch
+//                                              (a full edge from its predecessor; it writes `out` itself: the merge is its
+//                                              epilogue, the counters it uses are left zero by every completed launch)
 //   dep8_dielocal_learn(...)                   per-2 MiB-page parity + SM -> die table of a pool (latency probes)
 //   dep8_dielocal_probe_pairs(...)             near/far latency of (a, a + delta) granule pairs from one SM
 //
-// The attention launch is graph-capturable (two memset nodes, two kernel nodes, no host sync). learn and probe_pairs
+// The attention launch is graph-capturable (one kernel node, no memset node, no host sync). learn and probe_pairs
 // synchronize the given stream and must never run inside a stream capture.
+//
+// The test build (-DDEP8_DIELOCAL_TEST_KERNELS, another library name; never served) adds
+//   dep8_dielocal_attn_delayed(args, stream, dly, merge_wait)   the delayed-producer test of the epilogue's wait
+//   dep8_dielocal_attn_s6a(args, stream)                        S6a's two-kernel form (k_attnD + k_merge11<5>): the
+//                                                               bitwise reference of the served kernel
 #include "dielocal.cuh"
 
 #include <chrono>
@@ -25,16 +31,20 @@
 
 namespace dep8_dielocal {
 
-constexpr int kAbi = 1;
-constexpr int kSt0 = 4, kSt1 = 3;           // stages of pipe 0 / pipe 1 (the served build: 4 + 3)
+constexpr int kAbi = 2;
+constexpr int kSt0 = 4, kSt1 = 3;           // stages of pipe 0 / pipe 1 (the served build: 4 + 3; k_attnK fixes ST1 = 3)
 constexpr int kMaxChunk = 128;              // compact block list (CL 1)
 constexpr int kMaxBatch = 32;               // the counters and partials the target allocates
 constexpr int kThreadsPerCta = (kNcw + 1) * NP * 32;
 constexpr size_t kDynSmem = (size_t)(kSt0 + kSt1) * kStageBytes;  // 229,376 B (>= the lab's 116 KiB floor)
+constexpr int kFmWaits = 64;                // fm[kFmWaits + 2 r + c]: the epilogue's passed-wait count of (r, c)
+static_assert(kSt1 == 3, "k2::k_attnK fixes pipe 1 at 3 stages");
+static_assert((size_t)kNPM * (512 + 16 + 8 + 8) * 4 <= kDynSmem, "the epilogue stages kNPM partials in stage smem");
 
-// The one served instantiation (DP 0, RD 1, REL 1, FB 1, CL 1, ST0 4, ST1 3, LEAN 1, DBG 0, PD 1, XT 1).
-#define DEP8_DL_ATTN k_attnD<0, 1, 1, 1, 1, kSt0, kSt1, 1, 0, 1, 1>
-#define DEP8_DL_MERGE k_merge11<5>
+// The served instantiations (S7b; the K2 study's FM1 and FM1PF2): ST0 4, PF 0 | 2, PB 0, MX 0, DR 0, FM 1, FMW 1, DBG 0,
+// TL 0 (LA 0 by default).
+#define DEP8_DL_ATTN_PF0 k2::k_attnK<kSt0, 0, 0, 0, 0, 1, 1, 0, 0>
+#define DEP8_DL_ATTN_PF2 k2::k_attnK<kSt0, 2, 0, 0, 0, 1, 1, 0, 0>
 
 thread_local std::string g_err;
 
@@ -59,20 +69,21 @@ int smem_optin() {
   return device_attr(cudaDevAttrMaxSharedMemoryPerBlockOptin, cache);
 }
 
+using KFn = void (*)(AP, k2::KX);
 using AttnFn = void (*)(AP, const CUtensorMap, const CUtensorMap);
 using MergeFn = void (*)(const float*, const float*, int, int, __nv_bfloat16*, const int*, int);
 
 // cudaFuncSetAttribute once per (device, kernel) (the attribute is per device and function).
-void set_attrs(AttnFn f) {
+void set_attrs(const void* f) {
   static std::vector<std::pair<int, const void*>> done;
   int d = 0;
   CK(cudaGetDevice(&d));
   for (const auto& e : done)
-    if (e.first == d && e.second == (const void*)f) return;
+    if (e.first == d && e.second == f) return;
   cudaFuncAttributes fa{};
-  CK(cudaFuncGetAttributes(&fa, (const void*)f));
-  CK(cudaFuncSetAttribute((const void*)f, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_optin() - (int)fa.sharedSizeBytes));
-  done.emplace_back(d, (const void*)f);
+  CK(cudaFuncGetAttributes(&fa, f));
+  CK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_optin() - (int)fa.sharedSizeBytes));
+  done.emplace_back(d, f);
 }
 
 // ------------------------------------------------------------------------------------------------ learn (host)
@@ -287,20 +298,23 @@ struct DlArgs {
   void* out;                   // [B][128][64] bf16, contiguous
   const uint8_t* par;          // [pool pages] parity of each 2 MiB page
   const uint8_t* dtab;         // [1024] die of each SM id
-  long long* tickets;          // [96] int64 (3 queues x 32 words), zeroed by the launch
-  int* done;                   // [2 * B] arrival counters, zeroed by the launch
+  long long* tickets;          // [96] int64 (3 queues x 32 words): zero before a launch, zero after it (last CTA)
+  int* done;                   // [2 * B] arrival counters: zero before a launch, zero after it (8th merge task of (r, c))
   int* err;                    // [1] set to 1 when a kv_len exceeds nbcap * 32 (clamped); never reset here
+  int* fm;                     // [64 + 2 * B] merge task / exit counters ([0], [1]) and passed-wait counts ([64 + 2 r + c]):
+                               // zero before a launch, zero after it
   float* part_o;               // [B * nchunks * 2 * 2 * 8 * 512]
   float* part_ml;              // [B * nchunks * 2 * 2 * 8 * 16]
   long long entry_bytes;       // bytes per block-table unit (the kernel's slot_bytes)
   long long koff;              // K offset of the layer from (pool + entry * entry_bytes)
   long long voff;              // V - K
-  long long part_o_numel, part_ml_numel, done_numel, tickets_numel;
+  long long part_o_numel, part_ml_numel, done_numel, tickets_numel, fm_numel;
   unsigned long long gmask_bits;  // die-hash address bits (bit 12 and up)
   double sm_scale;
   int B, row_stride, nbcap, chunk;
   int mode;                    // 0 die-local (served), 1 die-agnostic (self-test control); no other
   int steal, hint;
+  int pf;                      // the producer's L2 prefetch distance in blocks: 0 (none) or 2
 };
 
 const char* dep8_dielocal_last_error() { return g_err.c_str(); }
@@ -317,9 +331,11 @@ int dep8_dielocal_sizes(int64_t* out, int n) {
 
 int dep8_dielocal_kernel_info(int which, int64_t* out, int n) {
   try {
-    if (which == 0) set_attrs(DEP8_DL_ATTN);
+    if (which != 0 && which != 1) throw std::runtime_error("kernel_info: which 0 (k_attnK PF 0) | 1 (k_attnK PF 2)");
+    const void* f = which == 0 ? (const void*)DEP8_DL_ATTN_PF0 : (const void*)DEP8_DL_ATTN_PF2;
+    set_attrs(f);
     cudaFuncAttributes fa{};
-    CK(cudaFuncGetAttributes(&fa, which == 0 ? (const void*)DEP8_DL_ATTN : (const void*)DEP8_DL_MERGE));
+    CK(cudaFuncGetAttributes(&fa, f));
     const int64_t v[] = {fa.numRegs, (int64_t)fa.localSizeBytes, (int64_t)fa.sharedSizeBytes, fa.maxDynamicSharedSizeBytes,
                          smem_optin(), fa.maxThreadsPerBlock, sms()};
     for (int i = 0; i < n && i < 7; ++i) out[i] = v[i];
@@ -334,9 +350,8 @@ int dep8_dielocal_kernel_info(int which, int64_t* out, int n) {
 
 namespace dep8_dielocal {
 
-// One layer: memset tickets + counters, the attention kernel (plain launch), the merge (PDL launch).
-void launch(const DlArgs* x, void* stream, AttnFn attn, MergeFn merge, long long dly) {
-  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+// The kernel arguments of one layer from the ABI block, with every check both launch forms share.
+AP make_ap(const DlArgs* x, long long dly) {
   AP a{};
   a.pool = reinterpret_cast<const uint8_t*>(x->pool);
   a.slots = x->table;
@@ -356,7 +371,7 @@ void launch(const DlArgs* x, void* stream, AttnFn attn, MergeFn merge, long long
   a.st1 = kSt1;
   a.hint = x->hint;
   a.cover = 0;
-  a.pdl = 1;
+  a.pdl = 0;
   a.par = x->par;
   a.dtab = x->dtab;
   a.page0 = (unsigned long long)x->pool >> 21;
@@ -386,36 +401,42 @@ void launch(const DlArgs* x, void* stream, AttnFn attn, MergeFn merge, long long
   if (a.koff % 32768 || a.voff % 32768 || a.slot_bytes % 32768 || a.slot_bytes <= 0)
     throw std::runtime_error("koff / voff / entry_bytes must be 32 KiB multiples");
   if (a.mode < 0 || a.mode > 1) throw std::runtime_error("mode 0|1");
-  set_attrs(attn);
-  {
-    cudaFuncAttributes fa{};
-    CK(cudaFuncGetAttributes(&fa, (const void*)attn));
-    if ((long long)kDynSmem + (long long)fa.sharedSizeBytes > smem_optin())
-      throw std::runtime_error("4 + 3 stages need " + std::to_string(kDynSmem + fa.sharedSizeBytes) + " B smem > opt-in " +
-                               std::to_string(smem_optin()));
-  }
-  CUtensorMap m2{}, m4{};  // DP 0 issues bulk copies: the tensor maps are never read
-  CK(cudaMemsetAsync(a.tickets, 0, 3 * 256, s));
-  CK(cudaMemsetAsync(a.done, 0, (size_t)a.B * 2 * 4, s));
-  attn<<<sms(), kThreadsPerCta, kDynSmem, s>>>(a, m2, m4);
+  if (a.steal != 1) throw std::runtime_error("steal must be 1 (the epilogue waits only for items already claimed)");
+  return a;
+}
+
+void check_smem(const void* f) {
+  set_attrs(f);
+  cudaFuncAttributes fa{};
+  CK(cudaFuncGetAttributes(&fa, f));
+  if ((long long)kDynSmem + (long long)fa.sharedSizeBytes > smem_optin())
+    throw std::runtime_error("4 + 3 stages need " + std::to_string(kDynSmem + fa.sharedSizeBytes) + " B smem > opt-in " +
+                             std::to_string(smem_optin()));
+}
+
+// One layer, the served form: k_attnK (plain launch, one CTA per SM). Its CTAs, once both pipes are done (every item
+// claimed: steal 1), merge the partials of (request, head) tasks in an epilogue that waits on done[r][c]; the counters
+// are left zero for the next launch. No memset node, no merge kernel, no PDL attribute, and a.pdl 0: the kernel never
+// executes griddepcontrol.launch_dependents. Its successor reads `out`, so it must wait for this grid's completion:
+// in the served graph it is a plain launch (norm_gate_retiled), a full edge.
+void launch_k(const DlArgs* x, void* stream, KFn attn, long long dly) {
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  AP a = make_ap(x, dly);
+  if (!x->fm || x->fm_numel < kFmWaits + 2LL * a.B) throw std::runtime_error("fm counters missing or too small");
+  k2::KX kx{};
+  kx.ord = 0;
+  kx.fm = x->fm;
+  kx.out = reinterpret_cast<__nv_bfloat16*>(x->out);
+  kx.tl = nullptr;
+  check_smem((const void*)attn);
+  attn<<<sms(), kThreadsPerCta, kDynSmem, s>>>(a, kx);
   CK(cudaGetLastError());
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = dim3(a.B, kHkv);
-  cfg.blockDim = dim3(512);
-  cfg.dynamicSmemBytes = 0;
-  cfg.stream = s;
-  cudaLaunchAttribute at[1];
-  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at[0].val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = at;
-  cfg.numAttrs = 1;
-  const float* po = a.part_o;
-  const float* pm = a.part_ml;
-  const int* dn = a.done;
-  __nv_bfloat16* o = reinterpret_cast<__nv_bfloat16*>(x->out);
-  int Bv = a.B, nc = a.nchunks, target = 2 * a.nchunks * kNcw;
-  CK(cudaLaunchKernelEx(&cfg, merge, po, pm, Bv, nc, o, dn, target));
-  CK(cudaGetLastError());
+}
+
+KFn served_kernel(int pf) {
+  if (pf == 0) return &DEP8_DL_ATTN_PF0;
+  if (pf == 2) return &DEP8_DL_ATTN_PF2;
+  throw std::runtime_error("pf must be 0 or 2 (the instantiated prefetch distances)");
 }
 
 }  // namespace dep8_dielocal
@@ -424,7 +445,7 @@ extern "C" {
 
 int dep8_dielocal_attn(const DlArgs* x, void* stream) {
   try {
-    launch(x, stream, DEP8_DL_ATTN, DEP8_DL_MERGE, 0);
+    launch_k(x, stream, served_kernel(x->pf), 0);
     return 0;
   } catch (const std::exception& e) {
     g_err = e.what();
@@ -485,13 +506,71 @@ int dep8_dielocal_probe_pairs(const void* base, const long long* offs, int n, lo
 
 #ifdef DEP8_DIELOCAL_TEST_KERNELS
 // Test build only (library.build(test=True) defines DEP8_DIELOCAL_TEST_KERNELS; the served library never carries
-// these): the delayed-producer test of the PDL merge. k_attnD with DBG 1 makes request 0's consumer warps spin `dly`
-// clock cycles before storing their partials; `merge_wait` 1 merges with the served k_merge11<5> (arrival counters,
-// last-CTA grid wait), 0 with k_merge11<4> (a PDL launch with no wait at all: the negative control, which must read
-// stale partials under the delay).
+// these).
+namespace dep8_dielocal {
+
+// S6a's two-kernel form, byte for byte the v2s6a launch: memset tickets + counters, k_attnD (plain launch), k_merge11<5>
+// (PDL launch); then two more memsets that put the counter block back to the zero state k_attnK expects (k_attnD
+// leaves the tickets and k_merge11 the arrival counters at their final values).
+void launch_s6a(const DlArgs* x, void* stream, AttnFn attn, MergeFn merge) {
+  cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+  AP a = make_ap(x, 0);
+  a.pdl = 1;
+  check_smem((const void*)attn);
+  CUtensorMap m2{}, m4{};  // DP 0 issues bulk copies: the tensor maps are never read
+  CK(cudaMemsetAsync(a.tickets, 0, 3 * 256, s));
+  CK(cudaMemsetAsync(a.done, 0, (size_t)a.B * 2 * 4, s));
+  attn<<<sms(), kThreadsPerCta, kDynSmem, s>>>(a, m2, m4);
+  CK(cudaGetLastError());
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(a.B, kHkv);
+  cfg.blockDim = dim3(512);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = s;
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = at;
+  cfg.numAttrs = 1;
+  const float* po = a.part_o;
+  const float* pm = a.part_ml;
+  const int* dn = a.done;
+  __nv_bfloat16* o = reinterpret_cast<__nv_bfloat16*>(x->out);
+  int Bv = a.B, nc = a.nchunks, target = 2 * a.nchunks * kNcw;
+  CK(cudaLaunchKernelEx(&cfg, merge, po, pm, Bv, nc, o, dn, target));
+  CK(cudaGetLastError());
+  CK(cudaMemsetAsync(a.tickets, 0, 3 * 256, s));
+  CK(cudaMemsetAsync(a.done, 0, (size_t)a.B * 2 * 4, s));
+}
+
+}  // namespace dep8_dielocal
+
+// The delayed-producer test of the epilogue's wait: k_attnK with DBG 1 makes request 0's consumer warps spin `dly`
+// clock cycles before storing their partials. `merge_wait` 1 runs the served wait (FMW 1: the epilogue waits on
+// done[r][c] and resets it); 0 runs FMW 0 (no wait: the negative control, which must read stale partials under the
+// delay; it neither waits on nor resets done, so done is zeroed before and after it here).
 extern "C" int dep8_dielocal_attn_delayed(const DlArgs* x, void* stream, long long dly, int merge_wait) {
   try {
-    launch(x, stream, k_attnD<0, 1, 1, 1, 1, kSt0, kSt1, 1, 1, 1, 1>, merge_wait ? DEP8_DL_MERGE : k_merge11<4>, dly);
+    if (x->pf != 0 && x->pf != 2) throw std::runtime_error("pf must be 0 or 2");
+    KFn f = nullptr;
+    if (merge_wait && x->pf == 2) f = k2::k_attnK<kSt0, 2, 0, 0, 0, 1, 1, 1, 0>;
+    else if (merge_wait) f = k2::k_attnK<kSt0, 0, 0, 0, 0, 1, 1, 1, 0>;
+    else if (x->pf == 2) f = k2::k_attnK<kSt0, 2, 0, 0, 0, 1, 0, 1, 0>;
+    else f = k2::k_attnK<kSt0, 0, 0, 0, 0, 1, 0, 1, 0>;
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    if (!merge_wait) CK(cudaMemsetAsync(x->done, 0, (size_t)x->B * 2 * 4, s));
+    launch_k(x, stream, f, dly);
+    if (!merge_wait) CK(cudaMemsetAsync(x->done, 0, (size_t)x->B * 2 * 4, s));
+    return 0;
+  } catch (const std::exception& e) {
+    g_err = e.what();
+    return 1;
+  }
+}
+
+extern "C" int dep8_dielocal_attn_s6a(const DlArgs* x, void* stream) {
+  try {
+    launch_s6a(x, stream, k_attnD<0, 1, 1, 1, 1, kSt0, kSt1, 1, 0, 1, 1>, k_merge11<5>);
     return 0;
   } catch (const std::exception& e) {
     g_err = e.what();
