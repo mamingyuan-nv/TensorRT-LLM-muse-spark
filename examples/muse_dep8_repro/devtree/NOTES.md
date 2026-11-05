@@ -7097,7 +7097,13 @@ Harness notes (recorded with evidence; no criterion changed):
       b steps / y tokens, gen_route c steps / z tokens`. The code writes it every 1,024 pure context steps per rank and has
       no exit line, so an arm with fewer pure context steps per rank shows none (S6d "Coverage": GSM8K's context steps are
       of the kind FUSE declines, about 0 % FUSE rows [est]);
-  - S7d: `cute_experts installed`;
+  - S7d: `cute_experts installed`, and one `dep8 cute_experts in use: layer L, R dispatched rows (T tokens per rank),
+    bucket B, K forms (FC1 k1, FC2 k2), eager|captured into a CUDA graph` line per rank (S8 fix 9ddd631, log only: the
+    path's first call on the rank writes it). It shows the path was reached, not the served share: a warm-up or
+    KV-estimation forward in the band (640..8,192 tokens per rank) can be the first call. Expected [from the code path,
+    not yet observed served] on every arm whose forwards include a round in the band. The served share is the nsys
+    evidence below. Arms that run `5571ffe` (the S8 preview, variant `v2s8p`) do not have this line; their S7d engagement
+    evidence is nsys only;
   - every S6m line (kv_slot_colocate, `die tables valid on this rank`, engagement with declined = unresolved = 0);
     - the S6a engagement line `dep8 global_decode_dielocal engagement on this rank (...): final=0|1 ... declined=N
       unresolved=N mixed_keys=N engaged_frac_in_band=F engaged_frac_decode=F engaged_batches=a..b|none profiling=N`
