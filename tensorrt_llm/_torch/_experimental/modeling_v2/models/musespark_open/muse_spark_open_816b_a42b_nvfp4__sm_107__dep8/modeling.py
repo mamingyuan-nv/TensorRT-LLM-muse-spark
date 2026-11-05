@@ -123,9 +123,11 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   layer by its K page offset (bitwise: the same values at other addresses).
 * ``global_decode_dielocal`` (``attention``, ``kernels/global_decode_dielocal``), the 16 global
   layers' pure decode steps at 16..32 requests on the die-local kernel (one persistent grid that
-  reads every KV granule from an SM of the die that owns it, then a PDL merge), per rank and pool
-  only with die tables learned and validated at the first eager decode step, else the split-KV
-  path (not bitwise the split-KV path: exact BF16 queries and f16 P; accuracy-gated).
+  reads every KV granule from an SM of the die that owns it and merges the partials in its
+  epilogue, one kernel node per layer; its producer prefetches to L2 two blocks ahead on class-A
+  boards only, a per-GPU choice that does not change the bits), per rank and pool only with die
+  tables learned and validated at the first eager decode step, else the split-KV path (not
+  bitwise the split-KV path: exact BF16 queries and f16 P; accuracy-gated).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its

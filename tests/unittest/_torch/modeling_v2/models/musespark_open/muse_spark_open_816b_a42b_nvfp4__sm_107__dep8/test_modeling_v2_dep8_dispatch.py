@@ -89,8 +89,9 @@ def test_every_fast_path_has_exactly_one_installer_under_its_hook():
 
 def test_the_served_composition_is_exactly_this_stages_paths():
     """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}, S1 added the
-    three attention paths, S4 context_gen_fmha, S7c a2a_stack, S6d context_fuse_fmha, S7d
-    cute_experts); a later stage that adds a fast path changes this set in the same commit."""
+    three attention paths, S4 context_gen_fmha, S2b / S6a / S23 their paths, S7a swa_persist, S7c
+    a2a_stack, S6d context_fuse_fmha, S7d cute_experts; S8 merged them); a later stage that adds a
+    fast path changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
         {
             "adp_context_admission",
