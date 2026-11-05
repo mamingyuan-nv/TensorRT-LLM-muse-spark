@@ -187,10 +187,76 @@ def install_global_decode_splitkv(
     return indices
 
 
+def install_context_gen_fmha(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``context_gen_fmha``: the global (NoPE) layers' pure context steps on a long prefix run the
+    trtllm-gen generation kernel where the cost model predicts a gain (``kernels/context_gen_fmha``).
+
+    Installed on the global layers only; every one is checked before any is re-classed, the
+    route's engine entries are checked and flashinfer's trtllm-gen FMHA module is built and
+    loaded here (not at the first routed call), and the refusal is agreed over the TP group.
+    Returns the global layers' indices.
+
+    Raises:
+        ValueError: if the model has no global layer, one cannot be served, or the image
+            lacks an entry of the route or cannot build its module.
+    """
+    from .attention import Dep8Attention
+    from .kernels.context_gen_fmha import library as _library
+    from .kernels.context_gen_fmha import route as _route
+    from .ops.attention.context_gen_fmha import context_gen_fmha
+
+    attentions = [a for a in _attentions(model) if not a.is_sliding]
+
+    def install():
+        if not attentions:
+            raise ValueError(f"{_dispatch.TAG} dep8 context_gen_fmha: the model has no global layer")
+        refusals = [
+            f"layer {a.layer_idx}: {why}"
+            for a in attentions
+            if (why := Dep8Attention.type_refusal(a) or _route.context_refusal(a)) is not None
+        ]
+        if refusals:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 context_gen_fmha cannot serve " + "; ".join(refusals)
+            )
+        missing = _library.missing_engine_entries()
+        if missing is not None:
+            raise ValueError(f"{_dispatch.TAG} dep8 context_gen_fmha: {missing}")
+        try:
+            _library.warm_module()
+        except Exception as error:  # a JIT build or cubin-index failure, on this rank
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 context_gen_fmha: flashinfer's trtllm-gen FMHA module "
+                f"does not build here ({error!r})"
+            ) from error
+        kernel = _library.GenRouteKernel(context_gen_fmha)
+        for attention in attentions:
+            Dep8Attention.adopt(attention)
+            attention._d8_ctx_fmha = _route.LayerContextFmha(attention, kernel)
+        return tuple(a.layer_idx for a in attentions)
+
+    indices = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 context_gen_fmha installed: the pure context steps of the "
+        f"{len(indices)} global layers {list(indices)} run the trtllm-gen generation kernel where "
+        f"the cost model predicts a gain of at least {_route_module().MIN_GAIN} (a prefix of at "
+        "least 4 x the chunk), the built-in context kernel otherwise"
+    )
+    return indices
+
+
 def _attention_module():
     from . import attention
 
     return attention
+
+
+def _route_module():
+    from .kernels.context_gen_fmha import route
+
+    return route
 
 
 #: ``(fast path, install(text_model, plan, compute_capability) -> handle)`` for every fast
@@ -203,6 +269,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("preattn_prep", install_preattn_prep),
     ("attention_norm_gate", install_attention_norm_gate),
     ("global_decode_splitkv", install_global_decode_splitkv),
+    ("context_gen_fmha", install_context_gen_fmha),
 )
 
 

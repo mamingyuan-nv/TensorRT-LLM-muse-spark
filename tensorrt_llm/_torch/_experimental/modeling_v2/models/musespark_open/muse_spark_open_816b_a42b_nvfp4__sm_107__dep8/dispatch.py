@@ -114,6 +114,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(global_decode_splitkv.SPLITS_BY_BATCH; attention.Dep8Attention._attn_impl)",
         "construct",
     ),
+    FastPath(
+        "context_gen_fmha",
+        "the 16 global (NoPE) layers' pure context steps on a long cached prefix: the trtllm-gen "
+        "generation kernel (the 8 query heads of a KV head x 16 tokens per 128-row tile, no "
+        "per-head query padding) through flashinfer's trtllm-gen entry on the engine's own context "
+        "preprocess, where the dep8_ctx_fmha overlay's cost model predicts a gain, the built-in "
+        "context kernel otherwise (kernels/context_gen_fmha; attention.Dep8Attention._attn_impl)",
+        "construct",
+    ),
 )
 
 #: The name of every fast path.
@@ -576,6 +585,12 @@ def _cute_dsl(text_model, model_config) -> bool:
     return cute_dsl_available()
 
 
+def _trtllm_gen_context_route(text_model, model_config) -> bool:
+    from .kernels.context_gen_fmha import route
+
+    return route.engine_entries_missing() is None
+
+
 def _fp8_kv_cache(text_model, model_config) -> bool:
     """The KV cache is FP8 (on sm107 an NVFP4 request falls back to FP8 before construction)."""
     algo = getattr(getattr(model_config, "quant_config", None), "kv_cache_quant_algo", None)
@@ -583,13 +598,29 @@ def _fp8_kv_cache(text_model, model_config) -> bool:
 
 
 #: The attention fast paths (``attention.Dep8Attention``).
-_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate", "global_decode_splitkv")
+_ATTENTION_PATHS: Tuple[str, ...] = (
+    "preattn_prep",
+    "attention_norm_gate",
+    "global_decode_splitkv",
+    "context_gen_fmha",
+)
 
-#: The FP8 KV cache the decode kernel and the append are written for.
+#: The FP8 KV cache the decode kernel and the append, and the generation-kernel context route,
+#: are written for.
 FP8_KV_CACHE = Precondition(
     "the FP8 KV cache (kv_cache_quant_algo FP8)",
     _fp8_kv_cache,
-    needed_by=("global_decode_splitkv",),
+    needed_by=("global_decode_splitkv", "context_gen_fmha"),
+)
+
+#: The engine entries the generation-kernel context route calls: the fused context preprocess
+#: and postprocess bindings (thop) and flashinfer's trtllm-gen generation entry with variable
+#: query lengths, the log2 scale word and a caller's multi-CTA-KV counter buffer.
+TRTLLM_GEN_CONTEXT_ROUTE = Precondition(
+    "the trtllm-gen context route's engine entries (thop.trtllm_gen_context_preprocess / "
+    "_postprocess and flashinfer.decode.trtllm_batch_decode_with_kv_cache with cum_seq_lens_q)",
+    _trtllm_gen_context_route,
+    needed_by=("context_gen_fmha",),
 )
 
 #: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
@@ -632,6 +663,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     DEFAULT_QKV_WEIGHT_LAYOUT,
     CUTE_DSL,
     FP8_KV_CACHE,
+    TRTLLM_GEN_CONTEXT_ROUTE,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

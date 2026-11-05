@@ -1098,8 +1098,13 @@ def _served(monkeypatch):
         attention,
     )
 
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.context_gen_fmha import (  # noqa: E501
+        route as ctx_route,
+    )
+
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
+    monkeypatch.setattr(ctx_route, "engine_entries_missing", lambda: None)
     return SimpleNamespace(layers=[layer] * 62), config
 
 

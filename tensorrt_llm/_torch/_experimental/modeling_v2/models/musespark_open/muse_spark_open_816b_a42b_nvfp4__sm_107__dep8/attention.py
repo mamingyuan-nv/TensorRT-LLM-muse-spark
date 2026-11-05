@@ -19,7 +19,12 @@ passes anything. Each method decides from what it is handed:
   attention metadata -- it runs eagerly between the segments of a breakable prefill graph,
   so a decode-only rank whose rows ride a prefill bucket is served as in its decode graph
   -- and runs the K/V append and the split-KV CuTe decode kernel on a pure decode step
-  (``kernels/global_decode_splitkv``).
+  (``kernels/global_decode_splitkv``);
+* ``_attn_impl`` (``context_gen_fmha``, the 16 global layers only), when the decode path
+  declined, from the same live metadata: a pure context step the cost model predicts faster
+  on the trtllm-gen generation kernel runs the built-in method with the layer's FMHA
+  manager armed to hand that one call to the target's context library
+  (``kernels/context_gen_fmha``); any other call runs the built-in method unchanged.
 
 A call a fast path does not take runs the built-in method and is logged once.
 """
@@ -317,12 +322,15 @@ class Dep8Attention(MuseSparkOpenAttention):
 
 
     # ------------------------------------------------------------------
-    # global_decode_splitkv
+    # global_decode_splitkv, context_gen_fmha (``_attn_impl``)
     # ------------------------------------------------------------------
 
     #: ``global_decode_splitkv``: the layer's decode path (``kernels.global_decode_splitkv``
     #: ``LayerDecode``); set on the global layers only.
     _d8_decode: Any = None
+    #: ``context_gen_fmha``: the layer's context route (``kernels.context_gen_fmha.route``
+    #: ``LayerContextFmha``); set on the global layers only.
+    _d8_ctx_fmha: Any = None
 
     def _attn_impl(
         self,
@@ -342,9 +350,9 @@ class Dep8Attention(MuseSparkOpenAttention):
         relative_attention_max_distance=0,
         has_lora=False,
     ):
-        decode = self._d8_decode
-        if (
-            decode is not None
+        decode, context = self._d8_decode, self._d8_ctx_fmha
+        plain = (
+            (decode is not None or context is not None)
             and k is None
             and v is None
             and output_sf is None
@@ -356,10 +364,67 @@ class Dep8Attention(MuseSparkOpenAttention):
             and attention_sinks is None
             and relative_attention_bias is None
             and attention_mask == PredefinedAttentionMask.CAUSAL
-        ):
+        )
+        if plain and decode is not None:
             out = decode.forward(self, q, attn_metadata, output)
             if out is not None:
                 return out, None
+        kernel = context.choose(self, q, attn_metadata, output) if plain and context is not None else None
+        if kernel is not None:
+            with context.armed(self, kernel):
+                return self._builtin_attn_impl(
+                    q,
+                    k,
+                    v,
+                    attn_metadata,
+                    attention_mask,
+                    mrope_rotary_cos_sin,
+                    mrope_position_deltas,
+                    attention_window_size,
+                    attention_mask_data,
+                    output,
+                    output_sf,
+                    attention_sinks,
+                    relative_attention_bias,
+                    relative_attention_max_distance,
+                    has_lora,
+                )
+        return self._builtin_attn_impl(
+            q,
+            k,
+            v,
+            attn_metadata,
+            attention_mask,
+            mrope_rotary_cos_sin,
+            mrope_position_deltas,
+            attention_window_size,
+            attention_mask_data,
+            output,
+            output_sf,
+            attention_sinks,
+            relative_attention_bias,
+            relative_attention_max_distance,
+            has_lora,
+        )
+
+    def _builtin_attn_impl(
+        self,
+        q,
+        k,
+        v,
+        attn_metadata,
+        attention_mask,
+        mrope_rotary_cos_sin,
+        mrope_position_deltas,
+        attention_window_size,
+        attention_mask_data,
+        output,
+        output_sf,
+        attention_sinks,
+        relative_attention_bias,
+        relative_attention_max_distance,
+        has_lora,
+    ):
         return super()._attn_impl(
             q,
             k,
