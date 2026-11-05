@@ -19,9 +19,9 @@ to e4m3; queries are BF16 of RMS 5.47 per head (the attention study's).
   change no output bit.
 * A CUDA graph of the launch, replayed with two alternating (queries, lengths) sets at the captured
   addresses, is bitwise the eager calls.
-* The PDL merge under a delayed producer (test build: request 0's partials stored about 20 us late,
-  every partial poisoned with NaN before): the served merge is bitwise the undelayed call; the no-wait
-  merge (negative control) is not, so the test can fail.
+* The PDL merge under a delayed producer, inside a CUDA graph (test build: request 0's partials stored
+  about 20 / 100 us late, every partial poisoned with NaN before): the served merge is bitwise the
+  undelayed call at both delays; the no-wait merge (negative control) is not at one of them at least.
 * The loaded kernel is the measured build (96 registers, no local memory); the guard refuses what the
   kernel would answer wrongly.
 * Die tables: learned on the test pool with every SM labelled and each die >= 100 SMs; on a >= 16 GiB
@@ -231,6 +231,8 @@ def test_graph_replay_with_changing_inputs_is_bitwise_eager():
 
 
 def test_the_pdl_merge_waits_for_a_delayed_producer():
+    """Inside a CUDA graph (the served form: the PDL edge is a programmatic graph dependency; an eager first run of
+    each merge loads its function first), at about 20 and 100 us of delay."""
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention._dielocal.library import (  # noqa: E501
         DlArgs,
     )
@@ -243,12 +245,12 @@ def test_the_pdl_merge_waits_for_a_delayed_producer():
     want = run(table, kv_lens, q).clone()
     ws = st["ws"]
     tables = st["learned"].tables
-    delay = int(20e-6 * 2.4e9)  # about 20 us at the observed 2.4 GHz SM clock (the attention study's delay)
-    results = {}
-    for wait in (1, 0):
+    out = torch.empty_like(want)
+
+    def launch(delay, wait):
         ws.part_o.view(torch.int32).fill_(-1)
         ws.part_ml.view(torch.int32).fill_(-1)
-        out = torch.full_like(want, -1.0)
+        out.fill_(-1.0)
         args = DlArgs(
             pool=st["pool"].data_ptr(), table=table.data_ptr(), kv_lens=kv_lens.data_ptr(), q=q.data_ptr(),
             out=out.data_ptr(), par=tables.par.data_ptr(), dtab=tables.dtab.data_ptr(), tickets=ws.tickets.data_ptr(),
@@ -260,11 +262,25 @@ def test_the_pdl_merge_waits_for_a_delayed_producer():
         )
         rc = test_lib.lib.dep8_dielocal_attn_delayed(args, torch.cuda.current_stream().cuda_stream, delay, wait)
         assert rc == 0, test_lib.error()
-        torch.cuda.synchronize()
-        results[wait] = int((bits(out) != bits(want)).sum())
-    print(f"delayed producer ({delay} cycles): served merge {results[1]} differing, no-wait control {results[0]}")
-    assert results[1] == 0
-    assert results[0] > 0, "the negative control saw no stale partial: the test has no power"
+
+    results = {}
+    for delay in (int(20e-6 * 2.4e9), int(100e-6 * 2.4e9)):  # about 20 / 100 us at the observed 2.4 GHz SM clock
+        for wait in (1, 0):
+            launch(delay, wait)  # eager: loads the functions
+            torch.cuda.synchronize()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                launch(delay, wait)
+            graph.replay()
+            torch.cuda.synchronize()
+            results[(delay, wait)] = int((bits(out) != bits(want)).sum())
+            del graph
+    print(f"delayed producer in a graph {{(cycles, merge waits): differing elements}}: {results}")
+    assert all(n == 0 for (delay, wait), n in results.items() if wait == 1)
+    assert any(n > 0 for (delay, wait), n in results.items() if wait == 0), \
+        "the negative control saw no stale partial: the test has no power"
 
 
 def test_the_loaded_kernel_is_the_measured_build():
