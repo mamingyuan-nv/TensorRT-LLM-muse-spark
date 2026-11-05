@@ -77,10 +77,14 @@ class BoundFuse:
         out = params.output
         rows = out.view(out.shape[0], -1)
         base = prepared.base
+        layout_refusal = operand_layout_refusal(base.kv_pool, base.block_tables, rows)
+        if layout_refusal is not None:
+            raise RuntimeError(f"{TAG} dep8 context_fuse_fmha: {layout_refusal}")
+        table = base.block_tables if base.block_tables.is_contiguous() else base.block_tables.contiguous()
         self.kernel.attend_op(
             prepared.q,
             base.kv_pool,
-            base.block_tables,
+            table,
             self.reqs,
             self.units,
             prepared.bmm1,
@@ -88,6 +92,29 @@ class BoundFuse:
             rows,
             self.kernel.mma_k,
         )
+
+
+def operand_layout_refusal(kv_pool: torch.Tensor, block_tables: torch.Tensor, rows: torch.Tensor) -> Optional[str]:
+    """Why the engine's operands are not the layout the kernel addresses, or None (host attributes only).
+
+    The kernel's tensor map reads the pool as contiguous 32 KiB sub-pages ``[sub-pages, 16, 32, 64]`` from its base
+    pointer, and the page table as int32 ``[B, 2, pages]`` rows of ``2 * pages`` entries (``attend`` hands it a contiguous
+    copy if the engine's view is strided); a pool view of another stride would be read silently wrong, so an armed call
+    with one raises instead.
+    """
+    sub_page = _route.KV_HEADS * 32 * 64
+    if (
+        kv_pool.element_size() != 1
+        or kv_pool.dim() != 4
+        or tuple(kv_pool.shape[1:]) != (_route.KV_HEADS, 32, 64)
+        or tuple(kv_pool.stride()) != (sub_page, 32 * 64, 64, 1)
+    ):
+        return f"the pool view is {kv_pool.dtype} {tuple(kv_pool.shape)} strides {tuple(kv_pool.stride())}, not [n, 16, 32, 64] contiguous"
+    if block_tables.dtype != torch.int32 or block_tables.dim() != 3 or block_tables.shape[1] != 2:
+        return f"the page table is {block_tables.dtype} {tuple(block_tables.shape)}, not int32 [B, 2, pages]"
+    if rows.dtype != torch.bfloat16 or rows.shape[1] != _route.HEADS * 64 or rows.stride(1) != 1:
+        return f"the output rows are {rows.dtype} {tuple(rows.shape)}, not BF16 rows of 8,192 contiguous values"
+    return None
 
 
 class FuseKernel:

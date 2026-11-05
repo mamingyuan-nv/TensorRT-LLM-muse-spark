@@ -518,3 +518,17 @@ def test_the_decision_cache_shares_tables_across_layers():
     reqs, units = tables(news, kv)
     assert torch.equal(first.reqs.cpu(), reqs) and torch.equal(first.units.cpu(), units)
     assert fuse.decide((64, 64), (4160, 4160), 128) is None
+
+
+def test_the_attend_refuses_a_pool_view_the_kernel_would_misread():
+    """The kernel addresses the pool as contiguous 32 KiB sub-pages from its base; a strided view (another layer's
+    pages interleaved) is refused loudly, a strided page table is copied, the output rows must be 8,192 BF16 values."""
+    pool = torch.empty(8, KV_HEADS, PAGE, HEAD_DIM, dtype=FP8)
+    table = torch.zeros(2, 2, 4, dtype=torch.int32)
+    rows = torch.empty(3, HEADS * HEAD_DIM, dtype=torch.bfloat16)
+    assert fuse_kernel.operand_layout_refusal(pool, table, rows) is None
+    interleaved = torch.empty(8, 2, KV_HEADS, PAGE, HEAD_DIM, dtype=FP8)[:, 0]
+    assert "strides" in fuse_kernel.operand_layout_refusal(interleaved, table, rows)
+    assert "page table" in fuse_kernel.operand_layout_refusal(pool, table.long(), rows)
+    assert fuse_kernel.operand_layout_refusal(pool, torch.zeros(2, 2, 8, dtype=torch.int32)[:, :, :4], rows) is None
+    assert "output rows" in fuse_kernel.operand_layout_refusal(pool, table, rows[:, : HEADS * HEAD_DIM // 2])
