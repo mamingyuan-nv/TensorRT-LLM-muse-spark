@@ -73,7 +73,8 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   per tuning bucket, the same on every rank (the catalog ``fp4_block_scale_moe_runner`` with
   ``tactic``).
 * ``finalize_in_workspace`` (``ops/moe``), the flat chain's finalize stored once as BF16 into
-  the one-sided combine's workspace, bitwise the built-in finalize, cast and staging copy.
+  the one-sided combine's workspace, and the BF16-expert layers' finalize the same through the
+  built-in scheduler's hook, bitwise the built-in finalize, cast and staging copy.
 * ``static_expert_placement`` (``weights``, load hook), the experts of every MoE layer relabelled
   at load so that each EP rank holds the experts of the shipped placement
   (``placement/ep8_pooled_nogen.json``; not bitwise: the combine's per-rank BF16 partial sums

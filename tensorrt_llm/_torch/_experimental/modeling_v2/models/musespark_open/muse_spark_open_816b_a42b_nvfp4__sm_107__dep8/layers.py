@@ -556,17 +556,33 @@ def install_finalize_in_workspace(
     model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
 ) -> Any:
     """``finalize_in_workspace``: the flat chain's finalize runs ``finalize_bf16`` and, when the
-    round allows it, writes the combine's payload in place in the one-sided workspace.
+    round allows it, writes the combine's payload in place in the one-sided workspace; on the
+    BF16-expert layers, which keep the built-in MoE call, the scheduler's registered finalize is
+    ``moe.WorkspaceFinalize``, which does the same through the built-in scheduler.
+
+    Every layer is checked before any changes; the refusal is agreed over the TP group.
 
     Raises:
         ValueError: if a layer's finalize is not the top-8, 4096-wide weight-first norm the op
-            reproduces, or its communication combines at low precision.
+            reproduces, or its communication combines at low precision; on a BF16-expert layer
+            also if its communication is not the one-sided NVLink one, its scheduler's finalize is
+            not the module's own, its activations are not BF16 or its experts are TP-split.
     """
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+    from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenMoE
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 
+    from .kernels.flat_moe import bf16_expert_layer
+    from .moe import WorkspaceFinalize
     from .ops.moe.finalize_bf16 import HIDDEN, TOP_K, finalize_bf16
 
     moes = _flat_moes(model, "finalize_in_workspace")
+    quant_config = getattr(getattr(model, "model_config", None), "quant_config", None)
+    bf16_moes = [
+        (index, layer.feed_forward)
+        for index, layer in enumerate(model.layers)
+        if bf16_expert_layer(index, quant_config)
+    ]
 
     def refusal(moe) -> Optional[str]:
         if (moe.top_k, moe.expert_hidden_size) != (TOP_K, HIDDEN):
@@ -575,21 +591,43 @@ def install_finalize_in_workspace(
             return "the communication combines at low precision"
         return None
 
+    def bf16_refusal(moe) -> Optional[str]:
+        experts = getattr(moe, "experts", None)
+        if type(moe) is not MuseSparkOpenMoE or experts is None:
+            return f"its MoE is {type(moe).__name__}, not the built-in MuseSparkOpenMoE"
+        if not isinstance(getattr(experts, "comm", None), NVLinkOneSided):
+            return "its MoE does not communicate through NVLinkOneSided"
+        hook = getattr(experts, "unfinalized_combine_fn", None)
+        if not isinstance(hook, WorkspaceFinalize) and not (
+            getattr(hook, "__self__", None) is moe and getattr(hook, "__func__", None) is MuseSparkOpenMoE.finalize
+        ):
+            return "the scheduler's finalize hook is not the module's own finalize"
+        if getattr(experts, "dtype", None) != torch.bfloat16:
+            return f"its activations are {getattr(experts, 'dtype', None)}, not BF16"
+        if moe.mapping.moe_tp_size != 1:
+            return f"its experts are split over moe_tp_size {moe.mapping.moe_tp_size}"
+        return refusal(moe)
+
     def install():
         refusals = [f"layer {index}: {why}" for index, moe in moes if (why := refusal(moe)) is not None]
+        refusals += [f"layer {index}: {why}" for index, moe in bf16_moes if (why := bf16_refusal(moe)) is not None]
         if refusals:
             raise ValueError(f"{_dispatch.TAG} dep8 finalize_in_workspace cannot serve " + "; ".join(refusals))
         pdl = bool(get_env_enable_pdl())
         for _, moe in moes:
             moe._d8_finalize = finalize_bf16
             moe._d8_pdl = pdl
+        for _, moe in bf16_moes:
+            if not isinstance(moe.experts.unfinalized_combine_fn, WorkspaceFinalize):
+                moe.experts.unfinalized_combine_fn = WorkspaceFinalize(moe, finalize_bf16, pdl)
         return finalize_bf16
 
     op = _dispatch.agreed_install(_mapping(model), install)
     logger.info(
         f"{_dispatch.TAG} dep8 finalize_in_workspace installed: the finalize of the {len(moes)} flat MoE "
         "layers stores BF16 once (tile / sparse kernels as the built-in, the sparse band hoisted at "
-        "160..512 rows) into the one-sided combine workspace when the round allows it"
+        "160..512 rows) into the one-sided combine workspace when the round allows it; the BF16-expert "
+        f"layers {[index for index, _ in bf16_moes]} the same through the built-in scheduler's finalize hook"
     )
     return op
 

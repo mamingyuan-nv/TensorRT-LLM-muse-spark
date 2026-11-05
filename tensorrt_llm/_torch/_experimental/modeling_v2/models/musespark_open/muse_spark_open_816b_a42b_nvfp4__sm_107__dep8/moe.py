@@ -29,7 +29,9 @@ attribute is unset is the built-in step:
   dispatched rows (an agreed fact: ``ep_size x max(all_rank_num_tokens)``);
 * ``finalize_in_workspace`` (``_d8_finalize``) the finalize, stored once as BF16 straight into
   the one-sided combine's workspace region, the combine then reading it in place
-  (``payload_in_workspace`` set for that combine only).
+  (``payload_in_workspace`` set for that combine only). The same path serves the BF16-expert
+  layers, which keep the built-in call, through the scheduler's finalize hook
+  (``WorkspaceFinalize``).
 
 What the scheduler's path does that the chain reproduces, and from which facts:
 
@@ -360,15 +362,9 @@ class Dep8MoE(MuseSparkOpenMoE):
         from .ops.moe.finalize_bf16 import kernel_for
 
         comm = self.experts.comm
-        runtime_max = rows // comm.ep_size
+        runtime_max = workspace_round(comm, rows)
         out, in_workspace = None, False
-        if (
-            runtime_max > 0
-            and rows == comm.ep_size * runtime_max
-            and runtime_max == comm._dispatch_state.get("runtime_max_tokens_per_rank")
-            and not comm.use_low_precision_combine
-            and not comm.use_cft_for_combine(runtime_max)
-        ):
+        if runtime_max:
             out = comm.get_combine_payload_tensor_in_workspace(
                 runtime_max, self.expert_hidden_size, output_dtype
             ).view(rows, self.expert_hidden_size)
@@ -390,6 +386,97 @@ class Dep8MoE(MuseSparkOpenMoE):
         if in_workspace and payload.data_ptr() != out.data_ptr():
             raise RuntimeError(f"{TAG} dep8 finalize_in_workspace: the finalize did not write the combine region")
         return payload, in_workspace
+
+
+def workspace_round(comm: Any, rows: int) -> int:
+    """``finalize_in_workspace``'s decision for a round of ``rows`` dispatched rows: the round's
+    ``runtime_max_tokens_per_rank`` when the finalize may write the combine's payload in place in
+    the one-sided workspace, else 0. Agreed facts only: the rows are exactly ``ep_size x`` the
+    round's maximum as the dispatch recorded it, and the combine is neither low-precision nor CFT
+    (``use_cft_for_combine``: the image's CFT combine takes rounds of at most 128 tokens per rank
+    when the driver supports counted writes; it reads its own staging, not the workspace)."""
+    runtime_max = rows // comm.ep_size
+    if (
+        runtime_max > 0
+        and rows == comm.ep_size * runtime_max
+        and runtime_max == comm._dispatch_state.get("runtime_max_tokens_per_rank")
+        and not comm.use_low_precision_combine
+        and not comm.use_cft_for_combine(runtime_max)
+    ):
+        return runtime_max
+    return 0
+
+
+class WorkspaceFinalize:
+    """``finalize_in_workspace`` on a BF16-expert layer (layers 0 and 61), which keeps the built-in
+    MoE call: the layer's ``experts.unfinalized_combine_fn``, the finalize ``ExternalCommMoEScheduler``
+    runs on the dispatched rows before its combine (``_finalize_before_combine``).
+
+    When the round allows it (``workspace_round``) and the call is the one the op takes (a dense
+    ``[rows, 8]`` index and weights, gemm2 rows of unit stride), it stores the finalize as BF16 once
+    into this rank's combine region (``finalize_bf16``, the built-in's kernel choice for the rows and
+    the module's switches) and sets the communication's ``payload_in_workspace`` for the combine that
+    follows in the same forward: the scheduler's ``.to(bf16)`` is then the identity and the combine
+    reads the payload in place (its staging copy and the cast kernel disappear). Bitwise the built-in
+    finalize (FP32 sum) + the scheduler's cast + the staging copy, as on the flat chain. Every other
+    call is the module's own finalize, unchanged. The scheduler decides the flag afresh on every
+    forward before the finalize runs (``_build_comm_plan``), so a True set here reaches only this
+    forward's combine; replay runs what the capture decided.
+    """
+
+    def __init__(self, moe: MuseSparkOpenMoE, op: Any, pdl: bool) -> None:
+        self.moe = moe
+        self.op = op
+        self.pdl = bool(pdl)
+        #: Calls served in place / by the module's finalize (host counters for the tests).
+        self.in_workspace = 0
+        self.builtin = 0
+
+    def __call__(
+        self,
+        gemm2_output: torch.Tensor,
+        expanded_idx_to_permuted_idx: torch.Tensor,
+        routing_weights: torch.Tensor,
+        num_tokens: int,
+        token_selected_slots: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        from .ops.moe.finalize_bf16 import HIDDEN, TOP_K, kernel_for
+
+        moe = self.moe
+        comm = moe.experts.comm
+        rows = int(num_tokens)
+        runtime_max = workspace_round(comm, rows) if (
+            tuple(routing_weights.shape) == (rows, TOP_K)
+            and routing_weights.is_contiguous()
+            and expanded_idx_to_permuted_idx.numel() == rows * TOP_K
+            and expanded_idx_to_permuted_idx.is_contiguous()
+            and gemm2_output.is_cuda
+            and gemm2_output.stride(-1) == 1
+            and gemm2_output.shape[-1] >= HIDDEN
+        ) else 0
+        if not runtime_max:
+            self.builtin += 1
+            return moe.finalize(
+                gemm2_output, expanded_idx_to_permuted_idx, routing_weights, num_tokens, token_selected_slots
+            )
+        out = comm.get_combine_payload_tensor_in_workspace(runtime_max, HIDDEN, torch.bfloat16).view(rows, HIDDEN)
+        kernel, num_warps = kernel_for(rows, moe._large_finalize_sparse, moe._large_finalize_4warps)
+        payload = self.op(
+            gemm2_output,
+            expanded_idx_to_permuted_idx,
+            routing_weights,
+            moe.post_expert_norm_weight,
+            moe.post_expert_norm_eps,
+            out,
+            kernel,
+            num_warps,
+            self.pdl,
+        )
+        if payload.data_ptr() != out.data_ptr():
+            raise RuntimeError(f"{TAG} dep8 finalize_in_workspace: the finalize did not write the combine region")
+        comm.payload_in_workspace = True
+        self.in_workspace += 1
+        return payload
 
 
 #: ``router_pool_overlap``'s band (the built-in prepare overlap's ``_PREPARE_OVERLAP_MAX_TOKENS``):
