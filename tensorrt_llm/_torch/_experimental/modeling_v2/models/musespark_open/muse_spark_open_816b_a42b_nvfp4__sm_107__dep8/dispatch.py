@@ -130,9 +130,8 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(k2::k_attnK, one CTA per SM, per-die ticket queues) reads every KV granule from an SM of "
         "the die that owns it -- the co-located slot order puts a head pair's K and V on one die -- "
         "and merges the partials in its epilogue (one kernel node per layer, bitwise S6a's k_attnD + "
-        "k_merge11), its producer prefetching to L2 two blocks ahead only on class-A boards from a batch "
-        "threshold up (board.PF2_FROM_BATCH; chosen on the host per GPU from the board part number and per "
-        "step from the decode batch, which a captured graph fixes) (global_decode_dielocal, JIT library "
+        "k_merge11), its producer prefetching to L2 two blocks ahead on class-A boards only (chosen "
+        "per GPU from the board part number) (global_decode_dielocal, JIT library "
         "ops/attention/_dielocal); per rank and pool, only with die tables learned and validated at "
         "the first eager decode step, else global_decode_splitkv",
         "construct",

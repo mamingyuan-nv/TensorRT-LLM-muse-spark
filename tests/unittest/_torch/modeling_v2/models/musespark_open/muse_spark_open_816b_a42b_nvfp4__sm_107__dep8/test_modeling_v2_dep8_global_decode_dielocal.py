@@ -4,15 +4,11 @@
 
 * The installer wraps each global layer's split-KV path (installed first) in the die-local path, after
   building the JIT library and checking both loaded kernels are the measured builds; every layer's path
-  holds this GPU's prefetch rule, whose per-batch choice and served kernels the install description
-  names; without the split-KV path it refuses before any layer changes.
-* The prefetch rule (S7b; per (board class, batch) since the S7b fix, ``board``): class-A board SKUs
-  0200 / 0202 / 1202 / 2202 -> 2 blocks ahead at batch >= ``PF2_FROM_BATCH["A"]`` (the value round 1 of
-  ``V/jobs/s7b_fix`` set), off below; class-B 0201 -> off at every batch; any other or unreadable part
-  number -> off; on this GPU the part number read through NVML is the one ``nvidia-smi -q`` reports for
-  the same UUID.
-* Each engaged call runs the rule's prefetch at its own batch, eagerly and inside a CUDA-graph capture
-  (the batch a captured graph fixes), and the first-use line is written once per prefetch value.
+  takes this GPU's prefetch choice, which the install description names; without the split-KV path it
+  refuses before any layer changes.
+* The prefetch choice (S7b, ``board``): class-A board SKUs 0200 / 0202 / 1202 / 2202 -> 2 blocks ahead,
+  class-B 0201 -> off, any other or unreadable part number -> off; on this GPU the part number read
+  through NVML is the one ``nvidia-smi -q`` reports for the same UUID.
 * Every call the die-local path does not take runs the split-KV path it holds: a manager without the
   co-located order, a batch outside ``ENGAGED_BATCHES``, a step that is not pure decode, and a 0-row
   step (no request) all reach the fallback with no die-local launch.
@@ -106,13 +102,11 @@ def test_the_installer_wraps_the_split_kv_path_of_the_global_layers():
     described = layers.install_global_decode_dielocal(model, plan)
     choice = board.board_choice()
     print(described)
-    served = {choice.prefetch_at(b) for b in dielocal.ENGAGED_BATCHES}
-    for prefetch in (0, 2):
-        name = f"k2::k_attnK<4, {prefetch}, 0, 0, 0, 1, 1, 0, 0> 96 registers, 0 B local"
-        assert (name in described) == (prefetch in served), (prefetch, served)
-    assert described.endswith(f"this GPU: {choice.describe(dielocal.ENGAGED_BATCHES)}")
+    assert "96 registers, 0 B local" in described
+    assert f"k2::k_attnK<4, {choice.prefetch}, 0, 0, 0, 1, 1, 0, 0>" in described
+    assert described.endswith(f"this GPU: {choice.describe()}") and f"[prefetch={choice.prefetch}]" in described
     assert isinstance(nope._d8_decode, dielocal.LayerDecodeDielocal)
-    assert nope._d8_decode.choice is choice
+    assert nope._d8_decode.prefetch == choice.prefetch
     assert nope._d8_decode.fallback is inner and isinstance(inner, splitkv.LayerDecode)
     assert type(rope) is not d8_attention.Dep8Attention
     assert colocate.STEP_OBSERVERS.count(dielocal.ENGAGEMENT) == 1  # the engagement counter, registered once
@@ -129,54 +123,26 @@ def test_the_engaged_batches():
     assert dielocal.ENGAGED_BATCHES == frozenset(range(16, 33))
 
 
-#: The class-A threshold the S7b fix's round 1 set (``V/jobs/s7b_fix/CRITERIA.md`` decision rule); a change of the
-#: rule must come with new measurements.
-T_A = 21
-BAND = range(16, 33)
-
-
-def test_the_rule_is_the_measured_one():
-    assert board.PF2_FROM_BATCH == {"A": T_A, "B": None}
-    assert board.PREFETCH == 2 and board.PREFETCH in (0, 2)  # an instantiated prefetch distance
-    assert board.CLASS_BY_SKU == {"0200": "A", "0202": "A", "1202": "A", "2202": "A", "0201": "B"}
-    assert dielocal.ENGAGED_BATCHES == frozenset(BAND)
-
-
 @pytest.mark.parametrize(
-    "part_number, sku, hbm_class",
+    "part_number, sku, hbm_class, prefetch",
     [
-        ("699-2G558-0200-RC5", "0200", "A"),
-        ("699-2G558-0202-TS6", "0202", "A"),
-        ("699-2G558-1202-TS6", "1202", "A"),
-        ("699-2G558-2202-TS6", "2202", "A"),
-        ("699-2G558-0201-RC2", "0201", "B"),
-        ("  699-2G558-0201-RC1\n", "0201", "B"),
-        ("699-2G558-0203-XX1", "0203", "unknown"),
-        ("699-2G548-0200-RC1", None, "unknown"),
-        ("", None, "unknown"),
-        (None, None, "unknown"),
+        ("699-2G558-0200-RC5", "0200", "A", 2),
+        ("699-2G558-0202-TS6", "0202", "A", 2),
+        ("699-2G558-1202-TS6", "1202", "A", 2),
+        ("699-2G558-2202-TS6", "2202", "A", 2),
+        ("699-2G558-0201-RC2", "0201", "B", 0),
+        ("  699-2G558-0201-RC1\n", "0201", "B", 0),
+        ("699-2G558-0203-XX1", "0203", "unknown", 0),
+        ("699-2G548-0200-RC1", None, "unknown", 0),
+        ("", None, "unknown", 0),
+        (None, None, "unknown", 0),
     ],
 )
-def test_the_prefetch_rule_of_a_board(part_number, sku, hbm_class):
+def test_the_prefetch_choice_of_a_board(part_number, sku, hbm_class, prefetch):
     choice = board.choose(part_number, "nvml" if part_number else "NVML: unavailable")
-    pf2_from = T_A if hbm_class == "A" else None
-    assert (choice.sku, choice.hbm_class, choice.pf2_from) == (sku, hbm_class, pf2_from)
-    want = {b: (2 if pf2_from is not None and b >= pf2_from else 0) for b in BAND}
-    assert {b: choice.prefetch_at(b) for b in BAND} == want
-    runs = []
-    for b in BAND:
-        if runs and runs[-1][2] == want[b]:
-            runs[-1][1] = b
-        else:
-            runs.append([b, b, want[b]])
-    assert choice.by_batch(BAND) == [tuple(r) for r in runs]
-    text = choice.describe(BAND)
-    table = ", ".join(f"{p} at {a}..{b}" if a != b else f"{p} at {a}" for a, b, p in runs)
-    assert f"[prefetch={table}]: " in text, text
-    served = set(want.values())
-    assert text.startswith("L2 prefetch off [" if served == {0} else
-                           "L2 prefetch 2 blocks ahead [" if served == {2} else
-                           f"L2 prefetch 2 blocks ahead at batch >= {pf2_from}, off below ["), text
+    assert (choice.sku, choice.hbm_class, choice.prefetch) == (sku, hbm_class, prefetch)
+    text = choice.describe()
+    assert f"[prefetch={prefetch}]" in text and ("off" in text) == (prefetch == 0)
     if hbm_class != "unknown":
         assert f"(SKU {sku}, class {hbm_class})" in text
     else:
@@ -257,7 +223,7 @@ def test_every_declined_call_runs_the_split_kv_path(batch, contexts, colocated, 
     if colocated:
         manager.kv_colocated_pools = lambda: {0: 4}
     fallback, append, attn = _Fallback(), _Op(), _Op()
-    path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None, choice=board.choose(None, "test"))
+    path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None, prefetch=0)
     q = torch.zeros(max(batch, 1), (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
     out = path.forward(nope, q, _metadata(batch, contexts, manager), None)
     assert out == "fallback" and fallback.calls == 1
@@ -308,88 +274,14 @@ def test_an_engaged_call_on_a_cached_verdict_reads_no_mapping_row(monkeypatch):
         dielocal._POOLS[key] = (weakref.ref(manager), 1 << 40, verdict, "flat")
     try:
         fallback, append, attn = _ViewFallback(), _Op(), _Op()
-        choice = board.choose("699-2G558-1202-TS6")
-        path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None, choice=choice)
+        path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None, prefetch=2)
         q = torch.zeros(32, (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
         md = _metadata(32, 0, manager, width=4608)
         out = path.forward(nope, q, md, None)
         assert tuple(out.shape) == (32, 128 * 64) and path.last_decline == ""
         assert append.calls == 1 and attn.calls == 1 and fallback.calls == 0 and path.calls == 1
-        assert attn.args[-2:] == (0, choice.prefetch_at(32))  # mode 0 (die-local), the rule's prefetch at batch 32
+        assert attn.args[-2:] == (0, 2)  # mode 0 (die-local), the path's prefetch
         assert counter.decisions == {(id(manager), md.kv_cache_block_offsets.data_ptr(), 32): True}
-    finally:
-        with dielocal._LOCK:
-            dielocal._POOLS.pop(key, None)
-
-
-class _OnceLog:
-    """The decode module's logger, recorded, honouring ``*_once`` keys as the real logger does."""
-
-    def __init__(self):
-        self.lines = []
-        self.keys = set()
-
-    def info_once(self, msg, *args, key=None, **kwargs):
-        if key not in self.keys:
-            self.keys.add(key)
-            self.lines.append((key, msg))
-
-    warning_once = info_once
-
-    def info(self, msg, *args, **kwargs):
-        self.lines.append((None, msg))
-
-    warning = info
-
-
-@pytest.mark.parametrize("part_number", ["699-2G558-1202-TS6", "699-2G558-0200-RC5", "699-2G558-0201-RC2", None])
-def test_each_call_runs_the_rule_s_prefetch_at_its_batch_eagerly_and_in_a_captured_graph(part_number, monkeypatch):
-    """Finding 1 of the S7b review: the prefetch follows (board class, batch). Eager calls at every batch of the band
-    pass ``choice.prefetch_at(batch)`` to the op; a call inside a CUDA-graph capture passes the prefetch of the
-    captured batch (the value the captured launch carries on every replay); the first-use line is written once per
-    prefetch value, with that call's batch."""
-    import weakref
-
-    log = _OnceLog()
-    monkeypatch.setattr(dielocal, "logger", log)
-    monkeypatch.setattr(dielocal, "ENGAGEMENT", dielocal.Engagement())
-    nope = builtin_attention(False)
-    nope.create_weights()
-    manager = _CachedManager()
-    key = (id(manager), 0)
-    verdict = SimpleNamespace(valid=True, tables="tables", reason="")
-    with dielocal._LOCK:
-        dielocal._POOLS[key] = (weakref.ref(manager), 1 << 40, verdict, "flat")
-    try:
-        choice = board.choose(part_number, "nvml" if part_number else "test")
-        fallback, append, attn = _ViewFallback(), _Op(), _Op()
-        path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None, choice=choice)
-        got = {}
-        for batch in BAND:
-            q = torch.zeros(batch, (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
-            assert path.forward(nope, q, _metadata(batch, 0, manager, width=4608), None) is not None
-            got[batch] = attn.args[-1]
-        assert got == {b: choice.prefetch_at(b) for b in BAND}
-        assert fallback.calls == 0 and path.calls == len(BAND)
-        served = sorted(set(got.values()))
-        first = {p: min(b for b in BAND if got[b] == p) for p in served}
-        uses = [(k, m) for k, m in log.lines if k and ".first_use." in k]
-        assert [k for k, _ in uses] == [f"musespark_open.dep8.global_decode_dielocal.first_use.prefetch{p}"
-                                        for p in sorted(served, key=lambda p: first[p])]
-        for (_, msg), p in zip(uses, sorted(served, key=lambda p: first[p])):
-            assert f", batch {first[p]}, " in msg and msg.endswith(f"prefetch {p}"), msg
-        # inside a capture: the captured batch decides, no first-use line is written there
-        dielocal.workspace_for(torch.device("cuda", torch.cuda.current_device()))  # as an eager step would have
-        for batch in (16, 32):
-            q = torch.zeros(batch, (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
-            md = _metadata(batch, 0, manager, width=4608)
-            graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
-            n_lines = len(log.lines)
-            with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
-                out = path.forward(nope, q, md, None)
-                q.add_(0)  # one kernel in the graph (the op stand-ins launch nothing)
-            assert out is not None and attn.args[-1] == choice.prefetch_at(batch)
-            assert len(log.lines) == n_lines
     finally:
         with dielocal._LOCK:
             dielocal._POOLS.pop(key, None)
@@ -468,7 +360,7 @@ def test_the_verdict_line_of_each_manager(case, monkeypatch):
     try:
         assert bool(manager.is_estimating_kv_cache) is estimating
         path = dielocal.LayerDecodeDielocal(None, SimpleNamespace(sm_scale=64**-0.5), None, None, libmod.library(),
-                                            choice=board.board_choice())
+                                            prefetch=board.board_choice().prefetch)
         verdict, flat = path._verdict(manager, pool, False)
         again, _ = path._verdict(manager, pool, False)
         print(f"{case}: pool {flat.numel() / 2**30:.3f} GiB, co-located {manager.kv_colocated_pools()}; lines {log.lines}")
