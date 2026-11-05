@@ -988,7 +988,8 @@ GSM8K + canary) are not run; S1 is not accepted.
 ## Stage S6a: the die-local decode global attention (DESIGN.md 3.1 #3 successor, 4 engine items, 7 row S6+; P2 lever N6)
 
 Built on branch `s6a` (worktree `V/tree_s6a`, created from tag `v2s1` = `fe562f6`; `main`, `s1` and every existing tag
-untouched). Tag `v2s6a-cand` sits on the NOTES commit after the four code commits and two fix commits. Nothing was served; the lab tasks below
+untouched). Tag `v2s6a-cand` sits on the NOTES commit after the four code commits and two fix commits; the review's fixes
+and their retest are in "Fixes after review" (last section of S6a), whose NOTES commit carries tag `v2s6a`. Nothing was served; the lab tasks below
 were queued on the `lab` pool with criteria written first (`V/jobs/s6a/CRITERIA.md`, written 18:57:43, sha256 in
 `CRITERIA.sha256`).
 
@@ -1094,8 +1095,8 @@ ported to cuobjdump text: `V/jobs/s6a/sass_cfg_cuobjdump.py`) is produced by the
 |---|---|
 | `tests/unittest/_torch/executor/test_util_kv_cache_manager_class.py` (CPU) | the creator's method as written with stubbed resolution: no hook -> unchanged; the hook asked once with the resolved class and the effective config (override too); its subclass answer used; the resolved class kept; an unrelated class / None / a string / a V2 subclass of a V1 resolution -> `TypeError`; source pin (after the fallback rules; `__init__` and `_create_kv_cache_manager` both resolve through it) |
 | `.../sm_107__dep8/test_modeling_v2_dep8_kv_slot_colocate.py` | CPU: the hook's answers, one class, rebalance declined, plan hooks; GPU (a real 62-layer, 16-global-layer V2 manager, FP8, 32-token pages): the image class keeps the image order (kv_offset 1, two columns); the hook's class with the rebuilt libraries: pools {0: 4}, kv_offset 4, three columns, K pages 0,1,2,3,8,..,27, V - K = 128 KiB, `get_buffers` at each K page, bit 17 clear on K (skips, after asserting the pristine fallback, when the image's libraries are loaded); the variable never left set; the split-KV view based at pool + K page offset with V shifted by kv_offset, on both classes |
-| `.../ops/attention/test_modeling_v2_global_decode_dielocal.py` | every `CELLS` cell (B 1/8/16/17/32; uniform 8,192/65,536/141,632, served-like 137,500..142,076, edge lengths 1..147,456, random) vs fp64 with exact BF16 Q: rel-L2 <= 0.3 % pooled, <= 0.5 % worst (request, KV head); repeats / die-agnostic mode / swapped SM table / inverted page parity bitwise equal; NaN 0x7F/0xFF in every unwritten V and K page tail -> bitwise clean; a captured graph replayed with alternating (Q, lengths) bitwise eager; delayed producer (test build, ~20 us, partials poisoned): served merge 0 differing, no-wait merge > 0 (power); the loaded kernel = 96 registers / 0 B local; guard refusals; die tables of the 6 GiB test pool valid; on a 16 GiB pool the whole boot check passes and **declines an inverted page-parity table and a swapped SM table** (the wrong-die-table negative controls) |
-| `.../sm_107__dep8/test_modeling_v2_dep8_global_decode_dielocal.py` | installer wraps the split-KV path (96 registers, 0 B local in its description), refuses without it before any change; `ENGAGED_BATCHES`; every declined call (not co-located, batch 8, a context step, **0 rows**) reaches the split-KV path with no die-local launch |
+| `.../ops/attention/test_modeling_v2_global_decode_dielocal.py` | every `CELLS` cell (B 1/8/16/17/32; uniform 8,192/65,536/141,632, served-like 137,500..142,076, edge lengths 1..147,456, random) vs fp64 with exact BF16 Q: rel-L2 <= 0.3 % pooled, <= 0.5 % worst (request, KV head); repeats / die-agnostic mode / swapped SM table / inverted page parity bitwise equal; NaN 0x7F/0xFF in every unwritten V and K page tail -> bitwise clean; a captured graph replayed with alternating (Q, lengths) bitwise eager; delayed producer (test build, ~20 us, partials poisoned): served merge 0 differing, no-wait merge > 0 (power); the loaded kernel = 96 registers / 0 B local; guard refusals; die tables of the 6 GiB test pool valid; on a 16 GiB pool the whole boot check passes and **declines an inverted page-parity table and a swapped SM table** (the wrong-die-table negative controls); *(after the review)* an odd-slot pool (6 GiB - 1 MiB, 6,143 slots, every 7th block in the last slot): the output is bitwise the same whatever the bytes after the learner's table, flipping the table's spare entry changes it (power), the guard refuses a table without the spare entry (finding 2) |
+| `.../sm_107__dep8/test_modeling_v2_dep8_global_decode_dielocal.py` | installer wraps the split-KV path (96 registers, 0 B local in its description), refuses without it before any change; `ENGAGED_BATCHES`; every declined call (not co-located, batch 8, a context step, **0 rows**) reaches the split-KV path with no die-local launch; *(after the review)* an engaged call on a cached verdict reads no pool-mapping row (finding 5); the verdict line of real co-located managers: the KV estimation's (148,480 tokens, `is_estimating_kv_cache`) one INFO `not engaged on the profiling pool` with the workspace allocated, a 65,536-token serving pool the WARNING `declined`, a 17 GiB serving pool `die tables valid` (finding 1); the engagement counter's sorting, replay resolution and lines, the mixin telling its observers after the copy and before the close (a raising observer logged, never failing), the installer registering the counter once, each call recording its decision, and pins of `prepare()`'s block-offset copy and the image method's signature (finding 6 b) |
 | `test_modeling_v2_dep8_dispatch.py`, `..._context_admission.py` | exact pin of the six paths; stand-ins make the two device preconditions hold (`kv_slot_colocate.engine_reads_k_page_offset`, `global_decode_dielocal.jit_toolchain_available`); each refused when it fails (image `libth_common`, an engine without the hook, no toolchain); dependency closure and installer order |
 
 ### Lab tasks (`lab` pool; criteria `V/jobs/s6a/CRITERIA.md` written first)
@@ -1226,6 +1227,21 @@ ported to cuobjdump text: `V/jobs/s6a/sass_cfg_cuobjdump.py`) is produced by the
   `_create_kv_cache_manager` passes `is_estimating_kv_cache=estimating_kv_cache`; `KVCacheManagerV2.__init__` stores it),
   never learned, and its forwards run split-KV. Review finding 1: before the fix that pool logged the
   forbidden WARNING (size refusal), so a valid boot would have failed this rule. *(Rule changed after review finding 1.)*
+* **Engagement line** (review finding 6 b; `decode.Engagement`, spec added after the review). Per rank, INFO
+  `[musespark_open] dep8 global_decode_dielocal engagement on this rank (host count of forwards, profiling excluded):
+  final=0|1 at=every|shutdown|exit band=16..32 forwards=N context=N decode_out_of_band=N decode_in_band=N engaged=N
+  declined=N unresolved=N mixed_keys=N engaged_frac_in_band=F engaged_frac_decode=F engaged_batches=a..b|none
+  profiling=N`, every 2,000 counted forwards (cumulative from the process start) and once with `final=1` (`at=shutdown`
+  from the shutdown of a manager whose forwards were counted, else `at=exit` at interpreter exit; a run killed before
+  either leaves only its periodic lines). Counting: host only (no device read, no sync), from
+  `KvColocateMixin.copy_batch_block_offsets`, which `TrtllmAttentionMetadata.prepare` calls once per forward (graph
+  replays, warm-ups and captures included); the KV estimation's forwards count only as `profiling`; a pure decode
+  forward at 16..32 is `engaged` / `declined` by the last decision an eager call or a graph capture recorded for its key
+  (manager, block-offset buffer, batch: a replay runs what its capture decided), `unresolved` if none was recorded;
+  `mixed_keys` = keys that saw both decisions. The acc arm reports the last line of every rank: `engaged_frac_decode`
+  (engaged / all pure decode forwards = the share of decode steps the die-local kernel served), `engaged_frac_in_band`,
+  `engaged_batches`. Expected on a valid boot [from the code path, not yet observed served]: `declined` = `unresolved` =
+  `mixed_keys` = 0 and `engaged_frac_in_band` = 1.0000; the canary (B 1) adds only `decode_out_of_band`.
 * Kernel evidence (nsys): `dep8_dielocal::k_attnD<0, 1, 1, 1, 1, 4, 3, 1, 0, 1, 1>` and `dep8_dielocal::k_merge11<5>` 16 x per
   pure decode step of 16..32 requests on every rank, `_decode_append_q8_kernel` beside them, and no
   `GroupedQueryAttentionDecodePaged` on those steps (it stays on steps of 1..15 requests).
@@ -1241,7 +1257,7 @@ replaces the e4m3 quant in the same append launch (cost class unchanged [est]).
 |---|---|---|---|
 | A-TS6 / A-TS6 | -79 to -92 us; **this stage's lab, A-1202-TS6: -83.9 (served r0) to -87.3 (n1450) us**, paths incl. appends | **-1.26 to -1.47 ms** (lab: -1.34 to -1.40) | served 703 (A/A); job 964438 (S1 path 698.3 / 704.2 vs tree path 614.4 / 616.9) |
 | A with a 0200 board | -72 to -85 us; **this stage's lab, A-0200-RC2: -83.2 (served r0) to -86.1 (n1450) us**, paths incl. appends, same process | -1.15 to -1.38 ms | served 703 (A/A); job 964519 (S1 path 703.9 / 709.4 vs tree path 620.6 / 623.3) |
-| B / B | -114 to -125 us | **-1.82 to -2.00 ms** | lab CuTe split-KV on the E1 pool incl. append, 681.9-684.8 us (engine_e1e2 956311/956312, class B); no served B number for v2s1's kernel |
+| B / B | -114 to -125 us; **the fix task, B-0201-RC2 (after the review): -115.1 (n1450) to -115.6 (served r0) us**, paths incl. appends, same process | **-1.82 to -2.00 ms** (lab: -1.84 to -1.85) | lab CuTe split-KV on the E1 pool incl. append, 681.9-684.8 us (engine_e1e2 956311/956312, class B); job 966263 (S1 path 681.6 / 687.0 vs tree path 566.0 / 571.9); no served B number for v2s1's kernel |
 
 Not counted: lab-iso vs served (the kernel takes 226 KiB smem, 1 CTA/SM: no neighbour co-resides; the merge-tail overlap
 in the real graph is unmeasured); E1's own costs measured in the study: context FMHA +6 to +16 us per 8,192-token call on
@@ -1262,7 +1278,9 @@ With r5's 22.46 ms / v2s1's 24.70 ms (B/B gate 3), the die-local lever alone mov
 * Semantic: (1) **S4 Option B** mounts another rebuilt `libtensorrt_llm.so` (dep8_ctx_fmha): S4 + S6a need one library
   built from one tree carrying both patches (and S6a's `libth_common.so`), re-hashed; (2) **S5's stager** writes the block
   offsets narrowly: its V entries must follow the manager's `kv_offset` (4 under kv_slot_colocate) -- S5's parity tests
-  should run on a co-located manager too; (3) if S5 also builds a `kv_manager_cls_hook`, only one `_util.py` edit and one
+  should run on a co-located manager too, and a stager that takes the block-offset copy (`stager.block_offsets` returns
+  True) bypasses `KvColocateMixin.copy_batch_block_offsets`, so the engagement line would count only the forwards it
+  does not stage: the merge must tell `STEP_OBSERVERS` from the stager path too (review finding 6 b); (3) if S5 also builds a `kv_manager_cls_hook`, only one `_util.py` edit and one
   pristine-copy commit may survive (`tree_check.sh` accepts either); (4) S2b's JIT libraries and S6a's share
   `TORCH_EXTENSIONS_DIR` under distinct names; no other interaction.
 
@@ -1274,7 +1292,10 @@ With r5's 22.46 ms / v2s1's 24.70 ms (B/B gate 3), the die-local lever alone mov
   it (a descendant of `pristine-engine`), and "changed" is counted from that commit. Output on `v2s0` and `v2s1` is
   byte-identical before and after the change (`before_/after_v2s{0,1}.txt`).
 * `V/jobs/s6a/`: `CRITERIA.md` (+ `.sha256`, `.written_at`), `task_lab.sh` (+ `task_lab_0f7e0463b815.sh`, the queued
-  form), `task_e1e2_nochange.sh`, `lab_s6a_bench.py`, `sass_cfg_cuobjdump.py`.
+  form), `task_e1e2_nochange.sh`, `lab_s6a_bench.py`, `sass_cfg_cuobjdump.py`. `task_lab.sh`'s L1 rule was fixed after
+  review finding 4 (the old file kept as `task_lab.sh.pre_finding4_b080da9b`; see "Fixes after review").
+* `V/jobs/s6a_fix/`: the review-fix retest (`CRITERIA.md` + `.sha256` / `.written_at`, `task_fix.sh` + queued form
+  `task_fix_1bc6b925110a.sh`, `verdict_fix.py`, `hostbench_forward.py`).
 
 ### Deviations from DESIGN.md / the brief (S6a; numbered S6a-n, since the stage branches number theirs in parallel)
 
@@ -1301,13 +1322,17 @@ S6a-7. The die tables are learned at the first eager decode call, not "after the
   path), decode A/B vs `dep8v2s1` on A-TS6 and B pairs, GSM8K (non-bitwise), the canary, nsys kernel evidence.
 * The full suites (tree vs baseline, L1) of both lab tasks were still running at this commit; read their VERDICT files
   (`lab_...964519`, `lab_...964438`) before accepting. The fix commits changed tests, one installer line and comments
-  only after `0f7e046`'s suite export; `d54a49d`'s package differs from `4e231e5`'s in nothing (tests only). Timings on a class-B GPU (A-0200-RC2 and A-1202-TS6 here).
+  only after `0f7e046`'s suite export; `d54a49d`'s package differs from `4e231e5`'s in nothing (tests only). Timings on a class-B GPU (A-0200-RC2 and A-1202-TS6 here). *(Both superseded after the review: the fixed L1 rule and a fresh
+suite run, and the first class-B lab timings, are in "Fixes after review".)*
 * The die-local path on a real co-located KV cache manager inside a model forward (metadata, block-offset table read in
   place at row stride 2 x max_blocks, the append into the E1 layout followed by the kernel): covered piecewise (op test on
   the same address arithmetic; the kv_slot_colocate GPU test on the manager layout; the study's engine-pool runs 956241 for
   k_attn6), not end to end.
-* The estimation-phase interaction: the 85 MB workspace and the 2 x L2 flush buffer allocated during the KV estimation's
-  dummy forward (an estimation pool under 16 GiB is declined before learning).
+* The estimation-phase interaction in a served boot: the 85 MB workspace allocated during the KV estimation's dummy
+  forward; the estimation's manager is identified by `is_estimating_kv_cache` and never learned (INFO line, review
+  finding 1), covered by the GPU test on real co-located managers only.
+* The engagement line (finding 6 b) on a served boot: counted forwards vs the engine's iteration count, graph replays
+  resolved by their capture's decision, the final line at shutdown.
 * `enable_kv_pool_rebalance` relies on the hook's decline; no in-run re-validation after `adjust()` (the x7 spec's optional
   canary is not built).
 * SKU-0200 boards and mixed pairs (P2_FLOOR_v4 risk rows); class-B served numbers for v2s1's split-KV kernel.
@@ -1414,3 +1439,49 @@ NaN-safe, graph-safe and accurate (R4-R6, R9, R10). The die-table check and its 
 served gates: fix findings 1 and 2, and correct the claims of 3 and 4 (docstring, NOTES, the lab task's L1 rule);
 finding 5 is recommended. No package file was changed by the review and no tag was moved: `v2s6a-cand` stays on
 `1bfab82`; the S6a builder makes the fixes.
+
+## Fixes after review (S6a; branch `s6a`, tag `v2s6a`)
+
+Two builder sessions made the fixes. The first committed findings 1, 2, 3 + 6 a/c and 5 (21:13-21:19) and stopped at an
+API error before any test ran; the second committed finding 6 b (its counter started from the first session's local
+draft, finished and reviewed), fixed the lab script (finding 4) and ran the retest. The worktree was clean at the
+hand-over; nothing had been queued. Criteria pre-registered before the retest: `V/jobs/s6a_fix/CRITERIA.md` (written
+21:45:33, sha256 `a8c3c4fc...`; T1, X0-X6). `v2s6a-cand` stays on `1bfab82`.
+
+| finding | fix | commit |
+|---|---|---|
+| 1 boot decline vs the provenance rule | `_verdict` identifies the KV estimation's manager by its own `is_estimating_kv_cache` flag (the image's `_create_kv_cache_manager` passes it, `KVCacheManagerV2` stores it): never learned, one INFO line `global_decode_dielocal not engaged on the profiling pool on this rank: pool P, X.XX GiB (...)` per manager and pool, verdict cached, the workspace still allocated first; every other refusal, a serving pool below 16 GiB included, stays the WARNING `declined on this rank`. Rule in the arm spec and `engine/cpp_e1e2/README.md` item 4 changed accordingly (labelled) | `dd14312` |
+| 2 page-parity table read past its end | `die_tables.learn` allocates `par` with `npages + 1` entries, the last `SPARE_PAGE_LABEL` = 0 (labels a trailing 1 MiB half page; any defined value keeps coverage); `_pool_flat` returns the whole pool; the guard refuses a used block past min(pool bytes, entries x 2 MiB). No library source changed | `d7bf70e` |
+| 3, 6 a, 6 c wording | determinism per allocation only (op and test docstrings, arm spec: no bitwise expectation across S6a boots or ranks); the K/V same-die value of the image order is 0.631 (0.066 was the study's K + 32 KiB control); the 15 / 16 band edge listed as a DESIGN 2.5 (e) numerics boundary | `343f22f` |
+| 4 the lab task's L1 rule | `V/jobs/s6a/task_lab.sh` (outside the tree; old file kept as `task_lab.sh.pre_finding4_b080da9b`): FAIL unless the first pass's count of tree failures the baseline lacks is 0, or every such id was re-run with NEW 0 and NOT-RERUN 0 (a failing tree-only test is NOT-RERUN and fails). On 964438's summary the new rule gives FAIL (first pass 1, re-run NEW 0, NOT-RERUN 1: the delayed-producer test that `d54a49d` fixed; it passed in 964797 and R8), on a clean summary PASS (checked offline on copies) | (job script) |
+| 5 per-call scan | the pool's local layers are read only on a `_POOLS` miss, right before learning | `431ae51` |
+| 6 b engaged fraction | `decode.Engagement` (`ENGAGEMENT`, registered by the installer in `kv_slot_colocate.manager.STEP_OBSERVERS`); `KvColocateMixin.copy_batch_block_offsets` / `shutdown` run the image's method, then tell the observers (host only, an observer that raises is logged once and never fails the forward); `LayerDecodeDielocal.forward` records each call's decision per (manager, block-offset buffer, batch). Line spec: arm spec "Engagement line" | `1bc6b92` |
+
+**Retest** `5_20261104-214543_s6a_fix` / holder 966263 / hecate0230, **class B, all 4 GPUs `699-2G558-0201-RC2`**
+(not in the census), 21:46:03-22:05:20, **VERDICT PASS** (`V/out/s6a_fix/fix_5_20261104-214543_s6a_fix.966263/VERDICT`;
+snapshot `V/out/suites/snap_1bc6b925110a`, old package `snap_d54a49d1e450` = `v2s6a-cand`'s package):
+
+| id | result |
+|---|---|
+| T1 | `tree_check.sh 1bc6b92` rc 0: 39 package files differ from the image's, all committed and intended; 3 of 3 declared engine files; the file list is identical to `d54a49d`'s (`V/out/dev/s6a_treecheck/tree_check_1bc6b925110a...txt`) |
+| X0 | `sha256sum -c SHA256SUMS` OK in `V/engine/e1e2_v1`: `f53a47f5...` libtensorrt_llm.so, `8f99381e...` libth_common.so (unchanged) |
+| X1 | **suites, L1 with the fixed rule: PASS.** Tree 3,168 tests: 3,147 passed, 20 failed, 1 skipped; baseline 2,717: 2,695 passed, 21 failed, 1 skipped. Tree failures the baseline does not also have: **0** (no re-run needed). The 20 failures in both are the same 20 ids as in 964438 and in v2s1's job 957838 (2 comm op-matrix tests, 14 gpt_oss sm_103 MXE4M3 / MXE2M1 MoE-runner tests, 4 qwen4_exp sm_103 SSM tests). Tests only in the tree: 451, all passed. The baseline's 21st failure (`qwen4_exp ... test_modeling_v2_qsa_prefill_compress::test_certified_cells[every row twice ...]`) passed in the tree arm: a baseline-arm one-off on this node, not attributable to the tree |
+| X2 | **focused: 296 passed, 0 failed, 0 skipped** (964797's 288 + the 8 new). Finding 1 on real co-located managers: estimation 148,480 tokens -> pool 4.773 GiB, one INFO `not engaged on the profiling pool on this rank: pool 0, 4.77 GiB (the KV estimation's manager, is_estimating_kv_cache) ...`; serving 65,536 tokens -> 2.105 GiB, one WARNING `declined on this rank for pool 0: the pool (2 GiB) is below the self-test's 16 GiB`; serving 557,056 tokens -> 17.906 GiB, one `die tables valid on this rank`: 9,168 pages, SMs 106 / 106, learner 0.9609 / 0.9559, probe K 0.9685 / V 0.9636, K/V same die 0.9399, self-test 556.2 vs 746.4 us = **0.7453** (class B) |
+| X3 | **finding 2, fail on old / pass on fix: PASS.** Old package: failed, "the bytes after the page-parity table changed **3,878** output elements" (table 3,071 entries for 6,143 slots; flipping its last, learned entry changed 23). Fix: table 3,072 entries; the bytes after it changed **0**; flipping the spare entry changed 3,878 (4,071 in the focused run: another process, another allocation, other page labels, as finding 3 says) |
+| X4 | **bitwise: PASS.** Lab bench L3 / L4 / L5 true (tree == study DX0s7L + k_merge11<5> == k_attn6 + k_merge5 on its five sets; fp64 0.17658 / 0.23126 % synthetic, 0.17743 / 0.22013 % served r0, the class-A digits). The review's `rv_kernel.py` (unchanged, `9e631988...`) on the fix: **R4 0 differing outputs and 0 differing partial words in all 8 cases C1-C8**, error word 0; R5 (tree 0.153-0.176 % pooled), R6 (NaN tails), R10 (graph replay 0, modes 0, B 16 / B 23 rows == B 32, parity inverted 13 elements, 3.6e-6) true |
+| X5 | served library `musespark_open_dep8_dielocal_sm107a_cc0968df7c1a`, test build `..._test_sm107a_089e91055f56` (the names of 964438 and the review: same sources); SASS tree vs study same, k_attnD 3,360 / 3,360, k_merge11<5> 1,816 / 1,816, no differing position; k_attnD 96 registers, 0 B local, 2,048 B static; k_merge11<5> 124 / 0 / 9,216 |
+| X6 | **finding 5: `_forward` 75.755 -> 14.458 us per engaged eager layer call (-61.3 us; the 62-row scan alone 60.0-60.8 us)**, about 1,224 -> 240 us of host time per eager step over 16 layers [x16 of the per-call median]. Counter: `forward` with the decision record 15.029 us (+0.57 us); `step` 0.537 us per forward (graph replays included), `decided` 0.356 us per layer call |
+
+**Class B in the lab (report, first class-B numbers for the tree path; one GPU, `lab_s6a_bench.py` as in L7 / L8):**
+16-layer graph us/layer, tree path vs S1 path: synthetic 566.46 / 715.96 (**-149.5**), served r0 566.00 / 681.55
+(**-115.6**), n1450 571.91 / 687.01 (**-115.1**); tree kernel vs study 564.76 / 566.91, 560.79 / 562.67, 564.04 / 565.34.
+The tree path's round spread was 10.0 and 13.4 us on the two served tables (class A, 964519: <= 0.9); medians are reported.
+Sweep: tree faster at every compared size 8..32 (8: 166.0 / 194.5, 16: 295.4 / 371.4, 32: 569.0 / 716.2); B 1: 64.7 /
+31.2. The band rule of 16..32 holds on class B too.
+
+**Still not verified:** everything served (the boot lines on 8 ranks, including the profiling INFO line and the
+engagement line; decode A/B on A-TS6 and B pairs; GSM8K; canary; nsys); the engagement count against the engine's
+iteration count; S4 / S5 / s23 / s2b merges (S5's stager would bypass the count, see the merge surface).
+
+Tag `v2s6a` on this NOTES commit (the package is `1bc6b92`'s: this commit changes NOTES.md only).
+
