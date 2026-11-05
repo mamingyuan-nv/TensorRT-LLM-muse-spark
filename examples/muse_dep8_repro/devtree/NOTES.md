@@ -1,4 +1,4 @@
-# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a
+# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix, last section)
 
 Git repository (local, no remote) mirroring the package paths of TensorRT-LLM image fc6d7acc84:
 
@@ -1130,14 +1130,21 @@ shipped file is byte-identical to the r5 file. `all_pass: true`.
 
 Expert tactics vs the runner's valid list, probe 960403 (hecate0159, A): every table tactic is valid at its bucket's
 profiled row count (the bucket value), but under attention DP a bucket's calls carry 8x that many rows and the list
-narrows: `[8, 317]` is not listed at 127 rows (bucket 8), `[8, 145]` not at 128..255 (bucket 16: decode batch 16..31 per
-rank), `[32, 236]` not at 511 (valid at 256 and 259), `[16, 136]` not at 512..1023 (bucket 64: the prefill CUDA-graph
-bucket 64). The C++ runner launches the named pair without a validity check (`fp4BlockScaleMoe.cpp:586-640`), and r5
+narrows. [Corrected by the S2a fix; the probe's row counts 127 / 255 / 259 / 511 / 1023 are not counts the dispatch
+produces. The dispatched rows are 8 x max(all_rank_num_tokens), always a multiple of 8, and at those counts (the
+review's enumeration) the table's pair is unlisted at bucket 8 on 7 of 8 counts (72..120; listed at 64), bucket 16 on
+16 of 16 (128..248: decode batch 16..31 per rank), bucket 32 on 31 of 32 (264..504; listed at 256), bucket 64 on 64
+of 64 (512..1016: the prefill CUDA-graph bucket 64), and listed at every count of the other ten buckets.] The C++ runner launches the named pair without a validity check (`fp4BlockScaleMoe.cpp:586-640`), and r5
 served exactly these pairs through the autotuner cache. D8 reproduces r5 (table tactic per bucket) and checks the table
 only at the profiled sizes; correctness of those launches is covered by the parity runs at decode M = 16..31 (V == D,
 not against a reference) -- see Open.
 
 ### Env, arms, seed (GEN, Mac `pipeline/si/dep8/gen_dep8.py`, md5 `f4475807...`)
+
+[S2a fix: the Mac gen_dep8.py md5 is now `90cf19b10a5e9fda59458afcaa595afe` (file time 11-04 03:11, after S2a; another
+agent's edit). Re-rendered 11-04 18:0x into a scratch directory (`gen_dep8.py ../configs/g1_tep8_b1_nsys_ax.yaml <scratch>
+<R>`): all 79 rendered configs byte-identical to the Mac `pipeline/si/dep8/configs/` (diff -rq empty); the 12 S2a configs
+md5-identical to `R/configs` (listed in the S2a fix section). The S2a configs are unaffected.]
 
 - `dep8v2s2a_{probe,gen,gen_g,gen_rep,ctx,ctx_rep,acc}`: variant `v2s2a` = the `v2s1` env with
   `MUSESPARK_OPEN_BF16X3_ROUTER` popped in `build()` (DESIGN 5.3: dropped with `router_bf16x3`, which runs the same CuTe
@@ -1168,8 +1175,13 @@ not against a reference) -- see Open.
 29. A zero-token rank's pre-expert norm returns its no rows without a launch (`e40314f`). The built-in and the v1 r5 module
     launch flashinfer's CuTe norm with an empty grid there and fail with `CUDA_LAUNCH_INVALID_CONFIG` (lab 960462, the v1
     module, rank 1); unreachable in serving (ADP pads an empty rank with a dummy request while another rank works).
+    [S2a fix: the reason was incomplete -- padding can fail (KV room, the active-request cap) and S0b's idle hold skips it.
+    The guarantee is `_can_queue`: no rank runs a forward while any rank's scheduled batch is empty. See the S2a fix,
+    finding 4; pinned by tests in `tests/unittest/_torch/executor/test_py_executor_context_admission.py` (`b9b1ef1`).]
 30. `expert_tactics`' table check is at each bucket's profiled row count, not at the DP-dispatched row counts, where four
     entries are not in the runner's list (probe 960403); the runtime uses the table tactic there as r5 did.
+    [S2a fix: superseded. The catalog entry now certifies those four pairs on exactly their unlisted spans and the load
+    check covers each bucket's first and last dispatched row count; see the S2a fix, finding 1.]
 31. `static_expert_placement` relabels all 62 layers the file lists, the BF16 layers 0 / 61 included, as the r5 serving
     did; a layer the placement cannot apply to raises at load (r5 loaded it pristine with a warning). DESIGN 6.1's "BF16
     layers 0/61 and an EP4 mapping load pristine" is read as: BF16 layers load equivalently (identity) and EP4 is refused.
@@ -1190,15 +1202,18 @@ not against a reference) -- see Open.
 - Nothing served: boot gate with the 12 paths, decode / prefill A/B vs `dep8v1s2a` (prefill under user decision (a),
   disclosed as post hoc), GSM8K pair (router, quant and placement are not bitwise), the canary re-run DESIGN 6.5 asks for at
   S2a, nsys evidence of the new kernels (`_router_bf16x3_kernel`, `_router_bf16x3_reduce_kernel`, `_fast_route_kernel`,
-  `PreexpertQuantKernel`, `_finalize_bf16_*_kernel`). Tag `v2s2a` (acceptance) not set.
+  `PreexpertQuantKernel`, `_finalize_bf16_*_kernel`). Tag `v2s2a` (acceptance) not set. [S2a fix: tag `v2s2a` set on
+  the fix's NOTES commit; the served items stay open.]
 - `tools/provenance_check.py` has no `v2s2a` stage (env table without BF16X3_ROUTER, the 12-path line, the MoE install lines,
   the kernel names): fails closed until the S2a gates workflow adds it.
 - cuFlow S2a obligations (ADOPTION.md 7): the deployed-SASS pre-wait read map of the trtllm-gen FC1/FC2 cubins and the A2A
   kernels is not done (the table above is source level); graph replays used new inputs each replay but no delayed-producer
-  arm; the epoch-wrap and padded-p2t items belong to S2b (#11 / A2A v2).
+  arm; the epoch-wrap and padded-p2t items belong to S2b (#11 / A2A v2). [S2a fix: still open, moved to S6; see the S2a
+  fix, finding 3.]
 - Tactics outside the runner's valid list at DP row counts (probe 960403): the v1 serving ran them; whether those launches are
   correct against a reference (not only V == D) is unmeasured -- a catalog cell would need `is_valid` relaxed or a lab-only
-  call; decide before S2a acceptance whether D8 keeps r5's pairs there or falls back to the runner's default.
+  call; decide before S2a acceptance whether D8 keeps r5's pairs there or falls back to the runner's default. [S2a fix: resolved -- r5's pairs kept, the catalog entry's
+  domain states them; see the S2a fix, finding 1.]
 - Batch variance is recorded, not gated: the class equals v1's (identical counts D vs V).
 - Perf: none measured (no microbenchmark of the chain vs v1); the module-level parity says nothing about time.
 
@@ -1260,3 +1275,170 @@ outputs: `V/review_S2a/{jobs,out}`. No package or engine file changed by the rev
 
 Reviewer commit (tests only, branch `s2a`): `933e335` -- `test_modeling_v2_dep8_moe_pdl.py` (16 tests) and 12
 catalog cases; job 961240 (hecate0071, A): those + the whole catalog MoE test + claims + no-stale, 85 passed.
+
+## S2a fix (2026-11-04): the review's findings, tag `v2s2a`
+
+Branch `s2a` (worktree `V/tree_s2a`), on top of the review commits `933e335` (tests) and `1a35b18` (NOTES). Rule given
+for finding 1 (orchestrator, 11-04): v2s2a stays bitwise and kernel-for-kernel equal to the v1 reference (r5's picks)
+AND every claim of the catalog entry is true. Tags `pristine`, `pristine-engine`, `v2s0`, `v2s1-cand`, `v2s1`,
+`v2s2a-cand`, `v2s3-cand` untouched; nothing pushed. `provenance_check.py` and the Mac `gen_dep8.py` not edited.
+
+### Commits
+
+| commit | what |
+|---|---|
+| `12b2556` | catalog `fp4_block_scale_moe_runner`: the entry states the tactic domain it certifies (finding 1); cells; the reviewer's cases through the guard; domain test |
+| `ae8c18b` | dep8 `expert_tactics`: `check_table` checks the table against the entry's declared domain (profiled count + both dispatched-row ends of every bucket, once per geometry); install log text; tests incl. every served row count |
+| `b9b1ef1` | tests (executor): no attention-DP forward with an empty rank (finding 4) |
+| the NOTES commit after it (tag `v2s2a`) | this section and the bracketed `[S2a fix: ...]` corrections above (finding 2) |
+
+`tools/tree_check.sh b9b1ef1`: 42 package files differ from the image's, all committed and intended (the same 42 as
+`v2s2a-cand`: no file added); 2 of 2 declared engine files changed (unchanged since S0b). `git diff --check`: clean.
+The NOTES commit changes no exported file, so the `v2s2a` export equals the `b9b1ef1` export.
+
+### Finding 1: expert_tactics vs the catalog contract -- decision: keep r5's pairs, the entry states its real domain
+
+Why the runner's list narrows (P source, read): `FP4BlockScaleMoeRunner::getValidConfigs`
+(`cpp/tensorrt_llm/thop/moe/trtllmGen/fp4BlockScaleMoe.cpp:559-577`) returns, for the tiles that
+`computeSelectedTileN` (`cpp/tensorrt_llm/kernels/moe/trtllmGen/runner.h:37-62`) offers at the row count -- the next
+power of two of `int(rows x top_k / local_experts)`, clamped to 8..256, the two tiles above it and the one below -- the
+configurations `Runner::getValidConfigIndices` (`runner.cu:783-809`, `bmm.isValidConfig` per GEMM) accepts. The tile
+offer is a speed heuristic; `run` (`fp4BlockScaleMoe.cpp:579-643`) launches any pair it is given, and `[-1, -1]`
+selects the offered tile and its default config. The stock autotuner profiles an attention-DP bucket b at b rows
+(`get_dynamic_tensor_specs`: rows // ep -> last power of two) and serves its pick at every dispatched count 8b..16b-8.
+For buckets 8 / 16 / 32 / 64 the picked tile (8 / 8 / 32 / 16) is offered only up to 64 / 64 / 256 / 128 dispatched
+rows, so the pair is unlisted on 72..120 / all of 128..248 / 264..504 / all of 512..1016: exactly the review's 7 / 16 /
+31 / 64 counts (a host-side replay of the heuristic over 8..65,536 rows reproduces them and finds every other bucket's
+tile offered on all its counts [a model of the heuristic, configs assumed valid; the GPU test below queries the runner]).
+
+Decision (rule above): keep the table (`EXPERT_TACTICS`, r5's picks) -- the only choice that is kernel-identical to the
+v1 reference and so bitwise and perf-equal to it by construction (a listed or default pair there would be bitwise,
+961209 126/126, but its speed is unmeasured). Make the entry's claims match:
+
+- `MUSE_DEP8_DP_UNLISTED` = `(8, [8, 317], 72..120)`, `(16, [8, 145], 128..248)`, `(32, [32, 236], 264..504)`,
+  `(64, [16, 136], 512..1016)` (bucket, pair, first and last unlisted dispatched row count).
+- `muse_dep8_dp_admits`: the dep8 call's geometry (pre-routed, `use_dp`, unfinalized, act 0, H / I 4096, 256 experts,
+  top-8, a 32-expert window at a multiple of 32), rows a multiple of 8, and exactly the span's pair.
+- `is_valid`: a named tactic is admitted iff it is `RUNNER_DEFAULT_TACTIC` `[-1, -1]`, listed by the runner at the call's
+  row count, or admitted by `muse_dep8_dp_admits`. `[-1, -1]` was refused before although the dep8 target can name it
+  (`agreed_tactic` maps the autotuner's -1 to it outside the table; unreachable with 8192 tokens per rank) -- same gap,
+  closed the same way.
+- CELLS: + 16 (each excepted pair at the first and last count of its span, window offsets 0 and 224) + 1 (`[-1, -1]` at
+  512 rows, offset 224) = 37 cells. The 933e335 cases (`test_muse_dep8_unlisted_tactics_compute_the_reference`, 12) now
+  run through the guard (the reviewer's monkeypatch of `validating` removed) and still compare the named pair and
+  `[-1, -1]` bitwise. New `test_muse_dep8_dp_domain_is_exact`: per span, the runner leaves the pair out on exactly the
+  stated counts of its bucket and the guard admits it on every count of the bucket (offsets 0 and 224); refused off the
+  domain (100 rows, the next bucket's rows, another span's pair, offset 16, routed, finalized, no attention DP, an unknown
+  config), each at a count where the runner does not list the pair.
+- D8 `check_table`: as before (listed at the profiled count, bucket rule), plus admitted by the entry's guard predicate at
+  `dispatched_row_ends` (8b and 8(2b-1); bucket 8192 only at 65,536) -- a load-time refusal if a table edit leaves the
+  domain; computed once per distinct geometry (all 60 layers share one) instead of once per layer. New D8 GPU test
+  `test_every_served_row_count_is_inside_the_catalog_entrys_domain`: for every dispatched count 8..65,536 (multiples of
+  8) the catalog `is_valid` admits the table's tactic, and the excepted counts are exactly {8: 7, 16: 16, 32: 31, 64: 64}
+  with the catalog's spans and pairs.
+
+Evidence the excepted launches compute the layer: 961209 (review; 60/60 sampled unlisted launches pass the entry's
+reference, 126/126 bitwise the runner default), the 933e335 cases, and the 16 new cells (pending, below). Nothing
+changes at run time: the chain passes the same tactic on every row count as at `v2s2a-cand` (the table and
+`ExpertTactics.tactic` are unchanged), `is_valid` runs only under the tests' `validating` / `certifying`, and
+`check_table` only adds refusals.
+
+### Finding 2: NOTES corrections
+
+Made in place, bracketed `[S2a fix: ...]`: the probe paragraph (multiples-of-8 sets instead of 127 / 255 / 259 / 511 /
+1023 rows), the gen_dep8.py md5 (`90cf19b1...`, re-render byte-identical), Deviations 29 and 30, the open list.
+
+### Finding 3: cuFlow audits still source-level -- open for S6 (not done now, by instruction)
+
+- deployed-SASS pre-wait read map of `PreexpertQuantKernel` (CuTe DSL; source: the gain is read before the wait);
+- the A2A consumers `moeA2APrepareDispatchKernel` / `moeA2APrepareCombineKernel` / combine (source: P
+  `moeAlltoAllKernels.cu:440-445`, `:1701-1708`, `:1764-1790`, `cudaGridDependencySynchronize` first);
+- the trtllm-gen FC1 / FC2 cubins' pre-wait map (ADOPTION 7, #11);
+- a module-level delayed-producer arm (933e335's arms are op-level).
+
+### Finding 4: the zero-token rank -- established from code: unreachable in serving; no D8 guard added
+
+The engine never runs an attention-DP forward with an empty rank (tree `py_executor.py` = image + the S0b edit):
+
+1. `_can_queue` (`:3784-3797`) all-gathers every rank's scheduled `batch_size` over TP; `can_queue = 0 not in sizes`.
+2. Both non-pipeline loops call `_forward_step` only in the body of `if can_queue:` (`_executor_loop` `:4727` under
+   `:4668`; `_executor_loop_overlap` `:5626` under `:5560`). DEP8 has pp = 1 (the PP loop and the S0b admission do not
+   apply).
+3. A rank with an empty schedule is padded with a generation dummy (`_pad_empty_attention_dp_batch` `:7492-7582`) or,
+   when it cannot be padded (KV room, the active-request cap, a live dummy) or S0b's idle hold applies (`:7513-7515`:
+   every rank held with no generation work anywhere, D8 `runtime.py` `_hold_idle` `:351`), stays empty -- and then step 1 vetoes
+   the step on every rank. The admission's own `pad_blocked` release exists because of that veto.
+4. Every scheduled request contributes >= 1 token (a context chunk >= 1 token, a generation request 1 + drafts), so
+   `attn_metadata.num_tokens` >= 1 on every rank; `all_rank_num_tokens` is the TP all-gather of it
+   (`engine/runners/common.py:28-47`) and `get_padding_params` only raises counts. [Read, not tested.]
+5. Warm-up forwards (`engine/runners/decoder/runner.py`: general / autotuner / CUDA-graph warm-up) walk an agreed shape
+   list with the same positive token count on every rank and skip a shape only when every rank skips it
+   (`_should_run_warmup_batch` `:1167-`).
+
+So the MoE never sees 0 rows on a rank while another has rows in serving; `e40314f`'s guard (flat chain) stays for the
+lab / module-level callers, and the BF16 layers 0 / 61 and the decline path need none. Pinned by `b9b1ef1` in
+`tests/unittest/_torch/executor/test_py_executor_context_admission.py`: `test_an_empty_rank_vetoes_the_forward_on_every_rank`
+(6 size patterns), `test_an_idle_held_rank_runs_no_forward`, `test_the_executor_loops_forward_only_when_every_rank_can_queue`
+(AST of both loops). Item 4's claim (>= 1 token per scheduled request) has no test.
+
+### Finding 5 and the unchanged opens
+
+`provenance_check.py` has no `v2s2a` stage (owned by the gates workflow; the lines it must check are below). Not run: boot
+gate, decode / prefill A/B vs `dep8v1s2a` (prefill under user decision (a), disclosed as post hoc), the GSM8K pair, the
+canary re-run (isolated-cache-chain form, decision (e)), nsys evidence of `_router_bf16x3_kernel`,
+`_router_bf16x3_reduce_kernel`, `_fast_route_kernel`, `PreexpertQuantKernel`, `_finalize_bf16_*_kernel`; final V2
+results on an A-TS6 / A-TS6 and a B / B pair (decision (d)). Perf watch (review): the catalog runner builds a
+`FP4BlockScaleMoERunner` per named-tactic call (host cost on eager steps; captured steps replay).
+
+### GPU verification (pool `lab`, one task) -- PENDING at tagging
+
+Task `5_20261104-181549_s2afix_tests` (`V/out/s2afix/tools/s2afix_tests.sh`, sha256 `cd4666fe...`; verdict script
+`verdict.py` sha256 `6e2508bb...`) on the read-only snapshot `V/out/s2afix/snap_b9b1ef1` (tree_check export + `git
+archive` tests; `TREE_COMMIT` b9b1ef1): four arms on GPUs 0-3 of one held node -- the whole catalog MoE test (37 cells,
+the 12 reviewer cases, the domain test), the whole D8 test directory (incl. the every-served-row-count test and the 16
+moe_pdl tests of 933e335), claims + no-stale + target contract + routing + musespark routing + the executor tests, and
+`jobs/smoke_s2a.py`. Output `V/out/s2afix/tests/<holder>_<task>/{info.txt,summary.txt,VERDICT,*.log,*/junit.xml}`;
+VERDICT PASS requires every arm exit 0, 0 failures / errors, and the named tests passed with their exact case counts
+(none skipped). The lab holders were PENDING when `v2s2a` was set (the queue after maintenance; holders 963957 / 963958
+batch-xdr, 963959 backfill-xdr), so **the tag precedes its GPU tests**: the tagged package was checked by tree_check,
+`git diff --check`, a syntax parse and a host-side replay of the domain predicate only. If the VERDICT is FAIL, `v2s2a`
+must not be served and the fix goes on a new commit with a new tag (tags are never moved).
+
+### At `v2s2a`: composition, env, seed, the log lines a `v2s2a` provenance stage checks
+
+Composition (unchanged from `v2s2a-cand`): `DEP8_PATHS` = 12 paths, in `FAST_PATHS` order: adp_context_admission,
+preattn_prep, attention_norm_gate, global_decode_splitkv, flat_moe, router_bf16x3, fast_route, preexpert_quant,
+router_pool_overlap, expert_tactics, finalize_in_workspace, static_expert_placement.
+
+Env vs `v2s1` (the 7 `dep8v2s2a_*` configs vs the 7 `dep8v2s1_*`, stage names masked): the only difference is
+`MUSESPARK_OPEN_BF16X3_ROUTER: '1'` removed. Configs (Mac = `R/configs`, md5): acc `28e26dfe`, ctx `ad1976ff`, ctx_rep
+`948bd070`, gen `937f4be6`, gen_g `e1c3bcc2`, gen_rep `131d18fe`, probe `4065bf7f`; v1 side acc `12ea7ab7`, ctx
+`8780893d`, ctx_rep `fbd72571`, gen `968936e5`, gen_rep `3cc99d54`. Seed: `R/cache/_tuned/dep8_v2s2a_seed.json`, sha256
+`d991c306cfa75ca40e77150571d15ba9dd84e206bc21568b07d31fd8a8fcc3e9` (= `dep8_v2s1_seed.json`), copied by
+`tools/submit_arm.sh` to `cache/<tag>/final-autotuner.json` for both sides; `submit_arm.sh` exports and tree-checks tag
+`v2s2a` for the v2 arms.
+
+Lines (each on all 8 ranks, `[RANK r]`-prefixed by the engine logger; `[musespark_open]` is `dispatch.TAG`); the v2s1 lines
+(composition format, `adp_context_admission armed on this executor:`, the three attention `installed:` lines,
+`global_decode_splitkv in use:`) keep their text; new or changed at S2a, rendered from the code at `v2s2a` for the served
+model (60 NVFP4 MoE layers 1..60, BF16 layers 0 / 61):
+
+```
+[musespark_open] sm107 dep8 on two nodes of 4 in one NVLink domain, speculation none: 12 fast paths: adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, flat_moe, router_bf16x3, fast_route, preexpert_quant, router_pool_overlap, expert_tactics, finalize_in_workspace, static_expert_placement
+[musespark_open] dep8 flat_moe installed: the MoE block of the 60 NVFP4 layers 1..60 runs as one call chain on the built-in modules (moe.Dep8MoE); the BF16-expert layers [0, 61] keep the built-in call
+[musespark_open] dep8 router_bf16x3 installed: the router of the 60 flat MoE layers runs router_bf16x3 at 3..32 rows and router_bf16x3_large (CuTe BF16x3, split-K >= 4) above 128 rows; the built-in router elsewhere
+[musespark_open] dep8 fast_route installed: the top-8 of the 60 flat MoE layers runs fast_route at 1..128 rows (one launch, BF16 scales, bitwise the built-in routing + cast); the built-in routing above
+[musespark_open] dep8 preexpert_quant installed: the pre-expert norm + NVFP4 quant of the 60 flat MoE layers runs as one kernel (gain loaded before the PDL wait) on every step without a zero-token rank; such a step keeps the BF16 norm and the leaf's quant
+[musespark_open] dep8 router_pool_overlap installed: at 1..128 local rows the 60 flat MoE layers run pool + quant on the current stream and router + top-8 on <N> side stream(s), joined before the dispatch
+[musespark_open] dep8 finalize_in_workspace installed: the finalize of the 60 flat MoE layers stores BF16 once (tile / sparse kernels as the built-in, the sparse band hoisted at 160..512 rows) into the one-sided combine workspace when the round allows it
+[musespark_open] dep8 static_expert_placement: placement 2eb9b7f8ccc1d6b2 relabelled 62 MoE layers (0..61)
+[musespark_open] dep8 expert_tactics installed: the expert runner of the 60 flat MoE layers takes the named tactic of its tuning bucket (14 buckets, 1..8192; bucket 32 [32, 236]), checked against the catalog entry's declared domain (listed by the runner, or a certified Muse dep8 attention-DP pair); another bucket takes the agreed (BROADCAST) autotuner tactic
+```
+
+`<N>` = the number of distinct layer prepare streams (not observed yet; [est] 1). The `expert_tactics` line is the one
+whose text changed at the fix (`v2s2a-cand` said "checked against the runner's valid configurations"). To record, not
+expected: `[musespark_open] dep8 flat_moe declines a step to the built-in MoE forward: <reason>` (info_once per reason;
+an `MoE chunks` reason on a prefill arm means those steps ran the built-in MoE), and `dep8 expert_tactics cannot serve` /
+`dep8 flat_moe cannot serve` (load refusals, the boot fails). Install order: construct paths (flat_moe, router_bf16x3,
+fast_route, preexpert_quant, router_pool_overlap, finalize_in_workspace) at construction, `static_expert_placement`
+inside the load, `expert_tactics` after `load_weights` (`weights.LOAD_INSTALLERS`).
