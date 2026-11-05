@@ -1,4 +1,4 @@
-# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`), on branch `s2b` stage S2b, on branch `s4` stage S4, on branch `s6a` stage S6a, and on branch `s6m` the S23 + S2b + S4 + S6a merge (stage S6m, last section)
+# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`), on branch `s2b` stage S2b, on branch `s4` stage S4, on branch `s6a` stage S6a, on branch `s6m` the S23 + S2b + S4 + S6a merge (stage S6m), and on branch `s7c` stage S7c (the a2a_stack round protocol, last section)
 
 Git repository (local, no remote) mirroring the package paths of TensorRT-LLM image fc6d7acc84:
 
@@ -3559,3 +3559,321 @@ S6m-6. The CUDA sources' out-of-tree comments (H7) are not reworded (byte copies
   (`V/out/s6m/treecheck_<sha12>.txt`).
 - CODE_HYGIENE items not done: listed under "Hygiene".
 - r4c parity of the port (CRITERIA P4) is not claimed and was not run.
+
+## Stage S7c: the a2a_stack round protocol (P2_FLOOR_v4 lever N7; R3 inside it); branch `s7c`, tag `v2s7c-cand`
+
+Worktree `V/tree_s7c`, branch `s7c`, created from tag `v2s6m` (`760431a`) with
+`git -C V/tree worktree add -b s7c V/tree_s7c v2s6m` (stamp 20261105-0310). No existing tag or branch was moved; the
+new refs are branch `s7c` and tag `v2s7c-cand`. Nothing was pushed, nothing was served. `gen_dep8.py` and
+`provenance_check.py` were not edited. Every statement below is read from the source, a log or a file named; [est]
+marks estimates, [lab-insitu J] / [lab-iso J] module- / op-level lab measurements (task ids below), never served
+numbers.
+
+### What the lever is (the study, and what this stage ports)
+
+`V/p2/a2a_stack` (CRITERIA + README, critic `V/p2/closer2_critic`, P2_FLOOR_v4 row N7): one composed decode MoE round
+instead of the v2 chain (v2 LL dispatch -> TRTLLM-Gen routing kernel -> FC1 -> FC2 -> finalize into the combine
+region -> v2 pull combine):
+
+* `lxm_dispatch_kernel<META>` (fp/rubin_sync lx2 + p2/fused_send #11): one hop, each routed row stored by 16-B words
+  straight into the receiver's expert input (LX region, rows `source x rmax + token`), every 32-bit word its own
+  validity (sentinel `0x80000000`), and the experts' routing metadata (expanded-to-permuted index, permuted-to-token
+  index, CTA tables, totals) written by the receiving CTAs from per-source histograms and within-source ranks -- so no
+  routing kernel;
+* the TRTLLM-Gen FC1 / FC2 (`MoE::Runner::run`) on that metadata, one persistent buffer set for all layers (R3);
+* `fin2_kernel<1>`: the sparse post-expert-norm finalize's arithmetic as Triton 3.8 lowers it (bitwise), pushing each
+  finalized row into its source's combine-in buffer `CIN[parity][expert rank][slot]` (64-bit sentinel `~0`), then
+  resetting the consumed LX chunks;
+* `shc_combine_kernel` (p2/a2a_hop): poll + the production reduce tree, `griddepcontrol.wait` at its end.
+
+Study verdict SUCCESS, critic GO: S_stack (vs the same direct-call / buffer policy) 9.74-10.30 us/layer in situ, S_r5
+(vs the r5 chain as built, which includes R3) 9.86-10.97 us/layer at 32 tokens per rank [lab-insitu 961042, 961059
+A-TS6/A-TS6; 961043 B/B]; numerics "value-exact" with an open ruling.
+
+### Commits (`v2s6m..v2s7c-cand`, first parent)
+
+| commit | what |
+|---|---|
+| `ce9b3ed` | `ops/_jit`: `Spec.ld_flags` (digested only when non-empty: every existing library keeps its digest) |
+| `54f52de` | libraries: `ops/comm/_a2a/{as_kernels.cuh, hop_kernels.cuh}` (byte copies of `p2/a2a_stack/lab2/as_kernels.cuh` f9fc304b... and `p2/a2a_hop/lab/hop_kernels.cuh` 8f2884ef... except line 1, a date the stale-claims test refuses; checked: `diff` below line 1 empty), `dep8_a2a_stack.cu` (C ABI: dispatch / finalize / combine launchers, each refused outside its envelope before launch; sentinel fill, hygiene count, epoch resync, garbage), the `a2a_stack` Spec + binder in `ops/comm/_a2a/library.py`; `ops/moe/_prerouted/{dep8_moe_prerouted.cpp, library.py, include/}` (the study's MoE glue, arguments in one struct; its `g++ -M` closure among the image's build-tree headers: 46 files, 554,506 B, `include/MANIFEST.sha256`, copied byte for byte from `R/rebuild_fc6d/TensorRT-LLM/cpp`) |
+| `3689808` | entries `ops/comm/a2a_stack_dispatch`, `ops/moe/prerouted_experts`, `ops/moe/finalize_push`, `ops/comm/a2a_stack_combine` |
+| `2d900c2` | fast path `a2a_stack`: `kernels/a2a_stack/{__init__,transport}.py`, the flat chain's hand-off (`moe._round_experts`), registration (`dispatch.FAST_PATHS`, `_A2A_PATHS`; `weights.LOAD_INSTALLERS` last; `modeling.DEP8_PATHS` = 21) |
+| `b346bba` | tests (CPU, one-GPU entries, the multi-rank op matrix), the dispatch test's pins |
+| `33072a6` | the stack takes only the flat chain's rounds (`comm._d8_flat_chain_round`) |
+| `51699df`, `062b4b8` | op matrix: rounds at a size in the band of its EP (EP4 starts at 40), a shadowed loop variable |
+| the NOTES commit (tag `v2s7c-cand`) | this section |
+
+`comm.Dep8NVLinkOneSided` is unchanged (`git diff v2s6m -- comm.py` empty), as S2b's note intended: the stack is one
+more entry of `_d8_protocols`. The v2 / ctx / head / die-local sources and flags are unchanged; their library digests
+are v2s6m's (`a2a_v2` 178dcef4a9f5, `a2a_ctx` e082f7afb227, `lm_head_vp` 11a23de79b39 computed from both exports in task
+`s7c_full`; die-local: no file of its spec changed). New: `a2a_stack` **5a9a1db1e254**, `moe_prerouted` **41b0c6795be0**.
+
+### The protocol (`kernels/a2a_stack`)
+
+**Choice (agreed facts only).** `StackProtocol.dispatch_refusal` (the comm object's per-round choice; the stack comes
+first, then `V2Protocol`, then the stock kernels):
+
+* `runtime_max_tokens_per_rank` in `min_tokens(ep)..128`, `min_tokens = ceil(160 / ep)` (20 at EP8, 40 at EP4): the
+  dispatched rows `ep x rmax` must be in the band where the served finalize is the sparse / hoisted kernel
+  (`finalize_bf16.kernel_for`: >= 160 rows with `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE`); below it the built-in uses the
+  tile kernel, whose slot sum is another order, which `fin2` does not reproduce. Refusal text = `EXPECTED`, not logged.
+* the round issued by the flat chain (`comm._d8_flat_chain_round`, set by `Dep8MoE._d8_chain` around its
+  `comm.dispatch`, cleared in `finally`): when the chain declines a step (agreed facts) the built-in scheduler issues
+  the round, would run its own experts and never push, and the stack's combine would wait forever.
+* no EPLB statistics / rank mask; exactly the flat chain's four NVFP4 payloads (2,048 + 256 B rows, the int32 top-8
+  ids, BF16 scales).
+* the tactic `expert_tactics` names for the round's bucket has a tile in `TILES = (8, 16, 32, 128)`: the table's
+  buckets 16 / 32 / 64 / 128 (tokens per rank 16..31 -> [8, 145], 32..63 -> [32, 236], 64..127 -> [16, 136], 128 ->
+  [128, 23]). The dispatch writes the metadata at that tile (`tile_log2`); the study measured tile 32 only, the other
+  three tiles are this stage's extension and are gated by the tests below (bitwise at every tile).
+
+**Round.** `dispatch`: the host round counter gives the LX copy (`rounds & 1`; the dispatch kernel re-derives the
+parity from the device epochs and traps on a mismatch); the receive views are `[ep, rmax, row]` views of that LX copy;
+the round's `(parity, rmax)` is recorded in the dispatch state. The flat chain then calls
+`experts_and_finalize(comm, moe, x, sf, ids, scales)` (`moe._round_experts` finds it on the protocol that took the
+dispatch): `prerouted_experts` (tile / config of the round's bucket, the layer's `expert_arguments`, the shared buffer
+set, the glue's sizes for the call) and `finalize_push` (gain = `post_expert_norm_weight`, eps, push). The chain's
+combine is the protocol's `combine` (`shc`, a fresh `[L, 4096]` BF16 output); its payload argument is a placeholder
+(the combine region view; nothing is staged). `abandon` (`reset_state` after a stack dispatch, every rank): device sync,
+barrier, both regions refilled with their sentinels, `E_c = E_d + 1` (the next dispatch's parity is the host
+counter's), device sync, barrier.
+
+**Install** (`load` hook, last load installer, after `a2a_decode` and `expert_tactics`): refusal agreed over the
+group (per flat-chain layer: the flat chain, the v2 protocol installed, a tactics table, the large-finalize switch on,
+<= 8 ranks, <= 32 local experts evenly, top-8, expert hidden 4,096, no biases; an even number of flat-chain layers),
+then both libraries loaded agreed, then the engine's fine-grained-sync switch read through the glue
+(`getEnvUseFineGrainedSync`, the function `fp4_block_scale_moe_runner` reads; on: refused), then one persistent buffer
+set sized over every call of the band at its tactic (runners and sizes created eagerly here, before any capture), one
+region set per shared workspace (`MnnvlMemory`, collective), the protocol ahead of v2 on the flat-chain layers only
+(the BF16-expert layers 0 / 61 keep v2 / stock). Per rank at EP8: LX 4,980,736 B, hop 26,525,696 B (the a2a_hop layout
+incl. its unused header / LL-row areas, kept so the CIN offsets are the measured kernels'), buffers 121.8 MiB
+(the install line of the module lab, real layers: 32 local experts, intermediate 4,096): **151.8 MiB of device memory
+allocated before the KV-cache estimation** (KV capacity -0.1 % of the 147 GiB quota; the gates should read the KV
+quota line, the 32-request admission margin at 141,632 tokens was 97.6 % of the pool).
+
+Install line (every rank; seen verbatim in the module lab, task `pair_ep8b`, with "the 2 flat-chain layers"; not yet
+in a served log): `[musespark_open] dep8 a2a_stack
+installed: the MoE rounds of the 60 flat-chain layers with 20..128 tokens per rank run the composed stack (library
+5a9a1db1e254, moe glue 41b0c6795be0): one-hop dispatch into the expert input with the routing metadata, the TRTLLM-Gen
+experts on it (tactics [(8, 145), (16, 136), (32, 236), (128, 23)]), the finalize pushing into the sources' combine-in
+buffers, the polling combine; 1 region set(s) of 4.75 + 25.30 MiB and 121.8 MiB of expert buffers per rank; other
+rounds on a2a_v2 / the stock kernels`. First-round lines (comm): `dep8 a2a: first round on dispatch a2a_stack / combine
+a2a_stack: runtime_max_tokens_per_rank=N`.
+
+### CUDA graphs and BCG
+
+* The choice runs at capture on the bucket's facts; the host state (round counter, dispatch state) is set and read
+  within the forward; persistent buffers and the regions have fixed addresses; the runners and every band size are
+  created at install (no CUDA object is created inside a capture).
+* **Parity rule:** a capture advances the host counter by its stack rounds and the device epochs by none, so every
+  captured graph and every eager forward must hold an even number of stack rounds. The target holds this: a step's
+  round facts are the step's (`all_rank_num_tokens`, the payload widths, the tactic table), so all 60 flat-chain layers
+  take the stack or none do (60 or 0 rounds); install refuses an odd number of flat-chain layers. The decode
+  `CUDAGraphRunner` captures whole forwards; `BreakableCUDAGraphRunner` (prefill buckets) captures the model body in
+  segments with the attention eager between them (S4 NOTES), after 2 eager warm-up forwards -- both even [derived from
+  the code; the engine's runners were not run here, the lab captured with `torch.cuda.CUDAGraph`]. A violation traps in
+  the dispatch (no silent corruption). Tests capture even counts (2 rounds; 60 in the timing graphs) and replay.
+* Breakable prefill buckets of <= 128 tokens per rank take the stack (measured 64 / 128 below); larger buckets and
+  eager prefill do not.
+
+### PDL edges and pre-wait map
+
+`sass_prewait.py` (S7a's tool) on the `a2a_stack` library (`cuobjdump -sass`, dev tasks 1-4):
+
+| kernel | first unpredicated `ACQBULK` | global accesses before it |
+|---|---|---|
+| `astk::lxm_dispatch_kernel<true,false>` | 0x370 | none (shared-memory init only) |
+| `astk::fin2_kernel<1>` (push) | 0x120 | 4 x `LDG.E.128` of the gain (`post_expert_norm_weight`, a constant parameter); 0 stores |
+| `astk::fin2_kernel<0>` (tests' local mode) | 0xd0 | the same 4 loads; 0 stores |
+| `hop::shc_combine_kernel<false>` | at its end by design (gds mode 2; the `ACQBULK` at 0xc0 is the gds-mode-1 branch, not taken) | everything: its epoch word `E_d` and the round's `topk_target` / `topk_send` words (written by this round's dispatch), the combine-in polls (sentinel protocol), the `E_c` store, the sentinel resets, the `out` rows |
+
+Triggers: the dispatch triggers after a CTA barrier that follows its metadata stores (late); `fin2<1>` after its
+pushes (a CTA barrier), before its LX resets; `shc` right after the (skipped) start wait. Why `shc` may read and write
+before waiting: it launches only after `fin2` triggered, and every `fin2` CTA triggers after passing its own wait, which
+implies FC2 -> FC1 -> dispatch complete (each kernel's wait waits for its predecessor's completion); so the dispatch's
+`E_d` / topk words are complete before any `shc` CTA starts, and every kernel before `fin2` has completed. `out` is a
+fresh caching-allocator block, and the only kernel that can still run is `fin2`, which touches only persistent buffers,
+LX, CIN and the gain. Its successor (the unpool projection) waits before reading `out` (S3's GEMM pre-wait map). The
+TRTLLM-Gen FC1 / FC2 cubins (embedded in `libtensorrt_llm.so`) have no static map (as in S2a / S2b): the late trigger
+means FC1 cannot even launch before every metadata store of its rank's dispatch; the study's positive control (early
+trigger + 10 us spin before the metadata stores, 4 jobs, 0 differences) is the dynamic evidence, not re-run here.
+
+### Numerics: the value-exact ruling, established
+
+**What differs, exactly.** The only rewrite anywhere in the stack is the dispatch's: a 32-bit payload word equal to
+`0x80000000` is stored as `0` (`canon_w`), because the word doubles as its own validity flag. Per payload:
+
+* NVFP4 rows (8 e2m1 nibbles per word): the word "elements 8i..8i+6 = +0, element 8i+7 = -0" -> element 8i+7 = +0.
+  The quantizer does emit -0 (a small negative value rounds to e2m1 -0), so this can occur on real rows: it needs
+  seven +0 and one -0 in one aligned group of 8, which an outlier-dominated 16-element block makes possible.
+* block scales (4 e4m3 per word): the fourth scale = -0 with three +0 -> +0. The quantizer's scales are e4m3 of a
+  non-negative amax: never -0.
+* BF16 routing scales (2 per word): (+0, -0) -> (+0, +0). The routing weights are non-negative: never -0.
+* ids: INT_MIN is never an expert id or the -1 pad.
+
+So the expert input can differ from the sent rows **only in the sign of a zero**. The combine side has no rewrite in
+practice: the finalize stores `cvt.rn.bf16x2.f32` results, which are never `0xFFFF` (a NaN converts to the canonical
+`0x7FFF`), so no pushed 64-bit word equals the CIN sentinel; were it to, it is stored as `0x7FFF` x 4 and the reduce
+outputs the canonical NaN either way.
+
+**Why the layer output is still bitwise (argument; the tests below are the evidence).** A +-0 element contributes a
++-0 product to FC1's dot products, which changes no non-zero sum; the sign of an exactly-zero FC1 / FC2 output can at
+most differ. The finalize then squares (sign-free), scales and accumulates `acc = fma(normed, w, acc)` from `acc = +0`
+(`fin2` = the Triton kernel, bitwise, incl. zero rows): `+0 + (+-0) = +0` under round-to-nearest, and a non-zero `acc`
+is unchanged by a zero term, so a finalized row does not depend on the sign of any zero in its FC2 rows; the combine
+sums those rows. The unpool and the residual follow.
+
+**Measured.**
+
+* real activations (EP8, real weights, layers 30 / 31, 40 stack rounds per layer per rank, every round of the parity
+  cases): **0** sentinel words among 0.97-1.11 M dispatched words per rank and layer (`parity_hygiene` line of
+  [lab-insitu pair task 1]);
+* injected (op matrix, 459 sentinel words per rank at EP8: NVFP4 words every 37th word, the fourth e4m3 scale of every
+  third row): the stack's combine output vs the v2 chain on the **raw** rows: **0** differing elements on every rank;
+  the v2 chain raw vs canonical rows: 0; the stack vs v2 on the canonical rows: 0 (EP8 `sentinel_words` lines; EP4
+  918 words per rank: the same three zeros);
+* module parity: D (with the stack) == Ds (v2s6m's protocols) **bitwise** on every one of 102 cases x 8 ranks.
+
+**Label (user decision (c)).** N7 / `a2a_stack` is **value-exact, not bitwise by construction** (the expert input can
+differ in the sign of a zero); its layer outputs are bitwise v2s6m's in every test above. It is treated as
+accuracy-gated: the FP64 / production comparison is satisfied by construction of the evidence (bitwise equal outputs
+have the production kernels' error vs FP64 exactly), and **GSM8K at the served gate** (McNemar vs `dep8v2s6m_acc`, >=
+93.0) is required before a served claim. The restore-bitmap variant (bitwise by construction) is not built: no
+observed difference, and the ruling (c) covers the class.
+
+### R3 (persistent MoE buffers)
+
+The study's R3 (ref - refxs) is a measured in-situ gain only with per-rank tokens (0.72-1.16 us/layer at 32 tokens per
+rank [lab-insitu 961059, 961043]; -0.07..+0.43 with the same tokens on every rank) and only inside the direct
+`MoE::Runner` call. It is **included inside the stack** (its prerouted call runs on one persistent buffer set; the
+stack's measured saving below is vs v2s6m's `run_moe` allocations, so R3 is in it, not booked separately). It is **not
+added for the other rounds**: v2 rounds (1..19 tokens per rank) would need the direct call outside the stack and have no
+measurement; prefill rounds (>= 129 per rank) would need multi-GB persistent buffers. No separate R3 class.
+
+### Tests and lab tasks
+
+| task | holder / nodes (class) | snapshot | result |
+|---|---|---|---|
+| `3_20261105-031834_s7c_closure` | 968517 / hecate0148 | (study glue) | the glue's `g++ -M` closure in the image (5,501 headers, 46 of them TensorRT-LLM build-tree files, the rest the image's torch / CUDA / system headers); the glue builds against the image's `libtensorrt_llm.so`; both that library and the E1/E2 rebuild (`V/engine/e1e2_v1`, sha256 f53a47f5...) export `MoE::Runner` (ctor, `run`, sizes, configs), `Routing::Runner` and `getEnvUseFineGrainedSync` (`nm -D -C`) |
+| `..._s7c_dev1` .. `dev3` | 968558 / hecate0265 (B); 968467 / hecate0194 (A-TS6) | worktree copies | dev iterations: dev1 found `pytest` missing from the image's Python (the dev task now sets `PYTHONPATH=V/pydeps`); dev2: entries 25 passed, 7 failed (a buffer-sizing bug in the test's own round helper), CPU 191 passed, 1 failed (the stale-claims test refusing the copied kernels' dated line 1, fixed by editing that comment line); dev3 (fixed): **entries 32 / 32, CPU 192 / 192, JIT 38 / 38** |
+| `3_20261105-035244_s7c_dev4` | 968517 / hecate0148 (A-TS6) | `33072a6` | **entries 32 passed, CPU 194 passed** (`test_modeling_v2_dep8_a2a_stack.py` 38, comm, dispatch, moe, constants, claims, stale claims), **JIT 38 passed**; SASS pre-wait map (above) |
+| `3_20261105-034402_s7c_matrix_ep4` | 968558 / hecate[0265 (B, 0201-RC5), 0266 (A)] | worktree (= `b346bba`'s package) | the op matrix ran at **EP8** (the task took the pair holder's two nodes): **all_pass**, 23 cells, injection, graph, abandon, 60 interleaved rounds (7 stack) |
+| `3_20261105-034948_s7c_pair_ep8` | 968517 / hecate[0148, 0160] (**A-TS6 / A-TS6**, 2202-TS6) | `b346bba` | op matrix EP8 (100 interleaved rounds: 67 stack, 16 v2, 17 stock) **all_pass**; module lab **all_pass**: 102 parity cases, graphs, T-SYM-1/2/3, abandon, timing |
+| `3_20261105-035408_s7c_pair_ep8b` | 968750 / hecate[0074 (0201-RC2), 0085 (0201-RC5)] (**B / B**) | `51699df` | module lab **all_pass** (T-SYM-3: 218 stack, 34 v2, 148 stock rounds); its op-matrix part failed in the graph part (the shadowed variable fixed in `062b4b8`) |
+| `3_20261105-035621_s7c_matrix_ep4c` | 968467 / hecate0194 (A-TS6, 0202-TS6) | `062b4b8` | op matrix **EP4** (128 experts): **all_pass**: the 64- / 128-token cells on the stack (band 40..128), the rest on v2 as expected; injection (918 sentinel words per rank: 0 / 0 / 0 differing elements), graph at 64, abandon, 60 interleaved rounds (30 stack, 19 v2, 11 stock) |
+| `3_20261105-035621_s7c_matrix_ep8c` | 968517 / hecate[0148, 0160] (A-TS6 / A-TS6) | `062b4b8` | op matrix **EP8**: **all_pass**: every cell on the stack, LX rows / ids / metadata exact, FC2 rows equal through each side's index (139..2,048 rows compared per rank and cell), combine == the v2 chain bitwise, regions clean; injection 0 / 0 / 0; graph; abandon; 60 interleaved rounds (40 stack, 8 v2, 12 stock) |
+| `3_20261105-034948_s7c_full` | 968558 / hecate0265 (B) | `b346bba` (+ 3 engine files + E1/E2 libraries) | T1 suites: tree 3,663 tests (3,632 passed, 21 failed, 10 skipped), baseline 2,717 (2,695 / 21 / 1): **tree failures the baseline does not also have: 0** (the same 21 ids fail in both arms: S6m's 20 -- the generic comm op matrices, gpt_oss / qwen4 cells -- and one qwen4_exp `qsa_prefill_compress` cell that failed in this task's baseline too); tree-only tests 946 (937 passed, 9 skipped: the 8-rank head cells); T2 focused **821 passed, 9 skipped**; T3 `smoke_s7c.py` **24 / 24** (21-path composition line); entries on the E1/E2 libraries 32 passed; digests of `a2a_v2` / `a2a_ctx` / `lm_head_vp` equal from both exports |
+| `3_20261105-041327_s7c_full2` | 968750 / hecate0074 (B, 0201-RC2) | `062b4b8` (= the tag's package and tests) | T1: tree 3,665 tests (3,635 passed, 20 failed, 10 skipped), baseline 2,717 (2,696 / 20 / 1): **tree failures the baseline does not also have: 0** (the 20 = S6m's 20 ids); tree-only tests 948 (939 passed, 9 skipped); T2 focused **823 passed, 9 skipped**; T3 `smoke_s7c.py` **24 / 24**; entries on the E1/E2 libraries 32 passed; `a2a_v2` / `a2a_ctx` / `lm_head_vp` digests equal to v2s6m's |
+
+The A-TS6 module lab and the first suites ran on `b346bba`; the guard commit `33072a6` and the two test fixes after it
+change `moe.py`, `kernels/a2a_stack` and tests only, and the final package (`062b4b8`, the tag's) has dev4's CPU / entry
+tests, both op matrices, the B/B module lab (`51699df`: same package as `062b4b8`) and the full suites `full2`.
+
+### Lab in-situ A/B (module level) vs v2s6m's protocols
+
+`jobs/s7c/lab_s7c.py --parts timing`: real checkpoint weights, EP8 (one MPI rank per GPU, two nodes), the MoE modules
+of layers 30 and 31 as served (flat chain, router BF16x3, fast route, pre-expert quant, router / pool overlap, expert
+tactics, finalize in workspace, a2a_decode, a2a_context_combine; D adds a2a_stack), one CUDA graph per arm and batch of
+30 x [layer 30, layer 31] = 60 MoE forwards on the same input (router, pool GEMM, quant, A2A, experts, finalize,
+combine, unpool GEMM; no attention between them), ABBA replays, 30 rounds, per-rank median, median over the 8 ranks;
+prefill rounds eager. us per MoE layer (s6m - s7c = saving; x 60 NVFP4 layers = per step [est]):
+
+| tokens per rank (round s7c / s6m) | A-TS6 s7c | A-TS6 s6m | A saving | B s7c | B s6m | B saving | x 60 [est], A / B |
+|---|---|---|---|---|---|---|---|
+| 1 (v2 / v2) | 64.78 | 64.99 | 0.19 | 64.17 | 64.25 | 0.05 | same kernels |
+| 2 | 76.09 | 76.27 | 0.20 | 75.69 | 75.83 | 0.14 | same kernels |
+| 4 | 86.15 | 85.80 | -0.35 | 86.02 | 85.95 | -0.04 | same kernels |
+| 8 | 95.05 | 94.91 | -0.21 | 95.37 | 95.29 | -0.09 | same kernels |
+| 16 | 104.38 | 104.33 | -0.03 | 103.65 | 103.70 | 0.05 | same kernels |
+| 19 | 112.08 | 111.73 | -0.35 | 111.03 | 111.26 | 0.21 | same kernels |
+| 20 (stack, tile 8 / v2) | 104.01 | 112.30 | **8.27** | 103.85 | 112.30 | **8.45** | -496 / -507 us |
+| 24 (tile 8) | 110.20 | 118.19 | 7.97 | 110.56 | 117.88 | 7.31 | -478 / -439 us |
+| 28 (tile 8) | 114.05 | 123.07 | 8.97 | 113.81 | 122.07 | 8.23 | -538 / -494 us |
+| **32 (tile 32: the served decode batch)** | 97.36 | 107.44 | **10.10** | 97.41 | 107.00 | **9.61** | **-606 / -577 us** |
+| 48 (tile 32) | 115.84 | 127.42 | 11.55 | 114.42 | 125.60 | 11.16 | -693 / -670 us |
+| 64 (tile 16) | 139.72 | 152.09 | 12.36 | 138.19 | 149.98 | 11.82 | -742 / -709 us |
+| 128 (tile 128) | 150.28 | 172.44 | 22.13 | 147.07 | 168.26 | 21.13 | -1,328 / -1,268 us |
+| prefill 256 (stock + ctx combine both; eager, 11 rounds) | 436.0 | 432.0 | -4.0 | 430.2 | 438.1 | +7.9 | same kernels |
+| prefill 1,792 (eager) | 731.3 | 729.7 | -1.6 | 720.8 | 721.4 | +0.6 | same kernels |
+| prefill 8,000 (eager, 5 rounds) | 2,182.5 | 2,184.0 | +1.5 | 2,182.5 | 2,181.6 | -0.9 | same kernels |
+
+A-TS6 = hecate0148 + hecate0160 (2202-TS6, task `3_20261105-034948_s7c_pair_ep8`), B = hecate0074 (0201-RC2) +
+hecate0085 (0201-RC5) (task `3_20261105-035408_s7c_pair_ep8b`). The per-rank savings agree within 0.05 us/layer in the
+band (A 32 tokens: 10.090..10.114; B: 9.583..9.638). Where both arms run the same kernels the differences are -0.35..
++0.21 us/layer in graphs and -4.0..+7.9 us/layer eager (host-bound, few rounds): that is this measurement's noise
+band, not a change. The 32-token saving matches the study's S_r5 (9.86-10.97 us/layer, which also includes R3).
+
+### Expected delta [est] per class (vs `v2s6m` on the same pair)
+
+| class | decode at 32 requests per rank (the gen arms' steady state) | other decode batches | prefill (7,990-8,000 tokens per rank per step) | basis |
+|---|---|---|---|---|
+| A-TS6 / A-TS6 | **-0.61 ms per step** (10.10 us/layer x 60) -> v2s6m's served 20.897 ms would be ~20.29 ms [est] | 20..31 tokens: -0.48..-0.54 ms; 48: -0.69; 1..19: 0 | 0 (the stack takes no round above 128 tokens per rank); prefill-graph buckets of 64 / 128 tokens per rank: -12.4 / -22.1 us per layer | [lab-insitu pair_ep8] x 60 |
+| B / B | **-0.58 ms per step** (9.61 x 60) | 20..31: -0.44..-0.51 ms; 48: -0.67; 1..19: 0 | 0; buckets 64 / 128: -11.8 / -21.1 us per layer | [lab-insitu pair_ep8b] x 60 |
+| A with a 0200 board, mixed pairs | not measured (no 0200 pair in the study either) | | | |
+
+Module level: no attention or norms between the MoE layers, two real layers repeated, so the step's other neighbours
+(and the PDL overlap with them) are not in it; the composition with S7a / S7b (other branches) is not measured. On its own
+the stack does not bring the A-TS6 decode under the 19.7 ms floor (20.897 -> ~20.29 [est]).
+
+### Arm / env / provenance spec for the gates workflow (`gen_dep8.py` and `provenance_check.py` not edited)
+
+* Arms `dep8v2s7c_{probe,gen,gen_g,ctx,acc}` + the canary in its isolated-cache-chain form (decision (e)), on an
+  A-TS6 / A-TS6 pair (`--constraint=ts6 --segment=2`) and on a B / B pair (decision (d)); partners `dep8v2s6m_*` on
+  the same pair (decode A/B, prefill, GSM8K McNemar).
+* Env = `v2s6m`'s table (S6m NOTES): it already has `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE=1` (required: with it unset
+  the install refuses, and under `modeling_v2: require` the boot fails) and `TORCH_EXTENSIONS_DIR=<arm cache>/torch_ext`
+  (now 6 libraries: + `a2a_stack` (nvcc) and `moe_prerouted` (host compiler, linked to
+  `$SITE/tensorrt_llm/libs/libtensorrt_llm.so` -- in these arms the E1/E2 rebuild, which exports the same
+  `MoE::Runner` / `Routing::Runner` symbols, checked in task `s7c_closure`). `TLLM_USE_FINE_GRAINED_SYNC` must stay
+  unset (refused). No new variable.
+* Mounts: the `tree_check.sh` export of `v2s7c-cand` (package, incl. the copied headers under
+  `ops/moe/_prerouted/include`) + its 3 engine files `:ro`; the two E1/E2 libraries over the image's `:ro`; nothing of
+  v1. Seed: `R/cache/_tuned/dep8_v2s6m_seed.json` (no autotuner entry of its own: the stack's expert call is the named
+  tactic).
+* Expected lines (all 8 ranks): the composition line with **21** fast paths (`..., a2a_decode, a2a_context_combine,
+  a2a_stack, context_gen_fmha, kv_slot_colocate, global_decode_dielocal`; `smoke_s7c.py` pins it); every S6m line; the
+  `a2a_stack installed:` line above with digests `5a9a1db1e254` / `41b0c6795be0`; on gen arms `dep8 a2a: first round on
+  dispatch a2a_stack / combine a2a_stack`. Allowed info: `dep8 a2a_stack: stock kernels for a round of this layer: a
+  round of the built-in MoE forward` (only when flat_moe declines a step: recorded). Not allowed: `a2a_stack cannot
+  serve`, `failed to load on at least one rank`, `[a2a_stack] parity mismatch`, any `trap` / timeout trap text.
+* nsys evidence, per decode step at 20..128 tokens per rank (the 60 NVFP4 layers): `astk::lxm_dispatch_kernel<true,
+  false>`, the TRTLLM-Gen FC1 / FC2 batched GEMMs, `astk::fin2_kernel<1>`, `hop::shc_combine_kernel<false>` 60 x each,
+  and on those layers **no** TRTLLM-Gen routing kernel, no `dep8a2a::v2ll_dispatch_kernel` / `v2_combine_kernel`, no
+  `_finalize_bf16_hoisted_kernel` / `_sparse_kernel`; at 1..19 tokens per rank v2s6m's kernels unchanged; layers 0 / 61
+  unchanged.
+* A `v2s7c` stage of `provenance_check.py` needs: the 21-path line; the install lines; six library digests
+  (`178dcef4a9f5`, `e082f7afb227`, `5a9a1db1e254`, `41b0c6795be0`, `11a23de79b39`, `2cd2b368f017`); v2s6m's env and
+  mount checks; the nsys list above.
+* Gates (unchanged user floors): decode <= 19.7 ms (A-TS6) / <= 18.9 (B); prefill <= 396 ms (decision (a)); accuracy
+  per decision (c): the stack is value-exact (label above) -> GSM8K McNemar n.s. vs the partner and >= 93.0.
+
+### Deviations (S7c-n)
+
+S7c-1. The stack is its own fast path (`a2a_stack`, 21 paths), not a change of `a2a_decode`, so a gate can compose
+without it; it depends on `a2a_decode` (the comm re-class, its fallback protocol) and `expert_tactics` (the named
+tactic it must run).
+S7c-2. Band 20..128 tokens per rank at EP8, set by the finalize band (the study measured 32 only). Tiles 8 / 16 / 128 of
+the routing metadata are an extension of the study's tile 32 (the kernel takes `tile_log2`; bitwise in every test).
+S7c-3. The shared JIT machinery gained `Spec.ld_flags` (existing digests unchanged, checked).
+S7c-4. The prerouted glue compiles against 46 copied image build-tree headers (no other way to get `MoE::Runner`'s
+layout; the image ships none of them); a TensorRT-LLM rebuild with another runner layout needs them recopied
+(`MANIFEST.sha256` records the source).
+S7c-5. The flat chain marks its own dispatch (`comm._d8_flat_chain_round`): a host flag read by the protocol's refusal;
+it is agreed because the chain's decline is.
+S7c-6. R3 only inside the stack's rounds (above).
+S7c-7. EP4 coverage is the op matrix with 128 synthetic experts (the band starts at 40 there) and no module-level stack
+round (the real model has 64 local experts at EP4, which the metadata's 32-expert window refuses); every real-weight
+check is EP8.
+S7c-8. The in-situ A/B is module level (two real MoE layers x 30, no attention / norms between them), not the served
+62-layer step.
+
+### Not verified / open (S7c)
+
+* Served: nothing (boot with 21 paths, decode A/B on A-TS6 and B pairs, prefill, the GSM8K pair, the canary, nsys,
+  power). The decode delta above is [lab-insitu] module level x 60 [est].
+* A pair with a 0200 board, a mixed pair: no timing (the first op-matrix pair was mixed B + A: correctness only).
+* FC1 / FC2 static pre-wait map (embedded cubins); the META positive control not re-run in V2.
+* KV capacity: 151.8 MiB less device memory per rank before the KV estimation (above).
+* Merge surface with S7a / S7b (other branches from v2s6m / v2s6a): `dispatch.FAST_PATHS` (S7c inserts `a2a_stack`
+  after `a2a_context_combine`), `_A2A_PATHS`, `weights.LOAD_INSTALLERS` (appended), `modeling.DEP8_PATHS` and its
+  docstring, `moe.py` (`_d8_chain`: the mark and the hand-off), the dispatch test's pins, the smoke's composition line.
