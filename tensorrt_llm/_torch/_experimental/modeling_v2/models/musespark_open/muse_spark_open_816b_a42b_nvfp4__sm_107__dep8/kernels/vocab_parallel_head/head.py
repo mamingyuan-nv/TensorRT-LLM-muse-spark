@@ -43,7 +43,7 @@ from ...dispatch import TAG
 
 #: Slot rows per rank per round: the decode batch per rank (``max_batch_size`` 32).
 ROWS_PER_ROUND = 32
-#: CTAs per peer of the gather and of the push exchange (the campaign overlay's measured
+#: CTAs per peer of the gather and of the push exchange (the exchange kernels' measured
 #: defaults; each capped at SMs / tp so every CTA of a launch is co-resident).
 GATHER_CHUNKS = 16
 PUSH_CHUNKS = 24

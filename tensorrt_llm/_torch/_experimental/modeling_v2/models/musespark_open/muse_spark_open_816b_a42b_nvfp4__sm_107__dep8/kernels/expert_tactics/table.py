@@ -10,8 +10,8 @@ that configuration, the same on every rank.
 
 * ``EXPERT_TACTICS`` maps the autotuner's own bucket of the call (``bucket_rule``: the engine's
   ``map_to_tuning_buckets`` for this call -- under attention DP the dispatched rows divided by
-  the EP size, then the largest power of two, capped at 8192) to the tactic rank 0 picked in the
-  campaign's tuned cache for this geometry, every bucket 1..8192 (bucket 32 is ``[32, 236]``,
+  the EP size, then the largest power of two, capped at 8192) to the tactic rank 0 picked in a
+  tuned autotuner cache for this geometry, every bucket 1..8192 (bucket 32 is ``[32, 236]``,
   pinned on every rank there by a 928-tactic sweep on real skewed routing).
 
 The table is checked once, at load (``check_table``), on every rank, and the refusal is agreed:
@@ -29,7 +29,7 @@ import dataclasses
 from typing import Any, Callable, Dict, List, Tuple
 
 #: (tuning bucket -> (tile, config)) of the Muse dep8 expert call (top-8, intermediate 4096,
-#: 32 local experts, SwiGLU): rank 0's picks in the campaign's tuned autotuner cache.
+#: 32 local experts, SwiGLU): rank 0's picks in a tuned autotuner cache of this geometry.
 EXPERT_TACTICS: Dict[int, Tuple[int, int]] = {
     1: (8, 284),
     2: (8, 312),

@@ -238,7 +238,7 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "the 16 global (NoPE) layers' pure context steps on a long cached prefix: the trtllm-gen "
         "generation kernel (the 8 query heads of a KV head x 16 tokens per 128-row tile, no "
         "per-head query padding) through flashinfer's trtllm-gen entry on the engine's own context "
-        "preprocess, where the dep8_ctx_fmha overlay's cost model predicts a gain, the built-in "
+        "preprocess, where the route's cost model predicts a gain, the built-in "
         "context kernel otherwise (kernels/context_gen_fmha; attention.Dep8Attention._attn_impl)",
         "construct",
     ),

@@ -36,9 +36,8 @@ order), disaggregated serving (the transfer page table needs a layer's K and V c
 reuse (per-layer page tables, not validated), and ``TRTLLM_KV_GUARD_PAGE`` / ``TRTLLM_KV_FRESH_PAGE_FILL``
 (the engine's own page fills write through the K/V axis of ``get_buffers``).
 
-Port of the engine-edit study's ``kv_colocate.py`` (its validation: logical K/V bytes, every attention
-output, host offload, block and partial reuse bitwise with the order on and off), with the log lines under
-this target's tag.
+Validated with the order on and off: the logical K/V bytes, every attention output, host offload, block
+and partial reuse are bitwise equal; the log lines carry this target's tag.
 """
 
 from __future__ import annotations

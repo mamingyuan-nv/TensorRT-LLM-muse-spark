@@ -103,9 +103,8 @@ class FastRoute(OpWrapper):
     note = """
     Bitwise the built-in path at 1..128 rows: ids and weights equal ``_full_routing_kernel``'s
     (TORCH_ORDER off) followed by the scheduler's cast of its FP32 weights to BF16, ties
-    included; the test compares them bit for bit. The kernel is the v1 dep8_moe_small overlay's
-    (``MUSESPARK_DEP_FAST_ROUTE``) with the BF16 store of dep8_moe_tail
-    (``MUSESPARK_DEP_ROUTING_SCALES_BF16``), unchanged.
+    included; the test compares them bit for bit. The kernel stores the routing scales as BF16
+    directly (the cast the scheduler would run is its store).
 
     Above 128 rows the target keeps the built-in torch routing: the same expert set per row,
     k order and FP32 renormalization order following the column order (a batch variance of the

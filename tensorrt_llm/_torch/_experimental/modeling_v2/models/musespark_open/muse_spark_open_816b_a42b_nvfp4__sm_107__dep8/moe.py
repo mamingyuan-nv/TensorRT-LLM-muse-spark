@@ -20,8 +20,8 @@ attribute is unset is the built-in step:
 * ``router_bf16x3`` (``_d8_router_ops``) the router at 3..32 rows and above 128 rows;
 * ``fast_route`` (``_d8_fast_route``) the top-8 at 1..128 rows, with the BF16 routing scales;
 * ``preexpert_quant`` (``_d8_quant``) the pre-expert norm fused with the NVFP4 quantization, on
-  every step without a zero-token rank (the v1 overlay's condition: its quantized rows cannot
-  take the scheduler's zero-row padding, so such a step keeps the BF16 norm and the leaf's quant);
+  every step without a zero-token rank (the fused kernel's quantized rows cannot take the
+  scheduler's zero-row padding, so such a step keeps the BF16 norm and the leaf's quant);
 * ``router_pool_overlap`` (``_d8_overlap``) where the steps run at 1..128 local rows: pool and
   quant on the current stream, captured first (so the pool GEMM is the previous kernel's
   in-stream successor), router and top-8 on the side stream, joined before the dispatch;
@@ -46,7 +46,7 @@ What the scheduler's path does that the chain reproduces, and from which facts:
   written into the workspace (restored before ``forward`` returns: replay skips host code);
 * the trim to the rank's rows and the row-count check of the built-in ``forward``.
 
-Decline, on agreed facts only (DESIGN 3.2): the layer runs the built-in ``forward`` when the
+Decline, on agreed facts only: the layer runs the built-in ``forward`` when the
 step needs more than one MoE chunk (``experts.calculate_num_chunks`` over every rank's token
 count), when every rank has 0 tokens, without attention metadata, or with the sequence-parallel
 argument. Every rank sees the same facts, so every rank declines together; the built-in path

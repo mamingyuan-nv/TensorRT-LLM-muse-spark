@@ -30,7 +30,7 @@ import torch
 #: The key of the region's state in the shared workspace state (``NVLinkOneSided._workspace_state``).
 SYNC_KEY = "d8_a2a_v2_sync"
 
-#: The shipped protocol settings (the overlay's measured defaults; module constants, no env):
+#: The shipped protocol settings (measured defaults; module constants, no env):
 #: LL dispatch rows, the pull combine with 4 CTAs per token, v2 rounds up to 128 tokens per rank.
 DISPATCH_LL = True
 COMBINE_SPLIT = 4

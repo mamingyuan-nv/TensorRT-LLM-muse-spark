@@ -113,11 +113,10 @@ class PreexpertQuant(OpWrapper):
     note = """
     Bitwise flashinfer's ``rmsnorm_fp4quant`` (the kernel the built-in runs for a layer without
     MoE communication) at every row count, codes and scales; the test compares the two bit for
-    bit. The kernel is the v1 dep8_moe_small overlay's (``MUSESPARK_DEP_PREEXPERT_QUANT_HOIST``),
-    unchanged. Under the MoE communication the built-in instead runs the BF16 ``pre_expert_norm``
+    bit. Under the MoE communication the built-in instead runs the BF16 ``pre_expert_norm``
     and the leaf's ``fp4_quantize``: the fused kernel quantizes the FP32 norm result without the
-    intermediate BF16 rounding (not bitwise that path; accuracy-gated with the v1 overlay
-    ``MUSESPARK_DEP_FUSED_PREEXPERT_QUANT``). Rows are independent: a row's codes and scales do
+    intermediate BF16 rounding (not bitwise that path; accuracy-gated: GSM8K at the served
+    gate). Rows are independent: a row's codes and scales do
     not depend on the step's other rows.
 
     PDL: the gain (a constant derived once from the norm weight, before any graph capture) is

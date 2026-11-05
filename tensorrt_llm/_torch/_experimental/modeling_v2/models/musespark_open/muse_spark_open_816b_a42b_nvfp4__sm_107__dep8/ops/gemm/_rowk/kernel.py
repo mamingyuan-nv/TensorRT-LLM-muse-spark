@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The row-balanced one-wave low-M BF16 GEMM kernel (CuTe DSL, tcgen05) behind ``ops/gemm/rowk_gemm``.
 
-Copied from the campaign's ``dep8_lowm_gemm`` overlay of ``_torch/modules/low_m_gemm.py``
-(the code under its ``MUSESPARK_DEP_LOWM_GEMM`` switch, minus the autotuner runner class),
-statement for statement, so the compiled kernel and its launch are that overlay's: the
+Kept statement for statement as the measured low-M GEMM variant of
+``_torch/modules/low_m_gemm.py`` (minus its autotuner runner class), so the compiled kernel
+and its launch are the measured ones: the
 problem swapped like flashinfer's split-K kernel (kernel-M = weight rows, kernel-N = the
 tokens padded to 8/16/32); a grid of one wave of ``G = ctas / split`` clusters of
 ``split`` CTAs; cluster ``c`` owns weight rows ``[c*N//G, (c+1)*N//G)`` over the whole K

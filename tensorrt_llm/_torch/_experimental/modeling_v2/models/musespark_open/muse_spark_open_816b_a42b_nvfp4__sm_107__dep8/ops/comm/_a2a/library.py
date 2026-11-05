@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import torch
 
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
-#: nvcc flags (the campaign overlays' build, without the static runtime: torch's loader links the
+#: nvcc flags (the measured build's, without the static runtime: torch's loader links the
 #: shared one). The arch flag is added per device (``arch_target``).
 NVCC_FLAGS = ("-O3", "-std=c++17", "-lineinfo")
 

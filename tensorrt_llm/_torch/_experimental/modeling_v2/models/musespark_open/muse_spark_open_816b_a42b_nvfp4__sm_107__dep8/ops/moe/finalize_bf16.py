@@ -241,9 +241,7 @@ class FinalizeBf16(OpWrapper):
     Bitwise the built-in path at every row count: the built-in finalize
     (``post_expert_norm_combine`` with the built-in's kernel choice) followed by the scheduler's
     cast to BF16; the test compares them bit for bit, and the hoisted kernel bit for bit with the
-    sparse one. The kernels are the v1 dep8_moe_tail (``MUSESPARK_DEP_FINALIZE_BF16``,
-    ``_IN_WORKSPACE``) and dep8_moe_small (``MUSESPARK_DEP_FINALIZE_HOIST``) overlays' without the
-    pad-skip variant. The tile and the sparse kernels sum the slots in different orders, so a row
+    sparse one. The tile and the sparse kernels sum the slots in different orders, so a row
     computed in the tile band and in the sparse band can differ at FP32 rounding before the BF16
     store (the built-in's own band variance).
 

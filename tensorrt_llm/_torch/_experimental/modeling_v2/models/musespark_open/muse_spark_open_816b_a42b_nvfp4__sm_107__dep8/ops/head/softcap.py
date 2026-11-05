@@ -83,8 +83,8 @@ class Softcap(OpWrapper):
     output is a fresh contiguous FP32 tensor of the input's shape.
 
     Numerics: bitwise the built-in five-op chain on every BF16 value and every FP32 value
-    (the campaign's v1 overlay checked all 2^16 and all 2^32; the in-tree test checks all
-    BF16 values and a sample of FP32 ones). Requires ``enable_reflect_ftz=False``.
+    (checked over all 2^16 BF16 and all 2^32 FP32 bit patterns when the kernel was measured;
+    the in-tree test checks all BF16 values and a sample of FP32 ones). Requires ``enable_reflect_ftz=False``.
 
     Called by the dep8 target's ``fused_softcap`` (``head.Dep8LogitsProcessor``) on the head's
     logits, and, tabulated on all 65,536 BF16 values, by ``vocab_parallel_head``'s exchange

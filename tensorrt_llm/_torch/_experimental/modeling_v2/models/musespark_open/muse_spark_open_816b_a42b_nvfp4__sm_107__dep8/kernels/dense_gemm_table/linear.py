@@ -15,7 +15,7 @@ whose named low-M tactic the runner does not accept at that shape (``tactic_comp
 cell of the current table), is logged once per site and runs the built-in ``Linear``.
 
 The decision reads the rows of the call and construction facts only, so under breakable
-prefill CUDA graphs it is a constant of each bucket (DESIGN 2.5 a): a 32-row decode step
+prefill CUDA graphs it is a constant of each bucket: a 32-row decode step
 replayed in a prefill bucket of 32 runs the kernel its decode graph runs.
 
 The output is a fresh tensor per call (the built-in dispatcher writes into a per-module

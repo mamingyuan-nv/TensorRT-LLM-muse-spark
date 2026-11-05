@@ -26,7 +26,7 @@ def nvfp4_leaf_class():
 def bf16_expert_layer(layer_idx: int, quant_config: Any) -> bool:
     """Whether decoder layer ``layer_idx``'s experts are unquantized BF16: the built-in MoE
     constructor's own test (``is_module_excluded_from_quantization("model.layers.<i>")``). The
-    checkpoint excludes layers 0 and 61; their MoE keeps the built-in call (DESIGN 2.1)."""
+    checkpoint excludes layers 0 and 61; their MoE keeps the built-in call."""
     if quant_config is None or not getattr(quant_config, "exclude_modules", None):
         return False
     return bool(quant_config.is_module_excluded_from_quantization(f"model.layers.{layer_idx}"))

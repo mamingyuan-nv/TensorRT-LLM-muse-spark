@@ -26,8 +26,8 @@ import torch
 
 from ...dispatch import TAG
 
-#: The smallest round, in tokens per rank, the persistent combine takes (the overlay's measured
-#: default: decode-sized rounds are the v2 protocol's).
+#: The smallest round, in tokens per rank, the persistent combine takes (decode-sized rounds of
+#: up to 128 tokens are the v2 protocol's).
 MIN_TOKENS = 129
 
 #: The key of the stock protocol's word offsets in the shared workspace state.

@@ -13,8 +13,8 @@ this path), for:
   op, which serves both phases in one call), beam 1, not cross attention, no helix, no
   sparse attention, no encoder override, pages of 32 tokens;
 * the operand: the fused BF16 QKV projection of every head, a BF16 output;
-* the cost model (``prefers_generation_kernel``): the dep8_ctx_fmha overlay's
-  ``overlayCtxGenPreferred``, on the same host maxima its C++ dispatcher reads -- the
+* the cost model (``prefers_generation_kernel``): a tile-count model of the two kernels, on
+  the host maxima the engine's C++ FMHA dispatcher reads -- the
   longest new chunk and the longest KV length of the call;
 * not inside a CUDA-graph capture (never true in serving: attention is eager there).
 
@@ -46,10 +46,10 @@ from tensorrt_llm.logger import logger
 
 from ...dispatch import TAG
 
-#: Minimum predicted relative gain of the generation kernel (the overlay's default
-#: ``TRTLLM_FMHA_CTX_GEN_KERNEL_MIN_GAIN``).
+#: Minimum predicted relative gain of the generation kernel (a constant of this target; no
+#: environment variable sets it).
 MIN_GAIN = 0.015
-#: Shortest chunk the generation route takes (the overlay's ``qSeqLen >= 16``).
+#: Shortest chunk the generation route takes (one generation-kernel tile: 16 query tokens).
 MIN_Q = 16
 #: The KV page width, head width and query heads per KV head the generation cubins are
 #: certified at for this route (``ops/attention/context_gen_fmha``).
@@ -62,7 +62,7 @@ def prefers_generation_kernel(q_len: int, kv_len: int, min_gain: float = MIN_GAI
     """Whether the generation kernel is predicted to beat the context kernel on a call whose
     longest chunk is ``q_len`` new tokens and longest KV is ``kv_len`` (prefix = kv - q).
 
-    The dep8_ctx_fmha overlay's ``overlayCtxGenPreferred``, in the same double arithmetic.
+    The model, in double arithmetic.
     Per query head and request: the context kernel runs ``ceil(q / 256)`` tiles of 256 rows,
     tile ``t`` over ``prefix + min(q, 256 (t + 1))`` keys; the generation kernel ``q`` rows
     over ``prefix + (q + 1) / 2`` keys on average at ``1.045 + 0.25 q / prefix`` times the

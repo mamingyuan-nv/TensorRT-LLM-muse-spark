@@ -80,7 +80,7 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   regroup; accuracy-gated).
 * ``dense_gemm_table`` (``kernels/dense_gemm_table``), every layer's four dense projections
   at 1..32 rows on the kernel the table names for (site, rows), the same on every rank,
-  bitwise the round-5 v1 stack's picks.
+  each cell bitwise the built-in runner and tactic it names.
 * ``fused_softcap`` (``head``), the logits epilogue as one kernel, bitwise the built-in.
 * ``vocab_parallel_head`` (``weights``, ``kernels/vocab_parallel_head``), the LM head's
   vocabulary split over the eight ranks (gather, one GEMM over the 8 ranks' rows, push

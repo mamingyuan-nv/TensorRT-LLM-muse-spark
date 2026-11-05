@@ -28,7 +28,7 @@ scale: an exact copy), and ``global_decode_dielocal`` runs the kernel on the poo
 ``Engagement`` counts on the host, per rank, every forward (CUDA-graph replays included, the KV
 estimation's excluded) and which of the in-band pure decode forwards the die-local path took; it logs
 one INFO line ``global_decode_dielocal engagement on this rank`` every ``ENGAGEMENT_EVERY`` forwards
-and a final one at shutdown (S6a review finding 6 b: the acc arm reports the engaged fraction).
+and a final one at shutdown (a served accuracy run reports the engaged fraction from it).
 """
 
 from __future__ import annotations
@@ -61,11 +61,11 @@ from ...ops.attention.global_decode_dielocal import (
 #: Decode batch sizes the die-local kernel serves; the split-KV path serves the others. Its work
 #: units are (request, 128-block chunk, head class, die role): 144 per request at 141,632 tokens
 #: over 424 pipes (212 SMs x 2), so the grid's tail is at most one unit in 5.4 per pipe from 16
-#: requests on [est]. The lab sweep (S6a L8) measured the tree path faster than split-KV at every
-#: compared size from 8 to 32; the band was kept as committed. The edge at 16 is a numerics boundary
-#: (DESIGN 2.5 (e)): a step of 15 requests runs split-KV (e4m3 Q, fp8 P), one of 16 the die-local
-#: kernel (exact Q, f16 P), 6.3-8.0 % rel-L2 apart on the same inputs (S6a L9, review R5); inside the
-#: band a request's row does not depend on the batch (review R10).
+#: requests on [est]. A batch sweep measured this path faster than split-KV at every compared size
+#: from 8 to 32; the band was kept as committed. The edge at 16 is a numerics boundary: a step of
+#: 15 requests runs split-KV (e4m3 Q, fp8 P), one of 16 the die-local kernel (exact Q, f16 P),
+#: 6.3-8.0 % rel-L2 apart on the same inputs; inside the band a request's row does not depend on
+#: the batch (rows of 16- and 23-request calls equal the same requests' rows in a 32-request call).
 ENGAGED_BATCHES = frozenset(range(16, MAX_BATCH + 1))
 
 #: The verdict's reason for the KV estimation's manager (not a decline: the line is INFO).

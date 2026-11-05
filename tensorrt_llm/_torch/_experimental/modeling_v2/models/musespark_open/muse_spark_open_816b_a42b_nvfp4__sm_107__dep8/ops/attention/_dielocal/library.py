@@ -4,7 +4,7 @@
 
 ``dep8_dielocal.cu`` (the translation unit) + ``dielocal.cuh`` (the kernels) beside this file are
 built with ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's extension
-build root (``TORCH_EXTENSIONS_DIR``) with the flags of the attention study that measured the kernels
+build root (``TORCH_EXTENSIONS_DIR``) with the flags the kernels were measured with
 (``NVCC_FLAGS``: the kernel's register allocation, and so its speed, depends on them). The library
 name carries a digest of the sources and the flags, so a changed source never loads a stale build.
 The C ABI is bound with ``ctypes`` and checked against the library's own report (ABI version, the
@@ -26,8 +26,8 @@ import torch
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
 #: The translation unit first, then every file it includes.
 SOURCES: Tuple[str, ...] = ("dep8_dielocal.cu", "dielocal.cuh")
-#: nvcc flags of the attention study's builds (its ``dl_common.build`` and ``ac_bench.build_ext``); the
-#: arch flag is added per device (``arch_target``).
+#: nvcc flags of the measured builds of these kernels; the arch flag is added per device
+#: (``arch_target``).
 NVCC_FLAGS: Tuple[str, ...] = ("-O3", "-std=c++20", "-lineinfo", "-Xptxas=-v")
 #: Host compiler flags of the same builds.
 CFLAGS: Tuple[str, ...] = ("-O2", "-std=c++20")
@@ -171,7 +171,7 @@ _TEST: Optional[SimpleNamespace] = None
 
 
 def test_library() -> SimpleNamespace:
-    """The test build (``build(test=True)``), once per process; for tests and lab jobs only."""
+    """The test build (``build(test=True)``), once per process; for tests only."""
     global _TEST
     with _LOCK:
         if _TEST is None:

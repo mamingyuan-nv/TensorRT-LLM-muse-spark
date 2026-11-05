@@ -245,12 +245,12 @@ def load(
 
 
 # --------------------------------------------------------------------------------------------
-# static_expert_placement: the text loader with the experts relabelled (DESIGN 2.2 step 6)
+# static_expert_placement: the text loader with the experts relabelled
 # --------------------------------------------------------------------------------------------
 
 #: The shipped placement: EP rank r holds the experts the file assigns to it, per layer, fitted on
-#: traffic other than this campaign's benchmark (the v1 dep8_eplb "pooled, no generation
-#: benchmark" fit; format ``dep8_eplb/v1``).
+#: pooled traffic that excludes the benchmark's generation phase (file format id
+#: ``dep8_eplb/v1``).
 PLACEMENT_FILE = Path(__file__).resolve().parent / "placement" / "ep8_pooled_nogen.json"
 
 

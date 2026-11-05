@@ -111,10 +111,9 @@ class RouterBf16x3(OpWrapper):
     )
 
     note = """
-    The kernels are the v1 dep8_router overlay's (``MUSESPARK_DEP_ROUTER=bf16x3``), copied
-    unchanged; the target's MoE chain calls this op where that overlay did, at 3..32 rows.
-    Not bitwise the built-in TF32x3 / projection routers it replaces (another split of the
-    weight and another summation order); accuracy-gated with the v1 overlay. Batch variance:
+    The target's MoE chain calls this op at 3..32 rows. Not bitwise the built-in TF32x3 /
+    projection routers it replaces (another split of the weight and another summation order);
+    accuracy-gated (GSM8K at the served gate). Batch variance:
     one row's logits do not depend on the other rows of the step (each CTA's MMA treats the
     rows independently and the reduce sums per element), so a row is bitwise the same at every
     row count of the band; across bands (the built-in kernels below 3 and from 33 rows, the

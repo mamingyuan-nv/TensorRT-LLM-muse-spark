@@ -4,9 +4,9 @@
 
 Key: (site, M bucket), the bucket being the built-in low-M dispatcher's own
 (``low_m_gemm._map_m_to_tuning_bucket``: 1..8 exact, 9..16 -> 16, 17..32 -> 32). Value:
-(runner family, tactic). The values are the picks the campaign's round-5 v1 stack served
-with: the tuned autotuner cache of that round, whose low-M entries are rank 0's on every
-rank, read in that stack's race order (cuBLAS, the row-balanced kernel, split-K, direct;
+(runner family, tactic). The values are the picks of a tuned autotuner cache for these
+shapes, whose low-M entries are rank 0's on every rank, read in the low-M dispatcher's race
+order (cuBLAS, the row-balanced kernel, split-K, direct;
 the autotuner takes the first runner with an entry). For qkv+gate at buckets 8, 16 and 32
 that is the row-balanced kernel (``ops/gemm/rowk_gemm``); every other cell is a built-in
 runner (``ops/gemm/low_m_named``). Families: ``cublas``, ``splitk``, ``direct``, ``rowk``.

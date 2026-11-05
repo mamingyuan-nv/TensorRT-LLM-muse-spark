@@ -25,7 +25,7 @@ import torch
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
 SOURCES = ("lm_head_vp.cu",)
 LIBRARY_NAME = "musespark_open_dep8_lm_head_vp"
-#: nvcc flags (the campaign overlay's build, without the static runtime: torch's loader links
+#: nvcc flags (the measured build's, without the static runtime: torch's loader links
 #: the shared one). The arch flag is added per device (``arch_target``).
 NVCC_FLAGS = ("-O3", "-std=c++17", "-lineinfo")
 ABI = 2

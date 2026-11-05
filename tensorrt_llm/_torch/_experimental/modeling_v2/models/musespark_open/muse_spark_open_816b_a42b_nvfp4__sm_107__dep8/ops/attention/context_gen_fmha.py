@@ -97,10 +97,9 @@ class ContextGenFmha(OpWrapper):
 
     note = """
     Not bitwise to the trtllm-gen context kernel it replaces: another tiling of the softmax
-    (rel-L2 0.2-0.7 % between the two on the dep8_ctx_fmha overlay's 33 cases, where the
-    context kernel is 0.4-0.8 % from an fp64 reference of the e4m3 queries and the
-    generation kernel lower on every case the cost model routes, as the overlay measured
-    it). The test gates the op against the reference of its own inputs within a band, and
+    (rel-L2 0.2-0.7 % between the two on 33 measured cases, where the context kernel is
+    0.4-0.8 % from an fp64 reference of the e4m3 queries and the generation kernel lower on
+    every case the cost model routes). The test gates the op against the reference of its own inputs within a band, and
     the mask exactly: a key past a row's causal limit, and a stale page tail past a
     request's KV length, change no output bit. Deterministic.
 
