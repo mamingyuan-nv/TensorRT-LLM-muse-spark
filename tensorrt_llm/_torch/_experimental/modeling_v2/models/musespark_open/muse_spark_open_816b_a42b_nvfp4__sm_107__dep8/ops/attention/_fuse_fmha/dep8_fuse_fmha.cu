@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // dep8_fuse_fmha.cu -- the C ABI of the context_fuse_fmha fast path. JIT-built for sm_107a by library.py next to this
-// file (torch.utils.cpp_extension.load, is_python_module=False), once per MMA K (the build adds -DK64ID=0x20000000u
-// for the K = 64 FP8 MMA), and bound with ctypes. Every entry returns 0 or a nonzero code; dep8_fuse_last_error()
+// file (torch.utils.cpp_extension.load, is_python_module=False), once per MMA K (the K = 64 build adds -DK64ID=0x20000000u
+// for the K = 64 FP8 MMA and the register split -DREGBAL=1 -DREGHI=224 -DREGLO=56), and bound with ctypes. Every entry returns 0 or a nonzero code; dep8_fuse_last_error()
 // names the failure (thread-local).
 //
 //   dep8_fuse_abi()                        ABI version (kAbi)
@@ -17,7 +17,7 @@
 // and passed by value.
 
 // The served configuration of the kernel's knobs (fuse_fmha.cuh). These are the settings every timing and accuracy
-// number of the kernel was measured with; K64ID comes from the build. KORD 2 ("sink tile last": key tiles 1 .. last,
+// number of the kernel was measured with; K64ID and the K = 64 build's REGBAL / REGHI / REGLO come from the build (library.py). KORD 2 ("sink tile last": key tiles 1 .. last,
 // then tile 0) replaced the research builds' REV 1 (last-to-first): under REV 1 a key dominating late in the visible
 // range set the running max first and the P of every older key was rounded to e4m3 against it (S6d review, set s4).
 #define SUSP 1

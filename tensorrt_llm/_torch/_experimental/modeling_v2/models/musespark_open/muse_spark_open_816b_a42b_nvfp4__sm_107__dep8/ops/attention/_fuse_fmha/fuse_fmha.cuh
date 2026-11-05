@@ -22,7 +22,11 @@
 //                 in tile 0 (BOS) is processed last, as in order 1.
 //   F16C=1  : per-tile row-sum partials combined in f16, then f32.
 //   LAZYF=1 : rescale factor 2^((m_old - m_new) c) computed only when the warp's running max moved.
-// The others (DESC, PFAST, KVSPLIT, NSTGV, PEEL, TPGV, SUSP*) change scheduling only.
+// The others (DESC, PFAST, KVSPLIT, NSTGV, PEEL, TPGV, SUSP*, REGBAL) change scheduling or register allocation only:
+//   REGBAL=1: setmaxnreg inside the role regions: warpgroup 2 (PV, QK, producer: warps 8-11) gives registers back
+//             down to REGLO, the two softmax warpgroups take them up to REGHI (at launch 168 x 384 = 64,512 =
+//             REGLO x 128 + 2 x REGHI x 128 for REGHI 224 / REGLO 56). Same instructions and math: bitwise equal to
+//             REGBAL 0 (p5/B3_fmha_ring: the softmax warps' latency hiding is register-limited; +5.3 % rate).
 //
 // Main loop: 12 warps: 0-7 softmax (2 warpgroups x 128 query rows), 8/9 = PV warp of warpgroup 0/1, 10 = one QK warp
 // shared by both warpgroups, 11 = TMA producer. One P buffer per warpgroup in TMEM (separate from S, so S is released
@@ -116,6 +120,15 @@ static_assert(KORD >= 0 && KORD <= 2, "KORD is 0, 1 or 2");
 #endif
 #ifndef ONLYV0
 #define ONLYV0 1     // 1 = only variant 0 is compiled (faster builds); other variants return -20
+#endif
+#ifndef REGBAL
+#define REGBAL 0     // 1 = setmaxnreg: warps 8-11 down to REGLO, softmax warps up to REGHI (p5/B3_fmha_ring)
+#endif
+#ifndef REGLO
+#define REGLO 56
+#endif
+#ifndef REGHI
+#define REGHI 224
 #endif
 #ifndef K64ID
 #define K64ID 0u     // != 0: the sm_107a FP8 MMA with K = 64 per instruction, selected by OR-ing this bit into the
@@ -343,6 +356,10 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
   const int G = gridDim.x;
 
   constexpr uint32_t DHI_K = dhi(512u, SW64);
+  static_assert(!REGBAL || (REGLO % 8 == 0 && REGHI % 8 == 0 && REGLO * 128 + 2 * REGHI * 128 <= 65536), "REGBAL budget");
+  if (warp >= 8) {   // warpgroup 2 (PV, QK, producer). REGBAL: setmaxnreg inside the role region (placed before the
+                     // role dispatch, ptxas applies REGLO to every role: p5/B3 REGBAL v1, 832 B of spill)
+  if (REGBAL) asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" :: "n"(REGLO));
   if (warp == 10) {
     // ------------------------------------------------ QK warp (shared by both warpgroups), runs one tile ahead
     const uint32_t qlo0 = dlo(sb + C::QOFF, 16u), klo0 = dlo(sb + C::SOFF, 16u);
@@ -538,7 +555,9 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
       }
     }
     __syncwarp();
+  }
   } else {
+    if (REGBAL) asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" :: "n"(REGHI));
     // ------------------------------------------------ softmax warps (warp w: warpgroup w / 4, TMEM lanes 32 * (w % 4) ...)
     const int g = warp >> 2, r = 32 * (warp & 3) + lane;
     const uint32_t lane_off = (uint32_t)(32 * (warp & 3)) << 16;

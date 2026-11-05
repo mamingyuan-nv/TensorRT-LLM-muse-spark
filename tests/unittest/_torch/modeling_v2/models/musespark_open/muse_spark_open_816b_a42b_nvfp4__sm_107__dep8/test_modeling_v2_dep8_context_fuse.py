@@ -569,6 +569,12 @@ def test_the_installer_reclasses_the_global_routes_and_loads_the_measured_build(
     assert lib.kernel_info()[5] == fuse_route.SERVED_MMA_K and other.kernel_info()[5] == 96 - fuse_route.SERVED_MMA_K
 
 
+def test_only_the_k64_build_carries_the_register_split():
+    assert fuse_library._flags(64)[-4:] == (fuse_library.K64_DEFINE, "-DREGBAL=1", "-DREGHI=224", "-DREGLO=56")
+    assert not any(f.split("=")[0] in ("-DK64ID", "-DREGBAL", "-DREGHI", "-DREGLO") for f in fuse_library._flags(32))
+    assert set(fuse_library.KERNEL_REGISTERS) == set(fuse_library.KERNEL_LOCAL_BYTES) == set(fuse_library.MMA_KS)
+
+
 def test_the_installer_needs_the_context_route_first():
     bare, _ = built_in_attention(rope=False)
     with pytest.raises(ValueError, match="without the context route"):

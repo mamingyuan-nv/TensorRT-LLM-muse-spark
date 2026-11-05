@@ -255,8 +255,8 @@ def install_context_fuse_fmha(
     model predicts a gain (``kernels/context_fuse_fmha``).
 
     Builds and loads the kernel's JIT library (the served MMA K, ``route.SERVED_MMA_K``), checks that
-    the loaded kernel is the measured build (161 registers, no local memory, the served dynamic shared
-    memory), and runs the fold and the kernel once on a tiny synthetic layer (``kernel.warm_up``) before
+    the loaded kernel is the measured build (``library.check_kernel``: that MMA K's registers and local
+    memory, the served dynamic shared memory), and runs the fold and the kernel once on a tiny synthetic layer (``kernel.warm_up``) before
     any layer changes; the refusal is agreed over the TP group. Returns the library's description.
 
     Raises:

@@ -5,13 +5,13 @@
 ``dep8_fuse_fmha.cu`` (the translation unit: the served knob settings and the C ABI) + ``fuse_fmha.cuh``
 (the kernel) beside this file are built with ``torch.utils.cpp_extension.load(..., is_python_module=False)``
 under torch's extension build root (``TORCH_EXTENSIONS_DIR``), once per MMA K: ``mma_k=64`` adds
-``-DK64ID=0x20000000u`` (the sm_107a FP8 MMA with K = 64 per instruction, instruction-descriptor bit 29),
-``mma_k=32`` builds the K = 32 instructions every earlier owned FMHA used. The nvcc flags are those of the
+``-DK64ID=0x20000000u`` (the sm_107a FP8 MMA with K = 64 per instruction, instruction-descriptor bit 29)
+and the register split of ``K64_DEFINES``, ``mma_k=32`` builds the K = 32 instructions every earlier owned FMHA used. The nvcc flags are those of the
 lab builds that measured the kernel (``NVCC_FLAGS``; its register allocation, and so its speed, depends on
 them). The library name carries a digest of the sources, the flags and the MMA K, so a changed source never
 loads a stale build. The C ABI is bound with ``ctypes`` and checked against the library's own report (ABI
 version); the kernel's compiled resources are read back and must be the measured build's
-(``check_kernel``: 161 registers, no local memory, both MMA K).
+(``check_kernel``: ``KERNEL_REGISTERS`` / ``KERNEL_LOCAL_BYTES`` per MMA K).
 """
 
 from __future__ import annotations
@@ -34,13 +34,19 @@ NVCC_FLAGS: Tuple[str, ...] = ("-O3", "-std=c++17", "-lineinfo", "-Xptxas=-v")
 CFLAGS: Tuple[str, ...] = ("-O2", "-std=c++17")
 #: The instruction-descriptor bit of the K = 64 FP8 MMA.
 K64_DEFINE = "-DK64ID=0x20000000u"
+#: The K = 64 build's flags: the MMA and the register split of p5/B3_fmha_ring (``setmaxnreg``: the two softmax
+#: warpgroups get 224 registers, warpgroup 2 = PV / QK / producer keeps 56; bitwise equal to the build without it,
+#: isolated rate +5.3 %, in the lab prefill step -7.4 ms). The K = 32 build has neither.
+K64_DEFINES: Tuple[str, ...] = (K64_DEFINE, "-DREGBAL=1", "-DREGHI=224", "-DREGLO=56")
 #: ABI version the bindings below are written for (``kAbi`` in the translation unit).
 ABI = 1
 LIBRARY_NAME = "musespark_open_dep8_fuse_fmha"
-#: The measured kernel's compiled resources, both MMA K: 161 registers (the 384-thread, one-CTA-per-SM
-#: bound leaves 170; 159 before the key-tile order KORD 2), no local memory.
-KERNEL_REGISTERS = 161
-KERNEL_LOCAL_BYTES = 0
+#: The measured kernel's compiled resources per MMA K. K = 32: 161 registers (the 384-thread, one-CTA-per-SM
+#: bound leaves 170; 159 before the key-tile order KORD 2), no local memory. K = 64 (REGBAL): 168 registers at
+#: launch (setmaxnreg needs 168 x 384 = 56 x 128 + 2 x 224 x 128) and the local bytes of warpgroup 2's spill
+#: at 56 registers (the S6d REGBAL lab task's reading of this build, V/jobs/s6drb).
+KERNEL_REGISTERS: Dict[int, int] = {32: 161, 64: 168}
+KERNEL_LOCAL_BYTES: Dict[int, int] = {32: 0, 64: 40}
 #: Dynamic shared memory of the served configuration: 4 Q tiles of 8 KiB, 6 K/V stages of 16 KiB, 1 KiB align.
 KERNEL_DYNAMIC_SMEM = 132096
 MMA_KS = (32, 64)
@@ -61,7 +67,7 @@ def arch_target() -> str:
 def _flags(mma_k: int) -> Tuple[str, ...]:
     if mma_k not in MMA_KS:
         raise ValueError(f"the owned context FMHA is built with MMA K 32 or 64, not {mma_k}")
-    return NVCC_FLAGS + ((K64_DEFINE,) if mma_k == 64 else ())
+    return NVCC_FLAGS + (K64_DEFINES if mma_k == 64 else ())
 
 
 def source_digest(mma_k: int) -> str:
@@ -140,10 +146,11 @@ def check_kernel(lib: SimpleNamespace) -> Optional[str]:
     """Why the loaded kernel is not the measured build (registers, local memory, dynamic shared
     memory), or None."""
     regs, local, _, dyn, *_ = lib.kernel_info()
-    if regs != KERNEL_REGISTERS or local != KERNEL_LOCAL_BYTES or dyn != KERNEL_DYNAMIC_SMEM:
+    want_regs, want_local = KERNEL_REGISTERS[lib.mma_k], KERNEL_LOCAL_BYTES[lib.mma_k]
+    if regs != want_regs or local != want_local or dyn != KERNEL_DYNAMIC_SMEM:
         return (
             f"the owned context FMHA (MMA K {lib.mma_k}) compiled to {regs} registers, {local} B of local "
-            f"memory and {dyn} B of dynamic shared memory, the measured build to {KERNEL_REGISTERS}, "
-            f"{KERNEL_LOCAL_BYTES} and {KERNEL_DYNAMIC_SMEM}"
+            f"memory and {dyn} B of dynamic shared memory, the measured build to {want_regs}, "
+            f"{want_local} and {KERNEL_DYNAMIC_SMEM}"
         )
     return None
