@@ -7039,10 +7039,15 @@ Harness notes (recorded with evidence; no criterion changed):
 - **Tree:** the `tree_check.sh v2s8-cand <cache/<arm>/v2tree>` export (package + 3 engine files) `:ro`; the two E1/E2
   libraries over the image's (`V/engine/e1e2_v1`, `libtensorrt_llm.so` sha256 `f53a47f5...`, `libth_common.so`
   `8f99381e...`) `:ro`; nothing of v1.
-- **Env** = `v2s6m`'s table (S6m NOTES), unchanged:
-  - it includes `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE=1` (S7c requires it),
-    `TORCH_EXTENSIONS_DIR=<arm cache>/torch_ext` (must exist before submit) and
-    `FLASHINFER_WORKSPACE_BASE=<arm cache>/flashinfer` seeded with `V/out/s4/fi_seed/cubins`;
+- **Env** = the served `v2s6m` arms' table (`gates_s6m/CRITERIA.md`), unchanged:
+  - it includes `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE=1` (S7c requires it) and
+    `TORCH_EXTENSIONS_DIR=<arm cache>/torch_ext` (must exist before submit);
+  - `FLASHINFER_WORKSPACE_BASE` is **not set**, as in the v2s6m gates (`gates_s6m/CRITERIA.md` deviation D3): with it set,
+    the image's MPI session (`tensorrt_llm/llmapi/mpi_session.py` 560-572) gives all 8 ranks one shared flashinfer
+    workspace and the golden JIT seed is bypassed (about 11 min of nvcc per arm). S4's generation cubins
+    (`V/out/s4/fi_seed/cubins`) are copied into each rank's own workspace before every arm instead
+    (`gates_s6m/tools/seed_fi_cubins.sh`). The partner `dep8v2s6m_*` arms and the `dep8v2s8_*` arms use the same rule.
+    *(Corrected after the S8 review, R8 item 4: the first version of this spec copied the variable from S6m's NOTES.)*
   - unset or refused: `TLLM_USE_FINE_GRAINED_SYNC` (S7c), `TRTLLM_FMHA_CTX_GEN_KERNEL`, every `MUSESPARK_DEP_*`,
     `TRTLLM_KVCM2_KV_GROUP`;
   - no new variable.
