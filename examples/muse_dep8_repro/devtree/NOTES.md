@@ -1677,3 +1677,133 @@ table reads (fuse_fmha.cuh:305-306, 443, 490, 499-505; attention.py:375).
    `out/s6d/step_*`; nothing to re-derive.
 
 Nothing in the tree's code, the tags, the builder's outputs or the pool tools was changed; pool `rvS6d` stopped (STOP).
+
+
+## S6d fix: FUSE key-tile order (review must_fix 1) and the in-step A/B (must_fix 2) -- 2026-11-05
+
+Criteria `V/jobs/s6dfix/CRITERIA_s6dfix.md` (sha256 `8944ec36...`, written 02:52:18, before any GPU result of a changed
+kernel; read-only). Commits on `s6d`: `f577e0d` (the order change, docstrings, dominant-key test v1), `3a1fa7c` (the
+build's register pin 159 -> 161, dominant-key test v2). Exports `V/out/s6dfix/export_{f577e0d06fcf,3a1fa7c05336}`
+(`tools/tree_check.sh` rc 0), snapshots `V/out/suites/snap_*`. Work files `V/jobs/s6dfix/`, outputs `V/out/s6dfix/`.
+**No `v2s6d-cand2` tag** (reason under "Verdict"). `v2s6d-cand` is not moved.
+
+### Cause and the change (first principles)
+
+FUSE rounds P = e4m3(2^(x - m + 8)) against the running max m of the key tiles processed so far. A key processed after a
+key that dominates the row gets a P near or below e4m3's subnormal range (2^-9 steps, zero under 2^-10); keys processed
+before it are rounded against a smaller max with 3 mantissa bits and O is rescaled exactly in f32 when the max moves. So
+the error depends on which keys come after the dominant one. The research builds ran a unit's tiles last-to-first
+(`REV 1`, chosen by p2/fmha_rescue for the BOS-sink V-mean case of prefill3/owned_fmha r08); production runs them
+first-to-last; with the dominant key in the chunk every older key came after it under `REV 1`.
+
+`KORD 2` ("sink tile last"): tiles 1, 2, ..., the diagonal tile, then tile 0. Every key outside tile 0 is processed in
+production's order; tile 0, where a BOS sink lives, last as under `REV 1`. No instruction is added per tile; tile 0 runs
+the causal fix-up form (exact on an unmasked tile). `fuse_fmha.cuh`: knob `KORD` through one `key_tile(j, ntile)` (the
+producer's block-table entries and first key, the softmax tile); PEEL loops per order; `REV` kept as the legacy spelling
+of `KORD 1`; the aliasing variants refuse `KORD != 0`. `dep8_fuse_fmha.cu` pins `KORD 2` (both MMA K builds). The build
+compiles to **161 registers** (both MMA K; 0 local, 132,096 B dynamic smem); `library.KERNEL_REGISTERS` and the
+installer docstring say 161 (3a1fa7c). f577e0d's commit message claims "159 registers ... (unchanged)": that was never
+measured for KORD 2 and is wrong; with the old pin the installer refused the build (gate task 1 below). Rejected without
+a build (CRITERIA): a look-ahead row max (rounds every key against the dominant one), `POFF` 8.8 (prefill3 r08p: the
+dominant P stops being exactly 256), a per-tile P reference or MX block scales (an O rescale per tile, or a new kernel).
+
+### Dev screening (`dev_5_20261105-025527_s6dfix_dev1.968417`, hecate0143 A-RC; no gate)
+
+R0: the new source built with `KORD 1` equals the v2s6d-cand build bitwise (a1, s4; MMA K 64 and 32). Own-query f64 /
+prod (KORD 2 / KORD 0, MMA K 64; v2s6d-cand in brackets): s4 1.031 / 1.031 [1.352]; s3 1.002 / 0.999 [1.037]; s1 0.695 /
+0.992 [0.698]; s2 0.332 / **1.505** [0.332]; a1 0.996 / 0.996 [0.998]; supplementary positions 0 / p/4 / p/2 / 3p/4 /
+p-1 / p / p+1350: 0.736 / 0.970 / 0.971 / 1.016 / 1.023 / 1.028 / 1.009 [0.737 / 0.810 / 0.934 / 1.152 / 1.306 / 1.338 /
+1.163]; workload 0.991 [1.327]; late dominant key with V mean 0.5 (report-only) 1.044 [**3.808**]; sink at 0 with V mean
+0.5: 0.442 / 1.734 [0.440]. KORD 0 (production's order) loses the sink cases, so KORD 2 was committed (selection rule).
+
+### Gated runs on 3a1fa7c
+
+Gate task `4_20261105-031058_s6dfix_gate_3a1fa7c05336.968417` (hecate0143, 4 x A-RC `699-2G558-0200-RC5`): the
+reviewer's whole task (rv6d.py / rv6d_verdict.py / rv6d_supp.py byte-identical, sha256 recorded) on the new export, then
+the speed A/B; `VERDICT.json` (reviewer's script) and `FIX_VERDICT.json`.
+
+| gate | result |
+|---|---|
+| R0 refactor identity | pass (dev task above) |
+| A1 s4 | pass: own 1.0310 (true 0.976) |
+| A2 supplementary (15 runs) | pass: max own 1.043 (seed 61032); seeds 1.031 / 1.028 / 1.043 / 1.008, mass 0.1 / 0.9 0.984 / 1.016, positions as in the dev table, recency 0.989, workload 0.991 |
+| A3 reviewer A-nan, A-mat (14 gated sets incl. r1) | pass: no set above 1.05; geomean own 0.891, true 0.947 (v2s6d-cand: 0.911 / 0.948) |
+| A4 true reference vs v2s6d-cand | pass: per set new / old <= 1.0015, geomean 0.9993 |
+| E K64 vs K32 | pass: rel-L2 3e-6 .. 2.6e-4, own / true ratio within 4.6e-5; both libraries 161 registers, 0 local, 132,096 B |
+| C speed, 5x1600@139008, 4 GPUs busy, 12 rounds | pass: K64 new / old 1.0016 / 1.0018 / 1.0018 / 1.0018 (K32 1.0074-1.0076); in-kernel clock equal |
+| reviewer D1, D2, D3, N, C1-C3 | pass (D1: every FUSE-chosen shape faster than S4's choice; missed gains as before) |
+| F focused tests (7 files, 351 tests) | pass (0 failed) -- with the in-tree dominant-key test, which does NOT discriminate (below) |
+| L S6d lab task re-run | `V/out/s6dlab/4_20261105-031059_s6dfix_lab_3a1fa7c05336.968364` (hecate0058/0070 A-TS6): parity pass (port == research copies + the identical patch `V/jobs/s6dfix/kord_patch.py`, `-DKORD=2`, bitwise, 11/11), cost model pass, suites pass, smoke 21/21; accuracy fails only the row v2s6d-cand's lab already failed: smoke 5x64@139008 own 1.0009 x prod (was 1.0057) |
+
+The first gate task (on f577e0d, `..._gate_f577e0d06fcf.968526`) failed E / D2 / D3 / C2 / C3 / F through the register
+pin (check_kernel 161 vs 159: the installer refused); its accuracy and speed rows equal the above (same kernel bytes).
+
+### The dominant-key regression test (F): three versions, and why there is no tag
+
+The F gate asked for a new module test whose FUSE call has a dominant key at the first new token (own-query error <=
+1.05 x the built-in's), expected to fail on v2s6d-cand.
+* v1 (f577e0d: the Step's variance-4 queries, keys, values; 1x800@20000, 2x1024@16384): on v2s6d-cand 0.973 / 0.974 x --
+  does not discriminate (the other keys' mass sits ~9.5 log2 units under the dominant key: e4m3 normal range).
+* v2 (3a1fa7c, in the tree: unit-variance queries, variance-4 chunk keys / values; 1x2000@60000, 2x1400@70000): KORD 2
+  0.978 / 0.979, v2s6d-cand 0.875 / 0.838 -- passes on both, does not discriminate either.
+* v3 (dev only, `V/out/s6dfix/devtests_v3`, sha256 `770567c0...`: the chunk's queries, keys and values all at the
+  cache's unit variance = the review's s4 regime): KORD 2 **1.053** / 1.048, v2s6d-cand 1.057 / 1.062 (testdev
+  `3_20261105-031943`). Post-hoc characterisation (`CRITERIA_s6dfix_v3char.md`, written before its run; v3char
+  `3_20261105-032734`): 12 realisations per package -- KORD 2 median 1.048, range 1.046-1.053, **5 of 12 above 1.05**;
+  v2s6d-cand median 1.060, range 1.057-1.064, 12 of 12 above 1.05.
+
+v3 is the faithful form of the test the F gate describes; with it F fails (one of its two cases, 1.053). Taking the
+weaker v2 as F's test after seeing v3 would choose the test by its result, so by CRITERIA_s6dfix.md's stop rule nothing
+is tagged. In-tree, the v2 test stays (it passes, but checks nothing about the order); v3 is not committed (it would
+fail at the branch head).
+
+### Where the residual comes from (post hoc, report-only)
+
+`CRITERIA_s6dfix_rz.md` (written before its run), `rz_3_20261105-032830_s6dfix_rz`: the 3a1fa7c sources with FUSE 0
+(`k2rn`: the exponent argument by FFMA2 and cvt.rn, i.e. rounded to nearest; same order, same e4m3 P / row sum /
+rescale) vs KORD 2 (`k2`, RZ FHADD2): s4 1.011 vs 1.031; seed 61031 1.007 vs 1.028; pos p-1 1.004 vs 1.023; workload
+0.978 vs 0.991; late key with V mean 0.5 1.031 vs 1.044; s1 0.684 vs 0.695; s3 1.000 vs 1.002; s2, a1, a5 unchanged. So
+about two thirds of KORD 2's remaining late-key excess is the round-toward-zero exponent argument (every non-max P
+inflated by 2^(ulp/2), +0.07 % to +0.27 %, while the dominant key's P = 256 is exact: the diffuse keys gain weight
+against it); the fused f16 down-convert exists only as `.rz.ftz` on sm_107a (`fp/rubin_probe` README), so this is the
+price of FUSE's FHADD2 inner step. Its price the other way (`CRITERIA_s6dfix_rz2.md`, written before its run;
+`rz2_3_20261105-033330_s6dfix_rz2.968517`, hecate0148, 4 GPUs busy): k2rn's FUSE kernel at 5x1600@139008 is 12.456 vs
+11.316 ms (**+10.1 %**, MMA K 64; K 32 +15.3 %), and on the v3 regime it gives 1.022-1.027 (median 1.023, 0 of 12 above
+1.05).
+
+### In-step A/B (must_fix 2): ran; DECISION K64 on both pairs
+
+`V/out/s6d/step_5_20261105-001459_s6d_step_a.968364` (hecate0058/0070, A-TS6 pair): Delta_cute(p20) +5.365 ms,
+Delta_stock(s20) +3.295 ms; `..._step_b.968558` (hecate0265 B `0201` + hecate0266 A-RC `0200`, a mixed pair): +5.417 /
++1.686 ms. Both `DECISION K64` (rule: K64 iff both primaries >= -0.3 ms on every pair). Validity re-derived: all 8 ranks
+finished every run (PFS-LAB-DONE), setup 0 NaN and deterministic on 8 / 8 ranks, k64 vs fuse rel-L2 3.3e-4 <= 1e-3;
+host-bound blocks (reported, not dropped): one per task (a: s20 r4 fuse, one 687.8 ms step; b: s20 r4 k64). K64 draws
+21-98 W less per GPU in the composed step (median per arm) and throttles less (s20 a: 2,214 vs 2,278 W, throttle share
+0.32 vs 0.74). `SERVED_MMA_K = 64` stands, now as an A/B result. The A/B measured the research builds (REV 1); under
+KORD 2 K64 is isolated 0.4 % faster than K32 (C row: K64 +0.17 %, K32 +0.75 % vs their REV 1 builds), so the order
+change does not weaken the decision.
+
+### Verdict and options for the user (decision (c))
+
+The pass line the orchestrator set (s4 and the supplementary sweep <= 1.05, every other set passing, true reference not
+worse, speed within 2 %) is met by KORD 2 at 3a1fa7c, and so is every gate of the review's own harness. Not tagged
+because this work's own F gate, in its faithful form (v3), puts KORD 2 at 1.046-1.053 x production's own-query error on
+unit-variance late-dominant-key data (5 of 12 realisations above 1.05). Options:
+1. Serve KORD 2 (3a1fa7c) as is: late-key own-query 1.01-1.05 x (was 1.27-1.35 x; up to 3.8 x with V mean 0.5), BOS-sink
+   cases 0.33-0.74 x, true-reference error under production's on every single-late-key run (0.97-0.99 x); +0.2 % kernel
+   time.
+2. KORD 2 with FUSE 0 (the exponent argument rounded to nearest): late-key own-query 1.00-1.03 x (s4 1.011, v3 regime
+   1.022-1.027), kernel +10.1 % (12.46 ms/layer at 5x1600@139008, vs 11.33 for KORD 2 and 14.16 for the S4 gen route,
+   isolated: about -27 instead of -45 ms per 16-layer step vs gen). Measured as a control only: it needs its own
+   commit, the register / cost-model pins, the lab task and a review before it could be served.
+3. Read decision (c)'s "kernel error" as the error against the BF16-query reference (review must_fix 1 (b)).
+
+Under any option the literal "<= production on all sets" (A-lit) still misses for KORD 2 on a5 (true 1.016), s3 (own
+1.002, true 1.021), s4 (own 1.031) and the lab's smoke 5x64@139008 (own 1.0009); that reading is the user's.
+
+### Open (unchanged from the review unless stated)
+
+Review items 3 (FP8 KV scale guard), 4 (layout refusal vs decline, s6m merge), 5 (cost model misses), 6 (served
+evidence) stand. The cost model's fit constants are the REV 1 K32 cycle counts; KORD 2 is +0.75 % (K32) / +0.2 % (K64)
+there, inside its 5 % gain margin, and the lab's D1 still passes. s6m does not contain s6d; when it is merged, the
+kernel files and the 161-register pin come with it.
