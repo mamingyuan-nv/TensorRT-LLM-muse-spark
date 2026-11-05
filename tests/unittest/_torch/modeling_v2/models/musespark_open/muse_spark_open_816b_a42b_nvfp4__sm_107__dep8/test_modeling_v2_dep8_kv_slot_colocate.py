@@ -100,7 +100,7 @@ def _manager(cls, max_tokens=65536):
     return cls(
         KvCacheConfig(max_tokens=max_tokens, enable_block_reuse=False),
         cache_type.SELF,
-        num_layers=NUM_LAYERS,
+        num_layers=len(GLOBAL_LAYERS),
         num_kv_heads=KV_HEADS,
         head_dim=HEAD_DIM,
         tokens_per_block=PAGE,

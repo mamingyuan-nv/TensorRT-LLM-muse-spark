@@ -18,8 +18,9 @@
 //    (address bits 12, 13, 15, 16, 18, 19, 20 plus the parity of the 2 MiB page), so a head pair's K and V granules live
 //    on the same die;
 //  * a per-2 MiB-page parity table `par` for the pool and an SM -> die table `dtab`, learned on this GPU for this pool
-//    (dep8_dielocal_learn). A wrong table does not change the result (every block is still covered once, by the
-//    roles c ^ s), only the speed: every item read from the far die costs about 2x;
+//    (dep8_dielocal_learn). Every block is covered once whatever the tables say (roles c ^ s): a wrong SM table
+//    changes only the speed (an item read from the far die costs about 2x); a wrong page-parity table also moves
+//    blocks between the two roles' partials (another grouping of the same sums, not bitwise);
 //  * block capacity nbcap = max_seq_len / 32 <= 4,608 (36 chunks of 128 blocks = 72 partials = k_merge11's kNPM).
 // V rows at or past kv_len in a partial last block are zeroed in registers before the PV MMA (NaN-safe V tails); K
 // rows past kv_len are masked to -inf.

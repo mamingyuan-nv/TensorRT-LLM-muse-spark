@@ -11,7 +11,8 @@ one bulk-copy producer warp and eight HMMA consumer warps) whose work items are 
 128 blocks, head-pair class c, die role s); a CTA takes items from its own die's ticket queue (and
 steals the other's when it runs dry), and its producer keeps the blocks whose K page label is
 c ^ s, so roles 0 and 1 together cover every (block, head pair) exactly once whatever the labels
-are -- a wrong die table changes the speed, never the result. Q is converted exactly from BF16 to
+are: a wrong SM table changes only the speed; a wrong page-parity table also moves blocks between the
+two roles' partials, a different grouping of the same sums (not bitwise, the same error class). Q is converted exactly from BF16 to
 f16 (pre-scaled by the softmax scale in log2 units), K and V exactly from e4m3 to f16, P is f16;
 the partials (O, max, sum) of each item go to a workspace, and ``k_merge11<5>`` (a PDL launch that
 waits on per-(request, class) arrival counters, its last CTA on the attention grid) combines them

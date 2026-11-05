@@ -210,7 +210,9 @@ def install_global_decode_dielocal(
     attentions = [a for a in _attentions(model) if not a.is_sliding]
 
     def install():
-        missing = [a.layer_idx for a in attentions if not isinstance(a._d8_decode, _splitkv.LayerDecode)]
+        missing = [
+            a.layer_idx for a in attentions if not isinstance(getattr(a, "_d8_decode", None), _splitkv.LayerDecode)
+        ]
         if not attentions or missing:
             raise ValueError(
                 f"{_dispatch.TAG} dep8 global_decode_dielocal: global layers without the split-KV path: {missing}"

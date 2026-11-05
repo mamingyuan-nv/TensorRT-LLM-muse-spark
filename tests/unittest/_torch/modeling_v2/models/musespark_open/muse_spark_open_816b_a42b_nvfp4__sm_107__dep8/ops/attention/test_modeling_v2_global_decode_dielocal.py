@@ -13,7 +13,8 @@ to e4m3; queries are BF16 of RMS 5.47 per head (the attention study's).
   (0.1774 / 0.2203 % on served tables); the bands are about 1.7 x / 2.2 x that. A wrong page, a wrong
   head or a lost block lands far outside (one 32-token block of 4,426 alone moves a row by more).
 * Determinism and the die tables' role: repeated calls, the die-agnostic mode and an inverted SM table
-  are bitwise the die-local call (the tables change the speed only).
+  are bitwise the die-local call (the SM table changes the speed only); an inverted page-parity table
+  regroups the two roles' partial sums (every block still once): within 1e-3 relative L2 of it.
 * NaN-safe tails: e4m3 NaN bytes planted in the unwritten tail of every partial last page (V and K)
   change no output bit.
 * A CUDA graph of the launch, replayed with two alternating (queries, lengths) sets at the captured
@@ -163,8 +164,13 @@ def test_repeats_modes_and_a_wrong_sm_table_are_bitwise_equal():
     wrong_sm = run(table, kv_lens, q, tables=swapped).clone()
     wrong_page = run(table, kv_lens, q, tables=inverted).clone()
     torch.cuda.synchronize()
-    for other in (again, agnostic, wrong_sm, wrong_page):
-        assert torch.equal(bits(first), bits(other))
+    differing = {name: int((bits(first) != bits(other)).sum())
+                 for name, other in (("again", again), ("agnostic", agnostic), ("wrong_sm", wrong_sm),
+                                     ("wrong_page", wrong_page))}
+    regrouped, _ = rel_l2(wrong_page, first.double())
+    print(f"differing elements vs the first call: {differing}; inverted page parity rel-L2 {regrouped:.3e}")
+    assert differing["again"] == differing["agnostic"] == differing["wrong_sm"] == 0
+    assert regrouped <= 1e-3 and torch.isfinite(wrong_page.float()).all()
 
 
 @pytest.mark.parametrize("code", [0x7F, 0xFF])
@@ -231,7 +237,9 @@ def test_the_pdl_merge_waits_for_a_delayed_producer():
 
     test_lib = libmod.test_library()
     st = state()
-    table, kv_lens, q = case(32, lengths_of(32, "uniform", 141632), seed=23)
+    # Capacity = the 4,426 blocks of the lengths (the study's table): request 0's last real chunk is among the last
+    # items, so the no-wait control's early merge CTAs can read it before its delayed store.
+    table, kv_lens, q = case(32, lengths_of(32, "uniform", 141632), seed=23, nbcap=4426)
     want = run(table, kv_lens, q).clone()
     ws = st["ws"]
     tables = st["learned"].tables
