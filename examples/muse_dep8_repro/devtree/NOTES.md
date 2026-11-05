@@ -6902,3 +6902,233 @@ Open items (none blocks the candidate):
    64,000 keys at 79 µs each, G Triton finalize launches, index merges, and the SM cap. A push from inside the single
    FC2 launch is bounded by FC2's 159 µs, i.e. at most 0.47 of the 339 µs transfer, below that lab's own KILL line.
    The critic's lines and numbers: `V/p5/B4_prefill_moe/critic/` (CRITERIA.md, results.json).
+
+## Stage S8 (merge): v2s6m + S7a + S7b + S7c + S6d + S7d on branch `s8`, tag `v2s8-cand`
+
+Worktree `V/tree_s8`, branch `s8`, from tag `v2s6m` (`760431a`), campaign stamp 20261105-1100. The criteria were frozen
+before any S8 pool task was queued: `V/jobs/s8/CRITERIA.md` (sha256 `3d80d1d3...`, 11:55:30 PST) and the addendum
+`CRITERIA_d4fuse.md` (11:58). Nothing in them was relaxed after a result. The first builder stopped at 12:38 PST on an MFA
+prompt before it read the pool results. A second builder (14:28-14:50 PST) collected them. Its collector
+(`V/jobs/s8/collect.sh`) is rewritten because the first builder's copy was lost with the Mac scratch directory. This
+section was also rewritten from the evidence: the drafted copy was lost the same way. Every number below is from a file
+under `V/out/s8/` or `V/jobs/s8/`. [est] marks estimates.
+
+### Composition
+
+| merge | head merged | what it brings |
+|---|---|---|
+| `fd2c7ce` | s7a `49cde68` (= `v2s7a-cand2`) | `swa_persist` (code 2865c22..9f07c50; the cand2 fixes are NOTES only) |
+| `486285d` | s7b `7a1d6d9` (= `v2s7b-cand2`) | K2 `k_attnK` with the merge in its epilogue, board-only L2 prefetch (package = f1c00fe's; d430c62 reverted by 422c4a9 and not served) |
+| `fb2117b` | s7c `cec7ae7` (= `v2s7c-cand2`) | `a2a_stack` round protocol (ef6a1a4 + the abandon fix 6845842) |
+| `e8480e5` | s6d `21afe3e` (= `v2s6d-cand2`) | `context_fuse_fmha`, KORD 2, served MMA K 64, no REGBAL (code 3a1fa7c) |
+| `c83f5df` | s7d `4e93e09` (v2s7d-cand `0894a8e` + its review, NOTES only) | `cute_experts` (code 1afaf39 + 9c59606) |
+| `2d389dd` | fix-up | docstrings the merged stages left stale (modeling.py dielocal bullet; the dispatch test's composition pin) |
+| `6b4270b` | tests | `test_fuse_on_the_colocated_order_is_bitwise_the_image_order` (S6d's merge note, semantic item 1) |
+
+Every cand2 tag the brief names existed; for S7d the branch head was merged instead of the tag `v2s7d-cand` (it differs
+from the tag in NOTES.md only, the independent review, verdict ok). The fix-up and test commits change no kernel source.
+
+The merged tree has **24 fast paths**. `FAST_PATHS == DEP8_PATHS`, with one installer per path under its hook and every
+`depends_on` installed first:
+
+`adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, swa_persist, flat_moe, router_bf16x3,
+fast_route, preexpert_quant, router_pool_overlap, expert_tactics, cute_experts, finalize_in_workspace,
+static_expert_placement, dense_gemm_table, fused_softcap, vocab_parallel_head, a2a_decode, a2a_context_combine, a2a_stack,
+context_gen_fmha, kv_slot_colocate, global_decode_dielocal, context_fuse_fmha`
+
+The installer hooks:
+- construct: preattn_prep, attention_norm_gate, global_decode_splitkv, swa_persist, global_decode_dielocal,
+  context_gen_fmha, context_fuse_fmha, flat_moe, router_bf16x3, fast_route, preexpert_quant, router_pool_overlap,
+  finalize_in_workspace, dense_gemm_table, fused_softcap;
+- load: static_expert_placement, expert_tactics, cute_experts, vocab_parallel_head, a2a_decode, a2a_context_combine,
+  a2a_stack;
+- executor: adp_context_admission, kv_slot_colocate.
+
+Paths per head, all present in S8: v2s6m 20, S7a 16, S7b 6, S7c 21, S6d 6, S7d 21
+(`V/out/s8/static_6b4270b.txt`).
+
+### Resolutions
+
+Each merge commit's message records its conflict resolution. In short:
+- **attention.py:** S7a's swa_persist section (`_d8_swaf` / `_d8_swaf_call`, forward) comes before S6m's
+  `global_decode_splitkv, context_gen_fmha (_attn_impl)` section. `_attn_impl` first returns S7a's planned k_swaf call,
+  then runs S6m's decode / context route, where S6d's FUSE re-class sits behind S4's prepare / attend seam. The docstrings
+  are a union.
+- **dispatch.py:**
+  - FAST_PATHS gets swa_persist after global_decode_splitkv, cute_experts after expert_tactics, a2a_stack after
+    a2a_context_combine, and context_fuse_fmha last.
+  - `_ATTENTION_PATHS` + swa_persist + context_fuse_fmha, and `_A2A_PATHS` + a2a_stack.
+  - Union of the `needed_by` lists of KV_CACHE_MANAGER_V2, FP8_KV_CACHE, CUTE_DSL and JIT_TOOLCHAIN.
+  - S6d's `CONTEXT_FUSE_JIT_TOOLCHAIN` / `_context_fuse_toolchain` is folded into the one `JIT_TOOLCHAIN` (S6m H1: one
+    toolchain precondition, one helper in `toolchain.py`), and `kernels/context_fuse_fmha`'s copy of
+    `jit_toolchain_available` is deleted.
+  - PRECONDITIONS is S6m's list, with the new paths in its `needed_by`s.
+- **layers.py:** CONSTRUCT_INSTALLERS order as above (swa_persist after global_decode_splitkv; context_fuse_fmha directly
+  after context_gen_fmha, as S6d's test pins).
+- **weights.py:** LOAD_INSTALLERS has cute_experts after expert_tactics; a2a_stack stays last.
+- **modeling.py:** DEP8_PATHS is the union; the docstring is the union plus the 2d389dd fix-up.
+- **moe.py:** S7c's `_d8_chain` round mark and hand-off to `experts_and_finalize` are untouched. S7d's `_d8_cute` takes
+  rounds of 640..8,192 tokens per rank in `_d8_experts`. A round that a2a_stack takes (20..128 tokens per rank) never
+  reaches `_d8_experts`, so the two bands are disjoint.
+- **ops/_jit.py:** S7c's `Spec.ld_flags` (digested only when non-empty) on S6m's shared build. S7b's ABI 2 / DlArgs /
+  KERNELS / check_kernel are on S6m's die-local spec, and `make_ap` keeps S6m's H8 `mode 0|1` host check. The swa_persist
+  and FUSE libraries keep their own loaders (both branched before S6m's H2), so their builds and digests are their
+  stages'.
+- **tests:** the dispatch test's pin docstring and composition name every stage. S6d's
+  `test_no_jit_toolchain_for_the_owned_context_fmha_raises_under_every_mode` is covered by S6m's
+  `test_a_missing_toolchain_or_fabric_raises_under_every_mode` (folded precondition).
+- **NOTES.md:** each stage's sections verbatim after the previous stage's; the title blocks are superseded by S8's.
+
+**Line union** (criteria S1: every line a head added that is missing from the merged file must be explained). The
+classifier is `V/jobs/s8/classify_union.py tree_s8 6b4270b`, output in `V/out/s8/union_classified_6b4270b.txt`. It checks
+each missing line against every stage's own diff (base to head).
+
+| head | missing lines | removed by a stage's own diff | removed by the S8 merge resolution |
+|---|---|---|---|
+| v2s6m (every line of a file a later stage touched) | 205 | 196: S7b 177 (S7b replaced the die-local kernel, library, tables, tests), S7c 11, S6d 3, S7d 2, S7a 1, S7c + S6d + S7d 2 | 9: the four `needed_by` tuples now listing more paths (union lines), the JIT_TOOLCHAIN comment (fold), the modeling.py die-local bullet (2d389dd: S7b's kernel), the dispatch-test docstring (pin) |
+| S7a | 5 | 0 | 5: `needed_by` / `_ATTENTION_PATHS` tuples replaced by union lines; one attention.py docstring line (union) |
+| S7b | 0 | - | - |
+| S7c | 3 | 0 | 3: dispatch-test pin docstring and toolchain set (union pin) |
+| S6d | 30 | 0 | 30: the `CONTEXT_FUSE_JIT_TOOLCHAIN` precondition, `_context_fuse_toolchain`, `jit_toolchain_available` in `kernels/context_fuse_fmha/__init__.py`, the test stand-ins' `ctx_fuse` patches and the folded toolchain test (fold, S6m H1); one attention.py docstring line (union) |
+| S7d | 2 | 0 | 2: dispatch-test pin docstring (union pin) |
+
+The static check counts 207 v2s6m lines. The classifier counts 205 because it deduplicates repeated identical lines within
+a file.
+
+### Gates (criteria `V/jobs/s8/CRITERIA.md` + `CRITERIA_d4fuse.md`)
+
+| gate | task / holder / node | result |
+|---|---|---|
+| S1 composition | `V/jobs/s8/s8_static_check.py tree_s8 6b4270b` (login) | **PASS** (`static composition checks: PASS`); line union explained above |
+| S2 tree_check | `tree_check.sh 6b4270b` and the NOTES commit (below) | **PASS** rc 0: 166 package files differ from the image, all committed and intended; 3 / 3 engine files; no bytecode |
+| T1 suites | `2_20261105-115539_s8_full` / 972029 | **PASS**: tree 3,959 tests (3,929 passed, 20 failed, 10 skipped) vs pristine baseline 2,717 (2,695 / 21 / 1); **NEW 0**. The 20 shared failures are the known ones (gpt_oss MXFP4 runner, comm op matrices, qwen4 SSM cells); the baseline flake `qsa_prefill_compress [every row twice]` passed in the tree |
+| T2 focused | same | **PASS**: 1,117 passed, 9 skipped (all 9 = the 8-rank `lm_head_vp` head cells), 0 failed, 0 errors |
+| T3 smoke | same (`smoke_s8.py`) | **PASS** 27 / 27 (24-path composition line, installer registries, engine hooks, tiny-model checks incl. swa_persist's refusal and FUSE's install / refusal) |
+| G8 SASS | same, GPU 3 (`g8/g8.json`) | **PASS**: SASS identical and resource usage equal for all 10 device libraries; host-only `moe_prerouted` dynsym equal; flags equal. Digests equal the heads' except the die-local pair (by construction, criteria): served `1a2599a41687` vs S7b `6140434fad80`, test build `ca2b0d7a91d8` vs `b6ec41b9aee2`, both SASS identical (the difference is S6m's host-side `mode 0|1` check in `make_ap`) |
+| P7a S7a | `2_20261105-115948_s8_s7a` / 971762, hecate0086 (class A) | **PASS** (`LABS7A PASS`): k_swaf (served + test builds) bitwise the study's on every accepted case; refused / stale parts 0 FAIL; focused and smoke pass |
+| P7b S7b | `2_20261105-115948_s8_s7b` / 972005, hecate0171 (A, 1202-TS6) | **PASS** on the gated parts: `bitwise` 8 sets x (pf0, pf2): out 0 / partials 0 differing vs v2s6a's library, counters zero, err word 0; `dpdl` (delayed producer) waits correct, no-wait control differs. B1 / N1 / N4 true. The task's own VERDICT reads FAIL only because of B2 (SASS vs the study, the `c_cls` bank offset), which is reported only here and failed the same way at S7b (`V/out/s7b/lab_*_s7b_smoke.967493/VERDICT`) |
+| P7c S7c | `2_20261105-120409_s8_parity_ep4` part 2 / 972029 | **PASS**: `_a2a_stack_op_matrix.py` EP4 all_pass on 4 / 4 ranks (26.9 s) |
+| P7d S7d | `2_20261105-115540_s8_s7d_l1` / 972008 | **PASS**: bitwise + edge parts rc 0; 68 / 68 RESULT rows with `rows_differing` 0 (incl. graph vs eager); timing / fp64 reported |
+| P6d S6d | `2_20261105-115948_s8_s6d` / 972709, hecate0228 (B) | **PASS** on the gated sections: section 2 parity 11 / 11 sets bitwise with the KORD 2 research builds (K64 and K32), fold bitwise, stale-NaN clean; section 3 cost model pass (no chosen-but-slower case). Section 1 (reported): every ACC line (14) and REAL line (104) is identical to the S6d re-run 968364, and so are the parity output hashes (`V/jobs/s8/acc_eq.sh`). Harness note below |
+| PEP4 | `2_20261105-120409_s8_parity_ep4` part 1 / 972029 | **PASS**: `lab_s2b.py --phase v2` all_pass, fails [] (layers 30 and 0, decode M 1..32, ctx 8,000, skewed / zero-rank, T-BCG-1 decode 32 + buckets 64 / 128 / 256 / 1,792, T-SYM-1/2/3); graph_diag stress PASS (200 iterations each, 0 mismatching) |
+| D4F | `1_20261105-120341_s8_d4fuse2` / 972005 (third copy) | **PASS**: 17 / 17 passed, 0 skipped, 0 failed. Also PASS on 972008 (`120308`) |
+| PEP8 | `4_20261105-115540_s8_pair_ep8` (pool pair) | **OPEN**: queued 11:55:40 PST; at 14:28 still in `pool/pair/queue`, no pair holder running (holder 966847 pending), so more than 45 min passed without a start. Recorded as open per the criteria: the served preview block is itself an EP8 boot + parity check |
+
+Harness notes (recorded with evidence; no criterion changed):
+1. **D4F first copy** (`1_20261105-115948_s8_d4fuse`, 972008): VERDICT FAIL with "passed 0" while pytest reports 17
+   passed. The harness counted ` PASSED` lines, but with `-s` the test's print ends the line, so PASSED starts the next
+   line. The body was fixed to count from junit.xml (`d4fuse2_body.sh`) and the task re-run twice; both copies PASS. The
+   test code is unchanged.
+2. **S6d task rc 124**: the task reached its 25-min limit in the re-run of its suites, after the parity / accuracy / real
+   / time parts had finished and before `cmp_s6d.py` ran. `cmp_s6d.py` (sha256 `a6a3bbcb...` = `jobs/s6d`'s) was then run
+   on the login node on the task's own logs (`verdict_login.log`, `VERDICT.json`): parity_ok true, cost_model_ok true.
+   accuracy_ok false is the known smoke 5x64@139008 own-query row, the same as 968364, and is governed by decision (c)
+   under the user ruling. suites_ok false: the S6d harness predates S6m and mounts only 2 engine files and **not** the
+   E1/E2 libraries. With the S6m package, `thop_attention`'s `test_fp8_mla_r1_cell_context_cached_kv_no_append_h128` then
+   hits a CUDA illegal instruction (sticky), and 3,779 later tests error. The same test passes in T1 with the S6m arm
+   mounts. Its suites / smoke are reported only for P6d (T1 / T3 decide), so this is a harness mount mismatch, not a
+   composition failure.
+
+### Arm / env / provenance spec for the gates workflow (`gen_dep8.py` and `provenance_check.py` not edited)
+
+- **Arms** `dep8v2s8_{probe,gen,gen_g,ctx,acc}` plus the canary in isolated-cache-chain form (decision (e)), on an A-TS6 /
+  A-TS6 pair (pool `pair_ts6`) and on a B / B pair (pool `pair_bb`) (decision (d)).
+  - Partners: `dep8v2s6m_*` on the same pair, decode A/B both orders, prefill under decision (a).
+  - GSM8K + long-context GSM8K paired McNemar vs `dep8v2s6m_acc` (decision (c) final arbiter, strict >= 93.0).
+  - Preview reference arms get their own arm names and cache dirs (never shared between holders).
+- **Tree:** the `tree_check.sh v2s8-cand <cache/<arm>/v2tree>` export (package + 3 engine files) `:ro`; the two E1/E2
+  libraries over the image's (`V/engine/e1e2_v1`, `libtensorrt_llm.so` sha256 `f53a47f5...`, `libth_common.so`
+  `8f99381e...`) `:ro`; nothing of v1.
+- **Env** = `v2s6m`'s table (S6m NOTES), unchanged:
+  - it includes `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE=1` (S7c requires it),
+    `TORCH_EXTENSIONS_DIR=<arm cache>/torch_ext` (must exist before submit) and
+    `FLASHINFER_WORKSPACE_BASE=<arm cache>/flashinfer` seeded with `V/out/s4/fi_seed/cubins`;
+  - unset or refused: `TLLM_USE_FINE_GRAINED_SYNC` (S7c), `TRTLLM_FMHA_CTX_GEN_KERNEL`, every `MUSESPARK_DEP_*`,
+    `TRTLLM_KVCM2_KV_GROUP`;
+  - no new variable.
+- **acc arm:** S7a's procedure: `sleep 65` before `longctx_gsm8k.py`, then the triggers T1-T3 after it ("S7a fixes after
+  review", Finding 2).
+- **Seed:** `R/cache/_tuned/dep8_v2s6m_seed.json` (sha256 `790d6d68...`), read-only. No merged path needs an autotuner
+  entry of its own: a2a_stack's expert call and cute_experts' buckets use named tactics; S7a / S7b / S6d have no tuner
+  entry.
+- **JIT libraries** (8 served; all build into `TORCH_EXTENSIONS_DIR`, confirmed by the T1 task's `torch_ext/`):
+
+  | library | digest |
+  |---|---|
+  | a2a_v2 | `178dcef4a9f5` |
+  | a2a_ctx | `e082f7afb227` |
+  | lm_head_vp | `11a23de79b39` |
+  | a2a_stack | `5a9a1db1e254` |
+  | moe_prerouted (host) | `41b0c6795be0` |
+  | **dielocal** (new digest) | **`1a2599a41687`** |
+  | swa_persist | `3aba1ae544fe` |
+  | fuse_fmha_k64 | `fd1a70109a7f` |
+
+  The K32 FUSE build `1f85e7e1b83b` and the test builds are not served.
+- **Expected lines, all 8 ranks:**
+  - the 24-path composition line above;
+  - one install line per path;
+  - S7a: `swa_persist installed` with `3aba1ae544fe`, 80 registers, at most 320 pieces;
+  - S7b: `global_decode_dielocal installed` with library `..._dielocal_sm107a_1a2599a41687` (**not** S7b's
+    `6140434fad80`), `k2::k_attnK<4, P, ...> 96 registers, 0 B local`, P = 2 exactly on class-A GPUs and 0 on class B;
+  - S7c: `a2a_stack installed` with `5a9a1db1e254` / `41b0c6795be0`, and on gen arms `first round on dispatch a2a_stack /
+    combine a2a_stack`;
+  - S6d: `context_fuse_fmha installed` with MMA K 64, 161 registers (the KORD 2 pin), 0 B local, and on ctx arms at least
+    one `context_fuse_fmha in use`;
+  - S7d: `cute_experts installed`;
+  - every S6m line (kv_slot_colocate, `die tables valid on this rank`, engagement with declined = unresolved = 0).
+- **Not allowed:** any `cannot serve`, `failed to load on at least one rank`, `[a2a_stack] parity mismatch`,
+  trap / timeout text, `global_decode_dielocal declined on this rank`.
+- **nsys** (union of the stages' lists):
+  - S7a `k_swaf<4>` 46 per decode step;
+  - S7b `k2::k_attnK<4, P, ...>` 16 per pure decode step of 16..32 requests, with no `k_attnD` / `k_merge11`;
+  - S7c `astk::lxm_dispatch_kernel` / `fin2_kernel<1>` / `hop::shc_combine_kernel` 60 per decode step at 20..128 tokens
+    per rank;
+  - S6d `ofmha_kernel<128, 6, 0>` + `fold_q_kernel` on routed context steps;
+  - S7d the CuTe grouped GEMMs on prefill rounds of 640..8,192 tokens per rank;
+  - S6m's port lines.
+- **A `v2s8` provenance stage** needs: the 24-path line, the install lines, the 8 digests above, v2s6m's env and mount
+  checks, the seed sha256, and the nsys list.
+- **Accuracy (decision (c)):**
+  - value-exact or bitwise to their served references (lab): S7c (stack), S7d (CuTe experts, bitwise the named tactic),
+    and S7b (bitwise v2s6a's kernel within an allocation);
+  - non-bitwise: S7a k_swaf (rounding-class batch variance, recorded) and S6d FUSE (under the user ruling).
+  - The served GSM8K + long-context GSM8K McNemar is the arbiter for the composition.
+
+### Expected deltas vs `v2s6m` [est] (sums of the stage estimates; never measured as a composition)
+
+| class | decode per step (gen arms, 32 requests per rank) | prefill per 8,000-token step | sources |
+|---|---|---|---|
+| A-TS6 / A-TS6 | S7a -0.24..-0.34 ms; S7b -0.29..-0.35 ms (1202-TS6 boards); S7c -0.61 ms; S6d, S7d 0 -> **-1.14..-1.30 ms**: v2s6m's served 20.897 -> **~19.60..19.76 ms** [est], at the 19.7 floor | S6d FUSE (K64) vs S4 route -41.7..-47.6 ms on stock experts; with CuTe experts the FUSE gain shrinks by 5.7..5.9 ms; S7d CuTe experts -19.1..-20.7 ms (lab-insitu, B pair only; class A not obtained) -> **about -55..-62 ms**: v2s6m's served 478.6 -> **~417..424 ms** [est], above the 396 floor | S7a NOTES "Expected decode delta"; S7b "Expected decode delta vs v2s6a" x16; S7c "Expected delta per class" (lab-insitu pair_ep8); S6d "Expected prefill delta vs S4" + in-step A/B (K64); S7d "In step" (s7d_pc2) |
+| B / B | S7a -0.23..-0.33; S7b -0.17..-0.19; S7c -0.58 -> **-0.98..-1.10 ms** (no served v2s6m B/B decode yet; S6m README est 20.3-20.8 -> ~19.2..19.8 [est] vs the 18.9 floor) | as A (S6d no class dependence beyond noise; S7d measured on B) | same |
+
+Caveats (all from the stage NOTES):
+- The S7b batch-16 class-A cost (+3.9..6.2 us/layer vs PF0) falls on the acc arms' class-A ranks, not on the gen arms.
+- S7a's served inflation correction is up to +87 us/step.
+- The S6d K64 power term ranges from +1.5 to -3.5 ms per step.
+- The S7d gain is cap-sensitive (its review, item 5).
+- REGBAL (about -4.6 ms per prefill step isolated on KORD 2) is on HOLD and **not** in S8.
+
+### Deviations (S8-n)
+
+S8-1. S7d's branch head `4e93e09` is merged, not the tag `v2s7d-cand` (`0894a8e`): NOTES-only difference (its review).
+S8-2. The S6d lab task's suites ran with S6d's old mounts (no E1/E2 libraries) and timed out. Its verdict was computed on
+the login node from its logs. The gated sections (2, 3) do not depend on the suites; T1 / T3 decide suites and smoke.
+S8-3. The first D4F copy's FAIL is a harness counting defect, fixed in the harness (junit counts) and re-run (two PASS
+copies); the test is unchanged.
+S8-4. PEP8 is open (no pair holder within 45 min); the tag is placed per the criteria.
+S8-5. The S7c review's stale `comm.py` docstring sentence ("every per-round counter of a protocol is a device word its
+kernels advance") is not edited here: 2d389dd fixed the docstrings listed in its message only. It stays open.
+
+### Not verified / open (S8)
+
+- PEP8 (`4_20261105-115540_s8_pair_ep8`) is still queued in pool `pair`: op matrix EP8 + `lab_s8.py` parity / graph /
+  tsym / abandon. Its outputs will land in `V/out/s8/pair_ep8_4_20261105-115540_s8_pair_ep8.<holder>/`.
+- Served: nothing ran. Still to run: boot with 24 paths, decode A/B on A-TS6 and B/B pairs, prefill under rule (a), GSM8K
+  + long-context McNemar, canary, nsys, power. gen_dep8.py and provenance_check.py need `v2s8` stages; this stage did not
+  touch them.
+- The S6d decision-(c) reading of the forced-FUSE smoke case 5x16@139008 (1.0604 single seed vs 1.0218 over 12 seeds,
+  post hoc) is still the user's call.
+- S7a review finding 3 (BOS) and S7d's class-A in-step number are still open. The S6d first-review items 3-6 are open too.
+- On the estimates above, the floor is not reached by S8 on prefill (~417..424 vs 396 ms [est]), and decode A-TS6 sits
+  at the 19.7 line [est].
