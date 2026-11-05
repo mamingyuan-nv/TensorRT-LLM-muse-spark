@@ -3559,3 +3559,77 @@ S6m-6. The CUDA sources' out-of-tree comments (H7) are not reworded (byte copies
   (`V/out/s6m/treecheck_<sha12>.txt`).
 - CODE_HYGIENE items not done: listed under "Hygiene".
 - r4c parity of the port (CRITERIA P4) is not claimed and was not run.
+
+## Review of S6m (independent review, round 2, verdict ok, conditional)
+
+Object: tag `v2s6m-cand2` = `760431a` on branch `s6m` (package and tests = `20f0d80`). Criteria: the round-1 file
+`V/review_S6m/CRITERIA.md` (unchanged) plus `V/review_S6m/CRITERIA_r2.md` (read-only, sha256 `3b285c1c...`, written
+2026-11-05 00:29:08 after reading only the builder's report text and before opening any candidate file, log or result).
+Exports are the reviewer's own (`R/tools/tree_check.sh`): `review_S6m/export_r2` (candidate, rc 0, 90 package files, 3 of 3
+engine files, no bytecode, `diff -rq` against the builder's tested `out/suites/snap_20f0d803872d` empty for package, engine
+and tests), `review_S6m/export_v2s23` (`f277be5`), `review_S6m/export_heads/{c588e37,fab3c14}` and
+`review_S6m/export_pristine_tests` (caf402a tests + dbab2f6 executor tests; equal to the suites' pristine snapshot). Every GPU
+input is the reviewer's own (seeds 20261105 + case index, harness copies offset +7919). Lab tasks (pool `lab`, one node,
+4 GPUs, class A): `3_20261105-004725_rvS6m2_full` (holder 967474, hecate0040, 4 x A-1202-TS6) and
+`3_20261105-004725_rvS6m2_port` (holder 967493, hecate0144); outputs `V/review_S6m/out_r2/`, scripts
+`V/review_S6m/jobs_r2/` (read-only, SHA256SUMS).
+
+### Verified
+
+| item | result |
+|---|---|
+| S1 export | tree_check rc 0; INTENDED_ENGINE_PATHS = runtime_hooks.py, py_executor.py, _util.py; export identical to the tested snapshot. |
+| S2 history, tags | First parent `f277be5`; merges `ec32ed0` / `f68a02e` / `cd6206a` have second parents `c588e37` / `e2232d1` (= branch `s4` head) / `fab3c14`. No S5 commit reachable; `narrow_block_offsets` absent. All 15 round-1 tags unmoved; `v2s6m-cand` does not exist; `v2s6m-cand2` is new. `R/tools/provenance_check.py` (now sha256 `f84c78a7...`, mtime 23:27) was changed by the S23 gates agent (`gates_s23/README.md`, "router_bf16x3_large" kernel-name fix, e1304cfa -> f84c78a7, task `1_20261104-232958_s23_recheck`); nothing under `V/jobs/s6m` or `V/s6m_work` writes it. Not S6m's. |
+| S3 composition (AST, no import) | FAST_PATHS == DEP8_PATHS == the 20 paths; every path's hook and depends_on equal its head's. CONSTRUCT = v2s23's order with global_decode_dielocal then context_gen_fmha after global_decode_splitkv; HEAD = fused_softcap; LOAD = v2s23's three + a2a_decode, a2a_context_combine; EXECUTOR = adp_context_admission, kv_slot_colocate. Every head's precondition object is present except DIELOCAL_JIT_TOOLCHAIN (absent everywhere); needed_by sets are the heads' unions (JIT_TOOLCHAIN gains global_decode_dielocal, H1). One definition each of jit_toolchain_available / mnnvl_available (toolchain.py); no other call site. |
+| S4 no stage dropped | At the merge `cd6206a`: 104 files changed by exactly one stage are byte-identical to that head; 7 merged files. Every line each stage added (base -> head; v2s23 7,405, s2b 3,926, s4 1,509, s6a 8,627 lines) is present except 12, all union resolutions: needed_by unions (3), the duplicated toolchain imports / comments (6, s2b's `.comm` copies of the helpers H1 then removed), and three one-word punctuation unions of the same docstring sentence. 0 unexplained lines. S6a's split-KV K-page-offset change is present. |
+| S5 engine, libraries | `_util.py` and `runtime_hooks.py` == fab3c14's (v2s23 did not change runtime_hooks.py since fe562f6, so this is the clean merge); `py_executor.py` == v2s23's; `engine/cpp_e1e2/` == fab3c14's; `V/engine/e1e2_v1` passes its SHA256SUMS (f53a47f5..., 8f99381e...). |
+| S6 / S7 hygiene | Function-level AST diff of every hygiene commit: H7, H12, N2 (rowk_gemm.prepare had no caller), H5+N4 (deleted objects had no reader), H11 (log-gate string, same value), H6 (a log line on a branch no current cell reaches; same split-KV install text) change no served computation. H1: three AST-identical helpers became one. H9: PAGE 32 / HEAD_DIM 64 / GROUP 8 and VOCAB_MULTIPLE 64 equal by value. H10+N3: one `super()._attn_impl` call with the same 15 arguments; the removed route `runtime_refusal` checked the same three facts as the split-KV one. H4+N5: served `tune_max_num_tokens` = the backend's `max_num_tokens` = 8192 per rank, so `missing_buckets` is empty and nothing served changes; the catalog edit is a `why` string. H2 + `20f0d80`: digest formula unchanged (recomputed on the Mac: a2a_v2 `178dcef4a9f5`, a2a_ctx `e082f7afb227`, lm_head `11a23de79b39` = the heads'; die-local `cc0968df7c1a` -> `2cd2b368f017` from H8's two lines); the bound-library fast path returns the object `_jit.load` built for the same spec. `.cu` / `.cuh` byte-identical to their heads except `dep8_dielocal.cu` (2 lines, H8). |
+| G6 / D2 (own build) | Each JIT library built from the candidate and from its head (a2a from c588e37, lm_head from v2s23, die-local from fab3c14): raw `cuobjdump -sass` identical (20,023 / 2,020 / 5,945 / 12,461 lines), build.ninja flag lines equal after normalising the export path and library name. `k_attnD<0,1,1,1,1,4,3,1,0,1,1>` 96 registers, 0 B local; `k_merge11<5>` 124 registers, 0 B local. |
+| S8 / R2 port (code) | The in-place decision (`moe.workspace_round`) is the flat chain's, unchanged, now shared; only rows, the dispatch's recorded round maximum and the combine config decide it. `WorkspaceFinalize` is installed only on the BF16 layers, only where the registered hook is the module's own finalize; the scheduler re-plans `payload_in_workspace` before every forward (`_build_comm_plan`; the chunked case below shows it per MoE chunk), so the flag set by the hook reaches only its own combine. No host sync or allocation added inside a capture (the region is a view). |
+| P0 (A4), own inputs, EP4 | v2s23 export, 4 x 8,000 tokens: NVFP4 layers 1 / 30 run `_finalize_bf16_sparse_kernel` and `moeA2APrepareCombineKernel` grid 1 (1.5-2.2 us), no cast: the ledger's 13.6 ms premise does not hold for v2s23. BF16 layers 0 / 61: `_post_expert_norm_combine_sparse_kernel` + the BF16 cast (32,000 blocks, 57-58 us) + PrepareCombine (32,000 blocks, 33-69 us) on every listed rank. The candidate shows neither on 0 / 61. The builder's P0 is corroborated. |
+| P1 / C1 port and merged MoE paths, cross-export, own inputs | `rv6m_port.py`: layers 0, 1, 30, 61 with real weights; candidate variants F (MoE paths + a2a_decode + a2a_context_combine), N (F without a2a_context_combine), and on 0 / 61 the port switched off in place (F0 / N0 = v2s23's hook). Cases: 4 x 8,000; skew [8000, 7996, 2048, 3] with 100 % of top-8 picks on rank 2's experts (measured on every rank); a zero-token rank 0 [0, 8000, 5000, 8000]; rounds 1 / 32 / 128 / 129; mixed [129, 1, 0, 64]. Layer output and combine output of every variant vs the v2s23 export's (another process, same inputs): **192 of 192 bitwise equal on all 4 ranks**. Port on: payload in the region with the flag set on every rank and case (hook counter 1 per call); port off: staged, as v2s23. Chunked (moe_max_num_tokens 16384, 2 chunks), layers 61 and 1: equal to v2s23, the hook in place in both chunks. |
+| P2 (A6) engagement | Rule A6 as written: **fails** on all 24 BF16 lists (3 cases x 2 layers x 4 ranks) for one reason only: D- holds the built-in finalize kernel `_post_expert_norm_combine_sparse_kernel`, whose name lacks "finalize" (a defect of the reviewer's rule text, not of the candidate). Everything else in the rule holds on 24 / 24: D- = cast (32,000 blocks) + PrepareCombine (32,000 blocks) + the built-in finalize; D+ = `_finalize_bf16_sparse_kernel` + PrepareCombine grid 1. Read with the built-in finalize as the "finalize variant" (**post hoc, labelled**): 24 / 24 pass. NVFP4 lists: v2s23 == candidate (port off) on every list; the BF16 port-off lists equal v2s23's too. Saved kernel time per BF16 layer at EP4 (32,000 rows): 110.5-144.0 us (median 142.1 us in case a); about 2 x at EP8 [est], consistent with the builder's 248 us served figure. With a2a_context_combine on, the BF16 layers' >= 129-token combines also switch from the stock combine to `dep8ctx::ctx_combine_kernel` (S2b's path; bitwise above). |
+| P3 BCG | Graphs on F at 256 and 1,792 tokens per rank on layers 0, 1, 30, 61, 3 replays each with inputs changed in place: replay == eager == v2s23 eager on every rank; the capture took the in-place payload; the BF16 hook engaged in the capture. |
+| D1 die-local | `rv6m_kernel.py` (review_S6a's `rvf_kernel.py`, seeds +112,648) on the candidate: R4 bitwise vs the study's DX0s7L + k_merge11<5> on 8 cases (B 32 uniform 141,632 at K pages 0 and 25; B 32 random 380..146,352; B 23 12,771..138,955; B 16 1..147,456; B 32 at table width 4,612, 137,518..142,052; B 17 5,940..139,981; B 32 at 8,192): 0 differing outputs, 0 differing partials; R5 fp64 bands, R10 graph replay, R6 NaN tails: pass. |
+| D4 (own seeds) | A copy of `125a78f`/`aac2146`'s test with seeds +7,919 and 4 more cases (3x48@100000 layer 29, 2x500@30000 layer 45, 1x64@139008 layer 13, 700:120000+16:64+1:7000 layer 57): **14 / 14 passed** (junit: 14 tests, 0 failures; 11 routed, 3 declined by the cost model, co-located == image order bitwise, appended K/V == the built-in append). pytest's exit status was 4 after the session although the junit report and every case line show passes; not investigated further. The test's addressing reads block ids and kv_offset from each manager; the "K page 2b, V page 2b + kv_offset" step is the engine's own (S6a). |
+| T1 suites | Tree 3,594 tests: 3,564 passed, 20 failed, 10 skipped; baseline 2,717: 2,695 passed, 21 failed, 1 skipped. **Tree failures the baseline does not also have: 0** (the 20 are gpt_oss MX MoE runner, qwen4 SSM and the generic comm op matrices, failing in both). Every baseline test id is in the tree (3,594 = 2,717 + 877 tree-only). Test functions of the four heads missing in the candidate: exactly the 4 NOTES names (three toolchain tests merged by H1; s2b's stale expert-tactics test replaced on v2s23's side by S2a's fix). |
+| T2 focused | 752 passed, 9 skipped (the 8-rank head cells), 0 failed (junit 761 tests); `test_the_colocated_class_reorders_the_pool_with_the_rebuilt_libraries` passed, not skipped. (The builder's RESULT.txt counts 0 for this test and for the D4 cases because its grep met interleaved log text; its focused log shows them passing.) |
+| R1 split-KV repeat | No S6m commit changes the split-KV op, its kernel, launch order, output zeroing or PDL use (`decode.py` differs from v2s23 only by S6a's K-page-offset change and an H10 docstring). Own loop on hecate0040, batches 32 / 19 / 13 / 6 (two splits, atomic), 400 synchronised + 400 back-to-back calls each: **0 differing calls of 3,200 on the candidate and 0 of 3,200 on the v2s23 export**. Not reproduced: carried, unexplained, for the S1 owner. |
+| S9 / R6 NOTES spec | Arms, both pair classes, env union (v2s23's + TORCH_EXTENSIONS_DIR + seeded FLASHINFER_WORKSPACE_BASE; TRTLLM_FMHA_CTX_GEN_KERNEL, MUSESPARK_DEP_*, FUSED_PREATTN unset; PDL 1), mounts, seed, the 20-path line, install lines with the four digests, the die-local / kv_slot_colocate / context_gen_fmha lines, allowed and forbidden lines, nsys evidence incl. the port's, the provenance_check fields, S6a's no-bitwise-across-boots rule, the floors and decision (c): all given; every quoted digest and log text exists in the tag's code. |
+| S10 seed | `R/cache/_tuned/dep8_v2s6m_seed.json` read-only, sha256 `790d6d68...` = the s23 seed. |
+
+### Findings
+
+1. NOTES "Not verified / open (S6m)" names the EP8 pair task as `5_20261104-234654_s6m_pair_ep8`; no such task exists. The
+   queued task is `5_20261104-235443_s6m_pair_ep8` (as in the task table above it). NOTES correction, not blocking.
+2. The reviewer's own P2 rule (A6) was worded too narrowly (finalize = a kernel named "finalize"); its as-written result
+   is FAIL and is recorded as such; the post-hoc reading is labelled. The builder's P2 harness failed for an analogous
+   reason (unrelated elementwise kernels) and its post-hoc window rule is labelled in NOTES (R3 holds).
+3. Observations, not defects: on these lab nodes `use_cft_for_combine` is false at 128 and at 8,000 tokens, so decode-sized
+   rounds are in place too; the BF16 layers' 1..128-token rounds dispatch on the stock protocol (a2a_v2 does not take them),
+   as on v2s23 + S2b. Both placements are bitwise the v2s23 path (rows above). Whether served nodes have CFT counted
+   writes was not checked here.
+
+### Not checked by this review (conditions of the verdict)
+
+- EP8: the pair task `5_20261104-235443_s6m_pair_ep8` (port at 8 ranks, S2b's EP8 lab with T-SYM) is queued in pool
+  `pair` and has not run; every multi-rank result above is EP4.
+- C1 in its model-level form (attention + MoE over decode B 1 / 8 / 15 / 16 / 32, mixed and context steps,
+  kv_slot_colocate on / off) was not run; the MoE half is covered across exports above, the attention half by D1, D4 and
+  the focused tests. C2 holds by code reading only (both decode paths require `num_contexts == 0`, the context route
+  `num_generations == 0`, so no step reaches two of them). C3 and D3 were not run; the served gates' engagement line
+  (declined = unresolved = mixed_keys = 0) and the GSM8K pair under decision (c) are their served equivalents.
+- D5 (cross-stage PDL edges): not re-audited; the builder's citations stand. C4: the builder's `graph_diag.py --variant
+  stress` record (200 replays at decode 32 and bucket 256 on 4 ranks, 0 mismatching) was read, not re-run.
+- Served gates (boot with 20 paths, decode A/B on A-TS6 and B pairs, prefill under rule (a), GSM8K, isolated-chain canary):
+  pending, as NOTES says. `gen_dep8.py` v2s6m and the `provenance_check.py` v2s6m stage belong to other agents.
+
+### Verdict
+
+**ok (conditional).** The merges drop nothing, the composition is the 20 paths with every install line and precondition
+reachable, the hygiene commits change no served computation (AST review, identical SASS and flags for all four JIT
+libraries, suites with 0 new failures), the BF16-layer finalize port is bitwise the v2s23 path on the reviewer's inputs
+(8,000 rows, skew, a zero-token rank, decode-sized and mixed rounds, two MoE chunks, BCG 256 / 1,792) and removes the cast
+and the 32,000-block PrepareCombine on layers 0 / 61, the die-local path is still bitwise the study's kernel inside the
+merged tree, and NOTES gives the complete arm / provenance spec. Acceptance waits for the EP8 pair task and the served
+gates. No must_fix item; finding 1 is a NOTES correction for the next NOTES edit.
