@@ -1485,3 +1485,51 @@ iteration count; S4 / S5 / s23 / s2b merges (S5's stager would bypass the count,
 
 Tag `v2s6a` on this NOTES commit (the package is `1bc6b92`'s: this commit changes NOTES.md only).
 
+
+## Check of S6a fixes (independent check, verdict ok)
+
+Object: the fixes after the review, `dd14312`..`1bc6b92` (code) and `eb8cf8b` (NOTES; tag `v2s6a`). Criteria written
+before any result of this check and before any output of the fix agent's retest was opened: `V/review_S6a/CRITERIA_fix.md`
+(read-only, sha256 `b0a2bea3...`, written 22:23:21; T, X, C1-C6, K, F). Exports by the checker: `R/tools/tree_check.sh
+v2s6a review_S6a/export_fix` and `1bc6b92 -> review_S6a/export_fix_1bc6b92`; tests, engine dir and NOTES from `git archive
+eb8cf8b` (`export_fix_extra`); the old snapshot is the review's `export` (`1bfab82`). Scripts `V/review_S6a/jobs_fix`
+(SHA256SUMS), outputs `V/review_S6a/out_fix/` (static checks in `out_fix/static/`). One lab task,
+`5_20261104-223232_rvS6afix`, holder 966742, hecate0166 (class A, all 4 GPUs `699-2G558-2202-TS6`), 22:32:32-22:34:31,
+**VERDICT PASS** (`out_fix/fix_5_20261104-223232_rvS6afix.966742/VERDICT`). Every GPU input is the checker's own (pool
+sizes, seeds, lengths, slot patterns, perturbations, batch sweep); the kernel check is the review's `rv_kernel.py` with
+every seed +104729 and a 44 GiB pool.
+
+| id | check | result |
+|---|---|---|
+| T | tree check, exports | `tree_check.sh` rc 0 for `1bfab82`, `1bc6b92` and `v2s6a`: the same 39 package files, all committed and intended; 3 of 3 engine files. The two exports' packages are identical; their 3 engine files are byte-identical to the review export's; no bytecode |
+| X | libraries, kernel build | `V/engine/e1e2_v1` SHA256SUMS OK; library `musespark_open_dep8_dielocal_sm107a_cc0968df7c1a` (sources unchanged, so review R9's SASS identity applies), k_attnD 96 registers, 0 B local |
+| C1 | finding 1: which line, at which level | Real co-located managers (`KvSlotColocate` class, checkpoint config, 16 global layers), real metadata (`prepare()`), two global layers with both v2 paths installed by the target's installers; the decode logger recorded and forwarded. **Estimating, 5.27 GiB pool** (3 decode steps at B 32): one `[I]` `not engaged on the profiling pool on this rank: pool 0, 5.27 GiB (...)`; learner never called; 0 die-local calls, 6 split-KV calls. **Estimating, 18.97 GiB**: the same INFO line, not learned (the flag decides, not the size). **Serving, 7.37 GiB** (built after both estimators were shut down and deleted): one `[W]` `declined on this rank for pool 0: the pool (7 GiB) is below the self-test's 16 GiB`; 0 die-local calls. **Serving, 25.28 GiB**: one `[I]` `die tables valid on this rank` (self-test 617.1 / 729.7 us = 0.8458, K/V same die 0.9617), no warning. `declined on this rank` appears once in the process |
+| C2 | finding 2: odd slot count, old vs fix | Own raw pool of 9,215 x 1 MiB slots (4,607 pages + a half page); B 24, 12,000-40,000 tokens, every 5th block in the last slot. **Old (`1bfab82`)**: table 4,607 entries; setting the byte after it from 0x00 to 0x01 (or 0xFF) changes **3,360** output elements: the defect, reproduced on these inputs. **Fix**: 4,608 entries, the last = 0. The bytes after the table at 0x00, 0x01, 0xFF or random change **0** elements. Flipping the spare entry changes 3,360 (rel-L2 2.8e-4): the entry is read. fp64 (128 pairs, all 24 requests): 0.17569 % pooled, 0.20947 % worst. The guard accepts the learner's tables on the full view and refuses a table cut to 4,607 entries ("a used block outside the pool or the page-parity table"). Report: the old guard refuses the old 2 MiB-cut view, but served code never runs the guard |
+| C3 | finding 3: wording | The op docstring now says "Determinism holds per allocation only ... No check may expect identical bits across S6a boots or ranks"; the unqualified sentence is gone. Every other determinism or bitwise statement is per allocation (repeat calls, modes, SM table, graph replay on the same addresses) or about the comparison with split-KV. This covers the op, the kernels module, `dielocal.cuh` and both test files. The NOTES arm spec says "No bitwise expectation across S6a boots or ranks". The gates it names compare GSM8K by McNemar (not bitwise) and run the canary at B 1, which is never in the band |
+| C4 | finding 4: L1 rule, suite numbers | (a) The new L1 block of `jobs/s6a/task_lab.sh`, extracted verbatim. On synthetic summaries it gives PASS for FIRST 0, and for FIRST 2 with NEW 0 / SHARED 1 / NOT-REPRODUCED 1 / NOT-RERUN 0. It gives FAIL for NEW 1, NOT-RERUN 1, no re-run line, counts summing short of FIRST, no FIRST line, and no tree junit. On the real summaries it gives FAIL for 964438 (FIRST 1, NOT-RERUN 1) and 964519 (FIRST 6, NOT-RERUN 6), and PASS for 966263 (FIRST 0). (b) The checker's own junit parser on 966263 gives the reported numbers: tree 3,168 tests (3,147 passed, 20 failed, 1 skipped); baseline 2,717 (2,695 / 21 / 1). No tree failure is missing from the baseline's failures. The 451 tree-only tests all passed. The 20 shared ids are the same as 964438's and as v2s1 957838's (14 gpt_oss, 4 qwen4_exp, 2 comm). The baseline's 21st failure (`qwen4_exp ... qsa_prefill_compress::test_certified_cells[every row twice ...]`) passed in the tree arm, and it also failed once in 957838's tree arm: flaky, not caused by the tree. (c) `out/suites/snap_1bc6b925110a/tensorrt_llm` == `export_fix/tensorrt_llm`: 310 files, compared by sha256 |
+| C5 | finding 5: host cost | Real co-located 62-layer manager (checkpoint windows; the pool mapping is a pinned CPU int32 tensor of 62 rows); real metadata at B 32, layer 9; the pool's verdict cached as valid; stand-in launch ops. `forward` went from **90.19 us (old) to 25.66 us (fix), -64.5 us**, median of 7 x 2,000 calls. Mapping reads per call went from 64 to 1 (the layer's own row, read for its K page offset). On a cache miss, both versions pass the same K page offsets `[0, 1, 2, 3, 8, ..., 27]` and the same 1 MiB slot size to the learner |
+| C6 | finding 6 | **(b)** The counter on real managers: a batch sweep 1..32, 2 context steps, 1 unresolved step, and CUDA graphs at B 16 / 24 / 32 / 8 with 5 replays each, plus the 3 estimation forwards and the 2 small-pool forwards. The final line is `final=1 at=shutdown ... forwards=38 context=2 decode_out_of_band=9 decode_in_band=27 engaged=24 declined=2 unresolved=1 mixed_keys=0 engaged_frac_in_band=0.8889 engaged_frac_decode=0.6667 engaged_batches=16..32 profiling=3`, equal to the pre-registered values. It was written at the serving manager's shutdown, with nothing after it. There were 3 periodic lines, at forwards 10 / 20 / 30 (`every` set to 10 for the check), and 24 die-local calls; replay == eager (0 differing) for all 4 graphs. **No sync:** `step` (direct and through `_notify`) and `decided` raise nothing under `set_sync_debug_mode("error")` (power check: `.item()` raises there), and they complete inside a CUDA-graph capture. In the code, the only tensor access is `data_ptr()`; `int()` is applied to Python ints only (`num_seqs` is `seq_lens.shape[0]`). **Host cost:** the observer adds 0.97 us per `copy_batch_block_offsets` (12.43 -> 13.40 us); `decided` costs 0.48 us per call. **(a)** die_tables and NOTES give 0.631 (validate's V = K + 128 KiB) and label 0.066 as the study's K + 32 KiB control. **(c)** The 15 / 16 band edge is listed as a DESIGN 2.5 (e) numerics boundary in `decode.py` and the arm spec |
+| K | bitwise vs attn_combo | The review's `rv_kernel.py` with seeds +104729, on a 44 GiB pool (45,056 slots). R4, tree vs study DX0s7L + `k_merge11<5>`: **0 differing outputs and 0 differing partial words in all 8 cases**, error word 0; tree == k_attn6 + k_merge5 on C1 and C3. R5: tree 0.155-0.178 % pooled, bands met, <= S1 on every case. R6: NaN tails, 0 differing. R10: graph replays 0 differing, modes 0, B 16 / B 23 rows == B 32, parity inverted 12 elements (rel-L2 7.5e-6) |
+| F | focused tests | `export_fix` package + `export_fix_extra` tests, rebuilt libraries: **296 passed**, 0 failed, 0 skipped |
+
+**Observations (not failures).**
+1. A periodic engagement line counts the forward that triggered it as `unresolved` when that forward is the first of a
+   new in-band key: its layers decide only after `prepare()`. This showed at forwards 10 (`unresolved=1` from an eager
+   B 31 step). The final line resolves it. With graphs (keys decided at capture) and a reused eager buffer, the effect is
+   at most one forward per line [est]. The arm spec's "unresolved = 0 on a valid boot" holds for the final line, not
+   necessarily for every periodic one.
+2. The arm spec says "within one boot, repeated calls on one pool are bitwise equal". That is true, but the op docstring
+   also says that the same content in other slots gives other bits. So two engaged requests with identical content in
+   one boot can differ. The canary is unaffected only because it runs at B 1.
+3. `torch.cuda.set_sync_debug_mode` is a prototype (it printed that warning). The capture test and the code reading are
+   the stronger evidence that the counter does not sync.
+4. The V2 manager rounds its pool to its quota: 131,104 and 131,136 tokens both gave 4,320 slots, and the 786,464-token
+   serving pool gave 25,888 slots (both even). The odd-slot path was tested on a raw pool (C2). Learn + validate +
+   self-test on an odd-slot pool of >= 16 GiB was not run, and whether a served pool can end in a half page was not
+   observed.
+
+**Not checked:** everything served (as in the fix notes); class B (this check ran on class A `2202-TS6`; the fix
+agent's retest ran on class B).
+
+**Verdict: ok.** T, X, C1-C6, K and F all pass, and nothing regressed. No package file, tag, fix-agent output or pool
+tool was changed: `v2s6a` stays on `eb8cf8b` and `v2s6a-cand` on `1bfab82`. This commit changes NOTES.md only.
