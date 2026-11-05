@@ -33,6 +33,7 @@ A call a fast path does not take runs the built-in method and is logged once.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 from typing import Any, Optional
 
@@ -372,78 +373,26 @@ class Dep8Attention(MuseSparkOpenAttention):
             if out is not None:
                 return out, None
         kernel = context.choose(self, q, attn_metadata, output) if plain and context is not None else None
-        if kernel is not None:
-            with context.armed(self, kernel):
-                return self._builtin_attn_impl(
-                    q,
-                    k,
-                    v,
-                    attn_metadata,
-                    attention_mask,
-                    mrope_rotary_cos_sin,
-                    mrope_position_deltas,
-                    attention_window_size,
-                    attention_mask_data,
-                    output,
-                    output_sf,
-                    attention_sinks,
-                    relative_attention_bias,
-                    relative_attention_max_distance,
-                    has_lora,
-                )
-        return self._builtin_attn_impl(
-            q,
-            k,
-            v,
-            attn_metadata,
-            attention_mask,
-            mrope_rotary_cos_sin,
-            mrope_position_deltas,
-            attention_window_size,
-            attention_mask_data,
-            output,
-            output_sf,
-            attention_sinks,
-            relative_attention_bias,
-            relative_attention_max_distance,
-            has_lora,
-        )
-
-    def _builtin_attn_impl(
-        self,
-        q,
-        k,
-        v,
-        attn_metadata,
-        attention_mask,
-        mrope_rotary_cos_sin,
-        mrope_position_deltas,
-        attention_window_size,
-        attention_mask_data,
-        output,
-        output_sf,
-        attention_sinks,
-        relative_attention_bias,
-        relative_attention_max_distance,
-        has_lora,
-    ):
-        return super()._attn_impl(
-            q,
-            k,
-            v,
-            attn_metadata,
-            attention_mask,
-            mrope_rotary_cos_sin,
-            mrope_position_deltas,
-            attention_window_size,
-            attention_mask_data,
-            output=output,
-            output_sf=output_sf,
-            attention_sinks=attention_sinks,
-            relative_attention_bias=relative_attention_bias,
-            relative_attention_max_distance=relative_attention_max_distance,
-            has_lora=has_lora,
-        )
+        # context_gen_fmha: the built-in method with the layer's FMHA manager armed for this one
+        # call when the route chose the generation kernel; the built-in method unchanged otherwise.
+        with context.armed(self, kernel) if kernel is not None else contextlib.nullcontext():
+            return super()._attn_impl(
+                q,
+                k,
+                v,
+                attn_metadata,
+                attention_mask,
+                mrope_rotary_cos_sin,
+                mrope_position_deltas,
+                attention_window_size,
+                attention_mask_data,
+                output=output,
+                output_sf=output_sf,
+                attention_sinks=attention_sinks,
+                relative_attention_bias=relative_attention_bias,
+                relative_attention_max_distance=relative_attention_max_distance,
+                has_lora=has_lora,
+            )
 
 
 def cute_dsl_available() -> bool:

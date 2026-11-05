@@ -46,6 +46,7 @@ from tensorrt_llm.logger import logger
 
 from ...dispatch import TAG
 from ...ops.attention.context_gen_fmha import GROUP, HEAD_DIM, PAGE
+from ..global_decode_splitkv.decode import runtime_refusal
 
 #: Minimum predicted relative gain of the generation kernel (a constant of this target; no
 #: environment variable sets it).
@@ -114,25 +115,10 @@ def context_refusal(attention: Any) -> Optional[str]:
     return "; ".join(reasons) if reasons else None
 
 
-def runtime_refusal(attention: Any) -> Optional[str]:
-    """What the weights' creation decided against this path, or None: an FP8 KV cache, not FP4,
-    and a BF16 attention output (no quantized output, no Marlin output projection)."""
-    backend = attention.attn
-    reasons = [
-        reason
-        for failed, reason in (
-            (not getattr(backend, "has_fp8_kv_cache", False), "the KV cache is not FP8"),
-            (getattr(backend, "has_fp4_kv_cache", False), "the KV cache is FP4"),
-            (getattr(attention, "is_marlin_enabled", False), "Marlin output projection"),
-        )
-        if failed
-    ]
-    return "; ".join(reasons) if reasons else None
-
-
 def engine_entries_missing() -> Optional[str]:
-    """What the image lacks for this route, or None (``library.missing_engine_entries``; the
-    composition's precondition reads it)."""
+    """What the image lacks for this route, or None (``library.missing_engine_entries``, imported
+    here lazily: the one name the composition's precondition and the installer call, and the seam
+    a CPU test stands in)."""
     from .library import missing_engine_entries
 
     return missing_engine_entries()

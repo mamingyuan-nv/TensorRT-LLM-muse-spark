@@ -77,9 +77,10 @@ def decode_refusal(attention: Any) -> Optional[str]:
 
 
 def runtime_refusal(attention: Any) -> Optional[str]:
-    """What the weights' creation decided against this path, or None: the KV cache must be
-    FP8 (the composition requires the FP8 KV config; this is the backend's own view of it)
-    and the output projection not Marlin."""
+    """What the weights' creation decided against a global layer's attention fast path, or None:
+    the KV cache must be FP8 and not FP4 (the composition requires the FP8 KV config; this is the
+    backend's own view of it) and the output projection not Marlin. Shared by the split-KV decode
+    path and the context route (``kernels/context_gen_fmha/route``)."""
     backend = attention.attn
     reasons = [
         reason

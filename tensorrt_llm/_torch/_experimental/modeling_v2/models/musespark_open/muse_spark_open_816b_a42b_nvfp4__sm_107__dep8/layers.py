@@ -290,7 +290,7 @@ def install_context_gen_fmha(
             raise ValueError(
                 f"{_dispatch.TAG} dep8 context_gen_fmha cannot serve " + "; ".join(refusals)
             )
-        missing = _library.missing_engine_entries()
+        missing = _route.engine_entries_missing()
         if missing is not None:
             raise ValueError(f"{_dispatch.TAG} dep8 context_gen_fmha: {missing}")
         try:
