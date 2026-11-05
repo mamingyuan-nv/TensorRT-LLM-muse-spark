@@ -123,6 +123,18 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "offset column the rebuilt attention op reads",
         "executor",
     ),
+    FastPath(
+        "global_decode_dielocal",
+        "the 16 global layers' pure decode steps at 16..32 requests on the die-local kernel: "
+        "decode_append_q8 appends the step's K/V and copies Q as BF16, then one persistent grid "
+        "(k_attnD, one CTA per SM, per-die ticket queues) reads every KV granule from an SM of the "
+        "die that owns it -- the co-located slot order puts a head pair's K and V on one die -- and "
+        "a PDL merge (k_merge11) combines the partials (global_decode_dielocal, JIT library "
+        "ops/attention/_dielocal); per rank and pool, only with die tables learned and validated at "
+        "the first eager decode step, else global_decode_splitkv",
+        "construct",
+        depends_on=("global_decode_splitkv", "kv_slot_colocate"),
+    ),
 )
 
 #: The name of every fast path.
@@ -543,7 +555,7 @@ def _context_admission_hook(text_model, model_config) -> bool:
 KV_CACHE_MANAGER_V2 = Precondition(
     "KV cache manager V2 (the built-in model's requires_kv_cache_manager_v2)",
     _kv_cache_manager_v2,
-    needed_by=("adp_context_admission", "global_decode_splitkv", "kv_slot_colocate"),
+    needed_by=("adp_context_admission", "global_decode_splitkv", "kv_slot_colocate", "global_decode_dielocal"),
 )
 
 #: The engine's context-admission hook: RuntimeHooks.context_admission and the executor
@@ -645,13 +657,32 @@ def _fp8_kv_cache(text_model, model_config) -> bool:
 
 
 #: The attention fast paths (``attention.Dep8Attention``).
-_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate", "global_decode_splitkv")
+_ATTENTION_PATHS: Tuple[str, ...] = (
+    "preattn_prep",
+    "attention_norm_gate",
+    "global_decode_splitkv",
+    "global_decode_dielocal",
+)
+
+
+def _dielocal_toolchain(text_model, model_config) -> bool:
+    from .kernels.global_decode_dielocal import jit_toolchain_available
+
+    return jit_toolchain_available()
+
+
+#: ninja and nvcc, which torch's extension loader builds the die-local kernel's library with.
+DIELOCAL_JIT_TOOLCHAIN = Precondition(
+    "ninja and nvcc for the die-local attention's JIT-built CUDA library (torch.utils.cpp_extension)",
+    _dielocal_toolchain,
+    needed_by=("global_decode_dielocal",),
+)
 
 #: The FP8 KV cache the decode kernel and the append are written for.
 FP8_KV_CACHE = Precondition(
     "the FP8 KV cache (kv_cache_quant_algo FP8)",
     _fp8_kv_cache,
-    needed_by=("global_decode_splitkv", "kv_slot_colocate"),
+    needed_by=("global_decode_splitkv", "kv_slot_colocate", "global_decode_dielocal"),
 )
 
 #: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
@@ -696,6 +727,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     FP8_KV_CACHE,
     KV_MANAGER_CLASS_HOOK,
     KV_SLOT_ORDER_LIBRARIES,
+    DIELOCAL_JIT_TOOLCHAIN,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

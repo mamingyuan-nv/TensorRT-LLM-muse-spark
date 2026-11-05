@@ -311,6 +311,7 @@ DEP8_PATHS: frozenset = frozenset(
         "attention_norm_gate",
         "global_decode_splitkv",
         "kv_slot_colocate",
+        "global_decode_dielocal",
     }
 )
 

@@ -19,7 +19,9 @@ passes anything. Each method decides from what it is handed:
   attention metadata -- it runs eagerly between the segments of a breakable prefill graph,
   so a decode-only rank whose rows ride a prefill bucket is served as in its decode graph
   -- and runs the K/V append and the split-KV CuTe decode kernel on a pure decode step
-  (``kernels/global_decode_splitkv``).
+  (``kernels/global_decode_splitkv``); with ``global_decode_dielocal`` the attribute holds the
+  die-local path (``kernels/global_decode_dielocal``), which runs the die-local kernel where it
+  engages and the layer's split-KV path everywhere else.
 
 A call a fast path does not take runs the built-in method and is logged once.
 """

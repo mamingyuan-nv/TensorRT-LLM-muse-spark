@@ -1,0 +1,252 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""``global_decode_dielocal``: the global layers' pure decode steps on the die-local kernel.
+
+``LayerDecodeDielocal`` takes ``global_decode_splitkv``'s place on each of the 16 global layers
+(``attention.Dep8Attention._attn_impl`` asks it first) and holds that layer's split-KV path
+(``kernels.global_decode_splitkv.LayerDecode``) as its fallback: every call it does not take runs the
+split-KV path, which itself falls back to the built-in attention. It decides from the live attention
+metadata only, like the split-KV path (it runs eagerly between the segments of a breakable prefill
+CUDA graph), and engages when, on top of the split-KV path's own conditions:
+
+* the batch size is in ``ENGAGED_BATCHES``;
+* the layer's pool is co-located (``kv_slot_colocate``: V = K + 128 KiB, ``kv_offset`` 4) and the
+  layer's K page offset is the manager's third mapping column;
+* the request capacity ``ceil(max_seq_len / 32)`` fits the merge (<= 4,608 blocks) and the block
+  table, and the FP8 KV scale is 1.0 (the kernel applies no K/V scale);
+* the pool's die tables are valid on this rank (``die_tables.learn_and_validate``, once per manager
+  and pool, eagerly; a pool first met inside a CUDA-graph capture is declined for that call).
+
+Then ``decode_append_q8`` appends the step's K/V into the cache (the bytes the split-KV path and the
+C++ op write) and copies the queries into a contiguous BF16 buffer (its query output in BF16, no KV
+scale: an exact copy), and ``global_decode_dielocal`` runs the kernel on the pool in place.
+"""
+
+from __future__ import annotations
+
+import threading
+import weakref
+from typing import Any, Dict, Optional, Tuple
+
+import torch
+
+from tensorrt_llm.logger import logger
+
+from ...dispatch import TAG
+from ...ops.attention.global_decode_dielocal import (
+    COLOCATED_VOFF,
+    HEAD_DIM,
+    HEADS,
+    KV_HEADS,
+    MAX_BATCH,
+    PAGE,
+    PAGE_BYTES,
+    Workspace,
+    describe,
+    fits_merge,
+    make_workspace,
+    nbcap_for,
+)
+
+#: Decode batch sizes the die-local kernel serves; the split-KV path serves the others. Its work
+#: units are (request, 128-block chunk, head class, die role): 144 per request at 141,632 tokens
+#: over 424 pipes (212 SMs x 2), so the grid's tail is at most one unit in 5.4 per pipe from 16
+#: requests on [est]. Measured only at 32 requests so far; the lab's batch sweep can narrow it.
+ENGAGED_BATCHES = frozenset(range(16, MAX_BATCH + 1))
+
+_LOCK = threading.Lock()
+#: Per device: the one workspace every layer's launch uses.
+_WORKSPACES: Dict[int, Workspace] = {}
+#: Per (manager id, pool): (weak reference to the manager, pool base, verdict, flat pool view).
+_POOLS: Dict[Tuple[int, int], tuple] = {}
+
+
+def workspace_for(device: torch.device) -> Workspace:
+    """The device's workspace (allocated on first use, outside any capture)."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    with _LOCK:
+        ws = _WORKSPACES.get(index)
+        if ws is None:
+            ws = make_workspace(device)
+            _WORKSPACES[index] = ws
+        return ws
+
+
+def _pool_flat(manager: Any, pool: int) -> Optional[torch.Tensor]:
+    """The pool as a flat uint8 tensor from its base: the HND buffer of the pool's layer whose K page
+    offset is 0 (that view spans the whole pool), cut to whole 2 MiB pages."""
+    base = int(manager.kv_cache_pool_pointers[pool].reshape(-1)[0])
+    for layer_idx, local in manager.layer_offsets.items():
+        if int(manager.kv_cache_pool_mapping[local][0]) != pool or manager.kv_layer_k_page_offset(local) != 0:
+            continue
+        flat = manager.get_buffers(layer_idx, kv_layout="HND").view(torch.uint8).reshape(-1)
+        if flat.data_ptr() != base:
+            return None
+        return flat[: (flat.numel() >> 21) << 21]
+    return None
+
+
+class LayerDecodeDielocal:
+    """One global layer's die-local decode path, with the layer's split-KV path as its fallback."""
+
+    def __init__(self, attention: Any, fallback: Any, append_op: Any, decode_op: Any, library: Any) -> None:
+        self.fallback = fallback
+        self.append_op = append_op
+        self.decode_op = decode_op
+        self.library = library
+        self.sm_scale = fallback.sm_scale
+        #: Calls served (eager calls only: a graph replay runs no host code). Tests read it.
+        self.calls = 0
+        #: Why the last call was declined ("" when it was served).
+        self.last_decline = ""
+
+    def forward(self, attention: Any, q: torch.Tensor, md: Any, output: Optional[torch.Tensor]):
+        """The attention output ``[B, H * D]`` of this decode step, or None (built-in)."""
+        out = self._forward(attention, q, md, output)
+        if out is not None:
+            self.last_decline = ""
+            return out
+        return self.fallback.forward(attention, q, md, output)
+
+    def _decline(self, reason: str, key: str) -> None:
+        self.last_decline = reason
+        logger.warning_once(
+            f"{TAG} dep8 global_decode_dielocal: {reason}; running global_decode_splitkv there",
+            key=f"musespark_open.dep8.global_decode_dielocal.{key}",
+        )
+
+    # ------------------------------------------------------------------
+    def _verdict(self, manager: Any, pool: int, capturing: bool, local_layers) -> Optional[tuple]:
+        key = (id(manager), pool)
+        base = int(manager.kv_cache_pool_pointers[pool].reshape(-1)[0])
+        with _LOCK:
+            entry = _POOLS.get(key)
+        if entry is not None:
+            ref, base0, verdict, flat = entry
+            if ref() is manager and base0 == base:
+                return verdict, flat
+        if capturing:
+            return None
+        from .die_tables import learn_and_validate
+
+        flat = _pool_flat(manager, pool)
+        index_scale = int(manager.index_scales[pool])
+        workspace = workspace_for(torch.device("cuda", torch.cuda.current_device()))
+        if flat is None:
+            from .die_tables import Verdict
+
+            verdict = Verdict(None, False, "the pool has no layer view from its base", {})
+        else:
+            verdict = learn_and_validate(self.library, flat, index_scale * PAGE_BYTES,
+                                         [manager.kv_layer_k_page_offset(local) for local in local_layers],
+                                         self.sm_scale, workspace)
+        line = describe(verdict.tables, verdict.record)
+        if verdict.valid:
+            logger.info(f"{TAG} dep8 global_decode_dielocal die tables valid on this rank: {line}")
+        else:
+            logger.warning(
+                f"{TAG} dep8 global_decode_dielocal declined on this rank for pool {pool}: {verdict.reason} ({line}); "
+                "the global layers run global_decode_splitkv"
+            )
+        with _LOCK:
+            _POOLS[key] = (weakref.ref(manager), base, verdict, flat)
+        return verdict, flat
+
+    def _forward(self, attention: Any, q: torch.Tensor, md: Any, output: Optional[torch.Tensor]):
+        from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+
+        from ..global_decode_splitkv.decode import runtime_refusal
+
+        if not isinstance(md, TrtllmAttentionMetadata) or runtime_refusal(attention):
+            return None
+        batch = md.num_seqs
+        manager = md.kv_cache_manager
+        if (
+            batch <= 0
+            or md.num_contexts != 0
+            or md.num_tokens != batch
+            or manager is None
+            or md.kv_cache_block_offsets is None
+            or md.beam_width != 1
+            or md.is_cross
+            or md.enable_helix
+            or md.use_spec_decoding
+            or getattr(md.kv_cache_params, "num_extra_kv_tokens", 1)
+            or md.max_context_q_len_override is not None
+            or manager.tokens_per_block != PAGE
+            or md.kv_lens_cuda_runtime.data_ptr() != md.kv_lens_cuda.data_ptr()
+            or q.dim() != 2
+            or q.dtype != torch.bfloat16
+            or q.shape[0] < batch
+            or q.shape[1] != (HEADS + 2 * KV_HEADS) * HEAD_DIM
+            or q.stride(1) != 1
+            or (output is not None and not output[:batch].is_contiguous())
+            or attention._use_quantize_output()
+            or (attention.num_heads, attention.num_key_value_heads, attention.head_dim) != (HEADS, KV_HEADS, HEAD_DIM)
+        ):
+            return None
+        if batch not in ENGAGED_BATCHES:
+            return None
+        pools = getattr(manager, "kv_colocated_pools", None)
+        if pools is None:
+            self._decline("the KV cache manager is not kv_slot_colocate's", "manager")
+            return None
+        view = self.fallback._kv_view(attention, manager)
+        if not view:
+            return None
+        local, pool, halves, _, _ = view
+        if pools().get(pool, 0) * PAGE_BYTES != COLOCATED_VOFF or int(manager.kv_offset[pool]) * PAGE_BYTES != COLOCATED_VOFF:
+            self._decline(f"pool {pool} is not co-located (V = K + {COLOCATED_VOFF} B)", "layout")
+            return None
+        window = manager.max_attention_window_vec[local]
+        nbcap = nbcap_for(md.max_seq_len)
+        offsets = md.kv_cache_block_offsets
+        if (window is not None and window < md.max_seq_len) or pool >= offsets.shape[0]:
+            return None
+        table_rows = offsets[pool]
+        if not fits_merge(nbcap) or nbcap > table_rows.shape[-1] or not table_rows.is_contiguous():
+            self._decline(f"max_seq_len {md.max_seq_len}: {nbcap} blocks per request beyond the merge or the block "
+                          "table", "capacity")
+            return None
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self.fallback.kv_scale is None:
+            if capturing:
+                return None
+            self.fallback.kv_scale = float(attention.attn.kv_scale_quant_orig.reshape(-1)[0])
+        if self.fallback.kv_scale != 1.0:
+            self._decline(f"the FP8 KV scale is {self.fallback.kv_scale}, not 1.0", "kv_scale")
+            return None
+        global_locals = [
+            loc for loc in range(manager.kv_cache_pool_mapping.shape[0])
+            if int(manager.kv_cache_pool_mapping[loc][0]) == pool
+        ]
+        found = self._verdict(manager, pool, capturing, global_locals)
+        if found is None:
+            self._decline("first use of a pool inside a CUDA-graph capture", "capture")
+            return None
+        verdict, flat = found
+        if not verdict.valid:
+            self.last_decline = verdict.reason
+            return None
+        if capturing and torch.cuda.current_device() not in _WORKSPACES:
+            return None
+        workspace = workspace_for(q.device)
+        k_page = manager.kv_layer_k_page_offset(local)
+        q_rows = torch.empty((batch, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=q.device)
+        out = output[:batch] if output is not None else q.new_empty((batch, HEADS * HEAD_DIM))
+        self.append_op(
+            q[:batch], halves, table_rows[:batch], md.kv_lens_cuda, q_rows, None, None,
+            HEADS, KV_HEADS, HEAD_DIM, PAGE, False, False,
+        )
+        self.decode_op(
+            flat, table_rows[:batch, 0], md.kv_lens_cuda, q_rows, out, verdict.tables, workspace,
+            k_page * PAGE_BYTES, COLOCATED_VOFF, PAGE_BYTES, nbcap, self.sm_scale, 0,
+        )
+        if not capturing:
+            logger.info_once(
+                f"{TAG} dep8 global_decode_dielocal in use: layer {attention.layer_idx}, batch {batch}, pool {pool}, "
+                f"K page {k_page}, V = K + {COLOCATED_VOFF} B, capacity {nbcap} blocks",
+                key="musespark_open.dep8.global_decode_dielocal.first_use",
+            )
+        self.calls += 1
+        return out

@@ -92,6 +92,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "attention_norm_gate",
             "global_decode_splitkv",
             "kv_slot_colocate",
+            "global_decode_dielocal",
         }
     )
 
@@ -240,12 +241,14 @@ def _device_preconditions_hold(monkeypatch):
     (``kv_slot_colocate.engine_reads_k_page_offset``). Their own refusals are tested by setting
     them back."""
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        global_decode_dielocal,
         kv_slot_colocate,
     )
 
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
     monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: True)
+    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: True)
 
 
 @pytest.fixture
@@ -384,6 +387,25 @@ def test_an_engine_without_the_manager_class_hook_raises_under_every_mode(eight_
     assert not dispatch.KV_MANAGER_CLASS_HOOK.holds(None, None)
     with pytest.raises(ValueError, match="KV-cache-manager-class hook"):
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_no_jit_toolchain_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        global_decode_dielocal,
+    )
+
+    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: False)
+    with pytest.raises(ValueError, match="die-local attention's JIT-built CUDA library"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_the_die_local_path_builds_on_the_split_kv_path_and_the_slot_order():
+    assert dispatch.closure({"global_decode_dielocal"}) == {
+        "global_decode_dielocal", "global_decode_splitkv", "kv_slot_colocate"
+    }
+    names = [name for name, _ in layers.CONSTRUCT_INSTALLERS]
+    assert names.index("global_decode_splitkv") < names.index("global_decode_dielocal")
 
 
 def test_the_delivered_engine_files_carry_the_manager_class_hook():

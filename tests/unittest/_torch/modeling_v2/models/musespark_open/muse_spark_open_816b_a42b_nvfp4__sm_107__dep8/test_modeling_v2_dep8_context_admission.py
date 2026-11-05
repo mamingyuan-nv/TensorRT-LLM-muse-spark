@@ -1099,12 +1099,14 @@ def _served(monkeypatch):
     )
 
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        global_decode_dielocal,
         kv_slot_colocate,
     )
 
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
     monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: True)
+    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: True)
     return SimpleNamespace(layers=[layer] * 62), config
 
 
