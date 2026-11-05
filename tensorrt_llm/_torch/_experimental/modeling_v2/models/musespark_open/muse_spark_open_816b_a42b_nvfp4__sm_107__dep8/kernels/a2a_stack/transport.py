@@ -23,12 +23,19 @@ round's ordinal on this process (``rounds`` below) mod 2, the same on every rank
 same rounds (agreed facts). The dispatch kernel derives the parity again from the device epochs and traps on a
 mismatch. A CUDA-graph capture advances the host counter by its rounds and the device epochs by none, so a
 capture must contain an even number of rounds: every step of the target runs the stack on all 60 NVFP4 layers or
-on none (the round facts are the step's), which ``install`` checks (an even number of protocol layers).
+on none (the round facts are the step's), which ``install`` checks (an even number of protocol layers). So at every
+step boundary both counters sit at an even round (``rounds`` even; ``E_c`` a multiple of 4, i.e. the next dispatch's
+epoch ``E_c + 1`` has parity 0): a graph is captured there and replays at any later step boundary.
 
 **Abandon** (``reset_state`` after a stack dispatch whose combine never ran, on every rank): wait for this
 rank's work, barrier, refill both regions' sentinels (a round's received chunks or pushed rows would otherwise
-read as valid two rounds later), set ``E_c = E_d + 1`` (the next dispatch's parity is then the host counter's),
-barrier.
+read as valid two rounds later), set ``E_c = E_d + 1`` (the epoch after the abandoned round's), then realign both
+counters to the next even round boundary (``E_c`` up to a multiple of 4, ``rounds`` up to an even number: one round
+skipped on both sides when the interrupted step had issued an odd number of stack dispatches, i.e. ``E_c = E_d + 3``
+and ``rounds += 1``), barrier. Without the realignment a graph captured before the abandon would replay at the other
+parity and trap (review of S7c, G6 d2). Each side is rounded on its own, not from the other's parity, so an abandon
+after a capture that raised past a stack dispatch (host counter ahead by the captured rounds, device epochs not)
+also lands both on the boundary.
 """
 
 from __future__ import annotations
@@ -136,7 +143,8 @@ class StackState:
 
     def abandon(self) -> None:
         """A stack dispatch whose round never completed (``reset_state``, every rank): quiesce, refill the
-        sentinels, resynchronise the epochs to the host counter, quiesce. Eager only (it synchronises)."""
+        sentinels, resynchronise the epochs past the abandoned round, realign the device epochs and the host counter
+        to the next even round boundary, quiesce. Eager only (it synchronises)."""
         from tensorrt_llm._mnnvl_utils import MnnvlMemory
 
         if torch.cuda.is_current_stream_capturing():
@@ -148,8 +156,19 @@ class StackState:
         rc = self.lib.lib.dep8_a2a_stack_epoch_resync(self.hy_row(self.me), torch.cuda.current_stream().cuda_stream)
         if rc != 0:
             raise RuntimeError(f"[musespark_open] dep8 a2a_stack: epoch resync failed (rc={rc})")
+        realign_epochs(self.hy[self.me], self.epoch_c)  # the device at an even round boundary
+        self.rounds += self.rounds & 1  # the host too: graphs captured at a step boundary replay with their parity
         torch.cuda.synchronize()
         barrier()  # every peer's regions are clean before the next round
+
+
+def realign_epochs(hy_row: torch.Tensor, epoch_c_offset: int) -> None:
+    """One rank's ``E_c`` (the word at ``epoch_c_offset`` of its hop row) up to the next multiple of 4, on the
+    current stream: the next dispatch's epoch ``E_c + 1`` then has parity ``((E_c + 1) >> 1) & 1 == 0``, an even
+    round boundary. Unchanged when ``E_c`` already is one; otherwise ``E_c + 2`` (``E_c`` is even after the resync).
+    32-bit wrap-around like the kernels' unsigned words (the int32 view adds and masks the same bits)."""
+    ec = hy_row[epoch_c_offset:epoch_c_offset + 4].view(torch.int32)
+    ec.copy_(torch.bitwise_and(ec + 3, -4))
 
 
 def timeout_cycles() -> int:

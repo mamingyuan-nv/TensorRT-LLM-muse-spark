@@ -28,6 +28,10 @@ ranks; a VERDICT line and file at the end):
 * graph: two stack rounds captured, replayed on new inputs, bitwise the eager rounds;
 * abandon: a stack dispatch without its round on every rank, ``reset_state`` (the transport's abandon), then rounds
   of the stack and of v2, all bitwise;
+* abandon_replay (the review's G6 d2): at an even round boundary, two stack rounds captured, a third abandoned by
+  ``reset_state`` (after its dispatch; again after its experts and finalize push), the graph replayed on new inputs:
+  no parity trap, bitwise the eager stack rounds and the v2 rounds; the host counter and the device epochs realigned
+  to the even boundary, regions clean, rounds after it bitwise;
 * interleave: ``--rounds`` rounds of a random maximum 1..160 and random per-rank counts up to it, random routing (the
   stack's band, v2 below it, the stock kernels above 128), each round bitwise its v2 round; kernel pairs tallied;
 * agreed load: every rank holds the same library digests; a build failure injected on one rank raises everywhere.
@@ -344,6 +348,53 @@ def injection(env):
          diff_elems_v2_raw_vs_v2_canonical=COMM.allgather(ndiff(out_r, out_c)))
 
 
+def experts_and_push(env, x, sf, ids, sc):
+    """The stack round's experts on its routing metadata and the finalize pushing into the sources' combine-in
+    buffers (as ``StackProtocol.experts_and_finalize``); returns the combine payload placeholder."""
+    comm = env.comm
+    par, rmax = comm._dispatch_state["d8_stack_round"]
+    tile, config = env.tactic(rmax)
+    dispatched = EP * rmax
+    sizes = env.moe_lib.sizes(tile, 0, dispatched, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)
+    meta = env.buffers
+    metadata = (meta["e2p"], meta["p2t"], meta["cta_batch"], meta["cta_mnlim"], meta["num_nonexit"],
+                meta["perm_size"])
+    g2 = env.m.ops_moe_prerouted_experts.prerouted_experts(
+        x, sf.reshape(-1), ids, sc, metadata, env.args, tile, config, meta, max(sizes[1], sizes[2]), sizes[2])
+    env.m.ops_moe_finalize_push.finalize_push(g2, sizes[2], meta["e2p"], sc, env.nw, EPS, None, env.state.lx,
+                                              env.state.hy, RANK, EP, rmax, par, True)
+    return comm.get_combine_payload_tensor_in_workspace(rmax, HIDDEN, torch.bfloat16).view(dispatched, HIDDEN)
+
+
+def capture_stack_rounds(env, static, art):
+    """One CUDA graph of ``len(static)`` stack rounds through the communication object (an even count: the parity
+    rule); returns the graph and its output tensors."""
+    g = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    COMM.Barrier()
+    outs = []
+    with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
+        for i in range(len(static)):
+            comm = env.comm
+            comm._d8_flat_chain_round = True
+            x, sf, ids, sc = comm.dispatch(*static[i], list(art), use_dp_padding=False)
+            comm._d8_flat_chain_round = False
+            _par, rmax = comm._dispatch_state["d8_stack_round"]
+            payload = experts_and_push(env, x, sf, ids, sc)
+            outs.append(comm.combine(payload, all_rank_max_num_tokens=rmax))
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    return g, outs
+
+
+def epochs(env):
+    """(E_d, E_c) of this rank's stack hop row, as the kernels' unsigned words (synchronises)."""
+    st = env.state
+    row = st.hy[st.me]
+    return tuple(int(row[o:o + 4].view(torch.int32).item()) & 0xFFFFFFFF for o in (st.epoch_d, st.epoch_c))
+
+
 def graph(env):
     """Two stack rounds captured (an even count: the parity rule), replayed on new inputs: == eager. 32 tokens per rank
     at EP8, 64 at EP4 (the band there starts at 40)."""
@@ -352,33 +403,7 @@ def graph(env):
     static = [source_inputs(f"graph/{i}", RANK, rows, "uniform") for i in range(2)]
     for i in range(2):
         stack_round(env, static[i], art)
-    g = torch.cuda.CUDAGraph()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    COMM.Barrier()
-    outs = []
-    with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
-        for i in range(2):
-            comm = env.comm
-            comm._d8_flat_chain_round = True
-            x, sf, ids, sc = comm.dispatch(*static[i], list(art), use_dp_padding=False)
-            comm._d8_flat_chain_round = False
-            par, rmax = comm._dispatch_state["d8_stack_round"]
-            tile, config = env.tactic(rmax)
-            dispatched = EP * rmax
-            sizes = env.moe_lib.sizes(tile, 0, dispatched, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)
-            meta = env.buffers
-            metadata = (meta["e2p"], meta["p2t"], meta["cta_batch"], meta["cta_mnlim"], meta["num_nonexit"],
-                        meta["perm_size"])
-            g2 = env.m.ops_moe_prerouted_experts.prerouted_experts(
-                x, sf.reshape(-1), ids, sc, metadata, env.args, tile, config, meta, max(sizes[1], sizes[2]), sizes[2])
-            env.m.ops_moe_finalize_push.finalize_push(g2, sizes[2], meta["e2p"], sc, env.nw, EPS, None, env.state.lx,
-                                                      env.state.hy, RANK, EP, rmax, par, True)
-            payload = comm.get_combine_payload_tensor_in_workspace(rmax, HIDDEN, torch.bfloat16).view(
-                dispatched, HIDDEN)
-            outs.append(comm.combine(payload, all_rank_max_num_tokens=rmax))
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
+    g, outs = capture_stack_rounds(env, static, art)
     ok = True
     diffs = []
     for salt in (1, 2, 3):
@@ -417,6 +442,79 @@ def abandon(env):
         res, out_s, out_v = compare_rounds(env, f"after_abandon/{i}", [rows] * EP, "uniform")
         ok &= res["out_eq_v2"]
     emit(what="abandon", abandoned_round_was_stack=was_stack, rounds_after_ok=check(ok, "abandon"))
+
+
+def abandon_replay(env):
+    """The review's G6 d2 sequence through the communication object, twice: the abandoned round stops after its
+    dispatch, then after its experts and finalize push. Each pass starts at an even round boundary (one eager stack
+    round first when the parts before left the host counter odd: the target's steps hold 60 or 0 stack rounds, this
+    matrix's parts single ones), runs two eager stack rounds, captures two, abandons the third with ``reset_state`` on
+    every rank (host counter at an odd position, as in the review), checks that both counters were realigned (host
+    up to even, ``E_c`` = ``E_d`` + 3, a multiple of 4) and the regions are clean, replays the graph on new inputs
+    twice (each replay == the eager stack rounds == the v2 rounds, bitwise) and runs rounds of every kind after."""
+    rows = 32 if env.stack.min_tokens <= 32 else 64
+    art = [rows] * EP
+    comm = env.comm
+    canon = env.m.ops_comm_a2a_stack_dispatch.canonical
+    for abandoned in ("dispatch", "finalize"):
+        tag = f"abandon_replay/{abandoned}"
+        if env.state.rounds % 2:
+            stack_round(env, source_inputs(f"{tag}/align", RANK, rows, "uniform"), art)
+        boundary = env.state.rounds % 2 == 0 and epochs(env)[1] % 4 == 0
+        static = [source_inputs(f"{tag}/static/{i}", RANK, rows, "uniform") for i in range(2)]
+        for i in range(2):
+            stack_round(env, static[i], art)
+        g, outs = capture_stack_rounds(env, static, art)
+        lost = source_inputs(f"{tag}/lost", RANK, rows, "one_rank" if abandoned == "finalize" else "uniform")
+        comm._d8_flat_chain_round = True
+        try:
+            x, sf, ids, sc = comm.dispatch(*lost, list(art), use_dp_padding=False)
+        finally:
+            comm._d8_flat_chain_round = False
+        was_stack = comm._dispatch_state.get("d8_protocol") is env.stack
+        if abandoned == "finalize" and was_stack:
+            experts_and_push(env, x, sf, ids, sc)
+        torch.cuda.synchronize()
+        COMM.Barrier()
+        host_before, ed_before = env.state.rounds, epochs(env)[0]
+        comm.reset_state()
+        torch.cuda.synchronize()
+        COMM.Barrier()
+        ed, ec = epochs(env)
+        host = env.state.rounds
+        realigned = (host_before % 2 == 1 and host == host_before + 1 and ed == ed_before
+                     and (ec - ed) & 0xFFFFFFFF == 3 and ec % 4 == 0)
+        clean = env.state.non_sentinel() == (0, 0)
+        ok, diffs = True, []
+        for salt in (1, 2):
+            fresh = [source_inputs(f"{tag}/fresh/{salt}/{i}", RANK, rows, "uniform") for i in range(2)]
+            for i in range(2):
+                for buf, val in zip(static[i], fresh[i]):
+                    buf.copy_(val)
+            torch.cuda.synchronize()
+            COMM.Barrier()
+            g.replay()
+            torch.cuda.synchronize()
+            replayed = [o.clone() for o in outs]
+            eager = [stack_round(env, fresh[i], art)[0] for i in range(2)]
+            v2 = [stack_round(env, [canon(f[0]), canon(f[1]), f[2], f[3]], art, pick_stack=False)[0] for f in fresh]
+            d = [(ndiff(a, b), ndiff(a, c)) for a, b, c in zip(replayed, eager, v2)]
+            diffs.append(d)
+            ok &= all(v == (0, 0) for v in d)
+        del g
+        after = True
+        for i, t in enumerate((rows, 8, 128, 200)):
+            res, _o, _v = compare_rounds(env, f"{tag}/after/{i}", [t] * EP, "uniform")
+            after &= res["out_eq_v2"] and res.get("clean", True)
+        emit(what="abandon_replay", abandoned=abandoned, rows=rows, host_before_abandon=host_before,
+             host_after=host, epochs_after=[ed, ec],
+             at_boundary=check(boundary, f"{tag}: not at an even boundary before the capture"),
+             abandoned_round_was_stack=check(was_stack, f"{tag}: the abandoned round was not the stack's"),
+             realigned=check(realigned, f"{tag}: counters not realigned"),
+             clean=check(clean, f"{tag}: regions not clean after the abandon"),
+             diffs_per_rank=COMM.allgather(diffs), replay_eq_eager_eq_v2=check(ok, f"{tag}: replay"),
+             rounds_after_ok=check(after, f"{tag}: rounds after"),
+             clean_at_end=check(env.state.non_sentinel() == (0, 0), f"{tag}: regions at the end"))
 
 
 def interleave(env, rounds):
@@ -474,6 +572,7 @@ def main():
     injection(env)
     graph(env)
     abandon(env)
+    abandon_replay(env)
     interleave(env, args.rounds)
 
     verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, secs=round(time.time() - t0, 1))

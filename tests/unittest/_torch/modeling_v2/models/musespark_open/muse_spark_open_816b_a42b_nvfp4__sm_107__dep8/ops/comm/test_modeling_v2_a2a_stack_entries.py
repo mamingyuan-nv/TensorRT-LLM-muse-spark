@@ -20,7 +20,11 @@ The stack's entries are collectives; their multi-rank cells run in ``_a2a_stack_
   TRTLLM-Gen routing kernel's;
 * a whole round (dispatch, experts, finalize push, combine) equals the stock combine of ``finalize_bf16``'s rows,
   bitwise, and leaves both regions all-sentinel; two rounds in a CUDA graph replayed on new inputs equal eager;
-  the epoch resync after an abandoned dispatch makes the next round's parity the host's.
+  the epoch resync after an abandoned dispatch makes the next round's parity the host's;
+* the transport's abandon (``StackState.abandon`` on this rank's regions, no peers) realigns the device epochs and
+  the host counter to an even round boundary (wrap-around included), and a graph of two rounds captured before an
+  abandoned round replays bitwise the eager rounds and the served chain's kernels (the review's G6 d2 sequence:
+  capture 2, abandon 1, replay).
 """
 
 from __future__ import annotations
@@ -31,6 +35,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.a2a_stack import (  # noqa: E501
+    transport as stack_transport,
+)
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm import (  # noqa: E501
     a2a_stack_combine as combine_module,
 )
@@ -115,12 +122,15 @@ def test_the_libraries_build_and_bind():
 
 class OneRank:
     """Plain device memory laid out as one rank's regions (``ep 1``): LX, hop, a workspace row with the routing
-    words, the metadata buffers; sentinel-filled like the transport's."""
+    words, the metadata buffers; sentinel-filled like the transport's. It also carries the attributes
+    ``transport.StackState.abandon`` reads (``me``, ``mapping``, ``epoch_c``, ``hy_row``, ``fill_sentinels``), so the
+    transport's own abandon runs on it (with ``no_peers``)."""
 
     def __init__(self):
         self.lib = library.a2a_stack()
         rep = self.lib.sizes(1)
         self.lx_bytes, self.lx_par, self.hy_bytes, self.cin0 = rep[3], rep[4], rep[5], rep[6]
+        self.me, self.mapping, self.epoch_c = 0, None, rep[10]
         self.lx = torch.empty((1, self.lx_bytes), dtype=torch.uint8, device="cuda")
         self.hy = torch.zeros((1, self.hy_bytes), dtype=torch.uint8, device="cuda")
         self.ws = torch.zeros((1, 65536), dtype=torch.uint8, device="cuda")
@@ -140,6 +150,16 @@ class OneRank:
         assert self.lib.lib.dep8_a2a_stack_fill32(self.lx.data_ptr(), self.lx_bytes, 0x80000000, self.stream()) == 0
         assert self.lib.lib.dep8_a2a_stack_fill64(self.hy.data_ptr() + self.cin0, self.hy_bytes - self.cin0,
                                                   0xFFFFFFFFFFFFFFFF, self.stream()) == 0
+
+    fill_sentinels = fill
+
+    def hy_row(self, rank):
+        return self.hy.data_ptr() + rank * self.hy.stride(0)
+
+    def epochs(self):
+        """(E_d, E_c) of this rank's hop row, as the kernels' unsigned words (synchronises)."""
+        ed, ec = (int(v) & 0xFFFFFFFF for v in self.hy[0][:132].view(torch.int32)[[0, 32]].tolist())
+        return ed, ec
 
     def non_sentinel(self):
         c = torch.zeros(2, dtype=torch.int64, device="cuda")
@@ -455,8 +475,9 @@ def test_prerouted_experts_cells_are_the_catalog_op_bitwise(cell):
 # ----------------------------------------------------------------------------------------------- whole round
 
 
-def _round(r, wts, payloads, L, rmax, nw, eps=1e-5):
-    """One stack round on one rank: dispatch, experts on its metadata, finalize push, combine."""
+def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True):
+    """One stack round on one rank: dispatch, experts on its metadata, finalize push, combine (``combine=False``:
+    the round stops after the finalize push, as an abandoned round does)."""
     lib = moe_library.library()
     tile, config = tactic_for(rmax)
     ok, default = lib.valid(tile, 0, rmax, 8, HID, INTER, 32, config)
@@ -472,6 +493,8 @@ def _round(r, wts, payloads, L, rmax, nw, eps=1e-5):
     g2 = prerouted_experts(v["x"], v["sf"].reshape(-1), v["ids"], v["sc"], r.meta, wts.arguments, tile, config, buffers,
                            max(sizes[1], sizes[2]), sizes[2])
     finalize_push(g2, sizes[2], r.meta[0], v["sc"], nw, eps, None, r.lx, r.hy, 0, 1, rmax, par, True)
+    if not combine:
+        return None, (g2, sizes, (tile, config))
     return r.combine(L, rmax), (g2, sizes, (tile, config))
 
 
@@ -560,3 +583,103 @@ def test_the_epoch_resync_after_an_abandoned_dispatch_gives_the_next_round_the_h
     torch.cuda.synchronize()
     assert ndiff(out.cpu(), _reference_round(wts, payloads, L, rmax, nw, tactic)) == 0
     assert r.non_sentinel() == (0, 0)
+
+
+# ----------------------------------------------------------------------------------------------- abandon realignment
+
+
+@pytest.fixture
+def no_peers(monkeypatch):
+    """``StackState.abandon``'s barriers on one rank: the MNNVL communicator replaced by a no-op barrier."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._mnnvl_utils import MnnvlMemory
+
+    monkeypatch.setattr(MnnvlMemory, "get_comm", staticmethod(lambda mapping: SimpleNamespace(barrier=lambda: None)))
+
+
+def _as_int32(v):
+    return v - (1 << 32) if v >= 1 << 31 else v
+
+
+@pytest.mark.parametrize(
+    "e_d, rounds",
+    [
+        (1, 1),  # the first round abandoned: E_c 2 -> 4, host 1 -> 2
+        (3, 2),  # the second round abandoned: already at the boundary (E_c 4, host 2)
+        (5, 5),  # the review's G6 d2 position (2 eager + 2 captured + 1 abandoned): E_c 6 -> 8, host 5 -> 6
+        (7, 4),  # an even number of dispatches in the interrupted step: unchanged (E_c 8, host 4)
+        (3, 5),  # a capture that raised past its 3rd stack dispatch (host ahead, device not): E_c 4, host 6
+        (0x7FFFFFFD, 1), (0x7FFFFFFF, 2),  # across the int32 sign bit
+        (0xFFFFFFFD, 7), (0xFFFFFFFF, 8),  # unsigned wrap-around to 0
+    ],
+)
+def test_the_abandon_realigns_both_counters_to_an_even_round_boundary(no_peers, e_d, rounds):
+    r = OneRank()
+    r.hy[0][0:4].view(torch.int32).fill_(_as_int32(e_d))
+    r.lx[0][:4096].fill_(7)  # stale words: the abandon refills them
+    r.rounds = rounds
+    torch.cuda.synchronize()
+    stack_transport.StackState.abandon(r)
+    ed, ec = r.epochs()
+    assert ed == e_d, "the abandon does not move E_d"
+    assert ec == ((e_d + 4) & ~3) & 0xFFFFFFFF, "E_c: the first multiple of 4 above E_d"
+    assert (ec - e_d) & 0xFFFFFFFF in (1, 3) and ec % 4 == 0
+    assert r.rounds == rounds + (rounds & 1) and r.rounds % 2 == 0
+    assert ((ec + 1) >> 1) & 1 == r.rounds & 1 == 0, "the next dispatch's device parity is the host's, and even"
+    assert r.non_sentinel() == (0, 0)
+
+
+def _capture_two_rounds(r, wts, static, L, rmax, nw):
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        g_out = [_round(r, wts, static[i], L, rmax, nw)[0] for i in range(2)]
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    return graph, g_out
+
+
+@pytest.mark.parametrize("abandoned", ["dispatch", "finalize"])
+def test_capture_two_rounds_abandon_one_replay_is_bitwise_eager(no_peers, abandoned):
+    """The review's G6 d2 sequence at one rank: two eager rounds, two rounds captured (host 4; device E_c 4), a
+    third round abandoned after its dispatch (or after its experts and finalize push) through the transport's
+    abandon, then the graph replayed on new inputs: no parity trap, the replay bitwise the eager rounds and the
+    served chain's kernels, regions clean, and eager rounds after it as well."""
+    L, rmax = 32, 32
+    r = OneRank()
+    wts = Weights(experts=EXPERTS1)
+    nw = (torch.randn(HID, device="cuda") * 0.1).to(torch.bfloat16)
+    static = [payloads_of(L, "uniform", 300), payloads_of(L, "uniform", 301)]
+    _round(r, wts, static[0], L, rmax, nw)  # warm: buffers, library, runner
+    _round(r, wts, static[1], L, rmax, nw)
+    torch.cuda.synchronize()
+    graph, g_out = _capture_two_rounds(r, wts, static, L, rmax, nw)
+    assert r.rounds == 4 and r.epochs() == (3, 4), "captured at an even boundary; the capture moved no epoch"
+    lost = payloads_of(L, "few" if abandoned == "finalize" else "uniform", 302)
+    if abandoned == "dispatch":
+        r.dispatch(lost, rmax, tactic_for(rmax)[0])
+    else:
+        _round(r, wts, lost, L, rmax, nw, combine=False)
+    torch.cuda.synchronize()
+    assert r.rounds == 5 and r.epochs()[0] == 5
+    stack_transport.StackState.abandon(r)
+    assert r.rounds == 6 and r.epochs() == (5, 8), "realigned: one round skipped on both sides"
+    assert r.non_sentinel() == (0, 0)
+    for salt in (21, 22):
+        fresh = [payloads_of(L, "uniform", 1000 * salt + i) for i in range(2)]
+        for i in range(2):
+            for s_, f_ in zip(static[i], fresh[i]):
+                s_.copy_(f_)
+        graph.replay()
+        torch.cuda.synchronize()
+        replayed = [o.clone() for o in g_out]
+        eager = [_round(r, wts, fresh[i], L, rmax, nw) for i in range(2)]
+        torch.cuda.synchronize()
+        for i in range(2):
+            assert ndiff(replayed[i], eager[i][0]) == 0, f"salt {salt} round {i}: replay != eager"
+            want = _reference_round(wts, fresh[i], L, rmax, nw, eager[i][1][2])
+            assert ndiff(replayed[i].cpu(), want) == 0, f"salt {salt} round {i}: replay != the served chain"
+        assert r.non_sentinel() == (0, 0)
+    assert r.rounds == 10 and r.epochs()[1] % 4 == 0
