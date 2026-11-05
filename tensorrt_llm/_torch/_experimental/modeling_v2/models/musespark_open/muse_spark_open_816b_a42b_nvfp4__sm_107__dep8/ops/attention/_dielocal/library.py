@@ -138,9 +138,15 @@ def _bind(path: str) -> SimpleNamespace:
     )
 
 
+_SERVED: Optional[SimpleNamespace] = None
+
+
 def library() -> SimpleNamespace:
     """Build, load and bind the library once per process."""
-    return _jit.load(spec(), _bind)
+    global _SERVED
+    if _SERVED is None:
+        _SERVED = _jit.load(spec(), _bind)
+    return _SERVED
 
 
 def test_library() -> SimpleNamespace:

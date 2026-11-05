@@ -158,10 +158,18 @@ A2A_CTX = Spec("a2a_ctx", "musespark_open_dep8_a2a_ctx", ("dep8_ctx_a2a.cu", "ct
 SPECS: Dict[str, Spec] = {spec.key: spec for spec in (A2A_V2, A2A_CTX)}
 
 
+#: The bound libraries of this process, by key (the ops call ``library`` on every round: no build
+#: spec is made and no lock taken once a library is bound).
+_BOUND: Dict[str, SimpleNamespace] = {}
+
+
 def library(key: str) -> SimpleNamespace:
     """Build, load and bind library ``key`` once per process."""
-    spec = SPECS[key]
-    return _jit.load(spec.jit(), spec.bind)
+    lib = _BOUND.get(key)
+    if lib is None:
+        spec = SPECS[key]
+        lib = _BOUND[key] = _jit.load(spec.jit(), spec.bind)
+    return lib
 
 
 def a2a_v2() -> SimpleNamespace:
