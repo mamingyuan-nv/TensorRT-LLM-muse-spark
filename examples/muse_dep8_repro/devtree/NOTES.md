@@ -2268,6 +2268,7 @@ analytic bound.
 - **Numerics boundary (DESIGN 2.5 e)**: a request's decode row is computed by `k_swaf` on pure decode steps outside a
   breakable prefill graph and by the S1 path on mixed steps and breakable-prefill replays. Not bitwise between them:
   probabilities f16 in k_swaf, e4m3 in the S1 FMHA; the e4m3 Q and the appended K/V bytes are identical on both.
+  Within `k_swaf` a row is not batch-invariant either: "S7a fixes after review", Finding 1.
 
 ### Composition, install / engage / decline lines
 
@@ -2405,7 +2406,8 @@ prompts refused.
 ### Arms, env, provenance (spec for the gates step; `gen_dep8.py` and `provenance_check.py` not edited)
 
 - Arms `dep8v2s7a_{probe,gen,gen_rep,ctx,ctx_rep,acc,canary_iso}`: `dep8v2s23_*` with the export of `v2s7a-cand`
-  (`R/tools/tree_check.sh v2s7a-cand <cache/<tag>/v2tree>`); same env as v2s23 (no flag added or removed), same seed
+  (`R/tools/tree_check.sh v2s7a-cand <cache/<tag>/v2tree>`; after the review fixes `v2s7a-cand2`, the same package);
+  same env as v2s23 (no flag added or removed), same seed
   `cache/_tuned/dep8_v2s23_seed.json` (`790d6d68...`), same mounts (the package and the two engine files :ro). The JIT
   library builds at construction into the per-arm `/root/.cache` (`cache/<tag>/dotcache/torch_extensions`, as the S3 head
   library); compile measured inside the dev tasks' focused runs (both builds of the library in a 61 s test run). Pair
@@ -2413,6 +2415,8 @@ prompts refused.
 - The acc arm runs `gsm8k_eval.py` (strict >= 93.0, McNemar vs `dep8v2s23_acc`) and then
   `python3 /longctx_acc/longctx_gsm8k.py "$SERVER_URL" /logs/longctx_acc` with `V/jobs/longctx_acc:/longctx_acc:ro` mounted
   (McNemar vs the same harness on `dep8v2s23_acc`, p >= 0.05; absolute accuracy reported) — user decision (c).
+  With the review fixes, the S7a acc arm also has the `sleep 65` before the harness and the triggers T1-T3 after it,
+  as specified in "S7a fixes after review", Finding 2.
 - Provenance (DESIGN 6.8): the 16-path composition line on all 8 ranks; the install line above once per rank with digest
   `3aba1ae544fe`, `80 registers`, `207360 B dynamic`, `at most 320 pieces`; on gen arms at least one `engaged on this rank:
   captured into a decode CUDA graph` line per rank; no `swa_persist cannot serve`, no `declined` with reason other than
@@ -2421,7 +2425,8 @@ prompts refused.
   `fmhaSm100fKernel_...SlidingOrChunkedCausal...`, no `applyBiasRopeUpdateKVCacheV2` and no `_preattn_prep_kernel` /
   `_norm_gate_retiled_kernel` on the sliding-window layers (they remain on context / mixed / breakable-prefill steps and
   on the 16 global layers' prep and norm-gate); accuracy arms: the engagement lines' `device_launches` / 46 against the
-  rank's decode iterations.
+  rank's decode iterations, gated by the pass line n_r / N_r >= 0.50 on every rank, with the bracket procedure of "S7a
+  fixes after review", Finding 2.
 
 ### Expected decode delta vs `v2s23` [est]
 
@@ -2693,3 +2698,130 @@ Node hecate0144, class A 0200-RC5. The runner is `jobs/s2b/run_suites_task.sh` o
 
 **Verdict: needs_fix.** All pre-registered gates pass. No code defect was found. Both must-fix items are NOTES / README
 only.
+
+## S7a fixes after review (NOTES and gate spec only; tag `v2s7a-cand2`)
+
+Written 2026-11-05 by the S7a candidate-2 pass of the campaign orchestrator (stamp 20261105-1100). No package or test file
+changed, so `v2s7a-cand2` carries `v2s7a-cand`'s package (`a1cfeee`). This pass served nothing and used no GPU.
+
+| review finding | done here |
+|---|---|
+| 1 batch variance within `k_swaf` not recorded (must fix) | recorded: "Finding 1" below (DESIGN 6.5 batch-variance record) |
+| 2 the long-context gate measures engagement but does not gate on it (must fix) | pass line and count procedure pre-registered: "Finding 2" below, before any served S7a run |
+| 3 BOS (report) | not addressed; open |
+| 4 not re-tested | unchanged; open ("Not verified / open (S7a)") |
+
+### Finding 1: batch-variance record for `k_swaf` (DESIGN 2.5 e, 6.5)
+
+**`k_swaf` is not bitwise batch-invariant.** A request's output row depends on the other requests in its decode step.
+
+Mechanism [derived from `ops/attention/_swa_persist/swaf.cu`: header lines 30-37, kernel lines 324-332]:
+* The units are (request, KV head, window page), in b-major order. The batch's unit count N sets G' = min(grid, max(1,
+  N / maxpages)) and the contiguous unit range [cta N / G', (cta + 1) N / G') of each CTA.
+* A CTA hands its units to its 16 consumer warps round-robin and merges the warps' partials in a fixed order.
+* An item that straddles two CTAs is merged across them.
+* So the batch decides how an item's pages are grouped per warp and merged, and therefore the order of its floating-point
+  sums.
+
+Measured by the review (G9; `V/review_S7a/out/gpu_3_20261105-010550_rvS7a_gpu.967476/op.log` line 78; hecate0198, class A
+1202-TS6). The elements are those of the `[rows, 8192]` bf16 output:
+
+| case | compared | differing elements | fraction |
+|---|---|---|---|
+| O1, rows 0-7 | as a B 8 step vs the same rows inside the B 32 step | 3,309 / 65,536 | 5.05 % |
+| X3, rows {0, 7, 17, 28} | as their own step vs inside the X3 step (B 32, mixed windows) | 2,017 / 32,768 | 6.16 % |
+| X1, the L = 100 row (row 0) | alone vs inside the X1 step | 0 / 8,192 | 0 % |
+
+The review did not record the size of the differing elements (max abs / ulp) [not measured]. Over its batches of
+different composition, every k_swaf row stayed at the same FP64 error level:
+* O cases (B 1..32): 0.320-0.326 % pooled, worst row 0.322-0.340 % (G2);
+* the 11 batches the study refused (X cases, including the CUDA-graph padding shape X4): 0.278-0.325 % pooled, worst row
+  <= 0.341 % (G3);
+* module level, against the S1 path's 0.800-0.855 % pooled: 0.331-0.334 % pooled (G11).
+
+**Classification:** accepted as rounding-class variance (DESIGN 6.5). It is the same class as `global_decode_splitkv`'s
+batch-keyed splits (S1, `SPLITS_BY_BATCH`).
+* It is judged under user decision (c): the error against the exact-math reference at <= 1.05x production, with the
+  served GSM8K and long-context GSM8K paired McNemar as the final arbiter (user ruling 2026-11-05 ~05:40 PST).
+* It adds to the k_swaf / S1 boundary already recorded ("Numerics boundary (DESIGN 2.5 e)" in "The fast path"). In
+  serving, a decode row computed by `k_swaf` depends on the requests co-scheduled on its rank and on the CUDA-graph padding
+  rows of the step.
+* The served canary sends one request at a time (`stream_canary.py`: serial). So each streamed / unstreamed pair is
+  decoded at the same batch composition (B 1 on its rank), and this variance does not enter the canary's comparison
+  [derived].
+
+### Finding 2: the long-context gate's engagement pass line, and how the count is taken (pre-registered here, before any served S7a run)
+
+**Pass line.** It must hold on every one of the 8 ranks of `dep8v2s7a_acc`'s long-context run:
+
+  **n_r / N_r >= 0.50**
+
+The terms, for rank r over the bracket defined below:
+* **n_r**, the pure decode steps `k_swaf` served: (C_end,r - C_start,r) / 46 - d_r.
+  * C is the device launch counter, which counts every launch, CUDA-graph replays included.
+  * An engaged decode step is one `k_swaf` launch on each of the 46 sliding-window layers.
+* **d_r**, the ADP-dummy-only iterations: iteration-log lines with `adp_dummy_ctx_tokens` > 0 or `adp_dummy_gen_tokens`
+  > 0.
+  * A dummy decode step can be served by `k_swaf`, but it is not scored work.
+  * Every dummy iteration is subtracted whether or not it launched the kernel. That can only lower n_r.
+* **N_r**, the decode iterations: lines `[RANK r] iter = ...` of the iteration log (`print_iter_log: true`, as in the
+  acc arms) with `num_scheduled_requests` > 0 that are not ADP-dummy-only.
+  * Context-only iterations are not separated out. So they count in N_r, although `k_swaf` cannot serve them, which can
+    only lower the share.
+  * The reason they are not separated: in `V/gates_s6m/runs/dep8v2s6m_acc` the per-iteration `states` dict lags the
+    scheduled batch. At rank 0, iterations 1045-1050, `num_scheduled_requests` is 1 while `states` says
+    `num_generation_tokens` 5.
+  * At concurrency 128 almost every context chunk runs in a mixed iteration with decode rows [derived], so few
+    iterations are context-only.
+
+The review's model estimated 0.68-0.79 [est], but in decode *token-steps*. No estimate exists in iterations.
+
+Outcomes:
+* A rank below 0.50 fails the engagement condition.
+* A rank whose bracket cannot be formed (below) is "not measured".
+* In either case the long-context McNemar is reported but cannot accept S7a under user decision (c). The arm may be
+  re-run. This line and this procedure are not changed after any S7a run.
+
+Reported per rank: C_start, C_end, (C_end - C_start) mod 46 (expected 0), d_r, N_r, n_r / N_r, and the `s1_path_calls`
+reasons of the rank's last line.
+
+**Why the count needs a procedure (facts).**
+* The interpreter-exit line `... device_launches={...} ... final=1` comes from an `atexit` hook
+  (`Engagement._at_exit`), so it is written only on a normal interpreter exit.
+* Each of the 10 `dep8v2s6m_*` served worker logs in `V/gates_s6m/runs` holds the srun step's `CANCELLED ... DUE to
+  SIGNAL Terminated` line. None holds a `final=1` line of the die-local engagement counter, the analogous shutdown line.
+  So no exit-time line is to be expected in served arms.
+* The periodic line is written only from eager forwards outside breakable prefill graphs (`LayerSwaf.plan` ->
+  `Engagement.maybe_log`), at most once per 60 s. It reports the count that the previous written line copied
+  asynchronously.
+* Decode CUDA-graph replays run no host code. So a run's last periodic line misses up to a period of launches plus the
+  graph-only decode tail.
+
+**The bracket.** The acc arm's benchmark command adds, around the unchanged harness call `longctx_gsm8k.py`:
+* `sleep 65` before it;
+* after it exits: `sleep 65`, trigger T1, `sleep 65`, trigger T2, `sleep 65`, trigger T3.
+
+A trigger is 32 concurrent `/v1/completions` requests, not scored:
+* each request is >= 4,096 token ids that occur in no earlier prompt, so the prefix cache cannot shorten its context step;
+* `max_tokens` is 1.
+
+Why a trigger writes a line [derived]: the image's default `prefill_capture_num_tokens` stops at 3,072 tokens
+(`tensorrt_llm/llmapi/llm_args.py:5933-5934` of the image's source, `pristine_src`), and the acc arms set none. So the trigger's context step runs eagerly, outside a breakable
+graph. On a rank idle for >= 60 s it writes a line and starts a new copy.
+
+For each rank r:
+* **L_a** is r's first engagement line at or after the harness's first request.
+  * It must lie within 60 s of that request, and r's previous line must be >= 60 s older. The 65 s idle gap ensures
+    both.
+  * **C_start,r** is the `device_launches_at_previous_line` value of r's next written line. That is the count copied at
+    L_a, before any harness decode step on r.
+* **L_b** is r's first engagement line after the harness's last response (at T1, or at T2 if T1 sent r nothing).
+  * **C_end,r** is the value of r's next written line (at T2 or T3). That is the count copied at L_b, after every harness
+    decode step.
+* **The bracket** is r's iteration-log lines with timestamps in [t(L_a), t(L_b)], in seconds, both ends inclusive.
+  Inclusive ends can only add iterations to N_r and dummies to d_r.
+* A rank with no L_a, no L_b, or no written line after L_b by T3 is "not measured".
+
+The tool that applies this does not exist yet: the line and iteration-log parser, and the trigger client. It belongs to
+the S7a gates step and must implement exactly this. `V/jobs/longctx_acc/README.md` ("Gate use") still says "report";
+this item supersedes it for the gate.
