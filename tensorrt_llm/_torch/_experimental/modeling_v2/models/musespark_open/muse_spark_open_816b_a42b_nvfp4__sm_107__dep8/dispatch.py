@@ -161,8 +161,8 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "expert_tactics",
         "the flat MoE chain's expert runner takes a named tactic per tuning bucket of the "
         "dispatched rows (the catalog fp4_block_scale_moe_runner with tactic=; rank 0's tuned "
-        "picks, bucket 32 [32, 236]) instead of each rank's own autotuner pick; a bucket outside "
-        "the table takes the BROADCAST-agreed autotuner tactic (kernels/expert_tactics)",
+        "picks, bucket 32 [32, 236]) instead of each rank's own autotuner pick; the table holds every "
+        "bucket the layer's rule can return, else the path refuses at load (kernels/expert_tactics)",
         "load",
         depends_on=("flat_moe",),
     ),

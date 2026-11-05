@@ -52,8 +52,9 @@ def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
     refusal agreed. Idempotent.
 
     Raises:
-        ValueError: if no layer runs the flat chain, or a table entry is outside the catalog
-            entry's domain for a layer's geometry.
+        ValueError: if no layer runs the flat chain, the table lacks a bucket a layer's rule can
+            return (e.g. ``max_num_tokens`` above 8192 per rank), or a table entry is outside the
+            catalog entry's domain for a layer's geometry.
     """
     from tensorrt_llm.logger import logger
 
@@ -98,7 +99,7 @@ def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
         f"layers takes the named tactic of its tuning bucket ({len(tactics.table)} buckets, "
         f"{min(tactics.table)}..{max(tactics.table)}; bucket 32 {list(tactics.table[32])}), "
         "checked against the catalog entry's declared domain (listed by the runner, or a certified "
-        "Muse dep8 attention-DP pair); another bucket takes the agreed (BROADCAST) autotuner tactic"
+        "Muse dep8 attention-DP pair) and holding every bucket the layers' rule can return"
     )
 
 

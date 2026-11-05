@@ -328,14 +328,9 @@ class Dep8MoE(MuseSparkOpenMoE):
         arguments = expert_arguments(self.experts.backend)
         tactic = None
         if self._d8_tactics is not None:
-            # expert_tactics: the tactic of the call's bucket; outside the table, the agreed one.
+            # expert_tactics: the tactic of the call's bucket (the table holds every bucket the
+            # rule can return: checked at load).
             tactic = self._d8_tactics.tactic(x_fp4.shape[0])
-            if tactic is None:
-                from .kernels.expert_tactics.table import agreed_tactic
-
-                tactic = agreed_tactic(
-                    arguments, runner_inputs(arguments, x_fp4, x_sf, ids, scales), ids.shape[-1]
-                )
         return run_experts(
             fp4_block_scale_moe_runner,
             arguments,
@@ -407,31 +402,6 @@ FAST_ROUTE_MAX_ROWS = 128
 #: ``router_bf16x3``'s two bands: the 3..32-row op and the op above 128 rows.
 ROUTER_SMALL_ROWS = (3, 32)
 ROUTER_LARGE_ABOVE = 128
-
-
-def runner_inputs(arguments, x_fp4, x_sf, ids, scales) -> list:
-    """The expert runner's 18 tensors in its order (``FP4BlockScaleMoEInputs``)."""
-    a = arguments
-    return [
-        None,
-        None,
-        x_fp4,
-        x_sf.flatten().view(torch.float8_e4m3fn),
-        a["gemm1_weights"],
-        a["gemm1_weights_scale"],
-        a["gemm1_bias"],
-        a["gemm1_alpha"],
-        a["gemm1_beta"],
-        a["gemm1_clamp_limit"],
-        a["gemm2_weights"],
-        a["gemm2_weights_scale"],
-        a["gemm2_bias"],
-        a["output1_scale_scalar"],
-        a["output1_scale_gate_scalar"],
-        a["output2_scale_scalar"],
-        scales,
-        ids,
-    ]
 
 
 def run_experts(op, arguments, x_fp4, x_sf, ids, scales, *, tactic) -> List[torch.Tensor]:

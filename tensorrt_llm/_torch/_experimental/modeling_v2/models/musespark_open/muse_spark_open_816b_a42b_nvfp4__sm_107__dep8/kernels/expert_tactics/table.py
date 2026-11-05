@@ -13,22 +13,20 @@ that configuration, the same on every rank.
   the EP size, then the largest power of two, capped at 8192) to the tactic rank 0 picked in the
   campaign's tuned cache for this geometry, every bucket 1..8192 (bucket 32 is ``[32, 236]``,
   pinned on every rank there by a 928-tactic sweep on real skewed routing).
-* ``agreed_tactic`` (``tactic_agreement``) serves a bucket outside the table (none is reachable
-  with ``max_num_tokens`` 8192 per rank): the autotuner's ``choose_one`` under this target's
-  own op key with the stock ``DistributedTuningStrategy.BROADCAST``, so in the engine's tuning
-  warm-up rank 0 profiles and broadcasts, and outside it every rank reads the same shared cache
-  entry or the same fallback.
 
-The table is checked against the catalog entry's declared domain once, at load
-(``check_table``: listed by the runner at each bucket's profiled row count, and admitted by the
-entry's guard at the bucket's first and last dispatched row count), on every rank, and the
-refusal is agreed.
+The table is checked once, at load (``check_table``), on every rank, and the refusal is agreed:
+it must hold every bucket the layer's rule can return (``missing_buckets``: 1, 2, 4, .. up to the
+rule's top bucket, which is the call's ``tune_max_num_tokens`` when that exceeds 8192), and each
+entry must be inside the catalog entry's declared domain (listed by the runner at the bucket's
+profiled row count, and admitted by the entry's guard at the bucket's first and last dispatched
+row count). So a served call always finds its bucket's tactic; there is no per-rank or agreed
+autotuner fallback to fall into.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Tuple
 
 #: (tuning bucket -> (tile, config)) of the Muse dep8 expert call (top-8, intermediate 4096,
 #: 32 local experts, SwiGLU): rank 0's picks in the campaign's tuned autotuner cache.
@@ -48,11 +46,6 @@ EXPERT_TACTICS: Dict[int, Tuple[int, int]] = {
     4096: (256, 7),
     8192: (256, 5),
 }
-
-#: The autotuner op key of the agreed tactics: apart from the built-in custom op's per-rank
-#: (INDEPENDENT) entries, in the cache's shared section.
-AGREEMENT_OP = "musespark_dep8::fp4_expert_runner"
-
 
 def bucket_rule(ep_size: int, tune_max_num_tokens: int, use_dp: bool) -> Callable[[int], int]:
     """The autotuner's bucket of a call's row count, read off the engine's own tuning spec for the
@@ -77,9 +70,28 @@ class ExpertTactics:
         rule = bucket_rule(ep_size, arguments["tune_max_num_tokens"], arguments["use_dp"])
         return cls(rule=rule, table=dict(EXPERT_TACTICS))
 
-    def tactic(self, rows: int) -> Optional[Tuple[int, int]]:
-        """The named tactic of a call with ``rows`` dispatched rows, or None outside the table."""
-        return self.table.get(self.rule(rows))
+    def tactic(self, rows: int) -> Tuple[int, int]:
+        """The named tactic of a call with ``rows`` dispatched rows.
+
+        Raises:
+            KeyError: if the rule's bucket is not in the table (``check_table`` refuses such a
+                table at load, so a served layer never gets here).
+        """
+        bucket = self.rule(rows)
+        if bucket not in self.table:
+            raise KeyError(f"expert_tactics: no tactic for bucket {bucket} ({rows} dispatched rows)")
+        return self.table[bucket]
+
+
+def missing_buckets(rule: Callable[[int], int], buckets, ep_size: int) -> List[int]:
+    """The buckets ``rule`` can return for some dispatched row count that ``buckets`` lacks.
+
+    The rule deflates the rows by the EP size and takes the largest power of two, at least 1, up
+    to its top bucket ``rule(ep_size << 40)`` (8192, or the call's ``tune_max_num_tokens`` when
+    that is larger): so it returns 1, 2, 4, .. 8192 and the top bucket, and nothing else."""
+    top = rule(ep_size << 40)
+    reachable = {rule(ep_size * (1 << i)) for i in range(max(top, 1).bit_length())} | {rule(1), top}
+    return sorted(reachable - set(buckets))
 
 
 def _runner(arguments: Dict[str, Any], top_k: int):
@@ -141,7 +153,11 @@ def check_table(arguments: Dict[str, Any], hidden_size: int, top_k: int, tactics
         valid = runner.get_valid_configs(top_k, hidden_size, a["intermediate_size"], a["local_num_experts"], rows)
         return list(tactic) in [list(v) for v in valid]
 
-    bad = []
+    bad = [
+        f"bucket {bucket}: the layer's rule returns it (from {ep_size * bucket} dispatched rows) and the "
+        "table names no tactic for it"
+        for bucket in missing_buckets(tactics.rule, tactics.table, ep_size)
+    ]
     for bucket, tactic in sorted(tactics.table.items()):
         if tactics.rule(ep_size * bucket) != bucket:
             bad.append(f"bucket {bucket}: {ep_size * bucket} rows map to bucket {tactics.rule(ep_size * bucket)}")
@@ -171,38 +187,3 @@ def check_table(arguments: Dict[str, Any], hidden_size: int, top_k: int, tactics
                 )
     return bad
 
-
-def agreed_tactic(arguments: Dict[str, Any], inputs: Sequence[Any], top_k: int) -> List[int]:
-    """``tactic_agreement``: the tactic of a bucket outside the table, from the autotuner under this
-    target's op key with the BROADCAST strategy.
-
-    ``inputs`` are the runner's 18 tensors in its order (``FP4BlockScaleMoEInputs``), with the
-    call's ``topk_weights`` / ``topk_ids``. As the custom op does, the tuner sees dummy top-k
-    tensors it can regenerate per profiled shape (``prepare_dummy_topk_and_hook``).
-    """
-    from tensorrt_llm._torch.autotuner import AutoTuner, DistributedTuningStrategy
-    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import prepare_dummy_topk_and_hook
-
-    a = arguments
-    runner = _runner(arguments, top_k)
-    routing_logits, topk_weights, topk_ids, config = prepare_dummy_topk_and_hook(
-        routing_method_type=a["routing_method_type"],
-        topk_weights=inputs[16],
-        topk_ids=inputs[17],
-        hidden_states=inputs[2],
-        routing_logits=inputs[0],
-        base_tuning_config=runner.tuning_config,
-        top_k=top_k,
-        num_experts=a["num_experts"],
-        local_num_experts=a["local_num_experts"],
-        n_group=None,
-        topk_group=None,
-        routed_scaling_factor=None,
-        hidden_states_index=2,
-        local_expert_offset=a["local_expert_offset"],
-        use_dp=a["use_dp"],
-    )
-    config = dataclasses.replace(config, distributed_tuning_strategy=DistributedTuningStrategy.BROADCAST)
-    tuner_inputs = [routing_logits] + list(inputs[1:16]) + [topk_weights, topk_ids]
-    _, tactic = AutoTuner.get().choose_one(AGREEMENT_OP, [runner], config, tuner_inputs)
-    return [-1, -1] if tactic == -1 else list(tactic)

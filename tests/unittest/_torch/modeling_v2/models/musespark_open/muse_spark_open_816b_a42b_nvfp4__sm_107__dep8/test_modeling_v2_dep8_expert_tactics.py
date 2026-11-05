@@ -14,8 +14,9 @@
   catalog entry with a tactic its guard (``is_valid``) admits: listed by the runner at that count,
   or -- on exactly 7 / 16 / 31 / 64 counts of buckets 8 / 16 / 32 / 64 -- a pair of the entry's
   certified Muse dep8 attention-DP domain, the same pairs the table names.
-* The flat chain hands the expert call the tactic of its bucket, and asks for the agreed one
-  outside the table.
+* The table holds every bucket the rule can return (``missing_buckets``); at a
+  ``tune_max_num_tokens`` above 8192 the rule's top bucket is missing, so the load check refuses.
+* The flat chain hands the expert call the tactic of its bucket; a bucket outside the table raises.
 """
 
 from __future__ import annotations
@@ -168,8 +169,6 @@ def test_the_chain_names_the_tactic_of_its_bucket(monkeypatch):
     seen = []
     monkeypatch.setattr(flat_moe, "expert_arguments", lambda backend: dict(_DEP8_CALL))
     monkeypatch.setattr(moe, "run_experts", lambda op, args, x, sf, ids, s, *, tactic: seen.append(tactic))
-    monkeypatch.setattr(table, "agreed_tactic", lambda args, inputs, top_k: [-1, -1])
-    monkeypatch.setattr(moe, "runner_inputs", lambda args, x, sf, ids, scales: [])
     m = object.__new__(moe.Dep8MoE)
     m.__dict__.update(
         experts=SimpleNamespace(backend=None),
@@ -177,7 +176,21 @@ def test_the_chain_names_the_tactic_of_its_bucket(monkeypatch):
     )
     ids = torch.zeros(256, 8, dtype=torch.int32)
     m._d8_experts(torch.zeros(256, 1), torch.zeros(256, 1), ids, torch.zeros(256, 8))
-    m._d8_experts(torch.zeros(8, 1), torch.zeros(8, 1), ids[:8], torch.zeros(8, 8))
+    with pytest.raises(KeyError, match="no tactic for bucket 1"):
+        m._d8_experts(torch.zeros(8, 1), torch.zeros(8, 1), ids[:8], torch.zeros(8, 8))
     m.__dict__["_d8_tactics"] = None
     m._d8_experts(torch.zeros(8, 1), torch.zeros(8, 1), ids[:8], torch.zeros(8, 8))
-    assert seen == [(32, 236), [-1, -1], None]
+    assert seen == [(32, 236), None]
+
+
+@pytest.mark.parametrize("tune_max_num_tokens, missing", [(8192, []), (4096, []), (16384, [16384])])
+def test_a_table_without_a_bucket_the_rule_returns_is_refused(tune_max_num_tokens, missing):
+    """N5: above 8192 tokens per rank the engine's rule returns ``tune_max_num_tokens`` itself, which
+    the table does not hold: the load check lists it (and the installer refuses, agreed)."""
+    rule = table.bucket_rule(8, tune_max_num_tokens, True)
+    assert table.missing_buckets(rule, table.EXPERT_TACTICS, 8) == missing
+    reached = {rule(x) for x in range(1, 8 * max(tune_max_num_tokens, 8192) * 2 + 1, 7)}
+    assert sorted(reached - set(table.EXPERT_TACTICS)) == missing
+    assert table.missing_buckets(rule, {b: t for b, t in table.EXPERT_TACTICS.items() if b != 64}, 8) == sorted(
+        set(missing) | {64}
+    )

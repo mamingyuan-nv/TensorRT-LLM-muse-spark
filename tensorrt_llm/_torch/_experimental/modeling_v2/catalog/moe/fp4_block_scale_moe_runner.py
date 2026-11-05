@@ -212,8 +212,7 @@ def _muse_dep8_cells() -> Tuple[Cell, ...]:
             ),
             Cell(
                 why="muse dep8 sm107: 512 dispatched rows, window at 224, unfinalized, the runner's own "
-                "choice [-1, -1] (what the dep8 target names outside its table when the autotuner "
-                "has no entry)",
+                "choice [-1, -1] (what the autotuner returns for a bucket it has no entry for)",
                 spec=dict(tokens=512, local_expert_offset=224, tactic=RUNNER_DEFAULT_TACTIC, **_MUSE_DEP8),
             ),
         )
