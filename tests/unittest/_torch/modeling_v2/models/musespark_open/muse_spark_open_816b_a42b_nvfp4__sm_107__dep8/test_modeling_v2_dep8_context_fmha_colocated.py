@@ -112,8 +112,12 @@ def _colocated_class():
 
 
 class _Side:
-    """One KV cache manager V2 (16 global layers) holding the case's requests, its pool filled with
-    random bytes (``noise`` seed), the layer's logical K/V written through its own page view."""
+    """One KV cache manager V2 (16 global layers) holding the case's requests; every K and V page of
+    their blocks, of all 16 layers, filled with random bytes (``noise`` seed); then the layer's logical
+    K/V written at its own pages. Pages are addressed as the engine addresses them: from a layer's K
+    base, the K page of block ``b`` is page ``2 b`` and its V page ``2 b + kv_offset`` (1 in the image
+    order, 4 co-located; ``get_buffers``' axis 1 is (K, V) of one block only in the image order).
+    """
 
     def __init__(self, cls, attention, news, prefixes, logical, noise: int):
         import tensorrt_llm
@@ -144,15 +148,21 @@ class _Side:
         )
         self.req = list(range(reqs))
         self.mgr.add_dummy_requests(self.req, totals)
+        self.kv_offset = int(self.mgr.kv_offset[0])
         g = torch.Generator(device="cuda").manual_seed(noise)
-        for layer in GLOBAL_LAYERS:  # every page of the pool: K and V of each layer
-            flat = self.mgr.get_buffers(layer, kv_layout="HND").view(torch.uint8)
-            flat.copy_(torch.randint(0, 255, flat.shape, dtype=torch.uint8, device="cuda", generator=g))
+        for layer in GLOBAL_LAYERS:  # the requests' K and V pages of every layer: noise
+            pages = self.pages(layer)
+            for block_ids in self.mgr.get_batch_cache_indices(self.req, layer_idx=layer):
+                k = 2 * torch.tensor(block_ids, dtype=torch.long, device="cuda")
+                for idx in (k, k + self.kv_offset):
+                    pages[idx] = torch.randint(0, 256, (idx.numel(),) + tuple(pages.shape[1:]), dtype=torch.uint8,
+                                               device="cuda", generator=g)
         self.blocks = self.mgr.get_batch_cache_indices(self.req, layer_idx=self.layer)
-        view = self.buffer()
+        pages = self.pages(self.layer)
         for r, block_ids in enumerate(self.blocks):
-            ids = torch.tensor(block_ids[: logical[r].shape[0]], dtype=torch.long, device="cuda")
-            view[ids] = logical[r].view(torch.uint8)
+            k = 2 * torch.tensor(block_ids[: logical[r].shape[0]], dtype=torch.long, device="cuda")
+            pages[k] = logical[r][:, 0].view(torch.uint8)
+            pages[k + self.kv_offset] = logical[r][:, 1].view(torch.uint8)
         Cls = get_attention_backend("TRTLLM")
         self.md = Cls.Metadata(
             num_contexts=reqs,
@@ -168,24 +178,34 @@ class _Side:
         )
         self.md.prepare()
 
-    def buffer(self) -> torch.Tensor:
-        """The layer's ``[blocks, 2, G, page, D]`` page view, as bytes."""
-        return self.mgr.get_buffers(self.layer, kv_layout="HND").view(torch.uint8)
+    def pages(self, layer: int) -> torch.Tensor:
+        """Layer ``layer``'s pages ``[2 x blocks, G, page, D]`` from its K base, as bytes."""
+        view = self.mgr.get_buffers(layer, kv_layout="HND").view(torch.uint8)
+        return view.reshape(-1, *view.shape[2:])
+
+    def _slots(self, r: int, pos: int):
+        b = self.blocks[r][pos // PAGE]
+        return 2 * b, 2 * b + self.kv_offset, pos % PAGE
 
     def chunk(self) -> list:
-        """The chunk's K/V bytes per request, ``[2, G, new, D]``, read through the page view."""
-        u8 = self.buffer()
+        """The chunk's K/V bytes per request, ``[2, G, new, D]``, at the engine's addresses."""
+        pages = self.pages(self.layer)
         out = []
         for r, (n, p) in enumerate(zip(self.news, self.prefixes)):
-            rows = [u8[self.blocks[r][pos // PAGE], :, :, pos % PAGE, :] for pos in range(p, p + n)]
+            rows = []
+            for pos in range(p, p + n):
+                k, v, t = self._slots(r, pos)
+                rows.append(torch.stack([pages[k, :, t, :], pages[v, :, t, :]]))
             out.append(torch.stack(rows, dim=2).clone())
         return out
 
     def poison_chunk(self) -> None:
-        u8 = self.buffer()
+        pages = self.pages(self.layer)
         for r, (n, p) in enumerate(zip(self.news, self.prefixes)):
             for pos in range(p, p + n):
-                u8[self.blocks[r][pos // PAGE], :, :, pos % PAGE, :] = 0x7F
+                k, v, t = self._slots(r, pos)
+                pages[k, :, t, :] = 0x7F
+                pages[v, :, t, :] = 0x7F
 
     def close(self) -> None:
         shutdown = getattr(self.mgr, "shutdown", None)
@@ -251,7 +271,7 @@ def test_the_route_on_the_colocated_order_is_bitwise_the_image_order(case, layer
             calls.append(ctx.calls - before)
             chunks.append(side.chunk())
         assert calls == ([1, 1] if routed else [0, 0]), calls
-        assert not torch.isnan(outs[1].float()).any()
+        assert not torch.isnan(outs[0].float()).any() and not torch.isnan(outs[1].float()).any()
         assert torch.equal(_bits(outs[1]), _bits(outs[0])), f"{case} layer {layer}: the route's output differs"
         for r, (a, b) in enumerate(zip(*chunks)):
             assert torch.equal(a, b), f"{case} layer {layer} request {r}: the appended K/V differ"
