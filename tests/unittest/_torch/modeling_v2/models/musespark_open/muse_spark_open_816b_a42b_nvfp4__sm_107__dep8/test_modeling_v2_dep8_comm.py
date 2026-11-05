@@ -18,6 +18,9 @@ lab's: ``ops/comm/_a2a_op_matrix.py`` and the S2b lab harness):
 * the combine after a v2 dispatch refuses a non-BF16 payload (the payload contract);
 * the installer refuses on any layer before re-classing any, re-classes all 62 layers' objects,
   attaches one sync region per shared workspace, and is idempotent;
+* ``a2a_context_combine``: after a stock dispatch of >= 129 tokens per rank whose BF16 payload is in
+  the combine region, the persistent combine replaces the stock one; a staged payload, a smaller
+  round or a v2 round keeps its own combine; its installer needs ``a2a_decode``'s re-class;
 * the built-in methods the protocol path copies are the ones it was copied from (source pin).
 """
 
@@ -38,6 +41,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     dispatch,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+    a2a_context_combine,
     a2a_decode,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.a2a_decode import (  # noqa: E501
@@ -187,6 +191,11 @@ def stock(monkeypatch):
                          all_rank_num_tokens, use_dp_padding=None, **kwargs):
         calls.append(("dispatch", max(all_rank_num_tokens)))
         self._dispatch_state["runtime_max_tokens_per_rank"] = max(all_rank_num_tokens)
+        self._dispatch_state["local_num_tokens"] = token_selected_slots.size(0)
+        self._dispatch_state["combine_payload_offset"] = self._workspace_state.get("combine_storage_offset")
+        self._dispatch_state["active_rank_mask_snapshot"] = ActiveRankMaskSnapshot(
+            active_rank_mask=None, committed_generation=None
+        )
         self._dispatch_state["phase"] = "dispatched"
         return hidden_states, hidden_states_sf, token_selected_slots, token_final_scales
 
@@ -457,3 +466,95 @@ def test_the_shipped_protocol_settings_and_spin_budget(monkeypatch):
     assert transport.timeout_cycles() == 1800 * 2_000_000_000
     monkeypatch.setenv("TRTLLM_MOE_A2A_WARMUP_TIMEOUT_SEC", "60")
     assert transport.timeout_cycles() == 300 * 2_000_000_000
+
+
+# --------------------------------------------------------------------------
+# a2a_context_combine
+# --------------------------------------------------------------------------
+
+
+class _RecordingCtx(a2a_context_combine.CtxCombine):
+    def __init__(self):
+        super().__init__(timeout_cycles=1, pdl=True)
+        self.calls = []
+
+    def combine(self, comm, final_hidden_states, local_num_tokens, runtime_max_tokens_per_rank, combine_payload_offset):
+        self.calls.append((local_num_tokens, runtime_max_tokens_per_rank, combine_payload_offset))
+        return torch.zeros((local_num_tokens, final_hidden_states.shape[-1]), dtype=torch.bfloat16)
+
+
+def _ctx_comm(protocol, ctx, rmax):
+    """An adopted communication whose workspace row 0 is a host buffer holding the combine region."""
+    comm = _adopted(protocol)
+    comm._d8_combines = (ctx,)
+    region_bytes = 8 * rmax * _HIDDEN * 2
+    comm.workspace = torch.zeros((8, 4096 + region_bytes), dtype=torch.uint8)
+    comm._workspace_state["combine_storage_offset"] = 4096
+    return comm
+
+
+def _stock_dispatch_into_region(comm, rmax):
+    """A stock dispatch (recorded), then the finalize's payload view of the combine region."""
+    comm.dispatch(all_rank_num_tokens=[rmax] * 8, **_nvfp4_rows(rmax))
+    comm._dispatch_state["combine_payload_offset"] = 4096
+    row = comm.workspace[comm.ep_rank]
+    return row[4096 : 4096 + 8 * rmax * _HIDDEN * 2].view(torch.bfloat16).view(8 * rmax, _HIDDEN)
+
+
+@pytest.mark.parametrize("rmax", [129, 256, 1792])
+def test_the_persistent_combine_takes_a_large_round_whose_payload_is_in_the_workspace(stock, rmax):
+    protocol, ctx = _RecordingProtocol(), _RecordingCtx()
+    comm = _ctx_comm(protocol, ctx, rmax)
+    payload = _stock_dispatch_into_region(comm, rmax)
+    out = comm.combine(payload, all_rank_max_num_tokens=rmax)
+    assert ctx.calls == [(rmax, rmax, 4096)] and tuple(out.shape) == (rmax, _HIDDEN)
+    assert stock == [("dispatch", rmax)], "the dispatch is the stock one, the combine is not"
+    assert comm._dispatch_state == {"phase": "idle"} and comm._d8_last_round == ("stock", "a2a_ctx")
+
+
+def test_a_staged_payload_keeps_the_stock_combine(stock):
+    protocol, ctx = _RecordingProtocol(), _RecordingCtx()
+    comm = _ctx_comm(protocol, ctx, 129)
+    _stock_dispatch_into_region(comm, 129)
+    staged = torch.zeros((8 * 129, _HIDDEN), dtype=torch.bfloat16)
+    comm.combine(staged)
+    assert ctx.calls == [] and stock[-1] == ("combine", (8 * 129, _HIDDEN))
+    assert comm._d8_last_round == ("stock", "stock")
+
+
+def test_decode_sized_rounds_never_reach_the_persistent_combine(stock):
+    protocol, ctx = _RecordingProtocol(), _RecordingCtx()
+    comm = _ctx_comm(protocol, ctx, 128)
+    comm.dispatch(all_rank_num_tokens=[128] * 8, **_nvfp4_rows(128))
+    comm.combine(torch.zeros((8 * 128, _HIDDEN), dtype=torch.bfloat16))
+    assert ctx.calls == [] and comm._d8_last_round == ("a2a_v2", "a2a_v2")
+    assert ctx.combine_refusal(comm, torch.zeros(1), 128) == ctx.EXPECTED
+
+
+def test_the_context_combine_install_needs_the_a2a_decode_reclass(install_env, monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm._a2a import (  # noqa: E501
+        library,
+    )
+
+    record, _ = install_env
+    loads = []
+    v2_load = library.load_agreed
+
+    def load_agreed(mapping, key):
+        loads.append(key)
+        return v2_load(mapping, "a2a_v2") if key == "a2a_v2" else SimpleNamespace(max_ep=64, digest="c7x")
+
+    monkeypatch.setattr(library, "load_agreed", load_agreed)
+    monkeypatch.setattr(a2a_context_combine, "word_offsets", lambda comm: (0, 64, 128, 192))
+    shell, comms = _shell()
+    with pytest.raises(ValueError, match="not the a2a_decode re-class"):
+        a2a_context_combine.install(shell, dispatch.plan_of("a2a_context_combine"))
+    assert loads == []
+    a2a_decode.install(shell, dispatch.plan_of("a2a_context_combine"))
+    a2a_context_combine.install(shell, dispatch.plan_of("a2a_context_combine"))
+    kernel = comms[0]._d8_combines[0]
+    assert isinstance(kernel, a2a_context_combine.CtxCombine) and kernel.min_tokens == 129
+    assert all(c._d8_combines == (kernel,) for c in comms)
+    assert comms[0]._workspace_state[a2a_context_combine.OFFSETS_KEY] == (0, 64, 128, 192)
+    a2a_context_combine.install(shell, dispatch.plan_of("a2a_context_combine"))
+    assert loads == ["a2a_v2", "a2a_ctx"], "each library loads once; the second install is a no-op"

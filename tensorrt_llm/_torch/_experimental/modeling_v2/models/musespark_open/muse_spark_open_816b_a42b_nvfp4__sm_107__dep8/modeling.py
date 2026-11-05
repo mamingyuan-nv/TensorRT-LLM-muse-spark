@@ -82,6 +82,9 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   re-classed so that a round of 1..128 tokens per rank whose rows fit an LL row runs the v2
   protocol (one dispatch and one combine kernel, JIT-built; bitwise the stock combine), chosen per
   round inside the communication object from facts every rank agrees on.
+* ``a2a_context_combine`` (``comm``, ``kernels/a2a_context_combine``, load hook), the stock
+  protocol's rounds of >= 129 tokens per rank combined by one persistent-grid kernel when the
+  payload is in the workspace (JIT-built; bitwise and wire-compatible with the stock combine).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -345,6 +348,7 @@ DEP8_PATHS: frozenset = frozenset(
         "finalize_in_workspace",
         "static_expert_placement",
         "a2a_decode",
+        "a2a_context_combine",
     }
 )
 

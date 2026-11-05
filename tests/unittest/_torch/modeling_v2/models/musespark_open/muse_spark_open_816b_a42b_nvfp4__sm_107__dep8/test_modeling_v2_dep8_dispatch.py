@@ -101,6 +101,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "finalize_in_workspace",
             "static_expert_placement",
             "a2a_decode",
+            "a2a_context_combine",
         }
     )
 
@@ -446,6 +447,14 @@ def test_a2a_decode_is_a_load_path_on_the_flat_chain():
     and BF16-payload contract of the chain)."""
     assert dispatch._BY_NAME["a2a_decode"].hook == "load"
     assert dispatch.closure({"a2a_decode"}) == {"a2a_decode", "flat_moe"}
-    assert [name for name, _ in weights.LOAD_INSTALLERS][-1:] == ["a2a_decode"]
     needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_decode" in p.needed_by}
+    assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}
+
+
+def test_a2a_context_combine_installs_after_the_reclass_it_extends():
+    assert dispatch._BY_NAME["a2a_context_combine"].hook == "load"
+    assert dispatch.closure({"a2a_context_combine"}) == {"a2a_context_combine", "a2a_decode", "flat_moe"}
+    names = [name for name, _ in weights.LOAD_INSTALLERS]
+    assert names[-2:] == ["a2a_decode", "a2a_context_combine"]
+    needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_context_combine" in p.needed_by}
     assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}

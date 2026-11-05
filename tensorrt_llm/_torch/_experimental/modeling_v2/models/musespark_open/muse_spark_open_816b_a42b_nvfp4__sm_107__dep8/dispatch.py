@@ -197,6 +197,17 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "load",
         depends_on=("flat_moe",),
     ),
+    FastPath(
+        "a2a_context_combine",
+        "every MoE layer's stock-protocol rounds of >= 129 tokens per rank (prefill and mixed steps, "
+        "the prefill-graph buckets) combine as one persistent-grid kernel (the resident CTAs, one "
+        "readiness barrier each, all contributions in flight) instead of one CTA per token, when "
+        "the BF16 payload is in the combine workspace; the stock protocol's flags and words and the "
+        "stock reduction tree, so bitwise and wire-compatible with the stock combine "
+        "(kernels/a2a_context_combine; JIT library ops/comm/_a2a)",
+        "load",
+        depends_on=("a2a_decode",),
+    ),
 )
 
 #: The name of every fast path.
@@ -780,7 +791,7 @@ def _mnnvl(text_model, model_config) -> bool:
 
 
 #: The all-to-all fast paths (``comm.Dep8NVLinkOneSided``'s kernels, JIT-built CUDA libraries).
-_A2A_PATHS: Tuple[str, ...] = ("a2a_decode",)
+_A2A_PATHS: Tuple[str, ...] = ("a2a_decode", "a2a_context_combine")
 
 #: ninja and nvcc, which torch's extension loader builds the target's CUDA libraries with.
 JIT_TOOLCHAIN = Precondition(

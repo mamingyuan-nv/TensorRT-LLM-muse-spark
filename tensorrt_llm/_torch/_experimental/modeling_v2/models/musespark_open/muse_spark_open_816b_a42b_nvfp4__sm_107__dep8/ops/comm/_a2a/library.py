@@ -6,6 +6,8 @@ One library per kernel family, each built from the ``.cu`` / ``.cuh`` sources be
 
 * ``a2a_v2`` (``dep8_a2a_v2.cu`` + ``a2a_v2.cuh``): the one-kernel dispatch (LL rows, routing per
   CTA, fused sanitize) and the pull combine of decode-sized rounds, with their epoch resync;
+* ``a2a_ctx`` (``dep8_ctx_a2a.cu`` + ``ctx_a2a.cuh``): the persistent-grid combine of the stock
+  protocol's large rounds (its prepare: ``flag_val += 1``), on the stock flags and workspace words.
 
 Each is built with ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's
 extension build root (``TORCH_EXTENSIONS_DIR``); the library name carries a digest of its sources
@@ -138,8 +140,41 @@ def _bind_a2a_v2(path: str) -> SimpleNamespace:
 
 A2A_V2 = Spec("a2a_v2", "musespark_open_dep8_a2a_v2", ("dep8_a2a_v2.cu", "a2a_v2.cuh"), 2, _bind_a2a_v2)
 
+
+# --------------------------------------------------------------------------------------------------
+# a2a_ctx
+# --------------------------------------------------------------------------------------------------
+
+
+def _bind_a2a_ctx(path: str) -> SimpleNamespace:
+    c_vp, c_i, c_i64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+
+    class CombineArgs(ctypes.Structure):
+        _fields_ = [("ws0", c_vp), ("ws_stride", c_i64), ("comb_off", c_i64), ("off_flag_val", c_i64),
+                    ("off_combine_flags", c_i64), ("off_topk_target", c_i64), ("off_topk_send", c_i64),
+                    ("out", c_vp), ("ep", c_i), ("me", c_i), ("L", c_i), ("rmax", c_i), ("hidden", c_i),
+                    ("timeout", c_i64), ("stamps", c_vp)]
+
+    lib = ctypes.CDLL(path)
+    lib.dep8_ctx_a2a_abi.restype = c_i
+    lib.dep8_ctx_a2a_sizes.restype = c_i
+    lib.dep8_ctx_a2a_sizes.argtypes = [ctypes.POINTER(c_i64)]
+    lib.dep8_ctx_a2a_combine.restype = c_i
+    lib.dep8_ctx_a2a_combine.argtypes = [ctypes.POINTER(CombineArgs), c_i, c_vp]
+    if lib.dep8_ctx_a2a_abi() != A2A_CTX.abi:
+        raise RuntimeError(f"{path}: ABI version {lib.dep8_ctx_a2a_abi()}, expected {A2A_CTX.abi}")
+    report = (c_i64 * 3)()
+    lib.dep8_ctx_a2a_sizes(report)
+    if report[0] != ctypes.sizeof(CombineArgs) or report[2] != 8:
+        raise RuntimeError(f"{path}: argument struct size / top_k {list(report)} do not match "
+                           f"{[ctypes.sizeof(CombineArgs), 8]}")
+    return SimpleNamespace(path=path, lib=lib, ctypes=ctypes, CombineArgs=CombineArgs, max_ep=int(report[1]))
+
+
+A2A_CTX = Spec("a2a_ctx", "musespark_open_dep8_a2a_ctx", ("dep8_ctx_a2a.cu", "ctx_a2a.cuh"), 2, _bind_a2a_ctx)
+
 #: Every library, by key.
-SPECS: Dict[str, Spec] = {spec.key: spec for spec in (A2A_V2,)}
+SPECS: Dict[str, Spec] = {spec.key: spec for spec in (A2A_V2, A2A_CTX)}
 
 
 def library(key: str) -> SimpleNamespace:
@@ -157,6 +192,11 @@ def library(key: str) -> SimpleNamespace:
 def a2a_v2() -> SimpleNamespace:
     """The ``a2a_v2`` library (built and bound on first use)."""
     return library("a2a_v2")
+
+
+def a2a_ctx() -> SimpleNamespace:
+    """The ``a2a_ctx`` library (built and bound on first use)."""
+    return library("a2a_ctx")
 
 
 def load_agreed(mapping: Any, key: str) -> SimpleNamespace:

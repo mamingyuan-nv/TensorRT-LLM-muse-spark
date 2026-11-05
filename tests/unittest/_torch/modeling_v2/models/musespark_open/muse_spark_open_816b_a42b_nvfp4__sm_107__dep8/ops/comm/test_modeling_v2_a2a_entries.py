@@ -27,6 +27,9 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     transport,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm import (  # noqa: E501
+    a2a_ctx_combine as ctx_module,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm import (  # noqa: E501
     a2a_v2_combine as combine_module,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm import (  # noqa: E501
@@ -38,22 +41,25 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 
 a2a_v2_dispatch = dispatch_module.a2a_v2_dispatch
 a2a_v2_combine = combine_module.a2a_v2_combine
+a2a_ctx_combine = ctx_module.a2a_ctx_combine
 
 assert torch.cuda.is_available(), "the dep8 all-to-all entries require a CUDA device"
 
 #: The cell vocabulary the multi-rank matrix understands (``_a2a_op_matrix.py``).
-_TOKENS = {1, 32, 128, "uneven"}
+_TOKENS = {1, 32, 128, "uneven", 129, 1792, 8000, 8192, "uneven_ctx"}
 _ROUTINGS = {"uniform", "one_rank"}
 
 
-@pytest.mark.parametrize("entry", [a2a_v2_dispatch, a2a_v2_combine], ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("entry", [a2a_v2_dispatch, a2a_v2_combine, a2a_ctx_combine], ids=lambda e: type(e).__name__)
 def test_declarations(entry):
     assert entry.ARCHS == frozenset({Arch.SM_107})
     whys = [cell.why for cell in entry.CELLS]
     assert len(whys) == len(set(whys))
 
 
-@pytest.mark.parametrize("cell", a2a_v2_dispatch.CELLS + a2a_v2_combine.CELLS, ids=lambda c: c.why)
+@pytest.mark.parametrize(
+    "cell", a2a_v2_dispatch.CELLS + a2a_v2_combine.CELLS + a2a_ctx_combine.CELLS, ids=lambda c: c.why
+)
 def test_every_cell_is_one_the_matrix_drives(cell):
     """The cells run in ``_a2a_op_matrix.py`` (four or eight ranks); here: each names a shape it knows."""
     assert cell.spec["tokens"] in _TOKENS and cell.spec["routing"] in _ROUTINGS
@@ -65,6 +71,19 @@ def test_the_library_builds_and_binds():
     assert (v2.max_tokens, v2.max_ep, v2.ll_row_bytes, v2.llc_row_bytes) == (128, 64, 8192, 16384)
     assert transport.sync_bytes(v2, 8) == 8_650_752
     assert len(v2.digest) == 12 and v2.digest in v2.path
+    ctx = library.a2a_ctx()
+    assert ctx.max_ep == 64 and ctx.digest in ctx.path and ctx.path != v2.path
+
+
+def test_the_context_combine_launch_refuses_outside_its_envelope():
+    ws, _, _, _ = _buffers()
+    out = torch.zeros((4, 4096), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match=r"rc=-1"):
+        a2a_ctx_combine(ws, 0, 0, 64, 128, 1024, out, 0, 8, 4, 200, 4100, 1 << 20, True)
+    with pytest.raises(RuntimeError, match=r"rc=-1"):
+        a2a_ctx_combine(ws, 0, 0, 64, 128, 1024, None, 0, 8, 4, 200, 4096, 1 << 20, True)
+    with pytest.raises(RuntimeError, match=r"rc=-1"):
+        a2a_ctx_combine(ws, 0, 0, 64, 128, 1024, out, 0, 65, 4, 200, 4096, 1 << 20, True)
 
 
 def _buffers(ep=8, rows=4, width=2352):
@@ -200,3 +219,27 @@ def test_is_valid_refuses_what_the_combine_would_answer_wrongly():
         a2a_v2_combine.is_valid(**dict(ok, out=out.float()))
     with pytest.raises(AssertionError, match="writes"):
         a2a_v2_combine.is_valid(**dict(ok, out=out[:3]))
+
+
+def test_is_valid_refuses_what_the_context_combine_would_answer_wrongly():
+    out = torch.zeros((4, 4096), dtype=torch.bfloat16, device="cuda")
+    ws = torch.zeros((8, 8 * 200 * 4096 * 2), dtype=torch.uint8, device="cuda")
+    ok = dict(workspace=ws, combine_offset=0, flag_val_offset=0, combine_flags_offset=64, topk_target_offset=128,
+              topk_send_offset=1024, out=out, ep_rank=0, ep_size=8, local_num_tokens=4, runtime_max_tokens_per_rank=200,
+              hidden=4096, timeout_cycles=1 << 20, pdl=True)
+    a2a_ctx_combine.is_valid(**ok)
+    with pytest.raises(AssertionError, match="past the"):
+        a2a_ctx_combine.is_valid(**dict(ok, combine_offset=16))
+    with pytest.raises(AssertionError, match="BF16"):
+        a2a_ctx_combine.is_valid(**dict(ok, out=out.half()))
+    with pytest.raises(AssertionError, match="round's maximum"):
+        a2a_ctx_combine.is_valid(**dict(ok, local_num_tokens=201, out=torch.zeros((201, 4096), dtype=torch.bfloat16, device="cuda")))
+
+
+def test_the_three_entries_share_one_combine_reference():
+    gen = torch.Generator().manual_seed(3)
+    regions = [torch.randn((2, 3, 16), generator=gen).to(torch.bfloat16) for _ in range(2)]
+    target = torch.tensor([[0, 1, -1, -1, -1, -1, -1, -1]] * 3, dtype=torch.int32)
+    send = torch.tensor([[0, 2, -1, -1, -1, -1, -1, -1], [1, 1, -1, -1, -1, -1, -1, -1], [2, 0, -1, -1, -1, -1, -1, -1]],
+                        dtype=torch.int32)
+    assert torch.equal(a2a_ctx_combine.reference(regions, target, send, 0), a2a_v2_combine.reference(regions, target, send, 0))
