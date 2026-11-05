@@ -8,7 +8,11 @@ the executor reads as the all-off default. ``make_runtime_hooks`` builds the hoo
 the plan's executor-hook fast paths (``EXECUTOR_INSTALLERS``, each contributing
 ``RuntimeHooks`` fields) and returns None when the plan has none.
 
-One executor fast path exists, ``adp_context_admission``: ``AdpContextAdmission`` is
+Two executor fast paths exist. ``kv_slot_colocate`` (``kernels/kv_slot_colocate``) is the
+engine's ``RuntimeHooks.kv_cache_manager_class``: the executor builds the KV cache manager V2
+with the co-located K/V slot order of the declared engine edits E1/E2.
+
+``adp_context_admission``: ``AdpContextAdmission`` is
 the engine's ``RuntimeHooks.context_admission`` (``ContextAdmission``), which the
 executor calls once per schedule on every attention-DP rank. Under attention data
 parallelism the engine never waits to batch context work across ranks, so a burst of
@@ -433,6 +437,13 @@ def _context_admission_hooks(shell: Any, plan: "_dispatch.Plan") -> Dict[str, An
     return {"context_admission": AdpContextAdmission(DEP8_ADMISSION)}
 
 
+def _kv_slot_colocate_hooks(shell: Any, plan: "_dispatch.Plan") -> Dict[str, Any]:
+    """``kv_slot_colocate``: the co-located K/V slot order as ``RuntimeHooks.kv_cache_manager_class``."""
+    from .kernels.kv_slot_colocate import KvSlotColocate
+
+    return {"kv_cache_manager_class": KvSlotColocate()}
+
+
 # --------------------------------------------------------------------------
 # The executor-hook installers
 # --------------------------------------------------------------------------
@@ -441,6 +452,7 @@ def _context_admission_hooks(shell: Any, plan: "_dispatch.Plan") -> Dict[str, An
 #: ``executor`` hook installs, in the order their fields are merged.
 EXECUTOR_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], Dict[str, Any]]], ...] = (
     ("adp_context_admission", _context_admission_hooks),
+    ("kv_slot_colocate", _kv_slot_colocate_hooks),
 )
 
 

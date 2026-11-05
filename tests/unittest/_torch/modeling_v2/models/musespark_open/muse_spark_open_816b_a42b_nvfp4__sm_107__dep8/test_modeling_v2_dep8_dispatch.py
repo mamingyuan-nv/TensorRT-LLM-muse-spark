@@ -112,6 +112,8 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "a2a_decode",
             "a2a_context_combine",
             "context_gen_fmha",
+            "kv_slot_colocate",
+            "global_decode_dielocal",
         }
     )
 
@@ -262,7 +264,14 @@ def _served_env(monkeypatch):
 def _device_preconditions_hold(monkeypatch):
     """The preconditions read off the device's libraries, made to hold on a CPU stand-in:
     the built-in prep runs flashinfer's CuTe-DSL norm (``attention.builtin_prep_kernel_mismatch``,
-    which asks the GPU). Their own refusals are tested by setting them back."""
+    which asks the GPU); the loaded libth_common.so is engine edit E2's
+    (``kv_slot_colocate.engine_reads_k_page_offset``). Their own refusals are tested by setting
+    them back."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        global_decode_dielocal,
+        kv_slot_colocate,
+    )
+
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
     monkeypatch.setattr(head, "jit_toolchain_available", lambda: True)
@@ -270,6 +279,8 @@ def _device_preconditions_hold(monkeypatch):
     monkeypatch.setattr(comm, "jit_toolchain_available", lambda: True)
     monkeypatch.setattr(comm, "mnnvl_available", lambda: True)
     monkeypatch.setattr(ctx_route, "engine_entries_missing", lambda: None)
+    monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: True)
+    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: True)
 
 
 @pytest.fixture
@@ -430,6 +441,58 @@ def test_the_bf16_expert_layers_are_the_quant_config_exclusions():
     assert dispatch._nvfp4_leaf_on_every_nvfp4_layer(model, config)
     model.layers[1].feed_forward.experts.backend = SimpleNamespace()
     assert not dispatch._nvfp4_leaf_on_every_nvfp4_layer(model, config)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_the_image_th_common_library_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    """Without engine edit E2's libth_common.so (the image's), kv_slot_colocate is refused."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        kv_slot_colocate,
+    )
+
+    monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: False)
+    with pytest.raises(ValueError, match="rebuilt TensorRT-LLM libraries of engine edits E1/E2"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_an_engine_without_the_manager_class_hook_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    """The image's _util.py (no call of the hook): kv_slot_colocate is refused, naming the hook."""
+    import types
+
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    def image_method(self, model_engine, kv_cache_config_override=None):
+        return None
+
+    fake = types.SimpleNamespace(_get_model_kv_cache_manager_cls=image_method)
+    monkeypatch.setattr(_util, "KvCacheCreator", fake)
+    assert not dispatch.KV_MANAGER_CLASS_HOOK.holds(None, None)
+    with pytest.raises(ValueError, match="KV-cache-manager-class hook"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_no_jit_toolchain_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        global_decode_dielocal,
+    )
+
+    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: False)
+    with pytest.raises(ValueError, match="die-local attention's JIT-built CUDA library"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_the_die_local_path_builds_on_the_split_kv_path_and_the_slot_order():
+    assert dispatch.closure({"global_decode_dielocal"}) == {
+        "global_decode_dielocal", "global_decode_splitkv", "kv_slot_colocate"
+    }
+    names = [name for name, _ in layers.CONSTRUCT_INSTALLERS]
+    assert names.index("global_decode_splitkv") < names.index("global_decode_dielocal")
+
+
+def test_the_delivered_engine_files_carry_the_manager_class_hook():
+    assert dispatch.KV_MANAGER_CLASS_HOOK.holds(None, None)
 
 
 def test_a_precondition_one_rank_misses_is_raised_on_every_rank_naming_it(monkeypatch):

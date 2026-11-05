@@ -14,7 +14,9 @@ was written for:
   override;
 * the KV cache: the KV cache manager V2 pool in its shared page-index layout (no per-layer
   page tables), a page width the kernel has, the layer's view base equal to the C++ op's
-  (``pool pointer + layer-in-pool * 2 * page bytes``), V half page = K half page +
+  (``pool pointer + K page offset * page bytes``: the pool mapping's third column when the
+  manager wrote one -- ``kv_slot_colocate``'s co-located K/V order, which the rebuilt op
+  reads -- else the image's ``layer-in-pool * 2``), V half page = K half page +
   ``kv_offset``, and the layer's window not below ``max_seq_len``;
 * the batch size: ``SPLITS_BY_BATCH`` does not keep the trtllm-gen kernel there;
 * a plan for this metadata and batch size exists or can be built (never inside a capture).
@@ -130,9 +132,14 @@ class LayerDecode:
         try:
             kv_heads, dim, page = attention.num_key_value_heads, attention.head_dim, manager.tokens_per_block
             local = manager.layer_offsets[attention.layer_idx]
-            pool, layer_in_pool = (int(x) for x in manager.kv_cache_pool_mapping[local].tolist())
+            row = [int(x) for x in manager.kv_cache_pool_mapping[local].tolist()]
+            pool = row[0]
+            # The layer's K page offset in its pool slot: the mapping's third column when the
+            # manager wrote one (kv_slot_colocate; the rebuilt attention op reads the same
+            # column), else the image's layer-in-pool x 2 (K, V) half pages.
+            k_page = row[2] if len(row) >= 3 and row[2] >= 0 else row[1] * 2
             base0 = int(manager.kv_cache_pool_pointers[pool].reshape(-1)[0])
-            base = base0 + layer_in_pool * 2 * page * kv_heads * dim
+            base = base0 + k_page * page * kv_heads * dim
             kv_offset = int(manager.kv_offset[pool])
             buffer = manager.get_buffers(attention.layer_idx, kv_layout="HND")
             if (

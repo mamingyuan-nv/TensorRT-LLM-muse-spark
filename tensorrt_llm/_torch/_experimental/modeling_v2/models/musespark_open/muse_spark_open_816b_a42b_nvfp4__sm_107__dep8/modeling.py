@@ -365,6 +365,8 @@ DEP8_PATHS: frozenset = frozenset(
         "a2a_decode",
         "a2a_context_combine",
         "context_gen_fmha",
+        "kv_slot_colocate",
+        "global_decode_dielocal",
     }
 )
 

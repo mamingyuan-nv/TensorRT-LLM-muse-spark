@@ -1,0 +1,192 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The die-local decode attention's CUDA library: JIT build, C ABI binding.
+
+``dep8_dielocal.cu`` (the translation unit) + ``dielocal.cuh`` (the kernels) beside this file are
+built with ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's extension
+build root (``TORCH_EXTENSIONS_DIR``) with the flags of the attention study that measured the kernels
+(``NVCC_FLAGS``: the kernel's register allocation, and so its speed, depends on them). The library
+name carries a digest of the sources and the flags, so a changed source never loads a stale build.
+The C ABI is bound with ``ctypes`` and checked against the library's own report (ABI version, the
+argument block's size, the stage layout); the kernel's compiled resources (registers, local memory,
+static shared memory) are read back once and must be the built kernel's (``check_kernel``).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import pathlib
+import threading
+from types import SimpleNamespace
+from typing import Optional, Tuple
+
+import torch
+
+SOURCE_DIR = pathlib.Path(__file__).resolve().parent
+#: The translation unit first, then every file it includes.
+SOURCES: Tuple[str, ...] = ("dep8_dielocal.cu", "dielocal.cuh")
+#: nvcc flags of the attention study's builds (its ``dl_common.build`` and ``ac_bench.build_ext``); the
+#: arch flag is added per device (``arch_target``).
+NVCC_FLAGS: Tuple[str, ...] = ("-O3", "-std=c++20", "-lineinfo", "-Xptxas=-v")
+#: Host compiler flags of the same builds.
+CFLAGS: Tuple[str, ...] = ("-O2", "-std=c++20")
+#: ABI version the bindings below are written for (``kAbi`` in the translation unit).
+ABI = 1
+LIBRARY_NAME = "musespark_open_dep8_dielocal"
+#: The served kernel's compiled resources: 96 registers (the 576-thread, one-CTA-per-SM bound), no local
+#: memory (the instrumented build of the same kernel spills and is about 44 us/layer slower).
+KERNEL_REGISTERS = 96
+KERNEL_LOCAL_BYTES = 0
+#: Names of the doubles ``learn`` returns, in the ABI's order.
+LEARN_STATS: Tuple[str, ...] = (
+    "pages", "thr_cycles", "near_mean", "far_mean", "sm_seen", "sm_die0", "sm_die1", "sm_missing",
+    "census_min_sep_cycles", "parity_minor_vote_frac", "parity_unanimous_frac", "validate_agree_sm0",
+    "validate_agree_die1", "probers_die0", "probers_die1", "t_boot_s", "t_census_s", "t_pages_s",
+    "t_validate_s", "t_total_learn_s",
+)
+
+_LOCK = threading.Lock()
+_LOADED: Optional[SimpleNamespace] = None
+
+
+class DlArgs(ctypes.Structure):
+    """``DlArgs`` of ``dep8_dielocal.cu``, field by field."""
+
+    _fields_ = [
+        ("pool", ctypes.c_void_p), ("table", ctypes.c_void_p), ("kv_lens", ctypes.c_void_p),
+        ("q", ctypes.c_void_p), ("out", ctypes.c_void_p), ("par", ctypes.c_void_p), ("dtab", ctypes.c_void_p),
+        ("tickets", ctypes.c_void_p), ("done", ctypes.c_void_p), ("err", ctypes.c_void_p),
+        ("part_o", ctypes.c_void_p), ("part_ml", ctypes.c_void_p),
+        ("entry_bytes", ctypes.c_longlong), ("koff", ctypes.c_longlong), ("voff", ctypes.c_longlong),
+        ("part_o_numel", ctypes.c_longlong), ("part_ml_numel", ctypes.c_longlong),
+        ("done_numel", ctypes.c_longlong), ("tickets_numel", ctypes.c_longlong),
+        ("gmask_bits", ctypes.c_ulonglong), ("sm_scale", ctypes.c_double),
+        ("B", ctypes.c_int), ("row_stride", ctypes.c_int), ("nbcap", ctypes.c_int), ("chunk", ctypes.c_int),
+        ("mode", ctypes.c_int), ("steal", ctypes.c_int), ("hint", ctypes.c_int),
+    ]
+
+
+def arch_target() -> str:
+    capability = torch.cuda.get_device_capability()
+    if capability == (10, 7):
+        return "107a"
+    raise RuntimeError(
+        f"the dep8 die-local attention is built for sm_107a, not sm_{capability[0]}{capability[1]}"
+    )
+
+
+#: The define of the test build (``build(test=True)``): adds the delayed-producer entry
+#: ``dep8_dielocal_attn_delayed`` (the DBG kernel and the no-wait merge); never served.
+TEST_DEFINE = "-DDEP8_DIELOCAL_TEST_KERNELS"
+
+
+def source_digest(test: bool = False) -> str:
+    """12 hex digits of SHA-256 over the sources and the flags."""
+    digest = hashlib.sha256()
+    for name in SOURCES:
+        digest.update(name.encode() + b"\0")
+        digest.update((SOURCE_DIR / name).read_bytes())
+    digest.update("\0".join(NVCC_FLAGS + CFLAGS + ((TEST_DEFINE,) if test else ())).encode())
+    return digest.hexdigest()[:12]
+
+
+def build(verbose: bool = False, test: bool = False) -> str:
+    """Compile the library (if needed) under torch's extension build root; its path. ``test`` builds
+    the test library (a different name: the served one never carries the test entry)."""
+    from torch.utils.cpp_extension import load
+
+    target = arch_target()
+    name = f"{LIBRARY_NAME}{'_test' if test else ''}_sm{target}_{source_digest(test)}"
+    path = load(
+        name=name,
+        sources=[str(SOURCE_DIR / SOURCES[0])],
+        extra_cuda_cflags=list(NVCC_FLAGS) + [f"-gencode=arch=compute_{target},code=sm_{target}"]
+        + ([TEST_DEFINE] if test else []),
+        extra_cflags=list(CFLAGS),
+        extra_include_paths=[str(SOURCE_DIR)],
+        is_python_module=False,
+        verbose=verbose,
+    )
+    return str(path) if path else name
+
+
+def _bind(path: str) -> SimpleNamespace:
+    c_vp, c_i, c_i64, c_ll, c_ull = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_longlong, ctypes.c_ulonglong
+    lib = ctypes.CDLL(path)
+    lib.dep8_dielocal_abi.restype = c_i
+    lib.dep8_dielocal_last_error.restype = ctypes.c_char_p
+    lib.dep8_dielocal_sizes.restype = c_i
+    lib.dep8_dielocal_sizes.argtypes = [ctypes.POINTER(c_i64), c_i]
+    lib.dep8_dielocal_kernel_info.restype = c_i
+    lib.dep8_dielocal_kernel_info.argtypes = [c_i, ctypes.POINTER(c_i64), c_i]
+    lib.dep8_dielocal_attn.restype = c_i
+    lib.dep8_dielocal_attn.argtypes = [ctypes.POINTER(DlArgs), c_vp]
+    lib.dep8_dielocal_learn.restype = c_i
+    lib.dep8_dielocal_learn.argtypes = [c_vp, c_ll, c_ull, c_i, c_ll, c_vp, c_ll, c_vp, c_ll, c_vp, c_vp, c_i, c_vp]
+    lib.dep8_dielocal_probe_pairs.restype = c_i
+    lib.dep8_dielocal_probe_pairs.argtypes = [c_vp, c_vp, c_i, c_ll, c_i, c_vp, c_vp, c_ll, c_vp]
+    if lib.dep8_dielocal_abi() != ABI:
+        raise RuntimeError(f"{path}: ABI version {lib.dep8_dielocal_abi()}, expected {ABI}")
+    report = (c_i64 * 10)()
+    lib.dep8_dielocal_sizes(report, 10)
+    sizes = [int(v) for v in report]
+    if sizes[0] != ctypes.sizeof(DlArgs):
+        raise RuntimeError(f"{path}: DlArgs is {sizes[0]} B in the library, {ctypes.sizeof(DlArgs)} B here")
+
+    def error() -> str:
+        return (lib.dep8_dielocal_last_error() or b"").decode(errors="replace")
+
+    if hasattr(lib, "dep8_dielocal_attn_delayed"):
+        lib.dep8_dielocal_attn_delayed.restype = c_i
+        lib.dep8_dielocal_attn_delayed.argtypes = [ctypes.POINTER(DlArgs), c_vp, c_ll, c_i]
+
+    def kernel_info(which: int) -> Tuple[int, ...]:
+        """(registers, local bytes, static smem, max dynamic smem, opt-in smem, max threads, SMs) of
+        k_attnD (0) or k_merge11<5> (1) on the current device."""
+        out = (c_i64 * 7)()
+        if lib.dep8_dielocal_kernel_info(which, out, 7):
+            raise RuntimeError(f"dep8 dielocal kernel_info: {error()}")
+        return tuple(int(v) for v in out)
+
+    return SimpleNamespace(
+        path=path, lib=lib, error=error, kernel_info=kernel_info, npm=sizes[1], stage_bytes=sizes[2],
+        stages=(sizes[3], sizes[4]), threads=sizes[5], dyn_smem=sizes[6], max_chunk=sizes[7],
+        max_batch=sizes[8], nstats=sizes[9],
+    )
+
+
+def library() -> SimpleNamespace:
+    """Build, load and bind the library once per process."""
+    global _LOADED
+    with _LOCK:
+        if _LOADED is None:
+            loaded = _bind(build())
+            loaded.digest = source_digest()
+            _LOADED = loaded
+        return _LOADED
+
+
+_TEST: Optional[SimpleNamespace] = None
+
+
+def test_library() -> SimpleNamespace:
+    """The test build (``build(test=True)``), once per process; for tests and lab jobs only."""
+    global _TEST
+    with _LOCK:
+        if _TEST is None:
+            loaded = _bind(build(test=True))
+            loaded.digest = source_digest(test=True)
+            _TEST = loaded
+        return _TEST
+
+
+def check_kernel(lib: SimpleNamespace) -> Optional[str]:
+    """Why the loaded k_attnD is not the measured build (registers, local memory), or None."""
+    regs, local, *_ = lib.kernel_info(0)
+    if regs != KERNEL_REGISTERS or local != KERNEL_LOCAL_BYTES:
+        return (
+            f"k_attnD compiled to {regs} registers and {local} B of local memory, the measured build to "
+            f"{KERNEL_REGISTERS} and {KERNEL_LOCAL_BYTES}"
+        )
+    return None

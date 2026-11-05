@@ -23,7 +23,10 @@ engine call site of a hook runs its original statement when the hook is off.
 The step-input and sampler hooks change *where* and *how* the step loop moves
 data, never what a forward computes. The context-admission hook changes only
 which of the scheduled context requests a step runs under attention data
-parallelism; it never holds a generation request. The protocols below state
+parallelism; it never holds a generation request. The KV-cache-manager-class
+hook changes which class the executor builds the KV cache manager as -- the
+resolved class or a subclass of it, which may lay its pool out differently --
+never what a forward computes from the cache. The protocols below state
 only the methods an engine call site needs; the objects that implement them
 are owned by the model.
 """
@@ -159,6 +162,22 @@ class ContextAdmission(Protocol):
         """Whether the last ``admit`` on ``executor`` held every rank idle."""
 
 
+class KvCacheManagerClass(Protocol):
+    """The KV cache manager class a model has the executor build.
+
+    ``KvCacheCreator`` resolves the class from the model config and the KV cache config
+    (``get_kv_cache_manager_cls``, then its own V2 fallback rules) and hands the result to
+    this hook once per manager it builds -- the KV-estimation manager and the serving
+    manager alike. The hook returns the class to build: ``resolved`` itself to keep it, or
+    a subclass of ``resolved`` (the executor refuses anything else), so every class method
+    the creator sizes the pool with is still the resolved class's unless the subclass
+    overrides it.
+    """
+
+    def __call__(self, resolved: type, kv_cache_config: Any) -> type:
+        """The class to build in place of ``resolved``."""
+
+
 @dataclass(frozen=True)
 class RuntimeHooks:
     """The step-loop hooks a model opts into. All off by default."""
@@ -170,6 +189,8 @@ class RuntimeHooks:
     sampler_store_writer: Optional[SamplerStoreWriter] = None
     # Which scheduled context requests each attention-DP step runs (see ContextAdmission).
     context_admission: Optional[ContextAdmission] = None
+    # The KV cache manager class the executor builds for this model (see KvCacheManagerClass).
+    kv_cache_manager_class: Optional[KvCacheManagerClass] = None
 
 
 DEFAULT_RUNTIME_HOOKS = RuntimeHooks()

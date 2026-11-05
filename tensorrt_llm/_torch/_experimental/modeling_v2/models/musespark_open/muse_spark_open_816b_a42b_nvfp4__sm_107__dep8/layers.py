@@ -189,6 +189,68 @@ def install_global_decode_splitkv(
     return indices
 
 
+def install_global_decode_dielocal(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``global_decode_dielocal``: each global layer's decode path becomes the die-local one, holding
+    the layer's split-KV path (installed first: ``depends_on``) as its fallback.
+
+    Builds and loads the kernel's JIT library and checks that the loaded attention kernel is the
+    measured build (96 registers, no local memory) before any layer changes; the refusal is agreed
+    over the TP group. Then registers the path's engagement counter (``decode.ENGAGEMENT``) as a step
+    observer of the co-located KV cache managers (``kv_slot_colocate.manager.STEP_OBSERVERS``). Returns
+    the library's description.
+
+    Raises:
+        ValueError: if a global layer has no split-KV path, or the library fails to build, load or
+            match the measured kernel (agreed over the TP group).
+    """
+    from .kernels.global_decode_dielocal import decode as _dielocal
+    from .kernels.global_decode_splitkv import decode as _splitkv
+    from .kernels.kv_slot_colocate import manager as _colocate
+    from .ops.attention._dielocal import library as _library
+    from .ops.attention.decode_append_q8 import decode_append_q8
+    from .ops.attention.global_decode_dielocal import global_decode_dielocal
+
+    attentions = [a for a in _attentions(model) if not a.is_sliding]
+
+    def install():
+        missing = [
+            a.layer_idx for a in attentions if not isinstance(getattr(a, "_d8_decode", None), _splitkv.LayerDecode)
+        ]
+        if not attentions or missing:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 global_decode_dielocal: global layers without the split-KV path: {missing}"
+            )
+        try:
+            lib = _library.library()
+        except Exception as error:  # a build or load failure on this rank, agreed below
+            raise ValueError(f"{_dispatch.TAG} dep8 global_decode_dielocal: the library did not load: {error!r}")
+        wrong = _library.check_kernel(lib)
+        if wrong is not None:
+            raise ValueError(f"{_dispatch.TAG} dep8 global_decode_dielocal: {wrong}")
+        for attention in attentions:
+            attention._d8_decode = _dielocal.LayerDecodeDielocal(
+                attention, attention._d8_decode, decode_append_q8, global_decode_dielocal, lib
+            )
+        regs, local, static, *_ = lib.kernel_info(0)
+        return (
+            f"library {lib.path.rsplit('/', 1)[-1]} (sources {lib.digest}), k_attnD {regs} registers, {local} B local, "
+            f"{static} B static + {lib.dyn_smem} B dynamic shared memory"
+        )
+
+    described = _dispatch.agreed_install(_mapping(model), install)
+    _dielocal.ENGAGEMENT.attach(_colocate.STEP_OBSERVERS)
+    batches = sorted(_dielocal.ENGAGED_BATCHES)
+    logger.info(
+        f"{_dispatch.TAG} dep8 global_decode_dielocal installed: the pure decode steps of the "
+        f"{len(attentions)} global layers {[a.layer_idx for a in attentions]} at batch {batches[0]}..{batches[-1]} "
+        "run decode_append_q8 (BF16 queries) and the die-local kernel k_attnD + k_merge11 on a co-located pool "
+        f"with valid die tables, else global_decode_splitkv; {described}"
+    )
+    return described
+
+
 def install_context_gen_fmha(
     model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
 ) -> Any:
@@ -580,6 +642,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("preattn_prep", install_preattn_prep),
     ("attention_norm_gate", install_attention_norm_gate),
     ("global_decode_splitkv", install_global_decode_splitkv),
+    ("global_decode_dielocal", install_global_decode_dielocal),
     ("context_gen_fmha", install_context_gen_fmha),
     ("flat_moe", install_flat_moe),
     ("router_bf16x3", install_router_bf16x3),
