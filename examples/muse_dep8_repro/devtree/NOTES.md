@@ -1542,3 +1542,13 @@ Two pair-pool tasks, `5_20261105-001459_s6d_step_a` and `5_20261105-001500_s6d_s
 `pfs_lab_k64.py` = closer2_critic's `pfs_lab_c2.py` + arms k64 / k64c, `pfs_summ_k64.py --decide`), runs c8 / c20 (fuse, k64,
 fusec, k64c, genc) and the primary p20 (CuTe experts: fusec vs k64c) and s20 (stock experts: fuse vs k64), 8 x 20-step
 rounds each. Rule: K64 iff Delta = step(FUSE) - step(K64) >= -0.3 ms in both primaries on every pair measured, else FUSE (K32).
+
+**State at the tag (2026-11-05 02:00 PST): the A/B has not run.** Both tasks are still queued in `V/pool/pair/queue`
+behind `5_..._s6m_pair_ep8` (120 min) and `3_..._blk_boot_acc`; the pool's two pair holders (963956, 966847, backfill-xdr,
+TimeMin 01:55) had been pending since before 00:15 with 383-390 jobs pending in the partition. `v2s6d-cand` is therefore
+tagged with `SERVED_MMA_K = 64`, the expected choice on the evidence in hand (K1 t5 and the critic's tA: equal accuracy to
+5 digits, 247-310 W less per GPU; this stage's lab: +0.85 % isolated, both builds pass and fail the same accuracy rows),
+**not** an A/B result. When the tasks finish, `V/out/s6d/step_<task id>.<holder>/RESULT.txt` holds the pre-registered
+`DECISION` line (and `summ_{c8,c20,p20,s20}.json`): K64 -> record it here; FUSE -> a follow-up commit sets
+`SERVED_MMA_K = 32` (dispatch's FastPath summary names the K = 64 MMA and changes with it), re-runs the lab task and tags
+`v2s6d-cand2`; `v2s6d-cand` is not moved.
