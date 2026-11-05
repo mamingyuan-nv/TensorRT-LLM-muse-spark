@@ -72,6 +72,10 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``expert_tactics`` (``kernels/expert_tactics``, load hook), the expert runner's tactic named
   per tuning bucket, the same on every rank (the catalog ``fp4_block_scale_moe_runner`` with
   ``tactic``).
+* ``cute_experts`` (``kernels/cute_experts``, ``ops/moe``, load hook), the flat chain's expert runner
+  at rounds of 640..8192 tokens per rank on the image's Rubin CuTe DSL grouped GEMMs, with the
+  instruction K of the named tactic's cubins per bucket (bitwise the TRTLLM-Gen call), compiled at
+  load and agreed over the eight ranks.
 * ``finalize_in_workspace`` (``ops/moe``), the flat chain's finalize stored once as BF16 into
   the one-sided combine's workspace, and the BF16-expert layers' finalize the same through the
   built-in scheduler's hook, bitwise the built-in finalize, cast and staging copy.
@@ -365,6 +369,7 @@ DEP8_PATHS: frozenset = frozenset(
         "preexpert_quant",
         "router_pool_overlap",
         "expert_tactics",
+        "cute_experts",
         "finalize_in_workspace",
         "static_expert_placement",
         "dense_gemm_table",

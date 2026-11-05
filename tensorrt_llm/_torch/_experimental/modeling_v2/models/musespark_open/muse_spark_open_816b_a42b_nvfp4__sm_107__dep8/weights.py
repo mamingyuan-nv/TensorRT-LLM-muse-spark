@@ -106,6 +106,35 @@ def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
     )
 
 
+def install_cute_experts(shell: Any, plan: "_dispatch.Plan") -> None:
+    """``cute_experts``: every flat MoE layer's expert call of a prefill round runs on the Rubin CuTe
+    DSL grouped GEMMs (``kernels.cute_experts.install``: the layers' facts checked, the kernels of
+    every K form compiled on every rank, the refusal agreed). Idempotent.
+
+    Raises:
+        ValueError: if some rank is not sm107, has no flat-chain layer, refuses a layer or cannot
+            build the kernels (agreed).
+    """
+    from tensorrt_llm.logger import logger
+
+    from .kernels import cute_experts
+    from .moe import Dep8MoE
+
+    moes = [
+        (index, layer.feed_forward)
+        for index, layer in enumerate(shell.llm.model.layers)
+        if isinstance(layer.feed_forward, Dep8MoE)
+    ]
+    if moes and all(moe._d8_cute is not None for _, moe in moes):
+        return
+    cute_experts.install(moes, _mapping(shell))
+    logger.info(
+        f"{_dispatch.TAG} dep8 cute_experts installed: the expert runner of the {len(moes)} flat MoE layers "
+        f"runs rounds of {cute_experts.MIN_TOKENS_PER_RANK}..{cute_experts.MAX_TOKENS_PER_RANK} tokens per rank "
+        f"on the CuTe DSL grouped GEMMs (K forms per bucket {sorted(cute_experts.BUCKET_K_FORMS.items())})"
+    )
+
+
 def install_static_expert_placement(shell: Any, plan: "_dispatch.Plan") -> None:
     """``static_expert_placement``: the relabelling happens inside ``load`` (before the weights are
     transformed); this checks, on every rank and agreed, that the load this shell ran was the
@@ -204,6 +233,7 @@ def install_a2a_context_combine(shell: Any, plan: "_dispatch.Plan") -> None:
 LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...] = (
     ("static_expert_placement", install_static_expert_placement),
     ("expert_tactics", install_expert_tactics),
+    ("cute_experts", install_cute_experts),
     ("vocab_parallel_head", install_vocab_parallel_head),
     ("a2a_decode", install_a2a_decode),
     ("a2a_context_combine", install_a2a_context_combine),

@@ -167,6 +167,17 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         depends_on=("flat_moe",),
     ),
     FastPath(
+        "cute_experts",
+        "the flat MoE chain's expert runner at rounds of 640..8192 tokens per rank (agreed from the "
+        "dispatched rows; the bucket under a prefill graph) on the image's Rubin CuTe DSL grouped GEMMs "
+        "(moe_sort, gather + FC1 + SwiGLU + NVFP4 quant, FC2 storing one BF16 row per permuted row) over "
+        "the leaf's served tensors, with the MMA instruction K of the named tactic's cubins per bucket, "
+        "bitwise the TRTLLM-Gen call; kernels compiled at load, agreed; every other round keeps the "
+        "TRTLLM-Gen runner (kernels/cute_experts, ops/moe/cute_experts)",
+        "load",
+        depends_on=("flat_moe", "expert_tactics"),
+    ),
+    FastPath(
         "finalize_in_workspace",
         "the flat MoE chain's finalize stores its FP32 sum once as BF16 (the built-in's tile / "
         "sparse kernels, the sparse band hoisted at 160..512 dispatched rows) straight into the "
@@ -848,7 +859,14 @@ DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
 CUTE_DSL = Precondition(
     "the CuTe DSL (cutlass and cuda.bindings import)",
     _cute_dsl,
-    needed_by=("attention_norm_gate", "global_decode_splitkv", "router_bf16x3", "preexpert_quant", "dense_gemm_table"),
+    needed_by=(
+        "attention_norm_gate",
+        "global_decode_splitkv",
+        "router_bf16x3",
+        "preexpert_quant",
+        "dense_gemm_table",
+        "cute_experts",
+    ),
 )
 
 
