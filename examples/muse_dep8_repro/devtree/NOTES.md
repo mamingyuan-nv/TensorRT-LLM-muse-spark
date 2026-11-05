@@ -2097,3 +2097,239 @@ fix is within ±0.5 us/layer of S7b's rule. It removes the B-16 loss and adds bo
 * **Not verified**: everything served, as in "Not verified (S7b)". Also:
   * SKUs 1202 and 2202 under the fix;
   * GSM8K-length decode at concurrency 128 under the rule. Short tables cost 0.8-3.1 us/layer for PF2 on class A.
+
+## Re-review of S7b (independent re-review of the fixes, verdict needs_fix)
+
+Objects:
+* `d430c62`: the fix of finding 1 (L2 prefetch per board class and decode batch; class A prefetches from batch 21).
+  Not tagged.
+* `8141754`: the fix of finding 2 and the fix section.
+
+Baseline `v2s6a` = `eb8cf8b`. Reference `v2s7b-cand` = `f1c00fe`.
+
+The criteria were pre-registered in `V/review_S7b/CRITERIA_r2.md` (read-only, sha256 `cafe5711...`, written 03:43:26
+PST), before any re-review export, build, task or measurement. That file fixes gates G1-G4 and the verdict rule.
+
+Inputs:
+* Own exports, read-only, no bytecode before or after:
+  * `V/review_S7b/r2/export` (`tree_check.sh d430c62`, rc 0);
+  * `export_s6a` (`tree_check.sh v2s6a`, rc 0);
+  * `export_extra` (`git archive d430c62 tests`).
+* Scripts in `V/review_S7b/r2/jobs` (`SHA256SUMS`); outputs in `V/review_S7b/r2/out/`. `verdict.txt` is the aggregate.
+* Own seeds: fill 31337, permutation 4242, lengths 6000 + 10 B + k, Q 8000 + 10 B + k, graph inputs 7700+.
+* Nothing of the builder's (S7b or S7b fix): no scripts, snapshots, inputs or seeds. Its raw outputs were read only for
+  G4c and for the agreement count below.
+
+Pools `V/pool/rv2{T,R,B}`:
+* One holder each, MAX_HOLDERS 1, no fallback pools. STOP was touched after use, and no holder is left.
+* Each allowed node's census rows hold at least one symmetric (106/106) and one asymmetric die split.
+* Excluded: every node that K2, the S7b builder, the first review or the fix measured: hecate0144, 0132, 0198, 0258,
+  0285, 0071, 0166, 0230, 0046, 0098, 0194, 0124, 0217, 0106.
+* Deviation, operational: the rv2R task was re-queued with need_min 30 instead of 80, and its holder's TimeMin was
+  lowered to 00:45. The task ran in 7 min. No criterion changed.
+
+How each node was measured:
+* All four GPUs were swept one after another, each alone on the node. Class-A nodes then swept GPU 0 a second time.
+* Each GPU: B 16..32, tables `spread` / `narrow` / `short`, arms v2s6a / PF0 / PF2.
+* Every timing is [lab-iso]: the 16-layer lab graph at nbcap 4,608, 6 ABBA rounds, the median of 7 replays, spacer
+  subtracted.
+* d = PF0 - PF2 in us/layer; positive means the prefetch is faster.
+
+| task | holder / node | boards (census = learned die split) | result |
+|---|---|---|---|
+| `5_..._rv2S7b_node_T` | 968926 / hecate0182 | A, 4 x `1202-TS6`: 110/102, 106/106, 108/104, 104/108 | G2-G4 PASS; G1 **FAIL** on all 4 GPUs |
+| `5_..._rv2S7b_node_R` | 968927 / hecate0216 | A, `0200-RC1` x 2 (106/106, 106/106), `0200-RC5` x 2 (102/110, 108/104) | G2-G4 PASS; G1 **FAIL** on all 4 GPUs |
+| `5_..._rv2S7b_node_B` | 968928 / hecate0231 | B, 4 x `0201-RC5`: 106/106, 108/104, 106/106, 106/106 | all gates PASS |
+
+### Verified
+
+**G4a, tree, scope and tags (static, `r2/out/static/`): PASS.**
+* `tree_check.sh d430c62` rc 0. The 40 package files are the same list as `v2s7b-cand`'s, and the 3 engine files are
+  unchanged since `v2s6a`.
+* `d430c62`'s parent is `6e54d4f`. `8141754` changes `NOTES.md` only.
+* `6e54d4f..d430c62` touches the 7 package files NOTES lists and the target test.
+* The 2 changed lines of `dielocal.cuh` are `//` comments.
+* No tag is on `d430c62` or `8141754`. The 21 tags recorded before (03:43) and after the re-review are identical.
+
+**G4b, the reviewer's builds (3 nodes): PASS.**
+* Library digest `855e15b7f1c2`; `check_kernel` None.
+* Both served kernels: 96 registers, 0 B local, 2,048 B static.
+* `cuobjdump -sass` is identical to the same-task build of `v2s7b-cand` (`6140434fad80`): 7 functions, the same names,
+  every body text-identical.
+
+**G2a, graph safety by code reading (image's pristine source): PASS, no defect.**
+1. In `_forward`, `batch = md.num_seqs`. That is `seq_lens.shape[0]` (`attention/backends/interface.py:307-311`), a
+   host int. `prefetch = choice.prefetch_at(batch)` is taken right before the launch, after every decline, the verdict
+   lookup and the capture / workspace checks.
+2. `BoardChoice` is frozen and is read once per device, under a lock, at install, outside any capture. `prefetch_at`
+   is a pure function of (`pf2_from`, batch). It reads no device value, no environment and no mutable state.
+3. The op refuses any prefetch other than 0 or 2 (`global_decode_dielocal.py:315`). `KERNELS` maps 0 and 2 to the two
+   `k2::k_attnK` instantiations, so a captured launch is one kernel node with one prefetch.
+4. The image's CUDA-graph runner captures one graph per key batch:
+   * the metadata comes from `create_cuda_graph_metadata(batch_size * max_beam_width)` (`cuda_graph_runner.py:610-613`);
+   * its `seq_lens` has a fixed size (`interface.py:397-401`; the setter at 238-243 says the batch size "is guaranteed
+     to not change in the CUDA graph case");
+   * `replay()` asserts the same metadata object (`:773`) and runs no model host code;
+   * padding adds dummy requests before the key is formed (`:1029`; under ADP it pads to the ranks' max, `:991`).
+
+   So the captured `num_seqs` is the padded batch: the rows that the captured kernel processes on every replay.
+5. While capturing, the first-use line is skipped. A capture before the pool's first eager verdict, or before the
+   workspace exists, is refused.
+
+**G2b, graph safety run on the GPU: PASS on all 3 nodes.** The run used the real `_forward` and the real op, with
+stand-ins for the module, fallback, manager and metadata, and choices A (`0200-RC1`), B (`0201-RC5`) and unknown.
+* Eager calls at B 16..32: the op received `prefetch_at(B)` on every call. Outputs equal v2s6a's (0 differing).
+* For each choice and each B 16..32, a captured 16-layer graph:
+  * the DOT dump holds exactly 16 `k_attnK` nodes, all with P = `prefetch_at(B)` (class A: 0 at 16..20, 2 at 21..32);
+    there are no `k_attnD`, `k_merge11` or memset nodes;
+  * 3 replays, with Q, lengths, block-table entries and the KV bytes of 256 used slots rewritten in place between
+    replays: 0 differing against v2s6a eager on each replay's inputs; counters zero; error word 0.
+* The class-A graphs for B 20 (PF0) and B 21 (PF2) share one workspace. Replayed alternately 8 times with input
+  changes: 0 differing.
+
+**G3, bitwise against v2s6a for every (class, batch, prefetch): PASS.**
+* 714 points: 12 GPUs plus 2 repeat sweeps, each B 16..32 x 3 tables, class A and class B.
+* PF0 and PF2 outputs (int16) and the used partial words (int32) equal v2s6a's: 0 differing.
+* Error word 0. Tickets / done / fm are zero after every call and after every timing block.
+
+**G4d, focused tests: PASS.** 130 passed on each node, 0 failed, 0 skipped. The set: both die-local test files
+(including the fix's 5 new tests), dep8 dispatch, the 6 kv_slot_colocate tests with E1/E2 mounted, and the target
+contract.
+
+**G4c, NOTES disclosure (static): PASS for NOTES.**
+1. S7b-2 says that "any FAIL blocks the tag" was overridden at B2, by the S7b builder session. It says why, gives R9's
+   qualification and says what the tag means.
+2. The fix section says that P5b failed on both class-A confirm boards, that `v2s7b-cand2` was not placed, that nothing
+   was waived, and that `d430c62` is not a candidate.
+3. The arm-spec deltas are marked "in force only if a commit with this rule is tagged".
+4. The quoted numbers equal the raw outputs:
+   * against `DECISION_r1.txt`: round-1 rows 16-24, the 25-32 ranges, the short range and +3.6..+20.7;
+   * against the round-2 VERDICTs and sweeps: every listed P5b violation, P5a's +1.74, P1' / P2' 15.76 / 15.54,
+     19.90 / 20.98 and 8.20 / 6.82, and B 18's -0.76 / -0.54.
+
+No user or orchestrator waiver of P5b is on record. The code's wording is finding 2.
+
+### G1: the batch threshold on boards the builder did not use: FAIL
+
+The fix's own P5a / P5b bands, on 8 class-A and 4 class-B review GPUs. d per GPU, spread / narrow, in us/layer. Bold:
+the rule serves PF0 and PF2 is faster by more than 1.0.
+
+| B | 0182 g0 110/102 | 0182 g1 106/106 | 0182 g2 108/104 | 0182 g3 104/108 | 0216 g0 106/106 | 0216 g1 106/106 | 0216 g2 102/110 | 0216 g3 108/104 |
+|---|---|---|---|---|---|---|---|---|
+| 16 | -4.43 / -3.98 | -4.71 / -5.66 | -4.51 / -4.86 | -4.65 / -5.26 | -3.90 / -4.74 | -4.02 / -4.80 | -3.72 / -2.86 | -3.51 / -4.15 |
+| 17 | **+4.04 / +5.92** | -2.49 / -2.12 | **+3.24 / +2.08** | **+3.56 / +2.52** | -1.93 / -1.32 | -1.56 / -1.51 | **+4.14 / +6.64** | **+4.04 / +3.03** |
+| 18 | -1.58 / -0.85 | **+1.86 / +2.97** | **+1.26 / +2.71** | **+1.64 / +2.71** | **+2.22 / +3.18** | **+1.95 / +3.17** | -1.07 / -0.60 | **+1.47 / +2.69** |
+| 19 | -2.80 / -1.47 | -4.11 / -2.20 | -3.47 / -1.96 | -3.84 / -2.06 | -3.39 / -1.20 | -3.05 / -0.84 | -2.19 / -0.64 | -2.68 / -1.01 |
+| 20 | **+4.34 / +1.97** | -1.36 / -1.40 | **+1.33** / -0.27 | **+1.10** / +0.07 | -0.56 / -0.98 | -0.40 / -0.68 | **+3.79 / +2.50** | **+2.14** / +0.50 |
+| 21 | -0.75 / +0.15 | +1.71 / +2.20 | +1.34 / +2.01 | +1.54 / +2.28 | +2.05 / +2.44 | +2.10 / +2.58 | +0.13 / +0.84 | +1.48 / +2.24 |
+| 22-32 | every value -0.08 .. +10.28 | | | | | | | |
+| T alone | 23 | 21 | 21 | 21 | 21 | 21 | 20 | 21 |
+
+**G1a: 29 violating (GPU, B, table) points, on all 8 class-A GPUs.** All are at B 17, 18 or 20, where the rule serves
+PF0 and PF2 is faster by 1.10-6.64 us/layer. The round spread at those points is 0.43-1.65.
+* Above the threshold there is no violation: the worst is 0182 g0 at B 21 spread, -0.75, inside the band.
+* G1b holds: the rule's kernel saves against v2s6a at every point.
+* Class B: no violation on 4 GPUs. The largest d is -0.36 (B 18), so "never prefetch" holds. PF0 saves 3.9-9.7
+  us/layer against v2s6a at every batch.
+
+**This is not noise.**
+* GPU 0 of each class-A node, swept again in a new process, moved by at most 0.55 and 0.42 us/layer (medians 0.10 and
+  0.08). No point changed its G1a outcome.
+* Power was 1.96-2.11 kW median and SM clock 2,412 MHz. No throttle reason appeared, except on hecate0231 GPU 0: 24 of
+  329 busy samples had a clock event, with the SM minimum at 2,388.
+
+**The 1.0 band at B 18 was already failed in round 1.**
+* The three symmetric review GPUs violate only at B 18. There PF2 is faster by 1.86-3.18, which matches the
+  round-1 boards (both 106/106; +1.87..+4.99) that the threshold form keeps at PF0.
+* Any single threshold T fails P5b's two-sided band on those round-1 boards: T <= 18 serves PF2 at B 19, where PF0 is
+  faster by 1.5-2.8, and T > 18 serves PF0 at B 18.
+* The cause is a mismatch between the fix's pre-registered rules. The decision rule bounds only the batches from T
+  upward. P5b bounds every batch. Round 1 had already shown that the two cannot both hold.
+
+### Reported (not gates)
+
+**Agreement over all 12 class-A GPUs with these tables** (the fix's 4 and the review's 8; the tables differ by seed):
+* PF0 is faster by more than 1 on every GPU only at B 16.
+* PF2 is faster by more than 1 on every GPU at B 23, 25-28 and 30-32.
+* Every other batch of 17-32 is mixed.
+
+**H-die, as pre-registered.**
+* Symmetric GPUs: the threshold alone is 21 on 3 of 3, but each has a G1a violation (B 18), so 0 of 3 are
+  "consistent".
+* Asymmetric GPUs: 5 of 5 have a violation at B 17-21.
+
+**Post-hoc, not pre-registered: the order at B 17-20 groups by die split on all 12 class-A GPUs.**
+* B 17:
+  * the 5 symmetric GPUs (round-1 0124 g0 and 0217 g0; 0182 g1; 0216 g0, g1) have PF0 faster by 1.3-2.5;
+  * the 7 asymmetric GPUs have PF2 faster by 2.1-6.6.
+* B 18:
+  * symmetric: PF2 faster, +1.9..+5.0;
+  * imbalance 4 (104/108 or 108/104; 4 GPUs): PF2 faster, +1.3..+4.0;
+  * imbalance 8 or more (100/112, 110/102, 102/110; 3 GPUs): PF0 faster, 0.6-6.1.
+* B 20: symmetric PF0 faster by 0.2-1.4; asymmetric PF2 faster or tied (-0.3..+4.3).
+
+This supports the fix's die-split hypothesis at B 17, and at B 18 points to the size of the imbalance. It rests on 3-5
+GPUs per group. The die split is in the learned die tables, so a rule keyed on it could be applied without reading
+anything during capture. This has not been tested.
+
+**Mean saving against v2s6a**, uniform over B 16..32 and both long tables, in us/layer:
+
+| rule | 0182 g0 | g1 | g2 | g3 | 0216 g0 | g1 | g2 | g3 |
+|---|---|---|---|---|---|---|---|---|
+| the fix (`d430c62`) | 9.69 | 10.05 | 8.97 | 8.79 | 10.49 | 10.51 | 8.85 | 9.46 |
+| S7b board-only PF2 | 9.71 | 9.49 | 8.82 | 8.67 | 10.12 | 10.16 | 9.02 | 9.52 |
+| PF0 everywhere | 6.97 | 7.14 | 6.02 | 5.83 | 7.10 | 7.14 | 5.61 | 6.07 |
+| per-GPU best of PF0 / PF2 at each B (the most option (b) can give) | 10.18 | 10.19 | 9.28 | 9.14 | 10.64 | 10.65 | 9.35 | 9.86 |
+
+* The fix is within -0.17..+0.56 of S7b's rule.
+* A per-GPU calibration could add at most +0.14..+0.50 us/layer on average, about 2-8 us per 16-layer step [est].
+* At B 32, the static gen workload's batch, every rule serves PF2 on class A and nothing changes.
+
+**Short (GSM8K-like) tables:** PF2 is slower than PF0 at every batch, on every class-A GPU by 0.7-3.8 us/layer and on
+class B by 0.8-3.7. This applies to any rule that prefetches at that batch.
+
+### Findings
+
+1. **Finding 1 of the first review stays open (needs_fix; measured).** The class-A threshold T_A = 21 of `d430c62` is
+   not supported on boards the builder did not use.
+   * There are 29 P5b-band violations on all 8 class-A review GPUs (hecate0182, `1202-TS6`; hecate0216, `0200-RC1` /
+     `0200-RC5`), up to 6.64 us/layer at B 17 / 18 / 20. This comes on top of the builder's own round-2 P5b FAIL.
+   * Below batch 21 no batch-only threshold meets the band. The B 18 conflict already exists on the round-1 boards.
+   * The fix is correct (G2, G3) and never slower than v2s6a, but its rule is not the faster kernel at B 17-20 on 8 of
+     12 measured class-A GPUs.
+   * A recorded decision of the orchestrator or the user is needed. The builder's options, with this re-review's
+     numbers:
+     * (a) accept `d430c62` with P5b waived: within ±0.6 us/layer mean of S7b's rule, and B 16 fixed on every board;
+     * (b) a per-GPU calibration at boot: at most +0.5 us/layer mean over the fix; it needs its own pre-registration;
+     * (c) key the rule by die split: matches the post-hoc grouping above on 12 GPUs, but with 3-5 GPUs per group;
+     * (d) keep `v2s7b-cand`.
+2. **The code at the branch tip presents the failed rule as measured and supported (needs_fix, wording).**
+   * `d430c62` says that 21 is the threshold "on each board alone and on both" (`board.py` docstring), that
+     `PF2_FROM_BATCH` was "set from the S7b fix's round-1 sweep", and that the test's `T_A` is "the class-A threshold
+     the S7b fix's round 1 set".
+   * The `dispatch.py` description states the threshold rule as served behaviour.
+   * None of these mentions the round-2 P5b FAIL. Only NOTES says "do not serve or merge it without a recorded
+     decision".
+   * `d430c62` is the tip of `s7b`, so a merge of the branch would carry the rule without the failure. With the
+     decision of finding 1, either revert `d430c62` on `s7b` or add the failure to `board.py`.
+3. **Observation: the fix's pre-registration could not pass.** Its decision rule (one-sided from T upward) and P5b
+   (two-sided at every batch) were incompatible with its own round-1 data at B 18. The confirm round therefore had no
+   chance on any board like the round-1 boards. A future pre-registration should check the gate against the decision
+   data before the confirm round.
+
+### Not checked by the re-review
+
+* Everything served: boot and install lines on 8 ranks, decode A/B on A-TS6 and B/B pairs, GSM8K, nsys.
+* SKU 2202 and SKU 0202 on review boards. 1202 and 0200 were measured here; 0202 was measured by the fix on hecate0124.
+* The full L1 suites; the builder's L1 on hecate0124 was read, not re-run.
+* Sustained power: each sweep ran about 45 s per GPU.
+* Batches outside 16..32 (the die-local path does not engage there).
+
+**Verdict: needs_fix.**
+* `d430c62` is correct:
+  * bitwise v2s6a at every (class, batch, prefetch) on 12 review GPUs;
+  * graph-safe: the prefetch is fixed per captured batch on the host, and each captured node is the rule's kernel;
+  * SASS identical to `v2s7b-cand`; tree clean; tests pass.
+* NOTES discloses the B2 override and the P5b failure accurately.
+* The batch threshold itself is refuted on every class-A board the re-review measured.
+* No tag was placed or moved. Nothing was pushed. No package file changed. This section is a NOTES-only commit on `s7b`.
