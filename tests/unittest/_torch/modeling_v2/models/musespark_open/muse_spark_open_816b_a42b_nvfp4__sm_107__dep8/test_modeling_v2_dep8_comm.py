@@ -236,7 +236,7 @@ def test_v2_refuses_other_round_sizes(rmax):
     rows = _nvfp4_rows(1)
     payloads = list(rows.values())
     why = protocol.dispatch_refusal(_builtin_comm(), rmax, payloads, rows["token_selected_slots"], 2, {})
-    assert why == "rounds outside 1..128 tokens per rank"
+    assert why == "rounds outside 1..128 tokens per rank" == protocol.EXPECTED
 
 
 def test_v2_refuses_the_bf16_expert_layers_rows_eplb_and_a_rank_mask():

@@ -130,7 +130,7 @@ class Dep8NVLinkOneSided(NVLinkOneSided):
             why = protocol.dispatch_refusal(self, runtime_max, payloads, token_selected_slots, index, kwargs)
             if why is None:
                 return protocol
-            if not why.startswith("rounds outside"):  # the expected case: prefill-sized rounds
+            if why != getattr(protocol, "EXPECTED", None):  # the expected case: prefill-sized rounds
                 logger.info_once(
                     f"{TAG} dep8 {protocol.name}: stock kernels for a round of this layer: {why}",
                     key=("dep8_a2a_decline", protocol.name, why),

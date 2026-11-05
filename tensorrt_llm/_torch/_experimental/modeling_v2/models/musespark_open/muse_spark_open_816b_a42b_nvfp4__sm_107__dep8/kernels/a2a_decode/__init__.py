@@ -38,6 +38,8 @@ class V2Protocol:
         self.timeout_cycles = int(timeout_cycles)
         self.max_tokens = int(max_tokens)
         self.ll_row_bytes = int(ll_row_bytes)
+        #: The refusal of a prefill-sized round (expected: not logged).
+        self.EXPECTED = f"rounds outside 1..{self.max_tokens} tokens per rank"
 
     def dispatch_refusal(
         self,
@@ -52,7 +54,7 @@ class V2Protocol:
         maximum, the dtypes and widths of the payloads (the layer's construction), the keyword
         arguments the layer's code path passes."""
         if not 0 < runtime_max_tokens_per_rank <= self.max_tokens:
-            return f"rounds outside 1..{self.max_tokens} tokens per rank"
+            return self.EXPECTED
         if kwargs.get("eplb_local_stats") is not None or kwargs.get("active_rank_mask") is not None:
             return "EPLB statistics or a rank mask"
         if (
