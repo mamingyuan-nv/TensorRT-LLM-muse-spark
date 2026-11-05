@@ -1058,10 +1058,12 @@ pool): (1) learn = the dielocal study's `learn_dies` (same probe kernels, byte c
 stream; the L2-flush buffer is a transient torch allocation of 2 x L2; temporaries `cudaMalloc`'d and freed) -> learner
 agreement >= 0.93 (measured 0.961-0.975), every SM labelled, each die >= 100 SMs (splits seen 106/106 .. 100/112), SM 0 =
 die 0; (2) 4,096 random granule pairs of the pool's own slots (K at the layers' K pages, V = K + 128 KiB) probed from SM
-0: K and V label agreement >= 0.93 (0.973 / 0.977), K/V same die >= 0.85 (0.939-0.953 co-located, 0.066 image order);
+0: K and V label agreement >= 0.93 (0.973 / 0.977), K/V same die >= 0.85 (0.939-0.953 co-located; 0.631 for the image-order K pages, review R7 f -- the 0.066 first written
+here was the study's V = K + 32 KiB control, while `validate` probes V at K + 128 KiB; corrected after review finding 6 a);
 (3) functional self-test: k_attnD die-local vs die-agnostic over the real pool, 32 x 4,426 random slots, 10 x 2
-interleaved calls, median ratio <= 0.95 (0.916 class A, 0.865 class B; inverted table about 2.0). Pools under 16 GiB are
-declined (the self-test cannot time them; an estimation manager's). Valid: one INFO line `... global_decode_dielocal die
+interleaved calls, median ratio <= 0.95 (0.916 class A, 0.865 class B; inverted table about 2.0). Serving pools under 16 GiB are
+declined (the self-test cannot time them); the KV estimation's manager is identified by its `is_estimating_kv_cache` flag
+and never learned (one INFO line `not engaged on the profiling pool on this rank`; fix of review finding 1). Valid: one INFO line `... global_decode_dielocal die
 tables valid on this rank: pool 0x.. (N pages of 2 MiB): sm_die0 .., sm_die1 .., validate_agree_sm0 .., ...,
 selftest_ratio ..`; any failure: one WARNING `... global_decode_dielocal declined on this rank for pool P: <reason> (...);
 the global layers run global_decode_splitkv`. Never a launch with an unvalidated table (x7 spec section 6).
@@ -1198,6 +1200,18 @@ ported to cuobjdump text: `V/jobs/s6a/sass_cfg_cuobjdump.py`) is produced by the
   once on a **B/B** pair (class-B nodes of one NVL72 block, `V/nodeclass/classes.csv`); GSM8K paired with `dep8v2s1_acc`
   (strict >= 93.0, McNemar p >= 0.05; the die-local kernel is not bitwise to split-KV: f16 Q/P vs e4m3, decision (c));
   the canary in isolated-cache-chain form (decision (e)).
+* **No bitwise expectation across S6a boots or ranks** (review finding 3, R7 h). The die-local output is deterministic per
+  allocation only: the page-parity table follows the physical 2 MiB pages, so the same KV content in another allocation
+  gives other bits (8,612 of 262,144 elements, rel-L2 3.9e-4 in R7 h; same error class vs fp64). No gate may compare S6a
+  outputs bit for bit across boots, ranks or runs (A/A output hashes, cross-run canary comparisons, token-identity
+  checks between two S6a runs); within one boot, repeated calls on one pool are bitwise equal.
+* **Band split (DESIGN 2.5 (e)).** `ENGAGED_BATCHES` = 16..32 splits pure decode steps at 15 | 16: a step of 1..15 requests
+  runs split-KV (e4m3 Q, fp8 P), one of 16..32 the die-local kernel (exact BF16 Q as f16, f16 P). A row is not invariant
+  across that split: S1 split-KV vs the die-local path 7.80 % / 7.95 % rel-L2 (L9, synthetic / served r0) and 6.30-7.97 %
+  (review R5 inputs); each path is within its own fp64 band (die-local 0.15-0.18 % pooled). Inside the band a request's
+  row is batch invariant (review R10: rows of B 16 and B 23 calls == the same requests in B 32, 0 differing). The accuracy
+  gate of this boundary is GSM8K at the served gate (decision (c)), whose acc arm reports the engaged fraction (the
+  engagement line, finding 6). The split at 32 | 33 does not exist (decode graphs and the workspace stop at 32).
 * Env = the `v2s1` variant's, plus `TORCH_EXTENSIONS_DIR=<per-arm cache>/torch_ext` (the directory must exist before submit;
   the first boot builds the library on each node [est 1-3 min]); nothing else new.
 * Composition line (6 paths, above); install lines: `preattn_prep`, `attention_norm_gate`, `global_decode_splitkv
@@ -1273,7 +1287,8 @@ S6a-3. The die-local library is a ctypes C ABI JIT library (as S2b's A2A librari
 S6a-4. The mixin reads two engine environment variables (`TRTLLM_KV_GUARD_PAGE`, `TRTLLM_KV_FRESH_PAGE_FILL`) to decline and
     writes `TRTLLM_KVCM2_KV_GROUP` for the C++ storage config (E1's interface); no composition reads the environment.
 S6a-5. `ENGAGED_BATCHES` = 16..32 is an estimate (work-unit balance); the kernel was measured at 32 requests only. The lab
-    task's batch sweep (L8) can only narrow it, in a labelled follow-up commit before any served arm.
+    task's batch sweep (L8) can only narrow it, in a labelled follow-up commit before any served arm. (L8 done: every size
+    of 16..32 passed its rule, the band is kept; its lower edge is a numerics boundary, listed in the arm spec above.)
 S6a-6. A rank whose die tables fail runs split-KV while its peers run die-local: attention is rank-local (no collective), so
     this is allowed (DESIGN 2.4 rule 4), but a request's numerics then depend on its rank's verdict (logged per rank).
 S6a-7. The die tables are learned at the first eager decode call, not "after the final manager is built" by an executor hook:

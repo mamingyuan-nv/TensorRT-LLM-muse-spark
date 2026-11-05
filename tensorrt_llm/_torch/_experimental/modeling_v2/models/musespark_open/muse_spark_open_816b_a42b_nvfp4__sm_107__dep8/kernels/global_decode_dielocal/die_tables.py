@@ -27,7 +27,9 @@ check                       threshold  measured
 ==========================  =========  ===========================================================
 learner agreement           >= 0.93    0.961-0.975 (7 processes, classes A and B)
 probe label agreement K, V  >= 0.93    0.973 / 0.977
-K / V same die              >= 0.85    0.939-0.953 (E1 order); 0.066 with the image's order
+K / V same die              >= 0.85    0.939-0.953 (E1 order); 0.631 for the image-order K pages
+                                       (``validate`` probes V at K + 128 KiB; S6a review R7 f,
+                                       declined); 0.066 was the study's V = K + 32 KiB control
 self-test m0 / m1           <= 0.95    0.916 class A, 0.865 class B; 1.83-2.0 with an inverted table
 SMs per die                 >= 100     106/106, 108/104, 102/110, 100/112 seen
 ==========================  =========  ===========================================================

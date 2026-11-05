@@ -12,9 +12,12 @@ to e4m3; queries are BF16 of RMS 5.47 per head (the attention study's).
   kernel family's error at the served shape was measured at 0.1766 % pooled / 0.2307 % worst pair
   (0.1774 / 0.2203 % on served tables); the bands are about 1.7 x / 2.2 x that. A wrong page, a wrong
   head or a lost block lands far outside (one 32-token block of 4,426 alone moves a row by more).
-* Determinism and the die tables' role: repeated calls, the die-agnostic mode and an inverted SM table
-  are bitwise the die-local call (the SM table changes the speed only); an inverted page-parity table
-  regroups the two roles' partial sums (every block still once): within 1e-3 relative L2 of it.
+* Determinism (per allocation: one pool, its tables and the blocks' placement) and the die tables' role:
+  repeated calls, the die-agnostic mode and an inverted SM table are bitwise the die-local call (the SM
+  table changes the speed only); an inverted page-parity table regroups the two roles' partial sums
+  (every block still once): within 1e-3 relative L2 of it. Another allocation of the same content
+  learns other page parities and so differs in bits too (review R7 h); no test here compares across
+  allocations.
 * NaN-safe tails: e4m3 NaN bytes planted in the unwritten tail of every partial last page (V and K)
   change no output bit.
 * A CUDA graph of the launch, replayed with two alternating (queries, lengths) sets at the captured

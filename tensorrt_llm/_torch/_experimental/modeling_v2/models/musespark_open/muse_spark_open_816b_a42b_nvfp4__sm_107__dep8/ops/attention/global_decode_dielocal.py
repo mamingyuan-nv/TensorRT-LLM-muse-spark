@@ -16,7 +16,13 @@ two roles' partials, a different grouping of the same sums (not bitwise, the sam
 f16 (pre-scaled by the softmax scale in log2 units), K and V exactly from e4m3 to f16, P is f16;
 the partials (O, max, sum) of each item go to a workspace, and ``k_merge11<5>`` (a PDL launch that
 waits on per-(request, class) arrival counters, its last CTA on the attention grid) combines them
-in a fixed order per output element. The output is a deterministic function of the inputs.
+in a fixed order per output element. Determinism holds per allocation only: the output is a
+deterministic function of the inputs, the die tables and the blocks' physical placement (repeated
+calls on one pool are bitwise equal, so is learning twice on one allocation). The role split follows
+the physical 2 MiB pages, so the same KV content in another allocation (another boot or rank) or in
+other slots groups the sums differently: the S6a review measured 8,612 of 262,144 output elements
+different, rel-L2 3.9e-4, for one pool's content copied to a second allocation (R7 h), within the
+same error class against fp64. No check may expect identical bits across S6a boots or ranks.
 
 ``__call__`` launches one layer: two memsets (tickets, counters), the attention kernel (a plain
 launch: a full dependency on its predecessor, which wrote the step's K/V and Q) and the merge. It
