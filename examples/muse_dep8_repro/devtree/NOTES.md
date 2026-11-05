@@ -1290,3 +1290,106 @@ S6a-7. The die tables are learned at the first eager decode call, not "after the
 * `enable_kv_pool_rebalance` relies on the hook's decline; no in-run re-validation after `adjust()` (the x7 spec's optional
   canary is not built).
 * SKU-0200 boards and mixed pairs (P2_FLOOR_v4 risk rows); class-B served numbers for v2s1's split-KV kernel.
+
+## Review of S6a (independent review, verdict needs_fix)
+
+Object `v2s6a-cand` = `1bfab82`. Criteria pre-registered before any review task: `V/review_S6a/CRITERIA.md` (read-only,
+sha256 `afe614d8...`, written 19:27:45; R1-R14). Reviewer's export `V/review_S6a/export` (`R/tools/tree_check.sh 1bfab82
+<dest>`) + `export_extra` (`git archive 1bfab82 tests engine INTENDED_*`), read-only, no bytecode. Scripts
+`V/review_S6a/jobs` (`SHA256SUMS`), outputs `V/review_S6a/out/`. Every GPU input is the reviewer's own (own seeds, fill,
+tables, lengths, own fp64 reference code). Lab tasks (pool `lab`):
+
+| task | holder / node (class) | parts | result |
+|---|---|---|---|
+| `5_20261104-193710_rvS6a_gpu` | 964847 / hecate0111 (A, all 4 GPUs `699-2G558-1202-TS6`) | R3, R7, R8, R9, R13 (and R4-R6/R10, crashed, see below) | R3, R7, R8, R9 PASS; R13 finding. Its VERDICT reads FAIL only because its kernel part crashed in a report-only count before any gate (OOM: a 48 GiB bool sum promoted to int64); the script's only change is that count, chunked (`rv_kernel_v1_as_run_964847.py` kept) |
+| `5_20261104-194033_rvS6a_kernel` | 964780 / hecate0062 (A, `1202-TS6`) | R4, R5, R6, R10 | PASS |
+| `5_20261104-193710_rvS6a_so` | 964836 / hecate0189 (CPU) | R11 | PASS |
+
+### Verified
+
+| id | check | result |
+|---|---|---|
+| R1 | tree check, export, shared tool | `tree_check.sh 1bfab82` rc 0: 39 package files, all committed and intended; 3 of 3 engine files. Export package + engine files == the builder's lab snapshot `out/suites/snap_4e231e5627a5` (0 differing files; only tests differ, `d54a49d`). `tree_check.sh` old (`84d14977`) vs new (`c7f34ead`): identical output on `v2s0` (9 files), `v2s1` (29), `v2s2a` (42), `v2s3` (48) |
+| R2 | engine edit scope | export `_util.py` == pristine_src (sha256 `e9bd0c0e...`) + exactly the 9-line hunk, guarded by `manager_class is not None`; `runtime_hooks_of` returns the all-off default for a model without `runtime_hooks`; the S6a delta of `runtime_hooks.py` is the Protocol + one field defaulting to None. `PATCH.diff` sha256 `3f9711a7...` == the study's; pristine_src + `PATCH.diff` == the rebuild tree's two files == the study's `src/b`. E1 returns 0 for unset / empty / `"0"`. E2: hunk 1 is guarded by `useKVCache() && has_value()`; hunk 2's `.value()` follows the image's own `readKvCachePoolMapping(host_kv_cache_pool_mapping.value(), ...)` (pristine line 1692), so no new dereference path; a two-column mapping returns -1 -> the image's expression |
+| R3 | **engine edit off path** (the study's `e1e2_check.py`, read-only, every seed +7919; steps layout, ops, disagg, prod32; 964847 GPU 0) | (a) image vs rebuilt libraries, stock class: **62 / 62 hash keys equal**, layouts equal (62-layer, ops and prod16 managers); (b) the **tree's** `colocated_class` on the rebuilt libraries vs stock: 62 common keys, only `disagg` and `prod_block_offsets` differ (by construction); prod16 `kv_offset [4]`, K pages `[0,1,2,3,8,..,27]`, third column; the 62-layer manager: C++ `life cycle 1: 32 buffers of 32768 B reordered`, `life cycle 0: 92 buffers ... kept in pristine order`, `kv_offset [1, 4]`; (c) the tree's class on the image libraries: `requested (G=4) but no pool was reordered`, 0 differing keys and identical layouts vs the image; (d) only the rebuilt `libtensorrt_llm.so` + the tree's class: construction raises the E2 RuntimeError, no manager |
+| R4 | **bitwise vs the lab attn_combo kernel** (964780; own 48 GiB e4m3(N(0,1)) pool, 0 NaN bytes; tables learned by the export) | tree `global_decode_dielocal` vs study DX0s7L + `k_merge11<5>` (`ac_attnD`): **0 differing outputs and 0 differing partial words in all 8 cases** (B 32/32/32/23/16/32/17/32; uniform 141,632, random 867..146,179, edges 1..147,456, served-like 137,687..141,994 at width 4,612, uniform 8,192; K pages 0/25/27/9/2/16/3/24; q RMS 3.0/5.47/9.0; block-offset-shaped table, row stride 2W); error word 0. Report: tree == k_attn6 + k_merge5 at C1 and C3 (0 differing) |
+| R5 | FP64 (own reference, 122-128 pairs per case) | tree pooled / worst: C1 0.175 / 0.207 %, C3 0.174 / 0.205 %, C4 0.175 / 0.204 %, C5 (q RMS 9) 0.153 / 0.244 %, C7 0.176 / 0.206 %; S1 split-KV on the same pool and table: 8.10 / 15.48, 7.51 / 14.60, 6.65 / 12.45, 6.95 / 15.89, 7.68 / 17.89 % (vs the e4m3-rounded-Q reference 0.45-0.78 %). **Band met on every q RMS 5.47 case; tree error <= S1's on every case** |
+| R6 | NaN tails (unique slots) | 0x7F and 0xFF in every unwritten last-page byte (all heads; K, V, both): B 32 random lengths <= 32,768 (514,048 bytes per role) and B 16 edge lengths (195,584): **0 differing vs clean, 0 non-finite** in all 12 variants; a fully 0x7F slot at table entry nb: 0 differing |
+| R7 | die tables (964847 GPU 2, own 20 GiB pool) | valid: learner 0.970 / 0.974, split 106/106, probe K 0.977 / V 0.975, K/V same die 0.955, self-test 611.3 / 728.3 us = **0.839**. **Declined**: parity inverted (probe K 0.021 / V 0.025), SM table inverted (0.020 / 0.027), parity randomised (0.486 / 0.489), an 8 GiB pool (size refusal). Report: image-order K pages `[0,2,..,30]` declined (same die 0.631); learner twice on one pool: 0 differing entries; (h), (i): findings 3, 2 below |
+| R8 | focused tests on the export, rebuilt libraries (964847 GPU 3) | **288 passed**, rc 0 (S6a files, the S1 split-KV op test, the executor hook test, claims, no-stale, routing, target-contract, musespark routing), incl. the kv_slot_colocate GPU test with the rebuilt libraries and the delayed-producer PDL test |
+| R9 | SASS of the reviewer's own JIT build (`..._sm107a_cc0968df7c1a.so`) vs the study's ac_solo build | resources: k_attnD 96 registers, 0 stack, 0 local; k_merge11<5> 124 / 0 / 0 (both = the study's). Normalised sequences: **3,360 and 1,816 instructions, 0 differing positions**. Reviewer's CFG pass over `nvdisasm -c -g`: k_merge11<5> has one ACQBULK (instruction 1,521); its only pre-wait write is instruction 1,519 `STG.E.U16` at `dielocal.cuh:758` (`out[...] = __float2bfloat16(acc / L)`, the documented write-before-wait); pre-wait loads are `LDG.E.STRONG.GPU` from line 146 (`ld.acquire.gpu` of the arrival counter) and the partials helper (line 212); k_attnD: no ACQBULK, `@!P0 PREEXIT` at instruction 24; no BRX/JMX |
+| R10 | graph, modes, batch invariance | 16-layer capture replayed 3x with Q / lengths / table changed in place: **0 differing vs eager** each time; mode 1 == mode 0; SM table inverted == learned; rows of B 16 and B 23 calls == the same requests in B 32 (0 differing); parity inverted: 13 elements, rel-L2 3.6e-6 |
+| R11 | **.so provenance** (node-local copy of the rebuild tree; the shared tree only read) | the two E1/E2 files restored from pristine_src -> make (2 compiled, 31 s) -> **md5 `0fbbd77a...` / `38d949a7...` = the image's**; `patch -p1` of the export's `PATCH.diff` -> make (2 compiled) -> **sha256 `f53a47f5...` / `8f99381e...` == `engine/cpp_e1e2/SHA256SUMS` == `V/engine/e1e2_v1/SHA256SUMS` == the files there**. `diff -rq` of batch_manager, thop, include vs pristine_src: exactly the two patched files. The libraries are the image's source + `PATCH.diff`, nothing else |
+| R12 | v1, tags, scope, copies | Only `v2s6a-cand` sits on the 7 commits `fe562f6..1bfab82`; `v2s1` = `fe562f6`; `v2s0` `2ebad6d`, `v2s2a` `1161776`, `v2s3` `e039b08`, `pristine` `caf402a`, `pristine-engine` `dbab2f6` as recorded in the other trees' NOTES. The stage touches only the package, the two engine files, `engine/cpp_e1e2`, tests, NOTES, `INTENDED_ENGINE_PATHS`. No file under `dep8_r1/tooling/overlays` modified since 18:00 (full find). Byte copies: `ac_kernels.cuh` 43-190 / 599-1071 / 1112-1198 and `dl_attn.cu` 90-170 each occur contiguously in the export's `dielocal.cuh`. The probe kernels only load from the pool (`ld.global.cg`, zero-masked dependency) and write latency / claim buffers: learning cannot touch live KV |
+| R14 | BCG / graph rules (code) | decisions read live metadata inside `_attn_impl`; in a capture: no learning (`capturing` -> None before `learn_and_validate`), no workspace allocation, no KV-scale host read; captured pointers are the module workspace, the tables held in `_POOLS`, `kv_cache_block_offsets[pool]` and a graph-pool Q copy (R10). Every `return None` of `_forward` reaches the split-KV path; `global_decode_splitkv`'s only change is the K-page read (the two-column value `row[1] * 2` is the old `layer_in_pool * 2`); its op file is unchanged |
+
+### Findings
+
+1. **Boot decline warning vs the provenance spec (needs_fix; code reading + the v2s1 boot logs, not observed in an S6a
+   boot).** The memory-profiling pass builds a manager from `max_tokens 148480` with "kv size per token is 32768
+   bytes/token" (960029 lines 1369, 3969), so its global pool is 148,480 x 32 KiB = 4.53 GiB [derived], and it runs "Run
+   warmup with 32 tokens, include 32 generation tokens" (960025 line 2494): a pure decode at B 32. The hook answers that
+   manager too, so `_forward` reaches `_verdict`, `learn_and_validate` refuses the size (< 16 GiB) and every rank logs
+   `WARNING ... global_decode_dielocal declined on this rank for pool P: the pool (4 GiB) is below the self-test's 16 GiB
+   (no pool: ); ...`. The arm spec above and `engine/cpp_e1e2/README.md` item 4 require no `declined on this rank` line,
+   so a valid S6a boot fails provenance as specified. Fix one side: log the size refusal at INFO under its own text
+   (e.g. "not learned: an estimation-size pool"), or scope the rule to the serving pool (the pool of the `die tables
+   valid` line; the last verdict per rank).
+2. **Out-of-bounds read of the page-parity table (needs_fix; measured, R7 i).** `_pool_flat` cuts the pool view to whole
+   2 MiB pages and `par` has `nbytes >> 21` entries, while `k_attnD` reads `par[(addr >> 21) - page0]` with no bound
+   (`dielocal.cuh:182`). With an odd number of 1 MiB slots, every block in the last slot reads `par[npages]`, one byte
+   past the table. On a 20,481-slot pool with every 7th block in the last slot, changing that byte from 0 to 1 changed
+   **2,607 output elements (rel-L2 1.8e-4)**. The values stay a correct attention (coverage does not depend on labels),
+   but that slot's role split is decided by memory outside the table: allocator padding, or another tensor's byte when
+   `npages % 512 == 0`; a fault at a segment end is not excluded [est]. The probe and the self-test never cover that slot.
+   Fix: allocate `par` with a spare entry of a defined value (or label the half page), and add the odd-slot case to the
+   op test.
+3. **Cross-allocation nondeterminism (wording and gate design; measured, R7 h).** The same logical pool content in a
+   second allocation learned 4,972 of 10,240 page parities differently and gave **8,612 of 262,144 differing output
+   elements (rel-L2 3.9e-4)**. The inverted-table control (13 elements, 3.6e-6 here; 15 / 2.0e-5 in 964438) understates
+   this. Learning twice on one allocation: 0 differing entries, so one boot is deterministic. The op docstring's "The
+   output is a deterministic function of the inputs" holds per allocation only: two S6a boots (or ranks) give different
+   bits for the same KV. The error class is unchanged (R5). Correct the wording, and do not apply cross-boot bitwise
+   expectations (A/A output hashes, cross-run canary comparisons) to S6a arms.
+4. **The lab task's L1 verdict is unsupported (tooling).** Both summaries end "confirmed by the re-run (NEW): 0; ...
+   NOT-RERUN 6" (964519) and "NOT-RERUN 1" (964438): the re-run produced no reports, and `grep -q "^NEW "` never
+   matches the indented `  NEW failed` lines, so "L1 suites: PASS" was printed over real failures. The candidate's
+   status is fine in substance. 964438 (package == `v2s6a-cand`'s): tree 3,160 tests, 3,138 passed, 21 failed, 1
+   skipped; baseline 2,717 / 2,696 / 20 / 1; the 20 failures are shared; the 1 tree-only failure is the delayed-producer
+   test changed by `d54a49d`, which passes in 964797 and in R8. Fix `task_lab.sh` so that NOT-RERUN counts as a
+   failure.
+5. **Host cost on eager calls (minor, perf; microbench R13, not measured in a forward).** `_forward` builds
+   `global_locals` (int of `kv_cache_pool_mapping[loc][0]` over all 62 rows) on every call, although only learning uses
+   it: 60.5 us per layer call (63.3 us with the other per-call reads), about 1.0 ms of host time per eager step over 16
+   layers. Decode graphs do not run it; BCG steps (attention eager on decode-only ranks) and warm-ups do. Fix: compute
+   it on a `_POOLS` miss only.
+6. **Minor wording / gate notes.** (a) The die_tables threshold table's "0.066 with the image's order" is the study's
+   V = K + 32 KiB control; `validate` always probes V at K + 128 KiB and measured 0.631 for the image-order K pages (still
+   declined). (b) The decision-(e) canary is strictly serial (B 1), so it never engages the die-local path. GSM8K at
+   concurrency 128 does: in v2s1's acc arm (960025), 2,277 of 2,959 and 2,341 of 3,002 pure-decode rank-steps of its two
+   full 10-s windows were at B 16..23 (max 23). B 24..32 is covered by the lab only; the S6a acc arm should report the
+   engaged fraction. (c) The band edge at 16 is a numerics boundary (S1 vs die-local 6.30-7.97 % rel-L2 on these inputs:
+   e4m3 vs exact Q). DESIGN 2.5 (e) asks that band splits be listed in the stage notes.
+
+### Not checked by the review
+
+Everything served (boot lines on 8 ranks, decode A/B on an A-TS6 pair and a B/B pair, GSM8K, canary, nsys);
+class-B and SKU-0200 hardware (both review GPUs were A-1202-TS6); the die-local path inside a model forward on a real
+co-located manager; the append bytes of `decode_append_q8` with a BF16 query output (covered by the builder's tests only);
+the S4 / S5 / s23 / s2b merge surface.
+
+### Incident (reviewer)
+
+While uploading the review scripts I piped a tar stream into `ssh hecate bash -l -s` (login node). Bash ran the first
+lines (Python statements: "command not found"), then took `1 << 20,` in `rv_kernel.py` as an unquoted here-document and
+expanded the rest of the stream as its body. The `$(...)` and backtick substitutions in that text are all read-only
+(date, hostname, grep, sed, tr, cut, ls, cat, tail, test, nproc, nvidia-smi, cuobjdump, nvdisasm; no output redirect)
+and resolved to empty paths ("not found"). Nothing was written; the home directory's mtime is unchanged (06:57). The
+scripts were then uploaded properly, and their sha256 equal the local copies.
+
+**Verdict: needs_fix.** The engine edit is opt-in and inert when off (R3 on the reviewer's inputs, R2). The libraries
+are exactly the image's source + `PATCH.diff` (R11). The kernel is bitwise the lab attn_combo kernel, SASS-identical,
+NaN-safe, graph-safe and accurate (R4-R6, R9, R10). The die-table check and its negative controls work (R7). Before the
+served gates: fix findings 1 and 2, and correct the claims of 3 and 4 (docstring, NOTES, the lab task's L1 rule);
+finding 5 is recommended. No package file was changed by the review and no tag was moved: `v2s6a-cand` stays on
+`1bfab82`; the S6a builder makes the fixes.
