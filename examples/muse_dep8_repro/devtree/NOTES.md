@@ -4018,3 +4018,103 @@ set) and books no separate R3 class. The stack's measured saving therefore inclu
   power), `gen_dep8.py` / `provenance_check.py` v2s7c stages, 0200 / mixed pairs, the FC1 / FC2 static pre-wait map,
   the KV quota line, the engine runners' parity (code-read here too), the merge with S7a / S7b, and the floor (the stack
   alone: A-TS6 ~20.3 ms [est] > 19.7).
+
+## Fix after review (S7c: must_fix G6 d2); branch `s7c`, tag `v2s7c-cand2`
+
+Builder of the fix: an agent of the campaign (stamp 20261105-1100). Object: `v2s7c-cand` = `ef6a1a4` + the review
+commit `25c020d` (NOTES only). New refs: commit `6845842` (fix + tests), this NOTES commit, tag `v2s7c-cand2` on it.
+No existing tag or branch was moved, nothing was pushed, nothing was served; `gen_dep8.py` and `provenance_check.py`
+were not edited. Criteria of this pass were written before any of its tasks was queued:
+`V/jobs/s7c_fix/CRITERIA.md` (sha256 08f152a9..., 11:07:22 PST; tasks queued 11:07:29).
+
+### The defect and the fix (`kernels/a2a_stack/transport.py`, the only package file changed)
+
+The epochs advance by 2 per round (dispatch `e = E_c + 1`, `E_d = e`; combine `E_c = E_d + 1`), so the device's next
+round has parity `((E_c + 1) >> 1) & 1`, and a step boundary of the target is `E_c` = 0 mod 4 with the host's `rounds`
+even (60 or 0 stack rounds per step; a capture advances only the host). The old `abandon` set `E_c = E_d + 1`, which
+keeps host and device consistent with each other, but after an interrupted step with an odd number of stack dispatches
+both stay odd; every graph captured at a step boundary then replays at the other parity and traps (review G6 d2: host
+5 = 2 eager + 2 captured + 1 abandoned).
+
+`StackState.abandon` now, after the unchanged resync kernel (`E_c = E_d + 1`), rounds **each side up to the next even
+round on its own**: `transport.realign_epochs` sets `E_c = (E_c + 3) & ~3` on the rank's hop row (an int32 view on the
+current stream; same bits as the kernels' unsigned word, wrap-around included), and `rounds += rounds & 1`; then the
+existing synchronize + barrier. With consistent counters this is exactly the review's rule (`rounds` odd -> `rounds +=
+1`, `E_c = E_d + 3`; even -> unchanged). Rounding each side independently, rather than deriving the device step from
+the host parity, also lands both on the boundary in one case the review's formulation would not: an abandon after a
+CUDA-graph capture that raised past an odd number of stack dispatches (host ahead by them, device epochs not advanced,
+so `E_d` = 3 mod 4: the host-derived rule would set `E_c = E_d + 3`, 2 mod 4, against an even host, and the next eager
+round would trap).
+
+Unchanged: every kernel and the C ABI (`dep8_a2a_stack.cu`, `as_kernels.cuh`, `hop_kernels.cuh`), so the library
+digests stay `a2a_stack 5a9a1db1e254` / `moe_prerouted 41b0c6795be0` (G below); the round path (`dispatch`,
+`experts_and_finalize`, `combine`) -- the realignment runs only inside `abandon`, i.e. in `reset_state` after a stack
+dispatch, which no engine code at fc6d7acc84 calls (review S5), so served steps execute the same code as `v2s7c-cand`;
+`comm.py` (byte-identical to `v2s6m`; see below). `tree_check.sh 6845842` rc 0: 148 package files differ from the
+image's, all committed and intended, 3 of 3 engine files (`V/out/s7c/treecheck_6845842d5504.txt`).
+
+Not changed, recorded:
+
+* Review S5 (i) (a dispatch launch that raises after `next_parity`): the comm marks the round `dispatched` only after
+  the protocol's dispatch returns, so `reset_state` does not call `abandon` there and the host counter stays one round
+  ahead (the next stack round traps; no corruption). Unchanged by this fix; needs a launch failure first.
+* The review's finding on `comm.py`'s module docstring ("every per-round counter of a protocol is a device word its
+  kernels advance"): no longer true for the stack's host counter; the rule that holds is `transport.py`'s "Round
+  parity" / "Abandon" paragraphs (updated in `6845842`). `comm.py` is left byte-identical to `v2s6m` so the merge
+  surface with S7a / S7b / S7d stays as recorded; the docstring sentence is for the merge stage to update.
+* Consequence for the review's harness: its G6 (d1) sequence (abandon, then ONE eager stack round, then the replay of
+  a graph captured before) now traps by design -- after the fix the abandon itself restores the even boundary, so one
+  extra eager stack round puts an odd number of stack rounds between the capture and its replay (the parity-rule
+  violation of G9). The target never does this (its steps hold 60 or 0). `rv_op.py --parts main` (which includes d1)
+  would therefore trap in d1 on `v2s7c-cand2` [derived from the code; not run]; `--parts abandon_d2` is the sequence
+  that must pass, and does (task below).
+
+### Tests (commit `6845842`)
+
+* `ops/comm/test_modeling_v2_a2a_stack_entries.py` (one GPU): `OneRank` carries the attributes `StackState.abandon`
+  reads, so the transport's own `abandon` runs on one rank's regions (barriers stubbed by the `no_peers` fixture).
+  `test_the_abandon_realigns_both_counters_to_an_even_round_boundary` (9 cases of `E_d` / host `rounds`: 1/1, 3/2, 5/5,
+  7/4, 3/5 (capture raised), 0x7FFFFFFD/1, 0x7FFFFFFF/2 (int32 sign bit), 0xFFFFFFFD/7, 0xFFFFFFFF/8 (wrap to 0)):
+  `E_d` unchanged, `E_c` = the first multiple of 4 above `E_d`, `rounds` even, the next dispatch's device parity == the
+  host's == 0, regions all-sentinel. `test_capture_two_rounds_abandon_one_replay_is_bitwise_eager[dispatch|finalize]`:
+  the review's G6 d2 -- 2 eager rounds, 2 captured (host 4, `(E_d, E_c)` = (3, 4)), the 3rd abandoned after its
+  dispatch / after its experts + finalize push (host 5, `E_d` 5), `abandon` -> host 6, `(5, 8)`, regions clean; the
+  graph replayed on new inputs twice: each replay bitwise the eager rounds and the served chain's kernels
+  (`_reference_round`), regions clean, host 10, `E_c` a multiple of 4.
+* `ops/comm/_a2a_stack_op_matrix.py` (MPI): part `abandon_replay` -- the same sequence through the communication object
+  and `reset_state` on every rank, twice (abandoned after the dispatch; after experts + finalize push, one-rank routing),
+  each pass from an even boundary (one eager stack round first if the earlier parts left the host odd); checks: the
+  abandoned round was the stack's, host odd before -> +1 after, `E_d` unchanged, `E_c - E_d` = 3, `E_c` = 0 mod 4,
+  regions clean, 2 replays on new inputs each == the eager stack rounds == the v2 rounds bitwise, rounds after it
+  (32/64, 8, 128, 200 tokens: stack / v2 / stock) bitwise v2, regions clean at the end. The graph part's capture moved
+  into `capture_stack_rounds` / `experts_and_push` (the same calls, so `graph` runs as before).
+
+### Lab tasks (criteria `V/jobs/s7c_fix/CRITERIA.md`; snapshot `V/out/s7c/snap_6845842d5504`)
+
+| task | holder / node (class) | snapshot | result |
+|---|---|---|---|
+| `3_20261105-110729_s7c_fix_matrix_ep4` (`jobs/s7c/matrix_body.sh`) | 971773 / hecate0144 (A, 0200-RC5 board) | `6845842` | **M4 PASS**: `all_pass`, 4 / 4 ranks exit 0, digests `5a9a1db1e254` / `41b0c6795be0` agreed; the 23 cells, injection (918 sentinel words per rank: 0 / 0 / 0 differing elements), graph, abandon, interleave (60 rounds: 30 stack, 19 v2, 11 stock + ctx combine) bitwise as before; **abandon_replay** `dispatch`: host 25 -> 26, `(E_d, E_c)` = (53, 56); `finalize`: 37 -> 38, (81, 84); both: at the boundary before the capture, the abandoned round the stack's, realigned, clean, 2 replays x 2 rounds on 4 ranks with 0 differing elements vs the eager stack rounds and vs the v2 rounds, rounds after it bitwise, clean at the end |
+| `3_20261105-110729_s7c_fix_lab` (`jobs/s7c_fix/fix_body.sh`) | 971777 / hecate0173 (A, 1202-TS6 board, nvlblk10) | `6845842` | **VERDICT PASS** (`eval_fix.py`): **R** the reviewer's `rv_op.py` (sha256 9a9ab835..., unchanged) `--parts abandon_d2` at EP4 on the candidate: `D2: host rounds 6; replaying the graph captured before the abandon` -> `replay COMPLETED (no trap)`, G6d2 `replay_eq_eager` true, no `parity mismatch`, 4 / 4 exit 0 (on `ef6a1a4` the same part trapped on every rank at host rounds 5: review G6 row); **E** entries `-v -s` (image libraries) **43 passed** (32 + 11 new); **F** T2 focused (S6m arm environment, E1/E2 `sha256sum -c` OK) **834 passed, 9 skipped** (823 + 11); **N** negative control, the new tests on the OLD package: **7 failed, 4 passed**, exactly the pre-registered split (1/1, 5/5, 3/5, 0x7FFFFFFD/1, 0xFFFFFFFD/7 fail on `E_c` or the host count; both d2 cases fail at the post-abandon counter check; 3/2, 7/4, 0x7FFFFFFF/2, 0xFFFFFFFF/8 pass); **G** digests `a2a_stack 5a9a1db1e254`, `moe_prerouted 41b0c6795be0`, `a2a_v2 178dcef4a9f5`, `a2a_ctx e082f7afb227` (unchanged) |
+| `8_20261105-110729_s7c_fix_matrix_ep8` | pair pool, PRIO 8 (behind every served block) | `6845842` | queued, not run when this was written (supplementary line M8; results will land in `V/out/s7c/matrix_ep8_8_20261105-110729_s7c_fix_matrix_ep8.<holder>/`) |
+
+Outputs: `V/out/s7c/fix_3_20261105-110729_s7c_fix_lab.971777/` (`VERDICT.json`, `rv.log`, `entries.log`, `focused.log`,
+`neg.log`, `digests.log`), `V/out/s7c/matrix_ep4_3_20261105-110729_s7c_fix_matrix_ep4.971773/` (`results.jsonl`).
+Not re-run (pre-registered as not covered): T1 full suites (the package change is `transport.py` only; the focused set
+holds every dep8 test), the module lab and its timing (the round path is unchanged).
+
+### Status
+
+* Every pre-registered lab line that ran passes (M4, R, E, F, N, G); M8 (EP8 op matrix) is queued, supplementary.
+  The review's must_fix 1 is fixed as specified (the review's rule, generalised to round each counter on its own) and
+  its G6 d2 sequence is a test in both the one-GPU entries and the op matrix. Tag **`v2s7c-cand2`** = this NOTES
+  commit (package and tests = `6845842`).
+* Arm / env / provenance spec: the "Stage S7c" spec applies unchanged with the tag `v2s7c-cand2` (the export is
+  `tree_check.sh v2s7c-cand2`): same 21-path composition line, same install and first-round lines, the same six
+  library digests (`178dcef4a9f5`, `e082f7afb227`, `5a9a1db1e254`, `41b0c6795be0`, `11a23de79b39`, `2cd2b368f017`),
+  same env, mounts and seed, same nsys list. A served arm of `v2s7c-cand2` runs the same round code as one of
+  `v2s7c-cand`; only `reset_state` after a stack dispatch differs.
+* Still open (unchanged from the S7c section and the review): every served gate (boot with 21 paths, decode A/B on
+  A-TS6 and B / B pairs, prefill under decision (a), the GSM8K McNemar per decision (c), the isolated-cache-chain
+  canary, nsys, power), the `gen_dep8.py` / `provenance_check.py` v2s7c stages, 0200 / mixed pairs, the FC1 / FC2
+  static pre-wait map, the KV quota line, the merge with S7a / S7b / S7d (now also the `comm.py` docstring sentence),
+  review S5 (i), and the floor (the stack alone: A-TS6 ~20.3 ms [est] > 19.7).
