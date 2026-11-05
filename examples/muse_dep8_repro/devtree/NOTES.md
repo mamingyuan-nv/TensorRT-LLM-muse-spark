@@ -7369,3 +7369,33 @@ kernels advance") is not edited here: 2d389dd fixed the docstrings listed in its
 **Verdict: needs_fix.** R0-R6 pass, and so does R7 at EP4. No code defect was found: the merge preserves every stage's
 code, kernels and bitwise behaviour. R8 fails on the spec items above. EP8 parity has not run on any S8 export, so per
 the criteria the verdict cannot be "ok" until it does.
+
+## S8 fixes after review (2026-11-05; review verdict needs_fix, R8 items 1-4; tag `v2s8-cand2`)
+
+- One commit per item:
+  - Item 1: `9ddd631` (code + CPU test) and `7334de0` (spec).
+  - Item 2: `1869c73`. Item 3: `1ccff40`. Item 4: `8ac7697`.
+  - This commit records them. All except `9ddd631` are NOTES only.
+- **Code diff `5571ffe..v2s8-cand2`** (excluding NOTES.md): `kernels/cute_experts/__init__.py` (+35 / -4) and
+  `test_modeling_v2_dep8_cute_experts.py` (+32). It adds one log-only line, `dep8 cute_experts in use: ...`, written
+  once per rank by `logger.info_once`. No kernel, op argument, returned tensor, JIT library source or engine file changes.
+- **Lab re-run on `9ddd631`** (task `1_20261105-154752_s8_fix1`, holder 974366, hecate0185; `V/out/s8/fix1_1_20261105-154752_s8_fix1.974366/`; same
+  mounts as the S8 full task):
+  - focused: 1,125 passed, 9 skipped. S8's T2 on `2d389dd` had 1,117; the difference is +7 from `6b4270b`'s test and +1
+    marker test.
+  - The new test `test_first_engagement_writes_one_in_use_line_and_changes_nothing` passed. The `cute_experts` tests:
+    52 passed.
+  - `smoke_s8.py`: 27 / 27.
+  - S7d lab-1 bitwise (`l1_s7d.py bitwise`): rc 0, 44 RESULT lines, 0 rows differing. They are identical to S8's run 972008
+    on `2d389dd` once the `g2` timing field is removed.
+  - E1/E2 library sha256: OK. Bytecode: none.
+- **`tree_check.sh`**: rc 0 on `7334de0` (`V/out/s8/treecheck_7334de0.txt`): 166 package files, all committed and
+  intended, and 3 of 3 engine files. The tag commit was checked as well (`V/out/s8/treecheck_v2s8-cand2.txt`).
+- **Item 4, preview arms**: none of the queued preview configs, rendered blocks or block tasks sets
+  `FLASHINFER_WORKSPACE_BASE`. `gen_dep8.py` `v2s8p` = v2s6m's env, with it unset. Nothing was re-rendered.
+  Recorded in `V/preview_s8/README.md`.
+- **Not done here**:
+  - EP8 parity `4_20261105-115540_s8_pair_ep8` (pool `pair`) is left queued as it was. Per the review's criteria, the
+    verdict cannot be "ok" until it runs.
+  - Not run served: the new `cute_experts in use` line.
+  - The preview arms run `v2s8p` = `5571ffe`, which lacks that line. Their S7d engagement evidence is nsys only.
