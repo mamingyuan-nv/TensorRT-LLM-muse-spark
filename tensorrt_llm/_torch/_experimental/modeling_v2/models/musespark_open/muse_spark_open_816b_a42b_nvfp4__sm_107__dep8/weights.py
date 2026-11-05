@@ -12,8 +12,11 @@ weight and the head unsharded, and its own 32 of the 256 experts.
 (``LOAD_INSTALLERS``) on a model whose weights are final, collectively, before any
 CUDA graph is captured. Each installer is idempotent, because the loader's post-load
 walks reach the shell again (``post_load_weights``, ``cache_derived_state``):
-``expert_tactics`` checks its table against each flat MoE layer's loaded geometry, and
-``static_expert_placement`` checks that the load was the placed one.
+``expert_tactics`` checks its table against each flat MoE layer's loaded geometry,
+``static_expert_placement`` checks that the load was the placed one, and
+``vocab_parallel_head`` (``install_vocab_parallel_head``) keeps the rank's vocab shard of the
+loaded head, swaps the vocab-parallel head in and frees the full head, so the KV-cache
+estimation that follows the load sees the memory free.
 
 With ``static_expert_placement`` the text decoder is loaded by this target's own copy of the
 built-in text loader (``load_text_placed`` / ``load_layer_placed``) whose only change is the
@@ -121,11 +124,67 @@ def install_static_expert_placement(shell: Any, plan: "_dispatch.Plan") -> None:
     _dispatch.agreed_install(_mapping(shell), install)
 
 
+def install_vocab_parallel_head(shell: Any, plan: "_dispatch.Plan") -> None:
+    """``vocab_parallel_head``: replace the loaded full LM head by the rank's vocab shard.
+
+    Collective over the eight ranks, in this order on every rank: the refusal, agreed; the
+    head library's build and load, agreed; the MNNVL workspace (its allocation is collective);
+    the shard copy; the swap of ``shell.llm.lm_head``; the full head's release and the
+    allocator's cache, so the memory is free before the KV-cache estimation. The epilogue
+    table is built here, eagerly, from the processor's ``softcap`` op (``fused_softcap``).
+    Idempotent: a shell whose head is already vocab-parallel is left as it is.
+
+    Raises:
+        ValueError: if a rank's head cannot be vocab-parallel (agreed over the TP group).
+        RuntimeError: if the library fails to load on a rank (agreed).
+    """
+    import gc
+
+    import torch
+
+    from .kernels.vocab_parallel_head import head as _head
+    from .ops.head._lm_head import library as _library
+
+    lm = shell.llm
+    full = lm.lm_head
+    if getattr(full, "dep8_vocab_parallel", False):
+        return
+    model_config = getattr(lm, "model_config", None) or shell.model_config
+    mapping = model_config.mapping
+    local = _head.refusal(full, model_config)
+    if local is None and not hasattr(lm.logits_processor, "epilogue"):
+        local = "the logits processor has no fused_softcap epilogue"
+    refused = _dispatch.agreed_refusal(mapping, local)
+    if refused is not None:
+        raise ValueError(f"{_dispatch.TAG} dep8 vocab_parallel_head cannot serve: {refused}")
+    lib = _library.load_agreed(mapping)
+    weight = full.weight
+    device = weight.device
+    head = _head.Dep8VocabParallelHead(
+        int(full.num_embeddings), int(full.embedding_dim), weight.dtype, mapping, lib, device
+    )
+    with torch.no_grad():
+        head.weight.copy_(weight[head.vocab_start : head.vocab_start + head.vocab_per_rank])
+    head.set_epilogue(lm.logits_processor.epilogue)
+    freed = weight.numel() * weight.element_size()
+    torch.cuda.synchronize(device)
+    before = torch.cuda.memory_allocated(device)
+    lm.lm_head = head
+    if hasattr(lm, "epilogue"):
+        lm.epilogue = [head if m is full else m for m in lm.epilogue]
+    del full, weight
+    gc.collect()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    _head.log_install(head, freed, before - torch.cuda.memory_allocated(device))
+
+
 #: ``(fast path, install(shell, plan))`` for every fast path the ``load`` hook installs, in
 #: install order. Each install is collective over the eight ranks and idempotent.
 LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...] = (
     ("static_expert_placement", install_static_expert_placement),
     ("expert_tactics", install_expert_tactics),
+    ("vocab_parallel_head", install_vocab_parallel_head),
 )
 
 

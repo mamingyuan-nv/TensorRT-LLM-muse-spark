@@ -1098,12 +1098,17 @@ def _served(monkeypatch):
         spec_config=None,
         quant_config=SimpleNamespace(quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo="FP8"),
         attn_backend="TRTLLM",
+        pretrained_config=SimpleNamespace(vocab_size=202048, tie_word_embeddings=False),
     )
     # The preconditions of the composition's other fast paths that ask the device's
     # libraries hold here (they are tested in the dispatch test).
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
         attention,
+        head,
     )
+
+    monkeypatch.setattr(head, "jit_toolchain_available", lambda: True)
+    monkeypatch.setattr(head, "mnnvl_available", lambda: True)
 
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)

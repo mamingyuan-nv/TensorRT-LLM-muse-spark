@@ -184,6 +184,31 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "per-rank partial sums regroup; accuracy-gated)",
         "load",
     ),
+    FastPath(
+        "dense_gemm_table",
+        "every layer's qkv+gate, attention output, pooler and unpooler projections at 1..32 rows on "
+        "the kernel DENSE_GEMM_TABLE names for (site, rows), the same on every rank, no autotuner: "
+        "the built-in low-M runners by name (ops/gemm/low_m_named) and, for qkv+gate at 8..32 rows, "
+        "the row-balanced one-wave kernel (ops/gemm/rowk_gemm); above 32 rows the built-in Linear "
+        "(kernels/dense_gemm_table.Dep8DenseLinear)",
+        "construct",
+    ),
+    FastPath(
+        "fused_softcap",
+        "the logits epilogue (FP32 cast, metap multiplier, tanh soft cap) as one kernel, bitwise "
+        "the built-in five ops on every BF16 value (ops/head/softcap; head.Dep8LogitsProcessor)",
+        "construct",
+    ),
+    FastPath(
+        "vocab_parallel_head",
+        "the LM head's vocabulary split over the eight ranks, the full head freed at load: per "
+        "round a gather of every rank's head rows (MNNVL), one cuBLAS GEMM of the 8 ranks' rows "
+        "against the rank's 25,256-row shard (catalog cublas_mm), a push exchange through the "
+        "fused_softcap epilogue table; rounds agreed from all_rank_num_tokens or one host "
+        "all-gather (kernels/vocab_parallel_head; JIT library ops/head/_lm_head)",
+        "load",
+        depends_on=("fused_softcap",),
+    ),
 )
 
 #: The name of every fast path.
@@ -689,7 +714,7 @@ DEFAULT_QKV_WEIGHT_LAYOUT = Precondition(
 CUTE_DSL = Precondition(
     "the CuTe DSL (cutlass and cuda.bindings import)",
     _cute_dsl,
-    needed_by=("attention_norm_gate", "global_decode_splitkv", "router_bf16x3", "preexpert_quant"),
+    needed_by=("attention_norm_gate", "global_decode_splitkv", "router_bf16x3", "preexpert_quant", "dense_gemm_table"),
 )
 
 def _bf16_expert_layers(text_model, model_config) -> List[int]:
@@ -754,6 +779,47 @@ FUSED_PRE_EXPERT_QUANT = Precondition(
     needed_by=("preexpert_quant",),
 )
 
+
+def _jit_toolchain(text_model, model_config) -> bool:
+    from .head import jit_toolchain_available
+
+    return jit_toolchain_available()
+
+
+def _mnnvl(text_model, model_config) -> bool:
+    from .head import mnnvl_available
+
+    return mnnvl_available()
+
+
+def _vocab_parallel_config(text_model, model_config) -> bool:
+    from .head import vocab_parallel_config_refusal
+
+    return vocab_parallel_config_refusal(model_config) is None
+
+
+#: ninja and nvcc, which torch's extension loader builds the head's CUDA library with.
+JIT_TOOLCHAIN = Precondition(
+    "ninja and nvcc for the JIT-built CUDA libraries (torch.utils.cpp_extension)",
+    _jit_toolchain,
+    needed_by=("vocab_parallel_head",),
+)
+
+#: MNNVL fabric memory on the eight-rank group: the head's gather and exchange buffers.
+MNNVL_FABRIC = Precondition(
+    "MNNVL fabric memory across the eight ranks (MnnvlMemory.supports_mnnvl)",
+    _mnnvl,
+    needed_by=("vocab_parallel_head",),
+)
+
+#: The head the vocab-parallel path is written for: untied, no LoRA, a vocabulary that splits
+#: into whole 8-element vectors over eight ranks.
+VOCAB_PARALLEL_CONFIG = Precondition(
+    "an untied LM head without LoRA whose vocabulary is a multiple of 64",
+    _vocab_parallel_config,
+    needed_by=("vocab_parallel_head",),
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
@@ -767,6 +833,9 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     NVFP4_LEAF_ON_EVERY_NVFP4_LAYER,
     NO_MOE_LOAD_BALANCER,
     FUSED_PRE_EXPERT_QUANT,
+    JIT_TOOLCHAIN,
+    MNNVL_FABRIC,
+    VOCAB_PARALLEL_CONFIG,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

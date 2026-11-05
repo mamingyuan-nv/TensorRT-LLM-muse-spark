@@ -78,6 +78,14 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   at load so that each EP rank holds the experts of the shipped placement
   (``placement/ep8_pooled_nogen.json``; not bitwise: the combine's per-rank BF16 partial sums
   regroup; accuracy-gated).
+* ``dense_gemm_table`` (``kernels/dense_gemm_table``), every layer's four dense projections
+  at 1..32 rows on the kernel the table names for (site, rows), the same on every rank,
+  bitwise the round-5 v1 stack's picks.
+* ``fused_softcap`` (``head``), the logits epilogue as one kernel, bitwise the built-in.
+* ``vocab_parallel_head`` (``weights``, ``kernels/vocab_parallel_head``), the LM head's
+  vocabulary split over the eight ranks (gather, one GEMM over the 8 ranks' rows, push
+  exchange through the epilogue table), the full head freed at load; bitwise the built-in
+  head at 8..32 rows per rank.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -340,6 +348,9 @@ DEP8_PATHS: frozenset = frozenset(
         "expert_tactics",
         "finalize_in_workspace",
         "static_expert_placement",
+        "dense_gemm_table",
+        "fused_softcap",
+        "vocab_parallel_head",
     }
 )
 
@@ -418,6 +429,8 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
         # The built-in constructor returns early when it is re-entered; adopt once.
         if not isinstance(self.llm.model, Dep8Core):
             Dep8Core.adopt(self.llm.model, plan, capability)
+            # The head-side construct paths (the logits processor) live on the causal LM.
+            _layers.adopt_head(self.llm, plan, capability)
 
     def load_weights(self, weights, weight_mapper=None):
         """The built-in load, then the plan's load-hook fast paths (``weights``).

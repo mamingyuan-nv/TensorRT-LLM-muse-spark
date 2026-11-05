@@ -466,6 +466,38 @@ def install_finalize_in_workspace(
     return op
 
 
+def install_dense_gemm_table(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``dense_gemm_table``: every layer's qkv+gate, attention output, pooler and unpooler ``Linear``
+    runs its 1..32-row calls on the kernel ``DENSE_GEMM_TABLE`` names (``kernels/dense_gemm_table``).
+
+    Every projection is checked before any is re-classed; the refusal is agreed over the TP
+    group. Returns the census of the text model's ``Linear`` modules outside the table that the
+    built-in low-M dispatch can still reach (logged).
+
+    Raises:
+        ValueError: if a projection is not the built-in BF16 ``Linear`` of the table's shape.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .kernels.dense_gemm_table import linear as _linear
+    from .kernels.dense_gemm_table import table as _table
+
+    def install():
+        return _linear.install(model, bool(get_env_enable_pdl()))
+
+    count = _dispatch.agreed_install(_mapping(model), install)
+    found = _linear.census(model)
+    logger.info(
+        f"{_dispatch.TAG} dep8 dense_gemm_table installed: {count} projections ({len(model.layers)} layers x "
+        f"qkv, o_proj, pool, unpool) run their 1..{_table.MAX_ROWS}-row calls on named kernels, the same on "
+        f"every rank ({_table.describe()}); text-model Linears the built-in low-M dispatch can still "
+        f"reach: {_linear.describe_census(found)}"
+    )
+    return found
+
+
 def _attention_module():
     from . import attention
 
@@ -488,7 +520,54 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("preexpert_quant", install_preexpert_quant),
     ("router_pool_overlap", install_router_pool_overlap),
     ("finalize_in_workspace", install_finalize_in_workspace),
+    ("dense_gemm_table", install_dense_gemm_table),
 )
+
+
+def install_fused_softcap(lm: Any, plan: "_dispatch.Plan", compute_capability=None) -> Any:
+    """``fused_softcap``: the causal LM's logits processor runs its epilogue as ``ops/head/softcap``.
+
+    ``lm`` is the built-in causal LM that owns ``logits_processor`` (the shell's ``llm``). The
+    refusal is agreed over the TP group. Returns the op.
+
+    Raises:
+        TypeError: if the processor is not the built-in ``MuseSparkOpenLogitsProcessor``.
+    """
+    from .head import Dep8LogitsProcessor
+    from .ops.head.softcap import softcap
+
+    processor = getattr(lm, "logits_processor", None)
+
+    def install():
+        Dep8LogitsProcessor.adopt(processor)
+        processor._d8_softcap = softcap
+        return softcap
+
+    op = _dispatch.agreed_install(_mapping(lm.model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 fused_softcap installed: the logits epilogue (FP32 cast, metap multiplier "
+        f"{processor.logit_multiplier}, tanh soft cap {processor.soft_cap}) runs as one kernel"
+    )
+    return op
+
+
+#: ``(fast path, install(causal_lm, plan, compute_capability) -> handle)`` for the construct-hook
+#: fast paths that install on the causal LM's head side (its ``logits_processor``) rather than on
+#: the text model, in install order; ``adopt_head`` runs them after ``adopt_model``.
+HEAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan", Optional[Tuple[int, int]]], Any]], ...] = (
+    ("fused_softcap", install_fused_softcap),
+)
+
+
+def adopt_head(
+    lm: Any, plan: "_dispatch.Plan", compute_capability: Optional[Tuple[int, int]] = None
+) -> Dict[str, Any]:
+    """Install ``plan``'s head-side construct fast paths on the causal LM, in install order."""
+    installed = {}
+    for name, install in HEAD_INSTALLERS:
+        if plan.enabled(name):
+            installed[name] = install(lm, plan, compute_capability)
+    return installed
 
 
 @dataclasses.dataclass
@@ -515,7 +594,7 @@ def adopt_model(
             f"{_dispatch.TAG} dep8 installs on the built-in MuseSparkOpenModel, got "
             f"{type(model).__name__}"
         )
-    missing = _dispatch.uninstallable(plan.paths, "construct", CONSTRUCT_INSTALLERS)
+    missing = _dispatch.uninstallable(plan.paths, "construct", CONSTRUCT_INSTALLERS + HEAD_INSTALLERS)
     if missing:
         raise ValueError(f"{_dispatch.TAG} dep8: no construct installer for {missing}")
     adopted = AdoptedLayers()
