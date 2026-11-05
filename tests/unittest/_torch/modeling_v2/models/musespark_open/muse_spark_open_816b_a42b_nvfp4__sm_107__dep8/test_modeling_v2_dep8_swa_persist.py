@@ -168,14 +168,22 @@ def _fill(manager, seed: int):
 
 
 class Step:
-    """A pure decode step of ``lens`` (KV lengths including this step's token) on a fresh manager."""
+    """A pure decode step of ``lens`` (KV lengths including this step's token) on a fresh manager.
+
+    Full retention: the requests are dummy context requests of their whole length (every page backed). With
+    ``window``: dummy generation requests with their history hinted, so the sliding-window pool backs only
+    the window's pages (the served decode state; the pages before it read ``BAD_PAGE_INDEX``)."""
 
     def __init__(self, lens, seed: int, window=None):
         self.lens = [int(n) for n in lens]
         self.batch = len(lens)
         top = max(self.lens)
-        self.manager = _manager(self.batch * (top + 2 * PAGE) + 4096 if window is None else self.batch * (window + 4 * PAGE) + 4096, window)
-        self.manager.add_dummy_requests(list(range(self.batch)), token_nums=[n for n in self.lens])
+        if window is None:
+            self.manager = _manager(self.batch * (top + 2 * PAGE) + 4096, None)
+            self.manager.add_dummy_requests(list(range(self.batch)), token_nums=list(self.lens))
+        else:
+            self.manager = _manager(self.batch * (window + 8 * PAGE) + 4096, window)
+            self.manager.add_dummy_requests(list(range(self.batch)), token_nums=list(self.lens), is_gen=True)
         _fill(self.manager, seed)
         self.md = _metadata(self.manager, list(range(self.batch)), [n - 1 for n in self.lens])
         self.positions = torch.tensor([n - 1 for n in self.lens], dtype=torch.int32, device="cuda")
@@ -345,7 +353,22 @@ def test_the_critics_refusal_batches_are_served(lens):
 
 
 def test_decode_on_a_windowed_manager_matches_the_s1_path():
-    """The served manager keeps only the layer's window (pages before it read BAD_PAGE_INDEX)."""
+    """The served manager keeps only the layer's window: its block-offset rows are by absolute page ordinal,
+    every page of the window is backed and the pages before it are not (the record prints the counts)."""
+    step = Step(tuple(141616 + i for i in range(32)), 36, WINDOW)
+    try:
+        bo = step.block_offsets()
+        entries = step.halves.shape[0]
+        in_window = before = 0
+        for b, n in enumerate(step.lens):
+            first, last = max(n - WINDOW, 0) // PAGE, (n - 1) // PAGE
+            used = bo[b, :, first : last + 1].long()
+            assert bool((used >= 0).all()) and bool((used < entries).all()), (b, n)
+            in_window += used.numel()
+            before += int(((bo[b, :, :first] < 0) | (bo[b, :, :first] >= entries)).sum())
+        print(f"windowed manager: {in_window} window page entries backed; {before} entries before the windows unbacked")
+    finally:
+        step.close()
     _parity(tuple(141616 + i for i in range(32)), 37, window=WINDOW)
     _parity(tuple(100 if i == 7 else 141616 + i for i in range(32)), 38, window=WINDOW)
 

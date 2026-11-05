@@ -327,10 +327,11 @@ def test_pdl_wait_covers_a_delayed_producer(spin_us):
         buf = torch.full_like(real, float("nan"))
         s.qkv = buf
         out = torch.empty_like(want)
+        cache = s.cache.clone()  # before the producer: nothing may sit between it and the kernel in the stream
         torch.cuda.synchronize()
         stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
         assert lib.lib.dep8_swaf_delay_copy(real.data_ptr(), buf.data_ptr(), real.numel() * 2 // 16, spin_us * 1000, stream) == 0
-        _test_launch(s, s.cache.clone(), out, pdl=True, flags=swa_library.FLAGS | (8 if nowait else 0))
+        _test_launch(s, cache, out, pdl=True, flags=swa_library.FLAGS | (8 if nowait else 0))
         torch.cuda.synchronize()
         results[nowait] = torch.equal(bits(out), bits(want))
     print(f"delayed producer {spin_us} us: with the wait equal={results[False]}, no-wait control equal={results[True]}")
