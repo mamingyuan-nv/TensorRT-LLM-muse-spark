@@ -18,6 +18,11 @@ co-located manager is bit for bit its output on the image-order manager, the chu
 K/V bytes are logically the same in both (and, on the co-located manager, the built-in method's
 append), and the route ran (or declined) the same way on both. A route reading or writing the
 image's addresses on the co-located pool would read the other manager's random bytes.
+
+S8 (the merge of S6d's ``context_fuse_fmha`` with S6a's co-located order, S6d's merge note, semantic item 1): the same
+check with the FUSE re-class installed on top of the route (``layers.install_context_fuse_fmha``): FUSE reads K and V
+through the preprocess's own pool view and page table (rows K / V), so on the co-located manager its output must be bit
+for bit its output on the image-order manager, on the calls it takes and on the calls it leaves to the route.
 """
 
 from __future__ import annotations
@@ -103,6 +108,55 @@ def _global_layer(layer: int):
         layers.install_context_gen_fmha(stand_in, dispatch.plan_of("context_gen_fmha"))
         _ATTENTION[layer] = attention
     return _ATTENTION[layer]
+
+
+_FUSE_ATTENTION: dict = {}
+
+
+def _global_layer_fuse(layer: int):
+    """As ``_global_layer``, a separate module with ``context_fuse_fmha`` installed on top of the route (the FUSE
+    re-class, the served MMA K, the warm-up), as the construct installers do in the served composition."""
+    if layer not in _FUSE_ATTENTION:
+        from tensorrt_llm._torch.configs.musespark_open import MuseSparkOpenConfig
+        from tensorrt_llm._torch.model_config import ModelConfig
+        from tensorrt_llm._torch.models.modeling_musespark_open import MuseSparkOpenAttention
+        from tensorrt_llm.mapping import Mapping
+        from tensorrt_llm.models.modeling_utils import QuantConfig
+        from tensorrt_llm.quantization.mode import QuantAlgo
+
+        config = MuseSparkOpenConfig(num_hidden_layers=NUM_LAYERS, max_position_embeddings=1 << 18)
+        model_config = ModelConfig(
+            pretrained_config=config,
+            mapping=Mapping(world_size=1, rank=0, tp_size=1),
+            attn_backend="TRTLLM",
+            skip_create_weights_in_init=True,
+            quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+        )
+        with torch.device("cuda"):
+            attention = MuseSparkOpenAttention(model_config, layer)
+            attention.create_weights()
+        attention = attention.cuda()
+        stand_in = types.SimpleNamespace(
+            layers=[types.SimpleNamespace(self_attn=attention)], model_config=types.SimpleNamespace(mapping=None)
+        )
+        plan = dispatch.plan_of("context_gen_fmha", "context_fuse_fmha")
+        layers.install_context_gen_fmha(stand_in, plan)
+        layers.install_context_fuse_fmha(stand_in, plan)
+        _FUSE_ATTENTION[layer] = attention
+    return _FUSE_ATTENTION[layer]
+
+
+#: (case, layer, FUSE takes it): the S6d module test's six shapes (two FUSE takes, two it leaves to the route's
+#: generation kernel, two both leave to the built-in), on layer 5, and one FUSE call on layer 61 (K page 27 vs 30).
+FUSE_CASES = [
+    ("1x800@20000", 5, True),
+    ("2x1024@16384", 5, True),
+    ("2x64@4096", 5, False),
+    ("2x300@4096", 5, False),
+    ("2x256@512", 5, False),
+    ("1x1024@0", 5, False),
+    ("2x1024@16384", 61, True),
+]
 
 
 def _colocated_class():
@@ -291,3 +345,54 @@ def _image_class():
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
     return KVCacheManagerV2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+@pytest.mark.parametrize("case, layer, fused", FUSE_CASES)
+def test_fuse_on_the_colocated_order_is_bitwise_the_image_order(case, layer, fused):
+    if not kv_slot_colocate.engine_reads_k_page_offset():
+        pytest.skip("the image's libth_common.so is loaded: the co-located order needs the rebuilt libraries")
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.context_fuse_fmha import (  # noqa: E501
+        route as fuse_route,
+    )
+
+    attention = _global_layer_fuse(layer)
+    ctx = attention._d8_ctx_fmha
+    assert type(ctx) is fuse_route.LayerContextFmhaFuse
+    news, prefixes = _parse(case)
+    seed = 20261108 + zlib.crc32(f"fuse/{case}/{layer}".encode())
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    logical = []
+    for n, p in zip(news, prefixes):
+        pages = -(-(n + p) // PAGE)
+        logical.append(torch.randn(pages, 2, KV_HEADS, PAGE, HEAD_DIM, device="cuda", generator=g).to(FP8))
+    width = (HEADS + 2 * KV_HEADS) * HEAD_DIM
+    qkv = (torch.randn(sum(news), width, device="cuda", generator=g) * 2.0).to(torch.bfloat16)
+    image = _Side(_image_class(), attention, news, prefixes, logical, noise=seed + 1)
+    colocated = None
+    try:
+        colocated = _Side(_colocated_class(), attention, news, prefixes, logical, noise=seed + 2)
+        assert colocated.mgr.kv_colocated_pools() == {0: 4}
+        assert int(image.mgr.kv_offset[0]) == 1 and int(colocated.mgr.kv_offset[0]) == 4
+        outs, chunks, took = [], [], []
+        for side in (image, colocated):
+            side.poison_chunk()
+            before = ctx.fused
+            outs.append(_dep8(attention, qkv, side.md).clone())
+            took.append(ctx.fused - before)
+            chunks.append(side.chunk())
+        assert took == ([1, 1] if fused else [0, 0]), took
+        assert not torch.isnan(outs[0].float()).any() and not torch.isnan(outs[1].float()).any()
+        assert torch.equal(_bits(outs[1]), _bits(outs[0])), f"{case} layer {layer}: FUSE's output differs"
+        for r, (a, b) in enumerate(zip(*chunks)):
+            assert torch.equal(a, b), f"{case} layer {layer} request {r}: the appended K/V differ"
+        colocated.poison_chunk()
+        _builtin(attention, qkv, colocated.md)
+        for r, (a, b) in enumerate(zip(chunks[1], colocated.chunk())):
+            assert torch.equal(a, b), f"{case} layer {layer} request {r}: the append is not the built-in's"
+        print(f"{case} layer {layer}: {'FUSE' if fused else 'not FUSE'}, co-located == image order bitwise "
+              f"({outs[0].numel()} outputs)")
+    finally:
+        image.close()
+        if colocated is not None:
+            colocated.close()
