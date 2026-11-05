@@ -114,6 +114,15 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(global_decode_splitkv.SPLITS_BY_BATCH; attention.Dep8Attention._attn_impl)",
         "construct",
     ),
+    FastPath(
+        "kv_slot_colocate",
+        "the executor builds the KV cache manager V2 with the co-located K/V slot order of the "
+        "declared engine edits E1/E2 (V = K + 128 KiB, outside the VR die hash, so a head pair's K "
+        "and V live on one die): the engine's RuntimeHooks.kv_cache_manager_class "
+        "(kernels.kv_slot_colocate.KvSlotColocate); the attention ops address the layer by the K page "
+        "offset column the rebuilt attention op reads",
+        "executor",
+    ),
 )
 
 #: The name of every fast path.
@@ -534,7 +543,7 @@ def _context_admission_hook(text_model, model_config) -> bool:
 KV_CACHE_MANAGER_V2 = Precondition(
     "KV cache manager V2 (the built-in model's requires_kv_cache_manager_v2)",
     _kv_cache_manager_v2,
-    needed_by=("adp_context_admission", "global_decode_splitkv"),
+    needed_by=("adp_context_admission", "global_decode_splitkv", "kv_slot_colocate"),
 )
 
 #: The engine's context-admission hook: RuntimeHooks.context_admission and the executor
@@ -550,6 +559,59 @@ CONTEXT_ADMISSION_HOOK = Precondition(
     _context_admission_hook,
     needed_by=("adp_context_admission",),
 )
+
+def _kv_manager_class_hook(text_model, model_config) -> bool:
+    """Both delivered engine files are the loaded ones.
+
+    ``runtime_hooks.py``: ``RuntimeHooks`` has the ``kv_cache_manager_class`` field.
+    ``_util.py``: the module reads the model's hooks through this ``runtime_hooks_of`` and
+    ``KvCacheCreator._get_model_kv_cache_manager_cls`` (which resolves the class of every
+    manager the creator builds) asks the hook. Without the source to read, it does not hold.
+    """
+    import inspect
+
+    from tensorrt_llm._torch.pyexecutor import _util, runtime_hooks
+
+    if "kv_cache_manager_class" not in {f.name for f in dataclasses.fields(runtime_hooks.RuntimeHooks)}:
+        return False
+    if getattr(_util, "runtime_hooks_of", None) is not runtime_hooks.runtime_hooks_of:
+        return False
+    try:
+        source = inspect.getsource(_util.KvCacheCreator._get_model_kv_cache_manager_cls)
+    except (AttributeError, OSError, TypeError):
+        return False
+    return ".kv_cache_manager_class" in source and "runtime_hooks_of(" in source
+
+
+def _k_page_offset_column(text_model, model_config) -> bool:
+    from .kernels.kv_slot_colocate import engine_reads_k_page_offset
+
+    return engine_reads_k_page_offset()
+
+
+#: The engine's KV-cache-manager-class hook: RuntimeHooks.kv_cache_manager_class, asked by
+#: KvCacheCreator for every manager it builds, a declared edit of the two engine files this
+#: target is delivered with (tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and _util.py).
+KV_MANAGER_CLASS_HOOK = Precondition(
+    "the engine's KV-cache-manager-class hook (RuntimeHooks.kv_cache_manager_class, asked by "
+    "KvCacheCreator._get_model_kv_cache_manager_cls through runtime_hooks_of: the declared edit of "
+    "tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and _util.py delivered with this target)",
+    _kv_manager_class_hook,
+    needed_by=("kv_slot_colocate",),
+)
+
+#: The rebuilt TensorRT-LLM libraries of the declared engine edits E1 (libtensorrt_llm.so: the
+#: slot order on request) and E2 (libth_common.so: the attention op takes a layer's K page
+#: offset from the pool mapping's third column). Read off the loaded libth_common.so (its ABI
+#: probe op); that libtensorrt_llm.so reordered the slot is checked when the manager is built
+#: (kernels.kv_slot_colocate.manager), and the mounted files' digests by the run's provenance.
+KV_SLOT_ORDER_LIBRARIES = Precondition(
+    "the rebuilt TensorRT-LLM libraries of engine edits E1/E2 (libth_common.so reads the K page offset "
+    "column: torch.ops.trtllm.kv_pool_mapping_k_page_offset_abi; mounted with its libtensorrt_llm.so)",
+    _k_page_offset_column,
+    needed_by=("kv_slot_colocate",),
+)
+
 
 def _trtllm_attention_backend(text_model, model_config) -> bool:
     return getattr(model_config, "attn_backend", None) == "TRTLLM"
@@ -589,7 +651,7 @@ _ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate", "glo
 FP8_KV_CACHE = Precondition(
     "the FP8 KV cache (kv_cache_quant_algo FP8)",
     _fp8_kv_cache,
-    needed_by=("global_decode_splitkv",),
+    needed_by=("global_decode_splitkv", "kv_slot_colocate"),
 )
 
 #: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
@@ -632,6 +694,8 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     DEFAULT_QKV_WEIGHT_LAYOUT,
     CUTE_DSL,
     FP8_KV_CACHE,
+    KV_MANAGER_CLASS_HOOK,
+    KV_SLOT_ORDER_LIBRARIES,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

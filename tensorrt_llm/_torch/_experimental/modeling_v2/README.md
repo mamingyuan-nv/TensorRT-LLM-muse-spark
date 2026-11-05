@@ -129,8 +129,9 @@ The targets, as `models/<family>/<target>`:
   under the target's `kernels/<path>/` and its op entries are under `ops/`. `TARGET_PATHS` in
   `modeling.py` names the paths each (SM, speculative mode) runs, `dispatch.py` selects them at
   construction and `layers.py` composes them into the built-in decoder layers. `runtime.py` holds
-  its executor hook, the attention-DP context admission, which the engine calls through
-  `RuntimeHooks.context_admission` (`tensorrt_llm/_torch/pyexecutor/runtime_hooks.py`).
+  its executor hooks, the attention-DP context admission and the co-located K/V slot order of the
+  KV cache manager, which the engine calls through `RuntimeHooks.context_admission` and
+  `RuntimeHooks.kv_cache_manager_class` (`tensorrt_llm/_torch/pyexecutor/runtime_hooks.py`).
 * `qwen4_exp/qwen3_8_flash_next_nvfp4__sm_103__tp1`
 
 An entry, shared or owned, is one `OpWrapper` subclass: `__call__` is the op

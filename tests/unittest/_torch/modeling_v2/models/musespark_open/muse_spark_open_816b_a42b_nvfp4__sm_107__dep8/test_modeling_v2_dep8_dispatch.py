@@ -86,7 +86,13 @@ def test_the_served_composition_is_exactly_this_stages_paths():
     """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}); a later stage
     that adds a fast path changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
-        {"adp_context_admission", "preattn_prep", "attention_norm_gate", "global_decode_splitkv"}
+        {
+            "adp_context_admission",
+            "preattn_prep",
+            "attention_norm_gate",
+            "global_decode_splitkv",
+            "kv_slot_colocate",
+        }
     )
 
 
@@ -230,9 +236,16 @@ def _served_env(monkeypatch):
 def _device_preconditions_hold(monkeypatch):
     """The preconditions read off the device's libraries, made to hold on a CPU stand-in:
     the built-in prep runs flashinfer's CuTe-DSL norm (``attention.builtin_prep_kernel_mismatch``,
-    which asks the GPU). Their own refusals are tested by setting them back."""
+    which asks the GPU); the loaded libth_common.so is engine edit E2's
+    (``kv_slot_colocate.engine_reads_k_page_offset``). Their own refusals are tested by setting
+    them back."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        kv_slot_colocate,
+    )
+
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
+    monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: True)
 
 
 @pytest.fixture
@@ -342,6 +355,39 @@ def test_a_layer_off_nvlink_one_sided_raises_under_every_mode(eight_ranks, mode)
     model.layers[61].feed_forward.experts.comm = OtherComm()
     with pytest.raises(ValueError, match="NVLinkOneSided"):
         dispatch.compose(model, _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_the_image_th_common_library_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    """Without engine edit E2's libth_common.so (the image's), kv_slot_colocate is refused."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        kv_slot_colocate,
+    )
+
+    monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: False)
+    with pytest.raises(ValueError, match="rebuilt TensorRT-LLM libraries of engine edits E1/E2"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_an_engine_without_the_manager_class_hook_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    """The image's _util.py (no call of the hook): kv_slot_colocate is refused, naming the hook."""
+    import types
+
+    from tensorrt_llm._torch.pyexecutor import _util
+
+    def image_method(self, model_engine, kv_cache_config_override=None):
+        return None
+
+    fake = types.SimpleNamespace(_get_model_kv_cache_manager_cls=image_method)
+    monkeypatch.setattr(_util, "KvCacheCreator", fake)
+    assert not dispatch.KV_MANAGER_CLASS_HOOK.holds(None, None)
+    with pytest.raises(ValueError, match="KV-cache-manager-class hook"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_the_delivered_engine_files_carry_the_manager_class_hook():
+    assert dispatch.KV_MANAGER_CLASS_HOOK.holds(None, None)
 
 
 def test_a_precondition_one_rank_misses_is_raised_on_every_rank_naming_it(monkeypatch):

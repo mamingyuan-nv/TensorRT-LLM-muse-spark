@@ -305,7 +305,13 @@ class DecodeTarget:
 #: adp_context_admission is armed by default for DEP8 (a leadership decision), so a
 #: context burst runs as one full context step per rank.
 DEP8_PATHS: frozenset = frozenset(
-    {"adp_context_admission", "preattn_prep", "attention_norm_gate", "global_decode_splitkv"}
+    {
+        "adp_context_admission",
+        "preattn_prep",
+        "attention_norm_gate",
+        "global_decode_splitkv",
+        "kv_slot_colocate",
+    }
 )
 
 #: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast
