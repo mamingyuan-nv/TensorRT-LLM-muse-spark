@@ -317,6 +317,64 @@ def install_context_gen_fmha(
     return indices
 
 
+def install_swa_persist(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``swa_persist``: the sliding-window layers' pure decode steps run as one ``k_swaf`` launch per
+    layer (``kernels/swa_persist``), the S1 path (``preattn_prep``, the built-in attention op,
+    ``attention_norm_gate``; installed first: ``depends_on``) on every other call.
+
+    Every sliding-window layer is checked before any changes; then the kernel's JIT library is built
+    and loaded, its compiled kernel checked against the served launch (one CTA per SM) and its shared
+    memory limit set, and the device's workspace allocated -- all on this rank, the refusal agreed
+    over the TP group. Returns the library's description.
+
+    Raises:
+        ValueError: if the model has no sliding-window layer, a layer cannot be served, or the library
+            fails to build, load or fit the launch (agreed over the TP group).
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .kernels.swa_persist import layer as _swaf
+    from .ops.attention._swa_persist import library as _library
+    from .ops.attention.swa_persist import swa_persist
+
+    attentions = [a for a in _attentions(model) if getattr(a, "is_sliding", False)]
+
+    def install():
+        if not attentions:
+            raise ValueError(f"{_dispatch.TAG} dep8 swa_persist: the model has no sliding-window layer")
+        refusals = [
+            f"layer {a.layer_idx}: {why}" for a in attentions if (why := _swaf.layer_refusal(a)) is not None
+        ]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 swa_persist cannot serve " + "; ".join(refusals))
+        try:
+            lib = _library.library()
+            wrong = _library.check_kernel(lib)
+            if wrong is None:
+                lib.prepare(_library.PRODUCER_WARPS, _library.RING)
+        except Exception as error:  # a build, load or attribute failure on this rank, agreed below
+            raise ValueError(f"{_dispatch.TAG} dep8 swa_persist: the library did not load: {error!r}")
+        if wrong is not None:
+            raise ValueError(f"{_dispatch.TAG} dep8 swa_persist: {wrong}")
+        workspace = _swaf.workspace_for(torch.device("cuda", torch.cuda.current_device()))
+        pdl = bool(get_env_enable_pdl())
+        for attention in attentions:
+            attention._d8_swaf = _swaf.LayerSwaf(attention, swa_persist, pdl, workspace)
+        return _library.describe(lib)
+
+    described = _dispatch.agreed_install(_mapping(model), install)
+    _swaf.ENGAGEMENT.attach_exit_line()
+    logger.info(
+        f"{_dispatch.TAG} dep8 swa_persist installed: the pure decode steps of the {len(attentions)} "
+        f"sliding-window layers {[a.layer_idx for a in attentions]} at 1..{_swaf.MAX_BATCH} requests run one "
+        "k_swaf launch each (prep, K/V append, window attention, norm-gate) outside breakable prefill graphs, "
+        f"else the S1 path; {described}"
+    )
+    return described
+
+
 def _nvfp4_moes(model: MuseSparkOpenModel) -> list:
     """``(layer index, MoE)`` of every decoder layer whose experts the checkpoint quantizes."""
     from .kernels.flat_moe import bf16_expert_layer
@@ -686,6 +744,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("preattn_prep", install_preattn_prep),
     ("attention_norm_gate", install_attention_norm_gate),
     ("global_decode_splitkv", install_global_decode_splitkv),
+    ("swa_persist", install_swa_persist),
     ("global_decode_dielocal", install_global_decode_dielocal),
     ("context_gen_fmha", install_context_gen_fmha),
     ("flat_moe", install_flat_moe),

@@ -35,7 +35,8 @@ of the step's context count:
 Neither target arms anything per step. Every later switch is decided where it is
 used, from the rows of the call, from facts all eight ranks agree on
 (``max(attn_metadata.all_rank_num_tokens)``, the layer index, construction facts), or,
-inside an attention layer's ``_attn_impl``, from the live attention metadata, so that a
+inside an attention layer's ``_attn_impl`` (or, outside a breakable prefill graph, its
+``forward``), from the live attention metadata, so that a
 rank in ``PrefillTarget`` and a rank in ``DecodeTarget`` in one step issue the same
 collectives in the same order (``comm``).
 
@@ -56,6 +57,10 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``global_decode_splitkv`` (``attention``, ``kernels/global_decode_splitkv``), the 16
   global layers' pure decode steps on a split-KV CuTe-DSL kernel over the KV cache in
   place (not bitwise: another softmax split and the fp8-P scale; accuracy-gated).
+* ``swa_persist`` (``attention``, ``kernels/swa_persist``), the 46 sliding-window layers'
+  pure decode steps outside breakable prefill graphs as one ``k_swaf`` launch per layer
+  (prep, K/V append, window attention, norm-gate; not bitwise the S1 FMHA: f16
+  probabilities; accuracy-gated), the S1 path on every other call.
 * ``flat_moe`` (``moe``, ``kernels/flat_moe``), the MoE block of the 60 NVFP4 layers as one
   explicit call sequence on the built-in modules, bitwise the built-in layer (the BF16-expert
   layers keep the built-in call).
@@ -359,6 +364,7 @@ DEP8_PATHS: frozenset = frozenset(
         "preattn_prep",
         "attention_norm_gate",
         "global_decode_splitkv",
+        "swa_persist",
         "flat_moe",
         "router_bf16x3",
         "fast_route",

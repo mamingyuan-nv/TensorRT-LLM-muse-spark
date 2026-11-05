@@ -97,6 +97,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "preattn_prep",
             "attention_norm_gate",
             "global_decode_splitkv",
+            "swa_persist",
             "flat_moe",
             "router_bf16x3",
             "fast_route",
