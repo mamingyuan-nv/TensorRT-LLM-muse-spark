@@ -129,7 +129,11 @@ class LayerDecodeDielocal:
         )
 
     # ------------------------------------------------------------------
-    def _verdict(self, manager: Any, pool: int, capturing: bool, local_layers) -> Optional[tuple]:
+    def _verdict(self, manager: Any, pool: int, capturing: bool) -> Optional[tuple]:
+        """``(verdict, flat pool view)`` of ``manager``'s ``pool`` on this rank, cached per (manager,
+        pool); None inside a capture before the pool's first eager verdict. On a hit it reads only the
+        pool pointer (every eager call of the 16 layers comes here); the pool's local layers are
+        scanned only when the tables are learned."""
         key = (id(manager), pool)
         base = int(manager.kv_cache_pool_pointers[pool].reshape(-1)[0])
         with _LOCK:
@@ -162,6 +166,8 @@ class LayerDecodeDielocal:
             verdict = Verdict(None, False, "the pool has no layer view from its base", {})
         else:
             index_scale = int(manager.index_scales[pool])
+            mapping = manager.kv_cache_pool_mapping
+            local_layers = [loc for loc in range(mapping.shape[0]) if int(mapping[loc][0]) == pool]
             verdict = learn_and_validate(self.library, flat, index_scale * PAGE_BYTES,
                                          [manager.kv_layer_k_page_offset(local) for local in local_layers],
                                          self.sm_scale, workspace)
@@ -241,11 +247,7 @@ class LayerDecodeDielocal:
         if self.fallback.kv_scale != 1.0:
             self._decline(f"the FP8 KV scale is {self.fallback.kv_scale}, not 1.0", "kv_scale")
             return None
-        global_locals = [
-            loc for loc in range(manager.kv_cache_pool_mapping.shape[0])
-            if int(manager.kv_cache_pool_mapping[loc][0]) == pool
-        ]
-        found = self._verdict(manager, pool, capturing, global_locals)
+        found = self._verdict(manager, pool, capturing)
         if found is None:
             self._decline("first use of a pool inside a CUDA-graph capture", "capture")
             return None

@@ -8,6 +8,8 @@
 * Every call the die-local path does not take runs the split-KV path it holds: a manager without the
   co-located order, a batch outside ``ENGAGED_BATCHES``, a step that is not pure decode, and a 0-row
   step (no request) all reach the fallback with no die-local launch.
+* An engaged call on a cached pool verdict launches both ops and reads no pool-mapping row (the
+  per-call scan of S6a review finding 5 is gone).
 * The boot verdict line, on real co-located KV cache managers (``kv_slot_colocate``'s class): the KV
   estimation's manager (``is_estimating_kv_cache``, 148,480 tokens as in the v2s1 boots) logs one INFO
   line ``not engaged on the profiling pool on this rank`` and allocates the workspace; a serving pool
@@ -123,7 +125,7 @@ class _Op:
         self.calls += 1
 
 
-def _metadata(num_seqs, num_contexts=0, manager=None):
+def _metadata(num_seqs, num_contexts=0, manager=None, width=8):
     """A ``TrtllmAttentionMetadata`` stand-in: a subclass whose class attributes shadow the fields the
     decode paths read (the real class computes several of them as properties)."""
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -131,7 +133,7 @@ def _metadata(num_seqs, num_contexts=0, manager=None):
     lens = torch.ones(32, dtype=torch.int32)
     fields = dict(
         num_seqs=num_seqs, num_contexts=num_contexts, num_tokens=num_seqs, kv_cache_manager=manager,
-        kv_cache_block_offsets=torch.zeros(1, 32, 2, 8, dtype=torch.int32), beam_width=1, is_cross=False,
+        kv_cache_block_offsets=torch.zeros(1, 32, 2, width, dtype=torch.int32), beam_width=1, is_cross=False,
         enable_helix=False, use_spec_decoding=False, kv_cache_params=SimpleNamespace(num_extra_kv_tokens=0),
         max_context_q_len_override=None, kv_lens_cuda=lens, kv_lens_cuda_runtime=lens, max_seq_len=147456,
     )
@@ -156,6 +158,56 @@ def test_every_declined_call_runs_the_split_kv_path(batch, contexts, colocated):
     out = path.forward(nope, q, _metadata(batch, contexts, manager), None)
     assert out == "fallback" and fallback.calls == 1
     assert append.calls == 0 and attn.calls == 0 and path.calls == 0
+
+
+class _CachedManager:
+    """A co-located manager stand-in (one pool, kv_offset 4) whose pool mapping must not be read."""
+
+    tokens_per_block = 32
+
+    def __init__(self):
+        self.kv_cache_pool_pointers = torch.tensor([[1 << 40]], dtype=torch.int64)
+        self.kv_offset = torch.tensor([4], dtype=torch.int32)
+        self.max_attention_window_vec = [None] * 16
+
+    @property
+    def kv_cache_pool_mapping(self):
+        raise AssertionError("the pool mapping was read although the pool's verdict is cached")
+
+    def kv_colocated_pools(self):
+        return {0: 4}
+
+    def kv_layer_k_page_offset(self, local):
+        return 9
+
+
+class _ViewFallback(_Fallback):
+    def _kv_view(self, attention, manager):
+        return (5, 0, None, None, None)
+
+
+def test_an_engaged_call_on_a_cached_verdict_reads_no_mapping_row():
+    """S6a review finding 5: an eager call whose pool verdict is cached reaches both ops without scanning the
+    manager's pool mapping (the scan cost about 60 us per layer call; it now runs only when the tables are learned)."""
+    import weakref
+
+    nope = builtin_attention(False)
+    nope.create_weights()
+    manager = _CachedManager()
+    key = (id(manager), 0)
+    verdict = SimpleNamespace(valid=True, tables="tables", reason="")
+    with dielocal._LOCK:
+        dielocal._POOLS[key] = (weakref.ref(manager), 1 << 40, verdict, "flat")
+    try:
+        fallback, append, attn = _ViewFallback(), _Op(), _Op()
+        path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None)
+        q = torch.zeros(32, (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
+        out = path.forward(nope, q, _metadata(32, 0, manager, width=4608), None)
+        assert tuple(out.shape) == (32, 128 * 64) and path.last_decline == ""
+        assert append.calls == 1 and attn.calls == 1 and fallback.calls == 0 and path.calls == 1
+    finally:
+        with dielocal._LOCK:
+            dielocal._POOLS.pop(key, None)
 
 
 # --------------------------------------------------------------------------
@@ -231,8 +283,8 @@ def test_the_verdict_line_of_each_manager(case, monkeypatch):
     try:
         assert bool(manager.is_estimating_kv_cache) is estimating
         path = dielocal.LayerDecodeDielocal(None, SimpleNamespace(sm_scale=64**-0.5), None, None, libmod.library())
-        verdict, flat = path._verdict(manager, pool, False, list(range(len(GLOBAL_LAYERS))))
-        again, _ = path._verdict(manager, pool, False, list(range(len(GLOBAL_LAYERS))))
+        verdict, flat = path._verdict(manager, pool, False)
+        again, _ = path._verdict(manager, pool, False)
         print(f"{case}: pool {flat.numel() / 2**30:.3f} GiB, co-located {manager.kv_colocated_pools()}; lines {log.lines}")
         assert again is verdict and len(log.lines) == 1, log.lines  # one line per manager and pool (cached)
         level, line = log.lines[0]
