@@ -7068,27 +7068,54 @@ Harness notes (recorded with evidence; no criterion changed):
 - **Expected lines, all 8 ranks:**
   - the 24-path composition line above;
   - one install line per path;
-  - S7a: `swa_persist installed` with `3aba1ae544fe`, 80 registers, at most 320 pieces;
+  - S7a: `swa_persist installed` with `3aba1ae544fe`, 80 registers, `207360 B dynamic`, at most 320 pieces;
+    - engage (S7a spec): on gen arms at least one `dep8 swa_persist engaged on this rank: captured into a decode CUDA graph
+      at batch B` line per rank (once per batch size); `... an eager pure decode step at batch B` (once) is allowed;
+    - engagement (S7a spec): `dep8 swa_persist engagement on this rank: device_launches_at_previous_line={0: N}
+      eager_launches=E captured_layer_batches=B:n,... s1_path_calls=reason:n,...`, every 60 s of eager forwards (N = 46
+      launches per engaged decode step), and a final `device_launches=` line at a normal interpreter exit;
+    - acc arms: the engagement lines' `device_launches` / 46 against the rank's decode iterations, with the pass line
+      n_r / N_r >= 0.50 on every rank and the bracket procedure of "S7a fixes after review", Finding 2;
+    - decline rules (S7a spec): on gen arms no `dep8 swa_persist declined on this rank` line with a reason other than
+      `batch_above_32`; no `KV cache layout is not` line on any arm;
   - S7b: `global_decode_dielocal installed` with library `..._dielocal_sm107a_1a2599a41687` (**not** S7b's
     `6140434fad80`), `k2::k_attnK<4, P, ...> 96 registers, 0 B local`, P = 2 exactly on class-A GPUs and 0 on class B;
+    - first use (S7b spec): on gen arms at least one `dep8 global_decode_dielocal in use: layer L, batch B, pool P, K page k,
+      V = K + 131072 B, capacity 4608 blocks, prefetch P` line per rank, with P = 2 iff the rank's GPU is class A and
+      B >= 21 (the install line's bracket; the static gen workload at 32 per rank: P = 2 on class A, 0 on class B);
   - S7c: `a2a_stack installed` with `5a9a1db1e254` / `41b0c6795be0`, and on gen arms `first round on dispatch a2a_stack /
     combine a2a_stack`;
   - S6d: `context_fuse_fmha installed` with MMA K 64, 161 registers (the KORD 2 pin), 0 B local, and on ctx arms at least
-    one `context_fuse_fmha in use`;
+    one `dep8 context_fuse_fmha in use: layer L, N requests, longest chunk Q, longest KV K, kernel fuse_k64` line;
+    - engagement (S6d spec; required on the acc arm, which reports FUSE's share of pure context steps and tokens):
+      `dep8 context_fuse_fmha engagement: N pure context steps of the global layers: builtin a steps / x tokens, fuse_k64
+      b steps / y tokens, gen_route c steps / z tokens`. The code writes it every 1,024 pure context steps per rank and has
+      no exit line, so an arm with fewer pure context steps per rank shows none (S6d "Coverage": GSM8K's context steps are
+      of the kind FUSE declines, about 0 % FUSE rows [est]);
   - S7d: `cute_experts installed`;
-  - every S6m line (kv_slot_colocate, `die tables valid on this rank`, engagement with declined = unresolved = 0).
+  - every S6m line (kv_slot_colocate, `die tables valid on this rank`, engagement with declined = unresolved = 0);
+    - the S6a engagement line `dep8 global_decode_dielocal engagement on this rank (...): final=0|1 ... declined=N
+      unresolved=N mixed_keys=N engaged_frac_in_band=F engaged_frac_decode=F engaged_batches=a..b|none profiling=N`
+      (every 2,000 counted forwards and once with `final=1`), on gen arms with `declined` = `unresolved` = `mixed_keys` = 0
+      and `engaged_frac_in_band` = 1.0000; the canary (B 1) adds only `decode_out_of_band`; the acc arm reports the last line
+      of every rank (`engaged_frac_decode`, `engaged_frac_in_band`, `engaged_batches`).
 - **Not allowed:** any `cannot serve`, `failed to load on at least one rank`, `[a2a_stack] parity mismatch`,
-  trap / timeout text, `global_decode_dielocal declined on this rank`.
+  trap / timeout text, `global_decode_dielocal declined on this rank`, `KV cache layout is not`, and on gen arms a
+  `swa_persist declined on this rank` reason other than `batch_above_32`.
 - **nsys** (union of the stages' lists):
-  - S7a `k_swaf<4>` 46 per decode step;
+  - S7a `k_swaf<4>` 46 per decode step; on pure decode steps no `fmhaSm100fKernel_...SlidingOrChunkedCausal...`, no
+    `applyBiasRopeUpdateKVCacheV2` and no `_preattn_prep_kernel` / `_norm_gate_retiled_kernel` on the sliding-window layers
+    (they remain on context / mixed / breakable-prefill steps and on the 16 global layers' prep and norm-gate);
   - S7b `k2::k_attnK<4, P, ...>` 16 per pure decode step of 16..32 requests, with no `k_attnD` / `k_merge11`;
   - S7c `astk::lxm_dispatch_kernel` / `fin2_kernel<1>` / `hop::shc_combine_kernel` 60 per decode step at 20..128 tokens
     per rank;
   - S6d `ofmha_kernel<128, 6, 0>` + `fold_q_kernel` on routed context steps;
   - S7d the CuTe grouped GEMMs on prefill rounds of 640..8,192 tokens per rank;
   - S6m's port lines.
-- **A `v2s8` provenance stage** needs: the 24-path line, the install lines, the 8 digests above, v2s6m's env and mount
-  checks, the seed sha256, and the nsys list.
+- **A `v2s8` provenance stage** needs: the 24-path line, the install lines, the 8 digests above, the per-lever engagement
+  markers and decline rules above, v2s6m's env and mount checks, the seed sha256, and the nsys list.
+  *(The S7a / S7b / S6a / S6d engagement markers and decline rules were restored after the S8 review, R8 item 2: the first
+  version of this spec dropped them, although the code still writes them.)*
 - **Accuracy (decision (c)):**
   - value-exact or bitwise to their served references (lab): S7c (stack), S7d (CuTe experts, bitwise the named tactic),
     and S7b (bitwise v2s6a's kernel within an allocation);
