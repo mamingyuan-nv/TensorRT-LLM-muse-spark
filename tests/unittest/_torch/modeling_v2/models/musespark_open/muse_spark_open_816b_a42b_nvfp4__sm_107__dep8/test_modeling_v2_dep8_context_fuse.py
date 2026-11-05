@@ -390,14 +390,18 @@ def test_a_fuse_call_is_the_op_on_the_engine_append(case, monkeypatch):
 
 def plant_a_dominant_key_in_the_chunk(step: Step, mass: float, seed: int) -> None:
     """Make the first new token of each request a key that takes about ``mass`` of every row's softmax (the S6d
-    review's construction): its K is ``8 u_h`` for KV head ``h`` (``u_h`` a seeded unit vector), every query of head
-    group ``h`` gets ``+ beta u_h``, so the key's logit margin is ``beta``, solved from
-    ``mass = e^beta / (e^beta + N e^(var / 2))`` over a request's ``N`` visible keys; ``var`` is the other logits'
-    variance at the softmax scale 1 / 8 (queries of variance 4 and the cache's unit-variance keys)."""
+    review's construction, its set s4's regime): the queries are rescaled to unit variance (halved), the key's K is
+    ``8 u_h`` for KV head ``h`` (``u_h`` a seeded unit vector), every query of head group ``h`` gets ``+ beta u_h``, so
+    the key's logit margin is ``beta``, solved from ``mass = e^beta / (e^beta + N e^(var / 2))`` over a request's ``N``
+    visible keys; ``var = 1 + beta^2 / 64`` is the other logits' variance at the softmax scale 1 / 8 (unit-variance
+    queries and cache keys). With unit-variance logits the other keys' softmax mass sits about 13 log2 units under the
+    dominant key, where P rounded against it falls into e4m3's subnormal range (queries of variance 4 put that mass
+    only about 9.5 units under it, in e4m3's normal range, and do not show the effect)."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     u = torch.randn(KV_HEADS, HEAD_DIM, device="cuda", generator=g)
     u = u / u.norm(dim=1, keepdim=True)
     width = HEADS * HEAD_DIM
+    step.qkv[:, :width] = (step.qkv[:, :width].float() * 0.5).to(torch.bfloat16)
     first = 0
     for n in step.news:
         step.qkv[first, width : width + KV_HEADS * HEAD_DIM] = (8.0 * u).reshape(-1).to(torch.bfloat16)
@@ -405,13 +409,13 @@ def plant_a_dominant_key_in_the_chunk(step: Step, mass: float, seed: int) -> Non
     visible = sum(p + n / 2.0 for n, p in zip(step.news, step.prefixes)) / len(step.news)
     beta = 10.0
     for _ in range(4):
-        var = 4.0 + beta * beta / HEAD_DIM
+        var = 1.0 + beta * beta / HEAD_DIM
         beta = math.log(mass / (1.0 - mass) * visible) + var / 2.0
     bias = (beta * u).repeat_interleave(HEADS // KV_HEADS, dim=0).reshape(-1)
     step.qkv[:, :width] = (step.qkv[:, :width].float() + bias[None, :]).to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("case", ["1x800@20000", "2x1024@16384"])
+@pytest.mark.parametrize("case", ["1x2000@60000", "2x1400@70000"])
 def test_a_dominant_key_in_the_chunk_keeps_fuse_within_the_builtin(case, monkeypatch):
     """A key that dominates late in the visible range (the first new token, half of every row's softmax mass) must
     not coarsen more of FUSE's P than of the built-in's: FUSE's error against an fp64 softmax of its own e4m3 queries

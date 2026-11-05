@@ -11,7 +11,7 @@ lab builds that measured the kernel (``NVCC_FLAGS``; its register allocation, an
 them). The library name carries a digest of the sources, the flags and the MMA K, so a changed source never
 loads a stale build. The C ABI is bound with ``ctypes`` and checked against the library's own report (ABI
 version); the kernel's compiled resources are read back and must be the measured build's
-(``check_kernel``: 159 registers, no local memory, both MMA K).
+(``check_kernel``: 161 registers, no local memory, both MMA K).
 """
 
 from __future__ import annotations
@@ -37,9 +37,9 @@ K64_DEFINE = "-DK64ID=0x20000000u"
 #: ABI version the bindings below are written for (``kAbi`` in the translation unit).
 ABI = 1
 LIBRARY_NAME = "musespark_open_dep8_fuse_fmha"
-#: The measured kernel's compiled resources, both MMA K: 159 registers (the 384-thread, one-CTA-per-SM
-#: bound leaves 170), no local memory.
-KERNEL_REGISTERS = 159
+#: The measured kernel's compiled resources, both MMA K: 161 registers (the 384-thread, one-CTA-per-SM
+#: bound leaves 170; 159 before the key-tile order KORD 2), no local memory.
+KERNEL_REGISTERS = 161
 KERNEL_LOCAL_BYTES = 0
 #: Dynamic shared memory of the served configuration: 4 Q tiles of 8 KiB, 6 K/V stages of 16 KiB, 1 KiB align.
 KERNEL_DYNAMIC_SMEM = 132096
