@@ -1,4 +1,4 @@
-# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`), on branch `s2b` stage S2b, on branch `s4` stage S4, on branch `s6a` stage S6a, and on branch `s6m` the S23 + S2b + S4 + S6a merge (stage S6m, last section)
+# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`), on branch `s2b` stage S2b, on branch `s4` stage S4, on branch `s6a` stage S6a, on branch `s6m` the S23 + S2b + S4 + S6a merge (stage S6m), and on branch `s7d` stage S7d (tag `v2s7d-cand`, last section)
 
 Git repository (local, no remote) mirroring the package paths of TensorRT-LLM image fc6d7acc84:
 
@@ -3559,3 +3559,144 @@ S6m-6. The CUDA sources' out-of-tree comments (H7) are not reworded (byte copies
   (`V/out/s6m/treecheck_<sha12>.txt`).
 - CODE_HYGIENE items not done: listed under "Hygiene".
 - r4c parity of the port (CRITERIA P4) is not claimed and was not run.
+
+## Stage S7d: cute_experts, the prefill rounds' expert GEMMs on the Rubin CuTe DSL kernels (branch `s7d`, tag `v2s7d-cand`)
+
+Worktree `V/tree_s7d`, branch `s7d`, created from tag `v2s6m` (`760431a`) at campaign stamp 20261105-0345 (BUILD_WAVE
+§0 wave 0 "CuTe experts port", owner B4). One fast path, `cute_experts` (DEP8_PATHS 20 → 21). No existing tag or branch
+was moved; the new refs are branch `s7d` and tag `v2s7d-cand`. Every number below is from a file under `V/out/s7d/`
+(task names given) or `V/p5/...`; [est] marks estimates.
+
+### What the path does
+
+The flat chain's expert step (`moe.Dep8MoE._d8_experts`) at a round of 640..8,192 tokens per rank (decided from the
+dispatched rows `ep_size x runtime_max_tokens_per_rank`: agreed; the bucket under a prefill CUDA graph) runs
+`ops/moe/cute_experts`: `moe_sort` (tile 256), the image's Rubin gather + grouped GEMM + SwiGLU + NVFP4 FC1
+(`trtllm_gen_gated_layout`) and grouped GEMM FC2 (`store_permuted`, `trtllm_gen_n_shuffle`), both over the TRTLLM-Gen
+leaf's served tensors (no second weight copy), and returns the `(gemm2_output, -, index)` triple the finalize reads.
+Every other round (decode, prefill buckets 256 / 512, the BF16-expert layers, which never reach the chain) keeps the
+TRTLLM-Gen runner with `expert_tactics`' named tactic. The kernels are compiled at load (`prepare`, outside capture,
+before the KV cache is sized) for every K form of the table, on every rank, the refusal agreed
+(`dispatch.agreed_install`); `kernels/cute_experts.refusal` reads only construction facts.
+
+### Decisions (autonomous, recorded)
+
+1. **Band 640..8,192 tokens per rank, not "> 128".** The CuTe call (tile 256) is slower than the named TRTLLM-Gen tactic
+   below the crossover (one VR GPU, uniform routing, task `s7d_l1`, `timing.log`, µs per call TRT / CuTe K128x128):
+   129: 148.4 / 268.0 (first-call) ... 256: 118.2 / 159.2; 384: 118.6 / 161.4; 512: 151.0 / 162.5; **768: 177.7 /
+   164.1**; 1,024: 205.8 / 183.8; 2,048: 334.5 / 238.2; 3,072: 466.7 / 293.5; 4,096: 522.6 / 348.9; **8,000: 924.4 /
+   555.0**; 8,192: 928.5 / 590.6; 8,000 hot 1.42: 1,282.8 / 755.4. Crossover between 512 and 768, so the band starts at
+   640: the prefill CUDA-graph buckets 256 and 512 keep TRTLLM-Gen, 768..3,072 and every eager round take CuTe.
+2. **The pf_moe study's bitwise claim (955486) was made on data on which no FP32 partial sum rounds** (activation block
+   scales all 1.0, weight block scales in [0.5, 1)); on such data every MMA instruction grouping gives the same bits. On
+   wide-range block scales (2^-9 .. 2^8, random mantissas; task `s7d_l1b`) the forms differ: FC2 K64 vs K128 in ~25 % of
+   rows, FC1 K64 vs K128 in ~0.8 % of rows. **The TEP op's forms (FC1 K128, FC2 K64) are therefore not bitwise the served
+   `[256, 7]`**: 26 % of rows equal at 8,000 tokens/rank on wide scales. On realistic NVFP4 data (fp4_quantize of Gaussian
+   rows with log-normal row / channel scales and 0.1 % outliers, per-expert global scales; task `s7d_l1`) all four forms
+   were bitwise every served tactic at every bucket (0 rows of 1,989..65,912 differing), so the data never told them apart.
+3. **K forms per bucket = the instruction grouping the named tactic issues** (`kernels/cute_experts.BUCKET_K_FORMS`),
+   identified bit for bit on the wide-range data (`s7d_l1b`, `adv` lines): `[256, 7]`, `[256, 5]`, `[128, 22]`,
+   `[128, 23]` issue K = 128 in both GEMMs (CuTe (128, 128) bitwise, every other form not); `[128, 11]` issues K = 64 in
+   FC1 and K = 128 in FC2 (CuTe (64, 128) bitwise); `[128, 20]` K 128 / K 64. Table: 512 → (128, 128), 1,024 and 2,048
+   → (64, 128), 4,096 and 8,192 → (128, 128). So the path is bitwise the served TRTLLM-Gen call at every bucket by
+   construction (same products, same K order, same instruction grouping), not by luck of the data; the entry's test
+   asserts both that the table's form matches and that every other form does not.
+4. **The K = 128 instruction form** (BUILD_WAVE brief: "add it as a variant"). The served sm_107a cubins already issue it
+   (`m256x256x128` in the kernel names), and so does the S7d path at the eager prefill bucket (4,096: the 8,000-token
+   step) and at 512 / 8,192. Measured:
+   - exactness vs FP64 (`s7d_l1b` `adv_forms`, 12.6 M FC2 elements per bucket, the same FC1 output): at the elements where
+     K64 and K128 differ, the K128 result is the correctly rounded BF16 of the FP64 product in 86 % of cases, the K64
+     result in 1.3 %; K128 is the closer one in 98.5 %; overall correctly rounded K128 0.99952 vs K64 0.99925 (wide
+     scales); on realistic data both 1.0 (0 elements differ);
+   - in step (below, c20 step medians): K128 in both GEMMs vs K64 in both = **−4.7 ms/step (gen: 425.11 → 420.38) /
+     −4.9 ms/step (FUSE+K64+REGBAL: 370.83 → 365.92)**; the TEP forms (FC2 K64) cost +1.1 ms/step vs (128, 128).
+   - The only buckets where a K128 variant would differ from the served tactic are 1,024 and 2,048 (`[128, 11]` issues
+     FC1 K64): K128 there is ~1 % of rows non-bitwise on wide scales, 0 on realistic data, more accurate per the FP64
+     check, 2..12 µs/layer faster iso (1,024: 186.1 → 183.8; 2,048: 250.3 → 238.2). **Not shipped**: it would make the path
+     non-bitwise (GSM8K gate) for ≤ 0.7 ms/step [est] on the 1,024..4,095-token CUDA-graph buckets only. Recorded as the
+     gated option `BUCKET_K_FORMS[1024] = BUCKET_K_FORMS[2048] = (128, 128)`.
+5. **FC1 K = 64** (needed for the `[128, 11]` buckets) is the image's FC1 kernel module loaded a second time under its own
+   name with `make_blockscaled_trivial_tiled_mma` answered by the SM100-family helper at K 64 (the same helper FC2's own
+   `mma_k64` path uses); no kernel source is copied. Verified bitwise `[128, 11]` on wide scales (1,024, 2,048
+   tokens/rank) and a distinct, slower kernel (iso 8,000 tokens/rank: 599.8 vs 555.0 µs with FC2 K128).
+6. `moe_sort` takes the routing scales as FP32 (one cast kernel per call, the TEP op's call): ≈ 0.1 ms/step [est], left.
+
+### Memory
+
+`moe_sort` sizes the permuted buffers with `Routing::getMaxPermutedPaddedCount` (rows x top-k + experts x (tile − 1)), the
+same helper the TRTLLM-Gen runner's routing uses. Measured peak device memory above the inputs per call (task `s7d_l1m`,
+snapshot of `9c59606`; TRTLLM-Gen named tactic / CuTe at the bucket's forms, MiB): 768: 581.6 / 572.3; 1,792: 1,302.5 /
+1,228.8; 3,072: 2,203.6 / 2,049.5; **8,000: 5,711.8 / 5,208.9**; 8,192: 5,847.0 / 5,332.0. No regression (−500 MiB at the
+eager step); `gemm2_output` rows 519,936 at 8,000 tokens/rank in both.
+
+Band edge and skew re-measured in the same task (µs per call, TRTLLM-Gen / CuTe at the served forms): 512: 153.0 / 165.0
+(TRT keeps it); **640: 176.3 / 160.9**; 768: 176.9 / 164.0; 1,024: 204.6 / 185.7; 1,792: 300.1 / 225.3; 3,072: 464.9 /
+311.0; **8,000 at 2.0x hot: 1,680.3 / 1,006.5** (−674 µs on the busiest rank of a layer).
+
+### Tests
+
+- `ops/moe/test_modeling_v2_cute_experts.py` (one GPU): every cell (640, 1,024, 1,792, 3,072, 8,000, 8,192 tokens per rank,
+  2x hot, a zero-token rank's 8,000 zero rows on one fixed top-8 set, sanitized -1 rows, window at 224) on realistic data:
+  every local (token, slot) gemm2 row bit for bit the named tactic of its bucket, and the served finalize bit for bit;
+  per bucket 512..8,192 on wide scales: the table's forms bitwise, every other form not; graph replay == eager (1,792,
+  8,000); the guard.
+- `test_modeling_v2_dep8_cute_experts.py` (CPU): the band, the bucket rule == the runner's, every bucket of the band has a
+  form and a named tactic, `_d8_experts` hands an engaged round to the call with its forms and keeps the runner otherwise,
+  the registration (load hook, closure, installer order, CUTE_DSL), the layer refusal, the alpha layout, the sm107 refusal.
+- `test_modeling_v2_dep8_dispatch.py`: the 21-path pin.
+- Lab bitwise matrix (`s7d_l1`, `s7d_l1b`): above; edge cases at 8,000 tokens/rank (hot 1.42, hot 2.0, zero-token rank,
+  sanitized rows, window 224, 8,192, 129, 3,072 hot 2.0): 0 rows differing, finalize bitwise, graph == eager.
+- Suites on the snapshot of `9c59606` (task `s7d_full_sha`, `V/out/s7d/full_3_20261105-044917_s7d_full_sha.969094/`,
+  hecate0169 class A, `jobs/s7d/full_body.sh` = the S7c full task with the S7d smoke and the cute_experts tests on GPU 3):
+  tree `_torch/modeling_v2 _torch/executor` 21 failed / 3,614 passed / 10 skipped; pristine baseline 20 failed / 2,696
+  passed; one tree failure the baseline lacks (`qwen4_exp ... test_modeling_v2_qsa_prefill_compress.py::test_certified_cells
+  [every row twice ...]`, outside this target) passed 8 of 8 re-runs in both arms: **NEW 0**, NOT-REPRODUCED 1; the dep8
+  directory + claims / routing / contract tests (verbose) 803 passed, 9 skipped; `smoke_s7d.py` 24 / 24 (the 21-path
+  composition, the load-installer order); cute_experts op + CPU tests 51 passed. (The first dev-snapshot run,
+  `s7d_full`, had one NEW failure: `test_call_reads_no_instance_state`, the op's `__call__` reading its runner cache from
+  `self`; fixed before the commit by module-level caches.)
+- tree_check of `9c59606`: rc 0, 92 package files differ from the image, all committed and in `INTENDED_PATHS`.
+
+### In step (62-layer EP8 prefill step, `jobs/s7d/pfs_lab_s7d.py` = the B3 / critic 961198 harness, served-shaped arms)
+
+Every arm: the stock dispatch, the expert call (T = the catalog runner with `[256, 7]`, unfinalized = v2s6m served;
+C = S7d at the bucket's forms; K = CuTe K64/K64; F = CuTe K128/K64), the served finalize (`finalize_bf16`, sparse kernel)
+into the one-sided combine region, the dep8 ctx combine reading it in place. Global attention: `gen` = the S4 gen route
+(v2s6m served), `r224` = FUSE + K64 + REGBAL 224/56 (the S6d candidate). 6 rounds x 20 steps (c20) and 6 x 8 (c8), arm
+order rotated and reversed; metric = median over rounds of the rank-median paired difference. Memory clock 4,752 MHz.
+In-harness bitwise check (rank-local receive buffers): C, K, F == T.
+
+| pair (class) | run | gen: T − C | r224: T − C | T − K (gen / r224) | T − F (r224) | step T → C (r224) |
+|---|---|---|---|---|---|---|
+| hecate0107 + 0108 (**B**, 0201 x 8), task `s7d_pc2` | c20 | **−20.54** [20.18–21.00] | **−19.09** [18.82–19.33] | −15.81 / −14.14 | −18.14 | 385.05 → 365.92 |
+| same | c8 | −20.67 [20.39–21.11] | −19.36 [18.86–19.87] | | | 384.74 → 365.37 |
+| A-TS6 | — | not obtained | | | | |
+
+Class A: the A-TS6 pool's holders (968305 / 968307) stayed pending on priority, and the one A-TS6 pair of the `pair` pool
+(968517, hecate0148 + 0160) was busy with other stages' tasks; a self-requeueing task (`jobs/s7d/mk_bounce.sh`, holder
+class check `pool/tools/check_holder_class.sh A-TS6`) used its 10 tries on the B and mixed holders and stopped. The
+class-A in-step number is open (queue `task_pc_tsA_try1.sh` again when an A-TS6 holder is free).
+
+Board power and energy (nvidia-smi 100 ms, `jobs/s7d/pfs_power.py`, c20, 8 GPUs, median W / SM MHz / J per step per GPU):
+gen-T 2,167 W / 2,364 / 955.7 J; gen-C 2,230 / 2,358 / 937.4; gen-K 2,231 / 2,352 / 948.5; r224-T 2,207 / 2,364 / 849.7;
+**r224-C 2,261 / 2,352 / 827.2** (−22.5 J/step, −2.6 %); r224-K 2,259 / 2,352 / 837.9; r224-F 2,259 / 2,352 / 829.2. The
+CuTe step runs closer to the 2.3 kW cap (+54 W) and finishes 19 ms sooner; the K = 128 form saves 10.7 J/step against
+K = 64 in step.
+
+The harness routes uniformly (no expert skew emulation): the served step's critical path is the per-layer slowest rank
+(1.38x the mean in r4c), where the CuTe saving per layer is larger (8,000 tokens/rank at 1.42x: −527 µs vs −369 µs
+uniform, iso), so the served gain is expected at or above the harness number [est].
+
+### The next MoE lever: K4′ (lab `V/p5/B4_prefill_moe`, README there)
+
+K4′ built outside the GEMM on top of this stage was killed by its pre-registered lines: grouping the 32 experts into G
+persistent GEMM launches to finalize and pull early costs +407 µs (G 2) / +524 µs (G 4) on the expert phase against a
+339 µs transfer (A-TS6 pair, bitwise to this stage's served chain), and a separate finalize-push kernel moves the rows at
+≈ 0.54 TB/s (slower than the pull, and not bitwise in the lab). Hiding the combine needs the push inside the one persistent
+FC2 launch (a CuTe FC2 kernel change), which needs its own pre-registered line.
+
+### Port status and next
+
+Served A/B (gate metric vs the stage reference, ABBA on one labelled pair) not run in this stage: the brief asked for the
+lab in-step A/B; the served gate is the next item. Bitwise to the served call at every bucket: no GSM8K gate is needed
+for this path.
