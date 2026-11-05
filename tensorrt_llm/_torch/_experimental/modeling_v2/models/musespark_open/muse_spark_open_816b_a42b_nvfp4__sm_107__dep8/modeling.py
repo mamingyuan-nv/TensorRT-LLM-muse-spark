@@ -59,7 +59,11 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``context_gen_fmha`` (``attention``, ``kernels/context_gen_fmha``), the 16 global layers'
   pure context steps on a long cached prefix on the trtllm-gen generation kernel, where a
   cost model predicts a gain over the context kernel (not bitwise: another tiling of the
-  softmax; accuracy-gated).
+  softmax; accuracy-gated);
+* ``context_fuse_fmha`` (``kernels/context_fuse_fmha``), on the same calls the owned FUSE
+  kernel first, where its cost model predicts a gain over the context route's other choices
+  (not bitwise: the queries are rounded after the softmax scale, an RZ f16 exponent step;
+  accuracy-gated).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -315,6 +319,7 @@ DEP8_PATHS: frozenset = frozenset(
         "attention_norm_gate",
         "global_decode_splitkv",
         "context_gen_fmha",
+        "context_fuse_fmha",
     }
 )
 

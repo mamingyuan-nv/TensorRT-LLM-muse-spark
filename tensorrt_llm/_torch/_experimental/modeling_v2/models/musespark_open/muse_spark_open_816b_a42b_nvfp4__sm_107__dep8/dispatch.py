@@ -123,6 +123,16 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "context kernel otherwise (kernels/context_gen_fmha; attention.Dep8Attention._attn_impl)",
         "construct",
     ),
+    FastPath(
+        "context_fuse_fmha",
+        "on the calls context_gen_fmha takes, the owned FUSE kernel first (a persistent tcgen05 "
+        "kernel over (request, KV head, 32 new tokens) units, queries folded as e4m3(Q * s * log2 e), "
+        "one f16x2 add per softmax step, the K = 64 FP8 MMA) where its cost model predicts a gain over "
+        "the context route's other choices; the engine's own context preprocess and postprocess "
+        "around it (kernels/context_fuse_fmha)",
+        "construct",
+        depends_on=("context_gen_fmha",),
+    ),
 )
 
 #: The name of every fast path.
@@ -591,6 +601,12 @@ def _trtllm_gen_context_route(text_model, model_config) -> bool:
     return route.engine_entries_missing() is None
 
 
+def _context_fuse_toolchain(text_model, model_config) -> bool:
+    from .kernels.context_fuse_fmha import jit_toolchain_available
+
+    return jit_toolchain_available()
+
+
 def _fp8_kv_cache(text_model, model_config) -> bool:
     """The KV cache is FP8 (on sm107 an NVFP4 request falls back to FP8 before construction)."""
     algo = getattr(getattr(model_config, "quant_config", None), "kv_cache_quant_algo", None)
@@ -603,6 +619,7 @@ _ATTENTION_PATHS: Tuple[str, ...] = (
     "attention_norm_gate",
     "global_decode_splitkv",
     "context_gen_fmha",
+    "context_fuse_fmha",
 )
 
 #: The FP8 KV cache the decode kernel and the append, and the generation-kernel context route,
@@ -610,7 +627,14 @@ _ATTENTION_PATHS: Tuple[str, ...] = (
 FP8_KV_CACHE = Precondition(
     "the FP8 KV cache (kv_cache_quant_algo FP8)",
     _fp8_kv_cache,
-    needed_by=("global_decode_splitkv", "context_gen_fmha"),
+    needed_by=("global_decode_splitkv", "context_gen_fmha", "context_fuse_fmha"),
+)
+
+#: ninja and nvcc, which torch's extension loader builds the owned context FMHA's library with.
+CONTEXT_FUSE_JIT_TOOLCHAIN = Precondition(
+    "ninja and nvcc for the owned context FMHA's JIT-built CUDA library (torch.utils.cpp_extension)",
+    _context_fuse_toolchain,
+    needed_by=("context_fuse_fmha",),
 )
 
 #: The engine entries the generation-kernel context route calls: the fused context preprocess
@@ -664,6 +688,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     CUTE_DSL,
     FP8_KV_CACHE,
     TRTLLM_GEN_CONTEXT_ROUTE,
+    CONTEXT_FUSE_JIT_TOOLCHAIN,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's
