@@ -239,7 +239,6 @@ class Dep8Attention(MuseSparkOpenAttention):
             )
         return fits
 
-
     # ------------------------------------------------------------------
     # attention_norm_gate
     # ------------------------------------------------------------------
@@ -322,7 +321,6 @@ class Dep8Attention(MuseSparkOpenAttention):
                 key="musespark_open.dep8.attention_norm_gate.decline",
             )
         return fits
-
 
     # ------------------------------------------------------------------
     # global_decode_splitkv, context_gen_fmha (``_attn_impl``)

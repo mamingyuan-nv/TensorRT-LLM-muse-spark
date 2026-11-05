@@ -45,6 +45,7 @@ LEARN_STATS: Tuple[str, ...] = (
     "t_validate_s", "t_total_learn_s",
 )
 
+
 class DlArgs(ctypes.Structure):
     """``DlArgs`` of ``dep8_dielocal.cu``, field by field."""
 

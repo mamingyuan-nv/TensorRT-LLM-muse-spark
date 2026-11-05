@@ -43,6 +43,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
 
 from . import dispatch as _dispatch
 
+
 def _mapping(shell: Any) -> Any:
     return getattr(getattr(shell, "model_config", None), "mapping", None)
 
@@ -143,8 +144,6 @@ def install_vocab_parallel_head(shell: Any, plan: "_dispatch.Plan") -> None:
     """
     import gc
 
-    import torch
-
     from .kernels.vocab_parallel_head import head as _head
     from .ops.head._lm_head import library as _library
 
@@ -180,6 +179,8 @@ def install_vocab_parallel_head(shell: Any, plan: "_dispatch.Plan") -> None:
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     _head.log_install(head, freed, before - torch.cuda.memory_allocated(device))
+
+
 def install_a2a_decode(shell: Any, plan: "_dispatch.Plan") -> None:
     """``a2a_decode``: every MoE layer's communication re-classed with the v2 round protocol
     (``kernels.a2a_decode.install``: refusal agreed, library loaded agreed, sync region allocated

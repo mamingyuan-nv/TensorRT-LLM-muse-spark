@@ -33,6 +33,7 @@ from tensorrt_llm.logger import logger
 
 from . import dispatch as _dispatch
 
+
 def _mapping(model: MuseSparkOpenModel) -> Any:
     """The model's mapping, whose TP group is all eight ranks under attention DP (the group
     every install refusal is agreed over); None for a stand-in without one."""

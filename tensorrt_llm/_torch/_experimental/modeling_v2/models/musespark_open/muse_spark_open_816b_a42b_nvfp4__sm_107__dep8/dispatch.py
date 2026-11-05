@@ -700,6 +700,7 @@ CONTEXT_ADMISSION_HOOK = Precondition(
     needed_by=("adp_context_admission",),
 )
 
+
 def _kv_manager_class_hook(text_model, model_config) -> bool:
     """Both delivered engine files are the loaded ones.
 
@@ -847,6 +848,7 @@ CUTE_DSL = Precondition(
     _cute_dsl,
     needed_by=("attention_norm_gate", "global_decode_splitkv", "router_bf16x3", "preexpert_quant", "dense_gemm_table"),
 )
+
 
 def _bf16_expert_layers(text_model, model_config) -> List[int]:
     """The decoder layers whose experts the checkpoint leaves unquantized (BF16): the built-in

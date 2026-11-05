@@ -47,6 +47,7 @@ EXPERT_TACTICS: Dict[int, Tuple[int, int]] = {
     8192: (256, 5),
 }
 
+
 def bucket_rule(ep_size: int, tune_max_num_tokens: int, use_dp: bool) -> Callable[[int], int]:
     """The autotuner's bucket of a call's row count, read off the engine's own tuning spec for the
     expert runner (never re-derived here)."""
