@@ -7,10 +7,10 @@ uniform and varied KV lengths up to the workload's 141,632 -- runs the op on a p
 pool in the KV cache manager V2's layout and gates it against the entry's ``reference``
 (fp64 softmax attention over the same e4m3 cache and queries): relative L2 at most 3 %
 over the batch and 6 % for any request. The kernel's error at these cells was measured at
-0.83-1.48 % (worst request 1.79 %; queries of RMS 2.5 per head, the fp8-P scale on; dev job
-957795); 3 % is about twice the worst, and a wrong page, split or reduction lands far outside.
-An unscaled P does not (1.17-3.31 %, worst request 3.89 %: inside the band on 11 of 12 cells,
-review job 958153), so the scale is gated on its own: on every cell the shipped scale's error
+0.83-1.48 % (worst request 1.79 %; queries of RMS 2.5 per head, the fp8-P scale on); 3 % is
+about twice the worst, and a wrong page, split or reduction lands far outside. An unscaled P
+does not (1.17-3.31 %, worst request 3.89 %: inside the band on 11 of 12 cells), so the scale is
+gated on its own: on every cell the shipped scale's error
 is at most 0.8 x the same plan's error with ``p_log2_scale = 0`` (measured 0.45-0.74 x).
 
 Also, on representative cells:
@@ -19,7 +19,7 @@ Also, on representative cells:
   (``BatchDecodePagedCuteDSLWrapper``) on the same inputs, splits and reduction: the copy
   changed nothing but the scale;
 * repeated calls are bitwise equal (the table's reductions are deterministic);
-* the split table is the one measured for the overlay it replaces;
+* the split table is the one this target ships (``SPLITS_BY_BATCH``);
 * a plan aliases the lengths and pages it was built on (a CUDA graph reads each replay's).
 """
 
@@ -149,7 +149,8 @@ def test_unscaled_copy_is_bitwise_the_flashinfer_kernel(batch):
     import flashinfer.cute_dsl.attention.gqa_decode_paged as image_kernel
 
     if hasattr(image_kernel, "_DEP8_P_LOG2_SCALE"):
-        pytest.skip("flashinfer's gqa_decode_paged.py is not the image's here (an overlay)")
+        # A v2 run mounts the image's flashinfer only: a patched kernel here is a provenance error.
+        pytest.fail("flashinfer's gqa_decode_paged.py is not the image's here (a patched copy is mounted)")
     halves, block_offsets, kv_lens, q = step(batch, False, 11)
     plan = plan_for(batch, block_offsets, kv_lens, 0.0)
     ours = run(plan, q, halves)

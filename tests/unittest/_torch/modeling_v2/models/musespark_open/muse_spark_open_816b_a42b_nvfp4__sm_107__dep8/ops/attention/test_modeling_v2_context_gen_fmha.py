@@ -10,8 +10,8 @@ unit-variance cache values, and gates it against the entry's ``reference`` (soft
 attention over the same e4m3 values, true fp32 products, rounded once): relative L2 at most
 4 % over the call and 6 % for any request. The kernel's error on this data distribution was
 measured at 1.82 % (5 x 1,600 on 139,008, 32 rows per request, an fp64 reference; the same
-generation cubin through the same flashinfer entry, job 954482, where the context kernel
-measured 1.93 %); 4 % is about twice that.
+generation cubin through the same flashinfer entry, where the context kernel measured
+1.93 %); 4 % is about twice that.
 
 The band cannot see a mask that is off by a few keys on a long prefix, so the mask is gated
 exactly:
