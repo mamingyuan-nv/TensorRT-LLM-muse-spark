@@ -17,9 +17,10 @@ step that would use them. ``learn_and_validate`` runs, in about 0.1 s for a 146 
    for both, and K and V must land on one die (the slot order is the co-located one).
 4. **Functional self-test** (decisive): the attention kernel die-local (mode 0) against die-agnostic
    (mode 1) over the real pool with a synthetic 32 x 4,426-block table, both with the L2 prefetch the
-   GPU serves with; mode 0 must take at most ``MAX_SELFTEST_RATIO`` of mode 1. An inverted table makes
-   mode 0 about 2x mode 1 and fails here. (The ratios below were measured on S6a's two-kernel form,
-   whose attention kernel is the same producer / consumer without the prefetch and the epilogue.)
+   GPU's rule serves at that batch (``SELFTEST_BATCH``); mode 0 must take at most
+   ``MAX_SELFTEST_RATIO`` of mode 1. An inverted table makes mode 0 about 2x mode 1 and fails here.
+   (The ratios below were measured on S6a's two-kernel form, whose attention kernel is the same
+   producer / consumer without the prefetch and the epilogue.)
 
 A failure of any step declines the pool on this rank: the global layers keep ``global_decode_splitkv``
 there, and one warning line says why. The thresholds and the measured values they were set from:

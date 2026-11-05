@@ -22,8 +22,9 @@ is bitwise S6a's two-kernel form (``k_attnD`` + the PDL merge ``k_merge11<5>``, 
 lab task of S7b). ``prefetch`` 2 makes the producer warp issue ``prefetch.global.L2`` for the K and V
 granules two blocks ahead of the stage it issues (it changes when bytes reach L2, never which bytes
 are read or the order of any sum: bitwise the ``prefetch`` 0 kernel); the target chooses it per GPU
-from the board part number (``kernels.global_decode_dielocal.board``). Determinism holds per allocation only: the output is a
-deterministic function of the inputs, the die tables and the blocks' physical placement (repeated
+(board part number) and per decode batch (``kernels.global_decode_dielocal.board``). Determinism holds
+per allocation only: the output is a deterministic function of the inputs, the die tables and the
+blocks' physical placement (repeated
 calls on one pool are bitwise equal, so is learning twice on one allocation). The role split follows
 the physical 2 MiB pages, so the same KV content in another allocation (another boot or rank) or in
 other slots groups the sums differently: the S6a review measured 8,612 of 262,144 output elements

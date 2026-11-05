@@ -195,12 +195,13 @@ def install_global_decode_dielocal(
 
     Builds and loads the kernel's JIT library and checks that both served kernels (``k2::k_attnK``
     without and with the L2 prefetch) are the measured builds (96 registers, no local memory) before
-    any layer changes; the refusal is agreed over the TP group. Reads this GPU's board part number and
-    chooses the prefetch distance (``board.board_choice``: 2 on class-A boards, 0 on class-B and
-    unknown ones; a local choice, the output bits do not depend on it), which every layer's path and
-    its boot self-test use. Then registers the path's engagement counter (``decode.ENGAGEMENT``) as a
-    step observer of the co-located KV cache managers (``kv_slot_colocate.manager.STEP_OBSERVERS``).
-    Returns the library's and the choice's description (logged per rank in the install line).
+    any layer changes; the refusal is agreed over the TP group. Reads this GPU's board part number into
+    its prefetch rule (``board.board_choice``: per decode batch, ``BoardChoice.prefetch_at``; a local
+    choice, the output bits do not depend on it), which every layer's path applies per call and its boot
+    self-test at the self-test's batch. Then registers the path's engagement counter
+    (``decode.ENGAGEMENT``) as a step observer of the co-located KV cache managers
+    (``kv_slot_colocate.manager.STEP_OBSERVERS``). Returns the library's, the kernels' this GPU serves
+    over the engaged band and the rule's description (logged per rank in the install line).
 
     Raises:
         ValueError: if a global layer has no split-KV path, or the library fails to build, load or
@@ -232,16 +233,19 @@ def install_global_decode_dielocal(
         if wrong is not None:
             raise ValueError(f"{_dispatch.TAG} dep8 global_decode_dielocal: {wrong}")
         choice = _board.board_choice()
-        which, name = _library.KERNELS[choice.prefetch]
         for attention in attentions:
             attention._d8_decode = _dielocal.LayerDecodeDielocal(
-                attention, attention._d8_decode, decode_append_q8, global_decode_dielocal, lib,
-                prefetch=choice.prefetch,
+                attention, attention._d8_decode, decode_append_q8, global_decode_dielocal, lib, choice=choice,
             )
-        regs, local, static, *_ = lib.kernel_info(which)
+        served = []
+        for prefetch in sorted({choice.prefetch_at(batch) for batch in _dielocal.ENGAGED_BATCHES}):
+            which, name = _library.KERNELS[prefetch]
+            regs, local, static, *_ = lib.kernel_info(which)
+            served.append(f"{name} {regs} registers, {local} B local, {static} B static + {lib.dyn_smem} B dynamic "
+                          "shared memory")
         return (
-            f"library {lib.path.rsplit('/', 1)[-1]} (sources {lib.digest}), {name} {regs} registers, {local} B local, "
-            f"{static} B static + {lib.dyn_smem} B dynamic shared memory; this GPU: {choice.describe()}"
+            f"library {lib.path.rsplit('/', 1)[-1]} (sources {lib.digest}), {'; '.join(served)}; this GPU: "
+            f"{choice.describe(_dielocal.ENGAGED_BATCHES)}"
         )
 
     described = _dispatch.agreed_install(_mapping(model), install)

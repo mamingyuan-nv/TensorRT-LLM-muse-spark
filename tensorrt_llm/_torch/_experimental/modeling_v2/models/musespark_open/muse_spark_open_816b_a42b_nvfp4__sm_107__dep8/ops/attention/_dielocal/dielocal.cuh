@@ -13,8 +13,8 @@
 //    (dep8_dielocal_attn_s6a: the bitwise reference of the served kernel).
 //  * k2::k_attnK<ST0, PF, PB, MX, DR, FM, FMW, DBG, TL, LA> with its producer and merge epilogue: the K2 study
 //    (p4/K2_decode_attn_hw, src3/k2_kernels.cuh lines 27-589). Served since S7b: k_attnK<4, PF, 0, 0, 0, 1, 1, 0, 0> with
-//    PF 2 ("FM1PF2": the producer warp issues prefetch.global.L2 for the K and V granules two blocks ahead) on class-A
-//    boards and PF 0 ("FM1") on class-B boards (chosen per GPU at boot by the board part number, host code), one kernel
+//    PF 2 ("FM1PF2": the producer warp issues prefetch.global.L2 for the K and V granules two blocks ahead) or PF 0
+//    ("FM1"), chosen by host code per GPU and per decode batch (kernels/global_decode_dielocal/board.py), one kernel
 //    node per layer: S6a's consumer, items, partial layout and summation order, and k_merge11<5>'s merge arithmetic and
 //    order as an in-kernel epilogue, so its output is bitwise S6a's two-kernel form.
 //  * the latency probes (k_probe_pages, k_probe_census, k_probe_pairs, k_census_sm, k_flush): the die-local
