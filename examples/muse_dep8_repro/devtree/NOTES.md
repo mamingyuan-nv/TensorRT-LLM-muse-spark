@@ -3207,3 +3207,350 @@ agent's retest ran on class B).
 
 **Verdict: ok.** T, X, C1-C6, K and F all pass, and nothing regressed. No package file, tag, fix-agent output or pool
 tool was changed: `v2s6a` stays on `eb8cf8b` and `v2s6a-cand` on `1bfab82`. This commit changes NOTES.md only.
+
+## Stage S6m (merge): S23 + S2b + S4 + S6a, the hygiene fixes, the prefill finalize port; branch `s6m`, tag `v2s6m-cand2`
+
+Worktree `V/tree_s6m`, branch `s6m`, created from tag `v2s23` (`f277be5`) by the S6m fix pass (stamp 20261104-2250,
+round 2). Round 1 built nothing (the builder lost ssh before its first change; the round-1 review found no `tree_s6m`, no
+branch `s6m`, no `v2s6m*` tag and froze its criteria, `V/review_S6m/CRITERIA.md`, sha256 `d6f3e877...`). So there is no
+tag `v2s6m-cand`: the first and only candidate carries `v2s6m-cand2`, as the fix brief asks; the frozen criteria's
+`v2s6m-cand` reads as this tag. No existing tag or branch was moved; the only new refs are branch `s6m`
+and tag `v2s6m-cand2`. Every statement below is
+read from the source, a log or a file named; [est] marks estimates; "[derived]" what follows from the code and no run
+has shown yet.
+
+### The round-1 review's must_fix items and what was done
+
+| must_fix | done in |
+|---|---|
+| 1. no candidate: build S6m with the builder's resume steps (1)-(9) | the merges `ec32ed0` / `f68a02e` / `cd6206a` (step 1), H1 `19a99b4` (step 2), E1/E2 from S6a only, S4 Option A confirmed (step 3), the hygiene commits (step 4), the port (step 5, below), the lab tasks (step 6), the EP8 pair task queued (step 7), the seed (step 8), this NOTES section, tree_check and the tag (step 9). Step (0) was moot. |
+| 2. prefill port: first show where the copy still occurs (P0), then port what remains, P1-P3 | P0 from the served v2s23 ctx nsys and the lab kernel lists below; the copy remains only on layers 0 / 61; `75153d1` ports those; P1-P3 in task `3_20261104-234042_s6m_port` |
+| 3. a test of S4's context_gen_fmha on S6a's co-located layout (D4) | `125a78f` + `aac2146`; 10 / 10 cases bitwise, no decline needed |
+
+### Heads merged (in this order, `--no-ff`)
+
+| head | commit | what | merge-base with s6m at its merge |
+|---|---|---|---|
+| base `v2s23` | `f277be5` | S2a + S3 (15 paths) | - |
+| `s2b` | `c588e37` (= `v2s2b-cand`; no later commit on the branch) | a2a_decode, a2a_context_combine | `8837683` (`v2s2a-cand`) |
+| `s4` | `e2232d1` (code `e5c884a`, `ee0f7ec`; `2cbe1e9`, `e2232d1` NOTES only) | context_gen_fmha | `fe562f6` (`v2s1`) |
+| `s6a` | `fab3c14` (code `1bc6b92`; `eb8cf8b` = `v2s6a` and `fab3c14` NOTES only) | kv_slot_colocate, global_decode_dielocal, engine edits E1/E2 | `fe562f6` |
+
+S5 (`narrow_block_offsets`) is not merged (orchestrator decision: a few us per step, below served resolution, and its
+stager would bypass S6a's engagement hook). No S5 commit is reachable from `s6m`; `narrow_block_offsets` is in no
+registry.
+
+### Commits (first parent, oldest first)
+
+| commit | what |
+|---|---|
+| `ec32ed0` | merge s2b `c588e37` |
+| `f68a02e` | merge s4 `e2232d1` |
+| `cd6206a` | merge s6a `fab3c14` |
+| `19a99b4` | H1: one toolchain / fabric helper pair (`toolchain.py`), one `JIT_TOOLCHAIN` / `MNNVL_FABRIC` |
+| `ab80975` | H4 + N5: expert_tactics table completeness checked at load; the never-executed agreed-tactic fallback removed |
+| `4524c2c` | H5 + N4: discarded install handles and `describe_moe_comms` deleted; `CAPACITY_GATES` kept |
+| `d37fce0` | H6: docstrings that contradicted the code; the silent dense-GEMM tactic fallback logged once |
+| `28cb7c4` | H7: package Python text without out-of-tree references (CUDA sources untouched) |
+| `0f4de28` | H9: S4 route shapes and `VOCAB_MULTIPLE` defined once; call-site bands and catalog cells pinned by a test |
+| `87ed03b` | H10 + N3: one engine-entry check name, one built-in `_attn_impl` call, one `runtime_refusal` |
+| `6a3ff90` | H11 (i): `V2Protocol.EXPECTED` |
+| `e5772f3` | H14: no job ids in test docstrings; a patched flashinfer kernel under a v2 test is a failure |
+| `7f37fad` | N2: `rowk_gemm.prepare` deleted |
+| `36ead71` | H8 (narrowed): die-local C ABI mode range 0..1, `DlArgs` comment |
+| `497d010` | H2: one JIT machinery `ops/_jit.py`; the three `library.py` keep their bindings and their own flags |
+| `2cb1dd9` | H12: E302 / E303, a redundant local import |
+| `75153d1` | the prefill port (review must_fix 2): `finalize_in_workspace` on the BF16-expert layers 0 / 61 |
+| `125a78f` | D4 test (review must_fix 3): context_gen_fmha on the co-located layout vs the image order |
+| `aac2146` | D4 test fix: pages addressed as the engine addresses them |
+| `20f0d80` | H2 follow-up: a bound JIT library is returned without building a spec or taking a lock (the A2A and die-local ops call `library()` per call) |
+| the NOTES commit (tag `v2s6m-cand2`) | this section |
+
+The package and tests of the tagged commit are `20f0d80`'s (the tag commit changes `NOTES.md` only).
+
+### Conflicts and how they were resolved
+
+`git merge-tree` of the round-1 review predicted the same files; each was resolved by union, no line of a stage dropped
+except where a named hygiene commit changed it afterwards.
+
+- **s2b into v2s23** (6 files): `dispatch.py` (FAST_PATHS: v2s23's 15, then a2a_decode, a2a_context_combine; one
+  `JIT_TOOLCHAIN` and one `MNNVL_FABRIC` whose `needed_by` is the union, `VOCAB_PARALLEL_CONFIG` kept: never two bindings
+  of one name), `modeling.py` (`DEP8_PATHS` and docstring union), `weights.py` (both installer sets; `LOAD_INSTALLERS` =
+  v2s23's three, then a2a_decode, a2a_context_combine: S2b's own test pins them last, the A2A re-class reads none of the
+  other three's state, and the head's full weight is freed before the A2A sync region is allocated), the dispatch and
+  context-admission tests (pins and stand-ins union; both missing-toolchain tests kept, unified by H1), `NOTES.md`
+  (v2s23's NOTES then S2b's appended section verbatim; S2b's NOTES change was a pure append after the title).
+- **s4** (6 files): `dispatch.py` (FAST_PATHS + context_gen_fmha; PRECONDITIONS + `TRTLLM_GEN_CONTEXT_ROUTE`;
+  `FP8_KV_CACHE` / `_ATTENTION_PATHS` merged without conflict), `layers.py` (`install_context_gen_fmha` with the attention
+  installers; CONSTRUCT_INSTALLERS = v2s23's with context_gen_fmha right after global_decode_splitkv), `modeling.py`, the
+  two tests (S4's `engine_entries_missing` stand-in added), `NOTES.md` (S4's appended section).
+- **s6a** (7 files): `dispatch.py` (FAST_PATHS + kv_slot_colocate, global_decode_dielocal; `_ATTENTION_PATHS` has both
+  S4's and S6a's path; `FP8_KV_CACHE.needed_by` = split-KV, context_gen_fmha, kv_slot_colocate, die-local;
+  `KV_MANAGER_CLASS_HOOK`, `KV_SLOT_ORDER_LIBRARIES` appended; `DIELOCAL_JIT_TOOLCHAIN` kept until H1 dropped it),
+  `layers.py` (`install_global_decode_dielocal` verbatim after the split-KV installer; CONSTRUCT_INSTALLERS has it
+  directly after global_decode_splitkv, before S4's context_gen_fmha), `attention.py` (module docstring names the
+  die-local wrapper and S4's `_attn_impl` route), `modeling.py`, the two tests, `NOTES.md`. `runtime.py`
+  (EXECUTOR_INSTALLERS + kv_slot_colocate), the README sentence, `runtime_hooks.py`, `_util.py`,
+  `INTENDED_ENGINE_PATHS` and `engine/cpp_e1e2/` merged without conflict.
+- Check (CRITERIA S4 b, this pass's script, on the tag's package): every line a stage added (merge base -> head) to a
+  conflicted file is in the merged file except: the toolchain helpers' imports, comments, needed_by tuples, the
+  `DIELOCAL_JIT_TOOLCHAIN` block and the per-module test stand-ins / missing-toolchain tests (H1); the expert-tactics
+  fallback text (H4); `adopt_head`'s dict (H5); the weights docstring (H6 f); "the round-5 v1 stack's picks", "the
+  dep8_ctx_fmha overlay's cost model", the DESIGN references (H7); the two `_builtin_attn_impl` calls and
+  `_library.missing_engine_entries()` (H10); S4's and S6a's `FP8_KV_CACHE.needed_by` (union tuple); S4's and S6a's one-line
+  edits of the same docstring sentence (`attention.py`, `modeling.py`: union wording); the finalize_in_workspace texts
+  (the port).
+- S6a's merge note (its section "Merge with s23 / s2b") calls S2b's comm installers construct installers; they are load
+  installers (`weights.LOAD_INSTALLERS`). That is CODE_HYGIENE H6 (h), corrected here.
+
+### The composition (20 paths)
+
+`FAST_PATHS` order (the order of the composition line): adp_context_admission, preattn_prep, attention_norm_gate,
+global_decode_splitkv, flat_moe, router_bf16x3, fast_route, preexpert_quant, router_pool_overlap, expert_tactics,
+finalize_in_workspace, static_expert_placement, dense_gemm_table, fused_softcap, vocab_parallel_head, a2a_decode,
+a2a_context_combine, context_gen_fmha, kv_slot_colocate, global_decode_dielocal. Each stage's own list is a subsequence.
+`FAST_PATHS` names == `DEP8_PATHS` (the dispatch test pins the 20).
+
+The served line [derived]: `[musespark_open] sm107 dep8 on two nodes of 4 in one NVLink domain, speculation none: 20 fast
+paths: adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, flat_moe, router_bf16x3,
+fast_route, preexpert_quant, router_pool_overlap, expert_tactics, finalize_in_workspace, static_expert_placement,
+dense_gemm_table, fused_softcap, vocab_parallel_head, a2a_decode, a2a_context_combine, context_gen_fmha, kv_slot_colocate,
+global_decode_dielocal` (the smoke `V/jobs/s6m/smoke_s6m.py` pins the describe text).
+
+Installers by hook:
+
+- construct (`layers.CONSTRUCT_INSTALLERS`): preattn_prep, attention_norm_gate, global_decode_splitkv,
+  global_decode_dielocal, context_gen_fmha, flat_moe, router_bf16x3, fast_route, preexpert_quant, router_pool_overlap,
+  finalize_in_workspace, dense_gemm_table; then `HEAD_INSTALLERS`: fused_softcap.
+- load (`weights.LOAD_INSTALLERS`): static_expert_placement, expert_tactics, vocab_parallel_head, a2a_decode,
+  a2a_context_combine.
+- executor (`runtime.EXECUTOR_INSTALLERS`): adp_context_admission, kv_slot_colocate. `kv_slot_colocate.manager.STEP_OBSERVERS`:
+  the die-local engagement counter, registered by its installer (S6a).
+
+Preconditions (`needed_by`, as composed): `JIT_TOOLCHAIN` {a2a_decode, a2a_context_combine, vocab_parallel_head,
+global_decode_dielocal}; `MNNVL_FABRIC` {a2a_decode, a2a_context_combine, vocab_parallel_head}; `KV_CACHE_MANAGER_V2`
+{adp_context_admission, global_decode_splitkv, kv_slot_colocate, global_decode_dielocal}; `FP8_KV_CACHE`
+{global_decode_splitkv, context_gen_fmha, kv_slot_colocate, global_decode_dielocal}; `_ATTENTION_PATHS` (TRTLLM backend)
+{preattn_prep, attention_norm_gate, global_decode_splitkv, context_gen_fmha, global_decode_dielocal}; `CUTE_DSL`
+{attention_norm_gate, global_decode_splitkv, router_bf16x3, preexpert_quant, dense_gemm_table}; `TRTLLM_GEN_CONTEXT_ROUTE`,
+`KV_MANAGER_CLASS_HOOK`, `KV_SLOT_ORDER_LIBRARIES`, `VOCAB_PARALLEL_CONFIG`, `NVFP4_LEAF_ON_EVERY_NVFP4_LAYER`,
+`NO_MOE_LOAD_BALANCER`, `FUSED_PRE_EXPERT_QUANT` as their heads. `DIELOCAL_JIT_TOOLCHAIN` does not exist; a test pins
+that no two preconditions share a requirement.
+
+### Hygiene (CODE_HYGIENE_v2 with its second opinion)
+
+| item | commit | done |
+|---|---|---|
+| H1 | `19a99b4` | `toolchain.py` holds the one `jit_toolchain_available` / `mnnvl_available`; the copies in `head.py`, `comm.py`, `kernels/global_decode_dielocal/__init__.py` deleted; `DIELOCAL_JIT_TOOLCHAIN` dropped; stand-ins patch `toolchain` |
+| H2 | `497d010` | `ops/_jit.py` (`Spec`, `build`, `source_digest`, per-process cache, `load_agreed`); per-library nvcc / host flags, defines, include path kept exactly; digest formula unchanged, so the a2a and head library names are their heads' (`a2a_v2` `178dcef4a9f5`, `a2a_ctx` `e082f7afb227`, `lm_head_vp` `11a23de79b39`); the die-local digest moves with H8 (`cc0968df7c1a` at fab3c14 -> `2cd2b368f017`; test build `75ca2fed8e84`); CPU test of every library's recorded `cpp_extension.load` call |
+| H4 + N5 | `ab80975` | `missing_buckets` (every bucket the engine rule returns, 1..8192 and its top bucket) refused at load (agreed); `agreed_tactic`, `AGREEMENT_OP`, `runner_inputs` deleted; `tactic()` raises outside the table; at `max_num_tokens` 8192 nothing served changes |
+| H5 + N4 | `4524c2c` | `describe_moe_comms`, `AdoptedLayers` / `Dep8Core._adopted`, `adopt_head`'s dict deleted; `CAPACITY_GATES` kept (DESIGN 2.3) |
+| H6 (a)-(g) | `d37fce0` | layers / modeling / weights docstrings; dense-GEMM incompatible-tactic fallback logged once; split-KV install text from `P_LOG2_SCALE` (same text); (d) needs nothing without S5; (h) is the note above |
+| H7 | `28cb7c4` | 32 Python sites in 26 files reworded; not the CUDA sources (byte copies; their digests name the libraries) or the vendored decode kernel |
+| H8 | `36ead71` | only the ABI mode range (0..1) and the `DlArgs` comment in `dep8_dielocal.cu`; kernel, template and `-Xptxas=-v` kept |
+| H9 | `0f4de28` | route shapes from the op; `VOCAB_MULTIPLE` from `head.py`; `test_modeling_v2_dep8_constants.py` pins the MoE / norm-gate bands and the catalog Muse dep8 cells |
+| H10 + N3 | `87ed03b` | precondition and installer both call `route.engine_entries_missing`; one `super()._attn_impl` call under `armed(...)` or `nullcontext()`; the route uses the split-KV path's `runtime_refusal` |
+| H11 (i) | `6a3ff90` | `V2Protocol.EXPECTED` |
+| H12 | `2cb1dd9` | E302 / E303 in the dep8 package (one was the s2b merge's join in `weights.py`) and a redundant import |
+| H14 | `e5772f3` | job ids out of two test docstrings; the overlay-aware skip became a failure |
+| N2 | `7f37fad` | `rowk_gemm.prepare` deleted, note corrected |
+
+Not done, by the brief: H3 and N1 (unused A2A / head variants kept as verbatim copies; the served kernels carry their
+hooks), H8 beyond the ABI range, H13 (vendored kernel verbatim), H15 (the build scripts stay the record). Also not done:
+H11 (ii) (second opinion: low value), H12 for `ops/gemm/_rowk/kernel.py` (transplanted file) and line lengths (no
+formatter configuration in the tree). `.cu` / `.cuh` files are byte-identical to their heads except `dep8_dielocal.cu`'s
+two H8 lines (checked: `git diff` of every A2A source vs `c588e37`, `dielocal.cuh` vs `fab3c14`, `lm_head_vp.cu` vs
+`v2s23` is empty).
+
+### The prefill port (review must_fix 2)
+
+**Where the copy is (P0, before any port code).** The orchestrator's brief carried the prefill ledger's line that v2s1
+pays 13.6 ms per step for a 64,000-row BF16 payload copy and a 64,000-block PrepareCombine because the v2 chain's
+finalize-in-workspace path "only covers rounds <= 128 rows". The served v2s23 ctx trace says otherwise:
+
+- `R/runs/dep8v2s23_ctx/963955/logs/profiles/agg/hecate0268_agg_w0_profile_rank0.sqlite` (exported by the S23 nsys task
+  966742), every MoE combine of the trace classified by the PrepareCombine before it
+  (`V/s6m_work/p0_served.py`, outputs `V/s6m_work/p0_*.json`): 1,302 combines = 21 ctx steps x 62 layers. 1,260 (60
+  per step) run `_finalize_bf16_sparse_kernel` (the flat chain's finalize straight into the workspace) and a
+  PrepareCombine of grid [1,1,1], 1.41 us median. 42 (2 per step: layers 0 and 61, `bmm_Bfloat16_Bfloat16Bfloat16`
+  experts) run `_post_expert_norm_combine_sparse` (FP32, 200.9 us median) + `vectorized_elementwise_kernel` grid
+  [64000] (the scheduler's cast, 112.5 us) + `moeA2APrepareCombineKernel` grid [64000] (the staging copy, 105.3 us).
+  Rank 4 (other node) and the `_rep` arm: the same split (44 / 1,320; 40 / 1,200).
+- The v1 arm of the same block (`dep8v1s23_ctx`, ranks 0 and 4): 0 large PrepareCombine; its BF16 layers run
+  `_dep_post_expert_norm_combine` (BF16 into the workspace, 169.4 us) + PrepareCombine 1.3 us.
+- Code: v2s23's in-place condition excludes CFT combines, and the image's `should_use_cft` is true only up to 128
+  tokens per rank (`_CFT_DEFAULT_MAX_BATCH_FOR_COMBINE`), so prefill rounds of the 60 NVFP4 layers were already in
+  place; the ledger's 13.6 ms was measured on v2s1 (no flat chain), and its "<= 128" line describes the a2a_stack lever.
+  (The lab nodes of this pass also report `use_cft_for_combine` false at 128: CFT counted writes are unavailable there,
+  so the in-place path takes every round size.)
+- What remained: the two BF16-expert layers on the built-in scheduler: (200.9 + 112.5 + 105.3) - (169.4 + 1.3) = 248 us
+  per layer, about 0.50 ms per ctx step on rank 0's kernel time [est for the step: kernels on the critical path].
+
+**What was ported (`75153d1`), inside `finalize_in_workspace` (no new path: the composition stays 20).**
+`moe.workspace_round` is the flat chain's in-place decision, shared (rows == ep x the dispatch's recorded round maximum;
+no low-precision, no CFT combine). `moe.WorkspaceFinalize` replaces `experts.unfinalized_combine_fn` of the BF16-expert
+layers (the built-in scheduler calls it in `_finalize_before_combine`): in place it writes `finalize_bf16` (the built-in's
+kernel choice for the rows and the module's switches) into this rank's combine region and sets `payload_in_workspace`
+for this forward's combine, so the scheduler's `.to(bf16)` is the identity and the combine reads in place; every other
+call is the module's own finalize. The scheduler re-decides the flag at every forward before the finalize
+(`_build_comm_plan`), so the flag never outlives its forward. The installer checks the BF16 layers too (built-in
+`MuseSparkOpenMoE`, `NVLinkOneSided`, the hook is the module's own finalize, BF16 activations, `moe_tp_size` 1, top-8 x
+4096, no low-precision combine) before changing any layer, refusal agreed; the install line names them. On these layers
+S2b's persistent combine now also engages at >= 129 tokens per rank (payload in the region), which S2b gates bitwise
+against the stock combine. r4c parity is not claimed (CRITERIA P4 not run): the target is the image's built-in path.
+
+### D4: context_gen_fmha on the co-located layout (review must_fix 3)
+
+`tests/.../test_modeling_v2_dep8_context_fmha_colocated.py` (`125a78f`, fixed in `aac2146`): two real KV cache managers
+V2 of the 16 global layers (FP8, 32-token pages), the image's class and the co-located class (rebuilt libraries;
+skipped on the image's), the requests' K and V pages of all 16 layers filled with different random bytes per manager,
+then the same logical K/V of the layer under test written at each manager's own addresses (block b: K page 2b, V page
+2b + kv_offset from the layer's K base). Ten cases: 8 of the route's 33 on layer 5 (K page 1 co-located, 2 image; 6
+with a cached prefix incl. 5x16@139008; 2x256@512 and 1x1024@0 declined by the cost model) and 2 on layer 61 (K page 27
+vs 30). Each: the route ran or declined the same way on both, its output on the co-located manager is bitwise its output
+on the image-order manager, the chunk's appended K/V bytes are logically equal on both and equal the built-in method's
+append on the co-located manager. Result: **10 / 10 passed** (task `2_20261104-234411_s6m_d4only`, holder 966737,
+hecate0071; `V/out/s6m/d4only_.../d4.log`): the engine's context preprocess the route calls honours the third mapping
+column (E2), so no decline is needed. The first run of the test (`3_20261104-234042_s6m_d4`) failed all ten cases,
+the two built-in ones included: the test wrote V through `get_buffers`' axis 1, which is (K, V) of one block only in the
+image order (the mixin's docstring says so); fixed in `aac2146`. This also closes S4's open item "a context step with a
+cached prefix on the KV cache manager V2 at module level" (S4 NOTES "Not verified").
+
+### Tests and lab tasks of this pass
+
+Criteria first: the frozen `V/review_S6m/CRITERIA.md` (round 1) is the gate list; this pass wrote no new criteria file.
+Every task below ran on the `lab` pool (one node, 4 GPUs) unless stated; inputs are this pass's own (seeds 20261105 + a
+case hash; the S2b parity re-uses S2b's seeded inputs and v1 hashes on purpose).
+
+| task | holder / node | snapshot tested | result |
+|---|---|---|---|
+| `5_20261104-231607_s6m_quick` | 966751 / hecate0163 | `19a99b4` (merges + H1) | the dep8 test directory, the executor tests and the modeling_v2 claims / routing / contract tests: 418 + 110 + 102 (9 skipped: 8-rank-only) + 340 passed, 0 failed |
+| `5_20261104-232814_s6m_quick2` | 966751 / hecate0163 | `2cb1dd9` (all hygiene) | 425 + 109 + 107 (9 skipped) + 340 passed, **1 failed**: `ops/attention/test_modeling_v2_global_decode_splitkv.py::test_repeated_calls_are_bitwise_equal[32]` (finding below) |
+| `3_20261104-234042_s6m_d4` | 966751 / hecate0163 (4 x A-1202-TS6) | `125a78f` | focused (the port's GPU test, the H2 build test, constants, dispatch, context admission, expert tactics, kv_slot_colocate): 207 passed, 0 failed; the whole dep8 test directory: 446 passed (without ops/) and 217 passed, 9 skipped (ops/: the 8-rank-only head test and its cells); D4 first version: 10 failed (the test's addressing, fixed in `aac2146`); flake probe: the split-KV repeat test 15 x on the v2s23 export and 15 x on the candidate, same node: 60 / 60 and 60 / 60 passed |
+| `2_20261104-234411_s6m_d4only` | 966737 / hecate0071 | `aac2146` | D4: **10 / 10 passed** |
+| `3_20261104-234042_s6m_port` (EP4, MPI) | 966742 / hecate0166 (4 x A-2202-TS6) | `125a78f` (its package differs from the tag's only by `20f0d80`'s library fast paths) and the v2s23 export | P0 (lab, EP4, 4 x 8,000 tokens, real layer 30 / layer 0 weights, one profiled round each): **v2s23 export** -- layer 30: `_finalize_bf16_sparse_kernel` 132.4 us, `moeA2APrepareCombineKernel` grid [1] 2.0 us, payload in place; layer 0: `_post_expert_norm_combine_sparse_kernel` 148.5 us + the cast `vectorized_elementwise_kernel<8, bfloat16_copy>` [32000] 57.4 us + `moeA2APrepareCombineKernel` [32000] 66.6 us, payload staged, on all 4 ranks; **candidate** -- layer 0: `_finalize_bf16_sparse_kernel` 130.6 us, then `dep8ctx::ctx_prepare_combine_kernel` [1] 2.2 us + `ctx_combine_kernel<256, 2, 1>`, no cast, no large prepare, payload in place on all 4 ranks; layer 30 likewise. P1: **every case bitwise** -- D_on == S and D_off == S, layer output and the combine's output, every rank, on layers 0, 1, 30, 61, cases (a) [8000] x 4, (b) [8000, 7990, 4096, 1] with skew (100 % of top-8 picks on rank 0's experts, measured on every rank), (c) [8000, 0, 8000, 7999], (d) 1 / 32 / 128 / 129 per rank, (e) two MoE chunks (moe_max_num_tokens 16384) on layers 0 / 30; the BF16 hook served every round in place (counters 1..7 per rank, 0 fallbacks: CFT counted writes are unavailable on these nodes, so decode-sized rounds are in place too). P2: the harness's own rule failed on all 12 (case, layer) lists because it counted unrelated elementwise kernels (the BF16 layers' FP32 router-input copy, a 2,000-block unary kernel on every layer, present in S as well): a harness defect; **re-evaluated post hoc** (`V/jobs/s6m/p2_window.py`, labelled post hoc, same saved kernel lists): in the window between the finalize and the combine, D_on has only `ctx_prepare_combine_kernel` (1.7-2.3 us) and S has the cast (57.4-58.2 us) + the 32,000-block prepare (55.3-67.2 us), on 48 / 48 lists (3 cases x 4 layers x 4 ranks); per BF16 layer at EP4, rank 0, case (a): finalize 149.6 -> 130.4 us, window 124.3 -> 1.8 us, i.e. -141.6 us of finalize + staging kernel time (EP8 rounds have twice the rows: the served -248 us above). P3: graphs at 256 and 1,792 tokens per rank on layers 0, 1, 30, 61, 3 replays each with inputs changed in place: replay == eager D_on == eager S, 0 differing elements on every rank; the capture took the in-place payload; the BF16 hook engaged in the capture. VERDICT file FAIL only from the P2 rule above. |
+| `3_20261104-235442_s6m_full` | 966751 / hecate0163 (4 x A-1202-TS6) | `20f0d80` (= the tag's package and tests) | T1 suites, the candidate's package + 3 engine files + E1/E2 libraries vs the image's package and the pristine(+engine) tests, same task: tree 3,594 tests, 3,564 passed, 20 failed, 10 skipped; baseline 2,717 tests, 2,696 passed, 20 failed, 1 skipped; **tree failures the baseline does not also have: 0** (the 20 are the same ids in both: other targets' tests (gpt_oss MX MoE runner, qwen4 SSM) and the generic comm op matrices, as in S6a's task 966263), so no re-run was needed; skips: the 9 cells of the 8-rank head test (run by S3's lab job) and the baseline's MLA cell. T2 focused (the dep8 test directory, the executor hook test, the claims / stale-claims / routing / contract tests; -v): 752 passed, 9 skipped (the same 8-rank head cells), 0 failed; `test_the_colocated_class_reorders_the_pool_with_the_rebuilt_libraries`, the 10 D4 cases, the 21 port cases and the H2 build tests passed (none skipped). T3 smoke `smoke_s6m.py`: 24 / 24. G6: each JIT library built from the candidate and from its head in separate extension dirs (a2a from `c588e37`, the head library from `v2s23`, die-local from `fab3c14`): `cuobjdump -sass` identical for all four (a2a_v2 20,023 lines, a2a_ctx 2,020, lm_head 5,945, dielocal 12,461), build.ninja flags identical (the die-local's after normalising the extension name, which carries the digest); the a2a and head library names are the heads' (the files' sha256 differ: build paths). D2: `k_attnD<0,1,1,1,1,4,3,1,0,1,1>` 96 registers, 0 B local; `k_attnD` (3,360 instructions) and `k_merge11<5>` (1,816) opcode / operand sequences equal to the fab3c14 build after normalisation (S6a's `sass_cfg_cuobjdump.py same`). D1 (S6a's `lab_s6a_bench.py` on the candidate): L3 bitwise vs the attention study 0 differing outputs and partials on the synthetic L0 / L5 / L15 and served tables, L4 fp64 and L5 NaN tails pass (verdict_parts L3 / L4 / L5 true). |
+| `4_20261104-235442_s6m_parity` (EP4, MPI) | 966742 / hecate0166 (4 x A-2202-TS6) | `20f0d80` | S2b's `lab_s2b.py --phase v2` on the candidate, layers 30 and 0, S2b's v1 hashes of 964431 copied in: 47 parity rows, 0 failing (D == Ds2a, deterministic, finite, same kernels on all ranks), D == V (v1 r5 + ctx_a2a) on all 44 compared cases; graphs decode 32 / buckets 64 / 128 (a2a_v2) and 256 / 1,792 (stock + a2a_ctx): replay == eager == Ds2a; T-SYM-1 / 2 / 3 (100 rounds) bitwise; VERDICT PASS. C4 (S2b's open graph item), `graph_diag.py --variant stress` on the candidate: 200 replays at decode 32 and at bucket 256 on each of 4 ranks, 0 mismatching. (This harness installs only the load paths on the BF16 layer, so its layer-0 rounds stay stock; the port's BF16 rounds are the port task's.) |
+| `5_20261104-235443_s6m_pair_ep8` (pool `pair`, EP8) | queued | `20f0d80` | not run when this section was written |
+
+Test ids vs the union of the four heads' (CRITERIA T1): removed `test_modeling_v2_dep8_dispatch.py::`
+`test_a_missing_head_toolchain_or_fabric_raises_under_every_mode` (v2s23), `..._a2a_toolchain_or_fabric_...` (s2b) and
+`test_no_jit_toolchain_raises_under_every_mode` (s6a): H1 made them one fact, now
+`test_a_missing_toolchain_or_fabric_raises_under_every_mode` plus
+`test_one_toolchain_and_one_fabric_precondition_serve_every_path_that_needs_them`. `test_modeling_v2_dep8_expert_tactics.py::`
+`test_every_entry_is_a_valid_configuration_of_the_runner` exists at `c588e37` only because s2b branched before S2a's review
+fix `ae8c18b` replaced it on v2s23's side (by `test_every_served_row_count_is_inside_the_catalog_entrys_domain`); the merge
+keeps v2s23's file (s2b did not change it). New: `ops/test_modeling_v2_jit.py` (4), `test_modeling_v2_dep8_constants.py`
+(4), `test_modeling_v2_dep8_bf16_layer_finalize.py` (3, 21 cases), `test_modeling_v2_dep8_context_fmha_colocated.py` (1,
+10 cases), the two dispatch tests above, `test_a_table_without_a_bucket_the_rule_returns_is_refused` (H4 / N5).
+
+**Finding (not S6m's code): a non-repeating split-KV call.** In `quick2`, `test_repeated_calls_are_bitwise_equal[32]` of
+S1's `global_decode_splitkv` op (B 32: 2 splits, reduction `atomic`) returned different bits on a repeat call, on
+hecate0163 GPU 1. Neither the op nor the kernel changed since v2s23 (`git diff v2s23` of the op, the vendored kernel and
+`decode.py`'s plan code is empty; the test file changed only in H14's docstring / skip lines). It passed in `quick` on
+the same node and in every earlier suite record found (S6a fix 966263). The op's docstring claims the two-split atomic
+reduction is deterministic (two BF16 partials added into a zeroed output commute); one plausible cause is ordering of the
+output zeroing (a plain fill, or `decode_append_q8` in serving) against the PDL-launched kernel's atomics [not shown].
+Not reproduced in 30 later runs on the same node (15 on the v2s23 export, 15 on the candidate). It is a served decode path (v2s1 onwards) for batches 6, 13, 19 and 32 (`SPLITS_BY_BATCH`), so it is
+recorded as an open item for the S1 owner; S6m's gates count a NOT-REPRODUCED re-run as such (junit_compare).
+
+### Engine edit, libraries, mounts
+
+- Engine files: `INTENDED_ENGINE_PATHS` = `runtime_hooks.py`, `py_executor.py`, `_util.py` (3 of 3 changed; `_util.py`
+  equals `fab3c14`'s, `runtime_hooks.py` is the conflict-free merge of v2s23's and fab3c14's, `py_executor.py` is
+  v2s23's). `engine/cpp_e1e2/` equals `fab3c14`'s.
+- Libraries: S6a's E1/E2 only, `V/engine/e1e2_v1/libtensorrt_llm.so` sha256 `f53a47f522f4c094...` and
+  `libth_common.so` sha256 `8f99381e577ca60e...` (= `engine/cpp_e1e2/SHA256SUMS`). S4 is Option A (its NOTES and code: the
+  route calls the image's flashinfer trtllm-gen entry and the engine's own thop preprocess / postprocess; no
+  `libtensorrt_llm.so` of its own), so no other library is mounted; D4 shows the route correct on the E1 layout.
+
+### Arm / env / provenance spec for the gates workflow (`gen_dep8.py` and `provenance_check.py` not edited)
+
+- Arms `dep8v2s6m_{probe,gen,gen_g,ctx,acc}` plus the canary in isolated-cache-chain form (user decision (e)), on an
+  A-TS6 / A-TS6 pair (`--constraint=ts6 --segment=2`) and on a B / B pair (`--exclude` of the non-B nodes of
+  `V/nodeclass/classes.csv`) (decision (d)). Decode A/B partner `dep8v2s23_gen` on the same pair; prefill partner
+  `dep8v2s23_ctx`; GSM8K pair `dep8v2s6m_acc` vs `dep8v2s23_acc`.
+- Env = `v2s23`'s table (S23 NOTES "Env": `TRTLLM_ENABLE_PDL=1`, `MUSESPARK_OPEN_SM107_FUSED_KERNELS=1`,
+  `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE=1`, `TLLM_MOE_A2A_COMBINE_BLOCK_SIZE=512`, `TRTLLM_LOW_M_GEMM_BACKEND=auto`,
+  `MUSESPARK_OPEN_BF16X3_ROUTER` unset, `MUSESPARK_OPEN_LARGE_NORM_GATE` unset, `MUSESPARK_OPEN_FUSED_PREATTN` never set;
+  the v2 common set `PYTHONDONTWRITEBYTECODE=1`, per-arm `TLLM_AUTOTUNER_CACHE_PATH` = a copy of the seed,
+  `TRTLLM_MODELING_V2_VALIDATE=1` on the acc arm) plus `TORCH_EXTENSIONS_DIR=<arm cache>/torch_ext` (S2b / S23 / S6a JIT
+  libraries, four distinct names; the directory exists before submit) plus `FLASHINFER_WORKSPACE_BASE=<arm
+  cache>/flashinfer`, seeded with `V/out/s4/fi_seed/cubins` (S4; the pool's `seed_flashinfer.sh` golden copy covers the
+  other flashinfer modules). Unset: `TRTLLM_FMHA_CTX_GEN_KERNEL`, every `MUSESPARK_DEP_*` (v1), `TRTLLM_KVCM2_KV_GROUP`,
+  `TRTLLM_KV_GUARD_PAGE`, `TRTLLM_KV_FRESH_PAGE_FILL`; recipe without `enable_kv_pool_rebalance`.
+- Mounts: the `tree_check.sh` export of the tagged commit (package) and its 3 engine files, `:ro`; the two E1/E2 libraries
+  over the image's (`$SITE/tensorrt_llm/libs/`), `:ro`; nothing of v1 (no overlay path, no other `.so`).
+- Seed: `R/cache/_tuned/dep8_v2s6m_seed.json`, read-only, sha256 `790d6d687754cb2037b92e51f4c560d1ddfbb726a6a9d3c8e801712b459eaf8f`
+  (byte copy of the s23 seed). No merged path names an autotuner entry of its own (S2b, S4, S6a, the port: none).
+- Expected log lines, all 8 ranks: the 20-path composition line above; one install line per construct / head / load path
+  (the S23 lines; `finalize_in_workspace installed: ... the BF16-expert layers [0, 61] the same through the built-in
+  scheduler's finalize hook`; the a2a_decode / a2a_context_combine lines with digests `178dcef4a9f5` / `e082f7afb227`;
+  `context_gen_fmha installed: the pure context steps of the 16 global layers [...]`; `global_decode_dielocal installed:
+  ... library musespark_open_dep8_dielocal_sm107a_2cd2b368f017.so (sources 2cd2b368f017), k_attnD 96 registers, 0 B local
+  ...`; the head library `musespark_open_dep8_lm_head_vp_sm107a_11a23de79b39`); the kv_slot_colocate lines of S6a (C++
+  `[overlay dep8:TRTLLM_KVCM2_KV_GROUP] life cycle <n>: 32 buffers of 32768 B reordered to K/V groups (G=4)`,
+  `dep8 kv_slot_colocate: the executor builds Dep8ColocatedKVCacheManagerV2`, `K/V co-located in pools [P] (V = K +
+  131072 B); kv_offset [...]; K page offsets {P: [0, 1, 2, 3, 8, ..., 27]}`); per rank one `die tables valid on this rank`
+  line for the serving pool and the engagement line with `declined` = `unresolved` = `mixed_keys` = 0 and
+  `engaged_frac_in_band` = 1.0000 on gen arms; on ctx arms at least one `dep8 context_gen_fmha in use:` line.
+- Allowed decline / info lines: S6a's `global_decode_dielocal not engaged on the profiling pool on this rank` (once per
+  estimation manager per rank); `dep8 flat_moe declines a step to the built-in MoE forward` recorded, not expected. Not
+  allowed: any `cannot serve`, `failed to load on at least one rank`, `global_decode_dielocal declined on this rank`,
+  `context_gen_fmha: layer ... runs the built-in attention`, `armed call did not run the context library`, `did not fit
+  the table`, `expert_tactics ... names no tactic`.
+- nsys evidence per path: S23's list (S23 NOTES "What a v2s23 provenance stage must check"); S2b's
+  (`dep8a2a::v2ll_dispatch_kernel<false>` / `v2_combine_kernel<false>` on the 60 NVFP4 layers' decode rounds); S6a's
+  (`dep8_dielocal::k_attnD<0, 1, 1, 1, 1, 4, 3, 1, 0, 1, 1>` + `k_merge11<5>` 16 x per pure decode step of 16..32
+  requests); S4's (`fmhaSm107aKernel_*GroupedKeepsAbForGen` in routed context steps); the port: on ctx steps no
+  `vectorized_elementwise_kernel` / `moeA2APrepareCombineKernel` of 64,000 blocks on any of the 62 layers, and
+  `dep8ctx::ctx_prepare_combine_kernel` + `ctx_combine_kernel` on all 62 (layers 0 / 61 included) [derived].
+- A `v2s6m` stage of `provenance_check.py` needs: the 20-path line on 8 ranks; the install lines above; the four library
+  digests; the env table above (`TORCH_EXTENSIONS_DIR` and `FLASHINFER_WORKSPACE_BASE` classified as cache paths;
+  `TRTLLM_FMHA_CTX_GEN_KERNEL`, `MUSESPARK_DEP_*`, `TRTLLM_KVCM2_KV_GROUP` refused); the mount list (export + 3 engine files
+  + the 2 E1/E2 libraries, sha256 checked); the seed sha256; the S6a engagement and kv_slot_colocate lines; the nsys list.
+- S6a's rule holds: no gate compares die-local outputs bit for bit across boots, ranks or runs.
+- Gate targets (user floors): decode <= 19.7 ms per step on the A-TS6 pair, <= 18.9 ms on the B pair; prefill <= 396 ms
+  under decision (a) (7,990-8,000 tokens in >= 16 of 20 bursts; post hoc, disclosed). Accuracy, decision (c): every
+  non-bitwise kernel (the die-local kernel, the split-KV kernel, S4's generation-kernel route) within production's error
+  on the accuracy sets; GSM8K McNemar not significant against the partner and >= 93.0, labelled. No FP8 dense weights.
+
+### Expected deltas vs `v2s23` [est] (sums of the stage estimates; not measured as a composition)
+
+| class | decode per step | prefill per 8,000-token step | sources |
+|---|---|---|---|
+| A-TS6 / A-TS6 | S2b A2A -0.5 to -0.72 ms; S6a die-local -1.26 to -1.47 ms; S4, the port: 0 (the route takes no decode step; the port's BF16-layer decode rounds are a few us) -> **-1.8 to -2.2 ms** | S4 route about -17.4 ms (vs the S1 identity); S2b persistent combine -2.6 ms (60 layers) and about -0.09 ms more on layers 0 / 61; the port -0.50 ms; E1 context-FMHA cost +0.1 to +0.26 ms -> **about -20 ms** | S2b NOTES "Expected deltas"; S6a NOTES "Expected decode delta" (lab 964438); S4 NOTES arm spec (951798); P0 above; S6a NOTES (956311/956312) |
+| A with a 0200 board | decode -1.65 to -2.1 ms | as A-TS6 | S6a lab 964519 |
+| B / B | S6a -1.82 to -2.00 ms + S2b -> **-2.3 to -2.7 ms** | as A | S6a 966263 |
+
+### Deviations (S6m-n)
+
+S6m-1. The candidate tag is `v2s6m-cand2` (round 1 left no `v2s6m-cand`; the fix brief names `-cand2`).
+S6m-2. H4 removes `tactic_agreement` (DESIGN 4.2 / 7 list it); a table without a bucket the rule can return is refused at
+load instead. DESIGN.md (outside the tree) is not edited; this line is the amendment's record.
+S6m-3. The port extends `finalize_in_workspace` to the BF16-expert layers through the built-in scheduler's finalize hook
+(DESIGN 3.1 #8 names the flat chain only); a new path would have changed the 20-path composition.
+S6m-4. `LOAD_INSTALLERS` order: v2s23's three, then the two A2A paths (reason under "Conflicts").
+S6m-5. H2 keeps every library name its head had (the hygiene review expected new names); only the die-local name moves
+(H8's two host lines).
+S6m-6. The CUDA sources' out-of-tree comments (H7) are not reworded (byte copies of the measured sources).
+
+### Not verified / open (S6m)
+
+- Served: nothing ran (boot with 20 paths, decode A/B on an A-TS6 and a B pair, prefill under rule (a), the GSM8K pair,
+  the isolated-chain canary, nsys evidence). The spec above is for the gates workflow.
+- The EP8 pair task `5_20261104-234654_s6m_pair_ep8` (pool `pair`: the port at EP8 and S2b's EP8 lab v1 / v2 with
+  T-SYM-1/2/3 on the merged candidate) is queued, not waited for; S2b's own EP8 task `6_20261104-183045_s2b_pair_ep8_tsym`
+  is still queued behind it. Until it has run, every multi-rank claim of this section is EP4.
+- Review gates this pass did not run: C1-C3 (whole-composition bitwise vs the v2s23 export at EP4, non-interference of
+  context_gen_fmha and the die-local path), D3 (die-local engagement in a model forward on the co-located manager), C3's
+  report bands. D5 (cross-stage PDL edges) by citation only: the port's finalize on layers 0 / 61 is the flat chain's op
+  with the same successors (`moeA2APrepareCombineKernel` / S2b's `ctx_prepare_combine_kernel` wait before any read; S2a's
+  PDL table, S2b NOTES); `k_merge11<5>` stores `out` before its grid wait and its successor `norm_gate_retiled` is a plain
+  launch (S6a NOTES "PDL edges"); S4's generation kernel runs between the engine's thop preprocess and postprocess with the
+  engine's PDL flag, as the engine's own context kernel does; its deployed pre-wait map is not audited (open).
+- The split-KV atomic-repeat finding above (S1's kernel, unchanged here): one occurrence; not explained.
+- `gen_dep8.py` has no `v2s6m` variant and `provenance_check.py` no `v2s6m` stage (spec above; other agents' files,
+  not edited: md5 `4621519c...` / `3d1c8314...` as recorded by the round-1 review).
+- CODE_HYGIENE items not done: listed under "Hygiene".
+- r4c parity of the port (CRITERIA P4) is not claimed and was not run.
