@@ -365,8 +365,8 @@ def graph(env):
             comm._d8_flat_chain_round = False
             par, rmax = comm._dispatch_state["d8_stack_round"]
             tile, config = env.tactic(rmax)
-            rows = EP * rmax
-            sizes = env.moe_lib.sizes(tile, 0, rows, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)
+            dispatched = EP * rmax
+            sizes = env.moe_lib.sizes(tile, 0, dispatched, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)
             meta = env.buffers
             metadata = (meta["e2p"], meta["p2t"], meta["cta_batch"], meta["cta_mnlim"], meta["num_nonexit"],
                         meta["perm_size"])
@@ -374,7 +374,8 @@ def graph(env):
                 x, sf.reshape(-1), ids, sc, metadata, env.args, tile, config, meta, max(sizes[1], sizes[2]), sizes[2])
             env.m.ops_moe_finalize_push.finalize_push(g2, sizes[2], meta["e2p"], sc, env.nw, EPS, None, env.state.lx,
                                                       env.state.hy, RANK, EP, rmax, par, True)
-            payload = comm.get_combine_payload_tensor_in_workspace(rmax, HIDDEN, torch.bfloat16).view(rows, HIDDEN)
+            payload = comm.get_combine_payload_tensor_in_workspace(rmax, HIDDEN, torch.bfloat16).view(
+                dispatched, HIDDEN)
             outs.append(comm.combine(payload, all_rank_max_num_tokens=rmax))
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
