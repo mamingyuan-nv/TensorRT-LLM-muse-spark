@@ -1485,3 +1485,256 @@ iteration count; S4 / S5 / s23 / s2b merges (S5's stager would bypass the count,
 
 Tag `v2s6a` on this NOTES commit (the package is `1bc6b92`'s: this commit changes NOTES.md only).
 
+## Stage S7b: lever K2 in the tree -- the merge as the attention kernel's epilogue (FM1), the L2 prefetch two blocks ahead on class-A boards (PF2)
+
+Built on branch `s7b` (worktree `V/tree_s7b`, created from tag `v2s6a` = `eb8cf8b`; `main`, `s6a`, `s6m`, `s7a` and every
+existing tag untouched). Lever source: `V/p4/K2_decode_attn_hw` (README, CRITERIA, `src3/k2_kernels.cuh`, critic).
+Pre-registration `V/jobs/s7b/CRITERIA.md` (written 2026-11-05 00:26:36 PST before any build, test or measurement of
+this tree, `chmod a-w`, sha256 `013c23b6...` in `CRITERIA.sha256`). Nothing was served. Tags: [lab-iso J] = lab task J,
+one GPU, single kernel or the 16-layer lab graph; [est] = arithmetic.
+
+### Commits
+
+| commit | what |
+|---|---|
+| `c8d81cb` | `global_decode_dielocal`: the served kernel becomes `k2::k_attnK<4, PF, 0, 0, 0, 1, 1, 0, 0>` (one kernel node per layer, the merge in its epilogue), PF chosen per GPU from the board part number (`kernels/global_decode_dielocal/board.py`); library ABI 2; op entry, die tables, decode path, installer, fast-path summary; tests |
+| the NOTES commit after it (tag `v2s7b-cand`) | this section |
+
+`tools/tree_check.sh c8d81cb` rc 0: **40 package files** differ from the image's (v2s6a's 39 + `board.py`), all
+committed and intended; 3 of 3 declared engine files, none changed since `v2s6a` (`git diff v2s6a c8d81cb --
+tensorrt_llm/_torch/pyexecutor` empty): S7b declares no engine edit (record `V/out/dev/s7b_treecheck/tree_check_c8d81cb.txt`).
+
+### What changed
+
+* **Kernel.** `dielocal.cuh` gains the K2 study's `src3/k2_kernels.cuh` lines 27-589 verbatim (namespace `k2`: `KX`,
+  the producer `producerK`, the merge epilogue `merge_epi`, `k_attnK`, and the study's other arms, which no build
+  instantiates) inside `dep8_dielocal`, after `namespace ac = ::dep8_dielocal;` (the K2 sources call the attn_combo
+  header's namespace `ac`; the definitions they use -- `AP`, `consumerD`, `issue_bulk`, `page_label`, `c_cls`, the
+  mbarrier helpers -- are the byte copies S6a already holds, and the S6a byte ranges were re-checked against K2's
+  `src4/ac_kernels.cuh`: lines 51-172, 173-198, 200-672 and 676-761 of the S6a header occur verbatim there). The consumer
+  is S6a's `consumerD<0,1,1,1,S,1,DBG,1>` unchanged, so items, die roles, partial layout, summation order and the V-tail
+  zeroing are S6a's.
+  * **FM1** (`FM 1, FMW 1`): when both pipes of a CTA are done -- every item already claimed, since a pipe stops only
+    when both die queues are exhausted (steal 1, now required by the library) -- the CTA draws (request, head) merge
+    tasks, thread 0 waits `ld.acquire.gpu` on done[r][c] = 2 x nchunks x 8, the CTA stages the <= 72 partials (2 KiB
+    each) and their (m, l) into its free stage smem with `cp.async.cg`, warps 0-7 run `k_merge11<5>`'s prefix-max scan,
+    threads 0-511 its per-element FMA chain in the same order, and store `out` (bf16). The 8th task of (r, c) clears
+    done[r][c] and its passed-wait count after all 8 passed the wait; the last CTA to finish clears the three ticket
+    queues and the task / exit counters. No memset node, no merge kernel, no PDL attribute, `a.pdl` 0.
+  * **PF2** (`PF 2`): the producer warp's 32 lanes issue `prefetch.global.L2` for the 4 KiB K and V granules of block
+    j + 2 while stage j is issued (4 instructions per half page); the bulk copies stay `cp.async.bulk` with evict_first.
+    It changes when bytes reach L2, not which bytes are read or how they are summed: PF0 and PF2 are bitwise equal.
+  * Why `src3`, not `src4` (the K2 README's "final"): `src4` adds the variable-chunk knob `x.c1` (VC, post-hoc, not
+    bitwise, not booked) to the producer and widens the epilogue's smem layout to 96 partials. The `src` (full_a, full_b)
+    and `src3` (la_a, bhunt) builds of FM1 and FM1PF2 are SASS-identical (checked: `same` true, 4,656 / 4,720
+    instructions), and those four tasks are the measurements K2 booked on A and B; `src4`'s builds differ (4,680 /
+    4,736). Deviation S7b-1.
+* **Launch / ABI 2** (`dep8_dielocal.cu`): `dep8_dielocal_attn` = one `k_attnK<<<SMs, 576, 229,376 B>>>` on the current
+  stream, `pf` 0 or 2 (anything else refused); `DlArgs` gains `fm` / `fm_numel` / `pf`; `kernel_info(0 | 1)` = the PF0 /
+  PF2 kernel (it was k_attnD / k_merge11<5>). The shared checks moved to `make_ap`. The test build (other library name,
+  never served) adds `dep8_dielocal_attn_delayed` (DBG kernels, FMW 1 and the FMW 0 no-wait negative control, either
+  pf; FMW 0 neither waits on nor clears done, so the entry zeroes it before and after) and `dep8_dielocal_attn_s6a`
+  (S6a's exact two-kernel launch, then two memsets that restore the zero counters: the in-tree bitwise reference).
+* **Counter precondition.** The workspace's `tickets` [96] int64, `done` [64] int32 and the new `fm` [64 + 2 x 32]
+  int32 must be zero before the first launch (`make_workspace` zeroes them; the one device workspace is allocated at the
+  first eager call, as in S6a) and every completed launch leaves them zero, so the 16 layers and every graph replay need
+  no reset; a launch that does not complete (a device fault, which kills the process's context anyway) leaves them
+  undefined. Measured: zero after every call of every gate set, after the delayed-producer runs (both waits) and after
+  back-to-back launches of changing batch / capacity / mode, each equal to the same call on a fresh workspace.
+* **The prefetch choice** (`board.py`, new): per GPU, at install time, NVML `nvmlDeviceGetBoardPartNumber` of the
+  handle found by the torch device's UUID (independent of `CUDA_VISIBLE_DEVICES`; PCI bus id as a fallback), cached per
+  device. `699-2G558-<SKU>-<rev>`: SKU 0200 / 0202 / 1202 / 2202 (class A) -> prefetch 2; 0201 (class B) -> 0; any other
+  SKU, another part-number family or an unreadable one -> 0 (the variant faster than S6a on both classes). A local
+  choice: attention is rank-local and the bits do not depend on it (DESIGN 2.4 rule 4); not agreed over the ranks; no
+  environment variable. The table's evidence is in the module docstring (K2) and in "Lab tasks" below (S7b).
+* **Op entry** `global_decode_dielocal`: argument `prefetch` (after `mode`) in `__call__` / `reference` / `is_valid`;
+  `Workspace.fm`; `PREFETCH_DISTANCES = (0, 2)`; `CELLS` = the seven S6a shapes x prefetch {0, 2} (14 cells); the guard
+  also refuses a prefetch outside (0, 2) and an `fm` shorter than 64 + 2 B. `die_tables.validate` /
+  `learn_and_validate` take the prefetch (the boot self-test times the served variant, mode 0 vs mode 1);
+  `LayerDecodeDielocal(..., prefetch=)` passes it to every call.
+* **Unchanged**: the die tables (learner, probes, thresholds, spare page entry, the profiling pool's INFO line and the
+  decline WARNING), the KV slot order (`kv_slot_colocate`, E1/E2 libraries `f53a47f5...` / `8f99381e...`), the V-tail
+  mask (the consumer), `ENGAGED_BATCHES` 16..32, the engagement counter and its line, the split-KV fallback, the
+  composition (6 paths, same names, same preconditions).
+
+### The composition, install and use lines at S7b
+
+Composition line unchanged (6 fast paths: adp_context_admission, preattn_prep, attention_norm_gate,
+global_decode_splitkv, kv_slot_colocate, global_decode_dielocal). Install line, per rank (the choice is per GPU):
+`[musespark_open] dep8 global_decode_dielocal installed: the pure decode steps of the 16 global layers [1, 5, ..., 61]
+at batch 16..32 run decode_append_q8 (BF16 queries) and the die-local kernel k_attnK (merge in its epilogue, one kernel
+node per layer) on a co-located pool with valid die tables, else global_decode_splitkv; library
+musespark_open_dep8_dielocal_sm107a_6140434fad80.so (sources 6140434fad80), k2::k_attnK<4, P, 0, 0, 0, 1, 1, 0, 0> 96
+registers, 0 B local, 2048 B static + 229376 B dynamic shared memory; this GPU: L2 prefetch <2 blocks ahead | off>
+[prefetch=P]: board 699-2G558-<SKU>-<rev> (SKU <SKU>, class <A|B>)`. First use: `... global_decode_dielocal in use:
+layer L, batch B, pool P, K page k, V = K + 131072 B, capacity 4608 blocks, prefetch P`. The die-table, profiling-pool
+and engagement lines are S6a's.
+
+### Tests (in the tree)
+
+| file | what changed at S7b |
+|---|---|
+| `.../ops/attention/test_modeling_v2_global_decode_dielocal.py` | every `CELLS` cell (7 shapes x prefetch 0 / 2) vs fp64, counters zero after each; **bitwise vs S6a's two-kernel form** (test build `dep8_dielocal_attn_s6a`, same pool / tables / workspace layout): 0 differing outputs and 0 differing partial words for prefetch 0 and 2 on six shapes (32 x 141,632; served-like; edge lengths to 147,456; random 17; 16 x 8,192 at capacity 256; capacity 4,426); **counters zero after every launch**: six back-to-back launches of changing batch / capacity / mode / prefetch with no reset, each bitwise the same call on a fresh workspace; repeats / mode 1 / the other prefetch / a swapped SM table bitwise, an inverted page-parity table within 1e-3 (per prefetch); NaN tails 0x7F / 0xFF per prefetch; **one captured launch = 1 KERNEL node, 0 MEMSET nodes** (CUDA's DOT dump of a debug-mode graph), replayed 8 times with changing inputs bitwise eager; **delayed producer**, eagerly and in a graph, ~20 / ~100 us, per prefetch: served wait 0 differing, no-wait control > 0, counters zero after; both kernels 96 / 0 / 2,048; guard refusals incl. prefetch 1 / 4 and a short `fm`, and the library's own refusal of prefetch 1; the odd-slot (spare page entry) test; the boot check (valid, and declines an inverted parity / swapped SM table) per prefetch |
+| `.../sm_107__dep8/test_modeling_v2_dep8_global_decode_dielocal.py` | the installer's description names `k2::k_attnK<4, P, ...>` and ends with this GPU's choice, and every layer path holds that prefetch; **the board mapping** (10 part numbers: the four class-A SKUs, 0201, a padded 0201, an unknown SKU, another family, empty, None); **this GPU's NVML part number = `nvidia-smi -q -i <uuid>`'s** and is read once; the engaged call passes (mode 0, the path's prefetch) to the op |
+
+### Lab tasks (pre-registration `V/jobs/s7b/CRITERIA.md`; scripts `V/jobs/s7b/`: `task_lab.sh` (modes full / b / bench / smoke), `make_task.sh`, `lab_s7b_bench.py`, `sass_step.sh`, `verdict_s7b.py`, `sass_cfg_cuobjdump.py` (S6a's), `sass_diff_posthoc.py`, `smi_summary.py`; outputs `V/out/s7b/lab_<task>.<holder>/`)
+
+| task | holder / node, GPU (board) | mode | result |
+|---|---|---|---|
+| `5_20261105-002718_s7b_smoke` | 967493 / hecate0144 (A, 0200-RC5) | smoke | build, the two S7b test files 62 passed, bitwise (all sets) and delayed producer true; its bench ran without the task's exports (a `&` in the bench command backgrounded them: GPU 0, default build dir), so its SASS step found no library: tooling fixed in `run()` before the other tasks; numbers of this task are not used |
+| `5_20261105-003014_s7b_full_a` | 967493 / hecate0144, bench on GPU 3 (A, 0200-RC5, 106/106) | full | see below |
+| `5_20261105-003212_s7b_bench_a2` | 967460 / hecate0132, GPU 0 (A, 0200-RC1) | bench | class-A replicate (another node) |
+| `5_20261105-003742_s7b_ts6` | 967476 / hecate0198, GPU 0 (A, 1202-TS6) | ts6 | class-A TS6 replicate (a `ts6`-mode task, which re-queues itself off non-TS6 boards; it landed on a TS6 holder first) |
+| `5_20261105-003155_s7b_b` | 967936 / hecate0258, GPU 0 (B, 0201-RC1) | b | class B; holder of the new one-holder pool `V/pool/labB` (README there: census class-B nodes only, `MAX_HOLDERS` 1, `IDLE_MAX_MIN` 15, no fallback pools; deviation S7b-4) |
+
+**Numerics gates (N1-N5), every task, both prefetch values: PASS** [lab-iso 967493, 967460, 967476, 967936]. Against v2s6a's
+own library (built in the same process from `V/out/suites/snap_1bc6b925110a`'s sources: `..._sm107a_cc0968df7c1a`,
+ABI 1, `k_attnD` 96 / 0 / 2,048 and `k_merge11<5>` 124 / 0 / 9,216, the S6a record): 0 differing output elements and 0
+differing partial words on synthetic L0 / L5 / L15, all 254 finite e4m3 codes (fill check: 254 distinct byte values, no
+0x7F / 0xFF) L5, served n300 rank 0 L5 (width 4,404), served n1450 rank 0 L5 at width 4,612 / capacity 4,608, and the
+capacity table (lengths 147,456 ... 1, 31, 32, 33, 4,095, 4,097 and random) called twice per variant; counters zero
+after every call; error word 0. NaN tails (514,048 bytes, K and V, 0x7F and 0xFF): 0 non-finite, 0 differing. 16-layer
+captured graph of the S7b op, 8 replays alternating two (Q, lengths) sets: 0 differing from v2s6a eager on all 16
+layers, every replay. Delayed producer (3 runs each): served wait 0 / 0 / 0 at ~20 and ~100 us; no-wait control
+74,518-135,474 differing (power); counters zero. FP64 (exact BF16 Q, 512 (request, KV head) pairs): synthetic
+0.17658 % pooled / 0.23126 % worst, served r0 0.17743 / 0.22013 % -- identical digits for v2s6a, S7b prefetch 0 and 2.
+
+**Tests and suites (F1, L1).** Focused (the S6a / S7b files, the split-KV and append op tests, the executor hook test,
+claims / no-stale / routing / target-contract / musespark routing; rebuilt E1/E2 libraries mounted, the kv_slot_colocate
+GPU test not skipped): **352 passed, 0 failed, 0 skipped** on each of the four nodes (967493 GPU 2; 967460, 967476, 967936 GPU 1).
+**L1 suites PASS** (967493, `_torch/modeling_v2 _torch/executor`, the fixed L1 rule): tree 3,199 tests -- 3,178 passed,
+20 failed, 1 skipped; pristine baseline 2,717 -- 2,696 / 20 / 1; tree failures the baseline lacks: **0** (no re-run
+needed); the 20 in both are the known ones of v2s1 957838 / S6a 966263 (2 comm op-matrix, 14 gpt_oss sm_103 MXE4M3 /
+MXE2M1 MoE-runner, 4 qwen4_exp sm_103 SSM); 482 tests only in the tree, all passed (S6a's 451 + 31 new). The task's
+VERDICT line reads FAIL only because of B2 as pre-registered (below).
+
+**SASS (B2).** Both served kernels: 96 registers, 0 B local, 2,048 B static, 229,376 B dynamic shared memory (B1 PASS).
+As pre-registered (`sass_cfg_cuobjdump.py same` against the K2 study's `src3` build, la_a `k2.sass.gz`): **FAIL** --
+4,648 vs 4,656 instructions (PF0) and 4,712 vs 4,720 (PF2). Post-hoc (`sass_diff_posthoc.py`, written after this
+result, labelled: it also masks BSSY / WARPSYNC / return-address code addresses and aligns the sequences): every
+remaining difference is the address arithmetic of the `__constant__` table `c_cls` (the study's TU places another
+32-byte constant before it, so its code adds `0x20` -- `MOV Rx, 0x20` / `IADD` / `UMOV UR4, 0x20; LEA` -- where the
+tree indexes `c[0x3][...]` from 0), the register renaming and one scheduling swap around those sites (3 sites in PF0:
+the head index `2 c_cls[c][hpi] + hh` in the two pipes' consumer instantiations and in the epilogue; PF2 adds the two
+producer instantiations' prefetch granule offsets `c_cls[c][i] x 4096`), one code address in a `MOV`, and alignment NOPs (`V/out/s7b/sass_posthoc_c8d81cb_vs_la_a.jsonl`;
+as a control the same script reports la_a vs bhunt -- two builds of the same study TU -- identical). The differing
+instructions compute the same `c_cls` element address (base 0x20 vs 0) or move registers around it; no load, store,
+atomic, barrier, MMA or branch condition differs. The pre-registered strict identity does not hold; the
+timings below are of the tree's own build, measured directly, so no number here relies on the study's SASS.
+Pre-wait map (`sass_cfg_tree.jsonl`): both kernels have **no ACQBULK** (no `griddepcontrol.wait`), one PREEXIT at
+instruction 36, `@!P0 PREEXIT` with P0 = (tid != 0) or (a.pdl == 0): never executed, since the host sets `a.pdl` 0; 35
+global write sites (ATOMG tickets / done / err / epilogue counters, STG partials, counter clears, the bf16 `out`
+store), all of them "before a wait" in the tool's sense because there is no wait, and none needs the exception: the
+kernel is launched without the PDL attribute (a full edge after its predecessor, which wrote Q and the step's K/V), and
+its successor (`norm_gate_retiled`, a plain launch) starts after it completes. No indirect branch.
+
+**A/B vs v2s6a's kernel, 16-layer lab graph** [lab-iso], us/layer (graph minus the spacer, /16), ABBA rounds 4 / 4 / 2
+(synthetic / served n300 r0 / served n1450 r0 at capacity 4,608); saving = v2s6a - S7b, the paired per-round spread in
+brackets; "path" = `decode_append_q8` + the kernel (v2s6a path vs S7b at the GPU's boot choice). Same process, GPU, pool,
+die tables and inputs for every arm; die split 106/106 on every GPU; clocks not locked.
+
+| GPU (task) | board, class -> boot choice | table | v2s6a kernel | S7b PF0 (FM1) | S7b PF2 (FM1PF2) | **served kernel saving** | other prefetch saving | path saving |
+|---|---|---|---|---|---|---|---|---|
+| hecate0144 GPU 3 (967493) | 0200-RC5, A -> 2 | synthetic | 628.91 | 618.36 | 609.16 | **19.75** [0.32] | 10.55 [0.49] | 19.53 [1.13] |
+| | | served r0 | 620.36 | 609.44 | 597.78 | **22.58** [0.22] | 10.92 [0.28] | 22.10 [0.23] |
+| | | n1450 cap | 622.35 | 610.51 | 599.19 | **23.16** [0.05] | 11.84 [0.07] | 22.98 [0.04] |
+| hecate0132 GPU 0 (967460) | 0200-RC1, A -> 2 | synthetic | 628.82 | 618.51 | 609.14 | **19.68** [0.79] | 10.31 [0.53] | 19.67 [0.69] |
+| | | served r0 | 620.48 | 609.50 | 597.50 | **22.98** [0.35] | 10.98 [0.33] | 22.51 [0.24] |
+| | | n1450 cap | 622.46 | 610.56 | 599.08 | **23.38** [0.28] | 11.90 [0.16] | 23.18 [0.08] |
+| hecate0198 GPU 0 (967476) | 1202-TS6, A -> 2 | synthetic | 619.98 | 610.61 | 601.86 | **18.12** [0.33] | 9.37 [0.41] | 17.81 [0.36] |
+| | | served r0 | 611.74 | 601.70 | 590.62 | **21.12** [0.70] | 10.04 [0.42] | 20.86 [0.35] |
+| | | n1450 cap | 613.90 | 602.94 | 592.21 | **21.69** [0.11] | 10.96 [0.16] | 21.55 [0.13] |
+| hecate0258 GPU 0 (967936) | 0201-RC1, B -> 0 | synthetic | 564.70 | 554.22 | 560.40 | **10.48** [0.35] | 4.30 [0.21] | 10.58 [0.50] |
+| | | served r0 | 559.93 | 548.96 | 559.57 | **10.97** [0.14] | 0.36 [0.10] | 11.04 [0.21] |
+| | | n1450 cap | 562.89 | 551.15 | 560.28 | **11.74** [0.01] | 2.61 [0.10] | 11.70 [0.05] |
+
+Against the pre-registered lines: **P1 (class A) PASS** on the three class-A GPUs (two A-RC 0200, one A-TS6 1202) -- the
+boot choice is PF2 and it saves 18.12-22.98 us/layer on synthetic and served r0 (>= 5, spread <= 0.79 < half; no
+shortfall against K2's 17.9-22.6).
+**P2 (class B) PASS** -- the boot choice is PF0 and it saves 10.48 / 10.97 (>= 4, spread <= 0.35; K2: 10.4-11.3).
+**P3 (board rule) PASS** -- on A the prefetch adds 8.8-12.0 us/layer on top of FM1; on B FM1 alone beats FM1PF2 by
+6.2-10.6 us/layer on all three tables. On this B GPU the bench ran at 1.94 kW median (max 2.19 kW, no throttle reason in
+any busy sample, SM 2,412 MHz), unlike K2's B GPU (hecate0230, at the 2.3 kW cap): the prefetch is worse than none on
+class B also below the cap, though here it no longer loses to S6a (K2: +0.9..+12.0). Class A (0144 / 0132 / 0198): 1.96 / 1.93 / 1.93 kW
+median, no throttle, SM 2,412 (min 2,388). Short windows (each task's bench ~30 s; `V/out/s7b/smi_summary_c8d81cb.jsonl`): serving
+power can differ. **P4 PASS** -- on all four GPUs `board_choice()` read, through NVML by UUID, the part number
+`nvidia-smi -q` reports for that GPU, and its class equals the census row (hecate0144 / 0132 / 0198 / 0258 rows of
+`V/nodeclass/classes.csv`); the target test's NVML-vs-nvidia-smi check passed on every GPU the focused runs used.
+
+### Expected decode delta vs v2s6a [est]
+
+x16 of the per-layer savings above (lab graph, not served; P2_FLOOR_v4 convention, additive, never measured composed):
+**class A -290 to -374 us/step** for the kernel (0200: -315..-374, 1202-TS6: -290..-347), -285 to -371 with the
+append (K2 booked -286 to -361); **class B -168 to -188 us/step** (path -169 to -187; K2 -166 to -181). On the P2_FLOOR_v4
+composition that K2 updated: decode A 19.04-19.54 -> 18.67-19.25 ms, B 18.01-18.74 -> 17.82-18.57 ms [est]. Not
+counted: lab-iso vs served (no co-resident neighbour at 1 CTA/SM; the v2s6a merge's PDL overlap in the real graph was
+never measured served, so the served saving of removing it is not known), and no served v2s6a decode number exists
+yet to anchor these on.
+
+### Arm / env / provenance spec for the gates workflow (not rendered here: `gen_dep8.py` and `provenance_check.py` belong to other agents)
+
+* Arms `dep8v2s7b_{probe,gen,gen_g,acc}`; the decode A/B is `dep8v2s7b_gen` vs `dep8v2s6a_gen` (both v2) on the same
+  pair, both orders, once on an A-TS6/A-TS6 pair and once on a B/B pair (user decision (d)); GSM8K `dep8v2s7b_acc` --
+  bitwise the S6a kernel within an allocation, so the S6a acc result carries over in kind, but the S6a rule stands: no
+  bitwise expectation across boots or ranks (the page-parity tables follow the physical pages).
+* Env = the `v2s6a` variant's (incl. `TORCH_EXTENSIONS_DIR=<per-arm cache>/torch_ext`, which must exist before submit);
+  nothing new. Mounts = v2s6a's: the package, the 3 engine files (unchanged since v2s6a) and the two E1/E2 libraries
+  (`V/engine/e1e2_v1`, sha256 `f53a47f5...` / `8f99381e...`).
+* Per rank, provenance must find: the composition line (6 paths, unchanged); the install line with
+  `k2::k_attnK<4, P, 0, 0, 0, 1, 1, 0, 0> 96 registers, 0 B local` and `this GPU: L2 prefetch ... [prefetch=P]: board
+  699-2G558-<SKU>-<rev> (SKU <SKU>, class <C>)` where **P = 2 exactly on the ranks whose GPU is class A in
+  `V/nodeclass/classes.csv` and P = 0 on class B** (an unknown board shows `the default` and P = 0: allowed, reported); the
+  library name `musespark_open_dep8_dielocal_sm107a_6140434fad80` (sources digest of `c8d81cb`); the S6a lines
+  (kv_slot_colocate, `die tables valid on this rank` for the serving pool, the profiling INFO line, the engagement line,
+  no `declined on this rank`), and `global_decode_dielocal in use: ... capacity 4608 blocks, prefetch P`.
+* Kernel evidence (nsys): `dep8_dielocal::k2::k_attnK<4, P, 0, 0, 0, 1, 1, 0, 0, 0>` 16 x per pure decode step of
+  16..32 requests on every rank (P per rank as above), `_decode_append_q8_kernel` beside it, **no** `k_attnD`,
+  `k_merge11` or memset node on those steps, and no `GroupedQueryAttentionDecodePaged` (it stays on 1..15 requests).
+
+### Merge with s6m (s2b + s4 + s6a on v2s23; another agent's branch, not touched here)
+
+S7b changes 9 package files and 2 test files, all inside the die-local path plus `layers.py`'s installer and the
+fast-path summary in `dispatch.py`. `git diff v2s6a s6m` touches 7 of them (read only, 00:3x PST): `library.py`
+(rewritten onto the shared `ops/_jit` build: `spec()`, `_jit.load`; S7b changes its ABI constant, `DlArgs`, `KERNELS`,
+`check_kernel` and the test binding: a real conflict, resolve by keeping s6m's build/load code and S7b's ABI 2 /
+`DlArgs` / `KERNELS` / `check_kernel` / `dep8_dielocal_attn_s6a` binding; the `_jit` source digest still covers
+`dep8_dielocal.cu` + `dielocal.cuh`), `dep8_dielocal.cu` (s6m restricts `mode` to 0 | 1 in the old `launch`; S7b moved
+that check into `make_ap`: keep s6m's 0 | 1 there), docstring-only hunks in `global_decode_dielocal.py`, `decode.py`,
+`die_tables.py` (s6m removed stage / review references from the wording; S7b rewrote neighbouring paragraphs: textual
+conflicts, union by hand), and `dispatch.py` / `layers.py` (s6m adds the MoE / A2A paths; S7b changes only the
+dielocal summary string and installer body: separate hunks). The two test files: S7b's versions apply (s6m did not change
+them at the last read). After the merge the library digest changes (new sources), so the merged tree's install line
+names another `musespark_open_dep8_dielocal_sm107a_<digest>`; its kernels must be re-checked (B1, and N1 with the
+merged tree's test build) before a served arm.
+
+### Deviations (S7b-n)
+
+S7b-1. `src3` instead of the K2 README's "final" `src4` (the VC knob and the 96-partial epilogue layout of `src4` are
+    unbooked and add a runtime branch; `src3`'s FM1 / FM1PF2 are the kernels K2's A and B numbers came from).
+S7b-2. B2 as pre-registered failed (strict SASS identity with the study build); the cause was identified post hoc (the
+    `c_cls` constant's bank offset in the two TUs, code placement), see "SASS (B2)". Every S7b number is of the tree's
+    own build.
+S7b-3. The board table's evidence per SKU: 0200 -> 2 (K2 hecate0285; S7b hecate0144, hecate0132), 1202 -> 2 (K2
+    hecate0071; S7b hecate0198), 2202 -> 2 (K2 hecate0166 only), **0202 -> 2 (no measurement: class A by the census
+    definition only)**, 0201 -> 0 (K2 hecate0230; S7b hecate0258). Unknown SKUs get prefetch 0 by choice (FM1 beat S6a
+    on every GPU measured, A and B).
+S7b-4. A new pool directory `V/pool/labB` (one class-B holder, its own resubmit file, `MAX_HOLDERS` 1): the shared `lab`
+    pool had only class-A holders, the `pair` pool no running holder; `submit_holder.sh` with an exclusion list on `lab`
+    would have rewritten `lab/resubmit_batch-xdr.sh` for every later lab holder. A first class-B attempt queued in `pair`
+    (`6_20261105-003014_s7b_bhunt`, never started) was withdrawn to `V/jobs/s7b/withdrawn_...pair.task`.
+S7b-5. `kernel_info(which)` changed meaning (0 / 1 = the PF0 / PF2 kernel, was k_attnD / k_merge11<5>); its callers are
+    the library, the installer and the tests, all updated.
+S7b-6. The test build now also carries S6a's two-kernel form (`dep8_dielocal_attn_s6a`) as the in-tree bitwise reference.
+S7b-7. Tooling: the smoke task's bench ran without the task's exports (fixed in `task_lab.sh` `run()` before any task whose
+    numbers are used); the P4 "busy" power statistics count samples above 900 W.
+
+### Not verified (S7b)
+
+* Nothing served: boot lines on 8 ranks (install line with the per-rank prefetch, NVML reachable inside the serving
+  container, the choice on a mixed A/B pair), decode A/B vs `dep8v2s6a_gen` on A-TS6 and B/B pairs, GSM8K, nsys kernel
+  evidence. The served effect of removing S6a's merge kernel, its PDL edge and its two memset nodes is measured only in
+  the lab graph (no co-resident work, a spacer kernel between layers).
+* Class-A SKUs 2202-TS6 and 0202-TS6 (S7b: 0200-RC1, 0200-RC5, 1202-TS6; K2 had 2202 on hecate0166). One class-B GPU
+  (0201-RC1); K2's other B GPU (0201-RC2, hecate0230, at the power cap) gave the same board rule.
+* Sustained power: every bench ran ~30 s; class B's prefetch penalty was measured below the cap here and at the cap in K2.
+* The merge with s6m (conflict surface above) and the S7a SWA port.
