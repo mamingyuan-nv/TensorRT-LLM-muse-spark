@@ -314,7 +314,7 @@ def test_norm_gate_epilogue_is_bitwise_norm_gate_retiled(rows):
 def test_pdl_wait_covers_a_delayed_producer(spin_us):
     """A PDL predecessor that releases its dependents at entry and writes the projection only after a
     spin: the output equals the undelayed run (the kernel reads the projection after its wait). The
-    no-wait control (test-only flag) is printed: at a long enough spin it differs."""
+    no-wait control (test-only flag) must differ at 300 us: the launch really overlapped its producer."""
     import ctypes
 
     lib = swa_library.test_library()
@@ -336,6 +336,8 @@ def test_pdl_wait_covers_a_delayed_producer(spin_us):
         results[nowait] = torch.equal(bits(out), bits(want))
     print(f"delayed producer {spin_us} us: with the wait equal={results[False]}, no-wait control equal={results[True]}")
     assert results[False]
+    if spin_us >= 300:  # the control shows the kernel really ran as a PDL dependent (S7a dev task 2: differs at 50 and 300)
+        assert not results[True], "the no-wait control equals the undelayed run: the launch did not overlap its producer"
 
 
 def test_guard_refuses_what_the_kernel_would_answer_wrongly():

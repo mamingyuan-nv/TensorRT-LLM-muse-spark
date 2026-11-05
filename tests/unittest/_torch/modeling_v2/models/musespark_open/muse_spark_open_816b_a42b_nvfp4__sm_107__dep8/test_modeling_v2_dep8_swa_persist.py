@@ -182,7 +182,8 @@ class Step:
             self.manager = _manager(self.batch * (top + 2 * PAGE) + 4096, None)
             self.manager.add_dummy_requests(list(range(self.batch)), token_nums=list(self.lens))
         else:
-            self.manager = _manager(self.batch * (window + 8 * PAGE) + 4096, window)
+            # max_tokens below max_seq_len would clamp max_seq_len and so the block-offset row's width
+            self.manager = _manager(max(MAX_SEQ + 4096, self.batch * (window + 8 * PAGE) + 4096), window)
             self.manager.add_dummy_requests(list(range(self.batch)), token_nums=list(self.lens), is_gen=True)
         _fill(self.manager, seed)
         self.md = _metadata(self.manager, list(range(self.batch)), [n - 1 for n in self.lens])
