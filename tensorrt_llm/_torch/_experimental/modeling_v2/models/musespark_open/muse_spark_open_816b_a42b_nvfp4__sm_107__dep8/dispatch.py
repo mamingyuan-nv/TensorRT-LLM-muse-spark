@@ -184,6 +184,19 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "per-rank partial sums regroup; accuracy-gated)",
         "load",
     ),
+    FastPath(
+        "a2a_decode",
+        "every MoE layer's communication (all 62, re-classed as comm.Dep8NVLinkOneSided after the "
+        "weights load) runs each round of 1..128 tokens per rank whose payload rows fit an LL row "
+        "on the v2 protocol: one dispatch kernel (routing per CTA, deterministic slots, LL rows, "
+        "fused sanitize) and one pull combine kernel (the stock reduction tree, bitwise), "
+        "synchronised by device epochs in a symmetric sync region; the protocol is chosen inside "
+        "the communication object from runtime_max_tokens_per_rank and the layer's rows, so every "
+        "rank takes the same one; other rounds the stock kernels (kernels/a2a_decode; JIT library "
+        "ops/comm/_a2a)",
+        "load",
+        depends_on=("flat_moe",),
+    ),
 )
 
 #: The name of every fast path.
@@ -754,6 +767,35 @@ FUSED_PRE_EXPERT_QUANT = Precondition(
     needed_by=("preexpert_quant",),
 )
 
+def _jit_toolchain(text_model, model_config) -> bool:
+    from .comm import jit_toolchain_available
+
+    return jit_toolchain_available()
+
+
+def _mnnvl(text_model, model_config) -> bool:
+    from .comm import mnnvl_available
+
+    return mnnvl_available()
+
+
+#: The all-to-all fast paths (``comm.Dep8NVLinkOneSided``'s kernels, JIT-built CUDA libraries).
+_A2A_PATHS: Tuple[str, ...] = ("a2a_decode",)
+
+#: ninja and nvcc, which torch's extension loader builds the target's CUDA libraries with.
+JIT_TOOLCHAIN = Precondition(
+    "ninja and nvcc for the JIT-built CUDA libraries (torch.utils.cpp_extension)",
+    _jit_toolchain,
+    needed_by=_A2A_PATHS,
+)
+
+#: MNNVL fabric memory on the eight-rank group: the v2 protocol's symmetric sync region.
+MNNVL_FABRIC = Precondition(
+    "MNNVL fabric memory across the eight ranks (MnnvlMemory.supports_mnnvl)",
+    _mnnvl,
+    needed_by=_A2A_PATHS,
+)
+
 #: Every public precondition of a fast path, in the order they are reported.
 PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
@@ -767,6 +809,8 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     NVFP4_LEAF_ON_EVERY_NVFP4_LAYER,
     NO_MOE_LOAD_BALANCER,
     FUSED_PRE_EXPERT_QUANT,
+    JIT_TOOLCHAIN,
+    MNNVL_FABRIC,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

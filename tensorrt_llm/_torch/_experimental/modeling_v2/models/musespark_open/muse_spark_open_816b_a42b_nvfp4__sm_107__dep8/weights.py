@@ -114,11 +114,21 @@ def install_static_expert_placement(shell: Any, plan: "_dispatch.Plan") -> None:
     _dispatch.agreed_install(_mapping(shell), install)
 
 
+def install_a2a_decode(shell: Any, plan: "_dispatch.Plan") -> None:
+    """``a2a_decode``: every MoE layer's communication re-classed with the v2 round protocol
+    (``kernels.a2a_decode.install``: refusal agreed, library loaded agreed, sync region allocated
+    collectively). Idempotent."""
+    from .kernels import a2a_decode
+
+    a2a_decode.install(shell, plan)
+
+
 #: ``(fast path, install(shell, plan))`` for every fast path the ``load`` hook installs, in
 #: install order. Each install is collective over the eight ranks and idempotent.
 LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...] = (
     ("static_expert_placement", install_static_expert_placement),
     ("expert_tactics", install_expert_tactics),
+    ("a2a_decode", install_a2a_decode),
 )
 
 

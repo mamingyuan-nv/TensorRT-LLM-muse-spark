@@ -26,6 +26,7 @@ import pytest
 from tensorrt_llm._torch._experimental.modeling_v2._router_index import ModelingV2Mode
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
     attention,
+    comm,
     dispatch,
     layers,
     modeling,
@@ -99,6 +100,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "expert_tactics",
             "finalize_in_workspace",
             "static_expert_placement",
+            "a2a_decode",
         }
     )
 
@@ -252,6 +254,8 @@ def _device_preconditions_hold(monkeypatch):
     which asks the GPU). Their own refusals are tested by setting them back."""
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
+    monkeypatch.setattr(comm, "jit_toolchain_available", lambda: True)
+    monkeypatch.setattr(comm, "mnnvl_available", lambda: True)
 
 
 @pytest.fixture
@@ -423,3 +427,25 @@ def test_agreed_refusal_and_install(monkeypatch):
         dispatch.agreed_install(mapping, lambda: "installed")
     ranks.contributions = None
     assert dispatch.agreed_install(mapping, lambda: "installed") == "installed"
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+@pytest.mark.parametrize(
+    "helper, missing",
+    [("jit_toolchain_available", "ninja and nvcc"), ("mnnvl_available", "MNNVL fabric memory")],
+)
+def test_a_missing_a2a_toolchain_or_fabric_raises_under_every_mode(eight_ranks, monkeypatch, mode, helper, missing):
+    monkeypatch.setattr(comm, helper, lambda: False)
+    with pytest.raises(ValueError, match=missing):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+def test_a2a_decode_is_a_load_path_on_the_flat_chain():
+    """The v2 protocol needs real device memory (its sync region) and an agreed library load, so it
+    installs after the weights load; it builds on flat_moe (DESIGN 3.1 #14: the finalize-in-workspace
+    and BF16-payload contract of the chain)."""
+    assert dispatch._BY_NAME["a2a_decode"].hook == "load"
+    assert dispatch.closure({"a2a_decode"}) == {"a2a_decode", "flat_moe"}
+    assert [name for name, _ in weights.LOAD_INSTALLERS][-1:] == ["a2a_decode"]
+    needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_decode" in p.needed_by}
+    assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}

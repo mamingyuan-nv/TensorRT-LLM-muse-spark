@@ -78,6 +78,10 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   at load so that each EP rank holds the experts of the shipped placement
   (``placement/ep8_pooled_nogen.json``; not bitwise: the combine's per-rank BF16 partial sums
   regroup; accuracy-gated).
+* ``a2a_decode`` (``comm``, ``kernels/a2a_decode``, load hook), every MoE layer's communication
+  re-classed so that a round of 1..128 tokens per rank whose rows fit an LL row runs the v2
+  protocol (one dispatch and one combine kernel, JIT-built; bitwise the stock combine), chosen per
+  round inside the communication object from facts every rank agrees on.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -340,6 +344,7 @@ DEP8_PATHS: frozenset = frozenset(
         "expert_tactics",
         "finalize_in_workspace",
         "static_expert_placement",
+        "a2a_decode",
     }
 )
 
