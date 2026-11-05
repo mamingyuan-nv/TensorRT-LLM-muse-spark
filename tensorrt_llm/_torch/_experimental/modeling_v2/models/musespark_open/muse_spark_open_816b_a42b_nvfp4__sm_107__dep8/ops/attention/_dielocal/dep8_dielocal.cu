@@ -299,7 +299,7 @@ struct DlArgs {
   unsigned long long gmask_bits;  // die-hash address bits (bit 12 and up)
   double sm_scale;
   int B, row_stride, nbcap, chunk;
-  int mode;                    // 0 die-local (served), 1 die-agnostic (self-test control), 2 anti-local (lab control)
+  int mode;                    // 0 die-local (served), 1 die-agnostic (self-test control); no other
   int steal, hint;
 };
 
@@ -385,7 +385,7 @@ void launch(const DlArgs* x, void* stream, AttnFn attn, MergeFn merge, long long
   if (x->tickets_numel < 96) throw std::runtime_error("tickets too small");
   if (a.koff % 32768 || a.voff % 32768 || a.slot_bytes % 32768 || a.slot_bytes <= 0)
     throw std::runtime_error("koff / voff / entry_bytes must be 32 KiB multiples");
-  if (a.mode < 0 || a.mode > 2) throw std::runtime_error("mode 0|1|2");
+  if (a.mode < 0 || a.mode > 1) throw std::runtime_error("mode 0|1");
   set_attrs(attn);
   {
     cudaFuncAttributes fa{};
