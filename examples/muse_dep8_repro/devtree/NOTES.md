@@ -1206,5 +1206,10 @@ compares the saved tensors).
 higher on 5x16@139008 (0.01560 -> 0.01565, as the overlay's README reported for that case). All deterministic, no NaN.
 (On 1x8192@0 the largest per-row error is 0.01005 in both, d8 higher in the sixth digit; that set is not gated on it.)
 
-Pending at writing: the real-activation sets (96 items: `gsm8k_first`, `long_c0`, `long_c1`), the tree and baseline
-suites with the re-run classification, `smoke_s4.py`, and `VERDICT.json`.
+**Accuracy G2, real activations (criteria §2): pass** (finished 18:40). 96 items (`gsm8k_first`: the first context step of
+ranks 0-3, 16 global layers; `long`: the long prompt's two chunks, 16 layers each, the second on its appended prefix), the
+D8 route forced on every item. Aggregated e8 rel-L2 prod -> d8: `gsm8k_first` 0.007537 -> 0.007367, `long` 0.006376 ->
+0.006232 (e4m3-free BF16-query references: 0.020977 -> 0.020909, 0.020852 -> 0.020815); max-abs equal (1.9454, 1.8565);
+d8 at or below prod on 96 / 96 items; no NaN.
+
+Pending at writing: the tree and baseline suites with the re-run classification, `smoke_s4.py`, and `VERDICT.json`.
