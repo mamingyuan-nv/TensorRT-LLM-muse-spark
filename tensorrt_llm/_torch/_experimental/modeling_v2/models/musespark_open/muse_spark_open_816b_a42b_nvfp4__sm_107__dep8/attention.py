@@ -26,7 +26,9 @@ passes anything. Each method decides from what it is handed:
   declined, from the same live metadata: a pure context step the cost model predicts faster
   on the trtllm-gen generation kernel runs the built-in method with the layer's FMHA
   manager armed to hand that one call to the target's context library
-  (``kernels/context_gen_fmha``); any other call runs the built-in method unchanged;
+  (``kernels/context_gen_fmha``); with ``context_fuse_fmha`` the same route first asks the
+  owned FUSE kernel's cost model (``kernels/context_fuse_fmha``: the route re-classed, the
+  same arming); any other call runs the built-in method unchanged;
 * ``forward`` (``swa_persist``, the 46 sliding-window layers only) from the live attention
   metadata of the call, outside a breakable prefill CUDA graph only (inside one the layer
   always runs the three methods above, bucket-pure): on a pure decode step it plans one
@@ -377,7 +379,8 @@ class Dep8Attention(MuseSparkOpenAttention):
     #: ``LayerDecode``); set on the global layers only.
     _d8_decode: Any = None
     #: ``context_gen_fmha``: the layer's context route (``kernels.context_gen_fmha.route``
-    #: ``LayerContextFmha``); set on the global layers only.
+    #: ``LayerContextFmha``; re-classed ``LayerContextFmhaFuse`` by ``context_fuse_fmha``); set on
+    #: the global layers only.
     _d8_ctx_fmha: Any = None
 
     def _attn_impl(

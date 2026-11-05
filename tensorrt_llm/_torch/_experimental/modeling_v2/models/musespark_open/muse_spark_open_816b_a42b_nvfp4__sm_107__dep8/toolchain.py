@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The two device facts the target's JIT-built CUDA libraries need, read once for every fast path
 that builds one (``dispatch.JIT_TOOLCHAIN`` / ``dispatch.MNNVL_FABRIC``): the A2A libraries
-(``ops/comm/_a2a``), the vocab-parallel head's (``ops/head/_lm_head``) and the die-local
-attention's (``ops/attention/_dielocal``). Module functions with no module-level import, so the
+(``ops/comm/_a2a``, and the stack's host-code glue ``ops/moe/_prerouted``), the vocab-parallel
+head's (``ops/head/_lm_head``), the die-local attention's (``ops/attention/_dielocal``), the
+sliding-window kernel's (``ops/attention/_swa_persist``) and the owned context FMHA's
+(``ops/attention/_fuse_fmha``). Module functions with no module-level import, so the
 target imports without a GPU and a CPU test can stand each one in at one place."""
 
 from __future__ import annotations

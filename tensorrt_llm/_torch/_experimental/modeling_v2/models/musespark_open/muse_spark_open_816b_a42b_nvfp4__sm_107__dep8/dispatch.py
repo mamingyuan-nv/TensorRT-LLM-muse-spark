@@ -292,6 +292,16 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         depends_on=("global_decode_splitkv", "kv_slot_colocate"),
     ),
+    FastPath(
+        "context_fuse_fmha",
+        "on the calls context_gen_fmha takes, the owned FUSE kernel first (a persistent tcgen05 "
+        "kernel over (request, KV head, 32 new tokens) units, queries folded as e4m3(Q * s * log2 e), "
+        "one f16x2 add per softmax step, the K = 64 FP8 MMA) where its cost model predicts a gain over "
+        "the context route's other choices; the engine's own context preprocess and postprocess "
+        "around it (kernels/context_fuse_fmha)",
+        "construct",
+        depends_on=("context_gen_fmha",),
+    ),
 )
 
 #: The name of every fast path.
@@ -834,6 +844,7 @@ _ATTENTION_PATHS: Tuple[str, ...] = (
     "swa_persist",
     "context_gen_fmha",
     "global_decode_dielocal",
+    "context_fuse_fmha",
 )
 
 
@@ -848,6 +859,7 @@ FP8_KV_CACHE = Precondition(
         "context_gen_fmha",
         "kv_slot_colocate",
         "global_decode_dielocal",
+        "context_fuse_fmha",
     ),
 )
 
@@ -978,12 +990,13 @@ def _vocab_parallel_config(text_model, model_config) -> bool:
 _A2A_PATHS: Tuple[str, ...] = ("a2a_decode", "a2a_context_combine", "a2a_stack")
 
 #: ninja and nvcc, which torch's extension loader builds the target's CUDA libraries with (the
-#: A2A libraries, the head's and the die-local attention's): one precondition for every path that
-#: builds one, read through the one helper (``toolchain.jit_toolchain_available``).
+#: A2A libraries, the head's, the die-local attention's, the sliding-window kernel's and the owned
+#: context FMHA's): one precondition for every path that builds one, read through the one helper
+#: (``toolchain.jit_toolchain_available``).
 JIT_TOOLCHAIN = Precondition(
     "ninja and nvcc for the JIT-built CUDA libraries (torch.utils.cpp_extension)",
     _jit_toolchain,
-    needed_by=_A2A_PATHS + ("vocab_parallel_head", "global_decode_dielocal", "swa_persist"),
+    needed_by=_A2A_PATHS + ("vocab_parallel_head", "global_decode_dielocal", "swa_persist", "context_fuse_fmha"),
 )
 
 #: MNNVL fabric memory on the eight-rank group: the v2 protocol's symmetric sync region, the stack

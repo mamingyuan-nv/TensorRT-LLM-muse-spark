@@ -324,6 +324,85 @@ def install_context_gen_fmha(
     return indices
 
 
+def install_context_fuse_fmha(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``context_fuse_fmha``: each global layer's context route (``context_gen_fmha``, installed first:
+    ``depends_on``) is re-classed so that the owned FUSE kernel is its first choice where FUSE's cost
+    model predicts a gain (``kernels/context_fuse_fmha``).
+
+    Builds and loads the kernel's JIT library (the served MMA K, ``route.SERVED_MMA_K``), checks that
+    the loaded kernel is the measured build (161 registers, no local memory, the served dynamic shared
+    memory), and runs the fold and the kernel once on a tiny synthetic layer (``kernel.warm_up``) before
+    any layer changes; the refusal is agreed over the TP group. Returns the library's description.
+
+    Raises:
+        ValueError: if a global layer has no context route of ``context_gen_fmha`` or another head
+            geometry, or the library fails to build, load, match the measured kernel or run (agreed
+            over the TP group).
+    """
+    import torch
+
+    from .kernels.context_fuse_fmha import kernel as _kernel
+    from .kernels.context_fuse_fmha import route as _route
+    from .kernels.context_gen_fmha import route as _gen_route
+    from .ops.attention._fuse_fmha import library as _library
+    from .ops.attention.context_fuse_fmha import context_fuse_fmha
+    from .ops.attention.fold_q8 import fold_q8
+
+    attentions = [a for a in _attentions(model) if not a.is_sliding]
+
+    def install():
+        missing = [
+            a.layer_idx
+            for a in attentions
+            if type(getattr(a, "_d8_ctx_fmha", None)) is not _gen_route.LayerContextFmha
+        ]
+        if not attentions or missing:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 context_fuse_fmha: global layers without the context route: {missing}"
+            )
+        refusals = [f"layer {a.layer_idx}: {why}" for a in attentions if (why := _route.fuse_refusal(a))]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha cannot serve " + "; ".join(refusals))
+        try:
+            lib = _library.library(_route.SERVED_MMA_K)
+        except Exception as error:  # a build or load failure on this rank, agreed below
+            raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha: the library did not load: {error!r}")
+        wrong = _library.check_kernel(lib)
+        if wrong is not None:
+            raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha: {wrong}")
+        try:
+            _kernel.warm_up(context_fuse_fmha, fold_q8, lib.mma_k)
+        except Exception as error:  # a launch failure on this rank, agreed below
+            raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha: the warm-up call failed: {error!r}")
+        sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        fuse = _kernel.FuseKernel(context_fuse_fmha, fold_q8, lib.mma_k, sms)
+        first = min(a.layer_idx for a in attentions)
+        for attention in attentions:
+            _route.LayerContextFmhaFuse.adopt(attention._d8_ctx_fmha, fuse, reporter=attention.layer_idx == first)
+        regs, local, static, dyn, *_ = lib.kernel_info()
+        return (
+            f"library {lib.path.rsplit('/', 1)[-1]} (sources {lib.digest}), MMA K {lib.mma_k}, {regs} registers, "
+            f"{local} B local, {static} B static + {dyn} B dynamic shared memory, {sms} SMs"
+        )
+
+    described = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 context_fuse_fmha installed: on the pure context steps of the {len(attentions)} "
+        f"global layers {[a.layer_idx for a in attentions]} the owned FUSE kernel runs where its cost model "
+        f"predicts a gain of at least {_fuse_route_module().MIN_GAIN} over the context route's other choices, "
+        f"the context route's own choice otherwise; {described}"
+    )
+    return described
+
+
+def _fuse_route_module():
+    from .kernels.context_fuse_fmha import route
+
+    return route
+
+
 def install_swa_persist(
     model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
 ) -> Any:
@@ -754,6 +833,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("swa_persist", install_swa_persist),
     ("global_decode_dielocal", install_global_decode_dielocal),
     ("context_gen_fmha", install_context_gen_fmha),
+    ("context_fuse_fmha", install_context_fuse_fmha),
     ("flat_moe", install_flat_moe),
     ("router_bf16x3", install_router_bf16x3),
     ("fast_route", install_fast_route),

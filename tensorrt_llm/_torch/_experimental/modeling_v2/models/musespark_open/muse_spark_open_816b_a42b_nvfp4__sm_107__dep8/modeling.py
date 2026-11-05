@@ -108,7 +108,11 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``context_gen_fmha`` (``attention``, ``kernels/context_gen_fmha``), the 16 global layers'
   pure context steps on a long cached prefix on the trtllm-gen generation kernel, where a
   cost model predicts a gain over the context kernel (not bitwise: another tiling of the
-  softmax; accuracy-gated).
+  softmax; accuracy-gated);
+* ``context_fuse_fmha`` (``kernels/context_fuse_fmha``), on the same calls the owned FUSE
+  kernel first, where its cost model predicts a gain over the context route's other choices
+  (not bitwise: the queries are rounded after the softmax scale, an RZ f16 exponent step;
+  accuracy-gated).
 * ``kv_slot_colocate`` (``runtime``, ``kernels/kv_slot_colocate``, executor hook), the KV cache
   manager V2 built with the co-located K/V slot order of the declared engine edits E1/E2 (V = K +
   128 KiB, so a head pair's K and V live on one die); the attention ops address each global
@@ -388,6 +392,7 @@ DEP8_PATHS: frozenset = frozenset(
         "context_gen_fmha",
         "kv_slot_colocate",
         "global_decode_dielocal",
+        "context_fuse_fmha",
     }
 )
 

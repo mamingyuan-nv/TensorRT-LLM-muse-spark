@@ -89,8 +89,8 @@ def test_every_fast_path_has_exactly_one_installer_under_its_hook():
 
 def test_the_served_composition_is_exactly_this_stages_paths():
     """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}, S1 added the
-    three attention paths, S4 context_gen_fmha, S7c a2a_stack); a later stage that adds a fast path
-    changes this set in the same commit."""
+    three attention paths, S4 context_gen_fmha, S7c a2a_stack, S6d context_fuse_fmha); a later
+    stage that adds a fast path changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
         {
             "adp_context_admission",
@@ -115,6 +115,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "context_gen_fmha",
             "kv_slot_colocate",
             "global_decode_dielocal",
+            "context_fuse_fmha",
         }
     )
 
@@ -385,6 +386,19 @@ def test_the_context_route_precondition_is_needed_by_context_gen_fmha_only():
     assert dispatch._BY_NAME["context_gen_fmha"].depends_on == ()
 
 
+def test_context_fuse_fmha_builds_on_the_context_route():
+    """FUSE is a kernel choice of context_gen_fmha's route: installed after it (depends_on, and its
+    installer after context_gen_fmha's), on the same preconditions plus the one JIT toolchain."""
+    path = dispatch._BY_NAME["context_fuse_fmha"]
+    assert path.hook == "construct" and path.depends_on == ("context_gen_fmha",)
+    assert "context_fuse_fmha" in dispatch.JIT_TOOLCHAIN.needed_by
+    assert "context_fuse_fmha" in dispatch.FP8_KV_CACHE.needed_by
+    assert "context_fuse_fmha" in dispatch.TRTLLM_ATTENTION_BACKEND.needed_by
+    assert dispatch.TRTLLM_GEN_CONTEXT_ROUTE.needed(dispatch.plan_of("context_fuse_fmha").paths)
+    order = [name for name, _ in layers.CONSTRUCT_INSTALLERS]
+    assert order.index("context_fuse_fmha") == order.index("context_gen_fmha") + 1
+
+
 @pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
 def test_the_low_latency_qkv_layout_raises_under_every_mode(eight_ranks, mode):
     text_model = _text_model()
@@ -514,7 +528,8 @@ def test_agreed_refusal_and_install(monkeypatch):
 )
 def test_a_missing_toolchain_or_fabric_raises_under_every_mode(eight_ranks, monkeypatch, mode, helper, missing):
     """One helper per fact (``toolchain``), read by one precondition each for every path that builds a
-    JIT library or uses the fabric (the A2A paths, the vocab-parallel head, the die-local attention)."""
+    JIT library or uses the fabric (the A2A paths, the vocab-parallel head, the die-local attention, the
+    sliding-window kernel, the owned context FMHA)."""
     monkeypatch.setattr(toolchain, helper, lambda: False)
     with pytest.raises(ValueError, match=missing):
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
@@ -528,7 +543,8 @@ def test_one_toolchain_and_one_fabric_precondition_serve_every_path_that_needs_t
     names = [name for name in vars(dispatch) if name.endswith("JIT_TOOLCHAIN")]
     assert names == ["JIT_TOOLCHAIN"]
     assert set(dispatch.JIT_TOOLCHAIN.needed_by) == {
-        "a2a_decode", "a2a_context_combine", "a2a_stack", "vocab_parallel_head", "global_decode_dielocal"
+        "a2a_decode", "a2a_context_combine", "a2a_stack", "vocab_parallel_head", "global_decode_dielocal",
+        "swa_persist", "context_fuse_fmha",
     }
     assert set(dispatch.MNNVL_FABRIC.needed_by) == {"a2a_decode", "a2a_context_combine", "a2a_stack",
                                                     "vocab_parallel_head"}
