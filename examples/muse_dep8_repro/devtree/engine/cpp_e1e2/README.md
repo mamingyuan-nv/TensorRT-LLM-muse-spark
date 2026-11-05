@@ -81,10 +81,14 @@ rebuild of the same file: S4 + S6a together need one library carrying both patch
    line of 2); the arm's env does not set `TRTLLM_KVCM2_KV_GROUP` (the manager sets it per construction),
    `TRTLLM_KV_GUARD_PAGE` or `TRTLLM_KV_FRESH_PAGE_FILL`, and the recipe does not set
    `kv_cache_config.enable_kv_pool_rebalance`.
-4. **The die-local path** (`global_decode_dielocal`): the install line, one `die tables valid on this rank` line per
-   rank for the serving pool (SM split, learner and probe agreement, K/V same-die fraction, self-test ratio <= 0.95),
-   `global_decode_dielocal in use`, no `declined on this rank` line; nsys kernels `k_attnD` and `k_merge11` from the
-   target's library (`musespark_open_dep8_dielocal_*`) on the decode steps of 16..32 requests.
+4. **The die-local path** (`global_decode_dielocal`): the install line, exactly one `die tables valid on this rank`
+   line per rank for the serving pool (the pool of the last manager built; SM split, learner and probe agreement, K/V
+   same-die fraction, self-test ratio <= 0.95), `global_decode_dielocal in use`, no `declined on this rank` line; nsys
+   kernels `k_attnD` and `k_merge11` from the target's library (`musespark_open_dep8_dielocal_*`) on the decode steps of
+   16..32 requests. Allowed: at most one INFO line `global_decode_dielocal not engaged on the profiling pool on this
+   rank: pool P, X.XX GiB (the KV estimation's manager, is_estimating_kv_cache) ...` per KV estimation manager and rank
+   (that manager is identified by its own flag and never learned; its forwards run split-KV). Any other refusal,
+   including a serving pool below 16 GiB, is the WARNING `declined on this rank` and fails this item.
 
 ## Files
 

@@ -1203,9 +1203,15 @@ ported to cuobjdump text: `V/jobs/s6a/sass_cfg_cuobjdump.py`) is produced by the
 * Composition line (6 paths, above); install lines: `preattn_prep`, `attention_norm_gate`, `global_decode_splitkv
   installed`, `global_decode_dielocal installed: the pure decode steps of the 16 global layers [1, 5, ..., 61] at batch
   16..32 run ... library musespark_open_dep8_dielocal_sm107a_<digest>.so (sources <digest>), k_attnD 96 registers, 0 B
-  local, <static> B static + 229376 B dynamic shared memory`; the kv_slot_colocate lines above; per rank `die tables valid on
-  this rank` for the serving pool and `global_decode_dielocal in use: layer L, batch B, pool P, K page k, V = K + 131072 B,
-  capacity 4608 blocks`; no `global_decode_dielocal declined on this rank`.
+  local, <static> B static + 229376 B dynamic shared memory`; the kv_slot_colocate lines above; per rank exactly one
+  `die tables valid on this rank` line for the serving pool (the pool of the last manager built) and `global_decode_dielocal
+  in use: layer L, batch B, pool P, K page k, V = K + 131072 B, capacity 4608 blocks`; no `global_decode_dielocal declined
+  on this rank` line. Allowed (INFO, at most one per KV estimation manager per rank): `global_decode_dielocal not engaged on
+  the profiling pool on this rank: pool P, X.XX GiB (the KV estimation's manager, is_estimating_kv_cache) ...` -- the
+  estimation's manager is identified by its own `is_estimating_kv_cache` flag (the generic branch of `_util.py`
+  `_create_kv_cache_manager` passes `is_estimating_kv_cache=estimating_kv_cache`; `KVCacheManagerV2.__init__` stores it),
+  never learned, and its forwards run split-KV. Review finding 1: before the fix that pool logged the
+  forbidden WARNING (size refusal), so a valid boot would have failed this rule. *(Rule changed after review finding 1.)*
 * Kernel evidence (nsys): `dep8_dielocal::k_attnD<0, 1, 1, 1, 1, 4, 3, 1, 0, 1, 1>` and `dep8_dielocal::k_merge11<5>` 16 x per
   pure decode step of 16..32 requests on every rank, `_decode_append_q8_kernel` beside them, and no
   `GroupedQueryAttentionDecodePaged` on those steps (it stays on steps of 1..15 requests).

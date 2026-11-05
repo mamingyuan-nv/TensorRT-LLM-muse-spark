@@ -8,6 +8,12 @@
 * Every call the die-local path does not take runs the split-KV path it holds: a manager without the
   co-located order, a batch outside ``ENGAGED_BATCHES``, a step that is not pure decode, and a 0-row
   step (no request) all reach the fallback with no die-local launch.
+* The boot verdict line, on real co-located KV cache managers (``kv_slot_colocate``'s class): the KV
+  estimation's manager (``is_estimating_kv_cache``, 148,480 tokens as in the v2s1 boots) logs one INFO
+  line ``not engaged on the profiling pool on this rank`` and allocates the workspace; a serving pool
+  below 16 GiB logs the WARNING ``declined on this rank``; a 17 GiB co-located serving pool logs ``die
+  tables valid on this rank`` (needs the rebuilt E1/E2 libraries; skipped otherwise). One line per
+  manager and pool (the verdict is cached).
 Its decode steps on a real co-located KV cache manager are the lab job's (against the split-KV path and
 the attention study's kernel, one process); its kernels are the op test's.
 """
@@ -31,6 +37,9 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_decode_splitkv import (  # noqa: E501
     decode as splitkv,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+    kv_slot_colocate,
 )
 
 assert torch.cuda.is_available(), "the dep8 die-local decode path needs a CUDA device"
@@ -147,3 +156,105 @@ def test_every_declined_call_runs_the_split_kv_path(batch, contexts, colocated):
     out = path.forward(nope, q, _metadata(batch, contexts, manager), None)
     assert out == "fallback" and fallback.calls == 1
     assert append.calls == 0 and attn.calls == 0 and path.calls == 0
+
+
+# --------------------------------------------------------------------------
+# The boot verdict line of each manager (real co-located managers)
+# --------------------------------------------------------------------------
+
+NUM_LAYERS = 62
+GLOBAL_LAYERS = [i for i in range(NUM_LAYERS) if i % 4 == 1]
+#: (max_tokens, is_estimating_kv_cache): the v2s1 boots' KV estimation built its manager from max_tokens 148,480
+#: at 32 KiB per token (16 global layers), a 4.53 GiB pool [derived]; a 2 GiB serving pool; a 17 GiB serving pool.
+VERDICT_CASES = {
+    "estimation-148480-tokens": (148480, True),
+    "serving-65536-tokens": (65536, False),
+    "serving-557056-tokens-17GiB": (557056, False),
+}
+
+
+def _colocated_manager(max_tokens: int, estimating: bool):
+    import tensorrt_llm
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._utils import torch_dtype_to_binding
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    cls = kv_slot_colocate.KvSlotColocate()(KVCacheManagerV2, SimpleNamespace(enable_kv_pool_rebalance=False))
+    cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType
+    return cls(
+        KvCacheConfig(max_tokens=max_tokens, enable_block_reuse=False),
+        cache_type.SELF,
+        num_layers=len(GLOBAL_LAYERS),
+        num_kv_heads=16,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=147456,
+        max_batch_size=32,
+        mapping=Mapping(world_size=1, tp_size=1, rank=0),
+        dtype=torch_dtype_to_binding(torch.float8_e4m3fn),
+        layer_mask=[i in GLOBAL_LAYERS for i in range(NUM_LAYERS)],
+        is_estimating_kv_cache=estimating,
+    )
+
+
+class _Log:
+    """The decode module's logger, recorded."""
+
+    def __init__(self):
+        self.lines = []
+
+    def info(self, msg, *args, **kwargs):
+        self.lines.append(("INFO", msg))
+
+    def warning(self, msg, *args, **kwargs):
+        self.lines.append(("WARNING", msg))
+
+    info_once = info
+    warning_once = warning
+
+
+@pytest.mark.parametrize("case", list(VERDICT_CASES), ids=list(VERDICT_CASES))
+def test_the_verdict_line_of_each_manager(case, monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention._dielocal import (  # noqa: E501
+        library as libmod,
+    )
+
+    max_tokens, estimating = VERDICT_CASES[case]
+    valid_case = case.endswith("17GiB")
+    if valid_case and not kv_slot_colocate.engine_reads_k_page_offset():
+        pytest.skip("the valid case needs a co-located pool: mount the rebuilt E1/E2 libraries")
+    log = _Log()
+    monkeypatch.setattr(dielocal, "logger", log)
+    manager = _colocated_manager(max_tokens, estimating)
+    pool = 0
+    try:
+        assert bool(manager.is_estimating_kv_cache) is estimating
+        path = dielocal.LayerDecodeDielocal(None, SimpleNamespace(sm_scale=64**-0.5), None, None, libmod.library())
+        verdict, flat = path._verdict(manager, pool, False, list(range(len(GLOBAL_LAYERS))))
+        again, _ = path._verdict(manager, pool, False, list(range(len(GLOBAL_LAYERS))))
+        print(f"{case}: pool {flat.numel() / 2**30:.3f} GiB, co-located {manager.kv_colocated_pools()}; lines {log.lines}")
+        assert again is verdict and len(log.lines) == 1, log.lines  # one line per manager and pool (cached)
+        level, line = log.lines[0]
+        if estimating:
+            assert level == "INFO", line
+            assert "global_decode_dielocal not engaged on the profiling pool on this rank: pool 0, " in line
+            assert "declined on this rank" not in line and "die tables valid" not in line
+            assert not verdict.valid and verdict.tables is None and verdict.reason == dielocal.PROFILING_POOL
+            assert flat.numel() < 16 << 30
+            # the estimation's dummy forward sees the workspace the serving decode steps use
+            assert torch.cuda.current_device() in dielocal._WORKSPACES
+        elif not valid_case:
+            assert level == "WARNING", line
+            assert "global_decode_dielocal declined on this rank for pool 0: the pool (" in line
+            assert "is below the self-test's 16 GiB" in line and not verdict.valid
+        else:
+            assert manager.kv_colocated_pools() == {0: 4}
+            assert flat.numel() >= 16 << 30
+            assert level == "INFO", line
+            assert "global_decode_dielocal die tables valid on this rank: " in line and verdict.valid
+            assert "declined on this rank" not in line
+    finally:
+        with dielocal._LOCK:
+            dielocal._POOLS.pop((id(manager), pool), None)
+        manager.shutdown()

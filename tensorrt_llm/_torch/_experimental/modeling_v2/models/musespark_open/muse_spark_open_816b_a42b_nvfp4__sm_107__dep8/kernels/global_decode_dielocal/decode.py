@@ -15,7 +15,11 @@ CUDA graph), and engages when, on top of the split-KV path's own conditions:
 * the request capacity ``ceil(max_seq_len / 32)`` fits the merge (<= 4,608 blocks) and the block
   table, and the FP8 KV scale is 1.0 (the kernel applies no K/V scale);
 * the pool's die tables are valid on this rank (``die_tables.learn_and_validate``, once per manager
-  and pool, eagerly; a pool first met inside a CUDA-graph capture is declined for that call).
+  and pool, eagerly; a pool first met inside a CUDA-graph capture is declined for that call). The KV
+  estimation's manager (``is_estimating_kv_cache``: the profiling pool, sized from the estimation's
+  ``max_tokens`` and freed after its forwards) is never learned: one INFO line ``not engaged on the
+  profiling pool on this rank``, and its forwards run the split-KV path. Any other refusal is the
+  WARNING ``declined on this rank``.
 
 Then ``decode_append_q8`` appends the step's K/V into the cache (the bytes the split-KV path and the
 C++ op write) and copies the queries into a contiguous BF16 buffer (its query output in BF16, no KV
@@ -53,6 +57,9 @@ from ...ops.attention.global_decode_dielocal import (
 #: over 424 pipes (212 SMs x 2), so the grid's tail is at most one unit in 5.4 per pipe from 16
 #: requests on [est]. Measured only at 32 requests so far; the lab's batch sweep can narrow it.
 ENGAGED_BATCHES = frozenset(range(16, MAX_BATCH + 1))
+
+#: The verdict's reason for the KV estimation's manager (not a decline: the line is INFO).
+PROFILING_POOL = "the KV estimation's manager (the profiling pool): not learned"
 
 _LOCK = threading.Lock()
 #: Per device: the one workspace every layer's launch uses.
@@ -127,16 +134,28 @@ class LayerDecodeDielocal:
                 return verdict, flat
         if capturing:
             return None
-        from .die_tables import learn_and_validate
+        from .die_tables import Verdict, learn_and_validate
 
         flat = _pool_flat(manager, pool)
-        index_scale = int(manager.index_scales[pool])
+        # Allocated before any verdict, the profiling pool's included: the KV estimation's dummy forward
+        # then accounts for the workspace the serving manager's decode steps use.
         workspace = workspace_for(torch.device("cuda", torch.cuda.current_device()))
+        if getattr(manager, "is_estimating_kv_cache", False):
+            verdict = Verdict(None, False, PROFILING_POOL, {})
+            size = flat.numel() if flat is not None else 0
+            logger.info(
+                f"{TAG} dep8 global_decode_dielocal not engaged on the profiling pool on this rank: pool {pool}, "
+                f"{size / 2**30:.2f} GiB (the KV estimation's manager, is_estimating_kv_cache): no die tables "
+                "learned; its forwards run global_decode_splitkv, the serving manager's pool is checked at its "
+                "first decode step"
+            )
+            with _LOCK:
+                _POOLS[key] = (weakref.ref(manager), base, verdict, flat)
+            return verdict, flat
         if flat is None:
-            from .die_tables import Verdict
-
             verdict = Verdict(None, False, "the pool has no layer view from its base", {})
         else:
+            index_scale = int(manager.index_scales[pool])
             verdict = learn_and_validate(self.library, flat, index_scale * PAGE_BYTES,
                                          [manager.kv_layer_k_page_offset(local) for local in local_layers],
                                          self.sm_scale, workspace)

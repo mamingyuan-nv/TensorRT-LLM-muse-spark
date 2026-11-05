@@ -66,8 +66,9 @@ PROBE_PAIRS = 4096
 SELFTEST_CALLS = 10
 SELFTEST_BATCH = 32
 SELFTEST_BLOCKS = 4426
-#: The self-test's timing means nothing on a pool L2 can hold a good part of: smaller pools (an
-#: estimation manager's) are declined, and the serving manager's pool is learned when it is built.
+#: The self-test's timing means nothing on a pool L2 can hold a good part of: smaller pools are declined.
+#: The KV estimation's manager never gets here (``decode.LayerDecodeDielocal._verdict`` identifies it by
+#: its ``is_estimating_kv_cache`` flag and logs it at INFO); a serving pool below this is a real decline.
 MIN_POOL_BYTES = 16 << 30
 #: SM id of the probes' timing source; its die is the tables' reference.
 PROBE_SM = 0
