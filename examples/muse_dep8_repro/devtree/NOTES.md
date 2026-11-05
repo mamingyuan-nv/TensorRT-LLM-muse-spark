@@ -2182,3 +2182,42 @@ Cite them as "S2a dev. n" and "S3 dev. n". S23 continues at 40.
 - The router_pool_overlap side-stream count `<N>` is still unobserved (estimate 1).
 - The two queued tasks' VERDICTs: pending at tagging. Their results go into a NOTES-only commit after the tag, and the
   tag is not moved.
+
+## S23 gates: tag `v2s23`, arms, pre-registered served gates queued (2026-11-04, NOTES only)
+
+Written by the S23 gates pass. Nothing in the package, tests or `INTENDED_*` changed; this is a NOTES-only commit after the tag.
+
+- **Tag `v2s23`** (new, lightweight) = `f277be5`, the commit of `v2s23-cand` (ref written 19:29:26 PST). `tools/tree_check.sh
+  v2s23` passes: 61 package files, all committed and intended, 2 of 2 engine files. Its export (329 files) is byte-identical to
+  `V/out/s23/snap_c4ddf67`. `submit_arm.sh` exports this tag for the `v2s23` arms. No other tag was created or moved.
+- **Lab merge task** `5_20261104-184802_s23_lab` (holder 964438, hecate0066 class A-TS6): **VERDICT PASS** (19:00).
+  - L1: the three shards ran to their end.
+  - L2: 20 tree failures, all 20 in the 960498 baseline; 0 new.
+  - L3: contract files and executor tests 0 failed (executor 261/261).
+  - L4: smoke_s23 24/24.
+  - L5: rv_gemm R1 1,280 cases, 0 mismatched; R2 320 replays, 0 mismatched; R3-R6 pass.
+  - Summary: `V/out/s23/lab/964438_5_20261104-184802_s23_lab/summary.txt`.
+- **EP8 pair task** `5_20261104-184803_s23_pair`: not run yet (pair holders pending).
+- **Arms** (Mac `gen_dep8.py`, md5 `3d1c8314`; 14 new configs, md5-equal on the Mac and in `R/configs`; the 79 older configs
+  re-render byte-identical):
+  - `dep8v2s23_{probe, acc, canary_iso, gen, gen_rep, gen_g, ctx, ctx_rep}`: variant `v2s23` = v2s2a's env (the S1 env
+    without `MUSESPARK_OPEN_BF16X3_ROUTER`; `TRTLLM_LOW_M_GEMM_BACKEND=auto` kept, dev. 42); each config equals its
+    `dep8v2s2a_*` counterpart up to the arm name and the gate-tools mount (`gates_s23/tools`).
+  - `dep8v1s23_{acc, canary_iso, gen, gen_rep, ctx, ctx_rep}`: variant `v1s23` = the union of v1s2a and v1s3 (v1s3's overlay
+    list with dep8_lm_head's modeling file, v1s2a's placements mount, the S2a flags and LOWM_GEMM, FUSED_SOFTCAP,
+    LM_HEAD_VOCAB_TP).
+  - Seed `cache/_tuned/dep8_v2s23_seed.json` (`790d6d68...`) in all 14.
+- **Gates**: `V/gates_s23/` (`CRITERIA.md` read-only since 19:43:11, before the first block was queued; `README.md`;
+  `tools/`). S2a and S3 are gated once, merged (a DESIGN 7 deviation, for GPU time; disclosed there). Three pool blocks on
+  pool `pair`:
+  - `1_20261104-194337_blk_boot_acc` (PRIO 1, need 140): probe, the GSM8K pair, the isolated-cache-chain canary pair
+    (decision e, post hoc);
+  - `5_20261104-194406_blk_gen` (need 160): decode A B C C B A, with C = `dep8v2s1_gen` / `_rep`;
+  - `5_20261104-194423_blk_ctx` (need 130): prefill v2 v1 v1 v2 under rule (a) (post hoc), and `dep8v2s23_gen_g`.
+- **Predictions** (CRITERIA, [est]):
+  - decode: v2s23 - v1s23 about -0.96 ms (the S1 prep gain); S23 - S1 about -1.6 ms (S2a about -1.3, S3 about -0.35);
+  - prefill: v2s23 - v1s23 about -37.5 ms;
+  - GSM8K: >= 93.0 and McNemar n.s.;
+  - canary: 60/60, with v2 = v1 byte for byte.
+- **Acceptance of S23** (and with it of S2a and S3) needs gates 1, 2, 2b, 3, 4 and 5, every v2 number VALID, and both
+  merge-parity tasks PASS.
