@@ -85,15 +85,27 @@ def workspace_for(device: torch.device) -> Workspace:
         return ws
 
 
+#: Seconds between two periodic engagement lines (written from an eager forward's plan, never in a capture).
+ENGAGEMENT_EVERY_S = 60.0
+
+
 class Engagement:
     """Host counts of this rank's fused calls (eager launches, CUDA-graph captures by batch size) and of
-    its S1-path calls by reason; the device counter holds every launch, replays included."""
+    its S1-path calls by reason; the device counter holds every launch, replays included.
+
+    ``maybe_log`` runs from every eager ``plan``: at most every ``ENGAGEMENT_EVERY_S`` seconds it logs one
+    INFO line ``swa_persist engagement on this rank`` with the device count its previous call copied
+    (an asynchronous copy into pinned memory, read once its event has completed: no synchronization),
+    then starts the next copy. A graph replay runs no host code, so the line lags the device by at most
+    one period of eager forwards; ``line`` (and the line at interpreter exit) reads the device directly."""
 
     def __init__(self) -> None:
         self.eager = 0
         self.captures: Dict[int, int] = {}
         self.s1: Dict[str, int] = {}
         self._exit_hook = False
+        self._last = 0.0
+        self._pending = None  # (pinned copy, event) of every workspace's counter
 
     def engaged(self, batch: int, capturing: bool) -> None:
         if capturing:
@@ -112,6 +124,43 @@ class Engagement:
     def s1_path(self, reason: str) -> None:
         self.s1[reason] = self.s1.get(reason, 0) + 1
 
+    def maybe_log(self) -> None:
+        """The periodic engagement line (eager forwards only; never inside a CUDA-graph capture)."""
+        import time
+
+        now = time.monotonic()
+        if now - self._last < ENGAGEMENT_EVERY_S or not _WORKSPACES or torch.cuda.is_current_stream_capturing():
+            return
+        self._last = now
+        try:
+            pending = self._pending
+            if pending is not None and pending[1].query():
+                copied = {index: int(t.item()) for index, t in pending[0].items()}
+                logger.info(self._describe(f"device_launches_at_previous_line={copied}"))
+                pending = None
+            if pending is None:
+                copies = {}
+                for index, ws in _WORKSPACES.items():
+                    host = torch.empty(1, dtype=torch.int64, pin_memory=True)
+                    host.copy_(ws.launches, non_blocking=True)
+                    copies[index] = host
+                event = torch.cuda.Event()
+                event.record()
+                self._pending = (copies, event)
+        except Exception as error:  # noqa: BLE001 - a log line must never break a forward
+            logger.warning_once(
+                f"{TAG} dep8 swa_persist: engagement line not written: {error!r}",
+                key="musespark_open.dep8.swa_persist.engagement_log",
+            )
+
+    def _describe(self, launches: str) -> str:
+        captures = ",".join(f"{b}:{n}" for b, n in sorted(self.captures.items())) or "none"
+        s1 = ",".join(f"{k}:{n}" for k, n in sorted(self.s1.items())) or "none"
+        return (
+            f"{TAG} dep8 swa_persist engagement on this rank: {launches} eager_launches={self.eager} "
+            f"captured_layer_batches={captures} s1_path_calls={s1}"
+        )
+
     def attach_exit_line(self) -> None:
         if not self._exit_hook:
             atexit.register(self._at_exit)
@@ -120,12 +169,7 @@ class Engagement:
     def line(self) -> str:
         """The engagement line: the device launch count of every workspace (one device read each)."""
         launches = {index: int(ws.launches.item()) for index, ws in sorted(_WORKSPACES.items())}
-        captures = ",".join(f"{b}:{n}" for b, n in sorted(self.captures.items())) or "none"
-        s1 = ",".join(f"{k}:{n}" for k, n in sorted(self.s1.items())) or "none"
-        return (
-            f"{TAG} dep8 swa_persist engagement on this rank: device_launches={launches} eager_launches={self.eager} "
-            f"captured_layer_batches={captures} s1_path_calls={s1}"
-        )
+        return self._describe(f"device_launches={launches}")
 
     def _at_exit(self) -> None:
         try:
@@ -287,6 +331,7 @@ class LayerSwaf:
         if torch.compiler.is_compiling() or not isinstance(md, TrtllmAttentionMetadata):
             ENGAGEMENT.s1_path("not_trtllm_eager_metadata")
             return None
+        ENGAGEMENT.maybe_log()
         batch = md.num_seqs
         if md.num_contexts != 0 or batch <= 0:
             ENGAGEMENT.s1_path("context_rows")
