@@ -19,7 +19,14 @@ passes anything. Each method decides from what it is handed:
   attention metadata -- it runs eagerly between the segments of a breakable prefill graph,
   so a decode-only rank whose rows ride a prefill bucket is served as in its decode graph
   -- and runs the K/V append and the split-KV CuTe decode kernel on a pure decode step
-  (``kernels/global_decode_splitkv``).
+  (``kernels/global_decode_splitkv``);
+* ``forward`` (``swa_persist``, the 46 sliding-window layers only) from the live attention
+  metadata of the call, outside a breakable prefill CUDA graph only (inside one the layer
+  always runs the three methods above, bucket-pure): on a pure decode step it plans one
+  ``k_swaf`` launch (``kernels/swa_persist``), and for that call ``preprocess_qkv`` hands
+  the raw projection through, ``_attn_impl`` runs the kernel (prep, K/V append, window
+  attention, norm-gate) and no output gate runs after it. The plan is host state of the
+  one call, set and cleared inside ``forward``.
 
 A call a fast path does not take runs the built-in method and is logged once.
 """
@@ -184,6 +191,8 @@ class Dep8Attention(MuseSparkOpenAttention):
         return "; ".join(reasons) if reasons else None
 
     def preprocess_qkv(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]):
+        if self._d8_swaf_call is not None:  # swa_persist: k_swaf preps the raw projection itself
+            return qkv, None, None, None
         op = self._d8_prep
         if op is None or not self._fits_prep(qkv, position_ids):
             return super().preprocess_qkv(qkv, position_ids)
@@ -317,6 +326,44 @@ class Dep8Attention(MuseSparkOpenAttention):
 
 
     # ------------------------------------------------------------------
+    # swa_persist
+    # ------------------------------------------------------------------
+
+    #: ``swa_persist``: the layer's fused decode path (``kernels.swa_persist.layer.LayerSwaf``); set
+    #: on the sliding-window layers only.
+    _d8_swaf: Any = None
+    #: The fused call ``forward`` planned for the call in progress (``LayerSwaf.plan``), else None.
+    _d8_swaf_call: Any = None
+
+    def forward(
+        self,
+        position_ids: Optional[torch.Tensor],
+        hidden_states: torch.Tensor,
+        attn_metadata: Any,
+        overlap_sp_output_projection: bool = False,
+        pad_sp_output_projection: bool = False,
+        **kwargs,
+    ) -> torch.Tensor:
+        swaf = self._d8_swaf
+        call = None
+        if swaf is not None and not overlap_sp_output_projection and not pad_sp_output_projection:
+            call = swaf.plan(self, position_ids, hidden_states, attn_metadata, kwargs)
+        if call is None:
+            return super().forward(
+                position_ids,
+                hidden_states,
+                attn_metadata,
+                overlap_sp_output_projection=overlap_sp_output_projection,
+                pad_sp_output_projection=pad_sp_output_projection,
+                **kwargs,
+            )
+        self._d8_swaf_call = call
+        try:
+            return super().forward(position_ids, hidden_states, attn_metadata, **kwargs)
+        finally:
+            self._d8_swaf_call = None
+
+    # ------------------------------------------------------------------
     # global_decode_splitkv
     # ------------------------------------------------------------------
 
@@ -342,6 +389,9 @@ class Dep8Attention(MuseSparkOpenAttention):
         relative_attention_max_distance=0,
         has_lora=False,
     ):
+        call = self._d8_swaf_call
+        if call is not None:  # swa_persist planned this call in forward (never under a breakable graph)
+            return self._d8_swaf.run(self, q, call), None
         decode = self._d8_decode
         if (
             decode is not None

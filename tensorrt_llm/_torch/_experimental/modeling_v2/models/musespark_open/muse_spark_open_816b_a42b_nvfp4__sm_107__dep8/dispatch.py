@@ -115,6 +115,18 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
     ),
     FastPath(
+        "swa_persist",
+        "the 46 sliding-window layers' pure decode steps (1..32 requests, outside breakable prefill graphs) "
+        "as one k_swaf launch per layer: q/k RMSNorm, query pre-scale, GPT-J RoPE and the e4m3 Q (the "
+        "catalog preattn_prep's statements), the K/V append, the window attention over the paged FP8 cache "
+        "(f16 probabilities, balanced (request, KV head, page) units, a deterministic two-CTA merge) and the "
+        "output norm-gate (norm_gate_retiled's statements); the S1 path (preattn_prep, the built-in attention "
+        "op, attention_norm_gate) on every other call; not bitwise the S1 FMHA (accuracy-gated; JIT library "
+        "ops/attention/_swa_persist; kernels/swa_persist)",
+        "construct",
+        depends_on=("preattn_prep", "attention_norm_gate"),
+    ),
+    FastPath(
         "flat_moe",
         "the MoE block of every NVFP4 layer as one explicit call sequence on the built-in module's "
         "parameters and communication object -- router, top-8, pool, pre-expert norm, dispatch, "
@@ -629,7 +641,7 @@ def _context_admission_hook(text_model, model_config) -> bool:
 KV_CACHE_MANAGER_V2 = Precondition(
     "KV cache manager V2 (the built-in model's requires_kv_cache_manager_v2)",
     _kv_cache_manager_v2,
-    needed_by=("adp_context_admission", "global_decode_splitkv"),
+    needed_by=("adp_context_admission", "global_decode_splitkv", "swa_persist"),
 )
 
 #: The engine's context-admission hook: RuntimeHooks.context_admission and the executor
@@ -678,13 +690,13 @@ def _fp8_kv_cache(text_model, model_config) -> bool:
 
 
 #: The attention fast paths (``attention.Dep8Attention``).
-_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate", "global_decode_splitkv")
+_ATTENTION_PATHS: Tuple[str, ...] = ("preattn_prep", "attention_norm_gate", "global_decode_splitkv", "swa_persist")
 
 #: The FP8 KV cache the decode kernel and the append are written for.
 FP8_KV_CACHE = Precondition(
     "the FP8 KV cache (kv_cache_quant_algo FP8)",
     _fp8_kv_cache,
-    needed_by=("global_decode_splitkv",),
+    needed_by=("global_decode_splitkv", "swa_persist"),
 )
 
 #: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
@@ -802,7 +814,7 @@ def _vocab_parallel_config(text_model, model_config) -> bool:
 JIT_TOOLCHAIN = Precondition(
     "ninja and nvcc for the JIT-built CUDA libraries (torch.utils.cpp_extension)",
     _jit_toolchain,
-    needed_by=("vocab_parallel_head",),
+    needed_by=("vocab_parallel_head", "swa_persist"),
 )
 
 #: MNNVL fabric memory on the eight-rank group: the head's gather and exchange buffers.
