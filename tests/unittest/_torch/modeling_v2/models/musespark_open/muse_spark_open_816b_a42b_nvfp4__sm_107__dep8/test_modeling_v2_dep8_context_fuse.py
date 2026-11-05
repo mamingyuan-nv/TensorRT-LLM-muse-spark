@@ -17,6 +17,8 @@ compares it with the built-in method on the same module, cache and inputs:
   the queries folded on the host (``e4m3(f32(Q) * c)``) with the engine's page table -- so the served
   path computes exactly the entry the op tests gate -- and its output is no farther from an fp64
   softmax of the true BF16 queries than 1.05 x the built-in's (the lab gates it strictly);
+* with a key dominating late in the visible range (the first new token), FUSE's error against an
+  fp64 softmax of its own e4m3 queries stays within 1.05 x the built-in's (the tile order);
 * a call FUSE declines is the context route's own choice (the generation kernel or the built-in),
   bitwise as without this path; a decode step is the built-in bitwise and never reaches the library;
 * T-BCG-1 (single GPU) for a FUSE call: the bucket-padded queries written by a captured segment, the
@@ -264,10 +266,12 @@ class Step:
             table[r, 1, : len(row)] = 2 * ids + 1
         return halves, table
 
-    def true_reference(self, q_scaling: float) -> torch.Tensor:
+    def true_reference(self, q_scaling: float, queries=None) -> torch.Tensor:
         """fp64 softmax attention of the BF16 queries (not rounded to e4m3) over the cache as it
         stands, at the backend's softmax scale ``1 / (sqrt(D) * q_scaling)``: the rounding points of
-        every kernel (where Q becomes e4m3, how P is rounded) are inside its error."""
+        every kernel (where Q becomes e4m3, how P is rounded) are inside its error. ``queries``
+        (``[tokens, >= 8,192]``, any dtype) replaces the BF16 queries, e.g. a kernel's own e4m3 ones."""
+        source = self.qkv if queries is None else queries
         halves, table = self.halves_and_table()
         scale = HEAD_DIM**-0.5 / q_scaling
         out = torch.empty(sum(self.news), HEADS * HEAD_DIM, dtype=torch.float64, device="cuda")
@@ -281,7 +285,7 @@ class Step:
             for start in range(0, n, 64):
                 stop = min(n, start + 64)
                 rows = stop - start
-                q = self.qkv[first + start : first + stop, : HEADS * HEAD_DIM].double()
+                q = source[first + start : first + stop, : HEADS * HEAD_DIM].double()
                 q = q.view(rows, KV_HEADS, HEADS // KV_HEADS, HEAD_DIM).permute(1, 0, 2, 3).reshape(KV_HEADS, -1, HEAD_DIM)
                 s = torch.bmm(q, k.transpose(1, 2)) * scale
                 limit = p + torch.arange(start, stop, device="cuda")
@@ -380,6 +384,71 @@ def test_a_fuse_call_is_the_op_on_the_engine_append(case, monkeypatch):
         assert e_ours <= 1.05 * e_theirs, (e_ours, e_theirs)
         again = dep8(attention, step.qkv, step.md)
         assert torch.equal(bits(again), bits(ours))
+    finally:
+        step.close()
+
+
+def plant_a_dominant_key_in_the_chunk(step: Step, mass: float, seed: int) -> None:
+    """Make the first new token of each request a key that takes about ``mass`` of every row's softmax (the S6d
+    review's construction): its K is ``8 u_h`` for KV head ``h`` (``u_h`` a seeded unit vector), every query of head
+    group ``h`` gets ``+ beta u_h``, so the key's logit margin is ``beta``, solved from
+    ``mass = e^beta / (e^beta + N e^(var / 2))`` over a request's ``N`` visible keys; ``var`` is the other logits'
+    variance at the softmax scale 1 / 8 (queries of variance 4 and the cache's unit-variance keys)."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    u = torch.randn(KV_HEADS, HEAD_DIM, device="cuda", generator=g)
+    u = u / u.norm(dim=1, keepdim=True)
+    width = HEADS * HEAD_DIM
+    first = 0
+    for n in step.news:
+        step.qkv[first, width : width + KV_HEADS * HEAD_DIM] = (8.0 * u).reshape(-1).to(torch.bfloat16)
+        first += n
+    visible = sum(p + n / 2.0 for n, p in zip(step.news, step.prefixes)) / len(step.news)
+    beta = 10.0
+    for _ in range(4):
+        var = 4.0 + beta * beta / HEAD_DIM
+        beta = math.log(mass / (1.0 - mass) * visible) + var / 2.0
+    bias = (beta * u).repeat_interleave(HEADS // KV_HEADS, dim=0).reshape(-1)
+    step.qkv[:, :width] = (step.qkv[:, :width].float() + bias[None, :]).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("case", ["1x800@20000", "2x1024@16384"])
+def test_a_dominant_key_in_the_chunk_keeps_fuse_within_the_builtin(case, monkeypatch):
+    """A key that dominates late in the visible range (the first new token, half of every row's softmax mass) must
+    not coarsen more of FUSE's P than of the built-in's: FUSE's error against an fp64 softmax of its own e4m3 queries
+    ``e4m3(Q c) / c`` is at most 1.05 x the built-in's against ``e4m3(Q)``. Under the former last-to-first tile order
+    the key set the running max before every older key was rounded (S6d review: 1.35 x on its set s4)."""
+    attention, num_layers = global_layer()
+    words = []
+    preprocess = fuse_kernel.engine_context_preprocess
+
+    def spy(lib, params):  # the preprocess's scale words: bmm1[1] = c, the fold's multiplier
+        prepared = preprocess(lib, params)
+        words.append(prepared.bmm1_scale.clone())
+        return prepared
+
+    monkeypatch.setattr(fuse_kernel, "engine_context_preprocess", spy)
+    ctx = attention._d8_ctx_fmha
+    step = Step(attention, num_layers, case, zlib.crc32(case.encode()) + 1)
+    try:
+        plant_a_dominant_key_in_the_chunk(step, 0.5, zlib.crc32(case.encode()) + 2)
+        news, kv = lengths(case)
+        assert fuse_route.prefers_fuse(news, kv, ctx.fuse.sms, ctx.fuse.mma_k)
+        fused = ctx.fused
+        theirs = builtin(attention, step.qkv, step.md).clone()
+        ours = dep8(attention, step.qkv, step.md).clone()
+        assert ctx.fused == fused + 1 and len(words) == 1
+        assert not torch.isnan(ours).any()
+        c = words[0][1].float()
+        q = step.qkv[:, : HEADS * HEAD_DIM].float()
+        own_fuse = (q * c).clamp(-448, 448).to(FP8).double() / c.double()
+        own_builtin = q.clamp(-448, 448).to(FP8).double()
+        scaling = attention.attn.q_scaling
+        e_ours = rel(ours, step.true_reference(scaling, own_fuse))
+        e_theirs = rel(theirs, step.true_reference(scaling, own_builtin))
+        e_true = rel(ours, step.true_reference(scaling)), rel(theirs, step.true_reference(scaling))
+        print(f"{case}: own-query rel-L2 FUSE {e_ours:.5f}, built-in {e_theirs:.5f} ({e_ours / e_theirs:.3f} x); "
+              f"BF16-query reference FUSE {e_true[0]:.5f}, built-in {e_true[1]:.5f}")
+        assert e_ours <= 1.05 * e_theirs, (e_ours, e_theirs)
     finally:
         step.close()
 

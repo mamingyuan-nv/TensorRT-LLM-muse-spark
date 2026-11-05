@@ -12,7 +12,14 @@
 //             e4m3(Q * c), and bmm1[1] == 1.0. A precision change against a kernel that scales S in f32: not bitwise.
 //   K64ID   : != 0 selects the sm_107a FP8 MMA with K = 64 per instruction (instruction-descriptor bit 29). Same products,
 //             another accumulation grouping inside the tensor core: not bitwise to K64ID = 0, error equal to it.
-//   REV=1   : KV tiles of a unit processed last-to-first (the diagonal tile first, the sink tile 0 last).
+//   KORD    : the order in which a unit's key tiles are processed (P = e4m3(2^(x - m + 8)) is rounded against the running
+//             max m of the tiles processed so far, so a key that dominates the row coarsens the P of every key processed
+//             after it, down to e4m3's subnormal range or zero, while the keys processed before it keep full precision):
+//             0 = first-to-last (tile 0, 1, ..., the diagonal tile: the production kernel's order);
+//             1 = last-to-first (the diagonal tile first, tile 0 last; the former REV=1);
+//             2 = "sink tile last": tiles 1, 2, ..., the diagonal tile, then tile 0. A dominant key late in the visible
+//                 range (the chunk, recent keys) is processed late, as in the production order, and an attention sink
+//                 in tile 0 (BOS) is processed last, as in order 1.
 //   F16C=1  : per-tile row-sum partials combined in f16, then f32.
 //   LAZYF=1 : rescale factor 2^((m_old - m_new) c) computed only when the warp's running max moved.
 // The others (DESC, PFAST, KVSPLIT, NSTGV, PEEL, TPGV, SUSP*) change scheduling only.
@@ -56,8 +63,12 @@
 #endif
 // ---- p2/fmha_rescue knobs (all 0 = the prefill3/owned_fmha r08 source; r08s = SUSP 1)
 #ifndef REV
-#define REV 0        // 1 = KV tiles of a unit processed last-to-first (diagonal tile first, the sink tile 0 last)
+#define REV 0        // legacy spelling of KORD 1 (KV tiles of a unit processed last-to-first); read only when KORD is unset
 #endif
+#ifndef KORD
+#define KORD (REV ? 1 : 0)   // key-tile order of a unit: 0 first-to-last, 1 last-to-first, 2 tiles 1 .. last, then tile 0
+#endif
+static_assert(KORD >= 0 && KORD <= 2, "KORD is 0, 1 or 2");
 #ifndef F16C
 #define F16C 0       // 1 = per-tile row-sum partials combined in f16 (hadd2 x3, the fmha_mma loop), then f32
 #endif
@@ -86,7 +97,7 @@
 #define TPGV 4       // producer block-table prefetch group (tiles)
 #endif
 #ifndef PEEL
-#define PEEL 0       // 1 (REV only) = masked KV steps of a unit run in their own loop; the hot loop has no causal branch
+#define PEEL 0       // 1 = masked KV steps of a unit run in their own loop; the hot loop has no causal branch
 #endif
 #ifndef LAZYF
 #define LAZYF 0      // 1 = rescale factor 2^((m_old - m_new) c) computed only when the warp's max moved
@@ -271,6 +282,7 @@ template <int KT, int NSTG, int ALIAS = 0> struct KC {
   static constexpr uint32_t SMEM = SOFF + NSTG * STG + 1024u;
   static_assert(2 * WGC <= 512, "TMEM");
   static_assert(K64ID == 0u || DESC, "K = 64 MMAs are issued on the descriptor-word path only");
+  static_assert(!ALIAS || KORD == 0, "the aliasing variants read key tiles first-to-last only");
 };
 
 struct UInfo { int req, kvh, t0, ntok, q_off, kv_len, prefix, ntile, m0; };
@@ -284,6 +296,13 @@ __device__ __forceinline__ UInfo uinfo(const OfParams& p, int u) {
   f.ntile = (f.prefix + last) / KT + 1;      // tiles covering keys [0, prefix + last]
   f.m0 = (f.prefix + f.t0 + 1) / KT;         // first tile in which some row of the unit has a masked key
   return f;
+}
+// key tile read by processing step j of a unit of ntile tiles (KORD); steps past the unit (the producer's block-table
+// prefetch) map to some tile of the unit, so their table reads stay inside the request's row
+__device__ __forceinline__ int key_tile(int j, int ntile) {
+  if (KORD == 1) return ntile - 1 - j;
+  if (KORD == 2) return j + 1 < ntile ? j + 1 : 0;
+  return j;
 }
 
 template <int KT, int NSTG, int ALIAS>
@@ -439,8 +458,8 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
         const int* bk = p.btab + (size_t)f.req * 2 * p.maxb;
         const int* bv = bk + p.maxb;
         const int emax = p.maxb - 1;
-        // block-table entry of page pg of processing step j (REV: step j reads key tile ntile - 1 - j)
-        auto ent = [&](int j, int pg) { const int jt = REV ? (f.ntile - 1 - j) : j; return min(max(jt * NPG + pg, 0), emax); };
+        // block-table entry of page pg of processing step j (step j reads key tile key_tile(j, ntile))
+        auto ent = [&](int j, int pg) { const int jt = key_tile(j, f.ntile); return min(max(jt * NPG + pg, 0), emax); };
         int kc[TPG][NPG], vc[TPG][NPG], kn[TPG][NPG], vn[TPG][NPG];
 #pragma unroll
         for (int jj = 0; jj < TPG; jj++)
@@ -461,7 +480,7 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
             if (gt >= NSTG) bar_wait_s(su32(&bSEM[st]), (((unsigned)gt / (unsigned)NSTG) - 1u) & 1u);
             tk(0);
             const uint32_t dst = sb + C::SOFF + (uint32_t)st * C::STG;
-            const int key0 = (REV ? (f.ntile - 1 - j) : j) * KT;
+            const int key0 = key_tile(j, f.ntile) * KT;
             const uint32_t kbar = su32(&bSF[st]), vbar = KVSPLIT ? su32(&bVF[st]) : kbar;
             if (PFAST && key0 + KT <= f.kv_len) {   // every page of the tile is wholly below kv_len
               if (KVSPLIT) { bar_expect_tx(kbar, C::VOFF); bar_expect_tx(vbar, C::VOFF); } else bar_expect_tx(kbar, C::STG);
@@ -543,7 +562,7 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
         bar_wait(su32(&bF[g]), (uint32_t)(gt & 1));
         fence_after();
         tk(0);
-        const int jt = REV ? (f.ntile - 1 - j) : j;   // key tile of this step
+        const int jt = key_tile(j, f.ntile);   // key tile of this step
         // one load instruction form for every tile (two different LDTM definitions of s[] merged by a branch made
         // ptxas copy the 128-register tuple every tile in build r01); causal tiles are fixed up in place.
         float mm;
@@ -722,13 +741,30 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
           continue;
         }
         }
-      } else if (PEEL && REV) {
-        const int nmask = f.ntile - f.m0;   // REV: steps j < ntile - m0 read key tiles >= m0 (the causal ones)
+      } else if (PEEL && KORD == 1) {
+        const int nmask = f.ntile - f.m0;   // KORD 1: steps j < ntile - m0 read key tiles >= m0 (the causal ones)
         int j = 0;
 #pragma unroll 1
         for (; j < nmask; j++) step(j, std::integral_constant<int, 1>{});
 #pragma unroll 1
         for (; j < f.ntile; j++) step(j, std::integral_constant<int, 0>{});
+      } else if (PEEL && KORD == 2) {
+        // KORD 2: steps j < m0 - 1 read tiles 1 .. m0 - 1 (no masked key); the remaining steps read tiles m0 .. ntile - 1,
+        // then tile 0, all in the fixed-up form. On tile 0 that form is exact whether it holds a masked key (m0 == 0) or
+        // not: with nothing past the row's limit it keeps every value and takes the same max as the loaded one.
+        const int nfree = max(min(f.m0 - 1, f.ntile - 1), 0);
+        int j = 0;
+#pragma unroll 1
+        for (; j < nfree; j++) step(j, std::integral_constant<int, 0>{});
+#pragma unroll 1
+        for (; j < f.ntile; j++) step(j, std::integral_constant<int, 1>{});
+      } else if (PEEL && KORD == 0) {
+        const int nfree = min(f.m0, f.ntile);   // KORD 0: steps j < m0 read the tiles without a masked key
+        int j = 0;
+#pragma unroll 1
+        for (; j < nfree; j++) step(j, std::integral_constant<int, 0>{});
+#pragma unroll 1
+        for (; j < f.ntile; j++) step(j, std::integral_constant<int, 1>{});
       } else {
 #pragma unroll 1
         for (int j = 0; j < f.ntile; j++) step(j, std::integral_constant<int, 2>{});

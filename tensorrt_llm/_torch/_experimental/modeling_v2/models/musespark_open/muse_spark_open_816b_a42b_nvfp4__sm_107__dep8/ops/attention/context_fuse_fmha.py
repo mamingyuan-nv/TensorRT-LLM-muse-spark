@@ -6,16 +6,21 @@ A context step of this workload is a chunk of new tokens per request on a long c
 (five requests of 1,600 new tokens on 139,008 cached ones). The kernel (``_fuse_fmha``) is a
 persistent, warp-specialized tcgen05 kernel: each CTA runs a static list of work units -- one
 request, one KV head, 32 new tokens, i.e. the 8 query heads of the KV head x 32 tokens = 256
-query rows in two 128-row warpgroups -- over the request's paged FP8 K/V in 128-key tiles, last
-tile first. Its softmax inner step is one ``add.rz.f16x2.f32x2`` per pair of scores: the scores
-arrive already in base-2 units because the queries were rounded to e4m3 *after* multiplying by
-the log2-form softmax scale ``c = s * log2 e`` (``fold_q8``), so the kernel reads ``bmm1[1] == 1``.
+query rows in two 128-row warpgroups -- over the request's paged FP8 K/V in 128-key tiles 1, 2,
+..., the last, then tile 0. Its softmax inner step is one ``add.rz.f16x2.f32x2`` per pair of
+scores: the scores arrive already in base-2 units because the queries were rounded to e4m3
+*after* multiplying by the log2-form softmax scale ``c = s * log2 e`` (``fold_q8``), so the
+kernel reads ``bmm1[1] == 1``.
 
 Numerics (not bitwise to the trtllm-gen context or generation kernels): the queries are rounded
 at ``e4m3(Q * c)`` instead of ``e4m3(Q)``, the exponent argument is rounded toward zero to f16, P is
-``e4m3(2^(x - m + 8))`` with f16 row-sum partials, O is rescaled lazily. Against an fp64 softmax of
-the true (BF16) queries its error was at or below the production context kernel's on every
-accuracy set measured; the per-set gates live with the stage that serves it.
+``e4m3(2^(x - m + 8))`` with f16 row-sum partials, O is rescaled lazily. P is rounded against the
+running max of the tiles processed so far, so the tile order decides which keys a dominant key
+coarsens (their P falls into e4m3's subnormal range or to zero): tiles 1 .. last run in the
+production kernel's order, so a dominant key late in the visible range coarsens no more keys than
+there, and tile 0, where an attention sink lives, runs last. The order is accuracy only; the
+results are not bitwise to another order. The per-set accuracy gates live with the stage that
+serves it.
 
 ``mma_k`` selects the library build: 32 = the K = 32 FP8 MMA instructions every earlier kernel
 used; 64 = the sm_107a FP8 MMA with K = 64 per instruction (one QK and two PV instructions per

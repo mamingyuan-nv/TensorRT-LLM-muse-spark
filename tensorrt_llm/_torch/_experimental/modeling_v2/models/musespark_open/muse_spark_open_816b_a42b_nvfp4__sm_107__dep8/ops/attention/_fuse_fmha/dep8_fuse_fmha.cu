@@ -17,9 +17,11 @@
 // and passed by value.
 
 // The served configuration of the kernel's knobs (fuse_fmha.cuh). These are the settings every timing and accuracy
-// number of the kernel was measured with; K64ID comes from the build.
+// number of the kernel was measured with; K64ID comes from the build. KORD 2 ("sink tile last": key tiles 1 .. last,
+// then tile 0) replaced the research builds' REV 1 (last-to-first): under REV 1 a key dominating late in the visible
+// range set the running max first and the P of every older key was rounded to e4m3 against it (S6d review, set s4).
 #define SUSP 1
-#define REV 1
+#define KORD 2
 #define F16C 1
 #define DESC 1
 #define PFAST 1
