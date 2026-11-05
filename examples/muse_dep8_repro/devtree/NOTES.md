@@ -3700,3 +3700,54 @@ FC2 launch (a CuTe FC2 kernel change), which needs its own pre-registered line.
 Served A/B (gate metric vs the stage reference, ABBA on one labelled pair) not run in this stage: the brief asked for the
 lab in-step A/B; the served gate is the next item. Bitwise to the served call at every bucket: no GSM8K gate is needed
 for this path.
+
+## Review of S7d (independent reviewer, campaign stamp 20261105-0345)
+
+Pre-registered before any review job: `V/review_S7d/CRITERIA.md` (sha256 `8032b3eb…`, written 05:26:59). The K4′
+critique has its own frozen lines in `V/p5/B4_prefill_moe/critic/CRITERIA.md` (sha256 `fef11a55…`). Inputs: the
+reviewer's own `git archive` of 0894a8e (`V/review_S7d/export_0894a8e`) and its own data generator and probes
+(`V/review_S7d/scripts/rv_lab.py`); nothing was taken from the builder's snapshots or `_cute_cases.py`. Raw outputs:
+`V/review_S7d/out/` (`lab_5_20261105-053252_rvS7d_lab.969094`, `pc_*`). **Verdict: ok** (no must-fix; open items
+below).
+
+| item | line | result |
+|---|---|---|
+| R0 provenance | tag, branch, paths | `v2s7d-cand` → 0894a8e, `v2s6m` → 760431a, branch `s7d` clean, no other tag on the 3 new commits, 11 paths, 0894a8e NOTES only. The builder's in-step snapshot `devsnap_20261105-042854` is byte-identical to the export (358 package files and the tests), so the builder's in-step numbers measured the committed code. The suite baseline `snap_20f0d803872d` differs from `v2s6m` in NOTES.md only. **PASS** |
+| R1 bucket rule | 0 mismatches | `bucket_of(t)` equals the engine's own `bucket_rule(8, tmax, True)(8 t)` for every t in 1..8,192, tmax 8,192 and 65,536 (hecate0169). **PASS** |
+| R2 bitwise, own data | 0 rows | Heavy-tailed data (activation channels log-normal σ 1 with 1 % ×32, weights with 0.1 % ×16): 9 cells (640, 1,024, 1,792, 3,072, 4,096, 8,000, 8,192, 8,000 at 2× hot, 1,792 at window 224), 5,057–126,918 local rows each: 0 rows differ at the table's forms, finalize bitwise. This data tells FC2 K64 from K128 (1–9 rows per cell) but never FC1. Full-range e4m3 scale codes (0x01..0x7E): 5 cells, 0 rows differ at **any** form, so not discriminating. **PASS** |
+| R3 K-form probe | pattern = table | A deterministic cancellation probe: +big, small, −big products placed inside one K64 instruction (P1), across the two K64 halves of one K128 instruction (P2), or across two K128 instructions (P3); FC1 at product-exponent gaps of 21.4, 30.2 and 39.2 bits, FC2 at 21.4. Big-only layout sanity is placement-independent. A K128 GEMM returns the exact small term at P2; a K64 GEMM returns 0. The TRTLLM-Gen patterns: `[128,22]`, `[256,7]` and `[256,5]` give (128, 128); `[128,11]` gives FC1 64 / FC2 128. Each equals `BUCKET_K_FORMS`, and the CuTe op at the table's forms equals TRTLLM-Gen bit for bit in all 96 probe cases. This identifies the instruction grouping directly, not from data luck. **PASS** |
+| R4 K = 128 | NOTES wording | One `kind::mxf4nvf4` K128 instruction sums its 128 block-scaled products exactly (no intermediate rounding up to a 39.2-bit product gap). K64 does the same over its 64 products. The FP32 rounding happens between instructions. B3 §6's "exact vs FP64" was measured with unit scales, where no partial sum can round, so it could not show this; the probe does. The NOTES wording ("K128 rounds fewer partial sums") **stands**. |
+| R5 iso (hecate0169, A) | C < T for t ≥ 640 | µs TRT / CuTe: 512: 143.0 / 158.3 (TRT keeps it); 640: 172.1 / 156.8; 768: 171.9 / 156.5; 1,024: 206.3 / 185.0; 1,792: 295.8 / 218.5; 3,072: 465.2 / 308.5; 8,000: 892.6 / 546.8; 8,000 at 1.42× hot: 1,251.5 / 747.2; 2.0× hot: 1,678.6 / 984.1. The band 640..8,192 holds. **PASS** |
+| R6 in step | ±2.0 ms of −20.54 / −19.09 | hecate0074 + 0085 (class B, 0201 ×8; not a builder in-step pair), own export, builder's harness byte copy (sha256 `32ed770f…`): gen T − C **−19.11** [19.01–19.60], r224 **−18.01** [17.88–18.41], C faster in 6/6 rounds; r224 step 386.56 → 368.47 ms. A second run on the same pair: −19.09 / −17.95, so run-to-run noise is about 0.06 ms. **A-TS6 hecate0148 + 0160** (2202-TS6 ×8; the first class-A in-step number of the stage): gen **−18.05** [17.63–19.39], r224 **−16.59** [16.33–17.01], C faster in 6/6 rounds; r224 step 386.06 → 369.44 ms; 867.2 → 833.9 J/step. **Reproduced** on class B (1.1–1.4 ms below the builder's pair, see open item 5). Class A is 2.5 ms below the builder's class-B figure. |
+| R7 tests | all pass | On the export: the op's GPU test, the CPU test and the dispatch pin, 119 passed. The builder's suite claims (tree 21 failed / 3,614 passed, pristine 20 / 2,696, 1 not reproduced, NEW 0; focused 803; smoke 24/24) match its raw output. **PASS** |
+| R8 static | must-fix if wrong results possible | None found. The compile caches of both CuTe runners are keyed without M, N, K or L (image source), so the load-time compile at 2,048 rows serves every row count and nothing compiles under capture. The op's `reference` arguments equal the served leaf's for Muse: `create_moe` gets no SwiGLU alpha/beta/limit and no bias, and `act_type` 0 = SwiGlu. |
+
+Open items (none blocks the candidate):
+
+1. **Refusal guards.** `kernels/cute_experts.refusal` does not assert the facts that make the CuTe arithmetic equal the
+   served call: SwiGLU activation, no expert bias, and `act_alpha` / `act_beta` / `act_clamp` None. They are constant
+   for this checkpoint's `create_moe` call, but a config with a SwiGLU limit would be served wrong silently. One line
+   each in `refusal` closes it.
+2. The CPU bucket test compares with a hand copy of the rule. R1 checked the engine's rule on GPU, but
+   `CuteExpertCall.forms` could take the bucket from `moe._d8_tactics.rule` (the object the runner uses), which makes the
+   equality structural.
+3. The bitwise target in every test and in the harness's T arm is the op's `reference` (`routing_method_type` 1,
+   `tune_max_num_tokens` 8,192), not `moe.run_experts` with `flat_moe.expert_arguments` (the leaf's routing type).
+   The routing type cannot change an unfinalized GEMM row, but no test pins it.
+4. "Bitwise by construction" holds for the K grouping (R3). The epilogue identity (SwiGLU, NVFP4 quantization of h,
+   alpha scaling) is measured, not constructed: 0 differing elements over about 2 × 10^9 output elements in R2.
+5. **The saving is cap-sensitive.** On hecate0074 + 0085 the T arm already draws 2,250 W per GPU (builder's pair
+   2,207 W). The C arm runs 24 MHz lower on the SM clock (builder's pair 12 MHz), and the FMHA per global layer is
+   +1.4 % slower in C arms (`att/L` 10.69 → 10.84 ms; builder's pair +0.1 %). Energy per step r224 is 869.8 → 833.6 J.
+   So the class-B saving spans −18.0..−19.1 ms (r224) and −19.1..−20.5 ms (gen) across two pairs. On the A-TS6 pair
+   it is −16.6 (r224) / −18.1 (gen): T already runs at 2,352 MHz and C at 2,334. All of these are below the plan's
+   judged 21–28 ms for W0-CuTe. The uniform harness omits the skew gain (item 6), so the served number may be higher.
+6. Still open from the stage: the served ABBA gate vs the stage reference. Skew is not in the harness; iso, the CuTe
+   gain per layer grows from −346 µs (uniform) to −504 µs (1.42×) and −695 µs (2.0×).
+7. **The K4′ paragraph above overstates its cause.** "grouping the 32 experts into G persistent GEMM launches …
+   costs +407 µs (G 2) / +524 µs (G 4)" is not a grouping cost. The GEMM-only part, measured as G CuTe calls on the
+   same rows with the other groups' ids at −1, is +29.3 µs at G 2 and +101.8 µs at G 4, of which 24.7 µs per extra
+   call is the extra `moe_sort`. The rest is the lab's orchestration inside the timed window: two stable argsorts over
+   64,000 keys at 79 µs each, G Triton finalize launches, index merges, and the SM cap. A push from inside the single
+   FC2 launch is bounded by FC2's 159 µs, i.e. at most 0.47 of the 339 µs transfer, below that lab's own KILL line.
+   The critic's lines and numbers: `V/p5/B4_prefill_moe/critic/` (CRITERIA.md, results.json).
