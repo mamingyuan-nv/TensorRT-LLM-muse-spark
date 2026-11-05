@@ -1009,3 +1009,55 @@ b28d2472: the GQA evidence pattern now matches the served, truncated CuTe kernel
   memory access or branch before it.
 - Versus references: decode r5 22.46 ms (+2.24 ms, A/A vs this B/B), DLSim 15.99 (64.7 %); prefill r4c 507 ms (+3.8 %),
   DLSim 281.9 (53.6 %; 2,300 W 310.8: 59.1 %).
+
+## User decision (e) and S1 acceptance (2026-11-04)
+
+**S1 is ACCEPTED** on tag `v2s1` = `fe562f6`. The tag is not moved, and this commit changes only NOTES.md. Two of the five
+gates pass only under rules set after their results were known:
+
+- gate 4 (prefill) under rule (a);
+- gate 2b (canary) under rule (e).
+
+Full record: `V/gates_s1/README.md`, section "User decision (e) and S1 acceptance (2026-11-04)".
+
+**Decision (e) (user, 2026-11-04).** The streamed-vs-unstreamed canary (DESIGN 6.5 b) is kept in the isolated-cache-chain
+form of `V/gates_s1/CRITERIA_diag_canary_iso.md`, and this is disclosed as a **post-hoc change**.
+- That criterion text was last written at 03:36:40 PST. Job 960723 was submitted at 03:36:20 and started at 03:37:06. So the
+  text came before that job ran, but after the pre-registered shared-cache canary had failed (960025).
+- Under it, gate 2b PASSES:
+  - `dep8v2s1_canary_iso` 60 of 60 pairs equal, `dep8v1s1_canary_iso` 60 of 60;
+  - v2s1 = v1s1 byte for byte in 120 of 120 answers;
+  - 960723, hecate0123 + hecate0124, both A-TS6;
+  - re-derived by the S1 gates review (`V/review_S1gates/rv_canary.out`).
+- The pre-registered shared-cache form failed on v2s1 (2 of 60) and on v1s1 alike (byte-identical answers, 120 of 120).
+  That result stands as recorded and is not re-scored.
+- The canary still cannot see the prep's batch variance; that rests on 6.5 (a) and T-BCG-1/2. It never reached a natural
+  stop: 480 of 480 answers ended at `length`, with empty `reasoning_content`.
+
+**S1 gate summary as accepted:**
+
+| gate | result | pair |
+|---|---|---|
+| 1 boot | PASS | A-TS6/A-TS6 |
+| 2 GSM8K | PASS, p = 0.442 | A-TS6/A-TS6 |
+| 2b canary | PASS under (e), post hoc | A-TS6/A-TS6 |
+| 3 decode | PASS, -3.73 %, v2s1 24.701 ms | **B/B** |
+| 4 prefill | PASS under (a), post hoc, -6.658 %, v2s1 526.250 ms | A-TS6/A-TS6 |
+
+**Still missing** (each is open; none blocks acceptance):
+- The A-TS6/A-TS6 unprofiled v2s1 decode. Planned as the C arm of the S23 decode gate, if that pair is A-TS6/A-TS6.
+- A B/B prefill. Decision (d) asks both pair classes for the final V2 results.
+- The Q5 upstream OK (decision b: local only).
+- S1 gates review open items 2 (natural stops in the canary), 3 (PDL SASS of `GroupedQueryAttentionDecodePaged`) and 4.
+
+**S1 gates review open item 1 (re-running an arm name rewrote the export an earlier record refers to)** is fixed in the
+tooling:
+- `R/tools/provenance_check.py` sha256 e1304cfaec9b (md5 4621519c; self-test 109/109):
+  - `tree_export` measures from the arm's own start;
+  - an export rewritten after that start passes only with a voucher: the arm's `start_snapshot.txt`, or an earlier passing
+    record on the same commit;
+  - earlier records are kept as `provenance.json.prev-<checked_at>`.
+- New `R/tools/arm_snapshot.sh`, called by `V/pool/tools/pool_block.sh` before each pool block runs.
+- Open: two concurrent runs of one arm name, and a run that starts from an earlier run's rewritten autotuner cache. The
+  snapshot records these but nothing refuses them.
+- The same checker change adds the provenance stages `v2s2a`, `v2s3` and `v2s23`.
