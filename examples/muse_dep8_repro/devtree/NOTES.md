@@ -7154,6 +7154,21 @@ kernels advance") is not edited here: 2d389dd fixed the docstrings listed in its
 - Served: nothing ran. Still to run: boot with 24 paths, decode A/B on A-TS6 and B/B pairs, prefill under rule (a), GSM8K
   + long-context McNemar, canary, nsys, power. gen_dep8.py and provenance_check.py need `v2s8` stages; this stage did not
   touch them.
+- Carried from S7c (S7c NOTES "Not changed, recorded"), not changed by S8:
+  - S7c review S5 (i): a dispatch launch that raises after `next_parity` leaves the round not marked `dispatched`, so
+    `reset_state` does not call `abandon` and the host counter stays one round ahead (the next stack round traps; no
+    corruption). Needs a launch failure first.
+  - The a2a_stack buffers take **151.8 MiB of device memory per rank before the KV-cache estimation** (S7c review S7:
+    151.85 MiB; KV capacity about -0.1 % of the 147 GiB quota). The served gates read the KV quota line.
+- Carried from the S7d review's open items 1-3, not changed by S8:
+  1. Refusal guards: `kernels/cute_experts.refusal` does not assert SwiGLU activation, no expert bias, and `act_alpha` /
+     `act_beta` / `act_clamp` None. Constant for this checkpoint, but a config with a SwiGLU limit would be served wrong
+     silently.
+  2. The structural bucket rule: the CPU bucket test compares with a hand copy of the rule; `CuteExpertCall.forms` could
+     take the bucket from `moe._d8_tactics.rule` (the object the runner uses).
+  3. The routing-type pin: the bitwise target in every test and the harness's T arm is the op's `reference`
+     (`routing_method_type` 1), not `moe.run_experts` with `flat_moe.expert_arguments` (the leaf's routing type); no test
+     pins that the routing type cannot change an unfinalized GEMM row.
 - The S6d decision-(c) reading of the forced-FUSE smoke case 5x16@139008 (1.0604 single seed vs 1.0218 over 12 seeds,
   post hoc) is still the user's call.
 - S7a review finding 3 (BOS) and S7d's class-A in-step number are still open. The S6d first-review items 3-6 are open too.
