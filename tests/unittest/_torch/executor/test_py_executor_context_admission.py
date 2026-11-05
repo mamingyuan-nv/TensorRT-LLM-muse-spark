@@ -13,7 +13,11 @@ partially built executor, with a stub ``ContextAdmission`` that records each cal
 * ``_pad_empty_attention_dp_batch`` returns before padding when ``idle_hold`` (asked
   about this executor) is True, and pads as before when it is False or absent;
 * ``__init__`` reads the hook once, from the model engine's model, under attention DP;
-  the call sits between the balancing block and the batch-waiting decision.
+  the call sits between the balancing block and the batch-waiting decision;
+* no attention-DP forward runs with an empty rank -- the guarantee a model's MoE relies on to
+  never see 0 rows on a rank: ``_can_queue`` (image code) vetoes the step on every rank when any
+  rank's scheduled batch is empty, an idle-held rank's batch stays empty so the step is vetoed,
+  and both non-pipeline executor loops call ``_forward_step`` only inside ``if can_queue:``.
 """
 
 import ast
@@ -270,3 +274,71 @@ def test_schedule_calls_admit_between_balancing_and_batch_waiting():
     assert position["balance"] < position["admit"] < position["waiting"], position
     calls = [n for n in ast.walk(schedule) if isinstance(n, ast.Attribute) and n.attr == "admit"]
     assert len(calls) == 1
+
+
+# -- the zero-row guarantee: no attention-DP forward with an empty rank ---------------------------
+
+
+class _Dist:
+    """The TP all-gather of the scheduled batch sizes, rank 0 first."""
+
+    def __init__(self, sizes):
+        self.sizes = sizes
+
+    def tp_allgather_int64(self, values):
+        import torch
+
+        return torch.tensor([[size] for size in self.sizes], dtype=torch.int64)
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    [[1] * 8, [3, 1, 2, 1, 1, 4, 1, 2], [0] * 8, [3, 0, 2, 1, 1, 4, 1, 2], [2] * 7 + [0], [0] + [5] * 7],
+    ids=["all-one", "ragged", "all-empty", "rank1-empty", "rank7-empty", "this-rank-empty"],
+)
+def test_an_empty_rank_vetoes_the_forward_on_every_rank(sizes):
+    ex = object.__new__(PyExecutor)
+    ex.enable_attention_dp = True
+    ex.dist = _Dist(sizes)
+    can_queue, this_rank = PyExecutor._can_queue(ex, types.SimpleNamespace(batch_size=sizes[0]))
+    assert can_queue == (0 not in sizes)
+    assert this_rank == (sizes[0] > 0)
+
+
+def test_an_idle_held_rank_runs_no_forward():
+    ex = _empty_rank(_Admission(idle=True))
+    batch = ScheduledRequests()
+    PyExecutor._pad_empty_attention_dp_batch(ex, batch)
+    assert batch.batch_size == 0
+    ex.dist = _Dist([batch.batch_size] + [1] * 7)  # the other ranks have work: still vetoed
+    assert PyExecutor._can_queue(ex, batch) == (False, False)
+
+
+@pytest.mark.parametrize("loop", ["_executor_loop", "_executor_loop_overlap"])
+def test_the_executor_loops_forward_only_when_every_rank_can_queue(loop):
+    tree = _method_tree(loop)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_forward_step"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "self"
+    ]
+    assert calls, f"{loop} has no self._forward_step call"
+    for call in calls:
+        node, guarded = call, False
+        while node in parents:
+            parent = parents[node]
+            if (
+                isinstance(parent, ast.If)
+                and isinstance(parent.test, ast.Name)
+                and parent.test.id == "can_queue"
+                and node in parent.body
+            ):
+                guarded = True
+                break
+            node = parent
+        assert guarded, f"{loop} line {call.lineno}: _forward_step outside the body of `if can_queue:`"
