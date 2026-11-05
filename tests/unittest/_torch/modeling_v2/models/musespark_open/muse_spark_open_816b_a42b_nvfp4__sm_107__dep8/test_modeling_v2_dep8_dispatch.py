@@ -83,10 +83,17 @@ def test_every_fast_path_has_exactly_one_installer_under_its_hook():
 
 
 def test_the_served_composition_is_exactly_this_stages_paths():
-    """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}); a later stage
-    that adds a fast path changes this set in the same commit."""
+    """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}, S1 added the
+    three attention paths, S5 narrow_block_offsets); a later stage that adds a fast path
+    changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
-        {"adp_context_admission", "preattn_prep", "attention_norm_gate", "global_decode_splitkv"}
+        {
+            "adp_context_admission",
+            "preattn_prep",
+            "attention_norm_gate",
+            "global_decode_splitkv",
+            "narrow_block_offsets",
+        }
     )
 
 
@@ -291,6 +298,21 @@ def test_another_attention_backend_raises_under_every_mode(eight_ranks, mode):
             modeling.TARGET_PATHS,
             _SM107,
         )
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_an_engine_without_the_stager_sites_raises_under_every_mode(eight_ranks, monkeypatch, mode):
+    """The step-input stager sites read off the loaded engine (image code): one replaced by a
+    call the engine does not make refuses the composition, naming them."""
+    assert dispatch.STEP_INPUT_STAGER_SITES.holds(None, None)
+    module, qualname, _ = dispatch._STEP_INPUT_STAGER_SITES[-1]
+    monkeypatch.setattr(
+        dispatch,
+        "_STEP_INPUT_STAGER_SITES",
+        dispatch._STEP_INPUT_STAGER_SITES[:-1] + ((module, qualname, ".no_such_call_site("),),
+    )
+    with pytest.raises(ValueError, match="step-input stager sites"):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
 
 
 @pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])

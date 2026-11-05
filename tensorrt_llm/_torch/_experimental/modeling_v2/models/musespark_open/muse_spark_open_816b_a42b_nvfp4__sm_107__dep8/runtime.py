@@ -8,29 +8,46 @@ the executor reads as the all-off default. ``make_runtime_hooks`` builds the hoo
 the plan's executor-hook fast paths (``EXECUTOR_INSTALLERS``, each contributing
 ``RuntimeHooks`` fields) and returns None when the plan has none.
 
-One executor fast path exists, ``adp_context_admission``: ``AdpContextAdmission`` is
-the engine's ``RuntimeHooks.context_admission`` (``ContextAdmission``), which the
-executor calls once per schedule on every attention-DP rank. Under attention data
-parallelism the engine never waits to batch context work across ranks, so a burst of
-context requests runs as several ragged steps, each as long as its largest rank's
-context load. The admission holds every rank's context requests -- never a generation
-request -- until every rank has a full context step (``AdmissionLimits.min_tokens``)
-or cannot take more, or a limit is hit, so a burst runs as one full step per rank.
-Every rank takes the same decision from one all-gather of nine integers per schedule.
-Its limits are this target's constants (``DEP8_ADMISSION``); nothing reads the
-environment.
+Two executor fast paths exist.
+
+``adp_context_admission``: ``AdpContextAdmission`` is the engine's
+``RuntimeHooks.context_admission`` (``ContextAdmission``), which the executor calls once
+per schedule on every attention-DP rank. Under attention data parallelism the engine
+never waits to batch context work across ranks, so a burst of context requests runs as
+several ragged steps, each as long as its largest rank's context load. The admission
+holds every rank's context requests -- never a generation request -- until every rank
+has a full context step (``AdmissionLimits.min_tokens``) or cannot take more, or a limit
+is hit, so a burst runs as one full step per rank. Every rank takes the same decision
+from one all-gather of nine integers per schedule. Its limits are this target's
+constants (``DEP8_ADMISSION``); nothing reads the environment.
+
+``narrow_block_offsets``: ``Dep8StepInputStaging`` is the engine's
+``RuntimeHooks.step_input_stager`` (``StepInputStagerSource``). It opens a window
+(``Dep8StepInputStager``) on every step without speculation, and the window is
+write-through: each host-to-device input copy the decoder runner and the attention
+metadata route through it is issued at the call, as the very statement the call site
+would run, so nothing is recorded, deferred or reordered, and nothing is declined before
+the block-offset copy. That copy (``KVCacheManagerV2.copy_batch_block_offsets``, whose
+native kernel reads every row's whole ``max_blocks_per_seq`` width from pinned host
+memory) runs as ``ops/runtime/narrow_block_offsets``, which reads only the columns in use
+and writes the rest of each row as the zeros the native kernel writes there, on the
+manager's stream. Rank-local; no collective.
 """
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import time
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import torch
+
 from tensorrt_llm.logger import logger
 
 from . import dispatch as _dispatch
+from .ops.runtime.narrow_block_offsets import narrow_block_offsets as _narrow_block_offsets
 
 # --------------------------------------------------------------------------
 # adp_context_admission: limits, decision, the per-executor hold
@@ -434,6 +451,332 @@ def _context_admission_hooks(shell: Any, plan: "_dispatch.Plan") -> Dict[str, An
 
 
 # --------------------------------------------------------------------------
+# narrow_block_offsets: the write-through step-input stager
+# --------------------------------------------------------------------------
+
+
+def speculative_block_width(attn_metadata: Any) -> bool:
+    """Whether the TRT-LLM attention metadata would stage the full block-table width.
+
+    The same condition as ``TrtllmAttentionMetadata.prepare``'s ``spec_active``: draft or
+    tree sub-steps and the overlap scheduler then advance the device KV lengths past the
+    host snapshot, and their kernels read block columns a host-derived bound would miss.
+    """
+    features = getattr(attn_metadata, "runtime_features", None)
+    params = getattr(attn_metadata, "kv_cache_params", None)
+    return bool(
+        getattr(attn_metadata, "draft_kv_cache_manager", None) is not None
+        or getattr(attn_metadata, "is_spec_decoding_enabled", False)
+        or (params is not None and bool(getattr(params, "num_extra_kv_tokens", 0)))
+        or (features is not None and bool(getattr(features, "has_speculative_draft_tokens", False)))
+    )
+
+
+def _pinned_int32(t: Any) -> bool:
+    return (
+        isinstance(t, torch.Tensor)
+        and t.dtype == torch.int32
+        and t.device.type == "cpu"
+        and t.is_contiguous()
+        and t.is_pinned()
+    )
+
+
+def _capturing(stream: Any) -> bool:
+    """Whether the current stream, or ``stream`` (when given), is capturing a CUDA graph."""
+    if torch.cuda.is_current_stream_capturing():
+        return True
+    if stream is None:
+        return False
+    with torch.cuda.stream(stream):
+        return torch.cuda.is_current_stream_capturing()
+
+
+def block_offsets_refusal(
+    manager: Any, dst: Any, attn_metadata: Any, beam_width: int, num_seqs: int
+) -> Optional[str]:
+    """Why the narrow copy cannot stand in for ``manager.copy_batch_block_offsets(dst, ...)``
+    on this call, or None. Reads only; issues nothing.
+
+    The narrow copy reproduces the KV cache manager V2's plain path: one shared page index
+    per pool (no per-layer page tables), no sparse metadata (so the offload check is
+    vacuous), self KV at beam width 1, the pinned host table, copy index, scales and
+    offsets the native kernel reads, and the attention metadata's own non-speculative
+    block table (whose host KV lengths bound every column a kernel reads). Never under
+    CUDA-graph capture: a captured column count would go stale on replay.
+    """
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
+
+    # First, before any other query of the CUDA runtime.
+    if _capturing(getattr(manager, "_stream", None)):
+        return "CUDA-graph capture"
+    if (
+        not isinstance(manager, KVCacheManagerV2)
+        or type(manager).copy_batch_block_offsets is not KVCacheManagerV2.copy_batch_block_offsets
+    ):
+        return f"a KV cache manager other than V2's own copy ({type(manager).__name__})"
+    if getattr(manager, "sparse_metadata_batch", None) is not None:
+        return "sparse metadata"
+    if getattr(manager, "_use_per_layer_page_tables", True):
+        return "per-layer page tables"
+    if getattr(manager, "kv_cache_type", None) == CacheTypeCpp.CROSS:
+        return "cross KV"
+    if beam_width != 1:
+        return f"beam width {beam_width}"
+    if dst is not getattr(attn_metadata, "kv_cache_block_offsets", None):
+        return "a block table other than the window's attention metadata's"
+    if speculative_block_width(attn_metadata):
+        return "speculative block-table width (the caller stages every column)"
+    if not getattr(manager, "tokens_per_block", None):
+        return "no tokens_per_block"
+    host = getattr(manager, "host_kv_cache_block_offsets", None)
+    if not (
+        _pinned_int32(host)
+        and host.dim() == 4
+        and host.shape[2] == 2
+        and _pinned_int32(getattr(manager, "index_scales", None))
+        and _pinned_int32(getattr(manager, "kv_offset", None))
+        and manager.index_scales.numel() >= host.shape[0]
+        and manager.kv_offset.numel() >= host.shape[0]
+    ):
+        return "the host page-index table, scales or offsets are not pinned int32 of the plain layout"
+    if not (
+        isinstance(dst, torch.Tensor)
+        and dst.is_cuda
+        and dst.dtype == torch.int32
+        and dst.dim() == 4
+        and dst.is_contiguous()
+        and dst.shape[0] == host.shape[0]
+        and dst.shape[2] == 2
+        and dst.shape[3] == host.shape[3]
+        and num_seqs <= dst.shape[1]
+    ):
+        return f"a device block table of another layout ({tuple(getattr(dst, 'shape', ()))})"
+    return None
+
+
+def narrow_columns(
+    manager: Any, attn_metadata: Any, request_ids: Sequence[int], num_seqs: int
+) -> Tuple[int, Optional[str]]:
+    """``(columns to read, None)``, or ``(0, reason)`` when a request has no KV cache.
+
+    The batch maximum of each request's allocated block count (``num_blocks``: the host
+    row's mapped entries all lie below it) and of ``ceil(max kv_len / tokens_per_block)``
+    over the metadata's host KV lengths (the bound ``TrtllmAttentionMetadata.prepare``
+    computes as ``max_blocks``), capped at ``max_blocks_per_seq``.
+    """
+    width = int(manager.host_kv_cache_block_offsets.shape[3])
+    tokens_per_block = int(manager.tokens_per_block)
+    cols = 0
+    if num_seqs:
+        max_kv_len = int(attn_metadata.kv_lens[:num_seqs].max())
+        cols = -(-max_kv_len // tokens_per_block)
+    kv_caches = manager.kv_cache_map
+    for request_id in request_ids:
+        kv_cache = kv_caches.get(request_id)
+        if kv_cache is None:
+            return 0, "a request without a KV cache"
+        cols = max(cols, int(kv_cache.num_blocks))
+    return min(cols, width), None
+
+
+class Dep8StepInputStager:
+    """One step's window, the engine's ``StepInputStager``: write-through.
+
+    Sets itself as ``step_input_stager`` on the runner, the attention metadata and the
+    speculative metadata it is opened on, and resets that attribute at ``end`` and
+    ``discard``. ``copy`` issues ``dst.copy_(src, non_blocking=True)`` -- every call site's
+    own statement -- at the call and takes the write; nothing is recorded, so the issue
+    order is the native order, ``end`` and ``discard`` have nothing to issue or drop, and
+    ``static_inputs`` is None (a graph replay copies its own inputs). ``block_offsets``
+    takes the block-offset copy as the narrow copy when ``block_offsets_refusal`` and
+    ``narrow_columns`` allow, and otherwise declines it. ``overlap_inputs`` (speculative
+    decoding only) is always declined. After a decline every later write of the window is
+    declined too (the protocol's rule; with nothing recorded, the call sites then run the
+    same statements this window would have issued).
+    """
+
+    def __init__(
+        self, staging: "Dep8StepInputStaging", runner: Any, attn_metadata: Any, spec_metadata: Any
+    ):
+        self.staging = staging
+        self.attn_metadata = attn_metadata
+        self.declined: Optional[str] = None
+        self._targets = tuple(t for t in (runner, attn_metadata, spec_metadata) if t is not None)
+        for target in self._targets:
+            target.step_input_stager = self
+
+    def _close(self) -> None:
+        for target in self._targets:
+            target.step_input_stager = None
+
+    def _decline(self, reason: str) -> bool:
+        if self.declined is None:
+            self.declined = reason
+        self.staging.note_decline(reason)
+        return False
+
+    # StepInputStager -------------------------------------------------------
+
+    def copy(self, dst: torch.Tensor, src: torch.Tensor) -> bool:
+        """Issue the call site's ``dst.copy_(src, non_blocking=True)`` now (``StepInputStager.copy``).
+
+        Returns:
+            True (the write is taken), or False after an earlier decline of this window.
+        """
+        if self.declined is not None:
+            return False
+        dst.copy_(src, non_blocking=True)
+        return True
+
+    def overlap_inputs(self, runner: Any, **kwargs: Any) -> bool:
+        """Decline the speculative overlap writes (``StepInputStager.overlap_inputs``); the
+        window never opens with speculation on, so this is a guard."""
+        if self.declined is not None:
+            return False
+        return self._decline("overlap inputs (speculative decoding)")
+
+    def block_offsets(
+        self,
+        manager: Any,
+        dst: torch.Tensor,
+        request_ids: Sequence[int],
+        beam_width: int,
+        num_contexts: int,
+        num_seqs: int,
+    ) -> bool:
+        """``manager.copy_batch_block_offsets(dst, ...)`` with the narrow copy (``StepInputStager.block_offsets``).
+
+        The native method step by step: publish the sparse metadata (a no-op without it),
+        the copy index from the manager's index mapper, then the copy -- the narrow kernel
+        over ``narrow_columns`` columns on ``manager._stream``, where the native kernel runs.
+
+        Returns:
+            True if the copy was issued; False if it is declined (the caller runs the native
+            method), which it is after an earlier decline of this window.
+        """
+        if self.declined is not None:
+            return False
+        reason = block_offsets_refusal(manager, dst, self.attn_metadata, beam_width, num_seqs)
+        if reason is None:
+            cols, reason = narrow_columns(manager, self.attn_metadata, request_ids, num_seqs)
+        if reason is not None:
+            return self._decline(reason)
+        manager._publish_sparse_metadata()
+        copy_index = manager.index_mapper.get_copy_index(request_ids, num_contexts, beam_width, False)
+        assert copy_index.shape[0] == num_seqs
+        if num_seqs and not _pinned_int32(copy_index):
+            # The native method below repeats the two calls above: the publication is a
+            # no-op without sparse metadata and the copy index is rewritten with the same rows.
+            return self._decline("the copy index is not pinned int32")
+        host = manager.host_kv_cache_block_offsets
+        if num_seqs:  # zero rows: the native launcher returns without a launch too
+            with torch.cuda.stream(manager._stream):
+                _narrow_block_offsets(
+                    host, dst, copy_index, manager.index_scales, manager.kv_offset, num_seqs, cols
+                )
+        self.staging.note_narrow(num_seqs, cols, int(host.shape[3]), int(host.shape[0]))
+        return True
+
+    def end(self, inputs: dict) -> None:
+        """Close the window (``StepInputStager.end``): every write was issued at its call."""
+        self._close()
+
+    def discard(self) -> None:
+        """Close the window after a failed preparation (``StepInputStager.discard``)."""
+        self._close()
+
+    def static_inputs(self) -> Optional[tuple]:
+        """None: the graph replay copies its own static inputs (``StepInputStager.static_inputs``)."""
+        return None
+
+
+class Dep8StepInputStaging:
+    """``narrow_block_offsets``: the model's ``StepInputStagerSource`` (``RuntimeHooks.step_input_stager``).
+
+    Opens a ``Dep8StepInputStager`` window on every step without speculative decoding whose
+    attention metadata is the TRT-LLM backend's own (``TrtllmAttentionMetadata`` with its
+    ``prepare``, whose call sites route through the window). Logs once per decline reason and
+    once at the first narrow copy (``log`` is injectable for tests); counts in ``counts``.
+    """
+
+    def __init__(self, *, log: Any = logger) -> None:
+        self._log = log
+        self.counts: collections.Counter = collections.Counter()
+
+    def note_decline(self, reason: str) -> None:
+        key = f"declined: {reason}"
+        if not self.counts[key]:
+            self._log.info(
+                f"{_dispatch.TAG} dep8 narrow_block_offsets declined for the first time: {reason} "
+                "(the native code runs)"
+            )
+        self.counts[key] += 1
+
+    def note_narrow(self, num_seqs: int, cols: int, width: int, pools: int) -> None:
+        if not self.counts["narrow copies"]:
+            self._log.info(
+                f"{_dispatch.TAG} dep8 narrow_block_offsets in use: {num_seqs} rows of {pools} pools, "
+                f"{cols} of {width} block columns read from the pinned table, on the KV cache "
+                "manager's stream"
+            )
+        self.counts["narrow copies"] += 1
+
+    @staticmethod
+    def ineligible(attn_metadata: Any, spec_metadata: Any, enable_spec_decode: bool) -> Optional[str]:
+        """Why this step's window does not open, or None."""
+        if enable_spec_decode:
+            return "speculative decoding"
+        if spec_metadata is not None:
+            return "speculative metadata"
+        from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+
+        if (
+            not isinstance(attn_metadata, TrtllmAttentionMetadata)
+            or type(attn_metadata).prepare is not TrtllmAttentionMetadata.prepare
+        ):
+            return f"attention metadata {type(attn_metadata).__name__}"
+        return None
+
+    def begin_if_eligible(
+        self,
+        runner: Any,
+        requests: Any,
+        attn_metadata: Any,
+        spec_metadata: Any,
+        new_tensors_device: Any,
+        *,
+        graph_replay: bool,
+        is_dummy: bool,
+        enable_spec_decode: bool,
+        promoted: bool,
+    ) -> Optional[Dep8StepInputStager]:
+        """Open this step's window, or keep the step native (``StepInputStagerSource``).
+
+        Returns:
+            The window, already set as ``step_input_stager`` on the runner and both metadata
+            objects; or None (logged once per reason).
+        """
+        reason = self.ineligible(attn_metadata, spec_metadata, enable_spec_decode)
+        if reason is not None:
+            self.note_decline(f"window: {reason}")
+            return None
+        self.counts["windows"] += 1
+        return Dep8StepInputStager(self, runner, attn_metadata, spec_metadata)
+
+
+def _step_input_stager_hooks(shell: Any, plan: "_dispatch.Plan") -> Dict[str, Any]:
+    """``narrow_block_offsets``: the write-through stager as ``RuntimeHooks.step_input_stager``."""
+    logger.info(
+        f"{_dispatch.TAG} dep8 narrow_block_offsets installed: the step-input stager on every step "
+        "without speculation (write-through input copies; the block-offset copy over the columns "
+        "in use, on the KV cache manager's stream)"
+    )
+    return {"step_input_stager": Dep8StepInputStaging()}
+
+
+# --------------------------------------------------------------------------
 # The executor-hook installers
 # --------------------------------------------------------------------------
 
@@ -441,6 +784,7 @@ def _context_admission_hooks(shell: Any, plan: "_dispatch.Plan") -> Dict[str, An
 #: ``executor`` hook installs, in the order their fields are merged.
 EXECUTOR_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], Dict[str, Any]]], ...] = (
     ("adp_context_admission", _context_admission_hooks),
+    ("narrow_block_offsets", _step_input_stager_hooks),
 )
 
 

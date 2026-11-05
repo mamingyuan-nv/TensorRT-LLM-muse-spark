@@ -114,6 +114,16 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "(global_decode_splitkv.SPLITS_BY_BATCH; attention.Dep8Attention._attn_impl)",
         "construct",
     ),
+    FastPath(
+        "narrow_block_offsets",
+        "the step-input stager on every step without speculation: the host-to-device input "
+        "copies issued at their call sites unchanged (write-through), and the KV cache manager "
+        "V2's block-offset copy reading only the block columns in use from the pinned table "
+        "and writing the rest of each row as the native zeros, on the manager's stream: the "
+        "engine's RuntimeHooks.step_input_stager (runtime.Dep8StepInputStaging, "
+        "ops/runtime/narrow_block_offsets)",
+        "executor",
+    ),
 )
 
 #: The name of every fast path.
@@ -530,11 +540,14 @@ def _context_admission_hook(text_model, model_config) -> bool:
 
 #: The KV cache manager V2, which the built-in model requires: the admission's held
 #: requests keep the capacity scheduling grew, and its router-parity latch reads the V2
-#: cursor.
+#: cursor; the narrow block-offset copy reproduces the V2 manager's copy. (Whether that
+#: manager's copy is its plain path -- no per-layer page tables, no sparse metadata -- is
+#: known only once the engine has built it: the stager checks it on every call and runs
+#: the native copy otherwise, ``runtime.block_offsets_refusal``.)
 KV_CACHE_MANAGER_V2 = Precondition(
     "KV cache manager V2 (the built-in model's requires_kv_cache_manager_v2)",
     _kv_cache_manager_v2,
-    needed_by=("adp_context_admission", "global_decode_splitkv"),
+    needed_by=("adp_context_admission", "global_decode_splitkv", "narrow_block_offsets"),
 )
 
 #: The engine's context-admission hook: RuntimeHooks.context_admission and the executor
@@ -549,6 +562,54 @@ CONTEXT_ADMISSION_HOOK = Precondition(
     "edit of tensorrt_llm/_torch/pyexecutor/runtime_hooks.py and py_executor.py delivered with this target)",
     _context_admission_hook,
     needed_by=("adp_context_admission",),
+)
+
+#: Where the engine opens the step-input window and routes the block-offset copy through
+#: it (the image's own code): ``(module, qualified name or None for the module, text)``.
+_STEP_INPUT_STAGER_SITES: Tuple[Tuple[str, Optional[str], str], ...] = (
+    ("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner", None, ".begin_if_eligible("),
+    (
+        "tensorrt_llm._torch.attention.backends.trtllm",
+        "TrtllmAttentionMetadata.prepare",
+        ".block_offsets(",
+    ),
+)
+
+
+def _step_input_stager_sites(text_model, model_config) -> bool:
+    """The loaded engine reads ``RuntimeHooks.step_input_stager`` and routes its writes through
+    the window: the field exists, the decoder runner opens the window
+    (``begin_if_eligible``) and ``TrtllmAttentionMetadata.prepare`` hands the block-offset copy
+    to it (``_STEP_INPUT_STAGER_SITES``). Without the source to read, it does not hold."""
+    import importlib
+    import inspect
+
+    from tensorrt_llm._torch.pyexecutor import runtime_hooks
+
+    if "step_input_stager" not in {f.name for f in dataclasses.fields(runtime_hooks.RuntimeHooks)}:
+        return False
+    for module_name, qualname, call in _STEP_INPUT_STAGER_SITES:
+        try:
+            target = importlib.import_module(module_name)
+            for part in qualname.split(".") if qualname else ():
+                target = getattr(target, part)
+            source = inspect.getsource(target)
+        except (ImportError, AttributeError, OSError, TypeError):
+            return False
+        if call not in source:
+            return False
+    return True
+
+
+#: The engine's step-input stager sites (image code, not an edit): the window the decoder
+#: runner opens around a step's input preparation and the block-offset call of the TRT-LLM
+#: attention metadata's ``prepare``, which ``narrow_block_offsets`` takes over.
+STEP_INPUT_STAGER_SITES = Precondition(
+    "the engine's step-input stager sites (RuntimeHooks.step_input_stager, opened by the decoder "
+    "runner around the input preparation; TrtllmAttentionMetadata.prepare's block-offset copy "
+    "routed through it)",
+    _step_input_stager_sites,
+    needed_by=("narrow_block_offsets",),
 )
 
 def _trtllm_attention_backend(text_model, model_config) -> bool:
@@ -593,11 +654,12 @@ FP8_KV_CACHE = Precondition(
 )
 
 #: The TRTLLM attention backend: the fused-QKV operand the prep writes and the paged KV
-#: cache the decode path reads are this backend's.
+#: cache the decode path reads are this backend's, and its metadata's ``prepare`` is where
+#: the block-offset copy ``narrow_block_offsets`` takes over is called.
 TRTLLM_ATTENTION_BACKEND = Precondition(
     "the TRTLLM attention backend (attn_backend TRTLLM)",
     _trtllm_attention_backend,
-    needed_by=_ATTENTION_PATHS,
+    needed_by=_ATTENTION_PATHS + ("narrow_block_offsets",),
 )
 
 #: The built-in prep's kernels are the ones ``preattn_prep`` reproduces bit for bit.
@@ -627,6 +689,7 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     Precondition("programmatic dependent launch (TRTLLM_ENABLE_PDL=1)", _pdl_enabled),
     KV_CACHE_MANAGER_V2,
     CONTEXT_ADMISSION_HOOK,
+    STEP_INPUT_STAGER_SITES,
     TRTLLM_ATTENTION_BACKEND,
     BUILTIN_PREP_KERNELS,
     DEFAULT_QKV_WEIGHT_LAYOUT,

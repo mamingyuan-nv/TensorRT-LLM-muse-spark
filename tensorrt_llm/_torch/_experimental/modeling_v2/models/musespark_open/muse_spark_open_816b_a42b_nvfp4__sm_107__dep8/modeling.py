@@ -55,7 +55,11 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   target-owned ops, bitwise the built-in model's bands at and above 128 rows;
 * ``global_decode_splitkv`` (``attention``, ``kernels/global_decode_splitkv``), the 16
   global layers' pure decode steps on a split-KV CuTe-DSL kernel over the KV cache in
-  place (not bitwise: another softmax split and the fp8-P scale; accuracy-gated).
+  place (not bitwise: another softmax split and the fp8-P scale; accuracy-gated);
+* ``narrow_block_offsets`` (``runtime``, ``ops/runtime/narrow_block_offsets``), the
+  executor's step-input stager: the input copies issued unchanged, and the KV cache
+  manager V2's block-offset copy reading only the block columns in use, the native
+  copy's bytes on its stream.
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
@@ -305,7 +309,13 @@ class DecodeTarget:
 #: adp_context_admission is armed by default for DEP8 (a leadership decision), so a
 #: context burst runs as one full context step per rank.
 DEP8_PATHS: frozenset = frozenset(
-    {"adp_context_admission", "preattn_prep", "attention_norm_gate", "global_decode_splitkv"}
+    {
+        "adp_context_admission",
+        "preattn_prep",
+        "attention_norm_gate",
+        "global_decode_splitkv",
+        "narrow_block_offsets",
+    }
 )
 
 #: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast
