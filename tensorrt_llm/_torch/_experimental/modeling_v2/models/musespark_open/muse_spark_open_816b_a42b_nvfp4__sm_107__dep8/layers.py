@@ -195,7 +195,9 @@ def install_global_decode_dielocal(
 
     Builds and loads the kernel's JIT library and checks that the loaded attention kernel is the
     measured build (96 registers, no local memory) before any layer changes; the refusal is agreed
-    over the TP group. Returns the library's description.
+    over the TP group. Then registers the path's engagement counter (``decode.ENGAGEMENT``) as a step
+    observer of the co-located KV cache managers (``kv_slot_colocate.manager.STEP_OBSERVERS``). Returns
+    the library's description.
 
     Raises:
         ValueError: if a global layer has no split-KV path, or the library fails to build, load or
@@ -203,6 +205,7 @@ def install_global_decode_dielocal(
     """
     from .kernels.global_decode_dielocal import decode as _dielocal
     from .kernels.global_decode_splitkv import decode as _splitkv
+    from .kernels.kv_slot_colocate import manager as _colocate
     from .ops.attention._dielocal import library as _library
     from .ops.attention.decode_append_q8 import decode_append_q8
     from .ops.attention.global_decode_dielocal import global_decode_dielocal
@@ -235,6 +238,7 @@ def install_global_decode_dielocal(
         )
 
     described = _dispatch.agreed_install(_mapping(model), install)
+    _dielocal.ENGAGEMENT.attach(_colocate.STEP_OBSERVERS)
     batches = sorted(_dielocal.ENGAGED_BATCHES)
     logger.info(
         f"{_dispatch.TAG} dep8 global_decode_dielocal installed: the pure decode steps of the "

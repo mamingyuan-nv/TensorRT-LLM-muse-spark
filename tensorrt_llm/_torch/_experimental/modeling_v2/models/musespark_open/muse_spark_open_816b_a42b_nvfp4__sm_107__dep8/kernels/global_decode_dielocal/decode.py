@@ -24,10 +24,16 @@ CUDA graph), and engages when, on top of the split-KV path's own conditions:
 Then ``decode_append_q8`` appends the step's K/V into the cache (the bytes the split-KV path and the
 C++ op write) and copies the queries into a contiguous BF16 buffer (its query output in BF16, no KV
 scale: an exact copy), and ``global_decode_dielocal`` runs the kernel on the pool in place.
+
+``Engagement`` counts on the host, per rank, every forward (CUDA-graph replays included, the KV
+estimation's excluded) and which of the in-band pure decode forwards the die-local path took; it logs
+one INFO line ``global_decode_dielocal engagement on this rank`` every ``ENGAGEMENT_EVERY`` forwards
+and a final one at shutdown (S6a review finding 6 b: the acc arm reports the engaged fraction).
 """
 
 from __future__ import annotations
 
+import atexit
 import threading
 import weakref
 from typing import Any, Dict, Optional, Tuple
@@ -83,6 +89,150 @@ def workspace_for(device: torch.device) -> Workspace:
         return ws
 
 
+#: Forwards (profiling excluded) between two periodic engagement lines; every line is cumulative from the
+#: process start.
+ENGAGEMENT_EVERY = 2000
+
+
+class Engagement:
+    """Host-side count of the forwards the die-local path serves on this rank: no device work, no sync.
+
+    ``step`` runs from ``KvColocateMixin.copy_batch_block_offsets`` (``kernels.kv_slot_colocate.manager.
+    STEP_OBSERVERS``; ``layers.install_global_decode_dielocal`` registers ``ENGAGEMENT`` there), which
+    ``TrtllmAttentionMetadata.prepare`` calls once per forward that has a KV cache manager, CUDA-graph
+    replays, warm-ups and captures included, unless a runtime stager takes the block-offset copy
+    (``stager.block_offsets``; none in S6a). It sorts each forward: the KV estimation's manager
+    (``profiling``, never in a fraction), a batch with a context request (``context``), a pure decode outside
+    ``ENGAGED_BATCHES`` (``decode_out_of_band``), or a pure decode in the band, counted per key (manager,
+    block-offset buffer, batch). ``decided`` runs from ``LayerDecodeDielocal.forward`` on every call that
+    executes Python (eager calls and the capture of a CUDA graph, never a replay) and records whether the
+    die-local path took that call's key. A graph replay runs what its capture decided, so in-band forwards
+    are resolved by their key's last recorded decision when a line is written: ``engaged``, ``declined``,
+    or ``unresolved`` (no decision recorded). ``mixed_keys`` counts keys that saw both decisions (their
+    forwards are all counted under the last one).
+
+    One INFO line every ``every`` forwards, and a final one (``final=1``) from the shutdown of a manager
+    whose forwards were counted or, failing that, at interpreter exit; key=value fields, cumulative.
+    """
+
+    def __init__(self, every: int = ENGAGEMENT_EVERY) -> None:
+        self.every = int(every)
+        self._lock = threading.Lock()
+        self._exit_hook = False
+        self.profiling = 0
+        self.forwards = 0
+        self.context = 0
+        self.out_of_band = 0
+        self.in_band: Dict[tuple, int] = {}
+        self.decisions: Dict[tuple, bool] = {}
+        self.mixed: set = set()
+        #: ids of the (non-estimation) managers whose forwards were counted: their shutdown writes the final line.
+        self.stepped: set = set()
+        self.final_written = False
+
+    def attach(self, observers: list) -> None:
+        """Observe the co-located managers' forwards (``observers`` is their ``STEP_OBSERVERS``), once."""
+        if self not in observers:
+            observers.append(self)
+        if not self._exit_hook:
+            atexit.register(self._at_exit)
+            self._exit_hook = True
+
+    def step(self, manager: Any, dst: Any, num_contexts: int, num_seqs: int) -> None:
+        """One forward's block-offset copy on ``manager`` into ``dst`` (host counts only)."""
+        if getattr(manager, "is_estimating_kv_cache", False):
+            self.profiling += 1
+            return
+        self.forwards += 1
+        self.stepped.add(id(manager))
+        if num_contexts:
+            self.context += 1
+        elif num_seqs not in ENGAGED_BATCHES:
+            self.out_of_band += 1
+        else:
+            key = (id(manager), dst.data_ptr(), int(num_seqs))
+            self.in_band[key] = self.in_band.get(key, 0) + 1
+        if self.forwards % self.every == 0:
+            self.write("every")
+
+    def decided(self, md: Any, engaged: bool) -> None:
+        """Whether the die-local path took this pure decode call (key: its manager, block-offset buffer, batch)."""
+        manager = getattr(md, "kv_cache_manager", None)
+        offsets = getattr(md, "kv_cache_block_offsets", None)
+        if (manager is None or offsets is None or getattr(md, "num_contexts", 1)
+                or getattr(manager, "is_estimating_kv_cache", False)):
+            return
+        key = (id(manager), offsets.data_ptr(), int(md.num_seqs))
+        old = self.decisions.get(key)
+        if old is not engaged:
+            if old is not None:
+                self.mixed.add(key)
+            self.decisions[key] = engaged
+
+    def summary(self) -> Dict[str, Any]:
+        """The fields of a line, in its order."""
+        engaged = declined = unresolved = 0
+        batches = []
+        for key, n in list(self.in_band.items()):
+            decision = self.decisions.get(key)
+            if decision is None:
+                unresolved += n
+            elif decision:
+                engaged += n
+                batches.append(key[2])
+            else:
+                declined += n
+        in_band = engaged + declined + unresolved
+        decode = in_band + self.out_of_band
+        return {
+            "forwards": self.forwards,
+            "context": self.context,
+            "decode_out_of_band": self.out_of_band,
+            "decode_in_band": in_band,
+            "engaged": engaged,
+            "declined": declined,
+            "unresolved": unresolved,
+            "mixed_keys": len(self.mixed),
+            "engaged_frac_in_band": engaged / in_band if in_band else 0.0,
+            "engaged_frac_decode": engaged / decode if decode else 0.0,
+            "engaged_batches": f"{min(batches)}..{max(batches)}" if batches else "none",
+            "profiling": self.profiling,
+        }
+
+    def line(self, final: bool, at: str) -> str:
+        fields = " ".join(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}" for k, v in self.summary().items())
+        return (f"{TAG} dep8 global_decode_dielocal engagement on this rank (host count of forwards, profiling "
+                f"excluded): final={int(final)} at={at} band={min(ENGAGED_BATCHES)}..{max(ENGAGED_BATCHES)} {fields}")
+
+    def write(self, at: str) -> None:
+        """Log a line: ``at`` = "every" (periodic), "shutdown" or "exit" (final: once, nothing after it)."""
+        final = at != "every"
+        with self._lock:
+            if self.final_written:
+                return
+            if final:
+                self.final_written = True
+            text = self.line(final, at)
+        logger.info(text)
+
+    def shutdown(self, manager: Any) -> None:
+        """The final line, from the shutdown of a manager whose forwards were counted (the KV estimation's
+        manager and a manager that never ran a forward write nothing)."""
+        if id(manager) in self.stepped and not getattr(manager, "is_estimating_kv_cache", False):
+            self.write("shutdown")
+
+    def _at_exit(self) -> None:
+        if not self.final_written and self.forwards:
+            try:
+                self.write("exit")
+            except Exception:  # the logger may be torn down at exit
+                pass
+
+
+#: This process's counter (``layers.install_global_decode_dielocal`` attaches it).
+ENGAGEMENT = Engagement()
+
+
 def _pool_flat(manager: Any, pool: int) -> Optional[torch.Tensor]:
     """The whole pool as a flat uint8 tensor from its base: the HND buffer of the pool's layer whose K
     page offset is 0 (that view spans the whole pool). With an odd number of 1 MiB slots it ends in a
@@ -116,6 +266,7 @@ class LayerDecodeDielocal:
     def forward(self, attention: Any, q: torch.Tensor, md: Any, output: Optional[torch.Tensor]):
         """The attention output ``[B, H * D]`` of this decode step, or None (built-in)."""
         out = self._forward(attention, q, md, output)
+        ENGAGEMENT.decided(md, out is not None)
         if out is not None:
             self.last_decline = ""
             return out

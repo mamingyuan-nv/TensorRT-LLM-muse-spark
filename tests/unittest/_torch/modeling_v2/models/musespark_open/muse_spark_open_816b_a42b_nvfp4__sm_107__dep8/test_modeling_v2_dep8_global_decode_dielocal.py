@@ -16,6 +16,13 @@
   below 16 GiB logs the WARNING ``declined on this rank``; a 17 GiB co-located serving pool logs ``die
   tables valid on this rank`` (needs the rebuilt E1/E2 libraries; skipped otherwise). One line per
   manager and pool (the verdict is cached).
+* The engagement counter (S6a review finding 6 b): the installer registers it as a step observer of the
+  co-located managers; each call records its decision per (manager, block-offset buffer, batch); the
+  counter sorts forwards (profiling, context, out of band, in band) and resolves graph replays by their
+  key's decision; one line every N forwards and a final one at the shutdown of a manager it counted. The
+  co-located class runs the image's ``copy_batch_block_offsets`` / ``shutdown`` and then tells its
+  observers (an observer that raises never fails the forward); the hook sits where every forward passes
+  (``TrtllmAttentionMetadata.prepare``, source pin) with the image method's signature.
 Its decode steps on a real co-located KV cache manager are the lab job's (against the split-KV path and
 the attention study's kernel, one process); its kernels are the op test's.
 """
@@ -42,6 +49,9 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
     kv_slot_colocate,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.kv_slot_colocate import (  # noqa: E501
+    manager as colocate,
 )
 
 assert torch.cuda.is_available(), "the dep8 die-local decode path needs a CUDA device"
@@ -87,6 +97,7 @@ def test_the_installer_wraps_the_split_kv_path_of_the_global_layers():
     assert isinstance(nope._d8_decode, dielocal.LayerDecodeDielocal)
     assert nope._d8_decode.fallback is inner and isinstance(inner, splitkv.LayerDecode)
     assert type(rope) is not d8_attention.Dep8Attention
+    assert colocate.STEP_OBSERVERS.count(dielocal.ENGAGEMENT) == 1  # the engagement counter, registered once
 
 
 def test_the_installer_refuses_without_the_split_kv_path():
@@ -146,7 +157,9 @@ def _metadata(num_seqs, num_contexts=0, manager=None, width=8):
     [(32, 0, False), (8, 0, True), (32, 1, True), (0, 0, True)],
     ids=["not-colocated", "batch-outside-the-band", "a-context-step", "zero-rows"],
 )
-def test_every_declined_call_runs_the_split_kv_path(batch, contexts, colocated):
+def test_every_declined_call_runs_the_split_kv_path(batch, contexts, colocated, monkeypatch):
+    counter = dielocal.Engagement()
+    monkeypatch.setattr(dielocal, "ENGAGEMENT", counter)
     nope = builtin_attention(False)
     nope.create_weights()
     manager = SimpleNamespace(tokens_per_block=32)
@@ -158,6 +171,8 @@ def test_every_declined_call_runs_the_split_kv_path(batch, contexts, colocated):
     out = path.forward(nope, q, _metadata(batch, contexts, manager), None)
     assert out == "fallback" and fallback.calls == 1
     assert append.calls == 0 and attn.calls == 0 and path.calls == 0
+    # the decision is recorded for a pure decode call (a context step has no key)
+    assert list(counter.decisions.values()) == ([] if contexts else [False])
 
 
 class _CachedManager:
@@ -186,11 +201,13 @@ class _ViewFallback(_Fallback):
         return (5, 0, None, None, None)
 
 
-def test_an_engaged_call_on_a_cached_verdict_reads_no_mapping_row():
+def test_an_engaged_call_on_a_cached_verdict_reads_no_mapping_row(monkeypatch):
     """S6a review finding 5: an eager call whose pool verdict is cached reaches both ops without scanning the
     manager's pool mapping (the scan cost about 60 us per layer call; it now runs only when the tables are learned)."""
     import weakref
 
+    counter = dielocal.Engagement()
+    monkeypatch.setattr(dielocal, "ENGAGEMENT", counter)
     nope = builtin_attention(False)
     nope.create_weights()
     manager = _CachedManager()
@@ -202,9 +219,11 @@ def test_an_engaged_call_on_a_cached_verdict_reads_no_mapping_row():
         fallback, append, attn = _ViewFallback(), _Op(), _Op()
         path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None)
         q = torch.zeros(32, (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
-        out = path.forward(nope, q, _metadata(32, 0, manager, width=4608), None)
+        md = _metadata(32, 0, manager, width=4608)
+        out = path.forward(nope, q, md, None)
         assert tuple(out.shape) == (32, 128 * 64) and path.last_decline == ""
         assert append.calls == 1 and attn.calls == 1 and fallback.calls == 0 and path.calls == 1
+        assert counter.decisions == {(id(manager), md.kv_cache_block_offsets.data_ptr(), 32): True}
     finally:
         with dielocal._LOCK:
             dielocal._POOLS.pop(key, None)
@@ -310,3 +329,145 @@ def test_the_verdict_line_of_each_manager(case, monkeypatch):
         with dielocal._LOCK:
             dielocal._POOLS.pop((id(manager), pool), None)
         manager.shutdown()
+
+
+# --------------------------------------------------------------------------
+# The engagement counter (S6a review finding 6 b)
+# --------------------------------------------------------------------------
+
+
+class _Dst:
+    """A block-offset buffer stand-in (the counter reads its address only)."""
+
+    def __init__(self, ptr: int):
+        self.ptr = ptr
+
+    def data_ptr(self) -> int:
+        return self.ptr
+
+
+def _md(manager, dst, batch: int, contexts: int = 0):
+    return SimpleNamespace(kv_cache_manager=manager, kv_cache_block_offsets=dst, num_seqs=batch, num_contexts=contexts)
+
+
+def test_the_engagement_counter_sorts_forwards_and_resolves_graph_replays(monkeypatch):
+    log = _Log()
+    monkeypatch.setattr(dielocal, "logger", log)
+    counter = dielocal.Engagement(every=10)
+    serving = SimpleNamespace(is_estimating_kv_cache=False)
+    estimation = SimpleNamespace(is_estimating_kv_cache=True)
+    eager, graph32, graph20, graph24 = _Dst(1 << 20), _Dst(2 << 20), _Dst(3 << 20), _Dst(4 << 20)
+    # the KV estimation's dummy forwards: counted as profiling only, never decided
+    for _ in range(3):
+        counter.step(estimation, eager, 0, 32)
+    counter.decided(_md(estimation, eager, 32), True)
+    # the captures decide (16 layer calls each); the replays only pass through the block-offset copy
+    for _ in range(16):
+        counter.decided(_md(serving, graph32, 32), True)
+        counter.decided(_md(serving, graph20, 20), False)  # e.g. a pool first met inside that capture
+    for _ in range(4):
+        counter.step(serving, graph32, 0, 32)
+    for _ in range(2):
+        counter.step(serving, graph20, 0, 20)
+    counter.step(serving, graph24, 0, 24)  # in band, no decision recorded: unresolved
+    counter.step(serving, eager, 1, 33)  # a batch with a context request
+    counter.step(serving, eager, 0, 8)  # a pure decode outside the band
+    assert log.lines == []
+    counter.step(serving, eager, 0, 8)  # the 10th counted forward: the first periodic line
+    assert counter.summary() == {
+        "forwards": 10, "context": 1, "decode_out_of_band": 2, "decode_in_band": 7, "engaged": 4, "declined": 2,
+        "unresolved": 1, "mixed_keys": 0, "engaged_frac_in_band": 4 / 7, "engaged_frac_decode": 4 / 9,
+        "engaged_batches": "32..32", "profiling": 3,
+    }
+    assert [level for level, _ in log.lines] == ["INFO"]
+    line = log.lines[0][1]
+    assert "dep8 global_decode_dielocal engagement on this rank (host count of forwards, profiling excluded): " in line
+    assert line.endswith(
+        "final=0 at=every band=16..32 forwards=10 context=1 decode_out_of_band=2 decode_in_band=7 engaged=4 declined=2 "
+        "unresolved=1 mixed_keys=0 engaged_frac_in_band=0.5714 engaged_frac_decode=0.4444 engaged_batches=32..32 "
+        "profiling=3"
+    ), line
+    # an eager in-band forward is its own key, decided during that forward (after its copy)
+    counter.step(serving, eager, 0, 16)
+    counter.decided(_md(serving, eager, 16), True)
+    # a key whose decision changes is flagged; its forwards follow the last decision
+    counter.decided(_md(serving, graph20, 20), True)
+    s = counter.summary()
+    got = (s["engaged"], s["declined"], s["unresolved"], s["mixed_keys"], s["engaged_batches"])
+    assert got == (7, 0, 1, 1, "16..32"), got
+    # the estimation manager's shutdown and that of a manager with no counted forward write nothing; the serving
+    # manager's writes the final line once, and nothing is written after it
+    counter.shutdown(estimation)
+    counter.shutdown(SimpleNamespace(is_estimating_kv_cache=False))
+    assert len(log.lines) == 1
+    counter.shutdown(serving)
+    counter.shutdown(serving)
+    counter._at_exit()
+    for _ in range(20):
+        counter.step(serving, eager, 0, 8)
+    assert len(log.lines) == 2, log.lines
+    assert " final=1 at=shutdown band=16..32 forwards=11 " in log.lines[1][1]
+
+
+def test_the_colocated_manager_tells_its_observers_every_block_offset_copy(monkeypatch):
+    class _Base:
+        def __init__(self):
+            self.copies = []
+            self.closed = False
+
+        def copy_batch_block_offsets(self, dst_tensor, request_ids, beam_width, num_contexts, num_seqs,
+                                     max_blocks=None):
+            self.copies.append((len(request_ids), beam_width, num_contexts, num_seqs, max_blocks))
+            return "copied"
+
+        def shutdown(self):
+            self.closed = True
+
+    class _Observer:
+        def __init__(self):
+            self.seen = []
+
+        def step(self, manager, dst, num_contexts, num_seqs):
+            assert manager.copies, "told before the copy"
+            self.seen.append(("step", manager, dst, num_contexts, num_seqs))
+
+        def shutdown(self, manager):
+            assert not manager.closed, "told after the manager closed"
+            self.seen.append(("shutdown", manager))
+
+    class _Broken:
+        def step(self, *args):
+            raise RuntimeError("boom")
+
+        def shutdown(self, *args):
+            raise RuntimeError("boom")
+
+    log = _Log()
+    monkeypatch.setattr(colocate, "logger", log)
+    manager = type("Colocated", (colocate.KvColocateMixin, _Base), {})()
+    dst = object()
+    monkeypatch.setattr(colocate, "STEP_OBSERVERS", [])
+    assert manager.copy_batch_block_offsets(dst, [1, 2], 1, 0, 2, max_blocks=7) == "copied"  # no observer
+    observer = _Observer()
+    monkeypatch.setattr(colocate, "STEP_OBSERVERS", [_Broken(), observer])
+    assert manager.copy_batch_block_offsets(dst, [1, 2, 3], 1, 1, 3, max_blocks=None) == "copied"
+    assert manager.copy_batch_block_offsets(dst, [1, 2, 3], 1, 0, 3) == "copied"
+    manager.shutdown()
+    assert manager.copies == [(2, 1, 0, 2, 7), (3, 1, 1, 3, None), (3, 1, 0, 3, None)] and manager.closed
+    assert observer.seen == [("step", manager, dst, 1, 3), ("step", manager, dst, 0, 3), ("shutdown", manager)]
+    assert len(log.lines) == 3 and all(level == "WARNING" and "_Broken." in line for level, line in log.lines)
+
+
+def test_the_observer_hook_sits_where_every_forward_passes():
+    import inspect
+
+    from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    cls = kv_slot_colocate.KvSlotColocate()(KVCacheManagerV2, SimpleNamespace(enable_kv_pool_rebalance=False))
+    assert cls.copy_batch_block_offsets is colocate.KvColocateMixin.copy_batch_block_offsets
+    assert cls.shutdown is colocate.KvColocateMixin.shutdown
+    params = list(inspect.signature(KVCacheManagerV2.copy_batch_block_offsets).parameters)
+    assert params[:6] == ["self", "dst_tensor", "request_ids", "beam_width", "num_contexts", "num_seqs"], params
+    # prepare() runs on every forward (graph replays included) and copies the block offsets through the manager
+    assert "self.kv_cache_manager.copy_batch_block_offsets(" in inspect.getsource(TrtllmAttentionMetadata.prepare)

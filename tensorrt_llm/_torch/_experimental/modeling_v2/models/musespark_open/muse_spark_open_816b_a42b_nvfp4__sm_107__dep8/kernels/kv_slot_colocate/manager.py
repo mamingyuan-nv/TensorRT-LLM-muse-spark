@@ -20,6 +20,13 @@ only documented hooks of ``KVCacheManagerV2`` (``_validate_speculative_config``,
 ``_build_cache_config`` and its ``_prepare_page_table_tensor`` (under a lock, the previous value restored),
 which is where the C++ manager is built.
 
+Step observers. ``copy_batch_block_offsets`` (called by ``TrtllmAttentionMetadata.prepare`` once per
+forward, CUDA-graph replays included) and ``shutdown`` run the image's method unchanged, then tell each
+object in ``STEP_OBSERVERS`` (host-side calls only: ``step(manager, dst, num_contexts, num_seqs)`` after
+the copy, ``shutdown(manager)`` before the manager closes). ``global_decode_dielocal``'s installer registers
+its engagement counter there; with no observer both are plain pass-throughs. An observer that raises is
+logged once and never fails the forward.
+
 Safety. If the loaded ``libtensorrt_llm.so`` is the image's, no pool is reordered and the manager stays
 pristine (two-column mapping; logged). If it reordered a pool but the loaded ``libth_common.so`` cannot read
 the third column (``engine_reads_k_page_offset``), construction raises: the image's attention op would
@@ -38,7 +45,7 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -67,6 +74,21 @@ KV_COLOCATE_BYTES = 1 << 17
 _ENV_LOCK = threading.Lock()
 _NOT_SET = object()  # this manager did not touch the env var
 _ABSENT = object()  # the env var did not exist before this manager set it
+
+#: Host-side observers of every co-located-class manager's forwards (see the module docstring):
+#: ``step(manager, dst, num_contexts, num_seqs)`` and ``shutdown(manager)``.
+STEP_OBSERVERS: List[Any] = []
+
+
+def _notify(method: str, *args) -> None:
+    for observer in list(STEP_OBSERVERS):
+        try:
+            getattr(observer, method)(*args)
+        except Exception as error:  # counting must never fail a forward or a shutdown
+            logger.warning_once(
+                f"{TAG} dep8 kv_slot_colocate: step observer {type(observer).__name__}.{method} failed: {error!r}",
+                key=f"musespark_open.dep8.kv_slot_colocate.observer.{type(observer).__name__}.{method}",
+            )
 
 
 class KvColocateMixin:
@@ -173,6 +195,19 @@ class KvColocateMixin:
         else:
             shape = [n, self.kv_factor, heads, self.tokens_per_block, head_dim]
         return convert_to_torch_tensor(TensorWrapper(addr_key, self.dtype, shape))
+
+    # ------------------------------------------------------------------ step observers (host only)
+    def copy_batch_block_offsets(self, dst_tensor, request_ids, beam_width, num_contexts, num_seqs, *args, **kwargs):
+        result = super().copy_batch_block_offsets(dst_tensor, request_ids, beam_width, num_contexts, num_seqs,
+                                                  *args, **kwargs)
+        if STEP_OBSERVERS:
+            _notify("step", self, dst_tensor, num_contexts, num_seqs)
+        return result
+
+    def shutdown(self):
+        if STEP_OBSERVERS:
+            _notify("shutdown", self)
+        return super().shutdown()
 
     # ------------------------------------------------------------------ what the target reads
     def kv_colocated_pools(self) -> Dict[int, int]:
