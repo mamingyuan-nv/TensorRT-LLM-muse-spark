@@ -1176,3 +1176,35 @@ of the context preprocess's FMHA workspace, which the engine sizes without a mul
 - Served: boot, prefill A/B, GSM8K; cubin availability on the served nodes; first-use JIT time per rank.
 - flashinfer's actual multi-CTA scratch use against the bound (not measured).
 - Option B is not built (spec above).
+
+### S4 lab task: first results (read from the task's logs while it ran; `VERDICT.json` is the record)
+
+Task `5_20261104-183548_s4_lab_e5c884a` started at 18:35:58 on holder 964222, hecate0161 (class A, A-TS6 board
+`699-2G558-2202-TS6`, `V/nodeclass/classes.csv`); out dir `V/out/s4lab/5_20261104-183548_s4_lab_e5c884a.964222/`. When this
+was written (18:40) the `image`, `v1force`, `v1auto` and `acc` steps had finished; `real`, the suites, the smoke and
+`cmp_s4.py` were still running. Counts below compare the outputs' sha256 prefixes from the RESULT lines (`cmp_s4.py`
+compares the saved tensors).
+
+**Option A (criteria §1): every criterion met on the 33 cases of 951798.**
+- d8force is bitwise equal to v1force on 33 / 33 cases (same output sha), and d8auto to v1auto on 33 / 33.
+- Every d8force call ran a trtllm-gen generation cubin: `fmhaSm107aKernel_QkvE4m3OBfloat16H64PagedKvCausalP32VarSeqQ128Kv256PersistentGroupedKeepsAbForGen`
+  on 32 cases, `...P32MultiCtasKvVarSeqQ128Kv256StaticGroupedKeepsAbForGen` on 5x16@139008, the same names v1force ran;
+  the context library ran exactly once per armed call (33 / 33).
+- The D8 cost model chose the generation kernel on exactly the 19 cases where v1auto ran a `ForGen` cubin (33 / 33 agree).
+- The appended K/V bytes equal the production append on 33 / 33 (whole pool, chunk slots poisoned first); d8force
+  deterministic with no NaN on 33 / 33; the 66 v1 runs deterministic.
+- Kernel time, CUPTI median of 5 (us): 5x1600@139008 prod 15,259.2, d8 14,173.4, v1force 14,166.6, v1auto 14,166.3
+  (951798: 15,256.8 / 14,170.7). d8 vs v1force: -0.004 % to +0.14 % on 32 cases, +1.4 % on 5x16@139008 (199.8 vs 197.0).
+- vs FP64 with e4m3 queries, d8force (= v1force) is below prod on 33 / 33 cases (5x1600@139008: 0.00553 vs 0.00666), and
+  with BF16 queries on 33 / 33.
+
+**Accuracy G1 (criteria §2): pass on every set.** e8 rel-L2 prod -> d8: harness 0.00666 -> 0.00553; sink 1.5:1 0.00744 ->
+0.00606; sink 2:1 0.00610 -> 0.00482; sink 2:1:0.5 0.00807 -> 0.00529; smoke 1x8192@0 0.00774 -> 0.00666, 5x16@139008
+0.00549 -> 0.00509, 5x64@139008 0.00407 -> 0.00395, 3x1001@4097 0.00831 -> 0.00719, mixed 0.00817 -> 0.00730,
+1x1600@139008 0.00674 -> 0.00552, 5x1600@16384 0.00793 -> 0.00659. Largest per-row e8 rel-L2 on the sink sets (gated):
+0.0097 -> 0.0083, 0.0093 -> 0.0071, 0.0096 -> 0.0068. Max-abs (reported, not gated): equal or lower on 10 of 11 sets,
+higher on 5x16@139008 (0.01560 -> 0.01565, as the overlay's README reported for that case). All deterministic, no NaN.
+(On 1x8192@0 the largest per-row error is 0.01005 in both, d8 higher in the sixth digit; that set is not gated on it.)
+
+Pending at writing: the real-activation sets (96 items: `gsm8k_first`, `long_c0`, `long_c1`), the tree and baseline
+suites with the re-run classification, `smoke_s4.py`, and `VERDICT.json`.
