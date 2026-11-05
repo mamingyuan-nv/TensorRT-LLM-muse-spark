@@ -177,6 +177,22 @@ def install_vocab_parallel_head(shell: Any, plan: "_dispatch.Plan") -> None:
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     _head.log_install(head, freed, before - torch.cuda.memory_allocated(device))
+def install_a2a_decode(shell: Any, plan: "_dispatch.Plan") -> None:
+    """``a2a_decode``: every MoE layer's communication re-classed with the v2 round protocol
+    (``kernels.a2a_decode.install``: refusal agreed, library loaded agreed, sync region allocated
+    collectively). Idempotent."""
+    from .kernels import a2a_decode
+
+    a2a_decode.install(shell, plan)
+
+
+def install_a2a_context_combine(shell: Any, plan: "_dispatch.Plan") -> None:
+    """``a2a_context_combine``: every MoE layer's communication gets the persistent-grid combine for
+    the stock protocol's large rounds (``kernels.a2a_context_combine.install``: refusal agreed,
+    library loaded agreed; after ``a2a_decode``'s re-class). Idempotent."""
+    from .kernels import a2a_context_combine
+
+    a2a_context_combine.install(shell, plan)
 
 
 #: ``(fast path, install(shell, plan))`` for every fast path the ``load`` hook installs, in
@@ -185,6 +201,8 @@ LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...]
     ("static_expert_placement", install_static_expert_placement),
     ("expert_tactics", install_expert_tactics),
     ("vocab_parallel_head", install_vocab_parallel_head),
+    ("a2a_decode", install_a2a_decode),
+    ("a2a_context_combine", install_a2a_context_combine),
 )
 
 

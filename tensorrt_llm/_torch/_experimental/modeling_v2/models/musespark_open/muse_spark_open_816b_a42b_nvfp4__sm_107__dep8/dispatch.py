@@ -209,6 +209,30 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "load",
         depends_on=("fused_softcap",),
     ),
+    FastPath(
+        "a2a_decode",
+        "every MoE layer's communication (all 62, re-classed as comm.Dep8NVLinkOneSided after the "
+        "weights load) runs each round of 1..128 tokens per rank whose payload rows fit an LL row "
+        "on the v2 protocol: one dispatch kernel (routing per CTA, deterministic slots, LL rows, "
+        "fused sanitize) and one pull combine kernel (the stock reduction tree, bitwise), "
+        "synchronised by device epochs in a symmetric sync region; the protocol is chosen inside "
+        "the communication object from runtime_max_tokens_per_rank and the layer's rows, so every "
+        "rank takes the same one; other rounds the stock kernels (kernels/a2a_decode; JIT library "
+        "ops/comm/_a2a)",
+        "load",
+        depends_on=("flat_moe",),
+    ),
+    FastPath(
+        "a2a_context_combine",
+        "every MoE layer's stock-protocol rounds of >= 129 tokens per rank (prefill and mixed steps, "
+        "the prefill-graph buckets) combine as one persistent-grid kernel (the resident CTAs, one "
+        "readiness barrier each, all contributions in flight) instead of one CTA per token, when "
+        "the BF16 payload is in the combine workspace; the stock protocol's flags and words and the "
+        "stock reduction tree, so bitwise and wire-compatible with the stock combine "
+        "(kernels/a2a_context_combine; JIT library ops/comm/_a2a)",
+        "load",
+        depends_on=("a2a_decode",),
+    ),
 )
 
 #: The name of every fast path.
@@ -798,18 +822,23 @@ def _vocab_parallel_config(text_model, model_config) -> bool:
     return vocab_parallel_config_refusal(model_config) is None
 
 
-#: ninja and nvcc, which torch's extension loader builds the head's CUDA library with.
+#: The all-to-all fast paths (``comm.Dep8NVLinkOneSided``'s kernels, JIT-built CUDA libraries).
+_A2A_PATHS: Tuple[str, ...] = ("a2a_decode", "a2a_context_combine")
+
+#: ninja and nvcc, which torch's extension loader builds the target's CUDA libraries with
+#: (the head's and the A2A libraries).
 JIT_TOOLCHAIN = Precondition(
     "ninja and nvcc for the JIT-built CUDA libraries (torch.utils.cpp_extension)",
     _jit_toolchain,
-    needed_by=("vocab_parallel_head",),
+    needed_by=_A2A_PATHS + ("vocab_parallel_head",),
 )
 
-#: MNNVL fabric memory on the eight-rank group: the head's gather and exchange buffers.
+#: MNNVL fabric memory on the eight-rank group: the v2 protocol's symmetric sync region and the
+#: head's gather and exchange buffers.
 MNNVL_FABRIC = Precondition(
     "MNNVL fabric memory across the eight ranks (MnnvlMemory.supports_mnnvl)",
     _mnnvl,
-    needed_by=("vocab_parallel_head",),
+    needed_by=_A2A_PATHS + ("vocab_parallel_head",),
 )
 
 #: The head the vocab-parallel path is written for: untied, no LoRA, a vocabulary that splits

@@ -1,4 +1,4 @@
-# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`, last section)
+# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`), on branch `s2b` stage S2b, on branch `s4` stage S4, on branch `s6a` stage S6a, and on branch `s6m` the S23 + S2b + S4 + S6a merge (stage S6m, last section)
 
 Git repository (local, no remote) mirroring the package paths of TensorRT-LLM image fc6d7acc84:
 
@@ -2182,3 +2182,251 @@ Cite them as "S2a dev. n" and "S3 dev. n". S23 continues at 40.
 - The router_pool_overlap side-stream count `<N>` is still unobserved (estimate 1).
 - The two queued tasks' VERDICTs: pending at tagging. Their results go into a NOTES-only commit after the tag, and the
   tag is not moved.
+
+## Stage S2b: the A2A kernels (DESIGN.md 7 row S2b; 2.4 rule 2, 2.5 a/d, 3.1 #14-#15, 4.4, 5.1, 6.1, 6.3, 6.7 T-SYM-1/2/3, T-BCG-1)
+
+Built on branch `s2b` (worktree `V/tree_s2b`, created from tag `v2s2a-cand` = `8837683` with
+`git -C V/tree worktree add V/tree_s2b -b s2b v2s2a-cand`). `main`, `s1`, `s2a`, `s3`, `lab/tbcg0` and every existing tag
+are untouched. S2a's review fixes land on `s2a` in parallel (933e335, 1a35b18 and later); this branch will be rebased onto
+them. To keep that rebase small, S2b changes only: the A2A sources and host code (new files), `comm.py`, three
+registration hunks (`dispatch.py`: two `FastPath`s and two preconditions; `weights.py`: two load installers; `modeling.py`:
+two `DEP8_PATHS` names and two docstring bullets), their tests, and this file. `INTENDED_PATHS` needs no change (the dep8
+directory is already listed). Nothing was served; nothing was pushed.
+
+### Commits (one per fast path, then the lab-run test)
+
+| commit | what |
+|---|---|
+| `3df1d0b` | `a2a_decode`: `comm.Dep8NVLinkOneSided` (re-class of the built-in `NVLinkOneSided`; per-round protocol choice; the built-in dispatch / combine bodies with the kernel call replaced; `reset_state` abandon; checkpoint refused); `kernels/a2a_decode/` (`V2Protocol`, `refusal`, `install`; `transport.py`: the sync region, `epoch_resync`, the shipped constants, the spin budget); `ops/comm/a2a_v2_dispatch.py`, `ops/comm/a2a_v2_combine.py` (entries); `ops/comm/_a2a/{a2a_v2.cuh, dep8_a2a_v2.cu, library.py}`; preconditions `JIT_TOOLCHAIN`, `MNNVL_FABRIC`; load installer; tests (CPU comm test, one-GPU entry test, dispatch / context-admission test updates) |
+| `8fe9c43` | `a2a_context_combine`: `kernels/a2a_context_combine/` (`CtxCombine`, `install`), `ops/comm/a2a_ctx_combine.py` (entry), `ops/comm/_a2a/{ctx_a2a.cuh, dep8_ctx_a2a.cu}` + the `a2a_ctx` library spec; load installer; tests |
+| `5d66816` | tests: `ops/comm/_a2a_op_matrix.py`, the multi-rank matrix of the three entries (lab-run under MPI, EP4 / EP8) |
+| `4830bef` | tests: the decode-round case of the persistent-combine CPU test used a stand-in workspace too small for a 128-row v2 dispatch region (the one tree-only failure of suite task 964135; package unchanged) |
+| the NOTES commit after it (tag `v2s2b-cand`) | this section |
+
+`tools/tree_check.sh 5d66816` (package identical at `4830bef`): rc 0, "55 package files differ from the image's, all committed and intended; 2 of 2 declared
+engine files changed" (S2a: 42; the 13 new files of the two fast paths). `git diff --check v2s2a-cand 5d66816`: clean.
+
+### The composition at S2b
+
+`DEP8_PATHS` = the 12 S2a paths + `a2a_decode`, `a2a_context_combine` (14; pinned exactly in the dispatch test). Log line
+(rank-local, every rank): `[musespark_open] sm107 dep8 on two nodes of 4 in one NVLink domain, speculation none: 14 fast
+paths: adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, flat_moe, router_bf16x3, fast_route,
+preexpert_quant, router_pool_overlap, expert_tactics, finalize_in_workspace, static_expert_placement, a2a_decode,
+a2a_context_combine`. `a2a_decode` depends on `flat_moe` (DESIGN 3.1 #14), `a2a_context_combine` on `a2a_decode`.
+
+**The communication object.** `a2a_decode`'s installer re-classes the `experts.comm` of all 62 layers (the BF16-expert layers
+0 / 61 too: their built-in scheduler calls the same object) as `Dep8NVLinkOneSided`. Per round:
+
+* dispatch: the first protocol of `comm._d8_protocols` whose `dispatch_refusal` is None takes the round, else the image's
+  `NVLinkOneSided.dispatch` runs unchanged (the stock fence protocol). The v2 protocol's refusal reads only agreed facts:
+  `runtime_max_tokens_per_rank = max(all_rank_num_tokens)` (1..128), the payload list's widths / dtypes (construction facts
+  of the layer: the flat chain's NVFP4 rows are 2,048 + 256 + 32 + 16 = 2,352 B; the BF16 layers' 8,192 + 32 + 16 = 8,240 B
+  exceed the LL row and stay stock), and the absence of EPLB statistics / a rank mask. Local placement (a strided or
+  misaligned payload) is fixed by a local copy, never by a different protocol, so ranks cannot diverge.
+* the protocol is recorded in the dispatch state (`_dispatch_state["d8_protocol"]`); the round's combine is that protocol's.
+  After a stock dispatch the first kernel of `comm._d8_combines` whose `combine_refusal` is None replaces the stock combine
+  (`CtxCombine`: at >= 129 tokens per rank, a BF16 `[ep, rmax, hidden]` payload already in this rank's combine region; it is
+  wire-compatible with the stock combine, which is why the payload test may be local), else the image's `combine` runs.
+* `reset_state` after a protocol dispatch without its combine calls the protocol's `abandon` (v2: the one-thread epoch
+  resync kernel, `E_c = E_d = max`) before the built-in reset.
+* the protocol path's dispatch / combine are the image's method bodies with the kernel call replaced (state machine, region
+  checks, rank-mask snapshot, watchdog copied); a CPU test pins the sha256 of the image's seven methods those copies follow.
+* host state under graphs: the choice runs at capture on the bucket's facts; the dispatch state is set and cleared inside the
+  forward; the v2 epochs are device words the kernels advance (a replay advances them like an eager round).
+
+**For S6 (`a2a_stack`: lx2 one-hop dispatch, #11 META, fin2 push, shc combine; value-exact).** It is one more round
+protocol: a class with `name`, `sanitizes`, `dispatch_refusal(comm, rmax, payloads, ids, expert_id_payload_index, kwargs)`,
+`dispatch(comm, ids, payloads, rmax, expert_id_payload_index) -> (recv views, dispatch end)`, `combine(comm, payload,
+local_tokens, rmax, combine_offset) -> out`, `abandon(comm)`; its sync state under its own key in
+`comm._workspace_state`; its sources and a `Spec` in `ops/comm/_a2a/library.py` (`SPECS`); its entries under
+`ops/comm/`; its installer puts it ahead of (or instead of) `V2Protocol` in `_d8_protocols`, as its own fast path in its
+own commit. Nothing in `Dep8NVLinkOneSided` changes. Being value-exact, it is tested exactly like v2 (bitwise vs the stock
+kernels and the reference, op matrix + lab parity).
+
+**Install lines** (one per path, every rank, after `load_weights`; texts from the code, not yet seen in a served log):
+
+* `[musespark_open] dep8 a2a_decode installed: the MoE dispatch / combine of all 62 layers run rounds of 1..128 tokens per
+  rank whose rows fit an LL row on the v2 kernels (library <12 hex>, LL dispatch, pull combine split 4); 1 sync region(s) of
+  8.2 MiB per rank; other rounds on the stock kernels` (8,650,752 B per rank at EP8; "8.2" is the `{:.1f}` of 8.25 [code])
+* `[musespark_open] dep8 a2a_context_combine installed: the stock-protocol rounds of >= 129 tokens per rank of all 62 layers
+  combine on the persistent-grid kernel (library <12 hex>, 2 x 256 threads per SM, pdl 1) when their BF16 payload is in the
+  workspace; other rounds on the stock combine`
+* per process, once per kernel pair: `[musespark_open] dep8 a2a: first round on dispatch a2a_v2 / combine a2a_v2:
+  runtime_max_tokens_per_rank=N`, `... dispatch stock / combine a2a_ctx ...`, `... dispatch stock / combine stock ...`;
+  once per reason: `[musespark_open] dep8 a2a_v2: stock kernels for a round of this layer: a dispatch row of 8240 B exceeds
+  the LL row (4096 B of payload)` (the BF16 layers' decode rounds; expected).
+
+**The kernels** (`ops/comm/_a2a/`). Sources ported from the overlays, byte-identical below the comment lines named here:
+`a2a_v2.cuh` = `OV/dep8_a2a_protocol/src/a2a_v2.cuh` (= `OV/dep8_r5/src/a2a_v2.cuh`, sha256 `089d4a6c...`) except line 3
+(the image tag in a comment); `dep8_a2a_v2.cu` (`a06b1d90...`) except lines 1-2 (header comment); `ctx_a2a.cuh`
+(`OV/dep8_ctx_a2a/src`, `834e0912...`) except comment lines 3 and 78; `dep8_ctx_a2a.cu` (`83b42a8e...`) except lines 1-2.
+The no-stale patterns: 0 hits in the package. JIT build (`library.py`, the S3 `lm_head_vp` pattern): `torch.utils.
+cpp_extension.load(is_python_module=False)`, flags `-O3 -std=c++17 -lineinfo -gencode=arch=compute_107a,code=sm_107a`
+(the overlays' `build.sh` without the static runtime and the other two archs), name `musespark_open_dep8_a2a_{v2,ctx}_sm107a_<sha256[:12] of the
+sources and flags>`; ctypes binding checked against the library's ABI version (2) and struct-size report; `load_agreed`
+loads on every rank and agrees through the MNNVL workspace communicator (a failure anywhere raises everywhere). The shipped
+protocol settings are module constants (`transport.DISPATCH_LL = True`, `COMBINE_SPLIT = 4`, `MAX_TOKENS = 128`;
+`kernels/a2a_context_combine.MIN_TOKENS = 129`), not env (DESIGN 3.1 "A/B-only knobs"). The spin budget reads the engine's
+`TRTLLM_MOE_A2A_TIMEOUT_SEC` / `_WARMUP_TIMEOUT_SEC` (max of 300 / 1,800 s at 2 GHz), as the overlays did.
+
+PDL edges added (source level; the deployed-SASS map of the consumers is open, below): `v2ll_dispatch_kernel` and
+`v2_combine_kernel` execute `cudaGridDependencySynchronize()` first (no global read before it). The dispatch triggers its
+dependents right after its wait, before its stores; the combine triggers after its readiness barrier, before its reduce
+stores: their consumers (the trtllm-gen expert runner after the dispatch; the unpool projection after the combine) must
+wait before reading -- the same edges r5 served. `ctx_prepare_combine_kernel` waits, triggers, then `flag_val += 1`;
+`ctx_combine_kernel` waits first and triggers at its end.
+
+### Tests (in the tree)
+
+| file | what |
+|---|---|
+| `.../sm_107__dep8/test_modeling_v2_dep8_comm.py` (CPU, 34 tests) | source pin of the image's copied methods; the v2 envelope (1..128 takes the NVFP4 rows; 0 / 129 / 256 / 1,792 / 8,000 refused; BF16 rows "8240 B exceeds the LL row"; EPLB / rank mask / int64 ids refused); the choice is the same on 8 stand-in ranks with different local rows; a protocol round writes the built-in dispatch state (+ `d8_protocol`) and combines on the same protocol, leaving the state idle; a stock round is the built-in dispatch / combine; `reset_state` abandons a protocol dispatch only; the v2 combine refuses a non-BF16 payload; checkpoint refused; `adopt` takes only the built-in class; install: all 62 re-classed, one sync region per shared workspace, one library load, idempotent, a refusal on layer 61 (CFT / rank mask / EPLB / top_k / low-precision) re-classes nothing, one rank's refusal raises on every rank naming it, a non-BF16 combine payload refused; the ctx combine takes stock-dispatched rounds of 129 / 256 / 1,792 whose payload is the region, a staged payload keeps the stock combine, 128 never reaches it, its install needs the a2a_decode re-class, one load each, idempotent; the shipped constants and spin budget |
+| `.../sm_107__dep8/ops/comm/test_modeling_v2_a2a_entries.py` (one GPU, 32 tests) | `ARCHS = {SM_107}`, every cell one the matrix drives; both libraries build and bind (128 / 64 / 8 KB / 16 KB layout, 8,650,752 B sync region at EP8); every launch refuses outside its envelope before launching (rmax 129, ep 65, L > rmax, rmax 0, rows past an LL row, rows not of 16 B, combine split 3, ctx hidden 4,100 / no out / ep 65); the dispatch reference on a worked EP4 example (dedup, token-order slots, sanitized ids); the combine reference is the stock tree (2^24, 1, 1, -2^24 gives 1, a sequential sum 0); `is_valid` of the three entries refuses what the kernels would answer wrongly |
+| `.../sm_107__dep8/ops/comm/_a2a_op_matrix.py` (lab-run, MPI, EP4 / EP8; not collected) | see Lab |
+| `.../test_modeling_v2_dep8_dispatch.py`, `..._context_admission.py` | the 14-path pin; the device preconditions (`comm.jit_toolchain_available`, `comm.mnnvl_available`) held on CPU and each refused under auto and require; `a2a_decode` is a load path on `flat_moe`, `a2a_context_combine` after it |
+
+### Lab (pool tasks; DESIGN 6.1 multi-rank cells, 6.3 parity, 6.7 T-SYM-1/2/3 and T-BCG-1)
+
+Harness outside the tree: `V/jobs/s2b/` (`lab_s2b.py`, `task_common.sh`, `task_{lab,suites,pair}.sh` and their renders
+`task_*_5d668164e7de.sh`, `run_suites_task.sh` = `jobs/run_suites.sbatch` with a task-given output dir, `smoke_s2b.py` =
+`smoke_s2a.py` with the 14-path composition and the two device preconditions). Export: `V/out/s2b/snap_5d668164e7de`
+(git archive of `5d66816`, read-only, `TREE_COMMIT`) and `V/out/s2b/snap_4830bef2dd90` (`4830bef`, the test fix; the
+same package; the NOTES commit after it changes no exported file). Outputs:
+`V/out/s2b/<kind>_<task id>_<holder job>/` with `info.txt` (nodes, classes), logs, `results.jsonl`, `RESULT.txt`, `VERDICT`.
+
+`lab_s2b.py`: phase `v1` = the v1 dep8_r5 `MuseSparkOpenMoE` with the S2a levers' flags plus `MUSESPARK_DEP_A2A_V2=1`,
+`MUSESPARK_DEP_CTX_A2A=1`, with dep8_ctx_a2a's `nvlink_one_sided.py` (= dep8_r5's + the ctx hunks, sha256 `944547d9...`) and
+both overlay libraries mounted for that phase only, writing per-(layer, case, rank) sha256 of the output; phase `v2` = the
+image's NVLinkOneSided (no v1 file mounted; checked: the module has no overlay flag), D = the built-in module re-classed with
+the explicit test plan without placement (S2a MoE paths + the two A2A paths; + expert_tactics at EP8), Ds2a = the same
+without the A2A paths. Cases: NVFP4 layer 30: decode M = 1..32, a zero-token step, buckets 64 / 128 / 256 / 1,792, 8,000,
+skew [8000, 1, 1600, 32]; BF16 layers (0, 61): M = 1 / 8 / 32, zero-token, 128 vs v1, and 256 / 8,000 / skew vs Ds2a only
+(v1's env sets `MUSESPARK_OPEN_BF16X3_ROUTER=1`, which moves the BF16 layers' built-in router above 128 rows, while the v2
+arms drop it: S2a env). Graphs (T-BCG-1): D captured at decode 32 and buckets 64 / 128 (v2) and 256 / 1,792 (stock dispatch
++ persistent combine), replayed on 2 new inputs == eager D == eager Ds2a. T-SYM on the chain [0, 30, 61]: T-SYM-1 rank 0
+8,000 tokens, others 32 (eager): completes, kernels per layer identical on every rank, NVFP4 layer on the persistent combine,
+D == Ds2a; T-SYM-2 rank 0 100, others 32: (i) eager D == Ds2a, v2 on 30 and stock on 0 / 61, (ii) bucket-128 graph of the
+chain replayed == eager D == eager Ds2a on the padded rows, (i) vs (ii) recorded; T-SYM-3 N rounds of random per-rank
+counts 0..300 (shared seed): D == Ds2a every round, kernel pairs tallied.
+
+Results (all EP4 tasks ran on one class-A node each; per-node rows of `V/nodeclass/classes.csv` in each `info.txt`):
+
+| task (holder, node) | snapshot | result |
+|---|---|---|
+| `5_20261104-183123_s2b_lab_ep4` (964268, hecate0143, A) | `5d66816` | **op matrix EP4: all_pass** -- the 16 cells of the three entries (v2 at 1 / 32 / 128 / hot rank / [32, 0, 7, 19]; persistent combine at 129 / 1,792 / 8,000 / 8,192 / hot 8,000 / [8000, 0, 6000, 4000]) each on the expected kernels, bitwise the reference and the same round on the stock kernels, and at v2 rounds the receive layout and routing words exactly the dispatch reference; graphs (v2 at 32, stock + persistent at 256 / 1,792) replayed == eager == reference; abandon + epoch resync then 6 rounds correct; 60 interleaved random rounds bitwise (57 stock/a2a_ctx, 3 a2a_v2/a2a_v2); library digests agreed on 4 ranks (`a2a_v2` `178dcef4a9f5`, `a2a_ctx` `e082f7afb227`, both built in that job's fresh `TORCH_EXTENSIONS_DIR` in about 2 s each); a build failure injected on rank 1 raised on every rank. **Lab phase v1 crashed** at the BF16 layer 0's first round: one rank's first-use flashinfer cubin download stalled 625 s and its peers' stock combine trapped at the 300 s A2A spin budget (`unspecified launch failure`); the v1 hashes were written only at the end, so lost. Phase v2: layer 30 D == Ds2a in 39 / 39 cases, D == V for the cases of <= 256 rows through the saved tensors (0 differing elements). Its graph check then **deadlocked: a harness bug** -- `ok &= ndiff(replay, run(D)) == 0 and ndiff(replay, run(Ds)) == 0` short-circuited, so the ranks whose first comparison failed skipped the Ds round (a collective) and the others waited for them (gdb: ranks 1 / 3 in `MPI_Allgather` of the final check, ranks 0 / 2 in `cudaDeviceSynchronize` on a spinning kernel). So on ranks 1 / 3 the second decode-32 replay differed from the eager D round once; how many elements is unknown (the step was cancelled). Fixed: both eager rounds run on every rank, then the diffs are recorded (`lab_s2b.py`), plus the harness-only 3,600 s spin budget and incremental v1 hashes |
+| `5_20261104-185238_s2b_lab_ep4_rerun` (964431, hecate0141, A) | `4830bef` | **op matrix EP4 all_pass; lab v1 all_pass (44 cases); lab v2 all_pass** (old graph-check code, which did not fail here): layer 30, 39 / 39 cases **D == V (r5 + ctx_a2a) bitwise**, D == Ds2a, deterministic, finite, kernels as expected and identical on every rank (decode M = 1..32, zero-token, buckets 64 / 128 on a2a_v2; 256 / 1,792 / 8,000 / skew on stock dispatch + a2a_ctx); graphs decode 32, buckets 64 / 128 / 256 / 1,792: replay == eager D == eager Ds2a; BF16 layer 0: M = 1 / 8 / 32, zero-token, 128 D == V and the 256 / 8,000 / skew rounds D == Ds2a, all on the stock kernels (the BF16 layer's payload is staged, so the persistent combine does not take it); **T-SYM-1** [8000, 32, 32, 32] on [0, 30]: completed, kernels ([stock, stock], [stock, a2a_ctx]) the same on every rank, D == Ds2a; **T-SYM-2** [100, 32, 32, 32]: (i) eager D == Ds2a with [stock, stock] on 0 and [a2a_v2, a2a_v2] on 30, (ii) the bucket-128 graph replay == eager D == eager Ds2a on the padded rows, (i) vs (ii) on the real rows: 0 / 229,201 / 229,111 / 237,956 of 262,144 elements differ on ranks 0..3 (the 32-row ranks' router band and the expert tactic's bucket change with the row count: batch variance, recorded); **T-SYM-3** 100 rounds of random counts 0..300: no hang, all bitwise D == Ds2a (96 rounds stock/a2a_ctx on 30, 4 a2a_v2). The BF16 layer stalled about 10 min on its first round in both phases again (cubin download), within the new 3,600 s budget |
+| `5_20261104-190237_s2b_lab_ep4_r2` (964776, hecate0115, A) | `4830bef` | fixed harness (graph diffs recorded): **op matrix, v1 (44 cases) and v2 all_pass**; graphs decode 32 / 64 / 128 / 256 / 1,792: 0 differing elements on every rank for replay vs D, replay vs Ds2a and D vs Ds2a (2 inputs each); parity, T-SYM-1/2/3 (100 rounds: 96 stock/a2a_ctx, 4 a2a_v2) as in 964431, the same (i)-vs-(ii) counts |
+| `4_20261104-185909_s2b_graphdiag` (964277, hecate0268, A) | `4830bef` | `graph_diag.py`, layer 30 decode 32, fresh process: control (S2a plan), base (+ A2A paths) and serial (a plain kernel after the dispatch): every rank, every step completed; replays == eager D and == eager Ds2a |
+| `4_20261104-191455_s2b_graphstress` (964410, hecate0267) | `4830bef` | did not start: `No space left on device` extracting the image into the node's `/tmp` (enroot) |
+| `4_20261104-192559_s2b_graphstress2` (964563, hecate0174) | `4830bef` | no result; see the incident below |
+| `4_20261104-194904_s2b_graphstress3` | `4830bef` | **queued** (200 graph replays at decode 32 and at bucket 256 after the lab's history, each vs eager D and eager Ds2a, differing elements per iteration) |
+| `5_20261104-183123_s2b_suites` (964135, hecate0144, A) | `5d66816` | tree 3,298 tests (baseline 2,717, 21 failures); tree failures the baseline does not have: 1, **`test_decode_sized_rounds_never_reach_the_persistent_combine` (a test bug, fixed in `4830bef`)**; tree-only tests 580 / 581 passed; smoke `s2b/smoke_s2b.py` 23 / 23 (the 14-path composition; ninja + nvcc and MNNVL hold on the device) |
+| `5_20261104-185238_s2b_d8tests` (964400, hecate0158, A) | `4830bef` | the dep8 test directory + claims, no-stale, routing, target contract, musespark routing: **507 passed** |
+| `5_20261104-183045_s2b_pair_ep8_tsym` (pair pool) | `5d66816` (package = `4830bef`'s) | **queued, not started** (pair holders pending): EP8 op matrix (the JIT build agreed on 8 ranks over 2 nodes, the injected failure), lab v1 / v2 on layers 30, 61, 0, graphs, T-SYM-1/2/3 with 400 rounds on [0, 30, 61]. It sources `task_common.sh` and copies `lab_s2b.py` at start, so it runs the fixed harness and the per-node Lustre flashinfer workspaces (`V/out/s2b/fi_ws`, seeded from `fi_cubin_stash`, a served dep8 arm's rank-0 cubins) |
+
+So DESIGN 7 row S2b's gates at EP4: multi-rank op cells, bitwise vs r5 + ctx_a2a at decode M = 1..32, buckets
+64 / 128 / 256 / 1,792, eager 8,000, zero-token and skewed steps, T-SYM-1/2/3, T-BCG-1 for both paths, the JIT build
+agreed (4 ranks): **pass** (task 964431, confirmed by r2 for the graphs). Open: the same at EP8 (pair task); the one
+unexplained replay != eager on 2 of 4 ranks in 964268 (not reproduced in 964431, 964776, 964277; the stress task counts
+mismatches over 200 graph replays after the lab's history).
+
+**Incident (my error, both stopped and cleaned).** The two `graphstress` tasks called `run_ranks` through
+`bash -c "$(declare -f run_ranks); ..."`, which did not carry the cubin-stash variables added to `run_ranks` that afternoon;
+with them empty, `cp -rn $FI_STASH/. ...` became `cp -rn /. ...`. On hecate0267 (holder 964410, task 191455) that copied
+the node's root filesystem, `/lustre` included, into node-local `/tmp` for about 8 minutes (444 GB in tmpfs left behind,
+removed at 19:46 through `srun --overlap`: `/tmp` back to 0 % used); the container could not start ("No space left on
+device"). On hecate0174 (holder 964563, task 192559) the copy ran inside the container for about 20 minutes (615 GB in the
+container root under `/tmp/enroot-data`); I killed it (`scancel`, `pkill`), pyxis was removing the container root
+(154 GB left) when the holder ended at 19:48; the final state of hecate0174's `/tmp` is not verified. Nothing was written
+under `/lustre` by the copies I can identify (their destinations were node-local); they did read `/lustre` heavily while
+they ran. Fix: `run_ranks` now refuses unset `FI_STASH` / `FI_WS` / `C` / `OUT` / `IMG` and an empty stash, and the
+diagnostic task calls it directly; the two rendered scripts were re-rendered from the fixed template.
+
+### Arm, env and provenance spec for the gates agent (GEN `gen_dep8.py` and `provenance_check.py` were not edited)
+
+* Variant `v2s2b` = `v2s2a`'s env (no `MUSESPARK_OPEN_BF16X3_ROUTER`) plus **`TORCH_EXTENSIONS_DIR=<per-arm cache dir>/torch_ext`**
+  (DESIGN 5.1: the directory must exist before submit; pyxis kills the job at about 50 s otherwise). No other env change
+  (DESIGN 5.3 row S2b: none): `TLLM_MOE_A2A_COMBINE_BLOCK_SIZE=512` stays (the stock rounds of layers 0 / 61 and every
+  prefill dispatch), `TRTLLM_MOE_A2A_TIMEOUT_SEC` / `_WARMUP_TIMEOUT_SEC` keep their defaults. No `MUSESPARK_DEP_A2A_V2` /
+  `MUSESPARK_DEP_CTX_A2A` (v1 flags) in a v2 arm, and no v1 `nvlink_one_sided.py` / `.so` mount. Mount: the tree package
+  of tag `v2s2b` as before. Pre-warm (DESIGN 4.4) is optional: the libraries build at load, agreed, under torch's file lock
+  in the shared `TORCH_EXTENSIONS_DIR` (EP4 lab: both built and loaded within the 8.3 s setup of job 964268's op matrix);
+  a pre-warm job that runs `library.a2a_v2(); library.a2a_ctx()` once on one sm_107 GPU with the same dir and image avoids
+  compiling at boot.
+* Same-node reference `dep8v1s2b` = `dep8v1s2a` + `MUSESPARK_DEP_A2A_V2=1` + `MUSESPARK_DEP_CTX_A2A=1`; mounts: replace
+  dep8_r5's `nvlink_one_sided.py` by `OV/dep8_ctx_a2a/tensorrt_llm/_torch/moe/fused_moe/communication/nvlink_one_sided.py`,
+  keep `libdep8_a2a_v2.so` (dep8_r5), add `OV/dep8_ctx_a2a/.../libdep8_ctx_a2a.so` next to it (DESIGN 6.6; MOUNTS.txt of
+  dep8_ctx_a2a).
+* Provenance stage `v2s2b` (add to `provenance_check.py`): the 14-path composition line on all 8 ranks; both install lines on
+  all 8 ranks with the same two library digests (for the `5d66816` sources: `a2a_v2` `178dcef4a9f5`, `a2a_ctx`
+  `e082f7afb227`, job 964268); no `failed to load on at least one rank`; env table = v2s2a's + `TORCH_EXTENSIONS_DIR`; no
+  v1 A2A flag or mount. Kernel evidence (nsys, per decode step and per ctx step): `dep8a2a::v2ll_dispatch_kernel<false>`
+  and `dep8a2a::v2_combine_kernel<false>` on the 60 NVFP4 layers' decode rounds (60 each per step) and no
+  `moeA2APrepareDispatchKernel` / `moeA2ADispatchKernel` / `moeA2ASanitizeExpertIdsKernel` / `moeA2APrepareCombineKernel` /
+  `moeA2ACombineKernel` there (they remain for layers 0 / 61: 2 per step each); at ctx steps
+  `dep8ctx::ctx_prepare_combine_kernel` + `dep8ctx::ctx_combine_kernel<256, 2, 1>` per layer whose payload is in the
+  workspace (60 NVFP4 layers; layers 0 / 61 as the T-SYM-1 record shows) and the stock dispatch kernels.
+  `dep8_v2_epoch_resync_kernel` appears only on an abandoned round.
+* Accuracy: DESIGN 7 asks for GSM8K after S2b. The path is bitwise against the stock kernels (the lab gates that), so the
+  GSM8K pair is a confirmation, run with the S2b acc arm (canary per user decision (e): isolated-cache-chain form).
+
+### Expected deltas [est] (vs `dep8v2s2a` on the same nodes)
+
+* Decode: **-0.5 to -0.72 ms per step [est]**. Sources: DESIGN 7 row S2b (r5 progress report "A2A -717 us" per decode step,
+  r5 vs r4, which also carried other A2A-side changes); the overlay's r4-scheduler-path test: -8.03 / -8.08 us per layer
+  (jobs 950335 / 950382) x 60 NVFP4 layers = -0.48 ms; its lab A2A chain: -9.50 us per layer (job 950334) x 60 = -0.57 ms
+  (the README's "~0.5-0.6 ms per decode step" used 62 layers; the BF16 layers' 8,240 B rows stay stock here as in r5).
+* Prefill (one 8,000-token step per rank, decision (a) validity rule, post hoc): **-2.6 ms [est]** = -43.2 us per layer
+  (r5-path test, job 951821, uniform routing) x 60 NVFP4 layers (-2.7 ms if layers 0 / 61 also take it); range -1.5 (skewed
+  routing, -25.1 us) to -3.4 ms (lab, -55.1 us x 62); 0.3-0.7 % of the 507 ms r4c step.
+* Mixed steps / prefill-graph buckets 256..3,072: -1 to -9 us per layer per round [est] (r5-path test at 129 / 512 / 2,048).
+
+### Deviations from DESIGN.md (S2b)
+
+38. Both A2A paths are `load`-hook paths. DESIGN 3.1 #14 lists "C (re-class) + L (sync region)", but a `FastPath` has one
+    hook and the shell is constructed under meta initialisation (`model_loader.py:948`), while the sync region and the
+    JIT libraries need real memory and an agreed load; the re-class at load precedes every forward.
+39. The persistent combine engages only when the payload is already in the combine region (the overlay's envelope; the
+    flat chain's `finalize_in_workspace` puts it there). DESIGN 6.7 T-SYM-1 expects it "on NVFP4 and BF16 layers": the BF16
+    layers' built-in scheduler decides their payload placement; the lab records which kernel they ran instead of asserting it.
+40. The multi-rank entry cells run under MPI in the lab (`_a2a_op_matrix.py`, srun one rank per GPU), not through
+    `comm/_rank_job.py` (it spawns ranks without MPI; `MnnvlMemory` splits `mpi_comm()`); the EP of a run is not a cell axis.
+41. T-SYM-1/2/3 and T-BCG-1 at module level (a chain of real MoE layers [0, 30, 61], the explicit test plan, hand-built
+    `all_rank_num_tokens`), not the 62-layer model through the engine's runners (as S2a's Deviations 35). T-SYM-2's
+    (i)-vs-(ii) bitwise equality is not asserted: the eager step dispatches 8 x 100 rows and the bucket 8 x 128, whose
+    expert tactics' buckets differ, and the 32-row ranks' router band differs (3..32 vs the 33..128 built-in band); the
+    replay is gated against eager on the same padded rows and against the stock kernels, (i) vs (ii) recorded. "Random
+    phases" of T-SYM-3 have no module-level meaning (the MoE sees only rows and `all_rank_num_tokens`).
+42. The overlay's fence-dispatch and push-combine variants compile (sources verbatim) but are unreachable from the target
+    (`DISPATCH_LL`, split 4); the dispatch entry keeps `ll` as an argument.
+43. JIT binaries differ from the overlays' `.so` (sm_107a only, shared cudart, torch's loader); outputs are compared, not
+    binaries.
+44. The v2 BF16-layer V comparison stops at 128 rows (lab text above): v1's env moves the BF16 layers' built-in router
+    above 128 rows (`MUSESPARK_OPEN_BF16X3_ROUTER=1`), which the v2 arms drop since S2a.
+
+### Not verified / open (S2b)
+
+- Nothing served: boot gate with the 14 paths (both install lines on 8 ranks, the agreed library digests), decode / prefill
+  A/B vs `dep8v1s2b` (prefill under user decision (a), disclosed as post hoc), the GSM8K pair after S2b, nsys kernel
+  evidence. Tag `v2s2b` (acceptance) not set; `v2s2b-cand` is the candidate.
+- `provenance_check.py` has no `v2s2b` stage; `gen_dep8.py` has no `v2s2b` / `v1s2b` variant (spec above).
+- EP8 lab (the pair task `5_20261104-183045_s2b_pair_ep8_tsym`, queued, pair holders pending): the op matrix on 8 ranks over
+  2 nodes (the JIT build agreed on 8 ranks, DESIGN 7), parity on layers 30 / 61 / 0, graphs, T-SYM-1/2/3 with 400 rounds.
+  Until it has run, every multi-rank claim above is EP4 only.
+- One unexplained graph result: in task 964268 the second decode-32 replay differed from the eager D round on ranks 1 and 3
+  (count unknown); three later runs on other nodes (964431, 964776, 964277) found 0 differing elements. The stress task
+  (`4_20261104-192559_s2b_graphstress2`, 200 replays at decode 32 and at bucket 256 after the lab's history) is the check;
+  until it and the EP8 graphs are clean this blocks acceptance.
+- Environment: a BF16-expert layer's first round stalls about 10 min on this cluster (flashinfer fetches its BF16 cubins from
+  artifactory; every fresh cache, every lab process). A served arm with a cold flashinfer cache would stall its first such
+  round the same way; the arms' per-rank caches under `cache/<arm>/dotcache` avoid it. The lab tasks now keep per-node
+  Lustre caches.
+- cuFlow: the deployed-SASS pre-wait map of the consumers of the new early triggers (the trtllm-gen expert runner after the
+  v2 dispatch, the unpool projection after the v2 combine) is not done (source level above; S2a's open item 3 already lists
+  the trtllm-gen FC1 / FC2 map); no delayed-producer arm for the A2A kernels.
+- Merge with S3: S3 defines `JIT_TOOLCHAIN` / `MNNVL_FABRIC` (needed by `vocab_parallel_head`, helpers in `head.py`) and
+  S2b the same two (needed by the A2A paths, helpers in `comm.py`): on merge keep one helper pair and union `needed_by`.
+  Both edit `weights.LOAD_INSTALLERS` and `DEP8_PATHS` (adjacent lines). Rebase onto the S2a review fixes: expected
+  conflict-free outside NOTES (they touch tests, the catalog entry and NOTES).
+- The BF16 layers keep the stock decode kernels (8,240 B rows); DESIGN's `MIN_TOKENS=1` idea for them (lab -6.2 us per
+  combine) is not taken.

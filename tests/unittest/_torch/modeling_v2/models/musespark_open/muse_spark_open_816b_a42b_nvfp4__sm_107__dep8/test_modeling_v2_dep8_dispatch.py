@@ -26,6 +26,7 @@ import pytest
 from tensorrt_llm._torch._experimental.modeling_v2._router_index import ModelingV2Mode
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
     attention,
+    comm,
     dispatch,
     head,
     layers,
@@ -104,6 +105,8 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "dense_gemm_table",
             "fused_softcap",
             "vocab_parallel_head",
+            "a2a_decode",
+            "a2a_context_combine",
         }
     )
 
@@ -259,6 +262,8 @@ def _device_preconditions_hold(monkeypatch):
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
     monkeypatch.setattr(head, "jit_toolchain_available", lambda: True)
     monkeypatch.setattr(head, "mnnvl_available", lambda: True)
+    monkeypatch.setattr(comm, "jit_toolchain_available", lambda: True)
+    monkeypatch.setattr(comm, "mnnvl_available", lambda: True)
 
 
 @pytest.fixture
@@ -444,6 +449,17 @@ def test_a_missing_head_toolchain_or_fabric_raises_under_every_mode(eight_ranks,
 
 
 @pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+@pytest.mark.parametrize(
+    "helper, missing",
+    [("jit_toolchain_available", "ninja and nvcc"), ("mnnvl_available", "MNNVL fabric memory")],
+)
+def test_a_missing_a2a_toolchain_or_fabric_raises_under_every_mode(eight_ranks, monkeypatch, mode, helper, missing):
+    monkeypatch.setattr(comm, helper, lambda: False)
+    with pytest.raises(ValueError, match=missing):
+        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+
+
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
 def test_a_tied_or_odd_vocabulary_raises_under_every_mode(eight_ranks, mode):
     for pretrained in (
         SimpleNamespace(vocab_size=202048, tie_word_embeddings=True),
@@ -459,3 +475,20 @@ def test_vocab_parallel_head_builds_on_fused_softcap():
     assert dispatch.closure({"vocab_parallel_head"}) == {"vocab_parallel_head", "fused_softcap"}
     assert dispatch._BY_NAME["vocab_parallel_head"].hook == "load"
     assert [name for name, _ in layers.HEAD_INSTALLERS] == ["fused_softcap"]
+def test_a2a_decode_is_a_load_path_on_the_flat_chain():
+    """The v2 protocol needs real device memory (its sync region) and an agreed library load, so it
+    installs after the weights load; it builds on flat_moe (DESIGN 3.1 #14: the finalize-in-workspace
+    and BF16-payload contract of the chain)."""
+    assert dispatch._BY_NAME["a2a_decode"].hook == "load"
+    assert dispatch.closure({"a2a_decode"}) == {"a2a_decode", "flat_moe"}
+    needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_decode" in p.needed_by}
+    assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}
+
+
+def test_a2a_context_combine_installs_after_the_reclass_it_extends():
+    assert dispatch._BY_NAME["a2a_context_combine"].hook == "load"
+    assert dispatch.closure({"a2a_context_combine"}) == {"a2a_context_combine", "a2a_decode", "flat_moe"}
+    names = [name for name, _ in weights.LOAD_INSTALLERS]
+    assert names[-2:] == ["a2a_decode", "a2a_context_combine"]
+    needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_context_combine" in p.needed_by}
+    assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}
