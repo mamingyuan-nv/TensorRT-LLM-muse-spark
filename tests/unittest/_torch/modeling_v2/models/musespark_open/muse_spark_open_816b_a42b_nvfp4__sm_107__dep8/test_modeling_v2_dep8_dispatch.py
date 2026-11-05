@@ -26,12 +26,11 @@ import pytest
 from tensorrt_llm._torch._experimental.modeling_v2._router_index import ModelingV2Mode
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
     attention,
-    comm,
     dispatch,
-    head,
     layers,
     modeling,
     runtime,
+    toolchain,
     weights,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.context_gen_fmha import (  # noqa: E501
@@ -268,19 +267,15 @@ def _device_preconditions_hold(monkeypatch):
     (``kv_slot_colocate.engine_reads_k_page_offset``). Their own refusals are tested by setting
     them back."""
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
-        global_decode_dielocal,
         kv_slot_colocate,
     )
 
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
-    monkeypatch.setattr(head, "jit_toolchain_available", lambda: True)
-    monkeypatch.setattr(head, "mnnvl_available", lambda: True)
-    monkeypatch.setattr(comm, "jit_toolchain_available", lambda: True)
-    monkeypatch.setattr(comm, "mnnvl_available", lambda: True)
+    monkeypatch.setattr(toolchain, "jit_toolchain_available", lambda: True)
+    monkeypatch.setattr(toolchain, "mnnvl_available", lambda: True)
     monkeypatch.setattr(ctx_route, "engine_entries_missing", lambda: None)
     monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: True)
-    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: True)
 
 
 @pytest.fixture
@@ -472,17 +467,6 @@ def test_an_engine_without_the_manager_class_hook_raises_under_every_mode(eight_
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
 
 
-@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
-def test_no_jit_toolchain_raises_under_every_mode(eight_ranks, monkeypatch, mode):
-    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
-        global_decode_dielocal,
-    )
-
-    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: False)
-    with pytest.raises(ValueError, match="die-local attention's JIT-built CUDA library"):
-        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
-
-
 def test_the_die_local_path_builds_on_the_split_kv_path_and_the_slot_order():
     assert dispatch.closure({"global_decode_dielocal"}) == {
         "global_decode_dielocal", "global_decode_splitkv", "kv_slot_colocate"
@@ -526,21 +510,27 @@ def test_agreed_refusal_and_install(monkeypatch):
     "helper, missing",
     [("jit_toolchain_available", "ninja and nvcc"), ("mnnvl_available", "MNNVL fabric memory")],
 )
-def test_a_missing_head_toolchain_or_fabric_raises_under_every_mode(eight_ranks, monkeypatch, mode, helper, missing):
-    monkeypatch.setattr(head, helper, lambda: False)
+def test_a_missing_toolchain_or_fabric_raises_under_every_mode(eight_ranks, monkeypatch, mode, helper, missing):
+    """One helper per fact (``toolchain``), read by one precondition each for every path that builds a
+    JIT library or uses the fabric (the A2A paths, the vocab-parallel head, the die-local attention)."""
+    monkeypatch.setattr(toolchain, helper, lambda: False)
     with pytest.raises(ValueError, match=missing):
         dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
 
 
-@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
-@pytest.mark.parametrize(
-    "helper, missing",
-    [("jit_toolchain_available", "ninja and nvcc"), ("mnnvl_available", "MNNVL fabric memory")],
-)
-def test_a_missing_a2a_toolchain_or_fabric_raises_under_every_mode(eight_ranks, monkeypatch, mode, helper, missing):
-    monkeypatch.setattr(comm, helper, lambda: False)
-    with pytest.raises(ValueError, match=missing):
-        dispatch.compose(_text_model(), _model_config(), mode, modeling.TARGET_PATHS, _SM107)
+def test_one_toolchain_and_one_fabric_precondition_serve_every_path_that_needs_them():
+    """No two preconditions share a requirement (a re-bound duplicate name would silently drop one
+    stage's needed_by), and the shared two name every path that builds a JIT library or uses MNNVL."""
+    requirements = [p.requirement for p in dispatch.PRECONDITIONS]
+    assert len(requirements) == len(set(requirements))
+    names = [name for name in vars(dispatch) if name.endswith("JIT_TOOLCHAIN")]
+    assert names == ["JIT_TOOLCHAIN"]
+    assert set(dispatch.JIT_TOOLCHAIN.needed_by) == {
+        "a2a_decode", "a2a_context_combine", "vocab_parallel_head", "global_decode_dielocal"
+    }
+    assert set(dispatch.MNNVL_FABRIC.needed_by) == {"a2a_decode", "a2a_context_combine", "vocab_parallel_head"}
+    assert sum(p is dispatch.JIT_TOOLCHAIN for p in dispatch.PRECONDITIONS) == 1
+    assert sum(p is dispatch.MNNVL_FABRIC for p in dispatch.PRECONDITIONS) == 1
 
 
 @pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])

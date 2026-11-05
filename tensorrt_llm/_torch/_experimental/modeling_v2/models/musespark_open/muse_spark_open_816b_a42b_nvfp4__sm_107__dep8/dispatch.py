@@ -800,19 +800,6 @@ _ATTENTION_PATHS: Tuple[str, ...] = (
 )
 
 
-def _dielocal_toolchain(text_model, model_config) -> bool:
-    from .kernels.global_decode_dielocal import jit_toolchain_available
-
-    return jit_toolchain_available()
-
-
-#: ninja and nvcc, which torch's extension loader builds the die-local kernel's library with.
-DIELOCAL_JIT_TOOLCHAIN = Precondition(
-    "ninja and nvcc for the die-local attention's JIT-built CUDA library (torch.utils.cpp_extension)",
-    _dielocal_toolchain,
-    needed_by=("global_decode_dielocal",),
-)
-
 #: The FP8 KV cache the decode kernel and the append, and the generation-kernel context route,
 #: are written for.
 FP8_KV_CACHE = Precondition(
@@ -925,13 +912,13 @@ FUSED_PRE_EXPERT_QUANT = Precondition(
 
 
 def _jit_toolchain(text_model, model_config) -> bool:
-    from .head import jit_toolchain_available
+    from .toolchain import jit_toolchain_available
 
     return jit_toolchain_available()
 
 
 def _mnnvl(text_model, model_config) -> bool:
-    from .head import mnnvl_available
+    from .toolchain import mnnvl_available
 
     return mnnvl_available()
 
@@ -945,12 +932,13 @@ def _vocab_parallel_config(text_model, model_config) -> bool:
 #: The all-to-all fast paths (``comm.Dep8NVLinkOneSided``'s kernels, JIT-built CUDA libraries).
 _A2A_PATHS: Tuple[str, ...] = ("a2a_decode", "a2a_context_combine")
 
-#: ninja and nvcc, which torch's extension loader builds the target's CUDA libraries with
-#: (the head's and the A2A libraries).
+#: ninja and nvcc, which torch's extension loader builds the target's CUDA libraries with (the
+#: A2A libraries, the head's and the die-local attention's): one precondition for every path that
+#: builds one, read through the one helper (``toolchain.jit_toolchain_available``).
 JIT_TOOLCHAIN = Precondition(
     "ninja and nvcc for the JIT-built CUDA libraries (torch.utils.cpp_extension)",
     _jit_toolchain,
-    needed_by=_A2A_PATHS + ("vocab_parallel_head",),
+    needed_by=_A2A_PATHS + ("vocab_parallel_head", "global_decode_dielocal"),
 )
 
 #: MNNVL fabric memory on the eight-rank group: the v2 protocol's symmetric sync region and the
@@ -988,7 +976,6 @@ PRECONDITIONS: Tuple[Precondition, ...] = (
     TRTLLM_GEN_CONTEXT_ROUTE,
     KV_MANAGER_CLASS_HOOK,
     KV_SLOT_ORDER_LIBRARIES,
-    DIELOCAL_JIT_TOOLCHAIN,
 )
 
 #: On sm107, the built-in model's SM103-measured fused kernels, which this target's

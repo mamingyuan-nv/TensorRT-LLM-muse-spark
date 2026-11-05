@@ -1104,27 +1104,21 @@ def _served(monkeypatch):
     # libraries hold here (they are tested in the dispatch test).
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
         attention,
-        comm,
-        head,
+        toolchain,
+    )
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        kv_slot_colocate,
     )
     from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.context_gen_fmha import (  # noqa: E501
         route as ctx_route,
     )
 
-    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
-        global_decode_dielocal,
-        kv_slot_colocate,
-    )
-
-    monkeypatch.setattr(head, "jit_toolchain_available", lambda: True)
-    monkeypatch.setattr(head, "mnnvl_available", lambda: True)
-    monkeypatch.setattr(comm, "jit_toolchain_available", lambda: True)
-    monkeypatch.setattr(comm, "mnnvl_available", lambda: True)
+    monkeypatch.setattr(toolchain, "jit_toolchain_available", lambda: True)
+    monkeypatch.setattr(toolchain, "mnnvl_available", lambda: True)
     monkeypatch.setattr(attention, "builtin_prep_kernel_mismatch", lambda: None)
     monkeypatch.setattr(attention, "cute_dsl_available", lambda: True)
     monkeypatch.setattr(ctx_route, "engine_entries_missing", lambda: None)
     monkeypatch.setattr(kv_slot_colocate, "engine_reads_k_page_offset", lambda: True)
-    monkeypatch.setattr(global_decode_dielocal, "jit_toolchain_available", lambda: True)
     return SimpleNamespace(layers=[layer] * 62), config
 
 

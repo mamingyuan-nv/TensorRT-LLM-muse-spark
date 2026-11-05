@@ -85,31 +85,9 @@ class Dep8LogitsProcessor(MuseSparkOpenLogitsProcessor):
 
 
 # --------------------------------------------------------------------------
-# What vocab_parallel_head's preconditions read (dispatch.JIT_TOOLCHAIN, MNNVL_FABRIC,
-# VOCAB_PARALLEL_CONFIG); module functions, so a CPU test can stand them in.
+# What vocab_parallel_head's VOCAB_PARALLEL_CONFIG precondition reads; a module function, so a
+# CPU test can stand it in. The toolchain and fabric facts are ``toolchain``'s.
 # --------------------------------------------------------------------------
-
-
-def jit_toolchain_available() -> bool:
-    """``ninja`` and ``nvcc`` (``CUDA_HOME/bin/nvcc``), which torch's extension loader builds with."""
-    import pathlib
-
-    from torch.utils import cpp_extension
-
-    home = cpp_extension.CUDA_HOME
-    return bool(
-        cpp_extension.is_ninja_available() and home and (pathlib.Path(home) / "bin" / "nvcc").is_file()
-    )
-
-
-def mnnvl_available() -> bool:
-    """Whether MNNVL fabric memory is supported here (the check the NVLinkOneSided MoE path uses)."""
-    try:
-        from tensorrt_llm._mnnvl_utils import MnnvlMemory
-
-        return bool(MnnvlMemory.supports_mnnvl())
-    except Exception:  # noqa: BLE001 - no fabric support is an answer, not an error
-        return False
 
 
 #: The vocabulary must split into shards of whole 8-element vectors over the eight ranks.

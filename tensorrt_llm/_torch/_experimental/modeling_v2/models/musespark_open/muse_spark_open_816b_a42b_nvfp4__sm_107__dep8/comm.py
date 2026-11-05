@@ -80,28 +80,6 @@ def describe_moe_comms(text_model: Any) -> str:
     return ", ".join(f"{name} x{count}" for name, count in sorted(counts.items()))
 
 
-def jit_toolchain_available() -> bool:
-    """``ninja`` and ``nvcc`` (``CUDA_HOME/bin/nvcc``), which torch's extension loader builds with."""
-    import pathlib
-
-    from torch.utils import cpp_extension
-
-    home = cpp_extension.CUDA_HOME
-    return bool(
-        cpp_extension.is_ninja_available() and home and (pathlib.Path(home) / "bin" / "nvcc").is_file()
-    )
-
-
-def mnnvl_available() -> bool:
-    """Whether MNNVL fabric memory is supported here (the check the NVLinkOneSided MoE path uses)."""
-    try:
-        from tensorrt_llm._mnnvl_utils import MnnvlMemory
-
-        return bool(MnnvlMemory.supports_mnnvl())
-    except Exception:  # noqa: BLE001 - no fabric support is an answer, not an error
-        return False
-
-
 #: The kernel name the built-in methods' rounds are recorded under.
 STOCK = "stock"
 
