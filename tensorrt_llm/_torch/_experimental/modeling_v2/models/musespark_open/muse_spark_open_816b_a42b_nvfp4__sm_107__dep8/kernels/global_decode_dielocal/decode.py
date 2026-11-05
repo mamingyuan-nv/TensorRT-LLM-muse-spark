@@ -80,8 +80,10 @@ def workspace_for(device: torch.device) -> Workspace:
 
 
 def _pool_flat(manager: Any, pool: int) -> Optional[torch.Tensor]:
-    """The pool as a flat uint8 tensor from its base: the HND buffer of the pool's layer whose K page
-    offset is 0 (that view spans the whole pool), cut to whole 2 MiB pages."""
+    """The whole pool as a flat uint8 tensor from its base: the HND buffer of the pool's layer whose K
+    page offset is 0 (that view spans the whole pool). With an odd number of 1 MiB slots it ends in a
+    half 2 MiB page: the die tables cover the whole pages and label that half page with their spare
+    entry (``die_tables.SPARE_PAGE_LABEL``)."""
     base = int(manager.kv_cache_pool_pointers[pool].reshape(-1)[0])
     for layer_idx, local in manager.layer_offsets.items():
         if int(manager.kv_cache_pool_mapping[local][0]) != pool or manager.kv_layer_k_page_offset(local) != 0:
@@ -89,7 +91,7 @@ def _pool_flat(manager: Any, pool: int) -> Optional[torch.Tensor]:
         flat = manager.get_buffers(layer_idx, kv_layout="HND").view(torch.uint8).reshape(-1)
         if flat.data_ptr() != base:
             return None
-        return flat[: (flat.numel() >> 21) << 21]
+        return flat
     return None
 
 

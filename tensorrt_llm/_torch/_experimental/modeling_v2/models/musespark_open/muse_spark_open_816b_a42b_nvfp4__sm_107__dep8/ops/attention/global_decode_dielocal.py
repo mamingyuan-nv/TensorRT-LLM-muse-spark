@@ -57,9 +57,12 @@ COLOCATED_VOFF = 1 << 17
 @dataclasses.dataclass(frozen=True)
 class DieTables:
     """The die of every 2 MiB page of one pool (``par``) and of every SM id (``dtab``), learned on
-    this GPU for the pool at ``base`` of ``nbytes`` bytes (``kernels.global_decode_dielocal``)."""
+    this GPU for the pool at ``base`` of ``nbytes`` bytes (whole 2 MiB pages; ``kernels.global_decode_dielocal``).
+    The kernel reads ``par[(address >> 21) - (base >> 21)]`` with no bound, so ``par`` holds one entry
+    per 2 MiB page any block can touch: a pool of an odd number of 1 MiB slots ends in a half page,
+    labelled by the entry after the learned ones (the learner's tables carry that spare entry, 0)."""
 
-    par: torch.Tensor  # uint8 [nbytes >> 21], device
+    par: torch.Tensor  # uint8 [(nbytes >> 21) + 1] from the learner, device
     dtab: torch.Tensor  # uint8 [1024], device
     base: int
     nbytes: int
@@ -237,10 +240,11 @@ class GlobalDecodeDielocal(OpWrapper):
         mode: int,
     ) -> None:
         """Inputs answered wrongly without an error: a length beyond the capacity (clamped, the
-        workspace's error word set), a used block outside the pool, a block table narrower than
-        the capacity or not unit-strided, die tables of another pool (wrong page parity index),
-        queries or output not the contiguous ``[B, 128, 64]`` / ``[B, 8192]`` BF16 rows, and more
-        requests or blocks than the workspace holds."""
+        workspace's error word set), a used block outside the pool or past the page-parity table's
+        last entry (its label would be read beyond the table), a block table narrower than the
+        capacity or not unit-strided, die tables of another pool (wrong page parity index), queries
+        or output not the contiguous ``[B, 128, 64]`` / ``[B, 8192]`` BF16 rows, and more requests or
+        blocks than the workspace holds."""
         batch = q.shape[0]
         if not (q.dtype == torch.bfloat16 and q.dim() == 3 and tuple(q.shape[1:]) == (HEADS, HEAD_DIM)
                 and q.is_contiguous()):
@@ -266,8 +270,9 @@ class GlobalDecodeDielocal(OpWrapper):
         rows = table[:batch, :used].long()
         live = torch.arange(used, device=rows.device)[None, :] < ((lens + PAGE - 1) // PAGE)[:, None]
         end = rows * int(entry_bytes) + int(koff) + max(int(voff), 0) + PAGE_BYTES
-        if bool((rows[live] < 0).any()) or bool((end[live] > tables.nbytes).any()):
-            raise ValueError("global_decode_dielocal: a used block outside the pool the die tables cover")
+        covered = min(pool.numel(), tables.par.numel() << 21)
+        if bool((rows[live] < 0).any()) or bool((end[live] > covered).any()):
+            raise ValueError("global_decode_dielocal: a used block outside the pool or the page-parity table")
         if mode not in (0, 1):
             raise ValueError("global_decode_dielocal: mode 0 (die-local) or 1 (die-agnostic)")
 

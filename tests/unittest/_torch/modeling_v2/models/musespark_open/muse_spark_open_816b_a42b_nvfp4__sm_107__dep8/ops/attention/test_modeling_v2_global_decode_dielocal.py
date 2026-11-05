@@ -24,6 +24,8 @@ to e4m3; queries are BF16 of RMS 5.47 per head (the attention study's).
   undelayed call at both delays; the no-wait merge (negative control) is not at one of them at least.
 * The loaded kernel is the measured build (96 registers, no local memory); the guard refuses what the
   kernel would answer wrongly.
+* A pool of an odd number of 1 MiB slots: blocks in its last slot (a half 2 MiB page) read the
+  page-parity table's spare entry, never the bytes after the table (S6a review finding 2).
 * Die tables: learned on the test pool with every SM labelled and each die >= 100 SMs; on a >= 16 GiB
   pool the whole boot check passes, and fails for an inverted page-parity table and for a swapped SM
   table (the wrong-die-table negative controls: the fallback fires instead of a silent slowdown).
@@ -310,6 +312,65 @@ def test_guard_refuses_what_the_kernel_answers_wrongly():
                    dict(nbcap=module.MAX_BLOCKS + 1), dict(mode=2), dict(koff=4096)):
         with pytest.raises(ValueError):
             op.is_valid(**{**good, **change})
+
+
+def test_the_last_slot_of_an_odd_slot_pool_reads_a_defined_page_label():
+    """S6a review finding 2. A pool of an odd number of 1 MiB slots ends in a half 2 MiB page: here 6 GiB - 1 MiB of
+    the test pool (6,143 slots, 3,071 whole pages), every 7th block of every request in the last slot. The kernel
+    labels those blocks with the page-parity table's entry after the learned pages, so the learner's table must hold
+    it: the output may not depend on the bytes after the table (0x00 vs 0x01), and flipping that spare entry must
+    change the output (power: the entry is read). The guard accepts the learner's tables and refuses a table
+    without the spare entry for a block in the half page."""
+    st = state()
+    view = st["pool"][: POOL_BYTES - SLOT]
+    nslots = view.numel() // SLOT
+    learned = die_tables.learn(st["lib"], view)
+    assert learned.valid, learned.reason
+    tables = learned.tables
+    n = tables.par.numel()
+    buf = torch.zeros(n + 4096, dtype=torch.uint8, device="cuda")
+    buf[:n] = tables.par
+    held = module.DieTables(par=buf[:n], dtab=tables.dtab, base=tables.base, nbytes=tables.nbytes)
+    batch, length = 32, 32768
+    nb = length // module.PAGE
+    g = torch.Generator(device="cuda").manual_seed(37)
+    slots = torch.randint(0, nslots - 1, (batch, nb), generator=g, device="cuda")
+    slots[:, ::7] = nslots - 1
+    table = (slots * ENTRIES_PER_SLOT).to(torch.int32)
+    kv_lens = torch.full((batch,), length, dtype=torch.int32, device="cuda")
+    q = torch.randn(batch, module.HEADS, module.HEAD_DIM, generator=g, device="cuda")
+    q = (q * torch.rsqrt(q.pow(2).mean(-1, keepdim=True)) * 5.4735).to(torch.bfloat16).contiguous()
+
+    def call():
+        out = torch.empty(batch, module.HEADS * module.HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+        op(view, table, kv_lens, q, out, held, st["ws"], LAYER_K_PAGE * module.PAGE_BYTES, module.COLOCATED_VOFF,
+           module.PAGE_BYTES, nb, SM_SCALE, 0)
+        torch.cuda.synchronize()
+        return out
+
+    outs = {}
+    for byte in (0x00, 0x01):
+        buf[n:] = byte
+        outs[byte] = call()
+    after_table = int((bits(outs[0x00]) != bits(outs[0x01])).sum())
+    buf[n:] = 0
+    buf[n - 1] ^= 1
+    flipped = call()
+    buf[n - 1] ^= 1
+    last_entry = int((bits(outs[0x00]) != bits(flipped)).sum())
+    print(f"{nslots} slots, {tables.nbytes >> 21} learned pages, table entries {n}; output elements changed by the "
+          f"bytes after the table: {after_table}; by flipping the table's last entry: {last_entry}")
+    assert after_table == 0, f"the bytes after the page-parity table changed {after_table} output elements"
+    assert torch.isfinite(outs[0x00].float()).all()
+    assert n == (tables.nbytes >> 21) + 1 and int(tables.par[-1]) == die_tables.SPARE_PAGE_LABEL
+    assert last_entry > 0, "flipping the spare entry changed nothing: the test has no power"
+    args = dict(pool=view, table=table, kv_lens=kv_lens, q=q, out=outs[0x00], tables=held, workspace=st["ws"],
+                koff=LAYER_K_PAGE * module.PAGE_BYTES, voff=module.COLOCATED_VOFF, entry_bytes=module.PAGE_BYTES,
+                nbcap=nb, sm_scale=SM_SCALE, mode=0)
+    op.is_valid(**args)
+    short = module.DieTables(par=buf[: n - 1], dtab=tables.dtab, base=tables.base, nbytes=tables.nbytes)
+    with pytest.raises(ValueError, match="page-parity table"):
+        op.is_valid(**{**args, "tables": short})
 
 
 def test_the_die_tables_of_the_test_pool():

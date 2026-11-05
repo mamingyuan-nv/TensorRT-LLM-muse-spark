@@ -72,6 +72,9 @@ SELFTEST_BLOCKS = 4426
 MIN_POOL_BYTES = 16 << 30
 #: SM id of the probes' timing source; its die is the tables' reference.
 PROBE_SM = 0
+#: The page-parity table's last entry, past the learned pages: the label of a trailing 1 MiB half page
+#: (not learned; any defined value keeps every block covered exactly once, the label only picks the role).
+SPARE_PAGE_LABEL = 0
 
 
 @dataclasses.dataclass
@@ -104,7 +107,9 @@ def _flush_buffer(device: torch.device) -> torch.Tensor:
 def learn(lib: Any, pool: torch.Tensor) -> Verdict:
     """Learn the tables of ``pool`` (a flat uint8 tensor from its base) and check the learner's own
     result (step 1-2 of the module docstring). ``valid`` is the learner's verdict only; ``validate``
-    runs the rest. Synchronizes the current stream; never inside a CUDA-graph capture."""
+    runs the rest. The tables cover the pool's whole 2 MiB pages (``nbytes``); ``par`` has one more
+    entry, ``SPARE_PAGE_LABEL``, for a trailing half page. Synchronizes the current stream; never
+    inside a CUDA-graph capture."""
     record: Dict[str, Any] = {}
     base, nbytes = pool.data_ptr(), (pool.numel() >> 21) << 21
     if base % (2 << 20):
@@ -114,7 +119,9 @@ def learn(lib: Any, pool: torch.Tensor) -> Verdict:
     t0 = time.time()
     flush = _flush_buffer(pool.device)
     npages = nbytes >> 21
-    par = torch.empty(npages, dtype=torch.uint8)
+    # One entry per learned 2 MiB page, then a spare entry 0 (``SPARE_PAGE_LABEL``) for a trailing half page: a
+    # pool of an odd number of 1 MiB slots ends in one, whose blocks the kernel labels with par[npages].
+    par = torch.full((npages + 1,), SPARE_PAGE_LABEL, dtype=torch.uint8)
     dtab = torch.empty(1024, dtype=torch.uint8)
     stats = (ctypes.c_double * lib.nstats)()
     rc = lib.lib.dep8_dielocal_learn(
