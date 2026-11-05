@@ -984,3 +984,221 @@ kernels (`_preattn_prep(_rows)_kernel`, `_norm_gate_retiled_kernel`, `_decode_ap
 names and the GQA pattern the CuTe class name; no S1 nsys report exists yet to confirm them (the flashinfer-module GQA name
 and the RmsNormGate name were read from 951310 / 957547). The S1 served gates (boot, decode / prefill A/B under rule (a),
 GSM8K + canary) are not run; S1 is not accepted.
+
+## Stage S5: narrow_block_offsets, the write-through step-input stager (DESIGN.md 7 row S5; 3.1 #11, 4.1, 6.1)
+
+Built on branch `s5` (worktree `V/tree_s5`, created from tag `v2s1` = `fe562f6` with
+`git -C V/tree worktree add V/tree_s5 -b s5 v2s1`; `main`, `s1`, `s2a`, `s3` and every existing tag untouched). Tag
+`v2s5-cand` sits on the NOTES commit after the one code commit. Nothing was served.
+
+**Scope of this candidate.** The branch starts at `v2s1`, so `v2s5-cand` carries the four S1 paths plus
+`narrow_block_offsets`, not the S2a / S3 candidates (separate branches). DESIGN 7's S5 final gates (6.6: decode <= 22.46 ms,
+prefill <= 507 ms; GSM8K + canary) need the merged composition of all accepted stages; that merge is not done here.
+
+### S5's two items
+
+| DESIGN 7 row S5 item | status |
+|---|---|
+| `adp_context_admission` (engine hook + D8 policy, 4.5; Q1 "yes") | **already landed at S0b** (option A of Q1): `7df6206` (engine edit), `03a1e3c` (fast path, armed by default), `076c82b` (tests); in `DEP8_PATHS` since `v2s0`. Nothing changed here. |
+| `narrow_block_offsets` (write-through stager, 4.1) | this stage: commit `66abe27` |
+
+| DESIGN 7 row S5 test | status |
+|---|---|
+| stager bitwise and contract test (no decline before `block_offsets`) | new: `.../sm_107__dep8/test_modeling_v2_dep8_step_input_stager.py` (28 tests) and the op test `.../sm_107__dep8/ops/runtime/test_modeling_v2_narrow_block_offsets.py` (8 tests) |
+| executor placement unit test (4.5 step 3) | **already present** since S0b: `tests/unittest/_torch/executor/test_py_executor_context_admission.py` (`076c82b`, 12 tests; negative controls job 955659). Not rewritten; re-run in the S5 task (12/12 pass). |
+| executor policy tests ported from `OV/dep8_adp_ctx_batch/test` | **already ported** at S0b: `.../sm_107__dep8/test_modeling_v2_dep8_context_admission.py` (`076c82b` + `e5ce643`, `dc851f1`, `b11cf62`; parts A and B at 4 and 8 simulated ranks + composition, 94 tests). Not rewritten; re-run in the S5 task (94/94 pass). |
+| same-node A/B vs `dep8v1s5` | not run (served; needs the merged stack, see "Arms" below) |
+
+### Commit
+
+| commit | what |
+|---|---|
+| `66abe27` | `ops/runtime/narrow_block_offsets.py` (new op entry), `runtime.py` (`Dep8StepInputStaging`, `Dep8StepInputStager`, the refusal / column rules, installer), `dispatch.py` (fast path, precondition `STEP_INPUT_STAGER_SITES`, two `needed_by` extensions), `modeling.py` (`DEP8_PATHS`), README (the target's `runtime.py` holds both executor hooks), the two new test files, the dispatch test's exact pin + a stager-site refusal test |
+| the NOTES commit after it (tag `v2s5-cand`) | this section |
+
+`R/tools/tree_check.sh 66abe27`: 31 package files differ from the image's (S1's 29 + `ops/runtime/{__init__,narrow_block_offsets}.py`),
+all committed and in `INTENDED_PATHS` (the D8 glob covers them; `INTENDED_PATHS` unchanged); 2 of 2 declared engine files changed
+(unchanged since S0b: S5 needs no engine edit, DESIGN 4 row 4.1 "none").
+
+### What the fast path does
+
+- **Window.** `Dep8StepInputStaging` is `RuntimeHooks.step_input_stager` (the image's `StepInputStagerSource`; the decoder runner
+  calls `begin_if_eligible` around every `_prepare_inputs`, RU:4641-4689). It opens a `Dep8StepInputStager` on every step except:
+  `enable_spec_decode`, a speculative metadata object, or attention metadata that is not `TrtllmAttentionMetadata` with its own
+  `prepare` (the call sites the stager is written for). Graph replay, eager, dummy and promoted steps all open it. Rank-local, no
+  collective, so ranks need not agree.
+- **Write-through.** Every `copy(dst, src)` issues `dst.copy_(src, non_blocking=True)` -- the native statement of each of the
+  call sites (RU:3887-3889, :3899-3921, :3974-3980, :4079-4095; trtllm.py:1003-1008, :1061-1066) -- at the call and returns
+  True. Nothing is recorded, so the issue order is the native order; `end` / `discard` only reset `step_input_stager` on the
+  runner and the metadata objects; `static_inputs()` is None (the graph replay copies its own inputs, cuda_graph_runner.py:790-797).
+  Nothing is declined before `block_offsets` (DESIGN 4.1 contract). `overlap_inputs` (speculation only) is declined.
+- **`block_offsets`.** `KVCacheManagerV2.copy_batch_block_offsets` (KVM2:6490-6541) step by step: `_publish_sparse_metadata()`,
+  `index_mapper.get_copy_index(request_ids, num_contexts, beam_width, False)`, then the copy as
+  `ops/runtime/narrow_block_offsets` **on `manager._stream`** over `num_cols = min(max(ceil(max kv_lens[:num_seqs] /
+  tokens_per_block), max over requests of kv_cache.num_blocks), max_blocks_per_seq)` columns (`kv_lens` = the window
+  metadata's host lengths, the bound trtllm.py computes as `max_blocks`).
+- **Refusals** (`runtime.block_offsets_refusal` / `narrow_columns`; all read-only, checked before any side effect; the window
+  then declines this and every later write, and the caller runs the native method): CUDA-graph capture on the current stream
+  or the manager's (checked first), a manager that is not `KVCacheManagerV2` or a subclass with its own copy, sparse metadata,
+  per-layer page tables, cross KV, beam width > 1, a destination other than the window metadata's `kv_cache_block_offsets`,
+  trtllm.py's `spec_active` condition (draft KV manager, spec decoding, extra KV tokens, speculative draft tokens), no
+  `tokens_per_block`, a host table / scales / offsets not pinned int32 of the plain layout, a device table of another layout,
+  a request without a KV cache; after the copy index, a copy index not pinned int32 (the native method's repeat of the two
+  calls is idempotent).
+- **The kernel** (`NarrowBlockOffsets`, Triton, grid (pools, rows, ceil(width / 8192)), 16 warps, the v1 load pattern): reads
+  `[0, num_cols)` of each copied host row zero-copy (host table, copy index, scales, offsets at execution time, like the native
+  kernel) with the native int32 transform (`K = BAD ? 0 : scale * page`, `V = BAD ? 0 : scale * page + kv_offset`) and writes
+  **every column** of rows `[0, num_seqs)`, columns `[num_cols, width)` as 0; rows past `num_seqs` untouched (as natively). No
+  zeroed-tail record (deviation 29). All integer arguments `do_not_specialize` (one compile; no mid-serving recompiles).
+- **Log lines** (INFO, `[musespark_open]` prefix): `dep8 narrow_block_offsets installed: the step-input stager on every step
+  without speculation (...)` once per shell; `dep8 narrow_block_offsets in use: <n> rows of <pools> pools, <cols> of <width>
+  block columns read from the pinned table, on the KV cache manager's stream` at the first narrow copy; `dep8
+  narrow_block_offsets declined for the first time: <reason> (the native code runs)` once per reason. Counters in
+  `Dep8StepInputStaging.counts`.
+
+### The composition at S5 (this candidate)
+
+`DEP8_PATHS = {adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, narrow_block_offsets}`;
+composition line `... speculation none: 5 fast paths: adp_context_admission, preattn_prep, attention_norm_gate,
+global_decode_splitkv, narrow_block_offsets`. `make_runtime_hooks` returns `RuntimeHooks(context_admission=AdpContextAdmission,
+step_input_stager=Dep8StepInputStaging)` (`EXECUTOR_INSTALLERS` order: admission, stager). Preconditions of the new path:
+`KV_CACHE_MANAGER_V2` (extended), `TRTLLM_ATTENTION_BACKEND` (extended), and the new `STEP_INPUT_STAGER_SITES`: the loaded
+engine's `RuntimeHooks` has `step_input_stager`, the decoder runner module calls `.begin_if_eligible(`, and
+`TrtllmAttentionMetadata.prepare` calls `.block_offsets(` (image code, read off the loaded modules with `inspect`; agreed over
+the 8 ranks like the others). The plain-path conditions of DESIGN 3.3 (per-layer page tables, sparse metadata) cannot be read
+at compose time (the KV manager is built later): they are per-call refusals (deviation 28).
+
+### Tests (in the tree)
+
+| file | what |
+|---|---|
+| `.../ops/runtime/test_modeling_v2_narrow_block_offsets.py` | every `NarrowBlockOffsets.CELLS` cell (decode 32 x 141,632..142,624 at width 4,612 from garbage; a shrink to 5 x 1,600 after the native wide write; 5 context + 27 generation rows, shuffled copy index, SWA BAD runs; the 1-token dummy; a row allocated to the last column; the 32,772-column table): **the whole device table bitwise equal to `reference` and to the native kernel `copy_batch_block_offsets_to_device`**, rows past `num_seqs` untouched; zero rows launch nothing; the guard refuses a mapped entry past `num_cols` and other layouts |
+| `.../test_modeling_v2_dep8_step_input_stager.py` | the composition and installer; the engine protocols; the preconditions (holds in the image; fails without the field or with either site replaced); the window sets / clears itself (end and discard), opens on dummy / replay / promoted steps, not with speculation or on another metadata (logged once); **`copy` issues exactly `dst.copy_(src, non_blocking=True)` once, at the call, and nothing is declined before `block_offsets`**; `overlap_inputs` declines and so does every later write; **13 refusal cases + beam / subclass copy / layout + capture each decline with no call to `_publish_sparse_metadata` / `get_copy_index` and no device write**; the accepted copy is publish -> copy index (no cross replication) -> the narrow kernel, the native bytes; **a real `KVCacheManagerV2` (max_seq_len 147,456 -> width 4,612, VSWA 2,048 + full, FP8, block reuse with SWA endpoint rewind, partial reuse, its own execution stream): a 400-step sequence (8,192-token context chunks, the 141,632 / 140,608 decode lengths, CUDA-graph padding dummies, an empty-rank dummy, finished requests, reused prefixes) with the stager's copy equal to the native method on the whole table and to a CPU ground truth at every step**; batch sizes 1..32; shrink / grow; two aliased views of one buffer; the copy is on the manager's stream (held by a sleep kernel, the current stream sees the old table); under capture the window declines and the captured native copy replays equal; **the real `TrtllmAttentionMetadata.prepare` with and without the window: `kv_lens_cuda`, `prompt_lens_cuda` and the block table equal** (decode and context batches) |
+| `.../test_modeling_v2_dep8_dispatch.py` | exact pin of the 5 paths; a missing stager site refuses the composition under auto and require |
+
+### GPU task (V/pool lab; ran on holder 964133, hecate0163, class A; 18:23-18:42, rc 0): VERDICT PASS
+
+Task `5_20261104-182301_s5_lab_66abe27` (`V/pool/tools/enqueue.sh lab 60 1 s5_lab_66abe27 V/jobs/s5/task_lab_66abe27d4d0c.sh`,
+sha256 `945dc311...`; made by `V/jobs/s5/make_lab_task.sh 66abe27`, body `V/jobs/s5/lab_s5_body.sh`). Snapshot
+`V/out/suites/snap_66abe27d4d0c` (git archive of `66abe27`, `.tree_commit`, read-only, no bytecode); baseline export
+`snap_pristine_caf402abc311_dbab2f63b928` (395 files, byte-identical to P, checked again). Output
+`V/out/s5/lab_5_20261104-182301_s5_lab_66abe27.964133/` (`VERDICT`, `summary.txt`, `{tree,pristine,smoke,focused,bench}.log`,
+`bench.json`). Four GPUs in parallel: tree suite arm (GPU 0), baseline arm (GPU 1), `smoke_s5.py` (GPU 2), the S5 test files
+`-v -s` then `bench_s5.py` (GPU 3); then `junit_compare.py` and, for any new tree failure, the re-runs of run_suites.sbatch.
+VERDICT PASS = no NEW tree failure, focused tests and smoke pass, both arms reported.
+
+Results (read from the logs in that directory):
+
+- **Focused S5 tests: 188 passed, 0 failed** (junit): stager 28/28, op 8/8, dep8 dispatch 46/46, the S0b policy tests 94/94,
+  the S0b placement test 12/12. Sequence: `400 steps, 400 equal, 400 narrow, host truth 400` (every step taken by the narrow
+  copy, the whole table equal to the native method's, rows equal to the CPU ground truth).
+- **smoke_s5: 21/21 PASS** (the 20 S1 checks with the S5 composition + check 10: the stager sites hold, and the tiny real
+  model's shell with the executor plan declares the `Dep8StepInputStaging` that the decoder runner's own statement
+  `self.runtime_hooks = runtime_hooks_of(self.model)` picks up).
+- **Suites** (`summary.txt`, `jobs/junit_compare.py`): baseline (image package + engine, pristine-export tests) 2,717 tests:
+  2,696 passed, 20 failed, 1 skipped; tree (snapshot package + the two engine files, tree tests) 3,150 tests: 3,129 passed,
+  20 failed, 1 skipped. **Tree failures the baseline does not also have: 0** (no re-run needed); the 20 common failures are the
+  S0/S1 set (2 comm op matrices, 14 gpt_oss mxe4m3/mxe2m1 MoE-runner tests, 4 qwen4_exp GDN tests); the known nondeterministic
+  qsa_prefill_compress cell passed this time. Tests only in the tree: 433, all passed (S1: 382). Claims, no-stale, routing and
+  target-contract pass in the tree arm (none among the failures).
+- **Bench** (`bench.json`): see the next section.
+
+### Expected gain [est], and the lab bench
+
+Sources: the v1 overlay's measurements (OV/dep8_step_host/README.md section 1, VR, the 32,772-column table), the served recipe
+(`R/configs/dep8v2s1_gen.yaml`: `max_seq_len 147456`, `tokens_per_block 32`, prefix 139,008 + 1,600 new, osl 2,048), the width
+formula (KVM2:1861-1866; the new test fixture asserts 4,612), and this stage's bench (`bench.json` of the lab task above).
+
+- Width at the served config: ceil((147,456 + 1) / 32) = 4,609 -> 4,612 columns [derived]. Decode KV 140,608..142,656 -> at
+  most ceil(142,656 / 32) = 4,458 columns in use [derived]. Host bytes read per decode step: native 2 pools x 32 rows x 4,612 x
+  4 B = 1.18 MB, narrow 2 x 32 x 4,458 x 4 B = 1.14 MB: **3.3 % fewer** [derived]. Device bytes written: equal (2.36 MB; both
+  write every column of K and V).
+- **Bench (lab, one VR GPU: hecate0163 GPU 3, class A; `bench_s5.py`; per call, CUDA graph of 100 calls, warm / with a 256 MB
+  L2 flush, flush subtracted; both kernels' whole tables equal in every shape):**
+
+  | shape | native us | narrow us | delta |
+  |---|---|---|---|
+  | decode, 32 rows, width 4,612 (served), 4,457 columns read | 38.72 / 38.99 | 35.15 / 35.05 | **-3.6 / -3.9** |
+  | context step, 5 rows x 1,600 tokens, width 4,612, 50 columns read | 14.14 / 14.44 | 5.99 / 6.37 | **-8.2 / -8.1** |
+  | decode, 32 rows, width 32,772 (round 1) | 247.2 / 247.6 | 41.82 / 40.85 | -205 / -207 |
+
+  The native 247.2 us at width 32,772 equals the v1 overlay's **remote-NUMA** figure (247.1 us; 39.0 us local), so this
+  process's pinned table was read across the socket (the step's CPUs were 0-3; the GPU is on PCI domain 000A; its NUMA node was
+  not read): the bench measured the slow-read regime, about 30-33 GB/s for both kernels. The host-time part of the bench
+  failed (`IndexMapper::getCopyIndex`: "Request ID not found in IndexMapper" after `add_dummy_requests` of 32 requests of
+  about 142k tokens on a 6M-token manager), so there is no host number from it.
+- **Expected served gain [est]:** decode -3.6 us/step where a rank reads its pinned table remotely (measured above), and
+  between about -1 and +2 us where it reads locally (v1 local: the narrow kernel 7.5 us at 1.16 MB and a 7.0 us floor; the native
+  kernel scaled by bytes from 39.0 us at 8.39 MB is about 5.5 us, so locally the narrow copy may be the slower one) [est, not
+  measured locally]; i.e. **|delta| <= 0.02 % of the 22.46 ms decode step**. Context step: about -8 us remote / a few us local per rank per 507 ms step
+  (< 0.002 %). Host: the v1 narrow call cost +22.5 us of CPU per step (35.0 vs 12.5 us), off the critical path (host lead p50
+  26 ms) [ovl]; the window adds Python per step on top [est, not measured here].
+- So at the served config the lever is worth a few us at most, as DESIGN says ("small vs max_seq_len 147456"): r2's
+  `max_seq_len 147456` already removed the 1M table's 8.39 MB read (247 -> 39 us remote here). It is in this candidate because
+  DESIGN 7 lists it; it is bitwise and costs nothing measurable, but a served A/B cannot resolve a 4 us change at a 22.46 ms step
+  (the gates' noise is far larger), so its value stays a lab number.
+
+### Arms, env, seed, provenance (spec for GEN and `tools/provenance_check.py`; neither edited here)
+
+- **Env: none new.** The stager reads no environment and has no switch; `dep8v2s5_*` = GEN's `VARIANT_ENV["v2s1"]` unchanged
+  (the S1 section "Env, arms, seed": the v2s0 env without `MUSESPARK_OPEN_LARGE_NORM_GATE`), `modeling_v2: require`,
+  `max_seq_len 147456` kept, the package + the two engine files mounted from `cache/<tag>/v2tree` (tree_check export of tag
+  `v2s5`; the same mount set as v2s1).
+- **v1 reference (6.6)** for this candidate's levers: `dep8v1s5_*` = `dep8v1s1_*` (r5 overlay files incl. its
+  `kv_cache_manager_v2.py`, which is byte-identical to `OV/dep8_step_host`'s, + the dep8_adp_ctx_batch executor;
+  `ADP_CTX_WAIT=7800:2000:1500:300:2:0`, `NORM_GATE_RETILE=1`, `CUTE_DECODE=1`) **plus `MUSESPARK_DEP_NARROW_BLOCK_COPY=1`**
+  (`MUSESPARK_DEP_FUSED_SOFTCAP` stays unset: it is S3's lever). For the merged final stack the v1 side adds the S2a/S3/S4 flags
+  as their stages define them.
+- **Isolating the lever:** `dep8v2s5_gen` vs `dep8v2s1_gen` back to back on one pair (only the stager differs) and
+  `dep8v2s5_gen_g` (nsys) for the kernel evidence; report the pair class (decision d: final V2 results on an A-TS6/A-TS6 pair and a
+  B/B pair).
+- **Seed:** S5 owns no GEMM or MoE op (DESIGN 4.2): `cache/_tuned/dep8_v2s5_seed.json` = the seed of the stage it is merged onto
+  (for this candidate: byte copy of `dep8_v2s1_seed.json`, sha256 `d991c306...`).
+- **Provenance `--stage v2s5`:** stage env table = the v2s1 table (no new name); expected composition = the 5 paths above. New
+  check `step_input_stager`: per rank exactly one `dep8 narrow_block_offsets installed:` line; at least one `dep8
+  narrow_block_offsets in use:` line; no `dep8 narrow_block_offsets declined for the first time:` line except reason
+  `CUDA-graph capture` (harmless: the native copy runs; any other reason -- `window: ...`, `per-layer page tables`, `sparse
+  metadata`, `a block table other than ...`, `speculative block-table width ...`, `... not pinned ...`, `a KV cache manager
+  other than ...` -- means the lever did not run as designed: fail). Evidence with `--nsys`: `_narrow_block_offsets_kernel` on
+  every rank in the window's steps and no `copyBatchBlockOffsetsToDeviceKernel` there except at captures (v2s1 arms show the
+  opposite); v1s5 arms: the warning `[overlay dep8:MUSESPARK_DEP_NARROW_BLOCK_COPY] enabled` and the v1 kernel
+  `_dep8_block_offsets_narrow_kernel`. Mount allowlist unchanged.
+
+### Job scripts (outside the tree)
+
+- `V/jobs/s5/make_lab_task.sh <rev>`: snapshot export + baseline check + self-contained task script (no sbatch).
+- `V/jobs/s5/lab_s5_body.sh`: the lab task body (suites arms, smoke, focused tests, bench, re-runs, VERDICT).
+- `V/jobs/s5/smoke_s5.py`: `smoke_s1.py` with the S5 composition + check 10.
+- `V/jobs/s5/bench_s5.py`: device time native vs narrow (widths 4,612 / 32,772, decode 32 rows and a 5-row context step; graph
+  of 100 calls, warm and with a 256 MB L2 flush), and host time per call through each path on a real manager.
+
+### Deviations from DESIGN.md (S5)
+
+27. `num_cols` is the maximum of the kv-length bound DESIGN 4.1 names and each request's `num_blocks` (the v1 overlay's rule,
+    without its rounding to 64): the native copy writes every mapped host entry, up to `num_blocks`, which may exceed the
+    kv-length bound; bitwise equality on all columns needs both.
+28. The plain-path preconditions (per-layer page tables, sparse metadata) are per-call refusals (logged once, native copy), not
+    an install check plus per-call assert: the KV manager does not exist when the composition is decided. A precondition
+    `STEP_INPUT_STAGER_SITES` (image engine sites) was added; `KV_CACHE_MANAGER_V2` and `TRTLLM_ATTENTION_BACKEND` extended.
+29. Tail zeroing is in the kernel, on every call, over every written row (the v1 overlay kept a zeroed-tail record on the
+    buffer): the stager does not see native copies made outside its window, so a record could go stale. Cost: device writes of
+    the unread columns, about 79 KB per decode step at width 4,612 [derived].
+30. Extra refusals beyond DESIGN's list: capture on either stream, a manager subclass with its own copy, beam > 1, cross KV, a
+    destination other than the window metadata's table, unpinned sources (the v1 overlay's conditions plus the window's).
+31. The DESIGN 7 S5 executor placement test and policy tests were not written again: they exist since S0b (Q1 option A moved 4.5
+    to S0).
+32. The candidate is built on `v2s1` (orchestrator instruction), so it is S1 + `narrow_block_offsets`, not the full S5 stack.
+
+### Not verified (S5)
+
+- Nothing served: no boot gate (the installed / in-use lines on 8 ranks), no decode / prefill A/B, no GSM8K or canary. The merged
+  final stack and its gates are not built.
+- The bench numbers (device and host) are lab, one GPU (see results above); no served step time.
+- That the serving engine's decoder runner reads the D8 shell's `step_input_stager` is checked on the tiny model (smoke check 10)
+  and will show as the in-use line at boot; not on 8 ranks.
+- Whether the engine's prepare ever runs under capture during the BCG / decode-graph warm-up (it would show as a `CUDA-graph
+  capture` decline line; the native copy then runs). By the code read it does not: `CUDAGraphRunner.capture`
+  (PX/cuda_graph_runner.py:666) captures only `forward_fn` on prepared inputs, and the runner's `_prepare_inputs` (inside the
+  stager window) runs eagerly before the forward is captured or replayed, also before `capture_model_body` (RU:4641-4689, :4718).
+- The bitwise claim rests on the KV manager V2 invariant (host entries at or past `num_blocks` are BAD), exercised by the
+  400-step sequence here and the v1 overlay's 400 steps, not by host-tier offload or connector paths.
