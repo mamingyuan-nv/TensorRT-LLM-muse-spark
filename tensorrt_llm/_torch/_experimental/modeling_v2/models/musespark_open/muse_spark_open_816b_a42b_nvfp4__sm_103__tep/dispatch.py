@@ -136,8 +136,8 @@ FAST_PATHS: Tuple[FastPath, ...] = (
     # Dense projections and prefetch.
     FastPath("dense_gemms", "dense projections on one named kernel per shape", "construct"),
     FastPath(
-        "tep8_batch_splitk",
-        "TP8 decode projections of 33..160 rows on batched split-K kernels",
+        "wide_dense_gemms",
+        "QKV projections of 9..32-row decode steps on flashinfer's split-K at tep8",
         "construct",
         ("dense_gemms",),
     ),

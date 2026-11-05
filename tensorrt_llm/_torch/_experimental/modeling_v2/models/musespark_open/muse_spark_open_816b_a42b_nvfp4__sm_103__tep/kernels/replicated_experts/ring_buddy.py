@@ -15,9 +15,8 @@ the built-in loader finished, so the copy is bitwise the owner's -- stacked as
 parameters are re-bound as views of the stack's first half, so the own block
 is stored once.
 
-Each decode step of at most ``max_rows`` rows (``MAX_ROWS``, 16, or what
-``tep8_ring_buddy_wide`` sets on the tep8 ring, ``max_rows_for``),
-the routing method's call additionally
+Each decode step of at most ``max_rows`` rows (``MAX_ROWS``, 16; 32 on sm103 at
+tep8, ``MAX_ROWS_BY_SM_TP``), the routing method's call additionally
 runs ``ops/moe/ring_buddy_assign`` on the main stream. In the built-in MoE
 input schedule it overlaps the pool/quantize work of the preparation stream;
 where the main stream is the longer branch instead (the router after the pool
@@ -118,7 +117,6 @@ from ...ops.moe.ring_buddy_assign import (
     EXPERTS,
     HALF_SPAN,
     MAX_SLOTS,
-    PLACEMENT_STATS_FIELDS,
     RANKS,
     TOP_K,
     WIDE_MIN_SLOTS,
@@ -128,187 +126,25 @@ from ...ops.moe.ring_buddy_assign import (
     wide_balance_rows,
 )
 
-#: Decode rows the stacked path serves; larger calls keep the built-in path.
+#: Decode rows the stacked path serves (``install``'s ``max_rows`` default); larger
+#: calls keep the built-in path.
 MAX_ROWS = 16
 
-#: ``tep8_ring_buddy_wide``'s ``MAX_ROWS`` replaces ``MAX_ROWS`` on the tep8 ring (32-expert
-#: blocks, the ring whose balanced placement spreads a step's hot experts over the ranks): the
-#: stacked path then balances the decode calls of up to this many rows, ``8 * B`` for a verify
-#: step of ``B`` requests at K = 7 (128 for 16 requests, 160 for 20), up to ``MAX_SLOTS //
-#: TOP_K`` (256: the rows of one ``ring_buddy_assign`` program; ``install`` refuses more). Off
-#: (the default), ``MAX_ROWS`` stands.
-_TEP8_MAX_ROWS: Optional[int] = None
-
-#: ``tep8_experts_in_kernel_placement`` (sm103 tep8, the persistent kernel's batch builds): the
-#: NVFP4 layers' stacked calls of 9..``persistent_rows`` rows skip ``ring_buddy_assign`` and
-#: hand the step's selection to the batch build, which computes the same balanced placement for
-#: its rank (``persistent_experts``' ``place_rank``). Read at ``install``. Not with the
-#: placement statistics (``ring_buddy_stats``), which read the program's census: where they are
-#: on, ``_State.current`` keeps the launch (its ``_stats is None``) and this does nothing.
-_IN_KERNEL_PLACEMENT = False
-
-#: ``ring_buddy_stats``' ``INTERVAL_S``: whole seconds between reports, or None (off).
-_STATS_INTERVAL_S: Optional[int] = None
+#: The stacked path's row cap per ``(SM, tensor-parallel size)`` where it is not
+#: ``MAX_ROWS`` (``max_rows_for``). sm103 tep8 also balances the decode steps of three
+#: and four requests (17..32 rows at K = 7): 32 rows of ``TOP_K`` slots are the 256 slots
+#: of one ``ring_buddy_assign`` program (``MAX_SLOTS``); measured at 6.4 / 8.3 us per layer
+#: net faster than the built-in path at 24 / 32 rows.
+MAX_ROWS_BY_SM_TP = {(103, 8): 32}
 
 
-def configure(
-    *,
-    in_kernel_placement: bool = False,
-    tep8_max_rows: Optional[int] = None,
-    wide_balance_rows: Optional[int] = None,
-    stats_interval_s: Optional[int] = None,
-) -> None:
-    """Set the settings this module reads at ``install`` and on its decode calls.
+def max_rows_for(compute_capability, tp_size) -> int:
+    """The stacked path's row cap on a device of ``compute_capability`` at ``tp_size``.
 
-    ``lever_settings.apply`` sets them from the model's plan before any install; the defaults
-    are the stock path (the 16-row cap, no in-kernel placement, no wide band, no census).
-
-    Args:
-        in_kernel_placement: ``tep8_experts_in_kernel_placement`` (``_IN_KERNEL_PLACEMENT``).
-        tep8_max_rows: ``tep8_ring_buddy_wide``'s ``MAX_ROWS``; None keeps ``MAX_ROWS``.
-        wide_balance_rows: ``tep8_wide_balance``'s ``MAX_ROWS``, handed to
-            ``ring_buddy_assign.configure``; None keeps the band off.
-        stats_interval_s: ``ring_buddy_stats``' ``INTERVAL_S``; None counts nothing.
-
-    Raises:
-        ValueError: for a row cap outside ``1..MAX_SLOTS // TOP_K`` or an interval below 1 s.
+    ``MAX_ROWS_BY_SM_TP``'s entry, else ``MAX_ROWS`` (also without a capability).
     """
-    global _IN_KERNEL_PLACEMENT, _TEP8_MAX_ROWS, _STATS_INTERVAL_S
-    if tep8_max_rows is not None:
-        rows = int(tep8_max_rows)
-        if not 0 < rows <= MAX_SLOTS // TOP_K:
-            raise ValueError(
-                f"[musespark_open] tep8_ring_buddy_wide MAX_ROWS {rows}: the row cap is placed "
-                f"by one ring_buddy_assign program, so it is at most {MAX_SLOTS // TOP_K} rows "
-                f"({MAX_SLOTS} slots)"
-            )
-        tep8_max_rows = rows
-    if stats_interval_s is not None:
-        seconds = int(stats_interval_s)
-        if seconds < 1:
-            raise ValueError(
-                f"[musespark_open] ring_buddy_stats INTERVAL_S {seconds}: expected whole "
-                "seconds between reports, at least 1"
-            )
-        stats_interval_s = seconds
-    _IN_KERNEL_PLACEMENT = bool(in_kernel_placement)
-    _TEP8_MAX_ROWS = tep8_max_rows
-    _STATS_INTERVAL_S = stats_interval_s
-    _configure_wide_balance(wide_balance_rows)
-
-
-def _configure_wide_balance(rows: Optional[int]) -> None:
-    """Hand ``tep8_wide_balance``'s ``MAX_ROWS`` to the assign module, which owns the band.
-
-    One ``configure`` reaches this module (``lever_settings``), and the band belongs to
-    ``ring_buddy_assign``; this keeps both in step without a second entry in the settings
-    table. ``_wide_rows_here`` reads it back.
-    """
-    from ...ops.moe.ring_buddy_assign import configure as _assign_configure
-
-    _assign_configure(wide_balance_rows=rows)
-
-
-#: A placement's stats slot when the expert call places it
-#: (``tep8_experts_in_kernel_placement``): its ids are then the step's selection and its
-#: weights the routing's FP32 ones.
-_PLACED_IN_KERNEL = "placed in the expert kernel"
-
-
-def _in_kernel_placement() -> bool:
-    """Whether ``tep8_experts_in_kernel_placement`` is on (``configure``)."""
-    return _IN_KERNEL_PLACEMENT
-
-
-#: ``(the built-in cap, the cap tep8_ring_buddy_wide set)`` once ``max_rows_for`` applied the
-#: lever in this process, else None.
-_override: Optional[Tuple[int, int]] = None
-_override_logged = False
-
-
-def max_rows_for(ranks: Optional[int]) -> int:
-    """The stacked path's row cap on a ring of ``ranks``.
-
-    ``MAX_ROWS``, which ``tep8_ring_buddy_wide``'s ``MAX_ROWS`` (``configure``) replaces on the
-    tep8 ring when it is on; on any other ring the lever is ignored, with a warning. A
-    half-window layer keeps ``HALF_MAX_ROWS`` either way.
-    """
-    global _override
-    rows = _TEP8_MAX_ROWS
-    if rows is None:
-        return MAX_ROWS
-    if ranks != 8:
-        logger.warning(
-            f"[musespark_open] tep8_ring_buddy_wide MAX_ROWS={rows} has no effect on a ring of "
-            f"{ranks} ranks: it replaces the row cap of the tep8 ring only; the stacked path "
-            f"keeps {MAX_ROWS} rows"
-        )
-        return MAX_ROWS
-    _override = (MAX_ROWS, rows)
-    logger.info(
-        f"[musespark_open] replicated_experts: tep8_ring_buddy_wide MAX_ROWS={rows} sets the "
-        f"balanced placement's row cap at tep{ranks} (the built-in {MAX_ROWS}): decode calls of "
-        f"up to {rows} rows take the stacked path, each placed by one ring_buddy_assign program"
-    )
-    return rows
-
-
-def _log_override_served(rows: int, rank: int) -> None:
-    """Once per process: the first placement of a call above the built-in cap (``_override``)."""
-    global _override_logged
-    if _override_logged:
-        return
-    _override_logged = True
-    stock, cap = _override
-    logger.info(
-        f"[musespark_open] replicated_experts: the balanced placement serves a {rows}-row decode "
-        f"call on TP rank {rank}, above the built-in {stock} rows (tep8_ring_buddy_wide "
-        f"MAX_ROWS={cap}; logged "
-        "once per process)"
-    )
-
-
-_wide_logged = False
-
-
-def _log_wide_served(rows: int, rank: int, base: int) -> None:
-    """Once per process: the first placement of a call in the band ``tep8_wide_balance`` adds."""
-    global _wide_logged
-    if _wide_logged:
-        return
-    _wide_logged = True
-    logger.info(
-        f"[musespark_open] replicated_experts: the balanced placement serves a {rows}-row "
-        f"({rows * TOP_K}-slot) decode call of an NVFP4 layer on TP rank {rank} on the wide "
-        f"ring_buddy_assign program, above the {base}-row cap (tep8_wide_balance; logged once "
-        "per process)"
-    )
-
-
-def _wide_layer(kind: str, windows: int, half: bool, balance: bool, ranks: Optional[int]) -> bool:
-    """Whether ``tep8_wide_balance`` extends a layer: an NVFP4 layer's balanced two-window
-    placement on the tep8 ring (the BF16 layers, the owner-only window and the half window
-    keep their caps)."""
-    return kind == "nvfp4" and windows >= 2 and not half and bool(balance) and ranks == 8
-
-
-def _wide_rows_here(ranks: Optional[int]) -> Optional[int]:
-    """``tep8_wide_balance``'s cap where it applies (the tep8 ring of this sm103 target), else
-    None, with a warning when it is set elsewhere.
-
-    Raises:
-        ValueError: for a malformed value (``wide_balance_rows``), on every rank alike.
-    """
-    rows = wide_balance_rows()
-    if rows is None:
-        return None
-    if ranks != 8:
-        logger.warning(
-            f"[musespark_open] tep8_wide_balance MAX_ROWS={rows} has no effect on a ring of "
-            f"{ranks} ranks: it extends the tep8 balanced placement only"
-        )
-        return None
-    return rows
+    sm = _tp_agreement.sm_of(compute_capability)
+    return MAX_ROWS_BY_SM_TP.get((sm, tp_size), MAX_ROWS)
 
 
 #: Decode rows the stacked path serves on a half-window layer (``half_window_experts``):
@@ -454,7 +290,7 @@ class _State:
         windows: int = 2,
         ranks: int = RANKS,
         half: bool = False,
-        max_rows: Optional[int] = None,
+        max_rows: int = MAX_ROWS,
     ):
         self.kind = kind
         self.stacks = stacks
@@ -477,9 +313,9 @@ class _State:
         self.by_window[windows * self.block] = stacks
         # The half window (``half_window_experts``): the owner-only placement over the
         # stack's own block, and the prologue's half-window placement over all of it.
+        # Every other layer serves calls of up to ``max_rows`` rows (``install``'s).
         self.half = half
-        # ``install``'s ``max_rows_for`` (``tep8_ring_buddy_wide``), else the built-in cap.
-        self.max_rows = HALF_MAX_ROWS if half else (MAX_ROWS if max_rows is None else max_rows)
+        self.max_rows = HALF_MAX_ROWS if half else max_rows
         if half:
             self.default_window = self.block
             self.by_window = {
@@ -1209,8 +1045,7 @@ def install(
     persistent_rows: int = 8,
     windows: int = 2,
     half: bool = False,
-    persistent_batch: bool = False,
-    persistent_early_start: bool = False,
+    max_rows: int = MAX_ROWS,
 ) -> List[int]:
     """Replicate and patch every eligible MoE layer of ``text_model``; returns their indices.
 
@@ -1248,6 +1083,10 @@ def install(
     owner-only placement, tep4 only) stacks the predecessor's upper half on every NVFP4
     layer the persistent kernel serves (see the module docstring); the other layers
     keep the owner-only window.
+    ``max_rows`` (``MAX_ROWS``; ``max_rows_for`` of the device and the TP size) is the
+    largest decode call the stacked path takes on every layer but a half-window one
+    (``HALF_MAX_ROWS``); larger calls keep the built-in path. At most
+    ``MAX_SLOTS // TOP_K`` (32), the rows of one ``ring_buddy_assign`` program.
 
     A layer installed by an earlier call is refreshed in place (``_refresh``):
     its stacks follow the newly loaded parameters, its hooks are not wrapped
@@ -1268,7 +1107,7 @@ def install(
     """
     ranks = ring_size(mapping)
     refusal = _install_refusal(
-        text_model, windows, persistent, balance, bf16_unpacked, ranks, static_from, half
+        text_model, windows, persistent, balance, bf16_unpacked, ranks, static_from, half, max_rows
     )
     max_rows = MAX_ROWS
     wide_rows = None
@@ -1309,7 +1148,6 @@ def install(
             state.balance = balance
             state.static_from = static_from
             state.max_rows = HALF_MAX_ROWS if state.half else max_rows
-            _apply_wide(state, wide_rows, widened_rows)
             refreshed.append(index)
             continue
         reason = eligible(moe, mapping)
@@ -1391,8 +1229,7 @@ def install(
         f"{'(unpacked BF16 routing) ' if bf16_unpacked else ''}"
         f"{f'(three ring windows on {len(widened)} layers) ' if windows == 3 else ''}"
         f"({placement} placement, ring-buddy max_rows={max_rows}"
-        f"{f' ({HALF_MAX_ROWS} on the half-window layers)' if halved else ''}"
-        f"{f' ({wide_rows} on {len(widened_rows)} NVFP4 layers)' if widened_rows else ''}, "
+        f"{f' ({HALF_MAX_ROWS} on the half-window layers)' if halved else ''}, "
         f"{dict(sorted(kinds.items()))}), refreshed in place on {len(refreshed)}; "
         f"per rank: replicated experts +{added / 2**30:.2f} GiB, torch allocated "
         f"+{allocated_added / 2**30:.2f} GiB, device +{device_added / 2**30:.2f} GiB, of "
@@ -1436,8 +1273,14 @@ def _install_refusal(
     ranks: Optional[int] = RANKS,
     static_from: Optional[int] = None,
     half: bool = False,
+    max_rows: int = MAX_ROWS,
 ) -> Optional[str]:
     """``install``'s refusals known before its first all-gather, or None."""
+    if not 0 < max_rows <= MAX_SLOTS // TOP_K:
+        return (
+            f"the stacked path's calls are placed by one ring_buddy_assign program of at most "
+            f"{MAX_SLOTS} slots, {MAX_SLOTS // TOP_K} rows of {TOP_K}; got max_rows={max_rows}"
+        )
     if windows not in (1, 2, 3):
         return (
             "the ring-buddy stacks hold the owner-only window, two ring windows, or three with "
