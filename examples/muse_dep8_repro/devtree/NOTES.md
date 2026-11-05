@@ -1015,13 +1015,21 @@ the TEP owner agrees. S3's own shared-tree change (SM_107 cells on `catalog/gemm
 `DEP8_PATHS = {adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, dense_gemm_table,
 fused_softcap, vocab_parallel_head}`; composition line `... speculation none: 7 fast paths: adp_context_admission,
 preattn_prep, attention_norm_gate, global_decode_splitkv, dense_gemm_table, fused_softcap, vocab_parallel_head`. New INFO
-lines, one per rank: `[musespark_open] dep8 dense_gemm_table installed: 248 projections (62 layers x qkv, o_proj, pool,
+lines, one per rank (exact patterns and numbers: "What a `v2s3` provenance stage must check", in the S3 review section at the
+end of this file): `[musespark_open] dep8 dense_gemm_table installed: 248 projections (62 layers x qkv, o_proj, pool,
 unpool) run their 1..32-row calls on named kernels ... (qkv=direct@1-2,splitk@3-7,rowk@8-32; o_proj=direct@1-3,splitk@4-8,
 cublas@9-16,splitk@17-32; pool=direct@1-2,splitk@3-32; unpool=direct@1-2,splitk@3-16,cublas@17-32); text-model Linears the
 built-in low-M dispatch can still reach: ...`, `... dep8 fused_softcap installed: ...`, and at load `... dep8
 vocab_parallel_head installed: vocab rows [r*25256, (r+1)*25256) of 202048 on rank r/8, 32 rows per rank per round, push
 exchange, gather chunks 16, push chunks 24, MNNVL workspace 28.7 MiB/rank; the full head (3157.0 MiB) released before
-KV-cache estimation (torch allocation -2763.x MiB)`.
+KV-cache estimation (torch allocation -3158.0 MiB)`.
+
+Correction (S3 review, item 2): the `v2s3-cand` text of this paragraph said `(torch allocation -2763.x MiB)`. That is the
+net drop `integ_s3.py` measured from before the shard copy (3158.0 -> 394.9 MiB), not what the line prints. The installer
+(`weights.install_vocab_parallel_head`) reads `torch.cuda.memory_allocated` after the shard and the MNNVL workspace exist and
+again after the full head is released, so the line reports the released full-head allocation: `-3158.0 MiB` on all 8
+ranks in review job 961188 (`V/review_S3/out/job_961188/install_lines.txt`, the real load installer). The full head is
+3157.0 MiB of data; with only the head allocated, 960218 measured its allocation as 3158.0 MiB.
 
 How each path decides (DESIGN 2.4, 2.5 a): `Dep8DenseLinear.apply_linear` from the rows, dtype, contiguity and alignment of
 the call (a constant of each prefill-graph bucket) and construction facts; a call of 1..32 rows that does not fit (bias,
@@ -1041,35 +1049,83 @@ under test for the lab jobs: `V/out/dev/s3_024503` (= `02537c4`'s package and te
 |---|---|---|
 | bitwise vs r5 GEMMs | 960216 (hecate0198, A) | `parity_s3.py` part B: D8 (`Dep8DenseLinear` on the real built-in Linear objects of a reduced real-geometry shell) vs the r5 `low_m_gemm.py` dispatcher (loaded by path, `MUSESPARK_DEP_LOWM_GEMM=1`, rank 0's section of a copy of `dep8_r5_autotuner.json`): 4 sites x M = 1..32 x 3 input sets (N(0,1), 1 % outlier channels x64, x1e-3) = **384 / 384 bitwise** (int16 views), and in every case the same runner family and tactic (rowk at qkv 8..32) |
 | head bitwise at M >= 8, R = 1/2/4, 0-row ranks | 960218 (hecate0092 + hecate0095, B, B) | `ops/head/test_modeling_v2_lm_head_vp.py` on 8 MPI ranks: **9 / 9 passed on every rank**: decode 32 rows, 8 rows, uneven (32,1,7,32,16,3,24,9), two 0-row ranks, R = 2 (40 rows), R = 4 (100 context-logit rows): bitwise (int32 views of the FP32 logits) vs production (`LogitsProcessor` selection + the r5 low-M head pick at that M + the epilogue) on every rank with >= 8 rows, argmax equal on all; a decode graph captured and replayed 3 times with new rows, bitwise each replay; the same 32 rows at S = 1, 8, 16 slot rows bitwise the S = 32 result (batch invariance); repeat calls bitwise |
-| memory: head shard, full head freed before KV estimation | 960218 | `integ_s3.py`: the real load installer on a built-in `LMHead` (attention-DP construction) on 8 ranks: torch allocation 3158.0 -> 394.9 MiB per rank (**-2763.1 MiB**), the old weight released (weakref dead), MNNVL workspace 28.7 MiB/rank, a second install a no-op; logits through the swapped head bitwise the production head at 32 rows (0 / 6,465,536 differ, every rank); at 1 row 897-975 / 202,048 differ (production runs the direct SIMT kernel there), argmax equal |
+| memory: head shard, full head freed before KV estimation | 960218 | `integ_s3.py`: the real load installer on a built-in `LMHead` (attention-DP construction) on 8 ranks: torch allocation 3158.0 -> 394.9 MiB per rank (**-2763.1 MiB**), the old weight released (weakref dead), MNNVL workspace 28.7 MiB/rank, a second install a no-op; logits through the swapped head bitwise the production head at 32 rows (0 / 6,465,536 differ, every rank); at 1 row 897-975 / 202,048 differ (production runs the direct SIMT kernel there), argmax equal. The install line itself prints `torch allocation -3158.0 MiB` (the released full-head allocation, read after the shard exists; see the correction under "The composition at S3"); -2763.1 MiB is the net change over the whole install |
 | head GEMM choice | 960066 (hecate0211, A) | `probe_s3.py`: torch.mm(out=) and the catalog `cublas_mm` give the same bits; both bitwise production at S = 8, 9, 16, 17, 24, 32 (0 differing of 8 x S x 202,048); at S = 1, 2, 7: 7,319 / 14,861 / 41,851 differ (production's direct / split-K-2 kernels) |
 | fused_softcap | 960216 | part C: bitwise the built-in chain on all 65,536 BF16 values and on 2^26 random FP32 patterns (NaN positions equal) |
-| low-M census | 960216 | part A (reduced real geometry, 4 layers, one rank, `disable_mm_encoder`): the installer adopts all 16 projections of the real built-in Linear objects; Linears outside the table that the built-in low-M dispatch could reach: `llm.lm_head` (replaced at load by the vocab-parallel head) and `llm.model.embed_tokens` (an `Embedding`, a Linear subclass whose forward is a lookup, never a GEMM). Nothing else in the text model; the router is FP32. The served omni model's vision / audio towers were not built here (see Open) |
-| pre-wait SASS map (S6 input) | 960217 (hecate0051, A) | below |
+| low-M census | 960216 | part A (reduced real geometry, 4 layers, one rank, `disable_mm_encoder`): the installer adopts all 16 projections of the real built-in Linear objects; Linears outside the table that the built-in low-M dispatch could reach: `llm.lm_head` (replaced at load by the vocab-parallel head) and `llm.model.embed_tokens` (an `Embedding`, a Linear subclass whose forward is a lookup, never a GEMM). Nothing else in the text model; the router is FP32. No served arm builds the vision / audio towers (`disable_mm_encoder: true`; see "Low-M census and `TRTLLM_LOW_M_GEMM_BACKEND`", corrected after the S3 review) |
+| pre-wait SASS map (S6 input) | 960217 (hecate0051, A); reachability re-parse of the same dumps by the S3 review (no job: `V/review_S3/out/sass_cfg_960217.jsonl`) | below (rewritten after the S3 review, item 1) |
 | in-tree suites, 0 new tree failures | 960230 (hecate0047, A) | below |
 
-### Pre-wait global reads of every GEMM kernel S3 registers (cuFlow `vendor-prewait-inputs`; input for the S6 early-trigger port)
+### Pre-wait map of every GEMM kernel S3 registers (cuFlow `vendor-prewait-inputs`; input for the S6 early-trigger port)
 
-SASS of the deployed kernels at the decode shapes, read from ncu's source page (`sass2_s3.py`, parsed by
-`sass_parse.py`; raw dumps `V/out/s3lab/job_960217/sass/`). "Pre-wait" = global/TMA reads at addresses before the first
-`ACQBULK` (griddepcontrol.wait). PDL launch attribute: split-K, direct and rowk are launched with it (their runners pass
-`pdl` = `TRTLLM_ENABLE_PDL`); cuBLAS launches its kernels itself. S3 keeps r5's PDL edges; the early-trigger dense chain
-(`V/p2/dense_chain`) is not included.
+Rewritten after the S3 review (item 1). The `v2s3-cand` version listed reads at addresses before the first `ACQBULK`
+(griddepcontrol.wait) and concluded "no kernel stores before its wait". In a warp-specialized kernel, address order is not
+execution order: warps branch around the wait, so that conclusion was false in reachability terms (below). It also omitted the
+trigger (`PREEXIT`, griddepcontrol.launch_dependents) positions, and it said cuBLAS "launches its kernels itself" where the
+review observed them launched with PDL. The rowk read counts were also wrong (1 + 2 instead of 2 + 1).
 
-| kernel (sites, rows) | first ACQBULK (instr) | global reads before it | what they read (source) |
-|---|---|---|---|
-| flashinfer direct (qkv/o_proj/pool/unpool 1-3) | 4 | none | waits before any load (`dense_bf16_gemm_direct.py:216`) |
-| flashinfer split-K (qkv 3-7; o_proj 4-8, 17-32; pool 3-32; unpool 3-16) | 134-147 | 2 x `UTMACCTL.PF` + 2 x `UTMALDG.3D` | tensor-map prefetch (grid-constant maps) and the A-operand (weight) TMA loads: the A DMA warp never waits, the B (activation) warp waits first (`dense_bf16_gemm_sm100_splitk.py:580-581`); weights only, immutable |
-| D8 rowk (qkv 8-32) | 177-181 (2 ACQBULK) | 1 x `UTMACCTL.PF` + 2 x `UTMALDG.2D` | the tensor map (device buffer written once at the first eager call, never rewritten) and the weight TMA (warp 0 never waits; activations warp 1 and the epilogue wait) |
-| cuBLAS `nvjet_sm107_tst_64x16_..._splitK_TNT` + `splitKreduce_kernel` (o_proj 9-16) | 97 / 6 | 2 x `UTMACCTL.PF` / none | tensor-map prefetch only; no data before the wait |
-| cuBLAS `nvjet_sm107_tst_64x48_..._TNT` (unpool 17-32) | 97 | 2 x `UTMACCTL.PF` | tensor-map prefetch only |
-| cuBLAS `nvjet_sm107_tst_288x128_64x9_1x2_2cta_h_bz_TNN` (head 256 x 8192 x 25256, `cublas_mm`) | 93 | 2 x `UTMACCTL.PF` | tensor-map prefetch only |
+Source: SASS of the deployed kernels at the decode shapes, dumped from ncu's source page in job 960217 (hecate0051, A;
+`sass2_s3.py`; raw dumps `V/out/s3lab/job_960217/sass/`, 16 kernels in 15 files). Two parses of the same dumps:
 
-So for S6: every GEMM S3 registers reads only immutable data (weights, tensor maps) before its first wait; activations
-(the producer's output) are read after it, and no kernel stores before it. A predecessor that triggers early is safe for
-these consumers as long as the tensor maps are published before the graph launch (they are: eager warm-up). Not covered:
-the vocab-parallel gather / push kernels (no PDL launch; full stream edges) and address order vs execution order inside a
-warp-specialized kernel (the source reading above covers that).
+- address order (builder, `sass_parse.py` -> `V/out/s3lab/job_960217/sass_parsed.jsonl`): instructions at addresses before
+  the first `ACQBULK`;
+- reachability (S3 review, `V/review_S3/jobs/rv_sass_cfg.py` -> `V/review_S3/out/sass_cfg_960217.jsonl`): a control-flow
+  graph over the SASS (fall-through, `BRA` targets, guarded branches two-way, `EXIT`/`RET`/`BPT.TRAP` terminal), and every
+  instruction reachable from the entry without passing any `ACQBULK`. Path-insensitive, so it over-approximates; no kernel
+  has an indirect branch, so the graph is complete. This is the parse that answers "can this run before the wait".
+
+PDL launch attribute: split-K, direct and rowk are launched with it (their runners pass `pdl` = `TRTLLM_ENABLE_PDL`).
+cuBLAS sets it itself: in review job 961211 (hecate0008, B), a producer that triggers at once and writes 1.4+ ms
+later was followed by every table kernel, cuBLAS included, starting before the producer finished (36 / 36 (site, M) launches
+`early`, lead 1,430-1,615 us; `o_proj` 9 and 16 = `nvjet_..._splitK_TNT` + `splitKreduce_kernel`, `unpool` 17 and 32 =
+`nvjet_..._64x48_..._TNT`). The head GEMM's early start was not tested. S3 keeps r5's PDL edges (same kernels, same `pdl`
+flag); the early-trigger dense chain (`V/p2/dense_chain`) is not included.
+
+Per kernel (instruction indices in the dump; "reachable pre-wait" = the reachability parse):
+
+| kernel (sites, rows) | SASS instr | ACQBULK at | reachable pre-wait | global / TMA reads reachable pre-wait | global stores reachable pre-wait | PREEXIT at (reachable pre-wait?) | EXIT reachable pre-wait |
+|---|---|---|---|---|---|---|---|
+| flashinfer direct (`qkv@1`; all sites at 1-2 rows, `o_proj` 1-3) | 168 | 4 (one) | 5 | none | none | 152, after the wait and after its stores (148) (no) | none |
+| flashinfer split-K (8 dumps: `qkv@3`, `o_proj@8/@32`, `pool@8/@16/@32`, `unpool@8/@16`; serves qkv 3-7, o_proj 4-8 and 17-32, pool 3-32, unpool 3-16) | 528-704 | one, at 134-147 | 436-609 | 2 x `UTMACCTL.PF` + 2 x `UTMALDG.3D` (one tensor map: the weight, A operand) | **4-16 x `STG.E.U16`**: the epilogue's output stores (4 at `qkv@3`; 8 at `o_proj@8`, `pool@8`, `unpool@8`, `unpool@16`; 16 at `o_proj@32`, `pool@16`, `pool@32`) | 103-116, before the wait and before any output store (**yes**) | 6 |
+| D8 rowk (`qkv@8/@16/@32`; serves qkv 8-32) | 544-680 | two, at 177-181 and 271-279 | 386-394 | 2 x `UTMACCTL.PF` + 1 x `UTMALDG.2D` (inside the weight-load loop) | none: the epilogue's stores come after the second `ACQBULK` | 142-146, before the first wait and before its stores (**yes**) | 4 |
+| cuBLAS `nvjet_sm107_tst_64x16_64x16_2x1_2cta_v_bz_splitK_TNT` (o_proj 9-16) | 720 | four, first at 97 | 320 | 2 x `UTMACCTL.PF` | none | 283, after a wait, before its stores (no) | 1 (the final `EXIT`) |
+| cuBLAS `cublasLt::splitKreduce_kernel<32, 16, ...>` (o_proj 9-16, second kernel) | 632 | one, at 6 | 7 | none | none | 21, after the wait, before its stores (no) | none |
+| cuBLAS `nvjet_sm107_tst_64x48_64x16_2x1_2cta_v_bz_TNT` (unpool 17-32) | 736 | four, first at 97 | 320 | 2 x `UTMACCTL.PF` | none | 261, after a wait, before its stores (no) | 1 (the final `EXIT`) |
+| cuBLAS `nvjet_sm107_tst_288x128_64x9_1x2_2cta_h_bz_TNN` (head, 256 x 8192 x 25256, `cublas_mm`) | 1264 | four, first at 93 | 334 | 2 x `UTMACCTL.PF` | none | 257, after a wait, before its stores (no) | 1 (the final `EXIT`) |
+
+Roles (source): split-K's weight (A) DMA warp never waits and its activation (B) warp waits first
+(`dense_bf16_gemm_sm100_splitk.py:580-581`); rowk's warp 0 (weight TMA) never waits, the activation warp and the epilogue
+wait (its two `ACQBULK`s); direct waits before any load (`dense_bf16_gemm_direct.py:216`).
+
+What the table means (the S6 input; replaces the `v2s3-cand` paragraph "So for S6: ... no kernel stores before it"):
+
+1. **Reads.** On every path that can run before its wait, each S3 GEMM reads only tensor maps (`UTMACCTL.PF`) and, for
+   split-K and rowk, the weight through its TMA map (`UTMALDG`): immutable data. Activations (the producer's output) are
+   read only after a wait. So a predecessor that triggers early cannot feed these kernels stale activations, provided the
+   tensor maps exist before the graph is launched. They do: eager warm-up precedes every capture. rowk's map is a device
+   buffer written once at the first eager call. A capture that meets a weight without a map runs `torch.mm` and logs a
+   warning; the provenance stage checks that this warning is absent.
+2. **Stores: split-K's are reachable without passing its wait.** The epilogue warps never execute the `ACQBULK`. The warp
+   that loads the activations executes it. The output stores (and 6 `EXIT`s) can therefore be reached on paths that skip
+   the wait. They cannot run before it only because of the data chain: the epilogue waits on the accumulator barrier, the
+   MMA waits on both operands' shared-memory barriers, and the activation TMA load is issued after the `ACQBULK`. That is a
+   property of the kernel's barrier protocol, not of where the wait sits. Review job 961211 confirms it at run time: NaN-
+   poisoned activations, producer writes 1.4+ ms after its trigger (spin 4,000,000 cycles), 256 / 256 table outputs bitwise their unproduced
+   eager outputs and finite. A control kernel that skips the wait saw 262,144 / 262,144 poisoned elements, so the test can
+   fail. S6 consequence: any change that gives a split-K-like epilogue an input other than the accumulator (a residual,
+   a bias, a fused norm), or that moves its activation load, must re-establish this ordering explicitly. rowk, direct and
+   the cuBLAS kernels have no store reachable before their (first) wait.
+3. **Triggers.** split-K (`PREEXIT` at 103-116) and rowk (142-146) trigger their dependents before their own wait and
+   before writing their outputs. So their PDL successors already launch while the GEMM may still be waiting on its own
+   producer (two levels of run-ahead). That is the r5 and built-in behaviour (same kernels, same `pdl` flag). It is safe
+   exactly when every successor waits before reading the GEMM's output: griddepcontrol.wait returns only after the
+   prerequisite grids have completed and their memory is visible. The cuBLAS kernels trigger after a wait but before their
+   stores. direct triggers after its stores. Which successors of each site read only immutable data before their wait is
+   S6's to establish. This map does not cover that list. Covered elsewhere: the S1 prep, whose `ACQBULK` is instruction 4,
+   preceded only by `LDC`/`S2R`/`S2UR`/`LDCU` (S1 gates PDL check).
+4. Not covered: the vocab-parallel gather / push kernels (launched without PDL; full stream edges), the head GEMM's early
+   start (SASS shape as the other nvjet kernels; not run in 961211), and other row counts' cuBLAS kernels (the dumps are
+   the decode-shape picks above).
 
 ### Suite results (S3)
 
@@ -1091,18 +1147,78 @@ changes no exported file), same arms as S1, smoke `smoke_s3.py`:
 
 ### Low-M census and `TRTLLM_LOW_M_GEMM_BACKEND`
 
-DESIGN 5.3 drops `TRTLLM_LOW_M_GEMM_BACKEND=auto` at S3 only if the census shows no remaining caller. The static census
-(install log line + job 960216) shows none in the text model besides the head the load hook replaces; the served omni model
-also builds vision / audio towers (built-in `Linear`s, not checked) that a text workload never calls. Decision: the variable
-stays in `v2s3` (it changes no call the table owns; D8 reads no env), until a served census (the nsys arm `dep8v2s3_gen_g`:
-no flashinfer split-K / direct / nvjet kernel outside the table sites and the head) shows no caller. The seed keeps the low-M
-entries for the same reason and because the v1 side needs them (deviation 35).
+Rewritten after the S3 review (item 4). The `v2s3-cand` text left the decision open until a served census, on the belief
+that the served omni model builds vision / audio towers of built-in `Linear`s. It does not. The static census is the served
+census:
+
+- **What the variable switches** (image source `P`). `modules/low_m_gemm.py:16, 56-67, 314` parses it once at import into
+  `LOW_M_GEMM_ACTIVE`. It has two readers. (i) `UnquantizedLinearMethod.apply` (`modules/linear.py:617-619`) sends a BF16
+  TRT-LLM `Linear` call with `numel <= 32 * K` (`low_m_gemm.py:317-324`) to the dispatcher. (ii)
+  `pyexecutor/model_loader.py:1459-1460` calls `prepare_low_m_gemm(model)` after loading. That only labels the modules whose
+  class name ends in `Linear`: `attach`, `low_m_gemm.py:369-401`, "No GPU resources are allocated; runners are created
+  lazily on the first apply". The model's one env-independent caller, `_replicated_projection`
+  (`models/modeling_musespark_open.py:2104-2131`, `force_active=True`), needs the sharded-projection workspaces. Those exist
+  only with `MUSESPARK_OPEN_SHARDED_PROJECTIONS=1` (set in no v2 recipe), and construction refuses them under attention DP
+  (`:2805-2830`). Under DEP8 the workspaces are None, and pool / unpool call `module(hidden_states)`, which is the table.
+  D8 itself reads neither the variable nor `LOW_M_GEMM_ACTIVE`: `ops/gemm/low_m_named.runner` builds the built-in runner
+  classes (`_CuBLASGemmRunner`, `_SplitKGemmRunner`, `_DirectGemmRunner`) directly.
+- **Text model.** The installer's census (`kernels/dense_gemm_table/linear.census`: TRT-LLM `Linear`, not
+  `Dep8DenseLinear`, unquantized, BF16, K % 128 == 0; construction facts) finds only `embed_tokens`. That is an `Embedding`,
+  whose forward is a lookup, never `apply`. 960216 part A found `llm.model.embed_tokens` and `llm.lm_head`; it walked the
+  whole shell. The served `dense_gemm_table` install line prints this census on every rank, and the provenance stage pins
+  it to `1 x (202048, 8192) (embed_tokens)` (below).
+- **Head.** `llm.lm_head` is replaced by the vocab-parallel head at load, before the engine's warm-up. Its GEMM is the
+  catalog `cublas_mm`, which never asks the dispatcher.
+- **Towers.** All 7 `dep8v2s3_*` (and all 8 `dep8v2s1_*`) recipes set `disable_mm_encoder: true`. The omni model then
+  builds no `mm_encoder` at all (`models/modeling_musespark_open_omni.py:1320-1322`). The audio tower lives inside it
+  (`:1085-1087`, `:1523`), so neither tower exists. Even when built, the audio tower is plain `torch.nn.Linear` /
+  `nn.Conv1d` (`models/musespark_open_audio.py:49, 295, 339-340, 390`), which never asks the dispatcher.
+- **Declines.** A 1..32-row table call that does not fit (bias, LoRA, non-contiguous) runs the built-in
+  `Linear.apply_linear` and would reach the dispatcher. It logs `dense_gemm_table: a <site> call of <n> rows did not fit
+  the table` once per site. The provenance stage requires zero such lines. Above 32 rows the dispatcher's pre-filter is
+  false.
+
+So no served `v2s3` call reaches the built-in low-M dispatcher, and DESIGN 5.3's condition for dropping the variable holds.
+
+**Decision: `TRTLLM_LOW_M_GEMM_BACKEND=auto` stays in `v2s3`** (deviation 38; DESIGN 5.3 says to drop it at S3 when the
+census shows no caller). Reasons:
+
+1. With no caller it is inert in `v2s3`. Its only remaining effect is the load-time labelling, which allocates nothing and
+   launches nothing (source, above).
+2. Keeping it makes the `v2s3` env identical to the `v2s1` env, so S3 vs S1 changes code only (one variable), and the `v2s3`
+   provenance env table is `S1_ENV` unchanged.
+3. Dropping it needs a `gen_dep8.py` edit and a re-render, upload and dry run of the 7 `dep8v2s3_*` configs. This
+   review-fix pass may not edit the generator. The 7 configs stay as rendered. Each is byte-identical to its `dep8v2s1_*`
+   counterpart once the stage name is replaced (`diff`, all 7, 2026-11-04).
+4. If a caller existed after all (a decline line, or a census entry other than `embed_tokens`), keeping the variable keeps
+   that call on the seed's r5 pick, which is the v1 behaviour. Dropping it would silently change the kernel. The provenance
+   checks fail such a run in either case.
+
+Drop it at the next stage that re-renders the v2 arms (the S2 / S3 merge). There it is that stage's one env removal. Until
+then every v2 stage table keeps it. The seed keeps the low-M entries for the v1 side (deviation 35).
+
+The `v2s3` model-path env (DESIGN 5.3 table) is therefore exactly `v2s1`'s:
+
+| variable | v2s1 | v2s3 |
+|---|---|---|
+| `TRTLLM_ENABLE_PDL` | `1` | `1` |
+| `MUSESPARK_OPEN_SM107_FUSED_KERNELS` | `1` | `1` |
+| `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE` | `1` | `1` |
+| `TLLM_MOE_A2A_COMBINE_BLOCK_SIZE` | `512` | `512` |
+| `MUSESPARK_OPEN_BF16X3_ROUTER` | `1` | `1` (S3 is built on S1; `router_bf16x3` is an S2a path) |
+| `TRTLLM_LOW_M_GEMM_BACKEND` | `auto` | `auto` (kept, deviation 38) |
+| `MUSESPARK_OPEN_LARGE_NORM_GATE` | unset | unset |
+| `MUSESPARK_OPEN_FUSED_PREATTN` | unset | unset |
+
+Plus the v2 common set (`PYTHONDONTWRITEBYTECODE=1`, the per-arm `TLLM_AUTOTUNER_CACHE_PATH`, and
+`TRTLLM_MODELING_V2_VALIDATE=1` in the acc arm), the runtime stack and infra unchanged. No `MUSESPARK_DEP_*`.
 
 ### Env, arms, seed (GEN, Mac `pipeline/si/dep8/gen_dep8.py`)
 
 - Append-only edit (md5 `79324ba7...` (as left by the S1 gates workflow) -> `8ca8be74...`): 12 arms `dep8v2s3_{probe,gen,gen_g,gen_rep,ctx,ctx_rep,acc}` and
   `dep8v1s3_{gen,gen_rep,ctx,ctx_rep,acc}` (the S1 arm set with S1's gate additions: ctx in both orders, warm-odd burst, the
-  6.5 (b) canary in the acc arms, the nsys report wait on `dep8v2s3_gen_g`); variants `v2s3` = the `v2s1` env exactly;
+  6.5 (b) canary in the acc arms, the nsys report wait on `dep8v2s3_gen_g`); variants `v2s3` = the `v2s1` env exactly
+  (incl. `TRTLLM_LOW_M_GEMM_BACKEND=auto`, deviation 38);
   `v1s3` = `v1s1` + `MUSESPARK_DEP_LOWM_GEMM=1`, `MUSESPARK_DEP_FUSED_SOFTCAP=1`, `MUSESPARK_DEP_LM_HEAD_VOCAB_TP=1`, mounts =
   the r5 files with dep8_lm_head's modeling file in place of r5's (it is r5's + the vocab-parallel head, overlay BASE
   dep8_r5) + `musespark_open_lm_head_vp.py` + `libdep8_lm_head_vp.so` + the dep8_adp_ctx_batch executor.
@@ -1112,7 +1228,8 @@ entries for the same reason and because the v1 side needs them (deviation 35).
   trtllm::low_m_bf16_gemm,trtllm::fp4_block_scale_moe_runner cache/_tuned/dep8_r5_autotuner.json`: 67 entries per rank, every
   rank = rank 0, checked = the S1 seed + the three `_RowKGemmRunner` qkv cells per rank.
 - Dry run (nothing submitted): `V/jobs/s3/dryrun_v2s3.sh 02537c4` (the S1 script for the S3 tags; `submit_arm.sh` needs
-  tag `v2s3`, which does not exist before acceptance): each of the 7 v2 arms got its cache dirs, the S3 seed (790d6d68...), a
+  tag `v2s3`, which did not exist then; it now exists, created by the S3 review-fix pass at the end of this file, with the
+  same package bytes): each of the 7 v2 arms got its cache dirs, the S3 seed (790d6d68...), a
   read-only export (318 files, `TREE_COMMIT` 02537c41f93d, no bytecode) equal to the suite snapshot, every mount source
   present (8, 9 with `/gate_tools`), no `LARGE_NORM_GATE` and no `MUSESPARK_DEP_*` in the recipe. `DRY_RUN=1
   tools/submit_arm.sh` on the 5 v1 arms: cache dirs, the S3 seed, all 17 (18 for acc) mount sources present.
@@ -1173,6 +1290,21 @@ the dep8 directory + claims + no-stale + target-contract), `728666b` 335 passed 
     head is the dep8 8-rank test's.
 37. T-BCG-1/2 for the S3 levers are op-level CUDA-graph tests (low_m_named, rowk, the head's decode graph on 8 ranks), not
     the engine's breakable runner; the head is eager after a BCG body by construction.
+38. (Recorded after the S3 review, item 4.) `TRTLLM_LOW_M_GEMM_BACKEND=auto` stays in `v2s3`, although the census shows no
+    remaining caller and DESIGN 5.3 / 7 (S3 row) then say to drop it at S3. The reasons are in "Low-M census and
+    `TRTLLM_LOW_M_GEMM_BACKEND`": it is inert in `v2s3`, it keeps the `v2s3` env equal to `v2s1`'s, and dropping it needs a
+    generator re-render this pass may not do. It is dropped at the next stage that re-renders the v2 arms. The `v2s3`
+    provenance env table is `S1_ENV` unchanged.
+39. (Recorded after the S3 review, item 3; it was undisclosed in `v2s3-cand`.) DESIGN 6.1 lists four kinds of `CELLS` for
+    `head/lm_head_gather` / `lm_head_exchange`: uneven rows, 0-row ranks, R = 1/2/4 rounds, and "one rank with 8,000
+    context-logit rows". `lm_head_gather.CELLS` (= `lm_head_exchange.CELLS`) has the first three and stops at R = 4 (100
+    context-logit rows on rank 5). There is no 8,000-row cell, so the in-tree 8-rank test does not cover it. The S3 review's
+    test C covers it: `V/review_S3/jobs/rv_head8.py` part C, job 961188 (hecate0218 A + hecate0234 B, 8 ranks, the real load
+    installer). Rank 2 had 8,000 context-logit rows and the others 4-31 rows (R = 250 rounds on every rank). Rank 2: 0 of
+    1,616,384,000 logits differ from production, all finite. Every rank with 8-31 rows was bitwise. Ranks with 4 and 6
+    rows differed in 3,034 and 4,682 elements (M < 8, declared). argmax agreed on every row. The cell is not added to
+    `CELLS`, because this pass adds no code. Adding it (8,000 x 202,048 FP32 = 6.0 GiB of logits on one rank in the test)
+    is left to the S2 / S3 merge.
 
 ### Not verified / open (S3)
 
@@ -1183,11 +1315,123 @@ the dep8 directory + claims + no-stale + target-contract), `728666b` 335 passed 
   (DESIGN 6.6). Expected (lab numbers, not served): vs `dep8v1s3` ~0 (every S3 lever reproduces its v1 lever bitwise); vs
   `dep8v2s1` about -0.3 ms/step (rowk -0.11..-0.14, head -0.17, fused soft cap ~-0.03; the tuned low-M picks are already in
   the S1 seed on both sides).
-- **`tools/provenance_check.py` has no `v2s3` stage** (env table = v2s1's; the 7-path composition; the three install lines;
-  evidence kernel names: `kernel_cutlass_kernel_tensorrt_llm_..._RowK...` / flashinfer split-K and direct, `_softcap_kernel`,
-  `lmvp_gather_kernel`, `lmvp_push_kernel`, `nvjet_sm107_tst_288x128...`). Required before any v2s3 number; not added here
-  (the S1 gates workflow is editing that tool concurrently).
-- The served census beyond the text model (vision / audio tower Linears) and therefore the `TRTLLM_LOW_M_GEMM_BACKEND` drop.
+- **`tools/provenance_check.py` has no `v2s3` stage.** It is required before any v2s3 number and was not added here (the
+  S1 gates workflow edits that tool). What it must check is specified in "What a `v2s3` provenance stage must check" at the
+  end of this file. That spec supersedes the list that stood here in `v2s3-cand`, which named `_softcap_kernel` as per-step
+  evidence. With the vocab-parallel head installed, the soft cap runs inside `lmvp_push_kernel` through the epilogue table,
+  so `_softcap_kernel` runs only at load (building the table), not in a decode step.
+- The served census beyond the text model and the `TRTLLM_LOW_M_GEMM_BACKEND` drop: resolved after the S3
+  review: no tower is built in any served arm (`disable_mm_encoder: true`), so the static census is the served census.
+  The variable is kept by decision (deviation 38).
+- The 6.5 (b) canary in user decision (e)'s isolated-cache-chain form has no S3 arm. `R/configs` holds
+  `dep8v{1,2}s1_canary_iso.yaml` only, and the S3 acc arms carry the non-isolated canary. A `dep8v{1,2}s3_canary_iso` pair
+  needs a generator edit (not done in this pass).
 - The head under a served executor: the engine reading `lm_head` attributes beyond the overlay's surface (`weight`,
   `num_embeddings`, `embedding_dim`, `in_features`, `out_features`, `vocab_size_padded`), MNNVL teardown at process exit only.
-- S6 levers not included (early-trigger dense chain); the SASS map above is their input.
+- S6 levers not included (early-trigger dense chain); the SASS map above is their input, and the successor list of each
+  split-K / rowk site (which successors read only immutable data before their wait) is S6's to establish.
+
+## Review of S3 (independent review, verdict needs_fix, NOTES only) and tag `v2s3`
+
+Review: `V/review_S3`. `CRITERIA.md` was pre-registered. The reviewer exported `f871966` (`review_S3/export`) and ran lab
+jobs 961187 (hecate0162, A), 961211 (hecate0008, B) and 961188 (hecate0218 A + hecate0234 B). Every code claim reproduced
+and no code defect was found. Verdict needs_fix, because one stated property was false in its literal sense, plus three
+NOTES items. This pass (2026-11-04) changes NOTES only. No package, test or engine file changed, so the package bytes are
+still `02537c4`'s. Nothing was submitted.
+
+| review item | what was done |
+|---|---|
+| 1. The pre-wait SASS map's "no kernel stores before its wait" is false in reachability terms (split-K epilogue `STG.E.U16` and `EXIT`s reachable without the wait, safe only through the data chain). The `PREEXIT` positions were omitted, and cuBLAS nvjet is launched with PDL | The section "Pre-wait map of every GEMM kernel S3 registers" was rewritten from `review_S3/out/sass_cfg_960217.jsonl` plus the `PREEXIT` / store positions in the 960217 dumps: per-kernel reachable reads, stores, triggers and exits, the data-chain argument with 961211's run-time confirmation, the cuBLAS PDL observation, and the S6 input text (points 1-4). Also corrected: rowk's pre-wait reads are 2 x `UTMACCTL.PF` + 1 x `UTMALDG.2D`, not 1 + 2 |
+| 2. The head install line prints `torch allocation -3158.0 MiB`; NOTES quoted `-2763.x` | Corrected under "The composition at S3" and in the memory-gate row. Exact pattern below |
+| 3. Undisclosed DESIGN 6.1 deviation: `CELLS` lack the one-rank-8,000-context-logit-rows cell | Deviation 39, with the review's test C (961188) as the evidence that covers it |
+| 4. Open item 4 is moot: the static census is the served census; DESIGN 5.3 says drop `TRTLLM_LOW_M_GEMM_BACKEND` at S3 | The census section was rewritten (no remaining caller, with source references). Decision: **kept** in `v2s3`, deviation 38. The `v2s3` env = the `v2s1` env exactly (table in that section) |
+
+Found while doing this (not review items): `_softcap_kernel` is not per-step evidence (the previous provenance list named
+it), and the S3 arm set has no isolated-cache-chain canary pair (user decision (e)). Both are now in "Not verified / open".
+
+### The `v2s3` composition (tag `v2s3`)
+
+- **Tag `v2s3`** = the NOTES commit that adds this section, on branch `s3`: `v2s1` (`fe562f6`) + `640b47a`
+  (`dense_gemm_table`) + `728666b` (`fused_softcap`) + `02537c4` (`vocab_parallel_head`) + `f871966` (NOTES, tag
+  `v2s3-cand`, unchanged) + this commit (NOTES). Package and engine bytes = `02537c4` = `v2s3-cand`.
+- **`DEP8_PATHS`** (7, in `FAST_PATHS` order, with their hooks): `adp_context_admission` (executor), `preattn_prep`,
+  `attention_norm_gate`, `global_decode_splitkv`, `dense_gemm_table` (construct, `CONSTRUCT_INSTALLERS`), `fused_softcap`
+  (construct, head side, `HEAD_INSTALLERS`), `vocab_parallel_head` (load, `LOAD_INSTALLERS`). There is no S2 path.
+- **Engine files:** `tensorrt_llm/_torch/pyexecutor/{runtime_hooks,py_executor}.py`, unchanged since S0b. **Shared-tree
+  change:** `catalog/gemm/cublas_mm.py` (SM_107 + three head cells; local only, user decision (b)).
+- **Env:** = `v2s1` (see "Low-M census and `TRTLLM_LOW_M_GEMM_BACKEND`"). In the provenance tool's terms: stage `v2s3` env =
+  `S1_ENV` unchanged, fast paths = `S1_PATHS + ("dense_gemm_table", "fused_softcap", "vocab_parallel_head")`.
+- **Seed:** `R/cache/_tuned/dep8_v2s3_seed.json`, sha256
+  `790d6d687754cb2037b92e51f4c560d1ddfbb726a6a9d3c8e801712b459eaf8f`. 67 entries per rank, all 8 ranks identical. It is
+  `dep8_v2s1_seed.json` (sha256 `d991c306cfa75ca40e77150571d15ba9dd84e206bc21568b07d31fd8a8fcc3e9`, 64 per rank; all 64 equal)
+  plus three `('trtllm::low_m_bf16_gemm', '_RowKGemmRunner', "('dep8_rowk', True)", ((M, 8192), (8192, 18432)))` entries,
+  M = 8, 16, 32 (checked 2026-11-04). The `dep8v1s3_*` arms use the same seed.
+- **Arms:** `R/configs/dep8v2s3_{probe,gen,gen_g,gen_rep,ctx,ctx_rep,acc}.yaml`, each byte-identical to its
+  `dep8v2s1_*` counterpart after replacing the stage name (all set `disable_mm_encoder: true` and
+  `TRTLLM_LOW_M_GEMM_BACKEND: auto`). Mounts are as for `v2s1`: the arm's export of tag `v2s3` plus the two engine files,
+  and `/gate_tools` read-only on gate arms.
+- **tree_check:** run on the tagged commit by this pass. Output: `V/review_S3/fix_v2s3/tree_check_v2s3.txt`. This commit
+  changes only `NOTES.md`, so the expected result is `f871966`'s (`review_S3/tree_check_f871966.txt`: rc 0, 48 intended
+  package files, 2/2 declared engine files).
+
+### What a `v2s3` provenance stage must check
+
+Every `v2s1` check carries over unchanged (`arm_tag` through `evidence`; `tree_export` / `tree_check` against tag `v2s3`;
+`attention_paths` for the three attention paths). The additions and changes follow. Patterns are Python regexes applied to
+the text after the logger prefix, as `INSTALLED` is. "[derived]" marks a text worked out from the source and the checkpoint
+config that no served log has shown yet; the first served `v2s3` boot log confirms it.
+
+1. **composition_line**, 7 paths [derived from `dispatch.py` `Plan.describe` (FAST_PATHS order) and the S1 served line]:
+   `[musespark_open] sm107 dep8 on two nodes of 4 in one NVLink domain, speculation none: 7 fast paths: adp_context_admission,
+   preattn_prep, attention_norm_gate, global_decode_splitkv, dense_gemm_table, fused_softcap, vocab_parallel_head` (one
+   line; the existing `COMPOSITION` regex parses it).
+2. **The three install lines.** Each must appear exactly once per rank on all 8 ranks.
+   - `dense_gemm_table` (construct; identical text on all ranks) [derived: `layers.py:213-218`; `table.describe()`
+     evaluated from `table.py`; `linear.describe_census`; checkpoint vocab 202048, hidden 8192, 62 layers]:
+
+     `\[musespark_open\] dep8 dense_gemm_table installed: 248 projections \(62 layers x qkv, o_proj, pool, unpool\) run their 1\.\.32-row calls on named kernels, the same on every rank \(qkv=direct@1-2,splitk@3-7,rowk@8-32; o_proj=direct@1-3,splitk@4-8,cublas@9-16,splitk@17-32; pool=direct@1-2,splitk@3-32; unpool=direct@1-2,splitk@3-16,cublas@17-32\); text-model Linears the built-in low-M dispatch can still reach: (.*?)\s*$`
+
+     with group 1 == `1 x (202048, 8192) (embed_tokens)`. Any other census entry is a remaining low-M caller: fail the
+     check, and revisit deviation 38.
+   - `fused_softcap` (construct; identical text on all ranks) [derived: `layers.py:262-265`; `metap_multiplier =
+     (8192 / 256.0) ** -0.5` from the config's `output_multiplier`, `output_soft_cap_temp = final_logit_softcapping = 20.0`]:
+
+     `\[musespark_open\] dep8 fused_softcap installed: the logits epilogue \(FP32 cast, metap multiplier ([0-9.eE+-]+), tanh soft cap ([0-9.eE+-]+)\) runs as one kernel\s*$`
+
+     with `abs(float(g1) - 32.0 ** -0.5) <= 1e-12` and `float(g2) == 20.0`. Compare as numbers: the digits are Python's float
+     repr (`0.1767766952966369` expected). The only logged instance so far is the tiny smoke model's (multiplier 0.5).
+   - `vocab_parallel_head` (load) [seen: review job 961188, the real load installer on 8 ranks,
+     `review_S3/out/job_961188/install_lines.txt`]:
+
+     `\[musespark_open\] dep8 vocab_parallel_head installed: vocab rows \[(\d+), (\d+)\) of 202048 on rank (\d)/8, 32 rows per rank per round, push exchange, gather chunks 16, push chunks 24, MNNVL workspace 28\.7 MiB/rank; the full head \(3157\.0 MiB\) released before KV-cache estimation \(torch allocation -(\d+\.\d) MiB\)\s*$`
+
+     with g3 == the line's `[RANK r]`, g1 == 25256 * r, g2 == 25256 * (r + 1), each r in 0..7 exactly once, and
+     `float(g4) >= 3157.0` (the full head's size: a smaller release means the full weight is still referenced). Record g4.
+     961188 printed 3158.0 on every rank. Do not pin 3158.0: the served process measures around `gc.collect()` with
+     `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, which the lab jobs did not set.
+3. **Absent on every rank** (any count > 0 fails):
+   - `\[musespark_open\] dep8 dense_gemm_table: a \S+ call of \d+ rows did not fit the table` (a 1..32-row
+     call ran the built-in Linear, `kernels/dense_gemm_table/linear.py:135-141`; logged once per site);
+   - `\[musespark_open\] dep8 rowk_gemm: tensor map of a weight first seen inside CUDA-graph capture; this call runs torch\.mm`
+     (`ops/gemm/rowk_gemm.py:155-157`): that capture silently records `torch.mm`;
+   - `\[musespark_open\] dep8 vocab_parallel_head cannot serve:` and `dep8 vocab_parallel_head: no epilogue table` (both
+     raise; listed so that a caught-and-logged variant cannot pass).
+4. **evidence** (with `--nsys`, the `dep8v2s3_gen_g` report, every rank with a sibling `.sqlite`; decode steps at 8-32 rows
+   per rank, which the gen arms run at 32):
+   - the D8 rowk kernel: demangled name contains
+     `muse_spark_open_816b_a42b_nvfp4__sm_107__dep8opsgemm_rowkkernel_Dep8RowKDenseGemmKernel`. That is the D8 module path,
+     from the ncu name in 960217. The v1 overlay's copy lives under another module path. Expected 62 per decode step
+     (every layer's qkv) [derived];
+   - `lmvp_gather_kernel` and `lmvp_push_kernel`: one each per decode step at <= 32 rows per rank (R = 1) [derived];
+     `lmvp_pull_kernel` never (compiled, not used; deviation 31);
+   - between them, the head GEMM: an `nvjet_sm107_` kernel. At 32 rows per rank (M = 256) it was
+     `nvjet_sm107_tst_288x128_64x9_1x2_2cta_h_bz_TNN` (960217). Record the name; do not pin it at other row counts;
+   - not evidence: `_softcap_kernel`. It runs only at load, to tabulate the epilogue, and a decode step applies the soft cap
+     inside `lmvp_push_kernel`. The other table cells' kernels (`dense_bf16_gemm_sm100_splitkSplitKDenseGemmKernel`,
+     `dense_bf16_gemm_directDirectDenseGemmKernel`, `nvjet_sm107_tst_64x16_64x16_2x1_2cta_v_bz_splitK_TNT` +
+     `cublasLt::splitKreduce_kernel`, `nvjet_sm107_tst_64x48_64x16_2x1_2cta_v_bz_TNT`) are the kernels the built-in
+     dispatcher also launches in `v2s1`. They show the table's picks, not that D8 launched them. Record their counts (at 32
+     rows: 124 split-K for `o_proj` + `pool` and 62 `nvjet_..._64x48_..._TNT` for `unpool` per step [derived]).
+5. **Seed (recommended):** the arm's `final-autotuner.json` starts as a copy of `dep8_v2s3_seed.json` (sha256 `790d6d68...`).
+   The autotuner rewrites the file during the run, so this needs a submit-time hash, which `tools/submit_arm.sh` does not
+   record today (S1 gates review, open item 1).
