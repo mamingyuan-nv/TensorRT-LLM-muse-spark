@@ -89,8 +89,8 @@ def test_every_fast_path_has_exactly_one_installer_under_its_hook():
 
 def test_the_served_composition_is_exactly_this_stages_paths():
     """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}, S1 added the
-    three attention paths, S4 context_gen_fmha); a later stage that adds a fast path changes
-    this set in the same commit."""
+    three attention paths, S4 context_gen_fmha, S7c a2a_stack); a later stage that adds a fast path
+    changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
         {
             "adp_context_admission",
@@ -110,6 +110,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "vocab_parallel_head",
             "a2a_decode",
             "a2a_context_combine",
+            "a2a_stack",
             "context_gen_fmha",
             "kv_slot_colocate",
             "global_decode_dielocal",
@@ -526,9 +527,10 @@ def test_one_toolchain_and_one_fabric_precondition_serve_every_path_that_needs_t
     names = [name for name in vars(dispatch) if name.endswith("JIT_TOOLCHAIN")]
     assert names == ["JIT_TOOLCHAIN"]
     assert set(dispatch.JIT_TOOLCHAIN.needed_by) == {
-        "a2a_decode", "a2a_context_combine", "vocab_parallel_head", "global_decode_dielocal"
+        "a2a_decode", "a2a_context_combine", "a2a_stack", "vocab_parallel_head", "global_decode_dielocal"
     }
-    assert set(dispatch.MNNVL_FABRIC.needed_by) == {"a2a_decode", "a2a_context_combine", "vocab_parallel_head"}
+    assert set(dispatch.MNNVL_FABRIC.needed_by) == {"a2a_decode", "a2a_context_combine", "a2a_stack",
+                                                    "vocab_parallel_head"}
     assert sum(p is dispatch.JIT_TOOLCHAIN for p in dispatch.PRECONDITIONS) == 1
     assert sum(p is dispatch.MNNVL_FABRIC for p in dispatch.PRECONDITIONS) == 1
 
@@ -563,6 +565,17 @@ def test_a2a_context_combine_installs_after_the_reclass_it_extends():
     assert dispatch._BY_NAME["a2a_context_combine"].hook == "load"
     assert dispatch.closure({"a2a_context_combine"}) == {"a2a_context_combine", "a2a_decode", "flat_moe"}
     names = [name for name, _ in weights.LOAD_INSTALLERS]
-    assert names[-2:] == ["a2a_decode", "a2a_context_combine"]
+    assert names[-3:-1] == ["a2a_decode", "a2a_context_combine"]
     needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_context_combine" in p.needed_by}
+    assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}
+
+
+def test_a2a_stack_installs_last_on_the_v2_protocol_and_the_tactic_tables():
+    """The stack protocol is put ahead of the v2 one in the re-classed communication objects (a2a_decode) and
+    reads the expert tactic of each round's bucket (expert_tactics), so it installs after both, last."""
+    assert dispatch._BY_NAME["a2a_stack"].hook == "load"
+    assert dispatch.closure({"a2a_stack"}) == {"a2a_stack", "a2a_decode", "expert_tactics", "flat_moe"}
+    names = [name for name, _ in weights.LOAD_INSTALLERS]
+    assert names[-1] == "a2a_stack" and names.index("expert_tactics") < names.index("a2a_stack")
+    needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_stack" in p.needed_by}
     assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}
