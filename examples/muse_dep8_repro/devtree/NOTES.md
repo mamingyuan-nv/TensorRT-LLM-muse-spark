@@ -2474,3 +2474,222 @@ S7a-6. `MAX_BATCH` 32 (the kernel's table takes 64): the cells and the deploymen
   `dispatch.py` (`FAST_PATHS`, `needed_by` tuples), `modeling.py` (`DEP8_PATHS`, docstring), the dispatch test's pin and
   `smoke_*`. S6a's `kv_slot_colocate` re-orders the global pool's K/V slots; `swa_persist` reads the sliding-window pool
   through its own K and V block-offset rows and checks `kv_offset >= 1` [derived: unaffected; to be re-run after the merge].
+
+
+## Review of S7a (independent review, 2026-11-05; verdict needs_fix: no code defect found, two NOTES / gate-spec items)
+
+**Context.**
+- Reviewer: an independent agent of the campaign (orchestrator stamp 20261104-2350).
+- Object: `v2s7a-cand` = `a1cfeee`.
+- Everything named below is under `V/review_S7a/`.
+- Pre-registered criteria: `CRITERIA.md`, sha256 `5715cf33...`, written 2026-11-05 00:51:47 and made read-only before any
+  task was queued. They were written before any builder result file was read (`V/out/s7a/*`, `V/out/longctx_acc/*`, this
+  NOTES section). The builder's returned summary was known, because it was in the review's task text.
+- Every GPU input is the reviewer's own: seeds 73xx and 74xx, lengths, page tables, fills. The FP64 reference and the
+  comparison code are also the reviewer's own.
+- Exception: the module-level script builds the real attention module, manager and metadata through the construction
+  helpers of the export's `test_modeling_v2_dep8_swa_persist.py`. It calls them with its own seeds and lengths.
+- Scripts are in `jobs/` (sha256 in `jobs_sha256.txt`). Results are in `out/`.
+
+### Static
+
+- **S1, export.** `R/tools/tree_check.sh a1cfeee export` (tool md5 `c7f34ead...`): rc 0, "67 package files differ from
+  the image's, all committed and intended; 2 of 2 declared engine files changed" (`tree_check_a1cfeee.txt`).
+  - `snap` = export + `git archive a1cfeee tests`. Its package and engine files are identical to the builder's tested
+    snapshot `out/suites/snap_df4ea1e1ab07` (`diff -rq` empty).
+  - The tests differ in one file (`9f07c50`). That diff changes only docstrings and one `print()` string; no assertion or
+    call changed (read from the diff).
+  - The pre-registered "AST equality" wording is not literally met, because of that print string. Pass with this note.
+- **S2, kernel provenance.**
+  - `confirm2/swaf.cu` sha256 is `4029385b...`.
+  - The device-side diff of the port is exactly the three declared changes:
+    1. the piece table: 320 entries in shared memory, filled in place, and the refusal branch removed;
+    2. CTA 0's post-wait `atomicAdd` launch counter;
+    3. `#ifdef`s around the test kernels.
+  - The reorder (the trailing split piece moved right after the leading one) reproduces the study's two-pass order. Only
+    the first piece can be split on side 1 and only the last on side 2 (`np == 1` otherwise).
+  - The host side is the C ABI.
+- **S3, tags and scope.** `v2s23` = `f277be5`; `v2s7a-cand` = `a1cfeee` = tip of `s7a`. No other tag sits on
+  `f277be5..a1cfeee`. The stage diff touches the D8 directory (`INTENDED_PATHS`), tests and NOTES only.
+- **S4, BCG / graph / host rules (code reading; DESIGN 2.4, 2.5).**
+  - (a) `LayerSwaf.plan` checks `is_in_breakable_cuda_graph()` (a ContextVar, set by the BCG runner for capture and
+    replay) before it reads anything.
+  - (b) Everything else `plan` reads is constant for a pure-decode graph of one batch size: `md` counts and flags, kwargs,
+    `position_ids` dtype and shape, the cached KV view. The FP8 KV scale is read eagerly, and a capture before that read
+    takes S1. There is no `.item()` or other host sync, and no persistent allocation, inside a capture: `out` is a
+    graph-pool tensor. `cudaFuncSetAttribute` runs at install (`prepare`); the launcher's `prepare` call is then a cached
+    no-op. G12 E5 confirmed this: a real-manager capture worked.
+  - (c) The captured pointers are persistent: workspace and counters (allocated at install), metadata buffers, the KV
+    pool and the RoPE table.
+  - (d) `_d8_swaf_call` is set and cleared in one `forward` (try/finally) and never reached under BCG.
+  - (e) The k_swaf / S1 boundary is documented. The batch variance *within* k_swaf is not (finding 1).
+- **S5, piece bound.**
+  - Method: the reviewer's own replay of the split, written from `swaf.cu`. It ran over 296,800 batches (random,
+    structured families, hill-climb) and produced `static/s5_result.json`.
+  - Most pieces on one CTA: **128**, at B 8 with all L = 1 (N = 128 units, G' = 1). That is ≤ 157, the bound at B 32, and
+    ≤ 320, the table size. The launcher bound at B 64 is 314.
+  - The export's `pieces_per_cta` equals the replay on all 296,800 batches.
+
+### Lab task `rv_s7a_gpu` (task `3_20261105-010550_rvS7a_gpu`, pool lab, holder 967476, hecate0198, class A 1202-TS6; output `out/gpu_3_20261105-010550_rvS7a_gpu.967476/`)
+
+**Op level (GPU 0).**
+- Own inputs:
+  - pool: 8,192 entries of 32 KiB, with 1.76 % of V values saturated at ±448;
+  - every page outside a window points at entries filled with 0x7F;
+  - own GPT-J table;
+  - eps 1e-6, q_scale 1, sm 0.125.
+- The study kernel was built here from `confirm2/swaf.cu` with its own flags. The export's served and test libraries were
+  built here too.
+
+Results:
+- **G1: bitwise equal to the study's k_swaf on all 11 accepted cases.** The cases are O1-O10 (B 1..32; L 2,048..147,455;
+  page-boundary and slot cases) and X1 with L = 1,000. On each case 0 bytes differ, for:
+  - the output;
+  - the whole pool after the append;
+  - the e4m3 Q (`dbg_q8`);
+  - the pre-norm attention.
+
+  The served build equals the test build bitwise.
+- **G2, FP64.** Pooled 0.320-0.326 %, worst row 0.322-0.340 % (O cases).
+- **G3: 11 batches the study refuses.** The study's flag was set on all 11:
+  - X1 with L ∈ {1, 2, 33, 100, 512} among 31 long requests;
+  - X2: B 32 with L 1..64; B 32 all L = 1; B 16 with L 1..300;
+  - X3: mixed windows, B 32, L 1..147,455;
+  - X4: the CUDA-graph padding shape (27 long + 5 rows of one dummy request, L 2);
+  - X5: S5's arg-max batch, 128 pieces.
+
+  The study left 2-32 rows unwritten and 0-2 counters set. The port wrote every row (pooled 0.278-0.325 %, worst
+  ≤ 0.341 %) and left `cnt` all zero. Every row the study did write is bitwise the port's.
+- **G4, shared workspace across X1 → O1 → X2 → O2 → X3 → O1.**
+  - Port: every O launch is bitwise equal to its fresh-workspace twin, and the counters are 0 after every launch.
+  - Study control: 1-2 counters were left set after every launch. Its O launches were still bitwise in this sequence.
+- **G5, CUDA graph, B 32.**
+  - Capture: counter +0.
+  - Then 10 in-place replays: O1 + 1, O2, X1(100), X2, X3, X4, X5 padded with duplicate rows, O1 + 33, all L = 1, O6.
+  - Each replay is bitwise equal to eager on output and pool, adds +1 to the counter, leaves `cnt` 0 and has no NaN rows.
+- **G6, NaN tails.** Setup: 0x7F and 0xFF; K, V and both. The poisoned positions are slots ≥ L of the last page, slots
+  < L-W of the first page, slot L-1 before the launch, and the page before and the page after the window. Cases O1, X1(100)
+  and X3: output bitwise equal to the clean run, all finite, appended bytes equal.
+- **G7, determinism.** O2 and X3, 5 runs each: bitwise equal (output and pool).
+- **G8, delayed PDL producer.** With the wait, equal at 300 µs and at 50 µs. The no-wait control differs at both spins
+  (470,401 elements).
+- **G9, batch-variance record.**
+  - O1 rows 0-7 run as B 8 against the same rows inside B 32: **3,309 / 65,536 elements differ**.
+  - X3 rows {0, 7, 17, 28} alone against in batch: **2,017 / 32,768 differ**.
+  - The L = 100 row of X1 alone against in batch: 0 differ.
+
+**Module level (GPU 1).**
+- Setup: a real sliding-window `MuseSparkOpenAttention` (weights seed 7401, q_scale 5.473), the export's installers and a
+  real `KVCacheManagerV2`. The fused and S1 paths each ran on the same pool state.
+- **G10:** the appended K/V bytes are bitwise equal on M1-M5, and the fused path engaged once per call.
+- **G11, FP64, pooled / worst, fused vs S1:**
+
+| case | fused | S1 |
+|---|---|---|
+| M1 (B 32, 141.6k) | 0.333 / 0.343 % | 0.811 / 0.944 % |
+| M2 (L 100 among long) | 0.334 / 0.341 % | 0.817 / 0.945 % |
+| M3 (L 1..64) | 0.331 / 0.343 % | 0.855 / 1.063 % |
+| M4 (mixed windows) | 0.333 / 0.344 % | 0.838 / 1.006 % |
+| M5 (manager given the 2,048 window, B 16, L 9,018..16,837) | 0.333 / 0.341 % | 0.800 / 0.906 % |
+
+  Fused ≤ S1 on every case, every value finite, `cnt` 0.
+- **G12, engagement through `module.forward`:**
+  - E1: 20 harness-shaped steps (B 16, L 8,872..17,066, windowed manager) gave 20 device launches, 20 eager calls and no
+    S1 reason.
+  - E2: a context step gave 0 launches (`context_rows`).
+  - E3: inside `enable_breakable_cuda_graph()` the plan is None; outside it, a plan.
+  - E4: B 33 takes S1 (`batch_above_32`).
+  - E5: a decode graph of `module.forward`: capture +0, 5 replays +5, replays bitwise equal to eager.
+
+**SASS (GPU 2) and task `rv_s7a_sass2` (`3_20261105-010945_rvS7a_sass2`, same holder; output `out/sass2_3_20261105-010945_rvS7a_sass2.967476/`).**
+- The reviewer's own build of the served library: 80 registers, 8 B local, 15,360 B static + 207,360 B dynamic = 222,720
+  B, under the 232,448 B opt-in; `check_kernel` None.
+- The wait opcode is `ACQBULK`, identified on the reviewer's own pair of probe kernels.
+- `k_swaf<4>`: 5,592 instructions; waits at 0x4d70 and 0x97d0. 1,599 instructions are reachable before the wait; that
+  count includes the `CALL`ed `__cuda_sm20_div_s64`.
+- **G13:**
+  - 0 global stores, atomics or reductions before the wait.
+  - Global loads before the wait:
+    - 4 `LDG`: `seq_lens` (line 291);
+    - 2 `LDG.E.CONSTANT`: the block table (`__ldg` at line 393);
+    - 6 `UBLKCP.S.G`: `bulk_g2s` of `ka` / `va` at lines 406-407, where `ka` / `va` = `P.pool` + entry × 32 KiB + head ×
+      2 KiB (lines 394-395);
+    - 24 `LDGSTS`: the KV pool (lines 413-414).
+- Tool notes (post hoc, recorded):
+  - The first run's function-name grep missed the anonymous-namespace mangling, so its map never ran. It was rerun in
+    `rv_s7a_sass2` with the grep fixed, `CALL` traversal added, header lines attributed to their call site, and
+    `nvdisasm -gi`.
+  - That rerun's automatic allowlist flagged the 6 bulk copies only because the call-site text lacks the literal
+    `cp.async`. By the source lines above they read the KV pool, which the pre-registered criterion allows. Pass.
+- The builder's count "LDG 5 (lines 291/304)" differs from the 4 LDG at line 291 found here (line 304 is a shared store).
+  The loads come from the same sources.
+
+**Long-context harness (CPU in the image).**
+- **H1.** Two dry runs gave identical manifests (`07b1a6ab...`). The reviewer's own prompt builder reproduces all 1,319
+  per-question digests, and another seed gives a different digest. Prompts are 8,840..17,047 tokens (mean 13,058.5), so
+  every sliding-window window is full at every decode step.
+- **H2.** The tail token ids equal the tokenization of SEPARATOR + `gsm8k_eval.py`'s shots and question on 49 questions
+  (pre-registered: 50; the index step gave 49). The prompt format and `max_tokens 256` / `temperature 0.0` /
+  `stop ["Question:"]` appear literally in both scripts.
+- **H3.** `compare.py`'s McNemar p equals the reviewer's exact rational computation on 6 synthetic configurations with
+  shuffled record order (|Δ| = 0, including b = 1, c = 60). It refuses a differing manifest and a missing question.
+- **H4.**
+  - Harness-shaped steps engage k_swaf (G12 E1).
+  - The share of the served long-context run's decode token-steps that k_swaf would serve is estimated at **0.68-0.79
+    [est]**. The estimate is from a scheduler model (`static/h4_sim.py`; prompt lengths from H1, answers 40..256 tokens):
+    - ADP over 8 ranks, 16 requests per rank, max_num_tokens 8,192 with chunked prefill, BCG at ≤ 3,072 tokens.
+    - 0.17-0.29 of the decode token-steps fall on mixed steps and 0.02-0.05 on breakable-prefill replays; both take S1.
+  - The gate spec has no minimum for this share (finding 2).
+
+### Lab task `rv_s7a_suites` (task `3_20261105-010550_rvS7a_suites`, pool lab, holder 967493)
+
+Node hecate0144, class A 0200-RC5. The runner is `jobs/s2b/run_suites_task.sh` on `snap`. The baseline is
+`out/suites/snap_pristine_caf402abc311_dbab2f63b928`, re-checked first: all 395 files are byte-identical to P.
+
+- **T1 passes.**
+  - Baseline: 2,717 tests, 2,695 passed, 21 failed, 1 skipped.
+  - Tree: 3,416 tests, 3,386 passed, 20 failed, 10 skipped.
+  - **Tree failures the baseline does not also have: 0.** The 20 shared failures are the comm op matrices, gpt_oss
+    mxe4m3, and qwen4_exp GDN / qsa. One baseline qsa failure passed in the tree arm.
+  - Tests only in the tree: 699 (690 passed, 9 skipped).
+  - The swa_persist test cases (junit names containing `swa_persist`) ran: 59 passed, 0 failed, 0 skipped.
+  - Smoke `smoke_s7a.py`: 25/25.
+- Output: `out/suites_3_20261105-010550_rvS7a_suites.967493/`.
+
+### Findings
+
+1. **Batch variance within k_swaf is not recorded (DESIGN 2.5 e, 6.5). NOTES, must fix.**
+   - What: a request's k_swaf output depends on the other requests in its batch. The work split, and therefore which
+     (request, KV head) items are split across two CTAs and merged, changes with the batch.
+   - Evidence (G9): 3,309 / 65,536 elements differ (O1 rows as B 8 against inside B 32), and 2,017 / 32,768 (X3).
+   - Why it needs recording: DESIGN 6.5 asks that a lever that is not bitwise batch-invariant be listed in the stage notes,
+     with its element fractions, as accepted rounding-class variance. NOTES lists only the k_swaf / S1 boundary.
+   - Context: this is the same class as `global_decode_splitkv`'s batch-keyed splits and is covered by user decision (c),
+     but it must be stated.
+2. **The served long-context gate measures engagement but does not gate on it (critic condition 3). Gate spec, must fix.**
+   - Current spec: `V/jobs/longctx_acc/README.md` and NOTES "Arms, env, provenance" only report device launches / 46
+     against decode iterations.
+   - Why that is not enough: with no minimum, a run in which k_swaf served few scored steps still passes McNemar.
+   - The count is also incomplete:
+     - the periodic line is written only from eager forwards, every 60 s, and shows the previous copy;
+     - the final line needs a normal interpreter exit, so a tail of graph-only decode can be missing.
+   - Fix: before the served gate, pre-register the engagement pass condition, and say how the count is taken after the
+     client finishes. A suggested condition: device launches / 46 ≥ 50 % of the rank's decode iterations in the scored
+     window, on every rank. The model above estimates 68-79 % [est].
+3. **BOS (report).**
+   - `tokenizer.json` adds no special token (the harness's lead ids are `[]`).
+   - `tokenizer_config.json` says `add_bos_token: true` with class `PreTrainedTokenizerFast`.
+   - Not checked: whether the served tokenizer prepends BOS to the standard eval's text prompts. If it does, the
+     long-context prompts differ from the standard form by that token.
+   - Pairing is unaffected, since both arms send the same ids.
+4. **Not re-tested here.**
+   - The served gates: boot, A/B, nsys, GSM8K and long-context McNemar.
+   - Class B timing.
+   - T-BCG on the 62-layer model.
+   - The merge with s6m.
+   - The o_proj GEMM as k_swaf's PDL dependent. k_swaf triggers its dependents after its last unit, before its merges
+     and its `out` stores, so correctness relies on the dense-table o_proj kernels waiting before they read A. The same
+     requirement held with the S1 norm-gate predecessor. The study's in-chain check covered the dense neighbours.
+
+**Verdict: needs_fix.** All pre-registered gates pass. No code defect was found. Both must-fix items are NOTES / README
+only.
