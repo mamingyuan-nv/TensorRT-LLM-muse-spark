@@ -1552,3 +1552,128 @@ tagged with `SERVED_MMA_K = 64`, the expected choice on the evidence in hand (K1
 `DECISION` line (and `summ_{c8,c20,p20,s20}.json`): K64 -> record it here; FUSE -> a follow-up commit sets
 `SERVED_MMA_K = 32` (dispatch's FastPath summary names the K = 64 MMA and changes with it), re-runs the lab task and tags
 `v2s6d-cand2`; `v2s6d-cand` is not moved.
+
+## Review of S6d (independent review, 2026-11-05; verdict needs_fix)
+
+Object: `v2s6d-cand` = `ac9c509` (package = `d63ae1e`). Criteria `V/review_S6d/CRITERIA.md` (sha256 `3eac661f...`, written
+02:15:38, before any GPU result of the review; read-only). Reviewer's export `review_S6d/export` (`tools/tree_check.sh
+v2s6d-cand`: rc 0, 42 package files committed and intended, 2 declared engine files) and `export_extra` (`git archive
+v2s6d-cand tests`); the package equals the builder's `out/suites/snap_d63ae1edfcba` and `out/s6d/export_d63ae1edfcba`
+(`diff -r` empty), tests equal the snapshot's, `d63ae1e..ac9c509` touches NOTES.md only, no bytecode. Own harness
+`review_S6d/jobs/rv6d.py` (sha256 `04a570ce...`), verdict `rv6d_verdict.py` (`b1575424...`), task `task_rv6d.sh`
+(`fa3e072f...`); one-holder pool `V/pool/rvS6d` (holder 968456, hecate0179, 4 x A-TS6 `699-2G558-1202-TS6`; the builder's
+nodes excluded). Gated run: task `5_20261105-022559_rv6d_full` (02:26-02:30), `review_S6d/out/5_20261105-022559_rv6d_full.968456/`
+(`VERDICT.json`, logs). Before it, a harness smoke `4_..._rv6d_dev` (not a gate; it found two harness bugs, fixed before the
+gated run: a JSON key clash in the real-data output and the real long prompt's prefix filter; the verdict script's D3 gate
+also lost an `all_bound` requirement that CRITERIA.md does not contain). Inputs are the reviewer's own (seeds 61001-67001,
+per-head KV scales 0.6-1.4, own sink construction, own shapes and rows); the pff_acc dumps are the only served dumps and were
+used with the reviewer's row selection.
+
+### Results against the pre-registered criteria
+
+| criterion | result |
+|---|---|
+| T export | pass (above) |
+| A-nan (0 NaN, every path deterministic, all sets) | pass |
+| A-mat (f64 / prod <= 1.05 own and true on every gated set; geomean <= 1) | **FAIL on s4**: own 1.352 (true 0.977); geomean own 0.911, true 0.948 |
+| A-lit (decision (c) literally, f64 <= prod own and true) | 10 of 14 gated sets; misses a2 own 1.00006, a5 true 1.019, s3 own 1.037 / true 1.022, s4 own 1.352 |
+| E K64 vs K32 | pass: rel-L2 3e-6..2.7e-4, own / true errors equal within 1.2e-4 (relative), not bitwise (154..356,954 elements differ); both libraries 159 registers, 0 B local, 132,096 B dynamic smem, `kernel_info` MMA K 64 / 32 |
+| D1 cost model vs CUPTI | pass: all 12 FUSE-chosen shapes faster than S4's choice by 11.2-19.9 %; no chosen loss |
+| D2 served routing (real installed global layer) | pass: 6 / 6 (choice = `prefers_fuse`; served == forced choice bitwise; append == built-in; engagement +1 under the right name) |
+| D3 decision cache | pass (8 kept, LRU order, hit = same object, evicted re-decided equal) |
+| N NaN / stale bytes | pass: 3 shapes x 2 builds x (a)-(f) bitwise, 0 NaN |
+| C1 / C2 / C3 graphs | pass: op + fold captured, 3 replays with fresh queries == eager (both K); route refuses inside a capture with nothing mutated; T-BCG-1 1x2000@60000 (bucket 2048) and 2x1400@70000 (3072), 2 replays each == eager, FUSE +1 per replay |
+| F focused tests (7 files) | pass: 349 passed, 0 failed (79.8 s) |
+| AB in-step A/B | **not run** (see Open) |
+
+Accuracy, rel-L2 (own / true); f64 = the served build; f32's errors equal f64's within 1.2e-4 (relative) on every set:
+
+| set | shape, data | prod | gen (S4) | f64 | f64 / prod |
+|---|---|---|---|---|---|
+| a1 | 5x1600@139008, qscale 1 | 0.02550 / 0.04445 | 0.02517 / 0.04423 | 0.02545 / 0.04417 | 0.998 / 0.994 |
+| a2 | same, qscale 0.5 | 0.02662 / 0.03117 | 0.02658 / 0.03112 | 0.02663 / 0.03116 | 1.0001 / 0.9998 |
+| a3 | same, qscale 4 | 0.00810 / 0.07785 | 0.00654 / 0.07772 | 0.00797 / 0.07641 | 0.983 / 0.981 |
+| a4 (report) | same, qscale 0.25 | 0.02617 / 0.02729 | 0.02615 / 0.02727 | 0.02631 / 0.02745 | 1.005 / 1.006 |
+| a5 | 4x2000@120000, 2 | 0.01323 / 0.06819 | 0.01175 / 0.06793 | 0.01301 / 0.06948 | 0.984 / 1.019 |
+| a6 | 3x2700@50000, 1.5 | 0.01829 / 0.06189 | 0.01714 / 0.06154 | 0.01804 / 0.06049 | 0.986 / 0.977 |
+| a7 | 7x1142@139008, 1 | 0.02543 / 0.04426 | 0.02513 / 0.04408 | 0.02534 / 0.04422 | 0.996 / 0.999 |
+| a8 | 2x4096@32768, 2 | 0.01292 / 0.06494 | 0.01132 / 0.06467 | 0.01246 / 0.06290 | 0.964 / 0.969 |
+| a9 | 5x300@139008, 2 | 0.01327 / 0.07022 | 0.01180 / 0.06996 | 0.01285 / 0.06912 | 0.968 / 0.984 |
+| a10 | 3000:139008+2000:1000+3000:0, 1 | 0.01186 / 0.02109 | 0.01167 / 0.02096 | 0.01127 / 0.02063 | 0.950 / 0.978 |
+| s1 | sink at 0, mass 0.49 | 0.00310 / 0.02664 | 0.00260 / 0.02657 | 0.00216 / 0.02589 | 0.698 / 0.972 |
+| s2 | 4 sinks at 0..3, mass 0.96, V + 0.5 | 0.00514 / 0.00586 | 0.00296 / 0.00409 | 0.00171 / 0.00324 | 0.332 / 0.552 |
+| s3 | sink at prefix / 2, mass 0.72, qscale 2 | 0.00296 / 0.02255 | 0.00251 / 0.02246 | 0.00307 / 0.02304 | 1.037 / 1.022 |
+| **s4** | sink = first new token, mass 0.49 | 0.00216 / 0.02424 | 0.00201 / 0.02423 | 0.00292 / 0.02369 | **1.352** / 0.977 |
+| s5 (report) | s1 at qscale 0.25 | 0.00220 / 0.02909 | 0.00191 / 0.02906 | 0.00190 / 0.02734 | 0.864 / 0.940 |
+| r1 | real long prompt, chunk 8192@8192, 16 layers (agg.) | 0.00608 / 0.02133 | 0.00591 / 0.02129 | 0.00603 / 0.02083 | 0.991 / 0.976 |
+
+a4 / s5 are report-only as pre-registered: the real global-layer queries have RMS 5.47 on every layer (r3; 1.4-1.9 % of
+elements fall in FUSE's e4m3 subnormal range after the fold vs 0.25-0.34 % for production's `e4m3(Q)`). r1 per layer:
+own 0.949-1.084 x prod, true 0.913-1.082 x. Report-only r2 (80 prefix-0 items, FUSE forced; the cost model declines them):
+aggregate own 0.969 x, true 0.975 x; per item own up to 1.125 x, true up to 1.234 x.
+
+**Supplementary characterisation (post hoc, labelled; `CRITERIA_supp.md` sha256 `b2070ad1...`, written before the run;
+task `5_20261105-023350_rv6d_supp`; report-only, nothing re-scored).** f64 / prod own-Q ratio, 3x2700@50000, one dominant key,
+mass 0.5: position 0 -> 0.737, prefix/4 0.810, prefix/2 0.934, 3 prefix/4 1.152, prefix-1 1.306, first new token 1.338,
+chunk middle 1.163 (mass 0.23); seeds 61014 / 61031 / 61032 / 61033 at the first new token: 1.352 / 1.338 / 1.290 / 1.273;
+mass 0.1 1.265, 0.9 1.127; the workload shape 5x1600@139008 with the same sink 1.327. The true-reference ratio is
+0.972-0.999 on every one of these runs. A recency pattern (every chunk key elevated, mass 0.53): own 0.990, true 1.008.
+So the effect is systematic, not seed noise, and monotone in the dominant key's position: FUSE runs a unit's key tiles
+last-to-first (`REV`), so a dominant key late in the visible range sets the running max first and the older keys' P =
+e4m3(2^(x - m + 8)) are quantised against it (production runs first-to-last); with the dominant key at position 0 (the
+usual BOS sink) FUSE is the more accurate kernel. FUSE's lower true-reference error comes from rounding Q after the
+softmax scale; its kernel-only error exceeds production's by up to 35 % on late-dominant-key data.
+
+Other measurements:
+* D1 (CUPTI median of 7, hecate0179): 5x1600@139008 prod 15,245.1 / gen 14,159.3 / f64 11,334.7 (fold 18.3) / f32
+  11,307.6 us: S6d vs S4 -2,824.6 us per layer, -45.2 ms per 16-layer step isolated (builder, hecate0198: -47.2). K64 vs
+  K32 here +0.24 % (builder +0.85 %). Missed gains (cost model declines, FUSE measured faster): 1x1536@60000 -12.5 %,
+  1x8000@0 -6.9 %, 2x700@30000 -6.2 %, 4x2000@2048 -3.6 %, 1x900@16384 -0.1 %; 2x64@64000 correctly avoided (+60.5 %).
+  The boundary shape 5x300@139008 is chosen and is -19.7 % vs gen.
+* V (DESIGN 2.5 (e) record): request 1000:40000 alone runs the built-in (S4 and S6d); batched with 1600:139008 it runs FUSE
+  (S6d) / gen (S4). Alone vs batched: S6d 97.6 % of its BF16 elements differ, rel-L2 0.091; S4 89.7 %, 0.011; the built-in in
+  both calls 0 %. The S6d difference is two independent query roundings (`e4m3(Q)` vs `e4m3(Q c)`), not an error of
+  either path; no check may expect a request's rows to be bit-identical across batch compositions under S6d.
+* K (FP8 KV scale, report-only): at KV scale 1.0 prod / f64 true rel-L2 0.0653 / 0.0627; at 2.0 0.0751 / **0.890**
+  (`bmm1` = {0.5, 0.7213}: the fold multiplies the BF16 operand by `q_deq k_deq s log2 e`, so FUSE's logits carry an extra
+  `q_deq`); the route still takes the call. Not reachable in this image: the TRTLLM backend pins the FP8 KV scale at 1.0
+  (`trtllm.py:1794-1807`), `attention/attention.py:981-986` passes KV scales only for an FP4 cache, and S1's served log
+  reads `kv_scale 1.0` (960025). Classified as pre-registered: non-blocking.
+* N2 (report-only): one NaN byte row in request 0's cached V turns request 0's rows NaN under prod and f64 alike (9,355,264
+  / 8,200,192 elements); the other requests' rows hold 0 NaN under both.
+* Builder's numbers re-derived from their logs: smoke 5x64@139008 own 0.004096 vs 0.004073 (both lab runs); 5x1600@139008
+  15,254.66 / 14,165.47 / 11,218.29 / 11,123.57 us (967476); 31 of 41 shapes on FUSE, 12.3-23.0 % / 12.1-22.9 % faster.
+  Critic set A row max: f64 0.019597 vs prod 0.019588 (+0.9e-5); the +1.2e-5 in "Stage S6d" is the K32 build's.
+
+Code reading (no defect): decisions only inside `Dep8Attention._attn_impl` (eager under BCG) from live metadata; `eligible`
+refuses inside a capture and on decode or mixed steps; the host state S6d mutates is in that eager code; FUSE has no
+collective, so per-rank choices are allowed (2.4 rule 4); `ContextFuseFmha` / `FoldQ8` carry `reference`, `is_valid`,
+`CELLS` (24 / 7), `ARCHS={SM_107}`; the installer builds, checks and warms up before re-classing, agreed over the TP group;
+the kernel zeroes its SMEM ring at start, never loads pages past `kv_len`, zeroes the last partial page's V rows and clamps
+table reads (fuse_fmha.cuh:305-306, 443, 490, 499-505; attention.py:375).
+
+### Must fix (before any served S6d arm)
+
+1. **Accuracy, CRITERIA A-mat (pre-registered FAIL).** On late-dominant-key data FUSE's kernel (own-Q) error is 1.27-1.35 x
+   production's (s4 1.352; workload shape 1.327), while its error against the BF16-query reference is 0.97-1.00 x. Either
+   (a) a kernel change that brings f64 within 1.05 x production own-Q on s4 / the supplementary late-key runs without
+   losing the other sets (re-run `review_S6d/jobs/rv6d.py --mode acc --sets s4,s3,s1,a1` and `rv6d_supp.py` on the new
+   export), or (b) an explicit user ruling under decision (c) that "kernel error" means the end-to-end error against the
+   BF16-query reference -- noting that on that reading a5 (1.019) and s3 (1.022) still exceed production by about 2 %, so
+   "<= production on all sets" holds only as a statistical tie (geomean 0.948), as the builder's 5x64 row (own 1.006).
+2. **The in-step K64 / K32 A/B** (`CRITERIA_s6d_step.md`) has not run; run it and apply its DECISION (the builder's item).
+
+### Open (non-blocking)
+
+3. FP8 KV scale: decline FUSE when `kv_scale_quant_orig != 1` (read once, as `global_decode_splitkv` does) or fold with
+   `bmm1[1] / q_deq`; correct `fold_q8`'s docstring ("s the softmax scale times the K dequantization scale" -> Q and K).
+4. `operand_layout_refusal` raises (fails the step) instead of handing the call to S4's kernel; on the s6m merge (S6a
+   E1/E2 over KVCacheManagerV2) the pool view must be verified or the refusal turned into a decline.
+5. The cost model leaves 3.6-12.5 % on 4 declined shapes (D1); performance only.
+6. Served evidence is still absent (boot, 6-path composition, JIT on 8 ranks, prefill A/B vs v2s4 on both pair classes,
+   GSM8K, nsys); the GSM8K gate covers FUSE on ~0 % of rows (builder's coverage note), and given item 1 a served accuracy
+   check with long cached prefixes is worth adding.
+7. In-step A/B state at this review (02:40): pair queue `b3_pc` -> `s6m_pair_ep8` (120 min) -> `s6d_step_a/b`; no
+   `out/s6d/step_*`; nothing to re-derive.
+
+Nothing in the tree's code, the tags, the builder's outputs or the pool tools was changed; pool `rvS6d` stopped (STOP).
