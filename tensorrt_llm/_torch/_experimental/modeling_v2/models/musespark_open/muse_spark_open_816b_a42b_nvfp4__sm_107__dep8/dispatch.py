@@ -248,6 +248,19 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         depends_on=("a2a_decode",),
     ),
     FastPath(
+        "a2a_stack",
+        "the 60 NVFP4 layers' rounds of 20..128 tokens per rank (EP8: dispatched rows in the sparse finalize band) "
+        "on the composed decode stack, a round protocol ahead of a2a_decode's in the communication object: a "
+        "one-hop dispatch straight into the experts' input with their routing metadata (no routing kernel), the "
+        "TRTLLM-Gen FC1 / FC2 on that metadata through the prerouted glue with one persistent buffer set, the "
+        "sparse finalize's arithmetic pushing each row into its source's combine-in buffer, and a polling combine "
+        "with the stock reduction tree; value-exact (a payload word equal to the dispatch's sentinel arrives as 0: "
+        "the sign of a zero; accuracy-gated); other rounds a2a_decode / the stock kernels (kernels/a2a_stack; JIT "
+        "libraries ops/comm/_a2a, ops/moe/_prerouted)",
+        "load",
+        depends_on=("a2a_decode", "expert_tactics"),
+    ),
+    FastPath(
         "context_gen_fmha",
         "the 16 global (NoPE) layers' pure context steps on a long cached prefix: the trtllm-gen "
         "generation kernel (the 8 query heads of a KV head x 16 tokens per 128-row tile, no "
@@ -960,8 +973,9 @@ def _vocab_parallel_config(text_model, model_config) -> bool:
     return vocab_parallel_config_refusal(model_config) is None
 
 
-#: The all-to-all fast paths (``comm.Dep8NVLinkOneSided``'s kernels, JIT-built CUDA libraries).
-_A2A_PATHS: Tuple[str, ...] = ("a2a_decode", "a2a_context_combine")
+#: The all-to-all fast paths (``comm.Dep8NVLinkOneSided``'s kernels, JIT-built CUDA libraries; the stack's
+#: prerouted MoE glue is a host-code library built by the same toolchain's host compiler).
+_A2A_PATHS: Tuple[str, ...] = ("a2a_decode", "a2a_context_combine", "a2a_stack")
 
 #: ninja and nvcc, which torch's extension loader builds the target's CUDA libraries with (the
 #: A2A libraries, the head's and the die-local attention's): one precondition for every path that
@@ -972,8 +986,8 @@ JIT_TOOLCHAIN = Precondition(
     needed_by=_A2A_PATHS + ("vocab_parallel_head", "global_decode_dielocal", "swa_persist"),
 )
 
-#: MNNVL fabric memory on the eight-rank group: the v2 protocol's symmetric sync region and the
-#: head's gather and exchange buffers.
+#: MNNVL fabric memory on the eight-rank group: the v2 protocol's symmetric sync region, the stack
+#: protocol's LX and hop regions, and the head's gather and exchange buffers.
 MNNVL_FABRIC = Precondition(
     "MNNVL fabric memory across the eight ranks (MnnvlMemory.supports_mnnvl)",
     _mnnvl,

@@ -99,6 +99,12 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``a2a_context_combine`` (``comm``, ``kernels/a2a_context_combine``, load hook), the stock
   protocol's rounds of >= 129 tokens per rank combined by one persistent-grid kernel when the
   payload is in the workspace (JIT-built; bitwise and wire-compatible with the stock combine).
+* ``a2a_stack`` (``comm``, ``moe``, ``kernels/a2a_stack``, load hook), a round protocol ahead of the
+  v2 one on the 60 NVFP4 layers: rounds of 20..128 tokens per rank (EP8) run the composed stack --
+  one-hop dispatch into the experts' input with their routing metadata, TRTLLM-Gen FC1 / FC2 on it
+  (prerouted glue, one persistent buffer set), the finalize pushing into the sources' combine-in
+  buffers, a polling combine (JIT-built; value-exact: a dispatched word equal to the sentinel
+  arrives as 0, the sign of a zero; accuracy-gated).
 * ``context_gen_fmha`` (``attention``, ``kernels/context_gen_fmha``), the 16 global layers'
   pure context steps on a long cached prefix on the trtllm-gen generation kernel, where a
   cost model predicts a gain over the context kernel (not bitwise: another tiling of the
@@ -378,6 +384,7 @@ DEP8_PATHS: frozenset = frozenset(
         "vocab_parallel_head",
         "a2a_decode",
         "a2a_context_combine",
+        "a2a_stack",
         "context_gen_fmha",
         "kv_slot_colocate",
         "global_decode_dielocal",

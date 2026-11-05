@@ -48,6 +48,9 @@ class Spec:
     include_source_dir: bool = True
     #: Whether every source is handed to the compiler (a library of one translation unit per file).
     compile_all_sources: bool = False
+    #: Linker flags (``extra_ldflags``), e.g. a host-code library linked to the engine's own library;
+    #: digested after the defines (an empty tuple leaves every other library's digest as it was).
+    ld_flags: Tuple[str, ...] = ()
     #: What the library is, for the errors (``"the dep8 all-to-all kernels"``).
     what: str = "the dep8 kernels"
 
@@ -61,12 +64,13 @@ def arch_target(what: str) -> str:
 
 
 def source_digest(spec: Spec) -> str:
-    """12 hex digits of SHA-256 over the sources (name, bytes) and the flags, in that order."""
+    """12 hex digits of SHA-256 over the sources (name, bytes) and the flags, in that order (the linker
+    flags last, and only when there are any)."""
     digest = hashlib.sha256()
     for name in spec.sources:
         digest.update(name.encode() + b"\0")
         digest.update((spec.source_dir / name).read_bytes())
-    digest.update("\0".join(spec.nvcc_flags + spec.host_flags + spec.defines).encode())
+    digest.update("\0".join(spec.nvcc_flags + spec.host_flags + spec.defines + spec.ld_flags).encode())
     return digest.hexdigest()[:12]
 
 
@@ -82,6 +86,8 @@ def build(spec: Spec, verbose: bool = False) -> str:
         kwargs["extra_cflags"] = list(spec.host_flags)
     if spec.include_source_dir:
         kwargs["extra_include_paths"] = [str(spec.source_dir)]
+    if spec.ld_flags:
+        kwargs["extra_ldflags"] = list(spec.ld_flags)
     path = load(
         name=name,
         sources=[str(spec.source_dir / s) for s in sources],

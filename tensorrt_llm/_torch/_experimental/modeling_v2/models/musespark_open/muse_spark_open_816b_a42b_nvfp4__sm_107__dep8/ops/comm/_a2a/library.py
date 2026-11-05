@@ -8,6 +8,12 @@ One library per kernel family, each built from the ``.cu`` / ``.cuh`` sources be
   CTA, fused sanitize) and the pull combine of decode-sized rounds, with their epoch resync;
 * ``a2a_ctx`` (``dep8_ctx_a2a.cu`` + ``ctx_a2a.cuh``): the persistent-grid combine of the stock
   protocol's large rounds (its prepare: ``flag_val += 1``), on the stock flags and workspace words.
+* ``a2a_stack`` (``dep8_a2a_stack.cu`` + ``as_kernels.cuh`` + ``hop_kernels.cuh``): the composed decode
+  stack's three kernels -- the one-hop dispatch that writes the rows straight into the expert input
+  layout with in-band word validity and the experts' routing metadata (``lxm_dispatch_kernel``), the
+  finalize that pushes each finalized row into its source's combine-in buffer and resets the
+  consumed dispatch chunks (``fin2_kernel``), and the polling combine (``shc_combine_kernel``) --
+  with the region helpers of their transport (sentinel fill, hygiene count, epoch resync).
 
 Each is built by ``ops/_jit`` (the target's shared JIT machinery) with
 ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's
@@ -154,8 +160,88 @@ def _bind_a2a_ctx(path: str) -> SimpleNamespace:
 
 A2A_CTX = Spec("a2a_ctx", "musespark_open_dep8_a2a_ctx", ("dep8_ctx_a2a.cu", "ctx_a2a.cuh"), 2, _bind_a2a_ctx)
 
+# --------------------------------------------------------------------------------------------------
+# a2a_stack
+# --------------------------------------------------------------------------------------------------
+
+
+def _bind_a2a_stack(path: str) -> SimpleNamespace:
+    c_vp, c_i, c_i64, c_f = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_float
+
+    class DispatchArgs(ctypes.Structure):  # astk::LXMArgs
+        _fields_ = [("experts", c_vp), ("q", c_vp), ("qs", c_vp), ("sc", c_vp), ("lx0", c_vp), ("lx_stride", c_i64),
+                    ("ws0", c_vp), ("ws_stride", c_i64), ("sy0", c_vp), ("sy_stride", c_i64),
+                    ("off_topk_target", c_i64), ("off_topk_send", c_i64), ("e2p", c_vp), ("p2t", c_vp),
+                    ("cta_batch", c_vp), ("cta_mnlim", c_vp), ("num_nonexit", c_vp), ("perm_size", c_vp),
+                    ("timeout", c_i64), ("spin_pre_ns", c_i64), ("spin_post_ns", c_i64), ("stamps", c_vp),
+                    ("ep", c_i), ("me", c_i), ("L", c_i), ("rmax", c_i), ("ep_base", c_i), ("ep_rem", c_i),
+                    ("par", c_i), ("loc_off", c_i), ("nloc", c_i), ("tile_log2", c_i), ("trig_mode", c_i),
+                    ("pad_", c_i)]
+
+    class FinalizeArgs(ctypes.Structure):  # astk::FinArgs
+        _fields_ = [("g2", c_vp), ("g2_rs", c_i64), ("e2p", c_vp), ("w", c_vp), ("nw", c_vp), ("out", c_vp),
+                    ("lx0", c_vp), ("lx_stride", c_i64), ("sy0", c_vp), ("sy_stride", c_i64), ("eps", c_f),
+                    ("g2_rows", c_i), ("me", c_i), ("ep", c_i), ("rmax", c_i), ("par", c_i), ("flags", c_i),
+                    ("trig_mode", c_i), ("meta", c_i), ("pad_", c_i)]
+
+    class CombineArgs(ctypes.Structure):  # dep8a2a::V2CombineArgs (the a2a_v2 library's)
+        _fields_ = [("ws0", c_vp), ("ws_stride", c_i64), ("sy0", c_vp), ("sy_stride", c_i64), ("comb_off", c_i64),
+                    ("off_topk_target", c_i64), ("off_topk_send", c_i64), ("out", c_vp), ("ep", c_i), ("me", c_i),
+                    ("L", c_i), ("rmax", c_i), ("hidden", c_i), ("split", c_i), ("sig_fence", c_i),
+                    ("timeout", c_i64), ("stamps", c_vp)]
+
+    lib = ctypes.CDLL(path)
+    lib.dep8_a2a_stack_abi.restype = c_i
+    lib.dep8_a2a_stack_sizes.restype = c_i
+    lib.dep8_a2a_stack_sizes.argtypes = [ctypes.POINTER(c_i64), c_i]
+    lib.dep8_a2a_stack_dispatch.restype = c_i
+    lib.dep8_a2a_stack_dispatch.argtypes = [ctypes.POINTER(DispatchArgs), c_i, c_vp]
+    lib.dep8_a2a_stack_finalize.restype = c_i
+    lib.dep8_a2a_stack_finalize.argtypes = [ctypes.POINTER(FinalizeArgs), c_i, c_i, c_vp]
+    lib.dep8_a2a_stack_combine.restype = c_i
+    lib.dep8_a2a_stack_combine.argtypes = [ctypes.POINTER(CombineArgs), c_i, c_vp]
+    for name in ("dep8_a2a_stack_fill32", "dep8_a2a_stack_garbage"):
+        getattr(lib, name).restype = c_i
+        getattr(lib, name).argtypes = [c_vp, c_i64, ctypes.c_uint32, c_vp]
+    lib.dep8_a2a_stack_fill64.restype = c_i
+    lib.dep8_a2a_stack_fill64.argtypes = [c_vp, c_i64, ctypes.c_uint64, c_vp]
+    lib.dep8_a2a_stack_count_ne32.restype = c_i
+    lib.dep8_a2a_stack_count_ne32.argtypes = [c_vp, c_i64, ctypes.c_uint32, c_vp, c_vp]
+    lib.dep8_a2a_stack_count_ne64.restype = c_i
+    lib.dep8_a2a_stack_count_ne64.argtypes = [c_vp, c_i64, ctypes.c_uint64, c_vp, c_vp]
+    lib.dep8_a2a_stack_epoch_resync.restype = c_i
+    lib.dep8_a2a_stack_epoch_resync.argtypes = [c_vp, c_vp]
+    if lib.dep8_a2a_stack_abi() != A2A_STACK.abi:
+        raise RuntimeError(f"{path}: ABI version {lib.dep8_a2a_stack_abi()}, expected {A2A_STACK.abi}")
+
+    def sizes(ep: int) -> Tuple[int, ...]:
+        """The library's layout report for ``ep`` ranks: (sizeof DispatchArgs, sizeof FinalizeArgs, sizeof
+        CombineArgs, LX bytes, LX bytes of one parity, hop region bytes, CIN offset of parity 0, max tokens per
+        rank, max local experts, E_d offset, E_c offset, max ep, two layout probes)."""
+        out = (c_i64 * 14)()
+        lib.dep8_a2a_stack_sizes(out, c_i(ep))
+        return tuple(int(v) for v in out)
+
+    report = sizes(8)
+    if report[:3] != (ctypes.sizeof(DispatchArgs), ctypes.sizeof(FinalizeArgs), ctypes.sizeof(CombineArgs)):
+        raise RuntimeError(f"{path}: argument struct sizes {list(report[:3])} do not match "
+                           f"{[ctypes.sizeof(DispatchArgs), ctypes.sizeof(FinalizeArgs), ctypes.sizeof(CombineArgs)]}")
+    if report[12:] != (256 * 2352 + 9 * 16, 256 * 2368 + 3 * 64 + 2 * 16):
+        raise RuntimeError(f"{path}: dispatch-region layout probes {list(report[12:])} are not the shipped layout's")
+    return SimpleNamespace(
+        path=path, lib=lib, ctypes=ctypes, DispatchArgs=DispatchArgs, FinalizeArgs=FinalizeArgs,
+        CombineArgs=CombineArgs, sizes=sizes, max_tokens=report[7], max_local=report[8], epoch_d_offset=report[9],
+        epoch_c_offset=report[10], max_ep=report[11],
+    )
+
+
+A2A_STACK = Spec(
+    "a2a_stack", "musespark_open_dep8_a2a_stack",
+    ("dep8_a2a_stack.cu", "as_kernels.cuh", "hop_kernels.cuh", "a2a_v2.cuh"), 1, _bind_a2a_stack,
+)
+
 #: Every library, by key.
-SPECS: Dict[str, Spec] = {spec.key: spec for spec in (A2A_V2, A2A_CTX)}
+SPECS: Dict[str, Spec] = {spec.key: spec for spec in (A2A_V2, A2A_CTX, A2A_STACK)}
 
 
 #: The bound libraries of this process, by key (the ops call ``library`` on every round: no build
@@ -180,6 +266,11 @@ def a2a_v2() -> SimpleNamespace:
 def a2a_ctx() -> SimpleNamespace:
     """The ``a2a_ctx`` library (built and bound on first use)."""
     return library("a2a_ctx")
+
+
+def a2a_stack() -> SimpleNamespace:
+    """The ``a2a_stack`` library (built and bound on first use)."""
+    return library("a2a_stack")
 
 
 def load_agreed(mapping: Any, key: str) -> SimpleNamespace:
