@@ -71,15 +71,6 @@ def every_moe_layer_on_nvlink_one_sided(text_model: Any) -> bool:
     return bool(comms) and all(isinstance(comm, NVLinkOneSided) for _, comm in comms)
 
 
-def describe_moe_comms(text_model: Any) -> str:
-    """The communication classes of the layers' MoE, counted, for a log line."""
-    counts: dict = {}
-    for _, comm in moe_comms(text_model):
-        name = "none" if comm is None else type(comm).__name__
-        counts[name] = counts.get(name, 0) + 1
-    return ", ".join(f"{name} x{count}" for name, count in sorted(counts.items()))
-
-
 #: The kernel name the built-in methods' rounds are recorded under.
 STOCK = "stock"
 

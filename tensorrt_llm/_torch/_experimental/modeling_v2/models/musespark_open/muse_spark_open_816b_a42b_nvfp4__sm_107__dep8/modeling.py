@@ -137,7 +137,6 @@ class Dep8Core(MuseSparkOpenModel):
     _prefill: "PrefillTarget"
     _decode: "DecodeTarget"
     _plan: "_dispatch.Plan"
-    _adopted: "_layers.AdoptedLayers"
 
     @classmethod
     def adopt(
@@ -160,10 +159,9 @@ class Dep8Core(MuseSparkOpenModel):
             raise TypeError(
                 f"{cls.__name__} adopts the built-in MuseSparkOpenModel, got {type(model).__name__}"
             )
-        adopted = _layers.adopt_model(model, plan, compute_capability)
+        _layers.adopt_model(model, plan, compute_capability)
         model.__class__ = cls
         model._plan = plan
-        model._adopted = adopted
         model._prefill = PrefillTarget(model)
         model._decode = DecodeTarget(model)
         return model

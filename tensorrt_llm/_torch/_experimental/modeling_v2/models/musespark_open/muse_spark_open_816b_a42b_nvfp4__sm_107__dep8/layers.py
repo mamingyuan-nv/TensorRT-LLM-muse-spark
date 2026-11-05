@@ -18,8 +18,7 @@ op modules are imported here, inside the installers, so the target imports witho
 
 from __future__ import annotations
 
-import dataclasses
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import torch
 
@@ -632,9 +631,9 @@ def _route_module():
     return route
 
 
-#: ``(fast path, install(text_model, plan, compute_capability) -> handle)`` for every fast
-#: path the ``construct`` hook installs, in install order. The handle is what the core
-#: keeps for the targets (``AdoptedLayers.installed``).
+#: ``(fast path, install(text_model, plan, compute_capability))`` for every fast path the
+#: ``construct`` hook installs, in install order. An installer's return value is what its own
+#: install log line and tests describe; ``adopt_model`` does not keep it.
 CONSTRUCT_INSTALLERS: Tuple[
     Tuple[str, Callable[[MuseSparkOpenModel, "_dispatch.Plan", Optional[Tuple[int, int]]], Any]],
     ...,
@@ -681,7 +680,7 @@ def install_fused_softcap(lm: Any, plan: "_dispatch.Plan", compute_capability=No
     return op
 
 
-#: ``(fast path, install(causal_lm, plan, compute_capability) -> handle)`` for the construct-hook
+#: ``(fast path, install(causal_lm, plan, compute_capability))`` for the construct-hook
 #: fast paths that install on the causal LM's head side (its ``logits_processor``) rather than on
 #: the text model, in install order; ``adopt_head`` runs them after ``adopt_model``.
 HEAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan", Optional[Tuple[int, int]]], Any]], ...] = (
@@ -689,29 +688,18 @@ HEAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan", Optional[Tupl
 )
 
 
-def adopt_head(
-    lm: Any, plan: "_dispatch.Plan", compute_capability: Optional[Tuple[int, int]] = None
-) -> Dict[str, Any]:
+def adopt_head(lm: Any, plan: "_dispatch.Plan", compute_capability: Optional[Tuple[int, int]] = None) -> None:
     """Install ``plan``'s head-side construct fast paths on the causal LM, in install order."""
-    installed = {}
     for name, install in HEAD_INSTALLERS:
         if plan.enabled(name):
-            installed[name] = install(lm, plan, compute_capability)
-    return installed
-
-
-@dataclasses.dataclass
-class AdoptedLayers:
-    """What ``adopt_model`` installed: each construct-hook fast path's handle, by name."""
-
-    installed: Dict[str, Any] = dataclasses.field(default_factory=dict)
+            install(lm, plan, compute_capability)
 
 
 def adopt_model(
     model: MuseSparkOpenModel,
     plan: "_dispatch.Plan",
     compute_capability: Optional[Tuple[int, int]] = None,
-) -> AdoptedLayers:
+) -> None:
     """Install ``plan``'s construct-hook fast paths on the built-in text model, in install order.
 
     Raises:
@@ -727,8 +715,6 @@ def adopt_model(
     missing = _dispatch.uninstallable(plan.paths, "construct", CONSTRUCT_INSTALLERS + HEAD_INSTALLERS)
     if missing:
         raise ValueError(f"{_dispatch.TAG} dep8: no construct installer for {missing}")
-    adopted = AdoptedLayers()
     for name, install in CONSTRUCT_INSTALLERS:
         if plan.enabled(name):
-            adopted.installed[name] = install(model, plan, compute_capability)
-    return adopted
+            install(model, plan, compute_capability)
