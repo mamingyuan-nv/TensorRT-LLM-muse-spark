@@ -27,6 +27,10 @@ attribute is unset is the built-in step:
   in-stream successor), router and top-8 on the side stream, joined before the dispatch;
 * ``expert_tactics`` (``_d8_tactics``) the expert runner's tactic, named per tuning bucket of the
   dispatched rows (an agreed fact: ``ep_size x max(all_rank_num_tokens)``);
+* ``cute_experts`` (``_d8_cute``) the expert runner of a round of 640..8192 tokens per rank (an
+  agreed fact: ``ep_size x`` the round's maximum) on the Rubin CuTe DSL grouped GEMMs, the
+  instruction K of the named tactic's cubins for the round's bucket; every other round keeps the
+  TRTLLM-Gen runner;
 * ``finalize_in_workspace`` (``_d8_finalize``) the finalize, stored once as BF16 straight into
   the one-sided combine's workspace region, the combine then reading it in place
   (``payload_in_workspace`` set for that combine only). The same path serves the BF16-expert
@@ -89,6 +93,8 @@ class Dep8MoE(MuseSparkOpenMoE):
     _d8_overlap: Optional[torch.cuda.Stream] = None
     #: expert_tactics: ``kernels.expert_tactics.table.ExpertTactics`` (set at load).
     _d8_tactics: Any = None
+    #: cute_experts: ``kernels.cute_experts.CuteExpertCall`` (set at load).
+    _d8_cute: Any = None
     #: finalize_in_workspace: the BF16 finalize op.
     _d8_finalize: Any = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
@@ -337,10 +343,18 @@ class Dep8MoE(MuseSparkOpenMoE):
 
     def _d8_experts(self, x_fp4, x_sf, ids, scales) -> List[torch.Tensor]:
         """The leaf's expert call, unfinalized: ``(gemm2_output, expert_weights,
-        expanded_idx_to_permuted_idx)`` over this rank's slot window."""
+        expanded_idx_to_permuted_idx)`` over this rank's slot window. ``cute_experts``: a round in
+        its band (decided from the dispatched rows, agreed; the bucket under a prefill graph) runs
+        the CuTe DSL call instead, which returns no expert weights (the finalize does not read them)."""
         from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
             fp4_block_scale_moe_runner,
         )
+
+        cute = self._d8_cute
+        if cute is not None:
+            forms = cute.forms(x_fp4.shape[0])
+            if forms is not None:
+                return cute(x_fp4, x_sf, ids, scales, forms)
 
         from .kernels.flat_moe import expert_arguments
 
