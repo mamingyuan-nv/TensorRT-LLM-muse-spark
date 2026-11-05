@@ -524,7 +524,8 @@ def test_a_staged_payload_keeps_the_stock_combine(stock):
 
 def test_decode_sized_rounds_never_reach_the_persistent_combine(stock):
     protocol, ctx = _RecordingProtocol(), _RecordingCtx()
-    comm = _ctx_comm(protocol, ctx, 128)
+    comm = _adopted(protocol)
+    comm._d8_combines = (ctx,)
     comm.dispatch(all_rank_num_tokens=[128] * 8, **_nvfp4_rows(128))
     comm.combine(torch.zeros((8 * 128, _HIDDEN), dtype=torch.bfloat16))
     assert ctx.calls == [] and comm._d8_last_round == ("a2a_v2", "a2a_v2")
