@@ -1404,6 +1404,17 @@ batch-xdr, 963959 backfill-xdr), so **the tag precedes its GPU tests**: the tagg
 `git diff --check`, a syntax parse and a host-side replay of the domain predicate only. If the VERDICT is FAIL, `v2s2a`
 must not be served and the fix goes on a new commit with a new tag (tags are never moved).
 
+Result (recorded after the tag, NOTES-only commit on `s2a` after `v2s2a`): the lab holder 963957 started minutes after
+the enqueue and ran the task on hecate0160 (class A, TS6, nvlblk09), 18:17:17-18:20:55, task rc 0, **VERDICT PASS**
+(`V/out/s2afix/tests/963957_5_20261104-181549_s2afix_tests/summary.txt`): catalog 68 tests, 68 passed (37 certified
+cells, the 12 reviewer cases through the guard, the domain-exactness test); D8 directory 383 passed (incl.
+`test_every_served_row_count_is_inside_the_catalog_entrys_domain`, which asserts the excepted counts {8: 7, 16: 16,
+32: 31, 64: 64} against the runner, 0.43 s, and the 16 moe_pdl tests); contract arm 329 passed (claims 18, no-stale,
+target contract 5, routing 31, musespark routing 13, the executor tests incl. the 9 new zero-row cases); 0 failed, 0
+error, 0 skipped; smoke_s2a 22/22. The task started before the tag existed (its info.txt says "tag v2s2a not present");
+`git diff b9b1ef1 v2s2a -- tensorrt_llm tests` is empty, so the tested files are the tag's. No `__pycache__` in the
+snapshot after the run.
+
 ### At `v2s2a`: composition, env, seed, the log lines a `v2s2a` provenance stage checks
 
 Composition (unchanged from `v2s2a-cand`): `DEP8_PATHS` = 12 paths, in `FAST_PATHS` order: adp_context_admission,
