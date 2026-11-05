@@ -19,9 +19,10 @@ that configuration, the same on every rank.
   warm-up rank 0 profiles and broadcasts, and outside it every rank reads the same shared cache
   entry or the same fallback.
 
-The table is checked against the runner's valid configurations once, at load
-(``check_table``, at each bucket's profiled row count), on every rank, and the refusal is
-agreed.
+The table is checked against the catalog entry's declared domain once, at load
+(``check_table``: listed by the runner at each bucket's profiled row count, and admitted by the
+entry's guard at the bucket's first and last dispatched row count), on every rank, and the
+refusal is agreed.
 """
 
 from __future__ import annotations
@@ -102,27 +103,72 @@ def _runner(arguments: Dict[str, Any], top_k: int):
     )
 
 
-def check_table(arguments: Dict[str, Any], hidden_size: int, top_k: int, tactics: ExpertTactics) -> List[str]:
-    """The table entries the runner does not list as valid for this layer's geometry at the row
-    count the autotuner profiled the bucket with (the bucket value itself), and buckets the rule
-    does not produce (empty: every entry is valid).
+def dispatched_row_ends(bucket: int, ep_size: int, top_bucket: int) -> Tuple[int, int]:
+    """The first and the last dispatched row count of a tuning bucket under attention DP:
+    ``ep_size x bucket`` .. ``ep_size x (2 bucket - 1)`` (the rule deflates the rows by the EP
+    size, then takes the largest power of two). The rule's top bucket (``top_bucket``, 8192)
+    takes every larger call too; a dep8 step's rows end at ``ep_size x`` 8192 (the per-rank
+    ``max_num_tokens``), so its range is that one count."""
+    last = ep_size * bucket if bucket == top_bucket else ep_size * (2 * bucket - 1)
+    return ep_size * bucket, last
 
-    Under attention DP a bucket's calls carry ``ep_size x`` that many rows, and the runner's
-    list narrows with the row count: at the upper end of buckets 8, 16, 32 and 64 the picked
-    tactic is not listed (the v1 serving ran them there through the autotuner cache, as this
-    target does; recorded in the stage notes, not refused here).
+
+def check_table(arguments: Dict[str, Any], hidden_size: int, top_k: int, tactics: ExpertTactics) -> List[str]:
+    """The table entries outside the catalog ``fp4_block_scale_moe_runner``'s declared domain for
+    this layer's geometry, and buckets the rule does not produce (empty: every entry is inside).
+
+    Each entry must be a configuration the runner lists at the row count the autotuner profiled
+    its bucket with (the bucket value itself: the entry is the autotuner's pick there), and at
+    the first and the last dispatched row count of its bucket (``dispatched_row_ends``) the
+    entry's guard must admit it: listed by the runner at that count, or a pair of the entry's
+    certified Muse dep8 attention-DP domain (``muse_dep8_dp_admits``). Under attention DP the
+    runner's tile-selection heuristic leaves the pairs of buckets 8, 16, 32 and 64 out of its list
+    at the upper rows of those buckets; the v1 serving ran them there through the autotuner
+    cache, as this target does, and the entry certifies them on exactly those spans. The row
+    counts between the two ends are checked by the target's test (one runner query each), not
+    at load.
     """
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
+        muse_dep8_dp_admits,
+    )
+
+    a = arguments
     runner = _runner(arguments, top_k).get_runner()
-    ep_size = arguments["num_experts"] // arguments["local_num_experts"]
+    ep_size = a["num_experts"] // a["local_num_experts"]
+    top_bucket = tactics.rule(ep_size << 40)  # the bucket every larger call falls into
+
+    def listed(tactic, rows: int) -> bool:
+        valid = runner.get_valid_configs(top_k, hidden_size, a["intermediate_size"], a["local_num_experts"], rows)
+        return list(tactic) in [list(v) for v in valid]
+
     bad = []
     for bucket, tactic in sorted(tactics.table.items()):
         if tactics.rule(ep_size * bucket) != bucket:
             bad.append(f"bucket {bucket}: {ep_size * bucket} rows map to bucket {tactics.rule(ep_size * bucket)}")
-        valid = runner.get_valid_configs(
-            top_k, hidden_size, arguments["intermediate_size"], arguments["local_num_experts"], bucket
-        )
-        if list(tactic) not in [list(v) for v in valid]:
+        if not listed(tactic, bucket):
             bad.append(f"bucket {bucket}: {list(tactic)} is not valid at {bucket} rows")
+        for rows in sorted(set(dispatched_row_ends(bucket, ep_size, top_bucket))):
+            if not (
+                listed(tactic, rows)
+                or muse_dep8_dp_admits(
+                    tactic,
+                    rows,
+                    hidden=hidden_size,
+                    num_experts=a["num_experts"],
+                    top_k=top_k,
+                    intermediate_size=a["intermediate_size"],
+                    local_expert_offset=a["local_expert_offset"],
+                    local_num_experts=a["local_num_experts"],
+                    do_finalize=False,
+                    act_type=a["act_type"],
+                    use_dp=a["use_dp"],
+                    pre_routed=True,
+                )
+            ):
+                bad.append(
+                    f"bucket {bucket}: {list(tactic)} at {rows} dispatched rows is outside the catalog "
+                    "entry's domain (not listed by the runner, not a certified Muse dep8 pair)"
+                )
     return bad
 
 

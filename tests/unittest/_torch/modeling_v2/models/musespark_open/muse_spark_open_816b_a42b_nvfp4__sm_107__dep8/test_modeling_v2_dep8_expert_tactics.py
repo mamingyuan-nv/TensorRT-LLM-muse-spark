@@ -8,7 +8,12 @@
 * The table covers every bucket those rows reach (1..8192), so no dep8 step needs the agreed
   autotuner tactic; bucket 32 is ``[32, 236]``.
 * Every entry is a valid configuration of the runner for the dep8 geometry at the row count the
-  autotuner profiled its bucket with (the check the load installer agrees over the ranks).
+  autotuner profiled its bucket with, and inside the catalog entry's declared domain at the first
+  and last dispatched row count of its bucket (the check the load installer agrees over the ranks).
+* Every dispatched row count a dep8 step can produce (multiples of 8 up to 8 x 8192) calls the
+  catalog entry with a tactic its guard (``is_valid``) admits: listed by the runner at that count,
+  or -- on exactly 7 / 16 / 31 / 64 counts of buckets 8 / 16 / 32 / 64 -- a pair of the entry's
+  certified Muse dep8 attention-DP domain, the same pairs the table names.
 * The flat chain hands the expert call the tactic of its bucket, and asks for the agreed one
   outside the table.
 """
@@ -64,13 +69,95 @@ def test_the_table_covers_every_bucket_of_the_dep8_rows():
     assert tactics.tactic(64000) == (256, 7)
 
 
+def test_the_dispatched_row_ends_of_every_bucket():
+    rule = table.bucket_rule(8, 8192, True)
+    for bucket in table.EXPERT_TACTICS:
+        first, last = table.dispatched_row_ends(bucket, 8, 8192)
+        assert rule(first) == rule(last) == bucket, bucket
+        assert first == 8 or rule(first - 8) != bucket
+        assert bucket == 8192 or rule(last + 8) != bucket
+    assert table.dispatched_row_ends(8, 8, 8192) == (64, 120)
+    assert table.dispatched_row_ends(8192, 8, 8192) == (65536, 65536)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the runner's configuration table needs the GPU build")
-def test_every_entry_is_a_valid_configuration_of_the_runner():
+def test_every_entry_is_inside_the_catalog_entrys_domain():
     tactics = table.ExpertTactics.for_call(_DEP8_CALL)
     bad = table.check_table(_DEP8_CALL, 4096, 8, tactics)
     assert bad == [], "\n".join(bad)
     wrong = table.ExpertTactics(rule=tactics.rule, table={32: (32, 99999)})
     assert table.check_table(_DEP8_CALL, 4096, 8, wrong)
+    # Bucket 16's pair at bucket 8: listed at 8 rows or not, at 120 dispatched rows the runner does
+    # not list it and the entry certifies only (8, 317) there.
+    swapped = table.ExpertTactics(rule=tactics.rule, table={8: (8, 145)})
+    assert any("120 dispatched rows is outside" in b for b in table.check_table(_DEP8_CALL, 4096, 8, swapped))
+
+
+def _is_valid_at(rows: int, tactic) -> None:
+    """The catalog entry's guard on the dep8 expert call of ``rows`` dispatched rows, as the
+    chain makes it (``moe.run_experts``: pre-routed, unfinalized, the leaf's sizes). The guard
+    reads shapes, contiguity and the scalar arguments only, so the tensors are meta tensors."""
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
+        fp4_block_scale_moe_runner,
+    )
+
+    meta = torch.device("meta")
+    fp4_block_scale_moe_runner.is_valid(
+        None,
+        None,
+        torch.empty(rows, 2048, dtype=torch.uint8, device=meta),
+        torch.empty(rows * 256, dtype=torch.float8_e4m3fn, device=meta),
+        torch.empty(32, 8192, 2048, dtype=torch.uint8, device=meta),
+        torch.empty(32, 8192, 256, dtype=torch.float8_e4m3fn, device=meta),
+        None,
+        None,
+        None,
+        None,
+        torch.empty(32, 4096, 2048, dtype=torch.uint8, device=meta),
+        torch.empty(32, 4096, 256, dtype=torch.float8_e4m3fn, device=meta),
+        None,
+        torch.empty(32, device=meta),
+        torch.empty(32, device=meta),
+        torch.empty(32, device=meta),
+        _DEP8_CALL["num_experts"],
+        8,
+        None,
+        None,
+        _DEP8_CALL["intermediate_size"],
+        _DEP8_CALL["local_expert_offset"],
+        _DEP8_CALL["local_num_experts"],
+        None,
+        _DEP8_CALL["routing_method_type"],
+        False,
+        _DEP8_CALL["act_type"],
+        topk_weights=torch.empty(rows, 8, dtype=torch.bfloat16, device=meta),
+        topk_ids=torch.empty(rows, 8, dtype=torch.int32, device=meta),
+        output=None,
+        tune_max_num_tokens=_DEP8_CALL["tune_max_num_tokens"],
+        use_dp=_DEP8_CALL["use_dp"],
+        tactic=tactic,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the runner's configuration table needs the GPU build")
+def test_every_served_row_count_is_inside_the_catalog_entrys_domain():
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
+        MUSE_DEP8_DP_UNLISTED,
+    )
+
+    tactics = table.ExpertTactics.for_call(_DEP8_CALL)
+    runner = table._runner(_DEP8_CALL, 8).get_runner()
+    excepted = {}
+    for rows in range(8, 8 * 8192 + 1, 8):
+        tactic = tactics.tactic(rows)
+        _is_valid_at(rows, tactic)  # raises outside the entry's domain
+        listed = runner.get_valid_configs(8, 4096, 4096, 32, rows)
+        if list(tactic) not in [list(t) for t in listed]:
+            excepted.setdefault(tactics.rule(rows), []).append(rows)
+    spans = {bucket: (first, last) for bucket, _, first, last in MUSE_DEP8_DP_UNLISTED}
+    assert {b: len(r) for b, r in excepted.items()} == {8: 7, 16: 16, 32: 31, 64: 64}
+    assert {b: (r[0], r[-1]) for b, r in excepted.items()} == spans
+    assert {b: table.EXPERT_TACTICS[b] for b in spans} == {b: p for b, p, _, _ in MUSE_DEP8_DP_UNLISTED}
 
 
 def test_the_chain_names_the_tactic_of_its_bucket(monkeypatch):

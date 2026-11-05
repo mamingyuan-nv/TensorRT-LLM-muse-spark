@@ -44,12 +44,13 @@ def _mapping(shell: Any) -> Any:
 
 def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
     """``expert_tactics``: every flat MoE layer's expert call names its tactic per tuning bucket
-    (``kernels.expert_tactics.table``), checked against the runner's valid configurations of the
-    layer's loaded geometry once, on every rank, the refusal agreed. Idempotent.
+    (``kernels.expert_tactics.table``), checked against the catalog entry's declared domain for the
+    layer's loaded geometry (``check_table``, once per distinct geometry), on every rank, the
+    refusal agreed. Idempotent.
 
     Raises:
-        ValueError: if no layer runs the flat chain, or a table entry is not a valid
-            configuration of a layer's runner.
+        ValueError: if no layer runs the flat chain, or a table entry is outside the catalog
+            entry's domain for a layer's geometry.
     """
     from tensorrt_llm.logger import logger
 
@@ -69,10 +70,16 @@ def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
         if not moes:
             raise ValueError(f"{_dispatch.TAG} dep8 expert_tactics: no layer runs the flat MoE chain")
         tables, refusals = [], []
+        checked: Dict[Tuple, list] = {}  # the check reads only the call's sizes: once per geometry
         for index, moe in moes:
             arguments = expert_arguments(moe.experts.backend)
             tactics = ExpertTactics.for_call(arguments)
-            bad = check_table(arguments, moe.expert_hidden_size, moe.top_k, tactics)
+            geometry = (moe.expert_hidden_size, moe.top_k) + tuple(
+                (name, int(value)) for name, value in sorted(arguments.items()) if isinstance(value, (bool, int))
+            )
+            if geometry not in checked:
+                checked[geometry] = check_table(arguments, moe.expert_hidden_size, moe.top_k, tactics)
+            bad = checked[geometry]
             if bad:
                 refusals.append(f"layer {index}: " + "; ".join(bad))
             tables.append((moe, tactics))
@@ -87,8 +94,8 @@ def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
         f"{_dispatch.TAG} dep8 expert_tactics installed: the expert runner of the {len(moes)} flat MoE "
         f"layers takes the named tactic of its tuning bucket ({len(tactics.table)} buckets, "
         f"{min(tactics.table)}..{max(tactics.table)}; bucket 32 {list(tactics.table[32])}), "
-        "checked against the runner's valid configurations; another bucket takes the agreed "
-        "(BROADCAST) autotuner tactic"
+        "checked against the catalog entry's declared domain (listed by the runner, or a certified "
+        "Muse dep8 attention-DP pair); another bucket takes the agreed (BROADCAST) autotuner tactic"
     )
 
 
