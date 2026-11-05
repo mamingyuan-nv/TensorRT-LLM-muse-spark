@@ -18,7 +18,9 @@ its table against each flat MoE layer's loaded geometry, ``vocab_parallel_head``
 vocab-parallel head in and frees the full head, so the KV-cache estimation that follows the
 load sees the memory free, and ``a2a_decode`` / ``a2a_context_combine`` re-class every MoE
 layer's communication object and load their CUDA libraries (agreed) and the symmetric sync
-region (collective).
+region (collective); ``a2a_stack`` then puts the stack protocol ahead of the v2 one on the
+flat-chain layers, with its two libraries (agreed), its two symmetric regions and one persistent
+expert buffer set (collective).
 
 With ``static_expert_placement`` the text decoder is loaded by this target's own copy of the
 built-in text loader (``load_text_placed`` / ``load_layer_placed``) whose only change is the
@@ -199,6 +201,16 @@ def install_a2a_context_combine(shell: Any, plan: "_dispatch.Plan") -> None:
     a2a_context_combine.install(shell, plan)
 
 
+def install_a2a_stack(shell: Any, plan: "_dispatch.Plan") -> None:
+    """``a2a_stack``: every NVFP4 layer's communication takes the composed stack ahead of the v2 protocol
+    (``kernels.a2a_stack.install``: refusal agreed, both libraries loaded agreed, regions and the persistent expert
+    buffers allocated per shared workspace, the protocol on the 60 flat-chain layers; after ``a2a_decode``'s
+    re-class and ``expert_tactics``' tables). Idempotent."""
+    from .kernels import a2a_stack
+
+    a2a_stack.install(shell, plan)
+
+
 #: ``(fast path, install(shell, plan))`` for every fast path the ``load`` hook installs, in
 #: install order. Each install is collective over the eight ranks and idempotent.
 LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...] = (
@@ -207,6 +219,7 @@ LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...]
     ("vocab_parallel_head", install_vocab_parallel_head),
     ("a2a_decode", install_a2a_decode),
     ("a2a_context_combine", install_a2a_context_combine),
+    ("a2a_stack", install_a2a_stack),
 )
 
 

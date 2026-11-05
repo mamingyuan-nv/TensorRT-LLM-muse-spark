@@ -33,6 +33,11 @@ attribute is unset is the built-in step:
   layers, which keep the built-in call, through the scheduler's finalize hook
   (``WorkspaceFinalize``).
 
+* ``a2a_stack`` (a round protocol of the communication object, not an attribute here): when the
+  protocol that took the round's dispatch runs the experts and the finalize itself
+  (``experts_and_finalize``), the chain hands it the received rows instead of running the expert
+  runner and the finalize; the combine is that protocol's, as for every protocol.
+
 What the scheduler's path does that the chain reproduces, and from which facts:
 
 * the zero-token fix (``ExternalCommMoEScheduler.forward``): when some rank has no tokens and
@@ -185,8 +190,14 @@ class Dep8MoE(MuseSparkOpenMoE):
                 use_dp_padding=padded,
                 **_dispatch_kwargs(experts),
             )
-            triple = self._d8_experts(x_fp4, x_sf, ids, scales)
-            payload, in_workspace = self._d8_finalize_rows(triple, ids, scales, hidden_states.dtype)
+            fused = _round_experts(comm)
+            if fused is not None:
+                # a2a_stack: the round's protocol runs the experts on the routing metadata its dispatch wrote and
+                # pushes the finalized rows to their sources; its combine reduces them (the payload is a placeholder).
+                payload, in_workspace = fused(comm, self, x_fp4, x_sf, ids, scales), True
+            else:
+                triple = self._d8_experts(x_fp4, x_sf, ids, scales)
+                payload, in_workspace = self._d8_finalize_rows(triple, ids, scales, hidden_states.dtype)
             if experts.enable_dummy_allreduce:
                 experts.dummy_allreduce()
             saved = comm.payload_in_workspace
@@ -386,6 +397,14 @@ class Dep8MoE(MuseSparkOpenMoE):
         if in_workspace and payload.data_ptr() != out.data_ptr():
             raise RuntimeError(f"{TAG} dep8 finalize_in_workspace: the finalize did not write the combine region")
         return payload, in_workspace
+
+
+def _round_experts(comm: Any):
+    """The experts + finalize of the protocol that took this round's dispatch, when that protocol runs them itself
+    (``kernels.a2a_stack.StackProtocol.experts_and_finalize``), else None (the chain's own steps)."""
+    state = getattr(comm, "_dispatch_state", None)
+    protocol = state.get("d8_protocol") if isinstance(state, dict) and state.get("phase") == "dispatched" else None
+    return getattr(protocol, "experts_and_finalize", None)
 
 
 def workspace_round(comm: Any, rows: int) -> int:
