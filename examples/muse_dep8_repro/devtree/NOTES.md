@@ -3551,6 +3551,11 @@ S6m-6. The CUDA sources' out-of-tree comments (H7) are not reworded (byte copies
   engine's PDL flag, as the engine's own context kernel does; its deployed pre-wait map is not audited (open).
 - The split-KV atomic-repeat finding above (S1's kernel, unchanged here): one occurrence; not explained.
 - `gen_dep8.py` has no `v2s6m` variant and `provenance_check.py` no `v2s6m` stage (spec above; other agents' files,
-  not edited: md5 `4621519c...` / `3d1c8314...` as recorded by the round-1 review).
+  not edited by this pass). At tagging: the Mac `gen_dep8.py` md5 `3d1c83142d3678b1e275b75e4bc0b45a` (the round-1 review's
+  value); `R/tools/provenance_check.py` md5 `b79bd3f77acc392c52249ca0ee37f55c`, mtime 2026-11-04T23:27:34, not the round-1
+  review's `4621519c...`: changed by another agent during this pass (no command of this pass writes it); not S6m's.
+- tree_check of the tag's commit: rc 0, 0 bytecode files; its export (package + the 3 engine files) is identical
+  (`diff -rq` empty) to `snap_20f0d803872d`, the snapshot the full, parity and pair tasks test
+  (`V/out/s6m/treecheck_<sha12>.txt`).
 - CODE_HYGIENE items not done: listed under "Hygiene".
 - r4c parity of the port (CRITERIA P4) is not claimed and was not run.
