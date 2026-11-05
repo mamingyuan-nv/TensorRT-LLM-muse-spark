@@ -25,6 +25,11 @@ round keeps the TRTLLM-Gen runner with ``expert_tactics``' named tactic.
 * **Decline.** Rounds below the band (decode, small prefill buckets), the BF16-expert layers (they keep
   the built-in MoE call and never reach the chain) and every layer the installer refused keep the
   TRTLLM-Gen call.
+* **Engagement marker** (log only): the first call of the path on a rank writes one INFO line,
+  ``dep8 cute_experts in use: layer L, R dispatched rows (T tokens per rank), bucket B, K forms (FC1, FC2),
+  eager | captured into a CUDA graph`` (once per rank, whichever layer and mode come first; a warm-up or
+  KV-estimation forward in the band can be that call). It reads host ints only (no device read, no sync) and
+  changes no kernel, argument or output.
 """
 
 from __future__ import annotations
@@ -37,6 +42,9 @@ import torch
 #: (between 512 and 768 tokens per rank on uniform routing) to the per-rank ``max_num_tokens``.
 MIN_TOKENS_PER_RANK = 640
 MAX_TOKENS_PER_RANK = 8192
+
+#: Whether this rank has written its ``cute_experts in use`` line (the engagement marker; log only).
+_FIRST_USE_LOGGED = False
 
 #: (FC1 K, FC2 K) per tuning bucket of the band: the MMA instruction K the named tactic
 #: (``kernels.expert_tactics.table.EXPERT_TACTICS``) issues in each GEMM, identified bit for bit on
@@ -73,8 +81,12 @@ class CuteExpertCall:
     """One NVFP4 layer's expert call on the CuTe DSL GEMMs (the leaf's tensors read per call, as
     views; the two fp32 alpha vectors built once at load from the leaf's final scales)."""
 
-    def __init__(self, backend: Any, ep_size: int, op: Any, fc1_alpha: torch.Tensor, fc2_alpha: torch.Tensor):
+    def __init__(
+        self, backend: Any, ep_size: int, op: Any, fc1_alpha: torch.Tensor, fc2_alpha: torch.Tensor, layer: int = -1
+    ):
         self.backend = backend
+        #: The global layer index (for the engagement marker only).
+        self.layer = int(layer)
         self.ep_size = int(ep_size)
         self.op = op
         self.offset = int(backend.slot_start)
@@ -106,9 +118,28 @@ class CuteExpertCall:
             forms[0],
             forms[1],
         )
-        if not torch.cuda.is_current_stream_capturing():
+        capturing = torch.cuda.is_current_stream_capturing()
+        if not capturing:
             self.calls += 1
+        if not _FIRST_USE_LOGGED:
+            self._log_first_use(int(x_fp4.shape[0]), forms, capturing)
         return [gemm2_output, None, index]
+
+    def _log_first_use(self, rows: int, forms: Tuple[int, int], capturing: bool) -> None:
+        """The engagement marker: one INFO line per rank, on the path's first call (host ints only)."""
+        global _FIRST_USE_LOGGED
+        _FIRST_USE_LOGGED = True
+        from tensorrt_llm.logger import logger
+
+        from ...dispatch import TAG
+
+        tokens = rows // self.ep_size
+        mode = "captured into a CUDA graph" if capturing else "eager"
+        logger.info_once(
+            f"{TAG} dep8 cute_experts in use: layer {self.layer}, {rows} dispatched rows ({tokens} tokens per rank), "
+            f"bucket {bucket_of(tokens)}, K forms (FC1 {forms[0]}, FC2 {forms[1]}), {mode}",
+            key="musespark_open.dep8.cute_experts.first_use",
+        )
 
 
 def alphas(backend: Any) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -171,10 +202,10 @@ def install(moes: List[Tuple[int, Any]], mapping: Any) -> Dict[str, Any]:
         except Exception as error:  # noqa: BLE001 - a build failure must reach the agreement
             raise ValueError(f"{_dispatch.TAG} dep8 cute_experts could not build its kernels: {error!r}") from error
         calls = []
-        for _, moe in moes:
+        for index, moe in moes:
             be = moe.experts.backend
             fc1, fc2 = alphas(be)
-            calls.append((moe, CuteExpertCall(be, moe.experts.comm.ep_size, op, fc1, fc2)))
+            calls.append((moe, CuteExpertCall(be, moe.experts.comm.ep_size, op, fc1, fc2, layer=index)))
         return {"calls": calls}
 
     built = _dispatch.agreed_install(mapping, build)

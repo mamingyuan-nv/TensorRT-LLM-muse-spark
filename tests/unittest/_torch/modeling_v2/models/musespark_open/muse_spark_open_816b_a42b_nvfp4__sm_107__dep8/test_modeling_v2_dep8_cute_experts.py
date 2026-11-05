@@ -193,3 +193,35 @@ def test_install_refuses_off_sm107_on_every_rank(monkeypatch):
     with pytest.raises(ValueError, match="sm107"):
         ce.install([(1, m)], None)
     assert m.__dict__.get("_d8_cute") is None
+
+
+def test_first_engagement_writes_one_in_use_line_and_changes_nothing(monkeypatch):
+    """The engagement marker (S8 review R8 item 1): one INFO line on the path's first call per rank, log only."""
+    from tensorrt_llm.logger import logger
+
+    lines = []
+    monkeypatch.setattr(logger, "info_once", lambda text, key=None: lines.append((text, key)))
+    monkeypatch.setattr(ce, "_FIRST_USE_LOGGED", False)
+    out = (torch.arange(6.0), torch.arange(3))
+    seen = []
+
+    def op(*args):
+        seen.append(args)
+        return out
+
+    be = SimpleNamespace(slot_start=32, w3_w1_weight="w1", w3_w1_weight_scale="s1", w2_weight="w2", w2_weight_scale="s2")
+    call = ce.CuteExpertCall(be, 8, op, "fc1", "fc2", layer=3)
+    x = torch.zeros((8 * 1792, 4), dtype=torch.uint8)
+    forms = call.forms(x.shape[0])
+    first = call(x, "sf", "ids", "scales", forms)
+    second = call(x, "sf", "ids", "scales", forms)
+    assert first == second == [out[0], None, out[1]]
+    assert seen[0] == seen[1] == (x, "sf", "ids", "scales", "w1", "s1", "w2", "s2", "fc1", "fc2", 32, 64, 128)
+    assert lines == [
+        (
+            f"{dispatch.TAG} dep8 cute_experts in use: layer 3, 14336 dispatched rows (1792 tokens per rank), "
+            "bucket 1024, K forms (FC1 64, FC2 128), eager",
+            "musespark_open.dep8.cute_experts.first_use",
+        )
+    ]
+    assert call.calls == 2 and ce._FIRST_USE_LOGGED
