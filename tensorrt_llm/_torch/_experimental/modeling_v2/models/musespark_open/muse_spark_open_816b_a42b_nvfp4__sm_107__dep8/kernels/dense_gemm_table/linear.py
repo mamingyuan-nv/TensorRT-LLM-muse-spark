@@ -10,8 +10,9 @@ dispatch on. ``install`` re-classes the four projections of every layer as
 bias, no LoRA, contiguous, 32-byte aligned, the site's weight -- on the kernel the table
 names for (site, rows) (``table.DENSE_GEMM_TABLE``), the same on every rank and with no
 autotuner and no environment switch; every other call, and every call above 32 rows, is
-the built-in ``Linear.apply_linear`` unchanged. A call of <= 32 rows that does not fit is
-logged once per site.
+the built-in ``Linear.apply_linear`` unchanged. A call of <= 32 rows that does not fit, or
+whose named low-M tactic the runner does not accept at that shape (``tactic_compatible``; no
+cell of the current table), is logged once per site and runs the built-in ``Linear``.
 
 The decision reads the rows of the call and construction facts only, so under breakable
 prefill CUDA graphs it is a constant of each bucket (DESIGN 2.5 a): a 32-row decode step
@@ -126,6 +127,12 @@ class Dep8DenseLinear(Linear):
                 return low_m_named(x, self.weight, family, tactic, self._d8_pdl).view(
                     *input.shape[:-1], n
                 )
+            logger.warning_once(
+                f"{TAG} dep8 dense_gemm_table: the {self._d8_site} cell at {rows} rows names "
+                f"{family} tactic {tactic}, which the runner does not accept for [{rows}, {k}] x "
+                f"[{k}, {n}]; it runs the built-in Linear",
+                key=f"musespark_open.dep8.dense_gemm_table.incompatible_{self._d8_site}_{rows}",
+            )
         elif (
             isinstance(input, torch.Tensor)
             and input.dim() >= 1

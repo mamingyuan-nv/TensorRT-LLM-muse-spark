@@ -12,11 +12,13 @@ weight and the head unsharded, and its own 32 of the 256 experts.
 (``LOAD_INSTALLERS``) on a model whose weights are final, collectively, before any
 CUDA graph is captured. Each installer is idempotent, because the loader's post-load
 walks reach the shell again (``post_load_weights``, ``cache_derived_state``):
-``expert_tactics`` checks its table against each flat MoE layer's loaded geometry,
-``static_expert_placement`` checks that the load was the placed one, and
-``vocab_parallel_head`` (``install_vocab_parallel_head``) keeps the rank's vocab shard of the
-loaded head, swaps the vocab-parallel head in and frees the full head, so the KV-cache
-estimation that follows the load sees the memory free.
+``static_expert_placement`` checks that the load was the placed one, ``expert_tactics`` checks
+its table against each flat MoE layer's loaded geometry, ``vocab_parallel_head``
+(``install_vocab_parallel_head``) keeps the rank's vocab shard of the loaded head, swaps the
+vocab-parallel head in and frees the full head, so the KV-cache estimation that follows the
+load sees the memory free, and ``a2a_decode`` / ``a2a_context_combine`` re-class every MoE
+layer's communication object and load their CUDA libraries (agreed) and the symmetric sync
+region (collective).
 
 With ``static_expert_placement`` the text decoder is loaded by this target's own copy of the
 built-in text loader (``load_text_placed`` / ``load_layer_placed``) whose only change is the

@@ -3,11 +3,17 @@
 """The construct-hook installs of a composition, on the built-in text model.
 
 ``adopt_model`` runs the installers of ``CONSTRUCT_INSTALLERS`` whose fast path the plan
-carries, in that tuple's order, before the core is re-classed. The order is fixed:
-attention mixins on every layer, then the MoE mixin on the NVFP4 layers, then the
-communication re-class on every layer's ``experts.comm``, then the logits-processor
-re-class, then the side streams and events used inside graphs (created here, never
-inside a capture). Each installer checks every layer before it adopts any, so a refusal
+carries, in that tuple's order, before the core is re-classed. The order is fixed: the
+attention paths on every layer (the prep, the norm-gate bands, then on the global layers the
+split-KV decode path, the die-local path that wraps it, and the context route), then the MoE
+paths on the NVFP4 layers (the flat chain first, then the steps it hands to the router, top-8,
+quant, overlap and finalize ops), then the dense projections' ``Linear`` re-class
+(``dense_gemm_table``). ``adopt_head`` then runs ``HEAD_INSTALLERS`` on the causal LM (the
+logits-processor re-class, ``fused_softcap``). The communication re-class of every layer's
+``experts.comm`` (``a2a_decode`` / ``a2a_context_combine``) and the vocab-parallel head are
+load-hook paths (``weights.LOAD_INSTALLERS``): they need the loaded weights and real device
+memory. No installer creates a stream or an event: ``router_pool_overlap`` uses the built-in
+module's own side stream. Each installer checks every layer before it adopts any, so a refusal
 leaves the model untouched, and agrees its refusal over the eight ranks
 (``dispatch.agreed_install``).
 
@@ -155,7 +161,7 @@ def install_global_decode_splitkv(
     from .attention import Dep8Attention
     from .kernels.global_decode_splitkv import decode as _decode
     from .ops.attention.decode_append_q8 import decode_append_q8
-    from .ops.attention.global_decode_splitkv import global_decode_splitkv
+    from .ops.attention.global_decode_splitkv import P_LOG2_SCALE, global_decode_splitkv
 
     attentions = [a for a in _attentions(model) if not a.is_sliding]
 
@@ -183,7 +189,7 @@ def install_global_decode_splitkv(
     logger.info(
         f"{_dispatch.TAG} dep8 global_decode_splitkv installed: the pure decode steps of the "
         f"{len(indices)} global layers {list(indices)} run the K/V append and the split-KV CuTe "
-        "decode kernel (kv splits per batch size from SPLITS_BY_BATCH, fp8-P scale 2^8)"
+        f"decode kernel (kv splits per batch size from SPLITS_BY_BATCH, fp8-P scale 2^{int(P_LOG2_SCALE)})"
     )
     return indices
 

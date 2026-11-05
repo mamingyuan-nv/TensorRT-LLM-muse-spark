@@ -52,7 +52,7 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 * ``preattn_prep`` (``attention``), the pre-attention prep of every layer in one launch,
   bitwise the built-in unfused prep;
 * ``attention_norm_gate`` (``attention``), the output norm + gate of every layer as two
-  target-owned ops, bitwise the built-in model's bands at and above 128 rows;
+  target-owned ops, bitwise the built-in model's two bands (1..128 rows, and above 128 rows);
 * ``global_decode_splitkv`` (``attention``, ``kernels/global_decode_splitkv``), the 16
   global layers' pure decode steps on a split-KV CuTe-DSL kernel over the KV cache in
   place (not bitwise: another softmax split and the fp8-P scale; accuracy-gated).
@@ -97,6 +97,15 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
   pure context steps on a long cached prefix on the trtllm-gen generation kernel, where a
   cost model predicts a gain over the context kernel (not bitwise: another tiling of the
   softmax; accuracy-gated).
+* ``kv_slot_colocate`` (``runtime``, ``kernels/kv_slot_colocate``, executor hook), the KV cache
+  manager V2 built with the co-located K/V slot order of the declared engine edits E1/E2 (V = K +
+  128 KiB, so a head pair's K and V live on one die); the attention ops address each global
+  layer by its K page offset (bitwise: the same values at other addresses).
+* ``global_decode_dielocal`` (``attention``, ``kernels/global_decode_dielocal``), the 16 global
+  layers' pure decode steps at 16..32 requests on the die-local kernel (one persistent grid that
+  reads every KV granule from an SM of the die that owns it, then a PDL merge), per rank and pool
+  only with die tables learned and validated at the first eager decode step, else the split-KV
+  path (not bitwise the split-KV path: exact BF16 queries and f16 P; accuracy-gated).
 
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
