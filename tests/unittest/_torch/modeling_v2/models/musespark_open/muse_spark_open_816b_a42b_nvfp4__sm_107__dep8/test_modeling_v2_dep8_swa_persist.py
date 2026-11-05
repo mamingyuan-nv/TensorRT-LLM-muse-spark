@@ -5,8 +5,8 @@
 The module is the built-in ``MuseSparkOpenAttention`` of a sliding-window (GPT-J RoPE) layer with the
 checkpoint's attention geometry, FP8 KV cache, random weights, re-classed by the target's own
 installers (``preattn_prep``, ``attention_norm_gate``, then ``swa_persist``). Its decode steps run on a
-real ``KVCacheManagerV2`` (one layer; full retention, and a manager with the layer's 2,048-token window,
-which marks the pages before the window ``BAD_PAGE_INDEX``) through ``module.forward`` -- QKV projection,
+real ``KVCacheManagerV2`` (one layer; full retention, and a manager given the layer's 2,048-token window,
+as the served one is) through ``module.forward`` -- QKV projection,
 the fast path, output projection -- and are compared with the same module on the S1 path (the fast path
 off for that call): the K/V bytes appended at slot ``L - 1`` bitwise, the output projection's input
 against float64 (the window bytes after the append, the e4m3 queries of the catalog prep, the float64
@@ -171,8 +171,8 @@ class Step:
     """A pure decode step of ``lens`` (KV lengths including this step's token) on a fresh manager.
 
     Full retention: the requests are dummy context requests of their whole length (every page backed). With
-    ``window``: dummy generation requests with their history hinted, so the sliding-window pool backs only
-    the window's pages (the served decode state; the pages before it read ``BAD_PAGE_INDEX``)."""
+    ``window``: dummy generation requests with their history hinted (the engine's decode warm-up form), on a
+    manager given the layer's window."""
 
     def __init__(self, lens, seed: int, window=None):
         self.lens = [int(n) for n in lens]
@@ -354,8 +354,9 @@ def test_the_critics_refusal_batches_are_served(lens):
 
 
 def test_decode_on_a_windowed_manager_matches_the_s1_path():
-    """The served manager keeps only the layer's window: its block-offset rows are by absolute page ordinal,
-    every page of the window is backed and the pages before it are not (the record prints the counts)."""
+    """A manager given the layer's 2,048-token window (as served): the block-offset rows are by absolute page
+    ordinal and every window page names an entry of the pool view; the record prints how many entries before
+    the windows fall outside the view (not asserted)."""
     step = Step(tuple(141616 + i for i in range(32)), 36, WINDOW)
     try:
         bo = step.block_offsets()
@@ -367,7 +368,8 @@ def test_decode_on_a_windowed_manager_matches_the_s1_path():
             assert bool((used >= 0).all()) and bool((used < entries).all()), (b, n)
             in_window += used.numel()
             before += int(((bo[b, :, :first] < 0) | (bo[b, :, :first] >= entries)).sum())
-        print(f"windowed manager: {in_window} window page entries backed; {before} entries before the windows unbacked")
+        print(f"windowed manager: {in_window} window page entries in the pool view; {before} entries before the "
+              "windows outside it")
     finally:
         step.close()
     _parity(tuple(141616 + i for i in range(32)), 37, window=WINDOW)
