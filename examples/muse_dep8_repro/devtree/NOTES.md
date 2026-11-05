@@ -1921,3 +1921,266 @@ production plays too (FUSE better on 6 of 10 such realisations, geomean 0.89); t
 Open (unchanged): the first review's items 3-6 (FP8 KV scale guard, layout refusal on the s6m merge, cost-model misses,
 served evidence); `v2s6d-cand2` not created. Nothing in the tree's code, the tags, the builder's outputs or the pool
 tools was changed; pool `rvS6d2` stopped (STOP); no push.
+
+## S6d cand2 (2026-11-05 10:50-11:40 PST): the decision (c) ruling, KORD 2 under it, REGBAL 224 / 56, `v2s6d-cand2`
+
+Work files `V/jobs/s6drb/`, outputs `V/out/s6drb/`, the REGBAL branch `s6d_rb` (worktree `V/tree_s6d_rb`, from this
+branch's 58fc6f7). Pre-registered: `CRITERIA_s6drb.md` (sha256 `1bb2ff6c...`, frozen 11:06:14, before any GPU result of
+a REGBAL build of this source) and `CRITERIA_s6drb_c.md` (frozen before its task ran; post hoc with respect to the
+result that motivated it, disclosed there). No push; no existing tag moved.
+
+### The user ruling on decision (c) (given 2026-11-05 ~05:40 PST; recorded here 2026-11-05 11:30 PST)
+
+"Kernel error <= production" for a non-bitwise kernel is judged against the exact-math reference built from the real
+BF16 query (the "true" reference; not each kernel's own quantized query): the **mean over seeds per accuracy set must be
+<= 1.05 x production**, and every per-run number is reported. The served GSM8K and long-context GSM8K paired McNemar
+tests (n.s., strict >= 93.0) are the final arbiter. (Asked because of this stage: FUSE's true-reference geomean is 0.95
+x while own-query adversarial late-key / near-tie cases reach 1.35 x.) The own-query gates pre-registered before the
+ruling (`CRITERIA_s6dfix.md` F in its v3 form, `CRITERIA_r2.md`'s L fail line, the lab's literal A rows) and their
+results stay as recorded above; the ruling decides which reading governs (c) for this kernel.
+
+### KORD 2 (3a1fa7c, the served K 64 build) under the ruling, from the existing outputs
+
+Method: `V/jobs/s6drb/eval_c.py V V/out/s6drb/eval_c.json` reads only recorded logs (no new kernel run); listing by
+`fmt_c.py` in `V/out/s6drb/eval_c_listing.txt` (= the list below). Per run, ratio = the KORD 2 K 64 build's rel-L2 over
+production's on the same data: true reference first, own-query second (gate / re-review `f64`, lab `fuse64`, dev / rz
+`k2`). Sources: G = gate task on 3a1fa7c (968417, hecate0143, A-RC); R = re-review full (969095, hecate0166, A-TS6); Rs
+/ Rs2 / Rs2b = re-review supp / supp2 / supp2b (hecate0086 / 0175 / 0175); L = S6d lab re-run (968364, hecate0058,
+A-TS6); d = dev screen (968417, not a gate), z = rz attribution task (968526, hecate0171, not a gate). A realisation
+recorded twice (same set, seed and value) is listed once, its other sources after "=". Sets are the harnesses' own: rv6d
+A sets (a*, s*: the gate's seeds 610xx, the re-review's 710xx), the gate's supplementary rows, the re-review's L groups
+(L1 / L2 = one construction over seeds and shapes, as the reviewer grouped them; L6 = its own run plus the supp seeds),
+the lab's G1 / critic / smoke / real sets, the real-activation dumps (r1, r2).
+
+**Result.** 165 recorded runs, 136 distinct realisations, 92 sets. **91 of 92 sets have a mean true ratio <= 1.05**
+(highest: s3 1.0115 [2 seeds], a11 1.0106 [1], L6-char mass_0.9 1.0084, a4 1.0066 [2], supp recent 1.0062, lab smoke
+1x8192@0 1.0055, L7_hs 1.0040). **One set is above: the lab's smoke case 5x16@139008, 1.0604 at its single recorded seed
+(4321).** On that shape FUSE runs only when forced: the served cost model does not route it to FUSE (prefers_fuse
+false), so served 5x16@139008 chunks run the S4 route (gen / prod; gen's true ratio there 1.0000). v2s6d-cand (REV 1)
+had 1.0572 on it. Highest single realisations: 5x16@139008 4321 1.0604, L6 hs {0,p} 71612 1.0274, s3 61013 1.0215, a5
+61005 1.0155, a11 71011 1.0106. Own-query (not the ruling's reference): max 1.3875 (L6 hs {0,p}, 71612), L2 mean 1.0485.
+Real dumps: r1 aggregate 0.9764 (G) / 0.9700 (R) (16 items each, per-item true 0.911-1.082 / 0.901-1.019), r2 aggregate
+0.9751 (G, 80 items, per-item 0.768-1.234, mean of items 0.9699); lab real gsm8k_first 0.9746, long 0.9789.
+
+**Seed characterisation of the lab's single-seed sets (post hoc, `CRITERIA_s6drb_c.md`, written after seeing 1.0604;
+task `seeds_3_20261105-111212_s6drb_seeds_3a1fa7c05336.972008`, hecate0165, 4 x A-TS6 `699-2G558-1202-TS6`; the lab's
+own `ctx_s6d.py` construction, byte copy; 3a1fa7c export; seeds 4321-4332, 4321 = the lab's, reproduces 1.0604).** Every
+one of the 11 sets has a 12-seed mean <= 1.05; 5x16@139008: mean **1.0218**, per seed 0.866-1.146 (7 of 12 above 1.05:
+60 query rows over 139,008 keys, true errors ~0.062 in both kernels, so a few rows move the ratio). Per set (seed true /
+own):
+* smoke 5x16@139008 (FUSE chosen by the route: no): 12-seed mean 1.0218 (max 1.1460; own mean 0.9846) -- 4321
+  1.0604/0.9866; 4322 1.0945/0.9327; 4323 1.1460/1.0045; 4324 1.0685/1.0281; 4325 0.9334/0.9735; 4326 0.9172/1.0009;
+  4327 0.9593/0.9857; 4328 1.0861/0.9798; 4329 1.0709/0.9462; 4330 1.0021/0.9923; 4331 1.0579/1.0007; 4332 0.8656/0.9845
+* smoke 1x8192@0 (FUSE chosen by the route: no): 12-seed mean 0.9946 (max 1.0109; own mean 0.9761) -- 4321
+  1.0055/0.9838; 4322 1.0109/0.9590; 4323 0.9946/0.9773; 4324 1.0030/0.9673; 4325 1.0082/0.9779; 4326 0.9878/0.9681;
+  4327 0.9950/0.9779; 4328 0.9813/0.9703; 4329 0.9859/0.9778; 4330 0.9926/0.9712; 4331 0.9925/0.9938; 4332 0.9778/0.9894
+* harness (FUSE chosen by the route: yes): 12-seed mean 0.9973 (max 1.0094; own mean 0.9759) -- 4321 0.9868/0.9980; 4322
+  1.0094/0.9725; 4323 0.9997/0.9697; 4324 1.0027/0.9846; 4325 0.9926/0.9548; 4326 0.9887/0.9802; 4327 0.9913/0.9749;
+  4328 0.9921/0.9600; 4329 1.0048/0.9904; 4330 1.0084/0.9813; 4331 0.9915/0.9786; 4332 0.9991/0.9658
+* smoke 5x64@139008 (FUSE chosen by the route: no): 12-seed mean 1.0012 (max 1.0488; own mean 0.9988) -- 4321
+  0.9828/1.0009; 4322 1.0422/0.9890; 4323 1.0096/0.9665; 4324 1.0026/0.9607; 4325 0.9987/1.0081; 4326 0.9915/1.0042;
+  4327 1.0488/1.0151; 4328 0.9588/0.9462; 4329 1.0087/1.0164; 4330 1.0131/0.9790; 4331 0.9567/1.0657; 4332 1.0012/1.0334
+* smoke 3x1001@4097 (FUSE chosen by the route: no): 12-seed mean 0.9929 (max 1.0106; own mean 0.9783) -- 4321
+  0.9805/0.9829; 4322 0.9920/0.9819; 4323 0.9997/0.9784; 4324 0.9994/0.9860; 4325 0.9942/0.9784; 4326 0.9764/0.9705;
+  4327 0.9958/0.9719; 4328 0.9956/0.9877; 4329 1.0007/0.9763; 4330 0.9925/0.9819; 4331 0.9779/0.9757; 4332 1.0106/0.9680
+* sink12 (FUSE chosen by the route: yes): 12-seed mean 0.9862 (max 0.9948; own mean 0.8424) -- 4321 0.9913/0.8328; 4322
+  0.9908/0.8344; 4323 0.9859/0.8551; 4324 0.9722/0.8407; 4325 0.9876/0.8509; 4326 0.9756/0.8405; 4327 0.9861/0.8555;
+  4328 0.9775/0.8422; 4329 0.9913/0.8345; 4330 0.9948/0.8515; 4331 0.9945/0.8423; 4332 0.9871/0.8286
+* smoke 1600:139008+700:2000+1:500+333:64+1024:0 (FUSE chosen by the route: yes): 12-seed mean 0.9908 (max 1.0114; own
+  mean 0.9806) -- 4321 0.9868/0.9814; 4322 0.9785/0.9805; 4323 0.9835/0.9753; 4324 1.0001/0.9815; 4325 0.9929/0.9802;
+  4326 0.9807/0.9704; 4327 1.0114/0.9851; 4328 0.9927/0.9837; 4329 0.9954/0.9769; 4330 0.9786/0.9863; 4331
+  0.9912/0.9814; 4332 0.9980/0.9838
+* smoke 1x1600@139008 (FUSE chosen by the route: yes): 12-seed mean 0.9935 (max 1.0274; own mean 0.9762) -- 4321
+  0.9971/0.9659; 4322 1.0122/0.9532; 4323 0.9776/0.9745; 4324 0.9399/0.9888; 4325 1.0075/1.0015; 4326 0.9826/0.9493;
+  4327 0.9914/0.9391; 4328 1.0274/0.9880; 4329 1.0223/1.0085; 4330 0.9778/0.9792; 4331 1.0181/0.9787; 4332 0.9685/0.9876
+* sink16 (FUSE chosen by the route: yes): 12-seed mean 0.9825 (max 0.9949; own mean 0.6706) -- 4321 0.9750/0.6702; 4322
+  0.9939/0.6621; 4323 0.9716/0.6864; 4324 0.9646/0.6616; 4325 0.9837/0.6748; 4326 0.9949/0.6746; 4327 0.9940/0.6777;
+  4328 0.9673/0.6716; 4329 0.9786/0.6532; 4330 0.9875/0.6701; 4331 0.9941/0.6772; 4332 0.9848/0.6679
+* smoke 5x1600@16384 (FUSE chosen by the route: yes): 12-seed mean 0.9894 (max 0.9979; own mean 0.9771) -- 4321
+  0.9765/0.9790; 4322 0.9947/0.9712; 4323 0.9891/0.9836; 4324 0.9914/0.9801; 4325 0.9966/0.9813; 4326 0.9979/0.9772;
+  4327 0.9936/0.9654; 4328 0.9912/0.9714; 4329 0.9804/0.9778; 4330 0.9862/0.9880; 4331 0.9908/0.9660; 4332 0.9846/0.9838
+* sink16v (FUSE chosen by the route: yes): 12-seed mean 0.9695 (max 0.9818; own mean 0.4727) -- 4321 0.9619/0.4668; 4322
+  0.9786/0.4477; 4323 0.9599/0.4906; 4324 0.9519/0.4642; 4325 0.9726/0.4941; 4326 0.9804/0.4646; 4327 0.9818/0.4887;
+  4328 0.9563/0.4880; 4329 0.9654/0.4600; 4330 0.9734/0.4726; 4331 0.9797/0.4689; 4332 0.9717/0.4655
+
+Every recorded per-run number (seed true / own, source; `V/out/s6drb/eval_c_listing.txt`):
+* a1: mean 0.9973 (n 2, max 1.0011) -- 61001 0.9936/0.9959 G=d=z; 71001 1.0011/0.9983 R
+* a2: mean 0.9972 (n 2, max 0.9982) -- 61002 0.9982/0.9982 G; 71002 0.9962/0.9988 R
+* a3: mean 0.9892 (n 2, max 0.9974) -- 61003 0.9809/0.9683 G; 71003 0.9974/0.9680 R
+* a4: mean 1.0066 (n 2, max 1.0077) -- 61004 1.0055/1.0044 G; 71004 1.0077/1.0065 R
+* s1: mean 0.9807 (n 2, max 0.9896) -- 61011 0.9717/0.6955 G=d=z; 71013 0.9896/0.7205 R
+* s5: mean 0.9334 (n 2, max 0.9397) -- 61015 0.9397/0.8651 G; 71017 0.9271/0.9288 R
+* a9: mean 0.9800 (n 2, max 0.9835) -- 61009 0.9835/0.9740 G; 71009 0.9764/0.9926 R
+* a5: mean 1.0030 (n 2, max 1.0155) -- 61005 1.0155/0.9840 G=z; 71005 0.9904/0.9930 R
+* a6: mean 0.9825 (n 2, max 0.9861) -- 61006 0.9789/0.9951 G; 71006 0.9861/0.9915 R
+* a7: mean 0.9964 (n 2, max 0.9995) -- 61007 0.9995/0.9967 G; 71007 0.9933/0.9968 R
+* a8: mean 0.9773 (n 2, max 0.9884) -- 61008 0.9662/0.9627 G; 71008 0.9884/0.9852 R
+* a10: mean 0.9781 (n 2, max 0.9782) -- 61010 0.9780/0.9522 G; 71010 0.9782/0.9589 R
+* s2: mean 0.5680 (n 2, max 0.5838) -- 61012 0.5522/0.3321 G=d=z; 71014 0.5838/0.3361 R
+* s3: mean 1.0115 (n 2, max 1.0215) -- 61013 1.0215/1.0022 G=d=z; 71015 1.0015/0.9874 R
+* s4: mean 0.9732 (n 2, max 0.9758) -- 61014 0.9758/1.0310 G=d=z; 71016 0.9705/0.9877 R
+* late-key m0.5 first-new-token (supp 'seed'): mean 0.9820 (n 4, max 0.9957) -- 61014 0.9758/1.0310 G=d; 61031
+  0.9762/1.0280 G=d=z; 61032 0.9801/1.0431 G; 61033 0.9957/1.0083 G
+* supp mass0.1: mean 0.9712 -- 61031 0.9712/0.9835 G
+* supp mass0.9: mean 0.9823 -- 61031 0.9823/1.0155 G
+* supp pos0: mean 0.9740 -- 61031 0.9740/0.7358 G=d
+* supp pos_p/4: mean 0.9749 -- 61031 0.9749/0.9700 G=d
+* supp pos_p/2: mean 0.9745 -- 61031 0.9745/0.9712 G=d
+* supp pos_3p/4: mean 0.9721 -- 61031 0.9721/1.0160 G=d
+* supp pos_p-1: mean 0.9782 -- 61031 0.9782/1.0228 G=d=z
+* supp pos_p: mean 0.9762 -- 61031 0.9762/1.0280 G
+* supp pos_p+1350: mean 0.9793 -- 61031 0.9793/1.0085 G=d
+* supp recent: mean 1.0062 -- 61034 1.0062/0.9894 G=d
+* supp workload_chunk_sink: mean 0.9875 -- 61035 0.9875/0.9909 G=d=z
+* a11: mean 1.0106 -- 71011 1.0106/0.9808 R
+* a12: mean 0.9694 -- 71012 0.9694/0.9671 R
+* L1: mean 0.9683 (n 8, max 0.9953) -- 71101 0.9854/1.0221 R; 71102 0.9594/1.0265 R; 71103 0.9714/1.0079 R; 71104
+  0.9556/0.9802 R; 71105 0.9587/1.0055 R; 71106 0.9494/1.0098 R; 71107 0.9711/1.0229 R; 71108 0.9953/1.0323 R
+* L2: mean 0.9703 (n 12, max 1.0045) -- 71201 0.9493/1.0503 R; 71202 0.9552/1.0483 R; 71203 0.9873/1.0529 R; 71204
+  0.9693/1.0459 R; 71205 0.9599/1.0462 R; 71206 0.9804/1.0481 R; 71207 0.9753/1.0523 R; 71208 0.9656/1.0531 R; 71209
+  0.9532/1.0529 R; 71210 0.9652/1.0310 R; 71211 0.9791/1.0325 R; 71212 1.0045/1.0686 R
+* L3_hs_0: mean 0.9717 -- 71301 0.9717/0.7489 R
+* L3_hs_100: mean 0.9730 -- 71301 0.9730/0.7504 R
+* L3_hs_130: mean 0.9682 -- 71301 0.9682/0.9787 R
+* L3_hs_p//4: mean 0.9699 -- 71301 0.9699/0.9813 R
+* L3_hs_p//2: mean 0.9755 -- 71301 0.9755/0.9874 R
+* L3_hs_3*p//4: mean 0.9716 -- 71301 0.9716/0.9878 R
+* L3_hs_p-1: mean 0.9734 -- 71301 0.9734/1.0223 R
+* L3_hs_p: mean 0.9739 -- 71301 0.9739/1.0132 R
+* L3_hs_p+1350: mean 0.9848 -- 71301 0.9848/0.9866 R
+* L3_unit_0: mean 0.9542 -- 71302 0.9542/1.0246 R
+* L3_unit_100: mean 0.9546 -- 71302 0.9546/1.0209 R
+* L3_unit_130: mean 0.9539 -- 71302 0.9539/1.0252 R
+* L3_unit_p//4: mean 0.9529 -- 71302 0.9529/1.0163 R
+* L3_unit_p//2: mean 0.9535 -- 71302 0.9535/1.0212 R
+* L3_unit_3*p//4: mean 0.9541 -- 71302 0.9541/1.0275 R
+* L3_unit_p-1: mean 0.9556 -- 71302 0.9556/1.0520 R
+* L3_unit_p: mean 0.9542 -- 71302 0.9542/1.0497 R
+* L3_unit_p+1350: mean 0.9530 -- 71302 0.9530/1.0307 R
+* L4_unit_m0.1: mean 0.9883 -- 71401 0.9883/1.0321 R
+* L4_unit_m0.3: mean 0.9969 -- 71401 0.9969/1.0566 R
+* L4_unit_m0.7: mean 0.9668 -- 71401 0.9668/1.0368 R
+* L4_unit_m0.9: mean 0.9688 -- 71401 0.9688/1.0107 R
+* L4_hs_m0.1: mean 0.9918 -- 71402 0.9918/0.9883 R
+* L4_hs_m0.9: mean 0.9455 -- 71402 0.9455/1.0059 R
+* L5_hs: mean 0.9832 -- 71501 0.9832/1.0134 R
+* L5_unit: mean 0.9724 -- 71502 0.9724/1.0317 R
+* L6 hs {0,p} m0.6: mean 0.9929 (n 5, max 1.0274) -- 71601 1.0071/1.3483 R=Rs=Rs2; 71614 0.9785/1.1295 Rs; 71611
+  0.9787/1.0012 Rs; 71612 1.0274/1.3875 Rs=Rs2; 71613 0.9730/0.9706 Rs
+* L6 unit {0,p} m0.6: mean 0.9404 (n 3, max 0.9808) -- 71602 0.9031/0.5960 R; 71621 0.9372/0.7071 Rs=Rs2; 71622
+  0.9808/0.9494 Rs
+* L7_hs: mean 1.0040 -- 71701 1.0040/0.9825 R
+* L6-char mass_0.9: mean 1.0084 -- 71611 1.0084/1.0393 Rs
+* L6-char pair_0_1: mean 0.9619 -- 71611 0.9619/0.8061 Rs
+* L6-char shape_4x2000: mean 0.9255 -- 71632 0.9255/0.5783 Rs
+* L6-char pair_0_p//2: mean 0.9616 -- 71611 0.9616/0.8760 Rs
+* L6-char pair_0_130: mean 0.9643 -- 71611 0.9643/1.0161 Rs
+* L6-char pair_p//2_p: mean 0.9613 -- 71611 0.9613/0.9022 Rs
+* L6-char indep_0_p: mean 0.9937 -- 71611 0.9937/0.9316 Rs
+* L6-char mass_0.3: mean 0.9834 -- 71611 0.9834/0.9600 Rs
+* L6-char pair_p_p+1: mean 0.9653 -- 71611 0.9653/1.0067 Rs
+* L6-char shape_5x1600: mean 0.9580 -- 71631 0.9580/0.6787 Rs
+* L6 hs {0,p} m0.6 CONTROL chunk key = cached bytes: mean 0.9690 (n 2, max 0.9749) -- 71601 0.9630/0.7926 Rs2b; 71612
+  0.9749/0.8405 Rs2b
+* L6 unit {0,p} m0.6 CONTROL chunk key = cached bytes: mean 0.9759 -- 71621 0.9759/1.0260 Rs2b
+* lab harness: mean 0.9868 -- 4321 0.9868/0.9980 L
+* lab sink12: mean 0.9913 -- 4321 0.9913/0.8328 L
+* lab sink16: mean 0.9750 -- 4321 0.9750/0.6702 L
+* lab sink16v: mean 0.9619 -- 4321 0.9619/0.4668 L
+* lab critA: mean 0.9865 -- 7177 0.9865/0.9710 L
+* lab critB: mean 0.9649 -- 90210 0.9649/0.4882 L
+* lab critC: mean 0.9954 -- 31337 0.9954/0.9985 L
+* lab smoke:1x8192@0: mean 1.0055 -- 4321 1.0055/0.9838 L
+* lab smoke:5x16@139008: mean 1.0604 -- 4321 1.0604/0.9866 L
+* lab smoke:5x64@139008: mean 0.9828 -- 4321 0.9828/1.0009 L
+* lab smoke:3x1001@4097: mean 0.9805 -- 4321 0.9805/0.9829 L
+* lab smoke:1600:139008+700:2000+1:500+333:64+1024:0: mean 0.9868 -- 4321 0.9868/0.9814 L
+* lab smoke:1x1600@139008: mean 0.9971 -- 4321 0.9971/0.9659 L
+* lab smoke:5x1600@16384: mean 0.9765 -- 4321 0.9765/0.9790 L
+* lab real gsm8k_first: mean 0.9746 -- - 0.9746/0.9825 L
+* lab real long: mean 0.9789 -- - 0.9789/0.9774 L
+* r1 (real dumps, aggregate): mean 0.9732 (n 2, max 0.9764) -- - 0.9764/0.9920 G; - 0.9700/0.9805 R
+* r2 (real dumps, aggregate): mean 0.9751 -- - 0.9751/0.9690 G
+* supp vmean_late: mean 0.9748 -- 61036 0.9748/1.0443 d=z
+* supp vmean_pos0: mean 0.9500 -- 61036 0.9500/0.4423 d
+* own-query only, no true reference recorded: v3char (KORD 2, the v3 test regime, 12 realisations) 1x2000@60000 1.0532 /
+  1.0479 / 1.0517 / 1.0517 / 1.0504 / 1.0512, 2x1400@70000 1.0477 / 1.0468 / 1.0482 / 1.0483 / 1.0465 / 1.0462; testdev
+  v3 1.053 / 1.048.
+
+### REGBAL 224 / 56 on the served FUSE + K 64 build (branch `s6d_rb`): bitwise, isolated -2.5 %, **HOLD**, not in cand2
+
+Code (`s6d_rb`): `8e9cec8` ports p5/B3_fmha_ring's REGBAL v2 into `fuse_fmha.cuh` (knob `REGBAL`, default 0; `REGHI` /
+`REGLO`): warpgroup 2 (PV, QK, producer: warps 8-11) runs `setmaxnreg.dec` to 56 inside its role region, the two softmax
+warpgroups `setmaxnreg.inc` to 224 (168 x 384 = 64,512 registers at launch). `library.K64_DEFINES` adds `-DREGBAL=1
+-DREGHI=224 -DREGLO=56` to the K = 64 build only; resource pins per MMA K; one test pins which build carries the split.
+`4b7f2f0` is a pin-only fix (below). Exports `V/out/s6drb/export_{8e9cec8f4c06,4b7f2f0f95f4}` (tree_check rc 0),
+snapshots `V/out/suites/snap_*`. Research parity copy `V/jobs/s6drb/research/b3f_kord.cu` = `p5/B3_fmha_ring/
+scripts/b3f.cu` + `kord_patch.py` (sha256 in `research/SHA256SUMS`). Harness `rblab.py` (variants: `o` = 3a1fa7c's
+sources and flags = the build the fix gates and the lab measured; `rb` = the package's own build; `nrb` = the package's
+sources with 3a1fa7c's K 64 flags), verdict `rb_verdict.py`.
+
+Task `rbdev_3_20261105-110614_s6drb_rbdev_8e9cec8f4c06.971762` (hecate0086, 4 x A-RC `699-2G558-0200-RC1`, 11:06-11:11):
+* **RB-R (registers / spill, the package's JIT build in image fc6d7acc84, CUDA 13.4.59): K 64 REGBAL = 168 registers, 24
+  B local** (cudaFuncGetAttributes; cuobjdump `REG:168 STACK:24`); K 32 and `nrb` / `o`: 161 / 0. 8e9cec8 had pinned 40
+  B (the research build's reading, REV 1: 168 / 40 B stack, 64 B spill stores, 44 B loads), so its `check_kernel`
+  refused the build: RB-R **fails for 8e9cec8** as pre-registered; `4b7f2f0` pins 24 B (pin only; same sources, flags
+  and kernel bytes: library digest `5c4141829739` in both). The nvcc build of the research REGBAL copy reads the same
+  (168 registers, 24 B stack, 48 B spill stores, 32 B spill loads; lab task build.log). Where the spill sits (task
+  `sass_3_20261105-110853_s6drb_sass_4b7f2f0f95f4.972005`, hecate0171, nvdisasm line info): 12 STL + 7 LDL in the
+  producer warp (lines 468 / 469: the unit loop and its `uinfo`; 490 / 492: the block-table prefetch group), 1 LDL in
+  the prologue (line 356); none in the QK, PV or softmax regions.
+* **RB-B (bitwise): pass.** 78 rows = 39 sets x 2 MMA K (rv6d a1-a10, s1-s5; the 12 fixlab SUPP rows; the lab's 7 smoke
+  shapes, B3's 1x64@256 / 1x100@1000 / 2x40@64, the re-review's 2x300@100 / 1x1000@0): K 64 `rb` == `o` and `nrb` ==
+  `o`, K 32 `rb` == `o`, all bitwise (0 differing elements), deterministic, 0 NaN. N (stale bytes / NaN tails, both K)
+  pass, C1 (graph replay == eager) pass, real r1 errors equal to the 3a1fa7c gate's to the printed digit, D1 pass. lib,
+  C2, C3, D2, D3 and F (12 of 352 failed) failed on 8e9cec8 only through the 40 B pin (the installer refused the
+  library: route.log's ValueError names 24 vs 40 B); re-run on 4b7f2f0
+  (`rbdev_3_20261105-111307_s6drb_rbdev_4b7f2f0f95f4.971777`, hecate0173, 4 x A-TS6 `699-2G558-1202-TS6`): every RB-R
+  and RB-B gate passes (lib: both K load, check None; N, C1, C2, C3, D2, D3; F 352 passed, 0 failed; real equal; 78 rows
+  bitwise).
+* **RB-S (isolated, 5x1600@139008, 4 GPUs busy, 12 rounds x 2 x 7): K 64 `rb` / `o` = 0.9747 / 0.9750 / 0.9748 / 0.9749
+  per GPU (median 0.9748; 11.339 -> 11.054 ms per layer; cycles ratio 0.9747; in-kernel clock 2.361 GHz in both arms) ->
+  HOLD** (PASS line <= 0.9615 = B3 ADD2's rate >= +4.0 %; HOLD (0.9615, 0.985]). K 32 (unchanged flags): 0.9986-0.9989.
+  Replica on 4b7f2f0 (hecate0173, A-TS6): 0.9750 / 0.9749 / 0.9752 / 0.9748 (median 0.9749; 11.337 -> 11.052 ms; cycles
+  0.9744-0.9749; clock equal), K 32 0.9984-0.9987: HOLD again. rv6d time (CUPTI median of 7, 18 shapes): every
+  FUSE-chosen shape 12.3-21.8 % faster than S4's choice (D1 pass); REGBAL / the 3a1fa7c gate's f64 (hecate0143, A-RC,
+  another node) 0.972-0.984 on every shape.
+* S6d lab task re-run on 4b7f2f0 (`V/out/s6dlab/3_20261105-110853_s6drb_lab_4b7f2f0f95f4.971773`, hecate0144, A-RC
+  `699-2G558-0200-RC5`; the fix re-run's script with the K 64 research build = `b3f_kord.cu` + `-DREGBAL=1 -DREGHI=224
+  -DREGLO=56`): parity pass (11 / 11 sets: port == research REGBAL copy bitwise, fold bitwise), cost model pass (missed
+  gains grow with the faster kernel: 5x500@139008 765 us, was 660), suites pass (NEW 0), smoke 21 / 21; its accuracy
+  rows equal the KORD 2 lab's to every printed digit (bitwise kernel), so its literal own-query row 5x64@139008 (1.0009)
+  fails exactly as there.
+
+Reading: REGBAL is exact here too (bitwise on every set), and it buys +2.6 % rate per clock on KORD 2, half of what B3
+measured on the REV 1 research build (+5.3 %, 10.63 vs 11.20 ms per layer). Isolated value: 16 x 0.285 = **-4.6 ms per
+prefill step [isolated; in-step not measured]** (B3 in step: -7.35 / -7.42 ms on REV 1). By `CRITERIA_s6drb.md` REGBAL
+needs RB-S PASS to enter cand2, so **v2s6d-cand2 carries KORD 2 without REGBAL**. Follow-up (branch `s6d_rb`, these
+tasks): (1) why the gain halved on KORD 2 -- the spill now sits in the producer's unit / prefetch loops at 56 registers
+(B3's 216 / 72 split had no spill but a lower rate on REV 1; screen 216 / 72 and 208 / 88 on KORD 2, SASS diff of the
+softmax region vs the research build); (2) the in-step A/B on an A-TS6 pair (`pfs_lab_b3.py` arms k64c vs k64r224c, now
+with KORD 2); (3) only then a served preview / gate. Not a blocker for the merge.
+
+### The re-review's must-fix items under the ruling, and the A/B record
+
+* must_fix 1 (L6 hs, two dominant keys, own 1.348) and must_fix 2 (L2, unit regime, own mean 1.0485): under the ruling
+  the L6 hs {0,p} set is 0.9929 (5 seeds, max 1.0274) and L2 0.9703 (12 seeds, max 1.0045); their own-query values are
+  unchanged and stay recorded. Nothing in the kernel changed for them.
+* must_fix 3 (the in-step A/B's metric record): the A/B's steady-step rule as implemented is `spans_ms[1:]`
+  (`pfs_summ_k64.py`: every span after the first); `CRITERIA_s6d_step.md`'s "steady steps >= 2" read literally is
+  `spans_ms[2:]`, under which pair b's p20 is 5.539 ms (RESULT.txt 5.417; pair a 5.347 / 3.266 vs 5.365 / 3.295).
+  DECISION K64 holds under both.
+
+### Tag `v2s6d-cand2`
+
+`v2s6d-cand2` = this commit: NOTES only on top of 58fc6f7, code = 3a1fa7c's (KORD 2, served MMA K 64 by the in-step A/B,
+**no REGBAL**; the `tools/tree_check.sh` export of this commit, `V/out/s6drb/export_<its sha12>`, equals
+`V/out/s6dfix/export_3a1fa7c05336` except TREE_COMMIT: `V/out/s6drb/cand2_export_diff.txt`). Lab evidence on that code:
+the S6d lab re-run 968364 (parity bitwise 11 / 11 against the research copies + the KORD patch, cost model pass, suites
+NEW 0, smoke 21 / 21; its own-query row 5x64@139008 1.0009 is under the ruling 0.9828 at 4321, 12-seed mean 1.0012) and
+the gate task 968417. Decision (c) under the ruling: 91 of 92 sets as recorded; smoke 5x16@139008 1.0604 at its single
+seed (a shape the route does not give to FUSE), 1.0218 over 12 seeds (post hoc): which reading applies is the user's
+call. **Not an accepted result:** the served GSM8K / long-context GSM8K paired McNemar (the final arbiter of (c)) has
+not run for S6d, and the first review's items 3-6 (FP8 KV scale guard, layout refusal vs decline on the s6m merge,
+cost-model misses, served evidence) are open. s6m does not contain s6d; the merge brings `_fuse_fmha/` with the
+161-register pin.
