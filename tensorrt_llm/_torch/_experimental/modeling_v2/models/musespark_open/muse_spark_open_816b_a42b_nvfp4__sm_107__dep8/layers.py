@@ -193,16 +193,20 @@ def install_global_decode_dielocal(
     """``global_decode_dielocal``: each global layer's decode path becomes the die-local one, holding
     the layer's split-KV path (installed first: ``depends_on``) as its fallback.
 
-    Builds and loads the kernel's JIT library and checks that the loaded attention kernel is the
-    measured build (96 registers, no local memory) before any layer changes; the refusal is agreed
-    over the TP group. Then registers the path's engagement counter (``decode.ENGAGEMENT``) as a step
-    observer of the co-located KV cache managers (``kv_slot_colocate.manager.STEP_OBSERVERS``). Returns
-    the library's description.
+    Builds and loads the kernel's JIT library and checks that both served kernels (``k2::k_attnK``
+    without and with the L2 prefetch) are the measured builds (96 registers, no local memory) before
+    any layer changes; the refusal is agreed over the TP group. Reads this GPU's board part number and
+    chooses the prefetch distance (``board.board_choice``: 2 on class-A boards, 0 on class-B and
+    unknown ones; a local choice, the output bits do not depend on it), which every layer's path and
+    its boot self-test use. Then registers the path's engagement counter (``decode.ENGAGEMENT``) as a
+    step observer of the co-located KV cache managers (``kv_slot_colocate.manager.STEP_OBSERVERS``).
+    Returns the library's and the choice's description (logged per rank in the install line).
 
     Raises:
         ValueError: if a global layer has no split-KV path, or the library fails to build, load or
             match the measured kernel (agreed over the TP group).
     """
+    from .kernels.global_decode_dielocal import board as _board
     from .kernels.global_decode_dielocal import decode as _dielocal
     from .kernels.global_decode_splitkv import decode as _splitkv
     from .kernels.kv_slot_colocate import manager as _colocate
@@ -227,14 +231,17 @@ def install_global_decode_dielocal(
         wrong = _library.check_kernel(lib)
         if wrong is not None:
             raise ValueError(f"{_dispatch.TAG} dep8 global_decode_dielocal: {wrong}")
+        choice = _board.board_choice()
+        which, name = _library.KERNELS[choice.prefetch]
         for attention in attentions:
             attention._d8_decode = _dielocal.LayerDecodeDielocal(
-                attention, attention._d8_decode, decode_append_q8, global_decode_dielocal, lib
+                attention, attention._d8_decode, decode_append_q8, global_decode_dielocal, lib,
+                prefetch=choice.prefetch,
             )
-        regs, local, static, *_ = lib.kernel_info(0)
+        regs, local, static, *_ = lib.kernel_info(which)
         return (
-            f"library {lib.path.rsplit('/', 1)[-1]} (sources {lib.digest}), k_attnD {regs} registers, {local} B local, "
-            f"{static} B static + {lib.dyn_smem} B dynamic shared memory"
+            f"library {lib.path.rsplit('/', 1)[-1]} (sources {lib.digest}), {name} {regs} registers, {local} B local, "
+            f"{static} B static + {lib.dyn_smem} B dynamic shared memory; this GPU: {choice.describe()}"
         )
 
     described = _dispatch.agreed_install(_mapping(model), install)
@@ -243,8 +250,8 @@ def install_global_decode_dielocal(
     logger.info(
         f"{_dispatch.TAG} dep8 global_decode_dielocal installed: the pure decode steps of the "
         f"{len(attentions)} global layers {[a.layer_idx for a in attentions]} at batch {batches[0]}..{batches[-1]} "
-        "run decode_append_q8 (BF16 queries) and the die-local kernel k_attnD + k_merge11 on a co-located pool "
-        f"with valid die tables, else global_decode_splitkv; {described}"
+        "run decode_append_q8 (BF16 queries) and the die-local kernel k_attnK (merge in its epilogue, one kernel "
+        f"node per layer) on a co-located pool with valid die tables, else global_decode_splitkv; {described}"
     )
     return described
 

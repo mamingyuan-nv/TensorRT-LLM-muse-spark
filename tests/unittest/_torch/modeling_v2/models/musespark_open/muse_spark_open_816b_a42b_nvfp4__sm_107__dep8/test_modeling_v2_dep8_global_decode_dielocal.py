@@ -3,8 +3,12 @@
 """The dep8 fast path global_decode_dielocal on real built-in attention modules, one GPU.
 
 * The installer wraps each global layer's split-KV path (installed first) in the die-local path, after
-  building the JIT library and checking the loaded kernel is the measured build; without the split-KV
-  path it refuses before any layer changes.
+  building the JIT library and checking both loaded kernels are the measured builds; every layer's path
+  takes this GPU's prefetch choice, which the install description names; without the split-KV path it
+  refuses before any layer changes.
+* The prefetch choice (S7b, ``board``): class-A board SKUs 0200 / 0202 / 1202 / 2202 -> 2 blocks ahead,
+  class-B 0201 -> off, any other or unreadable part number -> off; on this GPU the part number read
+  through NVML is the one ``nvidia-smi -q`` reports for the same UUID.
 * Every call the die-local path does not take runs the split-KV path it holds: a manager without the
   co-located order, a batch outside ``ENGAGED_BATCHES``, a step that is not pure decode, and a 0-row
   step (no request) all reach the fallback with no die-local launch.
@@ -40,6 +44,9 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
     dispatch,
     layers,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_decode_dielocal import (  # noqa: E501
+    board,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_decode_dielocal import (  # noqa: E501
     decode as dielocal,
@@ -93,8 +100,13 @@ def test_the_installer_wraps_the_split_kv_path_of_the_global_layers():
     layers.install_global_decode_splitkv(model, plan)
     inner = nope._d8_decode
     described = layers.install_global_decode_dielocal(model, plan)
+    choice = board.board_choice()
+    print(described)
     assert "96 registers, 0 B local" in described
+    assert f"k2::k_attnK<4, {choice.prefetch}, 0, 0, 0, 1, 1, 0, 0>" in described
+    assert described.endswith(f"this GPU: {choice.describe()}") and f"[prefetch={choice.prefetch}]" in described
     assert isinstance(nope._d8_decode, dielocal.LayerDecodeDielocal)
+    assert nope._d8_decode.prefetch == choice.prefetch
     assert nope._d8_decode.fallback is inner and isinstance(inner, splitkv.LayerDecode)
     assert type(rope) is not d8_attention.Dep8Attention
     assert colocate.STEP_OBSERVERS.count(dielocal.ENGAGEMENT) == 1  # the engagement counter, registered once
@@ -109,6 +121,49 @@ def test_the_installer_refuses_without_the_split_kv_path():
 
 def test_the_engaged_batches():
     assert dielocal.ENGAGED_BATCHES == frozenset(range(16, 33))
+
+
+@pytest.mark.parametrize(
+    "part_number, sku, hbm_class, prefetch",
+    [
+        ("699-2G558-0200-RC5", "0200", "A", 2),
+        ("699-2G558-0202-TS6", "0202", "A", 2),
+        ("699-2G558-1202-TS6", "1202", "A", 2),
+        ("699-2G558-2202-TS6", "2202", "A", 2),
+        ("699-2G558-0201-RC2", "0201", "B", 0),
+        ("  699-2G558-0201-RC1\n", "0201", "B", 0),
+        ("699-2G558-0203-XX1", "0203", "unknown", 0),
+        ("699-2G548-0200-RC1", None, "unknown", 0),
+        ("", None, "unknown", 0),
+        (None, None, "unknown", 0),
+    ],
+)
+def test_the_prefetch_choice_of_a_board(part_number, sku, hbm_class, prefetch):
+    choice = board.choose(part_number, "nvml" if part_number else "NVML: unavailable")
+    assert (choice.sku, choice.hbm_class, choice.prefetch) == (sku, hbm_class, prefetch)
+    text = choice.describe()
+    assert f"[prefetch={prefetch}]" in text and ("off" in text) == (prefetch == 0)
+    if hbm_class != "unknown":
+        assert f"(SKU {sku}, class {hbm_class})" in text
+    else:
+        assert "the default" in text
+
+
+def test_the_board_part_number_of_this_gpu_is_nvidia_smi_s():
+    """NVML through the torch device's UUID (independent of CUDA_VISIBLE_DEVICES) against ``nvidia-smi -q``."""
+    import shutil
+    import subprocess
+
+    choice = board.board_choice()
+    print(choice)
+    if shutil.which("nvidia-smi") is None:
+        pytest.skip("no nvidia-smi to compare with")
+    uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
+    uuid = uuid if uuid.startswith("GPU-") else f"GPU-{uuid}"
+    text = subprocess.run(["nvidia-smi", "-q", "-i", uuid], capture_output=True, text=True, check=True).stdout
+    smi = next(line.split(":", 1)[1].strip() for line in text.splitlines() if "Board Part Number" in line)
+    assert choice.source == "nvml" and choice.part_number == smi, (choice, smi)
+    assert choice is board.board_choice()  # read once per device
 
 
 class _Fallback:
@@ -131,9 +186,11 @@ class _Fallback:
 class _Op:
     def __init__(self):
         self.calls = 0
+        self.args = None
 
     def __call__(self, *args, **kwargs):
         self.calls += 1
+        self.args = args
 
 
 def _metadata(num_seqs, num_contexts=0, manager=None, width=8):
@@ -166,7 +223,7 @@ def test_every_declined_call_runs_the_split_kv_path(batch, contexts, colocated, 
     if colocated:
         manager.kv_colocated_pools = lambda: {0: 4}
     fallback, append, attn = _Fallback(), _Op(), _Op()
-    path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None)
+    path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None, prefetch=0)
     q = torch.zeros(max(batch, 1), (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
     out = path.forward(nope, q, _metadata(batch, contexts, manager), None)
     assert out == "fallback" and fallback.calls == 1
@@ -217,12 +274,13 @@ def test_an_engaged_call_on_a_cached_verdict_reads_no_mapping_row(monkeypatch):
         dielocal._POOLS[key] = (weakref.ref(manager), 1 << 40, verdict, "flat")
     try:
         fallback, append, attn = _ViewFallback(), _Op(), _Op()
-        path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None)
+        path = dielocal.LayerDecodeDielocal(nope, fallback, append, attn, library=None, prefetch=2)
         q = torch.zeros(32, (128 + 32) * 64, dtype=torch.bfloat16, device="cuda")
         md = _metadata(32, 0, manager, width=4608)
         out = path.forward(nope, q, md, None)
         assert tuple(out.shape) == (32, 128 * 64) and path.last_decline == ""
         assert append.calls == 1 and attn.calls == 1 and fallback.calls == 0 and path.calls == 1
+        assert attn.args[-2:] == (0, 2)  # mode 0 (die-local), the path's prefetch
         assert counter.decisions == {(id(manager), md.kv_cache_block_offsets.data_ptr(), 32): True}
     finally:
         with dielocal._LOCK:
@@ -301,7 +359,8 @@ def test_the_verdict_line_of_each_manager(case, monkeypatch):
     pool = 0
     try:
         assert bool(manager.is_estimating_kv_cache) is estimating
-        path = dielocal.LayerDecodeDielocal(None, SimpleNamespace(sm_scale=64**-0.5), None, None, libmod.library())
+        path = dielocal.LayerDecodeDielocal(None, SimpleNamespace(sm_scale=64**-0.5), None, None, libmod.library(),
+                                            prefetch=board.board_choice().prefetch)
         verdict, flat = path._verdict(manager, pool, False)
         again, _ = path._verdict(manager, pool, False)
         print(f"{case}: pool {flat.numel() / 2**30:.3f} GiB, co-located {manager.kv_colocated_pools()}; lines {log.lines}")

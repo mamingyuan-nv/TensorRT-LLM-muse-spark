@@ -127,9 +127,11 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "global_decode_dielocal",
         "the 16 global layers' pure decode steps at 16..32 requests on the die-local kernel: "
         "decode_append_q8 appends the step's K/V and copies Q as BF16, then one persistent grid "
-        "(k_attnD, one CTA per SM, per-die ticket queues) reads every KV granule from an SM of the "
-        "die that owns it -- the co-located slot order puts a head pair's K and V on one die -- and "
-        "a PDL merge (k_merge11) combines the partials (global_decode_dielocal, JIT library "
+        "(k2::k_attnK, one CTA per SM, per-die ticket queues) reads every KV granule from an SM of "
+        "the die that owns it -- the co-located slot order puts a head pair's K and V on one die -- "
+        "and merges the partials in its epilogue (one kernel node per layer, bitwise S6a's k_attnD + "
+        "k_merge11), its producer prefetching to L2 two blocks ahead on class-A boards only (chosen "
+        "per GPU from the board part number) (global_decode_dielocal, JIT library "
         "ops/attention/_dielocal); per rank and pool, only with die tables learned and validated at "
         "the first eager decode step, else global_decode_splitkv",
         "construct",

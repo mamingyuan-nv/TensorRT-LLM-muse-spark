@@ -6,7 +6,7 @@ A VR GPU is two dies; every 4 KiB granule of HBM belongs to one of them, by the 
 2 MiB physical page and of address bits 12, 13, 15, 16, 18, 19, 20. A head pair's K granule and
 its V granule sit on one die only when V = K + 2^17 (``kv_slot_colocate``'s slot order; the
 image's V = K + 2^15 flips bit 15 and puts them on opposite dies). This entry reads every granule
-from an SM of the die that owns it: ``k_attnD`` is a persistent grid (one CTA per SM, two pipes of
+from an SM of the die that owns it: ``k2::k_attnK`` is a persistent grid (one CTA per SM, two pipes of
 one bulk-copy producer warp and eight HMMA consumer warps) whose work items are (request, chunk of
 128 blocks, head-pair class c, die role s); a CTA takes items from its own die's ticket queue (and
 steals the other's when it runs dry), and its producer keeps the blocks whose K page label is
@@ -14,9 +14,15 @@ c ^ s, so roles 0 and 1 together cover every (block, head pair) exactly once wha
 are: a wrong SM table changes only the speed; a wrong page-parity table also moves blocks between the
 two roles' partials, a different grouping of the same sums (not bitwise, the same error class). Q is converted exactly from BF16 to
 f16 (pre-scaled by the softmax scale in log2 units), K and V exactly from e4m3 to f16, P is f16;
-the partials (O, max, sum) of each item go to a workspace, and ``k_merge11<5>`` (a PDL launch that
-waits on per-(request, class) arrival counters, its last CTA on the attention grid) combines them
-in a fixed order per output element. Determinism holds per allocation only: the output is a
+the partials (O, max, sum) of each item go to a workspace. When both pipes of a CTA are done (every
+item claimed), the CTA merges in an epilogue: it draws (request, head) tasks, waits on the
+per-(request, class) arrival counter, stages the <= 72 partials in its stage shared memory and
+combines them with ``k_merge11<5>``'s per-element arithmetic in the same fixed order, so the output
+is bitwise S6a's two-kernel form (``k_attnD`` + the PDL merge ``k_merge11<5>``, the K2 study and the
+lab task of S7b). ``prefetch`` 2 makes the producer warp issue ``prefetch.global.L2`` for the K and V
+granules two blocks ahead of the stage it issues (it changes when bytes reach L2, never which bytes
+are read or the order of any sum: bitwise the ``prefetch`` 0 kernel); the target chooses it per GPU
+from the board part number (``kernels.global_decode_dielocal.board``). Determinism holds per allocation only: the output is a
 deterministic function of the inputs, the die tables and the blocks' physical placement (repeated
 calls on one pool are bitwise equal, so is learning twice on one allocation). The role split follows
 the physical 2 MiB pages, so the same KV content in another allocation (another boot or rank) or in
@@ -24,10 +30,13 @@ other slots groups the sums differently: the S6a review measured 8,612 of 262,14
 different, rel-L2 3.9e-4, for one pool's content copied to a second allocation (R7 h), within the
 same error class against fp64. No check may expect identical bits across S6a boots or ranks.
 
-``__call__`` launches one layer: two memsets (tickets, counters), the attention kernel (a plain
-launch: a full dependency on its predecessor, which wrote the step's K/V and Q) and the merge. It
-is CUDA-graph capturable; the die tables (``DieTables``) and the workspace (``Workspace``) are
-device tensors the caller keeps.
+``__call__`` launches one layer as one kernel node (a plain launch: a full dependency on its
+predecessor, which wrote the step's K/V and Q; no memset node, no merge kernel, no PDL attribute). Its
+counters (the workspace's ``tickets``, ``done`` and ``fm``) must be zero before the first launch
+(``make_workspace`` zeros them) and every completed launch leaves them zero again, so the launches of
+the 16 layers and of every CUDA-graph replay need no reset; a launch that does not complete (a device
+fault) leaves them undefined. It is CUDA-graph capturable; the die tables (``DieTables``) and the
+workspace (``Workspace``) are device tensors the caller keeps.
 """
 
 from __future__ import annotations
@@ -58,6 +67,11 @@ MAX_BATCH = 32
 GMASK_BITS = (1 << 12) | (1 << 13) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 19) | (1 << 20)
 #: V - K of the co-located slot order: one die per head pair.
 COLOCATED_VOFF = 1 << 17
+#: The producer's L2 prefetch distances (blocks ahead) the library instantiates: 0 (none) and 2.
+PREFETCH_DISTANCES = (0, 2)
+#: ``Workspace.fm``: [0] the epilogue's task counter, [1] its exit counter, [FM_WAITS + 2 r + c] the
+#: passed-wait count of (request r, head class c).
+FM_WAITS = 64
 
 
 @dataclasses.dataclass(frozen=True)
@@ -82,6 +96,7 @@ class Workspace:
     tickets: torch.Tensor  # int64 [96]
     done: torch.Tensor  # int32 [2 * max_batch]
     err: torch.Tensor  # int32 [1]: 1 once a length beyond nbcap * 32 was clamped
+    fm: torch.Tensor  # int32 [FM_WAITS + 2 * max_batch]: the merge epilogue's counters
     part_o: torch.Tensor  # fp32
     part_ml: torch.Tensor  # fp32
     max_batch: int
@@ -89,13 +104,15 @@ class Workspace:
 
 
 def make_workspace(device: Any, nbcap: int = MAX_BLOCKS, max_batch: int = MAX_BATCH) -> Workspace:
-    """A ``Workspace`` for ``max_batch`` requests of up to ``nbcap`` blocks (85 MB at 32 x 4,608)."""
+    """A ``Workspace`` for ``max_batch`` requests of up to ``nbcap`` blocks (85 MB at 32 x 4,608); its
+    counters zeroed (the kernel's precondition at its first launch)."""
     nchunks = -(-nbcap // CHUNK)
     items = max_batch * nchunks * 2 * 2 * 8
     return Workspace(
         tickets=torch.zeros(96, dtype=torch.int64, device=device),
         done=torch.zeros(2 * max_batch, dtype=torch.int32, device=device),
         err=torch.zeros(1, dtype=torch.int32, device=device),
+        fm=torch.zeros(FM_WAITS + 2 * max_batch, dtype=torch.int32, device=device),
         part_o=torch.empty(items * 512, dtype=torch.float32, device=device),
         part_ml=torch.empty(items * 16, dtype=torch.float32, device=device),
         max_batch=max_batch,
@@ -120,37 +137,45 @@ class GlobalDecodeDielocal(OpWrapper):
     ``out`` the BF16 output ``[B, 128 * 64]`` (contiguous). ``tables`` are the pool's ``DieTables``,
     ``workspace`` a ``Workspace`` of at least ``B`` requests and ``nbcap`` blocks; ``nbcap`` the
     block capacity per request (``ceil(max_seq_len / 32)``); ``sm_scale`` the softmax scale; ``mode``
-    0 die-local (served), 1 die-agnostic (one queue: the boot self-test's control). Returns ``out``.
+    0 die-local (served), 1 die-agnostic (one queue: the boot self-test's control); ``prefetch`` the
+    producer's L2 prefetch distance in blocks, 0 or 2 (the same output bits either way). Returns ``out``.
 
     Fusion boundary: the K/V append and the query copy (``decode_append_q8`` with a BF16 query
-    buffer) before it, the output gate after it.
+    buffer) before it, the output gate after it; the partials' merge is inside (the kernel's epilogue).
     """
 
     ARCHS = frozenset({Arch.SM_107})
-    CELLS: tuple[Cell, ...] = (
-        Cell(why="one request at the workload's 141,632 tokens (36 chunks; the smallest batch)",
-             spec=dict(batch=1, lengths="uniform", kv=141632)),
-        Cell(why="8 requests at 65,536 tokens (a page boundary at every length)",
-             spec=dict(batch=8, lengths="uniform", kv=65536)),
-        Cell(why="16 requests at 8,192 tokens (2 chunks: most items of the capacity empty)",
-             spec=dict(batch=16, lengths="uniform", kv=8192)),
-        Cell(why="the served shape: 32 requests at 141,632 tokens",
-             spec=dict(batch=32, lengths="uniform", kv=141632)),
-        Cell(why="32 requests of served-like lengths 137,500..142,076 (partial last pages, the served maximum)",
-             spec=dict(batch=32, lengths="served", kv=142076)),
-        Cell(why="32 requests at edge lengths: 1, 31, 32, 33, 4,095, 4,097 and up to the capacity 147,456",
-             spec=dict(batch=32, lengths="edges", kv=147456)),
-        Cell(why="17 requests of random lengths 1..147,456 (an odd batch; varlen)",
-             spec=dict(batch=17, lengths="random", kv=147456)),
+    #: The shapes, each for both prefetch distances (the served kernel is one of the two per GPU).
+    CELLS: tuple[Cell, ...] = tuple(
+        Cell(why=f"{why}; L2 prefetch {'off' if prefetch == 0 else f'{prefetch} blocks ahead'}",
+             spec=dict(spec, prefetch=prefetch))
+        for prefetch in PREFETCH_DISTANCES
+        for why, spec in (
+            ("one request at the workload's 141,632 tokens (36 chunks; the smallest batch)",
+             dict(batch=1, lengths="uniform", kv=141632)),
+            ("8 requests at 65,536 tokens (a page boundary at every length)",
+             dict(batch=8, lengths="uniform", kv=65536)),
+            ("16 requests at 8,192 tokens (2 chunks: most items of the capacity empty)",
+             dict(batch=16, lengths="uniform", kv=8192)),
+            ("the served shape: 32 requests at 141,632 tokens",
+             dict(batch=32, lengths="uniform", kv=141632)),
+            ("32 requests of served-like lengths 137,500..142,076 (partial last pages, the served maximum)",
+             dict(batch=32, lengths="served", kv=142076)),
+            ("32 requests at edge lengths: 1, 31, 32, 33, 4,095, 4,097 and up to the capacity 147,456",
+             dict(batch=32, lengths="edges", kv=147456)),
+            ("17 requests of random lengths 1..147,456 (an odd batch; varlen)",
+             dict(batch=17, lengths="random", kv=147456)),
+        )
     )
 
     note = """
     Numerics: f16 Q (exact from BF16), f16 K/V (exact from e4m3), f16 P, fp32 accumulation and
     softmax state, a fixed merge order; not bitwise to the split-KV path (e4m3 Q, fp8 P, another
-    reduction order), so served behind the GSM8K gate. Its error against an fp64 reference with
-    the exact BF16 queries was measured at 0.1766 % pooled / 0.2307 % worst request (synthetic,
-    32 x 141,632, q RMS 5.47) and 0.1774 / 0.2203 % (served tables); the same kernel family's
-    die-agnostic and anti-local modes are bitwise the die-local one.
+    reduction order), so served behind the GSM8K gate. Bitwise S6a's two-kernel form (k_attnD +
+    k_merge11<5>) with either prefetch distance (K2 study; S7b lab). Its error against an fp64
+    reference with the exact BF16 queries was measured at 0.1766 % pooled / 0.2307 % worst request
+    (synthetic, 32 x 141,632, q RMS 5.47) and 0.1774 / 0.2203 % (served tables); the same kernel
+    family's die-agnostic and anti-local modes are bitwise the die-local one.
     V rows at or past the length in a request's last page are zeroed before P.V, so e4m3 NaN
     bytes in unwritten page tails cannot reach the output; K rows there are masked to -inf.
     A length of 0 gives a non-finite row (no key); a decode step always has at least one.
@@ -171,6 +196,7 @@ class GlobalDecodeDielocal(OpWrapper):
         nbcap: int,
         sm_scale: float,
         mode: int,
+        prefetch: int,
     ) -> torch.Tensor:
         from ._dielocal.library import DlArgs, library
 
@@ -180,12 +206,13 @@ class GlobalDecodeDielocal(OpWrapper):
             pool=pool.data_ptr(), table=table.data_ptr(), kv_lens=kv_lens.data_ptr(), q=q.data_ptr(),
             out=out.data_ptr(), par=tables.par.data_ptr(), dtab=tables.dtab.data_ptr(),
             tickets=workspace.tickets.data_ptr(), done=workspace.done.data_ptr(), err=workspace.err.data_ptr(),
-            part_o=workspace.part_o.data_ptr(), part_ml=workspace.part_ml.data_ptr(),
+            fm=workspace.fm.data_ptr(), part_o=workspace.part_o.data_ptr(), part_ml=workspace.part_ml.data_ptr(),
             entry_bytes=int(entry_bytes), koff=int(koff), voff=int(voff),
             part_o_numel=workspace.part_o.numel(), part_ml_numel=workspace.part_ml.numel(),
-            done_numel=workspace.done.numel(), tickets_numel=workspace.tickets.numel(),
+            done_numel=workspace.done.numel(), tickets_numel=workspace.tickets.numel(), fm_numel=workspace.fm.numel(),
             gmask_bits=GMASK_BITS, sm_scale=float(sm_scale),
             B=batch, row_stride=_layout(table), nbcap=int(nbcap), chunk=CHUNK, mode=int(mode), steal=1, hint=1,
+            pf=int(prefetch),
         )
         if lib.lib.dep8_dielocal_attn(args, torch.cuda.current_stream().cuda_stream):
             raise RuntimeError(f"dep8 global_decode_dielocal: {lib.error()}")
@@ -206,6 +233,7 @@ class GlobalDecodeDielocal(OpWrapper):
         nbcap: int,
         sm_scale: float,
         mode: int,
+        prefetch: int,
     ) -> torch.Tensor:
         """fp64 softmax attention over the same e4m3 pages with the exact BF16 queries, request by
         request and KV head by KV head; ``[B, 128 * 64]`` float64 (``out`` is not written)."""
@@ -244,13 +272,15 @@ class GlobalDecodeDielocal(OpWrapper):
         nbcap: int,
         sm_scale: float,
         mode: int,
+        prefetch: int,
     ) -> None:
         """Inputs answered wrongly without an error: a length beyond the capacity (clamped, the
         workspace's error word set), a used block outside the pool or past the page-parity table's
         last entry (its label would be read beyond the table), a block table narrower than the
         capacity or not unit-strided, die tables of another pool (wrong page parity index), queries
-        or output not the contiguous ``[B, 128, 64]`` / ``[B, 8192]`` BF16 rows, and more requests or
-        blocks than the workspace holds."""
+        or output not the contiguous ``[B, 128, 64]`` / ``[B, 8192]`` BF16 rows, more requests or
+        blocks than the workspace holds, and merge counters (``Workspace.fm``) too short for the batch.
+        A prefetch distance the library does not instantiate is refused by the library itself."""
         batch = q.shape[0]
         if not (q.dtype == torch.bfloat16 and q.dim() == 3 and tuple(q.shape[1:]) == (HEADS, HEAD_DIM)
                 and q.is_contiguous()):
@@ -281,6 +311,11 @@ class GlobalDecodeDielocal(OpWrapper):
             raise ValueError("global_decode_dielocal: a used block outside the pool or the page-parity table")
         if mode not in (0, 1):
             raise ValueError("global_decode_dielocal: mode 0 (die-local) or 1 (die-agnostic)")
+        if prefetch not in PREFETCH_DISTANCES:
+            raise ValueError(f"global_decode_dielocal: prefetch {prefetch} not in {PREFETCH_DISTANCES}")
+        fm = workspace.fm
+        if not (fm.dtype == torch.int32 and fm.is_contiguous() and fm.numel() >= FM_WAITS + 2 * batch):
+            raise ValueError("global_decode_dielocal: the workspace's merge counters must be int32 [64 + 2 B]")
 
 
 global_decode_dielocal = GlobalDecodeDielocal()

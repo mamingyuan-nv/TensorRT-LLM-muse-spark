@@ -23,7 +23,10 @@ CUDA graph), and engages when, on top of the split-KV path's own conditions:
 
 Then ``decode_append_q8`` appends the step's K/V into the cache (the bytes the split-KV path and the
 C++ op write) and copies the queries into a contiguous BF16 buffer (its query output in BF16, no KV
-scale: an exact copy), and ``global_decode_dielocal`` runs the kernel on the pool in place.
+scale: an exact copy), and ``global_decode_dielocal`` runs the kernel on the pool in place: one kernel
+node per layer (``k2::k_attnK``, the merge in its epilogue; S7b), with the L2 prefetch distance the
+installer chose for this GPU from its board part number (``board.board_choice``: 2 on class-A boards,
+0 on class-B and unknown ones; the bits do not depend on it).
 
 ``Engagement`` counts on the host, per rank, every forward (CUDA-graph replays included, the KV
 estimation's excluded) and which of the in-band pure decode forwards the die-local path took; it logs
@@ -252,11 +255,15 @@ def _pool_flat(manager: Any, pool: int) -> Optional[torch.Tensor]:
 class LayerDecodeDielocal:
     """One global layer's die-local decode path, with the layer's split-KV path as its fallback."""
 
-    def __init__(self, attention: Any, fallback: Any, append_op: Any, decode_op: Any, library: Any) -> None:
+    def __init__(self, attention: Any, fallback: Any, append_op: Any, decode_op: Any, library: Any, *,
+                 prefetch: int) -> None:
         self.fallback = fallback
         self.append_op = append_op
         self.decode_op = decode_op
         self.library = library
+        #: The kernel's L2 prefetch distance on this GPU (0 or 2; ``board.board_choice``), for every call and the
+        #: boot self-test.
+        self.prefetch = int(prefetch)
         self.sm_scale = fallback.sm_scale
         #: Calls served (eager calls only: a graph replay runs no host code). Tests read it.
         self.calls = 0
@@ -321,7 +328,7 @@ class LayerDecodeDielocal:
             local_layers = [loc for loc in range(mapping.shape[0]) if int(mapping[loc][0]) == pool]
             verdict = learn_and_validate(self.library, flat, index_scale * PAGE_BYTES,
                                          [manager.kv_layer_k_page_offset(local) for local in local_layers],
-                                         self.sm_scale, workspace)
+                                         self.sm_scale, workspace, self.prefetch)
         line = describe(verdict.tables, verdict.record)
         if verdict.valid:
             logger.info(f"{TAG} dep8 global_decode_dielocal die tables valid on this rank: {line}")
@@ -418,12 +425,12 @@ class LayerDecodeDielocal:
         )
         self.decode_op(
             flat, table_rows[:batch, 0], md.kv_lens_cuda, q_rows, out, verdict.tables, workspace,
-            k_page * PAGE_BYTES, COLOCATED_VOFF, PAGE_BYTES, nbcap, self.sm_scale, 0,
+            k_page * PAGE_BYTES, COLOCATED_VOFF, PAGE_BYTES, nbcap, self.sm_scale, 0, self.prefetch,
         )
         if not capturing:
             logger.info_once(
                 f"{TAG} dep8 global_decode_dielocal in use: layer {attention.layer_idx}, batch {batch}, pool {pool}, "
-                f"K page {k_page}, V = K + {COLOCATED_VOFF} B, capacity {nbcap} blocks",
+                f"K page {k_page}, V = K + {COLOCATED_VOFF} B, capacity {nbcap} blocks, prefetch {self.prefetch}",
                 key="musespark_open.dep8.global_decode_dielocal.first_use",
             )
         self.calls += 1

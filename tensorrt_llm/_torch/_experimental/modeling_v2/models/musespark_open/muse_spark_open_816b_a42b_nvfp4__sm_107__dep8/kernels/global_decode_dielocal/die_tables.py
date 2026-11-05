@@ -16,8 +16,10 @@ step that would use them. ``learn_and_validate`` runs, in about 0.1 s for a 146 
    manager's own pool, K and V (V = K + 128 KiB), timed from SM 0: the tables must predict near / far
    for both, and K and V must land on one die (the slot order is the co-located one).
 4. **Functional self-test** (decisive): the attention kernel die-local (mode 0) against die-agnostic
-   (mode 1) over the real pool with a synthetic 32 x 4,426-block table; mode 0 must take at most
-   ``MAX_SELFTEST_RATIO`` of mode 1. An inverted table makes mode 0 about 2x mode 1 and fails here.
+   (mode 1) over the real pool with a synthetic 32 x 4,426-block table, both with the L2 prefetch the
+   GPU serves with; mode 0 must take at most ``MAX_SELFTEST_RATIO`` of mode 1. An inverted table makes
+   mode 0 about 2x mode 1 and fails here. (The ratios below were measured on S6a's two-kernel form,
+   whose attention kernel is the same producer / consumer without the prefetch and the epilogue.)
 
 A failure of any step declines the pool on this rank: the global layers keep ``global_decode_splitkv``
 there, and one warning line says why. The thresholds and the measured values they were set from:
@@ -162,10 +164,12 @@ def validate(
     k_page_offsets: List[int],
     sm_scale: float,
     workspace: Workspace,
+    prefetch: int,
 ) -> Verdict:
     """Steps 3-4 of the module docstring for ``tables`` over ``pool``: the independent probe of the
-    pool's own granules and the functional self-test. Adds its numbers to ``record``. Synchronizes
-    the current stream; never inside a CUDA-graph capture."""
+    pool's own granules and the functional self-test (with the kernel's L2 prefetch distance
+    ``prefetch``). Adds its numbers to ``record``. Synchronizes the current stream; never inside a
+    CUDA-graph capture."""
     t0 = time.time()
     record = dict(record)
     base, nbytes = tables.base, tables.nbytes
@@ -220,7 +224,7 @@ def validate(
 
     def call(mode: int) -> None:
         global_decode_dielocal(pool[:nbytes], table, lens, q, out, tables, workspace, koff, COLOCATED_VOFF,
-                               PAGE_BYTES, SELFTEST_BLOCKS, sm_scale, mode)
+                               PAGE_BYTES, SELFTEST_BLOCKS, sm_scale, mode, prefetch)
 
     times: Dict[int, list] = {0: [], 1: []}
     try:
@@ -254,6 +258,7 @@ def learn_and_validate(
     k_page_offsets: List[int],
     sm_scale: float,
     workspace: Workspace,
+    prefetch: int,
 ) -> Verdict:
     """``learn`` then, if the learner's checks hold, ``validate``: the whole boot check."""
     if ((pool.numel() >> 21) << 21) < MIN_POOL_BYTES:
@@ -262,4 +267,5 @@ def learn_and_validate(
     learned = learn(lib, pool)
     if not learned.valid:
         return learned
-    return validate(lib, pool, learned.tables, learned.record, slot_bytes, k_page_offsets, sm_scale, workspace)
+    return validate(lib, pool, learned.tables, learned.record, slot_bytes, k_page_offsets, sm_scale, workspace,
+                    prefetch)
