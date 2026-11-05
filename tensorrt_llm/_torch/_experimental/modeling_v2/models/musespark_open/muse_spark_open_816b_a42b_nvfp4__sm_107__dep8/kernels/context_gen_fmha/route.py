@@ -45,17 +45,15 @@ import torch
 from tensorrt_llm.logger import logger
 
 from ...dispatch import TAG
+from ...ops.attention.context_gen_fmha import GROUP, HEAD_DIM, PAGE
 
 #: Minimum predicted relative gain of the generation kernel (a constant of this target; no
 #: environment variable sets it).
 MIN_GAIN = 0.015
 #: Shortest chunk the generation route takes (one generation-kernel tile: 16 query tokens).
 MIN_Q = 16
-#: The KV page width, head width and query heads per KV head the generation cubins are
-#: certified at for this route (``ops/attention/context_gen_fmha``).
-PAGE = 32
-HEAD_DIM = 64
-GROUP = 8
+# PAGE, HEAD_DIM, GROUP: the KV page width, head width and query heads per KV head the
+# generation cubins are certified at for this route, imported from the op (a light module).
 
 
 def prefers_generation_kernel(q_len: int, kv_len: int, min_gain: float = MIN_GAIN) -> bool:

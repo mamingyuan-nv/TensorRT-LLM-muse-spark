@@ -40,6 +40,7 @@ from torch import nn
 from tensorrt_llm.logger import logger
 
 from ...dispatch import TAG
+from ...head import VOCAB_MULTIPLE
 
 #: Slot rows per rank per round: the decode batch per rank (``max_batch_size`` 32).
 ROWS_PER_ROUND = 32
@@ -49,8 +50,8 @@ GATHER_CHUNKS = 16
 PUSH_CHUNKS = 24
 #: A peer silent this long traps the waiting kernel (seconds; clock64 at ~2 GHz).
 TIMEOUT_S = 300.0
-#: The vocabulary must split into shards of whole 8-element vectors over 8 ranks.
-VOCAB_MULTIPLE = 64
+# VOCAB_MULTIPLE (imported from ``head``, the composition precondition's module): the vocabulary must
+# split into shards of whole 8-element vectors over 8 ranks.
 
 
 def _align(n: int, a: int) -> int:
