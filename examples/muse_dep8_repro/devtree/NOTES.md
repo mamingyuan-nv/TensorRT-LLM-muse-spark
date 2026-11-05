@@ -1,4 +1,4 @@
-# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix)
+# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`, last section)
 
 Git repository (local, no remote) mirroring the package paths of TensorRT-LLM image fc6d7acc84:
 
@@ -1905,3 +1905,280 @@ config that no served log has shown yet; the first served `v2s3` boot log confir
 5. **Seed (recommended):** the arm's `final-autotuner.json` starts as a copy of `dep8_v2s3_seed.json` (sha256 `790d6d68...`).
    The autotuner rewrites the file during the run, so this needs a submit-time hash, which `tools/submit_arm.sh` does not
    record today (S1 gates review, open item 1).
+
+## Stage S23 (merge): S2a + S3 on branch `s23`, tag `v2s23-cand`
+
+Worktree `V/tree_s23`, branch `s23`. Written 2026-11-04 by the S23 merge pass. Every statement below is read from the
+source, the logs or the files named; "[derived]" marks what is worked out from source and no run has shown yet.
+
+### What was merged
+
+- `git -C V/tree worktree add V/tree_s23 -b s23 v2s2a` (tag `v2s2a` = `1161776`), then `git merge --ff-only 6daff74`:
+  the NOTES-only commit on `s2a` after the tag that records the S2a fix GPU task's VERDICT PASS. `git diff v2s2a 6daff74`
+  is NOTES.md only (+11 lines), so the package and test bytes are `v2s2a`'s (deviation 40).
+- `git merge v2s3` (tag `v2s3` = `e039b08`; merge base `v2s1` = `fe562f6`): merge commit `c4ddf67`.
+- Seven files conflicted. In each, both sides had only added text at the same anchor:
+
+| file | resolution |
+|---|---|
+| `D8/modeling.py` | `DEP8_PATHS` = the union, 15 paths; module docstring: S2a's bullets, then S3's (S3's `;` line ends made `.`) |
+| `D8/dispatch.py` | `FAST_PATHS`: S2a's eight entries, then S3's three. `CUTE_DSL.needed_by` = (attention_norm_gate, global_decode_splitkv, router_bf16x3, preexpert_quant, dense_gemm_table). S2a's preconditions (NVFP4_LEAF_ON_EVERY_NVFP4_LAYER, NO_MOE_LOAD_BALANCER, FUSED_PRE_EXPERT_QUANT) are defined and listed in `PRECONDITIONS` first, then S3's (JIT_TOOLCHAIN, MNNVL_FABRIC, VOCAB_PARALLEL_CONFIG). |
+| `D8/layers.py` | S2a's six construct installers, then `install_dense_gemm_table`. `CONSTRUCT_INSTALLERS` = S1's three, the six MoE installers, dense_gemm_table. `HEAD_INSTALLERS` (fused_softcap) and `adopt_head` as in S3. |
+| `D8/weights.py` | S2a's file (`load` with the plan, the placed text loader, both load installers) plus S3's `install_vocab_parallel_head`. `LOAD_INSTALLERS` = static_expert_placement, expert_tactics, vocab_parallel_head. The docstring names all three. |
+| `test_modeling_v2_dep8_dispatch.py` | the pinned composition = the 15 paths. Both stand-in extensions merged on their own: S2a's TRTLLM-Gen leaf and no balancer, S3's pretrained config and head monkeypatches. |
+| `INTENDED_PATHS` | both catalog lines: `catalog/moe/fp4_block_scale_moe_runner.py` (S2a) and `catalog/gemm/cublas_mm.py` (S3) |
+| `NOTES.md` | base + S2a's sections as at `6daff74` + S3's sections as at `e039b08`, each verbatim; the title names both. This section is the only new text. |
+
+- Merged without conflict: `test_modeling_v2_dep8_context_admission.py`, which carries both stand-in extensions. The two
+  catalog files are disjoint, and every new file of both stages came in as is.
+- Each merged file was checked against both parents. `diff s2a merged` shows only S3's additions, and `diff s3 merged`
+  shows only S2a's, apart from the resolved lines above.
+
+### The composition at S23
+
+`DEP8_PATHS` has 15 paths. In `FAST_PATHS` order, which is the order of the composition line:
+
+1. adp_context_admission
+2. preattn_prep
+3. attention_norm_gate
+4. global_decode_splitkv
+5. flat_moe
+6. router_bf16x3
+7. fast_route
+8. preexpert_quant
+9. router_pool_overlap
+10. expert_tactics
+11. finalize_in_workspace
+12. static_expert_placement
+13. dense_gemm_table
+14. fused_softcap
+15. vocab_parallel_head
+
+"Union in the DESIGN order" is read as the order of the DESIGN 7 stages (S1, S2a, S3), with each stage keeping its own
+`FAST_PATHS` order. The lever numbers of DESIGN 3.1 are not used to reorder (deviation 41). With this order each
+stage's printed list is a subsequence of the merged line.
+
+Install order by hook:
+
+- construct (`layers.CONSTRUCT_INSTALLERS`, then `HEAD_INSTALLERS`): preattn_prep, attention_norm_gate,
+  global_decode_splitkv, flat_moe, router_bf16x3, fast_route, preexpert_quant, router_pool_overlap,
+  finalize_in_workspace, dense_gemm_table; then fused_softcap.
+- load (`weights.LOAD_INSTALLERS`): static_expert_placement, expert_tactics, vocab_parallel_head. The placement's
+  relabelling itself happens inside `weights.load`, and its installer only checks it.
+- executor: adp_context_admission.
+
+The smoke (`V/jobs/smoke_s23.py`) pins the describe text: "15 fast paths: adp_context_admission, ...,
+vocab_parallel_head". The served line [derived]:
+`[musespark_open] sm107 dep8 on two nodes of 4 in one NVLink domain, speculation none: 15 fast paths: adp_context_admission, preattn_prep, attention_norm_gate, global_decode_splitkv, flat_moe, router_bf16x3, fast_route, preexpert_quant, router_pool_overlap, expert_tactics, finalize_in_workspace, static_expert_placement, dense_gemm_table, fused_softcap, vocab_parallel_head`
+
+### Where the two stages meet
+
+1. **The flat chain's pool and unpool now run on the dense GEMM table.**
+   - `moe.Dep8MoE._d8_pool` and the unpool step call the built-in `_replicated_projection(self.pooler / self.unpooler,
+     x, workspace)`.
+   - Under attention DP the gather workspace is None (S3 low-M census), so that call is `module(x)` (P
+     `modeling_musespark_open.py:2104-2131`). `dense_gemm_table` has re-classed both modules as `Dep8DenseLinear`.
+   - So at 1..32 rows the S2a chain's pool and unpool run the table's named kernel:
+     - pool: direct at 1-2 rows, split-K at 3-32;
+     - unpool: direct at 1-2, split-K at 3-16, cuBLAS at 17-32.
+   - In `v2s2a` those calls went to the built-in low-M dispatcher with the seed's pick. Both are r5's rank-0 picks:
+     the table was checked against the r5 dispatcher (S3 review R1, 1280 cases).
+   - Above 32 rows nothing changes: the dispatcher's `_MAX_M` is 32 (P `low_m_gemm.py:40`).
+   - Tested by `parity_s23.py`: the EP4 dry run below, and the queued pair task at EP8.
+   - `Dep8DenseLinear._d8_fits` declines any call made while grad mode is on. The first dry run showed this: every
+     pool and unpool call was declined. Served forwards run without autograd [derived]. The provenance check that the
+     "did not fit the table" line is absent guards this.
+2. **PDL edges** pool GEMM -> `PreexpertQuantKernel` and combine -> unpool GEMM:
+   - same kernel families as `v2s2a` (the built-in low-M runners);
+   - now launched by `low_m_named` with the PDL flag;
+   - not SASS-audited at the merge. Added to the S6 cuFlow open list.
+3. **Install order is independent** [derived].
+   - flat_moe re-classes the MoE module. dense_gemm_table re-classes the attention qkv / o_proj and the MoE's pooler /
+     unpooler `Linear`s. These are disjoint objects.
+   - `Dep8DenseLinear.refusal` accepts `Linear` or `Dep8DenseLinear`, and `kernels/flat_moe.refusal` does not look at
+     the pooler's class.
+4. **Loader.**
+   - With static_expert_placement the text decoder is loaded by D8's `load_text_placed`. It loads the head as the
+     built-in does (`wm._load_linear(model.lm_head, ...)`).
+   - The load hook vocab_parallel_head then shards and frees it.
+   - The two load installers before it only check (placement) or set tactics on the flat MoE layers.
+5. **Census.**
+   - S2a adds no BF16 `Linear` to the text model: the router is FP32, and the chain uses the built-in modules.
+   - So the dense_gemm_table install line's census should still read `1 x (202048, 8192) (embed_tokens)` [derived].
+6. **Decline path.**
+   - A step flat_moe declines (more than one MoE chunk) runs the built-in MoE forward.
+   - Its pool and unpool are still `Dep8DenseLinear`: the table at 1..32 rows, the built-in `Linear` above.
+7. **Memory.** As in `v2s3`, the full head (3157 MiB) is freed before KV-cache estimation. Not measured at S23.
+
+### Env (DESIGN 5.3): the union of both stages' changes
+
+| variable | v2s1 | v2s2a | v2s3 | v2s23 |
+|---|---|---|---|---|
+| `TRTLLM_ENABLE_PDL` | `1` | `1` | `1` | `1` |
+| `MUSESPARK_OPEN_SM107_FUSED_KERNELS` | `1` | `1` | `1` | `1` |
+| `MUSESPARK_OPEN_LARGE_FINALIZE_SPARSE` | `1` | `1` | `1` | `1` |
+| `TLLM_MOE_A2A_COMBINE_BLOCK_SIZE` | `512` | `512` | `512` | `512` |
+| `MUSESPARK_OPEN_BF16X3_ROUTER` | `1` | removed (router_bf16x3) | `1` | **removed** (S2a's change) |
+| `TRTLLM_LOW_M_GEMM_BACKEND` | `auto` | `auto` | `auto` (S3 dev. 38) | `auto` (kept, deviation 42) |
+| `MUSESPARK_OPEN_LARGE_NORM_GATE` | unset | unset | unset | unset |
+| `MUSESPARK_OPEN_FUSED_PREATTN` | unset | unset | unset | unset |
+
+- The v2 common set is unchanged: `PYTHONDONTWRITEBYTECODE=1`, the per-arm `TLLM_AUTOTUNER_CACHE_PATH` (a copy of the
+  stage seed), and `TRTLLM_MODELING_V2_VALIDATE=1` on the acc arm.
+- No `MUSESPARK_DEP_*`. For the provenance stage: env = S1_ENV minus `MUSESPARK_OPEN_BF16X3_ROUTER`, which is exactly
+  `v2s2a`'s env.
+- No `dep8v2s23_*` arms are rendered yet. This pass did not edit `gen_dep8.py`.
+
+### Seed
+
+- `R/cache/_tuned/dep8_v2s23_seed.json`, made read-only. Built with the S3 seed command:
+  `tools/make_tuned_cache.py --unify-all --ops trtllm::low_m_bf16_gemm,trtllm::fp4_block_scale_moe_runner cache/_tuned/dep8_r5_autotuner.json`.
+  The source's sha256 is `2a2478e7...`.
+- Its sha256 is `790d6d687754cb2037b92e51f4c560d1ddfbb726a6a9d3c8e801712b459eaf8f`, byte-identical to `dep8_v2s3_seed.json`.
+- 67 entries per rank, all 8 rank sections identical (rank 0's r5 picks):
+  - 14 `trtllm::fp4_block_scale_moe_runner` (bucket 32 = [32, 236]);
+  - 53 `trtllm::low_m_bf16_gemm`: 50, plus the 3 `_RowKGemmRunner` qkv cells at M 8 / 16 / 32, (8192, 18432).
+- Every entry of `dep8_v2s2a_seed.json` (= `dep8_v2s1_seed.json`, sha256 `d991c306...`, 64 per rank) is present
+  unchanged: 0 missing, 0 changed per rank. The extra entries are exactly the 3 rowk cells per rank.
+  - S2a's MoE entries stay for the decline path and the BROADCAST fallback.
+  - S3's rowk cells stay for the v1 side (S3 dev. 35).
+- `submit_arm.sh` takes `cache/_tuned/dep8_v2s23_seed.json` for the variants `v2s23` / `v1s23` (line 40).
+- Files: `V/out/s23/static/seed_sha256.txt`, `seed_check.txt`.
+
+### tree_check
+
+- `R/tools/tree_check.sh c4ddf67`: rc 0, "61 package files differ from the image's, all committed and intended; 2 of 2
+  declared engine files changed" (`V/out/s23/static/tree_check_c4ddf67.txt`).
+- The file list equals the union of `v2s2a`'s 42 and `v2s3`'s 48: 29 S1 files are shared, and `tree_check v2s2a` /
+  `tree_check v2s3` were re-run for the comparison.
+- `V/out/s23/snap_c4ddf67` is the read-only test snapshot: the `tree_check` export of the package and engine files plus
+  `git archive c4ddf67 tests`, 477 files, no bytecode.
+
+### Checks run by this pass
+
+None of these is a gate; the two queued tasks are.
+
+- **Probe** (pool README "quick probes"): `srun --overlap` on the idle lab holder 964298 (hecate0195), 18:36:40-18:38:12,
+  on snapshot `c4ddf67`.
+  - The whole D8 test directory: 447 passed, 9 skipped (the 8-rank head cases), 0 failed.
+  - `jobs/smoke_s23.py`: 24/24 SMOKE PASS, including the 15-path composition.
+  - Output: `V/out/s23/probe_964298`.
+- **`parity_s23.py` dry runs at EP4** on idle lab holders. Each uses layer 30 and the S2a plan without expert_tactics,
+  because the expert_tactics table has no 64-expert window (as in S2a's 960489).
+  - Run 1 (964294, hecate0191) ran with grad mode on:
+    - the table declined every 1..32-row pool and unpool call (outputs still bitwise V, through the dispatcher);
+    - the 1-ulp control changed nothing (the NVFP4 path absorbs it).
+    - The script was fixed: it now runs under `torch.no_grad()` as served, and the control flips one row's sign.
+  - Run 2 (964298, 18:45:49-18:46:27), 44 cases:
+    - T == V and D == V bitwise, deterministic and finite;
+    - the table took every 1..32-row pool and unpool call with its (family, tactic);
+    - graphs at 1 / 16 / 32 replayed equal to eager;
+    - the control changed 8186 elements on rank 3 and none elsewhere.
+  - Output: `V/out/s23/dry_ep4_964294_run1_gradmode_on`, `V/out/s23/dry_ep4_964298`.
+
+### Queued tasks
+
+Pool tasks, recorded in `V/out/s23/TASKS.tsv`. Each writes `VERDICT` + `summary.txt`.
+
+**`5_20261104-184802_s23_lab`** (pool `lab`, need_min 45, `V/out/s23/tools/s23_lab.sh`, output `V/out/s23/lab/<holder>_<task>`).
+
+On snapshot `c4ddf67` it runs:
+
+- run_suites' tree arm (`_torch/modeling_v2` + `_torch/executor`) in three shards on GPUs 0-2;
+- on GPU 3, the four `rv_gemm.py` parts (frozen copy of review_S3's) and `smoke_s23.py`.
+
+The tree report is compared with the 960498 pristine report (2717 tests, 20 failed) by `junit_compare.py`. New failures
+are re-run in both arms on GPU 0/1, twice each.
+
+PASS (`tools/verdict_lab.py`) requires:
+
+- L1: each shard ran to its end.
+- L2: no NEW tree failure. A tree failure that is not one of the baseline's must pass every tree re-run, or also fail in
+  a pristine re-run.
+- L3: the contract files (claims, no-stale, target contract, routing, musespark routing) and the executor tests have 0
+  failed.
+- L4: smoke 0 FAIL.
+- L5: review_S3 CRITERIA R1-R6 on `rv_gemm`.
+
+`verdict_lab.py` was run once on old real outputs: the 960498 junit and re-runs, and the 961187 / 961211 rv logs. It
+classified the known qsa flake as SHARED and passed.
+
+**`5_20261104-184803_s23_pair`** (pool `pair`, need_min 45, `V/out/s23/tools/s23_pair.sh`, output
+`V/out/s23/pair/<holder>_<task>`).
+
+On 8 ranks it runs:
+
+1. the in-tree 8-rank head test under pytest;
+2. `rv_head8.py` (frozen copy of review_S3's);
+3. `parity_review.py` (frozen copy of review_S2a's, unchanged: the S2a EP8 MoE parity, layers 1:13:30:60);
+4. `parity_s23.py` at EP8 with the full 7-path plan: the flat chain with pool / unpool on the table, against V and D,
+   under `TRTLLM_LOW_M_GEMM_BACKEND=auto` and the merged seed.
+
+PASS (`tools/verdict_pair.py`) requires:
+
+- P1: 8/8 ranks pytest exit 0.
+- P2: rv_head8 VERDICT PASS.
+- P3: parity_review all_pass.
+- P4: parity_s23 all_pass, with no "did not fit the table" line.
+
+Pair holders were still pending when it was queued, and an S2b pair task was ahead of it.
+
+### What a `v2s23` provenance stage must check
+
+`tools/provenance_check.py` has no `v2s2a`, `v2s3` or `v2s23` stage and was not edited here. The spec:
+
+- The composition line above, the same on all 8 ranks [derived].
+- The install lines of both stages, each once per rank:
+  - S2a: "At `v2s2a`", including the changed expert_tactics text;
+  - S3: "What a `v2s3` provenance stage must check" b). dense_gemm_table's census group must equal
+    `1 x (202048, 8192) (embed_tokens)`. The head line checks are unchanged.
+- Absent on every rank:
+  - S3's absent lines (dense_gemm_table "did not fit the table", rowk_gemm "first seen inside CUDA-graph capture",
+    "vocab_parallel_head cannot serve", "no epilogue table");
+  - "expert_tactics cannot serve" and "flat_moe cannot serve".
+  - "dep8 flat_moe declines a step to the built-in MoE forward" is recorded, not expected.
+- Env: the table above, which is `v2s2a`'s env.
+- Seed: sha256 `790d6d68...` at submit time (recommended; `submit_arm.sh` does not record one).
+- nsys evidence: the union of both stages' lists.
+  - S2a: `_router_bf16x3_kernel`, `_router_bf16x3_reduce_kernel`, `_fast_route_kernel`, `PreexpertQuantKernel`,
+    `_finalize_bf16_*`.
+  - S3: `Dep8RowKDenseGemmKernel` 62 per step, `lmvp_gather_kernel` / `lmvp_push_kernel` once per step, no
+    `lmvp_pull_kernel`.
+  - The pool / unpool GEMMs are the table's kernels, the same families as `v2s2a`'s picks: record their counts, they
+    are not evidence.
+
+### Deviations (S23)
+
+S2a's deviations 27-37 and S3's 27-39 were numbered on their own branches, so the same numbers appear twice in this file.
+Cite them as "S2a dev. n" and "S3 dev. n". S23 continues at 40.
+
+40. Branch `s23` starts at `6daff74` (`v2s2a` + its NOTES-only PASS record), not at `v2s2a` itself. The package and
+    test bytes are the same.
+41. "Union in the DESIGN order" is read as stage order (DESIGN 7), each stage's `FAST_PATHS` order kept; the DESIGN 3.1
+    lever-number order is not used.
+42. `TRTLLM_LOW_M_GEMM_BACKEND=auto` is kept, although S3 dev. 38 proposed dropping it at this merge.
+    - The task's rule is the union of the two stages' env changes, and neither stage removed it.
+    - Dropping it needs a `gen_dep8.py` re-render, which this pass does not do.
+    - In `v2s23` it is inert [derived]: the census is `embed_tokens` only, the table covers 1..32 rows of the four sites,
+      and the dispatcher stops at 32 rows.
+    - It remains the natural single env removal for the step that renders the `dep8v2s23_*` arms.
+43. The S23 lab task splits run_suites' tree arm into three shards, for wall time. It compares with the 960498 pristine
+    report instead of a same-node pristine arm. New failures are re-run in both arms, as run_suites does.
+
+### Not verified / open (S23)
+
+- Nothing served:
+  - boot with 15 paths;
+  - decode / prefill A/B against a `dep8v1s23` reference (no such arm exists; its v1 side = v1s2a's flags + v1s3's
+    flags and mounts), prefill under decision (a);
+  - GSM8K pair and the isolated-cache-chain canary (decision e; no `*_s23_canary_iso` arms);
+  - both pair classes, A-TS6/A-TS6 and B/B (decision d).
+- No `dep8v{1,2}s23_*` configs; `gen_dep8.py` was not edited.
+- `provenance_check.py`: no stage for v2s2a / v2s3 / v2s23.
+- S3 dev. 39: the DESIGN 6.1 8,000-row head cell is not in `lm_head_gather.CELLS`; the S3 notes suggested adding it at
+  this merge. This pass changed no package or test code beyond the conflict resolution.
+- S6 cuFlow: the PDL edges pool -> `PreexpertQuantKernel` and combine -> unpool now on the table's launches, in addition
+  to S2a's and S3's open SASS items.
+- The router_pool_overlap side-stream count `<N>` is still unobserved (estimate 1).
+- The two queued tasks' VERDICTs: pending at tagging. Their results go into a NOTES-only commit after the tag, and the
+  tag is not moved.
