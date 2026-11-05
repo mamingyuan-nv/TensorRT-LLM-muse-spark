@@ -43,10 +43,10 @@ ABI = 1
 LIBRARY_NAME = "musespark_open_dep8_fuse_fmha"
 #: The measured kernel's compiled resources per MMA K. K = 32: 161 registers (the 384-thread, one-CTA-per-SM
 #: bound leaves 170; 159 before the key-tile order KORD 2), no local memory. K = 64 (REGBAL): 168 registers at
-#: launch (setmaxnreg needs 168 x 384 = 56 x 128 + 2 x 224 x 128) and the local bytes of warpgroup 2's spill
-#: at 56 registers (the S6d REGBAL lab task's reading of this build, V/jobs/s6drb).
+#: launch (setmaxnreg needs 168 x 384 = 56 x 128 + 2 x 224 x 128) and 24 B of local memory (spill at the 56 / 224
+#: register limits; the S6d REGBAL task rbdev's reading of this build, V/jobs/s6drb; the research build, REV 1, had 40).
 KERNEL_REGISTERS: Dict[int, int] = {32: 161, 64: 168}
-KERNEL_LOCAL_BYTES: Dict[int, int] = {32: 0, 64: 40}
+KERNEL_LOCAL_BYTES: Dict[int, int] = {32: 0, 64: 24}
 #: Dynamic shared memory of the served configuration: 4 Q tiles of 8 KiB, 6 K/V stages of 16 KiB, 1 KiB align.
 KERNEL_DYNAMIC_SMEM = 132096
 MMA_KS = (32, 64)
