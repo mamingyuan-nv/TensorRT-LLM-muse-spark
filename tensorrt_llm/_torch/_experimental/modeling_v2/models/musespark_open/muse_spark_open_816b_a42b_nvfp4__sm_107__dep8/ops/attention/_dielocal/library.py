@@ -3,7 +3,8 @@
 """The die-local decode attention's CUDA library: JIT build, C ABI binding.
 
 ``dep8_dielocal.cu`` (the translation unit) + ``dielocal.cuh`` (the kernels) beside this file are
-built with ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's extension
+built by ``ops/_jit`` (the target's shared JIT machinery) with
+``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's extension
 build root (``TORCH_EXTENSIONS_DIR``) with the flags the kernels were measured with
 (``NVCC_FLAGS``: the kernel's register allocation, and so its speed, depends on them). The library
 name carries a digest of the sources and the flags, so a changed source never loads a stale build.
@@ -15,13 +16,11 @@ static shared memory) are read back once and must be the built kernel's (``check
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import pathlib
-import threading
 from types import SimpleNamespace
 from typing import Optional, Tuple
 
-import torch
+from ... import _jit
 
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
 #: The translation unit first, then every file it includes.
@@ -46,10 +45,6 @@ LEARN_STATS: Tuple[str, ...] = (
     "t_validate_s", "t_total_learn_s",
 )
 
-_LOCK = threading.Lock()
-_LOADED: Optional[SimpleNamespace] = None
-
-
 class DlArgs(ctypes.Structure):
     """``DlArgs`` of ``dep8_dielocal.cu``, field by field."""
 
@@ -67,48 +62,34 @@ class DlArgs(ctypes.Structure):
     ]
 
 
-def arch_target() -> str:
-    capability = torch.cuda.get_device_capability()
-    if capability == (10, 7):
-        return "107a"
-    raise RuntimeError(
-        f"the dep8 die-local attention is built for sm_107a, not sm_{capability[0]}{capability[1]}"
-    )
-
-
 #: The define of the test build (``build(test=True)``): adds the delayed-producer entry
 #: ``dep8_dielocal_attn_delayed`` (the DBG kernel and the no-wait merge); never served.
 TEST_DEFINE = "-DDEP8_DIELOCAL_TEST_KERNELS"
 
 
+def spec(test: bool = False) -> _jit.Spec:
+    """The build spec (``ops/_jit``): the served library, or the test library (another name, the
+    test define after the arch flag; the served one never carries the test entry)."""
+    return _jit.Spec(
+        library_name=f"{LIBRARY_NAME}{'_test' if test else ''}",
+        source_dir=SOURCE_DIR,
+        sources=SOURCES,
+        nvcc_flags=NVCC_FLAGS,
+        host_flags=CFLAGS,
+        defines=(TEST_DEFINE,) if test else (),
+        what="the dep8 die-local attention",
+    )
+
+
 def source_digest(test: bool = False) -> str:
-    """12 hex digits of SHA-256 over the sources and the flags."""
-    digest = hashlib.sha256()
-    for name in SOURCES:
-        digest.update(name.encode() + b"\0")
-        digest.update((SOURCE_DIR / name).read_bytes())
-    digest.update("\0".join(NVCC_FLAGS + CFLAGS + ((TEST_DEFINE,) if test else ())).encode())
-    return digest.hexdigest()[:12]
+    """12 hex digits of SHA-256 over the sources and the flags (``_jit.source_digest``)."""
+    return _jit.source_digest(spec(test))
 
 
 def build(verbose: bool = False, test: bool = False) -> str:
     """Compile the library (if needed) under torch's extension build root; its path. ``test`` builds
     the test library (a different name: the served one never carries the test entry)."""
-    from torch.utils.cpp_extension import load
-
-    target = arch_target()
-    name = f"{LIBRARY_NAME}{'_test' if test else ''}_sm{target}_{source_digest(test)}"
-    path = load(
-        name=name,
-        sources=[str(SOURCE_DIR / SOURCES[0])],
-        extra_cuda_cflags=list(NVCC_FLAGS) + [f"-gencode=arch=compute_{target},code=sm_{target}"]
-        + ([TEST_DEFINE] if test else []),
-        extra_cflags=list(CFLAGS),
-        extra_include_paths=[str(SOURCE_DIR)],
-        is_python_module=False,
-        verbose=verbose,
-    )
-    return str(path) if path else name
+    return _jit.build(spec(test), verbose)
 
 
 def _bind(path: str) -> SimpleNamespace:
@@ -158,27 +139,12 @@ def _bind(path: str) -> SimpleNamespace:
 
 def library() -> SimpleNamespace:
     """Build, load and bind the library once per process."""
-    global _LOADED
-    with _LOCK:
-        if _LOADED is None:
-            loaded = _bind(build())
-            loaded.digest = source_digest()
-            _LOADED = loaded
-        return _LOADED
-
-
-_TEST: Optional[SimpleNamespace] = None
+    return _jit.load(spec(), _bind)
 
 
 def test_library() -> SimpleNamespace:
     """The test build (``build(test=True)``), once per process; for tests only."""
-    global _TEST
-    with _LOCK:
-        if _TEST is None:
-            loaded = _bind(build(test=True))
-            loaded.digest = source_digest(test=True)
-            _TEST = loaded
-        return _TEST
+    return _jit.load(spec(test=True), _bind)
 
 
 def check_kernel(lib: SimpleNamespace) -> Optional[str]:

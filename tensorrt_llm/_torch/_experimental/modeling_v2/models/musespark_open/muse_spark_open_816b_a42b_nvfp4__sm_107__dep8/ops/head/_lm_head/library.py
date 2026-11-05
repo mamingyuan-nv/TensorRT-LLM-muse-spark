@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The vocab-parallel head's CUDA library (``lm_head_vp.cu``): JIT build, C ABI binding, agreed load.
 
-Built with ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's
+Built by ``ops/_jit`` (the target's shared JIT machinery) with
+``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's
 extension build root (``TORCH_EXTENSIONS_DIR``); the library name carries a digest of the
 source and the flags, so a changed source never loads a stale build. The C ABI is bound
 with ``ctypes`` and checked against the library's own report (ABI version, argument struct
@@ -13,61 +14,39 @@ so a rank whose build fails does not leave its peers waiting in the head's first
 from __future__ import annotations
 
 import ctypes
-import functools
-import hashlib
 import pathlib
-import threading
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any
 
-import torch
+from ... import _jit
 
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
 SOURCES = ("lm_head_vp.cu",)
 LIBRARY_NAME = "musespark_open_dep8_lm_head_vp"
 #: nvcc flags (the measured build's, without the static runtime: torch's loader links
-#: the shared one). The arch flag is added per device (``arch_target``).
+#: the shared one). The arch flag is added per device (``_jit.arch_target``).
 NVCC_FLAGS = ("-O3", "-std=c++17", "-lineinfo")
 ABI = 2
-
-_LOCK = threading.Lock()
-_LOADED: Optional[SimpleNamespace] = None
-
-
-def arch_target() -> str:
-    capability = torch.cuda.get_device_capability()
-    if capability == (10, 7):
-        return "107a"
-    raise RuntimeError(
-        f"the dep8 vocab-parallel head is built for sm_107a, not sm_{capability[0]}{capability[1]}"
-    )
+#: The build spec (``ops/_jit``): one translation unit, compiled as before without an include path.
+SPEC = _jit.Spec(
+    library_name=LIBRARY_NAME,
+    source_dir=SOURCE_DIR,
+    sources=SOURCES,
+    nvcc_flags=NVCC_FLAGS,
+    include_source_dir=False,
+    compile_all_sources=True,
+    what="the dep8 vocab-parallel head",
+)
 
 
-@functools.lru_cache(maxsize=None)
 def source_digest() -> str:
-    """12 hex digits of SHA-256 over the sources and ``NVCC_FLAGS``."""
-    digest = hashlib.sha256()
-    for name in SOURCES:
-        digest.update(name.encode() + b"\0")
-        digest.update((SOURCE_DIR / name).read_bytes())
-    digest.update("\0".join(NVCC_FLAGS).encode())
-    return digest.hexdigest()[:12]
+    """12 hex digits of SHA-256 over the sources and ``NVCC_FLAGS`` (``_jit.source_digest``)."""
+    return _jit.source_digest(SPEC)
 
 
 def build(verbose: bool = False) -> str:
     """Compile (if needed) under torch's extension build root; the library's path."""
-    from torch.utils.cpp_extension import load
-
-    target = arch_target()
-    name = f"{LIBRARY_NAME}_sm{target}_{source_digest()}"
-    path = load(
-        name=name,
-        sources=[str(SOURCE_DIR / s) for s in SOURCES],
-        extra_cuda_cflags=list(NVCC_FLAGS) + [f"-gencode=arch=compute_{target},code=sm_{target}"],
-        is_python_module=False,
-        verbose=verbose,
-    )
-    return str(path) if path else name
+    return _jit.build(SPEC, verbose)
 
 
 def _bind(path: str) -> SimpleNamespace:
@@ -116,30 +95,9 @@ def _bind(path: str) -> SimpleNamespace:
 
 def library() -> SimpleNamespace:
     """Build, load and bind the library once per process."""
-    global _LOADED
-    with _LOCK:
-        if _LOADED is None:
-            _LOADED = _bind(build())
-        return _LOADED
+    return _jit.load(SPEC, _bind)
 
 
 def load_agreed(mapping: Any) -> SimpleNamespace:
     """``library`` on every rank of ``mapping``'s TP group, then an agreement (collective)."""
-    from tensorrt_llm._torch.distributed.ops import (
-        _get_mnnvl_workspace_comm,
-        _mnnvl_workspace_all_succeeded,
-    )
-
-    comm = _get_mnnvl_workspace_comm(mapping)
-    error: Optional[BaseException] = None
-    lib = None
-    try:
-        lib = library()
-    except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
-        error = exc
-    if not _mnnvl_workspace_all_succeeded(comm, error is None):
-        raise RuntimeError(
-            "[musespark_open] dep8 vocab_parallel_head: the head library failed to load on at least "
-            f"one rank{f' (this rank: {error!r})' if error is not None else ''}"
-        ) from error
-    return lib
+    return _jit.load_agreed(mapping, lambda: library(), "dep8 vocab_parallel_head: the head library")

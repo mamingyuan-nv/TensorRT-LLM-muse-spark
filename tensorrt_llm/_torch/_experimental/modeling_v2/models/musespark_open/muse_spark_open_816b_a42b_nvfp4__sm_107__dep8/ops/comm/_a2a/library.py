@@ -9,7 +9,8 @@ One library per kernel family, each built from the ``.cu`` / ``.cuh`` sources be
 * ``a2a_ctx`` (``dep8_ctx_a2a.cu`` + ``ctx_a2a.cuh``): the persistent-grid combine of the stock
   protocol's large rounds (its prepare: ``flag_val += 1``), on the stock flags and workspace words.
 
-Each is built with ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's
+Each is built by ``ops/_jit`` (the target's shared JIT machinery) with
+``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's
 extension build root (``TORCH_EXTENSIONS_DIR``); the library name carries a digest of its sources
 and the flags, so a changed source never loads a stale build. The C ABI is bound with ``ctypes`` and
 checked against the library's own report (ABI version, argument struct sizes). ``load_agreed``
@@ -21,21 +22,16 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
-import hashlib
 import pathlib
-import threading
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Tuple
 
-import torch
+from ... import _jit
 
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
 #: nvcc flags (the measured build's, without the static runtime: torch's loader links the
-#: shared one). The arch flag is added per device (``arch_target``).
+#: shared one). The arch flag is added per device (``_jit.arch_target``).
 NVCC_FLAGS = ("-O3", "-std=c++17", "-lineinfo")
-
-_LOCK = threading.Lock()
-_LOADED: Dict[str, SimpleNamespace] = {}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,41 +45,26 @@ class Spec:
     abi: int
     bind: Callable[[str], SimpleNamespace]
 
-
-def arch_target() -> str:
-    capability = torch.cuda.get_device_capability()
-    if capability == (10, 7):
-        return "107a"
-    raise RuntimeError(
-        f"the dep8 all-to-all kernels are built for sm_107a, not sm_{capability[0]}{capability[1]}"
-    )
+    def jit(self) -> _jit.Spec:
+        """The build spec (``ops/_jit``): this file's directory and flags, the translation unit
+        compiled with the directory on the include path."""
+        return _jit.Spec(
+            library_name=self.library_name,
+            source_dir=SOURCE_DIR,
+            sources=self.sources,
+            nvcc_flags=NVCC_FLAGS,
+            what="the dep8 all-to-all kernels",
+        )
 
 
 def source_digest(spec: Spec) -> str:
-    """12 hex digits of SHA-256 over the sources and ``NVCC_FLAGS``."""
-    digest = hashlib.sha256()
-    for name in spec.sources:
-        digest.update(name.encode() + b"\0")
-        digest.update((SOURCE_DIR / name).read_bytes())
-    digest.update("\0".join(NVCC_FLAGS).encode())
-    return digest.hexdigest()[:12]
+    """12 hex digits of SHA-256 over the sources and ``NVCC_FLAGS`` (``_jit.source_digest``)."""
+    return _jit.source_digest(spec.jit())
 
 
 def build(spec: Spec, verbose: bool = False) -> str:
     """Compile ``spec`` (if needed) under torch's extension build root; the library's path."""
-    from torch.utils.cpp_extension import load
-
-    target = arch_target()
-    name = f"{spec.library_name}_sm{target}_{source_digest(spec)}"
-    path = load(
-        name=name,
-        sources=[str(SOURCE_DIR / spec.sources[0])],
-        extra_cuda_cflags=list(NVCC_FLAGS) + [f"-gencode=arch=compute_{target},code=sm_{target}"],
-        extra_include_paths=[str(SOURCE_DIR)],
-        is_python_module=False,
-        verbose=verbose,
-    )
-    return str(path) if path else name
+    return _jit.build(spec.jit(), verbose)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -179,14 +160,8 @@ SPECS: Dict[str, Spec] = {spec.key: spec for spec in (A2A_V2, A2A_CTX)}
 
 def library(key: str) -> SimpleNamespace:
     """Build, load and bind library ``key`` once per process."""
-    with _LOCK:
-        loaded = _LOADED.get(key)
-        if loaded is None:
-            spec = SPECS[key]
-            loaded = spec.bind(build(spec))
-            loaded.digest = source_digest(spec)
-            _LOADED[key] = loaded
-        return loaded
+    spec = SPECS[key]
+    return _jit.load(spec.jit(), spec.bind)
 
 
 def a2a_v2() -> SimpleNamespace:
@@ -205,21 +180,4 @@ def load_agreed(mapping: Any, key: str) -> SimpleNamespace:
     Raises:
         RuntimeError: on every rank when the library failed to build or load on any rank.
     """
-    from tensorrt_llm._torch.distributed.ops import (
-        _get_mnnvl_workspace_comm,
-        _mnnvl_workspace_all_succeeded,
-    )
-
-    comm = _get_mnnvl_workspace_comm(mapping)
-    error: Optional[BaseException] = None
-    lib = None
-    try:
-        lib = library(key)
-    except Exception as exc:  # noqa: BLE001 - every failure must reach the agreement
-        error = exc
-    if not _mnnvl_workspace_all_succeeded(comm, error is None):
-        raise RuntimeError(
-            f"[musespark_open] dep8 all-to-all: the {key} library failed to load on at least one rank"
-            f"{f' (this rank: {error!r})' if error is not None else ''}"
-        ) from error
-    return lib
+    return _jit.load_agreed(mapping, lambda: library(key), f"dep8 all-to-all: the {key} library")
