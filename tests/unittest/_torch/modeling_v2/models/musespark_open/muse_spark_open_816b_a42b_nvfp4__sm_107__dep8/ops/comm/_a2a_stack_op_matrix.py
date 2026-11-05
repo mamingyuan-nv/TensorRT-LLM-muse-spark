@@ -327,9 +327,10 @@ def cell(env, entry, c):
 
 def injection(env):
     """Sentinel words in the NVFP4 rows / scales: the stack vs v2 on the raw rows and on the canonical rows."""
-    art = [32] * EP
+    rows = 32 if env.stack.min_tokens <= 32 else 64
+    art = [rows] * EP
     case = "inject"
-    inputs = [source_inputs(case, s, 32, "uniform", inject=True) for s in range(EP)]
+    inputs = [source_inputs(case, s, rows, "uniform", inject=True) for s in range(EP)]
     mine = inputs[RANK]
     out_s, st = stack_round(env, mine, art)
     canon = env.m.ops_comm_a2a_stack_dispatch.canonical
@@ -344,9 +345,11 @@ def injection(env):
 
 
 def graph(env):
-    """Two stack rounds captured (an even count: the parity rule), replayed on new inputs: == eager."""
-    art = [32] * EP
-    static = [source_inputs(f"graph/{i}", RANK, 32, "uniform") for i in range(2)]
+    """Two stack rounds captured (an even count: the parity rule), replayed on new inputs: == eager. 32 tokens per rank
+    at EP8, 64 at EP4 (the band there starts at 40)."""
+    rows = 32 if env.stack.min_tokens <= 32 else 64
+    art = [rows] * EP
+    static = [source_inputs(f"graph/{i}", RANK, rows, "uniform") for i in range(2)]
     for i in range(2):
         stack_round(env, static[i], art)
     g = torch.cuda.CUDAGraph()
@@ -378,7 +381,7 @@ def graph(env):
     ok = True
     diffs = []
     for salt in (1, 2, 3):
-        fresh = [source_inputs(f"graph/{i}/{salt}", RANK, 32, "uniform") for i in range(2)]
+        fresh = [source_inputs(f"graph/{i}/{salt}", RANK, rows, "uniform") for i in range(2)]
         for i in range(2):
             for buf, val in zip(static[i], fresh[i]):
                 buf.copy_(val)
@@ -392,14 +395,15 @@ def graph(env):
         diffs.append(d)
         ok &= all(v == 0 for v in d)
     del g
-    emit(what="graph", rounds_per_graph=2, replays=3, diffs_per_rank=COMM.allgather(diffs),
+    emit(what="graph", rows=rows, rounds_per_graph=2, replays=3, diffs_per_rank=COMM.allgather(diffs),
          replay_eq_eager=check(ok, "graph"), clean=check(env.state.non_sentinel() == (0, 0), "graph hygiene"))
 
 
 def abandon(env):
-    art = [32] * EP
+    rows = 32 if env.stack.min_tokens <= 32 else 64
+    art = [rows] * EP
     comm = env.comm
-    x, sf, ids, sc = source_inputs("abandon", RANK, 32, "uniform")
+    x, sf, ids, sc = source_inputs("abandon", RANK, rows, "uniform")
     comm._d8_flat_chain_round = True
     comm.dispatch(x, sf, ids, sc, art, use_dp_padding=False)
     comm._d8_flat_chain_round = False
