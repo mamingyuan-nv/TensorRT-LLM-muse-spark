@@ -7132,3 +7132,187 @@ kernels advance") is not edited here: 2d389dd fixed the docstrings listed in its
 - S7a review finding 3 (BOS) and S7d's class-A in-step number are still open. The S6d first-review items 3-6 are open too.
 - On the estimates above, the floor is not reached by S8 on prefill (~417..424 vs 396 ms [est]), and decode A-TS6 sits
   at the 19.7 line [est].
+
+## Review of S8 (independent review, 2026-11-05; verdict needs_fix: no code defect found, the arm / provenance spec is incomplete, EP8 not run)
+
+**Context.**
+- Reviewer: an independent agent of the campaign. Object: `v2s8-cand` = `5571ffe` (branch `s8`).
+- Everything named below is under `V/review_S8/`.
+- Pre-registered criteria: `CRITERIA.md`, sha256 `c7d99319f416c30778a465fcc2a6e6de853ba9fe0549fa001cb0bfe1cfc63a88`, written
+  2026-11-05 15:07:39 PST, read-only. The earlier S8 reviewer's criteria file was lost, so these are new criteria.
+- Inputs to the criteria: the five heads' stage NOTES and v2s6m's (`_in/`), plus the task text. They were frozen before
+  any S8 result, builder log, `V/out/s8`, `V/jobs/s8` or this NOTES file's S8 section was read.
+- Disclosed in the criteria: `git log --oneline -3 s8` had printed three S8 commit subjects (those of 5571ffe, 6b4270b
+  and 2d389dd) before the criteria were written.
+- Own exports: `tree_check.sh` of v2s8-cand, 760431a and each head (`export*`). Own suite snapshots: `snap_s8`, `snap_s6m`.
+- Own scripts: `scripts/` (static) and `jobs/` (lab). GPU inputs use the reviewer's seeds 8501-8503. Outputs are in `out/`.
+- Nothing pushed, no tag moved. This commit changes NOTES.md only.
+
+| check | result |
+|---|---|
+| R0 heads = reviewed candidates | **PASS** |
+| R1 export / tree_check / engine | **PASS** |
+| R2 remerge-diff | **PASS** |
+| R3 line union, 24 paths | **PASS** |
+| R4 JIT libraries | **PASS** |
+| R5 per-stage bitwise (seeds 8501-8503) | **PASS** |
+| R6 suites vs v2s6m + smoke | **PASS** |
+| R7 EP4 parity | **PASS** at EP4. **EP8 not run** |
+| R8 NOTES spec | **FAIL** (items below) |
+
+**R0.**
+- The first-parent chain from 760431a is the five `--no-ff` merges. Their second parents are exactly 49cde68, 7a1d6d9,
+  cec7ae7, 21afe3e and 4e93e09. After them come 2d389dd (docstring + test pin), 6b4270b (one test file) and 5571ffe
+  (NOTES).
+- Excluding NOTES.md:
+  - `a1cfeee..49cde68` is empty, so S7a cand2 is NOTES only.
+  - `f1c00fe..7a1d6d9` and `f1c00fe..422c4a9` are empty, so d430c62 is reverted and nets to zero.
+  - `ef6a1a4..cec7ae7` touches only `kernels/a2a_stack/transport.py` and the two a2a_stack test files.
+  - `3a1fa7c..21afe3e` is empty: the code is KORD 2. 8e9cec8 and 4b7f2f0 are not ancestors, and there is no
+    REGBAL / REGHI / REGLO anywhere.
+  - `0894a8e..4e93e09` is NOTES.md only (+51 lines).
+- None of d430c62's code is in S8: `PF2_FROM_BATCH`, `prefetch_at`, `by_batch`, `pf2_from`, `CLASS_BY_SKU`,
+  `first_use.prefetch` and "batch >= 21" are absent from the package and tests. `board.py` is byte-identical to f1c00fe's.
+
+**R1.**
+- `tree_check.sh v2s8-cand`: rc 0, "166 package files differ from the image's, all committed and intended; 3 of 3
+  declared engine files". No bytecode.
+- The 76 package files that S8 adds over v2s6m are exactly the union of the files the five stages added. No file was
+  deleted.
+- The three engine files are byte-identical to v2s6m's export, and `git diff 760431a v2s8-cand` of them and of
+  `engine/cpp_e1e2` is empty.
+- The tag is at the branch tip, and the tag commit is NOTES only.
+
+**R2.**
+- `git show --remerge-diff` of each merge is in `r2/`. Code hunks per merge:
+  - fd2c7ce (S7a): 16 hunks in attention.py, dispatch.py and layers.py.
+  - 486285d (S7b): `dep8_dielocal.cu`. S7b's launcher is kept, and `make_ap` keeps S6m's H8 `mode 0|1` instead of S7b's
+    `0|1|2`, as S7b's own merge note asked.
+  - fb2117b (S7c): NOTES only.
+  - e8480e5 (S6d): 33 hunks.
+  - c83f5df (S7d): the test pin docstring.
+- Every code hunk is a resolution named in the merge messages, which the S8 section cites ("Each merge commit's message
+  records its conflict resolution"):
+  - union `needed_by` / `_ATTENTION_PATHS` tuples;
+  - installer order;
+  - the CONTEXT_FUSE_JIT_TOOLCHAIN fold into JIT_TOOLCHAIN. `toolchain.jit_toolchain_available` makes the same ninja +
+    `CUDA_HOME/bin/nvcc` check as S6d's deleted helper;
+  - the removed S6d toolchain test;
+  - docstring unions.
+- One hunk is a move: e8480e5 relocates `install_swa_persist` after `install_context_fuse_fmha`. Its body is
+  byte-identical to S7a's, and the same holds for `install_context_fuse_fmha` vs S6d's.
+- Class X hunks: 0. 2d389dd and 6b4270b were read in full; they contain docstrings, the test pin and one new test only.
+
+**R3** (`scripts/union_check.py`, `union_classify.py`; `r3_union*.json|txt`).
+- Lines each stage added that are missing from S8: S7a 5, S7b 0, S7c 3, S6d 30, S7d 2.
+  - Every one is a documented merge resolution: union tuples, the toolchain fold, and docstring / test-pin unions.
+  - These counts equal the builder's.
+- v2s6m lines missing from S8: 209 by multiset count; the builder counted 205 / 207.
+  - 198 of them are removed by a stage's own diff: S7b 179, S7c 11, S6d 3, S7c + S6d + S7d 2, S7d 2, S7a 1.
+  - 11 are S8 resolutions: union tuples, the dielocal docstring of 2d389dd, the toolchain docstring and the test docstring.
+  - Unexplained lines: 0.
+- Composition, parsed from source with my own AST parser (`r3_composition.json`):
+  - FAST_PATHS has 24 distinct paths, == DEP8_PATHS, == v2s6m's 20 + {swa_persist, a2a_stack, context_fuse_fmha,
+    cute_experts}.
+  - There is exactly one installer per path.
+  - Every head's FAST_PATHS and installer lists are subsequences of S8's.
+  - Hooks and `depends_on` are unchanged for every path.
+  - `needed_by` keeps every head's entries. The only exceptions are DIELOCAL_JIT_TOOLCHAIN (S6m H1) and
+    CONTEXT_FUSE_JIT_TOOLCHAIN (S8 fold); both paths are in JIT_TOOLCHAIN.
+
+**R4** (task `2_20261105-151419_rvS8_r4`, holder 974408, hecate0140).
+- Method: every library built from my S8 export and from its head's export, each in its own extension dir.
+- Digests equal the head's for:
+  - a2a_v2 178dcef4a9f5, a2a_ctx e082f7afb227 and lm_head_vp 11a23de79b39 (760431a);
+  - swa_persist 3aba1ae544fe and its test build e3b250c33b20 (49cde68);
+  - a2a_stack 5a9a1db1e254 and moe_prerouted 41b0c6795be0 (cec7ae7);
+  - fuse k64 fd1a70109a7f and k32 1f85e7e1b83b (21afe3e).
+- Die-local is the only library whose digest changes: served 1a2599a41687 vs S7b's 6140434fad80, test build
+  ca2b0d7a91d8 vs b6ec41b9aee2.
+- `cuobjdump -sass` is identical to the head's build for all ten device libraries, the two die-local builds included.
+  `-res-usage` is equal, and the build.ninja flags are equal.
+- moe_prerouted: dynsym equal.
+- Per-kernel resources (registers / local bytes; `check_kernel` None):
+  - k_swaf<4>: 80 / 8;
+  - k2::k_attnK<4, 0|2, ...>: 96 / 0;
+  - ofmha_kernel: 161 / 0.
+
+**R5** (task `2_20261105-151827_rvS8_r5`, holder 974413; `jobs/r5.py`; 218 checks, 0 fail).
+- S7a: k_swaf from S8 vs the study's `confirm2/swaf.cu` (sha256 4029385b...), built here with the study's flags.
+  - On every accepted case it is bitwise equal on output and pool: 7 lengths sets x 3 seeds, B 1..32 at L up to 147,455.
+  - On the 4 study-refused batches, the port writes all rows, the rows the study did write are equal, and the counters
+    are 0.
+  - Repeats and a CUDA-graph replay are bitwise equal.
+  - The per-case hashes equal the S7a head's export on all 21 cases.
+- S7b: S8's die-local op with prefetch 0 and 2 vs the in-tree S6a two-kernel form (test build), on 6 shapes x 3 seeds:
+  - outputs 0 differing, partials 0 differing, counters zero, err 0;
+  - the S7b head's own served `.so`, called in the same process with the same tables, gives the same bits (ABI 2).
+- S6d: FUSE K64 and K32 on 7 shapes x 3 seeds.
+  - The output hashes equal the S6d head's on all 42 cases.
+  - Deterministic.
+  - fold_q8 is bitwise equal to its reference.
+- S7d: cute_experts vs the named TRTLLM-Gen tactic of its bucket at 640 / 1,024 / 1,792 / 3,072 / 8,000 tokens per rank,
+  3 seeds: 0 rows differ. The hashes equal the S7d head's on 15 cases.
+- S6d's merge item 1 (FUSE on the co-located K/V layout of a real KVCacheManagerV2):
+  - `test_fuse_on_the_colocated_order_is_bitwise_the_image_order` ran in R6: 7 / 7 passed.
+  - Read: it builds both managers (co-located kv_offset 4), asserts that FUSE took the call where expected (so
+    `operand_layout_refusal` did not raise) and compares the outputs bitwise.
+- S7c's one-GPU finalize check (G1) is in R7.
+
+**R6** (task `2_20261105-151523_rvS8_suites`, holder 974366).
+- Run in the S6m arm environment: export, 3 engine files and the E1/E2 libraries (sha256 checked).
+- Results:
+  - S8: 3,966 tests, 3,936 passed, 20 failed, 10 skipped.
+  - v2s6m, same node: 3,594 tests, 3,564 passed, 20 failed, 10 skipped.
+- **S8 failures not also failing in v2s6m: 0**, so no re-run was needed. Against pristine (report only): 0 new.
+- dep8 tests: 1,046 passed, 0 failed. 9 skipped, all `lm_head_vp` 8-rank cells. swa_persist tests: 59 passed.
+- `smoke_s8.py`: 27 / 27. Its composition pin is the 24-path order above.
+
+**R7, EP4** (tasks `..._rvS8_r7a` on holder 974402 and `..._rvS8_r7b` on holder 974328; one node, 4 MPI ranks).
+- S2b's `lab_s2b.py --phase v2` (layers 30 / 0, T-SYM, T-BCG): PASS. Its inputs are S2b's seeded inputs, which its v1
+  hash comparison needs, not mine.
+- `graph_diag` stress: PASS.
+- The in-tree `_a2a_stack_op_matrix.py` (EP4, all parts incl. `abandon_replay`): all_pass.
+- The S7c reviewer's `rv_op.py`, seeded copy:
+  - Only its two seed sources were replaced (`jobs/rv_op_seeded.diff`).
+  - Parts g1, g2, g4, g5, g7 at seeds 8501 / 8502 / 8503: all_pass. These cover finalize_push vs both served finalize
+    kernels, stack rounds bitwise the v2 round, sentinel injection, graphs and random interleaved rounds.
+  - `abandon_d2` (seed 8501): replay COMPLETED, no trap, replay == eager.
+  - Not run:
+    - g6, because its d1 sequence traps by design after the S7c fix (S7c NOTES);
+    - g8, because it is the PDL timing-spin check, not parity.
+- **EP8: not run** by this review. The builder's PEP8 is also still queued.
+
+### R8 findings (must fix; NOTES / spec, plus one small code addition)
+
+1. **cute_experts has no served-log engagement marker.**
+   - The source has only `dep8 cute_experts installed:` (`weights.py:134`). There is no in-use or engagement line in
+     `kernels/cute_experts`.
+   - The spec names only the install line and the nsys kernels.
+   - Needed: a once-per-rank in-use line and / or a periodic engagement count (rounds of 640..8,192 tokens taken), with
+     the spec naming it.
+2. **The per-lever markers the stage specs required are dropped from the S8 spec**, although the code still writes them:
+   - swa_persist:
+     - `engaged on this rank: captured into a decode CUDA graph` on gen arms;
+     - the `swa_persist engagement on this rank` line;
+     - allowed decline only `batch_above_32`;
+     - no `KV cache layout is not` line;
+     - the nsys exclusions on pure decode steps.
+   - global_decode_dielocal:
+     - `global_decode_dielocal in use: ... prefetch P`;
+     - S6a's engagement values `mixed_keys` = 0 and `engaged_frac_in_band` = 1.0000 on gen arms.
+   - context_fuse_fmha: the `context_fuse_fmha engagement:` line (FUSE share), which S6d's spec requires on the acc arm.
+3. **Open items not carried into S8's list:**
+   - S7c review S5 (i), and the 151.8 MiB allocated before the KV estimation (read the KV quota line);
+   - S7d review open items 1-3:
+     - refusal guards for SwiGLU / no bias / alpha-beta-clamp;
+     - the structural bucket rule;
+     - the routing-type pin.
+4. **Env inconsistency** (should fix). The S8 spec says to set `FLASHINFER_WORKSPACE_BASE`, copying S6m's NOTES. The
+   v2s6m gates deliberately run without it (`gates_s6m/CRITERIA.md` D3: with it set, all 8 ranks share one workspace and
+   the golden JIT seed is bypassed, about 11 min of nvcc per arm). The partner arms and the S8 arms should use the same
+   rule.
+
+**Verdict: needs_fix.** R0-R6 pass, and so does R7 at EP4. No code defect was found: the merge preserves every stage's
+code, kernels and bitwise behaviour. R8 fails on the spec items above. EP8 parity has not run on any S8 export, so per
+the criteria the verdict cannot be "ok" until it does.
