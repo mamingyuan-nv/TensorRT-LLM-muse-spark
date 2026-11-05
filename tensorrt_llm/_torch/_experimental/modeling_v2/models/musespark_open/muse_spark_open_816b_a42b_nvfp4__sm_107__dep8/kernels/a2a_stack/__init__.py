@@ -15,8 +15,9 @@
 
 The round's choice is the communication object's (``Dep8NVLinkOneSided._d8_round_protocol``), from agreed facts
 only: ``dispatch_refusal`` reads the round's ``runtime_max_tokens_per_rank``, the payload widths (the layer's
-construction), the keyword arguments of the layer's path and the expert tactic of the round's bucket (one table on
-every rank). Refused rounds go to the next protocol (v2, then the stock kernels). The flat chain runs the experts
+construction), the keyword arguments of the layer's path, the expert tactic of the round's bucket (one table on
+every rank) and whether the flat chain issued the round (comm._d8_flat_chain_round: the chain declines a step on
+agreed facts, and only the chain runs the stack's experts and finalize). Refused rounds go to the next protocol (v2, then the stock kernels). The flat chain runs the experts
 and the finalize through ``experts_and_finalize`` of the round's protocol when it has one
 (``moe.Dep8MoE._d8_chain``); the combine is the protocol's as for every protocol.
 
@@ -80,6 +81,10 @@ class StackProtocol:
         rmax = int(runtime_max_tokens_per_rank)
         if not self.min_tokens <= rmax <= self.max_tokens:
             return self.EXPECTED
+        if not getattr(comm, "_d8_flat_chain_round", False):
+            # The built-in scheduler's round (the chain declined the step): it would run its own experts and finalize
+            # on these rows and never push, so the stack's combine would wait for rows that never come.
+            return "a round of the built-in MoE forward (the flat chain declined the step)"
         if kwargs.get("eplb_local_stats") is not None or kwargs.get("active_rank_mask") is not None:
             return "EPLB statistics or a rank mask"
         if (

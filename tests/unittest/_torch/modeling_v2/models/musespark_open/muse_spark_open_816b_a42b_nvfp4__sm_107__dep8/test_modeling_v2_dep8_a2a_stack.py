@@ -80,9 +80,10 @@ class _Lifecycle:
         return None
 
 
-def _builtin_comm(ep=8, rank=0, experts=256, workspace_state=None):
+def _builtin_comm(ep=8, rank=0, experts=256, workspace_state=None, chain=True):
     NVLinkOneSided._init_constants()
     comm = object.__new__(NVLinkOneSided)
+    comm._d8_flat_chain_round = chain  # the flat chain sets it around its dispatch (moe.Dep8MoE._d8_chain)
     comm.mapping = Mapping(world_size=ep, rank=rank, tp_size=ep, moe_ep_size=ep, enable_attention_dp=True,
                            gpus_per_node=4)
     comm.ep_size, comm.ep_rank = ep, rank
@@ -244,6 +245,28 @@ def test_the_stack_refuses_the_bf16_rows_eplb_a_rank_mask_and_a_tile_that_is_not
     assert tiled.dispatch_refusal(_builtin_comm(), 63, _payloads(rows), rows["token_selected_slots"], 2, {}) is None
     why = tiled.dispatch_refusal(_builtin_comm(), 64, _payloads(rows), rows["token_selected_slots"], 2, {})
     assert "tile 64" in why
+
+
+def test_the_stack_refuses_a_round_the_flat_chain_did_not_issue():
+    """The built-in forward (the chain declined the step) would run its own experts and never push: v2 or stock."""
+    stack = _RecordingStack()
+    rows = _nvfp4_rows(4)
+    why = stack.dispatch_refusal(_builtin_comm(chain=False), 32, _payloads(rows), rows["token_selected_slots"], 2, {})
+    assert "built-in MoE forward" in why
+    comm = d8comm.Dep8NVLinkOneSided.adopt(_builtin_comm(chain=False))
+    comm._d8_protocols = (stack, _RecordingV2())
+    picked = comm._d8_round_protocol(rows["hidden_states"], rows["hidden_states_sf"], rows["token_selected_slots"],
+                                     rows["token_final_scales"], [32] * 8, {})
+    assert picked.name == "a2a_v2"
+
+
+def test_the_flat_chain_marks_its_own_dispatch_and_clears_the_mark():
+    import inspect
+
+    source = inspect.getsource(d8moe.Dep8MoE._d8_chain)
+    assert "comm._d8_flat_chain_round = True" in source and "comm._d8_flat_chain_round = False" in source
+    assert source.index("comm._d8_flat_chain_round = True") < source.index("comm.dispatch(") < source.index(
+        "comm._d8_flat_chain_round = False")
 
 
 def test_the_choice_reads_agreed_facts_only():

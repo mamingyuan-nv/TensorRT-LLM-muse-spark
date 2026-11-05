@@ -181,15 +181,21 @@ class Dep8MoE(MuseSparkOpenMoE):
             # Post-quant dispatch: quantize (a pass-through for the fused quant's output), then
             # send the NVFP4 rows, their block scales, the ids and the scales.
             x_fp4, x_sf = backend.quantize_input(x)
-            x_fp4, x_sf, ids, scales = comm.dispatch(
-                hidden_states=x_fp4,
-                hidden_states_sf=x_sf,
-                token_selected_slots=ids,
-                token_final_scales=scales,
-                all_rank_num_tokens=dispatched_counts,
-                use_dp_padding=padded,
-                **_dispatch_kwargs(experts),
-            )
+            # A protocol that runs the experts itself (a2a_stack) takes only the chain's rounds: the chain declines a
+            # step on agreed facts, so every rank's dispatch of this layer and step is the chain's or the built-in's.
+            comm._d8_flat_chain_round = True
+            try:
+                x_fp4, x_sf, ids, scales = comm.dispatch(
+                    hidden_states=x_fp4,
+                    hidden_states_sf=x_sf,
+                    token_selected_slots=ids,
+                    token_final_scales=scales,
+                    all_rank_num_tokens=dispatched_counts,
+                    use_dp_padding=padded,
+                    **_dispatch_kwargs(experts),
+                )
+            finally:
+                comm._d8_flat_chain_round = False
             fused = _round_experts(comm)
             if fused is not None:
                 # a2a_stack: the round's protocol runs the experts on the routing metadata its dispatch wrote and

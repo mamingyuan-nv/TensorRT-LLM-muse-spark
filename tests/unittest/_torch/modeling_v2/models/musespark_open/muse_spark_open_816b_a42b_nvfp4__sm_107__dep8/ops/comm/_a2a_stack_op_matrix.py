@@ -186,6 +186,7 @@ def stack_round(env, payloads, art, pick_stack=True):
     saved = comm._d8_protocols
     if not pick_stack:
         comm._d8_protocols = (env.v2,)
+    comm._d8_flat_chain_round = True  # as the flat chain marks its rounds (moe.Dep8MoE._d8_chain)
     try:
         x, sf, ids, sc = comm.dispatch(payloads[0], payloads[1], payloads[2], payloads[3], list(art),
                                        use_dp_padding=False)
@@ -234,6 +235,7 @@ def stack_round(env, payloads, art, pick_stack=True):
         return result.clone(), info
     finally:
         comm._d8_protocols = saved
+        comm._d8_flat_chain_round = False
 
 
 def v2_slot_of(case_inputs, art, rank):
@@ -355,7 +357,9 @@ def graph(env):
     with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
         for i in range(2):
             comm = env.comm
+            comm._d8_flat_chain_round = True
             x, sf, ids, sc = comm.dispatch(*static[i], list(art), use_dp_padding=False)
+            comm._d8_flat_chain_round = False
             par, rmax = comm._dispatch_state["d8_stack_round"]
             tile, config = env.tactic(rmax)
             rows = EP * rmax
@@ -396,7 +400,9 @@ def abandon(env):
     art = [32] * EP
     comm = env.comm
     x, sf, ids, sc = source_inputs("abandon", RANK, 32, "uniform")
+    comm._d8_flat_chain_round = True
     comm.dispatch(x, sf, ids, sc, art, use_dp_padding=False)
+    comm._d8_flat_chain_round = False
     was_stack = comm._dispatch_state.get("d8_protocol") is env.stack
     comm.reset_state()
     torch.cuda.synchronize()
