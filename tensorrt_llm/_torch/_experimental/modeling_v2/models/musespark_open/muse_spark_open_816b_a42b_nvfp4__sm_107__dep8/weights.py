@@ -597,11 +597,13 @@ def _build_expert_weights_placed(
 
 
 def install_loaded_features(shell: Any, plan: "_dispatch.Plan") -> None:
-    """Install the plan's load-hook fast paths on a shell whose weights are final, in order.
+    """Install the plan's load-hook fast paths on a shell whose weights are final, in order, then
+    the lossy levers ``levers.ENV`` names (none by default; ``levers.install_loaded_levers``).
 
     Raises:
-        ValueError: if the plan carries a load-hook fast path without an installer, or
-            an installer refuses (agreed over the eight ranks).
+        ValueError: if the plan carries a load-hook fast path without an installer, an
+            installer refuses (agreed over the eight ranks), or a named lever is malformed or
+            refused.
     """
     missing = _dispatch.uninstallable(plan.paths, "load", LOAD_INSTALLERS)
     if missing:
@@ -609,3 +611,8 @@ def install_loaded_features(shell: Any, plan: "_dispatch.Plan") -> None:
     for name, install in LOAD_INSTALLERS:
         if plan.enabled(name):
             install(shell, plan)
+    # The lossy levers the environment names (``levers``): none by default, and then no code
+    # and no collective runs here.
+    from . import levers as _levers
+
+    _levers.install_loaded_levers(shell, plan)
