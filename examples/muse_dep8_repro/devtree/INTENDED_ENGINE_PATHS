@@ -18,3 +18,10 @@ tensorrt_llm/_torch/disaggregation/native/transfer.py
 tensorrt_llm/_torch/disaggregation/transceiver.py
 tensorrt_llm/_torch/kv_cache_compression/quantization_for_cold_page/nvfp4_quantization.py
 tensorrt_llm/llmapi/llm_args.py
+# From s8dist (KV-transfer port of the colleague's VR disagg bounce levers, 2026-11-06): the bounce transport (config,
+# core state machine, transports, gather/scatter launch) and the ZMQ messenger (a poll for the just-in-time grant reply).
+tensorrt_llm/_torch/disaggregation/native/bounce/config.py
+tensorrt_llm/_torch/disaggregation/native/bounce/core.py
+tensorrt_llm/_torch/disaggregation/native/bounce/impl.py
+tensorrt_llm/_torch/disaggregation/native/bounce/gather_scatter.py
+tensorrt_llm/_torch/disaggregation/native/messenger.py
