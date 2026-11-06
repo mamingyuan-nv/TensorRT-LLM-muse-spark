@@ -7467,3 +7467,24 @@ and runs with N = 1, no completions lost at N = 2, 3, and unset == 0.
 
 Serving: the arm mounts the exported `tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py` over the installed file
 (4th engine file) and sets `TRTLLM_SCHED_MAX_STARTED_CTX` in the server environment.
+
+### S8-sched2: the started-context share (`TRTLLM_SCHED_STARTED_CTX_SHARE`)
+
+Why: served with sched1 alone (bound 2), AgentX run 4 (`dep8v2s8b_e2e_c256_sched1_bal15/980699`) rank 0 scheduled exactly
+one context request of 8,192 tokens per step for 45 minutes (a giant cold prompt past 230k context, ~1 s per chunk) with
+generation tokens 0 in all but 3 of ~2,700 steps: "started contexts first" let one long prompt take the whole chunk budget
+every step, so one-chunk warm turns (~5k uncached) never got budget, nothing reached generation, decode stopped
+(head-of-line blocking; same on runs 5, 6, F1).
+
+What: with the bound on and `TRTLLM_SCHED_STARTED_CTX_SHARE` s in (0, 1] (reserve R = s x max_num_tokens tokens; unset or 0 =
+sched1 order), each pass, after the generation rows: (1) first chunks whose uncached prompt fits the remaining budget less
+the reserve go first, shortest uncached prompt first, each only while it still fits next to the reserve; (2) the started
+contexts, which then take the rest of the budget, at least min(R, their remaining prompt), so a long prompt keeps
+progressing and releases its pages; (3) first chunks that would start a multi-chunk prefill, still only while fewer than N
+have started. The reserve exists only while started contexts are waiting (min(R, their total remaining)). Values outside
+[0, 1] are rejected; the share has no effect without the bound.
+
+Tests (same file): sched1's order starves one-chunk turns behind a started 200k-token prompt (0 turns served in 20 steps,
+the giant takes 8,192 every step); with s = 0.25 every step serves a turn and the giant gets >= 2,048 tokens; shortest
+uncached first without started contexts; invalid values; share without the bound is off; the closed-loop deadlock run stays
+deadlock-free with bound 1 + share; default-off equivalence unchanged (both knobs unset).
