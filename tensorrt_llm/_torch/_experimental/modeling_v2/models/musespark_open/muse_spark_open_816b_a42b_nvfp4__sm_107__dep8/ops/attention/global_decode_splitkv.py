@@ -258,11 +258,17 @@ def make_plan(
 
     Raises:
         ValueError: for inputs the plan would have to copy (non-int32, non-contiguous
-            rows), a page width or reduction the kernel does not have.
+            rows), a page width or reduction the kernel does not have, or an atomic
+            reduction of other than two splits (not order-free).
     """
     if page not in PAGES:
         raise ValueError(f"global_decode_splitkv: page width {page} is not one of {PAGES}")
-    if reduction not in ("none", "atomic", "kernel") or (reduction == "none") != (splits == 1):
+    if (
+        reduction not in ("none", "atomic", "kernel")
+        or (reduction == "none") != (splits == 1)
+        or (reduction == "atomic" and splits != 2)
+    ):
+        # atomic: only two partials into a zeroed output give an order-free sum (0 + a + b)
         raise ValueError(f"global_decode_splitkv: {splits} split(s) with reduction {reduction!r}")
     rows = block_offsets[:batch]
     lens = seq_lens[:batch]
@@ -358,7 +364,11 @@ class GlobalDecodeSplitKV(OpWrapper):
     from an fp64 reference). The test gates the op against the fp64 reference of its own
     inputs and pins the P-scale-0 build bitwise to the image's flashinfer kernel. The two-
     split atomic, kernel and one-split reductions are deterministic (repeat calls are
-    bitwise equal); atomic with more splits is not, and the table never selects it.
+    bitwise equal): each split's partial is a fixed computation (the kernel copy's page-table
+    ring fix removed the race that made it timing-dependent), the two atomic BF16 adds into
+    a zeroed output give 0 + a + b = 0 + b + a in either order, the kernel reduction combines
+    in split order, and its colmax is an order-free atomic max. Atomic with more splits is
+    not order-free; the table never selects it and ``make_plan`` refuses it.
 
     Called by the dep8 target's ``global_decode_splitkv`` fast path on the 16 global layers'
     pure decode steps of a batch size the table does not keep on trtllm-gen.
