@@ -5,8 +5,8 @@
 What is proven here without a GPU, a workspace or a second rank (the kernels are the lab's: the one-GPU entries
 test, ``ops/comm/_a2a_stack_op_matrix.py`` and the S7c lab harness):
 
-* the stack's envelope is a function of agreed facts only: the round's ``runtime_max_tokens_per_rank`` (20..128 at
-  EP8: the dispatched rows in the sparse finalize band; 40..128 at EP4), the flat chain's NVFP4 payload widths,
+* the stack's envelope is a function of agreed facts only: the round's ``runtime_max_tokens_per_rank`` (20..256 at
+  EP8: the dispatched rows in the sparse finalize band; 40..256 at EP4), the flat chain's NVFP4 payload widths,
   the absence of EPLB statistics / a rank mask, and a tile-32 tactic for the round's bucket; eight ranks with
   different local rows choose the same protocol;
 * with the stack ahead of the v2 protocol, the stack takes its band, v2 the decode rounds below it, the stock
@@ -229,7 +229,7 @@ def test_the_stack_refuses_other_round_sizes_as_expected(rmax):
     stack = _RecordingStack()
     rows = _nvfp4_rows(1)
     why = stack.dispatch_refusal(_builtin_comm(), rmax, _payloads(rows), rows["token_selected_slots"], 2, {})
-    assert why == stack.EXPECTED == "rounds outside 20..128 tokens per rank"
+    assert why == stack.EXPECTED == "rounds outside 20..256 tokens per rank"
 
 
 def test_the_stack_refuses_the_bf16_rows_eplb_a_rank_mask_and_a_tile_that_is_not_32():
@@ -348,7 +348,7 @@ def test_a_v2_or_stock_round_keeps_the_chains_own_experts(monkeypatch):
         return hidden_states, hidden_states_sf, token_selected_slots, token_final_scales
 
     monkeypatch.setattr(NVLinkOneSided, "dispatch", builtin_dispatch)
-    comm.dispatch(all_rank_num_tokens=[200] * 8, **_nvfp4_rows(5))
+    comm.dispatch(all_rank_num_tokens=[257] * 8, **_nvfp4_rows(5))
     assert calls == ["stock"] and d8moe._round_experts(comm) is None
     assert stack.calls == []
 
@@ -469,7 +469,7 @@ def test_install_puts_the_stack_ahead_of_v2_on_the_flat_chain_layers_only(instal
         type(p).__name__ for p in comms[61]._d8_protocols], "the BF16-expert layers keep the v2 protocol only"
     assert {id(c._d8_protocols[0].moe) for c in flat} == {id(layer.feed_forward) for layer in shell.llm.model.layers[1:61]}
     assert record["loads"] == ["a2a_stack", "moe_prerouted"] and record["states"] == 1
-    assert sorted(set(record["sizes"])) == [8 * r for r in range(20, 129)], "one buffer set over the band's calls"
+    assert sorted(set(record["sizes"])) == [8 * r for r in range(20, 257)], "one buffer set over the band's calls"
     assert flat[0]._d8_protocols[0].min_tokens == 20 and flat[0]._d8_protocols[0].pdl is True
     a2a_stack.install(shell, dispatch.plan_of("a2a_stack"))
     assert record["loads"] == ["a2a_stack", "moe_prerouted"] and record["states"] == 1, "idempotent"

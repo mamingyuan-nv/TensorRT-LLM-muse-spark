@@ -7,7 +7,8 @@ lab's: ``ops/comm/_a2a_op_matrix.py`` and the S2b lab harness):
 
 * the round's protocol is a function of agreed facts only -- the round's
   ``runtime_max_tokens_per_rank`` and the layer's payload widths and dtypes -- so eight ranks with
-  different local row counts choose the same one; the v2 protocol takes 1..128 tokens per rank with
+  different local row counts choose the same one; the v2 protocol takes 1..max_tokens tokens per rank (the
+  library's 256; the recording stand-ins here model 128) with
   the flat chain's NVFP4 rows and refuses the BF16-expert layers' rows, larger rounds, EPLB and a
   rank mask;
 * a protocol dispatch writes the built-in dispatch state (the keys the finalize-in-workspace path
@@ -230,13 +231,13 @@ def test_v2_takes_decode_sized_rounds_of_the_flat_chains_rows(rmax):
     assert protocol.dispatch_refusal(_builtin_comm(), rmax, payloads, rows["token_selected_slots"], 2, {}) is None
 
 
-@pytest.mark.parametrize("rmax", [0, 257, 512, 1792, 8000])
+@pytest.mark.parametrize("rmax", [0, 129, 512, 1792, 8000])
 def test_v2_refuses_other_round_sizes(rmax):
     protocol = _RecordingProtocol()
     rows = _nvfp4_rows(1)
     payloads = list(rows.values())
     why = protocol.dispatch_refusal(_builtin_comm(), rmax, payloads, rows["token_selected_slots"], 2, {})
-    assert why == "rounds outside 1..256 tokens per rank" == protocol.EXPECTED
+    assert why == "rounds outside 1..128 tokens per rank" == protocol.EXPECTED
 
 
 def test_v2_refuses_the_bf16_expert_layers_rows_eplb_and_a_rank_mask():

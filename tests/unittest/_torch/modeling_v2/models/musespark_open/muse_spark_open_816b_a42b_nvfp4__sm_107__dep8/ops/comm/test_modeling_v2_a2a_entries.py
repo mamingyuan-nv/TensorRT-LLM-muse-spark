@@ -7,8 +7,8 @@ workspace, in the multi-rank matrix beside this file (``_a2a_op_matrix.py``, sta
 with one MPI rank per GPU; CI has no MNNVL group). What one GPU can prove is proven here:
 
 * the library builds for sm_107a and binds: ABI version, argument struct sizes, the layout report
-  (128 tokens per rank, 64 ranks, 8 KB LL rows; the LL dispatch + pull combine sync region of
-  8,650,752 B at eight ranks);
+  (256 tokens per rank, 64 ranks, 8 KB LL rows; the LL dispatch + pull combine sync region of
+  17,301,504 B at eight ranks);
 * every launch refuses arguments outside its envelope before launching (no memory is touched);
 * the references: the dispatch's receive layout in token order with the targets de-duplicated per
   token and the empty slots' ids sanitized, on a worked example; the combine's stock FP32 tree,
@@ -68,8 +68,8 @@ def test_every_cell_is_one_the_matrix_drives(cell):
 def test_the_library_builds_and_binds():
     v2 = library.a2a_v2()
     assert v2 is library.a2a_v2(), "built once per process"
-    assert (v2.max_tokens, v2.max_ep, v2.ll_row_bytes, v2.llc_row_bytes) == (128, 64, 8192, 16384)
-    assert transport.sync_bytes(v2, 8) == 8_650_752
+    assert (v2.max_tokens, v2.max_ep, v2.ll_row_bytes, v2.llc_row_bytes) == (256, 64, 8192, 16384)
+    assert transport.sync_bytes(v2, 8) == 17_301_504
     assert len(v2.digest) == 12 and v2.digest in v2.path
     ctx = library.a2a_ctx()
     assert ctx.max_ep == 64 and ctx.digest in ctx.path and ctx.path != v2.path
@@ -96,8 +96,8 @@ def _buffers(ep=8, rows=4, width=2352):
 
 @pytest.mark.parametrize(
     "ep, rmax, rows",
-    [(8, 129, 4), (65, 32, 4), (8, 4, 5), (8, 0, 0)],
-    ids=["rmax-above-128", "ep-above-64", "more-rows-than-rmax", "empty-round"],
+    [(8, 257, 4), (65, 32, 4), (8, 4, 5), (8, 0, 0)],
+    ids=["rmax-above-256", "ep-above-64", "more-rows-than-rmax", "empty-round"],
 )
 def test_the_dispatch_launch_refuses_outside_its_envelope(ep, rmax, rows):
     ws, sync, ids, x = _buffers(ep=min(ep, 8), rows=rows)
@@ -119,7 +119,7 @@ def test_the_combine_launch_refuses_outside_its_envelope():
     ws, sync, _, _ = _buffers()
     out = torch.zeros((4, 4096), dtype=torch.bfloat16, device="cuda")
     with pytest.raises(RuntimeError, match=r"rc=-1"):
-        a2a_v2_combine(ws, sync, 0, 0, 1024, out, 0, 8, 4, 129, 4096, 4, 1 << 20)
+        a2a_v2_combine(ws, sync, 0, 0, 1024, out, 0, 8, 4, 257, 4096, 4, 1 << 20)
     with pytest.raises(RuntimeError, match=r"rc=-3"):
         a2a_v2_combine(ws, sync, 0, 0, 1024, out, 0, 8, 4, 32, 4096, 3, 1 << 20)
 

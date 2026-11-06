@@ -40,7 +40,7 @@ MAX_TOKENS = 256
 
 def sync_bytes(v2: Any, ep_size: int) -> int:
     """The region the LL dispatch + pull combine use at ``ep_size`` ranks: the LL layout without the
-    push combine's rows (8.6 MB at 8 ranks)."""
+    push combine's rows (17.3 MB at 8 ranks)."""
     report = v2.sizes(ep_size)
     return report[3] - ep_size * report[4] * report[7]
 

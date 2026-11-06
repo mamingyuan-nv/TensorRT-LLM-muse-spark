@@ -106,8 +106,8 @@ def test_the_libraries_build_and_bind():
     lib = library.a2a_stack()
     assert lib is library.a2a_stack(), "built once per process"
     report = lib.sizes(8)
-    assert report[3:9] == (4_980_736, 2_490_368, 26_525_696, 9_748_480, 128, 32)
-    assert (lib.max_tokens, lib.max_local, lib.epoch_d_offset, lib.epoch_c_offset) == (128, 32, 0, 128)
+    assert report[3:9] == (9_830_400, 4_915_200, 53_035_008, 19_480_576, 256, 32)
+    assert (lib.max_tokens, lib.max_local, lib.epoch_d_offset, lib.epoch_c_offset) == (256, 32, 0, 128)
     assert len(lib.digest) == 12 and lib.digest in lib.path
     assert lib.path not in (library.a2a_v2().path, library.a2a_ctx().path)
     moe = moe_library.library()
@@ -229,7 +229,7 @@ def test_the_launches_refuse_outside_their_envelope():
     a.ep, a.me, a.L, a.rmax, a.ep_base, a.ep_rem, a.nloc, a.loc_off, a.tile_log2, a.par, a.trig_mode = (
         1, 0, 4, 4, 32, 0, 32, 0, 5, 0, 1)
     s = r.stream()
-    for field, bad in (("rmax", 129), ("ep", 9), ("L", 5), ("par", 2), ("nloc", 64), ("ep_rem", 1), ("loc_off", 3)):
+    for field, bad in (("rmax", 257), ("ep", 9), ("L", 5), ("par", 2), ("nloc", 64), ("ep_rem", 1), ("loc_off", 3)):
         old = getattr(a, field)
         setattr(a, field, bad)
         if field == "nloc":
@@ -240,7 +240,7 @@ def test_the_launches_refuse_outside_their_envelope():
     f = lib.FinalizeArgs()
     f.ep, f.rmax, f.par, f.trig_mode, f.out, f.g2_rows = 1, 4, 0, 0, 0, 1
     assert lib.lib.dep8_a2a_stack_finalize(ctypes.byref(f), 0, 1, s) < 0, "local mode without out"
-    f.rmax = 129
+    f.rmax = 257
     assert lib.lib.dep8_a2a_stack_finalize(ctypes.byref(f), 1, 1, s) < 0, "rmax"
     c = lib.CombineArgs()
     c.ep, c.rmax, c.L, c.hidden, c.split, c.out = 1, 4, 0, 4096, 3, 0
@@ -298,7 +298,7 @@ def _finalize_set(kind, seed, g2_rows=2048, rows=512):
 
 
 def _push_local(g2, e2p, w, nw, eps, rows):
-    ep, rmax = (8, rows // 8) if rows % 8 == 0 and rows // 8 <= 128 else (1, rows)
+    ep, rmax = (8, rows // 8) if rows % 8 == 0 and rows // 8 <= 256 else (1, rows)
     out = torch.full((rows, HID), 7.0, dtype=torch.bfloat16, device="cuda")
     finalize_push(g2, g2.shape[0], e2p, w, nw, eps, out, None, None, 0, ep, rmax, 0, False)
     return out
@@ -486,8 +486,8 @@ def _round(r, wts, payloads, L, rmax, nw, eps=1e-5, combine=True):
     v = r.lx_views(par, rmax)
     sizes = lib.sizes(tile, 0, rmax, 8, HID, INTER, EXPERTS1, 0, 32, config)
     if not hasattr(r, "buffers"):  # one persistent set (allocated eagerly, before any capture)
-        all_sizes = [lib.sizes(t, 0, 128, 8, HID, INTER, EXPERTS1, 0, 32, c) for t, c in (
-            (8, 145), (16, 136), (32, 236), (128, 23)) if lib.valid(t, 0, 128, 8, HID, INTER, 32, c)[0]]
+        all_sizes = [lib.sizes(t, 0, rm, 8, HID, INTER, EXPERTS1, 0, 32, c) for rm in (128, 256) for t, c in (
+            (8, 145), (16, 136), (32, 236), (128, 23), (128, 20)) if lib.valid(t, 0, rm, 8, HID, INTER, 32, c)[0]]
         r.buffers = _buffers([max(column) for column in zip(sizes, *all_sizes)])
     buffers = r.buffers
     g2 = prerouted_experts(v["x"], v["sf"].reshape(-1), v["ids"], v["sc"], r.meta, wts.arguments, tile, config, buffers,
