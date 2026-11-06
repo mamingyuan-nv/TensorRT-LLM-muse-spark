@@ -162,7 +162,7 @@ def warm_up(attend_op: Any, fold_op: Any, mma_k: int) -> None:
     ``MetaInitMode`` (``pyexecutor/model_loader.py``), a ``TorchDispatchMode`` that turns every
     ``torch.empty`` / ``empty_like`` into a meta tensor. The launches below go through ``ctypes`` with
     raw data pointers, and a meta tensor's is null: the kernels would write through it (a CUDA illegal
-    address on every rank at construction, the served S8 preview 2026-11-05). The synthetic tensors
+    address on every rank at construction, as the served build of this path showed). The synthetic tensors
     are this call's own and freed on return, so the model's construction mode is unaffected.
     """
     from torch.utils._python_dispatch import _disable_current_modes
