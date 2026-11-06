@@ -403,12 +403,45 @@ DEP8_PATHS: frozenset = frozenset(
     }
 )
 
+#: The fast paths of the DFlash (``max_draft_len`` 7) composition: ``DEP8_PATHS`` without the paths
+#: whose contract excludes speculative decoding -- ``kv_slot_colocate`` (draft-token KV relocation
+#: assumes the image's slot order), ``global_decode_splitkv`` / ``global_decode_dielocal`` and
+#: ``swa_persist`` (one token per request) -- and without ``fused_softcap`` / ``vocab_parallel_head``:
+#: the DFlash drafter scores its draft tokens through the target's ``lm_head`` (shared module), so a
+#: path that changes the head's arithmetic could change what the drafter proposes. Every path kept
+#: decides per call from the live step (rows, context rows) and runs the built-in module otherwise.
+DFLASH_EXCLUDED_PATHS: frozenset = frozenset(
+    {
+        "kv_slot_colocate",
+        "global_decode_splitkv",
+        "global_decode_dielocal",
+        "swa_persist",
+        "fused_softcap",
+        "vocab_parallel_head",
+    }
+)
+DFLASH_PATHS: frozenset = DEP8_PATHS - DFLASH_EXCLUDED_PATHS
+
+#: The speculative key of the DFlash composition (``dispatch.speculation_of`` of a DFlash config
+#: with ``max_draft_len`` 7).
+DFLASH7 = "dflash7"
+
 #: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast
 #: paths served, the GPU topology they were validated on, and the composition's own
 #: preconditions; every other deployment runs the built-in modules only.
 TARGET_PATHS = {
     (107, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
         served=DEP8_PATHS,
+        topology=_dispatch.TWO_TRAYS_OF_4,
+        preconditions=(
+            _dispatch.SM107_FUSED_KERNELS,
+            _dispatch.FUSED_RESIDUAL,
+            _dispatch.UNFUSED_PREATTENTION,
+            _dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER,
+        ),
+    ),
+    (107, DFLASH7): _dispatch.TargetPaths(
+        served=DFLASH_PATHS,
         topology=_dispatch.TWO_TRAYS_OF_4,
         preconditions=(
             _dispatch.SM107_FUSED_KERNELS,

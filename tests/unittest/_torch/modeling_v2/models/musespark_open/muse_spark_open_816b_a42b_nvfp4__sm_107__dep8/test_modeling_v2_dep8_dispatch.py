@@ -132,8 +132,25 @@ def test_every_served_path_is_a_fast_path_and_every_composition_is_closed():
             )
 
 
-def test_the_one_composition_is_sm107_without_speculation_on_two_trays():
-    assert set(modeling.TARGET_PATHS) == {(107, dispatch.NO_SPECULATION)}
+def test_the_compositions_are_sm107_without_speculation_and_with_dflash7():
+    assert set(modeling.TARGET_PATHS) == {(107, dispatch.NO_SPECULATION), (107, modeling.DFLASH7)}
+    dflash = modeling.TARGET_PATHS[107, modeling.DFLASH7]
+    assert modeling.DFLASH_EXCLUDED_PATHS == {
+        "kv_slot_colocate",
+        "global_decode_splitkv",
+        "global_decode_dielocal",
+        "swa_persist",
+        "fused_softcap",
+        "vocab_parallel_head",
+    }
+    assert dflash.served == modeling.DEP8_PATHS - modeling.DFLASH_EXCLUDED_PATHS
+    assert modeling.DFLASH_EXCLUDED_PATHS <= modeling.DEP8_PATHS
+    none = modeling.TARGET_PATHS[107, dispatch.NO_SPECULATION]
+    assert dflash.topology is none.topology
+    assert dflash.preconditions == none.preconditions
+
+
+def test_the_composition_without_speculation_is_this_stages_paths_on_two_trays():
     served = modeling.TARGET_PATHS[107, dispatch.NO_SPECULATION]
     assert served.served == modeling.DEP8_PATHS
     assert served.topology is dispatch.TWO_TRAYS_OF_4
@@ -185,6 +202,9 @@ def test_the_served_deployment_has_its_composition():
 
 
 _SPEC = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="DFLASH"), max_draft_len=7)
+#: A speculative mode without a composition (another draft length).
+_SPEC6 = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="DFLASH"), max_draft_len=6)
+_EAGLE3 = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="EAGLE3_ONE_MODEL"), max_draft_len=3)
 
 
 @pytest.mark.parametrize(
@@ -192,7 +212,9 @@ _SPEC = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="DFLASH"), max_draft_
     [
         (_model_config(), _SM103),
         (_model_config(), None),
-        (_model_config(spec_config=_SPEC), _SM107),
+        (_model_config(spec_config=_SPEC6), _SM107),
+        (_model_config(spec_config=_EAGLE3), _SM107),
+        (_model_config(spec_config=_SPEC), _SM103),
         (_model_config(quant_algo=None), _SM107),
         (_model_config(gpus_per_node=8), _SM107),
         (
@@ -203,7 +225,10 @@ _SPEC = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="DFLASH"), max_draft_
         ),
         (_model_config(**dict(_DEP8, enable_attention_dp=False)), _SM107),
     ],
-    ids=["sm103", "no-device", "dflash7", "bf16-checkpoint", "one-node-of-8", "dep4", "tep8"],
+    ids=[
+        "sm103", "no-device", "dflash6", "eagle3", "dflash7-sm103", "bf16-checkpoint", "one-node-of-8",
+        "dep4", "tep8",
+    ],
 )
 def test_every_other_deployment_has_no_composition(config, capability):
     assert dispatch.composition(config, modeling.TARGET_PATHS, capability) is None
@@ -215,6 +240,12 @@ def test_every_other_deployment_has_no_composition(config, capability):
 def test_the_speculation_key():
     assert dispatch.speculation_of(None) == "none"
     assert dispatch.speculation_of(_SPEC) == "dflash7"
+    assert dispatch.speculation_of(_SPEC6) == "dflash6"
+
+
+def test_the_dflash7_deployment_has_its_composition():
+    served = dispatch.composition(_model_config(spec_config=_SPEC), modeling.TARGET_PATHS, _SM107)
+    assert served is modeling.TARGET_PATHS[107, modeling.DFLASH7]
 
 
 # --------------------------------------------------------------------------
@@ -299,8 +330,16 @@ def test_the_served_composition_composes_its_paths(eight_ranks, mode):
     assert plan.paths == modeling.DEP8_PATHS
 
 
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_the_dflash7_composition_composes_its_paths(eight_ranks, mode):
+    plan = dispatch.compose(
+        _text_model(), _model_config(spec_config=_SPEC), mode, modeling.TARGET_PATHS, _SM107, 32
+    )
+    assert plan.paths == modeling.DFLASH_PATHS
+
+
 def test_no_composition_is_the_builtin_modules_under_auto_and_an_error_under_require(eight_ranks):
-    config = _model_config(spec_config=_SPEC)
+    config = _model_config(spec_config=_SPEC6)
     plan = dispatch.compose(
         _text_model(), config, ModelingV2Mode.AUTO, modeling.TARGET_PATHS, _SM107
     )
