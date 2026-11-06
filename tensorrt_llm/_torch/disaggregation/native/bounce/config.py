@@ -120,6 +120,45 @@ def direction_from_env() -> str:
     return value
 
 
+# Opt-in just-in-time per-writer receive grant (default 0 keeps the dispatch-time reserve). Read on
+# the generation (receiver) side, which decides; the context side follows the flag in the request.
+# With it on, no receive region is reserved at dispatch: each context writer asks for a slot of its
+# own size right before it gathers, and its slot is released as soon as its own fragments are
+# scattered, so a slot is not held through the sender's queue or the sibling writers.
+_JIT_ENV = "TRTLLM_KV_BOUNCE_JIT"
+# Total time (ms) a context writer keeps asking while the receive region is full before it takes
+# the per-fragment path for that one flow. Read on the context (sender) side.
+_JIT_WAIT_MS_ENV = "TRTLLM_KV_BOUNCE_JIT_WAIT_MS"
+DEFAULT_JIT_WAIT_MS = 1000
+
+
+def bounce_jit_from_env() -> bool:
+    """Read the just-in-time grant switch. Unset or empty is off; any value other than 0 or 1
+    raises ValueError, so a recipe typo cannot silently keep the dispatch-time reserve."""
+    raw = os.environ.get(_JIT_ENV)
+    if raw is None or raw.strip() == "":
+        return False
+    value = raw.strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{_JIT_ENV}={raw!r} is not supported; expected 0 or 1")
+    return value == "1"
+
+
+def bounce_jit_wait_ms_from_env() -> int:
+    """Read the sender's grant wait budget in ms. Unset or empty is the default; a value that is
+    not an integer of at least 0 raises ValueError."""
+    raw = os.environ.get(_JIT_WAIT_MS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_JIT_WAIT_MS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{_JIT_WAIT_MS_ENV}={raw!r} is not an integer") from None
+    if value < 0:
+        raise ValueError(f"{_JIT_WAIT_MS_ENV}={value} must be >= 0")
+    return value
+
+
 def _round_up(a: int, b: int) -> int:
     return (a + b - 1) // b * b
 
