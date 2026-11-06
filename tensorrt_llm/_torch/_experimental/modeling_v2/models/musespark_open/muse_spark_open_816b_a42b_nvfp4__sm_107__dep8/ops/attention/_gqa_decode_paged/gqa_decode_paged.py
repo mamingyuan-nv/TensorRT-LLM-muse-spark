@@ -1,11 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""The paged GQA decode kernel of flashinfer's CuTe-DSL attention, copied with one change.
+"""The paged GQA decode kernel of flashinfer's CuTe-DSL attention, copied with two changes.
 
 This file is ``flashinfer/cute_dsl/attention/gqa_decode_paged.py`` as the image ships it
 (its imports, helpers and the ``GroupedQueryAttentionDecodePaged`` kernel class), without
-the module's standalone ``run`` helper and command-line test, and with one change:
+the module's standalone ``run`` helper and command-line test, and with two changes:
 
 * the constructor takes ``p_log2_scale`` (default 0.0). Non-zero, the softmax numerator
   is ``exp2(x - colmax + p_log2_scale)`` = P * 2**p_log2_scale before the e4m3 cast that
@@ -14,6 +14,13 @@ the module's standalone ``run`` helper and command-line test, and with one chang
   unchanged. Zero compiles the original expression (``cutlass.const_expr``), bit for bit
   the image's kernel. Not valid with attention sinks or an LSE output, which stay
   unscaled; the dep8 decode path uses neither.
+* the shared-memory page-table ring has 5 slots, not 4 (``pt_stages``), and the TMA QK warp
+  syncs the warp after its ``cp.async`` wait. With 4 slots the QK warp's page-index copy for
+  tile s+1 could land in the slot of tile s-3 before the trailing TMA VO warp had read it: V
+  of that tile came from another tile's pages, rarely and timing-dependently (repeated calls
+  not bitwise equal; under compute-sanitizer racecheck, most tiles and rel-L2 ~1). The fix
+  changes no arithmetic: where the image's kernel does not hit the race the two agree bit for
+  bit. The image's kernel keeps the race; this copy is the one the dep8 target launches.
 
 flashinfer's own files are not edited: the dep8 target builds and launches this class
 itself (``global_decode_splitkv.py``), so the change reaches no other caller of flashinfer.
@@ -283,7 +290,12 @@ class GroupedQueryAttentionDecodePaged:
         # Calculate stage counts
         ##############################
         # Fixed stage counts
-        self.pt_stages = pt_stages = 4  # smem page table buffer
+        # Page-table ring: at the top of its iteration s the TMA QK warp writes tile s+1's page
+        # indices into the ring, ordered (tma_order_v) only after the TMA VO warp finished
+        # tile s - prefetch_iters - 2; the VO warp may still read tile s - prefetch_iters - 1.
+        # Tiles s - prefetch_iters - 1 .. s + 1 are live: prefetch_iters + 3 = 5 slots (the
+        # image's 4 let the QK warp overwrite the slot the VO warp was about to read).
+        self.pt_stages = pt_stages = 5  # smem page table buffer
         self.sp_stages = sp_stages = 4  # smem skip predicates
         self.p_stages = p_stages = 4  # smem P (BMM2 B)
         self.o_stages = o_stages = 2  # tmem O (BMM2 C)
@@ -987,7 +999,7 @@ class GroupedQueryAttentionDecodePaged:
         iters_s = cute.ceil_div(tiles_s - kv_split_idx, kv_splits)
         exit_early = kv_split_idx >= tiles_s
         prefetch_iters = min(2, s_stages - 1)  # MMA KQ iters to hide first softmax
-        assert pt_stages > prefetch_iters + 1
+        assert pt_stages > prefetch_iters + 2  # the live page-table tiles (see pt_stages)
 
         ##############################
         # Tmem tensor allocation
@@ -1122,6 +1134,8 @@ class GroupedQueryAttentionDecodePaged:
 
                 # Load page indices
                 cute.arch.cp_async_wait_group(1)
+                # each lane waited for its own copy; every lane reads all of them
+                cute.arch.sync_warp()
                 rPT = sPT[None, pt_index].load().reshape((pages_m, tiles_sm))
                 pt_index = pt_index_next
 
