@@ -170,6 +170,16 @@ def refusal(moe: Any) -> Optional[str]:
             reasons.append(f"no {name}")
     if int(getattr(be, "slot_start", -1)) % LOCAL_EXPERTS:
         reasons.append(f"window at {getattr(be, 'slot_start', None)}")
+    # The CuTe kernels compute plain SwiGLU without biases or activation constants (alpha / beta / clamp):
+    # anything else would be served wrong without an error, so it is refused here.
+    act = getattr(be, "activation_type", None)
+    if act is not None and getattr(act, "name", str(act)) != "Swiglu":
+        reasons.append(f"activation {getattr(act, 'name', act)}, not SwiGLU")
+    if getattr(be, "bias", False):
+        reasons.append("expert biases")
+    for name in ("act_alpha", "act_beta", "act_clamp", "act_clamp_after_silu"):
+        if getattr(be, name, None) is not None:
+            reasons.append(f"{name} set")
     return "; ".join(reasons) or None
 
 

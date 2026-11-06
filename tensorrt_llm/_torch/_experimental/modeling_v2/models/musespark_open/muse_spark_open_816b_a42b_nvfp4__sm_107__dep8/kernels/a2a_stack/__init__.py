@@ -128,24 +128,28 @@ class StackProtocol:
         tile, _config = self.tactic(ep * rmax)
         par = state.next_parity()
         meta = state.buffers
-        a2a_stack_dispatch(
-            token_selected_slots,
-            payloads,
-            state.lx,
-            comm.workspace,
-            state.hy,
-            *_topk_offsets(comm),
-            (meta["e2p"], meta["p2t"], meta["cta_batch"], meta["cta_mnlim"], meta["num_nonexit"], meta["perm_size"]),
-            comm.ep_rank,
-            ep,
-            comm.num_experts,
-            rmax,
-            par,
-            tile,
-            self.timeout_cycles,
-            trigger_late=bool(transport.DISPATCH_TRIGGER_LATE),
-            pdl=self.pdl,
-        )
+        try:
+            a2a_stack_dispatch(
+                token_selected_slots,
+                payloads,
+                state.lx,
+                comm.workspace,
+                state.hy,
+                *_topk_offsets(comm),
+                (meta["e2p"], meta["p2t"], meta["cta_batch"], meta["cta_mnlim"], meta["num_nonexit"], meta["perm_size"]),
+                comm.ep_rank,
+                ep,
+                comm.num_experts,
+                rmax,
+                par,
+                tile,
+                self.timeout_cycles,
+                trigger_late=bool(transport.DISPATCH_TRIGGER_LATE),
+                pdl=self.pdl,
+            )
+        except BaseException:
+            state.rounds -= 1  # the launch did not happen: the device epochs never saw this round
+            raise
         comm._dispatch_state["d8_stack_round"] = (par, rmax)
         views = state.lx_views(par, ep * rmax)
         recv = []

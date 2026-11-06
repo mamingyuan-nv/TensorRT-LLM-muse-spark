@@ -41,7 +41,9 @@ one; nothing here changes for it.
 
 Host state under CUDA graphs: the choice runs at capture on the bucket's facts (``max`` of a
 uniform ``all_rank_num_tokens`` is the bucket), the dispatch state is set and cleared inside the
-same forward, and every per-round counter of a protocol is a device word its kernels advance.
+same forward. A protocol's per-round state is a device word its kernels advance or, for the stack protocol, the
+host round counter that ``kernels/a2a_stack/transport.py`` keeps at an even boundary between steps (its "Round
+parity" and "Abandon" rules).
 """
 
 from __future__ import annotations

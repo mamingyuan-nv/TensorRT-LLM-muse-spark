@@ -7431,3 +7431,45 @@ the global pool co-located, the sliding-window rows' column 2 = -1, every co-loc
 batch, 8 x 16,384): one device launch per eager step, no S1 fallback, appended K/V bytes = the S1 path's, output projection
 input no further from float64 than the S1 path's; a captured decode graph: one device launch per replay, replay = eager.
 On v2s8-cand4 (negative control, out/s8/c5_probe_neg) `test_kv_view_resolves_the_layer_on_the_served_manager` fails.
+
+## S8 audit and latent-issue fixes (v2s8-cand6, on v2s8-cand5)
+
+Served-engagement audit of every S8 lever against its spec (evidence `V/audit_s8/`: `lines_*.txt` = every
+`[musespark_open]` / warning template after the `purpose=final_executor` marker, per arm; `spikes.py`; the perf
+fork's nsys kernel-family diff `V/perf_s9/decode/kfam_s8p2_vs_s6m_r{0,4}.txt`, same A-TS6 pair 968305):
+
+| lever | intended (spec) | observed served | verdict |
+|---|---|---|---|
+| S7a swa_persist | 46 SWA layers, pure decode, `k_swaf<4>` 46/step | v2s8 / v2s8p2: S1 fallback after the final KV manager (3-column pool mapping); nsys: `fmhaSm100f...SlidingOrChunkedCausal...ForGen` 46/step + `applyBiasRopeUpdateKVCacheV2` 46/step still present | broken; fixed in cand5 (bda3901) |
+| S7b dielocal (K2) | 16 global layers, decode 16..32 | `k2::k_attnK` 16/step, no `k_attnD`/`k_merge11`; engagement 1314/1314 in band, declined 0 | engaged |
+| S7c a2a_stack | 60 flat-chain layers, 20..128 tok/rank | nsys: `astk::lxm_dispatch` / `astk::fin2<1>` / `hop::shc_combine` 60/step each; layers 0, 61 (BF16 experts) keep the v1 `moeA2A*` kernels 2/step (spec) | engaged |
+| S6d FUSE + K64 | 16 global layers, pure context where the cost model gains | ctx nsys `ofmha` + `fold_q` 16 per ctx step per rank; `in use ... kernel fuse_k64` on all ranks | engaged |
+| S7d cute_experts | rounds of 640..8192 tok/rank | ctx nsys CuTe fc1/fc2 63/63 per eager step, 0 trtllm-gen FP4 | engaged |
+| kv_slot_colocate | co-locate pools whose layer count G=4 divides (global pool) | final pass: `K/V co-located in pools [1]`, kv_offset [1, 4]; the 46-layer SWA pool stays image order by design (S6a R3: "life cycle 0: 92 buffers kept in pristine order") | engaged as specified |
+| S6m paths (E1/E2, die tables, a2a_decode/ctx_combine, finalize port, 20 paths) | unchanged | install lines all ranks, die tables valid, dielocal engaged_frac_in_band 1.0000 | engaged |
+
+Other findings, none needing a code change for the served configuration:
+- Decode overlap: S8p2 vs v2s6m period -1104 us, busy -942 us; kernel-sum -1780 us. The kernel-sum excess is v2s6m's
+  `routingIndicesClusterKernel` (685 us) and `_finalize_bf16_hoisted` (357 us), which S7c removes and which already ran
+  concurrently; no new serialisation (same off-main-stream set, idle 120 vs 280 us/step). The S8 shortfall vs its
+  prediction (A -0.95 vs -1.14..-1.30) is S7a alone (perf fork, same pair).
+- Unpool `nvjet_sm107_tst_64x48` +189 us kernel time in S8p2, exposed time unchanged (737 vs 741 us): not on the
+  critical path.
+- Mid-run pure-decode spikes (28-316 ms, 1-9 per 2,000 steps) appear equally in v2s6m arms (`spikes.py`); host-side
+  (host step ~ device step), not an S8 regression; the median metric is unaffected (mean is ~1 % higher).
+- Boot: ~10 TRTLLM-Gen FMHA JIT compiles of ~4 s per executor pass ("Possible JIT Cache Missing"), during warm-up only;
+  `Attention workspace size is not enough` reallocations also during warm-up only (last one before the first served
+  iteration). Neither touches the measured window.
+
+Latent issues fixed here (review items carried open by S8; no change on the served path when the guards pass):
+1. context_fuse_fmha takes only layers whose FP8 KV scale `kv_scale_quant_orig` is exactly 1 (`route.kv_scale_is_one`,
+   read once per layer on its first context call; else a warning and the context route's own choice). The kernel
+   reads K/V unscaled (S6d review item 3). The served checkpoint's scale is 1.0 (`global_decode_splitkv in use: ...
+   kv_scale 1.0`).
+2. cute_experts refuses an activation other than plain SwiGLU, expert biases and any activation constant
+   (`act_alpha` / `act_beta` / `act_clamp` / `act_clamp_after_silu`) (S7d review open item 1). The served MoE takes the
+   image's default activation (plain SwiGLU, all constants None; pinned by a test).
+3. a2a_stack: a dispatch launch that raises after the round's parity was taken gives the round back
+   (`state.rounds -= 1`), so the host counter cannot run one round ahead of the device (S7c review S5 (i)).
+4. `comm.py` docstring: the stack protocol's per-round state is a host counter (S8-5).
+Tests: `test_modeling_v2_dep8_s8_latent_guards.py` (CPU).

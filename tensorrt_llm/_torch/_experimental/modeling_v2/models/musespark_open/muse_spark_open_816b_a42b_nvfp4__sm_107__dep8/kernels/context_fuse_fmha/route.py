@@ -148,6 +148,14 @@ class Engagement:
 ENGAGEMENT = Engagement()
 
 
+def kv_scale_is_one(attention: Any) -> bool:
+    """Whether the layer's FP8 KV dequantization scale (``kv_scale_quant_orig``) is exactly 1. FUSE reads the
+    FP8 K/V pages without that scale (its fold applies the softmax scale only), so it may only take such layers; a
+    layer without the attribute keeps unscaled K/V."""
+    scale = getattr(getattr(attention, "attn", None), "kv_scale_quant_orig", None)
+    return scale is None or float(scale.reshape(-1)[0]) == 1.0
+
+
 class LayerContextFmhaFuse(_gen_route.LayerContextFmha):
     """A global layer's context route with FUSE as its first choice (``choose``). Made by
     re-classing the layer's ``LayerContextFmha`` in place (``adopt``); ``eligible`` and ``armed`` are the
@@ -159,13 +167,15 @@ class LayerContextFmhaFuse(_gen_route.LayerContextFmha):
     fused: int = 0
     #: Whether this layer counts the steps for ``ENGAGEMENT`` (the lowest global layer).
     reporter: bool = False
+    #: ``kv_scale_is_one`` of the layer, read once on its first context call (the weights are loaded by then).
+    kv_scale_one: Optional[bool] = None
 
     @classmethod
     def adopt(cls, route: "_gen_route.LayerContextFmha", fuse: Any, reporter: bool) -> "LayerContextFmhaFuse":
         if type(route) is not _gen_route.LayerContextFmha:
             raise TypeError(f"{TAG} dep8 context_fuse_fmha: unexpected context route {type(route).__name__}")
         route.__class__ = cls
-        route.fuse, route.fused, route.reporter = fuse, 0, reporter
+        route.fuse, route.fused, route.reporter, route.kv_scale_one = fuse, 0, reporter, None
         return route
 
     def choose(self, attention: Any, q: Any, md: Any, output: Any):
@@ -175,7 +185,14 @@ class LayerContextFmhaFuse(_gen_route.LayerContextFmha):
         n = md.num_contexts
         q_lens = tuple(int(x) for x in md.prompt_lens_cpu_runtime[:n].tolist())
         kv_lens = tuple(int(x) for x in md.kv_lens_runtime[:n].tolist())
-        bound = self.fuse.decide(q_lens, kv_lens, md.num_tokens)
+        if self.kv_scale_one is None:
+            self.kv_scale_one = kv_scale_is_one(attention)
+            if not self.kv_scale_one:
+                logger.warning(
+                    f"{TAG} dep8 context_fuse_fmha declined on layer {attention.layer_idx}: its FP8 KV scale is "
+                    f"not 1 and FUSE reads K/V unscaled; the context route's own choice runs there"
+                )
+        bound = self.fuse.decide(q_lens, kv_lens, md.num_tokens) if self.kv_scale_one else None
         if bound is not None:
             self.fused += 1
             if self.reporter:
