@@ -6,8 +6,9 @@ the die-local kernel at 17..32 rows (``ops/gemm/rowk_dielocal``).
 ``install`` (load hook, collective over the eight ranks through ``agreed_install``) runs on a shell whose weights
 are final and whose dense projections are ``Dep8DenseLinear`` (``dense_gemm_table``):
 
-1. the refusal: every layer's qkv+gate and o_proj is a ``Dep8DenseLinear`` with a contiguous BF16 CUDA weight of the
-   table's shape and no LoRA, and the device has two LOCALITY_DOMAIN partitions;
+1. the refusal: every layer's site projection is a ``Dep8DenseLinear`` with a contiguous BF16 CUDA weight of the
+   table's shape, and the device has two LOCALITY_DOMAIN partitions (a call with LoRA parameters never reaches the
+   die-local kernel: ``apply_linear`` takes the table path only without them);
 2. the die table (``rowk_dielocal.die_table``): every green-context SM agrees with the latency probe, both dies have
    SMs;
 3. per layer and site a ``DLWeight`` (the weight's rows split in two halves, one per die's LOCALITY_DOMAIN pool; the
@@ -70,8 +71,6 @@ def refusal(text_model: Any) -> Any:
             return f"layer {index} {site}: the weight is not a contiguous BF16 CUDA tensor"
         if tuple(w.shape) != _table.SITE_SHAPES[site]:
             return f"layer {index} {site}: weight {tuple(w.shape)}, the table's is {_table.SITE_SHAPES[site]}"
-        if getattr(linear, "lora", None) is not None:
-            return f"layer {index} {site}: carries LoRA"
     return None
 
 
