@@ -186,7 +186,7 @@ def test_the_combine_reference_is_the_stock_tree_rounded_once():
 
 def test_is_valid_refuses_what_the_dispatch_would_answer_wrongly():
     ws, sync, ids, x = _buffers()
-    ok = dict(token_selected_slots=ids, payloads=[x, ids], workspace=ws, sync=torch.zeros((8, 9_000_000), dtype=torch.uint8, device="cuda"),
+    ok = dict(token_selected_slots=ids, payloads=[x, ids], workspace=ws, sync=torch.zeros((8, 18_000_000), dtype=torch.uint8, device="cuda"),
               payload_offsets=[0, 4 * 8 * 2048], topk_target_offset=0, topk_send_offset=1024, ep_rank=0, ep_size=8,
               num_experts=256, runtime_max_tokens_per_rank=4, expert_id_payload_index=1, invalid_token_expert_id=-1,
               timeout_cycles=1 << 20)

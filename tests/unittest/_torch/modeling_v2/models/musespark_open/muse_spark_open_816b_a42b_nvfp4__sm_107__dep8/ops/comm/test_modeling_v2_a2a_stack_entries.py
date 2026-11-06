@@ -134,8 +134,9 @@ class OneRank:
         self.lx = torch.empty((1, self.lx_bytes), dtype=torch.uint8, device="cuda")
         self.hy = torch.zeros((1, self.hy_bytes), dtype=torch.uint8, device="cuda")
         self.ws = torch.zeros((1, 65536), dtype=torch.uint8, device="cuda")
-        self.offs = (0, 128 * 8 * 4)
-        self.meta = (torch.full((128 * 8,), -7, dtype=torch.int32, device="cuda"),
+        tok = rep[7]  # the library's tokens per rank (kLXMaxTok): the routing words and e2p hold tok x 8 entries
+        self.offs = (0, tok * 8 * 4)
+        self.meta = (torch.full((tok * 8,), -7, dtype=torch.int32, device="cuda"),
                      torch.full((8192,), -7, dtype=torch.int32, device="cuda"),
                      torch.full((512,), -7, dtype=torch.int32, device="cuda"),
                      torch.full((512,), -7, dtype=torch.int32, device="cuda"),
