@@ -106,6 +106,9 @@ def _core(m_emb: float):
         dtype=torch.bfloat16,
         _prefill_sp_enabled=False,
         _sp_mapping=None,
+        # The built-in forward's MNNVL all-reduce workspace reservation (daaba 8097c092): None unless
+        # MuseSparkOpen prefill sequence parallelism is on (a TEP feature), as for every DEP8 deployment.
+        _mnnvl_reserve_tokens=None,
     )
     return core, log
 
