@@ -250,7 +250,7 @@ def test_the_refusal_census():
         pass
 
     assert all("quant method Other" in why for why in cmx.refusals(_stand_in(dgt_table.SITE_SHAPES, Other), ("pool",)))
-    assert not cmx.installed(_stand_in(dgt_table.SITE_SHAPES))
+    assert not cmx.installed(_stand_in(dgt_table.SITE_SHAPES), {(0, "qkv"): ((1024, cmx.UNBOUNDED),)})
 
 
 # --------------------------------------------------------------------------
