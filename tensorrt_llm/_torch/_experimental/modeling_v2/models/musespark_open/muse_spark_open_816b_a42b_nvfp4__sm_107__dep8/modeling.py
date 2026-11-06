@@ -420,7 +420,10 @@ DFLASH_EXCLUDED_PATHS: frozenset = frozenset(
         "vocab_parallel_head",
     }
 )
-DFLASH_PATHS: frozenset = DEP8_PATHS - DFLASH_EXCLUDED_PATHS
+#: The fast paths the DFlash composition adds (never served without speculation):
+#: ``global_verify_split_kv`` (the global layers' verify-step FMHA, the colleague's served kernel).
+DFLASH_ADDED_PATHS: frozenset = frozenset({"global_verify_split_kv"})
+DFLASH_PATHS: frozenset = (DEP8_PATHS - DFLASH_EXCLUDED_PATHS) | DFLASH_ADDED_PATHS
 
 #: The speculative key of the DFlash composition (``dispatch.speculation_of`` of a DFlash config
 #: with ``max_draft_len`` 7).
