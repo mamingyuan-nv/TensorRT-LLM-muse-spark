@@ -134,10 +134,17 @@ def _get_meta_buffers(stream_handle: int, need: int, dev):
 
 
 def _launch_batched_copy(
-    dst_addrs: np.ndarray, src_addrs: np.ndarray, sizes: np.ndarray, stream
+    dst_addrs: np.ndarray,
+    src_addrs: np.ndarray,
+    sizes: np.ndarray,
+    stream,
+    *,
+    alloc_on_stream: bool = False,
 ) -> bool:
     """Run the single batched copy on the stream. Returns False when the caller must use the loop
-    fallback."""
+    fallback. ``alloc_on_stream`` allocates the metadata buffers with the stream current, so the
+    caching allocator ties the device block to that stream and not to the legacy default stream;
+    the non-blocking send stream needs this, the default keeps the legacy allocation site."""
     if not _HAVE_TRITON or not torch.cuda.is_available():
         return False
 
@@ -153,7 +160,11 @@ def _launch_batched_copy(
     # pack all three address arrays into one pinned buffer and one async copy, so the kernel is
     # ordered after it
     stream_handle = int(stream)
-    pinned, devt = _get_meta_buffers(stream_handle, 3 * n, dev)
+    if alloc_on_stream:
+        with torch.cuda.stream(torch.cuda.ExternalStream(stream_handle)):
+            pinned, devt = _get_meta_buffers(stream_handle, 3 * n, dev)
+    else:
+        pinned, devt = _get_meta_buffers(stream_handle, 3 * n, dev)
     host = pinned.numpy()
     host[:n] = dst_addrs
     host[n : 2 * n] = src_addrs
@@ -192,14 +203,16 @@ def gather_contiguous(
     offsets: np.ndarray,
     *,
     stream,
+    alloc_on_stream: bool = False,
 ) -> None:
     """Gather each source fragment into its place in the contiguous buffer, asynchronously. The
-    caller syncs before issuing the write."""
+    caller syncs before issuing the write. ``alloc_on_stream`` is forwarded to the batched copy
+    (see _launch_batched_copy)."""
     src_addrs = np.asarray(src_ptrs, dtype=np.int64)
     dst_addrs = np.int64(dst_base) + np.asarray(offsets, dtype=np.int64)
     sizes = np.asarray(sizes, dtype=np.int64)
 
-    if _launch_batched_copy(dst_addrs, src_addrs, sizes, stream):
+    if _launch_batched_copy(dst_addrs, src_addrs, sizes, stream, alloc_on_stream=alloc_on_stream):
         return
 
     _copy_frags(

@@ -53,6 +53,46 @@ def _env_int_gate(name: str, default: int) -> int:
     return value
 
 
+# Opt-in creation mode for the sender's gather stream (default 0 keeps today's blocking stream).
+# A blocking stream implicitly waits on the legacy default stream, so a gather can queue behind a
+# whole forward step; a non-blocking stream does not. The gather's KV inputs are already complete
+# when a send starts (see VmmBounceTransport._new_stream), so no ordering is lost.
+# - 0 or unset: cudaStreamCreate (blocking, legacy behavior)
+# - 1: cudaStreamCreateWithFlags(cudaStreamNonBlocking)
+# - 2: cudaStreamCreateWithPriority(cudaStreamNonBlocking, greatest priority)
+_SEND_STREAM_NONBLOCKING_ENV = "TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING"
+SEND_STREAM_BLOCKING = 0
+SEND_STREAM_NONBLOCKING = 1
+SEND_STREAM_NONBLOCKING_HIGH_PRIORITY = 2
+_SEND_STREAM_MODES = (
+    SEND_STREAM_BLOCKING,
+    SEND_STREAM_NONBLOCKING,
+    SEND_STREAM_NONBLOCKING_HIGH_PRIORITY,
+)
+
+
+def send_stream_mode_from_env() -> int:
+    """Read the send-stream creation mode from the env. Unset or empty is 0; any value other than
+    0, 1 or 2 raises ValueError, because silently keeping the blocking stream would hide a typo in
+    a benchmark recipe."""
+    raw = os.environ.get(_SEND_STREAM_NONBLOCKING_ENV)
+    if raw is None or raw.strip() == "":
+        return SEND_STREAM_BLOCKING
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"{_SEND_STREAM_NONBLOCKING_ENV}={raw!r} is not an integer; expected one of "
+            f"{_SEND_STREAM_MODES}"
+        ) from None
+    if value not in _SEND_STREAM_MODES:
+        raise ValueError(
+            f"{_SEND_STREAM_NONBLOCKING_ENV}={value} is not supported; expected one of "
+            f"{_SEND_STREAM_MODES}"
+        )
+    return value
+
+
 def _round_up(a: int, b: int) -> int:
     return (a + b - 1) // b * b
 
