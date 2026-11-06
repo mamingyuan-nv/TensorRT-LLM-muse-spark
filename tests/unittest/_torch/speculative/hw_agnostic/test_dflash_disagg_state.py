@@ -172,7 +172,7 @@ def test_the_latest_capture_is_the_one_sent(monkeypatch):
         ("no_arena_slot", "no free drafter arena slot"),
     ],
 )
-def test_install_refuses_and_counts(monkeypatch, caplog, case, reason):
+def test_install_refuses_and_counts(monkeypatch, case, reason):
     ctx_w, ctx = _ctx_side(monkeypatch)
     gen_w = _worker(monkeypatch, fill=False)
     gen, _ = _registry()
@@ -192,11 +192,12 @@ def test_install_refuses_and_counts(monkeypatch, caplog, case, reason):
         _transfer(ctx, gen, 7, 7)
         gen.received(7, rid=7)
         rid, arena_slot = 7, None
-    with caplog.at_level("WARNING"):
-        assert gen.install(gen_w, rid, arena_slot) is False
+    warnings = []  # the TRT-LLM logger does not propagate to pytest's caplog
+    monkeypatch.setattr(dflash.logger, "warning", lambda msg, *a, **k: warnings.append(str(msg)))
+    assert gen.install(gen_w, rid, arena_slot) is False
     torch.cuda.synchronize()
     assert gen.counters["install_failed"] == 1 and gen.counters["installed"] == 0
-    assert "install FAILED" in caplog.text and reason in caplog.text
+    assert len(warnings) == 1 and "install FAILED" in warnings[0] and reason in warnings[0]
     assert int(gen_w._ctx_k_buf.abs().sum()) == 0 and gen_w._ctx_len_host == [0] * SLOTS
     assert len(gen._free) == 4 and int(gen.pool[:, :64].sum()) == 0
 
