@@ -605,3 +605,21 @@ def test_the_attend_refuses_a_pool_view_the_kernel_would_misread():
     assert "page table" in fuse_kernel.operand_layout_refusal(pool, table.long(), rows)
     assert fuse_kernel.operand_layout_refusal(pool, torch.zeros(2, 2, 8, dtype=torch.int32)[:, :, :4], rows) is None
     assert "output rows" in fuse_kernel.operand_layout_refusal(pool, table, rows[:, : HEADS * HEAD_DIM // 2])
+
+
+def test_the_warm_up_under_the_engines_meta_init_runs_on_device_memory():
+    """The engine constructs the model under ``MetaInitMode`` (``pyexecutor/model_loader.py``), which
+    turns ``torch.empty`` into meta tensors; the installer's warm-up keeps its own tensors on the device
+    (a meta tensor's null data pointer reached the kernels: every rank of the served S8 preview hit an
+    illegal address at construction), and leaves the mode in force for the rest of the construction."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention.fold_q8 import (  # noqa: E501
+        fold_q8,
+    )
+    from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+
+    lib = fuse_library.library(fuse_route.SERVED_MMA_K)
+    with MetaInitMode():
+        assert torch.empty(1, device="cuda").is_meta
+        fuse_kernel.warm_up(context_fuse_fmha, fold_q8, lib.mma_k)
+        assert torch.empty(1, device="cuda").is_meta
+    torch.cuda.synchronize()
