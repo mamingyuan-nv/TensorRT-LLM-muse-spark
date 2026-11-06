@@ -12,3 +12,7 @@ tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
 tensorrt_llm/_torch/pyexecutor/py_executor.py
 tensorrt_llm/_torch/pyexecutor/_util.py
 tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
+tensorrt_llm/_torch/attention/backends/fmha/flashinfer_trtllm_gen.py
+tensorrt_llm/_torch/speculative/dflash.py
+tensorrt_llm/_torch/disaggregation/native/transfer.py
+tensorrt_llm/_torch/disaggregation/transceiver.py
