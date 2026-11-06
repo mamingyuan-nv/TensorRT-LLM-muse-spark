@@ -8,6 +8,10 @@ reaches flashinfer's trtllm-gen generation FMHA through ``FlashInferTrtllmGenFmh
 the generation preprocess appends the step's K/V and, with the FP8 KV cache, quantizes Q to E4M3
 and writes the FMHA scales as fp32 device scalars, then
 ``flashinfer.decode.trtllm_batch_decode_with_kv_cache`` attends with one CTA per (request, KV head).
+On sm_107 the image's manager does not list that library (``FlashInferTrtllmGenFmha._is_available``: SM100 /
+SM103 only), so ``LayerVerify.around`` arms one for the call (``arm_verify``: the layer's ``Dep8FmhaManager``
+selects ``Dep8VerifyFmha`` while it holds a call, as the colleague's sm_107 target puts its decode library in
+front of the public ones) and the generation runs the library's own preprocess and decode FMHA call.
 ``LayerVerify`` keeps that call chain and replaces only the last launch: for the duration of the
 layer's built-in call (``Dep8Attention._attn_impl`` asks ``LayerVerify.around`` when no context
 route armed the call), ``flashinfer`` as seen by ``flashinfer_trtllm_gen`` is a stand-in whose
@@ -210,6 +214,78 @@ class VerifyCall:
         self.launched = True
 
 
+def _flashinfer_gen_fmha_class():
+    from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
+
+    return FlashInferTrtllmGenFmha
+
+
+def _make_verify_fmha_class():
+    base = _flashinfer_gen_fmha_class()
+
+    class Dep8VerifyFmha(base):
+        """flashinfer's trtllm-gen library for an armed verify-step generation call: the engine's
+        ``run_generation`` (preprocess + decode FMHA) with the decode FMHA call intercepted; never selected
+        through the public path, never a context call."""
+
+        #: The armed call (``LayerVerify.around``); None otherwise.
+        d8_call = None
+        #: Generation calls run.
+        d8_runs = 0
+
+        def _is_supported(self, *args, **kwargs) -> bool:
+            return False
+
+        def run_context(self, params) -> None:
+            raise RuntimeError(f"{TAG} dep8 global_verify_split_kv: a context phase reached the verify library")
+
+        def run_generation(self, params) -> None:
+            call = self.d8_call
+            if call is None:
+                raise RuntimeError(f"{TAG} dep8 global_verify_split_kv: the verify library ran unarmed")
+            with intercepting(call):
+                super().run_generation(params)
+            self.d8_runs += 1
+
+    return Dep8VerifyFmha
+
+
+_VERIFY_FMHA = None
+
+
+def verify_fmha_class():
+    """``Dep8VerifyFmha`` (built on first use: the engine module imports here only)."""
+    global _VERIFY_FMHA
+    if _VERIFY_FMHA is None:
+        _VERIFY_FMHA = _make_verify_fmha_class()
+    return _VERIFY_FMHA
+
+
+def arm_verify(backend):
+    """Re-class ``backend``'s FMHA manager (idempotent) and give it a verify library; returns the library.
+
+    Raises:
+        RuntimeError: before the backend has a manager (weights not created).
+        TypeError: if the manager is neither the engine's ``FmhaManager`` nor already ``Dep8FmhaManager``.
+    """
+    from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
+
+    from ..context_gen_fmha.library import Dep8FmhaManager
+
+    manager = getattr(backend, "_fmha_manager", None)
+    if manager is None:
+        raise RuntimeError(f"{TAG} dep8 global_verify_split_kv: the backend has no FMHA manager yet")
+    if type(manager) is FmhaManager:
+        manager.__class__ = Dep8FmhaManager
+    elif type(manager) is not Dep8FmhaManager:
+        raise TypeError(f"{TAG} dep8 global_verify_split_kv: unexpected FMHA manager {type(manager).__name__}")
+    lib = manager.d8_verify_lib
+    if lib is None or lib.attn is not backend:
+        lib = verify_fmha_class()(backend)
+        manager.d8_verify_lib = lib
+    return lib
+
+
 class _DecodeStandIn:
     """``flashinfer.decode`` whose trtllm-gen decode call goes through ``call`` for one call."""
 
@@ -332,14 +408,22 @@ class LayerVerify:
         )
 
     @contextlib.contextmanager
-    def around(self, attn_metadata) -> Iterator[None]:
-        """The layer's built-in call, its decode FMHA intercepted on the steps this path takes."""
+    def around(self, attention, attn_metadata) -> Iterator[None]:
+        """The layer's built-in call; on the steps this path takes, with the layer's manager handing the
+        generation to the armed verify library, whose decode FMHA call is intercepted."""
         if not self.takes(attn_metadata):
             yield
             return
         call = VerifyCall(self.kv_heads)
-        with intercepting(call):
+        lib = arm_verify(attention.attn)
+        before = lib.d8_runs
+        lib.d8_call = call
+        try:
             yield
+        finally:
+            lib.d8_call = None
+        if lib.d8_runs != before + 1 and call.fallback is None and not call.launched:
+            call.fallback = "the armed verify library did not run"
         CENSUS.record(call)
 
 

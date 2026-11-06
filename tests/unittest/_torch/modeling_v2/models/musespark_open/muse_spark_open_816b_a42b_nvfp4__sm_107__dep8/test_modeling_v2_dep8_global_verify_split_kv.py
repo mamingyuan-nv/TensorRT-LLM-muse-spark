@@ -128,12 +128,38 @@ def test_the_layer_takes_pure_decode_steps_of_six_or_more_sequences(monkeypatch)
     fi_gen = verify._fi_gen()
     real = _Real()
     monkeypatch.setattr(fi_gen, "flashinfer", real)
-    with layer.around(md(1, 32)):
-        assert fi_gen.flashinfer is real
-    with layer.around(md(0, 8)):
-        assert fi_gen.flashinfer is not real
-    assert (census.calls, census.launched, census.not_called) == (1, 0, 1)
+    armed = []
+
+    class _Lib:
+        d8_call, d8_runs = None, 0
+
+    lib = _Lib()
+    monkeypatch.setattr(verify, "arm_verify", lambda backend: armed.append(backend) or lib)
+    attention = SimpleNamespace(attn="backend")
+    with layer.around(attention, md(1, 32)):
+        assert lib.d8_call is None
+    with layer.around(attention, md(0, 8)):
+        assert isinstance(lib.d8_call, verify.VerifyCall)
+    assert lib.d8_call is None and armed == ["backend"]
+    assert (census.calls, census.launched, census.not_called) == (1, 0, 0)
+    assert census.fallbacks == {"the armed verify library did not run": 1}
     assert "engaged_frac=0.0000" in census.line("test")
+
+
+def test_the_armed_manager_selects_the_verify_library_only_while_it_holds_a_call():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.context_gen_fmha.library import (  # noqa: E501
+        Dep8FmhaManager,
+    )
+
+    manager = Dep8FmhaManager.__new__(Dep8FmhaManager)
+    manager.d8_lib = None
+    lib = SimpleNamespace(d8_call=None)
+    manager.d8_verify_lib = lib
+    lib.d8_call = verify.VerifyCall()
+    assert manager.select(None, None, None, None, None, None) is lib
+    cls = verify.verify_fmha_class()
+    assert cls._is_supported(object.__new__(cls)) is False
+    assert issubclass(cls, verify._flashinfer_gen_fmha_class())
 
 
 def _reference(kw, rows):

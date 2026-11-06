@@ -439,7 +439,7 @@ class Dep8Attention(MuseSparkOpenAttention):
         if kernel is not None:
             scope = context.armed(self, kernel)
         elif verify is not None:
-            scope = verify.around(attn_metadata)
+            scope = verify.around(self, attn_metadata)
         else:
             scope = contextlib.nullcontext()
         with scope:
