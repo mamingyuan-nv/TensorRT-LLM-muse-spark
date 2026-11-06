@@ -7467,7 +7467,7 @@ Latent issues fixed here (review items carried open by S8; no change on the serv
    reads K/V unscaled (S6d review item 3). The served checkpoint's scale is 1.0 (`global_decode_splitkv in use: ...
    kv_scale 1.0`).
 2. cute_experts refuses an activation other than plain SwiGLU, expert biases and any activation constant
-   (`act_alpha` / `act_beta` / `act_clamp` / `act_clamp_after_silu`) (S7d review open item 1). The served MoE takes the
+   (`act_alpha` / `act_beta` / `act_clamp` set, or the `act_clamp_after_silu` flag true) (S7d review open item 1). The served MoE takes the
    image's default activation (plain SwiGLU, all constants None; pinned by a test).
 3. a2a_stack: a dispatch launch that raises after the round's parity was taken gives the round back
    (`state.rounds -= 1`), so the host counter cannot run one round ahead of the device (S7c review S5 (i)).

@@ -62,7 +62,7 @@ def _backend(**over):
         w2_weight=torch.empty(32, 4096, 2048, dtype=torch.uint8, device="meta"),
         fc31_alpha=torch.ones(32), fc31_scale_c=torch.ones(32), fc2_alpha=torch.ones(32),
         activation_type=SimpleNamespace(name="Swiglu"), bias=False,
-        act_alpha=None, act_beta=None, act_clamp=None, act_clamp_after_silu=None,
+        act_alpha=None, act_beta=None, act_clamp=None, act_clamp_after_silu=False,
     )
     be.__dict__.update(over)
     return be
@@ -76,8 +76,10 @@ def test_cute_experts_refuses_what_its_kernels_do_not_compute():
     assert ce.refusal(_moe(_backend())) is None
     assert "not SwiGLU" in ce.refusal(_moe(_backend(activation_type=SimpleNamespace(name="Geglu"))))
     assert "expert biases" in ce.refusal(_moe(_backend(bias=True)))
-    for name in ("act_alpha", "act_beta", "act_clamp", "act_clamp_after_silu"):
+    for name in ("act_alpha", "act_beta", "act_clamp"):
         assert f"{name} set" in ce.refusal(_moe(_backend(**{name: torch.ones(32)})))
+    assert "act_clamp_after_silu set" in ce.refusal(_moe(_backend(act_clamp_after_silu=True)))
+    assert ce.refusal(_moe(_backend(act_clamp_after_silu=None))) is None
 
 
 def test_the_default_moe_activation_passes_the_guards():
@@ -94,8 +96,9 @@ def test_the_default_moe_activation_passes_the_guards():
     module.activation, module.expert_size_per_partition = default, 32
     params = act.materialize_activation_params(default, act.resolve_activation_support(module),
                                                num_local_experts=32, device="cpu", owner="test")
-    assert (params.alpha, params.beta, params.clamp, params.clamp_after_silu) == (None, None, None, None)
-    assert ce.refusal(_moe(_backend(activation_type=kind))) is None
+    assert (params.alpha, params.beta, params.clamp) == (None, None, None) and not params.clamp_after_silu
+    assert ce.refusal(_moe(_backend(activation_type=kind, act_alpha=params.alpha, act_beta=params.beta,
+                                    act_clamp=params.clamp, act_clamp_after_silu=params.clamp_after_silu))) is None
 
 
 def test_stack_dispatch_gives_the_round_back_when_the_launch_raises(monkeypatch):

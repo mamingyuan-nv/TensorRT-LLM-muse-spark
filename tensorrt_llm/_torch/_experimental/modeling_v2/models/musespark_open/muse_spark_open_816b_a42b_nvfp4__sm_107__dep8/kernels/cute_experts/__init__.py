@@ -177,9 +177,11 @@ def refusal(moe: Any) -> Optional[str]:
         reasons.append(f"activation {getattr(act, 'name', act)}, not SwiGLU")
     if getattr(be, "bias", False):
         reasons.append("expert biases")
-    for name in ("act_alpha", "act_beta", "act_clamp", "act_clamp_after_silu"):
+    for name in ("act_alpha", "act_beta", "act_clamp"):
         if getattr(be, name, None) is not None:
             reasons.append(f"{name} set")
+    if getattr(be, "act_clamp_after_silu", None):  # a flag: the default SwiGLU leaves it False
+        reasons.append("act_clamp_after_silu set")
     return "; ".join(reasons) or None
 
 
