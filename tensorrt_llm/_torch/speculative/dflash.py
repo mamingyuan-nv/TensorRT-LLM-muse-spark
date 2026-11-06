@@ -14,7 +14,9 @@
 # limitations under the License.
 
 import os
-from collections import deque
+import threading
+import time
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, List, Optional
 
@@ -51,6 +53,404 @@ _WINDOWED_CTX_ARENA_ENV = "TRTLLM_DFLASH_WINDOWED_CTX_ARENA"
 
 def windowed_ctx_arena_enabled() -> bool:
     return os.environ.get(_WINDOWED_CTX_ARENA_ENV, "0") == "1"
+
+
+# ---------------------------------------------------------------------------
+# Disaggregated serving: the drafter's context arena travels with the KV.
+#
+# Opt-in (TRTLLM_DFLASH_DISAGG_STATE=1, default off): on a context server the
+# dense (VANILLA, windowed) arena slot of every context request is copied into a
+# staging slot in the forward that stores its context, the KV transfer of the
+# request's last slice carries that staging slot as one extra fragment, and the
+# generation server installs it into the request's arena slot when the request
+# first gets one (DFlashSpecMetadata.prepare). The generation worker then drafts
+# from the same context columns, RoPE numbering (ctx_len) and window base as the
+# aggregated worker does after the same prefill. Without the switch the
+# generation worker starts every request from an empty arena.
+#
+# A staging slot is [header | K | V]: an int64 header (magic, request key,
+# ctx_len, base, L, capacity, nkv, head_dim) and the slot's full K and V planes
+# [L, capacity, nkv, head_dim]. The registry is per process (one rank); its pool
+# is NIXL-registered by the disaggregated TransferWorker (native/transfer.py).
+# A generation request that came through a KV transfer and cannot be installed
+# (no staging slot, header mismatch, no free arena slot) is counted and logged
+# at WARNING ("DFlash disagg state: install FAILED"), never silently drafted
+# from an empty arena.
+# ---------------------------------------------------------------------------
+_DISAGG_STATE_ENV = "TRTLLM_DFLASH_DISAGG_STATE"
+_DISAGG_STATE_SLOTS_ENV = "TRTLLM_DFLASH_DISAGG_STATE_SLOTS"
+_DISAGG_STATE_MAGIC = 0x4446_4C53_5441_5445  # "DFLSTATE"
+_DISAGG_STATE_HDR_BYTES = 256
+_DISAGG_STATE_HDR_WORDS = 8
+# A context capture that is never bound to a send (warmup dummies, a request
+# cancelled before its KV went out) gives its staging slot back after this.
+_DISAGG_STATE_UNBOUND_TTL_S = 300.0
+_DISAGG_STATE_SUMMARY_PERIOD_S = 60.0
+
+
+def disagg_state_enabled() -> bool:
+    return os.environ.get(_DISAGG_STATE_ENV, "0") == "1"
+
+
+class DFlashDisaggState:
+    """Per-process staging slots that carry the drafter arena over a KV transfer.
+
+    Keys: a context capture is filed under the drafter's request id, bound to
+    the transfer session id (``disagg_request_id``) when the request's last KV
+    slice is published, and looked up under that id by the sender. A generation
+    receive allocates a slot under the session id, and on completion the slot is
+    filed under the generation request id for the install.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.pool: Optional[torch.Tensor] = None  # uint8 [slots, slot_bytes]
+        self.slot_bytes = 0
+        self.shape = None  # (L, capacity, nkv, head_dim)
+        self.dtype = None
+        self._plane_bytes = 0
+        self._free = deque()
+        self._ctx_by_req = {}  # drafter request id -> (slot, t_capture)
+        self._ctx_by_key = {}  # session id -> slot
+        self._ctx_events = {}  # slot -> (event, pinned header) of its last capture
+        self._gen_by_key = {}  # session id -> slot
+        self._gen_pending = {}  # generation request id -> (slot or None, session id)
+        self._gen_releasing = []  # (event, slot): installs whose copy may still run
+        self._side_stream = None
+        self._register = None  # callable(ptr, nbytes) from the TransferWorker
+        self._wanted = None  # ensure_pool args recorded before a TransferWorker attached
+        self.registered = False
+        self.counters = Counter()
+        self._last_summary = 0.0
+        self._warned = set()
+
+    # --- lifecycle ---------------------------------------------------------
+    def attach(self, register: Callable[[int, int], None]) -> None:
+        """Called by a disaggregated TransferWorker; registers the pool (now or once allocated)."""
+        with self._lock:
+            self._register = register
+            self.registered = False
+            pool, wanted = self.pool, self._wanted
+        if pool is not None:
+            self._do_register()
+        elif wanted is not None:
+            self.ensure_pool(*wanted)
+
+    def detach(self) -> None:
+        with self._lock:
+            self._register = None
+            self.registered = False
+
+    @property
+    def attached(self) -> bool:
+        return self._register is not None
+
+    def ensure_pool(self, L: int, capacity: int, nkv: int, hd: int, dtype, default_slots: int) -> bool:
+        """Allocate the staging pool once, for an attached (disaggregated) worker."""
+        if self.pool is not None:
+            if self.shape != (L, capacity, nkv, hd) or self.dtype != dtype:
+                self._fail_once(
+                    "shape",
+                    f"DFlash disagg state: arena shape {(L, capacity, nkv, hd)} {dtype} differs from "
+                    f"the staging pool's {self.shape} {self.dtype}; drafter state disabled",
+                )
+                return False
+            return True
+        if not self.attached:
+            self._wanted = (L, capacity, nkv, hd, dtype, default_slots)
+            return False
+        slots = int(os.environ.get(_DISAGG_STATE_SLOTS_ENV, "0") or 0) or int(default_slots)
+        elt = torch.tensor([], dtype=dtype).element_size()
+        plane = L * capacity * nkv * hd * elt
+        slot_bytes = _DISAGG_STATE_HDR_BYTES + 2 * plane
+        slot_bytes = (slot_bytes + 255) // 256 * 256
+        try:
+            pool = torch.zeros((slots, slot_bytes), dtype=torch.uint8, device="cuda")
+        except torch.OutOfMemoryError as e:  # counted: every later install fails loudly
+            self.counters["pool_alloc_failed"] += 1
+            logger.error(
+                f"DFlash disagg state: could not allocate {slots} staging slots of {slot_bytes} B: {e}"
+            )
+            return False
+        with self._lock:
+            self.pool = pool
+            self.slot_bytes = slot_bytes
+            self.shape = (L, capacity, nkv, hd)
+            self.dtype = dtype
+            self._plane_bytes = plane
+            self._free = deque(range(slots))
+            self._side_stream = torch.cuda.Stream()
+        self._do_register()
+        logger.info(
+            f"DFlash disagg state: enabled (slots={slots}, slot_bytes={slot_bytes}, "
+            f"arena L={L} capacity={capacity} nkv={nkv} head_dim={hd} {dtype}, "
+            f"pool {slots * slot_bytes / 2**30:.2f} GiB, registered={self.registered})"
+        )
+        return True
+
+    def _do_register(self) -> None:
+        with self._lock:
+            register, pool = self._register, self.pool
+        if register is None or pool is None:
+            return
+        register(pool.data_ptr(), pool.numel())
+        with self._lock:
+            self.registered = True
+
+    # --- views -------------------------------------------------------------
+    def _slot_ptr(self, slot: int) -> int:
+        return self.pool.data_ptr() + slot * self.slot_bytes
+
+    def _hdr(self, slot: int) -> torch.Tensor:
+        return self.pool[slot, : _DISAGG_STATE_HDR_WORDS * 8].view(torch.int64)
+
+    def _plane(self, slot: int, which: int) -> torch.Tensor:
+        lo = _DISAGG_STATE_HDR_BYTES + which * self._plane_bytes
+        return self.pool[slot, lo : lo + self._plane_bytes].view(self.dtype).view(self.shape)
+
+    def _alloc_locked(self) -> Optional[int]:
+        return self._free.popleft() if self._free else None
+
+    def _release(self, slot: Optional[int]) -> None:
+        """Zero the slot's header (so a stale one never passes) and return it."""
+        if slot is None:
+            return
+        with torch.cuda.stream(self._side_stream):
+            self._hdr(slot).zero_()
+        self._side_stream.synchronize()
+        with self._lock:
+            self._ctx_events.pop(slot, None)
+            self._free.append(slot)
+
+    def _fail_once(self, tag: str, msg: str) -> None:
+        if tag not in self._warned:
+            self._warned.add(tag)
+            logger.warning(msg)
+
+    # --- context side --------------------------------------------------------
+    def capture(self, worker: "DFlashWorker", rid: int, arena_slot: int) -> None:
+        """Copy one request's arena slot (after this forward's context store) into staging."""
+        now = time.monotonic()
+        with self._lock:
+            entry = self._ctx_by_req.get(rid)
+            if entry is None:
+                self._reclaim_unbound_locked(now)
+                slot = self._alloc_locked()
+                if slot is None:
+                    self._reclaim_unbound_locked(now, ttl=30.0, oldest_only=True)
+                    slot = self._alloc_locked()
+                if slot is None:
+                    self.counters["ctx_pool_exhausted"] += 1
+                    slot_ok = False
+                else:
+                    self._ctx_by_req[rid] = (slot, now)
+                    slot_ok = True
+            else:
+                slot, slot_ok = entry[0], True
+                self._ctx_by_req[rid] = (slot, now)
+        if not slot_ok:
+            logger.warning(
+                f"DFlash disagg state: no free staging slot for context request {rid}; "
+                "its generation side will fail the install"
+            )
+            return
+        ctx_len = int(worker._ctx_len_host[arena_slot])
+        base = int(worker._ctx_base_host[arena_slot]) if worker._ctx_base_host is not None else 0
+        L, cap, nkv, hd = self.shape
+        hdr = torch.tensor(
+            [_DISAGG_STATE_MAGIC, int(rid), ctx_len, base, L, cap, nkv, hd],
+            dtype=torch.int64,
+            pin_memory=prefer_pinned(),
+        )
+        self._hdr(slot).copy_(hdr, non_blocking=True)
+        self._plane(slot, 0).copy_(worker._ctx_k_buf[arena_slot], non_blocking=True)
+        if worker._ctx_v_buf is not None:
+            self._plane(slot, 1).copy_(worker._ctx_v_buf[arena_slot], non_blocking=True)
+        event = torch.cuda.Event()
+        event.record()
+        with self._lock:
+            self._ctx_events[slot] = (event, hdr)
+        self.counters["captured"] += 1
+
+    def _reclaim_unbound_locked(
+        self, now: float, ttl: float = _DISAGG_STATE_UNBOUND_TTL_S, oldest_only: bool = False
+    ) -> None:
+        stale = [r for r, (_, t) in self._ctx_by_req.items() if now - t > ttl]
+        if oldest_only and stale:
+            stale = [min(stale, key=lambda r: self._ctx_by_req[r][1])]
+        for r in stale:
+            slot, _ = self._ctx_by_req.pop(r)
+            self._ctx_events.pop(slot, None)
+            # Unbound: no sender ever saw it, so no transfer reads it.
+            self._free.append(slot)
+            self.counters["ctx_unbound_reclaimed"] += 1
+
+    def bind(self, session_id: int, rid: int) -> None:
+        """The request's last KV slice is being published: file its capture under the session id."""
+        with self._lock:
+            entry = self._ctx_by_req.pop(rid, None)
+            if entry is None:
+                self.counters["ctx_bound_without_capture"] += 1
+            else:
+                old = self._ctx_by_key.pop(session_id, None)
+                if old is not None and old != entry[0]:
+                    self._free.append(old)
+                self._ctx_by_key[session_id] = entry[0]
+                self.counters["ctx_bound"] += 1
+        if entry is None:
+            logger.warning(
+                f"DFlash disagg state: context request {rid} (session {session_id}) has no "
+                "captured drafter state; its generation side will fail the install"
+            )
+        if session_id != rid:
+            self.counters["ctx_session_ne_request_id"] += 1
+            self._fail_once(
+                "key",
+                f"DFlash disagg state: session id {session_id} != request id {rid}; the "
+                "generation side checks the header against the session id",
+            )
+
+    def fragment(self, session_id: int, dst) -> Optional[tuple]:
+        """Sender thread: (src_ptr, dst_ptr, nbytes) for the session's staging slot, or None."""
+        with self._lock:
+            slot = self._ctx_by_key.get(session_id)
+            ev = self._ctx_events.get(slot) if slot is not None else None
+        if slot is None:
+            self.counters["ctx_no_state_at_send"] += 1
+            return None
+        dst_ptr, dst_bytes = int(dst[0]), int(dst[1])
+        if dst_bytes != self.slot_bytes:
+            self.counters["ctx_dst_size_mismatch"] += 1
+            self._fail_once(
+                "dst",
+                f"DFlash disagg state: receiver slot is {dst_bytes} B, ours {self.slot_bytes} B; not sent",
+            )
+            return None
+        if ev is not None:
+            ev[0].synchronize()
+        self.counters["ctx_sent"] += 1
+        return self._slot_ptr(slot), dst_ptr, self.slot_bytes
+
+    def release_sent(self, session_id: int) -> None:
+        """The send session retired (completed, failed or cancelled): free its staging slot."""
+        with self._lock:
+            slot = self._ctx_by_key.pop(session_id, None)
+        self._release(slot)
+
+    # --- generation side -----------------------------------------------------
+    def receive_slot(self, session_id: int) -> Optional[list]:
+        """Receiver thread: [dst_ptr, nbytes] of a zeroed staging slot for this session, or None."""
+        if self.pool is None:
+            self.counters["gen_no_pool"] += 1
+            return None
+        with self._lock:
+            slot = self._gen_by_key.get(session_id)
+            if slot is None:
+                slot = self._alloc_locked()
+                if slot is None:
+                    self.counters["gen_pool_exhausted"] += 1
+                    return None
+                self._gen_by_key[session_id] = slot
+        return [self._slot_ptr(slot), self.slot_bytes]
+
+    def received(self, session_id: int, rid: int) -> None:
+        """The request's KV (and with it the staging slot) landed: file it for the install."""
+        with self._lock:
+            slot = self._gen_by_key.pop(session_id, None)
+            self._gen_pending[rid] = (slot, session_id)
+
+    def receive_failed(self, session_id: int) -> None:
+        with self._lock:
+            slot = self._gen_by_key.pop(session_id, None)
+        self._release(slot)
+
+    def install(self, worker: "DFlashWorker", rid: int, arena_slot: Optional[int]) -> Optional[bool]:
+        """Install a received state into ``arena_slot``. None: the request came through no transfer."""
+        with self._lock:
+            pending = self._gen_pending.pop(rid, None)
+        if pending is None:
+            return None
+        slot, session_id = pending
+        reason = None
+        values = None
+        if slot is None:
+            reason = "no staging slot was published for the receive"
+        elif arena_slot is None:
+            reason = "no free drafter arena slot"
+        else:
+            with torch.cuda.stream(self._side_stream):
+                values = self._hdr(slot).to("cpu").tolist()
+            magic, key, ctx_len, base, L, cap, nkv, hd = values
+            if magic != _DISAGG_STATE_MAGIC:
+                reason = "no drafter state arrived (header magic absent)"
+            elif key != session_id:
+                reason = f"header key {key} != session id {session_id}"
+            elif (L, cap, nkv, hd) != tuple(self.shape):
+                reason = f"arena shape {(L, cap, nkv, hd)} != ours {self.shape}"
+            elif not (0 <= base <= ctx_len and ctx_len - base <= cap):
+                reason = f"inconsistent ctx_len {ctx_len} / base {base}"
+        if reason is not None:
+            self.counters["install_failed"] += 1
+            logger.warning(
+                f"DFlash disagg state: install FAILED for generation request {rid} "
+                f"(session {session_id}): {reason}; it drafts from an empty arena"
+            )
+            self._release(slot)
+            return False
+        worker._ctx_k_buf[arena_slot].copy_(self._plane(slot, 0), non_blocking=True)
+        if worker._ctx_v_buf is not None:
+            worker._ctx_v_buf[arena_slot].copy_(self._plane(slot, 1), non_blocking=True)
+        if worker._ctx_base is not None:
+            worker._write_ctx_len({arena_slot: ctx_len}, {arena_slot: base})
+        else:
+            worker._write_ctx_len({arena_slot: ctx_len})
+        event = torch.cuda.Event()
+        event.record()
+        with self._lock:
+            self._gen_releasing.append((event, slot))
+        self.counters["installed"] += 1
+        return True
+
+    def staged_view(self, session_id: int, side: str) -> Optional[torch.Tensor]:
+        """The staging slot bytes a session carries (ctx: after its last capture) for the KV digest hook."""
+        with self._lock:
+            slot = (self._ctx_by_key if side == "ctx" else self._gen_by_key).get(session_id)
+            ev = self._ctx_events.get(slot) if slot is not None else None
+        if slot is None:
+            return None
+        if ev is not None:
+            ev[0].synchronize()
+        return self.pool[slot]
+
+    def poll(self) -> None:
+        """Main thread, once per iteration: free installed slots whose copy ran; periodic summary."""
+        if self._gen_releasing:
+            with self._lock:
+                done, keep = [], []
+                for e, s in self._gen_releasing:
+                    (done if e.query() else keep).append((e, s))
+                self._gen_releasing = keep
+            for _, slot in done:
+                self._release(slot)
+        now = time.monotonic()
+        if now - self._last_summary >= _DISAGG_STATE_SUMMARY_PERIOD_S and self.counters:
+            self._last_summary = now
+            with self._lock:
+                free = len(self._free)
+            logger.info(f"DFlash disagg state: counters {dict(sorted(self.counters.items()))} free_slots={free}")
+
+
+_DISAGG_STATE: Optional[DFlashDisaggState] = None
+
+
+def disagg_state_registry() -> Optional[DFlashDisaggState]:
+    """The process's drafter-state registry when TRTLLM_DFLASH_DISAGG_STATE=1, else None."""
+    global _DISAGG_STATE
+    if not disagg_state_enabled():
+        return None
+    if _DISAGG_STATE is None:
+        _DISAGG_STATE = DFlashDisaggState()
+    return _DISAGG_STATE
 
 
 def drafter_config_window(draft_config: Optional[dict]) -> Optional[int]:
@@ -617,19 +1017,28 @@ class DFlashSpecMetadata(SpecMetadata):
             # prefilling, so _store_prefill_context -- the only other assigner --
             # never runs and every request would land on the dummy slot.
             num_contexts = max(0, len(self.request_ids) - self.num_generations)
+            st = _DISAGG_STATE
             for rid in self.request_ids[num_contexts:]:
                 if (
                     rid != ATTENTION_DP_DUMMY_REQUEST_ID
                     and rid < worker._graph_dummy_id_floor
                     and rid not in worker._req_to_slot
                 ):
-                    if worker._assign_slot(rid) is None:
+                    new_slot = worker._assign_slot(rid)
+                    if st is not None:
+                        # A request whose KV came through a disaggregated transfer gets
+                        # the context server's arena slot (TRTLLM_DFLASH_DISAGG_STATE=1).
+                        st.install(worker, rid, new_slot)
+                    if new_slot is None:
                         # Not fatal -- spec dec is lossless, so the dummy-slot
                         # fallback only costs acceptance. Warn so it is not silent.
                         logger.warning(
                             f"DFlash: no free drafter slot for generation request {rid}; "
                             "it shares the dummy slot and will draft poorly."
                         )
+
+            if st is not None:
+                st.poll()
 
             # Route unknown request IDs (cuda graph padding or warmup dummies)
             # to dummy slot to avoid corrupting real request's context
@@ -1273,6 +1682,15 @@ class DFlashWorker(SpecWorkerBase):
                 torch.zeros(kv_shape, dtype=dtype, device="cuda") if kv_factor == 2 else None
             )
         self._ctx_buf_inited = True
+        st = disagg_state_registry()
+        if st is not None:
+            if self._ctx_paged or self._ctx_k_buf is None:
+                logger.warning(
+                    "DFlash disagg state: only the dense (VANILLA) context arena can be "
+                    "transferred; every disaggregated generation install will fail"
+                )
+            else:
+                st.ensure_pool(L, self._ctx_k_buf.size(2), nkv, hd, dtype, default_slots=max_batch + 16)
 
         if not self._ctx_reuse_addressable and getattr(
             draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False
@@ -1723,6 +2141,24 @@ class DFlashWorker(SpecWorkerBase):
             offset += slen
 
         self._write_ctx_len(ctx_len_updates, ctx_base_updates)
+        st = _DISAGG_STATE
+        if (
+            st is not None
+            and st.pool is not None
+            and not self._ctx_paged
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Disaggregated context server: stage each stored request's arena slot (the last
+            # chunk's capture is the one its KV transfer carries; see DFlashDisaggState).
+            for i in range(num_contexts):
+                req_id = spec_metadata.request_ids[i]
+                slot = self._req_to_slot.get(req_id)
+                if (
+                    slot is not None
+                    and req_id != ATTENTION_DP_DUMMY_REQUEST_ID
+                    and req_id < self._graph_dummy_id_floor
+                ):
+                    st.capture(self, req_id, slot)
 
     def _ensure_spec_dec_state_restored(self, attn_metadata, spec_metadata):
         # Restore first (in warmup mode kv_lens_cuda was saved and comes back

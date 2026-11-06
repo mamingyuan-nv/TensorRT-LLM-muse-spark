@@ -103,6 +103,15 @@ _FALLBACK_TX_WAIT_SLICE_S = 1.0
 _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
 
 
+def _dflash_state():
+    """The DFlash drafter-state registry when TRTLLM_DFLASH_DISAGG_STATE=1, else None (lazy import)."""
+    if os.environ.get("TRTLLM_DFLASH_DISAGG_STATE", "0") != "1":
+        return None
+    from tensorrt_llm._torch.speculative.dflash import disagg_state_registry
+
+    return disagg_state_registry()
+
+
 class _TransferNotSubmittedError(RuntimeError):
     """The sender rejected an operation before the backend could access memory."""
 
@@ -122,23 +131,25 @@ class RecvReqInfo:
     aux_slot: Optional[int] = None
     slice_id: Optional[int] = None
     bounce_dst_base: Optional[int] = None
+    # [dst_ptr, nbytes] of the receiver's DFlash drafter-state staging slot
+    # (TRTLLM_DFLASH_DISAGG_STATE=1); absent otherwise.
+    dflash_state: Optional[list] = None
 
     def to_bytes(self) -> bytes:
-        return msgpack.packb(
-            {
-                "sender_req_id": self.sender_req_id,
-                "instance_name": self.instance_name,
-                "instance_rank": self.instance_rank,
-                "block_ids_per_layer_groups": [
-                    arr.tobytes() for arr in self.block_ids_per_layer_groups
-                ],
-                "unique_rid": self.unique_rid,
-                "dst_start_token": self.dst_start_token,
-                "aux_slot": self.aux_slot,
-                "slice_id": self.slice_id,
-                "bounce_dst_base": self.bounce_dst_base,
-            }
-        )
+        d = {
+            "sender_req_id": self.sender_req_id,
+            "instance_name": self.instance_name,
+            "instance_rank": self.instance_rank,
+            "block_ids_per_layer_groups": [arr.tobytes() for arr in self.block_ids_per_layer_groups],
+            "unique_rid": self.unique_rid,
+            "dst_start_token": self.dst_start_token,
+            "aux_slot": self.aux_slot,
+            "slice_id": self.slice_id,
+            "bounce_dst_base": self.bounce_dst_base,
+        }
+        if self.dflash_state is not None:
+            d["dflash_state"] = [int(x) for x in self.dflash_state]
+        return msgpack.packb(d)
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "RecvReqInfo":
@@ -179,6 +190,9 @@ class WriteMeta:
     is_last_slice: bool = False
     meta_type: WriteMetaType = WriteMetaType.KV
     bounce_dst_base: Optional[int] = None
+    # Bytes of non-KV fragments appended to a KV write (the DFlash drafter state);
+    # excluded from the attested KV write size the receiver verifies.
+    extra_bytes: int = 0
 
 
 class MessageType:
@@ -1523,7 +1537,7 @@ class Sender(SenderBase):
         # logging off.
         transfer_size = 0
         if submitted_and_completed and agent_result == AgentResult.SUCCESS:
-            transfer_size = int(write_meta.sizes.sum())
+            transfer_size = int(write_meta.sizes.sum()) - int(write_meta.extra_bytes)
         result_msg = _make_kv_result_msg(
             self._instance_rank,
             write_meta.unique_rid,
@@ -1814,6 +1828,21 @@ class Sender(SenderBase):
             dst_frags = np.array([], dtype=np.int64)
             kv_sizes = np.array([], dtype=np.int64)
 
+        extra_bytes = 0
+        if req_info.dflash_state is not None and task._chunk.is_last:
+            frag = self._dflash_state_fragment(task._unique_rid, req_info, expected_transfers)
+            if frag is not None:
+                # Cut into pieces no larger than the largest KV fragment: the bounce gather/scatter
+                # launches (fragments x pieces of the largest one), so one 42 MB fragment among
+                # 64 KB ones would inflate that grid by ~600x. Pieces stay 16-byte multiples.
+                p_src, p_dst, p_sizes = self._dflash_pieces(
+                    *frag, int(kv_sizes.max()) if kv_sizes.size else int(frag[2])
+                )
+                src_frags = np.concatenate([src_frags, p_src])
+                dst_frags = np.concatenate([dst_frags, p_dst])
+                kv_sizes = np.concatenate([kv_sizes, p_sizes])
+                extra_bytes = int(frag[2])
+
         if timer:
             timer.record_prepare_args_end(peer_ri.instance_rank)
             timer.record_transfer_sizes(peer_ri.instance_rank, int(kv_sizes.sum()), dst_frags.size)
@@ -1823,6 +1852,7 @@ class Sender(SenderBase):
             src_ptrs=src_frags,
             dst_ptrs=dst_frags,
             sizes=kv_sizes,
+            extra_bytes=extra_bytes,
             dst_device_id=dst_device_id,
             expected_transfers=expected_transfers,
             peer_name=peer_ri.instance_name + str(peer_ri.instance_rank),
@@ -1834,6 +1864,33 @@ class Sender(SenderBase):
             is_last_slice=task._chunk.is_last,
             bounce_dst_base=req_info.bounce_dst_base,
         )
+
+    @staticmethod
+    def _dflash_pieces(src: int, dst: int, nbytes: int, max_piece: int):
+        """One contiguous range as pieces of at most ``max_piece`` bytes (16-byte multiples)."""
+        piece = max(16, min(int(max_piece), int(nbytes)) // 16 * 16)
+        offs = np.arange(0, int(nbytes), piece, dtype=np.int64)
+        return int(src) + offs, int(dst) + offs, np.minimum(piece, int(nbytes) - offs)
+
+    @staticmethod
+    def _dflash_state_fragment(unique_rid: int, req_info: RecvReqInfo, expected_transfers: int):
+        """(src, dst, nbytes) of the DFlash drafter state for this request's last KV slice, or None.
+
+        Only a one-writer pairing carries it (attention DP on both sides, or TP 1 per DP group):
+        with several context ranks writing one generation rank, each would write the whole slot.
+        """
+        st = _dflash_state()
+        if st is None:
+            return None
+        if expected_transfers != 1:
+            st.counters["ctx_multi_writer_skipped"] += 1
+            st._fail_once(
+                "multi",
+                f"DFlash disagg state: {expected_transfers} context ranks write one generation "
+                "rank; the drafter state is not sent (needs one writer per request)",
+            )
+            return None
+        return st.fragment(unique_rid, req_info.dflash_state)
 
     def _build_aux_write_meta(self, task: AuxSendTask, req_info: RecvReqInfo) -> WriteMeta:
         peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
@@ -2774,6 +2831,9 @@ class TxSession(TxSessionBase):
         if self._aux_buffer is not None and self.aux_slot is not None:
             self._aux_buffer.free_slot(self.aux_slot)
             self.aux_slot = None
+        st = _dflash_state()
+        if st is not None:
+            st.release_sent(self.disagg_request_id)
         # Unregister from Sender; keep fields alive for in-flight worker threads.
         if self._sender is not None:
             self._sender.clear_session(self.disagg_request_id)
@@ -3118,6 +3178,8 @@ class Receiver(ReceiverBase):
                 "both ctx_request_id and disagg_request_id are None for task "
                 f"unique_rid={task._unique_rid}"
             )
+        st = _dflash_state()
+        dflash_state = st.receive_slot(task._unique_rid) if st is not None else None
         # Receiver's cached prefix is implicit in block_ids size; sender derives dst_start.
         return RecvReqInfo(
             sender_req_id=sender_req_id,
@@ -3128,6 +3190,7 @@ class Receiver(ReceiverBase):
             dst_start_token=None,
             aux_slot=task._aux_slot,
             slice_id=task.slice_id,
+            dflash_state=dflash_state,
         )
 
     @staticmethod
@@ -3272,6 +3335,9 @@ class Receiver(ReceiverBase):
                     receiver_page_table=self._registrar.self_extractor.page_table,
                     dst_slot=mamba_dst_slot,
                 )
+        if receiver_req.dflash_state is not None:
+            # The DFlash drafter-state slot rides the same coalesced write (last slice).
+            extra_bytes += int(receiver_req.dflash_state[1])
         bounced = allow_bounce and self._bounce.reserve(
             receiver_req, task.expected_transfers, extra_bytes=extra_bytes
         )
@@ -4364,6 +4430,11 @@ class RxSession(RxSessionBase):
         if self._aux_buffer is not None and self.aux_slot is not None:
             self._aux_buffer.free_slot(self.aux_slot)
             self.aux_slot = None
+        st = _dflash_state()
+        if st is not None:
+            # A completed receive filed its slot for the install already (received()); this
+            # frees one a failed or cancelled receive still holds.
+            st.receive_failed(self.disagg_request_id)
         # Unregister from Receiver; keep fields alive for in-flight listener messages.
         if self._receiver is not None:
             # Reclaim any bounce region still live at teardown (closed mid-transfer) so it isn't
@@ -4629,6 +4700,7 @@ class TransferWorker:
             self._register_kv_cache()
             if self._aux_buffer is not None:
                 self._register_aux_buffer()
+            self._attach_dflash_state()
             from .bounce import create_bounce
 
             self._bounce = create_bounce(
@@ -4675,6 +4747,28 @@ class TransferWorker:
             logger.debug(f"Registered KV cache memory with transfer agent: {memory_descs}")
             self._registered_mem.append(reg_memory_desc)
 
+    def _attach_dflash_state(self):
+        """Register the DFlash drafter-state staging pool (TRTLLM_DFLASH_DISAGG_STATE=1).
+
+        The pool is allocated with the drafter arena (warmup, after this worker exists), so the
+        registration usually happens later; it then refreshes this rank's exported agent
+        descriptor, which peers load when they first register with it (after warmup).
+        """
+        st = _dflash_state()
+        if st is None:
+            return
+        device_id = self._config.device_id
+
+        def register(ptr: int, nbytes: int) -> None:
+            desc = RegMemoryDescs("VRAM", [(ptr, nbytes, device_id, "dflash_disagg_state")])
+            self._agent.register_memory(desc)
+            self._registered_mem.append(desc)
+            if self._rank_info.transfer_engine_info:
+                self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
+            logger.info(f"DFlash disagg state: registered {nbytes} B staging pool with the transfer agent")
+
+        st.attach(register)
+
     def _register_aux_buffer(self):
         assert self._aux_buffer is not None
         aux_meta = self._aux_buffer.meta
@@ -4708,6 +4802,11 @@ class TransferWorker:
         if getattr(self, "_shutdown", False):
             return
         self.request_shutdown()
+        st = _dflash_state()
+        if st is not None:
+            # This agent's registration of the staging pool goes with it; a later worker
+            # (the final executor after KV estimation) attaches and registers again.
+            st.detach()
         watchdog = getattr(self, "_retirement_watchdog", None)
         if watchdog is not None:
             watchdog.require_retired()
