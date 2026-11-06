@@ -263,6 +263,13 @@ def load(
     Returns the loader's key-accounting summary.
     """
     if plan is None or not plan.enabled("static_expert_placement"):
+        from . import levers as _levers
+
+        if "l061_experts_nvfp4" in _levers.requested():
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 lossy lever l061_experts_nvfp4 refused: it quantizes in this target's placed "
+                "loader, and the plan has no static_expert_placement"
+            )
         return MuseSparkOpenOmniForConditionalGeneration.load_weights(shell, weights, weight_mapper)
     from tensorrt_llm._torch.models.checkpoints.hf import musespark_open_weight_mapper as wm
     from tensorrt_llm.logger import logger
@@ -492,7 +499,12 @@ def load_layer_placed(
     is_quantized = f"{experts_prefix}.w13_weight_scale" in weights
     expert_start, expert_end = wm._local_expert_range(moe.experts, config.num_experts)
     # -- the relabelled block -------------------------------------------------------------------
-    if new_to_old is None:
+    if not is_quantized and getattr(getattr(moe.experts, "backend", moe.experts), "has_nvfp4", False):
+        # BF16 experts in the checkpoint, built NVFP4: the lossy lever l061_experts_nvfp4.
+        expert_weights = _l061_expert_weights_placed(
+            weights, experts_prefix, moe, layer_idx, expert_start, expert_end, config, accounting, new_to_old
+        )
+    elif new_to_old is None:
         expert_weights = wm.build_expert_weights(
             weights,
             experts_prefix,
@@ -519,6 +531,53 @@ def load_layer_placed(
     moe.experts.load_weights([expert_weights])
     expert_weights.clear()
     return new_to_old is not None
+
+
+def _l061_expert_weights_placed(
+    weights: Any,
+    prefix: str,
+    moe: Any,
+    layer_idx: int,
+    expert_start: int,
+    expert_end: int,
+    config: Any,
+    accounting: Any,
+    new_to_old: Optional[torch.Tensor],
+) -> Dict[str, Any]:
+    """``levers.l061_expert_weights`` of this rank's experts (expert id ``j`` from checkpoint expert
+    ``new_to_old[j]`` when the layer is relabelled), quantized from the BF16 checkpoint.
+
+    Raises:
+        ValueError: if the layer was built NVFP4 without the lever (the checkpoint and the model
+            disagree) or the lever has no FC2 amax for it.
+    """
+    from tensorrt_llm.logger import logger
+
+    from . import levers as _levers
+
+    if "l061_experts_nvfp4" not in _levers.requested():
+        raise ValueError(
+            f"{_dispatch.TAG} dep8: layer {layer_idx}'s experts are BF16 in the checkpoint but were built NVFP4"
+        )
+    table = _levers.l061_fc2_amax()
+    if layer_idx not in table:
+        raise ValueError(f"{_dispatch.TAG} dep8 l061_experts_nvfp4: no FC2 amax for layer {layer_idx}")
+    old_ids = (
+        list(range(expert_start, expert_end))
+        if new_to_old is None
+        else [int(e) for e in new_to_old[expert_start:expert_end]]
+    )
+    w13 = _take_experts(weights, f"{prefix}.w13_weight", old_ids, accounting)
+    w2 = _take_experts(weights, f"{prefix}.w2_weight", old_ids, accounting)
+    fc1_amax = _levers.pre_expert_norm_amax(moe.pre_expert_norm.weight, config.expert_hidden_size)
+    fc2_amax = table[layer_idx]
+    logger.info(
+        f"{_dispatch.TAG} dep8 l061_experts_nvfp4: quantizing layer {layer_idx} experts [{expert_start}, "
+        f"{expert_end}) to NVFP4 at load (FC1 amax bound {fc1_amax:.6g}, FC2 amax {fc2_amax:.6g})"
+    )
+    return _levers.l061_expert_weights(
+        w13, w2, range(expert_start, expert_end), config.num_experts, config.intermediate_size, fc1_amax, fc2_amax
+    )
 
 
 def _permute_router(weight: torch.Tensor, new_to_old: torch.Tensor, num_experts: int) -> torch.Tensor:
@@ -597,11 +656,13 @@ def _build_expert_weights_placed(
 
 
 def install_loaded_features(shell: Any, plan: "_dispatch.Plan") -> None:
-    """Install the plan's load-hook fast paths on a shell whose weights are final, in order.
+    """Install the plan's load-hook fast paths on a shell whose weights are final, in order, then
+    the lossy levers ``levers.ENV`` names (none by default; ``levers.install_loaded_levers``).
 
     Raises:
-        ValueError: if the plan carries a load-hook fast path without an installer, or
-            an installer refuses (agreed over the eight ranks).
+        ValueError: if the plan carries a load-hook fast path without an installer, an
+            installer refuses (agreed over the eight ranks), or a named lever is malformed or
+            refused.
     """
     missing = _dispatch.uninstallable(plan.paths, "load", LOAD_INSTALLERS)
     if missing:
@@ -609,3 +670,8 @@ def install_loaded_features(shell: Any, plan: "_dispatch.Plan") -> None:
     for name, install in LOAD_INSTALLERS:
         if plan.enabled(name):
             install(shell, plan)
+    # The lossy levers the environment names (``levers``): none by default, and then no code
+    # and no collective runs here.
+    from . import levers as _levers
+
+    _levers.install_loaded_levers(shell, plan)
