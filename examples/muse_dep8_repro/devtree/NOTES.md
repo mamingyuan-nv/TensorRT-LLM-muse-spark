@@ -7488,3 +7488,13 @@ Tests (same file): sched1's order starves one-chunk turns behind a started 200k-
 the giant takes 8,192 every step); with s = 0.25 every step serves a turn and the giant gets >= 2,048 tokens; shortest
 uncached first without started contexts; invalid values; share without the bound is off; the closed-loop deadlock run stays
 deadlock-free with bound 1 + share; default-off equivalence unchanged (both knobs unset).
+
+### S8-sched3: per-pool-group utilization on the stall and deadlock lines (log-only)
+
+Why: AgentX run 6 rank 5 declared a deadlock on one suspended generation request with kv_cache_util 0.223. The iteration
+log's kv_cache_util is an all-pool 1 - free/max; `KvCache::resume` refuses when the MAXIMUM pool-group utilization
+(unavailable / total) exceeds `max_util_for_resume` (0.95), so one full pool group (here the sliding-window layer group,
+sized by the avg_seq_len capacity split) is invisible in it. What: `_summarize_stall` (the Stalled N/1000 and Declaring
+deadlock lines only) appends `; pools=target[L0=<per pool group> L1=<host> gate=<max_util_for_resume>] draft[...]` from
+`_introspection.storage_utilization`; best effort, never raises; no scheduling decision changes. Tests: the summary carries
+the pools field with mock managers, and shows each pool group's value when the introspection returns them.

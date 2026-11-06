@@ -573,3 +573,28 @@ def test_unset_and_zero_give_identical_decisions(env, extra_env):
     env.setenv(_ENV, "0")
     zero = simulate(**run)
     assert unset["trace"] == zero["trace"]
+
+
+# ---------------------------------------------------------------------------
+# Stall diagnostics: per-pool-group utilization (log-only)
+# ---------------------------------------------------------------------------
+
+
+def test_stall_summary_reports_pools_and_never_raises(env):
+    sched = make_scheduler(PagePool(100).mgr, 64)
+    text = sched._summarize_stall([], [], set(), set())
+    assert "; pools=target[" in text
+
+
+def test_stall_summary_shows_each_pool_group(env):
+    import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as kvm
+
+    sched = make_scheduler(PagePool(100).mgr, 64)
+    levels = {0: [0.96, 0.21], 1: [0.1, 0.05]}
+
+    def utilization(impl, level):
+        return levels.get(level, [])
+
+    with patch.object(kvm._introspection, "storage_utilization", side_effect=utilization):
+        text = sched._summarize_stall([], [], set(), set())
+    assert "L0=0.960/0.210 L1=0.100/0.050" in text

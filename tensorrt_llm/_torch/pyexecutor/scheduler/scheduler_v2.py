@@ -2461,7 +2461,46 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"kv_connector={has_connector}; "
             f"cache_tier_below_gpu={self.kv_cache_manager.has_cache_tier_below_gpu}; "
             f"transfers_in_flight={transfers_in_flight}"
+            f"{self._pool_utilization_report()}"
         )
+
+    def _pool_utilization_report(self) -> str:
+        """Per-pool-group utilization of every KV cache manager, for the stall logs.
+
+        ``unavailable / total`` per pool group (the quantity
+        ``max_util_for_resume`` gates resumes on) at every cache level
+        (L0 = GPU, L1 = host), and the gate itself. The iteration log's
+        kv_cache_util is an all-pool average and can hide one full pool group.
+        Log-only and best effort: any failure is reported in the text, never
+        raised.
+        """
+        parts = []
+        for name, manager in (
+            ("target", self.kv_cache_manager),
+            ("draft", self.draft_kv_cache_manager),
+        ):
+            if manager is None:
+                continue
+            try:
+                from ..kv_cache.kv_cache_manager_v2 import _introspection
+
+                impl = manager.impl
+                levels = []
+                for level in range(4):
+                    try:
+                        utilization = list(_introspection.storage_utilization(impl, level))
+                    except Exception:
+                        break
+                    if not utilization:
+                        break
+                    levels.append(
+                        f"L{level}=" + "/".join(f"{float(u):.3f}" for u in utilization)
+                    )
+                gate = getattr(getattr(impl, "init_config", None), "max_util_for_resume", None)
+                parts.append(f"{name}[{' '.join(levels) or 'no levels'} gate={gate}]")
+            except Exception as error:  # log-only: never let diagnostics fail a pass
+                parts.append(f"{name}[unavailable: {error!r}]")
+        return "; pools=" + (", ".join(parts) if parts else "n/a")
 
     def _free_kv_caches(self, req: LlmRequest) -> None:
         self.kv_cache_manager.free_resources(req)
