@@ -19,19 +19,34 @@ Also, on representative cells:
   (``BatchDecodePagedCuteDSLWrapper``) on the same inputs, splits and reduction: the copy
   changed nothing but the scale;
 * repeated calls are bitwise equal (the table's reductions are deterministic);
+* fault-injection builds of the kernel (a copy of its source with a clock spin inserted, compiled
+  like the shipped one) change no output bit: the TMA VO warp held back between its page-table
+  barrier and its read of the tile's page indices (the race the 5-slot page-table ring closes:
+  the image's 4-slot build fails this), and either split of the two-split atomic plan held back
+  before its store (the two BF16 adds into the zeroed output commute);
+* an atomic plan of other than two splits is refused (its sum would depend on the order);
 * the split table is the one this target ships (``SPLITS_BY_BATCH``);
 * a plan aliases the lengths and pages it was built on (a CUDA graph reads each replay's).
 """
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import importlib.util
+import sys
+import tempfile
 import zlib
+from pathlib import Path
 
 import pytest
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention import (  # noqa: E501
     global_decode_splitkv as module,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention._gqa_decode_paged import (  # noqa: E501
+    gqa_decode_paged as kernel_module,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention.decode_append_q8 import (  # noqa: E501
     decode_append_q8,
@@ -187,6 +202,99 @@ def test_repeated_calls_are_bitwise_equal(batch):
     first = run(plan, q, halves)
     for _ in range(3):
         assert torch.equal(run(plan, q, halves).view(torch.int16), first.view(torch.int16))
+
+
+#: Fault injection: clock cycles a held-back warp spins (~8 us on VR), far longer than a
+#: page-index ``cp.async`` takes to land or the other split takes to store.
+SPIN_CYCLES = 1 << 14
+#: The TMA VO warp's page-table barrier and its read of the tile's page indices.
+V_READ = (
+    "                    tma_order_k_nbar.arrive_and_wait()\n"
+    "                    rPT = sPT[None, pt_index].load().reshape((pages_k, tiles_sk))\n"
+)
+#: The TMA VO warp's wait for the corrected O and its store (atomic: the add) to the output.
+O_STORE = (
+    "            sO_final_nbar.arrive_and_wait()\n"
+    "            cute.copy(tma_atom_o, sO_tma, gO_tma)\n"
+)
+
+
+def _spin(indent: int) -> str:
+    pad = " " * indent
+    return (
+        f"{pad}_spin_t0 = cute.arch.clock64()\n{pad}_spin_t = _spin_t0\n"
+        f"{pad}while _spin_t - _spin_t0 < {SPIN_CYCLES}:\n{pad}    _spin_t = cute.arch.clock64()\n"
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _held_back(where: str):
+    """The kernel class from a copy of the shipped kernel's source with a clock spin inserted:
+    ``"v_read"`` in the TMA VO warp between its page-table barrier and its read of the page
+    indices; ``"store0"`` / ``"store1"`` before split 0's / 1's output store."""
+    lines = O_STORE.splitlines(keepends=True)
+    anchor, edit = {
+        "v_read": (V_READ, V_READ.splitlines(keepends=True)[0] + _spin(20) + V_READ.splitlines(keepends=True)[1]),
+        "store0": (O_STORE, lines[0] + "            if kv_split_idx == 0:\n" + _spin(16) + lines[1]),
+        "store1": (O_STORE, lines[0] + "            if kv_split_idx == 1:\n" + _spin(16) + lines[1]),
+    }[where]
+    source = Path(kernel_module.__file__).read_text()
+    assert source.count(anchor) == 1, f"the kernel's {where!r} anchor is not in its source exactly once"
+    name = f"_dep8_gqa_decode_paged_held_back_{where}"
+    path = Path(tempfile.mkdtemp(prefix="dep8_kernel_variant_")) / f"{name}.py"
+    path.write_text(source.replace(anchor, edit))
+    spec = importlib.util.spec_from_file_location(name, path)
+    variant = importlib.util.module_from_spec(spec)
+    sys.modules[name] = variant
+    spec.loader.exec_module(variant)
+    return variant.GroupedQueryAttentionDecodePaged
+
+
+def _with_kernel(plan, kernel_class, monkeypatch):
+    """``plan`` with its kernel compiled from ``kernel_class`` as ``compiled_kernel`` compiles it."""
+    with monkeypatch.context() as patch:
+        patch.setattr(kernel_module, "GroupedQueryAttentionDecodePaged", kernel_class)
+        kernel = module.compiled_kernel.__wrapped__(
+            plan.page, plan.heads, plan.kv_heads, plan.head_dim, plan.reduction, plan.p_log2_scale
+        )
+    return dataclasses.replace(plan, kernel=kernel)
+
+
+def _bitwise(got, expected) -> str:
+    differ = int((got.view(torch.int16) != expected.view(torch.int16)).sum())
+    return f"{differ} of {got.numel()} elements differ, max |diff| {float((got.float() - expected.float()).abs().max())}"
+
+
+@pytest.mark.parametrize("batch", (32, 16, 24))
+def test_a_lagging_v_warp_reads_its_own_tiles_pages(batch, monkeypatch):
+    """The TMA VO warp held back after its page-table barrier, before it reads the tile's page
+    indices, while the TMA QK warp runs ahead: no output bit changes (atomic, kernel and no
+    reduction). The image's 4-slot page-table ring fails this: the QK warp's next copy lands in
+    the slot first and V is read from another tile's pages."""
+    halves, block_offsets, kv_lens, q = step(batch, False, 12)
+    plan = plan_for(batch, block_offsets, kv_lens)
+    expected = run(plan, q, halves)
+    got = run(_with_kernel(plan, _held_back("v_read"), monkeypatch), q, halves)
+    assert torch.equal(got.view(torch.int16), expected.view(torch.int16)), _bitwise(got, expected)
+
+
+def test_the_two_atomic_adds_commute(monkeypatch):
+    """B=32's plan (two splits, atomic): split 0 held back before its store, then split 1, so
+    the other split's BF16 partial reaches the zeroed output first each time: the same bits."""
+    halves, block_offsets, kv_lens, q = step(32, False, 12)
+    plan = plan_for(32, block_offsets, kv_lens)
+    assert (plan.splits, plan.reduction) == (2, "atomic")
+    expected = run(plan, q, halves)
+    for where in ("store0", "store1"):
+        got = run(_with_kernel(plan, _held_back(where), monkeypatch), q, halves)
+        assert torch.equal(got.view(torch.int16), expected.view(torch.int16)), (where, _bitwise(got, expected))
+
+
+def test_an_atomic_plan_has_two_splits():
+    halves, block_offsets, kv_lens, q = step(6, False, 13)
+    for splits in (3, 4):
+        with pytest.raises(ValueError, match=f"{splits} split"):
+            module.make_plan(block_offsets, kv_lens, 6, splits, "atomic", HEADS, KV_HEADS, HEAD_DIM, PAGE)
 
 
 def test_the_split_table_is_the_measured_one():
