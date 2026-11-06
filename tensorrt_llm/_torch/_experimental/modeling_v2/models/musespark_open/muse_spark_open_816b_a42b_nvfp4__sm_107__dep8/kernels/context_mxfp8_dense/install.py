@@ -83,12 +83,27 @@ CANDIDATES: Dict[str, Tuple[Any, ...]] = {
 #: ``(out_features, in_features) -> ((fewest rows, tactic), ...)``, rows ascending: a call of M
 #: rows runs the tactic of the last entry with ``fewest rows <= M``. Pooler and unpooler are the
 #: TEP lever's entries (the same weight shapes; its sweep on one Rubin GPU under CUDA-graph
-#: replay). QKV+gate and o_proj are this target's own shapes; their entries are the fastest of
-#: ``CANDIDATES`` per row count in the same kind of sweep. Every tactic is split-K 1 and unswapped,
-#: so every entry of a shape gives the same bits.
+#: replay). QKV+gate and o_proj are this target's own shapes; their entries are a sweep of every
+#: ``CANDIDATES`` tactic at 1024..8192 rows on one Rubin GPU under CUDA-graph replay, segmented
+#: so that each bucket keeps one tactic (within 1 % of the per-row-count best on average). Every
+#: tactic is split-K 1 and unswapped, so every entry of a shape gives the same bits (checked at
+#: every measured row count).
 TACTICS: Dict[Tuple[int, int], Tuple[Tuple[int, Tuple[Any, ...]], ...]] = {
-    (18432, 8192): ((0, _BASE_256_21_CLC),),  # qkv+gate (provisional until the sweep)
-    (8192, 8192): ((0, _BASE_256_21_CLC),),  # o_proj (provisional until the sweep)
+    (18432, 8192): (  # qkv+gate
+        (0, _MIXED_256),
+        (1280, _BASE_256_21_CLC),
+        (1792, _MIXED_512),
+        (2048, _BASE_512_21),
+    ),
+    (8192, 8192): (  # o_proj
+        (0, _BASE_512X192_21_CLC_N),
+        (1280, _BASE_512_21_CLC_N),
+        (1792, _BASE_256_42),
+        (2560, _BASE_512_21),
+        (3584, _MIXED_256),
+        (5120, _BASE_256_21_CLC),
+        (8192, _MIXED_512),
+    ),
     (4096, 8192): (  # pooler
         (0, _MIXED_256),
         (1024, _BASE_256_21_CLC),
