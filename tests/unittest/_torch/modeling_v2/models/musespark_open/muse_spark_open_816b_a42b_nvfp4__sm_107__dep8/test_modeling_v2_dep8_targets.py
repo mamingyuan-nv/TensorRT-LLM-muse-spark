@@ -193,3 +193,76 @@ def test_the_step_contract_names_a_drifted_field(monkeypatch, target_class):
 def test_adopt_refuses_anything_but_the_builtin_text_model():
     with pytest.raises(TypeError, match="MuseSparkOpenModel"):
         modeling.Dep8Core.adopt(torch.nn.Module())
+
+
+# --------------------------------------------------------------------------
+# DFlash: the target-hidden-state capture survives the targets
+# --------------------------------------------------------------------------
+class _CaptureRecorder:
+    """A stand-in for ``DFlashSpecMetadata``: records what the decoder layers hand its capture hook."""
+
+    def __init__(self, layer_ids):
+        self.layer_ids = frozenset(layer_ids)
+        self.captured: list = []
+
+    def maybe_capture_hidden_states(self, layer_id, hidden_states, residual=None):
+        if layer_id in self.layer_ids:
+            to_save = hidden_states + residual if residual is not None else hidden_states
+            self.captured.append((layer_id, to_save.detach().clone()))
+
+
+class _CapturingLayer(_Layer):
+    """``_Layer`` that calls the capture hook as the built-in decoder layer does
+    (``MuseSparkOpenDecoderLayer.forward``: ``spec_metadata.maybe_capture_hidden_states(self.layer_idx,
+    hidden_states, None)`` after the FFN residual add)."""
+
+    def forward(self, position_ids, hidden_states, attn_metadata, precomputed_attn_input=None,
+                next_layer_norm=None, sp_num_tokens=None, **kwargs):
+        out = super().forward(position_ids, hidden_states, attn_metadata, precomputed_attn_input,
+                              next_layer_norm, sp_num_tokens, **kwargs)
+        hidden = out if next_layer_norm is None else out[0]
+        spec_metadata = kwargs.get("spec_metadata")
+        if spec_metadata is not None:
+            spec_metadata.maybe_capture_hidden_states(self.index, hidden, None)
+        return out
+
+
+def _capturing_core(m_emb: float):
+    core, log = _core(m_emb)
+    core.layers = torch.nn.ModuleList([_CapturingLayer(i, log) for i in range(_LAYERS)])
+    return core, log
+
+
+#: Stand-in for the DFlash drafter's ``target_layer_ids`` [1, 16, 30, 44, 59] on the 5-layer stand-in.
+_CAPTURE_LAYERS = (1, 3, 4)
+
+
+@pytest.mark.parametrize("step", ["decode", "mixed"])
+def test_the_targets_hand_the_dflash_capture_the_builtin_tensors(step):
+    """With spec_metadata set, each target captures, layer by layer and in order, the bit-exact tensors the
+    built-in forward captures: neither target skips, repeats or reorders the hook."""
+    core, _ = _capturing_core(0.75)
+    if step == "decode":
+        md = _decode_metadata()
+        ids = torch.tensor([3, 17, 42], dtype=torch.int32)
+        positions = torch.tensor([140000, 9, 2047], dtype=torch.int32)
+        target = modeling.DecodeTarget(core)
+    else:  # a mixed AGG step: a context chunk and verify rows in one forward goes to the prefill target
+        md = SimpleNamespace(num_contexts=1, num_ctx_tokens=4, all_rank_num_tokens=[12] * 8)
+        ids = torch.arange(12, dtype=torch.int32) % _VOCAB
+        positions = torch.arange(12, dtype=torch.int32)
+        target = modeling.PrefillTarget(core)
+    want = _CaptureRecorder(_CAPTURE_LAYERS)
+    builtin = MuseSparkOpenModel.forward(core, md, input_ids=ids, position_ids=positions, spec_metadata=want)
+    got = _CaptureRecorder(_CAPTURE_LAYERS)
+    out = target.forward(md, input_ids=ids, position_ids=positions, spec_metadata=got)
+    assert torch.equal(out.view(torch.int16), builtin.view(torch.int16))
+    assert [i for i, _ in got.captured] == [i for i, _ in want.captured] == list(_CAPTURE_LAYERS)
+    for (_, a), (_, b) in zip(got.captured, want.captured):
+        assert a.dtype == b.dtype and torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+def test_the_core_routes_a_mixed_dflash_step_to_the_prefill_target():
+    core = SimpleNamespace(_decode="decode", _prefill="prefill")
+    assert modeling.Dep8Core._select_target(core, SimpleNamespace(num_contexts=1)) == "prefill"
+    assert modeling.Dep8Core._select_target(core, SimpleNamespace(num_contexts=0)) == "decode"
