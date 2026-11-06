@@ -7473,3 +7473,19 @@ Latent issues fixed here (review items carried open by S8; no change on the serv
    (`state.rounds -= 1`), so the host counter cannot run one round ahead of the device (S7c review S5 (i)).
 4. `comm.py` docstring: the stack protocol's per-round state is a host counter (S8-5).
 Tests: `test_modeling_v2_dep8_s8_latent_guards.py` (CPU).
+
+### Status of the cand6 hardening (2026-11-06 02:15 PST): untagged, not served, lab gate incomplete
+
+Post-acceptance hardening only; the accepted / served S8 is **v2s8-cand5 (bda3901)**. Lab runs (jobs/s8/full_c6_body.sh):
+- `0_20261106-002728_s8c6_full` on 4dc1360: suite gate failed on two new CPU tests (test bugs: the stub FUSE bound had
+  no `.name` for the in-use log line; the activation test's stub lacked the `activation_support` class attribute).
+- `0_20261106-011302_s8c6_full2` on c770306: focused gate failed on `test_the_default_moe_activation_passes_the_guards`
+  for a real reason: the image's default SwiGLU materializes `clamp_after_silu = False` (a flag), so the guard
+  `act_clamp_after_silu is not None` would have refused the served model (cute_experts install raising on every rank).
+  Fixed in 6cb6efc (refuse only when the flag is true). The lab verdict tool said PASS on this run although a
+  tree-only test failed (focused rc 1): failures in tests absent from the pristine baseline were not counted.
+- `0_20261106-014600_s8c6_full3` is **void**: `jobs/s8/snap.sh HEAD` resolves HEAD in `tree_s8` (branch s8 = cand4
+  1666bb3), so it gated cand4, not 6cb6efc (its meta.txt: candidate snap_1666bb31a956).
+6cb6efc has therefore not passed a full lab gate; no `v2s8-cand6` tag. Before any use: snapshot by explicit SHA
+(`snap.sh 6cb6efc`), full lab gate, then the full served gates (the bytecode of `LayerContextFmhaFuse.choose` and
+`StackProtocol.dispatch` differs from cand5).
