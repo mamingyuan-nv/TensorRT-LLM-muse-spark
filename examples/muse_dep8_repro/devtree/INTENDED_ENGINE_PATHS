@@ -16,3 +16,5 @@ tensorrt_llm/_torch/attention/backends/fmha/flashinfer_trtllm_gen.py
 tensorrt_llm/_torch/speculative/dflash.py
 tensorrt_llm/_torch/disaggregation/native/transfer.py
 tensorrt_llm/_torch/disaggregation/transceiver.py
+tensorrt_llm/_torch/kv_cache_compression/quantization_for_cold_page/nvfp4_quantization.py
+tensorrt_llm/llmapi/llm_args.py
