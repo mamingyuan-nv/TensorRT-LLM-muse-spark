@@ -41,10 +41,14 @@ from tensorrt_llm._utils import CUASSERT
 from .buffer import SlotAllocator
 from .config import (
     DEFAULT_MIN_BYTES,
+    DIRECTION_BOTH,
+    DIRECTION_RECV,
+    DIRECTION_SEND,
     SEND_STREAM_BLOCKING,
     SEND_STREAM_NONBLOCKING,
     SEND_STREAM_NONBLOCKING_HIGH_PRIORITY,
     SizingContext,
+    direction_from_env,
     fit_within_free,
     send_stream_mode_from_env,
 )
@@ -75,20 +79,26 @@ class VmmBounceTransport(BounceTransport):
         """Build a transport sized from the config and clamped to free memory, or None if not even one
         chunk fits."""
         chunk = cfg.chunk_mb * _MIB
+        # Opt-in (TRTLLM_KV_BOUNCE_DIRECTION): a role-scoped transport has one region, which gets
+        # the budget both regions share by default.
+        direction = direction_from_env()
+        num_regions = 2 if direction == DIRECTION_BOTH else 1
         free_b, total_b = CUASSERT(cudart.cudaMemGetInfo())
         want_capacity = cfg.sizing.resolve(
             SizingContext(
                 free_bytes=free_b, total_bytes=total_b, chunk_bytes=chunk, device_id=device_id
             )
         )
-        capacity_bytes = fit_within_free(want_capacity, free_bytes=free_b, chunk_bytes=chunk)
+        capacity_bytes = fit_within_free(
+            want_capacity, free_bytes=free_b, chunk_bytes=chunk, num_regions=num_regions
+        )
         if capacity_bytes is None:
             logger.warning(f"[kv-bounce] disabled: only {free_b // _MIB}MiB free")
             return None
         if capacity_bytes != want_capacity:
             logger.warning(
                 f"[kv-bounce] each region clamped to {capacity_bytes // _MIB}MiB "
-                f"(2x total) to fit {free_b // _MIB}MiB free"
+                f"({num_regions}x total) to fit {free_b // _MIB}MiB free"
             )
         return cls(
             agent,
@@ -98,6 +108,7 @@ class VmmBounceTransport(BounceTransport):
             block_bytes_per_group=block_bytes_per_group,
             min_bytes=cfg.min_bytes,
             min_blocks=cfg.min_blocks,
+            direction=direction,
         )
 
     def __init__(
@@ -112,8 +123,12 @@ class VmmBounceTransport(BounceTransport):
         min_blocks: int = 96,
         quarantine_grace_s: float = _QUARANTINE_GRACE_S,
         name: str = "kv_bounce",
+        direction: str = DIRECTION_BOTH,
     ):
+        if direction not in (DIRECTION_BOTH, DIRECTION_RECV, DIRECTION_SEND):
+            raise ValueError(f"unsupported bounce direction {direction!r}")
         self._agent = agent
+        self._direction = direction
         self._device_id = device_id
         # The byte size of one cache block, listed for each attention layer group.
         self._block_bytes_per_group = list(block_bytes_per_group)
@@ -130,24 +145,56 @@ class VmmBounceTransport(BounceTransport):
         # before any region is allocated or registered, so a bad value leaks nothing.
         self._send_stream_mode = send_stream_mode_from_env()
 
-        # one registered region each for sending and receiving
-        self._send_alloc = SlotAllocator(capacity_bytes, phys_chunk_size, name=f"{name}_send")
-        self._recv_alloc = SlotAllocator(capacity_bytes, phys_chunk_size, name=f"{name}_recv")
-        self._reg_descs = [self._send_alloc.reg_descs(), self._recv_alloc.reg_descs()]
+        # One registered region each for sending and receiving, or only the one the role uses
+        # (TRTLLM_KV_BOUNCE_DIRECTION).
+        self._send_alloc: Optional[SlotAllocator] = None
+        self._recv_alloc: Optional[SlotAllocator] = None
+        if direction != DIRECTION_RECV:
+            self._send_alloc = SlotAllocator(capacity_bytes, phys_chunk_size, name=f"{name}_send")
+        if direction != DIRECTION_SEND:
+            self._recv_alloc = SlotAllocator(capacity_bytes, phys_chunk_size, name=f"{name}_recv")
+        self._reg_descs = [
+            a.reg_descs() for a in (self._send_alloc, self._recv_alloc) if a is not None
+        ]
         for d in self._reg_descs:
             self._agent.register_memory(d)
 
-        self._send_stream = self._new_stream(self._send_stream_mode)
+        self._send_stream = None
         self._send_stream_lock = threading.Lock()
-        logger.info(f"[kv-bounce] send stream mode={self._send_stream_mode}")
+        if self._send_alloc is not None:
+            self._send_stream = self._new_stream(self._send_stream_mode)
+            logger.info(f"[kv-bounce] send stream mode={self._send_stream_mode}")
 
         self._init_recv_state()
-        self._start_scatter_worker(name)
+        self._scatter_thread: Optional[threading.Thread] = None
+        if self._recv_alloc is not None:
+            self._start_scatter_worker(name)
 
-        logger.info(
-            f"[kv-bounce] Transport: send+recv regions of "
-            f"{self._send_alloc.capacity / _MIB:.1f}MiB each"
-        )
+        if direction == DIRECTION_BOTH:
+            logger.info(
+                f"[kv-bounce] Transport: send+recv regions of "
+                f"{self._send_alloc.capacity / _MIB:.1f}MiB each"
+            )
+        else:
+            logger.info(
+                f"[kv-bounce] Transport: direction={direction}, "
+                f"send={self._region_mib(self._send_alloc)}, "
+                f"recv={self._region_mib(self._recv_alloc)}"
+            )
+
+    @staticmethod
+    def _region_mib(alloc: Optional[SlotAllocator]) -> str:
+        return "none" if alloc is None else f"{alloc.capacity / _MIB:.1f}MiB"
+
+    @property
+    def can_send(self) -> bool:
+        """Whether this transport has a send region (it can gather a coalesced write)."""
+        return self._send_alloc is not None
+
+    @property
+    def can_recv(self) -> bool:
+        """Whether this transport has a receive region (it can reserve and scatter)."""
+        return self._recv_alloc is not None
 
     def _init_recv_state(self) -> None:
         # Live per-transfer state, guarded by a leaf lock: mutate and decide under it, then release
@@ -228,6 +275,13 @@ class VmmBounceTransport(BounceTransport):
         """Reserve a send slot and gather into it, or None on send-region backpressure. Eligibility
         was already decided by the receiver, so the sender only falls back under backpressure."""
         total = int(write_meta.sizes.sum())
+        if self._send_alloc is None:
+            logger.warning_once(
+                "[kv-bounce] in-place: this transport has no send region "
+                "(TRTLLM_KV_BOUNCE_DIRECTION=recv); falling back",
+                key="kv-bounce-no-send-region",
+            )
+            return None
         res = self._send_alloc.reserve(total, timeout=timeout)
         if res is None:
             logger.warning_once(
@@ -255,6 +309,8 @@ class VmmBounceTransport(BounceTransport):
 
     def release_send(self, slot_id) -> None:
         """Release a send region after its write has completed."""
+        if slot_id is None or self._send_alloc is None:
+            return
         self._send_alloc.release(slot_id)
 
     @staticmethod
@@ -280,6 +336,11 @@ class VmmBounceTransport(BounceTransport):
         to the same coalesced write (mamba/KDA recurrent state, sized by the receiver via
         ``mamba_receiver_payload_bytes``); the region must cover it or the write would overrun into the
         neighboring slot."""
+        if self._recv_alloc is None:
+            return self._skip_bounce(
+                "this transport has no receive region (TRTLLM_KV_BOUNCE_DIRECTION=send)",
+                warn_key="kv-bounce-no-recv-region",
+            )
         total = 0
         has_state_group = False
         # Block tables are positional with -1 holes (see Chunk); only the
@@ -528,18 +589,20 @@ class VmmBounceTransport(BounceTransport):
             self._apply(ctx.rid_slice, lambda c, ok=ok: c.finish_scatter(ok))
 
     def close(self) -> None:
-        self._stop.set()
-        # poison pill: wake the worker now instead of waiting out its poll
-        self._scatter_q.put(None)
-        if self._scatter_thread.is_alive():
-            self._scatter_thread.join(timeout=_CLOSE_JOIN_S)
+        if self._scatter_thread is not None:
+            self._stop.set()
+            # poison pill: wake the worker now instead of waiting out its poll
+            self._scatter_q.put(None)
+            if self._scatter_thread.is_alive():
+                self._scatter_thread.join(timeout=_CLOSE_JOIN_S)
         for d in self._reg_descs:
             try:
                 self._agent.deregister_memory(d)
             except Exception:
                 pass
-        self._send_alloc.close()
-        self._recv_alloc.close()
+        for alloc in (self._send_alloc, self._recv_alloc):
+            if alloc is not None:
+                alloc.close()
 
 
 class NoBounceTransport(BounceTransport):
@@ -548,6 +611,14 @@ class NoBounceTransport(BounceTransport):
 
     enabled = False
     _reg_descs = ()
+
+    @property
+    def can_send(self) -> bool:
+        return False
+
+    @property
+    def can_recv(self) -> bool:
+        return False
 
     def build_request(self, write_meta):
         return None
@@ -597,9 +668,10 @@ def create_bounce(agent, cfg, *, device_id: int, page_table) -> BounceTransport:
     fit, or the fabric allocation races."""
     if cfg is None:
         return NoBounceTransport()
-    # Validate the opt-in send-stream mode outside the broad except below: a bad value must fail
-    # loudly, not silently disable bounce and fall back to the per-fragment path.
+    # Validate the opt-in send-stream mode and region scope outside the broad except below: a bad
+    # value must fail loudly, not silently disable bounce and fall back to the per-fragment path.
     send_stream_mode_from_env()
+    direction_from_env()
     try:
         transport = VmmBounceTransport.from_config(
             agent, cfg, device_id=device_id, block_bytes_per_group=block_bytes_per_group(page_table)

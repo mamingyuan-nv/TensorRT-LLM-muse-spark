@@ -93,6 +93,33 @@ def send_stream_mode_from_env() -> int:
     return value
 
 
+# Opt-in role scope for the bounce regions (default "both" keeps today's two regions). A context
+# (prefill) worker only sends KV and a generation (decode) worker only receives it, so one of the two
+# regions is never used; scoping the transport to its role gives the used region the whole budget.
+# - "both" or unset: one send and one receive region (legacy)
+# - "recv": receive region only (generation workers)
+# - "send": send region only (context workers)
+_DIRECTION_ENV = "TRTLLM_KV_BOUNCE_DIRECTION"
+DIRECTION_BOTH = "both"
+DIRECTION_RECV = "recv"
+DIRECTION_SEND = "send"
+_DIRECTIONS = (DIRECTION_BOTH, DIRECTION_RECV, DIRECTION_SEND)
+
+
+def direction_from_env() -> str:
+    """Read the region scope from the env. Unset or empty is "both"; any other value than "both",
+    "recv" or "send" raises ValueError, so a recipe typo cannot silently change the regions."""
+    raw = os.environ.get(_DIRECTION_ENV)
+    if raw is None or raw.strip() == "":
+        return DIRECTION_BOTH
+    value = raw.strip().lower()
+    if value not in _DIRECTIONS:
+        raise ValueError(
+            f"{_DIRECTION_ENV}={raw!r} is not supported; expected one of {_DIRECTIONS}"
+        )
+    return value
+
+
 def _round_up(a: int, b: int) -> int:
     return (a + b - 1) // b * b
 
@@ -138,10 +165,13 @@ def fit_within_free(
     free_bytes: int,
     chunk_bytes: int,
     max_free_fraction: float = _HEADROOM_FRACTION,
+    num_regions: int = 2,
 ) -> Optional[int]:
-    """Clamp each region so the two together stay within the allowed fraction of free memory, rounded
-    to a chunk. Returns None if not even one chunk fits."""
-    budget_per_dir = (int(free_bytes * max_free_fraction) // 2 // chunk_bytes) * chunk_bytes
+    """Clamp each region so all ``num_regions`` together stay within the allowed fraction of free
+    memory, rounded down to a chunk. Returns None if not even one chunk fits."""
+    budget_per_dir = (
+        int(free_bytes * max_free_fraction) // num_regions // chunk_bytes
+    ) * chunk_bytes
     if budget_per_dir < chunk_bytes:
         return None
     capacity_bytes = min(capacity_bytes, budget_per_dir)

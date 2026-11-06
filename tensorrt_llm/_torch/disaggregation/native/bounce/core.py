@@ -218,6 +218,16 @@ class BounceTransport(ABC):
     #: True for a real transport, False for the disabled null object.
     enabled: bool = False
 
+    @property
+    def can_send(self) -> bool:
+        """Whether the transport has a send region (TRTLLM_KV_BOUNCE_DIRECTION)."""
+        return False
+
+    @property
+    def can_recv(self) -> bool:
+        """Whether the transport has a receive region (TRTLLM_KV_BOUNCE_DIRECTION)."""
+        return False
+
     @abstractmethod
     def build_request(self, write_meta):
         """Gather the request's cache into a send region and build the coalesced write, or None to
