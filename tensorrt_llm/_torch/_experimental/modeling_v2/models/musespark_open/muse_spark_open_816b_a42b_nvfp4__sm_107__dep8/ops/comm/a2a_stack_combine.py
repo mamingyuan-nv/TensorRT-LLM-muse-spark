@@ -37,7 +37,9 @@ class A2AStackCombine(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="the smallest round the stack takes at EP8 (20 tokens per rank)", spec=dict(tokens=20, routing="uniform")),
         Cell(why="decode batch 32 per rank (the served decode graph)", spec=dict(tokens=32, routing="uniform")),
-        Cell(why="the envelope's edge: 128 tokens per rank", spec=dict(tokens=128, routing="uniform")),
+        Cell(why="128 tokens per rank", spec=dict(tokens=128, routing="uniform")),
+        Cell(why="the envelope's edge: 256 tokens per rank (a DFlash verify step of 32 requests x 8 rows)",
+             spec=dict(tokens=256, routing="uniform")),
         Cell(why="every token's 8 experts on one rank (one contribution per token, 7 dropped k)",
              spec=dict(tokens=32, routing="one_rank")),
         Cell(why="uneven counts with a zero-token rank (L = 0 still advances the epoch)",

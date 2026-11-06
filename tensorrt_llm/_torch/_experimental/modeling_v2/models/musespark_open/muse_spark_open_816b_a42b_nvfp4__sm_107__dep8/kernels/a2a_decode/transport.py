@@ -31,10 +31,11 @@ import torch
 SYNC_KEY = "d8_a2a_v2_sync"
 
 #: The shipped protocol settings (measured defaults; module constants, no env):
-#: LL dispatch rows, the pull combine with 4 CTAs per token, v2 rounds up to 128 tokens per rank.
+#: LL dispatch rows, the pull combine with 4 CTAs per token, v2 rounds up to 256 tokens per rank (DFlash verify
+#: steps: 32 requests x 8 rows).
 DISPATCH_LL = True
 COMBINE_SPLIT = 4
-MAX_TOKENS = 128
+MAX_TOKENS = 256
 
 
 def sync_bytes(v2: Any, ep_size: int) -> int:

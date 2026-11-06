@@ -48,7 +48,7 @@ import torch
 STATE_KEY = "d8_a2a_stack"
 
 #: The shipped protocol settings (the measured study's; module constants, no env).
-MAX_TOKENS = 128
+MAX_TOKENS = 256
 #: The expert tiles whose routing metadata the dispatch writes (its ``tile_log2``): the tactics' tiles of the
 #: band's buckets (expert_tactics: bucket 16 tile 8, 32 tile 32, 64 tile 16, 128 tile 128).
 TILES = (8, 16, 32, 128)

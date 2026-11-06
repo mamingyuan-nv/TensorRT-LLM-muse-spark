@@ -213,18 +213,18 @@ def _payloads(rows):
 def test_the_band_starts_where_the_sparse_finalize_does():
     assert a2a_stack.SPARSE_MIN_ROWS == 160
     assert (a2a_stack.min_tokens(8), a2a_stack.min_tokens(4), a2a_stack.min_tokens(2)) == (20, 40, 80)
-    assert stack_transport.MAX_TOKENS == 128 and stack_transport.COMBINE_SPLIT == 4
+    assert stack_transport.MAX_TOKENS == 256 and stack_transport.COMBINE_SPLIT == 4
     assert stack_transport.TILES == (8, 16, 32, 128), "the tiles of expert_tactics' buckets 16, 64, 32, 128"
 
 
-@pytest.mark.parametrize("rmax", [20, 21, 32, 64, 100, 128])
+@pytest.mark.parametrize("rmax", [20, 21, 32, 64, 100, 128, 129, 160, 161, 200, 256])
 def test_the_stack_takes_its_band_of_the_flat_chains_rows(rmax):
     stack = _RecordingStack()
     rows = _nvfp4_rows(3)
     assert stack.dispatch_refusal(_builtin_comm(), rmax, _payloads(rows), rows["token_selected_slots"], 2, {}) is None
 
 
-@pytest.mark.parametrize("rmax", [0, 1, 8, 19, 129, 256, 8000])
+@pytest.mark.parametrize("rmax", [0, 1, 8, 19, 257, 512, 8000])
 def test_the_stack_refuses_other_round_sizes_as_expected(rmax):
     stack = _RecordingStack()
     rows = _nvfp4_rows(1)
@@ -286,7 +286,7 @@ def test_the_choice_reads_agreed_facts_only():
 
 
 @pytest.mark.parametrize("rmax, expect", [(32, "a2a_stack"), (20, "a2a_stack"), (128, "a2a_stack"), (19, "a2a_v2"),
-                                          (1, "a2a_v2"), (129, None)])
+                                          (1, "a2a_v2"), (256, "a2a_stack"), (257, None)])
 def test_the_stack_comes_first_then_v2_then_the_stock_kernels(rmax, expect, caplog):
     comm = d8comm.Dep8NVLinkOneSided.adopt(_builtin_comm())
     comm._d8_protocols = (_RecordingStack(), _RecordingV2())

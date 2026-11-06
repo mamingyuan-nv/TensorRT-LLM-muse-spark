@@ -230,13 +230,13 @@ def test_v2_takes_decode_sized_rounds_of_the_flat_chains_rows(rmax):
     assert protocol.dispatch_refusal(_builtin_comm(), rmax, payloads, rows["token_selected_slots"], 2, {}) is None
 
 
-@pytest.mark.parametrize("rmax", [0, 129, 256, 1792, 8000])
+@pytest.mark.parametrize("rmax", [0, 257, 512, 1792, 8000])
 def test_v2_refuses_other_round_sizes(rmax):
     protocol = _RecordingProtocol()
     rows = _nvfp4_rows(1)
     payloads = list(rows.values())
     why = protocol.dispatch_refusal(_builtin_comm(), rmax, payloads, rows["token_selected_slots"], 2, {})
-    assert why == "rounds outside 1..128 tokens per rank" == protocol.EXPECTED
+    assert why == "rounds outside 1..256 tokens per rank" == protocol.EXPECTED
 
 
 def test_v2_refuses_the_bf16_expert_layers_rows_eplb_and_a_rank_mask():
@@ -460,7 +460,7 @@ def test_a_non_bf16_combine_payload_is_refused_at_install(install_env):
 
 
 def test_the_shipped_protocol_settings_and_spin_budget(monkeypatch):
-    assert (transport.DISPATCH_LL, transport.COMBINE_SPLIT, transport.MAX_TOKENS) == (True, 4, 128)
+    assert (transport.DISPATCH_LL, transport.COMBINE_SPLIT, transport.MAX_TOKENS) == (True, 4, 256)
     monkeypatch.delenv("TRTLLM_MOE_A2A_TIMEOUT_SEC", raising=False)
     monkeypatch.delenv("TRTLLM_MOE_A2A_WARMUP_TIMEOUT_SEC", raising=False)
     assert transport.timeout_cycles() == 1800 * 2_000_000_000
