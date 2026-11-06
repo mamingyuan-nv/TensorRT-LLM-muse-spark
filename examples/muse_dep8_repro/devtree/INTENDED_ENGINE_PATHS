@@ -6,6 +6,9 @@
 # tools/tree_check.sh requires the tree's `pristine-engine` commit -- or, for a file added later, the commit that first
 # added it -- to hold a byte-identical image copy of each file, refuses any other tracked file under tensorrt_llm/ outside
 # the modeling_v2 package, and exports these beside the package for the v2 arms to mount.
+# From S8-sched: the image's KV-cache-manager-V2 scheduler, for the default-off bound on context requests that have
+# started prefilling (TRTLLM_SCHED_MAX_STARTED_CTX); added byte-identical first, edited in the next commit.
 tensorrt_llm/_torch/pyexecutor/runtime_hooks.py
 tensorrt_llm/_torch/pyexecutor/py_executor.py
 tensorrt_llm/_torch/pyexecutor/_util.py
+tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py
