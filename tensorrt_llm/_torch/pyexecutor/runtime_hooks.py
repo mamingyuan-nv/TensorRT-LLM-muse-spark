@@ -20,8 +20,8 @@ nothing gets ``DEFAULT_RUNTIME_HOOKS``: the step loop, the samplers and the
 attention metadata then run exactly as they do without this module. Every
 engine call site of a hook runs its original statement when the hook is off.
 
-The step-input and sampler hooks change *where* and *how* the step loop moves
-data, never what a forward computes. The context-admission hook changes only
+The step-input, sampler and overlap-offsets hooks and the step-loop stream flag
+change *where* and *how* the step loop moves data, never what a forward computes. The context-admission hook changes only
 which of the scheduled context requests a step runs under attention data
 parallelism; it never holds a generation request. The KV-cache-manager-class
 hook changes which class the executor builds the KV cache manager as -- the

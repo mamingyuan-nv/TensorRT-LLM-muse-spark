@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Where a Muse Spark Open deployment lands: the TEP target, the DEP8 target, or neither.
+"""Where a Muse Spark Open deployment lands: a TEP target, the DEP8 target, or none.
 
 Driven through ``modeling_v2_resolve`` with synthetic configs, as in
 ``test_modeling_v2_routing.py``: no checkpoint, no weights, and the compute
 capability monkeypatched so the decision logic runs on any device.
 
-The two targets are told apart by the parallel layout alone. TEP shards the
+The layouts are told apart by the parallel layout alone, and the TEP layout's two
+targets by the GPU (sm103 or sm107). TEP shards the
 attention heads over its ranks; DEP8 keeps every head on every rank (attention
 data parallelism) and splits only the experts, over exactly eight ranks, on
 sm_107. A layout that is neither raises ``NoTarget``, which ``require`` turns
@@ -36,6 +37,10 @@ _FAMILY = "models.musespark_open."
 _TEP_TARGET = (
     _FAMILY + "muse_spark_open_816b_a42b_nvfp4__sm_103__tep.modeling."
     "ModelingV2MuseSparkOpen816bA42bNvfp4Sm103Tep"
+)
+_TEP_SM107_TARGET = (
+    _FAMILY + "muse_spark_open_816b_a42b_nvfp4__sm_107__tep.modeling."
+    "ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Tep"
 )
 _DEP8_TARGET = (
     _FAMILY + "muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.modeling."
@@ -99,16 +104,21 @@ def _model_config(**mapping_kwargs):
     )
 
 
-# 1. TEP is unchanged by the DEP8 branch.
+# 1. TEP is unchanged by the DEP8 branch: sm103 to the sm103 TEP target, sm107 to the sm107 one.
 @pytest.mark.parametrize(
-    "capability, layout",
-    [(_SM103, _TEP8), (_SM107, _TEP8), (_SM103, _TEP4), (_SM107, _TEP4)],
+    "capability, layout, expected",
+    [
+        (_SM103, _TEP8, _TEP_TARGET),
+        (_SM107, _TEP8, _TEP_SM107_TARGET),
+        (_SM103, _TEP4, _TEP_TARGET),
+        (_SM107, _TEP4, _TEP_SM107_TARGET),
+    ],
     ids=["tep8-sm103", "tep8-sm107", "tep4-sm103", "tep4-sm107"],
 )
-def test_tep_layouts_still_reach_the_tep_target(monkeypatch, capability, layout):
+def test_tep_layouts_still_reach_the_tep_target(monkeypatch, capability, layout, expected):
     _on(monkeypatch, capability)
     target = modeling_v2_resolve(_model_config(**layout), _llm_args("require"))
-    assert _qualified(target) == _TEP_TARGET
+    assert _qualified(target) == expected
 
 
 # 2. DEP8 on sm107 reaches the DEP8 target, in both modes that resolve.
