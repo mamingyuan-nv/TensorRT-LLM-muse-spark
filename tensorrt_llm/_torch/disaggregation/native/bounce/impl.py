@@ -39,7 +39,15 @@ from tensorrt_llm._torch.disaggregation.base.agent import (
 from tensorrt_llm._utils import CUASSERT
 
 from .buffer import SlotAllocator
-from .config import DEFAULT_MIN_BYTES, SizingContext, fit_within_free
+from .config import (
+    DEFAULT_MIN_BYTES,
+    SEND_STREAM_BLOCKING,
+    SEND_STREAM_NONBLOCKING,
+    SEND_STREAM_NONBLOCKING_HIGH_PRIORITY,
+    SizingContext,
+    fit_within_free,
+    send_stream_mode_from_env,
+)
 from .core import BounceTransport, Disposition, Settlement, TransferContext
 from .gather_scatter import Plan, gather_contiguous, scatter_contiguous
 
@@ -118,6 +126,10 @@ class VmmBounceTransport(BounceTransport):
         # how long an orphaned region is held out of reuse; must outlast the worst in-flight write
         self._quarantine_grace_s = quarantine_grace_s
 
+        # Opt-in (TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING): 0 keeps the blocking stream. Parsed
+        # before any region is allocated or registered, so a bad value leaks nothing.
+        self._send_stream_mode = send_stream_mode_from_env()
+
         # one registered region each for sending and receiving
         self._send_alloc = SlotAllocator(capacity_bytes, phys_chunk_size, name=f"{name}_send")
         self._recv_alloc = SlotAllocator(capacity_bytes, phys_chunk_size, name=f"{name}_recv")
@@ -125,8 +137,9 @@ class VmmBounceTransport(BounceTransport):
         for d in self._reg_descs:
             self._agent.register_memory(d)
 
-        self._send_stream = self._new_stream()
+        self._send_stream = self._new_stream(self._send_stream_mode)
         self._send_stream_lock = threading.Lock()
+        logger.info(f"[kv-bounce] send stream mode={self._send_stream_mode}")
 
         self._init_recv_state()
         self._start_scatter_worker(name)
@@ -153,8 +166,27 @@ class VmmBounceTransport(BounceTransport):
         )
         self._scatter_thread.start()
 
-    def _new_stream(self):
-        return CUASSERT(cudart.cudaStreamCreate())[0]
+    def _new_stream(self, mode: int = SEND_STREAM_BLOCKING):
+        """Create a stream. Mode 0 is the blocking stream every caller used before; modes 1 and 2
+        (send stream only) skip the implicit wait on the legacy default stream, mode 2 also at the
+        device's greatest priority.
+
+        Dropping that wait is safe for the gather: a send starts only after the request's last
+        context chunk is sampled, which on a PP stage causally follows this stage's KV writes on
+        the forward stream, and the blocks stay pinned until the write completes. The per-fragment
+        path (a copy-engine write with no stream ordering) relies on the same invariant. The
+        scatter stream stays blocking (mode 0)."""
+        if mode == SEND_STREAM_BLOCKING:
+            return CUASSERT(cudart.cudaStreamCreate())[0]
+        if mode == SEND_STREAM_NONBLOCKING:
+            return CUASSERT(cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking))[0]
+        if mode == SEND_STREAM_NONBLOCKING_HIGH_PRIORITY:
+            # the greatest priority is the numerically lowest value of the range
+            _least, greatest = CUASSERT(cudart.cudaDeviceGetStreamPriorityRange())
+            return CUASSERT(
+                cudart.cudaStreamCreateWithPriority(cudart.cudaStreamNonBlocking, greatest)
+            )[0]
+        raise ValueError(f"unsupported bounce stream mode {mode}")
 
     def _gather_blocking(self, src_addr: int, write_meta, total: int) -> None:
         """Gather the scattered fragments into the send region and block until done. The whole gather
@@ -163,7 +195,13 @@ class VmmBounceTransport(BounceTransport):
         plan = Plan(write_meta.src_ptrs, write_meta.dst_ptrs, write_meta.sizes, total)
         with self._send_stream_lock:
             gather_contiguous(
-                src_addr, plan.src_ptrs, plan.sizes, plan.offsets, stream=self._send_stream
+                src_addr,
+                plan.src_ptrs,
+                plan.sizes,
+                plan.offsets,
+                stream=self._send_stream,
+                # a non-blocking stream must own its metadata block in the caching allocator
+                alloc_on_stream=(self._send_stream_mode != SEND_STREAM_BLOCKING),
             )
             event = CUASSERT(cudart.cudaEventCreate())[0]
             try:
@@ -559,6 +597,9 @@ def create_bounce(agent, cfg, *, device_id: int, page_table) -> BounceTransport:
     fit, or the fabric allocation races."""
     if cfg is None:
         return NoBounceTransport()
+    # Validate the opt-in send-stream mode outside the broad except below: a bad value must fail
+    # loudly, not silently disable bounce and fall back to the per-fragment path.
+    send_stream_mode_from_env()
     try:
         transport = VmmBounceTransport.from_config(
             agent, cfg, device_id=device_id, block_bytes_per_group=block_bytes_per_group(page_table)
