@@ -154,6 +154,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
 
 from . import dispatch as _dispatch
 from . import layers as _layers
+from . import levers as _levers
 from . import weights as _weights
 
 
@@ -490,6 +491,9 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
             ValueError: under ``require`` without a composition; under any mode with a
                 precondition of the composition missing (``dispatch.compose``).
         """
+        # The construct-time lossy levers the environment names (``levers``; none by default):
+        # applied to the quant config before the built-in constructor reads it.
+        _levers.construct_levers(model_config)
         mode = resolved_mode(type(self))
         capability = device_compute_capability()
         _dispatch.require_served(model_config, mode, TARGET_PATHS, capability)
