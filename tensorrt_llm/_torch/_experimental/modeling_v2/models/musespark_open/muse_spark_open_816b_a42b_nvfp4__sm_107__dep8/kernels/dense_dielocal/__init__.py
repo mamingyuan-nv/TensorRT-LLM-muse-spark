@@ -28,8 +28,8 @@ from typing import Any, Dict, List, Tuple
 import torch
 
 #: The sites served and the pre-wait L2 prefetch depth of each (the lab's measured package: qkv pf 8, o_proj none).
-SITES: Tuple[str, ...] = ("qkv", "o_proj")
-PREFETCH: Dict[str, int] = {"qkv": 8, "o_proj": 0}
+SITES: Tuple[str, ...] = ("qkv", "o_proj", "unpool")
+PREFETCH: Dict[str, int] = {"qkv": 8, "o_proj": 0, "unpool": 0}
 #: The self-check's rows.
 CHECK_ROWS: Tuple[int, ...] = (17, 24, 32)
 
@@ -154,9 +154,9 @@ def install(shell: Any, plan: Any) -> None:
     s0, s1, rep, nbytes = _dispatch.agreed_install(mapping, install_fn)
     layers = sorted({index for index, _, _ in sites})
     logger.info(
-        f"{_dispatch.TAG} dep8 dense_dielocal installed: the qkv+gate and o_proj projections of the {len(layers)} "
+        f"{_dispatch.TAG} dep8 dense_dielocal installed: the qkv+gate, o_proj and unpool projections of the {len(layers)} "
         f"layers at 17..32 rows run the die-local row-balanced kernel (claim 3, equal-bytes split, qkv prefetch "
-        f"{PREFETCH['qkv']}, o_proj prefetch {PREFETCH['o_proj']}) on per-die weight copies ({nbytes / 2**30:.2f} GiB "
+        f"{PREFETCH['qkv']}, o_proj / unpool prefetch {PREFETCH['o_proj']}) on per-die weight copies ({nbytes / 2**30:.2f} GiB "
         f"in the two LOCALITY_DOMAIN pools); SMs per die {s0} / {s1} (green contexts {rep['gc0']} / {rep['gc1']}, "
         f"{rep['gc_agree']}/{rep['gc_total']} agree with the probe, remainder {rep['remainder_sms']}); self-check "
         f"bitwise vs the table's kernels at rows {list(CHECK_ROWS)} on layers {layers[0]} and {layers[-1]}: pass"

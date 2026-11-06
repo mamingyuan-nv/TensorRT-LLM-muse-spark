@@ -220,7 +220,7 @@ FAST_PATHS: Tuple[FastPath, ...] = (
     ),
     FastPath(
         "dense_dielocal",
-        "every layer's qkv+gate and attention output projections at 17..32 rows on the die-local row-balanced "
+        "every layer's qkv+gate, attention output and MoE unpool projections at 17..32 rows on the die-local row-balanced "
         "kernel: a second copy of each weight split by rows into one buffer per die (LOCALITY_DOMAIN pools, equal "
         "bytes), the SMs of each die streaming their die's rows (per-die tickets, die bitmask from the green-context "
         "SM sets), qkv with a pre-wait L2 prefetch; bitwise the cell's dense_gemm_table kernel (rowk / split-K, "
