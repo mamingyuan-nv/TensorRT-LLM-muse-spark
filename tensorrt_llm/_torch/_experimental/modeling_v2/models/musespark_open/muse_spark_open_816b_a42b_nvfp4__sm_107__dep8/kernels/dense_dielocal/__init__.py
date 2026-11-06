@@ -74,8 +74,12 @@ def refusal(text_model: Any) -> Any:
     return None
 
 
+@torch.inference_mode()
 def _self_check(sites: List[Tuple[int, str, Any]]) -> List[str]:
-    """The die-local kernel vs the table's kernel of the cell, bit for bit, on real weights; coverage and tickets."""
+    """The die-local kernel vs the table's kernel of the cell, bit for bit, on real weights; coverage and tickets.
+
+    Under inference mode, as serving runs: ``Dep8DenseLinear`` declines a call made with autograd enabled (it then runs
+    the built-in Linear, not the table's kernel), so a reference taken with grad enabled is not the cell's kernel."""
     from ..dense_gemm_table.linear import Dep8DenseLinear
 
     problems = []
