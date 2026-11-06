@@ -40,7 +40,8 @@ def test_fuse_takes_only_unit_kv_scale_layers(scale, ok):
 def test_fuse_route_declines_a_scaled_layer(monkeypatch):
     route = object.__new__(fuse_route.LayerContextFmhaFuse)
     calls = []
-    route.fuse = SimpleNamespace(decide=lambda *a: calls.append(a) or "bound")
+    bound = SimpleNamespace(name="fuse_k64")
+    route.fuse = SimpleNamespace(decide=lambda *a: calls.append(a) or bound)
     route.fused, route.reporter, route.kv_scale_one = 0, False, None
     monkeypatch.setattr(fuse_route.LayerContextFmhaFuse, "eligible", lambda self, *a: True)
     sentinel = object()
@@ -50,7 +51,7 @@ def test_fuse_route_declines_a_scaled_layer(monkeypatch):
     assert route.choose(_attention(0.5), None, md, None) is sentinel
     assert route.kv_scale_one is False and calls == [] and route.fused == 0
     route.kv_scale_one = None
-    assert route.choose(_attention(1.0), None, md, None) == "bound"
+    assert route.choose(_attention(1.0), None, md, None) is bound
     assert route.kv_scale_one is True and len(calls) == 1 and route.fused == 1
 
 
@@ -87,7 +88,10 @@ def test_the_default_moe_activation_passes_the_guards():
     default = inspect.signature(iface.MoE.__init__).parameters["activation"].default
     kind = iface.ActivationType(default.kind)
     assert kind.name == "Swiglu"
-    module = SimpleNamespace(activation=default, expert_size_per_partition=32)
+    base = importlib.import_module("tensorrt_llm._torch.moe.fused_moe.trtllm_gen.base")
+    leaf = type("Leaf", (), {"activation_support": base.TrtllmGenFusedMoEBase.activation_support})
+    module = leaf()
+    module.activation, module.expert_size_per_partition = default, 32
     params = act.materialize_activation_params(default, act.resolve_activation_support(module),
                                                num_local_experts=32, device="cpu", owner="test")
     assert (params.alpha, params.beta, params.clamp, params.clamp_after_silu) == (None, None, None, None)
