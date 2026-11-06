@@ -7431,3 +7431,39 @@ the global pool co-located, the sliding-window rows' column 2 = -1, every co-loc
 batch, 8 x 16,384): one device launch per eager step, no S1 fallback, appended K/V bytes = the S1 path's, output projection
 input no further from float64 than the S1 path's; a captured decode graph: one device launch per replay, replay = eager.
 On v2s8-cand4 (negative control, out/s8/c5_probe_neg) `test_kv_view_resolves_the_layer_on_the_served_manager` fails.
+
+## S8-sched: default-off bound on started context requests (engine file scheduler_v2.py)
+
+Why (AgentX AGG DEP8 + DFlash, run 1b `R/runs/dep8v2s8b_e2e_c192_oob/979211`): rank 5 died on "V2 scheduler deadlock: 1
+generation and 15 context requests active, KV cache pool likely exhausted". In the image's `scheduler_v2.py`
+(fc6d7acc846ab): `_try_preempt_for_pages` returns False whenever the KV manager has a cache tier below GPU (the served
+200 GiB host tier), so preemption is never used; a context request that has started prefilling and cannot allocate its
+next chunk is skipped while keeping its pages (`_try_schedule_context_chunked`), and decodes evict started requests to the
+host tier (`_try_evict_for_gen`), after which they must bring their whole history back before the next chunk. Nothing
+bounds how many first chunks start meanwhile, so partial prefills pile up until no request can progress.
+
+What: `TRTLLM_SCHED_MAX_STARTED_CTX` N (environment, default 0 = off; same style as the image's other opt-in scheduler
+policies). With N > 0, `_bound_started_contexts` puts started context requests ahead of first chunks (encoder requests
+keep their place; each group keeps its order, arrival or shortest-prefill-first) and admits a first chunk that would leave
+its request unfinished only while fewer than N context requests have started (past their first chunk, or in flight with a
+non-last chunk). A first chunk whose uncached prompt fits this pass's chunk budget is never held: the uncached length is
+the prompt minus the reusable prefix from one `probe_context_reuse` per request (cached; the shortest-prefill-first
+estimate when that policy is on), so warm follow-up turns with long, mostly cached prompts pass. The bound is exact up to
+that estimate (a prefix evicted between probe and admission can make such a request need a second chunk). Every 1024
+passes the scheduler logs `[V2Scheduler] started-context bound N: over P passes, H held first chunks back, at most S context
+requests started` (served engagement evidence). Option 2 of the brief (suspend a started context to host instead of holding
+device pages) is not built: the image deliberately avoids suspend/resume cycles there (comment in
+`_try_schedule_context_chunked`), and the bound removes the pile-up without it.
+
+Default off is decision-identical: every new branch is behind `self._max_started_ctx > 0`; the image's scheduler test files
+pass unchanged on the edited file; `jobs/s8sched/equiv.py` replays a closed-loop simulation (6 opt-in policy mixes x 3
+workloads) on the image's and the edited file with the variable unset and compares every pass's decisions.
+
+Tests: `tests/unittest/_torch/executor/test_scheduler_v2_started_ctx_bound.py` (CPU, mock page pool with a host tier):
+configuration, per-pass admission (held at the bound, one new start below it, completing prompts not held, in-flight
+unfinished first chunk counted, arrival order when off), the pile-up mechanism (refused continuations add one partial
+prefill per pass without the bound; the bound caps them at N), a closed-loop run that deadlocks with two partial prefills
+and runs with N = 1, no completions lost at N = 2, 3, and unset == 0.
+
+Serving: the arm mounts the exported `tensorrt_llm/_torch/pyexecutor/scheduler/scheduler_v2.py` over the installed file
+(4th engine file) and sets `TRTLLM_SCHED_MAX_STARTED_CTX` in the server environment.
