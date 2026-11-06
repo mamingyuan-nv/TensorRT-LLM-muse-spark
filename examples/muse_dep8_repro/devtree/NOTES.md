@@ -7399,3 +7399,35 @@ the criteria the verdict cannot be "ok" until it does.
     verdict cannot be "ok" until it runs.
   - Not run served: the new `cute_experts in use` line.
   - The preview arms run `v2s8p` = `5571ffe`, which lacks that line. Their S7d engagement evidence is nsys only.
+
+## S8 fix (v2s8-cand5): swa_persist on the served (co-located) KV cache manager
+
+**Served symptom (preview_s8 v2s8p2, 968305 / 977336, every A arm, all 8 ranks).** In the final executor
+(`purpose=final_executor`), every sliding-window layer logged `swa_persist: layer N: ValueError('too many values to unpack
+(expected 2)')`, then `the KV cache layout is not the shared-page-index V2 pool ...; running the S1 path`. The device launch
+counter stayed at the memory-profiling pass's count (4,646) through about 2,000 decode steps (`s1_path_calls kv_layout:4646`):
+S7a did not run in serving. The decode readout fell short of the S8 prediction by S7a's share.
+
+**Root cause.** `kernels/swa_persist/layer.py` `_kv_view` unpacked a local layer's pool mapping row as exactly two values
+(pool, position in pool). `kv_slot_colocate`'s manager (`kernels/kv_slot_colocate/manager.py`
+`_build_pool_mapping_tensors`) writes a third column to EVERY row once it co-located any pool: the layer's K page offset
+from the pool base (`get_mem_pool_base_address(KEY) - pool base` in K page strides), -1 for a layer of a pool kept in the
+image's order; the rebuilt attention op (E2) adds it to the pool pointer. The served final manager co-locates the global pool
+(log: `K/V co-located in pools [1] ... kv_offset [1, 4]`), the sliding-window pool (46 layers, not divisible by G = 4) stays
+in the image's order (kv_offset 1, column 2 = -1). The profiling pass's manager co-located no pool (`requested (G=4) but no
+pool was reordered`), so its mapping had two columns and the path engaged there only. The lab tests built a plain
+one-layer `KVCacheManagerV2` (two columns), never the co-located 62-layer manager.
+
+**Fix.** `_kv_view` reads the row as global_decode_splitkv does: pool = column 0, position = column 1, K page offset =
+column 2 when present and >= 0, else position x 2; the base is pool pointer + K page offset x page bytes; the view is taken
+only if it equals `get_buffers(layer, HND)` in base pointer, shape and (new) strides. For the served sliding-window layers
+the base is unchanged (column 2 = -1); a co-located pool would also resolve (V through the block-offset V entries).
+
+**Test.** `test_modeling_v2_dep8_swa_persist_served_manager.py` (GPU, needs the E1/E2 libraries mounted, as the S8 lab task
+does): the served manager (kv_slot_colocate's class over 62 layers, 46 x 2,048-token window + 16 global, FP8, 32-token
+pages, block + partial reuse, an 8 GiB host tier; max_tokens instead of fraction 0.9 / 200 GiB): the three-column layout,
+the global pool co-located, the sliding-window rows' column 2 = -1, every co-located layer's K view at pool pointer + column
+2; `_kv_view` resolves the layer (base / strides = get_buffers'); decode steps through the module (32 x 2,100, a mixed
+batch, 8 x 16,384): one device launch per eager step, no S1 fallback, appended K/V bytes = the S1 path's, output projection
+input no further from float64 than the S1 path's; a captured decode graph: one device launch per replay, replay = eager.
+On v2s8-cand4 (negative control, out/s8/c5_probe_neg) `test_kv_view_resolves_the_layer_on_the_served_manager` fails.

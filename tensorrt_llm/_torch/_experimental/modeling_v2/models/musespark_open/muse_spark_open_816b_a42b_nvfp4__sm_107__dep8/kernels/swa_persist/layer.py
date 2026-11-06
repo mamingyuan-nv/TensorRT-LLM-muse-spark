@@ -285,9 +285,16 @@ class LayerSwaf:
         try:
             page = manager.tokens_per_block
             local = manager.layer_offsets[attention.layer_idx]
-            pool, layer_in_pool = (int(x) for x in manager.kv_cache_pool_mapping[local].tolist())
+            # A local layer's pool mapping row: column 0 its pool, column 1 its position in the pool. Once
+            # kv_slot_colocate's manager co-located any pool it writes a column 2 to every row: the layer's K
+            # page offset from the pool base (what the rebuilt attention op, engine edit E2, adds to the pool
+            # pointer), -1 for a layer of a pool kept in the image's order. Absent or -1: the image's
+            # expression, the position x 2 (K, V) pages.
+            row = [int(x) for x in manager.kv_cache_pool_mapping[local].tolist()]
+            pool, layer_in_pool = row[0], row[1]
+            k_page = row[2] if len(row) >= 3 and row[2] >= 0 else layer_in_pool * 2
             base0 = int(manager.kv_cache_pool_pointers[pool].reshape(-1)[0])
-            base = base0 + layer_in_pool * 2 * page * KV_HEADS * HEAD_DIM
+            base = base0 + k_page * page * KV_HEADS * HEAD_DIM
             kv_offset = int(manager.kv_offset[pool])
             window = manager.max_attention_window_vec[local]
             buffer = manager.get_buffers(attention.layer_idx, kv_layout="HND")
@@ -297,6 +304,7 @@ class LayerSwaf:
                 and buffer is not None
                 and buffer.element_size() == 1
                 and tuple(buffer.shape[1:]) == (2, KV_HEADS, PAGE, HEAD_DIM)
+                and tuple(buffer.stride()[1:]) == (KV_HEADS * PAGE * HEAD_DIM, PAGE * HEAD_DIM, HEAD_DIM, 1)
                 and buffer.data_ptr() == base
                 and kv_offset >= 1
                 and (window is None or int(window) >= self.window)
