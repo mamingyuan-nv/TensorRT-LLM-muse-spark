@@ -158,7 +158,12 @@ def test_the_fp8_p_scale_is_in_effect(cell):
 @pytest.mark.parametrize("batch", (32, 16, 24))
 def test_unscaled_copy_is_bitwise_the_flashinfer_kernel(batch):
     """``p_log2_scale = 0`` compiles the image's expression: bit for bit flashinfer's kernel
-    through its own wrapper, with the same splits and reduction (atomic, kernel, none)."""
+    through its own wrapper, with the same splits and reduction (atomic, kernel, none).
+
+    The image's kernel keeps the 4-slot page-table race this copy fixes, so its side of the
+    comparison is wrong on a small fraction of calls (the 4-slot build mismatched its own first
+    call on 33 of 46,080 stress calls): a failure here while this file's repeated-call and
+    lagging-V-warp tests pass points at the image's side."""
     from flashinfer.cute_dsl.attention.wrappers.batch_decode import BatchDecodePagedCuteDSLWrapper
 
     import flashinfer.cute_dsl.attention.gqa_decode_paged as image_kernel
