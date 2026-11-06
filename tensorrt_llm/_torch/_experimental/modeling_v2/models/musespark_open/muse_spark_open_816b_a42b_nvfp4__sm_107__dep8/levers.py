@@ -29,6 +29,9 @@ Every lever here is one the sm107 TEP target of this model engages in its AgentX
   (FC1) and the TEP deployment's calibrated FC2 amax (``L061_FC2_AMAX``). Every flat-chain fast
   path then serves those layers as it serves the other 60. Both servers; needs the placed loader
   (``static_expert_placement``).
+* ``decode_qkv_mxfp8``: the QKV+gate calls of ``DECODE_QKV_ROWS`` (33..448) rows of layers 1..61 --
+  decode / verify steps -- on the MXFP8 GEMM (an MXFP8 copy of each QKV weight, ~8.9 GiB per rank;
+  the copy ``context_mxfp8_dense`` builds when both are named). Refused on a ``ctx`` server.
 
 An unknown lever, role, site or a malformed number raises; nothing is silently ignored. The
 load-time installs run from ``weights.install_loaded_features`` after the plan's load-hook fast
@@ -50,7 +53,9 @@ CONTEXT_MXFP8_SITES_ENV = "MUSESPARK_OPEN_DEP8_CONTEXT_MXFP8_SITES"
 L061_FC2_AMAX_ENV = "MUSESPARK_OPEN_DEP8_L061_FC2_AMAX"
 
 #: Every lever, in install order.
-LEVERS: Tuple[str, ...] = ("context_mxfp8_dense", "l061_experts_nvfp4")
+LEVERS: Tuple[str, ...] = ("context_mxfp8_dense", "l061_experts_nvfp4", "decode_qkv_mxfp8")
+#: The rows of a QKV call ``decode_qkv_mxfp8`` takes (the TEP lever's published decode steps).
+DECODE_QKV_ROWS: Tuple[int, int] = (33, 448)
 #: The FC2-input (SwiGLU product) amax of the checkpoint's BF16-expert layers that the TEP
 #: deployment calibrated and serves with; the FC2 input has no bound that follows from the weights.
 L061_FC2_AMAX: Dict[int, float] = {0: 2345.0, 61: 279.0}
@@ -306,6 +311,13 @@ def l061_expert_weights(
     return entries
 
 
+def decode_qkv_refusal(server_role: Optional[str]) -> Optional[str]:
+    """Why ``decode_qkv_mxfp8`` may not run on this server, or None."""
+    if server_role == "ctx":
+        return f"a decode lever, and {ROLE_ENV}=ctx"
+    return None
+
+
 def install_loaded_levers(shell: Any, plan: "_dispatch.Plan", environ: Mapping[str, str] = os.environ) -> Dict[str, Any]:
     """Install the levers ``ENV`` names on a shell whose weights are final; returns what each did.
 
@@ -341,6 +353,7 @@ def install_loaded_levers(shell: Any, plan: "_dispatch.Plan", environ: Mapping[s
                 f"only {built} do"
             )
         done["l061_experts_nvfp4"] = list(layers)
+    windows: Dict[Tuple[int, str], List[Tuple[int, int]]] = {}
     if "context_mxfp8_dense" in names:
         from tensorrt_llm._torch._experimental.modeling_v2._router_index import resolved_max_batch_size
 
@@ -352,9 +365,21 @@ def install_loaded_levers(shell: Any, plan: "_dispatch.Plan", environ: Mapping[s
         if why is not None:
             # Refused before any collective: every rank reads the same knobs and facts.
             raise ValueError(f"{_dispatch.TAG} dep8 lossy lever context_mxfp8_dense refused: {why}")
+        for index in range(len(text_model.layers)):
+            for site in params["sites"]:
+                windows.setdefault((index, site), []).append((params["min_rows"], _context_mxfp8.UNBOUNDED))
+    if "decode_qkv_mxfp8" in names:
+        why = decode_qkv_refusal(server_role)
+        if why is not None:
+            raise ValueError(f"{_dispatch.TAG} dep8 lossy lever decode_qkv_mxfp8 refused: {why}")
+        for index in range(1, len(text_model.layers)):  # layer 0 keeps BF16, as in the TEP lever
+            windows.setdefault((index, "qkv"), []).append(DECODE_QKV_ROWS)
+    if windows:
+        from .kernels.context_mxfp8_dense import install as _context_mxfp8
         from .modeling import device_compute_capability
 
-        done["context_mxfp8_dense"] = _context_mxfp8.install(
-            text_model, mapping, device_compute_capability(), min_rows=params["min_rows"], sites=params["sites"]
-        )
+        result = _context_mxfp8.install(text_model, mapping, device_compute_capability(), windows=windows)
+        for name in ("context_mxfp8_dense", "decode_qkv_mxfp8"):
+            if name in names:
+                done[name] = result
     return done

@@ -28,6 +28,13 @@ copies cost 1.03 bytes per weight element on top of the BF16 weights: on this ta
 ~17 GiB per rank for all 62 layers (``install`` logs the total), which the KV-cache sizing after
 the load sees -- a context-server lever.
 
+The same copies serve ``decode_qkv_mxfp8`` (``levers``): the QKV+gate calls of 33..448 rows of
+layers 1..61 -- verify / decode steps -- through a second row window of the QKV copy (``windows``;
+the small-row entries of the QKV table). The TEP lever fuses that quantization into the previous
+layer's join and keeps layer 0 in BF16 because its input comes from elsewhere; here the
+quantization is the same separate pass (one extra launch, ~2 us at these rows), and layer 0 keeps
+BF16 as there.
+
 Install after the weights are final and before the KV cache is sized and any CUDA graph is
 captured. Agreed over the TP group (``dispatch.agreed_install``). Idempotent.
 """
@@ -89,8 +96,10 @@ CANDIDATES: Dict[str, Tuple[Any, ...]] = {
 #: tactic is split-K 1 and unswapped, so every entry of a shape gives the same bits (checked at
 #: every measured row count).
 TACTICS: Dict[Tuple[int, int], Tuple[Tuple[int, Tuple[Any, ...]], ...]] = {
-    (18432, 8192): (  # qkv+gate
-        (0, _MIXED_256),
+    (18432, 8192): (  # qkv+gate: decode_qkv_mxfp8 rows (33..448), then context rows
+        (0, _BASE_256_22_CLC),
+        (320, _BASE_512X192_21),
+        (1024, _MIXED_256),
         (1280, _BASE_256_21_CLC),
         (1792, _MIXED_512),
         (2048, _BASE_512_21),
@@ -125,6 +134,8 @@ TACTICS: Dict[Tuple[int, int], Tuple[Tuple[int, Tuple[Any, ...]], ...]] = {
 }
 #: Any other weight shape: the runner's default tactic.
 DEFAULT_TACTIC = -1
+#: The open upper end of a row window.
+UNBOUNDED = 1 << 62
 
 
 def sites_of(text_model: Any) -> List[Tuple[int, str, Any]]:
@@ -152,6 +163,39 @@ def _runner():
     )
 
 
+def normalize_windows(windows) -> Tuple[Tuple[int, int], ...]:
+    """Sorted, merged inclusive ``(lo, hi)`` row windows.
+
+    Raises:
+        ValueError: for an empty set, ``lo < 1`` or ``hi < lo``.
+    """
+    out: List[List[int]] = []
+    for lo, hi in sorted((int(lo), int(hi)) for lo, hi in windows):
+        if lo < 1 or hi < lo:
+            raise ValueError(f"{_dispatch.TAG} dep8 {NAME}: bad row window ({lo}, {hi})")
+        if out and lo <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    if not out:
+        raise ValueError(f"{_dispatch.TAG} dep8 {NAME}: no row window")
+    return tuple((lo, hi) for lo, hi in out)
+
+
+def probe_rows(tactics: Sequence[Tuple[int, Any]], windows: Sequence[Tuple[int, int]]) -> List[Tuple[int, Any]]:
+    """``(rows, tactic)`` of one call per table entry some window reaches: the entry's fewest rows
+    inside the windows (the entry covers ``[fewest, next fewest)``)."""
+    out = []
+    for i, (fewest, tactic) in enumerate(tactics):
+        end = tactics[i + 1][0] - 1 if i + 1 < len(tactics) else UNBOUNDED
+        for lo, hi in windows:
+            start, stop = max(fewest, lo), min(end, hi)
+            if start <= stop:
+                out.append((start, tactic))
+                break
+    return out
+
+
 def choose(tactics: Sequence[Tuple[int, Any]], rows: int) -> Any:
     """The tactic of the last entry of ``tactics`` with ``fewest rows <= rows``."""
     chosen = tactics[0][1]
@@ -162,15 +206,20 @@ def choose(tactics: Sequence[Tuple[int, Any]], rows: int) -> Any:
 
 
 class Mxfp8Projection:
-    """One projection's MXFP8 weight copy and its GEMM: ``(rows, K)`` BF16 in, ``(rows, N)`` BF16 out."""
+    """One projection's MXFP8 weight copy and its GEMM: ``(rows, K)`` BF16 in, ``(rows, N)`` BF16 out.
 
-    def __init__(self, weight: torch.Tensor, min_rows: int) -> None:
+    ``windows``: the inclusive row ranges whose calls it takes (``((min_rows, UNBOUNDED),)`` for a
+    context lever alone; ``decode_qkv_mxfp8`` adds a decode window).
+    """
+
+    def __init__(self, weight: torch.Tensor, min_rows: int = DEFAULT_MIN_ROWS, windows=None) -> None:
         if weight.dim() != 2 or weight.dtype != torch.bfloat16 or weight.shape[1] % _quant.BLOCK_K:
             raise ValueError(
                 f"needs a 2-D BF16 weight with K a multiple of {_quant.BLOCK_K}, got "
                 f"{weight.dtype} {tuple(weight.shape)}"
             )
-        self.min_rows = int(min_rows)
+        self.windows = normalize_windows(windows if windows is not None else ((min_rows, UNBOUNDED),))
+        self.min_rows = self.windows[0][0]
         self.out_features, self.in_features = (int(d) for d in weight.shape)
         self.tactics: Sequence[Tuple[int, Any]] = TACTICS.get(
             (self.out_features, self.in_features), ((0, DEFAULT_TACTIC),)
@@ -191,7 +240,7 @@ class Mxfp8Projection:
             bias is None
             and isinstance(input, torch.Tensor)
             and input.dim() == 2
-            and input.shape[0] >= self.min_rows
+            and any(lo <= input.shape[0] <= hi for lo, hi in self.windows)
             and input.shape[1] == self.in_features
             and input.dtype == torch.bfloat16
             and input.stride(1) == 1
@@ -215,16 +264,20 @@ class ContextMxfp8LinearMethod(UnquantizedLinearMethod):
         return super().apply(module, input, bias)
 
 
-def installed(text_model: Any, sites: Sequence[str] = SITES) -> bool:
-    """Whether every layer's ``sites`` carry a copy (the install's idempotence test)."""
-    found = [linear for _, site, linear in sites_of(text_model) if site in sites]
-    return bool(found) and all(
-        linear is not None and linear.__dict__.get(ATTRIBUTE) is not None for linear in found
+def installed(text_model: Any, windows: Dict[Tuple[int, str], Tuple[Tuple[int, int], ...]]) -> bool:
+    """Whether every ``(layer, site)`` of ``windows`` carries a copy with exactly those windows."""
+    by_key = {(index, site): linear for index, site, linear in sites_of(text_model)}
+    return bool(windows) and all(
+        by_key.get(key) is not None
+        and by_key[key].__dict__.get(ATTRIBUTE) is not None
+        and by_key[key].__dict__[ATTRIBUTE].windows == normalize_windows(rows)
+        for key, rows in windows.items()
     )
 
 
-def refusals(text_model: Any, sites: Sequence[str]) -> List[str]:
-    """Why each of ``sites`` of each layer cannot take a copy (empty when every one can).
+def refusals(text_model: Any, sites: Sequence[str], keys=None) -> List[str]:
+    """Why each of ``sites`` of each layer (only the ``(layer, site)`` in ``keys`` when given) cannot
+    take a copy (empty when every one can).
 
     Construction and load facts only: a built-in ``Linear`` (or ``Dep8DenseLinear``) whose quant
     method is exactly ``UnquantizedLinearMethod`` (or this lever's, on a re-install), BF16, no
@@ -232,7 +285,7 @@ def refusals(text_model: Any, sites: Sequence[str]) -> List[str]:
     """
     out = []
     for index, site, linear in sites_of(text_model):
-        if site not in sites:
+        if site not in sites or (keys is not None and (index, site) not in keys):
             continue
         why = None
         if not isinstance(linear, Linear):
@@ -256,16 +309,24 @@ def install(
     compute_capability: Optional[Tuple[int, int]],
     min_rows: int = DEFAULT_MIN_ROWS,
     sites: Sequence[str] = SITES,
+    windows: Optional[Dict[Tuple[int, str], Sequence[Tuple[int, int]]]] = None,
 ) -> Dict[str, Any]:
-    """Give ``sites`` of every layer an MXFP8 copy; returns ``{"sites", "layers", "gib"}``.
+    """Give projections MXFP8 copies; returns ``{"sites", "layers", "gib"}``.
 
-    Collective over the TP group (the outcome is agreed): raises ValueError on every rank alike
-    when some rank cannot serve the request (not sm107, no Rubin CuTe DSL GEMM, a projection
-    ``refusals`` names, or a failing build or first call). Every projection is checked and every
-    copy built and run once before any quant method is swapped. Idempotent.
+    ``windows`` maps ``(layer index, site)`` to the row windows its copy takes; without it every
+    layer's ``sites`` take the calls of ``min_rows`` rows or more. Collective over the TP group (the
+    outcome is agreed): raises ValueError on every rank alike when some rank cannot serve the
+    request (not sm107, no Rubin CuTe DSL GEMM, a projection ``refusals`` names, or a failing build
+    or first call). Every projection is checked and every copy built and run once before any quant
+    method is swapped. Idempotent; a copy that exists gets the requested windows without a rebuild.
     """
-    if installed(text_model, sites):
-        return {"sites": [s for s in SITES if s in sites], "layers": len(text_model.layers), "gib": None}
+    if windows is None:
+        windows = {(index, site): ((min_rows, UNBOUNDED),) for index, site, _ in sites_of(text_model) if site in sites}
+    wanted = {key: normalize_windows(rows) for key, rows in windows.items()}
+    named = [s for s in SITES if any(site == s for _, site in wanted)]
+    layers = sorted({index for index, _ in wanted})
+    if installed(text_model, wanted):
+        return {"sites": named, "layers": len(layers), "gib": None}
     sm = _dispatch.sm_of(compute_capability)
 
     def build() -> Dict[str, Any]:
@@ -275,51 +336,52 @@ def install(
 
         if not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
             raise ValueError(f"{_dispatch.TAG} dep8 {NAME}: the Rubin CuTe DSL package is not available")
-        unknown = sorted(set(sites) - set(SITES))
-        if unknown or not sites or min_rows < 1:
-            raise ValueError(
-                f"{_dispatch.TAG} dep8 {NAME}: sites {list(sites)} of {list(SITES)} from {min_rows} rows"
-            )
-        problems = refusals(text_model, sites)
+        by_key = {(index, site): linear for index, site, linear in sites_of(text_model)}
+        unknown = sorted({site for _, site in wanted} - set(SITES)) + sorted(str(k) for k in wanted if k not in by_key)
+        if unknown or not wanted:
+            raise ValueError(f"{_dispatch.TAG} dep8 {NAME}: projections {unknown or 'none'} are not {list(SITES)} of a layer")
+        problems = refusals(text_model, named, wanted)
         if problems:
             raise ValueError(f"{_dispatch.TAG} dep8 {NAME} cannot serve " + "; ".join(problems))
-        targets = [linear for _, site, linear in sites_of(text_model) if site in sites]
         added = 0
         try:
             copies = []
-            for linear in targets:
-                copy = Mxfp8Projection(linear.weight.data, min_rows)
-                copies.append((linear, copy))
-                added += copy.nbytes()
-            # Compile every listed tactic of every weight shape (and create the GEMM's alpha)
-            # before any CUDA graph capture.
-            seen = set()
-            for linear, copy in copies:
+            for key, rows in wanted.items():
+                linear = by_key[key]
+                copy = linear.__dict__.get(ATTRIBUTE)
+                if copy is None:
+                    copy = Mxfp8Projection(linear.weight.data, windows=rows)
+                    added += copy.nbytes()
+                copies.append((linear, copy, rows))
+            # Compile every table entry a window reaches, per weight shape (and create the GEMM's
+            # alpha), before any CUDA graph capture.
+            reach: Dict[Tuple[int, int], Any] = {}
+            for linear, copy, rows in copies:
                 key = (copy.out_features, copy.in_features)
-                if key in seen:
-                    continue
-                seen.add(key)
-                for fewest, tactic in copy.tactics:
-                    rows = max(fewest, min_rows)
-                    probe = torch.zeros((rows, copy.in_features), dtype=torch.bfloat16, device=linear.weight.device)
+                reach.setdefault(key, (linear, copy, set()))[2].update(rows)
+            for (n, k), (linear, copy, rows) in reach.items():
+                for count, tactic in probe_rows(copy.tactics, normalize_windows(rows)):
+                    probe = torch.zeros((count, k), dtype=torch.bfloat16, device=linear.weight.device)
                     copy(probe, tactic)
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
         except Exception as error:  # noqa: BLE001 - the failure must reach the agreement
             raise RuntimeError(f"{_dispatch.TAG} dep8 {NAME}: could not build the MXFP8 copies: {error!r}") from error
-        for linear, copy in copies:
+        for linear, copy, rows in copies:
+            copy.windows = rows
+            copy.min_rows = rows[0][0]
             if type(linear.quant_method) is not ContextMxfp8LinearMethod:
                 method = ContextMxfp8LinearMethod.__new__(ContextMxfp8LinearMethod)
                 method.__dict__.update(linear.quant_method.__dict__)
                 linear.quant_method = method
             linear.__dict__[ATTRIBUTE] = copy
-        return {"sites": [s for s in SITES if s in sites], "layers": len(text_model.layers), "gib": added / 2**30}
+        return {"sites": named, "layers": len(layers), "gib": added / 2**30}
 
     done = _dispatch.agreed_install(mapping, build, (ValueError, RuntimeError))
+    described = sorted({rows for rows in wanted.values()})
     logger.info(
         f"{_dispatch.TAG} dep8 {NAME} installed (LOSSY LEVER): {done['sites']} of {done['layers']} layers run "
-        f"their calls of >= {min_rows} rows on the Rubin MXFP8 GEMM (tactics: "
-        + "; ".join(f"{n}x{k}: {len(t)} buckets" for (n, k), t in TACTICS.items())
-        + f"); the copies add {done['gib']:.2f} GiB per rank"
+        f"their calls in the row windows {described} on the Rubin MXFP8 GEMM; the copies add "
+        f"{done['gib']:.2f} GiB per rank"
     )
     return done

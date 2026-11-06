@@ -454,3 +454,82 @@ def test_the_installer_installs_once_and_the_switch_drives_it():
         layer = model.layers[0]
         assert torch.equal(_bits(layer.self_attn.o_proj(x)), _bits(copies[(0, "o_proj")](x)))
         assert torch.equal(_bits(layer.self_attn.qkv_proj(x)), _bits(torch.nn.functional.linear(x, layer.self_attn.qkv_proj.weight)))
+
+
+# --------------------------------------------------------------------------
+# decode_qkv_mxfp8: a second row window on the QKV copy
+# --------------------------------------------------------------------------
+
+U = cmx.UNBOUNDED
+
+
+def test_row_windows():
+    assert cmx.normalize_windows([(1024, U), (33, 448)]) == ((33, 448), (1024, U))
+    assert cmx.normalize_windows([(33, 448), (449, 600), (500, 700)]) == ((33, 700),)
+    for bad in ([], [(0, 5)], [(10, 9)]):
+        with pytest.raises(ValueError):
+            cmx.normalize_windows(bad)
+    qkv = cmx.TACTICS[dgt_table.SITE_SHAPES["qkv"]]
+    reached = cmx.probe_rows(qkv, ((33, 448), (1024, U)))
+    assert [rows for rows, _ in reached] == [33, 320, 1024, 1280, 1792, 2048]
+    assert [rows for rows, _ in cmx.probe_rows(qkv, ((1024, U),))] == [1024, 1280, 1792, 2048]
+    assert [rows for rows, _ in cmx.probe_rows(qkv, ((33, 448),))] == [33, 320]
+    assert levers.DECODE_QKV_ROWS == (33, 448)
+
+
+def test_the_decode_lever_rule():
+    assert levers.decode_qkv_refusal(None) is None and levers.decode_qkv_refusal("gen") is None
+    assert levers.decode_qkv_refusal("agg") is None
+    assert "ctx" in levers.decode_qkv_refusal("ctx")
+    shell = SimpleNamespace(model_config=SimpleNamespace(mapping=None, spec_config=None), llm=SimpleNamespace(model=_NoTouch()))
+    with pytest.raises(ValueError, match="decode_qkv_mxfp8 refused: a decode lever"):
+        levers.install_loaded_levers(shell, dispatch.NO_PATHS, {levers.ENV: "decode_qkv_mxfp8", levers.ROLE_ENV: "ctx"})
+
+
+@needs_rubin
+@pytest.mark.parametrize("m", [33, 128, 256, 320, 448])
+def test_the_qkv_copy_at_decode_rows(m):
+    n, k = dgt_table.SITE_SHAPES["qkv"]
+    torch.manual_seed(m)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / k**0.5
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    copy = cmx.Mxfp8Projection(weight, windows=((33, 448),))
+    xq, xs = quant.mxfp8_quantize(x)
+    exact = _fp32_matmul(quant.dequantize(xq, xs), quant.dequantize(copy.weight, copy.scale).t())
+    out = copy(x)
+    for _, tactic in cmx.probe_rows(copy.tactics, copy.windows):
+        assert torch.equal(_bits(copy(x, tactic)), _bits(out))
+    assert (out.float() - exact).abs().max().item() <= 2 ** -7 * exact.abs().max().item()
+    assert _cos_diff(out, torch.nn.functional.linear(x, weight)) < 2e-3
+
+
+@needs_rubin
+def test_the_decode_lever_installs_layers_1_on_and_widens_an_existing_copy():
+    torch.manual_seed(3)
+    model, mapping = _real_stand_in()
+    shell = SimpleNamespace(model_config=SimpleNamespace(mapping=mapping, spec_config=None), llm=SimpleNamespace(model=model))
+    env = {levers.ENV: "decode_qkv_mxfp8", levers.ROLE_ENV: "gen"}
+    done = levers.install_loaded_levers(shell, dispatch.NO_PATHS, env)["decode_qkv_mxfp8"]
+    assert done["sites"] == ["qkv"] and done["layers"] == 1
+    assert abs(done["gib"] - 18432 * 8192 * 33 / 32 / 2**30) < 1e-9
+    first, second = model.layers[0].self_attn.qkv_proj, model.layers[1].self_attn.qkv_proj
+    assert type(first.quant_method) is UnquantizedLinearMethod and cmx.ATTRIBUTE not in first.__dict__
+    copy = second.__dict__[cmx.ATTRIBUTE]
+    assert copy.windows == ((33, 448),)
+    for _, _, linear in cmx.sites_of(model):
+        if linear is not second:
+            assert cmx.ATTRIBUTE not in linear.__dict__
+    with torch.inference_mode():
+        for rows in (32, 33, 448, 449, 1024):
+            x = torch.randn(rows, 8192, device="cuda", dtype=torch.bfloat16)
+            expect = copy(x) if 33 <= rows <= 448 else torch.nn.functional.linear(x, second.weight)
+            assert torch.equal(_bits(second(x)), _bits(expect)), rows
+            if rows > 32:  # layer 0: BF16 at every row count above the dense table's
+                assert torch.equal(_bits(first(x)), _bits(torch.nn.functional.linear(x, first.weight))), rows
+    # The context window on top: the same copy, widened, nothing rebuilt.
+    widened = cmx.install(model, mapping, (10, 7), windows={(1, "qkv"): [(33, 448), (1024, U)]})
+    assert widened["gib"] == 0.0 and second.__dict__[cmx.ATTRIBUTE] is copy
+    assert copy.windows == ((33, 448), (1024, U))
+    with torch.inference_mode():
+        x = torch.randn(1024, 8192, device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(_bits(second(x)), _bits(copy(x)))
