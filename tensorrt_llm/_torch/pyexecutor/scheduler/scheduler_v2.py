@@ -621,6 +621,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Set by the context admission paths when the KV pool refused pages
         # during the current pass.
         self._ctx_page_refused = False
+        # Opt-in (default off): bound on context requests that have started
+        # prefilling but not finished; see _bound_started_contexts.
+        self._max_started_ctx = _read_non_negative_int_env("TRTLLM_SCHED_MAX_STARTED_CTX", 0)
+        self._started_ctx_stats: Counter = Counter()
+        self._started_bound_uncached: dict[int, int] = {}
+        if self._max_started_ctx > 0:
+            logger.info(
+                "KVCacheV2Scheduler started-context bound: "
+                f"max_started_ctx={self._max_started_ctx}"
+            )
         # Opt-in (default off) host-time accounting of context admission.
         self._admission_diag = None
         if os.environ.get("TRTLLM_SCHED_ADMISSION_DIAG", "0") == "1":
@@ -880,6 +890,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx_candidates, deferred_by_interval = self._admissible_pending_ctx(
             pending_ctx, requests_list, has_generation
         )
+        # Opt-in: started contexts first, and first chunks that would leave
+        # their request unfinished only below the bound (None = bound off).
+        new_starts_left = None
+        held_by_started_bound = False
+        if self._max_started_ctx > 0:
+            ctx_candidates, new_starts_left = self._bound_started_contexts(
+                ctx_candidates, requests_list, inflight_request_ids
+            )
         self._ctx_page_refused = False
         backoff = self._ctx_page_backoff
         diag = self._admission_diag
@@ -916,6 +934,17 @@ class KVCacheV2Scheduler(RequestScheduler):
             ):
                 continue
             if req.py_request_id in preempted_ids:
+                continue
+            if (
+                new_starts_left is not None
+                and new_starts_left <= 0
+                and req.state_value == self._context_init_state_value
+                and req.is_first_context_chunk
+                and not self._prompt_fits_one_chunk(req, budget)
+            ):
+                held_by_started_bound = True
+                if diag is not None:
+                    diag.count("held_started")
                 continue
             if (
                 backoff is not None
@@ -970,6 +999,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             else:
                 if diag is not None:
                     diag.count("attempts")
+                starts_new = req.is_first_context_chunk
                 action, tokens, chunking_flag = self._try_schedule_context(
                     req, budget, preempt_for_pages
                 )
@@ -979,6 +1009,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 has_chunking = has_chunking or chunking_flag
                 scheduled_ctx.append(req)
+                if new_starts_left is not None and starts_new and chunking_flag:
+                    new_starts_left -= 1
                 budget.commit(req, tokens, peft_pages)
                 # Register the block only once the request has cleared its
                 # budget and is committed. Registering earlier, inside the check
@@ -994,6 +1026,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if first_new_block is not None:
                     contributed_blocks.add(first_new_block)
 
+        if new_starts_left is not None:
+            self._record_started_bound(held_by_started_bound)
         if backoff is not None:
             backoff.record_pass(has_generation, self._ctx_page_refused)
         if diag is not None:
@@ -1088,6 +1122,107 @@ class KVCacheV2Scheduler(RequestScheduler):
             for r in requests
             if r.state_value == self._context_init_state_value and not r.is_first_context_chunk
         }
+
+    # ---- Opt-in started-context bound ----
+
+    def _bound_started_contexts(
+        self,
+        ctx_candidates: RequestList,
+        requests: RequestList,
+        inflight_request_ids: set[int],
+    ) -> tuple[RequestList, int]:
+        """Apply ``TRTLLM_SCHED_MAX_STARTED_CTX`` to this pass's context candidates.
+
+        A context request that has started prefilling holds the KV pages of its
+        prompt so far. With a cache tier below GPU the scheduler does not
+        preempt it for pages (`_try_preempt_for_pages`), and when its next
+        chunk cannot be allocated it is skipped while still holding them. Later
+        first chunks keep being admitted meanwhile, so under page pressure the
+        started requests pile up until none of them can progress and
+        `_detect_deadlock` fails the server. With the bound N > 0:
+
+        * started context requests are tried before first chunks, so prefill
+          finishes what it started before it starts more. Requests in other
+          states (encoder init) keep their place ahead of both; each group keeps
+          the order it had (arrival, or the shortest-prefill-first order);
+        * a first chunk that would leave its request unfinished is admitted
+          only while fewer than N context requests have started. One whose
+          whole remaining prompt fits this pass's chunk budget (it completes
+          and never holds a partial prefill) is not held.
+
+        Counted as started: context requests past their first chunk, and
+        in-flight context requests whose running chunk is not their last
+        (they hold pages too).
+
+        Returns the reordered candidates and how many unfinished starts this
+        pass may still admit.
+        """
+        ctx_state = self._context_init_state_value
+        started = 0
+        for r in requests:
+            if r.state_value != ctx_state:
+                continue
+            if not r.is_first_context_chunk:
+                started += 1
+            elif r.request_id in inflight_request_ids and not r.is_last_context_chunk:
+                started += 1
+        self._started_ctx_stats["max_started"] = max(
+            self._started_ctx_stats["max_started"], started
+        )
+        # Forget the uncached-length estimates of requests no longer waiting.
+        waiting = {r.py_request_id for r in requests if r.state_value == ctx_state}
+        for request_id in [rid for rid in self._started_bound_uncached if rid not in waiting]:
+            del self._started_bound_uncached[request_id]
+        others = [r for r in ctx_candidates if r.state_value != ctx_state]
+        continuing = [
+            r for r in ctx_candidates if r.state_value == ctx_state and not r.is_first_context_chunk
+        ]
+        first = [
+            r for r in ctx_candidates if r.state_value == ctx_state and r.is_first_context_chunk
+        ]
+        return others + continuing + first, max(self._max_started_ctx - started, 0)
+
+    def _prompt_fits_one_chunk(self, req: LlmRequest, budget: BudgetTracker) -> bool:
+        """Whether *req*'s uncached prompt fits this pass's chunk budget.
+
+        The uncached part is the prompt minus the reusable prefix the KV cache
+        manager reports (one radix probe per request, cached; the
+        shortest-prefill-first estimate when that policy is on). A prefix
+        evicted between the probe and the admission can make the request need
+        a second chunk, so the bound is exact only up to that estimate.
+        """
+        remaining = budget.remaining_tokens
+        need = self._uncached_prompt_tokens(req)
+        if self.max_context_length is not None and need > self.max_context_length:
+            return False
+        return remaining is None or need <= remaining
+
+    def _uncached_prompt_tokens(self, req: LlmRequest) -> int:
+        spf = self._shortest_prefill_first
+        if spf is not None:
+            return spf._uncached_tokens(req, self.kv_cache_manager)
+        request_id = req.py_request_id
+        estimate = self._started_bound_uncached.get(request_id)
+        if estimate is None:
+            reusable = self.kv_cache_manager.probe_context_reuse(req)
+            if reusable is None:
+                estimate = req.context_remaining_length
+            else:
+                estimate = max(req.prompt_len - reusable, 1)
+            self._started_bound_uncached[request_id] = estimate
+        return estimate
+
+    def _record_started_bound(self, held: bool) -> None:
+        stats = self._started_ctx_stats
+        stats["passes"] += 1
+        stats["held"] += int(held)
+        if stats["passes"] >= self._CONTEXT_ADMISSION_LOG_PASSES:
+            logger.info(
+                f"[V2Scheduler] started-context bound {self._max_started_ctx}: over "
+                f"{stats['passes']} passes, {stats['held']} held first chunks back, "
+                f"at most {stats['max_started']} context requests started"
+            )
+            stats.clear()
 
     # ---- Prefix-aware skip ----
 
