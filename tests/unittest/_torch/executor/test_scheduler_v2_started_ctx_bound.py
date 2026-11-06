@@ -22,8 +22,10 @@ CONTEXT_INIT = LlmRequestState.CONTEXT_INIT.value
 GEN_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS.value
 
 _ENV = "TRTLLM_SCHED_MAX_STARTED_CTX"
+_SHARE = "TRTLLM_SCHED_STARTED_CTX_SHARE"
 _SCHED_ENVS = (
     _ENV,
+    _SHARE,
     "TRTLLM_SCHED_PREFILL_DECODE_INTERVAL",
     "TRTLLM_SCHED_SHORTEST_PREFILL_FIRST",
     "TRTLLM_SCHED_SPF_MAX_WAIT_PASSES",
@@ -447,6 +449,14 @@ class TestClosedLoop:
         assert result["max_started"] <= 1
         assert result["completed"] >= 4
 
+    def test_bound_one_with_share_keeps_it_running(self, env):
+        env.setenv(_ENV, "1")
+        env.setenv(_SHARE, "0.25")
+        result = simulate(**_DEADLOCK)
+        assert not result["deadlock"]
+        assert result["max_started"] <= 1
+        assert result["completed"] >= 4
+
     @pytest.mark.parametrize("bound", [2, 3])
     @pytest.mark.parametrize(
         "workload",
@@ -464,6 +474,81 @@ class TestClosedLoop:
         assert not free_run["deadlock"] and not bounded["deadlock"]
         assert bounded["completed"] >= free_run["completed"]
         assert bounded["max_started"] <= bound
+
+
+# ---------------------------------------------------------------------------
+# The started-context share (TRTLLM_SCHED_STARTED_CTX_SHARE)
+# ---------------------------------------------------------------------------
+
+
+def _head_of_line(env, share, steps=20, budget=8_192):
+    """One giant cold prompt already started plus a stream of one-chunk turns.
+
+    Returns how many turns were served, the giant's chunk per step, and the
+    turns served per step.
+    """
+    env.setenv(_ENV, "2")
+    if share is not None:
+        env.setenv(_SHARE, share)
+    sched = make_scheduler(PagePool(10_000_000).mgr, budget)
+    giant = _started(0, 200_000, prompt_len=230_000)
+    turns = [make_ctx_request(i, 5_000) for i in range(1, 6)]
+    next_id = 6
+    giant_chunks, per_step = [], []
+    for _ in range(steps):
+        out = sched.schedule_request([giant, *turns], set())
+        served = 0
+        chunk = 0
+        for r in out.context_requests:
+            if r is giant:
+                chunk = r.context_chunk_size
+                giant.context_current_position += chunk
+                giant.context_remaining_length -= chunk
+            else:
+                served += 1
+                turns.remove(r)
+                turns.append(make_ctx_request(next_id, 5_000))
+                next_id += 1
+        giant_chunks.append(chunk)
+        per_step.append(served)
+    return sum(per_step), giant_chunks, per_step
+
+
+class TestStartedShare:
+    def test_started_first_alone_starves_one_chunk_turns(self, env):
+        """sched1's order: the giant takes the whole budget every step."""
+        served, giant_chunks, _ = _head_of_line(env, None)
+        assert served == 0
+        assert all(c == 8_192 for c in giant_chunks)
+
+    def test_share_serves_turns_every_step_and_the_giant_progresses(self, env):
+        served, giant_chunks, per_step = _head_of_line(env, "0.25")
+        assert all(n >= 1 for n in per_step)
+        assert all(c >= 2_048 for c in giant_chunks)
+        assert served == len(per_step)
+
+    def test_share_without_started_contexts_orders_shortest_first(self, env):
+        env.setenv(_ENV, "2")
+        env.setenv(_SHARE, "0.25")
+        sched = make_scheduler(PagePool(10_000_000).mgr, 8_192)
+        long_turn = make_ctx_request(1, 6_000)
+        short_turn = make_ctx_request(2, 1_000)
+        out = sched.schedule_request([long_turn, short_turn], set())
+        # No started context: no reserve; shortest uncached prompt first, both fit.
+        assert [r.py_request_id for r in out.context_requests] == [2, 1]
+
+    @pytest.mark.parametrize("value", ["-0.1", "1.5", "x"])
+    def test_invalid_share_rejected(self, env, value):
+        env.setenv(_ENV, "2")
+        env.setenv(_SHARE, value)
+        with pytest.raises(ValueError, match=_SHARE):
+            make_scheduler(PagePool(100).mgr, 64)
+
+    def test_share_needs_the_bound(self, env):
+        env.setenv(_SHARE, "0.25")
+        sched = make_scheduler(PagePool(100).mgr, 64)
+        assert sched._started_ctx_reserve == 0
+        assert sched._max_started_ctx == 0
 
 
 # ---------------------------------------------------------------------------

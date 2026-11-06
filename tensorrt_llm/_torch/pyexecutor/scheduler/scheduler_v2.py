@@ -161,6 +161,20 @@ def _read_non_negative_int_env(name: str, default: int) -> int:
     return value
 
 
+def _read_share_env(name: str) -> float:
+    """A fraction in [0, 1] from the environment; unset means 0."""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number in [0, 1], got {raw!r}") from None
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be a number in [0, 1], got {raw!r}")
+    return value
+
+
 class PrefillDecodeInterval:
     """Cadence that keeps context work off most decode steps.
 
@@ -626,6 +640,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._max_started_ctx = _read_non_negative_int_env("TRTLLM_SCHED_MAX_STARTED_CTX", 0)
         self._started_ctx_stats: Counter = Counter()
         self._started_bound_uncached: dict[int, int] = {}
+        # Opt-in with the bound: one-chunk first chunks before started
+        # contexts, which keep a reserved share of each pass's chunk budget;
+        # see _bound_started_contexts.
+        share = _read_share_env("TRTLLM_SCHED_STARTED_CTX_SHARE")
+        self._started_ctx_reserve = 0
+        if share > 0 and self._max_started_ctx > 0 and max_num_tokens is not None:
+            self._started_ctx_reserve = max(1, int(share * max_num_tokens))
+        if self._max_started_ctx > 0 and share > 0:
+            logger.info(
+                "KVCacheV2Scheduler started-context share: "
+                f"{share} of max_num_tokens = {self._started_ctx_reserve} tokens per pass"
+            )
         if self._max_started_ctx > 0:
             logger.info(
                 "KVCacheV2Scheduler started-context bound: "
@@ -894,9 +920,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         # their request unfinished only below the bound (None = bound off).
         new_starts_left = None
         held_by_started_bound = False
+        one_chunk_ids: set[int] = set()
+        reserve_left = 0
         if self._max_started_ctx > 0:
-            ctx_candidates, new_starts_left = self._bound_started_contexts(
-                ctx_candidates, requests_list, inflight_request_ids
+            ctx_candidates, new_starts_left, one_chunk_ids, reserve_left = (
+                self._bound_started_contexts(
+                    ctx_candidates, requests_list, inflight_request_ids, budget
+                )
             )
         self._ctx_page_refused = False
         backoff = self._ctx_page_backoff
@@ -935,17 +965,20 @@ class KVCacheV2Scheduler(RequestScheduler):
                 continue
             if req.py_request_id in preempted_ids:
                 continue
-            if (
-                new_starts_left is not None
-                and new_starts_left <= 0
-                and req.state_value == self._context_init_state_value
-                and req.is_first_context_chunk
-                and not self._prompt_fits_one_chunk(req, budget)
-            ):
-                held_by_started_bound = True
-                if diag is not None:
-                    diag.count("held_started")
-                continue
+            if new_starts_left is not None and req.state_value == self._context_init_state_value:
+                if not req.is_first_context_chunk:
+                    # The started contexts' turn: the reserve is theirs now.
+                    reserve_left = 0
+                elif req.py_request_id in one_chunk_ids:
+                    # A one-chunk first chunk may not eat the started share.
+                    if not self._prompt_fits_one_chunk(req, budget, reserve_left):
+                        held_by_started_bound = True
+                        continue
+                elif new_starts_left <= 0 and not self._prompt_fits_one_chunk(req, budget):
+                    held_by_started_bound = True
+                    if diag is not None:
+                        diag.count("held_started")
+                    continue
             if (
                 backoff is not None
                 and req.state_value == self._context_init_state_value
@@ -1130,7 +1163,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx_candidates: RequestList,
         requests: RequestList,
         inflight_request_ids: set[int],
-    ) -> tuple[RequestList, int]:
+        budget: BudgetTracker,
+    ) -> tuple[RequestList, int, set[int], int]:
         """Apply ``TRTLLM_SCHED_MAX_STARTED_CTX`` to this pass's context candidates.
 
         A context request that has started prefilling holds the KV pages of its
@@ -1154,8 +1188,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         in-flight context requests whose running chunk is not their last
         (they hold pages too).
 
-        Returns the reordered candidates and how many unfinished starts this
-        pass may still admit.
+        With ``TRTLLM_SCHED_STARTED_CTX_SHARE`` s > 0 as well (reserve
+        R = s x max_num_tokens tokens), first chunks that complete within this
+        pass's budget less the reserve go first, shortest uncached prompt first;
+        then the started contexts, which get at least min(R, their remaining
+        prompt) of the pass's budget, so a long cold prompt keeps progressing
+        without starving the one-chunk turns behind it; then first chunks that
+        would start a multi-chunk prefill, still bounded by N.
+
+        Returns the reordered candidates, how many unfinished starts this pass
+        may still admit, the ids of the one-chunk first chunks (share mode) and
+        the tokens reserved for started contexts.
         """
         ctx_state = self._context_init_state_value
         started = 0
@@ -1180,9 +1223,34 @@ class KVCacheV2Scheduler(RequestScheduler):
         first = [
             r for r in ctx_candidates if r.state_value == ctx_state and r.is_first_context_chunk
         ]
-        return others + continuing + first, max(self._max_started_ctx - started, 0)
+        starts_left = max(self._max_started_ctx - started, 0)
+        remaining = budget.remaining_tokens
+        if self._started_ctx_reserve <= 0 or remaining is None:
+            return others + continuing + first, starts_left, set(), 0
+        reserve = min(
+            self._started_ctx_reserve, sum(r.context_remaining_length for r in continuing)
+        )
+        room = remaining - reserve
+        one_chunk = []
+        multi = []
+        for arrival, r in enumerate(first):
+            need = self._uncached_prompt_tokens(r)
+            if need <= room and (self.max_context_length is None or need <= self.max_context_length):
+                one_chunk.append((need, arrival, r))
+            else:
+                multi.append(r)
+        one_chunk.sort(key=lambda item: (item[0], item[1]))
+        ordered_one = [r for _, _, r in one_chunk]
+        return (
+            others + ordered_one + continuing + multi,
+            starts_left,
+            {r.py_request_id for r in ordered_one},
+            reserve,
+        )
 
-    def _prompt_fits_one_chunk(self, req: LlmRequest, budget: BudgetTracker) -> bool:
+    def _prompt_fits_one_chunk(
+        self, req: LlmRequest, budget: BudgetTracker, reserve: int = 0
+    ) -> bool:
         """Whether *req*'s uncached prompt fits this pass's chunk budget.
 
         The uncached part is the prompt minus the reusable prefix the KV cache
@@ -1195,7 +1263,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         need = self._uncached_prompt_tokens(req)
         if self.max_context_length is not None and need > self.max_context_length:
             return False
-        return remaining is None or need <= remaining
+        return remaining is None or need <= remaining - reserve
 
     def _uncached_prompt_tokens(self, req: LlmRequest) -> int:
         spf = self._shortest_prefill_first
