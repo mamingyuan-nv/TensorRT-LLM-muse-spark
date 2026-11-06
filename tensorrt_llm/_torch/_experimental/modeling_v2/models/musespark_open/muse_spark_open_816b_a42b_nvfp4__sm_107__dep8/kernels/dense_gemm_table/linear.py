@@ -57,6 +57,8 @@ class Dep8DenseLinear(Linear):
 
     _d8_site: str = ""
     _d8_pdl: bool = False
+    #: ``dense_dielocal``'s state of this projection (``kernels.dense_dielocal.DieLocal``) or None.
+    _d8_dl: Any = None
 
     @staticmethod
     def refusal(linear: Any, site: str) -> Any:
@@ -116,6 +118,10 @@ class Dep8DenseLinear(Linear):
             k, n = int(self.weight.shape[1]), int(self.weight.shape[0])
             x = input.view(-1, k)
             rows = int(x.shape[0])
+            dl = self._d8_dl
+            if dl is not None and 17 <= rows <= _table.MAX_ROWS:
+                # dense_dielocal: the die-local kernel, bitwise the cell's kernel (install self-check)
+                return dl(x, self._d8_pdl).view(*input.shape[:-1], n)
             family, tactic = _table.entry(self._d8_site, rows)
             if family == _table.ROWK:
                 from ...ops.gemm.rowk_gemm import rowk_gemm

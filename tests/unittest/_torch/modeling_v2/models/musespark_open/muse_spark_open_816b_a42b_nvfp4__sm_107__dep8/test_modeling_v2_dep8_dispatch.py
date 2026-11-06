@@ -90,7 +90,7 @@ def test_every_fast_path_has_exactly_one_installer_under_its_hook():
 def test_the_served_composition_is_exactly_this_stages_paths():
     """The stage's DEP8_PATHS, pinned exactly (S0 pinned {adp_context_admission}, S1 added the
     three attention paths, S4 context_gen_fmha, S2b / S6a / S23 their paths, S7a swa_persist, S7c
-    a2a_stack, S6d context_fuse_fmha, S7d cute_experts; S8 merged them); a later stage that adds a
+    a2a_stack, S6d context_fuse_fmha, S7d cute_experts; S8 merged them; S9 dense_dielocal); a later stage that adds a
     fast path changes this set in the same commit."""
     assert modeling.DEP8_PATHS == frozenset(
         {
@@ -109,6 +109,7 @@ def test_the_served_composition_is_exactly_this_stages_paths():
             "finalize_in_workspace",
             "static_expert_placement",
             "dense_gemm_table",
+            "dense_dielocal",
             "fused_softcap",
             "vocab_parallel_head",
             "a2a_decode",
@@ -598,3 +599,15 @@ def test_a2a_stack_installs_last_on_the_v2_protocol_and_the_tactic_tables():
     assert names[-1] == "a2a_stack" and names.index("expert_tactics") < names.index("a2a_stack")
     needed = {p.requirement for p in dispatch.PRECONDITIONS if "a2a_stack" in p.needed_by}
     assert needed == {dispatch.JIT_TOOLCHAIN.requirement, dispatch.MNNVL_FABRIC.requirement}
+
+
+def test_dense_dielocal_is_a_load_path_on_the_dense_table():
+    """S9: the die-local copies need the final weights, so dense_dielocal installs at load, after the head's swap and
+    before the A2A re-class (it holds no collective state of its own beyond the agreed refusal); it builds on
+    dense_gemm_table, whose Dep8DenseLinear carries its state, and compiles CuTe DSL kernels."""
+    assert dispatch._BY_NAME["dense_dielocal"].hook == "load"
+    assert dispatch.closure({"dense_dielocal"}) == {"dense_dielocal", "dense_gemm_table"}
+    names = [name for name, _ in weights.LOAD_INSTALLERS]
+    assert names.index("vocab_parallel_head") + 1 == names.index("dense_dielocal") < names.index("a2a_decode")
+    assert "dense_dielocal" in dispatch.CUTE_DSL.needed_by
+    assert "dense_dielocal" in modeling.DEP8_PATHS

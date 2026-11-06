@@ -240,6 +240,15 @@ def install_a2a_stack(shell: Any, plan: "_dispatch.Plan") -> None:
     a2a_stack.install(shell, plan)
 
 
+def install_dense_dielocal(shell: Any, plan: "_dispatch.Plan") -> None:
+    """``dense_dielocal``: per-die copies of every layer's qkv+gate and o_proj weights (LOCALITY_DOMAIN pools) and the
+    die-local kernel at 17..32 rows, self-checked bitwise against the table's kernels on real weights (refusal and
+    check agreed over the eight ranks). After the weights are final; the original weights stay. Idempotent."""
+    from .kernels import dense_dielocal
+
+    dense_dielocal.install(shell, plan)
+
+
 #: ``(fast path, install(shell, plan))`` for every fast path the ``load`` hook installs, in
 #: install order. Each install is collective over the eight ranks and idempotent.
 LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...] = (
@@ -247,6 +256,7 @@ LOAD_INSTALLERS: Tuple[Tuple[str, Callable[[Any, "_dispatch.Plan"], None]], ...]
     ("expert_tactics", install_expert_tactics),
     ("cute_experts", install_cute_experts),
     ("vocab_parallel_head", install_vocab_parallel_head),
+    ("dense_dielocal", install_dense_dielocal),
     ("a2a_decode", install_a2a_decode),
     ("a2a_context_combine", install_a2a_context_combine),
     ("a2a_stack", install_a2a_stack),

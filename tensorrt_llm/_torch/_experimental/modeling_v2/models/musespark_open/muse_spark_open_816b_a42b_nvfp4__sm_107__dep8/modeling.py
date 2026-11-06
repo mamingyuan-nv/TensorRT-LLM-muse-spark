@@ -391,6 +391,7 @@ DEP8_PATHS: frozenset = frozenset(
         "finalize_in_workspace",
         "static_expert_placement",
         "dense_gemm_table",
+        "dense_dielocal",
         "fused_softcap",
         "vocab_parallel_head",
         "a2a_decode",

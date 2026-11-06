@@ -7399,3 +7399,38 @@ the criteria the verdict cannot be "ok" until it does.
     verdict cannot be "ok" until it runs.
   - Not run served: the new `cute_experts in use` line.
   - The preview arms run `v2s8p` = `5571ffe`, which lacks that line. Their S7d engagement evidence is nsys only.
+
+## Stage S9: dense_dielocal, die-local qkv+gate and o_proj decode GEMMs (P2 lever R6 / ROADMAP #19); branch `s9` off `v2s8-cand3`
+
+2026-11-05 night. Pre-registered in `V/perf_s9/CRITERIA_S9.md` (written 23:16:13 PST, sha256 a2f7281a..., before any S9
+code ran). Source study: `V/p2/dense_dielocal` (GO, lab-insitu 960209 / 960210, bitwise; README §5 port plan).
+
+**What.** A 25th fast path, `dense_dielocal` (load hook, depends on `dense_gemm_table`):
+- `ops/gemm/_rowk_dielocal/kernel.py`: `DLRowKKernel`, the study's kernel statement for statement, its base class taken
+  from this target's own `ops/gemm/_rowk/kernel.py` (itself the r5 kernel statement for statement) instead of the r5
+  overlay module. Claim 3 (die bitmask kernel parameters), per-die tickets in each die's LOCALITY_DOMAIN pool, last-CTA
+  reset (no memset node), optional pre-wait L2 prefetch.
+- `ops/gemm/rowk_dielocal.py`: `DLWeight` (rows [0, N/2) in die 0's pool, [N/2, N) in die 1's: equal bytes), `Aux`
+  (per site and layer parity), `die_table` (byte copy of the lab's: green-context SM sets + latency probe), `dl_gemm`.
+- `kernels/dense_dielocal`: the installer. Refusal agreed; die table; per layer a `DLWeight` of qkv+gate and o_proj;
+  a self-check on this rank's real weights (first and last layer, both sites, 17/24/32 rows): bitwise vs the table's
+  kernel of the cell (qkv rowk (1,11,212), o_proj split-K (64,32,1,8)), coverage and tickets; any difference refuses
+  the path on every rank.
+- `kernels/dense_gemm_table/linear.py`: `Dep8DenseLinear.apply_linear` runs a 17..32-row call of a projection with
+  die-local state on the die-local kernel. Prefill and 1..16 rows are unchanged (the original weights stay).
+- Memory: +27.0 GiB per rank (62 x (18432 + 8192) x 8192 x 2 B) in the LOCALITY_DOMAIN pools; the KV quota is fixed
+  by max_tokens (17.7 GiB), the weights were 95 GiB, the quota 163 GiB.
+- Numerics: bitwise (no ruling, no accuracy gate needed by the campaign rule for bitwise paths).
+- Not in S9: unpool die-local / rowk1, the side-stream unpool prefetch (spfu), die-local experts (R2).
+
+**Prediction (served, CRITERIA_S9).** vs v2s8p2 on the same pair: A-TS6 -0.18 .. -0.33 ms/step, B/B -0.18 .. -0.37;
+kill if A gains less than 0.10 ms.
+
+**Lab gates (CRITERIA_S9 L1-L5), working tree before the commit.** `out/s9/lab_0_20261105-232223_s9_lab.977637`
+(hecate0180, class A 1202-TS6) and `out/s9/lab_0_20261105-232246_s9_labB.977336` (hecate0015, class B 0201-RC1):
+L1 72/72 bitwise on each class (real weights of layers 0, 1, 30, 31, 60, 61; qkv+gate rows = q | gate | k | v; M 17,
+24, 32; normal and 1 % outliers), L2 coverage and tickets on every launch, L3 20 graph replays 0 differing, tickets 0;
+L5 92 passed (dispatch, dense_gemm_table, targets). Die table on hecate0180: 106 / 106 SMs, green contexts 100 / 100,
+200 / 200 agree with the probe. Information only (lab-iso, 62 layers x 2 sites, no neighbours): -238 us/step (A),
+-376 us/step (B). MetaInitMode construction (meta_construct.py, S8 plans) OK; smoke_s9.py 26/27, the failure being
+the smoke's own pinned LOAD_INSTALLERS list (updated in jobs/s9/smoke_s9.py; re-run pending).

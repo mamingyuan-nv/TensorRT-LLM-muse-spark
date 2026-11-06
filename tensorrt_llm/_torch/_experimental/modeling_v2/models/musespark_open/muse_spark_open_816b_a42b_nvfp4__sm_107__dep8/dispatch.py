@@ -219,6 +219,17 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
     ),
     FastPath(
+        "dense_dielocal",
+        "every layer's qkv+gate and attention output projections at 17..32 rows on the die-local row-balanced "
+        "kernel: a second copy of each weight split by rows into one buffer per die (LOCALITY_DOMAIN pools, equal "
+        "bytes), the SMs of each die streaming their die's rows (per-die tickets, die bitmask from the green-context "
+        "SM sets), qkv with a pre-wait L2 prefetch; bitwise the cell's dense_gemm_table kernel (rowk / split-K, "
+        "self-checked at install on real weights); the original weights keep serving prefill and 1..16 rows "
+        "(kernels/dense_dielocal; ops/gemm/rowk_dielocal)",
+        "load",
+        depends_on=("dense_gemm_table",),
+    ),
+    FastPath(
         "fused_softcap",
         "the logits epilogue (FP32 cast, metap multiplier, tanh soft cap) as one kernel, bitwise "
         "the built-in five ops on every BF16 value (ops/head/softcap; head.Dep8LogitsProcessor)",
@@ -918,6 +929,7 @@ CUTE_DSL = Precondition(
         "preexpert_quant",
         "dense_gemm_table",
         "cute_experts",
+        "dense_dielocal",
     ),
 )
 
