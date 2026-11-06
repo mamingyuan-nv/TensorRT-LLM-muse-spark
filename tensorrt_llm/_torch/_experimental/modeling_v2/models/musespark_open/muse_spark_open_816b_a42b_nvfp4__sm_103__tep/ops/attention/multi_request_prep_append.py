@@ -78,7 +78,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWr
 
 from ..gemm.dense_gemm import _bulk_prefetch_l2
 from .paged_decode_attention import _to_cache_fp8
-from .preattn_prep import (
+from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
     HEAD_DIM,
     _load8,
     _normalize,

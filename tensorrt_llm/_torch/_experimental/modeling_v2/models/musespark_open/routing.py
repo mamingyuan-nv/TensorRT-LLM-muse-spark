@@ -3,9 +3,11 @@
 """Where a MuseSparkOpenOmniForCausalLM config lands. Read this file and you know.
 
 ``route`` is one forward-reading decision on three facts: the GPU, the model
-and the parallel layout (TEP). When they do not fit, ``route`` raises ``NoTarget``
-stating every fact it read. In ``auto`` the engine then uses the built-in
-MuseSparkOpen implementation; in ``require`` it raises that error.
+and the parallel layout. Two layouts: TEP (attention tensor-parallel; one target
+on sm103, one on sm107) and DEP8 (attention data-parallel over eight ranks, experts
+EP8; one target, on sm107). When the facts fit none of them, ``route`` raises ``NoTarget`` stating every fact it read. In ``auto``
+the engine then uses the built-in MuseSparkOpen implementation; in ``require``
+it raises that error.
 
 The checkpoint publishes ``MuseSparkForConditionalGeneration`` with
 ``model_type: muse_spark``; the config loader translates that layout into the
@@ -13,9 +15,12 @@ flat ``MuseSparkOpenConfig`` and writes ``MuseSparkOpenOmniForCausalLM`` as its
 architecture, so ``_router_index`` keys on that name and every criterion below is
 read off the flat config.
 
-There is one target per GPU architecture: ``muse_spark_open_816b_a42b_nvfp4__sm_103__tep``
-on sm103 and ``muse_spark_open_816b_a42b_nvfp4__sm_107__tep`` on sm107. They share no
-code. Each claims every tensor-parallel size of its layout. Which fast paths a
+There is one TEP target per GPU architecture: ``muse_spark_open_816b_a42b_nvfp4__sm_103__tep``
+on sm103 and ``muse_spark_open_816b_a42b_nvfp4__sm_107__tep`` on sm107. Each claims every
+tensor-parallel size of its layout. The DEP8 layout has one target,
+``muse_spark_open_816b_a42b_nvfp4__sm_107__dep8``, on sm107; it claims its one layout.
+The three targets share no code (the sm103 TEP target and the DEP8 target both call the
+catalog's ``attention.preattn_prep``). Which fast paths a
 deployment runs is the target's own decision at construction
 (``dispatch.compose``): the composition of its tensor-parallel size when the GPU
 topology and the speculative decoding mode are the ones the compositions are
@@ -24,13 +29,14 @@ written for, and the built-in forward through the target otherwise. So
 (launcher state: the visible devices, or the tensor-parallel size under Ray),
 and a deployment a target serves without fast paths still lands there.
 
-When it returns the sm107 target, ``route`` applies that target's forced-acceptance
+When it returns the sm107 TEP target, ``route`` applies that target's forced-acceptance
 policy to the speculative config (``rs_common.apply_forced_policy_to_spec_config``:
 under ``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`` rejection sampling is off at
 TP8, where the ``rejection_sampler`` fast path is built, unless that lever is
 turned off; ``rs_common.policy_applies``). It is the engine's own config object,
 and this is the one point the target sees it before the model loader deep-copies
-the model config for the model. Elsewhere, and on sm103, the config is left as it is.
+the model config for the model. Elsewhere (sm103, and the DEP8 target), the config is
+left as it is.
 
 The quantization is not a criterion either: the open-format translation drops
 the inline ``quantization_config`` (``hf_quant_config.json`` is the one copy the
@@ -50,6 +56,8 @@ from ..._router_index import NoTarget
 # (its ``dispatch.SM107_FUSED_KERNELS``).
 _SM103 = (10, 3)
 _SM107 = (10, 7)
+#: The DEP8 target's architecture: its fast paths are sm107 kernels (tables measured on VR).
+_DEP8_SMS = (_SM107,)
 
 # The checkpoint's config shape, read off the flat config; see the gpt_oss routing
 # module for what shape-sniffing does and does not pin. The attention fields fix
@@ -90,6 +98,24 @@ def _tep(m: Any) -> bool:
     )
 
 
+def _dep8(m: Any) -> bool:
+    """Attention data-parallel over eight ranks, experts expert-parallel over the same eight.
+
+    Attention DP decides which attention weights a rank loads (all 128/16 heads on every
+    rank; the built-in model refuses sharded projections under it), so it selects a
+    target, as in the deepseek dep4 routing (``models/deepseek_v3/routing.py``).
+    """
+    return (
+        m.world_size == 8
+        and m.tp_size == 8
+        and m.moe_ep_size == 8
+        and m.moe_tp_size == 1
+        and m.pp_size == 1
+        and m.cp_size == 1
+        and m.enable_attention_dp
+    )
+
+
 def route(
     pretrained_config: Any,
     mapping: Any,
@@ -99,21 +125,32 @@ def route(
     """Return the target class for this deployment, or raise ``NoTarget`` saying why none fits.
 
     ``spec_config`` does not take part in the decision (see the module docstring);
-    when the sm107 target is returned, its forced-acceptance policy is applied to it
+    when the sm107 TEP target is returned, its forced-acceptance policy is applied to it
     (at TP8 only).
     Each target is imported where it is returned, so declining costs no import of
     modeling code.
 
     Raises:
-        NoTarget: the deployment is neither target's.
+        NoTarget: the deployment is no target's.
     """
     # A config without one of these fields is another assembly: it reads as None
     # and the shape does not match.
     shape = tuple(getattr(pretrained_config, name, None) for name in _SHAPE_FIELDS)
+    capability = tuple(compute_capability)
+
+    # Muse-Spark-Open-816B-A42B on sm107, data-parallel attention over eight ranks and
+    # expert-parallel MoE over the same eight (DEP8). Disjoint from TEP: _tep requires
+    # no attention DP, _dep8 requires it.
+    if shape == _SHAPE and capability in _DEP8_SMS and _dep8(mapping):
+        # fmt: off
+        # isort: off
+        from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
+        # isort: on
+        # fmt: on
+        return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
 
     # Muse-Spark-Open-816B-A42B on sm103 or sm107, tensor-parallel attention and
     # expert-parallel MoE over the same ranks.
-    capability = tuple(compute_capability)
     served = capability in (_SM103, _SM107) and shape == _SHAPE and _tep(mapping)
     if not served:
         raise NoTarget(
@@ -121,9 +158,10 @@ def route(
             f"config shape {shape}, parallel ws={mapping.world_size} tp={mapping.tp_size} "
             f"pp={mapping.pp_size} cp={mapping.cp_size} moe_ep={mapping.moe_ep_size} "
             f"moe_tp={mapping.moe_tp_size} attention_dp={mapping.enable_attention_dp}; the "
-            "musespark_open targets are Muse-Spark-Open-816B-A42B on sm103 and on sm107, "
-            "attention tensor-parallel and the experts expert-parallel over the same ranks at "
-            "any size (moe_tp 1, pp 1, cp 1, no attention DP)"
+            "musespark_open targets are Muse-Spark-Open-816B-A42B as TEP (sm103 or sm107, one "
+            "target each: attention tensor-parallel and the experts expert-parallel over the same "
+            "ranks at any size, moe_tp 1, pp 1, cp 1, no attention DP) and DEP8 (sm107: attention "
+            "DP over 8 ranks, experts EP8, moe_tp 1, pp 1, cp 1)"
         )
 
     # One line per target, and at this depth, on purpose: the claims suite reads the

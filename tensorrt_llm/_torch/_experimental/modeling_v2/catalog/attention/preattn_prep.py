@@ -36,7 +36,7 @@ try:
 except ImportError:  # the pre-3.2 layout
     from triton.language.extra.cuda import libdevice
 
-from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
+from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: Head width the kernel's reduction tree is written for: 8 threads x 8 elements.
 HEAD_DIM = 64
@@ -450,15 +450,62 @@ class PreattnPrep(OpWrapper):
     ``griddepcontrol.wait``. It changes no value.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
+
+    #: ``spec``: query / key-value heads per rank, RoPE (GPT-J) or NoPE, rows, and the
+    #: position of the first row (rows are consecutive positions of one sequence).
+    CELLS: tuple[Cell, ...] = tuple(
+        Cell(
+            why=f"TEP {heads}/{kv_heads} heads per rank, {'RoPE' if rope else 'NoPE'}, {rows} rows"
+            + (
+                " (a decode step)"
+                if rows <= 8
+                else " (the per-row kernel's last row count)"
+                if rows == 512
+                else " (the 16-rows-per-program kernel)"
+                if rows == 513
+                else " (a context step)"
+            ),
+            spec=dict(heads=heads, kv_heads=kv_heads, rope=rope, rows=rows, base=0),
+        )
+        for heads, kv_heads in ((16, 2), (32, 4))
+        for rope in (False, True)
+        for rows in (1, 8, 512, 513, 8192)
+    ) + tuple(
+        Cell(
+            why=f"DEP8 128/16 heads (attention data parallel: every head on every rank), "
+            f"{'RoPE' if rope else 'NoPE'}, {rows} rows from position {base}"
+            + (
+                " (one decode row)"
+                if rows == 1
+                else " (a decode step of 32 requests)"
+                if rows == 32
+                else " (the last row count below the 128-row boundary)"
+                if rows == 128
+                else " (the first above it)"
+                if rows == 129
+                else " (a 1,600-token context chunk)"
+                if rows == 1600
+                else " (the 8,000-token context step: 5 x 1,600 per rank)"
+            ),
+            spec=dict(heads=128, kv_heads=16, rope=rope, rows=rows, base=base),
+        )
+        for rope in (False, True)
+        for rows in (1, 32, 128, 129, 1600, 8000)
+        for base in (0, 141600)
+    )
 
     note = """
     Metadata consumed: none beyond the per-row positions; every row and head
     independent, so a step of several sequences is rows with their own
     positions. Call sites: once per decoder layer (46 RoPE + 16 NoPE layers)
-    per step, from the target's attention -- on a decode step of at most 512
-    rows (``preattn_prep``), and on every row of a step with context rows, up
-    to 32768 (``context_prep``). Up to 512 rows the grid is (rows, H + G), one
+    per step. The musespark_open TEP target (16 / 2 or 32 / 4 heads per rank):
+    on a decode step of at most 512 rows (``preattn_prep``), and on every row of
+    a step with context rows, up to 32768 (``context_prep``). The musespark_open
+    DEP8 target (128 / 16 heads per rank): on every projection of 1 to 8192
+    rows, decode, context and prefill CUDA-graph buckets alike, which is why
+    every row's result must not depend on the step's row count (the batch
+    invariance its test checks across 128 and 512 rows). Up to 512 rows the grid is (rows, H + G), one
     warp per program; above 512 rows it is (ceil(rows / 16), H + G), four warps
     per program of 16 rows of one head (``_preattn_prep_rows_kernel``), with the
     same per-row arithmetic.

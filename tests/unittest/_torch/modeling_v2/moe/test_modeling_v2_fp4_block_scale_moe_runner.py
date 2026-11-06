@@ -8,6 +8,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
+    MUSE_DEP8_DP_UNLISTED,
+    RUNNER_DEFAULT_TACTIC,
+)
+from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
     fp4_block_scale_moe_runner as moe,
 )
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
@@ -2313,6 +2317,9 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     """
     certifying(moe)
     spec = cell.spec
+    if spec.get("geometry") == "muse_dep8":
+        _certify_muse_dep8(cell)
+        return
     args, ref = _GEOMETRIES[(spec["num_experts"], spec["hidden"], spec["intermediate"])]()
     off, n = spec["local_expert_offset"], spec["local_num_experts"]
     num_experts, hidden, top_k = spec["num_experts"], spec["hidden"], spec["top_k"]
@@ -2358,3 +2365,231 @@ def test_certified_cells(cell, certifying):  # noqa: F811
     )[0]
     assert y.shape == (spec["tokens"], hidden), y.shape
     _compare(y, entry_ref.to(torch.bfloat16))
+
+
+# Muse Spark Open's dep8 window: 32 local experts of H 4096 / I 4096, built once. The kernel
+# reads only the window, so the window is the whole built stack wherever it sits.
+_MUSE_WINDOW = None
+
+
+def _muse_window():
+    global _MUSE_WINDOW
+    if _MUSE_WINDOW is None:
+        _MUSE_WINDOW = _build(32, 4096, 4096, seed=4096)
+    return _MUSE_WINDOW
+
+
+def _certify_muse_dep8(cell) -> None:
+    """One sm_107 Muse dep8 cell: the dispatched rows of eight ranks routed over all 256
+    experts, this rank's 32-expert window at the cell's offset, ``do_finalize=False`` with the
+    cell's tactic (named, or None for the autotuner) and the dep8 call's ``use_dp`` and bucket
+    hint. The unfinalized triple is combined here -- each local slot's ``gemm2`` row weighted by
+    its routing weight, non-local slots (index -1) contributing nothing -- and gated against the
+    entry's reference with ``_compare``. The named tactic is also checked against the runner's
+    own list for the shape (``is_valid``, armed by ``certifying``)."""
+    spec = cell.spec
+    args, ref = _muse_window()
+    off, n, tokens = spec["local_expert_offset"], spec["local_num_experts"], spec["tokens"]
+    gen = torch.Generator(device=DEV).manual_seed(zlib.crc32(cell.why.encode()) % 2**31)
+    g1 = 137.0
+    data, sf, x = _rand_activation(tokens, spec["hidden"], g1, gen)
+    # Vectorized routing: 8 distinct global experts per row, uniform weights.
+    ids = (
+        torch.rand(tokens, spec["num_experts"], device=DEV, generator=gen)
+        .argsort(dim=1)[:, : spec["top_k"]]
+        .to(torch.int32)
+        .contiguous()
+    )
+    wts = torch.rand(tokens, spec["top_k"], device=DEV, generator=gen).to(torch.bfloat16)
+    local_ids = torch.where((ids >= off) & (ids < off + n), ids - off, torch.full_like(ids, -1))
+    g2 = _calibrate_g2(x, local_ids, ref)
+    s1, sg, s2 = _scalars(n, g1, g2)
+
+    entry_ref = moe.reference(
+        x, ids, wts, ref["up"], ref["gate"], ref["down"], g2, local_expert_offset=off, local_num_experts=n
+    )
+    triple = _call(
+        data,
+        sf,
+        args,
+        spec["num_experts"],
+        spec["top_k"],
+        local_expert_offset=off,
+        local_num_experts=n,
+        topk_ids=ids,
+        topk_weights=wts,
+        do_finalize=False,
+        use_dp=spec["use_dp"],
+        tune_max_num_tokens=spec["tune_max_num_tokens"],
+        tactic=spec["tactic"],
+        output1_scale_scalar=s1,
+        output1_scale_gate_scalar=sg,
+        output2_scale_scalar=s2,
+    )
+    gemm2, _expert_weights, index = triple
+    index = index.reshape(tokens, spec["top_k"]).long()
+    local = (index >= 0) & (index < gemm2.shape[0])
+    rows = gemm2[index.clamp(min=0)][..., : spec["hidden"]].float()
+    out = (rows * (wts.float() * local)[..., None]).sum(dim=1)
+    assert torch.isfinite(out).all()
+    _compare(out.to(torch.bfloat16), entry_ref.to(torch.bfloat16))
+
+
+# Under attention DP the dep8 call carries 8 x its tuning bucket's rows, and the runner's list of valid
+# configurations narrows as the rows grow: for buckets 8, 16, 32 and 64 the named tactic is not listed at most of
+# the row counts the bucket covers (the autotuner profiled each bucket at the bucket's own row count, so the v1
+# serving ran the same unlisted pairs on every rank). The C++ runner launches a named pair without checking it.
+# These cases pin what such a launch computes, through the entry's guard (`_call` runs `is_valid`, which admits
+# these pairs on their spans, MUSE_DEP8_DP_UNLISTED, and the runner's own choice): the entry's reference through
+# `_compare`, and the bits of the runner's default ([-1, -1], chosen from the valid list).
+_MUSE_DEP8_UNLISTED = (
+    (8, (8, 317), 120),
+    (16, (8, 145), 128),
+    (16, (8, 145), 248),
+    (32, (32, 236), 504),
+    (64, (16, 136), 512),
+    (64, (16, 136), 1016),
+)
+
+
+@pytest.mark.parametrize("routing", ["uniform", "same8"])
+@pytest.mark.parametrize("bucket,tactic,tokens", _MUSE_DEP8_UNLISTED)
+def test_muse_dep8_unlisted_tactics_compute_the_reference(bucket, tactic, tokens, routing):
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+    listed = FP4BlockScaleMoERunner(
+        256, 8, None, None, 4096, 0, 32, None, 5, False, 0, tune_max_num_tokens=8192, use_dp=True
+    ).get_runner().get_valid_configs(8, 4096, 4096, 32, tokens)
+    assert list(tactic) not in [list(t) for t in listed], "the case is about a pair the runner does not list"
+    assert (bucket, tactic) in {(b, p) for b, p, _, _ in MUSE_DEP8_DP_UNLISTED}
+
+    args, ref = _muse_window()
+    gen = torch.Generator(device=DEV).manual_seed(zlib.crc32(f"unlisted/{bucket}/{tokens}/{routing}".encode()) % 2**31)
+    g1 = 137.0
+    data, sf, x = _rand_activation(tokens, 4096, g1, gen)
+    if routing == "uniform":
+        ids = torch.rand(tokens, 256, device=DEV, generator=gen).argsort(dim=1)[:, :8]
+    else:  # every row on the same 8 window experts: the largest per-expert load the row count allows
+        ids = torch.arange(8, device=DEV).expand(tokens, 8)
+    ids = ids.to(torch.int32).contiguous()
+    wts = torch.rand(tokens, 8, device=DEV, generator=gen).to(torch.bfloat16)
+    local_ids = torch.where(ids < 32, ids, torch.full_like(ids, -1))
+    g2 = _calibrate_g2(x, local_ids, ref)
+    s1, sg, s2 = _scalars(32, g1, g2)
+    entry_ref = moe.reference(x, ids, wts, ref["up"], ref["gate"], ref["down"], g2, local_expert_offset=0,
+                              local_num_experts=32)
+    outs = []
+    for named in (list(tactic), list(RUNNER_DEFAULT_TACTIC)):
+        gemm2, _expert_weights, index = _call(
+            data, sf, args, 256, 8, local_expert_offset=0, local_num_experts=32, topk_ids=ids, topk_weights=wts,
+            do_finalize=False, use_dp=True, tune_max_num_tokens=8192, tactic=named, routing_method_type=5,
+            output1_scale_scalar=s1, output1_scale_gate_scalar=sg, output2_scale_scalar=s2,
+        )
+        index = index.reshape(tokens, 8).long()
+        local = (index >= 0) & (index < gemm2.shape[0])
+        rows = gemm2[index.clamp(min=0)][..., :4096].float()
+        out = (rows * (wts.float() * local)[..., None]).sum(dim=1)
+        assert torch.isfinite(out).all()
+        _compare(out.to(torch.bfloat16), entry_ref.to(torch.bfloat16))
+        outs.append(out)
+    assert torch.equal(outs[0].view(torch.int32), outs[1].view(torch.int32)), "the named pair and the default differ"
+
+
+# ── the Muse dep8 attention-DP domain of `is_valid` ──────────────────────
+
+
+def _dep8_runner_lists(tactic, rows: int) -> bool:
+    """Whether the runner lists `tactic` for the dep8 geometry at `rows` dispatched rows."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import FP4BlockScaleMoERunner
+
+    listed = FP4BlockScaleMoERunner(
+        256, 8, None, None, 4096, 0, 32, None, 0, False, 0, tune_max_num_tokens=8192, use_dp=True
+    ).get_runner().get_valid_configs(8, 4096, 4096, 32, rows)
+    return list(tactic) in [list(t) for t in listed]
+
+
+def _dep8_is_valid(rows: int, tactic, **override) -> None:
+    """`moe.is_valid` on the dep8 expert call of `rows` dispatched rows. The guard reads shapes,
+    contiguity and the scalar arguments only, so the tensors are meta tensors."""
+    meta = torch.device("meta")
+    kw = dict(
+        routing_logits=None,
+        routing_bias=None,
+        hidden_states=torch.empty(rows, 2048, dtype=torch.uint8, device=meta),
+        hidden_states_scale=torch.empty(rows * 256, dtype=torch.float8_e4m3fn, device=meta),
+        gemm1_weights=torch.empty(32, 8192, 2048, dtype=torch.uint8, device=meta),
+        gemm1_weights_scale=torch.empty(32, 8192, 256, dtype=torch.float8_e4m3fn, device=meta),
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=torch.empty(32, 4096, 2048, dtype=torch.uint8, device=meta),
+        gemm2_weights_scale=torch.empty(32, 4096, 256, dtype=torch.float8_e4m3fn, device=meta),
+        gemm2_bias=None,
+        output1_scale_scalar=torch.empty(32, device=meta),
+        output1_scale_gate_scalar=torch.empty(32, device=meta),
+        output2_scale_scalar=torch.empty(32, device=meta),
+        num_experts=256,
+        top_k=8,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=4096,
+        local_expert_offset=0,
+        local_num_experts=32,
+        routed_scaling_factor=None,
+        routing_method_type=0,
+        do_finalize=False,
+        act_type=0,
+        topk_weights=torch.empty(rows, 8, dtype=torch.bfloat16, device=meta),
+        topk_ids=torch.empty(rows, 8, dtype=torch.int32, device=meta),
+        output=None,
+        tune_max_num_tokens=8192,
+        use_dp=True,
+        tactic=tactic,
+    )
+    kw.update(override)
+    moe.is_valid(**kw)
+
+
+def test_muse_dep8_dp_domain_is_exact():
+    """`is_valid`'s attention-DP exception is exactly the spans the runner leaves out.
+
+    For each `MUSE_DEP8_DP_UNLISTED` row: over every dispatched row count of the bucket
+    (8b .. 16b - 8, multiples of 8) the runner leaves the pair out exactly on the stated span,
+    and the guard admits the pair at every one of those counts (listed or excepted). The guard
+    still refuses the same pairs off the domain -- a row count that is not a multiple of 8, the
+    next bucket's rows, another span's pair, an expert window not at a multiple of 32, a routed
+    (not pre-routed) call, a finalized call, a call outside attention DP -- and a configuration
+    the runner does not have; each refusal is checked at a row count where the runner does not
+    list the pair, so it is the domain that refuses. The runner's own choice and the autotuned
+    call (tactic None) pass anywhere."""
+    for bucket, pair, first, last in MUSE_DEP8_DP_UNLISTED:
+        rows_of_bucket = range(8 * bucket, 16 * bucket - 8 + 1, 8)
+        unlisted = [rows for rows in rows_of_bucket if not _dep8_runner_lists(pair, rows)]
+        assert unlisted == list(range(first, last + 1, 8)), (bucket, pair, unlisted)
+        for rows in rows_of_bucket:
+            _dep8_is_valid(rows, pair)
+            _dep8_is_valid(rows, pair, local_expert_offset=224)
+
+    refused = [
+        (100, (8, 317), {}),  # not a multiple of 8
+        (128, (8, 317), {}),  # bucket 16's rows
+        (120, (8, 145), {}),  # bucket 16's pair on bucket 8's span
+        (120, (8, 317), dict(local_expert_offset=16)),
+        (
+            120,
+            (8, 317),
+            dict(routing_logits=torch.empty(120, 256, dtype=torch.float32, device=torch.device("meta"))),
+        ),
+        (120, (8, 317), dict(do_finalize=True)),
+        (120, (8, 317), dict(use_dp=False)),
+        (64, (8, 99999), {}),
+    ]
+    for rows, pair, override in refused:
+        assert not _dep8_runner_lists(pair, rows), (rows, pair)
+        with pytest.raises(AssertionError, match="not a pair of the certified Muse dep8"):
+            _dep8_is_valid(rows, pair, **override)
+
+    for rows in (8, 120, 1016, 65536):
+        _dep8_is_valid(rows, RUNNER_DEFAULT_TACTIC)
+        _dep8_is_valid(rows, None)

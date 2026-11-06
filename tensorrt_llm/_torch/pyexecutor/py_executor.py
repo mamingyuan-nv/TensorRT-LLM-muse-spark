@@ -523,6 +523,11 @@ class PyExecutor:
             model_engine, "mm_encoder_item_scheduling_enabled", False)
         self.scheduler = scheduler
         self.enable_attention_dp = model_engine.enable_attention_dp
+        # The model's attention-DP context admission (runtime_hooks.ContextAdmission), or None.
+        self._context_admission = (
+            runtime_hooks_of(getattr(model_engine, "model",
+                                     None)).context_admission
+            if self.enable_attention_dp else None)
         self.dist = dist
         self.sampler = sampler
         # Opt-in in-graph sampling: let the engine sample inside its forward CUDA
@@ -6907,6 +6912,11 @@ class PyExecutor:
             scheduled_context_requests = self._balance_adp_requests(
                 scheduler_output.context_requests,
                 scheduler_output.generation_requests)
+        admission = getattr(self, "_context_admission", None)
+        if self.enable_attention_dp and admission is not None:
+            # Every rank, every schedule, after balancing: the model may hold context requests.
+            scheduled_context_requests = admission.admit(
+                self, scheduled_context_requests, scheduler_output)
 
         # If no generation requests, no need to wait, to avoid dead waiting
         should_check_waiting = (not self.is_encoder_decoder
@@ -7570,6 +7580,9 @@ class PyExecutor:
         """
         if not self.enable_attention_dp:
             return
+        admission = getattr(self, "_context_admission", None)
+        if admission is not None and admission.idle_hold(self):
+            return  # the model's context admission holds every rank idle: no forward
         if scheduled_batch is None or scheduled_batch.batch_size != 0:
             return
         if not self.active_requests or self.expected_num_active_requests <= 0:

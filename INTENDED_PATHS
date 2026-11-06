@@ -1,0 +1,23 @@
+# Paths, relative to tensorrt_llm/_torch/_experimental/modeling_v2, that this tree may change against the image's package
+# (fnmatch globs; '*' also matches '/'). tools/tree_check.sh refuses an export whose `diff -rq` against the image's package
+# lists any other path, or lists a path the tree's commits did not change. A stage that changes another package path adds
+# it here in the same commit (DESIGN.md 5.1: routing.py, README.md, the dep8 directory, the catalog changes of 3.4 and the
+# TEP import lines of the preattn_prep promotion).
+README.md
+models/musespark_open/routing.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/*
+# S1: the preattn_prep promotion (DESIGN.md 3.4, Q5): the entry moved byte-for-byte from the TEP target's ops/ to the
+# catalog (the TEP path is deleted), and the TEP import lines of its six importers rewritten to the catalog module.
+catalog/attention/preattn_prep.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/preattn_prep.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/attention.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/modeling.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/swa_block.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/preattn_prep_append.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/ops/attention/multi_request_prep_append.py
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/kernels/swa_block/attention.py
+# S2a: the catalog MoE runner gains an optional named tactic and the sm_107 Muse dep8 cells (DESIGN.md 3.4,
+# 3.1 #9); tactic=None is the call it made before.
+catalog/moe/fp4_block_scale_moe_runner.py
+# S3: the catalog cublas_mm gains SM_107 and the dep8 vocab-parallel head's cells (DESIGN.md 3.4: the head GEMM).
+catalog/gemm/cublas_mm.py
