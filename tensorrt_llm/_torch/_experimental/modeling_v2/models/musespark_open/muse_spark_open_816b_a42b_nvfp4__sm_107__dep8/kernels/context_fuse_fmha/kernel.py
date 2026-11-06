@@ -156,22 +156,7 @@ class FuseKernel:
 def warm_up(attend_op: Any, fold_op: Any, mma_k: int) -> None:
     """One call of each kernel on a tiny synthetic layer (one request of 32 new tokens on 32 cached
     ones), so the first served call does not load the module, set the kernel's shared-memory limit or
-    find the tensor-map encoder; synchronizes the device. The output is checked to be finite.
-
-    Runs with the current torch dispatch modes disabled: the engine constructs the model under
-    ``MetaInitMode`` (``pyexecutor/model_loader.py``), a ``TorchDispatchMode`` that turns every
-    ``torch.empty`` / ``empty_like`` into a meta tensor. The launches below go through ``ctypes`` with
-    raw data pointers, and a meta tensor's is null: the kernels would write through it (a CUDA illegal
-    address on every rank at construction, as the served build of this path showed). The synthetic tensors
-    are this call's own and freed on return, so the model's construction mode is unaffected.
-    """
-    from torch.utils._python_dispatch import _disable_current_modes
-
-    with _disable_current_modes():
-        _warm_up(attend_op, fold_op, mma_k)
-
-
-def _warm_up(attend_op: Any, fold_op: Any, mma_k: int) -> None:
+    find the tensor-map encoder; synchronizes the device. The output is checked to be finite."""
     from ...ops.attention.context_fuse_fmha import tables
 
     device = torch.device("cuda", torch.cuda.current_device())
