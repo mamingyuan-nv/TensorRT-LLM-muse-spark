@@ -34,6 +34,7 @@ from tensorrt_llm._torch.speculative.dflash import (
     DFlashDisaggState,
     DFlashSpecMetadata,
     DFlashWorker,
+    _disagg_state_chunk_bytes,
     disagg_state_registry,
 )
 from tensorrt_llm.llmapi import DFlashDecodingConfig
@@ -83,7 +84,10 @@ def _registry(slots: int = 4) -> tuple[DFlashDisaggState, list]:
     st = DFlashDisaggState()
     st.attach(lambda ptr, n: reg.append((ptr, n)))
     assert st.ensure_pool(L, CAP, NKV, HD, torch.bfloat16, default_slots=slots)
-    assert reg == [(st.pool.data_ptr(), st.pool.numel())]
+    # the whole fabric region is registered, from its chunk base (DFLASH_STATE_FABRIC_POOL); the pool is its prefix
+    assert reg == [(st._fabric.base_ptr, st._fabric.size)]
+    assert st.pool.data_ptr() == st._fabric.base_ptr and st._fabric.size >= st.pool.numel()
+    assert st._fabric.size % _disagg_state_chunk_bytes() == 0
     return st, reg
 
 
@@ -232,11 +236,11 @@ def test_unattached_registry_allocates_nothing_until_a_transfer_worker_attaches(
     assert st.pool is None
     reg = []
     st.attach(lambda ptr, n: reg.append(n))
-    assert st.pool is not None and reg == [st.pool.numel()]
+    assert st.pool is not None and reg == [st._fabric.size]
     st.detach()
     reg2 = []
     st.attach(lambda ptr, n: reg2.append(n))  # the final executor's worker after KV estimation
-    assert reg2 == [st.pool.numel()]
+    assert reg2 == [st._fabric.size]  # the same region again
 
 
 def test_prepare_installs_on_first_slot_assignment(monkeypatch):
