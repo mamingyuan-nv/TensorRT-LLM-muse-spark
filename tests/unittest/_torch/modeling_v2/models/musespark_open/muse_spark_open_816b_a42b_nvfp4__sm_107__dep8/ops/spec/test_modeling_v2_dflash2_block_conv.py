@@ -57,11 +57,13 @@ def test_cell(cell, side, certifying):
     builtin = getattr(dflash2_grouped_conv, "_d8_original", dflash2_grouped_conv)(x, delta, base_kernel, BLOCK, GROUP)
     out = op(x, delta, base_kernel, BLOCK, GROUP)
     assert torch.equal(bits(out), bits(builtin)), f"{int((bits(out) != bits(builtin)).sum())} elements differ"
+    ref = op.reference(x, delta, base_kernel, BLOCK, GROUP).float()
     if not cell.spec.get("special"):
-        ref = op.reference(x, delta, base_kernel, BLOCK, GROUP).float()
+        # The op rounds to BF16 after each of its ~5 steps (where the torch chain does); the single-rounding
+        # reference differs by at most a few unit roundoffs (2^-8) of the summed term magnitudes.
+        magnitude = op.reference(x.abs(), delta.abs(), base_kernel.abs(), BLOCK, GROUP).float()
         err = (out.float() - ref).abs()
-        scale = ref.abs().clamp_min(2.0**-10)
-        assert float((err / scale).max()) < 2.0**-5  # a few bf16 ulps: the op rounds where torch does
+        assert bool((err <= 2.0**-5 * magnitude + 2.0**-60).all()), float((err - 2.0**-5 * magnitude).max())
     # CUDA graph replay of the same call
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
