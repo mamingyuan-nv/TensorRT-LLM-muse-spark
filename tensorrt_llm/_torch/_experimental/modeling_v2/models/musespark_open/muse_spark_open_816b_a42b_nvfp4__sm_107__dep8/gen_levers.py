@@ -77,8 +77,8 @@ class) give gen-rank memory back to the KV cache:
 * ``free_stale_attn_scales`` (construct, ``construct_mem_levers``): the stale uint8 NVFP4 block scales left on the
   BF16 ``self_attn.qkv_proj`` / ``o_proj`` of every layer by the quant-config exclusion (0.79 GiB per rank).
 * ``vocab_parallel_embed`` (load, ``load_gen_levers``): the token table's vocab shard per rank in MNNVL memory,
-  read in place over NVLink (+2.7 GiB per rank). WITHDRAWN 2026-11-06: not bitwise on 8 ranks; naming it raises at
-  construction.
+  read in place over NVLink (+2.7 GiB per rank). WITHDRAWN: its lookup was not bitwise on 8 ranks; naming it raises
+  at construction.
 * ``vocab_parallel_head_dflash`` (load, ``load_gen_levers``; ``dflash7`` only): the S8 vocab-parallel head
   collective as the LM head the target and the DFlash drafter share, raw BF16 out (bitwise the built-in head
   GEMM at the certified row counts; +2.7 GiB per rank).
@@ -386,7 +386,7 @@ def construct_mem_levers(text_model: Any, model_config: Any, environ: Mapping[st
     if "vocab_parallel_embed" in names:
         raise ValueError(
             f"{_dispatch.TAG} dep8 gen lever vocab_parallel_embed is WITHDRAWN: its in-place MNNVL lookup did not match "
-            "the built-in embedding on 8 ranks (s8gvb pair check 1_6_20261106-200955, test_modeling_v2_mem_levers_8rank.py)"
+            "the built-in embedding on 8 ranks (test_modeling_v2_mem_levers_8rank.py, its strict-xfail cases)"
         )
     for lever in ("vocab_parallel_head_dflash", "drafter_tp8"):
         if lever not in names:
