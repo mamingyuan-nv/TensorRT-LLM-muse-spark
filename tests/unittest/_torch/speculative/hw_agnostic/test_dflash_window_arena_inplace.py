@@ -12,7 +12,10 @@ CUDA-graph capture/replay, with a real DFlash 2 drafter (``DFlashForCausalLM``, 
 flash_attn_with_kvcache). Every step's drafter hidden states of the real requests, the context
 lengths and query positions handed to the drafter, and every live slot's logical window must be
 equal bit for bit. Option A (disaggregated drafter state) capture / install moves the same logical
-window either way.
+window either way, and requests that arrive through Option A (context staging, the receive-slot write,
+the generation server's prepare -> install) draft bit for bit like the shifted arena through verify
+steps, relocations, installs into slots recycled at the relocation boundary and CUDA-graph replays
+(``run_option_a_ab``).
 
 ``run_ab`` is also the harness of the real-shape run (5 layers, 64 / 8 heads of 128, window 2,048,
 26 requests + 6 padding entries, runway 256): V/jobs/s8gvb/arena_ab_real.py.
@@ -421,3 +424,239 @@ def test_a_reset_slot_starts_its_window_at_column_zero(monkeypatch):
     w._write_ctx_len({0: 0, 2: 11})
     assert w._ctx_off.tolist() == [0, 4, 6]
     assert w._ctx_len.tolist() == [0, 9, 11]
+
+
+# --- Option A (disaggregated drafter state) x the in-place arena, through verify steps --------------
+
+
+def _memcpy_d2d(dst: int, src: int, nbytes: int) -> None:
+    """The NIXL write's effect: the context staging slot's bytes land in the receiver's slot."""
+    try:
+        from cuda.bindings import runtime as cudart
+    except ImportError:  # older cuda-python
+        from cuda import cudart
+    err = cudart.cudaMemcpy(dst, src, nbytes, cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice)[0]
+    assert int(err) == 0, err
+    torch.cuda.synchronize()
+
+
+def _registry(w):
+    """A staging registry sized as _lazy_init_ctx_buffers sizes it for this worker's arena."""
+    st = dflash.DFlashDisaggState()
+    st.attach(lambda ptr, nbytes: None)
+    L, nkv, hd = w._ctx_k_buf.shape[1], w._ctx_k_buf.shape[3], w._ctx_k_buf.shape[4]
+    assert st.ensure_pool(L, w._ctx_cols, nkv, hd, w._ctx_k_buf.dtype, default_slots=8)
+    return st
+
+
+def run_option_a_ab(cfg, monkeypatch, ctx_inplace, relocate=None, seed=9, log=print):
+    """Option A x the in-place arena through verify steps, bitwise against the shifted arena.
+
+    Every generation request arrives through Option A: a context worker prefills it and stages its arena
+    slot (DFlashDisaggState.capture via the real _store_prefill_context path), the staging bytes are copied
+    into each generation registry's receive slot as the NIXL write lands them, and
+    DFlashSpecMetadata.prepare -- the generation server's own path -- evicts finished requests and
+    installs new ones (DFlashDisaggState.install on first slot assignment). Two generation workers, the
+    shifted windowed arena and the in-place one, receive the same bytes and run the same verify steps
+    (eager, then CUDA-graph replays with installs between replays); drafter hidden states, lengths,
+    positions and live windows must be equal bit for bit. Covered: installs of mid-window requests
+    (context shorter than the window); installs of full-window requests into a recycled slot whose
+    window offset sat exactly at the runway (the relocation boundary) when its request finished;
+    relocations of installed slots afterwards.
+    """
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
+    relocate = relocate or _relocate_torch
+    drafter = build_drafter(cfg)
+    w_ctx = _worker(drafter, cfg, ctx_inplace, relocate)
+    w_off = _worker(drafter, cfg, False, relocate)
+    w_on = _worker(drafter, cfg, True, relocate)
+    st_ctx, st_off, st_on = _registry(w_ctx), _registry(w_off), _registry(w_on)
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    n, keep, runway = cfg["requests"], cfg["window"], cfg["runway"]
+    assert runway <= 8, "the boundary steering moves an offset by one accepted count (<= 8)"
+    parked = [-1 - k for k in range(cfg["padding"])]
+    for w in (w_off, w_on):
+        for rid in parked:  # spare slots held, so a finished request's slot is the next one installed
+            assert w._assign_slot(rid) is not None
+    stats = dict(eager=0, graph=0, installs=0, mid_window=0, boundary=0, relocations=0, windows=0)
+    rids = []
+
+    def transfer(rid, length):
+        """Context prefill + capture and bind; the receive-slot writes on both generation registries."""
+        monkeypatch.setattr(dflash, "_DISAGG_STATE", st_ctx)
+        _prefill((w_ctx,), drafter, cfg, [rid], [length], gen, cfg["chunk"])
+        monkeypatch.setattr(dflash, "_DISAGG_STATE", None)
+        st_ctx.bind(rid, rid)
+        for st in (st_off, st_on):
+            dst = st.receive_slot(rid)
+            frag = st_ctx.fragment(rid, dst)
+            assert frag is not None and frag[1] == dst[0] and frag[2] == dst[1] == st_ctx.slot_bytes
+            _memcpy_d2d(frag[1], frag[0], frag[2])
+            st.received(rid, rid=rid)
+        st_ctx.release_sent(rid)
+        slot = w_ctx._req_to_slot.pop(rid)  # the context server is done with the request
+        w_ctx._req_ctx_pos.pop(rid, None)
+        w_ctx._free_slots.append(slot)
+        w_ctx._write_ctx_len({slot: 0})
+
+    def prepare():
+        """The generation server's DFlashSpecMetadata.prepare for this batch, on both workers."""
+        ids = list(rids) + parked
+        for w, st in ((w_off, st_off), (w_on, st_on)):
+            monkeypatch.setattr(dflash, "_DISAGG_STATE", st)
+            md = SimpleNamespace(request_ids=ids, num_generations=len(ids),
+                                 batch_indices_cuda=torch.zeros(len(ids), dtype=torch.int, device="cuda"),
+                                 step_input_stager=None, _dflash_worker=w)
+            dflash.DFlashSpecMetadata.prepare(md)
+        monkeypatch.setattr(dflash, "_DISAGG_STATE", None)
+        torch.cuda.synchronize()
+
+    def admit(rid, length):
+        transfer(rid, length)
+        prepare()
+        s0, s1 = w_off._req_to_slot[rid], w_on._req_to_slot[rid]
+        assert s0 == s1
+        assert int(w_on._ctx_off[s1]) == 0, "an installed slot must start its window at column 0"
+        phys = int(w_on._ctx_len[s1] - w_on._ctx_base[s1])
+        assert phys == min(length, keep), (phys, length, keep)
+        stats["mid_window"] += int(phys < keep)
+        stats["installs"] += 1
+        return s1
+
+    # The initial batch: every request through Option A, one mid-window and one full-window context at least.
+    lengths = [keep // 2 + 1, 2 * keep + 3] + [rng.randint(keep // 2, 2 * keep) for _ in range(n - 2)]
+    for k, length in enumerate(lengths):
+        rids.append(100 + k)
+        admit(rids[-1], length)
+    steps = [_Step(w, drafter, cfg, rids) for w in (w_off, w_on)]
+    rows = n * 8
+    state = dict(next_rid=1000, target=rids[1])
+
+    def check_windows():
+        for r in rids:
+            s0, s1 = w_off._req_to_slot[r], w_on._req_to_slot[r]
+            assert s0 == s1
+            for a, b in zip(_window(w_off, s0), _window(w_on, s1)):
+                assert a.shape == b.shape and torch.equal(_bits(a), _bits(b)), f"window of request {r}"
+            stats["windows"] += 1
+
+    def draw(steer):
+        """Random accepted counts; when steering, the target's count puts its full window's offset exactly
+        at the runway (moved by the accepted count, not relocated: relocation needs offset > runway)."""
+        acc = [rng.randint(1, 8) for _ in range(steps[0].b)]
+        steered = False
+        if steer:
+            i = rids.index(state["target"])
+            s = w_on._req_to_slot[state["target"]]
+            phys = int(w_on._ctx_len[s] - w_on._ctx_base[s])
+            off = int(w_on._ctx_off[s])
+            if phys == keep and 0 < runway - off <= 8:
+                acc[i] = runway - off
+                steered = True
+        acc = torch.tensor(acc, dtype=torch.int32)
+        tok = torch.randint(0, cfg["vocab"] - 2, (steps[0].b, 8), generator=gen, device="cuda", dtype=torch.int32)
+        cap = (torch.randn(steps[0].b * 8, cfg["hidden"] * cfg["ncap"], generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
+        for st in steps:
+            st.acc_num.copy_(acc)
+            st.acc_tok.copy_(tok)
+            st.captured.copy_(cap)
+        return steered
+
+    def compare(results, kind):
+        (o0, c0, q0), (o1, c1, q1) = results
+        assert torch.equal(c0[:n], c1[:n]) and torch.equal(q0[:n], q1[:n]), f"{kind}: lengths/positions"
+        assert torch.equal(_bits(o0[:rows]), _bits(o1[:rows])), f"{kind}: drafter hidden states differ"
+        stats[kind] += 1
+
+    def count_relocations(before):
+        after = w_on._ctx_off.clone()
+        stats["relocations"] += int(((before > 0) & (after == 0)).sum())
+
+    def replace(victim, length):
+        rid = state["next_rid"]
+        state["next_rid"] += 1
+        rids[rids.index(victim)] = rid
+        admit(rid, length)
+        for st in steps:
+            st.rebind(rids)
+        return rid
+
+    def boundary_event(steered):
+        """After a steered step: the target's slot offset sits at the runway; finish the request and install
+        a full-window request into that slot (which becomes the next target)."""
+        if not steered:
+            return
+        s = w_on._req_to_slot[state["target"]]
+        assert int(w_on._ctx_off[s]) == runway, (int(w_on._ctx_off[s]), runway)
+        new = replace(state["target"], 2 * keep + 5)
+        assert w_on._req_to_slot[new] == s, "the recycled boundary slot is the one installed"
+        state["target"] = new
+        stats["boundary"] += 1
+
+    for i in range(cfg["steps"]):
+        steered = draw(steer=i % 9 == 4)
+        before = w_on._ctx_off.clone()
+        compare([st() for st in steps], "eager")
+        count_relocations(before)
+        if i % 5 == 0:
+            check_windows()
+        boundary_event(steered)
+        if i % 13 == 12:  # a mid-window install replacing another request
+            replace(next(r for r in rids if r != state["target"]), keep // 2 + 2)
+    torch.cuda.synchronize()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        draw(steer=False)
+        compare([st() for st in steps], "eager")
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    graphs, outs = [], []
+    for st in steps:
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            outs.append(st())
+        torch.cuda.synchronize()
+        graphs.append(g)
+    for i in range(cfg["graph_steps"]):
+        steered = draw(steer=i % 9 == 4)
+        before = w_on._ctx_off.clone()
+        for g in graphs:
+            g.replay()
+        torch.cuda.synchronize()
+        compare(outs, "graph")
+        count_relocations(before)
+        if i % 10 == 0:
+            check_windows()
+        boundary_event(steered)
+        if i % 11 == 10:  # installs between replays, as the served generation server does
+            replace(next(r for r in rids if r != state["target"]), keep // 2 + 3)
+    check_windows()
+    for st in (st_off, st_on):
+        st.poll()
+        assert st.counters["installed"] == stats["installs"] and st.counters["install_failed"] == 0, st.counters
+    log(f"Option A x in-place arena A/B (context arena in place: {ctx_inplace}): {stats}")
+    assert stats["boundary"] >= 4, "too few installs into a slot left at the runway boundary"
+    assert stats["mid_window"] >= 6 and stats["relocations"] > 0
+    return stats
+
+
+@pytest.mark.parametrize("ctx_inplace", [False, True], ids=["ctx_shifted", "ctx_inplace"])
+def test_option_a_installs_draft_bitwise_through_relocations(monkeypatch, ctx_inplace):
+    monkeypatch.setenv("TRTLLM_DFLASH_WINDOWED_CTX_ARENA", "1")
+    run_option_a_ab(TINY, monkeypatch, ctx_inplace)
+
+
+def test_option_a_installs_with_the_dep8_relocation_op(monkeypatch):
+    """The same Option A A/B with the Muse Spark dep8 target's relocation kernel (when the target ships)."""
+    try:
+        from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.spec.arena_relocate import (  # noqa: E501
+            arena_relocate,
+        )
+    except ImportError:
+        pytest.skip("the dep8 target's arena_relocate op is not installed")
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("the dep8 op is sm_107")
+    monkeypatch.setenv("TRTLLM_DFLASH_WINDOWED_CTX_ARENA", "1")
+    run_option_a_ab(TINY, monkeypatch, False, relocate=arena_relocate)
