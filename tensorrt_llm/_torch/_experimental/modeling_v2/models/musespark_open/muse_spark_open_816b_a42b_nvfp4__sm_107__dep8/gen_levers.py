@@ -30,6 +30,32 @@ live in ``levers``):
   bitwise equal to the 128-token one on 1..128-token rounds: EP4/EP8 op matrices); without this
   lever the protocols take rounds of at most ``A2A_DEFAULT_MAX_TOKENS`` (128) tokens per rank,
   the envelope before K2.
+* ``drafter_arena_inplace`` (``ops/spec/arena_relocate``): the DFlash drafter's windowed (VANILLA)
+  context arena keeps each generation slot's window in place and moves a per-slot column offset,
+  instead of shifting every slot's whole 2,064-column window left every verify step
+  (``speculative/dflash.py`` ``WindowArenaInplace``); a slot's storage gets ``ARENA_RUNWAY``
+  spare columns and is relocated to column 0 by ``arena_relocate`` when its offset passes them.
+  The drafter reads the same values at the same relative columns through a one-column-stride
+  view: bitwise the shifted arena's drafting. DFlash (``dflash7``) deployments only: named
+  elsewhere it raises. Engages only on a windowed arena (``TRTLLM_DFLASH_WINDOWED_CTX_ARENA=1``,
+  VANILLA drafter attention); otherwise the engine logs a warning and keeps the shifted arena.
+* ``prep_rows``: every layer's pre-attention prep (the catalog ``preattn_prep``, already this
+  target's at every row count) runs its 16-rows-per-program kernel from 33 rows on
+  (``row_kernel_min_rows`` = the catalog's ``VERIFY_ROW_KERNEL_MIN_ROWS``) instead of from 513:
+  the per-(row, head) grid of a 208-row verify step is 30k one-warp programs. The two kernels
+  compute every row bit for bit alike (the catalog cells and its kernel-switch test).
+* ``route_fused``: the MoE routing of steps above 128 rows (DFlash verify steps of 17..32 requests; this
+  target's ``fast_route`` band ends at 128) runs the image's own fused ``_full_routing_kernel`` in its
+  Torch-order mode (the built-in switches ``MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES`` /
+  ``_TORCH_ORDER``, set per routing method here) instead of sigmoid + bias, ``torch.topk(sorted=False)``
+  and ``_routing_weights``: the same expert ids in the same order and the same weights, bit for bit
+  (jobs/s8gvb/route_bench.py), in one launch.
+* ``drafter_conv_fused`` (``ops/spec/dflash2_block_conv``, the colleague's TEP entry copied): the DFlash 2
+  drafter's block convolutions (4 per drafter layer, 20 per verify step) run as one Triton launch each
+  instead of the image's torch chain of ~8 elementwise launches, bitwise (the op rounds where the chain
+  rounds). Installed by replacing ``modeling_dflash.dflash2_grouped_conv`` (the module function every
+  ``DFlash2BlockConv._convolve`` calls) for every call the op takes; others run the original. DFlash
+  (``dflash7``) deployments only.
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
 sequences of a verify step it takes (the decision is per CUDA-graph batch size, at capture: the kernel needs 2, the
@@ -53,11 +79,14 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
 DFLASH_KEY = "dflash7"
+#: Spare columns per drafter arena slot under ``drafter_arena_inplace`` (a slot relocates about once
+#: per ARENA_RUNWAY / accepted-tokens-per-step verify steps; +12 % arena memory at the 2,064-column window).
+ARENA_RUNWAY = 256
 MIN_REQUESTS_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS"
 RING_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING"
 
@@ -152,9 +181,137 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
         kwargs = {} if params["min_requests"] is None else {"min_requests": params["min_requests"]}
         _layers.install_global_verify_split_kv(text_model, plan, **kwargs)
         installed.append("global_verify_split_kv")
+    if "drafter_arena_inplace" in names:
+        install_drafter_arena_inplace(model_config)
+        installed.append("drafter_arena_inplace")
+    if "prep_rows" in names:
+        install_prep_rows(text_model)
+        installed.append("prep_rows")
+    if "route_fused" in names:
+        install_route_fused(text_model)
+        installed.append("route_fused")
+    if "drafter_conv_fused" in names:
+        install_drafter_conv_fused(model_config)
+        installed.append("drafter_conv_fused")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
         f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
+
+
+def install_drafter_arena_inplace(model_config: Any) -> None:
+    """``drafter_arena_inplace``: hand ``speculative/dflash.py`` the in-place windowed arena with this
+    target's relocation op (process-wide; read when the drafter arena is allocated, at the first
+    forward).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_arena_inplace needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    from .ops.spec.arena_relocate import arena_relocate
+
+    _dflash.set_window_arena_inplace(
+        arena_relocate, ARENA_RUNWAY, source=f"{_dispatch.TAG} dep8 gen lever drafter_arena_inplace"
+    )
+
+
+def install_prep_rows(text_model: Any) -> int:
+    """``prep_rows``: set the catalog ``preattn_prep`` kernel switch on every attention module that runs
+    the op (``Dep8Attention._d8_prep``). Returns how many.
+
+    Raises:
+        ValueError: when no attention module of the model runs the op (the lever would do nothing).
+    """
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+        VERIFY_ROW_KERNEL_MIN_ROWS,
+    )
+
+    count = 0
+    for layer in getattr(text_model, "layers", ()):
+        attention = getattr(layer, "self_attn", None)
+        if getattr(attention, "_d8_prep", None) is not None:
+            attention._d8_prep_min_rows = VERIFY_ROW_KERNEL_MIN_ROWS
+            count += 1
+    if not count:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever prep_rows: no attention module runs preattn_prep "
+            "(the composition has no prep fast path)"
+        )
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever prep_rows: {count} attention modules run preattn_prep's 16-row "
+        f"kernel from {VERIFY_ROW_KERNEL_MIN_ROWS + 1} rows (GEN LEVER, bitwise the per-row kernel)"
+    )
+    return count
+
+
+def install_route_fused(text_model: Any) -> int:
+    """``route_fused``: turn on the image routing method's fused Torch-order path above 128 rows on every
+    MoE layer (``feed_forward.experts.routing_method``). Returns how many.
+
+    Raises:
+        ValueError: when a MoE layer's routing method lacks the built-in switches, or no layer has one.
+    """
+    count = 0
+    for index, layer in enumerate(getattr(text_model, "layers", ())):
+        experts = getattr(getattr(layer, "feed_forward", None), "experts", None)
+        routing = getattr(experts, "routing_method", None)
+        if routing is None:
+            continue
+        if not (hasattr(routing, "_full_routing_all_batches") and hasattr(routing, "_full_routing_torch_order")):
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 gen lever route_fused: layer {index}'s routing method "
+                f"{type(routing).__name__} has no fused large-batch switches"
+            )
+        routing._full_routing_all_batches = True
+        routing._full_routing_torch_order = True
+        count += 1
+    if not count:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever route_fused: the model has no MoE routing method")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever route_fused: {count} MoE routing methods route steps above 128 rows "
+        "with the fused Torch-order kernel (GEN LEVER, bitwise the torch.topk path)"
+    )
+    return count
+
+
+def install_drafter_conv_fused(model_config: Any) -> None:
+    """``drafter_conv_fused``: route the image drafter's ``dflash2_grouped_conv`` through this target's
+    ``dflash2_block_conv`` for every call it takes (process-wide, idempotent).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_conv_fused needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from tensorrt_llm._torch.models import modeling_dflash as _md
+
+    from .ops.spec.dflash2_block_conv import dflash2_block_conv
+
+    original = getattr(_md.dflash2_grouped_conv, "_d8_original", _md.dflash2_grouped_conv)
+
+    def fused(hidden_states, delta, base_kernel, block_size, group_size):
+        try:
+            dflash2_block_conv.is_valid(hidden_states, delta, base_kernel, block_size, group_size)
+        except AssertionError:
+            return original(hidden_states, delta, base_kernel, block_size, group_size)
+        return dflash2_block_conv(hidden_states, delta, base_kernel, block_size, group_size)
+
+    fused._d8_original = original
+    _md.dflash2_grouped_conv = fused
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever drafter_conv_fused: the drafter's dflash2_grouped_conv runs the "
+        "dflash2_block_conv Triton launch (GEN LEVER, bitwise the torch chain)"
+    )

@@ -222,12 +222,16 @@ class Dep8Attention(MuseSparkOpenAttention):
             self.scale_query_by,
             False,
             self._d8_pdl,
+            **({} if self._d8_prep_min_rows is None else {"row_kernel_min_rows": self._d8_prep_min_rows}),
         )
         return qkv_out, None, None, gate
 
     #: ``preattn_prep``'s launch with programmatic dependent launch (``TRTLLM_ENABLE_PDL``,
     #: read once by the installer, as the built-in flashinfer kernels follow it).
     _d8_pdl: bool = False
+    #: The catalog op's kernel switch (``row_kernel_min_rows``) under the gen lever ``prep_rows``
+    #: (``gen_levers``); None: the op's default (the per-(row, head) kernel up to 512 rows).
+    _d8_prep_min_rows: Optional[int] = None
 
     def _fits_prep(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]) -> bool:
         """Whether this projection is one the op takes; a pure function of its shape.
