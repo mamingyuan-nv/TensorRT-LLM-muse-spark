@@ -169,3 +169,20 @@ def test_route_fused_sets_both_switches_and_refuses_a_foreign_method():
         gen_levers.construct_gen_levers(SimpleNamespace(layers=[moe(object())]), _dflash_config(), dispatch.NO_PATHS, env)
     with pytest.raises(ValueError, match="no MoE routing method"):
         gen_levers.construct_gen_levers(SimpleNamespace(layers=[]), _dflash_config(), dispatch.NO_PATHS, env)
+
+
+def test_drafter_conv_fused_replaces_the_module_function_on_dflash7_only(monkeypatch):
+    from tensorrt_llm._torch.models import modeling_dflash as md
+
+    original = md.dflash2_grouped_conv
+    monkeypatch.setattr(md, "dflash2_grouped_conv", original)
+    env = {ENV: "drafter_conv_fused"}
+    for config in (SimpleNamespace(spec_config=None), _dflash_config(3)):
+        with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
+            gen_levers.construct_gen_levers(object(), config, dispatch.NO_PATHS, env)
+    assert md.dflash2_grouped_conv is original
+    assert gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env) == ("drafter_conv_fused",)
+    fused = md.dflash2_grouped_conv
+    assert fused is not original and fused._d8_original is original
+    gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env)  # idempotent
+    assert md.dflash2_grouped_conv._d8_original is original

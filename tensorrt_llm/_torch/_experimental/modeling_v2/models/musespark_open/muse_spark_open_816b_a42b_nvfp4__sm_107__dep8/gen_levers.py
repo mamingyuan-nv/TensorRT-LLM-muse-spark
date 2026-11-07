@@ -50,6 +50,12 @@ live in ``levers``):
   ``_TORCH_ORDER``, set per routing method here) instead of sigmoid + bias, ``torch.topk(sorted=False)``
   and ``_routing_weights``: the same expert ids in the same order and the same weights, bit for bit
   (jobs/s8gvb/route_bench.py), in one launch.
+* ``drafter_conv_fused`` (``ops/spec/dflash2_block_conv``, the colleague's TEP entry copied): the DFlash 2
+  drafter's block convolutions (4 per drafter layer, 20 per verify step) run as one Triton launch each
+  instead of the image's torch chain of ~8 elementwise launches, bitwise (the op rounds where the chain
+  rounds). Installed by replacing ``modeling_dflash.dflash2_grouped_conv`` (the module function every
+  ``DFlash2BlockConv._convolve`` calls) for every call the op takes; others run the original. DFlash
+  (``dflash7``) deployments only.
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
 sequences of a verify step it takes (the decision is per CUDA-graph batch size, at capture: the kernel needs 2, the
@@ -73,7 +79,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -184,6 +190,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "route_fused" in names:
         install_route_fused(text_model)
         installed.append("route_fused")
+    if "drafter_conv_fused" in names:
+        install_drafter_conv_fused(model_config)
+        installed.append("drafter_conv_fused")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
         f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
@@ -272,3 +281,37 @@ def install_route_fused(text_model: Any) -> int:
         "with the fused Torch-order kernel (GEN LEVER, bitwise the torch.topk path)"
     )
     return count
+
+
+def install_drafter_conv_fused(model_config: Any) -> None:
+    """``drafter_conv_fused``: route the image drafter's ``dflash2_grouped_conv`` through this target's
+    ``dflash2_block_conv`` for every call it takes (process-wide, idempotent).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_conv_fused needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from tensorrt_llm._torch.models import modeling_dflash as _md
+
+    from .ops.spec.dflash2_block_conv import dflash2_block_conv
+
+    original = getattr(_md.dflash2_grouped_conv, "_d8_original", _md.dflash2_grouped_conv)
+
+    def fused(hidden_states, delta, base_kernel, block_size, group_size):
+        try:
+            dflash2_block_conv.is_valid(hidden_states, delta, base_kernel, block_size, group_size)
+        except AssertionError:
+            return original(hidden_states, delta, base_kernel, block_size, group_size)
+        return dflash2_block_conv(hidden_states, delta, base_kernel, block_size, group_size)
+
+    fused._d8_original = original
+    _md.dflash2_grouped_conv = fused
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever drafter_conv_fused: the drafter's dflash2_grouped_conv runs the "
+        "dflash2_block_conv Triton launch (GEN LEVER, bitwise the torch chain)"
+    )
