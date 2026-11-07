@@ -240,6 +240,12 @@ def _preattn_prep_kernel(
 ROW_KERNEL_MIN_ROWS = 512
 #: Rows per program of ``_preattn_prep_rows_kernel``.
 ROW_BLOCK = 16
+#: The kernel switch a caller may pass instead (``row_kernel_min_rows``): the Muse Spark DEP8
+#: target's DFlash verify steps (8 rows per request, 48..256 rows) under its gen lever
+#: ``prep_rows``. The two kernels compute every row bit for bit alike (the batch-invariance
+#: test crosses them), so the switch only moves where the 16-row programs start: at 208 rows
+#: the per-(row, head) grid is 30k one-warp programs (15.3 us on VR200) against 1.9k (5.3 us).
+VERIFY_ROW_KERNEL_MIN_ROWS = 32
 
 
 # ``rows`` only bounds the last program's mask: one compiled variant serves every row count,
@@ -493,6 +499,16 @@ class PreattnPrep(OpWrapper):
         for rope in (False, True)
         for rows in (1, 32, 128, 129, 1600, 8000)
         for base in (0, 141600)
+    ) + tuple(
+        Cell(
+            why=f"DEP8 128/16 heads, {'RoPE' if rope else 'NoPE'}, a {rows}-row DFlash verify step "
+            f"({rows // 8} requests x 8 rows) on the 16-rows-per-program kernel (row_kernel_min_rows "
+            f"{VERIFY_ROW_KERNEL_MIN_ROWS}: the dep8 gen lever prep_rows)",
+            spec=dict(heads=128, kv_heads=16, rope=rope, rows=rows, base=141600,
+                      row_kernel_min_rows=VERIFY_ROW_KERNEL_MIN_ROWS),
+        )
+        for rope in (False, True)
+        for rows in (48, 208, 256)
     )
 
     note = """
@@ -508,7 +524,10 @@ class PreattnPrep(OpWrapper):
     invariance its test checks across 128 and 512 rows). Up to 512 rows the grid is (rows, H + G), one
     warp per program; above 512 rows it is (ceil(rows / 16), H + G), four warps
     per program of 16 rows of one head (``_preattn_prep_rows_kernel``), with the
-    same per-row arithmetic.
+    same per-row arithmetic. A caller may move that switch (``row_kernel_min_rows``): the
+    DEP8 target's gen lever ``prep_rows`` passes ``VERIFY_ROW_KERNEL_MIN_ROWS`` (32) so its
+    48..256-row verify steps run the 16-row programs; its cells and the batch-invariance
+    test across the two kernels certify it.
 
     Bit-identical, gated by its own test against the built-in attention's
     `preprocess_qkv` + `convert_qkv` (the split/chunk copies, the flashinfer
@@ -547,6 +566,7 @@ class PreattnPrep(OpWrapper):
         qkv_permuted: bool,
         enable_pdl: bool = False,
         trigger_at_entry: bool = False,
+        row_kernel_min_rows: int = ROW_KERNEL_MIN_ROWS,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         rows, width = qkv.shape
         if (
@@ -576,7 +596,7 @@ class PreattnPrep(OpWrapper):
             raise ValueError("preattn_prep: position_ids without a cos/sin table")
         if rows == 0:
             return qkv_out, gate_out
-        if rows > ROW_KERNEL_MIN_ROWS:
+        if rows > row_kernel_min_rows:
             _preattn_prep_rows_kernel[(triton.cdiv(rows, ROW_BLOCK), num_q_heads + num_kv_heads)](
                 qkv,
                 qkv_out,
@@ -634,6 +654,7 @@ class PreattnPrep(OpWrapper):
         qkv_permuted: bool,
         enable_pdl: bool = False,
         trigger_at_entry: bool = False,
+        row_kernel_min_rows: int = ROW_KERNEL_MIN_ROWS,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """float64 at every stage, rounded to BF16 at the three points the op rounds.
 
@@ -642,7 +663,8 @@ class PreattnPrep(OpWrapper):
         RoPE), so the reference keeps them; between them it is exact to
         float64. The query scale is the fp32 value of ``q_scale``, as the op
         and the built-in multiply receive it. ``enable_pdl`` and ``trigger_at_entry``
-        change how the op is launched, not what it computes, and are ignored here.
+        change how the op is launched, not what it computes, and are ignored here; so is
+        ``row_kernel_min_rows`` (which of the two bit-identical kernels runs).
         """
         rows = qkv.shape[0]
         q, gate, k, v = _split_projection(qkv, num_q_heads, num_kv_heads, qkv_permuted)
@@ -683,8 +705,12 @@ class PreattnPrep(OpWrapper):
         qkv_permuted: bool,
         enable_pdl: bool = False,
         trigger_at_entry: bool = False,
+        row_kernel_min_rows: int = ROW_KERNEL_MIN_ROWS,
     ) -> None:
-        """A position outside the table is read from outside it, with no error."""
+        """A position outside the table is read from outside it, with no error; the kernel
+        switch is a non-negative row count."""
+        if int(row_kernel_min_rows) < 0:
+            raise ValueError(f"preattn_prep: row_kernel_min_rows must be >= 0, got {row_kernel_min_rows}")
         if cos_sin is not None and position_ids is not None and position_ids.numel():
             low, high = int(position_ids.min()), int(position_ids.max())
             if low < 0 or high >= cos_sin.shape[0]:

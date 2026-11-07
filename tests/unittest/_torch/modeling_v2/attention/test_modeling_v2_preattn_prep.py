@@ -160,6 +160,11 @@ def _inputs(spec):
     return qkv, positions
 
 
+def _op_kwargs(spec):
+    """The kernel switch a cell names (the dep8 gen lever ``prep_rows``'s), else the op's default."""
+    return {} if "row_kernel_min_rows" not in spec else {"row_kernel_min_rows": spec["row_kernel_min_rows"]}
+
+
 def _op_args(attention, qkv, positions):
     rope = not attention.skip_rope
     return (
@@ -186,8 +191,9 @@ def test_cell_against_reference(spec, certifying):
     attention = builtin_attention(spec["heads"], spec["kv_heads"], spec["rope"])
     qkv, positions = _inputs(spec)
     args = _op_args(attention, qkv, positions)
-    out, gate = op(*args)
-    ref_out, ref_gate = op.reference(*args)
+    op.is_valid(*args, **_op_kwargs(spec))
+    out, gate = op(*args, **_op_kwargs(spec))
+    ref_out, ref_gate = op.reference(*args, **_op_kwargs(spec))
     qk = (spec["heads"] + spec["kv_heads"]) * HEAD_DIM
     assert torch.equal(_b16(out[:, qk:]), _b16(ref_out[:, qk:])), "value heads are not passed through"
     assert torch.equal(_b16(gate), _b16(ref_gate)), "the gate is not passed through"
@@ -200,7 +206,7 @@ def test_cell_is_bitwise_the_builtin_chain(spec):
     _builtin_kernels_or_skip()
     attention = builtin_attention(spec["heads"], spec["kv_heads"], spec["rope"])
     qkv, positions = _inputs(spec)
-    out, gate = op(*_op_args(attention, qkv, positions))
+    out, gate = op(*_op_args(attention, qkv, positions), **_op_kwargs(spec))
     builtin_out, builtin_gate = _builtin_prep(attention, qkv.clone(), positions.clone())
     assert torch.equal(_b16(out), _b16(builtin_out)), (
         f"{int((out != builtin_out).sum())} of {out.numel()} fused-QKV elements differ"
@@ -240,3 +246,31 @@ def test_the_cells_cover_both_targets_and_the_architectures_they_ran_on():
     heads = {(c["heads"], c["kv_heads"]) for c in CELLS}
     assert heads == {(16, 2), (32, 4), (128, 16)}
     assert op.ARCHS == frozenset({Arch.SM_103, Arch.SM_107})
+
+
+#: DFlash verify steps (8 rows per request) the dep8 gen lever ``prep_rows`` runs on the
+#: 16-rows-per-program kernel: every row must equal the per-(row, head) kernel's bits.
+_VERIFY_ROWS = (48, 56, 128, 208, 224, 256)
+
+
+@pytest.mark.parametrize("rope", (False, True), ids=("NoPE", "RoPE"))
+@pytest.mark.parametrize("rows", _VERIFY_ROWS)
+def test_the_kernel_switch_changes_no_bit(rows, rope):
+    """A ``rows``-row step on the 16-row kernel (``row_kernel_min_rows`` 32) equals, bit for bit, the
+    same step on the per-(row, head) kernel (the default at <= 512 rows) and its rows one at a time."""
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+        VERIFY_ROW_KERNEL_MIN_ROWS,
+    )
+
+    attention = builtin_attention(128, 16, rope)
+    spec = _cell(128, 16, rope, rows, _LONG, f"switch {rows} {rope}")
+    qkv, positions = _inputs(spec)
+    args = _op_args(attention, qkv, positions)
+    fast_out, fast_gate = op(*args, row_kernel_min_rows=VERIFY_ROW_KERNEL_MIN_ROWS)
+    out, gate = op(*args)
+    assert torch.equal(_b16(fast_out), _b16(out)) and torch.equal(_b16(fast_gate), _b16(gate))
+    for row in (0, rows // 2, rows - 1):
+        part = slice(row, row + 1)
+        one_out, one_gate = op(*_op_args(attention, qkv[part], positions[part]),
+                               row_kernel_min_rows=VERIFY_ROW_KERNEL_MIN_ROWS)
+        assert torch.equal(_b16(one_out), _b16(out[part])) and torch.equal(_b16(one_gate), _b16(gate[part]))

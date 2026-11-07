@@ -39,6 +39,11 @@ live in ``levers``):
   view: bitwise the shifted arena's drafting. DFlash (``dflash7``) deployments only: named
   elsewhere it raises. Engages only on a windowed arena (``TRTLLM_DFLASH_WINDOWED_CTX_ARENA=1``,
   VANILLA drafter attention); otherwise the engine logs a warning and keeps the shifted arena.
+* ``prep_rows``: every layer's pre-attention prep (the catalog ``preattn_prep``, already this
+  target's at every row count) runs its 16-rows-per-program kernel from 33 rows on
+  (``row_kernel_min_rows`` = the catalog's ``VERIFY_ROW_KERNEL_MIN_ROWS``) instead of from 513:
+  the per-(row, head) grid of a 208-row verify step is 30k one-warp programs. The two kernels
+  compute every row bit for bit alike (the catalog cells and its kernel-switch test).
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
 sequences of a verify step it takes (the decision is per CUDA-graph batch size, at capture: the kernel needs 2, the
@@ -62,7 +67,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -167,6 +172,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "drafter_arena_inplace" in names:
         install_drafter_arena_inplace(model_config)
         installed.append("drafter_arena_inplace")
+    if "prep_rows" in names:
+        install_prep_rows(text_model)
+        installed.append("prep_rows")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
         f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
@@ -196,3 +204,32 @@ def install_drafter_arena_inplace(model_config: Any) -> None:
     _dflash.set_window_arena_inplace(
         arena_relocate, ARENA_RUNWAY, source=f"{_dispatch.TAG} dep8 gen lever drafter_arena_inplace"
     )
+
+
+def install_prep_rows(text_model: Any) -> int:
+    """``prep_rows``: set the catalog ``preattn_prep`` kernel switch on every attention module that runs
+    the op (``Dep8Attention._d8_prep``). Returns how many.
+
+    Raises:
+        ValueError: when no attention module of the model runs the op (the lever would do nothing).
+    """
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+        VERIFY_ROW_KERNEL_MIN_ROWS,
+    )
+
+    count = 0
+    for layer in getattr(text_model, "layers", ()):
+        attention = getattr(layer, "self_attn", None)
+        if getattr(attention, "_d8_prep", None) is not None:
+            attention._d8_prep_min_rows = VERIFY_ROW_KERNEL_MIN_ROWS
+            count += 1
+    if not count:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever prep_rows: no attention module runs preattn_prep "
+            "(the composition has no prep fast path)"
+        )
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever prep_rows: {count} attention modules run preattn_prep's 16-row "
+        f"kernel from {VERIFY_ROW_KERNEL_MIN_ROWS + 1} rows (GEN LEVER, bitwise the per-row kernel)"
+    )
+    return count

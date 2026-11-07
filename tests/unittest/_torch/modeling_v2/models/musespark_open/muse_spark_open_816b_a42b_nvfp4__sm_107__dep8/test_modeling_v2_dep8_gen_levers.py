@@ -138,3 +138,19 @@ def test_construct_passes_min_requests_and_ring(monkeypatch):
     assert calls == [{"min_requests": 2}] and rings == [20]
     gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, {ENV: "global_verify_split_kv"})
     assert calls[-1] == {} and rings == [20], "unset parameters keep the module defaults (no configure call)"
+
+
+def test_prep_rows_sets_the_switch_on_every_prep_module_and_refuses_without_one():
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
+        VERIFY_ROW_KERNEL_MIN_ROWS,
+    )
+
+    with_op = [SimpleNamespace(self_attn=SimpleNamespace(_d8_prep=object())) for _ in range(3)]
+    without = SimpleNamespace(self_attn=SimpleNamespace(_d8_prep=None))
+    text = SimpleNamespace(layers=with_op + [without])
+    env = {ENV: "prep_rows"}
+    assert gen_levers.construct_gen_levers(text, _dflash_config(), dispatch.NO_PATHS, env) == ("prep_rows",)
+    assert [l.self_attn._d8_prep_min_rows for l in with_op] == [VERIFY_ROW_KERNEL_MIN_ROWS] * 3
+    assert not hasattr(without.self_attn, "_d8_prep_min_rows")
+    with pytest.raises(ValueError, match="no attention module runs preattn_prep"):
+        gen_levers.construct_gen_levers(SimpleNamespace(layers=[without]), _dflash_config(), dispatch.NO_PATHS, env)
