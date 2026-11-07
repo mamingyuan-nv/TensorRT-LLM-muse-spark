@@ -7533,3 +7533,32 @@ request completes); and eight lockstep ranks (every rank's pass cost <= B except
 
 Serving: the ctx role mounts this scheduler_v2.py (already an engine path) and sets the two env vars (values per ctx config in
 e2e_agentx/CTX_EQUAL_COST.md); the gen role never sets them.
+
+## S8-kvp: default-off kv_prefix placement of new conversations (engine file scheduler/adp_router.py; prefix-loss F3-alt)
+
+Why (e2e_agentx/PREFIX_LOSS.md §4, §5 F3-alt): under conversation affinity a NEW conversation is placed by load alone
+(`least_tokens` in our ctx config), so a sub-agent rarely lands on the rank that already holds its siblings' prompt prefix
+(cv2b profiling: 95 % of sub-agent first turns start after an earlier sibling finished; their token hit is 0.30 in cv2b's
+single cache vs 0.145 on DEP8 at c128). The image's prefix scorer exists only in KVCacheAwareADPRouter, which conversation
+affinity shadows.
+
+What: `attention_dp_config.kv_cache_routing_new_conv_placement: kv_prefix` (new Literal value, llm_args.py). Only then:
+- the factory passes the KV cache manager and `kv_cache_routing_load_balance_weight` / `_match_rate_threshold` to
+  ConversationAwareADPRouter, which sets `needs_prefix_matches` (the executor's existing gather call site);
+- `gather_prefix_matches` probes this rank's radix tree (`probe_prefix_match_length`, the pruned SWA-usable match) for
+  requests whose conversation is NOT pinned yet (at most 65,536 leading tokens), allgathers (id, match) -- pinned requests
+  contribute 0 without a probe, identically on every rank;
+- an unpinned request goes to the rank minimizing `(tokens - match) + lbw * load / total_load * tokens` among ranks under
+  the soft cap (`fair_share_multiplier`), matches zeroed below the `match_rate_threshold` gate; ties by load then the cursor;
+  then it binds as before. Load = remaining-to-compute tokens (net of cached), as in KVCacheAwareADPRouter;
+- pinned conversations route exactly as before; one INFO line per 1,000 unpinned placements (prefix / load-over-prefix /
+  below-gate).
+Without a block-reuse KV cache manager kv_prefix falls back to least_tokens (warning).
+
+Default off: any other placement builds the router as before (the factory reads no new knob) and every decision is the
+image's. Tests: tests/unittest/_torch/executor/test_adp_router_kv_prefix.py (placement + bind, soft cap / load outweighing,
+gate, pinned not probed, probe cap, fallback, config, net-of-cache rank state, determinism; default-off identity: 12 replays
+x 60 batches of random router inputs, round_robin / least_queued / least_tokens, plus DefaultADPRouter, against the image's
+adp_router.py loaded by path and sha256-checked; and our ctx config's factory output). Also the image's own
+test_adp_router.py (byte-identical, previous commit) runs against the edited file. Login-node dry run with a stub package
+(pydantic-free subset): 22 passed.
