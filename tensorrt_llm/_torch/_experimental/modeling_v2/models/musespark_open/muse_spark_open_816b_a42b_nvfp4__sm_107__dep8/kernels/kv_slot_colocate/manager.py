@@ -62,6 +62,7 @@ from tensorrt_llm.logger import logger
 
 from ...dispatch import TAG
 from . import engine_reads_k_page_offset
+from .prefix_trace import PrefixTraceMixin
 
 #: The environment variable the rebuilt ``storage/config.cpp`` reads per manager construction.
 KV_GROUP_ENV = "TRTLLM_KVCM2_KV_GROUP"
@@ -294,6 +295,11 @@ def colocated_class(resolved: type) -> type:
     and serving managers are the same class)."""
     cls = _CLASSES.get(resolved)
     if cls is None:
-        cls = type(f"Dep8Colocated{resolved.__name__}", (KvColocateMixin, resolved), {"__module__": __name__})
+        # PrefixTraceMixin: the opt-in per-request prefix line (prefix_trace.py); a passthrough unless enabled.
+        cls = type(
+            f"Dep8Colocated{resolved.__name__}",
+            (PrefixTraceMixin, KvColocateMixin, resolved),
+            {"__module__": __name__},
+        )
         _CLASSES[resolved] = cls
     return cls
