@@ -228,9 +228,9 @@ def run_ab(cfg, relocate=None, seed=5, log=print):
     for w in (w_off, w_on):
         for k in range(cfg["padding"]):
             assert w._assign_slot(-1 - k) is not None
-        assert not w._free_slots
     lengths = list(cfg["prefill"]) if cfg["prefill"] else [rng.randint(cfg["window"] // 2, 2 * cfg["window"]) for _ in rids]
     _prefill((w_off, w_on), drafter, cfg, rids, lengths, gen, cfg["chunk"])
+    assert not w_off._free_slots and not w_on._free_slots
     steps = [_Step(w, drafter, cfg, rids) for w in (w_off, w_on)]
     stats = dict(eager=0, graph=0, relocations=0, evictions=0, windows=0)
     rows = n * 8
