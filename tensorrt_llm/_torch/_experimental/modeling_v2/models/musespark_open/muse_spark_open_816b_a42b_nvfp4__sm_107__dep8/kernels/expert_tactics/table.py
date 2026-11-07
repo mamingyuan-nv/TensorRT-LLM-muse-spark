@@ -13,6 +13,10 @@ that configuration, the same on every rank.
   the EP size, then the largest power of two, capped at 8192) to the tactic rank 0 picked in a
   tuned autotuner cache for this geometry, every bucket 1..8192 (bucket 32 is ``[32, 236]``,
   pinned on every rank there by a 928-tactic sweep on real skewed routing).
+* ``EXPERT_TACTICS_ABOVE_8192`` holds the bucket the rule returns above 8192 tokens per rank: the
+  call's ``tune_max_num_tokens`` itself, when that exceeds 8192 (``max_num_tokens`` 12288 on the ctx
+  role). A layer's table takes such an entry only when its rule's top bucket is that value, so at a
+  ``max_num_tokens`` of at most 8192 the table is ``EXPERT_TACTICS`` unchanged.
 
 The table is checked once, at load (``check_table``), on every rank, and the refusal is agreed:
 it must hold every bucket the layer's rule can return (``missing_buckets``: 1, 2, 4, .. up to the
@@ -47,6 +51,19 @@ EXPERT_TACTICS: Dict[int, Tuple[int, int]] = {
     8192: (256, 5),
 }
 
+#: (top tuning bucket above 8192 -> (tile, config)): the bucket the rule returns for a call of more
+#: than 8192 rows per rank when its ``tune_max_num_tokens`` exceeds 8192 (dispatched rows
+#: 8 x 8193 .. 8 x 12288 at ``max_num_tokens`` 12288). The entry is the pair with the lowest mean
+#: time over the bucket's served ends (65544 and 98304 dispatched rows, uniform / moderately /
+#: strongly skewed routing) among the pairs the runner lists at 12288, 65544 and 98304 rows and that
+#: are bitwise the runner's own choice ``[-1, -1]`` there: (256, 7), 2.6 % below the runner's own
+#: choice (all 32 listed pairs are bitwise it). The autotuner's profile point (12288 rows) is a
+#: bucket-1024 call under this rule; its fastest pair (128, 11) is 15.9 % slower at the served rows
+#: (jobs/s8mnt/tune_12288.py; CTX_TAIL.md T-2, T-3).
+EXPERT_TACTICS_ABOVE_8192: Dict[int, Tuple[int, int]] = {
+    12288: (256, 7),
+}
+
 
 def bucket_rule(ep_size: int, tune_max_num_tokens: int, use_dp: bool) -> Callable[[int], int]:
     """The autotuner's bucket of a call's row count, read off the engine's own tuning spec for the
@@ -69,7 +86,11 @@ class ExpertTactics:
         """The table for a layer whose expert call takes ``arguments`` (``flat_moe.expert_arguments``)."""
         ep_size = arguments["num_experts"] // arguments["local_num_experts"]
         rule = bucket_rule(ep_size, arguments["tune_max_num_tokens"], arguments["use_dp"])
-        return cls(rule=rule, table=dict(EXPERT_TACTICS))
+        table = dict(EXPERT_TACTICS)
+        top = rule(ep_size << 40)  # the bucket every larger call falls into
+        if top in EXPERT_TACTICS_ABOVE_8192:
+            table[top] = EXPERT_TACTICS_ABOVE_8192[top]
+        return cls(rule=rule, table=table)
 
     def tactic(self, rows: int) -> Tuple[int, int]:
         """The named tactic of a call with ``rows`` dispatched rows.
