@@ -449,7 +449,7 @@ def _registry(w):
     return st
 
 
-def run_option_a_ab(cfg, monkeypatch, ctx_inplace, relocate=None, seed=9, log=print):
+def run_option_a_ab(cfg, monkeypatch, ctx_inplace, relocate=None, seed=9, log=print, check_offset=True):
     """Option A x the in-place arena through verify steps, bitwise against the shifted arena.
 
     Every generation request arrives through Option A: a context worker prefills it and stages its arena
@@ -517,7 +517,8 @@ def run_option_a_ab(cfg, monkeypatch, ctx_inplace, relocate=None, seed=9, log=pr
         prepare()
         s0, s1 = w_off._req_to_slot[rid], w_on._req_to_slot[rid]
         assert s0 == s1
-        assert int(w_on._ctx_off[s1]) == 0, "an installed slot must start its window at column 0"
+        if check_offset:
+            assert int(w_on._ctx_off[s1]) == 0, "an installed slot must start its window at column 0"
         phys = int(w_on._ctx_len[s1] - w_on._ctx_base[s1])
         assert phys == min(length, keep), (phys, length, keep)
         stats["mid_window"] += int(phys < keep)
@@ -588,7 +589,8 @@ def run_option_a_ab(cfg, monkeypatch, ctx_inplace, relocate=None, seed=9, log=pr
         if not steered:
             return
         s = w_on._req_to_slot[state["target"]]
-        assert int(w_on._ctx_off[s]) == runway, (int(w_on._ctx_off[s]), runway)
+        if check_offset:
+            assert int(w_on._ctx_off[s]) == runway, (int(w_on._ctx_off[s]), runway)
         new = replace(state["target"], 2 * keep + 5)
         assert w_on._req_to_slot[new] == s, "the recycled boundary slot is the one installed"
         state["target"] = new
@@ -660,3 +662,22 @@ def test_option_a_installs_with_the_dep8_relocation_op(monkeypatch):
         pytest.skip("the dep8 op is sm_107")
     monkeypatch.setenv("TRTLLM_DFLASH_WINDOWED_CTX_ARENA", "1")
     run_option_a_ab(TINY, monkeypatch, False, relocate=arena_relocate)
+
+
+def test_option_a_ab_catches_an_install_that_keeps_a_stale_offset(monkeypatch):
+    """Negative control: if a recycled slot kept its old window offset through the reset and the install
+    (the failure mode an Option A install could have under the in-place arena), the bitwise comparison
+    of run_option_a_ab must fail -- the drafter would read the install's window from the wrong columns."""
+    monkeypatch.setenv("TRTLLM_DFLASH_WINDOWED_CTX_ARENA", "1")
+    original = DFlashWorker._write_ctx_len
+
+    def keep_offsets(self, updates, base_updates=None):
+        kept = self._ctx_off.clone() if self._ctx_off is not None else None
+        original(self, updates, base_updates)
+        if kept is not None:
+            self._ctx_off.copy_(kept)
+
+    monkeypatch.setattr(DFlashWorker, "_write_ctx_len", keep_offsets)
+    with pytest.raises(AssertionError, match="drafter hidden states differ|lengths/positions|window of request"):
+        run_option_a_ab(TINY, monkeypatch, False, check_offset=False, log=lambda *a: None)
+
