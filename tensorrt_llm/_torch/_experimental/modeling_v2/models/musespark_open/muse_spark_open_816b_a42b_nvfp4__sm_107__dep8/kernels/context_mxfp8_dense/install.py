@@ -261,7 +261,59 @@ class ContextMxfp8LinearMethod(UnquantizedLinearMethod):
         copy = module.__dict__.get(ATTRIBUTE)
         if copy is not None and copy.takes(input, bias):
             return copy(input)
+        if module.__dict__.get(RELEASED):
+            if copy is not None and isinstance(input, torch.Tensor) and input.dim() > 2:
+                flat = input.reshape(-1, input.shape[-1])
+                if copy.takes(flat, bias):
+                    out = copy(flat)
+                    return out.view(*input.shape[:-1], out.shape[-1])
+            raise RuntimeError(
+                f"{_dispatch.TAG} dep8 {NAME}: a call the MXFP8 copy does not take "
+                f"({tuple(getattr(input, 'shape', ()))} {getattr(input, 'dtype', None)}, bias={bias is not None}) on a "
+                "projection whose BF16 weight was released (gen_qkv_mxfp8_only)"
+            )
         return super().apply(module, input, bias)
+
+
+#: The attribute set on a ``Linear`` whose BF16 weight ``release_bf16`` released.
+RELEASED = "_d8_bf16_released"
+
+
+def release_bf16(text_model: Any, sites: Sequence[str]) -> Dict[str, Any]:
+    """Release the BF16 weight of every ``sites`` projection whose MXFP8 copy takes every row count
+    (a ``(1, UNBOUNDED)`` window): the parameter becomes a one-element zero tensor expanded to the
+    weight's shape (shape kept for construction-fact readers; never contiguous, so no BF16 kernel
+    takes it), and the module is marked so that a call the copy refuses raises. Returns
+    ``{"projections", "gib"}``. Idempotent.
+    """
+    import gc
+
+    freed = 0
+    count = 0
+    device = None
+    for _, site, linear in sites_of(text_model):
+        if site not in sites or linear is None or linear.__dict__.get(RELEASED):
+            continue
+        copy = linear.__dict__.get(ATTRIBUTE)
+        if copy is None or not any(lo <= 1 and hi >= UNBOUNDED for lo, hi in copy.windows):
+            continue
+        weight = linear.weight
+        freed += weight.numel() * weight.element_size()
+        device = weight.device
+        sentinel = torch.zeros(1, dtype=weight.dtype, device=weight.device).expand(weight.shape)
+        linear.weight = torch.nn.Parameter(sentinel, requires_grad=False)
+        linear.__dict__[RELEASED] = True
+        count += 1
+        del weight
+    if device is not None and device.type == "cuda":
+        gc.collect()
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+    logger.info(
+        f"{_dispatch.TAG} dep8 {NAME}: released the BF16 weights of {count} projections {list(sites)} "
+        f"({freed / 2**30:.2f} GiB; gen_qkv_mxfp8_only: their calls run only the MXFP8 copies)"
+    )
+    return {"projections": count, "gib": freed / 2**30}
 
 
 def installed(text_model: Any, windows: Dict[Tuple[int, str], Tuple[Tuple[int, int], ...]]) -> bool:

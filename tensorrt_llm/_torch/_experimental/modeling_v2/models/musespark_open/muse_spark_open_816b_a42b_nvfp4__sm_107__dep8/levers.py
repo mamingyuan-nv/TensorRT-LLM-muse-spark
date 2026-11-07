@@ -32,6 +32,15 @@ Every lever here is one the sm107 TEP target of this model engages in its AgentX
 * ``decode_qkv_mxfp8``: the QKV+gate calls of ``DECODE_QKV_ROWS`` (33..448) rows of layers 1..61 --
   decode / verify steps -- on the MXFP8 GEMM (an MXFP8 copy of each QKV weight, ~8.9 GiB per rank;
   the copy ``context_mxfp8_dense`` builds when both are named). Refused on a ``ctx`` server.
+* ``gen_qkv_mxfp8_only`` (generation servers only: needs ``MUSESPARK_OPEN_DEP8_SERVER_ROLE=gen``): every
+  layer's QKV+gate call of ANY row count on the MXFP8 GEMM, and the BF16 QKV weights released after
+  their MXFP8 copies are built (+~8.5 GiB per rank for the KV cache: 17.4 GiB BF16 out, 8.9 GiB MXFP8
+  in). The same per-token numerics as ``decode_qkv_mxfp8`` (per-row 1x32 MXFP8 blocks, no global
+  scale, one GEMM family whose tactics give the same bits: a row's result does not depend on the
+  call's row count), applied also to calls of <= 32 and > 448 rows and to layer 0. Why the TEP
+  lever's band is 33..448: its MXFP8 activations come from its ``projection_publish`` join, armed only
+  there -- not an accuracy limit (V/e2e_agentx/GEN_VERIFY_B.md 4b). A BF16 call of a released
+  projection raises (it never runs on zero weights).
 
 An unknown lever, role, site or a malformed number raises; nothing is silently ignored. The
 load-time installs run from ``weights.install_loaded_features`` after the plan's load-hook fast
@@ -53,7 +62,7 @@ CONTEXT_MXFP8_SITES_ENV = "MUSESPARK_OPEN_DEP8_CONTEXT_MXFP8_SITES"
 L061_FC2_AMAX_ENV = "MUSESPARK_OPEN_DEP8_L061_FC2_AMAX"
 
 #: Every lever, in install order.
-LEVERS: Tuple[str, ...] = ("context_mxfp8_dense", "l061_experts_nvfp4", "decode_qkv_mxfp8")
+LEVERS: Tuple[str, ...] = ("context_mxfp8_dense", "l061_experts_nvfp4", "decode_qkv_mxfp8", "gen_qkv_mxfp8_only")
 #: The rows of a QKV call ``decode_qkv_mxfp8`` takes (the TEP lever's published decode steps).
 DECODE_QKV_ROWS: Tuple[int, int] = (33, 448)
 #: The FC2-input (SwiGLU product) amax of the checkpoint's BF16-expert layers that the TEP
@@ -311,6 +320,14 @@ def l061_expert_weights(
     return entries
 
 
+def gen_qkv_only_refusal(server_role: Optional[str]) -> Optional[str]:
+    """Why ``gen_qkv_mxfp8_only`` may not run on this server, or None: generation servers only (it
+    releases the BF16 QKV weights, which a context server's prefill would otherwise run)."""
+    if server_role != "gen":
+        return f"releases the BF16 QKV weights; needs {ROLE_ENV}=gen, got {server_role!r}"
+    return None
+
+
 def decode_qkv_refusal(server_role: Optional[str]) -> Optional[str]:
     """Why ``decode_qkv_mxfp8`` may not run on this server, or None."""
     if server_role == "ctx":
@@ -374,6 +391,14 @@ def install_loaded_levers(shell: Any, plan: "_dispatch.Plan", environ: Mapping[s
             raise ValueError(f"{_dispatch.TAG} dep8 lossy lever decode_qkv_mxfp8 refused: {why}")
         for index in range(1, len(text_model.layers)):  # layer 0 keeps BF16, as in the TEP lever
             windows.setdefault((index, "qkv"), []).append(DECODE_QKV_ROWS)
+    if "gen_qkv_mxfp8_only" in names:
+        from .kernels.context_mxfp8_dense import install as _context_mxfp8
+
+        why = gen_qkv_only_refusal(server_role)
+        if why is not None:
+            raise ValueError(f"{_dispatch.TAG} dep8 lossy lever gen_qkv_mxfp8_only refused: {why}")
+        for index in range(len(text_model.layers)):
+            windows.setdefault((index, "qkv"), []).append((1, _context_mxfp8.UNBOUNDED))
     if windows:
         from .kernels.context_mxfp8_dense import install as _context_mxfp8
         from .modeling import device_compute_capability
@@ -382,4 +407,6 @@ def install_loaded_levers(shell: Any, plan: "_dispatch.Plan", environ: Mapping[s
         for name in ("context_mxfp8_dense", "decode_qkv_mxfp8"):
             if name in names:
                 done[name] = result
+        if "gen_qkv_mxfp8_only" in names:
+            done["gen_qkv_mxfp8_only"] = dict(result, released=_context_mxfp8.release_bf16(text_model, ("qkv",)))
     return done

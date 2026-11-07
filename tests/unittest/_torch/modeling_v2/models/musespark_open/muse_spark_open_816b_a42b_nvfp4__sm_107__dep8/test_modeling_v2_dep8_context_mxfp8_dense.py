@@ -533,3 +533,70 @@ def test_the_decode_lever_installs_layers_1_on_and_widens_an_existing_copy():
     with torch.inference_mode():
         x = torch.randn(1024, 8192, device="cuda", dtype=torch.bfloat16)
         assert torch.equal(_bits(second(x)), _bits(copy(x)))
+
+
+# --------------------------------------------------------------------------
+# gen_qkv_mxfp8_only: every QKV call of every layer on the MXFP8 copy, the BF16 weight released
+# --------------------------------------------------------------------------
+
+
+def test_the_gen_only_lever_rule():
+    assert levers.LEVERS[-1] == "gen_qkv_mxfp8_only"
+    assert levers.gen_qkv_only_refusal("gen") is None
+    for other in (None, "ctx", "agg"):
+        assert "needs" in levers.gen_qkv_only_refusal(other)
+    shell = SimpleNamespace(model_config=SimpleNamespace(mapping=None, spec_config=None), llm=SimpleNamespace(model=_NoTouch()))
+    with pytest.raises(ValueError, match="gen_qkv_mxfp8_only refused"):
+        levers.install_loaded_levers(shell, dispatch.NO_PATHS, {levers.ENV: "gen_qkv_mxfp8_only", levers.ROLE_ENV: "agg"})
+
+
+@needs_rubin
+def test_the_gen_only_lever_runs_every_qkv_call_on_the_copy_and_releases_the_bf16_weight():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.dense_gemm_table import (  # noqa: E501
+        linear as dgt,
+    )
+
+    torch.manual_seed(4)
+    model, mapping = _real_stand_in()
+    for layer in model.layers:  # as served: the dense table owns the projections at <= 32 rows
+        dgt.Dep8DenseLinear.adopt(layer.self_attn.qkv_proj, "qkv", True)
+    # The decode lever's copy on an identical weight: the same bits at 33..448 rows.
+    reference, _ = _real_stand_in(layers=1)
+    with torch.no_grad():
+        reference.layers[0].self_attn.qkv_proj.weight.copy_(model.layers[1].self_attn.qkv_proj.weight)
+    ref_copy = cmx.Mxfp8Projection(reference.layers[0].self_attn.qkv_proj.weight.data, windows=((33, 448),))
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    shell = SimpleNamespace(model_config=SimpleNamespace(mapping=mapping, spec_config=None), llm=SimpleNamespace(model=model))
+    env = {levers.ENV: "gen_qkv_mxfp8_only", levers.ROLE_ENV: "gen"}
+    done = levers.install_loaded_levers(shell, dispatch.NO_PATHS, env)["gen_qkv_mxfp8_only"]
+    assert done["sites"] == ["qkv"] and done["layers"] == 2
+    assert done["released"]["projections"] == 2
+    assert abs(done["released"]["gib"] - 2 * 18432 * 8192 * 2 / 2**30) < 1e-9
+    torch.cuda.synchronize()
+    # +2 MXFP8 copies (1.03 B/weight), -2 BF16 weights (2 B/weight)
+    assert torch.cuda.memory_allocated() - before < -0.9 * 2 * 18432 * 8192
+    for layer in model.layers:
+        qkv = layer.self_attn.qkv_proj
+        assert qkv.__dict__.get(cmx.RELEASED) and not qkv.weight.is_contiguous() and tuple(qkv.weight.shape) == (18432, 8192)
+        assert qkv.__dict__[cmx.ATTRIBUTE].windows == ((1, U),)
+    again = levers.install_loaded_levers(shell, dispatch.NO_PATHS, env)["gen_qkv_mxfp8_only"]
+    assert again["released"]["projections"] == 0  # idempotent
+    with torch.inference_mode():
+        for rows in (1, 8, 32, 33, 208, 448, 449, 2048):
+            x = torch.randn(rows, 8192, device="cuda", dtype=torch.bfloat16)
+            for layer in model.layers:
+                qkv = layer.self_attn.qkv_proj
+                assert torch.equal(_bits(qkv(x)), _bits(qkv.__dict__[cmx.ATTRIBUTE](x))), rows
+            if 33 <= rows <= 448:  # the decode lever's bits at its own rows
+                assert torch.equal(_bits(model.layers[1].self_attn.qkv_proj(x)), _bits(ref_copy(x))), rows
+        x = torch.randn(208, 8192, device="cuda", dtype=torch.bfloat16)
+        eager = model.layers[0].self_attn.qkv_proj(x)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = model.layers[0].self_attn.qkv_proj(x)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(_bits(captured), _bits(eager))
+        with pytest.raises(RuntimeError, match="released"):
+            model.layers[0].self_attn.qkv_proj(x.float())  # a call the copy refuses never runs BF16 on zeros
