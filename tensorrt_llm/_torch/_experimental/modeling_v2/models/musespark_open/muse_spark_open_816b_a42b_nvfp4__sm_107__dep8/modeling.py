@@ -537,9 +537,9 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
         installs are idempotent, so after ``load_weights`` this changes nothing.
         """
         _weights.install_loaded_features(self, self._plan)
-        _gen_levers.load_gen_levers(self)
+        _gen_levers.load_gen_levers(self, stage="post")
 
     def cache_derived_state(self) -> None:
         """``post_load_weights`` for the loader paths whose walk calls only this stage."""
         _weights.install_loaded_features(self, self._plan)
-        _gen_levers.load_gen_levers(self)
+        _gen_levers.load_gen_levers(self, stage="post")

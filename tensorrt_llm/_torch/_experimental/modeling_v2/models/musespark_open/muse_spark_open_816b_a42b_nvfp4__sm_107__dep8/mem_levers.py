@@ -186,3 +186,60 @@ def install_vocab_parallel_head_dflash(shell: Any) -> Optional[Dict[str, Any]]:
         f"({full_bytes / 2**20:.1f} MiB) released (torch allocation -{released / 2**20:.1f} MiB)"
     )
     return {"full_bytes": full_bytes, "released": released, "paths": paths}
+
+
+# ---- drafter_tp8 ------------------------------------------------------------------------------------------------
+#: The drafter projections drafter_tp8 column-splits, in forward order per layer. Only sites whose built-in GEMM at
+#: the verify step's rows (B x 8 > 32) has no split-K, so the column split is bitwise (drafter shard bench,
+#: V/e2e_agentx/GEN_VERIFY_B_mem.md); the drafter's fc is called in prefill too (a rank-local row count), so it stays
+#: replicated.
+DRAFTER_TP8_SITES = ("qkv_proj", "o_proj", "gate_up_proj")
+
+
+def install_drafter_tp8(shell: Any, sites=DRAFTER_TP8_SITES) -> Optional[Dict[str, Any]]:
+    """Column-split the loaded drafter's projections ``sites`` over the TP group (collective; idempotent). Runs only
+    once the drafter shares the target's head (``load_weights_from_target_model`` ran: its weights are loaded);
+    returns None otherwise or when already installed."""
+    from .kernels.adp_column_linear import linear as _cl
+    from .ops.head._lm_head import library as _library
+
+    lm = getattr(shell, "llm", shell)
+    draft = getattr(lm, "draft_model", None)
+    if draft is None or getattr(draft, "collective_modules_in_order", None):
+        return None
+    full_model = getattr(draft, "draft_model_full", None)
+    if full_model is None or getattr(full_model, "lm_head", None) is not lm.lm_head:
+        return None  # drafter weights not loaded yet: the post-load walk installs it
+    mapping, config = _mapping(shell)
+    found = _cl.drafter_sites(draft, sites)
+    local = None
+    if not mapping.enable_attention_dp or mapping.tp_size <= 1:
+        local = "drafter_tp8 splits over attention-DP ranks"
+    else:
+        for path, linear in found:
+            why = "missing" if linear is None else _cl.Dep8AdpColumnLinear.refusal(linear, mapping.tp_size)
+            if why is not None:
+                local = f"{path}: {why}"
+                break
+    refused = _dispatch.agreed_refusal(mapping, local)
+    if refused is not None:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_tp8 cannot serve: {refused}")
+    # The fused context K/V weight copies k/v rows out of every layer's qkv_proj: build it before the split.
+    draft._build_fused_kv_buffers()
+    lib = _library.load_agreed(mapping)
+    device = found[0][1].weight.device
+    max_k = max(int(l.weight.shape[1]) for _, l in found)
+    max_ns = max(int(l.weight.shape[0]) // mapping.tp_size for _, l in found)
+    ws = _cl.AdpColumnWorkspace(mapping, lib, max_k, max_ns, device)
+    full_bytes = 0
+    for _, linear in found:
+        full_bytes += _cl.Dep8AdpColumnLinear.adopt(linear, ws)
+    draft.collective_modules_in_order = tuple(linear for _, linear in found)
+    draft._d8_tp8_workspace = ws
+    released = _release(device)
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever drafter_tp8 installed: {_cl.describe(ws, found)}; sites {list(sites)}; full "
+        f"weights {full_bytes / 2**30:.3f} GiB -> shards {full_bytes / mapping.tp_size / 2**30:.3f} GiB (torch allocation "
+        f"-{released / 2**20:.1f} MiB)"
+    )
+    return {"full_bytes": full_bytes, "released": released, "workspace": ws.bytes, "sites": len(found)}

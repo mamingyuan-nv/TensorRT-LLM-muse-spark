@@ -26,7 +26,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 )
 
 ENV = gen_levers.ENV
-MEM = ("free_stale_attn_scales", "vocab_parallel_embed", "vocab_parallel_head_dflash")
+MEM = ("free_stale_attn_scales", "vocab_parallel_embed", "vocab_parallel_head_dflash", "drafter_tp8")
 CUDA = torch.cuda.is_available()
 
 
@@ -58,19 +58,25 @@ def test_no_memory_lever_named_does_nothing(monkeypatch):
     assert calls == []
 
 
-def test_the_dflash_head_lever_refuses_other_speculation_at_construction():
+@pytest.mark.parametrize("lever", ["vocab_parallel_head_dflash", "drafter_tp8"])
+def test_the_dflash_levers_refuse_other_speculation_at_construction(lever):
     with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
-        gen_levers.construct_mem_levers(object(), _config(None), {ENV: "vocab_parallel_head_dflash"})
-    assert gen_levers.construct_mem_levers(object(), _config(_dflash7()), {ENV: "vocab_parallel_head_dflash"}) == ()
+        gen_levers.construct_mem_levers(object(), _config(None), {ENV: lever})
+    assert gen_levers.construct_mem_levers(object(), _config(_dflash7()), {ENV: lever}) == ()
 
 
-def test_load_installs_in_a_fixed_order_and_is_idempotent(monkeypatch):
+def test_load_installs_in_a_fixed_order_and_the_drafter_only_after_its_load(monkeypatch):
     order = []
     monkeypatch.setattr(mem_levers, "install_vocab_parallel_head_dflash", lambda s: order.append("head") or {})
     monkeypatch.setattr(mem_levers, "install_vocab_parallel_embed", lambda s: order.append("embed") or None)
-    env = {ENV: "vocab_parallel_embed,vocab_parallel_head_dflash"}
+    monkeypatch.setattr(mem_levers, "install_drafter_tp8", lambda s: order.append("drafter") or {})
+    env = {ENV: "drafter_tp8,vocab_parallel_embed,vocab_parallel_head_dflash"}
     assert gen_levers.load_gen_levers(object(), env) == ("vocab_parallel_head_dflash",)
     assert order == ["head", "embed"]
+    assert gen_levers.load_gen_levers(object(), env, stage="post") == ("vocab_parallel_head_dflash", "drafter_tp8")
+    assert order == ["head", "embed", "head", "embed", "drafter"]
+    with pytest.raises(ValueError, match="stage"):
+        gen_levers.load_gen_levers(object(), env, stage="later")
 
 
 # ---- the embedding lookup: bitwise the built-in ------------------------------------------------------------------
@@ -120,24 +126,32 @@ def test_repoint_moves_every_reference_to_the_old_module():
 
 
 # ---- the DFlash worker takes part in a collective head with 0 rows ------------------------------------------------
-def test_a_rank_with_nothing_to_draft_takes_part_in_a_collective_head():
+def test_a_rank_with_nothing_to_draft_takes_part_in_every_drafter_collective_in_order():
     from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 
     calls = []
 
-    class Head:
+    class Collective:
         collective_over_tp = True
 
+        def __init__(self, name, k):
+            self.name, self.weight = name, torch.empty(4, k)
+
         def __call__(self, x):
-            calls.append(tuple(x.shape))
+            calls.append((self.name, tuple(x.shape)))
 
     hidden = torch.zeros(5, 16, dtype=torch.bfloat16)
-    DFlashWorker._take_part_in_collective_head(SimpleNamespace(lm_head=Head()), hidden)
-    assert calls == [(0, 16)]
-    plain = SimpleNamespace(lm_head=lambda x: calls.append("plain"))
-    DFlashWorker._take_part_in_collective_head(plain, hidden)
-    DFlashWorker._take_part_in_collective_head(SimpleNamespace(), hidden)
-    assert calls == [(0, 16)]
+    DFlashWorker._take_part_in_drafter_collectives(SimpleNamespace(lm_head=Collective("head", 16)), hidden)
+    assert calls == [("head", (0, 16))]
+    calls.clear()
+    mods = (Collective("qkv0", 16), Collective("o0", 32), Collective("gate_up0", 16))
+    draft = SimpleNamespace(collective_modules_in_order=mods, lm_head=Collective("head", 16))
+    DFlashWorker._take_part_in_drafter_collectives(draft, hidden)
+    assert calls == [("qkv0", (0, 16)), ("o0", (0, 32)), ("gate_up0", (0, 16)), ("head", (0, 16))]
+    calls.clear()
+    DFlashWorker._take_part_in_drafter_collectives(SimpleNamespace(lm_head=lambda x: calls.append("plain")), hidden)
+    DFlashWorker._take_part_in_drafter_collectives(SimpleNamespace(), hidden)
+    assert calls == []
 
 
 # ---- free_stale_attn_scales ---------------------------------------------------------------------------------------

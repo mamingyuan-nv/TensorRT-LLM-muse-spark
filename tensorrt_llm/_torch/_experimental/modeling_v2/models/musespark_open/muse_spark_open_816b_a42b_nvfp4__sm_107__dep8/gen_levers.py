@@ -42,6 +42,10 @@ class) give gen-rank memory back to the KV cache:
 * ``vocab_parallel_head_dflash`` (load, ``load_gen_levers``; ``dflash7`` only): the S8 vocab-parallel head
   collective as the LM head the target and the DFlash drafter share, raw BF16 out (bitwise the built-in head
   GEMM at the certified row counts; +2.7 GiB per rank).
+* ``drafter_tp8`` (post-load, ``load_gen_levers(stage="post")``, once the drafter's weights are loaded; ``dflash7``
+  only): the DFlash drafter's ``mem_levers.DRAFTER_TP8_SITES`` projections column-split over the eight ranks
+  (``kernels/adp_column_linear``: the head's collective with 256 slot rows per round), bitwise where the built-in
+  GEMM has no split-K; the DFlash worker makes a rank that drafts nothing take part with 0 rows.
 """
 
 from __future__ import annotations
@@ -57,7 +61,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "free_stale_attn_scales",
-                           "vocab_parallel_embed", "vocab_parallel_head_dflash")
+                           "vocab_parallel_embed", "vocab_parallel_head_dflash", "drafter_tp8")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -135,12 +139,14 @@ def construct_mem_levers(text_model: Any, model_config: Any, environ: Mapping[st
         ValueError: ``vocab_parallel_head_dflash`` named on a deployment that is not DFlash with 7 drafts.
     """
     names = requested(environ)
-    if "vocab_parallel_head_dflash" in names:
+    for lever in ("vocab_parallel_head_dflash", "drafter_tp8"):
+        if lever not in names:
+            continue
         spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
         if spec != DFLASH_KEY:
             raise ValueError(
-                f"{_dispatch.TAG} dep8 gen lever vocab_parallel_head_dflash needs DFlash with 7 drafts ({DFLASH_KEY}); "
-                f"this deployment's speculation is {spec!r} (the S8 composition has vocab_parallel_head)"
+                f"{_dispatch.TAG} dep8 gen lever {lever} needs DFlash with 7 drafts ({DFLASH_KEY}); "
+                f"this deployment's speculation is {spec!r}"
             )
     done = []
     if "free_stale_attn_scales" in names:
@@ -156,17 +162,22 @@ def construct_mem_levers(text_model: Any, model_config: Any, environ: Mapping[st
     return tuple(done)
 
 
-def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
+def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: str = "load") -> Tuple[str, ...]:
     """The load-time memory levers ``ENV`` names (``mem_levers``), after the plan's load-hook fast paths; the names
-    installed now (an already installed lever is skipped: idempotent). Collective over the TP group when a load-time
-    lever is named: every rank calls this at the same point."""
+    installed now (an already installed lever is skipped: idempotent). ``stage`` "load" (the target's
+    ``load_weights``) or "post" (the post-load walk, after the drafter's weights): ``drafter_tp8`` installs only at
+    "post". Collective over the TP group when a load-time lever is named: every rank calls this at the same point."""
+    if stage not in ("load", "post"):
+        raise ValueError(f"{_dispatch.TAG} dep8 load_gen_levers: stage {stage!r}")
     names = requested(environ)
     done = []
-    if "vocab_parallel_head_dflash" in names or "vocab_parallel_embed" in names:
+    if {"vocab_parallel_head_dflash", "vocab_parallel_embed", "drafter_tp8"} & set(names):
         from . import mem_levers as _mem
 
         if "vocab_parallel_head_dflash" in names and _mem.install_vocab_parallel_head_dflash(shell) is not None:
             done.append("vocab_parallel_head_dflash")
         if "vocab_parallel_embed" in names and _mem.install_vocab_parallel_embed(shell) is not None:
             done.append("vocab_parallel_embed")
+        if stage == "post" and "drafter_tp8" in names and _mem.install_drafter_tp8(shell) is not None:
+            done.append("drafter_tp8")
     return tuple(done)

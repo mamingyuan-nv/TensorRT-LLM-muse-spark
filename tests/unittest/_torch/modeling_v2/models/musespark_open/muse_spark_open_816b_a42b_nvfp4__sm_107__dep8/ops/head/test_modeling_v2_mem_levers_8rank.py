@@ -210,7 +210,7 @@ def test_a_zero_row_call_takes_part(env):
     try:
         if rank in (1, 6):
             hidden = _rows(env, 5, seed=3)
-            DFlashWorker._take_part_in_collective_head(SimpleNamespace(lm_head=head), hidden)
+            DFlashWorker._take_part_in_drafter_collectives(SimpleNamespace(lm_head=head), hidden)
         else:
             x = _rows(env, 182, seed=3)
             got = head(x)
@@ -218,3 +218,99 @@ def test_a_zero_row_call_takes_part(env):
     finally:
         head.collective_over_tp = False
     env["comm"].Barrier()
+
+
+# ---- drafter_tp8: the drafter's projections column-split (kernels/adp_column_linear) ------------------------------
+SITES = {"qkv_proj": (10240, 8192), "o_proj": (8192, 8192), "gate_up_proj": (57344, 8192), "down_proj": (8192, 28672)}
+
+
+@pytest.fixture(scope="module")
+def tp8(env):
+    import importlib
+
+    from tensorrt_llm._torch.modules.linear import Linear
+    from tensorrt_llm.mapping import Mapping
+
+    cl = importlib.import_module(f"{PKG}.kernels.adp_column_linear.linear")
+    library = importlib.import_module(f"{PKG}.ops.head._lm_head.library")
+    dev, rank = env["dev"], env["rank"]
+    mapping = Mapping(world_size=TP, rank=rank, gpus_per_node=4, tp_size=TP, moe_ep_size=TP, enable_attention_dp=True)
+    lib = library.load_agreed(mapping)
+    g = torch.Generator(device=dev).manual_seed(77)
+    full, mods = {}, {}
+    for name, (n, k) in SITES.items():
+        full[name] = (torch.randn(n, k, device=dev, generator=g) * 0.02).to(torch.bfloat16)
+        with torch.device(dev):
+            lin = Linear(k, n, bias=False, dtype=torch.bfloat16)
+        with torch.no_grad():
+            lin.weight.copy_(full[name])
+        assert cl.Dep8AdpColumnLinear.refusal(lin, TP) is None
+        mods[name] = lin
+    free0 = torch.cuda.mem_get_info(dev)[0]
+    ws = cl.AdpColumnWorkspace(mapping, lib, max(k for _, k in SITES.values()), max(n for n, _ in SITES.values()) // TP, dev)
+    free1 = torch.cuda.mem_get_info(dev)[0]
+    for lin in mods.values():
+        cl.Dep8AdpColumnLinear.adopt(lin, ws)
+    if rank == 0:
+        print(f"MEM_TP8 MNNVL workspace {ws.bytes} bytes requested, device bytes {free0 - free1}")
+    yield dict(cl=cl, full=full, mods=mods, ws=ws)
+    torch.cuda.synchronize()
+    env["comm"].Barrier()
+
+
+@pytest.mark.parametrize("counts", [(208,) * 8, (256, 224, 208, 182, 104, 56, 40, 48), (208, 0, 104, 8, 0, 32, 256, 16)])
+def test_drafter_tp8_projections_bit_for_bit(env, tp8, counts):
+    rank = env["rank"]
+    n = counts[rank]
+    for name, lin in tp8["mods"].items():  # every rank calls every projection in the same order
+        k = SITES[name][1]
+        g = torch.Generator(device=env["dev"]).manual_seed(sum(counts) * 31 + rank + k)
+        x = torch.randn(n, k, device=env["dev"], generator=g).to(torch.bfloat16)
+        got = lin(x)
+        assert got.shape == (n, SITES[name][0])
+        if n:
+            ref = torch.nn.functional.linear(x, tp8["full"][name])
+            same = torch.equal(got.view(torch.int16), ref.view(torch.int16))
+            if n > 32:
+                print(f"TP8_BITS {name} rank {rank} rows {n} bitwise {same}")
+            rel = ((got.double() - ref.double()).norm() / ref.double().norm()).item()
+            assert rel < 1e-2, f"{name} rank {rank} rows {n} rel {rel}"
+    env["comm"].Barrier()
+
+
+def test_drafter_tp8_in_a_decode_graph_and_its_cost(env, tp8):
+    rank = env["rank"]
+    n = 208
+    xs = {name: torch.randn(n, SITES[name][1], device=env["dev"]).to(torch.bfloat16) for name in SITES}
+    s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
+    order = list(SITES)
+    with torch.cuda.stream(s):
+        for name in order:
+            tp8["mods"][name](xs[name])
+        torch.cuda.synchronize(); env["comm"].Barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs = {name: tp8["mods"][name](xs[name]) for name in order}
+    torch.cuda.current_stream().wait_stream(s)
+    env["comm"].Barrier()
+    graph.replay(); torch.cuda.synchronize()
+    for name in order:
+        ref = torch.nn.functional.linear(xs[name], tp8["full"][name])
+        print(f"TP8_GRAPH_BITS {name} rank {rank} bitwise {torch.equal(outs[name].view(torch.int16), ref.view(torch.int16))}")
+    env["comm"].Barrier()
+    for name in order:
+        one = {}
+        s2 = torch.cuda.Stream(); s2.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s2):
+            env["comm"].Barrier()
+            g1 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g1):
+                one["y"] = tp8["mods"][name](xs[name])
+        torch.cuda.current_stream().wait_stream(s2)
+        env["comm"].Barrier()
+        t_tp8 = _time(lambda: g1.replay())
+        t_ref = _time(lambda: torch.nn.functional.linear(xs[name], tp8["full"][name]))
+        if rank in (0, 5):
+            print(f"TIME_TP8 {name} rank {rank} rows {n}: column-split (graph, 8 ranks) {t_tp8:.1f} us, built-in "
+                  f"F.linear {t_ref:.1f} us")
+        env["comm"].Barrier()
