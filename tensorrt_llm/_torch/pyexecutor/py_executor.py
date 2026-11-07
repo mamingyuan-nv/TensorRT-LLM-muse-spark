@@ -1506,6 +1506,10 @@ class PyExecutor:
         self.model_engine.is_warmup = value
         if self.draft_model_engine is not None:
             self.draft_model_engine.is_warmup = value
+        # DFlash disaggregated drafter state (TRTLLM_DFLASH_DISAGG_STATE=1): no staging captures for
+        # warmup / estimation dummies, and boot captures released when warmup ends (no-op otherwise).
+        from ..speculative.dflash import set_disagg_state_warmup
+        set_disagg_state_warmup(value)
 
     def start_worker(self):
         with self.worker_lock:

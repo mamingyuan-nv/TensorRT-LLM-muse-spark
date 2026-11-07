@@ -351,7 +351,16 @@ class DFlashDisaggState:
 
     # --- context side --------------------------------------------------------
     def capture(self, worker: "DFlashWorker", rid: int, arena_slot: int) -> None:
-        """Copy one request's arena slot (after this forward's context store) into staging."""
+        """Copy one request's arena slot (after this forward's context store) into staging.
+
+        Nothing is staged while the executor warms up (warmup / KV-estimation dummy requests,
+        ``set_disagg_state_warmup``): those requests are never sent, so a capture would only
+        hold a staging slot until the unbound TTL expires.
+        """
+        if _DISAGG_STATE_WARMUP:
+            with self._lock:
+                self.counters["ctx_warmup_skipped"] += 1
+            return
         now = time.monotonic()
         with self._lock:
             entry = self._ctx_by_req.get(rid)
@@ -395,6 +404,28 @@ class DFlashDisaggState:
         with self._lock:
             self._ctx_events[slot] = (event, hdr)
         self.counters["captured"] += 1
+
+    def release_unbound(self) -> int:
+        """Give back every context capture not bound to a send (executor ready: boot captures).
+
+        Unbound captures were never seen by a sender, so no transfer reads their slots.
+        Returns the number released.
+        """
+        with self._lock:
+            stale = list(self._ctx_by_req)
+            for r in stale:
+                slot, _ = self._ctx_by_req.pop(r)
+                self._ctx_events.pop(slot, None)
+                self._free.append(slot)
+            if stale:
+                self.counters["ctx_ready_released"] += len(stale)
+            free, total = len(self._free), (0 if self.pool is None else int(self.pool.shape[0]))
+        if self.pool is not None:
+            logger.info(
+                f"DFlash disagg state: executor ready, released {len(stale)} unbound capture(s); "
+                f"free_slots={free}/{total} counters {dict(sorted(self.counters.items()))}"
+            )
+        return len(stale)
 
     def _reclaim_unbound_locked(
         self, now: float, ttl: float = _DISAGG_STATE_UNBOUND_TTL_S, oldest_only: bool = False
@@ -567,6 +598,23 @@ class DFlashDisaggState:
 
 
 _DISAGG_STATE: Optional[DFlashDisaggState] = None
+# True while the executor warms up (PyExecutor.is_warmup; set_disagg_state_warmup).
+_DISAGG_STATE_WARMUP = False
+
+
+def set_disagg_state_warmup(in_warmup: bool) -> None:
+    """PyExecutor.is_warmup hook (warmup and KV-cache estimation both pass through it).
+
+    While True, context captures are skipped (warmup dummies are never sent). On the
+    True -> False edge (executor ready) every unbound capture is released, so the staging
+    pool starts serving with all its slots free.
+    """
+    global _DISAGG_STATE_WARMUP
+    was = _DISAGG_STATE_WARMUP
+    _DISAGG_STATE_WARMUP = bool(in_warmup)
+    st = _DISAGG_STATE
+    if st is not None and was and not _DISAGG_STATE_WARMUP:
+        st.release_unbound()
 
 
 def disagg_state_registry() -> Optional[DFlashDisaggState]:
