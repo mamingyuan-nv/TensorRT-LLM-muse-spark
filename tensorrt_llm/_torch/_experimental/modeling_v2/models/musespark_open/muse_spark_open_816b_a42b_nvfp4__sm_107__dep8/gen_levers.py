@@ -58,8 +58,8 @@ live in ``levers``):
   (``dflash7``) deployments only.
 * ``drafter_topk_fused`` (``ops/spec/vocab_topk``): the DFlash 2 selector's top-16 over the drafter's full-
   vocabulary logits (``7 x B`` rows x 202,048 per verify step under attention DP) in two Triton launches
-  instead of PyTorch's multi-block radix select; bit for bit ``torch.topk`` (values and indices; the one
-  documented exception is the order of a -0.0 / +0.0 pair inside the top 16). Installed through
+  instead of PyTorch's multi-block radix select; bit for bit ``torch.topk`` (values and indices, ties in its
+  bitonic-sort order). Installed through
   ``speculative/dflash.py`` ``set_draft_topk``. DFlash (``dflash7``) deployments only.
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest

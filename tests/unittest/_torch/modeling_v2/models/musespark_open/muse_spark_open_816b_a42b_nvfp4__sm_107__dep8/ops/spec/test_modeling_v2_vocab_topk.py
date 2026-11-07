@@ -32,6 +32,11 @@ def make_inputs(spec, seed):
         x = 20.0 * torch.tanh(torch.randn(rows, VOCAB, generator=g, device="cuda") * 50)
     else:
         x = torch.randn(rows, VOCAB, generator=g, device="cuda") * 4
+    if spec.get("zeros_top"):
+        x = -x.abs() - 1.0
+        cols = torch.randint(0, VOCAB, (rows, 24), generator=g, device="cuda")
+        x.scatter_(1, cols[:, :12], 0.0)
+        x.scatter_(1, cols[:, 12:], -0.0)
     if spec.get("special"):
         cols = torch.randint(0, VOCAB, (rows, 6), generator=g, device="cuda")
         x.scatter_(1, cols[:, :2], float("nan"))
