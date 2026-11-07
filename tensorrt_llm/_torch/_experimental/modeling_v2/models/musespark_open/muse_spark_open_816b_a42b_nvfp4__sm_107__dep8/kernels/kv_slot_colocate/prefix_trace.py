@@ -22,6 +22,17 @@ only when the two pools disagree, so a request can log a second line (its fallba
 survive but whose sliding-window pages do not, and ``lim < raw`` a claim the draft pool cut. Nothing the manager
 computes or allocates changes: the line reads values after the image's call returns. Dummy requests, draft managers and
 the KV-budget estimation manager never log.
+
+The same switch also logs the FIRST ``probe_context_reuse`` result per request, the arrival-time estimate the
+scheduler's shortest-prefill-first order ranks it with (``ShortestPrefillFirstOrder._uncached_tokens`` and the
+started-context bound memoize that first probe):
+
+    [musespark_open] dep8 prefix_probe rid=<id> rank=<rank> conv=<digest> prompt=<prompt tokens>
+    probe=<reusable tokens or '-'> cost=<the scheduler's estimate: prompt - probe (min 1), or the remaining context>
+
+The core's probe returns one depth (the usable, window-pruned match), so no SWA / global split is available at
+probe time; the claim line's ``raw`` gives that split later. Read with the claim line: ``probe`` high but ``reused`` low
+means the prefix was present on arrival and lost while the request waited; ``probe`` low means it was already unusable.
 """
 
 from __future__ import annotations
@@ -77,6 +88,30 @@ class PrefixTraceMixin:
         if first and reused is not None:
             self._ptrace_line(req, reuse_limit, reused)
         return reused
+
+    def probe_context_reuse(self, req):
+        reusable = super().probe_context_reuse(req)
+        if not self._ptrace or getattr(req, "is_dummy_request", False) or getattr(req, "is_dummy", False):
+            return reusable
+        if getattr(req, "py_dep8_probe_logged", False):
+            return reusable
+        try:
+            req.py_dep8_probe_logged = True
+        except Exception:  # a request that cannot carry the mark is not logged (no duplicate floods)
+            return reusable
+        self._ptrace_probe(req, reusable)
+        return reusable
+
+    def _ptrace_probe(self, req, reusable) -> None:
+        prompt = getattr(req, "prompt_len", -1)
+        if reusable is None:
+            probe, cost = "-", getattr(req, "context_remaining_length", -1)
+        else:
+            probe, cost = int(reusable), max(prompt - int(reusable), 1)
+        logger.info(
+            f"{TAG} dep8 prefix_probe rid={getattr(req, 'py_request_id', -1)} rank={_rank(self)} "
+            f"conv={conversation_digest(req)} prompt={prompt} probe={probe} cost={cost}"
+        )
 
     def _ptrace_line(self, req, reuse_limit, reused) -> None:
         rid = getattr(req, "py_request_id", -1)

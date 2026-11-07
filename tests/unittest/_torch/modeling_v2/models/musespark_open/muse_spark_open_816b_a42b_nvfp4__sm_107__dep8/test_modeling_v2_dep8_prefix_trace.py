@@ -50,6 +50,7 @@ class _FakeManager:
         self.is_draft, self.is_estimating_kv_cache = is_draft, estimating
         self.mapping = SimpleNamespace(tp_rank=tp_rank)
         self.kv_cache_map = {}
+        self.probe, self.probes = 15000, 0
 
     def prepare_context_cache(self, req, reuse_limit=None):
         self.calls += 1
@@ -57,6 +58,10 @@ class _FakeManager:
             return None
         self.kv_cache_map[req.py_request_id] = _FakeKvCache(self.raw)
         return self.reuse if reuse_limit is None else min(self.reuse, reuse_limit)
+
+    def probe_context_reuse(self, req):
+        self.probes += 1
+        return self.probe
 
     def prepare_context(self, req):
         reused = self.prepare_context_cache(req, None)
@@ -73,7 +78,8 @@ class _Traced(prefix_trace.PrefixTraceMixin, _FakeManager):
 def _req(rid=7, conv="session-a", first=True, dummy=False):
     params = SimpleNamespace(conversation_id=conv) if conv is not None else None
     return SimpleNamespace(py_request_id=rid, py_conversation_params=params, prompt_len=20000,
-                           context_current_position=0, is_first_context_chunk=first, is_dummy_request=dummy)
+                           context_current_position=0, context_remaining_length=20000,
+                           is_first_context_chunk=first, is_dummy_request=dummy)
 
 
 @pytest.fixture
@@ -181,3 +187,49 @@ def test_the_image_sequence_cache_has_the_raw_match_accessor():
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
     assert callable(getattr(_KVCache, "_get_num_reusable_tokens_before_pruning", None))
+
+
+def _probe_lines(lines):
+    return [m for m in lines if "dep8 prefix_probe" in m]
+
+
+def test_probe_off_forwards_and_logs_nothing(monkeypatch, lines):
+    monkeypatch.delenv(prefix_trace.ENV, raising=False)
+    m = _Traced()
+    assert m.probe_context_reuse(_req()) == 15000 and m.probes == 1
+    assert lines == []
+
+
+def test_probe_logs_the_first_probe_per_request_with_the_scheduler_cost(monkeypatch, lines):
+    monkeypatch.setenv(prefix_trace.ENV, "1")
+    m = _Traced()
+    req = _req()
+    assert m.probe_context_reuse(req) == 15000
+    assert m.probe_context_reuse(req) == 15000  # memoized by the scheduler; logged once regardless
+    (line,) = _probe_lines(lines)
+    assert "dep8 prefix_probe rid=7 rank=3" in line
+    assert f"conv={prefix_trace.conversation_digest(req)}" in line
+    assert "prompt=20000 probe=15000 cost=5000" in line
+    m.probe = None  # reuse off / settled claim: the scheduler falls back to the remaining context
+    m.probe_context_reuse(_req(rid=8))
+    assert "rid=8" in _probe_lines(lines)[1] and "probe=- cost=20000" in _probe_lines(lines)[1]
+    m.probe = 25000  # a probe past the prompt costs the floor of 1, as ShortestPrefillFirstOrder computes it
+    m.probe_context_reuse(_req(rid=9))
+    assert "probe=25000 cost=1" in _probe_lines(lines)[2]
+
+
+def test_probe_skips_dummies_and_drafts(monkeypatch, lines):
+    monkeypatch.setenv(prefix_trace.ENV, "1")
+    _Traced().probe_context_reuse(_req(dummy=True))
+    _Traced(is_draft=True).probe_context_reuse(_req())
+    assert _probe_lines(lines) == []
+
+
+def test_the_probe_hook_sits_on_the_scheduler_cost_estimate():
+    params = list(inspect.signature(KVCacheManagerV2.probe_context_reuse).parameters)
+    assert params[:2] == ["self", "req"]
+    from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2
+
+    spf = inspect.getsource(scheduler_v2.ShortestPrefillFirstOrder._uncached_tokens)
+    assert "kv_cache_manager.probe_context_reuse(req)" in spf
+    assert "max(req.prompt_len - reusable, 1)" in spf and "req.context_remaining_length" in spf
