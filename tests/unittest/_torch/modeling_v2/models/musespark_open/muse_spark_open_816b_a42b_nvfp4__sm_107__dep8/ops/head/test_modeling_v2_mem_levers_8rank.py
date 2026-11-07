@@ -103,6 +103,7 @@ def _time(fn, reps=50):
 
 
 @pytest.mark.parametrize("n", [1, 27, 208, 8192])
+@pytest.mark.xfail(strict=True, reason="vocab_parallel_embed WITHDRAWN: its lookup differs from the built-in embedding on 8 ranks (pair check 1_6_20261106-200955)")
 def test_embed_lookup_is_the_builtin_embedding_bit_for_bit(env, n):
     # Ranks look up different counts: rank r adds r ids (no collective, so nothing to agree).
     ids = _ids(env, n + env["rank"], seed=n)
@@ -113,6 +114,7 @@ def test_embed_lookup_is_the_builtin_embedding_bit_for_bit(env, n):
     env["comm"].Barrier()
 
 
+@pytest.mark.xfail(strict=True, reason="vocab_parallel_embed WITHDRAWN: its lookup differs from the built-in embedding on 8 ranks (pair check 1_6_20261106-200955)")
 def test_embed_lookup_in_a_cuda_graph(env):
     emb, dev = env["emb"], env["dev"]
     static = _ids(env, 208, seed=1).to(torch.int32)

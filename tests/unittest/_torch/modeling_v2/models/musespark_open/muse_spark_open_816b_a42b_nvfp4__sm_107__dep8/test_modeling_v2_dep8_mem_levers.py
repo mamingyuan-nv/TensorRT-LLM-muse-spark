@@ -260,3 +260,8 @@ def test_the_vocab_parallel_head_at_low_m_rows_is_close_and_argmax_equal(head_we
     print(f"VP_LOWM rows={rows} bitwise_vs_F.linear={exact} rel_l2={rel:.3e}")
     assert rel < 1e-2
     assert torch.equal(got.float().argmax(-1), ref.float().argmax(-1))
+
+
+def test_the_withdrawn_vocab_parallel_embed_refuses_at_construction():
+    with pytest.raises(ValueError, match="WITHDRAWN"):
+        gen_levers.construct_mem_levers(object(), _config(_dflash7()), {ENV: "vocab_parallel_embed"})
