@@ -48,7 +48,7 @@ constexpr int kTopK = 8;
 constexpr int kXB = kH / 2;
 constexpr int kSFB = kH / 16;
 constexpr int kRowB = kXB + kSFB + kTopK * 4 + kTopK * 2; // 2352
-constexpr int kHyMaxTok = kV2MaxTokens;                    // 128
+constexpr int kHyMaxTok = kV2MaxTokens;                    // 256
 constexpr int64_t kHyLLRow = 4736;                         // >= 2 * 2352, multiple of 128
 constexpr int64_t kHyCRow = 8192;                          // bf16 x 4096
 constexpr int64_t kHyOffEpochD = kSyOffEpochD;             // 0   (same words as v2, so v2 pull combine runs here too)

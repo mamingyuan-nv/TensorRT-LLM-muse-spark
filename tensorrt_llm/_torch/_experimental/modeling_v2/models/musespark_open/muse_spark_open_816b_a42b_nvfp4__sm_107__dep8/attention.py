@@ -22,6 +22,10 @@ passes anything. Each method decides from what it is handed:
   (``kernels/global_decode_splitkv``); with ``global_decode_dielocal`` the attribute holds the
   die-local path (``kernels/global_decode_dielocal``), which runs the die-local kernel where it
   engages and the layer's split-KV path everywhere else;
+* ``_attn_impl`` (``global_verify_split_kv``, the 16 global layers of the DFlash composition only), when
+  no context route armed the call: on a pure decode step of six or more sequences the built-in method
+  runs with its decode FMHA call intercepted (``kernels/global_verify_split_kv``: the colleague's
+  ``multi_request_split_kv`` kernel at 16 KV heads on the call's own operands);
 * ``_attn_impl`` (``context_gen_fmha``, the 16 global layers only), when the decode path
   declined, from the same live metadata: a pure context step the cost model predicts faster
   on the trtllm-gen generation kernel runs the built-in method with the layer's FMHA
@@ -382,6 +386,9 @@ class Dep8Attention(MuseSparkOpenAttention):
     #: ``LayerContextFmha``; re-classed ``LayerContextFmhaFuse`` by ``context_fuse_fmha``); set on
     #: the global layers only.
     _d8_ctx_fmha: Any = None
+    #: ``global_verify_split_kv``: the layer's verify-step decode FMHA (``kernels.global_verify_split_kv``
+    #: ``LayerVerify``); set on the global layers of the DFlash composition only.
+    _d8_verify: Any = None
 
     def _attn_impl(
         self,
@@ -425,8 +432,17 @@ class Dep8Attention(MuseSparkOpenAttention):
                 return out, None
         kernel = context.choose(self, q, attn_metadata, output) if plain and context is not None else None
         # context_gen_fmha: the built-in method with the layer's FMHA manager armed for this one
-        # call when the route chose the generation kernel; the built-in method unchanged otherwise.
-        with context.armed(self, kernel) if kernel is not None else contextlib.nullcontext():
+        # call when the route chose the generation kernel; global_verify_split_kv: else, on a pure
+        # decode (verify) step, the built-in method with its decode FMHA call intercepted; the
+        # built-in method unchanged otherwise.
+        verify = self._d8_verify if kernel is None else None
+        if kernel is not None:
+            scope = context.armed(self, kernel)
+        elif verify is not None:
+            scope = verify.around(self, attn_metadata)
+        else:
+            scope = contextlib.nullcontext()
+        with scope:
             return super()._attn_impl(
                 q,
                 k,

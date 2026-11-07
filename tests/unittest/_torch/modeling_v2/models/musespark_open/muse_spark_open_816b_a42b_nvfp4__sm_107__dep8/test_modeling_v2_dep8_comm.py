@@ -7,7 +7,8 @@ lab's: ``ops/comm/_a2a_op_matrix.py`` and the S2b lab harness):
 
 * the round's protocol is a function of agreed facts only -- the round's
   ``runtime_max_tokens_per_rank`` and the layer's payload widths and dtypes -- so eight ranks with
-  different local row counts choose the same one; the v2 protocol takes 1..128 tokens per rank with
+  different local row counts choose the same one; the v2 protocol takes 1..max_tokens tokens per rank (the
+  library's 256; the recording stand-ins here model 128) with
   the flat chain's NVFP4 rows and refuses the BF16-expert layers' rows, larger rounds, EPLB and a
   rank mask;
 * a protocol dispatch writes the built-in dispatch state (the keys the finalize-in-workspace path
@@ -230,7 +231,7 @@ def test_v2_takes_decode_sized_rounds_of_the_flat_chains_rows(rmax):
     assert protocol.dispatch_refusal(_builtin_comm(), rmax, payloads, rows["token_selected_slots"], 2, {}) is None
 
 
-@pytest.mark.parametrize("rmax", [0, 129, 256, 1792, 8000])
+@pytest.mark.parametrize("rmax", [0, 129, 512, 1792, 8000])
 def test_v2_refuses_other_round_sizes(rmax):
     protocol = _RecordingProtocol()
     rows = _nvfp4_rows(1)
@@ -460,7 +461,7 @@ def test_a_non_bf16_combine_payload_is_refused_at_install(install_env):
 
 
 def test_the_shipped_protocol_settings_and_spin_budget(monkeypatch):
-    assert (transport.DISPATCH_LL, transport.COMBINE_SPLIT, transport.MAX_TOKENS) == (True, 4, 128)
+    assert (transport.DISPATCH_LL, transport.COMBINE_SPLIT, transport.MAX_TOKENS) == (True, 4, 256)
     monkeypatch.delenv("TRTLLM_MOE_A2A_TIMEOUT_SEC", raising=False)
     monkeypatch.delenv("TRTLLM_MOE_A2A_WARMUP_TIMEOUT_SEC", raising=False)
     assert transport.timeout_cycles() == 1800 * 2_000_000_000

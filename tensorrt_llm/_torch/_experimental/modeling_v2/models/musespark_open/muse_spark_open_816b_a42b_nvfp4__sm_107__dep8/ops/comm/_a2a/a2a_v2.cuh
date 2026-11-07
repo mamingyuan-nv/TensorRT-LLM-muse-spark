@@ -147,7 +147,7 @@ DEP8_DI void reduce_store_bf16x8(uint4 const (&raw)[TOP_K], __nv_bfloat16* dst)
 // ------------------------------------------------------------------------------------------------------------------
 constexpr int kV2TopK = 8;
 constexpr int kV2MaxEp = 64;
-constexpr int kV2MaxTokens = 128;
+constexpr int kV2MaxTokens = 256;
 constexpr int kV2MaxPayloads = 4;
 constexpr int64_t kSyOffEpochD = 0;
 constexpr int64_t kSyOffEpochC = 128;
@@ -158,11 +158,13 @@ constexpr int64_t kSyBytes = kSyOffDFlag + (int64_t) kV2MaxEp * kV2MaxTokens * 8
 // each aligned 8-B half intact, so a receiver that sees both epochs in a 16-B word has its 8 payload bytes without
 // any sender-side fence.  Region sizes depend on ep (see sy_bytes_ll).
 constexpr int64_t kSyOffRecvCnt = 512;            // [kV2MaxEp] int32: rows received from each source (LL combine push)
-constexpr int64_t kSyOffLLHdr = 128 * 1024;       // [kV2MaxEp src][kV2MaxTokens slot] 16-B LL header {cnt,e,cnt,e}
-constexpr int64_t kSyOffLLRows = 256 * 1024;      // [ep src][kV2MaxTokens slot][kLLRowBytes]
+constexpr int64_t kSyOffLLHdr = 256 * 1024;       // [kV2MaxEp src][kV2MaxTokens slot] 16-B LL header {cnt,e,cnt,e}
+                                                  // (after the fence protocol's dflag words: kSyBytes = 140,288 at 256 tokens)
+constexpr int64_t kSyOffLLRows = 512 * 1024;      // [ep src][kV2MaxTokens slot][kLLRowBytes] (header: 64 x 256 x 16 B)
 constexpr int64_t kLLRowBytes = 8192;             // dispatch rows <= 4096 B of payload
 constexpr int64_t kLLCRowBytes = 16384;           // combine rows <= 8192 B (hidden <= 4096 bf16)
 static_assert(kSyBytes <= kSyOffLLHdr, "layout overlap");
+static_assert(kSyOffLLHdr + (int64_t) kV2MaxEp * kV2MaxTokens * 16 <= kSyOffLLRows, "LL header overlap");
 
 __host__ __device__ inline int64_t sy_ll_comb_off(int ep)
 {

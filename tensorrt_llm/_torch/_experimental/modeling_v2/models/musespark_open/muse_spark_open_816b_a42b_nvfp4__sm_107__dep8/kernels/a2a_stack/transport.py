@@ -5,13 +5,13 @@
 The stack's kernels synchronise through two symmetric MNNVL regions of their own, beside the one-sided
 workspace (whose ``topk_target_ranks`` / ``topk_send_indices`` words they share with the other protocols):
 
-* **LX** (``lx_bytes``: 4.75 MiB per rank at 8 ranks): the expert input of a round, one copy per round parity.
+* **LX** (``lx_bytes``: 9.4 MiB per rank at 8 ranks): the expert input of a round, one copy per round parity.
   Rows ``s * rmax + c`` (source ``s``, its token ``c``): the NVFP4 rows, their block scales, the BF16 routing
   scales, the top-8 ids, the routing metadata's per-row ranks and per-source histograms. Every 32-bit word is
   the sentinel ``0x80000000`` unless it holds the current round's payload: the dispatch's stores carry their
   own validity (a sender rewrites a payload word equal to the sentinel as 0, see the protocol's numerics note),
   and the receiver's finalize resets the chunks it consumed.
-* **hop** (``hy_bytes``: 25.3 MiB per rank at 8 ranks): the epoch words ``E_d`` / ``E_c`` (the same offsets as the
+* **hop** (``hy_bytes``: 50.6 MiB per rank at 8 ranks): the epoch words ``E_d`` / ``E_c`` (the same offsets as the
   v2 protocol's, in this separate region) and the combine-in buffers ``CIN[parity][expert rank][slot]``, every
   64-bit word the sentinel ``~0`` unless it holds a finalized row's four BF16 values (``cvt.rn.bf16x2.f32``
   never produces four ``0xFFFF``; the finalize rewrites such a word as ``0x7FFF`` x 4, a NaN like the reduce's).
@@ -48,7 +48,7 @@ import torch
 STATE_KEY = "d8_a2a_stack"
 
 #: The shipped protocol settings (the measured study's; module constants, no env).
-MAX_TOKENS = 128
+MAX_TOKENS = 256
 #: The expert tiles whose routing metadata the dispatch writes (its ``tile_log2``): the tactics' tiles of the
 #: band's buckets (expert_tactics: bucket 16 tile 8, 32 tile 32, 64 tile 16, 128 tile 128).
 TILES = (8, 16, 32, 128)

@@ -195,6 +195,57 @@ def install_global_decode_splitkv(
     return indices
 
 
+def install_global_verify_split_kv(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+) -> Any:
+    """``global_verify_split_kv``: the global layers' pure decode (DFlash verify) steps run the built-in
+    attention with its trtllm-gen decode FMHA call replaced by ``multi_request_split_kv``
+    (``kernels/global_verify_split_kv``).
+
+    Installed on the global layers only; every one is checked before any is adopted and the refusal is
+    agreed over the TP group. Compiles the kernel builds the verify steps launch (E4M3 Q, device scales,
+    both request builds) before any capture. Returns the global layers' indices.
+
+    Raises:
+        ValueError: if the model has no global layer, one cannot be served, or the decode FMHA call is
+            not reachable.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .attention import Dep8Attention
+    from .kernels.global_verify_split_kv import attention as _verify
+
+    attentions = [a for a in _attentions(model) if not a.is_sliding]
+
+    def install():
+        if not attentions:
+            raise ValueError(f"{_dispatch.TAG} dep8 global_verify_split_kv: the model has no global layer")
+        reachable = _verify.decode_reachable()
+        refusals = [] if reachable is None else [reachable]
+        refusals += [
+            f"layer {a.layer_idx}: {why}"
+            for a in attentions
+            if (why := Dep8Attention.type_refusal(a) or _verify.layer_refusal(a)) is not None
+        ]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 global_verify_split_kv cannot serve " + "; ".join(refusals))
+        _verify.precompile_builds(bool(get_env_enable_pdl()))
+        for attention in attentions:
+            Dep8Attention.adopt(attention)
+            attention._d8_verify = _verify.LayerVerify()
+        _verify.CENSUS.arm_exit_line()
+        return tuple(a.layer_idx for a in attentions)
+
+    indices = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 global_verify_split_kv installed: the pure decode steps of "
+        f"{_verify.MIN_REQUESTS} or more requests of the {len(indices)} global layers {list(indices)} run the built-in attention "
+        "with its trtllm-gen decode FMHA replaced by multi_request_split_kv (16 KV heads, E4M3 Q + device "
+        "scales, P scale-up 2^7)"
+    )
+    return indices
+
+
 def install_global_decode_dielocal(
     model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
 ) -> Any:
@@ -834,6 +885,7 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("global_decode_dielocal", install_global_decode_dielocal),
     ("context_gen_fmha", install_context_gen_fmha),
     ("context_fuse_fmha", install_context_fuse_fmha),
+    ("global_verify_split_kv", install_global_verify_split_kv),
     ("flat_moe", install_flat_moe),
     ("router_bf16x3", install_router_bf16x3),
     ("fast_route", install_fast_route),

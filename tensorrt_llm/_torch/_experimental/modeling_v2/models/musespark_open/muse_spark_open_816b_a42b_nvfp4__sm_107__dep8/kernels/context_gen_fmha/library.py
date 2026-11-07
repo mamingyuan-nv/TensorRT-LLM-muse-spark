@@ -292,8 +292,14 @@ class Dep8FmhaManager(FmhaManager):
 
     #: The layer's context library (set by ``arm_manager``).
     d8_lib: Optional[Dep8ContextFmha] = None
+    #: The layer's verify-step generation library (``global_verify_split_kv``'s ``arm_verify``; armed while its
+    #: ``d8_call`` is set).
+    d8_verify_lib: Any = None
 
     def select(self, attn, q, k, v, metadata, forward_args):
+        verify = self.d8_verify_lib
+        if verify is not None and verify.d8_call is not None:
+            return verify
         lib = self.d8_lib
         if lib is not None and lib.d8_kernel is not None:
             return lib
