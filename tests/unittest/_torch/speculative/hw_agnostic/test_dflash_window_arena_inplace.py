@@ -67,6 +67,26 @@ def _relocate_reference(k_buf, v_buf, slots, off, ncols, runway):
                     buf[slot, :, :n] = buf[slot, :, o : o + n].clone()
 
 
+def _relocate_torch(k_buf, v_buf, slots, off, ncols, runway):
+    """The same moves as fixed-shape device ops (no host read: CUDA-graph safe), one batch entry at a time."""
+    region = k_buf.shape[2]
+    cols = torch.arange(region, device=slots.device)
+    zero = torch.zeros((), dtype=off.dtype, device=off.device)
+    for b in range(slots.shape[0]):
+        first = (slots[:b] != slots[b]).all()
+        move = first & (off[b] > runway)
+        src = (cols + torch.where(move, off[b], zero)).clamp(max=region - 1)
+        live = cols < torch.where(move, ncols[b], zero)
+        for buf in (k_buf, v_buf):
+            if buf is None:
+                continue
+            index = slots[b : b + 1]
+            row = buf.index_select(0, index)
+            moved = row.index_select(2, src)
+            keep = live.view(1, 1, -1, *([1] * (buf.dim() - 3)))
+            buf.index_copy_(0, index, torch.where(keep, moved, row))
+
+
 def build_drafter(cfg, seed=11):
     from transformers import Qwen3Config
 
@@ -216,7 +236,7 @@ def run_ab(cfg, relocate=None, seed=5, log=print):
     """
     torch.manual_seed(seed)
     rng = random.Random(seed)
-    relocate = relocate or _relocate_reference
+    relocate = relocate or _relocate_torch
     drafter = build_drafter(cfg)
     w_off = _worker(drafter, cfg, False, relocate)
     w_on = _worker(drafter, cfg, True, relocate)
