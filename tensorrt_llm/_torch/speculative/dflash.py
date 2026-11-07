@@ -85,7 +85,39 @@ _DISAGG_STATE_HDR_WORDS = 8
 # A context capture that is never bound to a send (warmup dummies, a request
 # cancelled before its KV went out) gives its staging slot back after this.
 _DISAGG_STATE_UNBOUND_TTL_S = 300.0
+# The staging pool is its own fabric VMM region that starts at a chunk base, allocated the way the KV bounce regions
+# are (native/bounce/buffer.Buffer: VirtMem over PooledPhysMemAllocator chunks). NIXL registers VMM memory only by a
+# descriptor that starts at a chunk base ("Descriptor must start at a chunk boundary", transferAgent.cpp); a torch
+# tensor inside an expandable-segments VMM segment is not one, so a pool from torch.zeros failed registration at the
+# first DFlash forward. The registry owns the region for the process lifetime, and every TransferWorker (the profiling
+# executor's, then the final executor's) registers the same whole region. The marker is checked by the D1x selector.
+DFLASH_STATE_FABRIC_POOL = True
+_DISAGG_STATE_CHUNK_MB_DEFAULT = 32  # native/bounce/config.Config.chunk_mb
 _DISAGG_STATE_SUMMARY_PERIOD_S = 60.0
+
+
+def _disagg_state_chunk_bytes() -> int:
+    """The bounce configuration's physical chunk size (the KV pools and bounce regions use the same)."""
+    try:
+        from tensorrt_llm._torch.disaggregation.native.bounce.config import Config as _BounceConfig
+
+        mb = int(getattr(_BounceConfig, "chunk_mb", 0) or 0)
+    except Exception:  # noqa: BLE001 - the default below is the bounce default
+        mb = 0
+    return (mb or _DISAGG_STATE_CHUNK_MB_DEFAULT) << 20
+
+
+class _DeviceBytes:
+    """A raw device allocation as a CUDA array (zero-copy torch.as_tensor view)."""
+
+    def __init__(self, ptr: int, nbytes: int) -> None:
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "strides": None,
+            "version": 3,
+        }
 
 
 def disagg_state_enabled() -> bool:
@@ -118,6 +150,9 @@ class DFlashDisaggState:
         self._gen_releasing = []  # (event, slot): installs whose copy may still run
         self._side_stream = None
         self._register = None  # callable(ptr, nbytes) from the TransferWorker
+        self._fabric = None  # the pool's fabric VMM region (native/bounce/buffer.Buffer), kept for the process
+        # False only in unit tests that attach a fake register callable: a plain device allocation then
+        self.fabric_pool = True
         self._wanted = None  # ensure_pool args recorded before a TransferWorker attached
         self.registered = False
         self.counters = Counter()
@@ -165,11 +200,11 @@ class DFlashDisaggState:
         slot_bytes = _DISAGG_STATE_HDR_BYTES + 2 * plane
         slot_bytes = (slot_bytes + 255) // 256 * 256
         try:
-            pool = torch.zeros((slots, slot_bytes), dtype=torch.uint8, device="cuda")
-        except torch.OutOfMemoryError as e:  # counted: every later install fails loudly
+            pool = self._alloc_pool(slots * slot_bytes).view(slots, slot_bytes)
+        except Exception as e:  # noqa: BLE001 - counted: every later install fails loudly
             self.counters["pool_alloc_failed"] += 1
             logger.error(
-                f"DFlash disagg state: could not allocate {slots} staging slots of {slot_bytes} B: {e}"
+                f"DFlash disagg state: could not allocate {slots} staging slots of {slot_bytes} B: {e!r}"
             )
             return False
         with self._lock:
@@ -188,12 +223,34 @@ class DFlashDisaggState:
         )
         return True
 
+    def _alloc_pool(self, nbytes: int) -> torch.Tensor:
+        """A zeroed uint8 [nbytes] view of the staging pool's own fabric VMM region (see DFLASH_STATE_FABRIC_POOL)."""
+        if not self.fabric_pool:
+            return torch.zeros((nbytes,), dtype=torch.uint8, device="cuda")
+        from tensorrt_llm._torch.disaggregation.native.bounce.buffer import Buffer
+
+        buf = Buffer(nbytes, _disagg_state_chunk_bytes(), name="dflash_disagg_state")
+        try:
+            region = torch.as_tensor(
+                _DeviceBytes(buf.base_ptr, buf.size),
+                device=torch.device("cuda", torch.cuda.current_device()),
+            )
+            region.zero_()
+        except Exception:
+            buf.close()
+            raise
+        self._fabric = buf
+        return region[:nbytes]
+
     def _do_register(self) -> None:
         with self._lock:
-            register, pool = self._register, self.pool
+            register, pool, fabric = self._register, self.pool, self._fabric
         if register is None or pool is None:
             return
-        register(pool.data_ptr(), pool.numel())
+        if fabric is not None:  # the whole region, from its chunk base
+            register(fabric.base_ptr, fabric.size)
+        else:
+            register(pool.data_ptr(), pool.numel())
         with self._lock:
             self.registered = True
 
