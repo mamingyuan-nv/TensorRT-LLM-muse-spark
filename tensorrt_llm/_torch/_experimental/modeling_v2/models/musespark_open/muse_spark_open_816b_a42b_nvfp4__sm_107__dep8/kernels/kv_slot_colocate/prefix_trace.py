@@ -33,12 +33,21 @@ started-context bound memoize that first probe):
 The core's probe returns one depth (the usable, window-pruned match), so no SWA / global split is available at
 probe time; the claim line's ``raw`` gives that split later. Read with the claim line: ``probe`` high but ``reused`` low
 means the prefix was present on arrival and lost while the request waited; ``probe`` low means it was already unusable.
+
+Host-tier diagnostics under the same switch: the claim line ends with ``lvl=<reused tokens per cache level, GPU
+first>`` (the sequence's ``cached_tokens_by_level``: what the claim found on GPU vs onboarded from host), and each target
+manager logs its per-level, per-pool-group storage counts once when built and then at most once per
+``STATS_INTERVAL_S`` (checked on claims):
+
+    [musespark_open] dep8 kv_levels rank=<rank> level=<cache level> pg=<pool group> slot_bytes=<bytes> total=<slots>
+    free=<slots> evictable=<slots> available=<slots> unavailable=<slots>
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import time
 from typing import Any, Dict
 
 from tensorrt_llm.logger import logger
@@ -46,6 +55,7 @@ from tensorrt_llm.logger import logger
 from ...dispatch import TAG
 
 ENV = "MUSESPARK_OPEN_DEP8_PREFIX_TRACE"
+STATS_INTERVAL_S = 60.0
 
 
 def trace_enabled() -> bool:
@@ -75,8 +85,10 @@ class PrefixTraceMixin:
         super().__init__(*args, **kwargs)
         if self._ptrace and (getattr(self, "is_draft", False) or getattr(self, "is_estimating_kv_cache", False)):
             self._ptrace = False
+        self._ptrace_stats_due = 0.0
         if self._ptrace:
             logger.info(f"{TAG} dep8 prefix_trace on: {type(self).__name__} rank={_rank(self)}")
+            self._ptrace_levels()
 
     def prepare_context_cache(self, req, reuse_limit=None):
         if not self._ptrace:
@@ -87,7 +99,28 @@ class PrefixTraceMixin:
         reused = super().prepare_context_cache(req, reuse_limit)
         if first and reused is not None:
             self._ptrace_line(req, reuse_limit, reused)
+        if time.monotonic() >= self._ptrace_stats_due:
+            self._ptrace_levels()
         return reused
+
+    def _ptrace_levels(self) -> None:
+        """Per-level, per-pool-group storage counts (one line each); never raises."""
+        self._ptrace_stats_due = time.monotonic() + STATS_INTERVAL_S
+        try:
+            impl = getattr(self, "impl", None)
+            num_levels = len(impl.cache_tier_list) if impl is not None else 0
+            stats_of = getattr(self, "_get_storage_statistics", None)
+            if stats_of is None:
+                return
+            for level in range(num_levels):
+                for pg, st in enumerate(stats_of(level)):
+                    logger.info(
+                        f"{TAG} dep8 kv_levels rank={_rank(self)} level={level} pg={pg} "
+                        f"slot_bytes={sum(int(b) for b in st.slot_sizes)} total={int(st.total)} free={int(st.free)} "
+                        f"evictable={int(st.evictable)} available={int(st.available)} unavailable={int(st.unavailable)}"
+                    )
+        except Exception:  # a diagnostic must never fail the manager
+            return
 
     def probe_context_reuse(self, req):
         reusable = super().probe_context_reuse(req)
@@ -124,9 +157,16 @@ class PrefixTraceMixin:
             except Exception:  # a diagnostic must never fail admission
                 raw = -1
         lim = "-" if reuse_limit is None else int(reuse_limit)
+        lvl = "-"
+        try:
+            by_level = getattr(kv_cache, "cached_tokens_by_level", None)
+            if by_level is not None:
+                lvl = "/".join(str(int(x)) for x in by_level) or "-"
+        except Exception:
+            lvl = "-"
         logger.info(
             f"{TAG} dep8 prefix_trace rid={rid} rank={_rank(self)} conv={conversation_digest(req)} "
-            f"prompt={getattr(req, 'prompt_len', -1)} lim={lim} reused={int(reused)} raw={raw}"
+            f"prompt={getattr(req, 'prompt_len', -1)} lim={lim} reused={int(reused)} raw={raw} lvl={lvl}"
         )
 
 

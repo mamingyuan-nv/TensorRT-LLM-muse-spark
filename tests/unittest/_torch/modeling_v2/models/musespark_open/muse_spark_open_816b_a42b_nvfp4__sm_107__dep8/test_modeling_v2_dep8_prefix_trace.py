@@ -233,3 +233,87 @@ def test_the_probe_hook_sits_on_the_scheduler_cost_estimate():
     spf = inspect.getsource(scheduler_v2.ShortestPrefillFirstOrder._uncached_tokens)
     assert "kv_cache_manager.probe_context_reuse(req)" in spf
     assert "max(req.prompt_len - reusable, 1)" in spf and "req.context_remaining_length" in spf
+
+
+class _StatsManager(_FakeManager):
+    """A target manager with two cache levels of two pool groups each, like the image's GPU + host tiers."""
+
+    def __init__(self, fail=False, **kw):
+        super().__init__(**kw)
+        self.impl = SimpleNamespace(cache_tier_list=["GPU", "HOST"])
+        self.stats_calls, self.fail = 0, fail
+
+    def _get_storage_statistics(self, level):
+        self.stats_calls += 1
+        if self.fail:
+            raise RuntimeError("stats unavailable")
+        return [SimpleNamespace(slot_sizes=[1 << 20], total=100 + level, free=10, evictable=60, available=70,
+                                unavailable=30),
+                SimpleNamespace(slot_sizes=[3 << 20], total=50, free=5, evictable=20, available=25, unavailable=25)]
+
+
+class _StatsTraced(prefix_trace.PrefixTraceMixin, _StatsManager):
+    pass
+
+
+def _level_lines(lines):
+    return [m for m in lines if "dep8 kv_levels" in m]
+
+
+def test_storage_levels_at_init_and_then_at_most_once_per_interval(monkeypatch, lines):
+    monkeypatch.setenv(prefix_trace.ENV, "1")
+    clock = [1000.0]
+    monkeypatch.setattr(prefix_trace.time, "monotonic", lambda: clock[0])
+    m = _StatsTraced()
+    first = _level_lines(lines)
+    assert len(first) == 4  # 2 levels x 2 pool groups
+    assert "dep8 kv_levels rank=3 level=1 pg=0 slot_bytes=1048576 total=101 free=10 evictable=60 available=70 " \
+           "unavailable=30" in first[2]
+    m.prepare_context_cache(_req(), None)
+    assert len(_level_lines(lines)) == 4  # within the interval: no new lines
+    clock[0] += prefix_trace.STATS_INTERVAL_S
+    m.prepare_context_cache(_req(rid=8), None)
+    assert len(_level_lines(lines)) == 8
+
+
+def test_storage_levels_never_raise_and_stay_off_when_disabled(monkeypatch, lines):
+    monkeypatch.setenv(prefix_trace.ENV, "1")
+    m = _StatsTraced(fail=True)
+    assert m.prepare_context_cache(_req(), None) == 4096
+    assert _level_lines(lines) == []
+    monkeypatch.delenv(prefix_trace.ENV)
+    off = _StatsTraced()
+    off.prepare_context_cache(_req(), None)
+    assert off.stats_calls == 0 and _level_lines(lines) == []
+
+
+def test_the_claim_line_carries_the_reused_tokens_per_level(monkeypatch, lines):
+    monkeypatch.setenv(prefix_trace.ENV, "1")
+    m = _Traced()
+    m.prepare_context_cache(_req(), None)
+    assert _trace_lines(lines)[0].endswith("raw=9000 lvl=-")  # a cache without the attribute
+    m2 = _Traced()
+
+    class _Cache(_FakeKvCache):
+        cached_tokens_by_level = [2048, 2048]
+
+    def claim_with_levels(req, reuse_limit=None):
+        m2.kv_cache_map[req.py_request_id] = _Cache(9000)
+        return 4096
+
+    monkeypatch.setattr(_FakeManager, "prepare_context_cache", lambda self, req, reuse_limit=None: claim_with_levels(req))
+    m2.prepare_context_cache(_req(rid=11), None)
+    assert _trace_lines(lines)[-1].endswith("reused=4096 raw=9000 lvl=2048/2048")
+
+
+def test_the_level_diagnostics_read_the_image_api():
+    from tensorrt_llm.runtime import kv_cache_manager_v2 as kvm
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
+
+    assert callable(getattr(KVCacheManagerV2, "_get_storage_statistics", None))
+    assert "cached_tokens_by_level" in dir(_KVCache)
+    assert callable(getattr(kvm.KVCacheManager, "get_storage_statistics", None))
+    stats_cls = getattr(kvm, "StorageStatistics", None)
+    if stats_cls is not None:
+        for name in ("slot_sizes", "total", "free", "evictable", "available", "unavailable"):
+            assert name in dir(stats_cls), name
