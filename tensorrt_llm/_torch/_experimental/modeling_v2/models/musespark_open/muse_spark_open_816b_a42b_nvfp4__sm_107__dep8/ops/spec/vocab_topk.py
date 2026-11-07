@@ -40,8 +40,10 @@ TOP_K = 16
 def _radix_keys(v, cols):
     bits = v.to(tl.uint32, bitcast=True)
     ordered = tl.where((bits >> 31) != 0, ~bits, bits ^ 0x80000000)
-    ordered = tl.where(v != v, 0xFFFFFFFF, ordered).to(tl.uint32)
-    return (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - cols).to(tl.uint64)
+    ordered = ordered.to(tl.uint32)
+    ordered = tl.where(v != v, ~tl.zeros_like(ordered), ordered)
+    # Low word: 2^32 - 1 - column (the bitwise complement of the column as uint32).
+    return (ordered.to(tl.uint64) << 32) | (~cols.to(tl.uint32)).to(tl.uint64)
 
 
 @triton.jit
@@ -68,7 +70,7 @@ def _vocab_topk_merge_kernel(x_ptr, scratch_ptr, values_ptr, indices_ptr, row_st
     keys = tl.load(scratch_ptr + row.to(tl.int64) * chunks * K + j, mask=j < chunks * K, other=0)
     for t in tl.static_range(K):
         top = tl.max(keys, axis=0)
-        col = (0xFFFFFFFF - (top & 0xFFFFFFFF)).to(tl.int64)
+        col = (~top.to(tl.uint32)).to(tl.int64)
         tl.store(indices_ptr + row * K + t, col)
         tl.store(values_ptr + row * K + t, tl.load(x_ptr + row.to(tl.int64) * row_stride + col))
         keys = tl.where(keys == top, tl.zeros_like(keys), keys)
