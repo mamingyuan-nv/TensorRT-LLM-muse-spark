@@ -104,4 +104,4 @@ def test_is_valid_refuses():
     with pytest.raises(ValueError, match="runway"):
         op.is_valid(k, None, idx, idx, idx, 0)
     with pytest.raises(ValueError, match="contiguous"):
-        op.is_valid(k.transpose(1, 2), None, idx, idx, idx, 1)
+        op.is_valid(k[:, :, ::2], None, idx, idx, idx, 1)

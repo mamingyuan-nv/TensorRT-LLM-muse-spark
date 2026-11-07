@@ -136,7 +136,8 @@ def _worker(drafter, cfg, inplace, relocate):
         dflash._WINDOW_ARENA_INPLACE = None
         if inplace:
             dflash.set_window_arena_inplace(relocate, cfg["runway"], "test")
-        spec = _Spec(max_num_requests=cfg["requests"])
+        # As served: the graph batch (requests + padding entries) is at most max_batch_size.
+        spec = _Spec(max_num_requests=cfg["requests"] + cfg["padding"])
         attn = SimpleNamespace(max_seq_len=1 << 18)
         w._lazy_init_ctx_buffers(drafter, spec, attn)
     finally:
@@ -222,6 +223,12 @@ def run_ab(cfg, relocate=None, seed=5, log=print):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     n = cfg["requests"]
     rids = list(range(100, 100 + n))
+    # The arena has requests + padding slots; park the spare ones so every eviction's slot is the
+    # one the next admission gets (a recycled, moved slot).
+    for w in (w_off, w_on):
+        for k in range(cfg["padding"]):
+            assert w._assign_slot(-1 - k) is not None
+        assert not w._free_slots
     lengths = list(cfg["prefill"]) if cfg["prefill"] else [rng.randint(cfg["window"] // 2, 2 * cfg["window"]) for _ in rids]
     _prefill((w_off, w_on), drafter, cfg, rids, lengths, gen, cfg["chunk"])
     steps = [_Step(w, drafter, cfg, rids) for w in (w_off, w_on)]
