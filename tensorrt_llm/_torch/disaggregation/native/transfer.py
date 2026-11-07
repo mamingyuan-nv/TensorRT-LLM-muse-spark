@@ -114,6 +114,20 @@ def _dflash_state():
     return disagg_state_registry()
 
 
+_JIT_HEAD_FANIN_ENV = "TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN"
+
+
+def _bounce_jit_head_fanin_from_env() -> bool:
+    """TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN (receiver; needs TRTLLM_KV_BOUNCE_JIT=1): unset, empty or 0
+    is off, 1 is on; any other value raises ValueError so a recipe typo cannot pass silently."""
+    raw = os.environ.get(_JIT_HEAD_FANIN_ENV)
+    if raw is None or raw.strip() == "":
+        return False
+    value = raw.strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{_JIT_HEAD_FANIN_ENV}={raw!r} is not supported; expected 0 or 1")
+    return value == "1"
+
 class _TransferNotSubmittedError(RuntimeError):
     """The sender rejected an operation before the backend could access memory."""
 
@@ -3168,6 +3182,10 @@ class Receiver(ReceiverBase):
             from .bounce.config import bounce_jit_from_env
 
             self._bounce_jit = bounce_jit_from_env()
+        # Opt-in (TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN, default off; TEP-ctx campaign): a just-in-time
+        # grant may take a tensor-parallel head-split fan-in whose layer groups differ in slot
+        # bytes (TP context -> attention-DP generation). See _head_split_fanin.
+        self._bounce_jit_head_fanin = self._bounce_jit and _bounce_jit_head_fanin_from_env()
         # Internal component gate only. Production wiring is added after the
         # complete Phase 1 ownership path is available and qualified.
         self._enforce_physical_ownership = enforce_physical_ownership
@@ -3319,6 +3337,19 @@ class Receiver(ReceiverBase):
             aux_slot=task._aux_slot,
             slice_id=task.slice_id,
             dflash_state=dflash_state,
+        )
+
+    @staticmethod
+    def _head_split_fanin(overlap: PeerOverlap, expected_transfers: int, extra_bytes: int) -> bool:
+        """Whether a multi-writer just-in-time grant is a pure tensor-parallel head split: more than
+        one writer, one pipeline stage, no head duplication and no extra (state / drafter) bytes that
+        a single writer would append. Then every writer sends exactly 1/N of every slot of every
+        layer group, whatever the groups' slot sizes (TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN)."""
+        return (
+            expected_transfers > 1
+            and getattr(overlap, "overlap_pp_size", 1) <= 1
+            and getattr(overlap, "duplicate_head_factor", 1) == 1
+            and int(extra_bytes) == 0
         )
 
     @staticmethod
@@ -3476,10 +3507,16 @@ class Receiver(ReceiverBase):
         if use_jit:
             # No region is reserved here: each writer is granted its own slot on request. The cap
             # covers the drafter-state bytes the one writer appends to its last slice.
+            jit_kw = {}
+            if self._bounce_jit_head_fanin and self._head_split_fanin(
+                topo_overlap, task.expected_transfers, extra_bytes
+            ):
+                jit_kw["head_split_fanin"] = True
             bounced = self._bounce.register_jit(
                 receiver_req,
                 writer_ranks=tuple(peer_overlap.ranks),
                 extra_bytes=extra_bytes,
+                **jit_kw,
             )
             if bounced:
                 receiver_req.bounce_jit = True
