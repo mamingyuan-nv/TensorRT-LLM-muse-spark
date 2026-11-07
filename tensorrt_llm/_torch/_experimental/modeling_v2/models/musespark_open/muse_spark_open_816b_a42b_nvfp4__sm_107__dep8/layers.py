@@ -196,7 +196,7 @@ def install_global_decode_splitkv(
 
 
 def install_global_verify_split_kv(
-    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None, min_requests: Optional[int] = None
 ) -> Any:
     """``global_verify_split_kv`` (a gen lever, ``gen_levers``: installed only when
     ``MUSESPARK_OPEN_DEP8_GEN_LEVERS`` names it, never from ``CONSTRUCT_INSTALLERS``): the global
@@ -234,14 +234,15 @@ def install_global_verify_split_kv(
         _verify.precompile_builds(bool(get_env_enable_pdl()))
         for attention in attentions:
             Dep8Attention.adopt(attention)
-            attention._d8_verify = _verify.LayerVerify()
+            attention._d8_verify = (_verify.LayerVerify() if min_requests is None
+                                    else _verify.LayerVerify(min_requests=min_requests))
         _verify.CENSUS.arm_exit_line()
         return tuple(a.layer_idx for a in attentions)
 
     indices = _dispatch.agreed_install(_mapping(model), install)
     logger.info(
         f"{_dispatch.TAG} dep8 global_verify_split_kv installed: the pure decode steps of "
-        f"{_verify.MIN_REQUESTS} or more requests of the {len(indices)} global layers {list(indices)} run the built-in attention "
+        f"{_verify.MIN_REQUESTS if min_requests is None else max(2, int(min_requests))} or more requests of the {len(indices)} global layers {list(indices)} run the built-in attention "
         "with its trtllm-gen decode FMHA replaced by multi_request_split_kv (16 KV heads, E4M3 Q + device "
         "scales, P scale-up 2^7)"
     )

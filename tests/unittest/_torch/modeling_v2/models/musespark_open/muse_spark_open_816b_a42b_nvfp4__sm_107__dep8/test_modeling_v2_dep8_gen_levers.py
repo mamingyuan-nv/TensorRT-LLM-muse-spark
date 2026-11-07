@@ -69,7 +69,7 @@ def test_construct_with_no_lever_installs_nothing(monkeypatch):
 
 def test_construct_installs_k1a_on_dflash7_only(monkeypatch):
     calls = []
-    monkeypatch.setattr(layers, "install_global_verify_split_kv", lambda model, plan: calls.append((model, plan)))
+    monkeypatch.setattr(layers, "install_global_verify_split_kv", lambda model, plan, **kw: calls.append((model, plan)))
     text = object()
     env = {ENV: "global_verify_split_kv"}
     assert gen_levers.construct_gen_levers(text, _dflash_config(), dispatch.NO_PATHS, env) == ("global_verify_split_kv",)
@@ -110,3 +110,31 @@ def test_the_engine_hook_is_off_until_installed():
             _dflash.set_window_arena_inplace(lambda *a: None, 0, "t")
     finally:
         _dflash._WINDOW_ARENA_INPLACE = saved
+
+
+def test_verify_params_default_parse_and_refuse():
+    assert gen_levers.verify_params({}) == {"min_requests": None, "ring": None}
+    on = {ENV: "global_verify_split_kv"}
+    assert gen_levers.verify_params({**on, gen_levers.MIN_REQUESTS_ENV: "2", gen_levers.RING_ENV: " 20 "}) == {
+        "min_requests": 2, "ring": 20}
+    for bad, match in (({gen_levers.MIN_REQUESTS_ENV: "1"}, "needs >= 2"), ({gen_levers.RING_ENV: "18"}, "multiple of 4"),
+                       ({gen_levers.RING_ENV: "x"}, "not an integer")):
+        with pytest.raises(ValueError, match=match):
+            gen_levers.verify_params({**on, **bad})
+    with pytest.raises(ValueError, match="without the gen lever"):
+        gen_levers.verify_params({ENV: "a2a_verify_256", gen_levers.MIN_REQUESTS_ENV: "2"})
+
+
+def test_construct_passes_min_requests_and_ring(monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention import (  # noqa: E501
+        multi_request_split_kv as mr,
+    )
+
+    calls, rings = [], []
+    monkeypatch.setattr(layers, "install_global_verify_split_kv", lambda model, plan, **kw: calls.append(kw))
+    monkeypatch.setattr(mr, "configure", lambda sm107_stages=None: rings.append(sm107_stages))
+    env = {ENV: "global_verify_split_kv", gen_levers.MIN_REQUESTS_ENV: "2", gen_levers.RING_ENV: "20"}
+    gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env)
+    assert calls == [{"min_requests": 2}] and rings == [20]
+    gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, {ENV: "global_verify_split_kv"})
+    assert calls[-1] == {} and rings == [20], "unset parameters keep the module defaults (no configure call)"
