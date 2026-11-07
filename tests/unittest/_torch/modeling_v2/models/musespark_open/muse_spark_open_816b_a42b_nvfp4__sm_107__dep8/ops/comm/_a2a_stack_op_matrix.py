@@ -159,7 +159,7 @@ class Env:
         self.nw = (torch.randn(HIDDEN, device="cuda", generator=torch.Generator(device="cuda").manual_seed(77))
                    * 0.1).to(torch.bfloat16)
         need = [0] * 10
-        for rmax in range(1, 129):
+        for rmax in range(1, self.m.kernels_a2a_stack_transport.MAX_TOKENS + 1):
             tile, config = self.tactic(rmax)
             sizes = self.moe_lib.sizes(tile, 0, EP * rmax, 8, HIDDEN, INTER, EXPERTS, RANK * NLOC, NLOC, config)
             need = [max(a, b) for a, b in zip(need, sizes)]
@@ -319,7 +319,7 @@ def cell(env, entry, c):
     routing = "one_rank" if spec.get("routing") == "one_rank" else "uniform"
     case = f"{entry}/{c.why}"
     res, out_s, out_v = compare_rounds(env, case, art, routing, inject=spec.get("inject_sentinel", False))
-    expect_stack = env.stack.min_tokens <= max(art) <= 128
+    expect_stack = env.stack.min_tokens <= max(art) <= env.m.kernels_a2a_stack_transport.MAX_TOKENS
     row = dict(what="cell", entry=entry, cell=c.why, art=art,
                took=check(res["stack_took"] == expect_stack, f"{case}: stack took {res['stack_took']}"),
                out_eq_v2=check(res["out_eq_v2"], f"{case}: stack != v2"), **{
@@ -521,7 +521,7 @@ def interleave(env, rounds):
     rng = torch.Generator().manual_seed(20261105)
     tally, ok = {}, True
     for i in range(rounds):
-        top = int(torch.randint(1, 161, (1,), generator=rng))  # the round's maximum: v2 / the stack / stock
+        top = int(torch.randint(1, 301, (1,), generator=rng))  # the round's maximum: v2 / the stack / stock (> 256)
         art = torch.randint(0, top + 1, (EP,), generator=rng).tolist()
         art[int(torch.randint(0, EP, (1,), generator=rng))] = top
         routing = "one_rank" if torch.rand(1, generator=rng).item() < 0.2 else "uniform"

@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from ... import gen_levers as _gen_levers
 from ...dispatch import TAG
 from . import transport
 
@@ -63,6 +64,12 @@ class StackProtocol:
         self.max_tokens = transport.MAX_TOKENS
         #: The refusal of a round outside the stack's band (expected: not logged).
         self.EXPECTED = f"rounds outside {self.min_tokens}..{self.max_tokens} tokens per rank"
+
+    def limit(self, max_tokens: int) -> "StackProtocol":
+        """Narrow the band's top to ``max_tokens`` tokens per rank (the install's gen-lever envelope); returns self."""
+        self.max_tokens = min(self.max_tokens, int(max_tokens))
+        self.EXPECTED = f"rounds outside {self.min_tokens}..{self.max_tokens} tokens per rank"
+        return self
 
     # ------------------------------------------------------------------ choice
 
@@ -352,14 +359,17 @@ def install(shell: Any, plan: Any) -> None:
         regions[id(state)] = state
     pdl = bool(get_env_enable_pdl())
     timeout = transport.timeout_cycles()
+    # The kernels and buffers are K2's (256 tokens per rank); the rounds taken stop at 128 unless the gen
+    # lever a2a_verify_256 is named (gen_levers).
+    round_max = _gen_levers.a2a_round_max(transport.MAX_TOKENS)
     for _, moe, comm in layers:
-        protocol = StackProtocol(moe, comm._workspace_state[transport.STATE_KEY], timeout, pdl)
+        protocol = StackProtocol(moe, comm._workspace_state[transport.STATE_KEY], timeout, pdl).limit(round_max)
         comm._d8_protocols = (protocol,) + tuple(p for p in comm._d8_protocols if not isinstance(p, StackProtocol))
     state = next(iter(regions.values()))
     buffer_mib = sum(t.numel() * t.element_size() for t in state.buffers.values()) / 2**20
     logger.info(
         f"{TAG} dep8 a2a_stack installed: the MoE rounds of the {len(layers)} flat-chain layers with "
-        f"{min_tokens(ep)}..{transport.MAX_TOKENS} tokens per rank run the composed stack (library "
+        f"{min_tokens(ep)}..{round_max} tokens per rank (kernels built for {transport.MAX_TOKENS}) run the composed stack (library "
         f"{stack_lib.digest}, moe glue {moe_lib.digest}): one-hop dispatch into the expert input with the routing "
         f"metadata, the TRTLLM-Gen experts on it (tactics {sorted(set(configs.values()))}), the finalize pushing "
         f"into the sources' combine-in buffers, the polling "

@@ -7,7 +7,8 @@ lab's: ``ops/comm/_a2a_op_matrix.py`` and the S2b lab harness):
 
 * the round's protocol is a function of agreed facts only -- the round's
   ``runtime_max_tokens_per_rank`` and the layer's payload widths and dtypes -- so eight ranks with
-  different local row counts choose the same one; the v2 protocol takes 1..128 tokens per rank with
+  different local row counts choose the same one; the v2 protocol takes 1..max_tokens tokens per rank (the
+  library's 256; the recording stand-ins here model 128) with
   the flat chain's NVFP4 rows and refuses the BF16-expert layers' rows, larger rounds, EPLB and a
   rank mask;
 * a protocol dispatch writes the built-in dispatch state (the keys the finalize-in-workspace path
@@ -230,7 +231,7 @@ def test_v2_takes_decode_sized_rounds_of_the_flat_chains_rows(rmax):
     assert protocol.dispatch_refusal(_builtin_comm(), rmax, payloads, rows["token_selected_slots"], 2, {}) is None
 
 
-@pytest.mark.parametrize("rmax", [0, 129, 256, 1792, 8000])
+@pytest.mark.parametrize("rmax", [0, 129, 512, 1792, 8000])
 def test_v2_refuses_other_round_sizes(rmax):
     protocol = _RecordingProtocol()
     rows = _nvfp4_rows(1)
@@ -460,7 +461,7 @@ def test_a_non_bf16_combine_payload_is_refused_at_install(install_env):
 
 
 def test_the_shipped_protocol_settings_and_spin_budget(monkeypatch):
-    assert (transport.DISPATCH_LL, transport.COMBINE_SPLIT, transport.MAX_TOKENS) == (True, 4, 128)
+    assert (transport.DISPATCH_LL, transport.COMBINE_SPLIT, transport.MAX_TOKENS) == (True, 4, 256)
     monkeypatch.delenv("TRTLLM_MOE_A2A_TIMEOUT_SEC", raising=False)
     monkeypatch.delenv("TRTLLM_MOE_A2A_WARMUP_TIMEOUT_SEC", raising=False)
     assert transport.timeout_cycles() == 1800 * 2_000_000_000
@@ -559,3 +560,19 @@ def test_the_context_combine_install_needs_the_a2a_decode_reclass(install_env, m
     assert comms[0]._workspace_state[a2a_context_combine.OFFSETS_KEY] == (0, 64, 128, 192)
     a2a_context_combine.install(shell, dispatch.plan_of("a2a_context_combine"))
     assert loads == ["a2a_v2", "a2a_ctx"], "each library loads once; the second install is a no-op"
+
+
+def test_install_caps_the_v2_envelope_at_128_unless_the_gen_lever_is_named(install_env, monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm._a2a import (  # noqa: E501
+        library,
+    )
+
+    lib = SimpleNamespace(max_ep=64, max_tokens=256, ll_row_bytes=8192, digest="d1g3st")
+    monkeypatch.setattr(library, "load_agreed", lambda mapping, key: lib)
+    shell, comms = _shell()
+    a2a_decode.install(shell, dispatch.plan_of("a2a_decode"))
+    assert comms[0]._d8_protocols[0].max_tokens == 128
+    monkeypatch.setenv("MUSESPARK_OPEN_DEP8_GEN_LEVERS", "a2a_verify_256")
+    shell, comms = _shell()
+    a2a_decode.install(shell, dispatch.plan_of("a2a_decode"))
+    assert comms[0]._d8_protocols[0].max_tokens == 256

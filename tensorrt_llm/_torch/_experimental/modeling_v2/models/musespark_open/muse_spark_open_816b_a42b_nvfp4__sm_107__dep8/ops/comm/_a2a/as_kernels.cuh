@@ -18,8 +18,8 @@
 // counts, padded CTA offsets and per-source offsets, and writes the TRTLLM-Gen routing metadata of its row
 // (expanded_idx_to_permuted_idx, permuted_idx_to_token_idx); CTAs with j == 0 write the CTA tables, CTA (0, 0) the
 // totals.  Expanded order: perm = ctaoff[e] * tile + srcoff[s][e] + rank-within-source (the order p2/fused_send proved
-// against TRTLLM-Gen's deterministic fields).  Values written are < 0x80000000 by construction (ranks <= 127, counts <=
-// 128), so the in-band validity needs no canonicalisation for META words.
+// against TRTLLM-Gen's deterministic fields).  Values written are < 0x80000000 by construction (ranks <= 255, counts <=
+// 256), so the in-band validity needs no canonicalisation for META words.
 #pragma once
 #include "hop_kernels.cuh"
 #include <cuda_bf16.h>
@@ -30,7 +30,7 @@ namespace astk
 using namespace hop;
 
 constexpr uint32_t kW = 0x80000000u;
-constexpr int kLXMaxTok = 128;
+constexpr int kLXMaxTok = 256;
 constexpr int kQSc = 144, kQIds = 145, kQWr = 147;
 constexpr int kMaxLocal = 32;
 
@@ -260,7 +260,7 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
             bool const m = tv && has_tok && tid < c && idk >= 0 && hit;
             unsigned const bm = __ballot_sync(0xffffffffu, m);
             if (lane == 0 && bm)
-                s_wcnt[warp][k] = __popc(bm);
+                s_wcnt[warp][k] += __popc(bm);
         }
         if (c == 0 && tv)
         {
@@ -269,6 +269,42 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
             for (int u = 0; u < 8; ++u)
                 if (t_ids[u] >= lo && t_ids[u] < lo + a.nloc)
                     atomicAdd(&s_hloc[t_ids[u] - lo], 1);
+        }
+        // Rounds of more tokens than threads (verify steps: up to kLXMaxTok = 256 rows per rank, block 160): the same
+        // two counts over tokens t = base + tid, base = 160, 320, ...; a uniform loop, so every warp's ballots are
+        // full-warp. Not entered when L <= blockDim.x (the band up to 160 tokens runs the code above alone).
+        for (int base = blockDim.x; base < a.L; base += blockDim.x)
+        {
+            int const t = base + tid;
+            bool const tv2 = t < a.L;
+            int4 ua = make_int4(-1, -1, -1, -1), ub = make_int4(-1, -1, -1, -1);
+            if (tv2)
+            {
+                ua = reinterpret_cast<int4 const*>(a.experts)[t * 2];
+                ub = reinterpret_cast<int4 const*>(a.experts)[t * 2 + 1];
+            }
+            int const u_ids[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+            {
+                int const idk = __shfl_sync(0xffffffffu, id2, k);
+                bool hit = false;
+#pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    hit |= u_ids[u] == idk;
+                bool const m = tv2 && has_tok && t < c && idk >= 0 && hit;
+                unsigned const bm = __ballot_sync(0xffffffffu, m);
+                if (lane == 0 && bm)
+                    s_wcnt[warp][k] += __popc(bm);
+            }
+            if (c == 0 && tv2)
+            {
+                int const lo = j * a.ep_base;
+#pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    if (u_ids[u] >= lo && u_ids[u] < lo + a.nloc)
+                        atomicAdd(&s_hloc[u_ids[u] - lo], 1);
+            }
         }
         __syncthreads();
         if (tid == kQWr && routed && j != a.me)

@@ -153,6 +153,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
 )
 
 from . import dispatch as _dispatch
+from . import gen_levers as _gen_levers
 from . import layers as _layers
 from . import levers as _levers
 from . import weights as _weights
@@ -517,6 +518,9 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
             Dep8Core.adopt(self.llm.model, plan, capability)
             # The head-side construct paths (the logits processor) live on the causal LM.
             _layers.adopt_head(self.llm, plan, capability)
+            # The construct-time gen levers the environment names (``gen_levers``; none by default):
+            # never part of the plan or the composition.
+            _gen_levers.construct_gen_levers(self.llm.model, model_config, plan)
 
     def load_weights(self, weights, weight_mapper=None):
         """The built-in load, then the plan's load-hook fast paths (``weights``).
