@@ -153,6 +153,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
 )
 
 from . import dispatch as _dispatch
+from . import gen_levers as _gen_levers
 from . import layers as _layers
 from . import weights as _weights
 
@@ -420,10 +421,7 @@ DFLASH_EXCLUDED_PATHS: frozenset = frozenset(
         "vocab_parallel_head",
     }
 )
-#: The fast paths the DFlash composition adds (never served without speculation):
-#: ``global_verify_split_kv`` (the global layers' verify-step FMHA, the colleague's served kernel).
-DFLASH_ADDED_PATHS: frozenset = frozenset({"global_verify_split_kv"})
-DFLASH_PATHS: frozenset = (DEP8_PATHS - DFLASH_EXCLUDED_PATHS) | DFLASH_ADDED_PATHS
+DFLASH_PATHS: frozenset = DEP8_PATHS - DFLASH_EXCLUDED_PATHS
 
 #: The speculative key of the DFlash composition (``dispatch.speculation_of`` of a DFlash config
 #: with ``max_draft_len`` 7).
@@ -516,6 +514,9 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
             Dep8Core.adopt(self.llm.model, plan, capability)
             # The head-side construct paths (the logits processor) live on the causal LM.
             _layers.adopt_head(self.llm, plan, capability)
+            # The construct-time gen levers the environment names (``gen_levers``; none by default):
+            # never part of the plan or the composition.
+            _gen_levers.construct_gen_levers(self.llm.model, model_config, plan)
 
     def load_weights(self, weights, weight_mapper=None):
         """The built-in load, then the plan's load-hook fast paths (``weights``).

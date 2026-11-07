@@ -313,16 +313,6 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         depends_on=("context_gen_fmha",),
     ),
-    FastPath(
-        "global_verify_split_kv",
-        "the 16 global layers' pure decode steps of six or more requests under DFlash (verify steps of 8 query "
-        "rows per request): the built-in attention runs with its trtllm-gen decode FMHA call intercepted and "
-        "replaced by multi_request_split_kv (the colleague's sm_107 TEP CuTe tcgen05 kernel, copied at 16 KV "
-        "heads: a balanced page split of the batch over one CTA per SM per KV-head pair, E4M3 P after a 2^7 "
-        "scale-up, then a Triton combine) on the call's own E4M3 Q, pool view, block tables and lengths; "
-        "not bitwise the built-in FMHA (kernels/global_verify_split_kv)",
-        "construct",
-    ),
 )
 
 #: The name of every fast path.
@@ -866,7 +856,6 @@ _ATTENTION_PATHS: Tuple[str, ...] = (
     "context_gen_fmha",
     "global_decode_dielocal",
     "context_fuse_fmha",
-    "global_verify_split_kv",
 )
 
 
@@ -882,7 +871,6 @@ FP8_KV_CACHE = Precondition(
         "kv_slot_colocate",
         "global_decode_dielocal",
         "context_fuse_fmha",
-        "global_verify_split_kv",
     ),
 )
 
@@ -930,7 +918,6 @@ CUTE_DSL = Precondition(
         "preexpert_quant",
         "dense_gemm_table",
         "cute_experts",
-        "global_verify_split_kv",
     ),
 )
 

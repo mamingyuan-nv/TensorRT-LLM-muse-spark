@@ -471,6 +471,8 @@ def test_install_puts_the_stack_ahead_of_v2_on_the_flat_chain_layers_only(instal
     assert record["loads"] == ["a2a_stack", "moe_prerouted"] and record["states"] == 1
     assert sorted(set(record["sizes"])) == [8 * r for r in range(20, 257)], "one buffer set over the band's calls"
     assert flat[0]._d8_protocols[0].min_tokens == 20 and flat[0]._d8_protocols[0].pdl is True
+    assert flat[0]._d8_protocols[0].max_tokens == 128, "gen lever a2a_verify_256 not named: the pre-K2 envelope"
+    assert flat[0]._d8_protocols[0].EXPECTED == "rounds outside 20..128 tokens per rank"
     a2a_stack.install(shell, dispatch.plan_of("a2a_stack"))
     assert record["loads"] == ["a2a_stack", "moe_prerouted"] and record["states"] == 1, "idempotent"
     assert all(sum(isinstance(p, a2a_stack.StackProtocol) for p in c._d8_protocols) == 1 for c in flat)
@@ -523,3 +525,12 @@ def test_install_refuses_under_fine_grained_sync(install_env):
     with pytest.raises(ValueError, match="fine-grained sync"):
         a2a_stack.install(shell, dispatch.plan_of("a2a_stack"))
     assert not any(isinstance(p, a2a_stack.StackProtocol) for c in comms for p in c._d8_protocols)
+
+
+def test_install_with_the_gen_lever_a2a_verify_256_takes_rounds_up_to_256(install_env, monkeypatch):
+    monkeypatch.setenv("MUSESPARK_OPEN_DEP8_GEN_LEVERS", "a2a_verify_256")
+    shell, comms = _shell()
+    a2a_stack.install(shell, dispatch.plan_of("a2a_stack"))
+    stack = comms[1]._d8_protocols[0]
+    assert isinstance(stack, a2a_stack.StackProtocol) and stack.max_tokens == 256
+    assert stack.EXPECTED == "rounds outside 20..256 tokens per rank"

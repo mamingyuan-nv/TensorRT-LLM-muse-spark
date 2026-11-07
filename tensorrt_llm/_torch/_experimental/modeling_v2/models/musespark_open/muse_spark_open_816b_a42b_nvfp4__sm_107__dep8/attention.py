@@ -22,7 +22,8 @@ passes anything. Each method decides from what it is handed:
   (``kernels/global_decode_splitkv``); with ``global_decode_dielocal`` the attribute holds the
   die-local path (``kernels/global_decode_dielocal``), which runs the die-local kernel where it
   engages and the layer's split-KV path everywhere else;
-* ``_attn_impl`` (``global_verify_split_kv``, the 16 global layers of the DFlash composition only), when
+* ``_attn_impl`` (``global_verify_split_kv``, a gen lever (``gen_levers``) on the 16 global layers of a
+  DFlash deployment that names it), when
   no context route armed the call: on a pure decode step of six or more sequences the built-in method
   runs with its decode FMHA call intercepted (``kernels/global_verify_split_kv``: the colleague's
   ``multi_request_split_kv`` kernel at 16 KV heads on the call's own operands);

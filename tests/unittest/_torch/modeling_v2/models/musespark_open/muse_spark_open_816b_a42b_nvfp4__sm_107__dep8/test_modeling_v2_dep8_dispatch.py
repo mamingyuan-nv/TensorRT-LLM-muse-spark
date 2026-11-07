@@ -143,9 +143,7 @@ def test_the_compositions_are_sm107_without_speculation_and_with_dflash7():
         "fused_softcap",
         "vocab_parallel_head",
     }
-    assert modeling.DFLASH_ADDED_PATHS == {"global_verify_split_kv"}
-    assert not modeling.DFLASH_ADDED_PATHS & modeling.DEP8_PATHS, "never served without speculation"
-    assert dflash.served == (modeling.DEP8_PATHS - modeling.DFLASH_EXCLUDED_PATHS) | modeling.DFLASH_ADDED_PATHS
+    assert dflash.served == modeling.DEP8_PATHS - modeling.DFLASH_EXCLUDED_PATHS
     assert modeling.DFLASH_EXCLUDED_PATHS <= modeling.DEP8_PATHS
     none = modeling.TARGET_PATHS[107, dispatch.NO_SPECULATION]
     assert dflash.topology is none.topology

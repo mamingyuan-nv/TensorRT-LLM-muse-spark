@@ -198,7 +198,9 @@ def install_global_decode_splitkv(
 def install_global_verify_split_kv(
     model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
 ) -> Any:
-    """``global_verify_split_kv``: the global layers' pure decode (DFlash verify) steps run the built-in
+    """``global_verify_split_kv`` (a gen lever, ``gen_levers``: installed only when
+    ``MUSESPARK_OPEN_DEP8_GEN_LEVERS`` names it, never from ``CONSTRUCT_INSTALLERS``): the global
+    layers' pure decode (DFlash verify) steps run the built-in
     attention with its trtllm-gen decode FMHA call replaced by ``multi_request_split_kv``
     (``kernels/global_verify_split_kv``).
 
@@ -885,7 +887,6 @@ CONSTRUCT_INSTALLERS: Tuple[
     ("global_decode_dielocal", install_global_decode_dielocal),
     ("context_gen_fmha", install_context_gen_fmha),
     ("context_fuse_fmha", install_context_fuse_fmha),
-    ("global_verify_split_kv", install_global_verify_split_kv),
     ("flat_moe", install_flat_moe),
     ("router_bf16x3", install_router_bf16x3),
     ("fast_route", install_fast_route),

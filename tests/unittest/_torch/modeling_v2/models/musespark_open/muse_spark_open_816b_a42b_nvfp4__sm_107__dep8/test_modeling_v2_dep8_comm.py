@@ -560,3 +560,19 @@ def test_the_context_combine_install_needs_the_a2a_decode_reclass(install_env, m
     assert comms[0]._workspace_state[a2a_context_combine.OFFSETS_KEY] == (0, 64, 128, 192)
     a2a_context_combine.install(shell, dispatch.plan_of("a2a_context_combine"))
     assert loads == ["a2a_v2", "a2a_ctx"], "each library loads once; the second install is a no-op"
+
+
+def test_install_caps_the_v2_envelope_at_128_unless_the_gen_lever_is_named(install_env, monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm._a2a import (  # noqa: E501
+        library,
+    )
+
+    lib = SimpleNamespace(max_ep=64, max_tokens=256, ll_row_bytes=8192, digest="d1g3st")
+    monkeypatch.setattr(library, "load_agreed", lambda mapping, key: lib)
+    shell, comms = _shell()
+    a2a_decode.install(shell, dispatch.plan_of("a2a_decode"))
+    assert comms[0]._d8_protocols[0].max_tokens == 128
+    monkeypatch.setenv("MUSESPARK_OPEN_DEP8_GEN_LEVERS", "a2a_verify_256")
+    shell, comms = _shell()
+    a2a_decode.install(shell, dispatch.plan_of("a2a_decode"))
+    assert comms[0]._d8_protocols[0].max_tokens == 256
