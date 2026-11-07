@@ -107,7 +107,9 @@ _NEGATIVE = textwrap.dedent(
 
 def test_negative_control_plain_pool_under_expandable_segments():
     """The pre-fix pool (torch.zeros inside an expandable-segments VMM segment) is refused by NIXL. Report-only when
-    this build does not reproduce it (e.g. no VMM segments): the fix does not depend on it."""
+    this build does not reproduce it: on fc6d a standalone process registers such a pool (11-06), while the serving
+    executor's arena allocation was refused (cap fork t1/t2c/t3); the fix does not depend on it, and the served boot test
+    with Option A ON is the end-to-end check."""
     env = dict(os.environ, PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
     out = subprocess.run([sys.executable, "-c", _NEGATIVE], env=env, capture_output=True, text=True, timeout=600)
     text = out.stdout + out.stderr
@@ -120,7 +122,9 @@ def test_negative_control_plain_pool_under_expandable_segments():
 def test_two_agents_write_one_slot_gpu0_to_gpu1_byte_exact():
     """One staging slot written GPU 0 -> GPU 1 through the real agents (the Option A fragment's transport), then a
     byte-exact and a SHA-256 (KV-digest style) comparison."""
-    from tensorrt_llm._torch.disaggregation.base.agent import MemoryDescs, TransferOp, TransferRequest
+    # the same names and call shapes as native/transfer.py _make_agent_request (with the C++ binding these are its enums /
+    # classes: MemoryType / TransferOp enums, positional TransferRequest)
+    from tensorrt_llm._torch.disaggregation.base.agent import MemoryDescs, MemoryType, TransferOp, TransferRequest
 
     sinks = ([], [])
     agents = (_agent("dfst_src"), _agent("dfst_dst"))
@@ -137,10 +141,11 @@ def test_two_agents_write_one_slot_gpu0_to_gpu1_byte_exact():
             torch.cuda.synchronize()
         agents[0].load_remote_agent("dfst_dst", agents[1].get_local_agent_desc())
         req = TransferRequest(
-            op=TransferOp.WRITE,
-            src_descs=MemoryDescs("VRAM", [(src.pool[1].data_ptr(), n, 0)]),
-            dst_descs=MemoryDescs("VRAM", [(dst.pool[0].data_ptr(), n, 1)]),
-            remote_name="dfst_dst",
+            TransferOp.WRITE,
+            MemoryDescs(MemoryType.VRAM, [(src.pool[1].data_ptr(), n, 0)]),
+            MemoryDescs(MemoryType.VRAM, [(dst.pool[0].data_ptr(), n, 1)]),
+            "dfst_dst",
+            None,
         )
         status = agents[0].submit_transfer_requests(req)
         assert status.wait(60_000) is not False
