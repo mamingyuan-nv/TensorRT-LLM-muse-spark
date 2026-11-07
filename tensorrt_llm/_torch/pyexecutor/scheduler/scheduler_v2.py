@@ -70,11 +70,16 @@ class BudgetTracker:
         max_num_tokens: Optional[int],
         max_num_requests: int,
         peft_cache_manager=None,
+        max_ctx_cost: Optional[float] = None,
     ):
         self.max_num_tokens = max_num_tokens
         self.max_num_requests = max_num_requests
         self.num_tokens = 0
         self.num_requests = 0
+        # Equal-cost chunking budget in token*kv units; None keeps pure
+        # token budgeting. See KVCacheV2Scheduler.__init__.
+        self.max_ctx_cost = max_ctx_cost
+        self.ctx_cost = 0.0
 
         # PEFT accounting
         self._peft_cache_manager = peft_cache_manager
@@ -102,6 +107,17 @@ class BudgetTracker:
         if self.max_num_tokens is None:
             return None
         return self.max_num_tokens - self.num_tokens
+
+    @property
+    def remaining_ctx_cost(self) -> float:
+        """Remaining cost budget (token*kv units), inf if cost-unlimited."""
+        if self.max_ctx_cost is None:
+            return float("inf")
+        return self.max_ctx_cost - self.ctx_cost
+
+    def commit_ctx_cost(self, cost: float) -> None:
+        """Record a scheduled context chunk's predicted cost."""
+        self.ctx_cost += cost
 
     def commit(self, req: LlmRequest, num_tokens: int, peft_pages: int) -> None:
         """Record a successfully scheduled request's token and PEFT consumption."""
@@ -657,6 +673,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 "KVCacheV2Scheduler started-context bound: "
                 f"max_started_ctx={self._max_started_ctx}"
             )
+        self._init_cost_chunking(max_num_tokens, share)
         # Opt-in (default off) host-time accounting of context admission.
         self._admission_diag = None
         if os.environ.get("TRTLLM_SCHED_ADMISSION_DIAG", "0") == "1":
@@ -748,6 +765,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.max_num_tokens,
             self.max_num_requests,
             self.peft_cache_manager,
+            max_ctx_cost=self._ctx_cost_budget,
         )
 
         # Use indexed iteration (while + req_it_end) so that MAX_UTIL
@@ -922,8 +940,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         held_by_started_bound = False
         one_chunk_ids: set[int] = set()
         reserve_left = 0
+        reserve_cost_left = 0.0
         if self._max_started_ctx > 0:
-            ctx_candidates, new_starts_left, one_chunk_ids, reserve_left = (
+            ctx_candidates, new_starts_left, one_chunk_ids, reserve_left, reserve_cost_left = (
                 self._bound_started_contexts(
                     ctx_candidates, requests_list, inflight_request_ids, budget
                 )
@@ -969,9 +988,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if not req.is_first_context_chunk:
                     # The started contexts' turn: the reserve is theirs now.
                     reserve_left = 0
+                    reserve_cost_left = 0.0
                 elif req.py_request_id in one_chunk_ids:
                     # A one-chunk first chunk may not eat the started share.
-                    if not self._prompt_fits_one_chunk(req, budget, reserve_left):
+                    if not self._prompt_fits_one_chunk(
+                        req, budget, reserve_left, reserve_cost_left
+                    ):
                         held_by_started_bound = True
                         continue
                 elif new_starts_left <= 0 and not self._prompt_fits_one_chunk(req, budget):
@@ -1045,6 +1067,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if new_starts_left is not None and starts_new and chunking_flag:
                     new_starts_left -= 1
                 budget.commit(req, tokens, peft_pages)
+                if self._cost_chunking_enabled:
+                    # Charged at the same site as the token commit so the two
+                    # ledgers can never diverge. context_current_position is
+                    # still the chunk start (it advances after the forward),
+                    # i.e. the same value the cost cap priced this chunk at.
+                    budget.commit_ctx_cost(
+                        self._ctx_chunk_cost(req.context_current_position, tokens)
+                    )
                 # Register the block only once the request has cleared its
                 # budget and is committed. Registering earlier, inside the check
                 # above, would let a request that then fails to schedule defer
@@ -1061,6 +1091,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if new_starts_left is not None:
             self._record_started_bound(held_by_started_bound)
+        if self._cost_chunking_enabled:
+            self._record_cost_chunking(budget, bool(scheduled_ctx))
         if backoff is not None:
             backoff.record_pass(has_generation, self._ctx_page_refused)
         if diag is not None:
@@ -1164,7 +1196,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         requests: RequestList,
         inflight_request_ids: set[int],
         budget: BudgetTracker,
-    ) -> tuple[RequestList, int, set[int], int]:
+    ) -> tuple[RequestList, int, set[int], int, float]:
         """Apply ``TRTLLM_SCHED_MAX_STARTED_CTX`` to this pass's context candidates.
 
         A context request that has started prefilling holds the KV pages of its
@@ -1196,9 +1228,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         without starving the one-chunk turns behind it; then first chunks that
         would start a multi-chunk prefill, still bounded by N.
 
+        With equal-cost chunking on as well (``TLLM_V2_CTX_COST_*``), "fits"
+        and the reserve hold in both ledgers: a one-chunk first chunk must also
+        fit the pass's cost budget less the started contexts' cost reserve
+        (the price of their reserved tokens at their depth, at most s x the
+        cost budget), so a first chunk admitted as one-chunk is never cut by
+        the cost cap into a started prefill that bypassed the bound.
+
         Returns the reordered candidates, how many unfinished starts this pass
-        may still admit, the ids of the one-chunk first chunks (share mode) and
-        the tokens reserved for started contexts.
+        may still admit, the ids of the one-chunk first chunks (share mode),
+        the tokens reserved for started contexts and their cost reserve
+        (token*kv units; 0.0 without equal-cost chunking).
         """
         ctx_state = self._context_init_state_value
         started = 0
@@ -1226,16 +1266,21 @@ class KVCacheV2Scheduler(RequestScheduler):
         starts_left = max(self._max_started_ctx - started, 0)
         remaining = budget.remaining_tokens
         if self._started_ctx_reserve <= 0 or remaining is None:
-            return others + continuing + first, starts_left, set(), 0
+            return others + continuing + first, starts_left, set(), 0, 0.0
         reserve = min(
             self._started_ctx_reserve, sum(r.context_remaining_length for r in continuing)
         )
+        reserve_cost = self._started_reserve_cost(continuing, reserve)
         room = remaining - reserve
         one_chunk = []
         multi = []
         for arrival, r in enumerate(first):
             need = self._uncached_prompt_tokens(r)
-            if need <= room and (self.max_context_length is None or need <= self.max_context_length):
+            if (
+                need <= room
+                and (self.max_context_length is None or need <= self.max_context_length)
+                and self._one_chunk_cost_fits(r, need, budget, reserve_cost)
+            ):
                 one_chunk.append((need, arrival, r))
             else:
                 multi.append(r)
@@ -1246,10 +1291,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             starts_left,
             {r.py_request_id for r in ordered_one},
             reserve,
+            reserve_cost,
         )
 
     def _prompt_fits_one_chunk(
-        self, req: LlmRequest, budget: BudgetTracker, reserve: int = 0
+        self,
+        req: LlmRequest,
+        budget: BudgetTracker,
+        reserve: int = 0,
+        reserve_cost: float = 0.0,
     ) -> bool:
         """Whether *req*'s uncached prompt fits this pass's chunk budget.
 
@@ -1257,13 +1307,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         manager reports (one radix probe per request, cached; the
         shortest-prefill-first estimate when that policy is on). A prefix
         evicted between the probe and the admission can make the request need
-        a second chunk, so the bound is exact only up to that estimate.
+        a second chunk, so the bound is exact only up to that estimate. With
+        equal-cost chunking the chunk must also fit the cost budget less
+        *reserve_cost*.
         """
         remaining = budget.remaining_tokens
         need = self._uncached_prompt_tokens(req)
         if self.max_context_length is not None and need > self.max_context_length:
             return False
-        return remaining is None or need <= remaining - reserve
+        if remaining is not None and need > remaining - reserve:
+            return False
+        return self._one_chunk_cost_fits(req, need, budget, reserve_cost)
 
     def _uncached_prompt_tokens(self, req: LlmRequest) -> int:
         spf = self._shortest_prefill_first
@@ -1289,6 +1343,189 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"[V2Scheduler] started-context bound {self._max_started_ctx}: over "
                 f"{stats['passes']} passes, {stats['held']} held first chunks back, "
                 f"at most {stats['max_started']} context requests started"
+            )
+            stats.clear()
+
+    # ---- Opt-in equal-cost context chunking ----
+
+    # Scheduling passes between two summaries of equal-cost chunking (~3 min of
+    # ~350 ms context steps).
+    _COST_CHUNKING_LOG_PASSES = 512
+
+    def _init_cost_chunking(self, max_num_tokens: Optional[int], started_share: float) -> None:
+        """Read the default-off equal-cost context chunking knobs.
+
+        Port of the GLM-5.3 tree's equal-cost context chunking (5d9936ec3c, a
+        port of GH #18528, with the per-chunk depth term of 27e91796bf and the
+        head-of-line floor of 60ce1133c1). A context chunk of n tokens that
+        starts at KV depth d is priced
+
+            (kv_cost_offset + d) * n + per_chunk_depth_tokens * d
+
+        token*kv units: kv_cost_offset is the per-token work of a rank that does
+        not depend on depth, in kv-token equivalents. Every rank caps the context
+        chunks of a pass against the same budget
+
+            B = (kv_cost_offset + kv_depth_threshold) * max_num_tokens
+                + per_chunk_depth_tokens * kv_depth_threshold,
+
+        so under attention DP, where all ranks step in lockstep, a rank holding
+        deep requests no longer makes the step several times longer than the
+        others take. Requests shallower than kv_depth_threshold are unaffected
+        (the token cap binds first). No cross-rank coordination is needed.
+
+        Env, all default 0 = off; the first two must both be > 0:
+          TLLM_V2_CTX_COST_KV_OFFSET, TLLM_V2_CTX_COST_KV_DEPTH_THRESHOLD,
+          TLLM_V2_CTX_COST_PER_CHUNK_DEPTH_TOKENS: GLM's names and meaning.
+          TLLM_V2_CTX_COST_HOL_FLOOR_TOKENS (this tree): the head-of-line floor,
+          the tokens the first context request of a pass gets even when that
+          chunk alone exceeds B. Unset keeps GLM's max(unit, max_num_tokens // 4).
+        With TRTLLM_SCHED_STARTED_CTX_SHARE s > 0 the started contexts keep at
+        most s x B of the cost budget too (_bound_started_contexts).
+
+        A scheduling decision only: which tokens a rank computes in which step.
+        The chunks run the same kernels on the same KV dtype as any other chunk
+        split.
+        """
+        kv_cost_offset = _read_non_negative_int_env("TLLM_V2_CTX_COST_KV_OFFSET", 0)
+        kv_depth_threshold = _read_non_negative_int_env("TLLM_V2_CTX_COST_KV_DEPTH_THRESHOLD", 0)
+        per_chunk_depth_tokens = _read_non_negative_int_env(
+            "TLLM_V2_CTX_COST_PER_CHUNK_DEPTH_TOKENS", 0
+        )
+        requested = kv_cost_offset > 0 and kv_depth_threshold > 0
+        self._cost_chunking_enabled = (
+            requested and max_num_tokens is not None and self.chunking_enabled
+        )
+        self._kv_cost_offset = kv_cost_offset
+        self._ctx_per_chunk_depth_tokens = float(per_chunk_depth_tokens)
+        self._ctx_cost_budget: Optional[float] = None
+        self._ctx_cost_hol_floor = 0
+        self._started_ctx_reserve_cost = 0.0
+        self._cost_chunking_stats: Counter = Counter()
+        if requested and not self._cost_chunking_enabled:
+            logger.warning(
+                "KVCacheV2Scheduler: equal-cost context chunking requested "
+                f"(kv_cost_offset={kv_cost_offset}, kv_depth_threshold={kv_depth_threshold}) "
+                "but inactive: it needs chunked prefill and max_num_tokens"
+            )
+            return
+        if not self._cost_chunking_enabled:
+            return
+        self._ctx_cost_budget = (
+            float((kv_cost_offset + kv_depth_threshold) * max_num_tokens)
+            + self._ctx_per_chunk_depth_tokens * kv_depth_threshold
+        )
+        floor = _read_non_negative_int_env(
+            "TLLM_V2_CTX_COST_HOL_FLOOR_TOKENS", max_num_tokens // 4
+        )
+        self._ctx_cost_hol_floor = max(self.chunk_unit_size, floor, 1)
+        if self._started_ctx_reserve > 0:
+            self._started_ctx_reserve_cost = started_share * self._ctx_cost_budget
+        logger.info(
+            f"KVCacheV2Scheduler: equal-cost context chunking ON, "
+            f"kv_cost_offset={kv_cost_offset}, kv_depth_threshold={kv_depth_threshold}, "
+            f"per_chunk_depth_tokens={per_chunk_depth_tokens}, "
+            f"hol_floor_tokens={self._ctx_cost_hol_floor}, "
+            f"cost_budget={self._ctx_cost_budget:.4e} token*kv, "
+            f"started_reserve_cost={self._started_ctx_reserve_cost:.4e}"
+        )
+
+    def _ctx_chunk_cost(self, depth: int, tokens: int) -> float:
+        """Price of a context chunk of *tokens* tokens that starts at KV depth *depth*."""
+        return (
+            float(self._kv_cost_offset + depth) * tokens
+            + self._ctx_per_chunk_depth_tokens * depth
+        )
+
+    def _has_ctx_cost_budget(self, budget: BudgetTracker) -> bool:
+        """Whether a context chunk can still be priced into this pass's cost budget.
+
+        Mirrors the token rule of _has_context_chunk_budget: the first context
+        chunk of a pass always can (head-of-line floor); after that, the
+        cheapest chunk the token rule would still try (chunk_unit_size tokens,
+        or one token under FORCE_CHUNK) at depth 0 must fit.
+        """
+        if budget.ctx_cost == 0.0:
+            return True
+        unit = 1 if self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK else self.chunk_unit_size
+        return budget.remaining_ctx_cost >= self._ctx_chunk_cost(0, max(1, unit))
+
+    def _cap_chunk_by_cost(self, req: LlmRequest, budget: BudgetTracker, chunk_size: int) -> int:
+        """Cap *chunk_size* by the remaining cost budget (GLM's rule, plus counters).
+
+        context_current_position is valid here: prepare_context has already
+        advanced it past the reused prefix and the chunks before.
+        """
+        depth = req.context_current_position
+        cost_rate = self._kv_cost_offset + depth
+        # The per-chunk depth term is paid before any token of this chunk.
+        remaining_cost = budget.remaining_ctx_cost - self._ctx_per_chunk_depth_tokens * depth
+        affordable = int(remaining_cost // cost_rate) if remaining_cost > 0 else 0
+        stats = self._cost_chunking_stats
+        if affordable < self._ctx_cost_hol_floor and budget.ctx_cost == 0.0:
+            # Head-of-line floor: a bounded budget overshoot beats starving a
+            # deep request forever.
+            if affordable < chunk_size:
+                stats["floored"] += 1
+            affordable = self._ctx_cost_hol_floor
+        if affordable < chunk_size:
+            stats["capped" if affordable > 0 else "priced_out"] += 1
+            stats["capped_tokens"] += chunk_size - max(affordable, 0)
+            return affordable
+        return chunk_size
+
+    def _one_chunk_cost_fits(
+        self, req: LlmRequest, need: int, budget: BudgetTracker, reserve_cost: float
+    ) -> bool:
+        """Whether *need* uncached tokens of first chunk *req* fit the cost budget.
+
+        The chunk starts at the request's reusable prefix (prompt minus the
+        uncached estimate). True without equal-cost chunking.
+        """
+        if not self._cost_chunking_enabled:
+            return True
+        depth = max(req.prompt_len - need, 0)
+        if self._ctx_chunk_cost(depth, need) <= budget.remaining_ctx_cost - reserve_cost:
+            return True
+        # The cap lets the first context chunk of a pass run up to the floor.
+        return budget.ctx_cost == 0.0 and reserve_cost == 0.0 and need <= self._ctx_cost_hol_floor
+
+    def _started_reserve_cost(self, continuing: RequestList, reserve_tokens: int) -> float:
+        """Cost of the started contexts' reserved tokens at their depths, at most s x B."""
+        if not self._cost_chunking_enabled or reserve_tokens <= 0:
+            return 0.0
+        left = reserve_tokens
+        cost = 0.0
+        for r in continuing:
+            if left <= 0:
+                break
+            take = min(left, r.context_remaining_length)
+            if take <= 0:
+                continue
+            cost += self._ctx_chunk_cost(r.context_current_position, take)
+            left -= take
+        return min(cost, self._started_ctx_reserve_cost)
+
+    def _record_cost_chunking(self, budget: BudgetTracker, scheduled_ctx: bool) -> None:
+        stats = self._cost_chunking_stats
+        stats["passes"] += 1
+        if scheduled_ctx:
+            stats["ctx_passes"] += 1
+            used = budget.ctx_cost / self._ctx_cost_budget
+            stats["used_sum_milli"] += int(1000 * used)
+            stats["peak_milli"] = max(stats["peak_milli"], int(1000 * used))
+            if used >= 0.999:
+                stats["cost_bound"] += 1
+        if stats["passes"] >= self._COST_CHUNKING_LOG_PASSES:
+            ctx_passes = max(1, stats["ctx_passes"])
+            logger.info(
+                f"[V2Scheduler] equal-cost chunking: over {stats['passes']} passes "
+                f"({stats['ctx_passes']} with context work), {stats['capped']} chunks capped by "
+                f"cost, {stats['priced_out']} priced out ({stats['capped_tokens']} tokens "
+                f"deferred), {stats['floored']} "
+                f"head-of-line floors, {stats['cost_bound']} passes at the cost budget, "
+                f"cost used mean {stats['used_sum_milli'] / 1000 / ctx_passes:.3f} / "
+                f"peak {stats['peak_milli'] / 1000:.3f} of the budget"
             )
             stats.clear()
 
@@ -1559,13 +1796,16 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _has_context_chunk_budget(self, budget: BudgetTracker) -> bool:
         remaining = budget.remaining_tokens
-        return remaining is None or (
+        has_tokens = remaining is None or (
             remaining > 0
             and (
                 self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
                 or remaining >= self.chunk_unit_size
             )
         )
+        if not has_tokens:
+            return False
+        return not self._cost_chunking_enabled or self._has_ctx_cost_budget(budget)
 
     def _try_schedule_context_chunked(
         self,
@@ -1621,6 +1861,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         chunk_size = min(
             chunk_size, remaining_budget if remaining_budget is not None else chunk_size
         )
+
+        # Opt-in equal-cost chunking: also cap the chunk by the remaining cost
+        # budget (see _init_cost_chunking).
+        if self._cost_chunking_enabled:
+            chunk_size = self._cap_chunk_by_cost(req, budget, chunk_size)
 
         # Round down to chunk_unit_size boundary only when not hitting the end
         # or a checkpoint.

@@ -7488,3 +7488,48 @@ Tests (same file): sched1's order starves one-chunk turns behind a started 200k-
 the giant takes 8,192 every step); with s = 0.25 every step serves a turn and the giant gets >= 2,048 tokens; shortest
 uncached first without started contexts; invalid values; share without the bound is off; the closed-loop deadlock run stays
 deadlock-free with bound 1 + share; default-off equivalence unchanged (both knobs unset).
+
+## S8-ecc: equal-cost context chunking (engine file scheduler_v2.py; port of GLM-5.3 5d9936ec3c + 27e91796bf + 60ce1133c1)
+
+Why: the ctx instance is DEP8 (attention DP over 8 ranks, MoE EP8), so every rank steps in lockstep at the MoE all-to-all and
+the slowest rank sets each step. A chunk of n tokens at KV depth d costs a rank ~ n x (K + d) (16 global-attention layers
+scale with depth; SWA, dense and the rank's share of the MoE do not), and AgentX depths run from 0 to ~900k (token-weighted
+p50 66k, p90 261k, p99 678k on the cv2b export), so with a plain 8,192-token budget one deep rank makes the step 2-3x longer
+than the rest need (e2e_agentx/MOONCAKE_MUSE.md section 4b: ~58 % of nominal ctx capacity; CTX_EQUAL_COST.md has the model).
+
+What: default-off, GLM's names and meaning: `TLLM_V2_CTX_COST_KV_OFFSET` K and `TLLM_V2_CTX_COST_KV_DEPTH_THRESHOLD` T (both > 0
+to enable; needs chunked prefill) price a context chunk as (K + d) x n (+ R x d with `TLLM_V2_CTX_COST_PER_CHUNK_DEPTH_TOKENS` R)
+and cap each pass's context chunks on each rank against B = (K + T) x max_num_tokens (+ R x T): `BudgetTracker` gains a cost
+ledger charged at the token-commit site, `_try_schedule_context_chunked` caps the chunk by the remaining cost (rounded down to
+the chunk unit as before), and the first context chunk of a pass keeps a head-of-line floor (GLM 60ce1133c1: max(unit,
+max_num_tokens // 4); this tree adds `TLLM_V2_CTX_COST_HOL_FLOOR_TOKENS` to change it). No cross-rank coordination.
+
+Additions for this tree:
+- sched1/sched2 in both ledgers: a first chunk is "one-chunk" (not held by `TRTLLM_SCHED_MAX_STARTED_CTX`, tried ahead of the
+  started contexts) only if it also fits the cost budget less the started contexts' cost reserve (the price of their reserved
+  tokens at their depth, at most s x B), so the cost cap never cuts a one-chunk admission into a started prefill that bypassed
+  the bound, and the started contexts keep their share of the cost budget as of the token budget.
+- `_has_context_chunk_budget` also stops the pass once the cost budget cannot pay one unit chunk at depth 0 (the token rule's
+  analogue), so pending first chunks are not prepared and released for nothing (each costs radix walks).
+- Every 512 passes: `[V2Scheduler] equal-cost chunking: over P passes (C with context work), X chunks capped by cost, Y priced
+  out (Z tokens deferred), F head-of-line floors, Q passes at the cost budget, cost used mean / peak of the budget`; at init:
+  `KVCacheV2Scheduler: equal-cost context chunking ON, kv_cost_offset=..., kv_depth_threshold=..., ...` (engagement evidence).
+
+Lossless: a scheduling decision only (which prompt tokens a rank computes in which step); the same kernels and KV dtype run
+every chunk, as for any other chunk split of the token budget.
+
+Default off is decision-identical: every new branch is behind `_cost_chunking_enabled` (or returns the old value: the cost
+helpers return True / 0.0); `jobs/s8ecc/equiv_default_off.py` replays 20 closed-loop traces (5 policy mixes of SPF, bound,
+share, backoff x 4 seeds; 4,628 passes) on v2s8dis-a's and this file with the knobs unset: every pass identical. The image's
+scheduler tests and the sched1/2 tests pass unchanged.
+
+Tests: `tests/unittest/_torch/executor/test_scheduler_v2_equal_cost.py` (CPU): configuration (off by default, both knobs needed,
+invalid values, budget formula, floor knob, inactive without chunking); GLM's cases with GLM's numbers (shallow unaffected,
+deep shrinks per formula, leftover backfill, head-of-line floor, per-chunk depth term, unpayable depth term); prefix reuse sets
+the depth; ledger = priced chunks; no prepare_context once the cost budget is spent; env unset == a cap that never binds; the
+started-context bound and share in both ledgers (a deep turn that fits the tokens but not the cost waits behind the started
+context; the started context keeps its cost reserve; the bound holds in a closed loop of deep turns and cold prompts, and every
+request completes); and eight lockstep ranks (every rank's pass cost <= B except head-of-line floors; sync efficiency rises).
+
+Serving: the ctx role mounts this scheduler_v2.py (already an engine path) and sets the two env vars (values per ctx config in
+e2e_agentx/CTX_EQUAL_COST.md); the gen role never sets them.
