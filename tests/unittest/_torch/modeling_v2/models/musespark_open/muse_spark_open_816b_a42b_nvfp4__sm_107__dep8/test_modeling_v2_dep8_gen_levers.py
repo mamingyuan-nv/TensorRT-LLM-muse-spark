@@ -186,3 +186,17 @@ def test_drafter_conv_fused_replaces_the_module_function_on_dflash7_only(monkeyp
     assert fused is not original and fused._d8_original is original
     gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env)  # idempotent
     assert md.dflash2_grouped_conv._d8_original is original
+
+
+def test_drafter_topk_fused_installs_the_hook_on_dflash7_only(monkeypatch):
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    calls = []
+    monkeypatch.setattr(_dflash, "set_draft_topk", lambda fn, source: calls.append((fn, source)))
+    env = {ENV: "drafter_topk_fused"}
+    for config in (SimpleNamespace(spec_config=None), _dflash_config(3)):
+        with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
+            gen_levers.construct_gen_levers(object(), config, dispatch.NO_PATHS, env)
+    assert calls == []
+    assert gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env) == ("drafter_topk_fused",)
+    assert len(calls) == 1 and "drafter_topk_fused" in calls[0][1]
