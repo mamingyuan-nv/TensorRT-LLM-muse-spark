@@ -265,3 +265,51 @@ def test_the_vocab_parallel_head_at_low_m_rows_is_close_and_argmax_equal(head_we
 def test_the_withdrawn_vocab_parallel_embed_refuses_at_construction():
     with pytest.raises(ValueError, match="WITHDRAWN"):
         gen_levers.construct_mem_levers(object(), _config(_dflash7()), {ENV: "vocab_parallel_embed"})
+
+
+# ---- drafter_tp8 and LoRA: a LoraLayer attribute is not LoRA in use -----------------------------------------------
+def _builtin_linear(n=64, k=32):
+    from tensorrt_llm._torch.modules.linear import Linear
+
+    lin = Linear(k, n, bias=False, dtype=torch.bfloat16)
+    lin.lora = SimpleNamespace(name="a LoraLayer the drafter builds with no LoRA configured")
+    return lin
+
+
+def test_drafter_tp8_takes_a_projection_that_carries_an_unused_lora_layer():
+    """The served DFlash drafter builds its attention projections with a LoraLayer even with no LoRA configured
+    (the gvb_mem boot refusal); the built-in Linear applies it only when a call passes lora_params."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.adp_column_linear import (  # noqa: E501
+        linear as cl,
+    )
+
+    assert cl.Dep8AdpColumnLinear.refusal(_builtin_linear(), 8) is None
+
+
+def test_a_split_projection_fails_loudly_on_real_lora_params():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.adp_column_linear import (  # noqa: E501
+        linear as cl,
+    )
+
+    lin = _builtin_linear()
+    ran = []
+    lin.__class__ = cl.Dep8AdpColumnLinear
+    lin._d8_full_out = 64
+    lin._d8_ws = SimpleNamespace(run=lambda x, w: ran.append(1) or torch.zeros(x.shape[0], 64, dtype=x.dtype))
+    x = torch.zeros(3, 32, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="LoRA parameters reached a column-split drafter projection"):
+        lin(x, lora_params={"lora_ranks": [8]})
+    assert ran == []
+    assert lin(x, lora_params=None).shape == (3, 64) and lin(x).shape == (3, 64) and len(ran) == 2
+
+
+def test_drafter_tp8_refuses_a_lora_deployment(monkeypatch):
+    monkeypatch.setattr(dispatch, "agreed_refusal", lambda mapping, local: local)
+    head = object()
+    draft = SimpleNamespace(collective_modules_in_order=None,
+                            draft_model_full=SimpleNamespace(lm_head=head, model=SimpleNamespace(layers=[])))
+    config = SimpleNamespace(mapping=SimpleNamespace(enable_attention_dp=True, tp_size=8), lora_config=object())
+    shell = SimpleNamespace(llm=SimpleNamespace(draft_model=draft, lm_head=head, model_config=config))
+    with pytest.raises(ValueError, match="configures LoRA"):
+        mem_levers.install_drafter_tp8(shell)
+

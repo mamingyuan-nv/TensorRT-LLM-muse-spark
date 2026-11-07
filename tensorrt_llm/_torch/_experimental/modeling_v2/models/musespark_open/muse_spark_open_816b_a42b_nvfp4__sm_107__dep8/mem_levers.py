@@ -215,6 +215,8 @@ def install_drafter_tp8(shell: Any, sites=DRAFTER_TP8_SITES) -> Optional[Dict[st
     local = None
     if not mapping.enable_attention_dp or mapping.tp_size <= 1:
         local = "drafter_tp8 splits over attention-DP ranks"
+    elif getattr(config, "lora_config", None) is not None:
+        local = "the deployment configures LoRA (lora_config); a column-split projection has no LoRA path"
     else:
         for path, linear in found:
             why = "missing" if linear is None else _cl.Dep8AdpColumnLinear.refusal(linear, mapping.tp_size)

@@ -133,14 +133,14 @@ class Dep8AdpColumnLinear(Linear):
 
     @staticmethod
     def refusal(linear: Any, tp: int) -> Optional[str]:
+        # A LoraLayer attribute alone is not LoRA in use: the built-in Linear applies it only when a call passes
+        # lora_params, so a split projection refuses such a call (forward) and install refuses a LoRA deployment.
         if type(linear) is not Linear:
             return f"not the built-in Linear ({type(linear).__name__})"
         if getattr(linear, "bias", None) is not None:
             return "carries a bias"
         if type(getattr(linear, "quant_method", None)).__name__ != "UnquantizedLinearMethod":
             return "is quantized"
-        if getattr(linear, "lora", None) is not None:
-            return "carries LoRA"
         if getattr(linear, "tp_size", 1) != 1 and getattr(linear, "tp_mode", None) is not None:
             return "is already tensor-parallel"
         w = getattr(linear, "weight", None)
@@ -165,6 +165,11 @@ class Dep8AdpColumnLinear(Linear):
         return full
 
     def forward(self, input, *args, **kwargs):  # noqa: D401 - the built-in signature's extras are not used here
+        if getattr(self, "lora", None) is not None and kwargs.get("lora_params"):
+            raise ValueError(
+                "[musespark_open] dep8 gen lever drafter_tp8: LoRA parameters reached a column-split drafter projection; "
+                "the split has no LoRA path (drafter_tp8 refuses LoRA deployments at install)"
+            )
         k = int(self.weight.shape[1])
         x = input.reshape(-1, k)
         if x.stride(-1) != 1 or (x.dim() == 2 and x.shape[0] > 1 and x.stride(0) != k):
