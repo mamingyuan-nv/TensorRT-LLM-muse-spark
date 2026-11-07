@@ -23,6 +23,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 
+from ... import gen_levers as _gen_levers
 from ...dispatch import TAG
 from . import transport
 
@@ -229,7 +230,10 @@ def install(shell: Any, plan: Any) -> None:
     for _, comm in comms:
         state = transport.attach(comm, v2)
         regions[id(state)] = state["bytes"]
-    protocol = V2Protocol(transport.timeout_cycles(), min(transport.MAX_TOKENS, v2.max_tokens), v2.ll_row_bytes)
+    # K2's kernels take 256 tokens per rank; the rounds taken stop at 128 unless the gen lever a2a_verify_256 is
+    # named (gen_levers).
+    protocol = V2Protocol(transport.timeout_cycles(), _gen_levers.a2a_round_max(min(transport.MAX_TOKENS, v2.max_tokens)),
+                          v2.ll_row_bytes)
     for _, comm in comms:
         Dep8NVLinkOneSided.adopt(comm)
         comm._d8_protocols = (protocol,) + tuple(p for p in comm._d8_protocols if not isinstance(p, V2Protocol))

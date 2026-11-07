@@ -39,7 +39,9 @@ class FinalizePush(OpWrapper):
     CELLS: tuple[Cell, ...] = (
         Cell(why="the smallest stack round at EP8 (160 dispatched rows: the sparse band's first)", spec=dict(rows=160)),
         Cell(why="a decode step of 32 requests per rank (256 dispatched rows)", spec=dict(rows=256)),
-        Cell(why="the envelope's edge (1,024 rows: 128 tokens per rank)", spec=dict(rows=1024)),
+        Cell(why="1,024 rows (128 tokens per rank)", spec=dict(rows=1024)),
+        Cell(why="the envelope's edge (2,048 rows: a DFlash verify step of 32 requests x 8 rows per rank)",
+             spec=dict(rows=2048)),
         Cell(why="sanitized pad rows (every slot -1) among real rows: zeros, not pushed", spec=dict(rows=256, pad_rows=True)),
         Cell(why="wide dynamic range, underflowing and NaN / inf rows (the tree, the div and the rsqrt edges)",
              spec=dict(rows=256, values="edge")),
