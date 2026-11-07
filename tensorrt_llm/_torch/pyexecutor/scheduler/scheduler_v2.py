@@ -341,14 +341,31 @@ class _AdmissionDiagnostics:
 
     _SECTIONS = ("prepare", "allocate", "release")
 
-    def __init__(self, log_passes: int = 1024, slow_pass_ms: float = 100.0, max_slow_logs: int = 4):
+    def __init__(
+        self,
+        log_passes: int = 1024,
+        slow_pass_ms: float = 100.0,
+        max_slow_logs: int = 4,
+        depth_gate: bool = False,
+    ):
         self.log_passes = log_passes
         self.slow_pass_ms = slow_pass_ms
         self.max_slow_logs = max_slow_logs
+        # With the depth-aware first-chunk gate on (TLLM_V2_CTX_DEPTH_GATE), both
+        # log lines end with its counters; with it off they are unchanged.
+        self.depth_gate = depth_gate
         self._window: Counter = Counter()
         self._pass: Counter = Counter()
         self._pass_start = 0.0
         self._slow_logged = 0
+
+    def _depth_gate_suffix(self, stats: Counter) -> str:
+        if not self.depth_gate:
+            return ""
+        return (
+            f", depth-gated {stats['depth_gated']}, gate probes "
+            f"{stats['gate_probe_calls']} calls {stats['gate_probe_ms']:.1f} ms"
+        )
 
     def wrap(self, name: str, fn: Callable) -> Callable:
         """Return *fn* timed into section *name* of the current pass."""
@@ -394,6 +411,7 @@ class _AdmissionDiagnostics:
                         f"{s} {stats[s + '_calls']} calls {stats[s + '_ms']:.1f} ms"
                         for s in self._SECTIONS
                     )
+                    + self._depth_gate_suffix(stats)
                 )
         if window["passes"] >= self.log_passes:
             logger.info(
@@ -407,6 +425,7 @@ class _AdmissionDiagnostics:
                     f"{s} {window[s + '_calls']} calls {window[s + '_ms']:.0f} ms"
                     for s in self._SECTIONS
                 )
+                + self._depth_gate_suffix(window)
             )
             window.clear()
             self._slow_logged = 0
@@ -674,16 +693,22 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"max_started_ctx={self._max_started_ctx}"
             )
         self._init_cost_chunking(max_num_tokens, share)
+        # Opt-in (default off): skip, before prepare, first chunks the cost cap
+        # would round to nothing; see _init_ctx_depth_gate.
+        self._init_ctx_depth_gate()
         # Opt-in (default off) host-time accounting of context admission.
         self._admission_diag = None
         if os.environ.get("TRTLLM_SCHED_ADMISSION_DIAG", "0") == "1":
             diag = _AdmissionDiagnostics(
                 log_passes=_read_non_negative_int_env("TRTLLM_SCHED_ADMISSION_DIAG_PASSES", 1024)
-                or 1024
+                or 1024,
+                depth_gate=self._ctx_depth_gate > 0,
             )
             self._prepare_context_pair = diag.wrap("prepare", self._prepare_context_pair)
             self._try_allocate_context = diag.wrap("allocate", self._try_allocate_context)
             self.release_context_admission = diag.wrap("release", self.release_context_admission)
+            if self._ctx_depth_gate:
+                self._probe_claim_depth = diag.wrap("gate_probe", self._probe_claim_depth)
             self._admission_diag = diag
         if self._ctx_page_backoff is not None or self._admission_diag is not None:
             logger.info(
@@ -1055,9 +1080,24 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if diag is not None:
                     diag.count("attempts")
                 starts_new = req.is_first_context_chunk
+                # Opt-in depth-aware gate (TLLM_V2_CTX_DEPTH_GATE): a first
+                # chunk the cost cap would round to nothing at its reusable
+                # depth is skipped here, before prepare claims (and the SKIP
+                # path below releases) its prefix. Mode 2 only verifies.
+                gate_hopeless = (
+                    self._ctx_depth_gate > 0
+                    and starts_new
+                    and self._ctx_depth_gate_hopeless(req, budget)
+                )
+                if gate_hopeless and self._ctx_depth_gate == 1:
+                    if diag is not None:
+                        diag.count("depth_gated")
+                    continue
                 action, tokens, chunking_flag = self._try_schedule_context(
                     req, budget, preempt_for_pages
                 )
+                if gate_hopeless:
+                    self._verify_ctx_depth_gate(req, action)
                 if action is ScheduleAction.STOP:
                     break
                 if action is ScheduleAction.SKIP:
@@ -1093,6 +1133,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._record_started_bound(held_by_started_bound)
         if self._cost_chunking_enabled:
             self._record_cost_chunking(budget, bool(scheduled_ctx))
+        if self._ctx_depth_gate:
+            self._record_ctx_depth_gate()
         if backoff is not None:
             backoff.record_pass(has_generation, self._ctx_page_refused)
         if diag is not None:
@@ -1526,6 +1568,193 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"head-of-line floors, {stats['cost_bound']} passes at the cost budget, "
                 f"cost used mean {stats['used_sum_milli'] / 1000 / ctx_passes:.3f} / "
                 f"peak {stats['peak_milli'] / 1000:.3f} of the budget"
+            )
+            stats.clear()
+
+    # ---- Depth-aware first-chunk gate (F1) ----
+
+    _CTX_DEPTH_GATE_ENV = "TLLM_V2_CTX_DEPTH_GATE"
+    _CTX_DEPTH_GATE_MAX_WARNINGS = 8
+
+    def _init_ctx_depth_gate(self) -> None:
+        """Opt-in (default off) depth-aware gate on first context chunks.
+
+        With equal-cost chunking a first chunk is priced at the depth its
+        reused prefix starts it at, and that depth is known only after
+        prepare_context has claimed the prefix. Under contention the cost cap
+        then leaves a deep request less than one chunk unit, the chunk rounds
+        down to 0, the attempt is a SKIP, and _try_schedule_context releases
+        the claim (frees every pool, rewinds the cursor). The next pass repeats
+        the O(reused tokens) prepare and release from scratch.
+
+        TLLM_V2_CTX_DEPTH_GATE:
+          0 (default): off; scheduling and logs unchanged.
+          1: before prepare, a first chunk whose chunk size at its reusable
+             depth would be <= 0 is skipped without claiming. The depth comes
+             from the prefix probe the admission order already memoized
+             (shortest-prefill-first, or the started-context bound); only when
+             that estimate says "no chunk" is a fresh, claim-free probe taken
+             at this point of the pass, and the skip needs it to agree. The
+             post-prepare round-down stays as the backstop.
+          2: verify only: the same prediction, never skips; a predicted skip
+             that the full path schedules is counted (verify_false_skip).
+
+        The prediction is _try_schedule_context_chunked's chunk arithmetic for
+        the depth prepare_context would settle at: probe_context_reuse matches
+        the same evidence tokens in the same tree walk prepare_context_cache
+        claims (no recompute-tail cap, no connector reservation, no joint
+        draft pairing: those configurations leave the gate off), and the
+        cursor settles at max(match, connector-served position). A skip
+        therefore reproduces the full path's SKIP of that pass; what it leaves
+        out are the prepare and the release themselves (their prefix-match
+        stats, page touches and host-tier onboarding) and a page refusal the
+        prepare could have recorded.
+        """
+        mode = _read_non_negative_int_env(self._CTX_DEPTH_GATE_ENV, 0)
+        if mode > 2:
+            raise ValueError(f"{self._CTX_DEPTH_GATE_ENV} must be 0, 1 or 2, got {mode}")
+        self._ctx_depth_gate = 0
+        self._ctx_depth_gate_stats: Counter = Counter()
+        self._ctx_depth_gate_warnings = 0
+        if mode == 0:
+            return
+        mgr = self.kv_cache_manager
+        reasons = []
+        if not self._cost_chunking_enabled:
+            reasons.append("equal-cost chunking is off (TLLM_V2_CTX_COST_*)")
+        if self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK:
+            reasons.append("FORCE_CHUNK chunking")
+        if self._joint_draft_manager is not None:
+            reasons.append("joint draft KV reuse pairs the claim")
+        if getattr(mgr, "_spec_recompute_tail", 0):
+            reasons.append("the speculative recompute tail caps the claim")
+        if getattr(mgr, "kv_connector_manager", None) is not None:
+            reasons.append("a KV connector may reserve the prefix")
+        if reasons:
+            logger.warning(
+                f"KVCacheV2Scheduler: {self._CTX_DEPTH_GATE_ENV}={mode} requested but inactive: "
+                + "; ".join(reasons)
+            )
+            return
+        self._ctx_depth_gate = mode
+        logger.info(
+            f"KVCacheV2Scheduler: ctx depth gate ON, mode={'skip' if mode == 1 else 'verify'} "
+            f"({self._CTX_DEPTH_GATE_ENV}={mode})"
+        )
+
+    def _affordable_ctx_tokens(self, depth: int, budget: BudgetTracker) -> int:
+        """_cap_chunk_by_cost's cap for a chunk starting at *depth*, without its counters."""
+        cost_rate = self._kv_cost_offset + depth
+        remaining_cost = budget.remaining_ctx_cost - self._ctx_per_chunk_depth_tokens * depth
+        affordable = int(remaining_cost // cost_rate) if remaining_cost > 0 else 0
+        if affordable < self._ctx_cost_hol_floor and budget.ctx_cost == 0.0:
+            affordable = self._ctx_cost_hol_floor
+        return affordable
+
+    def _first_chunk_tokens_at(self, req: LlmRequest, depth: int, budget: BudgetTracker) -> int:
+        """The chunk _try_schedule_context_chunked would size for first chunk *req* at *depth*.
+
+        Its arithmetic up to the round-down, for the gate's configurations
+        (chunked, not FORCE_CHUNK, equal-cost chunking on); <= 0 means SKIP.
+        """
+        remaining_budget = budget.remaining_tokens
+        context_remaining = req.prompt_len - depth
+        budget_context_remaining = (
+            context_remaining
+            if self.enable_prefix_aware_scheduling
+            else req.context_remaining_length
+        )
+        chunk_size = (
+            min(remaining_budget, budget_context_remaining)
+            if remaining_budget is not None
+            else budget_context_remaining
+        )
+        if self.max_context_length is not None:
+            chunk_size = min(chunk_size, self.max_context_length)
+        if remaining_budget is not None:
+            chunk_size = min(chunk_size, remaining_budget)
+        chunk_size = min(chunk_size, self._affordable_ctx_tokens(depth, budget))
+        if chunk_size < budget_context_remaining:
+            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
+        return chunk_size
+
+    def _memoized_uncached_tokens(self, req: LlmRequest) -> Optional[int]:
+        """The admission order's memoized uncached estimate for *req*, never a new probe."""
+        spf = self._shortest_prefill_first
+        if spf is not None:
+            return spf._uncached_estimate.get(req.py_request_id)
+        return self._started_bound_uncached.get(req.py_request_id)
+
+    def _probe_claim_depth(self, req: LlmRequest) -> Optional[int]:
+        """Depth prepare_context would settle unclaimed first chunk *req* at now; None: unknown."""
+        reusable = self.kv_cache_manager.probe_context_reuse(req)
+        if reusable is None:
+            return None
+        return max(int(reusable), int(getattr(req, "py_connector_served_position", 0) or 0))
+
+    def _ctx_depth_gate_hopeless(self, req: LlmRequest, budget: BudgetTracker) -> bool:
+        """Whether first chunk *req* would get no tokens this pass (see _init_ctx_depth_gate)."""
+        if req.state_value != self._context_init_state_value or not req.is_first_context_chunk:
+            return False
+        stats = self._ctx_depth_gate_stats
+        stats["checked"] += 1
+        if req.py_request_id in self.kv_cache_manager.kv_cache_map:
+            # A held cache resumes rather than re-matching: leave it to the full path.
+            stats["held_cache"] += 1
+            return False
+        uncached = self._memoized_uncached_tokens(req)
+        if uncached is None:
+            stats["no_memo"] += 1
+            return False
+        if self._first_chunk_tokens_at(req, max(req.prompt_len - uncached, 0), budget) > 0:
+            return False
+        stats["memo_hopeless"] += 1
+        depth = self._probe_claim_depth(req)
+        if depth is None:
+            stats["probe_none"] += 1
+            return False
+        if self._first_chunk_tokens_at(req, depth, budget) > 0:
+            # The memoized prefix shrank (evicted) or grew past a boundary
+            # since it was probed: the fresh depth affords a chunk.
+            stats["rescued"] += 1
+            return False
+        stats["hopeless"] += 1
+        return True
+
+    def _verify_ctx_depth_gate(self, req: LlmRequest, action: ScheduleAction) -> None:
+        """Mode 2: compare a predicted skip with what the full path did."""
+        stats = self._ctx_depth_gate_stats
+        if action is ScheduleAction.SKIP:
+            stats["verify_agree"] += 1
+            return
+        stats["verify_false_skip"] += 1
+        if self._ctx_depth_gate_warnings < self._CTX_DEPTH_GATE_MAX_WARNINGS:
+            self._ctx_depth_gate_warnings += 1
+            logger.warning(
+                f"[V2Scheduler] ctx depth gate verify: request {req.py_request_id} predicted "
+                f"no chunk but the full path returned {action.name} (chunk "
+                f"{req.context_chunk_size} at depth {req.context_current_position}, "
+                f"prompt {req.prompt_len})"
+            )
+
+    def _record_ctx_depth_gate(self) -> None:
+        stats = self._ctx_depth_gate_stats
+        stats["passes"] += 1
+        if stats["passes"] >= self._CONTEXT_ADMISSION_LOG_PASSES:
+            tail = (
+                f"skipped {stats['hopeless']}"
+                if self._ctx_depth_gate == 1
+                else f"verified agree {stats['verify_agree']}, false-skip "
+                f"{stats['verify_false_skip']}"
+            )
+            mode = "skip" if self._ctx_depth_gate == 1 else "verify"
+            logger.info(
+                f"[V2Scheduler] ctx depth gate ({mode}): "
+                f"over {stats['passes']} passes, checked {stats['checked']} first chunks "
+                f"(held cache {stats['held_cache']}, no memo {stats['no_memo']}), "
+                f"memo no-chunk {stats['memo_hopeless']}, fresh probe none {stats['probe_none']}, "
+                f"rescued by the fresh probe {stats['rescued']}, no chunk {stats['hopeless']}: "
+                + tail
             )
             stats.clear()
 
