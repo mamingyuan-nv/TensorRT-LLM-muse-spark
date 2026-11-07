@@ -111,7 +111,16 @@ class Dep8DenseLinear(Linear):
         return 1 <= input.numel() // int(weight.shape[1]) <= _table.MAX_ROWS
 
     def apply_linear(self, input, bias, lora_params=None, layer_idx=None):
-        """The table's kernel for a fitting call of 1..32 rows; ``Linear.apply_linear`` otherwise."""
+        """The table's kernel for a fitting call of 1..32 rows; ``Linear.apply_linear`` otherwise.
+
+        A projection carrying a lossy MXFP8 copy whose row windows take this call (the levers'
+        ``gen_qkv_mxfp8_only``: every row count) runs the copy instead -- through
+        ``Linear.apply_linear`` and the copy's quant method; with no such copy, or windows that do
+        not reach 1..32 rows (``decode_qkv_mxfp8``, ``context_mxfp8_dense``), nothing changes.
+        """
+        copy = self.__dict__.get("_d8_context_mxfp8")
+        if copy is not None and isinstance(input, torch.Tensor) and copy.takes(input.view(-1, input.shape[-1]), bias):
+            return Linear.apply_linear(self, input, bias, lora_params, layer_idx)
         if (getattr(self, "lora", None) is None or not lora_params) and self._d8_fits(input, bias):
             k, n = int(self.weight.shape[1]), int(self.weight.shape[0])
             x = input.view(-1, k)
