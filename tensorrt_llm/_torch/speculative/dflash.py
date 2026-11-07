@@ -107,6 +107,19 @@ def window_arena_inplace() -> Optional[WindowArenaInplace]:
     return _WINDOW_ARENA_INPLACE
 
 
+# Drafter full-vocabulary top-k (default off): a model target may install ``fn(logits, k)`` returning
+# ``torch.topk(logits, k, dim=-1)``'s ``(values, indices)`` bit for bit (it falls back to torch.topk itself
+# for inputs it does not take); used by DFlashWorker._dflash2_global_top_k on full-vocabulary logits.
+_DRAFT_TOPK: Optional[Callable[..., tuple]] = None
+_DRAFT_TOPK_SOURCE = ""
+
+
+def set_draft_topk(fn: Callable[..., tuple], source: str) -> None:
+    """Install the drafter's full-vocabulary top-k for this process."""
+    global _DRAFT_TOPK, _DRAFT_TOPK_SOURCE
+    _DRAFT_TOPK, _DRAFT_TOPK_SOURCE = fn, str(source)
+
+
 # ---------------------------------------------------------------------------
 # Disaggregated serving: the drafter's context arena travels with the KV.
 #
@@ -2764,7 +2777,10 @@ class DFlashWorker(SpecWorkerBase):
         """
         shard = gen_logits.shape[-1]
         if shard == full_vocab:
-            unary_logits, candidate_ids = torch.topk(gen_logits, top_k, dim=-1)
+            if _DRAFT_TOPK is not None:
+                unary_logits, candidate_ids = _DRAFT_TOPK(gen_logits, top_k)
+            else:
+                unary_logits, candidate_ids = torch.topk(gen_logits, top_k, dim=-1)
             return candidate_ids, unary_logits, gen_logits
 
         mapping = self.mapping

@@ -56,6 +56,11 @@ live in ``levers``):
   rounds). Installed by replacing ``modeling_dflash.dflash2_grouped_conv`` (the module function every
   ``DFlash2BlockConv._convolve`` calls) for every call the op takes; others run the original. DFlash
   (``dflash7``) deployments only.
+* ``drafter_topk_fused`` (``ops/spec/vocab_topk``): the DFlash 2 selector's top-16 over the drafter's full-
+  vocabulary logits (``7 x B`` rows x 202,048 per verify step under attention DP) in two Triton launches
+  instead of PyTorch's multi-block radix select; bit for bit ``torch.topk`` (values and indices; the one
+  documented exception is the order of a -0.0 / +0.0 pair inside the top 16). Installed through
+  ``speculative/dflash.py`` ``set_draft_topk``. DFlash (``dflash7``) deployments only.
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
 sequences of a verify step it takes (the decision is per CUDA-graph batch size, at capture: the kernel needs 2, the
@@ -79,7 +84,8 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused",
+                            "drafter_topk_fused")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -193,6 +199,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "drafter_conv_fused" in names:
         install_drafter_conv_fused(model_config)
         installed.append("drafter_conv_fused")
+    if "drafter_topk_fused" in names:
+        install_drafter_topk_fused(model_config)
+        installed.append("drafter_topk_fused")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
         f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
@@ -314,4 +323,36 @@ def install_drafter_conv_fused(model_config: Any) -> None:
     logger.info(
         f"{_dispatch.TAG} dep8 gen lever drafter_conv_fused: the drafter's dflash2_grouped_conv runs the "
         "dflash2_block_conv Triton launch (GEN LEVER, bitwise the torch chain)"
+    )
+
+
+def install_drafter_topk_fused(model_config: Any) -> None:
+    """``drafter_topk_fused``: hand ``speculative/dflash.py`` this target's exact full-vocabulary top-k.
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_topk_fused needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    import torch
+
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    from .ops.spec.vocab_topk import vocab_topk
+
+    def topk(logits, k):
+        try:
+            vocab_topk.is_valid(logits, k)
+        except ValueError:
+            return torch.topk(logits, k, dim=-1)
+        return vocab_topk(logits, k)
+
+    _dflash.set_draft_topk(topk, source=f"{_dispatch.TAG} dep8 gen lever drafter_topk_fused")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever drafter_topk_fused: the DFlash 2 selector's full-vocabulary top-16 runs "
+        "vocab_topk (GEN LEVER, bitwise torch.topk)"
     )
