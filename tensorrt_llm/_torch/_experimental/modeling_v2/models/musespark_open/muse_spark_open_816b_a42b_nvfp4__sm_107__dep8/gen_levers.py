@@ -28,6 +28,15 @@ live in ``levers``):
   bitwise equal to the 128-token one on 1..128-token rounds: EP4/EP8 op matrices); without this
   lever the protocols take rounds of at most ``A2A_DEFAULT_MAX_TOKENS`` (128) tokens per rank,
   the envelope before K2.
+* ``drafter_arena_inplace`` (``ops/spec/arena_relocate``): the DFlash drafter's windowed (VANILLA)
+  context arena keeps each generation slot's window in place and moves a per-slot column offset,
+  instead of shifting every slot's whole 2,064-column window left every verify step
+  (``speculative/dflash.py`` ``WindowArenaInplace``); a slot's storage gets ``ARENA_RUNWAY``
+  spare columns and is relocated to column 0 by ``arena_relocate`` when its offset passes them.
+  The drafter reads the same values at the same relative columns through a one-column-stride
+  view: bitwise the shifted arena's drafting. DFlash (``dflash7``) deployments only: named
+  elsewhere it raises. Engages only on a windowed arena (``TRTLLM_DFLASH_WINDOWED_CTX_ARENA=1``,
+  VANILLA drafter attention); otherwise the engine logs a warning and keeps the shifted arena.
 
 An unknown lever raises; nothing is silently ignored. A process with no gen lever named runs no
 gen lever code and no collective here.
@@ -45,11 +54,14 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
 DFLASH_KEY = "dflash7"
+#: Spare columns per drafter arena slot under ``drafter_arena_inplace`` (a slot relocates about once
+#: per ARENA_RUNWAY / accepted-tokens-per-step verify steps; +12 % arena memory at the 2,064-column window).
+ARENA_RUNWAY = 256
 
 
 def _items(value) -> Tuple[str, ...]:
@@ -108,8 +120,34 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
 
         _layers.install_global_verify_split_kv(text_model, plan)
         installed.append("global_verify_split_kv")
+    if "drafter_arena_inplace" in names:
+        install_drafter_arena_inplace(model_config)
+        installed.append("drafter_arena_inplace")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed}; "
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
+
+
+def install_drafter_arena_inplace(model_config: Any) -> None:
+    """``drafter_arena_inplace``: hand ``speculative/dflash.py`` the in-place windowed arena with this
+    target's relocation op (process-wide; read when the drafter arena is allocated, at the first
+    forward).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_arena_inplace needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    from .ops.spec.arena_relocate import arena_relocate
+
+    _dflash.set_window_arena_inplace(
+        arena_relocate, ARENA_RUNWAY, source=f"{_dispatch.TAG} dep8 gen lever drafter_arena_inplace"
+    )

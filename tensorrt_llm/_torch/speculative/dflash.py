@@ -56,6 +56,58 @@ def windowed_ctx_arena_enabled() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# In-place windowed arena (default off; a model target installs it with
+# set_window_arena_inplace before the drafter's first forward).
+#
+# The windowed arena above shifts every generation slot's whole window left by
+# the tokens it accepted, every verify step (_compact_ctx_window: a gather and a
+# scatter of B x L x capacity x nkv x head_dim per plane). In place, a slot keeps
+# its window where it was written and a per-slot column offset (_ctx_off) moves
+# instead; the slot's storage has ``runway`` spare columns after the logical
+# capacity. The drafter reads a slot through an overlapping strided view of the
+# same storage whose batch stride is ONE column: virtual row
+# ``slot * L * region + offset`` starts at the slot's window, so the unchanged
+# drafter forward sees, at the same relative columns and with the same view
+# width, exactly the values the shifted arena would hold. When a slot's offset
+# passes the runway, the target's ``relocate`` moves its live columns back to
+# column 0 (graph-safe, fixed launch shape). Context-server staging (Option A)
+# copies the logical window [0, capacity) of a slot whose offset is 0, so the
+# transfer format does not depend on the switch.
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class WindowArenaInplace:
+    """The installed in-place arena: the relocation op and the spare columns per slot.
+
+    ``relocate(k_buf, v_buf, slots, off, ncols, runway)``: for every batch entry b
+    whose ``off[b] > runway`` and whose slot did not occur at an earlier entry,
+    copy columns ``[off[b], off[b] + ncols[b])`` of every layer of ``slots[b]``'s
+    K (and V, when not None) storage to ``[0, ncols[b])``; must be CUDA-graph safe
+    (fixed launch shape) and must not read ``off`` of another slot.
+    """
+
+    relocate: Callable[..., None]
+    runway: int
+    source: str
+
+
+_WINDOW_ARENA_INPLACE: Optional[WindowArenaInplace] = None
+
+
+def set_window_arena_inplace(relocate: Callable[..., None], runway: int, source: str) -> None:
+    """Install the in-place windowed arena for this process (idempotent for the same source)."""
+    global _WINDOW_ARENA_INPLACE
+    runway = int(runway)
+    if runway < 1:
+        raise ValueError(f"DFlash in-place arena: runway must be >= 1 column, got {runway}")
+    _WINDOW_ARENA_INPLACE = WindowArenaInplace(relocate, runway, str(source))
+
+
+def window_arena_inplace() -> Optional[WindowArenaInplace]:
+    """The installed in-place arena, or None (the shifted windowed arena)."""
+    return _WINDOW_ARENA_INPLACE
+
+
+# ---------------------------------------------------------------------------
 # Disaggregated serving: the drafter's context arena travels with the KV.
 #
 # Opt-in (TRTLLM_DFLASH_DISAGG_STATE=1, default off): on a context server the
@@ -263,9 +315,11 @@ class DFlashDisaggState:
             pin_memory=prefer_pinned(),
         )
         self._hdr(slot).copy_(hdr, non_blocking=True)
-        self._plane(slot, 0).copy_(worker._ctx_k_buf[arena_slot], non_blocking=True)
+        self._plane(slot, 0).copy_(worker._ctx_slot_window(worker._ctx_k_buf, arena_slot), non_blocking=True)
         if worker._ctx_v_buf is not None:
-            self._plane(slot, 1).copy_(worker._ctx_v_buf[arena_slot], non_blocking=True)
+            self._plane(slot, 1).copy_(
+                worker._ctx_slot_window(worker._ctx_v_buf, arena_slot), non_blocking=True
+            )
         event = torch.cuda.Event()
         event.record()
         with self._lock:
@@ -397,9 +451,11 @@ class DFlashDisaggState:
             )
             self._release(slot)
             return False
-        worker._ctx_k_buf[arena_slot].copy_(self._plane(slot, 0), non_blocking=True)
+        worker._ctx_slot_window(worker._ctx_k_buf, arena_slot).copy_(self._plane(slot, 0), non_blocking=True)
         if worker._ctx_v_buf is not None:
-            worker._ctx_v_buf[arena_slot].copy_(self._plane(slot, 1), non_blocking=True)
+            worker._ctx_slot_window(worker._ctx_v_buf, arena_slot).copy_(
+                self._plane(slot, 1), non_blocking=True
+            )
         if worker._ctx_base is not None:
             worker._write_ctx_len({arena_slot: ctx_len}, {arena_slot: base})
         else:
@@ -1151,6 +1207,17 @@ class DFlashWorker(SpecWorkerBase):
         # Whether the dense context arena may keep only a window per slot
         # (TRTLLM_DFLASH_WINDOWED_CTX_ARENA=1), decided once.
         self.windowed_ctx_arena = windowed_ctx_arena_enabled()
+        # In-place windowed arena (see WindowArenaInplace), decided at the arena's
+        # allocation: the installed hook, the slot's logical columns (_ctx_cols),
+        # its storage columns (_ctx_region = _ctx_cols + runway), the per-slot
+        # window offset and the drafter's strided views. All None / 0 when off.
+        self._ctx_inplace: Optional[WindowArenaInplace] = None
+        self._ctx_cols = 0
+        self._ctx_region = 0
+        self._ctx_off = None
+        self._saved_ctx_off = None
+        self._ctx_k_view = None
+        self._ctx_v_view = None
         # Snapshot for rolling back in-place _ctx_len updates when a forward
         # fails (or after warmup). See _ensure_spec_dec_state_restored.
         self._saved_ctx_len = None
@@ -1673,14 +1740,26 @@ class DFlashWorker(SpecWorkerBase):
                     f"DFlash: windowed ctx arena keeps the last {self._ctx_keep} context "
                     f"tokens per slot (capacity={capacity}, logical max_ctx={self._max_ctx})"
                 )
-            self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, dtype, kv_factor)
-            kv_shape = (num_slots, L, capacity, nkv, hd)
+            inplace = window_arena_inplace() if self._ctx_keep else None
+            if window_arena_inplace() is not None and inplace is None:
+                logger.warning(
+                    f"DFlash in-place arena ({window_arena_inplace().source}) installed but the "
+                    "arena is not windowed; it keeps the full-length arena (no in-place window)"
+                )
+            region = capacity + (inplace.runway if inplace is not None else 0)
+            self._check_ctx_arena_fits(region, num_slots, L, nkv, hd, dtype, kv_factor)
+            kv_shape = (num_slots, L, region, nkv, hd)
             self._ctx_k_buf = torch.zeros(kv_shape, dtype=dtype, device="cuda")
             # An MLA drafter stores one latent per token; leaving _ctx_v_buf as
             # None is what tells the write paths below there is no V half.
             self._ctx_v_buf = (
                 torch.zeros(kv_shape, dtype=dtype, device="cuda") if kv_factor == 2 else None
             )
+            self._ctx_cols = capacity
+            self._ctx_inplace = None
+            self._ctx_off = self._ctx_k_view = self._ctx_v_view = None
+            if inplace is not None:
+                self._init_ctx_inplace(inplace, num_slots, L, capacity, region, nkv, hd)
         self._ctx_buf_inited = True
         st = disagg_state_registry()
         if st is not None:
@@ -1690,7 +1769,7 @@ class DFlashWorker(SpecWorkerBase):
                     "transferred; every disaggregated generation install will fail"
                 )
             else:
-                st.ensure_pool(L, self._ctx_k_buf.size(2), nkv, hd, dtype, default_slots=max_batch + 16)
+                st.ensure_pool(L, self._ctx_cols, nkv, hd, dtype, default_slots=max_batch + 16)
 
         if not self._ctx_reuse_addressable and getattr(
             draft_kv_cache_manager, "enable_joint_kv_cache_reuse", False
@@ -1756,6 +1835,68 @@ class DFlashWorker(SpecWorkerBase):
             index = src.view(src.size(0), 1, capacity, 1, 1).expand_as(rows)
             buf[slots] = rows.gather(2, index)
         self._ctx_base[slots] += shift
+
+    # --- in-place windowed arena (WindowArenaInplace) ----------------------
+    def _init_ctx_inplace(self, inplace, num_slots, L, cols, region, nkv, hd) -> None:
+        """Offsets and the drafter's one-column-stride views over the freshly allocated arena."""
+        self._ctx_inplace = inplace
+        self._ctx_region = region
+        self._ctx_off = torch.zeros(num_slots, dtype=torch.long, device="cuda")
+        col = nkv * hd
+        # Virtual row v = slot * L * region + offset; the last slot's largest offset
+        # (runway) still ends inside the storage.
+        rows = num_slots * L * region - (L - 1) * region - cols + 1
+        size = (rows, L, cols, nkv, hd)
+        stride = (col, region * col, col, hd, 1)
+        self._ctx_k_view = self._ctx_k_buf.as_strided(size, stride)
+        self._ctx_v_view = (
+            self._ctx_v_buf.as_strided(size, stride) if self._ctx_v_buf is not None else None
+        )
+        if not torch.cuda.is_current_stream_capturing():
+            # Build the relocation kernel now (a no-op launch: offset 0 moves nothing), not
+            # inside a later CUDA-graph capture.
+            idx = torch.full((1,), num_slots - 1, dtype=torch.long, device="cuda")
+            zero = torch.zeros(1, dtype=torch.long, device="cuda")
+            inplace.relocate(self._ctx_k_buf, self._ctx_v_buf, idx, zero, zero, inplace.runway)
+        logger.info(
+            f"DFlash: in-place windowed ctx arena ({inplace.source}): {cols} logical columns per "
+            f"slot in {region} stored (runway {inplace.runway}); window offsets move, relocation "
+            "only when an offset passes the runway"
+        )
+
+    def _ctx_slot_window(self, buf: torch.Tensor, slot: int) -> torch.Tensor:
+        """A slot's logical window storage [L, cols, nkv, hd] (offset 0 in place)."""
+        if self._ctx_off is None:
+            return buf[slot]
+        return buf[slot, :, : self._ctx_cols]
+
+    def _ctx_virtual_rows(self, slots: torch.Tensor) -> torch.Tensor:
+        """The drafter's view rows of ``slots`` (in place): slot * L * region + offset."""
+        return slots * (self._ctx_k_buf.size(1) * self._ctx_region) + self._ctx_off[slots]
+
+    def _normalize_ctx_slot(self, slot: int) -> None:
+        """Move a slot's window back to offset 0 (eager, rare: a context chunk that continues a
+        slot whose window may have moved). Bitwise: a plain copy of the live columns."""
+        cols = torch.arange(self._ctx_cols, dtype=torch.long, device="cuda")
+        src = (cols + self._ctx_off[slot]).clamp_(max=self._ctx_region - 1)
+        for buf in (self._ctx_k_buf, self._ctx_v_buf):
+            if buf is None:
+                continue
+            moved = buf[slot].index_select(1, src)
+            buf[slot, :, : self._ctx_cols] = moved
+        self._ctx_off[slot] = 0
+
+    def _advance_ctx_window(self, slots: torch.Tensor) -> None:
+        """In-place counterpart of _compact_ctx_window: the same base update, with the window
+        offset moved instead of the columns; offsets past the runway are relocated to 0."""
+        phys = self._ctx_len[slots] - self._ctx_base[slots]
+        shift = (phys - self._ctx_keep).clamp_(min=0)
+        self._ctx_base[slots] += shift
+        off = self._ctx_off[slots] + shift
+        self._ctx_off[slots] = off
+        runway = self._ctx_inplace.runway
+        self._ctx_inplace.relocate(self._ctx_k_buf, self._ctx_v_buf, slots, off, phys - shift, runway)
+        self._ctx_off[slots] = torch.where(off > runway, torch.zeros_like(off), off)
 
     def _ctx_paged_index_args(self):
         """(kv_indices, kv_indptr) for the append op, and what ``rows`` means.
@@ -1945,8 +2086,15 @@ class DFlashWorker(SpecWorkerBase):
             [bases[slot] for slot in slots], dtype=torch.long, pin_memory=pinned
         )
         slots_cuda = slots_pinned.to("cuda", non_blocking=True)
-        self._ctx_len.index_copy_(0, slots_cuda, vals_pinned.to("cuda", non_blocking=True))
+        vals_cuda = vals_pinned.to("cuda", non_blocking=True)
+        self._ctx_len.index_copy_(0, slots_cuda, vals_cuda)
         self._ctx_base.index_copy_(0, slots_cuda, bases_pinned.to("cuda", non_blocking=True))
+        if self._ctx_off is not None:
+            # In place: a slot reset to length 0 starts its window at column 0 again.
+            kept = self._ctx_off.index_select(0, slots_cuda)
+            self._ctx_off.index_copy_(
+                0, slots_cuda, torch.where(vals_cuda == 0, torch.zeros_like(kept), kept)
+            )
 
     def _restore_ctx_len_host(self) -> None:
         """Roll the host shadows back to their pre-forward snapshot."""
@@ -2099,6 +2247,12 @@ class DFlashWorker(SpecWorkerBase):
                     # block reuse skipped a prefix), so any stale base from the
                     # slot's previous occupant must not be used.
                     reset_now = ctx_len_updates.get(slot) == 0
+                    if self._ctx_off is not None:
+                        # In place: the writes below address columns from 0.
+                        if reset_now:
+                            self._ctx_off[slot] = 0
+                        else:
+                            self._normalize_ctx_slot(slot)
                     base_cur = (
                         cur if reset_now else ctx_base_updates.get(slot, self._ctx_base_host[slot])
                     )
@@ -2181,6 +2335,8 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_len.copy_(self._saved_ctx_len)
             if self._saved_ctx_base is not None:
                 self._ctx_base.copy_(self._saved_ctx_base)
+            if self._ctx_off is not None and self._saved_ctx_off is not None:
+                self._ctx_off.copy_(self._saved_ctx_off)
             self._restore_ctx_len_host()
             self._ctx_len_restore_pending = False
 
@@ -2239,6 +2395,8 @@ class DFlashWorker(SpecWorkerBase):
             if self._ctx_base is not None:
                 self._saved_ctx_base = self._ctx_base.clone()
                 self._saved_ctx_base_host = list(self._ctx_base_host)
+            if self._ctx_off is not None:
+                self._saved_ctx_off = self._ctx_off.clone()
             self._saved_req_ctx_pos = dict(self._req_ctx_pos)
             self._ctx_len_restore_pending = True
 
@@ -2446,6 +2604,8 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_len.copy_(self._saved_ctx_len)
             if self._ctx_base is not None:
                 self._ctx_base.copy_(self._saved_ctx_base)
+            if self._ctx_off is not None and self._saved_ctx_off is not None:
+                self._ctx_off.copy_(self._saved_ctx_off)
             self._restore_ctx_len_host()
         self._ctx_len_restore_pending = False
 
@@ -2756,7 +2916,7 @@ class DFlashWorker(SpecWorkerBase):
                     gen_capacity = self._ctx_block_counts[gen_rows_out] * self._ctx_page_size
                     col_idx = torch.minimum(col_idx, (gen_capacity - 1).unsqueeze(1)).clamp_(min=0)
                 elif self._ctx_keep:
-                    col_idx = col_idx.clamp(max=self._ctx_k_buf.size(2) - 1)
+                    col_idx = col_idx.clamp(max=self._ctx_cols - 1)
                 else:
                     col_idx = col_idx.clamp(max=self._max_ctx - 1)
 
@@ -2793,6 +2953,9 @@ class DFlashWorker(SpecWorkerBase):
                         rows_long = slot_long
                     self._store_context_kv_paged(k_new, v_new, rows_long, col_long)
                 else:  # VANILLA DFlash backend (FlashAttention)
+                    if self._ctx_off is not None:
+                        # In place: the window's columns start at the slot's offset.
+                        col_long = col_long + self._ctx_off[slot_long]
                     self._ctx_k_buf[slot_long, :, col_long] = k_new
                     if v_new is not None:
                         self._ctx_v_buf[slot_long, :, col_long] = v_new
@@ -2800,7 +2963,10 @@ class DFlashWorker(SpecWorkerBase):
                 self._ctx_len[slots] += gen_num_accepted_long
                 self._ctx_len.clamp_(max=self._max_ctx)
                 if self._ctx_keep and not self._ctx_paged:
-                    self._compact_ctx_window(slots)
+                    if self._ctx_off is not None:
+                        self._advance_ctx_window(slots)
+                    else:
+                        self._compact_ctx_window(slots)
 
             if self._ctx_base is None:
                 num_ctx_per_req_t = self._ctx_len[slots]
@@ -2838,11 +3004,16 @@ class DFlashWorker(SpecWorkerBase):
             "noise_embedding": noise_embedding,
             "query_positions": query_positions,
             "num_ctx_per_req": num_ctx_per_req_t,
-            "ctx_k_cache": self._ctx_k_buf,
-            "ctx_v_cache": self._ctx_v_buf,
+            "ctx_k_cache": self._ctx_k_buf if self._ctx_off is None else self._ctx_k_view,
+            "ctx_v_cache": self._ctx_v_buf if self._ctx_off is None else self._ctx_v_view,
             # Slots index the private arena; the manager's block table is keyed
-            # by batch position, so the drafter reads its own rows there.
-            "ctx_cache_batch_idx": gen_rows_out if self._ctx_block_tables is not None else slots,
+            # by batch position, so the drafter reads its own rows there. In place,
+            # the view's rows start at each slot's window (_ctx_virtual_rows).
+            "ctx_cache_batch_idx": (
+                gen_rows_out
+                if self._ctx_block_tables is not None
+                else (slots if self._ctx_off is None else self._ctx_virtual_rows(slots))
+            ),
             # Anchor token per gen request (block slot 0): last accepted
             # token. The dspark Markov chain conditions its first step on it.
             "first_prev_tokens": bonus,
