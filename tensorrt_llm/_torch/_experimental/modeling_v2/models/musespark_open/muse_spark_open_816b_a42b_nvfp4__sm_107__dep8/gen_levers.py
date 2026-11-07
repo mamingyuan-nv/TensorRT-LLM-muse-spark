@@ -31,6 +31,17 @@ live in ``levers``):
 
 An unknown lever raises; nothing is silently ignored. A process with no gen lever named runs no
 gen lever code and no collective here.
+
+The memory levers (``mem_levers``; lossless: they move or drop bytes, never change arithmetic beyond the stated
+class) give gen-rank memory back to the KV cache:
+
+* ``free_stale_attn_scales`` (construct, ``construct_mem_levers``): the stale uint8 NVFP4 block scales left on the
+  BF16 ``self_attn.qkv_proj`` / ``o_proj`` of every layer by the quant-config exclusion (0.79 GiB per rank).
+* ``vocab_parallel_embed`` (load, ``load_gen_levers``): the token table's vocab shard per rank in MNNVL memory,
+  read in place over NVLink (bitwise; +2.7 GiB per rank).
+* ``vocab_parallel_head_dflash`` (load, ``load_gen_levers``; ``dflash7`` only): the S8 vocab-parallel head
+  collective as the LM head the target and the DFlash drafter share, raw BF16 out (bitwise the built-in head
+  GEMM at the certified row counts; +2.7 GiB per rank).
 """
 
 from __future__ import annotations
@@ -45,7 +56,8 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "free_stale_attn_scales",
+                           "vocab_parallel_embed", "vocab_parallel_head_dflash")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -113,3 +125,48 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
+
+
+def construct_mem_levers(text_model: Any, model_config: Any, environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
+    """The construct-time memory levers ``ENV`` names (``mem_levers``), on the adopted text model; the names it
+    applied. Also refuses, at construction, a load-time memory lever the deployment cannot take.
+
+    Raises:
+        ValueError: ``vocab_parallel_head_dflash`` named on a deployment that is not DFlash with 7 drafts.
+    """
+    names = requested(environ)
+    if "vocab_parallel_head_dflash" in names:
+        spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+        if spec != DFLASH_KEY:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 gen lever vocab_parallel_head_dflash needs DFlash with 7 drafts ({DFLASH_KEY}); "
+                f"this deployment's speculation is {spec!r} (the S8 composition has vocab_parallel_head)"
+            )
+    done = []
+    if "free_stale_attn_scales" in names:
+        from . import mem_levers as _mem
+
+        freed = _mem.free_stale_attn_scales(text_model)
+        done.append("free_stale_attn_scales")
+        logger.info(
+            f"{_dispatch.TAG} dep8 gen lever free_stale_attn_scales: unregistered the stale uint8 weight_scale of "
+            f"{freed['modules']} unquantized Linear modules ({freed['bytes'] / 2**30:.3f} GiB on device now; "
+            "0 if not yet materialized) (GEN LEVER, not a fast path)"
+        )
+    return tuple(done)
+
+
+def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
+    """The load-time memory levers ``ENV`` names (``mem_levers``), after the plan's load-hook fast paths; the names
+    installed now (an already installed lever is skipped: idempotent). Collective over the TP group when a load-time
+    lever is named: every rank calls this at the same point."""
+    names = requested(environ)
+    done = []
+    if "vocab_parallel_head_dflash" in names or "vocab_parallel_embed" in names:
+        from . import mem_levers as _mem
+
+        if "vocab_parallel_head_dflash" in names and _mem.install_vocab_parallel_head_dflash(shell) is not None:
+            done.append("vocab_parallel_head_dflash")
+        if "vocab_parallel_embed" in names and _mem.install_vocab_parallel_embed(shell) is not None:
+            done.append("vocab_parallel_embed")
+    return tuple(done)
