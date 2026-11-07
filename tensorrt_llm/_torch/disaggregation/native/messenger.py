@@ -126,6 +126,10 @@ class ZMQMessenger(MessengerInterface):
     def receive(self) -> list[bytes]:
         return self._socket.recv_multipart()
 
+    def poll(self, timeout_ms: int) -> bool:
+        """Wait up to ``timeout_ms`` for an inbound message; True when one can be received."""
+        return self._socket.poll(int(timeout_ms), zmq.POLLIN) != 0
+
     def start_listener(
         self,
         on_message: Callable[[list[bytes]], Optional[bool]],
