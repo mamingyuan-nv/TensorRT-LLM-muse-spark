@@ -464,11 +464,18 @@ def executor_paths(plan: "_dispatch.Plan"):
 def make_runtime_hooks(shell: Any, plan: "_dispatch.Plan") -> Optional[Any]:
     """The ``RuntimeHooks`` of the plan's executor fast paths, or None when it has none.
 
+    With ``MUSESPARK_OPEN_DEP8_PREFIX_TRACE=1`` (a diagnostic, not a fast path) and no fast path setting
+    ``kv_cache_manager_class``, the trace's own class hook is added (kernels/kv_slot_colocate/prefix_trace.py); off,
+    nothing here changes.
+
     Raises:
         ValueError: if the plan carries an executor fast path without an installer, or
             two installers set the same ``RuntimeHooks`` field.
     """
-    if not executor_paths(plan):
+    from .kernels.kv_slot_colocate import prefix_trace as _prefix_trace
+
+    trace = _prefix_trace.trace_enabled()
+    if not executor_paths(plan) and not trace:
         return None
     missing = _dispatch.uninstallable(plan.paths, "executor", EXECUTOR_INSTALLERS)
     if missing:
@@ -483,4 +490,11 @@ def make_runtime_hooks(shell: Any, plan: "_dispatch.Plan") -> Optional[Any]:
             if field in fields:
                 raise ValueError(f"{_dispatch.TAG} dep8: {name} sets RuntimeHooks.{field} twice")
             fields[field] = value
+    if trace and "kv_cache_manager_class" not in fields:
+        if "kv_cache_manager_class" in {f.name for f in dataclasses.fields(RuntimeHooks)}:
+            fields["kv_cache_manager_class"] = _prefix_trace.PrefixTraceClass()
+        else:
+            logger.warning(f"{_dispatch.TAG} dep8 prefix_trace: RuntimeHooks has no kv_cache_manager_class; no trace")
+    if trace and not fields:
+        return None
     return RuntimeHooks(**fields)

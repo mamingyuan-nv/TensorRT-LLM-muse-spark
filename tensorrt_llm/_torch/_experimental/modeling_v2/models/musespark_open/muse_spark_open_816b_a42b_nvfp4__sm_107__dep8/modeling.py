@@ -136,6 +136,7 @@ installer (``layers``, ``weights`` or ``runtime``, by its hook).
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -508,8 +509,12 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
             max_batch_size=resolved_max_batch_size(type(self)),
         )
         self._plan = plan
-        if self._runtime_hooks is None and _dispatch.hook_paths(plan.paths, "executor"):
-            # Imported only when the plan has an executor fast path.
+        if self._runtime_hooks is None and (
+            _dispatch.hook_paths(plan.paths, "executor")
+            or os.environ.get("MUSESPARK_OPEN_DEP8_PREFIX_TRACE", "") == "1"
+        ):
+            # Imported only when the plan has an executor fast path (or the opt-in prefix trace is on:
+            # kernels/kv_slot_colocate/prefix_trace.py).
             from . import runtime as _runtime
 
             self._runtime_hooks = _runtime.make_runtime_hooks(self, plan)
