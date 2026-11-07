@@ -2372,6 +2372,7 @@ class DFlashWorker(SpecWorkerBase):
         K = spec_metadata.runtime_draft_len
 
         if K == 0:
+            self._take_part_in_drafter_collectives(draft_model, hidden_states)
             return self.skip_drafting(
                 input_ids,
                 position_ids,
@@ -2583,6 +2584,7 @@ class DFlashWorker(SpecWorkerBase):
                     )
 
         else:
+            self._take_part_in_drafter_collectives(draft_model, hidden_states)
             gen_draft_tokens = torch.empty((0, K), dtype=torch.int32, device="cuda")
 
         # Context requests are not drafted by the block worker (zero placeholder
@@ -2629,6 +2631,22 @@ class DFlashWorker(SpecWorkerBase):
             "next_draft_tokens": next_draft_tokens,
             "next_new_tokens": next_new_tokens,
         }
+
+    @staticmethod
+    def _take_part_in_drafter_collectives(draft_model, hidden_states: torch.Tensor) -> None:
+        """Call the drafter's collective modules with 0 rows on a forward that drafts nothing here.
+
+        A drafter module that is a collective over the TP group (``collective_over_tp``: e.g. a vocab-parallel head
+        shared with the target, or column-split projections, under attention DP) must be called on every rank of
+        every forward, and the draft forward above is skipped on a rank with no generation request or no draft
+        length. Such a rank takes part with 0 rows in each, in the draft forward's order: the drafter's
+        ``collective_modules_in_order`` (none unless set), then its LM head. Any other module is not called.
+        """
+        for module in getattr(draft_model, "collective_modules_in_order", None) or ():
+            module(hidden_states.new_empty((0, int(module.weight.shape[1]))))
+        head = getattr(draft_model, "lm_head", None)
+        if head is not None and getattr(head, "collective_over_tp", False):
+            head(hidden_states.new_empty((0, hidden_states.shape[-1])))
 
     def _draft_block_width(self, draft_model) -> int:
         """Block slots the draft forward must compute for K draft tokens.
