@@ -56,6 +56,14 @@ live in ``levers``):
   rounds). Installed by replacing ``modeling_dflash.dflash2_grouped_conv`` (the module function every
   ``DFlash2BlockConv._convolve`` calls) for every call the op takes; others run the original. DFlash
   (``dflash7``) deployments only.
+* ``softcap_fused`` (``ops/head/softcap``, campaign C2b): the target's logits epilogue
+  (``MuseSparkOpenLogitsProcessor``: the base processor's FP32 cast, ``* multiplier``, ``/ soft_cap``, ``tanh``,
+  ``soft_cap *`` -- five kernels over ``[rows, 202,048]``, the cast a non-vectorized copy) runs as the one-kernel
+  ``softcap`` op through ``head.Dep8LogitsProcessor.forward``, bitwise the five-op chain on every BF16 value. Under
+  DFlash the composition leaves ``fused_softcap`` out because the drafter scores its drafts through the target's head
+  AND its logits processor (``draft_model.logits_processor`` is the target's for a parallel-draft mode): bitwise, the
+  op changes neither, so this lever brings it back for both calls of a verify step (target 8 x B rows, drafter 7 x B).
+  Installed on the processor class (process-wide; the gen role only). DFlash (``dflash7``) deployments only.
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
 sequences of a verify step it takes (the decision is per CUDA-graph batch size, at capture: the kernel needs 2, the
@@ -79,7 +87,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused", "softcap_fused")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -193,6 +201,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "drafter_conv_fused" in names:
         install_drafter_conv_fused(model_config)
         installed.append("drafter_conv_fused")
+    if "softcap_fused" in names:
+        install_softcap_fused(model_config)
+        installed.append("softcap_fused")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
         f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
@@ -314,4 +325,45 @@ def install_drafter_conv_fused(model_config: Any) -> None:
     logger.info(
         f"{_dispatch.TAG} dep8 gen lever drafter_conv_fused: the drafter's dflash2_grouped_conv runs the "
         "dflash2_block_conv Triton launch (GEN LEVER, bitwise the torch chain)"
+    )
+
+
+def install_softcap_fused(model_config: Any) -> None:
+    """``softcap_fused``: ``MuseSparkOpenLogitsProcessor`` (the target's processor, shared with the DFlash drafter)
+    runs ``head.Dep8LogitsProcessor.forward`` -- the base processor's row selection and head call verbatim, then the
+    ``softcap`` op instead of the FP32 cast and the four-op epilogue (process-wide, idempotent).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever softcap_fused needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from tensorrt_llm._torch.models import modeling_musespark_open as _mso
+
+    from .head import Dep8LogitsProcessor
+    from .ops.head.softcap import softcap
+
+    cls = _mso.MuseSparkOpenLogitsProcessor
+    if getattr(cls, "_d8_softcap_fused", False):
+        return
+    original = cls.forward
+
+    def fused_forward(self, hidden_states, lm_head, attn_metadata, return_context_logits=False):
+        # Only the built-in class itself: a processor the dep8 fast paths re-classed (Dep8LogitsProcessor) keeps
+        # its own path, which may call this class's forward explicitly (no recursion through the lever).
+        if type(self) is not cls:
+            return original(self, hidden_states, lm_head, attn_metadata, return_context_logits)
+        return Dep8LogitsProcessor.forward(self, hidden_states, lm_head, attn_metadata, return_context_logits)
+
+    fused_forward._d8_original = original
+    cls._d8_softcap = softcap
+    cls.forward = fused_forward
+    cls._d8_softcap_fused = True
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever softcap_fused: the logits epilogue of MuseSparkOpenLogitsProcessor (target and "
+        "DFlash drafter calls) runs the one-kernel softcap op (GEN LEVER, bitwise the five-op chain)"
     )

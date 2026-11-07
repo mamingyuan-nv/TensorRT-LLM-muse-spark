@@ -186,3 +186,85 @@ def test_drafter_conv_fused_replaces_the_module_function_on_dflash7_only(monkeyp
     assert fused is not original and fused._d8_original is original
     gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env)  # idempotent
     assert md.dflash2_grouped_conv._d8_original is original
+
+
+# --- softcap_fused (campaign C2b) --------------------------------------------------------------------------
+
+
+def _isolate_processor_class(monkeypatch):
+    """Snapshot what install_softcap_fused changes on the built-in processor class (restored after the test)."""
+    from tensorrt_llm._torch.models import modeling_musespark_open as _mso
+
+    cls = _mso.MuseSparkOpenLogitsProcessor
+    monkeypatch.setattr(cls, "forward", cls.forward)
+    monkeypatch.setattr(cls, "_d8_softcap", None, raising=False)
+    monkeypatch.setattr(cls, "_d8_softcap_fused", False, raising=False)
+    return cls
+
+
+def test_softcap_fused_needs_dflash7(monkeypatch):
+    _isolate_processor_class(monkeypatch)
+    with pytest.raises(ValueError, match="softcap_fused needs DFlash"):
+        gen_levers.install_softcap_fused(SimpleNamespace(spec_config=None))
+    with pytest.raises(ValueError, match="softcap_fused needs DFlash"):
+        gen_levers.install_softcap_fused(_dflash_config(draft_len=5))
+
+
+def test_softcap_fused_patches_the_class_once_and_spares_reclassed_processors(monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.head import (  # noqa: E501
+        Dep8LogitsProcessor,
+    )
+
+    cls = _isolate_processor_class(monkeypatch)
+    builtin = cls.forward
+    gen_levers.install_softcap_fused(_dflash_config())
+    patched = cls.forward
+    assert patched is not builtin and patched._d8_original is builtin and cls._d8_softcap is not None
+    gen_levers.install_softcap_fused(_dflash_config())
+    assert cls.forward is patched  # idempotent
+    assert Dep8LogitsProcessor._d8_softcap is None  # the subclass default is not the lever's
+    calls = []
+    monkeypatch.setattr(patched, "_d8_original", builtin)
+    proc = Dep8LogitsProcessor.__new__(Dep8LogitsProcessor)
+    proc.logit_multiplier, proc.soft_cap = 1.0, 30.0
+    monkeypatch.setattr(cls, "forward", lambda self, *a, **k: calls.append("lever") or patched(self, *a, **k))
+    # A re-classed processor without its own op goes to the built-in chain through the lever wrapper, not into a loop.
+    import torch
+
+    lm_head = lambda h: h  # noqa: E731
+    out = Dep8LogitsProcessor.forward(proc, torch.ones(2, 4, dtype=torch.bfloat16), lm_head, None, True)
+    assert calls == ["lever"] and out.dtype == torch.float32
+
+
+def test_construct_installs_softcap_fused(monkeypatch):
+    seen = []
+    monkeypatch.setattr(gen_levers, "install_softcap_fused", lambda cfg: seen.append(cfg))
+    cfg = _dflash_config()
+    assert gen_levers.construct_gen_levers(object(), cfg, None, {ENV: "softcap_fused"}) == ("softcap_fused",)
+    assert seen == [cfg]
+
+
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="the softcap op is a Triton kernel")
+@pytest.mark.parametrize("rows", [208, 182, 7])
+@pytest.mark.parametrize("multiplier,soft_cap", [(0.0625, 30.0), (1.0, 50.0)])
+@pytest.mark.parametrize("context_logits", [True, False])
+def test_softcap_fused_is_bitwise_the_builtin_processor(monkeypatch, rows, multiplier, soft_cap, context_logits):
+    import torch
+
+    from tensorrt_llm._torch.models import modeling_musespark_open as _mso
+
+    cls = _isolate_processor_class(monkeypatch)
+    torch.manual_seed(rows)
+    vocab, hidden = 202048, 64
+    lm_head = torch.nn.Linear(hidden, vocab, bias=False, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        lm_head.weight.normal_(0, 1.0)  # logits spread over the soft cap's whole range
+    proc = _mso.MuseSparkOpenLogitsProcessor(multiplier, soft_cap)
+    hidden_states = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    md = None if context_logits else SimpleNamespace(seq_lens_cuda=torch.full((rows // 7 or 1,), 7 if rows >= 7 else rows, device="cuda", dtype=torch.int32))
+    with torch.no_grad():
+        ref = proc(hidden_states, lm_head, md, context_logits)
+        gen_levers.install_softcap_fused(_dflash_config())
+        out = proc(hidden_states, lm_head, md, context_logits)
+    assert out.dtype == torch.float32 and out.shape == ref.shape
+    assert torch.equal(out.view(torch.int32), ref.view(torch.int32))
