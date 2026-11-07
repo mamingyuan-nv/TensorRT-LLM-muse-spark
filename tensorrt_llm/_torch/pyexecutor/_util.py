@@ -15,6 +15,7 @@
 import copy
 import dataclasses
 import os
+import re
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 import torch
@@ -85,6 +86,58 @@ from .scheduler import (BindCapacityScheduler, BindMicroBatchScheduler,
 from .seq_slot_manager import SeqSlotManager
 
 GB = 1 << 30
+
+
+def _cap_mem_census(tag, models):
+    """cap fork (default-off, env TRTLLM_CAP_MEM_CENSUS=1): log this rank's device memory by owner. Unique CUDA storages
+    reachable from each model's parameters, buffers and plain tensor attributes (one level into lists / tuples / dicts),
+    grouped by name pattern (digits -> '*'), with torch allocator totals and cudaMemGetInfo. Logging only."""
+    if os.environ.get("TRTLLM_CAP_MEM_CENSUS", "") != "1":
+        return
+    try:
+        seen = {}
+        def add(name, t):
+            if not isinstance(t, torch.Tensor) or not t.is_cuda:
+                return
+            try:
+                st = t.untyped_storage(); key = st.data_ptr(); nb = st.nbytes()
+            except Exception:
+                return
+            if key in seen:
+                return
+            seen[key] = (re.sub(r"\.\d+(?=\.|$)", ".*", name), str(t.dtype), nb)
+        for mname, model in models:
+            if model is None:
+                continue
+            for n, prm in model.named_parameters(remove_duplicate=False):
+                add(f"{mname}:{n}", prm)
+            for n, b in model.named_buffers(remove_duplicate=False):
+                add(f"{mname}:{n}", b)
+            for modname, mod in model.named_modules(remove_duplicate=False):
+                for an, av in list(vars(mod).items()):
+                    if an in ("_parameters", "_buffers", "_modules"):
+                        continue
+                    if isinstance(av, torch.Tensor):
+                        add(f"{mname}:{modname}.@{an}", av)
+                    elif isinstance(av, (list, tuple)):
+                        for i, x in enumerate(av[:4096]):
+                            add(f"{mname}:{modname}.@{an}[{i}]", x)
+                    elif isinstance(av, dict):
+                        for k, x in list(av.items())[:4096]:
+                            add(f"{mname}:{modname}.@{an}[{k}]", x)
+        groups = {}
+        for pat, dt, nb in seen.values():
+            g = groups.setdefault((pat, dt), [0, 0]); g[0] += nb; g[1] += 1
+        tot = sum(v[0] for v in groups.values())
+        free, total = torch.cuda.mem_get_info()
+        ms = torch.cuda.memory_stats()
+        logger.info(f"[cap_mem] {tag}: census unique CUDA storages {tot / GB:.3f} GiB in {len(seen)} storages; torch allocated "
+                    f"{ms.get('allocated_bytes.all.current', 0) / GB:.3f} GiB (peak {ms.get('allocated_bytes.all.peak', 0) / GB:.3f}), "
+                    f"reserved {ms.get('reserved_bytes.all.current', 0) / GB:.3f} GiB; device free {free / GB:.3f} of {total / GB:.3f} GiB")
+        for (pat, dt), (nb, cnt) in sorted(groups.items(), key=lambda kv: -kv[1][0])[:80]:
+            logger.info(f"[cap_mem] {tag}: {nb / GB:9.4f} GiB  {cnt:5d} x {dt:15s} {pat}")
+    except Exception as e:  # never let the census break a run
+        logger.warning(f"[cap_mem] {tag}: census failed: {e!r}")
 
 
 def ceil_div(a: int, b: int) -> int:
@@ -1658,6 +1711,9 @@ class KvCacheCreator:
         logger.info(
             f"Memory used after loading model weights (outside torch) in memory usage profiling: {((total_used_bytes - model_bytes) if total_used_bytes > model_bytes else 0) / (GB):.2f} GiB"
         )
+        _cap_mem_census("after_weights", [("target", getattr(self._model_engine, "model", None)),
+                                          ("draft", getattr(self._draft_model_engine, "model", None)
+                                           if self._draft_model_engine is not None else None)])
 
         profiled_output_bytes = 0
 
@@ -1750,6 +1806,9 @@ class KvCacheCreator:
                 f"Reserving {mem_gb:.2f} GiB for multimodal encoder memory "
                 "not materialized by the profiling run.")
 
+        if os.environ.get("TRTLLM_CAP_MEM_CENSUS", "") == "1":
+            logger.info(f"[cap_mem] after_profiling: peak {peak_memory / GB:.3f} GiB, activation {activation_bytes / GB:.3f} GiB, "
+                        f"estimation KV allocated {allocated_bytes / GB:.3f} GiB")
         # calculate max memory from peak memory and free gpu memory fraction
         kv_cache_max_memory = self._cal_max_memory(peak_memory,
                                                    total_gpu_memory, fraction,

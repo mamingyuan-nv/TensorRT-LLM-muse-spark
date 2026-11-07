@@ -394,6 +394,25 @@ class PendingEncoderStep:
     result: Optional[EncoderStepResult] = None
 
 
+
+# cap fork (default-off): TRTLLM_CAP_MEM_EVERY=N logs this rank's device free / torch allocated / reserved every N executor
+# iterations (and at iterations 1, 50, 200) of the overlap loop. Logging only.
+_CAP_MEM_EVERY = int(os.environ.get("TRTLLM_CAP_MEM_EVERY", "0") or 0)
+
+
+def _cap_mem_log(it):
+    try:
+        import torch
+        free, total = torch.cuda.mem_get_info()
+        ms = torch.cuda.memory_stats()
+        g = 1 << 30
+        logger.info(f"[cap_mem] iter {it}: device free {free / g:.3f} of {total / g:.3f} GiB; torch allocated "
+                    f"{ms.get('allocated_bytes.all.current', 0) / g:.3f} GiB (peak {ms.get('allocated_bytes.all.peak', 0) / g:.3f}), "
+                    f"reserved {ms.get('reserved_bytes.all.current', 0) / g:.3f} GiB, alloc retries {ms.get('num_alloc_retries', 0)}, "
+                    f"OOMs {ms.get('num_ooms', 0)}")
+    except Exception as e:
+        logger.warning(f"[cap_mem] iter {it}: {e!r}")
+
 class PyExecutor:
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -5794,6 +5813,8 @@ class PyExecutor:
                     self.disagg.pace_idle()
 
                 self.iter_counter += 1
+                if _CAP_MEM_EVERY and (self.iter_counter in (1, 50, 200) or self.iter_counter % _CAP_MEM_EVERY == 0):
+                    _cap_mem_log(self.iter_counter)
         if self._kv_defer_close_armed:
             self._kv_defer_close_armed = False
             self.kv_cache_manager.arm_deferred_close(False)
