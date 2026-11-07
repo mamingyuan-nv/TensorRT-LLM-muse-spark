@@ -8,6 +8,8 @@ composition log line and every gate of the accepted compositions are the same wi
 It is on only for a deployment whose environment names it::
 
     MUSESPARK_OPEN_DEP8_GEN_LEVERS=<lever>[,<lever>...]   unset or empty: no gen lever
+    MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS=<int>  global_verify_split_kv's fewest sequences (2..; default 6)
+    MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING=<int>          its one-term (E4M3 Q) ring depth in pages (multiple of 4; 16)
 
 The levers (lossless in kind: no new low-precision format; the AgentX parity rule's lossy levers
 live in ``levers``):
@@ -29,6 +31,12 @@ live in ``levers``):
   lever the protocols take rounds of at most ``A2A_DEFAULT_MAX_TOKENS`` (128) tokens per rank,
   the envelope before K2.
 
+``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
+sequences of a verify step it takes (the decision is per CUDA-graph batch size, at capture: the kernel needs 2, the
+measured crossover at uniform 32k / 136k contexts is 6 / 2; with heavy-tailed contexts one long sequence on a rank of a
+few requests is the case to take), and the ring depth of the served one-term build (``multi_request_split_kv.configure``,
+the colleague's ``split_kv_deep_rings``: 20 is bitwise 16 and -3..-7 % per layer at 512k-1M contexts on sm107).
+
 An unknown lever raises; nothing is silently ignored. A process with no gen lever named runs no
 gen lever code and no collective here.
 """
@@ -36,7 +44,7 @@ gen lever code and no collective here.
 from __future__ import annotations
 
 import os
-from typing import Any, Mapping, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 from tensorrt_llm.logger import logger
 
@@ -50,6 +58,8 @@ LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256")
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
 DFLASH_KEY = "dflash7"
+MIN_REQUESTS_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS"
+RING_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING"
 
 
 def _items(value) -> Tuple[str, ...]:
@@ -85,6 +95,34 @@ def a2a_round_max(kernel_max: int, environ: Mapping[str, str] = os.environ) -> i
     return min(kernel_max, A2A_DEFAULT_MAX_TOKENS)
 
 
+def _int_env(environ: Mapping[str, str], name: str) -> Optional[int]:
+    raw = (environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{_dispatch.TAG} dep8 {name}={raw!r}: not an integer") from None
+
+
+def verify_params(environ: Mapping[str, str] = os.environ) -> dict:
+    """``{"min_requests", "ring"}`` of ``global_verify_split_kv`` (None = the kernel module's default).
+
+    Raises:
+        ValueError: a malformed value, min_requests < 2, a ring that is not a positive multiple of 4, or either set
+            while ``global_verify_split_kv`` is not named.
+    """
+    min_requests, ring = _int_env(environ, MIN_REQUESTS_ENV), _int_env(environ, RING_ENV)
+    if min_requests is not None and min_requests < 2:
+        raise ValueError(f"{_dispatch.TAG} dep8 {MIN_REQUESTS_ENV}={min_requests}: the kernel needs >= 2 sequences")
+    if ring is not None and (ring <= 0 or ring % 4):
+        raise ValueError(f"{_dispatch.TAG} dep8 {RING_ENV}={ring}: a positive multiple of 4 pages")
+    if (min_requests is not None or ring is not None) and not enabled("global_verify_split_kv", environ):
+        raise ValueError(f"{_dispatch.TAG} dep8 {MIN_REQUESTS_ENV} / {RING_ENV} set without the gen lever "
+                         "global_verify_split_kv")
+    return {"min_requests": min_requests, "ring": ring}
+
+
 def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
     """The construct-time gen levers ``ENV`` names, on the adopted text model (after the plan's construct
     installers). Returns the names it installed; logs one INFO line when any is named.
@@ -94,6 +132,7 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
             DFlash with 7 drafts, or refused by its installer (agreed over the TP group).
     """
     names = requested(environ)
+    params = verify_params(environ)
     if not names:
         return ()
     installed = []
@@ -106,10 +145,16 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
             )
         from . import layers as _layers
 
-        _layers.install_global_verify_split_kv(text_model, plan)
+        if params["ring"] is not None:
+            from .ops.attention import multi_request_split_kv as _mr
+
+            _mr.configure(sm107_stages=params["ring"])
+        kwargs = {} if params["min_requests"] is None else {"min_requests": params["min_requests"]}
+        _layers.install_global_verify_split_kv(text_model, plan, **kwargs)
         installed.append("global_verify_split_kv")
     logger.info(
-        f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed}; "
+        f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
+        f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
