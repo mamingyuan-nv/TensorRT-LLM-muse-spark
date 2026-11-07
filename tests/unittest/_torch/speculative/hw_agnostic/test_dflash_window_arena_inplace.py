@@ -308,6 +308,19 @@ def run_ab(cfg, relocate=None, seed=5, log=print):
         if i % 10 == 0:
             check_windows()
     check_windows()
+    if cfg.get("time_replays"):
+        # Device time of one verify step's prepare + drafter forward, shifted vs in place (graph replays).
+        for name, g in zip(("ms_shifted", "ms_inplace"), graphs):
+            trials = []
+            for _ in range(7):
+                e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                e0.record()
+                for _ in range(20):
+                    g.replay()
+                e1.record()
+                torch.cuda.synchronize()
+                trials.append(e0.elapsed_time(e1) / 20)
+            stats[name] = sorted(trials)[3]
     log(f"arena in-place A/B: {stats}")
     assert stats["relocations"] > 0, "no slot relocated: the relocation path was not exercised"
     return stats
