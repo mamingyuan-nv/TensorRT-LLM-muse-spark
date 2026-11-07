@@ -154,3 +154,18 @@ def test_prep_rows_sets_the_switch_on_every_prep_module_and_refuses_without_one(
     assert not hasattr(without.self_attn, "_d8_prep_min_rows")
     with pytest.raises(ValueError, match="no attention module runs preattn_prep"):
         gen_levers.construct_gen_levers(SimpleNamespace(layers=[without]), _dflash_config(), dispatch.NO_PATHS, env)
+
+
+def test_route_fused_sets_both_switches_and_refuses_a_foreign_method():
+    def moe(routing):
+        return SimpleNamespace(feed_forward=SimpleNamespace(experts=SimpleNamespace(routing_method=routing)))
+
+    methods = [SimpleNamespace(_full_routing_all_batches=False, _full_routing_torch_order=False) for _ in range(2)]
+    text = SimpleNamespace(layers=[moe(m) for m in methods] + [SimpleNamespace(feed_forward=None)])
+    env = {ENV: "route_fused"}
+    assert gen_levers.construct_gen_levers(text, _dflash_config(), dispatch.NO_PATHS, env) == ("route_fused",)
+    assert all(m._full_routing_all_batches and m._full_routing_torch_order for m in methods)
+    with pytest.raises(ValueError, match="no fused large-batch switches"):
+        gen_levers.construct_gen_levers(SimpleNamespace(layers=[moe(object())]), _dflash_config(), dispatch.NO_PATHS, env)
+    with pytest.raises(ValueError, match="no MoE routing method"):
+        gen_levers.construct_gen_levers(SimpleNamespace(layers=[]), _dflash_config(), dispatch.NO_PATHS, env)

@@ -44,6 +44,12 @@ live in ``levers``):
   (``row_kernel_min_rows`` = the catalog's ``VERIFY_ROW_KERNEL_MIN_ROWS``) instead of from 513:
   the per-(row, head) grid of a 208-row verify step is 30k one-warp programs. The two kernels
   compute every row bit for bit alike (the catalog cells and its kernel-switch test).
+* ``route_fused``: the MoE routing of steps above 128 rows (DFlash verify steps of 17..32 requests; this
+  target's ``fast_route`` band ends at 128) runs the image's own fused ``_full_routing_kernel`` in its
+  Torch-order mode (the built-in switches ``MUSESPARK_OPEN_FULL_ROUTING_ALL_BATCHES`` /
+  ``_TORCH_ORDER``, set per routing method here) instead of sigmoid + bias, ``torch.topk(sorted=False)``
+  and ``_routing_weights``: the same expert ids in the same order and the same weights, bit for bit
+  (jobs/s8gvb/route_bench.py), in one launch.
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
 sequences of a verify step it takes (the decision is per CUDA-graph batch size, at capture: the kernel needs 2, the
@@ -67,7 +73,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -175,6 +181,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "prep_rows" in names:
         install_prep_rows(text_model)
         installed.append("prep_rows")
+    if "route_fused" in names:
+        install_route_fused(text_model)
+        installed.append("route_fused")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
         f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
@@ -231,5 +240,35 @@ def install_prep_rows(text_model: Any) -> int:
     logger.info(
         f"{_dispatch.TAG} dep8 gen lever prep_rows: {count} attention modules run preattn_prep's 16-row "
         f"kernel from {VERIFY_ROW_KERNEL_MIN_ROWS + 1} rows (GEN LEVER, bitwise the per-row kernel)"
+    )
+    return count
+
+
+def install_route_fused(text_model: Any) -> int:
+    """``route_fused``: turn on the image routing method's fused Torch-order path above 128 rows on every
+    MoE layer (``feed_forward.experts.routing_method``). Returns how many.
+
+    Raises:
+        ValueError: when a MoE layer's routing method lacks the built-in switches, or no layer has one.
+    """
+    count = 0
+    for index, layer in enumerate(getattr(text_model, "layers", ())):
+        experts = getattr(getattr(layer, "feed_forward", None), "experts", None)
+        routing = getattr(experts, "routing_method", None)
+        if routing is None:
+            continue
+        if not (hasattr(routing, "_full_routing_all_batches") and hasattr(routing, "_full_routing_torch_order")):
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 gen lever route_fused: layer {index}'s routing method "
+                f"{type(routing).__name__} has no fused large-batch switches"
+            )
+        routing._full_routing_all_batches = True
+        routing._full_routing_torch_order = True
+        count += 1
+    if not count:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever route_fused: the model has no MoE routing method")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever route_fused: {count} MoE routing methods route steps above 128 rows "
+        "with the fused Torch-order kernel (GEN LEVER, bitwise the torch.topk path)"
     )
     return count
