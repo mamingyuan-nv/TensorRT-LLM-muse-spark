@@ -822,11 +822,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled_beam_width = 0
         has_chunking = False
 
+        pass_cost = self._pass_cost_budget
+        self._pass_cost_budget = None  # one pass only
         budget = BudgetTracker(
             self.max_num_tokens,
             self.max_num_requests,
             self.peft_cache_manager,
-            max_ctx_cost=self._ctx_cost_budget,
+            max_ctx_cost=self._ctx_cost_budget if pass_cost is None else pass_cost,
         )
 
         # Use indexed iteration (while + req_it_end) so that MAX_UTIL
@@ -1488,6 +1490,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._kv_cost_offset = kv_cost_offset
         self._ctx_per_chunk_depth_tokens = float(per_chunk_depth_tokens)
         self._ctx_cost_budget: Optional[float] = None
+        self._ctx_cost_dynamic = False
+        self._pass_cost_budget: Optional[float] = None
+        self._dynamic_cost_stats: Counter = Counter()
         self._ctx_cost_hol_floor = 0
         self._started_ctx_reserve_cost = 0.0
         self._cost_chunking_stats: Counter = Counter()
@@ -1510,6 +1515,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_cost_hol_floor = max(self.chunk_unit_size, floor, 1)
         if self._started_ctx_reserve > 0:
             self._started_ctx_reserve_cost = started_share * self._ctx_cost_budget
+        # Dynamic budget (ctx-efficiency 8.2b; default off): the executor sets each pass's budget from every
+        # rank's fill estimate (estimate_pass_ctx_fill / set_pass_cost_budget).
+        self._ctx_cost_dynamic = os.environ.get("TLLM_V2_CTX_COST_DYNAMIC", "0") == "1"
         logger.info(
             f"KVCacheV2Scheduler: equal-cost context chunking ON, "
             f"kv_cost_offset={kv_cost_offset}, kv_depth_threshold={kv_depth_threshold}, "
@@ -1804,6 +1812,93 @@ class KVCacheV2Scheduler(RequestScheduler):
                 + tail
             )
             stats.clear()
+
+    # ---- Dynamic equal-cost budget (TLLM_V2_CTX_COST_DYNAMIC; ctx-efficiency 8.2b) ----
+
+    #: Fill estimate classes exchanged per pass: limited by the cost budget / by max_num_tokens / by the queue.
+    FILL_COST_LIMITED, FILL_TOKEN_LIMITED, FILL_QUEUE_LIMITED = 0, 1, 2
+    #: Cost unit of the exchanged estimate (token*kv); the estimate is an int in these units.
+    FILL_COST_UNIT = 1.0e6
+
+    @property
+    def ctx_cost_dynamic(self) -> bool:
+        """Whether the executor exchanges fill estimates and sets a per-pass budget (default off)."""
+        return self._ctx_cost_dynamic
+
+    def estimate_pass_ctx_fill(self, active_requests: RequestList) -> tuple[int, int]:
+        """This rank's estimate for the coming pass: ``(cost in FILL_COST_UNIT, class)``.
+
+        Walks the rank's context work -- started contexts first (they continue), then first chunks (in the
+        shortest-prefill-first order when that policy is on, else arrival order) -- taking each request's
+        remaining tokens at its depth until max_num_tokens is reached (``FILL_TOKEN_LIMITED``), the static
+        cost budget would be crossed (``FILL_COST_LIMITED``, cost reported as the budget) or the work runs
+        out (``FILL_QUEUE_LIMITED``). An estimate only: holds of the started bound, the page backoff and the
+        interval policy are not modelled, and a first chunk's depth is its reusable-prefix estimate (the
+        memoized probe of ``_uncached_prompt_tokens``).
+        """
+        budget_cost = self._ctx_cost_budget
+        tokens_left = self.max_num_tokens
+        started, fresh = [], []
+        for req in active_requests:
+            if req.state_value != self._context_init_state_value:
+                continue
+            (fresh if req.is_first_context_chunk else started).append(req)
+        if self._shortest_prefill_first is not None:
+            fresh.sort(key=self._uncached_prompt_tokens)
+        elif self._started_bound_uncached:
+            # Without SPF the reusable-prefix probe is memoized in _started_bound_uncached, which only the
+            # started bound prunes: drop the entries of requests no longer waiting so the memo stays bounded.
+            waiting = {req.py_request_id for req in fresh}
+            for request_id in [rid for rid in self._started_bound_uncached if rid not in waiting]:
+                del self._started_bound_uncached[request_id]
+        cost = 0.0
+        for req in started + fresh:
+            if req.is_first_context_chunk:
+                remaining = self._uncached_prompt_tokens(req)
+                depth = max(req.prompt_len - remaining, 0)
+            else:
+                remaining = req.context_remaining_length
+                depth = req.context_current_position
+            take = min(remaining, tokens_left)
+            if take <= 0:
+                continue
+            chunk = self._ctx_chunk_cost(depth, take)
+            if cost + chunk >= budget_cost:
+                return int(budget_cost // self.FILL_COST_UNIT), self.FILL_COST_LIMITED
+            cost += chunk
+            tokens_left -= take
+            if tokens_left <= 0:
+                return int(cost // self.FILL_COST_UNIT), self.FILL_TOKEN_LIMITED
+        return int(cost // self.FILL_COST_UNIT), self.FILL_QUEUE_LIMITED
+
+    def set_pass_cost_budget(self, gathered: list) -> Optional[float]:
+        """Set the coming pass's cost budget from every rank's ``estimate_pass_ctx_fill`` (same list on every rank).
+
+        B* = the largest estimate of a token-limited rank -- the cost the ranks that stop at max_num_tokens reach
+        this step -- when some rank is cost-limited and B* is below the static budget; else the static budget.
+        The head-of-line floor is unchanged (``_cap_chunk_by_cost``). Returns the budget set (None: static).
+        """
+        full = [int(c) for c, cls in gathered if int(cls) == self.FILL_TOKEN_LIMITED and int(c) > 0]
+        capped = any(int(cls) == self.FILL_COST_LIMITED for _, cls in gathered)
+        budget = None
+        if full and capped:
+            bstar = max(full) * self.FILL_COST_UNIT
+            if bstar < self._ctx_cost_budget:
+                budget = bstar
+        self._pass_cost_budget = budget
+        stats = self._dynamic_cost_stats
+        stats["passes"] += 1
+        if budget is not None:
+            stats["engaged"] += 1
+            stats["ratio_milli"] += int(1000 * budget / self._ctx_cost_budget)
+        if stats["passes"] >= self._COST_CHUNKING_LOG_PASSES:
+            engaged = max(1, stats["engaged"])
+            logger.info(
+                f"[V2Scheduler] dynamic equal-cost budget: over {stats['passes']} passes, {stats['engaged']} at a "
+                f"lowered budget, mean {stats['ratio_milli'] / 1000 / engaged:.3f} of the static budget"
+            )
+            stats.clear()
+        return budget
 
     # ---- Prefix-aware skip ----
 
