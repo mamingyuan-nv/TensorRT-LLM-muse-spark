@@ -41,3 +41,4 @@ tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/scheduler.py
 tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/validation.py
 tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/worker.py
 tensorrt_llm/_torch/pyexecutor/py_executor_creator.py
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/config.py
