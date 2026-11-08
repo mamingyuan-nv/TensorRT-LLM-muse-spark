@@ -8,9 +8,10 @@ pass's. Each test below holds the save thread until the page has been overwritte
 checks what the pool got. Where it makes the point, the same scenario runs with copy-on-save off as the control, and
 the pool gets the overwritten bytes there: the hazard is real and the copy is what closes it.
 
-Paths covered on a real KVCacheManagerV2: commit rebase, sliding-window release, eviction of a suspended request
-(`suspend_request`, as scheduler_v2's `_try_preempt_for_pages` does), and a context allocation freed
-(`revert_allocate_context` -> `free_resources`). Ordering: a later stream ordered after the executor's
+Paths covered on a real KVCacheManagerV2: commit rebase, sliding-window release, preemption (scheduler_v2
+`_try_preempt_for_pages` -> `preempt_request`), and a context allocation freed (`revert_allocate_context` ->
+`free_resources`). A suspended request (`_suspend_request`) keeps its pages when no tier is below GPU, which a KV
+connector guarantees, so it hands none over. Ordering: a later stream ordered after the executor's
 (`PyExecutor._kv_connector_wait_for_save`), and the asynchronous loader's stream.
 """
 
@@ -380,7 +381,8 @@ def _real_worker(byte_store, monkeypatch, mgr, on):
 
 def _page_bytes(worker, group, page):
     addresses, sizes = worker._addressing.buffers(group, page)
-    return torch.cat([torch.as_tensor(_DeviceBytes(int(a), int(z)), device="cuda") for a, z in zip(addresses, sizes)]).cpu()
+    parts = [torch.as_tensor(_DeviceBytes(int(a), int(z)), device="cuda") for a, z in zip(addresses, sizes)]
+    return torch.cat(parts).cpu()
 
 
 def _fill(worker, slots, value, stream):
@@ -400,63 +402,105 @@ def _slots(mgr, request):
     }
 
 
+def _try_schedule(mgr, request):
+    """One scheduling pass that may be refused (the pool is full), unlike the asserting helper."""
+    if not mgr.prepare_context(request):
+        return False
+    return mgr.resize_context(request, request.context_remaining_length)
+
+
 def _scenario(path):
-    """(manager, saving request, the step that frees its pages, a prompt for the request that takes them)."""
+    """(manager, saving request, the step that gives up its pages, a request factory)."""
     from test_kv_connector_v2_prefix_real_manager import (
+        VSWA_MAX_SEQ_LEN,
         VSWA_PROMPT_LEN,
+        VSWA_WINDOW,
         FakeConnectorManager,
         make_manager,
-        make_vswa_manager,
         run,
         schedule,
     )
     from test_mooncake_store_rebase import PROMPT_LEN, _request
 
     connector = FakeConnectorManager(num_matched=0)
+    tpb = 32
     if path == "swa":
-        mgr = make_vswa_manager(connector, max_batch_size=16)
-        saver = _request(1, prompt_len=VSWA_PROMPT_LEN)
-    elif path == "suspend":
+        # A small pool, so the window's released pages are handed out rather than the never-used ones.
         mgr = make_manager(
             connector,
-            max_batch_size=16,
-            kv_cache_config=KvCacheConfig(max_tokens=8 * 32, enable_block_reuse=True),
+            max_batch_size=64,
+            max_seq_len=VSWA_MAX_SEQ_LEN,
+            kv_cache_config=KvCacheConfig(
+                max_tokens=12 * tpb, enable_block_reuse=True, max_attention_window=[VSWA_WINDOW, VSWA_MAX_SEQ_LEN]
+            ),
         )
-        saver = _request(1, prompt_len=6 * 32)
+        saver = _request(1, prompt_len=VSWA_PROMPT_LEN)
+    elif path in ("preempt", "suspend"):
+        mgr = make_manager(
+            connector, max_batch_size=64, kv_cache_config=KvCacheConfig(max_tokens=8 * tpb, enable_block_reuse=True)
+        )
+        saver = _request(1, prompt_len=6 * tpb)
     else:
-        mgr = make_manager(connector, max_batch_size=16)
+        mgr = make_manager(connector, max_batch_size=64)
         saver = _request(1, prompt_len=PROMPT_LEN)
-    twin = _request(2, prompt_len=PROMPT_LEN) if path == "rebase" else None
-    if twin is not None:
-        # Same tokens, scheduled first: its commit puts the blocks in the tree, and the saver's commit rebases onto them.
-        twin, saver = saver, twin
+    twin = None
+    if path == "rebase":
+        # Same tokens, scheduled first: its commit puts the blocks in the tree; the saver's commit rebases onto them.
+        twin, saver = saver, _request(2, prompt_len=PROMPT_LEN)
         assert schedule(mgr, twin)
     assert schedule(mgr, saver)
     batch = run(mgr, *([twin] if twin is not None else []), saver)
 
-    def free():
-        if path in ("rebase", "swa", "suspend"):
+    def give_up():
+        if path in ("rebase", "swa", "preempt", "suspend"):
             for request in batch.context_requests:
                 request.move_to_next_context_chunk()
             mgr.update_context_resources(batch)
-        if path == "suspend":
-            # As scheduler_v2's _try_preempt_for_pages does to a started request: its pages may be reclaimed.
-            mgr.suspend_request(saver)
+        if path == "preempt":
+            # scheduler_v2 `_try_preempt_for_pages`; the fake connector has no saves to wait for.
+            connector.request_finished = lambda *_args, **_kwargs: False
+            assert mgr.preempt_request(saver)
+        elif path == "suspend":
+            mgr.suspend_request(saver)  # scheduler_v2 `_suspend_request`
         elif path == "revert":
             mgr.free_resources(saver)  # what revert_allocate_context does when it drops the allocation
 
-    return mgr, saver, free, schedule, run, _request
+    def other(k):
+        small = path in ("swa", "preempt", "suspend")
+        return _request(k, first_token=10_000 * k, prompt_len=tpb if small else 4 * tpb)
+
+    return mgr, saver, give_up, run, other
+
+
+def _take_pages(mgr, worker, saved, stream, run, other):
+    """Requests with other prompts take pages, each writing its own on a later stream, until one is handed a page the
+    saver's pass was saving or the pool refuses; returns the saved pages handed out."""
+    taken = set()
+    for k in range(3, 200):
+        request = other(k)
+        if not _try_schedule(mgr, request):
+            break
+        run(mgr, request)
+        mine = _slots(mgr, request)
+        later = torch.cuda.Stream()
+        later.wait_stream(stream)
+        _fill(worker, mine, 0xEE, later)  # its forward, ordered after the executor's stream
+        later.synchronize()
+        taken |= mine & set(saved)
+        if taken:
+            break
+    return taken
 
 
 @needs_cuda
 @pytest.mark.parametrize("on", [True, False])
-@pytest.mark.parametrize("path", ["rebase", "swa", "suspend", "revert"])
+@pytest.mark.parametrize("path", ["rebase", "swa", "preempt", "revert"])
 def test_real_manager_paths_reuse_a_saved_page_and_the_pool_keeps_the_pass_s_bytes(
     store_config, byte_store, monkeypatch, path, on
 ):
     torch.cuda.init()
     gc.collect()
-    mgr, saver, free, schedule, run, make = _scenario(path)
+    mgr, saver, give_up, run, other = _scenario(path)
     worker = _real_worker(byte_store, monkeypatch, mgr, on)
     try:
         stream = torch.cuda.current_stream()
@@ -471,22 +515,8 @@ def test_real_manager_paths_reuse_a_saved_page_and_the_pool_keeps_the_pass_s_byt
         keys = worker._resolve([transfers])[0]
         gate = _hold(worker, "_put_snapshot" if on else "_put")
         _save_pass(worker, [transfers], stream)
-        free()
-        # Requests with other prompts take pages until one gets a page the saver's pass was saving.
-        taken = set()
-        for k in range(3, 40):
-            other = make(k, first_token=10_000 * k, prompt_len=4 * mgr.tokens_per_block)
-            if not schedule(mgr, other):
-                break
-            run(mgr, other)
-            mine = _slots(mgr, other)
-            later = torch.cuda.Stream()
-            later.wait_stream(stream)
-            _fill(worker, mine, 0xEE, later)  # its forward, ordered after the executor's stream
-            later.synchronize()
-            taken |= mine & set(saved)
-            if taken:
-                break
+        give_up()
+        taken = _take_pages(mgr, worker, saved, stream, run, other)
         assert taken, f"{path}: no other request was given a page the saver was saving"
         gate.set()
         _landed(worker)
@@ -500,6 +530,27 @@ def test_real_manager_paths_reuse_a_saved_page_and_the_pool_keeps_the_pass_s_byt
                 bool((torch.frombuffer(bytearray(byte_store.data[k]), dtype=torch.uint8) == 0xEE).all())
                 for k in reused
             ), f"control ({path}): without the copy the pool is expected to get the new owner's bytes"
+    finally:
+        worker.shutdown()
+        mgr.shutdown()
+        del mgr
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@needs_cuda
+def test_a_suspended_request_keeps_its_pages_when_no_tier_is_below_gpu(store_config, byte_store, monkeypatch):
+    """scheduler_v2 `_suspend_request` (eviction for a generation request) hands no page over in this configuration --
+    a KV connector rules out tiers below GPU -- so it is not one of the paths above; the pool refuses instead."""
+    torch.cuda.init()
+    gc.collect()
+    mgr, saver, give_up, run, other = _scenario("suspend")
+    worker = _real_worker(byte_store, monkeypatch, mgr, True)
+    try:
+        saved = sorted(_slots(mgr, saver))
+        give_up()
+        taken = _take_pages(mgr, worker, saved, torch.cuda.current_stream(), run, other)
+        assert taken == set()
     finally:
         worker.shutdown()
         mgr.shutdown()
