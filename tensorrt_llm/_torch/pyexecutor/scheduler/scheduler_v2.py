@@ -1653,8 +1653,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         chunk -- a one-chunk turn, a multi-chunk start, an aged one, the aged
         start over the bound alike -- is admitted only if the remaining prompt
         of every started context plus its own prompt plus the first chunks
-        already admitted this pass fit in the manager's available tokens less a
-        reserve of one chunk and the attention-DP padding dummy. Started
+        already admitted this pass fit in the GPU pool's free tokens less a
+        reserve of one chunk and the attention-DP padding dummy (see
+        _ctx_free_prompt_tokens: free plus evictable pages, now). Started
         contexts are never held. A request admitted when nothing has started
         and nothing has been admitted this pass is never held (a prompt larger
         than the pool behaves as before). When the oldest aged first chunk does
@@ -1666,6 +1667,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         self._ctx_page_budget_on = False
         self._ctx_page_reserve = 0
+        self._ctx_page_layout: Optional[dict[int, int]] = None
+        self._ctx_page_chunk = int(max_num_tokens or 0)
         self._page_budget_stats: Counter = Counter()
         if os.environ.get("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1") == "0":
             return
@@ -1706,11 +1709,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx_state = self._context_init_state_value
         if not any(r.state_value == ctx_state and r.is_first_context_chunk for r in ctx_candidates):
             return None, True
-        try:
-            available = int(
-                self.kv_cache_manager.get_num_available_tokens(token_num_upper_bound=1 << 40)
-            )
-        except (TypeError, ValueError, AttributeError):
+        available = self._ctx_free_prompt_tokens()
+        if available is None:
             return None, True
         connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
         has_pending_load = getattr(connector, "has_pending_load", None) if connector is not None else None
@@ -1730,6 +1730,61 @@ class KVCacheV2Scheduler(RequestScheduler):
         stats["passes"] += 1
         stats["min_left"] = min(stats.get("min_left", 1 << 62), available - self._ctx_page_reserve - committed)
         return available - self._ctx_page_reserve - committed, started == 0
+
+    def _ctx_free_prompt_tokens(self) -> Optional[int]:
+        """Prompt tokens the GPU pool can take now: its free plus evictable pages, in tokens.
+
+        Read from the pool groups that hold prompt-length KV: attention life
+        cycles whose window is longer than one chunk (``max_num_tokens``), so
+        their pages grow with the prompt. A page of such a group holds
+        ``tokens_per_block`` tokens of one life cycle, so a group shared by n
+        life cycles takes n pages per block of prompt (any shorter-window life
+        cycle in the same group is counted as if it grew too, which can only
+        hold more). A group of only short-window or recurrent life cycles needs
+        about two chunks of pages per request at most and is left to the
+        reserve. ``get_num_available_tokens`` is not used: it clamps to the
+        pool's total capacity, not to what is free. None (the budget
+        disengages, logged once) when no group holds prompt-length KV.
+        """
+        layout = self._ctx_page_layout
+        if layout is None:
+            layout = self._ctx_page_layout = self._read_ctx_page_layout()
+        if not layout:
+            return None
+        return self._free_tokens_of(layout)
+
+    def _free_tokens_of(self, layout: dict[int, int]) -> int:
+        kv = self.kv_cache_manager
+        stats = kv._get_storage_statistics(self._ctx_gpu_level)
+        tokens_per_block = int(kv.tokens_per_block)
+        return min(int(stats[pg].available) // n * tokens_per_block for pg, n in layout.items())
+
+    def _read_ctx_page_layout(self) -> dict[int, int]:
+        """{GPU pool group holding prompt-length KV: life cycles sharing it}; empty disengages the budget."""
+        from ..kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+
+        self._ctx_gpu_level = GPU_LEVEL
+        kv = self.kv_cache_manager
+        chunk = self._ctx_page_chunk
+        sharing: Counter = Counter()
+        prompt_length_groups = set()
+        for pool_group, window, kind in kv._stats_life_cycle_metadata().values():
+            sharing[pool_group] += 1
+            if kind == "attention" and (window is None or int(window) > chunk):
+                prompt_length_groups.add(pool_group)
+        layout = {pg: sharing[pg] for pg in sorted(prompt_length_groups)}
+        if layout:
+            logger.info(
+                "KVCacheV2Scheduler page-budgeted context admission: budget from GPU pool groups "
+                f"{{group: life cycles}} {layout} (all groups {dict(sorted(sharing.items()))}), "
+                f"tokens_per_block {int(kv.tokens_per_block)}, free now {self._free_tokens_of(layout)} tokens"
+            )
+        else:
+            logger.warning(
+                "KVCacheV2Scheduler page-budgeted context admission: off, no GPU pool group holds "
+                f"prompt-length KV (groups {dict(sorted(sharing.items()))})"
+            )
+        return layout
 
     def _record_ctx_page_budget(self) -> None:
         stats = self._page_budget_stats
