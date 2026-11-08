@@ -534,6 +534,38 @@ def _pool_aware_routing() -> bool:
     return os.environ.get("TRTLLM_ADP_ROUTER_POOL_AWARE", "0") == "1"
 
 
+def _lookup_cache_on() -> bool:
+    return os.environ.get("TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE", "0") == "1"
+
+
+def _request_shim(request_id, tokens, cache_salt, lora_task_id):
+    return SimpleNamespace(
+        request_id=request_id,
+        py_request_id=request_id,
+        cache_salt=cache_salt,
+        lora_task_id=lora_task_id,
+        multimodal_hashes=None,
+        multimodal_positions=None,
+        multimodal_lengths=None,
+        get_tokens=lambda _beam=0: tokens,
+    )
+
+
+def _pool_lookup_detail(connector, request_id, input_tokens, cache_salt, lora_task_id, n_windows):
+    """(stored prefix end in tokens, each window group's first stored block or -1) for routing + cache seeding."""
+    none = (0, (-1,) * n_windows)
+    detail = getattr(connector, "pool_lookup_detail", None)
+    if detail is None or len(input_tokens) < 2:
+        return none
+    try:
+        end, present = detail(_request_shim(request_id, list(input_tokens), cache_salt, lora_task_id), 0)
+        present = tuple(present)
+        return (int(end), present) if len(present) == n_windows else none
+    except Exception as exc:  # noqa: BLE001 - routing must never fail on a probe
+        logger.warning(f"[adp_router] pool lookup failed, treating as no match: {exc}")
+        return none
+
+
 def _pool_match_length(connector, request_id, input_tokens, cache_salt, lora_task_id) -> int:
     """Prompt tokens a shared-pool connector could serve for a new request, from its start.
 
@@ -668,11 +700,18 @@ class KVCacheAwareADPRouter(ADPRouter):
         # shared in the same allgather, as a third field.
         pool_aware = _pool_aware_routing() and getattr(
             self.kv_cache_manager, "kv_connector_manager", None) is not None
-        width = 3 if pool_aware else 2
+        # s8mcp P1 (TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE=1, same on every rank): the probing rank also shares each window
+        # group's first stored block, and every rank seeds its connector's lookup cache with the result, so the owner
+        # rank's admission estimate and reservation do not ask the master again.
+        connector = self.kv_cache_manager.kv_connector_manager if pool_aware else None
+        seed_lookups = pool_aware and _lookup_cache_on()
+        wins = tuple(connector.pool_window_groups()) if seed_lookups else ()
+        width = 2 + (1 if pool_aware else 0) + len(wins)
+        scopes: Dict[int, tuple] = {}
         for index, req_item in enumerate(new_requests):
             req = req_item.request
             if req is None:
-                local_matches.extend([req_item.id, 0] + ([0] if pool_aware else []))
+                local_matches.extend([req_item.id, 0] + ([0] * (width - 2)))
                 continue
             input_tokens = getattr(req, "input_token_ids", None) or []
             probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else []
@@ -687,13 +726,18 @@ class KVCacheAwareADPRouter(ADPRouter):
                 cache_salt=cache_salt,
             )
             local_matches.extend([req_item.id, match_len])
+            scopes[index] = (cache_salt, lora_task_id)
             if pool_aware:
-                pool_len = 0
+                pool_len, present = 0, (-1,) * len(wins)
                 if index % self.dist.tp_size == self.dist.tp_rank:
-                    pool_len = _pool_match_length(
-                        self.kv_cache_manager.kv_connector_manager, req_item.id, input_tokens,
-                        cache_salt, lora_task_id)
+                    if seed_lookups:
+                        pool_len, present = _pool_lookup_detail(
+                            connector, req_item.id, input_tokens, cache_salt, lora_task_id, len(wins))
+                    else:
+                        pool_len = _pool_match_length(
+                            connector, req_item.id, input_tokens, cache_salt, lora_task_id)
                 local_matches.append(pool_len)
+                local_matches.extend(present)
 
         all_data = self.dist.tp_allgather(local_matches)
 
@@ -702,6 +746,12 @@ class KVCacheAwareADPRouter(ADPRouter):
             for rank_data in all_data:
                 for i in range(0, len(rank_data), width):
                     pool[rank_data[i]] = max(pool.get(rank_data[i], 0), rank_data[i + 2])
+        if seed_lookups:
+            for index, req_item in enumerate(new_requests):
+                row = all_data[index % self.dist.tp_size][index * width:(index + 1) * width]
+                if index in scopes and row and row[0] == req_item.id:
+                    connector.seed_pool_lookup(
+                        _request_shim(req_item.id, [], *scopes[index]), row[2], tuple(row[3:]))
         self._all_ranks_prefix_matches = []
         for rank_data in all_data:
             matches: Dict[int, int] = {}

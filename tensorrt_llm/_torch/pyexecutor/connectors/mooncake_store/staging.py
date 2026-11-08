@@ -29,6 +29,8 @@ Copies go through `cudaMemcpyAsync` rather than the batched Triton kernel in
 memory and the copy engines move that over the host link by DMA.
 """
 
+import os
+import threading
 from typing import List, Optional, Sequence, Tuple
 
 import torch
@@ -70,6 +72,93 @@ def _memcpy_async(dst: int, src: int, size: int, kind, stream: int) -> None:
         "happens when a thread issues the copy without inheriting the rank's "
         "device, since torch's current device is thread-local."
     )
+
+
+#: Set to 1 to issue a staging batch's copies as ONE cudaMemcpyBatchAsync call (every region of every page of the
+#: batch) instead of one Python-level cudaMemcpyAsync per region (s8mcp P3; DEP_MOONCAKE_DESIGN 11.5). Same bytes, same
+#: stream ordering (source access order = stream); removes the per-region Python loop, and with it most of the GIL time
+#: the loader and save threads take from the executor thread. If the API is missing or refuses a call, the batch falls
+#: back to the per-region path (logged once) and later batches do too. A batch on the legacy default stream (handle 0
+#: or 1), which the batched API does not accept, takes the per-region path on its own. Default off.
+BATCHED_COPIES_ENV = "TRTLLM_MOONCAKE_STORE_BATCHED_COPIES"
+
+#: Copies issued through each path since start (tests and the stats line read this).
+BATCH_COPY_STATS = {"batched_calls": 0, "batched_copies": 0, "fallback_batches": 0, "default_stream_batches": 0}
+_BATCH_LOCK = threading.Lock()
+_BATCH_DISABLED: List[str] = []
+
+
+def _batched_copies_enabled() -> bool:
+    return os.environ.get(BATCHED_COPIES_ENV, "0") == "1" and not _BATCH_DISABLED
+
+
+def _memcpy_batch(dsts: Sequence[int], srcs: Sequence[int], sizes: Sequence[int], stream: int) -> bool:
+    """All copies of a staging batch in one cudaMemcpyBatchAsync call, ordered on `stream`.
+
+    Returns False (nothing issued) when the batched API is unavailable or refuses the call; the caller then issues the
+    per-region copies. A refusal disables the batched path for the rest of the process, logged once.
+    """
+    if not sizes:
+        return True
+    if int(stream) in (0, 1):
+        with _BATCH_LOCK:
+            BATCH_COPY_STATS["default_stream_batches"] += 1
+        return False
+    fn = getattr(cudart, "cudaMemcpyBatchAsync", None)
+    if fn is None:
+        _disable_batched("cuda.bindings has no cudaMemcpyBatchAsync")
+        return False
+    try:
+        attrs = cudart.cudaMemcpyAttributes()
+        attrs.srcAccessOrder = cudart.cudaMemcpySrcAccessOrder.cudaMemcpySrcAccessOrderStream
+        result = fn(
+            [int(d) for d in dsts], [int(x) for x in srcs], [int(n) for n in sizes], len(sizes), [attrs], [0], 1,
+            int(stream),
+        )
+    except Exception as exc:  # noqa: BLE001 - an API mismatch must degrade to the proven path, not fail a transfer
+        _disable_batched(f"cudaMemcpyBatchAsync raised {type(exc).__name__}: {exc}")
+        return False
+    status = result[0] if isinstance(result, tuple) else result
+    if status != cudart.cudaError_t.cudaSuccess:
+        _disable_batched(f"cudaMemcpyBatchAsync returned {status}")
+        return False
+    with _BATCH_LOCK:
+        BATCH_COPY_STATS["batched_calls"] += 1
+        BATCH_COPY_STATS["batched_copies"] += len(sizes)
+    return True
+
+
+def _disable_batched(reason: str) -> None:
+    with _BATCH_LOCK:
+        if not _BATCH_DISABLED:
+            _BATCH_DISABLED.append(reason)
+            logger.warning(
+                f"mooncake-store staging: batched copies off for the rest of this process ({reason}); "
+                "per-region cudaMemcpyAsync is used instead"
+            )
+        BATCH_COPY_STATS["fallback_batches"] += 1
+
+
+def _batch_regions(pool, indices, addresses, sizes, to_host: bool):
+    """Flat (dst, src, size) lists over every region of the given pages, in the per-region path's order."""
+    dsts: List[int] = []
+    srcs: List[int] = []
+    lens: List[int] = []
+    for index in indices:
+        page_addresses, page_sizes = addresses[index], sizes[index]
+        pool._check_fits(sum(page_sizes))
+        slot = pool.slot_address(index)
+        offset = 0
+        for address, size in zip(page_addresses, page_sizes, strict=True):
+            if to_host:
+                dsts.append(slot + offset)
+                srcs.append(address)
+            else:
+                dsts.append(address)
+                srcs.append(slot + offset)
+            lens.append(size)
+            offset += size
+    return dsts, srcs, lens
 
 
 def sync_stream(stream: int) -> None:
@@ -266,6 +355,13 @@ def stage_batch_for_put(
     """
     if len(addresses) > pool.num_slots:
         raise ValueError(f"batch of {len(addresses)} pages exceeds {pool.num_slots} staging slots")
+    if _batched_copies_enabled():
+        dsts, srcs, lens = _batch_regions(pool, range(len(addresses)), addresses, sizes, to_host=True)
+        if _memcpy_batch(dsts, srcs, lens, stream):
+            return (
+                [[pool.slot_address(index)] for index in range(len(addresses))],
+                [[sum(page_sizes)] for page_sizes in sizes],
+            )
     staged_addresses: List[List[int]] = []
     staged_sizes: List[List[int]] = []
     for index, (page_addresses, page_sizes) in enumerate(zip(addresses, sizes, strict=True)):
@@ -317,5 +413,9 @@ def unstage_batch_after_get(
             overwritten with whatever a failed slot held.
     """
     indices = range(len(addresses)) if only is None else only
+    if _batched_copies_enabled():
+        dsts, srcs, lens = _batch_regions(pool, list(indices), addresses, sizes, to_host=False)
+        if _memcpy_batch(dsts, srcs, lens, stream):
+            return
     for index in indices:
         pool.scatter(index, addresses[index], sizes[index], stream)
