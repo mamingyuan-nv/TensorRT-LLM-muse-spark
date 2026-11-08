@@ -82,6 +82,37 @@ Headline arms from 2026-11-07 17:10 on run every lossy feature OFF (`MUSESPARK_O
 roles, no NVFP4 cold-page codec), with the same gen levers as above. The lossy levers stay in the code, default off,
 for diagnostics.
 
+## The v2s8main-full append (2026-11-08, fast-forward)
+
+Dev-tree `s8main` tag `v2s8main-full` (`0f62b29`) is replayed by the same rule. The replayed commit carries the tag
+`v2tree-v2s8main-full` (31 new replayed commits). `v2s8main-full` = `v2s8main-a`
++ Mooncake store under attention DP with opt-in pool-aware ADP routing (`v2s8mc-a`), plus the connector-save crash guard (`v2s8mc-b`, on by default, connector save path only)
++ async onboard for context admission (`v2s8ceo-a`, `MUSESPARK_OPEN_DEP8_CTX_ASYNC_ONBOARD`)
++ the dynamic equal-cost budget (`TLLM_V2_CTX_COST_DYNAMIC`) and its hook fix `cff496f`
++ light ADP broadcast `TLLM_ADP_LIGHT_BROADCAST`, the ADP error-vote int64 gate `TLLM_ADP_ERROR_VOTE_GATE`, compute-stream
+  priority `TLLM_COMPUTE_STREAM_PRIORITY`, and the gen levers `router_pool_overlap_512` / `expert_tactic_rows`
++ refusal backoff `MUSESPARK_OPEN_DEP8_CTX_REFUSAL_BACKOFF`
++ ADP router per-round caps and remaining-work routing (`TLLM_ADP_NEW_REQ_CAP_PER_RANK`, `TLLM_ADP_NEW_CLAIM_CAP_PER_RANK`,
+  `TLLM_ADP_ROUTE_BY_REMAINING`, `TLLM_ADP_ROUTE_COST_K`)
++ Mooncake store one lookup per request and batched staging copies (`TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE`, `..._BATCHED_COPIES`)
++ the Python half of engine edit E4, the int32 request build (`TLLM_INT32_REQUEST_BUILD`). It needs the E4 bindings and keeps the list build unless every rank passes a startup probe.
+
+Every lever is default off in code. The served candidate turns a subset on through an env profile kept outside this
+repository. The C++ halves of E4 (nanobind request build) and E5 (KVCM v2 `mergeEvents` skips completed events,
+`TLLM_KVCM2_MERGE_SKIP_COMPLETED`) are library builds outside this branch.
+
+Its gate (pre-registered, one combined lab gate on the tip) covered:
+- code-object provenance of every merge;
+- tree_check;
+- the full lab suite, with 0 new failures against the image baseline;
+- the focused lever suites, with every new test file run and none skipped;
+- knob-on lanes;
+- real-MPI op checks;
+- lanes with the E4+E5 libraries mounted;
+- dynamic identity against `v2s8main-a` with knobs unset (lever entry points, V2 scheduler decisions, ADP router against the image's router, served ops).
+
+Verification of the append: all 770 files of dev-tree `v2s8main-full` are present in `v2tree-v2s8main-full` with the same blob id and mode.
+
 ## E1/E2 (C++ engine edit)
 
 The commit "engine E1/E2" applies `devtree/engine/cpp_e1e2/PATCH.diff` (sha256 `3f9711a7...1c84`) to fc6d's
@@ -121,4 +152,5 @@ not public as of 2026-11-07):
 | OURS | the DEP8 target (`.../muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/`: shell, dispatch, the fast paths, the gen / memory levers, the ops and kernels not listed below), the engine hooks (`RuntimeHooks.context_admission`, `kv_cache_manager_class`), E1/E2, the DFlash disagg drafter state (Option A), the KV digest hook (both digests), the started-context scheduler bound and share, the F1 depth gate, the kfix of the copied GQA decode kernel, the KV bounce JIT head-split fan-in, the prefix trace | this branch |
 | PUBLIC | upstream dc753d7a64 (#20934); the cold-page part of b5ca9730 (#21377); the sm_107 TEP levers context_fp8_dense / decode_qkv_mxfp8 / L061 experts NVFP4 and `multi_request_split_kv` (#21754); the sm_103 TEP `dflash2_block_conv` and `preattn_prep` (in fc6d); equal-cost context chunking (5d9936ec3c / 27e91796bf / 60ce1133c1, PR #18528); flashinfer's CuTe-DSL `gqa_decode_paged` (copied with two changes); vendored TensorRT-LLM headers (fc6d) and CUTLASS headers (BSD-3-Clause) under `ops/moe/_prerouted/include` | this branch |
 | UNPUBLISHED | the KV bounce levers `TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING`, `TRTLLM_KV_BOUNCE_DIRECTION` and `TRTLLM_KV_BOUNCE_JIT` (commit messages name the sources) | this branch (unchanged by the s8main append, which adds only OURS code on top of them) |
+| UNPUBLISHED | ports from a colleague's GLM-5.3 development branches, each default off: light ADP broadcast, the ADP error-vote int64 gate (62ed6c5faf), compute-stream priority (c0d9acac18), the int32 request build (845537877a), the per-rank new-request cap (54a2fa00c2) and remaining-work routing (2aa147c7aa); commit messages name the sources | this branch (the v2s8main-full append) |
 | UNPUBLISHED | a vendored TEP target | branches `-tree/s8tep*` only (never merged into s8main) |
