@@ -54,6 +54,37 @@ if TYPE_CHECKING:
 
 HeapVal = namedtuple("HeapVal", ["num_tokens", "num_requests", "rank", "request_list"])
 
+# Step-cost placement for DefaultADPRouter (engine edit for the modeling_v2 Muse Spark Open dep8 gen lever
+# ``kv_balanced_adp``; default off). When set, a rank's load is the KV it holds (prompt + generated tokens of its
+# active requests) plus ``request_tokens`` per request: the served DFlash verify step costs ``b`` per request and ``c``
+# per KV token on the busiest rank (``request_tokens`` = b / c), and the attention-DP lockstep makes every rank wait
+# for the costliest. Each new request goes, longest first, to the rank whose load is smallest (fewer requests, then the
+# lower rank, on ties), below ``max_num_active_requests``. Placement only: the requests themselves are not touched.
+# ``None`` (the default, and every process that does not name the lever): the count-balanced placement unchanged.
+_STEP_COST_REQUEST_TOKENS: Optional[int] = None
+
+
+def set_step_cost_placement(request_tokens: Optional[int]) -> None:
+    """Turn DefaultADPRouter's step-cost placement on (``request_tokens`` >= 0) or off (``None``). Set it identically
+    on every rank of a server: every rank computes the same placement from the gathered rank states."""
+    global _STEP_COST_REQUEST_TOKENS
+    if request_tokens is not None and (not isinstance(request_tokens, int) or request_tokens < 0):
+        raise ValueError(f"step-cost placement: request_tokens must be a non-negative int or None, got {request_tokens!r}")
+    _STEP_COST_REQUEST_TOKENS = request_tokens
+
+
+def step_cost_placement() -> Optional[int]:
+    """The step-cost placement's tokens per request, or None (count-balanced placement)."""
+    return _STEP_COST_REQUEST_TOKENS
+
+
+def _held_kv_tokens(request) -> int:
+    """KV tokens a request holds: prompt + generated (``max_beam_num_tokens``); its prompt if that is unknown."""
+    num_tokens = getattr(request, "max_beam_num_tokens", None)
+    if isinstance(num_tokens, int):
+        return num_tokens
+    return int(request.py_orig_prompt_len)
+
 
 def _num_input_tokens(request) -> int:
     """Token count via the cheap num_input_tokens accessor (avoids materializing
@@ -400,7 +431,20 @@ class DefaultADPRouter(ADPRouter):
            keyed on (num_active_tokens, num_active_requests), so ranks with
            fewer tokens get more requests. Requests are sorted by token count
            (descending) for better load balancing.
+
+    With step-cost placement on (``set_step_cost_placement``; the dep8 gen lever
+    ``kv_balanced_adp``), step 3 is ``_place_by_step_cost`` and a rank's tokens
+    are the KV its active requests hold (prompt + generated).
     """
+
+    def __init__(self, dist: Distributed, has_seq_slot_headroom: bool = False):
+        super().__init__(dist, has_seq_slot_headroom)
+        if _STEP_COST_REQUEST_TOKENS is not None and getattr(dist, "rank", 0) == 0:
+            logger.info(
+                "DefaultADPRouter: step-cost placement on (load = held KV tokens + "
+                f"{_STEP_COST_REQUEST_TOKENS} tokens per request; longest new request first to the least-loaded rank "
+                "below max_num_active_requests)"
+            )
 
     def create_rank_state(
         self,
@@ -409,6 +453,8 @@ class DefaultADPRouter(ADPRouter):
     ) -> RankState:
         if self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
+        elif _STEP_COST_REQUEST_TOKENS is not None:
+            num_active_tokens = sum(_held_kv_tokens(req) for req in active_requests)
         else:
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
         return RankState(
@@ -456,6 +502,17 @@ class DefaultADPRouter(ADPRouter):
             hard_cap=max_num_active_requests,
         )
 
+        if _STEP_COST_REQUEST_TOKENS is not None and not self.dist.has_cp_helix:
+            return self._place_by_step_cost(
+                remaining_unscheduled,
+                all_ranks_new_requests,
+                all_ranks_num_active_requests,
+                all_ranks_num_active_tokens,
+                max_num_active_requests,
+                expected_num_active_requests,
+                _STEP_COST_REQUEST_TOKENS,
+            )
+
         all_ranks_new_requests = self._balance_requests_across_ranks(
             remaining_unscheduled,
             all_ranks_new_requests,
@@ -465,6 +522,50 @@ class DefaultADPRouter(ADPRouter):
         )
 
         return all_ranks_new_requests, expected_num_active_requests
+
+    @staticmethod
+    def _place_by_step_cost(
+        new_requests: List,
+        all_ranks_new_requests: Dict[int, List],
+        all_ranks_num_active_requests: List[int],
+        all_ranks_num_active_tokens: List[int],
+        max_num_active_requests: int,
+        expected_num_active_requests: int,
+        request_tokens: int,
+    ) -> Tuple[Dict[int, List], int]:
+        """Step-cost placement of the requests without an explicit rank.
+
+        Load of rank r = tokens[r] + request_tokens * count[r]; ``all_ranks_num_active_requests`` already holds this
+        round's explicit placements, whose tokens are added here. Requests go longest first (stable on ties) to the
+        rank of smallest (load, count, rank) whose count is below ``max_num_active_requests``. Returns the placement
+        and the expected per-rank count: at least every rank's count after it (the padding invariant).
+        """
+        counts = list(all_ranks_num_active_requests)
+        tokens = list(all_ranks_num_active_tokens)
+        for rank, placed in all_ranks_new_requests.items():
+            tokens[rank] += sum(_num_input_tokens(item.request) for item in placed)
+        ordered = sorted(
+            ((_num_input_tokens(item.request), position, item) for position, item in enumerate(new_requests)),
+            key=lambda entry: (-entry[0], entry[1]),
+        )
+        for num_tokens, _, req_item in ordered:
+            best = None
+            for rank, count in enumerate(counts):
+                if count >= max_num_active_requests:
+                    continue
+                key = (tokens[rank] + request_tokens * count, count, rank)
+                if best is None or key < best:
+                    best = key
+            if best is None:
+                raise RuntimeError(
+                    f"step-cost placement: no rank below max_num_active_requests ({max_num_active_requests}) for "
+                    f"{len(new_requests)} new requests (counts {counts})"
+                )
+            rank = best[2]
+            all_ranks_new_requests[rank].append(req_item)
+            counts[rank] += 1
+            tokens[rank] += num_tokens
+        return all_ranks_new_requests, max(expected_num_active_requests, max(counts))
 
     def _balance_requests_across_ranks(
         self,
