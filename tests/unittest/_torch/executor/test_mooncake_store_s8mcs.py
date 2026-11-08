@@ -288,3 +288,117 @@ def test_wait_for_save_hands_removals_to_the_save_thread_when_lease_aware(store_
         release.set()
         assert _wait(lambda: old in byte_store.removed)
         assert worker._namespaces[1].key(hashes[2]) in byte_store.data  # the new window landed first
+
+
+# ---- vectorized staging layout (_batch_regions) ----
+
+
+def _reference_batch_regions(pool, indices, addresses, sizes, to_host):
+    """The per-region loop `_batch_regions` was before s8mcs (v2s8main-full staging.py), verbatim."""
+    dsts, srcs, lens = [], [], []
+    for index in indices:
+        page_addresses, page_sizes = addresses[index], sizes[index]
+        pool._check_fits(sum(page_sizes))
+        slot = pool.slot_address(index)
+        offset = 0
+        for address, size in zip(page_addresses, page_sizes, strict=True):
+            if to_host:
+                dsts.append(slot + offset)
+                srcs.append(address)
+            else:
+                dsts.append(address)
+                srcs.append(slot + offset)
+            lens.append(size)
+            offset += size
+    return dsts, srcs, lens
+
+
+def _production_layout():
+    """The smoke's registered layout (996879): lg0 46 SWA layers 3,014,656 B/page, lg1 16 layers 1 MiB/page, 1 region."""
+    from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
+        KvCacheBufferRef,
+        KvCacheLayerGroupLayout,
+        KvCacheLayout,
+        KvCacheRegion,
+    )
+
+    def group(gid, layers, page, slots, base, window):
+        return KvCacheLayerGroupLayout(
+            layer_group_id=gid,
+            layer_ids=tuple(range(layers)),
+            window_size=window,
+            regions=(
+                KvCacheRegion(
+                    base=base, size=page, stride=page, num_slots=slots,
+                    buffers=tuple(KvCacheBufferRef(layer_id=layer, role="key") for layer in range(layers)),
+                ),
+            ),
+        )
+
+    return KvCacheLayout(
+        tokens_per_block=TOKENS_PER_BLOCK,
+        groups=(
+            group(0, 46, 3014656, 8125, 0x7F3A_0000_0000, 2048),
+            group(1, 16, 1048576, 93440, 0x7F52_0000_0000, None),
+        ),
+    )
+
+
+def test_batch_regions_numpy_matches_the_loop_on_real_layouts(byte_store):
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.addressing import PageAddressing
+
+    layouts = [_production_layout()]
+    if torch.cuda.is_available():
+        page, slots = 4096, 48
+        pools = _device_pools(61, page, slots)
+        layouts.append(device_layout(pools, page_bytes=page, num_slots=slots, window=WINDOW))  # 2 regions/page
+    for layout in layouts:
+        addressing = PageAddressing(layout)
+        widest = max(addressing.bytes_per_page(g) for g in addressing.layer_group_ids)
+        # A real pool (pinned when CUDA is up); the fake store only records the registration.
+        pool = staging_module.HostStagingPool(slot_bytes=widest, num_slots=40, store=byte_store, label="t")
+        groups = list(addressing.layer_group_ids)
+        batches = [
+            [(groups[0], (7 * i + 3) % 48) for i in range(40)],  # one group, full batch
+            [(groups[-1], 40 - i) for i in range(40)],
+            [(groups[i % len(groups)], (11 * i) % 48) for i in range(40)],  # groups mixed, equal region counts
+        ]
+        for batch in batches:
+            buffers = [addressing.buffers(g, slot) for g, slot in batch]
+            addresses = [a for a, _ in buffers]
+            sizes = [z for _, z in buffers]
+            for indices in (range(len(batch)), [5, 0, 39, 17, 2], [12]):
+                for to_host in (True, False):
+                    new = staging_module._batch_regions(pool, indices, addresses, sizes, to_host=to_host)
+                    old = _reference_batch_regions(pool, indices, addresses, sizes, to_host)
+                    assert new == old
+                    assert all(type(x) is int for column in new for x in column)
+
+
+def test_batch_regions_numpy_keeps_the_loop_checks():
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
+
+    class Pool:
+        slot_bytes, num_slots = 100, 4
+
+        def slot_address(self, index):
+            if not 0 <= index < self.num_slots:
+                raise IndexError(index)
+            return 1_000 + index * self.slot_bytes
+
+        def _check_fits(self, total):
+            if total > self.slot_bytes:
+                raise ValueError(total)
+
+    pool = Pool()
+    with pytest.raises(ValueError):
+        staging_module._batch_regions(pool, [0, 1], [[1], [2]], [[50], [101]], to_host=True)
+    with pytest.raises(IndexError):
+        staging_module._batch_regions(pool, [0, 4], [[1]] * 5, [[10]] * 5, to_host=True)
+    # mixed region counts take the loop, same result as before
+    addresses, sizes = [[10, 20, 30], [40, 50]], [[5, 6, 7], [8, 9]]
+    assert staging_module._batch_regions(pool, [0, 1], addresses, sizes, True) == _reference_batch_regions(
+        pool, [0, 1], addresses, sizes, True
+    )
+    assert staging_module._batch_regions(pool, [], [], [], True) == ([], [], [])
