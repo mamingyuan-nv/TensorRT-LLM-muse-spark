@@ -77,6 +77,21 @@ def test_construct_levers():
         levers.construct_levers(_model_config(QuantConfig(quant_algo=QuantAlgo.NVFP4)), ON)
 
 
+def test_a_lever_knob_without_its_lever_raises():
+    """Nothing is silently ignored: a knob of a lever that is not named refuses at construction and at load."""
+    qc = _quant_config()
+    for knob, value in ((levers.L061_FC2_AMAX_ENV, "0=1,61=2"), (levers.CONTEXT_MXFP8_MIN_ROWS_ENV, "2048"),
+                        (levers.CONTEXT_MXFP8_SITES_ENV, "qkv")):
+        for env in ({knob: value}, {levers.ENV: "decode_qkv_mxfp8", knob: value}):
+            with pytest.raises(ValueError, match="without their lever"):
+                levers.construct_levers(_model_config(qc), env)
+            with pytest.raises(ValueError, match="without their lever"):
+                levers.install_loaded_levers(None, None, env)
+        levers.check_knobs((levers.KNOB_LEVER[knob],), {knob: value})  # with its lever: accepted
+        assert levers.construct_levers(_model_config(qc), {knob: " "}) == {}  # blank = unset
+    assert qc.exclude_modules == CHECKPOINT_EXCLUDES
+
+
 def test_the_fc2_amax_knob_and_the_fc1_bound():
     assert levers.l061_fc2_amax({}) == {0: 2345.0, 61: 279.0}
     assert levers.l061_fc2_amax({levers.L061_FC2_AMAX_ENV: "0=1.5, 61=2"}) == {0: 1.5, 61: 2.0}

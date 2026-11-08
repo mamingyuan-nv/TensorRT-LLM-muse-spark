@@ -42,7 +42,8 @@ Every lever here is one the sm107 TEP target of this model engages in its AgentX
   there -- not an accuracy limit (V/e2e_agentx/GEN_VERIFY_B.md 4b). A BF16 call of a released
   projection raises (it never runs on zero weights).
 
-An unknown lever, role, site or a malformed number raises; nothing is silently ignored. The
+An unknown lever, role, site or a malformed number raises, and so does a lever's knob set while its lever
+is not named (``check_knobs``); nothing is silently ignored. The
 load-time installs run from ``weights.install_loaded_features`` after the plan's load-hook fast
 paths, collectively and idempotently like them; the construct-time one from the shell's
 constructor. A process with no lever named runs no lever code and no collective here.
@@ -183,6 +184,26 @@ def l061_fc2_amax(environ: Mapping[str, str] = os.environ) -> Dict[int, float]:
     return table
 
 
+#: Each lever knob and the lever it belongs to (``check_knobs``).
+KNOB_LEVER: Dict[str, str] = {
+    CONTEXT_MXFP8_MIN_ROWS_ENV: "context_mxfp8_dense",
+    CONTEXT_MXFP8_SITES_ENV: "context_mxfp8_dense",
+    L061_FC2_AMAX_ENV: "l061_experts_nvfp4",
+}
+
+
+def check_knobs(names: Tuple[str, ...], environ: Mapping[str, str] = os.environ) -> None:
+    """Refuse a lever's knob set (non-empty) while its lever is not in ``names``.
+
+    Raises:
+        ValueError: naming each such knob and its lever.
+    """
+    stray = [f"{knob} (lever {lever})" for knob, lever in KNOB_LEVER.items()
+             if (environ.get(knob) or "").strip() and lever not in names]
+    if stray:
+        raise ValueError(f"{_dispatch.TAG} dep8 lossy lever knobs set without their lever in {ENV}: {stray}")
+
+
 def unexclude_layer_experts(quant_config: Any, num_layers: int) -> List[int]:
     """Drop the ``exclude_modules`` entries that keep whole layers' experts out of quantization.
 
@@ -221,10 +242,11 @@ def construct_levers(model_config: Any, environ: Mapping[str, str] = os.environ)
     constructor runs; returns what each did. Idempotent (the quant config records it).
 
     Raises:
-        ValueError: for a malformed knob; ``l061_experts_nvfp4`` without an NVFP4 checkpoint that
-            keeps whole layers' experts in BF16, or without an FC2 amax for one of them.
+        ValueError: for a malformed knob or a knob without its lever; ``l061_experts_nvfp4`` without an
+            NVFP4 checkpoint that keeps whole layers' experts in BF16, or without an FC2 amax for one of them.
     """
     names = requested(environ)
+    check_knobs(names, environ)
     if "l061_experts_nvfp4" not in names:
         return {}
     from tensorrt_llm.logger import logger
@@ -341,9 +363,10 @@ def install_loaded_levers(shell: Any, plan: "_dispatch.Plan", environ: Mapping[s
     Collective (agreed over the TP group) only when a lever is named. Idempotent.
 
     Raises:
-        ValueError: for a malformed knob, or a lever this deployment refuses (agreed).
+        ValueError: for a malformed knob or a knob without its lever, or a lever this deployment refuses (agreed).
     """
     names = requested(environ)
+    check_knobs(names, environ)
     if not names:
         return {}
     done: Dict[str, Any] = {}
