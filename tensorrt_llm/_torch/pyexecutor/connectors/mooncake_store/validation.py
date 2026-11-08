@@ -127,6 +127,7 @@ def validate_node_budget(
     ranks_on_node: Optional[int] = None,
     available_bytes: Optional[int] = None,
     load_threads: int = 1,
+    save_threads: int = 1,
 ) -> None:
     """Reject a segment size this node cannot afford once every rank asks.
 
@@ -144,6 +145,8 @@ def validate_node_budget(
             kernel's own figure.
         load_threads: Asynchronous loader threads per loading rank, each
             pinning a staging pool of its own.
+        save_threads: Save threads per saving rank, each pinning a staging
+            pool of its own.
     """
     from tensorrt_llm._utils import local_mpi_size
 
@@ -159,8 +162,8 @@ def validate_node_budget(
     # Staging is pinned for the process's lifetime and comes out of the same
     # DRAM, so it belongs in the sum even when no segment is mounted. Loads get
     # a pool for the executor and one per asynchronous loader thread, saves
-    # one, and a capacity-only rank opens none.
-    directions = (1 + load_threads) * int(config.role.loads) + int(config.role.saves)
+    # one per save thread, and a capacity-only rank opens none.
+    directions = (1 + load_threads) * int(config.role.loads) + save_threads * int(config.role.saves)
     staging_claim = ranks_on_node * directions * MAX_STAGING_BUFFER_BYTES
 
     claimed = segment_claim + staging_claim

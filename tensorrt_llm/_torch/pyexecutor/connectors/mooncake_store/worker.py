@@ -39,13 +39,14 @@ buffer registration and no save or loader threads, so a node can lend host memor
 pool without an HCA that can pin GPU pages.
 """
 
+import ctypes
 import hashlib
 import heapq
 import os
 import threading
 import time
 import traceback
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from queue import Queue
@@ -146,10 +147,49 @@ DEFAULT_ENDPOINT_GC_DELAY_S = 75.0
 #: prove the pool moved the bytes unchanged (DEP_MOONCAKE_DESIGN 6.2 T1). Costs a device-to-host copy per page.
 DIGEST_DIR_ENV = "TRTLLM_MOONCAKE_STORE_DIGEST_DIR"
 
+#: DIAGNOSTIC only (s8mcdg, T1 follow-up 11-08): a directory for the corrected byte-path digests and the page alias check.
+#: Lines "<op> <key> <sha256 or -> <t> <rank> <request> <layer group> <page index>"; op:
+#:   S0 device page when `_put` starts (after the pass event)      SS staged bytes exactly as handed to the put
+#:   SD device page right after the staging copy synced            SP page already stored (no put; no digest)
+#:   SR put result for the page (in the digest column)              LG bytes the store returned, before the scatter
+#:   LD device page right after its batch's scatter synced          LE device page again at the end of the load
+#: Window-group pages are always digested; full-attention pages 1 in DIGEST2_SAMPLE_ENV (by key). Independently of
+#: the digests, every page queued for a save or a load is claimed as (layer group, page index) until that save or load
+#: ends, and a claim by another request for another block on a page still claimed writes
+#: "A <layer group> <page> <t> <rank> <request> <kind> <block hash> <holder request> <holder kind> <holder hash>"
+#: and a warning: two owners of one device page at once. Unset, nothing here runs.
+DIGEST2_DIR_ENV = "TRTLLM_MOONCAKE_STORE_DIGEST2_DIR"
+DIGEST2_SAMPLE_ENV = "TRTLLM_MOONCAKE_STORE_DIGEST2_SAMPLE"
+
 #: Prompts that computed at least this many tokens list every full-attention block again at their last chunk, so the
 #: save path refreshes the chain's head and rewrites what the pool evicted during the prefill. 0 turns it off. Read by
 #: the scheduler.
 RESAVE_MIN_TOKENS_ENV = "TRTLLM_MOONCAKE_STORE_RESAVE_MIN_TOKENS"
+
+
+#: Save threads per saving rank (s8mcs), each with a staging pool and stream of its own, draining the one save queue.
+#: A save thread stages a batch one cudaMemcpyAsync per page, and every such call gives up the GIL, so behind a busy
+#: executor thread each page waits for the GIL again (s8mcs/SAVE_PATH.md: ~3 ms a page against a spinning thread, ~0.3
+#: GiB/s). More threads pass the GIL among themselves instead. Each pins one more staging pool. Default 1.
+SAVE_THREADS_ENV = "TRTLLM_MOONCAKE_STORE_SAVE_THREADS"
+DEFAULT_SAVE_THREADS = 1
+
+#: Set to 1 for lease-aware endpoint GC (s8mcs; acts only with ENDPOINT_GC_ENV). (a) A pass's superseded windows are
+#: queued once that pass's saves have landed, not when the pass is handed over, so the delay runs from the moment the
+#: new window is readable: leases taken on the old window before then (a continuation that resumed from it while the
+#: new one was still queued) lapse within the delay. (b) A removal refused while its key is still stored (leased again)
+#: is retried after another delay, up to ENDPOINT_GC_RETRIES_ENV times; a key no longer stored is not retried.
+#: Default off: removals are queued at hand-over and a refused one is dropped.
+ENDPOINT_GC_LEASE_AWARE_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_LEASE_AWARE"
+ENDPOINT_GC_RETRIES_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_RETRIES"
+DEFAULT_ENDPOINT_GC_RETRIES = 2
+
+
+def _save_thread_count() -> int:
+    count = int(os.environ.get(SAVE_THREADS_ENV, DEFAULT_SAVE_THREADS))
+    if count < 1:
+        raise ValueError(f"{SAVE_THREADS_ENV} must be at least 1, got {count}")
+    return count
 
 
 def _load_thread_count() -> int:
@@ -283,6 +323,13 @@ def layout_digest(layout: KvCacheLayout) -> str:
                 + ",".join(f"{b.layer_id}/{b.role}/{b.expansion}" for b in region.buffers)
             )
     return hashlib.blake2b("|".join(parts).encode(), digest_size=6).hexdigest()
+
+
+class _Retired:
+    """An event that has already happened (a save queue item with nothing to wait for)."""
+
+    def synchronize(self) -> None:
+        pass
 
 
 def _batched(items: Sequence, size: int):
@@ -492,7 +539,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 getattr(llm_args, "scheduler_config", None), "enable_prefix_aware_scheduling", True
             )
         )
-        validate_node_budget(self._config, load_threads=self._num_load_threads)
+        # Save threads, each with a staging pool and stream of its own (SAVE_THREADS_ENV).
+        self._num_save_threads = _save_thread_count() if self._config.role.saves else 0
+        validate_node_budget(
+            self._config,
+            load_threads=self._num_load_threads,
+            save_threads=max(1, self._num_save_threads),
+        )
 
         self._store, self._segment_host = _open_store(self._config)
         record_segment(
@@ -507,13 +560,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._save_queue: "Queue[Optional[Tuple[torch.cuda.Event, List[RequestTransfers]]]]" = (
             Queue()
         )
-        self._save_thread: Optional[threading.Thread] = None
-        #: Set once the save thread has finished its device and stream setup,
-        #: whether or not that succeeded.
-        self._save_started = threading.Event()
+        # The save threads, one by default; they share the queue above.
+        self._save_threads: List[threading.Thread] = []
         self._save_lock = threading.Lock()
         # Host staging, when the pool cannot register device memory.
         self._load_staging: Optional[HostStagingPool] = None
+        # One staging pool per save thread; `_save_staging` and `_save_stream`
+        # are the first thread's.
+        self._save_stagings: List[HostStagingPool] = []
         self._save_staging: Optional[HostStagingPool] = None
         self._save_stream: Optional[torch.cuda.Stream] = None
         # This rank's device, captured on the executor thread; see _drain_saves.
@@ -522,6 +576,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._batch_size = self._config.transfer_batch_size
         # Save submissions still in flight, per request.
         self._outstanding_saves: Dict[int, int] = defaultdict(int)
+        # Refresh-at-emit (scheduler SAVE_REFRESH_AT_EMIT_ENV): per request, the event of each pass whose saves were
+        # deferred to the next metadata, oldest first, and deferred saves bound before their pass's event existed.
+        self._hold_events: Dict[int, "deque[torch.cuda.Event]"] = defaultdict(deque)
+        self._unevented: List[RequestTransfers] = []
         # Requests the runtime has told us are done producing KV. Their pages
         # stay pinned until we report them back through `get_finished`.
         self._closed_requests: Set[int] = set()
@@ -564,12 +622,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._endpoint_gc_delay = float(
             os.environ.get(ENDPOINT_GC_DELAY_ENV, DEFAULT_ENDPOINT_GC_DELAY_S)
         )
-        self._gc_heap: List[Tuple[float, int, List[str]]] = []
+        self._gc_heap: List[Tuple[float, int, List[str], int]] = []
+        self._gc_lease_aware = os.environ.get(ENDPOINT_GC_LEASE_AWARE_ENV, "0") == "1"
+        self._gc_retries = max(
+            0, int(os.environ.get(ENDPOINT_GC_RETRIES_ENV, DEFAULT_ENDPOINT_GC_RETRIES))
+        )
         self._gc_seq = 0
         self._gc_cond = threading.Condition()
         self._gc_thread: Optional[threading.Thread] = None
         self._gc_stop = False
-        self._gc_stats = {"queued": 0, "removed": 0, "refused": 0, "errors": 0}
+        self._gc_stats = {
+            "queued": 0, "removed": 0, "refused": 0, "errors": 0, "retried": 0, "gone": 0, "gave_up": 0,
+        }
         self._gc_last_report = time.monotonic()
         digest_dir = os.environ.get(DIGEST_DIR_ENV)
         self._digest_file = None
@@ -580,6 +644,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 os.path.join(
                     digest_dir, f"pages_{os.uname().nodename}_r{self._rank}_{os.getpid()}.txt"
                 ),
+                "a",
+                buffering=1,
+            )
+
+        digest2_dir = os.environ.get(DIGEST2_DIR_ENV)
+        self._dg2 = None
+        self._dg2_lock = threading.Lock()
+        self._dg2_sample = max(1, int(os.environ.get(DIGEST2_SAMPLE_ENV, "64")))
+        # (layer group, page index) -> [(request, kind, block hash, t)] of the saves and loads holding it.
+        self._claims: Dict[Tuple[int, int], List[Tuple[int, str, bytes, float]]] = defaultdict(list)
+        self._alias_count = 0
+        if digest2_dir:
+            os.makedirs(digest2_dir, exist_ok=True)
+            self._dg2 = open(
+                os.path.join(digest2_dir, f"dg2_{os.uname().nodename}_r{self._rank}_{os.getpid()}.txt"),
                 "a",
                 buffering=1,
             )
@@ -607,6 +686,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
     # ---- registration ----
+
+    @property
+    def _save_thread(self) -> Optional[threading.Thread]:
+        """The first save thread, or None once none is running."""
+        return self._save_threads[0] if self._save_threads else None
 
     @property
     def capacity_only(self) -> bool:
@@ -697,15 +781,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
         if self._config.role.saves:
-            self._save_thread = threading.Thread(
-                target=self._drain_saves,
-                name=f"mooncake-store-save-{self._rank}",
-                daemon=True,
-            )
-            self._save_thread.start()
+            started = []
+            for index in range(self._num_save_threads):
+                # Set once the thread has finished its device and stream setup,
+                # whether or not that succeeded.
+                event = threading.Event()
+                thread = threading.Thread(
+                    target=self._drain_saves,
+                    args=(index, event),
+                    name=f"mooncake-store-save-{self._rank}" + (f"-{index}" if index else ""),
+                    daemon=True,
+                )
+                thread.start()
+                self._save_threads.append(thread)
+                started.append(event)
             # A thread that cannot bind this rank's device has to fail bringup
             # here, or its requests stay pinned on saves nothing will consume.
-            self._save_started.wait()
+            for event in started:
+                event.wait()
             with self._save_lock:
                 startup_error, self._save_startup_error = self._save_startup_error, None
             if startup_error is not None:
@@ -788,12 +881,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 for index in range(self._num_load_threads)
             ]
         if self._config.role.saves:
-            self._save_staging = HostStagingPool(
-                slot_bytes=slot_bytes,
-                num_slots=num_slots,
-                store=self._store,
-                label="save",
-            )
+            # Each save thread's own slots, so none waits on another's.
+            self._save_stagings = [
+                HostStagingPool(
+                    slot_bytes=slot_bytes,
+                    num_slots=num_slots,
+                    store=self._store,
+                    label="save" if index == 0 else f"save-{index}",
+                )
+                for index in range(self._num_save_threads)
+            ]
+            self._save_staging = self._save_stagings[0]
         self._batch_size = min(self._config.transfer_batch_size, num_slots)
         if self._batch_size < self._config.transfer_batch_size:
             logger.warning(
@@ -1145,7 +1243,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 finished.append(prefix_load.reservation_id)
         if now:
             staging = self._load_staging
+            self._claim(now, "syncload")
             self._load_pages(now, staging, _stream_handle(stream) if staging is not None else 0)
+            self._release(now, "syncload")
         if finished:
             with self._load_lock:
                 self._finished_prefix_loads.extend(finished)
@@ -1178,6 +1278,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if torch.cuda.is_available():
             ready = torch.cuda.Event()
             ready.record(stream)
+        self._claim([prefix_load.transfers], "load")
         self._load_queue.put(
             (prefix_load.reservation_id, prefix_load.transfers, ready, time.monotonic())
         )
@@ -1235,6 +1336,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         ready.synchronize()
                 loaded_bytes = self._load_pages([transfers], staging, handle)
             except Exception as exc:
+                self._release([transfers], "load")
                 # Thread boundary: the executor thread raises it on its next
                 # call, rather than leaving the request parked forever.
                 logger.error(
@@ -1249,6 +1351,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     elif self._load_error is None:
                         self._load_error = exc
                 continue
+            self._release([transfers], "load")
             with self._load_lock:
                 self._finished_prefix_loads.append(reservation_id)
             report = stats.add(
@@ -1274,11 +1377,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         keys, addresses, sizes, total_pages = self._resolve(transfers)
         if not keys:
             return 0
+        meta = self._dg2_meta(transfers) if self._dg2 is not None else None
+        chosen = (
+            [self._dg2_selected(m[1], k) for k, m in zip(keys, meta)] if meta is not None else None
+        )
 
-        for batch in zip(
-            _batched(keys, self._batch_size),
-            _batched(addresses, self._batch_size),
-            _batched(sizes, self._batch_size),
+        for start, batch in zip(
+            range(0, len(keys), self._batch_size),
+            zip(
+                _batched(keys, self._batch_size),
+                _batched(addresses, self._batch_size),
+                _batched(sizes, self._batch_size),
+            ),
         ):
             batch_keys, batch_addresses, batch_sizes = batch
             if staging is None:
@@ -1324,6 +1434,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{len(batch_keys)} pages; the affected KV slots were already "
                     f"reported as computed. First failure: {failed[:1]}"
                 )
+            picked = (
+                [i for i in range(len(batch_keys)) if chosen[start + i]] if meta is not None else []
+            )
+            if picked and staging is not None:
+                # What the pool returned, before it touches the device.
+                self._dg2_host(
+                    "LG",
+                    [(batch_keys[i], target_addresses[i][0], target_sizes[i][0], meta[start + i]) for i in picked],
+                )
             if staging is not None:
                 # Only reached once every page in the batch landed, so no slot
                 # holding a failed read is copied over a device page.
@@ -1331,10 +1450,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # The next batch reuses the slots and the forward pass reads
                 # these pages, so the scatter has to complete before either.
                 _sync_stream(handle)
+            if picked:
+                self._dg2_device(
+                    "LD",
+                    [(batch_keys[i], batch_addresses[i], batch_sizes[i], meta[start + i]) for i in picked],
+                )
 
         if self._digest_file is not None:
             _sync_stream(handle)
             self._write_digests("L", keys, addresses, sizes)
+        if meta is not None:
+            # Again just before the request is released: a page changed since its scatter had another writer.
+            self._dg2_device(
+                "LE", [(k, a, z, m) for k, a, z, m, c in zip(keys, addresses, sizes, meta, chosen) if c]
+            )
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
         return sum(sum(page_sizes) for page_sizes in sizes)
 
@@ -1350,6 +1479,105 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         ]
         with self._digest_lock:
             self._digest_file.writelines(lines)
+
+    # ---- DIGEST2 diagnostic (s8mcdg) ----
+
+    @staticmethod
+    def _dg2_meta(transfers: Sequence[RequestTransfers]) -> List[Tuple[int, int, int, bytes]]:
+        """(request, layer group, page index, block hash) per page, in `_resolve`'s order."""
+        return [
+            (entry.request_id, page.layer_group_id, page.page_index, page.block_hash)
+            for entry in transfers
+            for page in entry.pages
+        ]
+
+    def _dg2_selected(self, layer_group_id: int, key: str) -> bool:
+        if layer_group_id in self._life_cycles:
+            return True
+        try:
+            return int(key[-8:], 16) % self._dg2_sample == 0
+        except ValueError:
+            return False
+
+    def _dg2_write(self, lines: List[str]) -> None:
+        if lines:
+            with self._dg2_lock:
+                self._dg2.writelines(lines)
+
+    def _dg2_device(self, op, items) -> None:
+        """Digest device pages now: items of (key, addresses, sizes, (request, group, page, hash))."""
+        if torch.cuda.is_available() and self._device_index is not None:
+            torch.cuda.set_device(self._device_index)
+        now = time.time()
+        self._dg2_write(
+            [
+                f"{op} {key} {_device_page_digest(a, z)} {now:.6f} {self._rank} {m[0]} {m[1]} {m[2]}\n"
+                for key, a, z, m in items
+            ]
+        )
+
+    def _dg2_host(self, op, items) -> None:
+        """Digest host staging slots now: items of (key, slot address, size, meta)."""
+        now = time.time()
+        self._dg2_write(
+            [
+                f"{op} {key} {hashlib.sha256(ctypes.string_at(int(a), int(z))).hexdigest()} {now:.6f} "
+                f"{self._rank} {m[0]} {m[1]} {m[2]}\n"
+                for key, a, z, m in items
+            ]
+        )
+
+    def _dg2_mark(self, op, items, values) -> None:
+        now = time.time()
+        self._dg2_write(
+            [f"{op} {key} {v} {now:.6f} {self._rank} {m[0]} {m[1]} {m[2]}\n" for (key, m), v in zip(items, values)]
+        )
+
+    def _claim(self, transfers: Sequence[RequestTransfers], kind: str) -> None:
+        """Record the pages a save or load now owns; report a page another request's save or load still owns."""
+        if self._dg2 is None:
+            return
+        now = time.time()
+        aliases = []
+        with self._dg2_lock:
+            for entry in transfers:
+                for page in entry.pages:
+                    slot = (page.layer_group_id, page.page_index)
+                    holders = self._claims[slot]
+                    for rid, other_kind, block_hash, _t in holders:
+                        if rid != entry.request_id and block_hash != page.block_hash:
+                            aliases.append(
+                                f"A {slot[0]} {slot[1]} {now:.6f} {self._rank} {entry.request_id} {kind} "
+                                f"{page.block_hash.hex()} {rid} {other_kind} {block_hash.hex()}\n"
+                            )
+                    holders.append((entry.request_id, kind, page.block_hash, now))
+            if aliases:
+                self._dg2.writelines(aliases)
+                self._alias_count += len(aliases)
+                count = self._alias_count
+        if aliases and (count <= 20 or count % 1000 < len(aliases)):
+            logger.warning(
+                f"mooncake-store rank {self._rank} DIGEST2 alias: {len(aliases)} page(s) of request "
+                f"{transfers[0].request_id if transfers else '?'} ({kind}) still owned by another request's save or "
+                f"load ({count} so far): {aliases[0].strip()}"
+            )
+
+    def _release(self, transfers: Sequence[RequestTransfers], kind: str) -> None:
+        if self._dg2 is None:
+            return
+        with self._dg2_lock:
+            for entry in transfers:
+                for page in entry.pages:
+                    slot = (page.layer_group_id, page.page_index)
+                    holders = self._claims.get(slot)
+                    if not holders:
+                        continue
+                    for i, (rid, other_kind, block_hash, _t) in enumerate(holders):
+                        if rid == entry.request_id and other_kind == kind and block_hash == page.block_hash:
+                            del holders[i]
+                            break
+                    if not holders:
+                        del self._claims[slot]
 
     def wait_for_layer_load(self, layer_idx: int, stream: torch.cuda.Stream):
         """No-op: loads complete in `start_load_kv`.
@@ -1367,14 +1595,67 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     # ---- save path ----
 
+    def bind_connector_meta(self, metadata: object):
+        """Bind this iteration's metadata; refresh-at-emit holds and deferred saves take effect here.
+
+        A hold is taken at bind, not in `wait_for_save`, because the runtime asks `get_finished` for a request whose
+        last chunk just ran before any later `wait_for_save` (and a rank whose next batch is empty runs none): its
+        deferred saves must already count as in flight. Deferred saves are queued here too, gated on the event of the
+        pass that computed them, so they do not wait for a pass that may not come.
+        """
+        super().bind_connector_meta(metadata)
+        if metadata is None or not self._config.role.saves:
+            return
+        holds = getattr(metadata, "save_holds", None) or []
+        deferred = [t for t in getattr(metadata, "saves", ()) if getattr(t, "release_hold", False)]
+        if not holds and not deferred:
+            return
+        with self._save_lock:
+            for request_id in holds:
+                self._outstanding_saves[request_id] += 1
+            for transfers in deferred:
+                self._outstanding_saves[transfers.request_id] += 1
+        for transfers in deferred:
+            events = self._hold_events.get(transfers.request_id)
+            event = events.popleft() if events else None
+            if events is not None and not events:
+                del self._hold_events[transfers.request_id]
+            if not transfers.pages:
+                # Only ends a hold (the request was reset): nothing to wait for.
+                self._save_queue.put((_Retired(), [transfers], time.monotonic()))
+                continue
+            self._claim([transfers], "save")
+            if event is None:
+                # Its pass has not recorded an event here; the next one is later on the same stream.
+                self._unevented.append(transfers)
+            else:
+                self._save_queue.put((event, [transfers], time.monotonic()))
+
     def wait_for_save(self, stream: torch.cuda.Stream):
         """Hand this pass's saves to the background thread, gated on an event."""
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
+        held_removals = None
+        # Deferred saves (refresh-at-emit, release_hold) were queued when the metadata was bound.
+        saves = (
+            [t for t in metadata.saves if not getattr(t, "release_hold", False)]
+            if metadata is not None
+            else []
+        )
         if metadata is not None and self._gc_thread is not None:
             removals = getattr(metadata, "window_removals", None)
             if removals:
-                self._queue_window_removals(removals)
-        if metadata is None or not self._config.role.saves or not metadata.saves:
+                if self._gc_lease_aware and self._config.role.saves and saves:
+                    # Queued by the save thread once this pass's saves, the new
+                    # windows among them, have landed. (Under refresh-at-emit a
+                    # pass hands over no saves of its own, so its removals are
+                    # queued here, at hand-over; the retries still apply.)
+                    held_removals = list(removals)
+                else:
+                    self._queue_window_removals(removals)
+        if metadata is None or not self._config.role.saves:
+            return
+        holds = getattr(metadata, "save_holds", None) or []
+        if not saves and not holds and not self._unevented:
             return
 
         # The pages are written by kernels still queued on this stream, so the
@@ -1383,10 +1664,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         event = torch.cuda.Event()
         event.record(stream)
 
+        for request_id in holds:
+            self._hold_events[request_id].append(event)
+        if self._unevented:
+            late, self._unevented = self._unevented, []
+            self._save_queue.put((event, late, time.monotonic()))
+        if not saves:
+            return
         with self._save_lock:
-            for transfers in metadata.saves:
+            for transfers in saves:
                 self._outstanding_saves[transfers.request_id] += 1
-        self._save_queue.put((event, list(metadata.saves), time.monotonic()))
+        self._claim(saves, "save")
+        self._save_queue.put((event, saves, time.monotonic(), held_removals))
 
     def get_finished(
         self, finished_gen_req_ids: List[int], started_loading_req_ids: List[int]
@@ -1416,7 +1705,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._outstanding_saves.pop(request_id, None)
         return finished_saving, list(started_loading_req_ids)
 
-    def _drain_saves(self) -> None:
+    def _drain_saves(self, index: int = 0, started: Optional[threading.Event] = None) -> None:
+        staging = self._save_stagings[index] if index < len(self._save_stagings) else None
+        stream: Optional[torch.cuda.Stream] = None
         try:
             # A new thread starts on device 0, so adopt the device captured on
             # the executor thread. Otherwise the stream below belongs to
@@ -1424,10 +1715,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # the copy fails with cudaErrorInvalidValue on every rank but 0.
             if self._device_index is not None:
                 torch.cuda.set_device(self._device_index)
-            if self._save_staging is not None and torch.cuda.is_available():
+            if staging is not None and torch.cuda.is_available():
                 # Owned by this thread so the gather never queues behind the
                 # executor's work.
-                self._save_stream = torch.cuda.Stream()
+                stream = torch.cuda.Stream()
+                if index == 0:
+                    self._save_stream = stream
         except Exception as exc:
             # Fatal, unlike a failure in the transfer loop below: a thread that
             # died here leaves every later save outstanding against nothing, so
@@ -1442,18 +1735,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._save_startup_error = exc
             return
         finally:
-            self._save_started.set()
+            if started is not None:
+                started.set()
+        handle = _stream_handle(stream) if staging is not None else 0
+        label = f"saves (thread {index})" if self._num_save_threads > 1 else "saves"
         stats = _SaveStats()
         while True:
             item = self._save_queue.get()
             if item is None:
                 return
-            event, transfers, queued_at = item
+            event, transfers, queued_at = item[:3]
+            removals = item[3] if len(item) > 3 else None
             began = time.monotonic()
             written = present = written_bytes = 0
+            landed = False
             try:
                 event.synchronize()
-                written, present, written_bytes = self._put(transfers)
+                written, present, written_bytes = self._put(transfers, staging, handle)
+                landed = True
             except Exception as exc:
                 # Broad on purpose: this is the thread boundary. The batch is
                 # dropped and the request retired by the `finally` below, the
@@ -1465,21 +1764,39 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             finally:
                 with self._save_lock:
                     for entry in transfers:
-                        remaining = self._outstanding_saves.get(entry.request_id, 0) - 1
+                        # A deferred save also ends the hold its pass took.
+                        done = 2 if getattr(entry, "release_hold", False) else 1
+                        remaining = self._outstanding_saves.get(entry.request_id, 0) - done
                         if remaining <= 0:
                             self._outstanding_saves.pop(entry.request_id, None)
                         else:
                             self._outstanding_saves[entry.request_id] = remaining
+                self._release(transfers, "save")
+            if removals and landed:
+                # Lease-aware GC: the delay runs from now, when the windows that
+                # supersede these are in the pool. A pass whose saves were
+                # dropped keeps its old windows, the newest ones stored.
+                self._queue_window_removals(removals)
             report = stats.add(
                 written, present, written_bytes, began - queued_at, time.monotonic() - began
             )
             if report:
                 logger.info(
-                    f"mooncake-store rank {self._rank} saves: {report}, {self._save_queue.qsize()} queued"
+                    f"mooncake-store rank {self._rank} {label}: {report}, {self._save_queue.qsize()} queued"
                 )
 
-    def _put(self, transfers: Sequence[RequestTransfers]) -> Tuple[int, int, int]:
+    def _put(
+        self,
+        transfers: Sequence[RequestTransfers],
+        staging: Optional[HostStagingPool] = None,
+        handle: Optional[int] = None,
+    ) -> Tuple[int, int, int]:
         """Write the pages the pool does not hold yet.
+
+        Args:
+            transfers: The pass's pages.
+            staging: The calling save thread's slots; the first thread's by default.
+            handle: The calling save thread's stream handle; the first thread's by default.
 
         Returns:
             Pages written, pages already stored, and the bytes written.
@@ -1491,14 +1808,27 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if self._digest_file is not None:
             # The producing pass has retired (the caller waited on its event).
             self._write_digests("S", keys, addresses, sizes)
+        meta = self._dg2_meta(transfers) if self._dg2 is not None else None
+        chosen = (
+            [self._dg2_selected(m[1], k) for k, m in zip(keys, meta)] if meta is not None else None
+        )
+        if meta is not None:
+            self._dg2_device(
+                "S0", [(k, a, z, m) for k, a, z, m, c in zip(keys, addresses, sizes, meta, chosen) if c]
+            )
 
-        staging = self._save_staging
-        handle = _stream_handle(self._save_stream) if staging is not None else 0
+        if staging is None:
+            staging = self._save_staging
+        if handle is None:
+            handle = _stream_handle(self._save_stream) if staging is not None else 0
 
-        for batch in zip(
-            _batched(keys, self._batch_size),
-            _batched(addresses, self._batch_size),
-            _batched(sizes, self._batch_size),
+        for start, batch in zip(
+            range(0, len(keys), self._batch_size),
+            zip(
+                _batched(keys, self._batch_size),
+                _batched(addresses, self._batch_size),
+                _batched(sizes, self._batch_size),
+            ),
         ):
             batch_keys, batch_addresses, batch_sizes = batch
             # Skip pages another rank or another instance already wrote. The
@@ -1511,6 +1841,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if status != 1  # absent, or a failed probe we retry as a write
             ]
             present_count += len(batch_keys) - len(pending)
+            if meta is not None:
+                skipped = set(range(len(batch_keys))) - set(pending)
+                self._dg2_mark(
+                    "SP",
+                    [(batch_keys[i], meta[start + i]) for i in sorted(skipped) if chosen[start + i]],
+                    ["-"] * len(skipped),
+                )
             if not pending:
                 continue
             source_addresses = [batch_addresses[i] for i in pending]
@@ -1523,12 +1860,45 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
                 # The store reads the slots on this thread, so fill them first.
                 _sync_stream(handle)
+            picked = (
+                [(j, i) for j, i in enumerate(pending) if chosen[start + i]] if meta is not None else []
+            )
+            if picked and staging is not None:
+                # What the pool is handed, and the device page at the same instant.
+                self._dg2_host(
+                    "SS",
+                    [(batch_keys[i], source_addresses[j][0], source_sizes[j][0], meta[start + i]) for j, i in picked],
+                )
+                self._dg2_device(
+                    "SD",
+                    [(batch_keys[i], batch_addresses[i], batch_sizes[i], meta[start + i]) for j, i in picked],
+                )
             results = self._store.batch_put_from_multi_buffers(
                 [batch_keys[i] for i in pending],
                 source_addresses,
                 source_sizes,
             )
-            failures = sum(1 for result in results if not isinstance(result, int) or result < 0)
+            if picked:
+                self._dg2_mark(
+                    "SR",
+                    [(batch_keys[i], meta[start + i]) for j, i in picked],
+                    [results[j] if j < len(results) else "missing" for j, i in picked],
+                )
+            failed = [
+                i for i, result in enumerate(results) if not isinstance(result, int) or result < 0
+            ]
+            if failed and self._num_save_threads > 1:
+                # Two save threads can race on a page two passes share (same
+                # content hash); the loser's write is refused because the key
+                # is already stored, which is a page present, not a failure.
+                again = self._store.batch_is_exist([batch_keys[pending[i]] for i in failed])
+                stored = {i for i, status in zip(failed, again) if status == 1}
+                present_count += len(stored)
+                failed = [i for i in failed if i not in stored]
+                pending = [p for i, p in enumerate(pending) if i not in stored]
+                results = [r for i, r in enumerate(results) if i not in stored]
+                source_sizes = [z for i, z in enumerate(source_sizes) if i not in stored]
+            failures = len(failed)
             written += len(pending) - failures
             written_bytes += sum(
                 sum(source_sizes[i])
@@ -1560,7 +1930,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         due = time.monotonic() + self._endpoint_gc_delay
         with self._gc_cond:
             self._gc_seq += 1
-            heapq.heappush(self._gc_heap, (due, self._gc_seq, keys))
+            heapq.heappush(self._gc_heap, (due, self._gc_seq, keys, 0))
             self._gc_stats["queued"] += len(keys)
             self._gc_cond.notify()
 
@@ -1578,20 +1948,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._gc_cond.wait(timeout)
                 if self._gc_stop:
                     return
-                _, _, keys = heapq.heappop(self._gc_heap)
-            removed = refused = errors = 0
+                _, _, keys, attempt = heapq.heappop(self._gc_heap)
+            removed = refused = errors = retried = gone = gave_up = 0
             try:
                 if remove_batch is not None:
                     results = list(remove_batch(keys))
                 else:
                     results = [self._store.remove(key) for key in keys]
-                for result in results:
+                refused_keys = []
+                for key, result in zip(keys, results):
                     if isinstance(result, int) and result >= 0:
                         removed += 1
                     else:
                         # Leased (someone looked it up since), already gone, or
                         # an RPC error: a removal is only ever an optimisation.
                         refused += 1
+                        refused_keys.append(key)
+                if refused_keys and self._gc_lease_aware:
+                    # Still stored means leased again (or a transient error):
+                    # try once more after another delay. Gone is gone.
+                    status = self._store.batch_is_exist(refused_keys)
+                    still = [key for key, state in zip(refused_keys, status) if state == 1]
+                    gone = len(refused_keys) - len(still)
+                    if still and attempt < self._gc_retries:
+                        retried = len(still)
+                        with self._gc_cond:
+                            self._gc_seq += 1
+                            heapq.heappush(
+                                self._gc_heap,
+                                (time.monotonic() + self._endpoint_gc_delay, self._gc_seq, still, attempt + 1),
+                            )
+                    else:
+                        gave_up = len(still)
             except Exception as exc:  # noqa: BLE001 - thread boundary, best effort
                 errors += len(keys)
                 logger.warning(
@@ -1602,6 +1990,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._gc_stats["removed"] += removed
                 self._gc_stats["refused"] += refused
                 self._gc_stats["errors"] += errors
+                self._gc_stats["retried"] += retried
+                self._gc_stats["gone"] += gone
+                self._gc_stats["gave_up"] += gave_up
                 now = time.monotonic()
                 if now - self._gc_last_report >= LOAD_STATS_INTERVAL:
                     stats = dict(self._gc_stats)
@@ -1613,7 +2004,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 logger.info(
                     f"mooncake-store rank {self._rank} endpoint GC: queued {stats['queued']}, "
                     f"removed {stats['removed']}, refused {stats['refused']}, errors {stats['errors']}, "
-                    f"{pending} pending (cumulative)"
+                    + (
+                        f"retried {stats['retried']}, gone {stats['gone']}, gave up {stats['gave_up']}, "
+                        if self._gc_lease_aware
+                        else ""
+                    )
+                    + f"{pending} pending (cumulative)"
                 )
 
     # ---- shared ----
@@ -1653,9 +2049,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._gc_cond.notify()
             self._gc_thread.join(timeout=SAVE_DRAIN_TIMEOUT)
             self._gc_thread = None
-        threads = (
-            [("save thread", self._save_thread, self._save_queue)] if self._save_thread else []
-        )
+        threads = [("save thread", thread, self._save_queue) for thread in self._save_threads]
         threads += [("load thread", thread, self._load_queue) for thread in self._load_threads]
         # One sentinel per thread: a loader stops at the first one it takes,
         # after the loads queued ahead of it.
@@ -1676,7 +2070,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     "transfer still reading them."
                 )
                 return
-        self._save_thread = None
+        self._save_threads = []
         self._load_threads = []
         if self._probe_pool is not None:
             # Lookups run on the scheduler thread, which is done by now.
@@ -1695,6 +2089,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # against this memory.
         self._load_staging = None
         self._async_load_stagings = []
+        self._save_stagings = []
         self._save_staging = None
         self._save_stream = None
         global _LOCAL_WORKER
