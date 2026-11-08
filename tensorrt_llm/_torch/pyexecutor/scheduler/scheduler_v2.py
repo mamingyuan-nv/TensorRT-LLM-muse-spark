@@ -1570,6 +1570,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             (fresh if req.is_first_context_chunk else started).append(req)
         if self._shortest_prefill_first is not None:
             fresh.sort(key=self._uncached_prompt_tokens)
+        elif self._started_bound_uncached:
+            # Without SPF the reusable-prefix probe is memoized in _started_bound_uncached, which only the
+            # started bound prunes: drop the entries of requests no longer waiting so the memo stays bounded.
+            waiting = {req.py_request_id for req in fresh}
+            for request_id in [rid for rid in self._started_bound_uncached if rid not in waiting]:
+                del self._started_bound_uncached[request_id]
         cost = 0.0
         for req in started + fresh:
             if req.is_first_context_chunk:
