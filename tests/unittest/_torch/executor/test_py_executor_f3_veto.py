@@ -70,6 +70,7 @@ def _stub(previous_batch, vetoes, can_queue_this_rank=True):
     ]
     executor._prepare_and_schedule_batch = Mock(side_effect=[(b, None) for b in batches] + [(None, None)])
     executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
+    executor._kv_connector_terminate_requests = Mock()
     executor._can_queue = Mock(side_effect=[(False, can_queue_this_rank)] * vetoes)
     calls = []
     for name in ("_update_requests", "_send_kv_async", "_process_previous_batch", "_enqueue_responses"):
