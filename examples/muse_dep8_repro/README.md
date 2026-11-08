@@ -28,8 +28,9 @@ tags (pushed as `v2tree-<tag>`).
 
 ## What the runs used
 
-* **Code**: dev-tree tag `v2s8fin-g` (= tip of dev-tree branch `s8fin`, `6eee02d`) = the replayed commit tagged
-  `v2tree-v2s8fin-g` on this branch. The two commits after it here add only the E1/E2 C++ source and this directory.
+* **Code (runs of 2026-11-07)**: dev-tree tag `v2s8fin-g` (= tip of dev-tree branch `s8fin`, `6eee02d`) = the replayed
+  commit tagged `v2tree-v2s8fin-g` on this branch. The two commits after it add only the E1/E2 C++ source and this
+  directory; the commits after those are the `s8main` append (next section).
 * **Image**: `tensorrt-llm-musespark-open-mso-hcv3midc-clean-fc6d7acc84-sm103-sm107-aarch64.sqsh`, sha256
   `03fe19110ca3962ff67e4401f3187e8dda05e66b7e4ac4612a7a7929f5615f06` (TensorRT-LLM wheel 1.4.0a0 built from fc6d7acc84;
   NVIDIA PyTorch container 26.09, CUDA 13.4, flashinfer 0.6.18). The runs used it unchanged, read-only.
@@ -54,6 +55,32 @@ tags (pushed as `v2tree-<tag>`).
   `MUSESPARK_OPEN_DEP8_LOSSY_LEVERS=l061_experts_nvfp4,decode_qkv_mxfp8,gen_qkv_mxfp8_only`; both roles
   `TRTLLM_DFLASH_DISAGG_STATE=1` (Option A), `kv_cache_bounce_size_mb` 9216, DFlash k=7 from `/dflash2`,
   `modeling_v2: require`. Every lever is off unless its variable names it.
+
+## The s8main append (2026-11-07, fast-forward)
+
+The dev tree's one integration line is now branch `s8main`. Its first tag, `v2s8main-a` (`2dc74c1`), is replayed here by the
+same rule as `v2tree-v2s8main-a`, appended on top of this directory's first commit (a fast-forward of this branch).
+`v2s8main-a` = `v2s8fin-g`
++ `v2s8fin-h` (F1 depth-aware first-chunk gate, `TLLM_V2_CTX_DEPTH_GATE`, default off)
++ `v2s8tep-b` (TP-additive KV digest, debug only; with `v2s8tep-a`: KV bounce just-in-time grant for a TP head-split fan-in,
+`TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN`, default off)
++ the `drafter_tp8` LoRA-attribute fix (`v2s8gvb-d`)
++ removal of three levers that were measured dead or withdrawn (`vocab_parallel_embed`, `softcap_fused`, the `kv_prefix`
+router placement; `scheduler/adp_router.py` is the image's file again)
++ lossy-lever knobs that refuse without their lever, three unused imports, and lab-notebook updates.
+
+Verification of the append: every file of dev-tree `v2s8main-a` (725) is present in `v2tree-v2s8main-a` with the identical
+blob id and mode, and the paths the append changes on this branch are exactly the (mapped) paths dev-tree `v2s8fin-g`..`v2s8main-a`
+changes (24); `COMMIT_MAP.tsv` / `TAG_MAP.tsv` carry the new rows.
+
+Its gate (pre-registered): tree_check; the full lab suite of the earlier tags; static code-object identity of the
+served export vs `v2s8fin-g`; and a fixed-input dynamic identity check under the headline environment (lever entry
+points, V2 scheduler decisions, router decisions, served Triton op outputs). It is code identity, not a served
+measurement: a deployment that first adopts it runs its own smoke (KV digest) first.
+
+Headline arms from 2026-11-07 17:10 on run every lossy feature OFF (`MUSESPARK_OPEN_DEP8_LOSSY_LEVERS` empty on both
+roles, no NVFP4 cold-page codec), with the same gen levers as above. The lossy levers stay in the code, default off,
+for diagnostics.
 
 ## E1/E2 (C++ engine edit)
 
@@ -85,12 +112,13 @@ TensorRT-LLM trees).
 
 ## Provenance of ported code
 
-Most of the target is original work. Ported pieces, by source:
+Most of the target is original work. Every piece, by class (OURS = written in this campaign; PUBLIC = taken from public
+NVIDIA/TensorRT-LLM or a public project, adapted; UNPUBLISHED = ported from a colleague's development branches that were
+not public as of 2026-11-07):
 
-* public NVIDIA/TensorRT-LLM: upstream dc753d7a64 (#20934), the cold-page part of b5ca9730 (#21377), the sm_107 TEP
-  levers context_fp8_dense / decode_qkv_mxfp8 / L061 experts NVFP4 and `multi_request_split_kv` (#21754), the sm_103 TEP
-  `dflash2_block_conv` and `preattn_prep` (in fc6d), equal-cost context chunking (5d9936ec3c / 27e91796bf / 60ce1133c1,
-  PR #18528), vendored TensorRT-LLM headers (fc6d) and CUTLASS headers (BSD-3-Clause) under `ops/moe/_prerouted/include`;
-* not published upstream as of 2026-11-07: the KV bounce levers `TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING`,
-  `TRTLLM_KV_BOUNCE_DIRECTION` and `TRTLLM_KV_BOUNCE_JIT` (ported from a colleague's development branches; commit
-  messages name the sources). Branches `-tree/s8tep*` additionally vendor an unpublished TEP target.
+| class | what | where |
+|---|---|---|
+| OURS | the DEP8 target (`.../muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/`: shell, dispatch, the fast paths, the gen / memory levers, the ops and kernels not listed below), the engine hooks (`RuntimeHooks.context_admission`, `kv_cache_manager_class`), E1/E2, the DFlash disagg drafter state (Option A), the KV digest hook (both digests), the started-context scheduler bound and share, the F1 depth gate, the kfix of the copied GQA decode kernel, the KV bounce JIT head-split fan-in, the prefix trace | this branch |
+| PUBLIC | upstream dc753d7a64 (#20934); the cold-page part of b5ca9730 (#21377); the sm_107 TEP levers context_fp8_dense / decode_qkv_mxfp8 / L061 experts NVFP4 and `multi_request_split_kv` (#21754); the sm_103 TEP `dflash2_block_conv` and `preattn_prep` (in fc6d); equal-cost context chunking (5d9936ec3c / 27e91796bf / 60ce1133c1, PR #18528); flashinfer's CuTe-DSL `gqa_decode_paged` (copied with two changes); vendored TensorRT-LLM headers (fc6d) and CUTLASS headers (BSD-3-Clause) under `ops/moe/_prerouted/include` | this branch |
+| UNPUBLISHED | the KV bounce levers `TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING`, `TRTLLM_KV_BOUNCE_DIRECTION` and `TRTLLM_KV_BOUNCE_JIT` (commit messages name the sources) | this branch (unchanged by the s8main append, which adds only OURS code on top of them) |
+| UNPUBLISHED | a vendored TEP target | branches `-tree/s8tep*` only (never merged into s8main) |
