@@ -33,6 +33,7 @@ import os
 import threading
 from typing import List, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 
 try:
@@ -140,7 +141,35 @@ def _disable_batched(reason: str) -> None:
 
 
 def _batch_regions(pool, indices, addresses, sizes, to_host: bool):
-    """Flat (dst, src, size) lists over every region of the given pages, in the per-region path's order."""
+    """Flat (dst, src, size) lists over every region of the given pages, in the per-region path's order.
+
+    Pages with equal region counts (every batch the connector builds: a layer group's pages all have its regions) are
+    laid out in one numpy pass rather than a Python loop per region (s8mcs), so the save and loader threads hold the
+    GIL, which the executor thread is waiting for, a fraction as long. Same values in the same order as the loop,
+    which mixed region counts still take.
+    """
+    indices = list(indices)
+    if not indices:
+        return [], [], []
+    width = len(sizes[indices[0]])
+    if width == 0 or any(len(sizes[i]) != width or len(addresses[i]) != width for i in indices):
+        return _batch_regions_loop(pool, indices, addresses, sizes, to_host)
+    order = np.asarray(indices, dtype=np.int64)
+    page_sizes = np.asarray([sizes[i] for i in indices], dtype=np.int64)
+    page_addresses = np.asarray([addresses[i] for i in indices], dtype=np.uint64)
+    # The checks the loop makes page by page, made once on the extremes.
+    pool._check_fits(int(page_sizes.sum(axis=1).max()))
+    pool.slot_address(int(order.min()))
+    pool.slot_address(int(order.max()))
+    slots = np.uint64(pool.slot_address(0)) + order.astype(np.uint64) * np.uint64(pool.slot_bytes)
+    offsets = (np.cumsum(page_sizes, axis=1) - page_sizes).astype(np.uint64)
+    slot_regions = slots[:, None] + offsets
+    dsts, srcs = (slot_regions, page_addresses) if to_host else (page_addresses, slot_regions)
+    return dsts.ravel().tolist(), srcs.ravel().tolist(), page_sizes.ravel().tolist()
+
+
+def _batch_regions_loop(pool, indices, addresses, sizes, to_host: bool):
+    """`_batch_regions` one region at a time, for a batch whose pages differ in region count."""
     dsts: List[int] = []
     srcs: List[int] = []
     lens: List[int] = []
