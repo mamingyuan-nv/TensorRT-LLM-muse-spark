@@ -10,6 +10,7 @@ It is on only for a deployment whose environment names it::
     MUSESPARK_OPEN_DEP8_GEN_LEVERS=<lever>[,<lever>...]   unset or empty: no gen lever
     MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS=<int>  global_verify_split_kv's fewest sequences (2..; default 6)
     MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING=<int>          its one-term (E4M3 Q) ring depth in pages (multiple of 4; 16)
+    MUSESPARK_OPEN_DEP8_GEN_ADP_REQUEST_TOKENS=<int>       kv_balanced_adp's KV tokens per request (>= 0; 68000)
 
 The levers (lossless in kind: no new low-precision format; the AgentX parity rule's lossy levers
 live in ``levers``):
@@ -63,6 +64,16 @@ live in ``levers``):
   agreed: each pair listed by the runner at every multiple of 8 in its span and its tile one the dispatch
   writes. Lossless only for a pair measured bitwise the bucket's tactic at those rows (the lab bench); the
   lever does not check bits.
+* ``kv_balanced_adp`` (construct; attention DP only): the attention-DP request placement (the engine's
+  ``DefaultADPRouter``) places by step cost instead of by request count (``scheduler/adp_router.py``
+  ``set_step_cost_placement``): a rank's load is the KV its active requests hold (prompt + generated tokens) plus
+  ``ADP_REQUEST_TOKENS_ENV`` (68,000) tokens per request, the served DFlash verify step's per-request cost over its
+  per-busiest-rank-KV-token cost (D2x 995857: 0.182 ms per request, 2.67 ms per M tokens; GEN_WALL.md section 1), and
+  each new request goes, longest first, to the least-loaded rank below ``max_num_active_requests``. The default
+  placement fills the ranks with the fewest requests and leaves the busiest rank at 1.17-1.22x the mean KV, which sets
+  the K1a step and the KV wall. Placement only: no request, kernel or arithmetic changes; the router stays a
+  ``DefaultADPRouter`` (the light broadcast's router check). Ignored by a server whose configuration selects another
+  router (conversation affinity, KV-cache-aware routing): only ``DefaultADPRouter`` reads it.
 * ``drafter_conv_fused`` (``ops/spec/dflash2_block_conv``, the colleague's TEP entry copied): the DFlash 2
   drafter's block convolutions (4 per drafter layer, 20 per verify step) run as one Triton launch each
   instead of the image's torch chain of ~8 elementwise launches, bitwise (the op rounds where the chain
@@ -89,6 +100,10 @@ class) give gen-rank memory back to the KV cache:
 
 * ``free_stale_attn_scales`` (construct, ``construct_mem_levers``): the stale uint8 NVFP4 block scales left on the
   BF16 ``self_attn.qkv_proj`` / ``o_proj`` of every layer by the quant-config exclusion (0.79 GiB per rank).
+* ``vocab_parallel_embed`` (load, ``load_gen_levers``): the token table's vocab shard per rank in MNNVL memory, read in
+  place over NVLink (+2.7 GiB per rank); the drafter shares the module. A copy: bitwise the built-in embedding. (Withdrawn
+  on 11-06 for a non-bitwise pair check; the cause was the image's DLPack typing of BF16 as float16, fixed by typing
+  the segments through bytes, ``kernels/vocab_parallel_embed`` ``typed_segments``.)
 * ``vocab_parallel_head_dflash`` (load, ``load_gen_levers``; ``dflash7`` only): the S8 vocab-parallel head
   collective as the LM head the target and the DFlash drafter share, raw BF16 out (bitwise the built-in head
   GEMM at the certified row counts; +2.7 GiB per rank).
@@ -112,7 +127,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "expert_tactic_rows", "drafter_conv_fused",
-                            "drafter_topk_fused", "free_stale_attn_scales",
+                            "drafter_topk_fused", "kv_balanced_adp", "free_stale_attn_scales", "vocab_parallel_embed",
                             "vocab_parallel_head_dflash", "drafter_tp8")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
@@ -123,6 +138,9 @@ DFLASH_KEY = "dflash7"
 ARENA_RUNWAY = 256
 MIN_REQUESTS_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS"
 RING_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING"
+ADP_REQUEST_TOKENS_ENV = "MUSESPARK_OPEN_DEP8_GEN_ADP_REQUEST_TOKENS"
+#: kv_balanced_adp's KV tokens per request: the served verify step's 0.182 ms per request / 2.67 ms per M tokens.
+ADP_REQUEST_TOKENS = 68_000
 
 
 def _items(value) -> Tuple[str, ...]:
@@ -186,6 +204,24 @@ def verify_params(environ: Mapping[str, str] = os.environ) -> dict:
     return {"min_requests": min_requests, "ring": ring}
 
 
+def adp_request_tokens(environ: Mapping[str, str] = os.environ) -> Optional[int]:
+    """``kv_balanced_adp``'s KV tokens per request (``ADP_REQUEST_TOKENS`` unless ``ADP_REQUEST_TOKENS_ENV`` sets it);
+    None when the lever is not named.
+
+    Raises:
+        ValueError: a malformed or negative value, or the value set while ``kv_balanced_adp`` is not named.
+    """
+    value = _int_env(environ, ADP_REQUEST_TOKENS_ENV)
+    named = enabled("kv_balanced_adp", environ)
+    if value is not None and not named:
+        raise ValueError(f"{_dispatch.TAG} dep8 {ADP_REQUEST_TOKENS_ENV} set without the gen lever kv_balanced_adp")
+    if value is not None and value < 0:
+        raise ValueError(f"{_dispatch.TAG} dep8 {ADP_REQUEST_TOKENS_ENV}={value}: a non-negative token count")
+    if not named:
+        return None
+    return ADP_REQUEST_TOKENS if value is None else value
+
+
 def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
     """The construct-time gen levers ``ENV`` names, on the adopted text model (after the plan's construct
     installers). Returns the names it installed; logs one INFO line when any is named.
@@ -197,6 +233,7 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     names = requested(environ)
     params = verify_params(environ)
     row_overrides(environ)  # a malformed value or the value without its lever raises at construction
+    request_tokens = adp_request_tokens(environ)  # likewise
     if not names:
         return ()
     installed = []
@@ -234,12 +271,33 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "drafter_topk_fused" in names:
         install_drafter_topk_fused(model_config)
         installed.append("drafter_topk_fused")
+    if "kv_balanced_adp" in names:
+        install_kv_balanced_adp(model_config, request_tokens)
+        installed.append("kv_balanced_adp")
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
         f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
+
+
+def install_kv_balanced_adp(model_config: Any, request_tokens: int) -> None:
+    """Turn on the engine router's step-cost placement in this process (``kv_balanced_adp``).
+
+    Raises:
+        ValueError: the deployment is not attention DP (there is no attention-DP placement to change).
+    """
+    mapping = getattr(model_config, "mapping", None)
+    if mapping is None or not getattr(mapping, "enable_attention_dp", False):
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever kv_balanced_adp needs attention DP")
+    from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as _adp_router
+
+    _adp_router.set_step_cost_placement(int(request_tokens))
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever kv_balanced_adp: attention-DP placement by step cost (held KV tokens + "
+        f"{int(request_tokens)} tokens per request) in DefaultADPRouter (GEN LEVER, not a fast path)"
+    )
 
 
 def install_drafter_arena_inplace(model_config: Any) -> None:
@@ -532,11 +590,13 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
     done = []
     if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
         done.append("expert_tactic_rows")
-    if {"vocab_parallel_head_dflash", "drafter_tp8"} & set(names):
+    if {"vocab_parallel_head_dflash", "vocab_parallel_embed", "drafter_tp8"} & set(names):
         from . import mem_levers as _mem
 
         if "vocab_parallel_head_dflash" in names and _mem.install_vocab_parallel_head_dflash(shell) is not None:
             done.append("vocab_parallel_head_dflash")
+        if "vocab_parallel_embed" in names and _mem.install_vocab_parallel_embed(shell) is not None:
+            done.append("vocab_parallel_embed")
         if stage == "post" and "drafter_tp8" in names and _mem.install_drafter_tp8(shell) is not None:
             done.append("drafter_tp8")
     return tuple(done)
