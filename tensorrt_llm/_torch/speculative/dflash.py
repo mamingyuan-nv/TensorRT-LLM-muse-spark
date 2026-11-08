@@ -16,7 +16,7 @@
 import os
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, List, Optional
 
@@ -150,6 +150,29 @@ _DISAGG_STATE_HDR_WORDS = 8
 # A context capture that is never bound to a send (warmup dummies, a request
 # cancelled before its KV went out) gives its staging slot back after this.
 _DISAGG_STATE_UNBOUND_TTL_S = 300.0
+# ...but never before the KV transfer timeout (plus a margin) has passed (s8mcfix, 11-08): a request whose send is
+# merely slow is still alive, and reclaiming its capture sends no drafter state (gen: "install FAILED ... header
+# magic absent", drafts from an empty arena). set_disagg_state_transfer_timeout() raises the TTL to
+# max(300 s, kv_transfer_timeout_ms / 1000 + 60 s); identical in normal operation (captures bind within seconds).
+# The pool-exhaustion fallback (oldest capture over 30 s) is unchanged.
+_DISAGG_STATE_TTL_MARGIN_S = 60.0
+_DISAGG_STATE_UNBOUND_TTL_EFFECTIVE_S = _DISAGG_STATE_UNBOUND_TTL_S
+# Request ids whose capture the TTL reclaimed, remembered (bounded) so a later bind is counted as a reclaim of a
+# capture whose send was still pending ("ctx_reclaimed_then_bound" in the counters line).
+_DISAGG_STATE_RECLAIMED_MEMORY = 4096
+
+
+def set_disagg_state_transfer_timeout(kv_transfer_timeout_ms: Optional[float]) -> float:
+    """The KV transceiver's transfer timeout: no capture is reclaimed by the TTL while its send may still come.
+
+    Returns the unbound TTL now in effect, max(300 s, timeout + 60 s).
+    """
+    global _DISAGG_STATE_UNBOUND_TTL_EFFECTIVE_S
+    ttl = _DISAGG_STATE_UNBOUND_TTL_S
+    if kv_transfer_timeout_ms is not None and float(kv_transfer_timeout_ms) > 0:
+        ttl = max(ttl, float(kv_transfer_timeout_ms) / 1000.0 + _DISAGG_STATE_TTL_MARGIN_S)
+    _DISAGG_STATE_UNBOUND_TTL_EFFECTIVE_S = ttl
+    return ttl
 # The staging pool is its own fabric VMM region that starts at a chunk base, allocated the way the KV bounce regions
 # are (native/bounce/buffer.Buffer: VirtMem over PooledPhysMemAllocator chunks). NIXL registers VMM memory only by a
 # descriptor that starts at a chunk base ("Descriptor must start at a chunk boundary", transferAgent.cpp); a torch
@@ -208,6 +231,7 @@ class DFlashDisaggState:
         self._plane_bytes = 0
         self._free = deque()
         self._ctx_by_req = {}  # drafter request id -> (slot, t_capture)
+        self._reclaimed: "OrderedDict[int, float]" = OrderedDict()  # rid -> age at reclaim (TTL reclaims)
         self._ctx_by_key = {}  # session id -> slot
         self._ctx_events = {}  # slot -> (event, pinned header) of its last capture
         self._gen_by_key = {}  # session id -> slot
@@ -428,24 +452,34 @@ class DFlashDisaggState:
         return len(stale)
 
     def _reclaim_unbound_locked(
-        self, now: float, ttl: float = _DISAGG_STATE_UNBOUND_TTL_S, oldest_only: bool = False
+        self, now: float, ttl: Optional[float] = None, oldest_only: bool = False
     ) -> None:
+        if ttl is None:
+            ttl = _DISAGG_STATE_UNBOUND_TTL_EFFECTIVE_S
         stale = [r for r, (_, t) in self._ctx_by_req.items() if now - t > ttl]
         if oldest_only and stale:
             stale = [min(stale, key=lambda r: self._ctx_by_req[r][1])]
         for r in stale:
-            slot, _ = self._ctx_by_req.pop(r)
+            slot, t_capture = self._ctx_by_req.pop(r)
             self._ctx_events.pop(slot, None)
             # Unbound: no sender ever saw it, so no transfer reads it.
             self._free.append(slot)
             self.counters["ctx_unbound_reclaimed"] += 1
+            self._reclaimed[r] = now - t_capture
+            while len(self._reclaimed) > _DISAGG_STATE_RECLAIMED_MEMORY:
+                self._reclaimed.popitem(last=False)
 
     def bind(self, session_id: int, rid: int) -> None:
         """The request's last KV slice is being published: file its capture under the session id."""
+        reclaimed_age = None
         with self._lock:
             entry = self._ctx_by_req.pop(rid, None)
             if entry is None:
                 self.counters["ctx_bound_without_capture"] += 1
+                reclaimed_age = self._reclaimed.pop(rid, None)
+                if reclaimed_age is not None:
+                    # Its capture was reclaimed while the send was still to come.
+                    self.counters["ctx_reclaimed_then_bound"] += 1
             else:
                 old = self._ctx_by_key.pop(session_id, None)
                 if old is not None and old != entry[0]:
@@ -456,6 +490,12 @@ class DFlashDisaggState:
             logger.warning(
                 f"DFlash disagg state: context request {rid} (session {session_id}) has no "
                 "captured drafter state; its generation side will fail the install"
+                + (
+                    f" (its capture was reclaimed after {reclaimed_age:.0f}s unbound; TTL "
+                    f"{_DISAGG_STATE_UNBOUND_TTL_EFFECTIVE_S:.0f}s)"
+                    if reclaimed_age is not None
+                    else ""
+                )
             )
         if session_id != rid:
             self.counters["ctx_session_ne_request_id"] += 1
