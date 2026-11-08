@@ -73,3 +73,39 @@ def test_detector_off_records_nothing(store_config, monkeypatch):
     request, _ = _first_pass(scheduler)
     scheduler.request_finished_by_layer_group(request, [FULL_AFTER, WINDOW_AFTER])
     assert scheduler.rebase_stats == {"save_page_moved": 0, "changed_indices": 0, "observations": 0}
+
+
+class _Recorder:
+    def __init__(self):
+        self.lines = []
+
+    def warning(self, message, *args, **kwargs):
+        self.lines.append(("W", str(message)))
+
+    def info(self, message, *args, **kwargs):
+        self.lines.append(("I", str(message)))
+
+    def debug(self, *args, **kwargs):
+        pass
+
+    error = warning
+
+
+def test_detector_announces_itself_and_reports_totals(store_config, monkeypatch):
+    recorder = _Recorder()
+    monkeypatch.setattr(scheduler_module, "logger", recorder)
+    monkeypatch.setattr(scheduler_module, "REBASE_REPORT_INTERVAL_S", 0.0)
+    scheduler = _scheduler(monkeypatch, detect=True, refresh=True)
+    assert any("REBASE DETECT on (refresh-at-emit on)" in m for _, m in recorder.lines)
+    _first_pass(scheduler)
+    totals = [m for kind, m in recorder.lines if "REBASE DETECT totals:" in m]
+    assert totals and "save_page_moved=0" in totals[-1] and "(refresh-at-emit on)" in totals[-1]
+
+
+def test_detector_off_is_silent(store_config, monkeypatch):
+    recorder = _Recorder()
+    monkeypatch.setattr(scheduler_module, "logger", recorder)
+    monkeypatch.setattr(scheduler_module, "REBASE_REPORT_INTERVAL_S", 0.0)
+    scheduler = _scheduler(monkeypatch, detect=False, refresh=True)
+    _first_pass(scheduler)
+    assert not any("REBASE DETECT" in m for _, m in recorder.lines)

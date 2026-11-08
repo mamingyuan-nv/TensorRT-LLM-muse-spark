@@ -77,6 +77,8 @@ SAVE_REFRESH_AT_EMIT_ENV = "TRTLLM_MOONCAKE_STORE_SAVE_REFRESH_AT_EMIT"
 #: a commit rebased the block after its save was addressed -- with SAVE_REFRESH_AT_EMIT_ENV off, the save may have
 #: staged a page another request now owns. Also counts page indices that changed between observations at all.
 REBASE_DETECT_ENV = "TRTLLM_MOONCAKE_STORE_REBASE_DETECT"
+#: Seconds between the detector's totals lines (and a line at start when it is on).
+REBASE_REPORT_INTERVAL_S = 60.0
 
 #: Set to 1 for ONE store lookup per request (s8mcp P1; DEP_MOONCAKE_DESIGN 11.5): the first lookup of a request -- the
 #: pool-aware ADP router's, the admission estimate's or the reservation's -- is remembered with the block it started
@@ -281,6 +283,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         #: REBASE_DETECT_ENV totals: saves whose page moved after they were addressed, page indices that changed
         #: between observations, observations made.
         self.rebase_stats = {"save_page_moved": 0, "changed_indices": 0, "observations": 0}
+        self._rebase_reported = time.monotonic()
+        if self._rebase_detect:
+            # The engagement line: the counts below are only ever logged when something moved, or once a minute.
+            logger.warning(
+                f"mooncake-store REBASE DETECT on (refresh-at-emit {'on' if self._refresh_at_emit else 'off'})"
+            )
         #: Finished requests whose deferred saves are still to be emitted (refresh-at-emit).
         self._finishing: Dict[int, _RequestState] = {}
         #: Holds to end without a save: requests reset while they had deferred saves (refresh-at-emit).
@@ -681,6 +689,14 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._release_only = []
         if self._pending_removals:
             metadata.window_removals, self._pending_removals = self._pending_removals, []
+        if self._rebase_detect and time.monotonic() - self._rebase_reported >= REBASE_REPORT_INTERVAL_S:
+            self._rebase_reported = time.monotonic()
+            stats = self.rebase_stats
+            logger.info(
+                f"mooncake-store REBASE DETECT totals: save_page_moved={stats['save_page_moved']}, "
+                f"changed_indices={stats['changed_indices']}, observations={stats['observations']} "
+                f"(refresh-at-emit {'on' if self._refresh_at_emit else 'off'})"
+            )
         return metadata
 
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
