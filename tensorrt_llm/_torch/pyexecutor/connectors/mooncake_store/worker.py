@@ -2160,16 +2160,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         try:
             base = self._snapshot_ring.address(offset)
             stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
             handle = _stream_handle(stream)
-            slot_addresses, position = [], 0
-            for page_addresses, page_sizes in zip(addresses, sizes):
-                slot_addresses.append(base + position)
-                for address, size in zip(page_addresses, page_sizes):
-                    _memcpy_async(base + position, int(address), int(size), _DEVICE_TO_HOST, handle)
-                    position += int(size)
-            stream.synchronize()
             meta = self._dg2_meta(transfers) if self._dg2 is not None else None
-            return self._put_snapshot(_Snapshot(offset, keys, slot_addresses, totals, meta))
+            snapshot = _Snapshot(offset, keys, [], totals, meta)
+            picked = [i for i in range(len(keys)) if self._dg2_selected(meta[i][1], keys[i])] if meta else []
+            position = 0
+            with torch.cuda.stream(stream):
+                for i in picked:
+                    snapshot.before[i] = self._device_copy(addresses[i], sizes[i])
+                for page_addresses, page_sizes in zip(addresses, sizes):
+                    snapshot.addresses.append(base + position)
+                    for address, size in zip(page_addresses, page_sizes):
+                        _memcpy_async(base + position, int(address), int(size), _DEVICE_TO_HOST, handle)
+                        position += int(size)
+                for i in picked:
+                    snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
+            stream.synchronize()
+            return self._put_snapshot(snapshot)
         finally:
             self._snapshot_ring.give_back(offset)
 
