@@ -1,21 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""F2: the attention-DP padding reserve of PyExecutor (default on with attention DP).
+"""F2: the attention-DP padding reserve of PyExecutor (default on with attention DP and KVCacheManagerV2).
 
 A rank whose pool cannot allocate its empty-batch padding dummy schedules an empty batch, and ``_can_queue`` then vetoes
-the forward on every attention-DP rank. Each rank therefore parks that very dummy (``ADP_PAD_RESERVE_REQUEST_ID``) and
-the empty-batch pad takes it over when its own allocation fails. Covered here, with the stub executor of
-test_py_executor.py:
+the forward on every attention-DP rank. Each rank therefore allocates that very dummy's KV cache once, under
+``ADP_PAD_RESERVE_REQUEST_ID``, and holds it for good; the empty-batch pad uses it whenever it cannot allocate its own.
+Covered here, with the stub executor of test_py_executor.py:
 
-* a full rank still pads (allocation failure, or a full speculative pool); the batch carries the reserve;
-* a rolled-back pad (the fleet still cannot queue) parks the reserve again instead of freeing it;
-* the reserve is acquired only when it can be allocated, outside warmup, once, and never enters active_requests;
-* with room, the padding calls equal the reserve-off ones; no attention DP or the env off: no reserve.
-No GPU required (the real-manager test is test_py_executor_adp_pad_reserve_real_manager.py).
+* a full rank still pads (allocation failure, a full speculative pool, or a failed capacity pre-check); the batch
+  carries a fresh use of the reserve, and the reserve stays held;
+* every use ends -- committed (``_terminate_request``) or rolled back (``_finalize_adp_dummy_allocation(False)``) --
+  giving back only what the use took (its sequence slot), never the KV cache; a repeated termination is a no-op;
+  consecutive pads keep using it;
+* the reserve is acquired only when it can be allocated, outside warmup, once, and never enters active_requests; it is
+  off without attention DP, with the env off, with the V1 KV manager or with a manager that keeps KV under the id;
+* with room, the padding calls equal the reserve-off ones.
+No GPU required (the real-manager tests are in test_py_executor_adp_pad_reserve_real_manager.py).
 """
 
 import importlib.util
 import types
+from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -23,7 +28,7 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor import py_executor as pe
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-from tensorrt_llm._torch.pyexecutor.resource_manager import NoFreeSlotsError
+from tensorrt_llm._torch.pyexecutor.resource_manager import NoFreeSlotsError, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
 pytestmark = pytest.mark.cpu_only
@@ -47,6 +52,12 @@ def _rank(**kwargs):
     for helper in ("_count_schedulable_active_requests", "_has_adp_dummy_kv_capacity",
                    "_should_skip_dummy_for_benchmark_disagg"):
         setattr(stub, helper, types.MethodType(getattr(PyExecutor, helper), stub))
+    stub._is_kv_manager_v2 = True
+    stub.seq_slots = Mock()
+    stub.resource_manager.resource_managers = OrderedDict([
+        (ResourceManagerType.SEQ_SLOT_MANAGER, stub.seq_slots),
+        (ResourceManagerType.KV_CACHE_MANAGER, stub.kv_cache_manager),
+    ])
     stub.active_requests = [_tpe._make_adp_request(_GEN)]
     stub.expected_num_active_requests = 1
     return stub
@@ -65,8 +76,15 @@ def _full_pool(stub):
     stub.kv_cache_manager.add_dummy_requests.side_effect = add
 
 
-def _calls(stub, rid):
-    return [c for c in stub.add_dummy_calls if c["request_ids"] == [rid]]
+def _calls(stub, rid, prepare=None):
+    return [c for c in stub.add_dummy_calls
+            if c["request_ids"] == [rid] and (prepare is None or c["prepare_resource"] is prepare)]
+
+
+def _pad(stub):
+    scheduled = ScheduledRequests()
+    PyExecutor._pad_empty_attention_dp_batch(stub, scheduled)
+    return scheduled
 
 
 def test_the_reserve_is_the_empty_batch_dummy_allocated_once_outside_active_requests():
@@ -77,7 +95,7 @@ def test_the_reserve_is_the_empty_batch_dummy_allocated_once_outside_active_requ
     call = _calls(stub, RESERVE)[0]
     assert call["is_gen"] is True and call["token_nums"] is None and call["prepare_resource"] is True
     assert call["max_num_draft_tokens"] == stub.max_total_draft_tokens
-    assert stub._adp_pad_reserve is not None
+    assert stub._adp_pad_reserve is not None and stub._adp_pad_reserve_in_use is False
     assert all(r.py_request_id != RESERVE for r in stub.active_requests)
 
 
@@ -89,28 +107,37 @@ def test_no_reserve_when_it_cannot_be_allocated_in_warmup_without_attention_dp_o
     PyExecutor._acquire_adp_pad_reserve(warm)
     no_adp = _rank(enable_attention_dp=False)
     PyExecutor._acquire_adp_pad_reserve(no_adp)
+    v1 = _rank()
+    v1._is_kv_manager_v2 = False  # V1's prepare_resources would grow one cache shared by every pad
+    PyExecutor._acquire_adp_pad_reserve(v1)
+    draft = _rank()
+    draft.resource_manager.resource_managers[ResourceManagerType.DRAFT_KV_CACHE_MANAGER] = Mock()
+    PyExecutor._acquire_adp_pad_reserve(draft)
     clean_env.setenv(pe.ADP_PAD_RESERVE_ENV, "0")
     off = _rank()
     PyExecutor._acquire_adp_pad_reserve(off)
-    for stub in (failed, warm, no_adp, off):
+    for stub in (failed, warm, no_adp, v1, draft, off):
         assert getattr(stub, "_adp_pad_reserve", None) is None
-    for stub in (warm, no_adp, off):
+    for stub in (warm, no_adp, v1, draft, off):
         assert _calls(stub, RESERVE) == []
 
 
-def test_a_full_rank_pads_its_empty_batch_with_the_reserve():
+def test_a_full_rank_pads_its_empty_batch_with_a_use_of_the_reserve():
     stub = _rank()
     PyExecutor._acquire_adp_pad_reserve(stub)
     reserve = stub._adp_pad_reserve
     _full_pool(stub)
-    scheduled = ScheduledRequests()
 
-    PyExecutor._pad_empty_attention_dp_batch(stub, scheduled)
+    scheduled = _pad(stub)
 
     assert len(_calls(stub, DUMMY)) == 1  # its own allocation was tried first
-    assert scheduled.batch_size == 1 and scheduled.generation_requests == [reserve]
-    assert reserve.is_attention_dp_dummy is True and reserve in stub.active_requests
-    assert stub._adp_pad_reserve is None and stub._pending_adp_dummy_request is reserve
+    assert scheduled.batch_size == 1
+    use = scheduled.generation_requests[0]
+    assert use.py_request_id == RESERVE and use is not reserve and use.py_from_adp_pad_reserve is True
+    assert _calls(stub, RESERVE, prepare=False)[0]["is_gen"] is True  # built without an allocation
+    assert use.is_attention_dp_dummy is True and use in stub.active_requests
+    assert stub._adp_pad_reserve is reserve and stub._adp_pad_reserve_in_use is True  # held, not handed over
+    assert stub._pending_adp_dummy_request is use
     stub.kv_cache_manager.free_resources.assert_not_called()
 
 
@@ -119,36 +146,91 @@ def test_a_full_speculative_pool_is_padded_with_the_reserve_and_its_slot():
     spec = Mock()
     stub.resource_manager.get_resource_manager.return_value = spec
     PyExecutor._acquire_adp_pad_reserve(stub)
-    reserve = stub._adp_pad_reserve
     spec.add_dummy_requests.side_effect = NoFreeSlotsError("slots full")
-    scheduled = ScheduledRequests()
 
-    PyExecutor._pad_empty_attention_dp_batch(stub, scheduled)
+    scheduled = _pad(stub)
 
-    assert scheduled.generation_requests == [reserve] and stub._adp_pad_reserve is None
+    assert [r.py_request_id for r in scheduled.generation_requests] == [RESERVE]
     freed = [c.args[0] for c in stub.kv_cache_manager.free_resources.call_args_list]
     assert [r.py_request_id for r in freed] == [DUMMY]  # the new dummy is given back, the reserve kept
+    assert spec.add_dummy_requests.call_count == 2  # the reserve's slot (acquire) and the failed dummy's; none per use
 
 
-def test_a_rolled_back_pad_parks_the_reserve_again():
+def test_a_failed_capacity_pre_check_is_padded_with_the_reserve():
+    stub = _rank()
+    PyExecutor._acquire_adp_pad_reserve(stub)
+    stub.kv_cache_manager.get_num_available_tokens.return_value = 0
+
+    scheduled = _pad(stub)
+
+    assert _calls(stub, DUMMY) == []  # no allocation attempted, as before
+    assert [r.py_request_id for r in scheduled.generation_requests] == [RESERVE]
+
+
+def test_a_rolled_back_use_gives_back_its_slot_and_keeps_the_reserve():
     stub = _rank()
     PyExecutor._acquire_adp_pad_reserve(stub)
     reserve = stub._adp_pad_reserve
     _full_pool(stub)
-    PyExecutor._pad_empty_attention_dp_batch(stub, ScheduledRequests())
+    use = _pad(stub).generation_requests[0]
 
     PyExecutor._finalize_adp_dummy_allocation(stub, False)  # another rank still could not queue
 
-    assert stub._adp_pad_reserve is reserve and reserve not in stub.active_requests
-    assert reserve.is_attention_dp_dummy is False
+    assert use not in stub.active_requests and stub._pending_adp_dummy_request is None
+    assert stub._adp_pad_reserve is reserve and stub._adp_pad_reserve_in_use is False
+    stub.seq_slots.free_resources.assert_called_once_with(use)
     stub.kv_cache_manager.free_resources.assert_not_called()
+
+
+def test_a_committed_use_ends_in_termination_without_freeing_the_kv_cache_and_only_once():
+    stub = _rank()
+    PyExecutor._acquire_adp_pad_reserve(stub)
+    _full_pool(stub)
+    use = _pad(stub).generation_requests[0]
+    PyExecutor._finalize_adp_dummy_allocation(stub, True)
+
+    PyExecutor._terminate_request(stub, use)
+    PyExecutor._terminate_request(stub, use)  # e.g. a second teardown path: must not free a later use's slot
+
+    stub.seq_slots.free_resources.assert_called_once_with(use)
+    stub.kv_cache_manager.free_resources.assert_not_called()
+    assert stub._adp_pad_reserve_in_use is False
+
+
+def test_consecutive_pads_keep_using_the_reserve():
+    stub = _rank()
+    PyExecutor._acquire_adp_pad_reserve(stub)
+    reserve = stub._adp_pad_reserve
+    _full_pool(stub)
+    uses = []
+    for n in range(6):
+        scheduled = _pad(stub)
+        assert scheduled.batch_size == 1, n
+        use = scheduled.generation_requests[0]
+        uses.append(use)
+        if n % 2:
+            PyExecutor._finalize_adp_dummy_allocation(stub, False)
+        else:
+            PyExecutor._finalize_adp_dummy_allocation(stub, True)
+            stub.active_requests.remove(use)
+            PyExecutor._terminate_request(stub, use)
+        assert stub._adp_pad_reserve is reserve and stub._adp_pad_reserve_in_use is False
+    assert len({id(u) for u in uses}) == 6 and {u.py_request_id for u in uses} == {RESERVE}
+    assert stub.seq_slots.free_resources.call_count == 6
+    stub.kv_cache_manager.free_resources.assert_not_called()
+
+
+def test_an_open_use_is_not_handed_out_twice():
+    stub = _rank()
+    PyExecutor._acquire_adp_pad_reserve(stub)
+    first = PyExecutor._take_adp_pad_reserve_as_dummy(stub)
+    assert first is not None and PyExecutor._take_adp_pad_reserve_as_dummy(stub) is None
 
 
 def test_without_a_reserve_a_full_rank_degrades_as_before():
     stub = _rank()
     _full_pool(stub)
-    scheduled = ScheduledRequests()
-    PyExecutor._pad_empty_attention_dp_batch(stub, scheduled)
+    scheduled = _pad(stub)
     assert scheduled.batch_size == 0 and stub._pending_adp_dummy_request is None
 
 
@@ -160,8 +242,7 @@ def test_with_room_the_padding_calls_equal_the_reserve_off_ones(clean_env):
             clean_env.delenv(pe.ADP_PAD_RESERVE_ENV, raising=False)
         stub = _rank()
         PyExecutor._acquire_adp_pad_reserve(stub)
-        scheduled = ScheduledRequests()
-        PyExecutor._pad_empty_attention_dp_batch(stub, scheduled)
+        scheduled = _pad(stub)
         dummy = scheduled.generation_requests[0]
         return _calls(stub, DUMMY), scheduled.batch_size, dummy.py_request_id, stub.kv_cache_manager.free_resources.call_count
 
