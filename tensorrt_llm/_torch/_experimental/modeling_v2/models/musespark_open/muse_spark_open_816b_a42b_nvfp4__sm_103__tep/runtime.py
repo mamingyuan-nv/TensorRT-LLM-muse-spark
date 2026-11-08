@@ -1082,10 +1082,23 @@ def make_runtime_hooks(model: Any) -> RuntimeHooks:
     writer = plan is None or plan.enabled("sampler_store")
     one_stream = plan is not None and plan.enabled("step_loop_on_execution_stream")
     incremental_blocks = plan is not None and plan.enabled("incremental_block_offsets")
+    # TEP-ctx campaign shim (Amendment TEP-A3 addendum 2): on an engine whose RuntimeHooks has no
+    # step_loop_on_execution_stream field (image fc6d7acc84) the keyword is passed only when the path is on,
+    # and the path refuses to be on there. A ctx server never turns it on (the lever's auto rule: no decode step).
+    import inspect as _inspect
+
+    hook_kw = {}
+    if "step_loop_on_execution_stream" in _inspect.signature(RuntimeHooks).parameters:
+        hook_kw["step_loop_on_execution_stream"] = one_stream
+    elif one_stream:
+        raise ValueError(
+            "[musespark_open] step_loop_on_execution_stream is on but this engine's RuntimeHooks has no such "
+            "field; set MUSESPARK_OPEN_LEVER_STEP_LOOP_ON_EXECUTION_STREAM=off"
+        )
     hooks = RuntimeHooks(
         step_input_stager=StepInputStaging(pp_size, incremental_blocks, plan) if stager else None,
         sampler_store_writer=SampleStoreWriter(pp_size) if writer else None,
-        step_loop_on_execution_stream=one_stream,
+        **hook_kw,
     )
     _sc.warm_up()
     logger.info(
