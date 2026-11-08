@@ -236,26 +236,12 @@ class ADPRouter(ABC):
             # cache manager (works with or without block reuse, though it is
             # most beneficial with reuse on), so it is checked before the
             # KV-cache-aware path and takes precedence when both are enabled.
-            placement = attention_dp_config.kv_cache_routing_new_conv_placement
-            # Default off: only the opt-in kv_prefix placement takes the KV cache manager
-            # and the kv-cache-aware scoring knobs; every other placement constructs the
-            # router exactly as before.
-            kv_prefix_kwargs = (
-                dict(
-                    kv_cache_manager=kv_cache_manager,
-                    load_balance_weight=attention_dp_config.kv_cache_routing_load_balance_weight,
-                    match_rate_threshold=attention_dp_config.kv_cache_routing_match_rate_threshold,
-                )
-                if placement == "kv_prefix"
-                else {}
-            )
             return ConversationAwareADPRouter(
                 dist=dist,
                 has_seq_slot_headroom=has_seq_slot_headroom,
                 max_sessions=attention_dp_config.kv_cache_routing_max_sessions,
                 fair_share_multiplier=attention_dp_config.kv_cache_routing_fair_share_multiplier,
-                new_conv_placement=placement,
-                **kv_prefix_kwargs,
+                new_conv_placement=attention_dp_config.kv_cache_routing_new_conv_placement,
             )
 
         if (
@@ -862,28 +848,11 @@ class KVCacheAwareADPRouter(ADPRouter):
 class ConversationAwareADPRouter(ADPRouter):
     """Pins each conversation to a single attention-DP rank: the first request
     of a conversation is placed by ``new_conv_placement`` (``round_robin`` by
-    default, ``least_queued``, ``least_tokens``, or the opt-in ``kv_prefix``),
-    and every later request with the same ``conversation_id`` returns to that
-    rank, keeping the conversation's KV-cache prefix on one rank. Requests
-    without a ``conversation_id`` fall back to the same ``new_conv_placement``
-    policy.
-
-    ``kv_prefix`` (default off) places a request that has no pinned rank by the
-    KVCacheAwareADPRouter score instead of by load alone: every rank probes its
-    radix tree for the request's usable prefix (``gather_prefix_matches``, only
-    for requests whose conversation is not pinned yet), and the request goes to
-    the rank minimizing ``(tokens - match) + load_balance_weight * normalized
-    load`` among the ranks under the soft cap, with match lengths counted only
-    when the best match exceeds ``match_rate_threshold`` of the request. A new
-    conversation that shares a prefix with earlier ones (sibling sub-agents,
-    same-type sub-agents of other sessions) then lands on the rank already
-    holding that prefix. Pinned conversations are routed exactly as before.
+    default, ``least_queued``, or ``least_tokens``), and every later request with
+    the same ``conversation_id`` returns to that rank, keeping the conversation's
+    KV-cache prefix on one rank. Requests without a ``conversation_id`` fall
+    back to the same ``new_conv_placement`` policy.
     """
-
-    #: kv_prefix probes at most this many leading prompt tokens per request: the
-    #: shared prefixes it looks for are far shorter, and the probe runs on the
-    #: executor loop.
-    KV_PREFIX_PROBE_MAX_TOKENS = 1 << 16
 
     # Default LRU cap on the conversation->rank map (entries are ~tens of
     # bytes each). Bounds memory on long-running servers as conversations churn.
@@ -896,9 +865,6 @@ class ConversationAwareADPRouter(ADPRouter):
         max_sessions: int = DEFAULT_MAX_SESSIONS,
         fair_share_multiplier: float = 2.0,
         new_conv_placement: str = "round_robin",
-        kv_cache_manager=None,
-        load_balance_weight: float = 1.0,
-        match_rate_threshold: float = 0.1,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._conv_to_rank: "OrderedDict[str, int]" = OrderedDict()
@@ -906,45 +872,17 @@ class ConversationAwareADPRouter(ADPRouter):
         self._fair_share_multiplier = max(1.0, float(fair_share_multiplier))
         self._new_conv_placement = (
             new_conv_placement
-            if new_conv_placement in ("round_robin", "least_queued", "least_tokens", "kv_prefix")
+            if new_conv_placement in ("round_robin", "least_queued", "least_tokens")
             else "round_robin"
         )
         self._round_robin_cursor = 0
-        # Opt-in kv_prefix placement (default off: the attributes below stay inert).
-        self.kv_cache_manager = None
-        self._all_ranks_prefix_matches: List[Dict[int, int]] = []
-        self._kv_prefix_stats = [0, 0, 0]  # prefix-placed, load-over-prefix, below the gate
-        if self._new_conv_placement == "kv_prefix":
-            if kv_cache_manager is None or not getattr(kv_cache_manager, "enable_block_reuse", False):
-                logger.warning(
-                    "[adp_router][conv] kv_cache_routing_new_conv_placement='kv_prefix' needs "
-                    "a KV cache manager with block reuse; placing new conversations by "
-                    "least_tokens instead"
-                )
-                self._new_conv_placement = "least_tokens"
-            else:
-                self.kv_cache_manager = kv_cache_manager
-                self.needs_prefix_matches = True
-                self._load_balance_weight = float(load_balance_weight)
-                self._match_rate_threshold = float(match_rate_threshold)
 
     def create_rank_state(
         self,
         active_requests: list[LlmRequest],
         new_requests: list[RequestQueueItem],
     ) -> RankState:
-        if self.needs_prefix_matches:
-            # kv_prefix: remaining-to-compute tokens net of KV cache hits, the scale
-            # of the prefix score (as KVCacheAwareADPRouter.create_rank_state).
-            if self.dist.has_cp_helix:
-                num_active_tokens = sum(
-                    max(req.total_input_len_cp - req.cached_tokens, 0) for req in active_requests
-                )
-            else:
-                num_active_tokens = sum(
-                    max(req.py_orig_prompt_len - req.cached_tokens, 0) for req in active_requests
-                )
-        elif self.dist.has_cp_helix:
+        if self.dist.has_cp_helix:
             num_active_tokens = sum(req.total_input_len_cp for req in active_requests)
         else:
             num_active_tokens = sum(req.py_orig_prompt_len for req in active_requests)
@@ -953,96 +891,6 @@ class ConversationAwareADPRouter(ADPRouter):
             num_active_requests=len(active_requests),
             num_active_tokens=num_active_tokens,
         )
-
-    def gather_prefix_matches(self, new_requests: list[RequestQueueItem]) -> None:
-        """kv_prefix only (the executor calls it when ``needs_prefix_matches``).
-
-        Probes this rank's radix tree for the usable prefix of every request whose
-        conversation is not pinned yet, and allgathers ``(request id, match)``
-        across the attention-DP ranks. A pinned request (or one without a request
-        object) contributes 0 without a probe: the conversation map is identical on
-        every rank, so every rank skips the same requests and the allgather stays
-        symmetric.
-        """
-        local_matches: list[int] = []
-        for req_item in new_requests:
-            match_len = 0
-            req = req_item.request
-            conv_id = self._conversation_id(req_item)
-            if req is not None and not (conv_id is not None and conv_id in self._conv_to_rank):
-                tokens = getattr(req, "input_token_ids", None) or []
-                limit = min(len(tokens) - 1, self.KV_PREFIX_PROBE_MAX_TOKENS)
-                probe_tokens = list(tokens[:limit]) if limit > 0 else []
-                if probe_tokens:
-                    lora_config = getattr(req, "lora_config", None)
-                    lora_task_id = lora_config.task_id if lora_config is not None else None
-                    match_len = int(
-                        self.kv_cache_manager.probe_prefix_match_length(
-                            probe_tokens,
-                            lora_task_id,
-                            cache_salt=getattr(req, "cache_salt", None),
-                        )
-                    )
-            local_matches.extend([req_item.id, match_len])
-        all_data = self.dist.tp_allgather(local_matches)
-        self._all_ranks_prefix_matches = [
-            {rank_data[i]: rank_data[i + 1] for i in range(0, len(rank_data), 2)}
-            for rank_data in all_data
-        ]
-
-    def _match_len(self, rank: int, req_id: int) -> int:
-        matches = self._all_ranks_prefix_matches
-        return matches[rank].get(req_id, 0) if rank < len(matches) else 0
-
-    def _kv_prefix_rank(
-        self,
-        req_item,
-        soft_cap: int,
-        all_ranks_num_active_requests: List[int],
-        prefix_load: List[float],
-    ) -> int:
-        """kv_prefix placement of a request without a pinned rank (deterministic).
-
-        Ranks under ``soft_cap`` (all ranks if none is) are scored as in
-        KVCacheAwareADPRouter: ``(tokens - match) + load_balance_weight *
-        load / total_load * tokens``, with every match counted as 0 unless the
-        best one exceeds ``match_rate_threshold`` of the request. Ties go to the
-        lower load, then the rotating cursor. ``prefix_load`` accumulates the
-        placed request's tokens net of its match on the chosen rank.
-        """
-        tp_size = len(all_ranks_num_active_requests)
-        cands = [r for r in range(tp_size) if all_ranks_num_active_requests[r] < soft_cap]
-        cands = cands or list(range(tp_size))
-        req_tokens = max(_num_input_tokens(req_item.request), 1)
-        match = {r: self._match_len(r, req_item.id) for r in cands}
-        best_match = max(match.values())
-        gate = best_match / req_tokens > self._match_rate_threshold
-        denom = max(sum(prefix_load[r] for r in cands), float(req_tokens))
-
-        def key(r: int):
-            m = match[r] if gate else 0
-            score = (req_tokens - m) + self._load_balance_weight * prefix_load[r] / denom * req_tokens
-            return (score, prefix_load[r], (r - self._round_robin_cursor) % tp_size)
-
-        rank = min(cands, key=key)
-        self._round_robin_cursor = (rank + 1) % tp_size
-        prefix_load[rank] += max(req_tokens - match[rank], 0)
-        if not gate:
-            self._kv_prefix_stats[2] += 1
-        elif match[rank] == best_match:
-            self._kv_prefix_stats[0] += 1
-        else:
-            self._kv_prefix_stats[1] += 1
-        if sum(self._kv_prefix_stats) >= 1000:
-            if self.dist.tp_rank == 0:
-                logger.info(
-                    "[adp_router][kv_prefix] last 1000 unpinned placements: "
-                    f"prefix {self._kv_prefix_stats[0]}, load over prefix "
-                    f"{self._kv_prefix_stats[1]}, below the match gate "
-                    f"{self._kv_prefix_stats[2]}; tracked_convs={len(self._conv_to_rank)}"
-                )
-            self._kv_prefix_stats = [0, 0, 0]
-        return rank
 
     @staticmethod
     def _conversation_id(req_item) -> "str | None":
@@ -1141,15 +989,6 @@ class ConversationAwareADPRouter(ADPRouter):
                     _num_input_tokens(item.request) for item in all_ranks_new_requests[state.rank]
                 )
 
-        # kv_prefix: per-rank remaining-to-compute load plus this call's admissions.
-        prefix_load: list[float] = []
-        if self._new_conv_placement == "kv_prefix":
-            prefix_load = [0.0] * tp_size
-            for state in all_rank_states:
-                prefix_load[state.rank] = float(state.num_active_tokens) + sum(
-                    _num_input_tokens(item.request) for item in all_ranks_new_requests[state.rank]
-                )
-
         # 2) Soft cap for spreading new conversations across ranks, clamped to
         #    per-rank slot capacity so no placement path can overfill a rank.
         #    Sticky returns gate on the hard cap and may still exceed this cap,
@@ -1213,14 +1052,7 @@ class ConversationAwareADPRouter(ADPRouter):
                 # First turn of a new conversation, sticky-overflow, or no
                 # conversation_id -> spread under the soft cap using the
                 # configured count- or token-based placement strategy.
-                if self._new_conv_placement == "kv_prefix":
-                    rank = self._kv_prefix_rank(
-                        req_item,
-                        expected_num_active_requests,
-                        all_ranks_num_active_requests,
-                        prefix_load,
-                    )
-                elif self._new_conv_placement == "least_tokens":
+                if self._new_conv_placement == "least_tokens":
                     rank = _least_active_tokens(expected_num_active_requests)
                 elif self._new_conv_placement == "least_queued":
                     rank = _least_loaded(expected_num_active_requests)

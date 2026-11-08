@@ -2002,7 +2002,7 @@ class AttentionDpConfig(StrictBaseModel):
         "are tracked, bounding memory on long-running servers. Only used when "
         "kv_cache_routing_conversation_affinity is True.")
     kv_cache_routing_new_conv_placement: Literal[
-        "round_robin", "least_queued", "least_tokens", "kv_prefix"] = Field(
+        "round_robin", "least_queued", "least_tokens"] = Field(
             default="round_robin",
             description=
             "Placement policy in conversation-affinity routing for requests "
@@ -2012,13 +2012,7 @@ class AttentionDpConfig(StrictBaseModel):
             "the fewest live requests. 'least_tokens' chooses the fewest active "
             "prompt tokens, including requests assigned in the current batch; "
             "ties use live request count, then the rotating rank cursor. "
-            "Active prompt tokens estimate work, not cached KV residency. "
-            "'kv_prefix' (opt-in) places such a request on the rank holding its "
-            "longest usable cached prefix, scored as in kv-cache-aware routing "
-            "(kv_cache_routing_load_balance_weight, "
-            "kv_cache_routing_match_rate_threshold, "
-            "kv_cache_routing_fair_share_multiplier); it needs block reuse and "
-            "otherwise falls back to 'least_tokens'. Existing "
+            "Active prompt tokens estimate work, not cached KV residency. Existing "
             "conversation->rank pins are unaffected. Only used when "
             "kv_cache_routing_conversation_affinity is True.")
 

@@ -25,6 +25,7 @@ tensorrt_llm/_torch/disaggregation/native/bounce/core.py
 tensorrt_llm/_torch/disaggregation/native/bounce/impl.py
 tensorrt_llm/_torch/disaggregation/native/bounce/gather_scatter.py
 tensorrt_llm/_torch/disaggregation/native/messenger.py
-# From s8kvp (prefix-loss F3-alt): the image's attention-DP router, for the default-off kv_prefix placement of NEW
-# conversations under conversation-affinity routing; added byte-identical first, edited in the next commit.
+# From s8kvp: the image's attention-DP router (scheduler/adp_router.py), added byte-identical. Its kv_prefix edit was
+# removed on s8main (served F3-alt FAIL), so the file is again the image's (tree_check: identical, unchanged since its
+# first commit). It stays declared because s8mc's pool-aware routing edits this engine file next.
 tensorrt_llm/_torch/pyexecutor/scheduler/adp_router.py
