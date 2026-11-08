@@ -74,10 +74,11 @@ def _is_dummy_request(request) -> bool:
     lockstep, and CUDA-graph warm-up uses them too. They own pages but no
     content, so a connector must neither look them up, save them nor pin them.
     """
-    return bool(
-        getattr(request, "is_attention_dp_dummy", False)
-        or getattr(request, "is_dummy_request", False)
-        or getattr(request, "is_cuda_graph_dummy", False)
+    # Compared against True: a flag that is not a real bool (a mock, a binding
+    # object) must not turn a real request into a dummy.
+    return any(
+        getattr(request, name, False) is True
+        for name in ("is_attention_dp_dummy", "is_dummy_request", "is_cuda_graph_dummy")
     )
 
 
