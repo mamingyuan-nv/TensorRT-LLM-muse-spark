@@ -752,6 +752,12 @@ def test_config_reads_the_master_address_from_a_file_or_the_environment(tmp_path
         MooncakeStoreConnectorConfig.from_file(str(cfg))
     addr.write_text("10.1.2.3:8700\n")
     assert MooncakeStoreConnectorConfig.from_file(str(cfg)).master_server_address == "10.1.2.3:8700"
+    monkeypatch.setenv("SLURM_JOB_ID", "777")
+    addr.write_text("10.1.2.4:8700 666\n")  # an earlier job's master
+    with pytest.raises(ValueError, match="holds no host:port"):
+        MooncakeStoreConnectorConfig.from_file(str(cfg))
+    addr.write_text("10.1.2.5:8700 777\n")
+    assert MooncakeStoreConnectorConfig.from_file(str(cfg)).master_server_address == "10.1.2.5:8700"
     cfg.write_text(json.dumps({"master_server_address": "env:MY_MASTER", "model_key": "m"}))
     monkeypatch.setenv("MY_MASTER", "10.9.9.9:8700")
     assert MooncakeStoreConnectorConfig.from_file(str(cfg)).master_server_address == "10.9.9.9:8700"

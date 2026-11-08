@@ -287,9 +287,13 @@ def _resolve_indirect_address(value: str) -> str:
     while True:
         try:
             with open(address_path) as handle:
-                resolved = handle.readline().strip()
-            if split_address(resolved) is not None:
-                return resolved
+                fields = handle.readline().split()
+            # "host:port [slurm job id]": a file left by an earlier job of the
+            # same deployment is not this job's master, so it is waited past.
+            job = os.environ.get("SLURM_JOB_ID")
+            current = len(fields) < 2 or not job or fields[1] == job
+            if fields and current and split_address(fields[0]) is not None:
+                return fields[0]
         except OSError:
             pass
         if time.monotonic() >= deadline:
