@@ -204,3 +204,40 @@ def test_fuse_regbal_needs_context_fuse_fmha():
         ctx_levers.construct_ctx_levers(object(), SimpleNamespace(quant_config=None), SimpleNamespace(paths=("flat_moe",)), {ENV: "fuse_regbal"})
     done = ctx_levers.construct_ctx_levers(object(), SimpleNamespace(quant_config=None), SimpleNamespace(paths=("context_fuse_fmha",)), {ENV: "fuse_regbal"})
     assert done == ("fuse_regbal",)
+
+
+# ----------------------------------------------------------------------------------------------------- finalize_c14
+
+
+def test_finalize_c14_replaces_finalize_bf16_where_it_is_installed_only(monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.moe import (  # noqa: E501
+        WorkspaceFinalize,
+    )
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.moe._finalize_c14 import (  # noqa: E501
+        library as c14lib,
+    )
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.moe.finalize_bf16 import (  # noqa: E501
+        finalize_bf16,
+    )
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.moe.finalize_c14 import (  # noqa: E501
+        finalize_c14,
+    )
+
+    measured = SimpleNamespace(kernel_info=lambda: (128, 0, 4, 6, 3, 49664, 8))
+    monkeypatch.setattr(c14lib, "load_agreed", lambda mapping: measured)
+    monkeypatch.setattr(dispatch, "agreed_install", lambda mapping, install, *a, **k: install())
+    monkeypatch.setattr(layers, "_mapping", lambda model: None)
+    with pytest.raises(ValueError, match="no layer runs finalize_bf16"):
+        ctx_levers.install_finalize_c14(SimpleNamespace(layers=[]))
+    flat = SimpleNamespace(_d8_finalize=finalize_bf16)
+    other = SimpleNamespace(_d8_finalize=None)
+    hook = WorkspaceFinalize(None, finalize_bf16, False)
+    bf16 = SimpleNamespace(experts=SimpleNamespace(unfinalized_combine_fn=hook))
+    model = SimpleNamespace(layers=[SimpleNamespace(feed_forward=m) for m in (flat, other, bf16)])
+    assert ctx_levers.install_finalize_c14(model) == 2
+    assert flat._d8_finalize is finalize_c14 and hook.op is finalize_c14 and other._d8_finalize is None
+    monkeypatch.setattr(c14lib, "load_agreed", lambda mapping: SimpleNamespace(kernel_info=lambda: (160, 64, 3, 6, 3, 0, 8)))
+    flat._d8_finalize = finalize_bf16
+    with pytest.raises(ValueError, match="measured build"):
+        ctx_levers.install_finalize_c14(SimpleNamespace(layers=[SimpleNamespace(feed_forward=flat)]))
+    assert flat._d8_finalize is finalize_bf16  # refused: nothing changed

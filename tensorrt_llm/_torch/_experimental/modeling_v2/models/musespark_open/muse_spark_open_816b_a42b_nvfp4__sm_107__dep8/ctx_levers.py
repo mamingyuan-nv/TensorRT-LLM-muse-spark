@@ -21,6 +21,13 @@ Every ctx lever is bitwise: it changes which kernel or kernel configuration comp
   955609: FC1 2,688.7 -> 1,782.6 us, FC2 1,213.8 -> 704.9 us). The tactic is named only inside the two layers' own
   ``run_moe`` (a scoped answer of FlashInfer's ``AutoTuner.choose_one`` for the op ``flashinfer::trtllm_bf16_moe``),
   so no other op and no other layer sees it. A named tactic the runner does not list for the call raises.
+* ``finalize_c14``: the MoE finalize of the prefill call (``finalize_in_workspace``'s sparse band, above 512
+  dispatched rows) runs the C14 CUDA kernel (``ops/moe/finalize_c14``, port of p2/pf_finalize C14: more rows in
+  flight per SM, the same arithmetic operation for operation) instead of the Triton sparse kernel; every other band
+  and layout stays ``finalize_bf16``. Bitwise (lab 266/266; the s8ck G0 cell against this tree's Triton kernel); in
+  the lab 89-92 vs 170-174 us per 64,000-row call. Installed where ``finalize_in_workspace`` installed
+  ``finalize_bf16`` (the flat chain's ``_d8_finalize`` and the BF16-expert layers' ``WorkspaceFinalize.op``); named
+  without that fast path, it raises. Its library is built and checked at construction, agreed over the TP group.
 * ``fuse_regbal``: the K = 64 build of the ``context_fuse_fmha`` library (the 16 global layers' owned FMHA) carries
   the REGBAL register split (``ops/attention/_fuse_fmha/library.py`` ``REGBAL_DEFINES``; ``setmaxnreg`` 224 / 56):
   the same instructions and math, bitwise equal to the served build (s6d_rb RB-B, 78 rows). The library reads the
@@ -47,7 +54,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 
 #: Every ctx lever, in install order.
-LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "fuse_regbal")
+LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "finalize_c14", "fuse_regbal")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -193,6 +200,51 @@ def install_bf16_expert_tactics(text_model: Any, quant_config: Any) -> Tuple[int
     return _dispatch.agreed_install(_mapping(text_model), install)
 
 
+# ------------------------------------------------------------------------------------------------------ finalize_c14
+
+
+def install_finalize_c14(text_model: Any) -> int:
+    """``finalize_c14``: ``finalize_c14`` replaces ``finalize_bf16`` on every layer ``finalize_in_workspace`` gave it
+    (the flat chain's ``_d8_finalize``, the BF16-expert layers' ``WorkspaceFinalize.op``). Returns how many. The library
+    is built, loaded and checked (``check_kernel``) on every rank first; the refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: when no layer runs ``finalize_bf16`` (``finalize_in_workspace`` is not composed) or the loaded
+            kernel is not the measured build.
+    """
+    from .layers import _mapping
+    from .moe import WorkspaceFinalize
+    from .ops.moe._finalize_c14 import library as _library
+    from .ops.moe.finalize_bf16 import finalize_bf16
+    from .ops.moe.finalize_c14 import finalize_c14
+
+    mapping = _mapping(text_model)
+    lib = _library.load_agreed(mapping)
+    sites = []
+    for layer in getattr(text_model, "layers", ()):
+        moe = getattr(layer, "feed_forward", None)
+        if getattr(moe, "_d8_finalize", None) is finalize_bf16:
+            sites.append((moe, "_d8_finalize"))
+        hook = getattr(getattr(moe, "experts", None), "unfinalized_combine_fn", None)
+        if isinstance(hook, WorkspaceFinalize) and hook.op is finalize_bf16:
+            sites.append((hook, "op"))
+
+    def install():
+        refusals = []
+        if not sites:
+            refusals.append("no layer runs finalize_bf16 (the finalize_in_workspace fast path is not composed)")
+        why = _library.check_kernel(lib)
+        if why is not None:
+            refusals.append(why)
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever finalize_c14 cannot serve: " + "; ".join(refusals))
+        for obj, attr in sites:
+            setattr(obj, attr, finalize_c14)
+        return len(sites)
+
+    return _dispatch.agreed_install(mapping, install)
+
+
 # ------------------------------------------------------------------------------------------------------- construct
 
 
@@ -216,6 +268,10 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
             f"{_dispatch.TAG} dep8 ctx lever bf16_expert_tactics: BF16-expert layers {list(indices)} name the FlashInfer "
             f"BF16 MoE tactic {[(low, list(t)) for low, t in BF16_EXPERT_TACTICS]} (fewest dispatched rows, tactic)"
         )
+    if "finalize_c14" in names:
+        count = install_finalize_c14(text_model)
+        done.append("finalize_c14")
+        logger.info(f"{_dispatch.TAG} dep8 ctx lever finalize_c14: {count} finalize sites run the C14 kernel in the sparse band")
     if "fuse_regbal" in names:
         if "context_fuse_fmha" not in tuple(getattr(plan, "paths", ()) or ()):
             raise ValueError(f"{_dispatch.TAG} dep8 ctx lever fuse_regbal needs the context_fuse_fmha fast path")
