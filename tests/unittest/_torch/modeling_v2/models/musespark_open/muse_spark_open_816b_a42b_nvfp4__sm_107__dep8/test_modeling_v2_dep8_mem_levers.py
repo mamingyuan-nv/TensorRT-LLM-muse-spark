@@ -84,7 +84,8 @@ def test_repoint_moves_every_reference_to_the_old_module():
         draft_model=SimpleNamespace(lm_head=old, draft_model_full=SimpleNamespace(lm_head=object(),
                                                                                   model=SimpleNamespace(embed_tokens=old))),
     )
-    assert mem_levers._repoint(lm, old, new, mem_levers._EMBED_PATHS) == [
+    embed_paths = ("model.embed_tokens", "draft_model.draft_model_full.model.embed_tokens", "draft_model.model.embed_tokens")
+    assert mem_levers._repoint(lm, old, new, embed_paths) == [
         "model.embed_tokens", "draft_model.draft_model_full.model.embed_tokens"]
     assert lm.model.embed_tokens is new and lm.draft_model.draft_model_full.model.embed_tokens is new
     assert mem_levers._repoint(lm, old, new, mem_levers._HEAD_PATHS) == ["lm_head", "draft_model.lm_head"]
