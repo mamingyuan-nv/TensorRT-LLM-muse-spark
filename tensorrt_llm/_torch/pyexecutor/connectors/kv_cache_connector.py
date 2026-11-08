@@ -34,6 +34,7 @@ The Connector API is split into two parts:
 To implement a custom KV connector, you need to implement both the scheduler and worker-side interfaces.
 """
 
+import os
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -65,6 +66,27 @@ if TYPE_CHECKING:
 # (tensorrt_llm/logger.py:284-287), so the key survives a run that printed
 # nothing; a test that wants to observe the warning has to clear it first.
 V2_RETENTION_IGNORED_LOG_KEY = "kv_connector_v2_retention_config_ignored"
+
+#: Set to 1 to answer `KvCacheConnectorManager.estimate_prefix_tokens` under
+#: tensor parallelism (a leader broadcast per call; every rank must call it for
+#: the same requests in the same order, as scheduler_v2's admission heuristics
+#: do). Attention DP needs no opt-in: it answers locally.
+TP_ESTIMATE_ENV = "TRTLLM_KV_CONNECTOR_TP_ESTIMATE"
+
+
+def _is_dummy_request(request) -> bool:
+    """Whether *request* is a padding request with no prompt of its own.
+
+    Attention DP pads every rank's batch with dummies so the fleet steps in
+    lockstep, and CUDA-graph warm-up uses them too. They own pages but no
+    content, so a connector must neither look them up, save them nor pin them.
+    """
+    # Compared against True: a flag that is not a real bool (a mock, a binding
+    # object) must not turn a real request into a dummy.
+    return any(
+        getattr(request, name, False) is True
+        for name in ("is_attention_dp_dummy", "is_dummy_request", "is_cuda_graph_dummy")
+    )
 
 
 # Used to store data for a single inflight request.
@@ -175,6 +197,12 @@ def _satisfy_flat_abstracts(cls: type, base: type, pairs: Dict[str, str]) -> Non
 
 
 class KvCacheConnectorWorker(ABC):
+    #: Whether this worker runs owner-local under attention data parallelism:
+    #: one worker per attention-DP rank moving only that rank's requests, with
+    #: KV that every rank addresses the same way (each rank holds all KV heads
+    #: of its own requests). See `KvCacheConnectorManager` (enable_attention_dp).
+    supports_attention_dp: bool = False
+
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
         self._metadata = None
@@ -347,6 +375,10 @@ class KvCacheConnectorWorker(ABC):
 
 
 class KvCacheConnectorScheduler(ABC):
+    #: Whether this scheduler can run once per attention-DP rank, deciding only
+    #: for the requests that rank owns. See `KvCacheConnectorWorker`.
+    supports_attention_dp: bool = False
+
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
         super().__init__()
@@ -680,6 +712,8 @@ class KvCacheConnectorSchedulerOutputManager:
         for req in scheduled_batch.context_requests:
             if req.request_id in new_async_requests.loading_ids:
                 continue
+            if _is_dummy_request(req):
+                continue
 
             is_new = req.request_id not in self.requests
 
@@ -697,6 +731,8 @@ class KvCacheConnectorSchedulerOutputManager:
                 scheduler_output.cached_requests.append(request_data)
 
         for req in scheduled_batch.generation_requests:
+            if _is_dummy_request(req):
+                continue
             request_data = self.requests[req.request_id].update_and_build_data(
                 req, kv_cache_manager
             )
@@ -737,16 +773,43 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
     """
 
     def __init__(
-        self, worker: KvCacheConnectorWorker, scheduler: Optional[KvCacheConnectorScheduler]
+        self,
+        worker: KvCacheConnectorWorker,
+        scheduler: Optional[KvCacheConnectorScheduler],
+        *,
+        enable_attention_dp: bool = False,
     ):
-        assert (scheduler is not None) == (mpi_rank() == 0), (
-            "The scheduler may only exist on rank 0!"
-        )
+        """
+        Args:
+            worker: This rank's connector worker.
+            scheduler: The connector scheduler: on rank 0 only under tensor
+                parallelism, on every rank under attention data parallelism.
+            enable_attention_dp: Run owner-local. Each attention-DP rank
+                schedules its own requests, so every rank has its own scheduler
+                and every decision -- lookups, reservations, saves, completion
+                -- is local to the rank that owns the request. No connector
+                call is broadcast or gathered across ranks on the request path:
+                the ranks call the connector for different requests, in
+                different orders and counts, so a collective would pair
+                unrelated calls. Both connector classes must declare
+                ``supports_attention_dp``.
+        """
+        if enable_attention_dp:
+            assert scheduler is not None, (
+                "Under attention data parallelism every rank needs its own connector scheduler"
+            )
+            self.validate_attention_dp(type(worker), type(scheduler))
+        else:
+            assert (scheduler is not None) == (mpi_rank() == 0), (
+                "The scheduler may only exist on rank 0!"
+            )
 
         super().__init__()
 
         self.worker = worker
         self.scheduler = scheduler
+        #: Owner-local mode; see the constructor.
+        self.enable_attention_dp = bool(enable_attention_dp)
         #: Whether the attached connector moves KV at all; see
         #: `KvCacheConnectorWorker.capacity_only`. Compared against True
         #: because this disables most of the per-request path, which is too
@@ -769,7 +832,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.scheduler_output_manager = KvCacheConnectorSchedulerOutputManager()
         self.prefix_reservations_enabled = False
         self._prefix_capability = None
-        self._next_prefix_reservation_id = 1
+        # Reservation ids are unique per manager. Under attention DP they are
+        # also made unique across ranks (rank + 1, stepping by the world size),
+        # so a log line or an id that strays to another rank can never name a
+        # reservation there.
+        self._prefix_reservation_id_stride = mpi_world_size() if self.enable_attention_dp else 1
+        self._next_prefix_reservation_id = (mpi_rank() + 1) if self.enable_attention_dp else 1
         self._prefix_reservations: Dict[int, PrefixReservation] = {}
         self._prefix_requests: Dict[int, LlmRequest] = {}
         self._prefix_loads: Dict[int, PrefixLoad] = {}
@@ -781,11 +849,37 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._prefix_completion_tracker: PrefixLoadCompletionTracker | None = None
         self._deferred_load_terminations: Dict[int, LlmRequest] = {}
         self._finished_load_terminations: List[LlmRequest] = []
+        #: Reservations whose load failed on this rank (the worker's report),
+        #: until the decision comes back through `finish_prefix_loads`.
+        self._local_failed_prefix_load_ids: Set[int] = set()
+        #: Requests restarted after a failed load: they recompute instead of
+        #: being offered the same stored prefix again, until they retire.
+        self._no_offer_request_ids: Set[int] = set()
+        #: Requests whose prefix load failed, for the executor to restart.
+        self._failed_load_requests: List[LlmRequest] = []
+
+    @staticmethod
+    def validate_attention_dp(worker_cls: type, scheduler_cls: type) -> None:
+        """Refuse a connector that has not declared owner-local operation."""
+        for connector_cls in (worker_cls, scheduler_cls):
+            if not getattr(connector_cls, "supports_attention_dp", False):
+                raise NotImplementedError(
+                    f"KV connector class {connector_cls.__name__} does not support attention data "
+                    "parallelism. Under attention DP every rank schedules its own requests, so the "
+                    "connector must run one scheduler per rank and key KV independently of the rank "
+                    "(declare supports_attention_dp=True on both the scheduler and the worker)."
+                )
 
     def _run_on_leader(self, f: Callable[[], Any]) -> Any:
         """
         Run a function on the leader rank, and broadcast the result to all other ranks.
+
+        Under attention DP every rank is its own leader: the call is made locally
+        and nothing is broadcast, because the ranks reach this for different
+        requests and a broadcast would pair unrelated calls.
         """
+        if self.enable_attention_dp:
+            return f()
         if self.scheduler is not None:
             assert mpi_rank() == 0, "The scheduler may only exist on rank 0!"
             res = f()
@@ -844,12 +938,23 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             enabled and self._prefix_capability and not self.capacity_only
         )
         if self.prefix_reservations_enabled and self._prefix_completion_tracker is None:
-            comm = mpi_comm().Dup() if mpi_world_size() > 1 else None
+            # Under attention DP only the owning rank loads a reservation, so its
+            # completion is local (a tracker of size 1); under TP every rank
+            # loads its shard and the leader waits for all of them.
+            comm = (
+                mpi_comm().Dup()
+                if mpi_world_size() > 1 and not self.enable_attention_dp
+                else None
+            )
             self._prefix_completion_tracker = PrefixLoadCompletionTracker(comm)
 
     def reserve_prefix(self, request: LlmRequest, local_end: int) -> Optional[PrefixReservation]:
         """Query once per pending attempt and protect the promised source range."""
         if not self.prefix_reservations_enabled:
+            return None
+        if _is_dummy_request(request):
+            return None
+        if request.request_id in self._no_offer_request_ids:
             return None
         if local_end < 0:
             raise ValueError("A prefix reservation cannot start before the prompt")
@@ -859,7 +964,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if self.has_pending_load(request):
             raise RuntimeError("Cannot reserve a prefix while a load owns this allocation")
         reservation_id = self._next_prefix_reservation_id
-        self._next_prefix_reservation_id += 1
+        self._next_prefix_reservation_id += self._prefix_reservation_id_stride
         count, is_async = self._run_on_leader(
             lambda: self.scheduler.reserve_prefix(request, local_end, reservation_id)
         )
@@ -1054,6 +1159,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # No page of this cache is registered, so nothing can be loaded
             # into it, and the query would cost the leader broadcast below on
             # every request.
+            return 0, False
+        if _is_dummy_request(request):
             return 0, False
 
         num_tokens, load_kv_async = self._run_on_leader(
@@ -1335,9 +1442,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         if req.request_id in self.finished_async_loading_requests:
             del self.finished_async_loading_requests[req.request_id]
+        self._no_offer_request_ids.discard(req.request_id)
 
         if self.capacity_only:
             # Nothing is registered for a save to read.
+            return False
+        if _is_dummy_request(req):
+            # A padding request has no content to save and nothing to pin.
             return False
 
         # A caller with no per-group view of the cache leaves this unset, and the
@@ -1422,7 +1533,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         finished_saving = list(self.local_finished_async_requests.saving_ids)
         finished_loading = list(self.local_finished_async_requests.loading_ids)
 
-        all_results = mpi_allgather((finished_saving, finished_loading))
+        # Under attention DP a request lives on one rank only, so "finished on
+        # every rank" is "finished here": an intersection over all ranks would
+        # never contain it.
+        all_results = (
+            [(finished_saving, finished_loading)]
+            if self.enable_attention_dp
+            else mpi_allgather((finished_saving, finished_loading))
+        )
 
         # Find only the requests that have been reported complete by all workers.
         intersect_finished_saving = set.intersection(*[set(res[0]) for res in all_results])
@@ -1442,13 +1560,73 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 set(self.worker.get_finished_prefix_loads())
                 & self._dispatched_prefix_load_ids - self._local_finished_prefix_load_ids
             )
-            self._local_finished_prefix_load_ids.update(finished)
-            self._prefix_completion_tracker.report(finished)
+            # A worker that restarts failed loads reports them separately; such a
+            # load has ended here (nothing is still writing its pages) but its
+            # pages are not to be trusted. Reported negated; see the tracker.
+            failed_report = getattr(self.worker, "get_failed_prefix_loads", None)
+            failed = (
+                set(failed_report()) & self._dispatched_prefix_load_ids
+                - self._local_finished_prefix_load_ids
+                if failed_report is not None
+                else set()
+            )
+            finished -= failed
+            self._local_finished_prefix_load_ids.update(finished | failed)
+            self._local_failed_prefix_load_ids.update(failed)
+            self._prefix_completion_tracker.report(finished | {-rid for rid in failed})
             self._prefix_completion_tracker.poll()
 
         # Return the requests that have finished saving.
         # The execution loop will call _terminate_request on these requests.
         return list(all_finished.saving.values())
+
+    def estimate_prefix_tokens(self, request: LlmRequest, local_end: int) -> int:
+        """Tokens the connector could serve beyond ``local_end``, without reserving them.
+
+        For admission heuristics (shortest-prefill-first, the started-context
+        bound) that would otherwise price a request served from the connector as
+        a cold prompt. Side-effect free on the connector's request state. Only
+        answered owner-local (attention DP): under tensor parallelism the
+        scheduler is on rank 0 and a per-rank heuristic call would need a
+        collective, so 0 is returned there.
+        """
+        if self.capacity_only or _is_dummy_request(request):
+            return 0
+        if not self.enable_attention_dp:
+            # Tensor parallelism: every rank runs the same admission heuristic
+            # over the same requests in the same order, so the leader can answer
+            # through the usual broadcast. That alignment is an assumption about
+            # the caller, hence its own opt-in.
+            if os.environ.get(TP_ESTIMATE_ENV, "0") != "1":
+                return 0
+
+            def leader_estimate() -> int:
+                estimate = getattr(self.scheduler, "estimate_prefix_tokens", None)
+                return 0 if estimate is None else int(estimate(request, local_end))
+
+            return max(0, int(self._run_on_leader(leader_estimate)))
+        if self.scheduler is None:
+            return 0
+        estimate = getattr(self.scheduler, "estimate_prefix_tokens", None)
+        if estimate is None:
+            return 0
+        return max(0, int(estimate(request, local_end)))
+
+    def apply_local_prefix_load_completions(self) -> int:
+        """Attention DP: retire this rank's completed prefix loads, locally.
+
+        Under tensor parallelism the leader's completion decisions travel in the
+        ordered request broadcast so every rank applies them in the same order.
+        Under attention DP a reservation belongs to one rank, so that rank
+        applies its own completions; rank 0 must not broadcast its ids (they
+        name nothing on the other ranks). Returns how many were applied.
+        """
+        if not self.enable_attention_dp or not self.prefix_reservations_enabled:
+            return 0
+        completed = self.take_finished_prefix_loads()
+        if completed:
+            self.finish_prefix_loads(completed)
+        return len(completed)
 
     def take_finished_prefix_loads(self) -> list[int]:
         """Return leader completion decisions for the next request broadcast."""
@@ -1457,8 +1635,16 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         return self._prefix_completion_tracker.take_completed()
 
     def finish_prefix_loads(self, reservation_ids: list[int]) -> None:
-        """Apply ordered completion decisions before scheduling on every worker."""
-        for reservation_id in reservation_ids:
+        """Apply ordered completion decisions before scheduling on every worker.
+
+        A negative id is reservation -id ended with a failed load on some rank.
+        Its request is not resumed: it is queued for `take_failed_load_requests`,
+        and the executor drops its allocation and lets it recompute (no connector
+        offer for that request again).
+        """
+        for decision in reservation_ids:
+            reservation_id = abs(decision)
+            failed = decision < 0
             load = self._prefix_loads.get(reservation_id)
             if load is None:
                 continue
@@ -1470,8 +1656,27 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             del self._prefix_load_requests[load.request_id]
             self._dispatched_prefix_load_ids.remove(reservation_id)
             self._local_finished_prefix_load_ids.remove(reservation_id)
+            self._local_failed_prefix_load_ids.discard(reservation_id)
             self._prefix_completion_tracker.forget(reservation_id)
+            if failed and request.request_id not in self._deferred_load_terminations:
+                logger.warning(
+                    f"KV connector: prefix load {reservation_id} of request {request.request_id} "
+                    f"[{load.start}, {load.end}) failed; the request restarts and recomputes"
+                )
+                request.state = LlmRequestState.CONTEXT_INIT
+                self._no_offer_request_ids.add(request.request_id)
+                self._failed_load_requests.append(request)
+                continue
             self._finish_load(request, is_async=load.is_async)
+
+    def take_failed_load_requests(self) -> List[LlmRequest]:
+        """Requests whose prefix load failed, for the executor to drop and restart."""
+        failed, self._failed_load_requests = self._failed_load_requests, []
+        return failed
+
+    def mark_no_offer(self, request: LlmRequest) -> None:
+        """Keep a restarted request off the connector until it retires (survives a reset)."""
+        self._no_offer_request_ids.add(request.request_id)
 
     def shutdown(self) -> None:
         try:
@@ -1494,7 +1699,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         block_ids: List[int],
         block_ids_by_layer_group: Optional[List[List[int]]] = None,
     ):
-        if self.scheduler is None or self.capacity_only:
+        if self.scheduler is None or self.capacity_only or _is_dummy_request(req):
             return
         # A cache that reports per layer group is reported that way, whatever
         # the group count -- including one empty list per group for a request

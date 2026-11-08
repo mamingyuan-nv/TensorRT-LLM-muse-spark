@@ -1166,13 +1166,16 @@ class PyExecutor:
                     "list has no notion of beams, so non-leading beams would "
                     "save and restore the wrong KV state.")
 
-            if self.enable_attention_dp:
+            if self.enable_attention_dp and getattr(
+                    self.kv_connector_manager, "enable_attention_dp",
+                    False) is not True:
                 raise NotImplementedError(
                     "KV Cache Connector is not supported with attention data "
-                    "parallelism (enable_attention_dp). Dummy requests "
-                    "inserted for cross-DP balancing flow through the "
-                    "connector scheduler / worker hooks and are not "
-                    "distinguished from real requests.")
+                    "parallelism (enable_attention_dp) unless the connector "
+                    "runs owner-local (supports_attention_dp, one scheduler per "
+                    "rank). Dummy requests inserted for cross-DP balancing "
+                    "would otherwise flow through the connector scheduler / "
+                    "worker hooks and are not distinguished from real requests.")
 
             if self.kv_cache_manager is None:
                 raise ValueError(
@@ -1181,7 +1184,14 @@ class PyExecutor:
             is_kv_cache_manager_v2 = isinstance(self.kv_cache_manager,
                                                 KVCacheManagerV2)
 
-            if is_kv_cache_manager_v2 and self.max_draft_len > 0:
+            from .connectors.registry import uses_connector
+
+            # mooncake-store saves only prompt blocks under speculative
+            # decoding, which are filled before the first draft.
+            if (is_kv_cache_manager_v2 and self.max_draft_len > 0
+                    and not uses_connector(
+                        getattr(self.llm_args, "kv_connector_config", None),
+                        "mooncake-store")):
                 raise NotImplementedError(
                     "KV Cache Connector is not supported with speculative "
                     "decoding. Rejected draft tokens "
@@ -1343,7 +1353,11 @@ class PyExecutor:
                 "another tier have their GPU slot reassigned, which would "
                 "invalidate the addresses registered with the connector. Set "
                 "KvCacheConfig.host_cache_size=0 and "
-                "KvCacheConfig.disk_cache_size=0 to run GPU-only.")
+                "KvCacheConfig.disk_cache_size=0 to run GPU-only. (With "
+                "kv_cache_compression_config, e.g. cold-page NVFP4, pages "
+                "would also change format on the way to that tier; the "
+                "connector stores only the device FP8 byte image, so the "
+                "codec is inert when the GPU is the only tier.)")
 
     def _release_transfer(self, request: LlmRequest) -> None:
         """Release one transfer claim held by the KV connector or transceiver.
@@ -6110,12 +6124,30 @@ class PyExecutor:
                                     total_num_live_requests: int) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue."""
         connector = self.kv_connector_manager
+        connector_adp = connector is not None and getattr(
+            connector, "enable_attention_dp", False) is True
+        if connector_adp:
+            # Attention DP: each rank owns its reservations, so it retires its
+            # own completed prefix loads here, before this iteration schedules;
+            # rank 0 broadcasts none (its ids name nothing on other ranks).
+            if connector.prefix_reservations_enabled and connector.has_pending_loads():
+                self._defer_connector_load_cancellations()
+                if connector.apply_local_prefix_load_completions():
+                    self._restart_failed_connector_loads()
         control_pending = len(self.control_requests) != 0
         # A draining control request must still receive transfer completions.
-        if control_pending and not (connector is not None
-                                    and connector.prefix_reservations_enabled
-                                    and connector.has_pending_loads()):
-            return
+        if control_pending:
+            pending_loads = (connector is not None
+                             and connector.prefix_reservations_enabled
+                             and connector.has_pending_loads())
+            if connector_adp:
+                # Pending loads are rank-local under attention DP, but whether
+                # to skip the request broadcast below must agree on every rank,
+                # or some ranks enter it while others return. Control requests
+                # are broadcast, so every rank reaches this gather together.
+                pending_loads = any(self.dist.tp_allgather(pending_loads))
+            if not pending_loads:
+                return
 
         # Calculate timeout. Never wait once the shutdown sentinel has been
         # consumed: no further item will arrive to wake a blocking get(), so
@@ -6151,7 +6183,7 @@ class PyExecutor:
                 new_requests.extend(
                     self.executor_request_queue.get_from_request_queue(timeout))
 
-        if connector is not None and self.dist.rank == 0:
+        if connector is not None and self.dist.rank == 0 and not connector_adp:
             completed = connector.take_finished_prefix_loads()
             if completed:
                 # Apply completions even when a shutdown or control item stops
@@ -6435,7 +6467,37 @@ class PyExecutor:
             self._defer_connector_load_cancellations()
             self.kv_connector_manager.finish_prefix_loads(
                 finished_prefix_load_ids)
+            self._restart_failed_connector_loads()
         return accepted_new_requests
+
+    def _restart_failed_connector_loads(self) -> None:
+        """Drop the allocation of every request whose connector prefix load failed.
+
+        The decision reached every rank in the same order (TP: the leader's
+        request broadcast; attention DP: the owner alone), and no transfer is
+        still writing those pages (the tracker waited for every rank's load to
+        end). The pages were never committed for reuse (a parked request runs
+        no forward), so freeing them discards what the failed load left. The
+        request is rewound to its first chunk and rescheduled; the connector
+        offers it nothing again, so it recomputes the prefix.
+        """
+        connector = self.kv_connector_manager
+        take = getattr(connector, "take_failed_load_requests", None)
+        if take is None:
+            return
+        failed = take()
+        if not isinstance(failed, (list, tuple)) or not failed:
+            return
+        from .llm_request import rewind_context_after_cache_drop
+        for request in failed:
+            self.kv_cache_manager.free_resources(request)
+            rewind_context_after_cache_drop(request,
+                                            self.kv_cache_manager.tokens_per_block)
+            # Nothing of the failed load is used any more.
+            request.py_num_connector_matched_tokens = 0
+            # free_resources reset the connector's request state; keep it off
+            # the connector for the retry.
+            connector.mark_no_offer(request)
 
     def _update_new_active_requests_queue_latency(
             self, new_requests: List[RequestQueueItem]):

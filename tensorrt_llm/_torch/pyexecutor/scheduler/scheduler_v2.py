@@ -431,6 +431,42 @@ class _AdmissionDiagnostics:
             self._slow_logged = 0
 
 
+#: Set to 1 for the uncached-prompt estimates of shortest-prefill-first and the
+#: started-context bound to count the prefix a KV connector (an owner-local
+#: one, e.g. the Mooncake store under attention DP) could load, not only the
+#: local radix match. Without it a continuation served from a shared pool on a
+#: rank that never held it is priced as a cold prompt. Default off; read per call.
+CONNECTOR_AWARE_ESTIMATE_ENV = "TRTLLM_SCHED_CONNECTOR_AWARE_ESTIMATE"
+
+
+def _probe_prefix_reuse(req: LlmRequest, kv_cache_manager) -> Optional[int]:
+    """``probe_context_reuse``, plus the connector's offer when the knob is on.
+
+    The connector part is an estimate (no reservation is made, and the pool can
+    change before the request is scheduled); it only orders and bounds
+    admission. The local match is rounded down to a block for the connector,
+    whose offers start at a whole block.
+    """
+    reusable = kv_cache_manager.probe_context_reuse(req)
+    if os.environ.get(CONNECTOR_AWARE_ESTIMATE_ENV, "0") != "1":
+        return reusable
+    connector = getattr(kv_cache_manager, "kv_connector_manager", None)
+    estimate = getattr(connector, "estimate_prefix_tokens", None)
+    if estimate is None:
+        return reusable
+    local = int(reusable or 0)
+    tokens_per_block = int(getattr(kv_cache_manager, "tokens_per_block", 1) or 1)
+    aligned = local // tokens_per_block * tokens_per_block
+    try:
+        extra = int(estimate(req, aligned))
+    except Exception as exc:  # noqa: BLE001 - a heuristic must never fail scheduling
+        logger.warning(f"[V2Scheduler] connector prefix estimate failed, using the local match: {exc}")
+        return reusable
+    if extra <= 0:
+        return reusable
+    return max(local, aligned + extra)
+
+
 class ShortestPrefillFirstOrder:
     """Order pending context requests by the prefill work they still need.
 
@@ -471,7 +507,7 @@ class ShortestPrefillFirstOrder:
         request_id = req.py_request_id
         estimate = self._uncached_estimate.get(request_id)
         if estimate is None:
-            reusable = kv_cache_manager.probe_context_reuse(req)
+            reusable = _probe_prefix_reuse(req, kv_cache_manager)
             if reusable is None:
                 estimate = req.context_remaining_length
             else:
@@ -1284,8 +1320,19 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         ctx_state = self._context_init_state_value
         started = 0
+        connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+        count_parked = (
+            connector is not None
+            and getattr(connector, "prefix_reservations_enabled", False) is True
+        )
         for r in requests:
             if r.state_value != ctx_state:
+                # A request parked while a connector loads its reserved prefix
+                # holds that prefix's pages and its first chunk's, like a
+                # started prefill, so it counts against the bound (only possible
+                # with a prefix-reserving connector attached).
+                if count_parked and connector.has_pending_load(r) is True:
+                    started += 1
                 continue
             if not r.is_first_context_chunk:
                 started += 1
@@ -1368,7 +1415,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         request_id = req.py_request_id
         estimate = self._started_bound_uncached.get(request_id)
         if estimate is None:
-            reusable = self.kv_cache_manager.probe_context_reuse(req)
+            reusable = _probe_prefix_reuse(req, self.kv_cache_manager)
             if reusable is None:
                 estimate = req.context_remaining_length
             else:

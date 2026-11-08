@@ -29,3 +29,17 @@ tensorrt_llm/_torch/disaggregation/native/messenger.py
 # removed on s8main (served F3-alt FAIL), so the file is again the image's (tree_check: identical, unchanged since its
 # first commit). It stays declared because s8mc's pool-aware routing edits this engine file next.
 tensorrt_llm/_torch/pyexecutor/scheduler/adp_router.py
+# From s8mc (Mooncake store connector under attention DP, 2026-11-07; e2e_agentx/DEP_MOONCAKE_DESIGN.md): the image's
+# connector manager, page layout, prefix-load completion tracker, the mooncake-store scheduler / worker / keys / metadata /
+# validation, and the executor creator (connector construction per attention-DP rank); added byte-identical first, then
+# PR NVIDIA/TensorRT-LLM#21270 (07b49ac22e) applied, then the attention-DP port.
+tensorrt_llm/_torch/pyexecutor/connectors/kv_cache_connector.py
+tensorrt_llm/_torch/pyexecutor/connectors/kv_cache_layout.py
+tensorrt_llm/_torch/pyexecutor/connectors/prefix_load_completion.py
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/keys.py
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/metadata.py
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/scheduler.py
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/validation.py
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/worker.py
+tensorrt_llm/_torch/pyexecutor/py_executor_creator.py
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/config.py
