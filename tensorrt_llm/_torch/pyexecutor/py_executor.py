@@ -6828,6 +6828,13 @@ class PyExecutor:
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)
 
+        if self.enable_attention_dp and getattr(self.scheduler, "ctx_cost_dynamic", False):
+            # Dynamic equal-cost budget (TLLM_V2_CTX_COST_DYNAMIC, default off; ctx-efficiency 8.2b): every
+            # rank exchanges its fill estimate and sets the same rule's budget for this pass. Every rank runs
+            # _schedule every iteration under attention DP, so the collective is symmetric.
+            estimate = self.scheduler.estimate_pass_ctx_fill(self.active_requests)
+            self.scheduler.set_pass_cost_budget(self.dist.tp_allgather(list(estimate)))
+
         scheduler_output = self.scheduler.schedule_request(
             self.active_requests, self.inflight_req_ids)
 
