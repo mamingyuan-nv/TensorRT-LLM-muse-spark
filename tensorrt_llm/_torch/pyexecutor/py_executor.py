@@ -4282,8 +4282,13 @@ class PyExecutor:
 
     def _kv_connector_wait_for_save(self):
         if self._kv_connector_moves_kv:
-            self.kv_connector_manager.worker.wait_for_save(
-                torch.cuda.current_stream())
+            worker = self.kv_connector_manager.worker
+            worker.wait_for_save(torch.cuda.current_stream())
+            if getattr(worker, "requires_execution_stream_wait", False):
+                # Copy-on-save: the save copies were ordered on the current
+                # stream, and the KV cache manager reuses pages on the
+                # execution stream (resumes, the next forward), after them.
+                self.execution_stream.wait_stream(torch.cuda.current_stream())
 
     def _is_benchmark_disagg_fill_complete(
             self,

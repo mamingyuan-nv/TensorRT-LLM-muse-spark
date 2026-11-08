@@ -67,13 +67,16 @@ from .keys import KeyNamespace
 from .ledger import record_segment
 from .metadata import MooncakeStoreMetadata, PrefixLoadTransfers, RequestTransfers
 from .staging import (
+    _DEVICE_TO_HOST,
     MAX_STAGING_BUFFER_BYTES,
+    HostSnapshotRing,
     HostStagingPool,
     describe_batch_for_get,
     plan_slot_geometry,
     stage_batch_for_put,
     unstage_batch_after_get,
 )
+from .staging import _memcpy_async, _memcpy_batch
 from .staging import sync_stream as _sync_stream
 from .validation import validate_layout, validate_llm_args, validate_node_budget
 
@@ -183,6 +186,86 @@ DEFAULT_SAVE_THREADS = 1
 ENDPOINT_GC_LEASE_AWARE_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_LEASE_AWARE"
 ENDPOINT_GC_RETRIES_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_RETRIES"
 DEFAULT_ENDPOINT_GC_RETRIES = 2
+
+
+#: Set to 1 for copy-on-save (s8mccos; the T1 residual of the full2 smokes 997387/995730, s8mcs/SAVE_PATH.md §14):
+#: every page a pass saves is copied to pinned host memory in `wait_for_save`, right after the pass's forward and before
+#: its commit, and the save thread puts those host bytes. Nothing reads the GPU page after that, so whatever later frees
+#: or reassigns it -- a commit rebase, a sliding window moving on, the scheduler evicting a started request for pages,
+#: a context allocation rolled back and freed -- is ordered after the copy on the GPU, and the stored bytes are the
+#: pass's by construction. The scheduler addresses the saves with the page indices the pass ran on and hands them over
+#: in the same pass (SAVE_REFRESH_AT_EMIT and its holds are not used). The host memory is one pinned ring per saving
+#: rank (COPY_ON_SAVE_GIB_ENV), in place of the save threads' staging pools. A pass whose pages do not all fit what is
+#: free saves those that fit, in order, and drops the rest, counted: a dropped save is a missing cache entry, never
+#: wrong bytes. Default off.
+COPY_ON_SAVE_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE"
+#: Pinned GiB per saving rank for copy-on-save's ring.
+COPY_ON_SAVE_GIB_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_GIB"
+DEFAULT_COPY_ON_SAVE_GIB = 1.0
+
+
+def copy_on_save_enabled() -> bool:
+    """COPY_ON_SAVE_ENV, read the same way by the scheduler and the worker."""
+    return os.environ.get(COPY_ON_SAVE_ENV, "0") == "1"
+
+
+@dataclass
+class _Snapshot:
+    """One pass's pages in the copy-on-save ring: a queue item's payload for the save thread."""
+
+    offset: int
+    keys: List[str]
+    addresses: List[int]
+    sizes: List[int]
+    meta: Optional[List[Tuple[int, int, int, bytes]]]
+    #: DIGEST2 only: per digested page index, its device bytes copied right before and right after the snapshot.
+    before: Dict[int, torch.Tensor] = field(default_factory=dict)
+    after: Dict[int, torch.Tensor] = field(default_factory=dict)
+    #: Timing events around the copies (the copy-on-save stats line reports their elapsed time).
+    started: Optional[torch.cuda.Event] = None
+    finished: Optional[torch.cuda.Event] = None
+
+
+class _SnapshotStats:
+    """Copy-on-save totals, reported once per `LOAD_STATS_INTERVAL` from the executor thread."""
+
+    def __init__(self):
+        self._reset(time.monotonic())
+
+    def _reset(self, now: float) -> None:
+        self.since = now
+        self.passes = self.pages = self.bytes = self.dropped_pages = self.dropped_bytes = 0
+        self.host_s = self.max_host_s = 0.0
+        self.gpu_ms: List[float] = []
+
+    def add(self, pages: int, nbytes: int, dropped_pages: int, dropped_bytes: int, host_s: float) -> bool:
+        self.passes += 1
+        self.pages += pages
+        self.bytes += nbytes
+        self.dropped_pages += dropped_pages
+        self.dropped_bytes += dropped_bytes
+        self.host_s += host_s
+        self.max_host_s = max(self.max_host_s, host_s)
+        return time.monotonic() - self.since >= LOAD_STATS_INTERVAL
+
+    def report(self, peak: int, capacity: int) -> str:
+        elapsed = time.monotonic() - self.since
+        gpu = sorted(self.gpu_ms)
+        gpu_part = (
+            f"copy {sum(gpu) / len(gpu):.2f} ms/pass mean, p90 {gpu[int(0.9 * (len(gpu) - 1))]:.2f}, max {gpu[-1]:.2f}"
+            if gpu
+            else "copy n/a"
+        )
+        total = self.pages + self.dropped_pages
+        line = (
+            f"{self.passes} passes, {self.pages} pages copied ({self.bytes / (1 << 30):.2f} GiB), "
+            f"{self.dropped_pages} dropped ({self.dropped_bytes / (1 << 30):.2f} GiB, "
+            f"{100.0 * self.dropped_pages / max(1, total):.2f} %) in {elapsed:.0f}s; {gpu_part}; "
+            f"host {1e3 * self.host_s / max(1, self.passes):.2f} ms/pass mean, max {1e3 * self.max_host_s:.2f}; "
+            f"ring peak {peak / (1 << 30):.2f} of {capacity / (1 << 30):.2f} GiB"
+        )
+        self._reset(time.monotonic())
+        return line
 
 
 def _save_thread_count() -> int:
@@ -541,10 +624,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         )
         # Save threads, each with a staging pool and stream of its own (SAVE_THREADS_ENV).
         self._num_save_threads = _save_thread_count() if self._config.role.saves else 0
+        # Copy-on-save: one pinned ring per saving rank instead of the save threads' staging pools.
+        self._copy_on_save = bool(self._config.role.saves) and copy_on_save_enabled()
+        self._snapshot_bytes = (
+            int(float(os.environ.get(COPY_ON_SAVE_GIB_ENV, DEFAULT_COPY_ON_SAVE_GIB)) * (1 << 30))
+            if self._copy_on_save
+            else 0
+        )
         validate_node_budget(
             self._config,
             load_threads=self._num_load_threads,
             save_threads=max(1, self._num_save_threads),
+            save_pinned_bytes=self._snapshot_bytes if self._copy_on_save else None,
         )
 
         self._store, self._segment_host = _open_store(self._config)
@@ -570,6 +661,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._save_stagings: List[HostStagingPool] = []
         self._save_staging: Optional[HostStagingPool] = None
         self._save_stream: Optional[torch.cuda.Stream] = None
+        # Copy-on-save: the ring, the stream its copies run on, and the stats line.
+        self._snapshot_ring: Optional[HostSnapshotRing] = None
+        self._snapshot_stream: Optional[torch.cuda.Stream] = None
+        self._snapshot_stats = _SnapshotStats()
         # This rank's device, captured on the executor thread; see _drain_saves.
         self._device_index: Optional[int] = None
         # Pages per store call. Staging narrows this to the slots it can afford.
@@ -880,7 +975,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
                 for index in range(self._num_load_threads)
             ]
-        if self._config.role.saves:
+        if self._config.role.saves and self._copy_on_save:
+            # The pages are copied into the ring on the executor's side; the save threads only put host bytes.
+            self._snapshot_ring = HostSnapshotRing(capacity=self._snapshot_bytes, store=self._store)
+            if self._snapshot_bytes < max_bytes_per_page:
+                raise ValueError(
+                    f"{COPY_ON_SAVE_GIB_ENV} gives a {self._snapshot_bytes} B ring, smaller than one "
+                    f"{max_bytes_per_page} B page"
+                )
+            logger.warning(
+                f"mooncake-store rank {self._rank}: copy-on-save on ({self._snapshot_bytes / (1 << 30):.2f} GiB "
+                "pinned ring; pages are copied at wait_for_save, before the pass commits)"
+            )
+        elif self._config.role.saves:
             # Each save thread's own slots, so none waits on another's.
             self._save_stagings = [
                 HostStagingPool(
@@ -1657,6 +1764,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         holds = getattr(metadata, "save_holds", None) or []
         if not saves and not holds and not self._unevented:
             return
+        if self._copy_on_save:
+            # The scheduler neither defers saves nor takes holds under copy-on-save.
+            self._snapshot_and_queue(saves, stream, held_removals)
+            return
 
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
@@ -1676,6 +1787,118 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._outstanding_saves[transfers.request_id] += 1
         self._claim(saves, "save")
         self._save_queue.put((event, saves, time.monotonic(), held_removals))
+
+    @property
+    def requires_execution_stream_wait(self) -> bool:
+        """Whether the executor must order its execution stream after `wait_for_save`'s stream (copy-on-save).
+
+        The copies are ordered on the stream `wait_for_save` is given, and the KV cache manager reuses pages on the
+        executor's execution stream (resumes, the next forward), which has to come after them.
+        """
+        return self._copy_on_save
+
+    def _snapshot_and_queue(self, saves: List[RequestTransfers], stream: torch.cuda.Stream, held_removals) -> None:
+        """Copy-on-save: copy this pass's pages into the ring now, ordered on `stream`, and queue their put.
+
+        `stream` follows the pass's forward, so the copy reads the pages as the pass left them; it is issued on a stream
+        of the worker's own (the batched copy API refuses the legacy default stream) that waits for `stream`, and
+        `stream` then waits for the copy, so everything later on it -- and on the execution stream, which the executor
+        orders after it (`requires_execution_stream_wait`) -- comes after the copy. Pages that do not fit the ring's
+        free space are dropped from the end of the pass.
+        """
+        began = time.monotonic()
+        keys, addresses, sizes, _ = self._resolve(saves)
+        meta = self._dg2_meta(saves) if self._dg2 is not None else None
+        totals = [sum(page_sizes) for page_sizes in sizes]
+        ring = self._snapshot_ring
+        room = ring.largest()
+        kept = need = 0
+        for total in totals:
+            if need + total > room:
+                break
+            need += total
+            kept += 1
+        dropped = len(keys) - kept
+        dropped_bytes = sum(totals[kept:])
+        if dropped:
+            trimmed, left = [], kept
+            for entry in saves:
+                take = min(left, len(entry.pages))
+                left -= take
+                trimmed.append(
+                    entry
+                    if take == len(entry.pages)
+                    else RequestTransfers(entry.request_id, entry.pages[:take], release_hold=entry.release_hold)
+                )
+            if self._snapshot_stats.dropped_pages == 0:
+                logger.warning(
+                    f"mooncake-store rank {self._rank} copy-on-save: the ring had {room} B free, so {dropped} of "
+                    f"{len(keys)} pages of this pass ({dropped_bytes} B) are not saved"
+                )
+        else:
+            trimmed = saves
+        with self._save_lock:
+            for entry in saves:
+                self._outstanding_saves[entry.request_id] += 1
+        # Recorded for the alias diagnostic at the moment the pages are read, and released once the copy is ordered:
+        # a page reassigned after this is reassigned after the copy.
+        self._claim(trimmed, "save")
+        snapshot = None
+        event: object = _Retired()
+        if kept:
+            offset = ring.take(need)
+            if offset is None:  # cannot happen: `need` fits the largest free range, taken on this thread only
+                raise RuntimeError("copy-on-save ring refused a range it reported free")
+            base = ring.address(offset)
+            dsts: List[int] = []
+            srcs: List[int] = []
+            lens: List[int] = []
+            slot_addresses: List[int] = []
+            position = 0
+            for index in range(kept):
+                slot_addresses.append(base + position)
+                for address, size in zip(addresses[index], sizes[index]):
+                    dsts.append(base + position)
+                    srcs.append(int(address))
+                    lens.append(int(size))
+                    position += int(size)
+            if self._snapshot_stream is None:
+                self._snapshot_stream = torch.cuda.Stream()
+            copy_stream = self._snapshot_stream
+            copy_stream.wait_stream(stream)
+            snapshot = _Snapshot(offset, keys[:kept], slot_addresses, totals[:kept], meta[:kept] if meta else None)
+            picked = (
+                [i for i in range(kept) if self._dg2_selected(meta[i][1], keys[i])] if meta is not None else []
+            )
+            with torch.cuda.stream(copy_stream):
+                for i in picked:
+                    snapshot.before[i] = self._device_copy(addresses[i], sizes[i])
+                snapshot.started = torch.cuda.Event(enable_timing=True)
+                snapshot.finished = torch.cuda.Event(enable_timing=True)
+                snapshot.started.record(copy_stream)
+                handle = _stream_handle(copy_stream)
+                if not _memcpy_batch(dsts, srcs, lens, handle):
+                    for dst, src, size in zip(dsts, srcs, lens):
+                        _memcpy_async(dst, src, size, _DEVICE_TO_HOST, handle)
+                snapshot.finished.record(copy_stream)
+                for i in picked:
+                    snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
+            event = torch.cuda.Event()
+            event.record(copy_stream)
+            stream.wait_event(event)
+        self._release(trimmed, "save")
+        self._save_queue.put((event, trimmed, time.monotonic(), held_removals, snapshot))
+        if self._snapshot_stats.add(kept, need, dropped, dropped_bytes, time.monotonic() - began):
+            logger.info(
+                f"mooncake-store rank {self._rank} copy-on-save: "
+                f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
+            )
+
+    @staticmethod
+    def _device_copy(addresses: Sequence[int], sizes: Sequence[int]) -> torch.Tensor:
+        """A device copy of one page's bytes on the current stream (DIGEST2 under copy-on-save)."""
+        parts = [torch.as_tensor(_DeviceBytes(int(a), int(z)), device="cuda") for a, z in zip(addresses, sizes)]
+        return torch.cat(parts) if len(parts) > 1 else parts[0].clone()
 
     def get_finished(
         self, finished_gen_req_ids: List[int], started_loading_req_ids: List[int]
@@ -1746,12 +1969,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 return
             event, transfers, queued_at = item[:3]
             removals = item[3] if len(item) > 3 else None
+            snapshot: Optional[_Snapshot] = item[4] if len(item) > 4 else None
             began = time.monotonic()
             written = present = written_bytes = 0
             landed = False
             try:
                 event.synchronize()
-                written, present, written_bytes = self._put(transfers, staging, handle)
+                if snapshot is not None:
+                    written, present, written_bytes = self._put_snapshot(snapshot)
+                else:
+                    written, present, written_bytes = self._put(transfers, staging, handle)
                 landed = True
             except Exception as exc:
                 # Broad on purpose: this is the thread boundary. The batch is
@@ -1762,6 +1989,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
                 )
             finally:
+                if snapshot is not None:
+                    if landed and snapshot.started is not None:
+                        self._snapshot_stats.gpu_ms.append(snapshot.started.elapsed_time(snapshot.finished))
+                    self._snapshot_ring.give_back(snapshot.offset)
                 with self._save_lock:
                     for entry in transfers:
                         # A deferred save also ends the hold its pass took.
@@ -1771,7 +2002,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                             self._outstanding_saves.pop(entry.request_id, None)
                         else:
                             self._outstanding_saves[entry.request_id] = remaining
-                self._release(transfers, "save")
+                if snapshot is None:
+                    # (Copy-on-save released its claims when the copy was ordered.)
+                    self._release(transfers, "save")
             if removals and landed:
                 # Lease-aware GC: the delay runs from now, when the windows that
                 # supersede these are in the pool. A pass whose saves were
@@ -1913,6 +2146,76 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{len(pending)} pages"
                 )
         return written, present_count, written_bytes
+
+    def _put_snapshot(self, snapshot: _Snapshot) -> Tuple[int, int, int]:
+        """`_put` for copy-on-save: write the pass's host copies the pool does not hold yet.
+
+        DIGEST2 under copy-on-save: S0 and SD are the device page copied right before and right after the snapshot (on
+        the copy's stream), SS the ring bytes handed to the pool.
+        """
+        keys, meta = snapshot.keys, snapshot.meta
+        written = present_count = written_bytes = 0
+        if meta is not None and snapshot.before:
+            self._dg2_copy("S0", [(keys[i], snapshot.before[i], meta[i]) for i in sorted(snapshot.before)])
+        for start in range(0, len(keys), self._batch_size):
+            batch = list(range(start, min(start + self._batch_size, len(keys))))
+            present = self._store.batch_is_exist([keys[i] for i in batch])
+            pending = [i for i, status in zip(batch, present) if status != 1]
+            present_count += len(batch) - len(pending)
+            if meta is not None:
+                skipped = [i for i in sorted(set(batch) - set(pending)) if i in snapshot.before]
+                self._dg2_mark("SP", [(keys[i], meta[i]) for i in skipped], ["-"] * len(skipped))
+            if not pending:
+                continue
+            picked = [i for i in pending if i in snapshot.before]
+            if picked:
+                self._dg2_host("SS", [(keys[i], snapshot.addresses[i], snapshot.sizes[i], meta[i]) for i in picked])
+                self._dg2_copy("SD", [(keys[i], snapshot.after[i], meta[i]) for i in picked])
+            results = self._store.batch_put_from_multi_buffers(
+                [keys[i] for i in pending],
+                [[snapshot.addresses[i]] for i in pending],
+                [[snapshot.sizes[i]] for i in pending],
+            )
+            if picked:
+                at = {i: j for j, i in enumerate(pending)}
+                self._dg2_mark(
+                    "SR",
+                    [(keys[i], meta[i]) for i in picked],
+                    [results[at[i]] if at[i] < len(results) else "missing" for i in picked],
+                )
+            failed = [j for j, result in enumerate(results) if not isinstance(result, int) or result < 0]
+            if failed and self._num_save_threads > 1:
+                # As in `_put`: a page two passes share, written by the other thread first, is present.
+                again = self._store.batch_is_exist([keys[pending[j]] for j in failed])
+                stored = {j for j, status in zip(failed, again) if status == 1}
+                present_count += len(stored)
+                failed = [j for j in failed if j not in stored]
+                pending = [p for j, p in enumerate(pending) if j not in stored]
+                results = [r for j, r in enumerate(results) if j not in stored]
+            written += len(pending) - len(failed)
+            written_bytes += sum(
+                snapshot.sizes[pending[j]]
+                for j, result in enumerate(results)
+                if isinstance(result, int) and result >= 0
+            )
+            if failed:
+                logger.warning(
+                    f"mooncake-store rank {self._rank} failed to save {len(failed)} of {len(pending)} pages"
+                )
+        return written, present_count, written_bytes
+
+    def _dg2_copy(self, op, items) -> None:
+        """Digest device copies taken at the snapshot: items of (key, device tensor, meta)."""
+        if torch.cuda.is_available() and self._device_index is not None:
+            torch.cuda.set_device(self._device_index)
+        now = time.time()
+        self._dg2_write(
+            [
+                f"{op} {key} {hashlib.sha256(tensor.cpu().numpy().tobytes()).hexdigest()} {now:.6f} {self._rank} "
+                f"{m[0]} {m[1]} {m[2]}\n"
+                for key, tensor, m in items
+            ]
+        )
 
     # ---- endpoint GC ----
 
@@ -2092,6 +2395,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._save_stagings = []
         self._save_staging = None
         self._save_stream = None
+        self._snapshot_ring = None
         global _LOCAL_WORKER
         if _LOCAL_WORKER is self:
             _LOCAL_WORKER = None
