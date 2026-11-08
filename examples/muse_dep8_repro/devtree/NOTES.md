@@ -1,4 +1,8 @@
-# dep8_v2 dev tree: the modeling_v2 DEP8 target, stage S0 (S0a + S0b + S0 fix), on branch `s1` stage S1, on branch `s2a` stage S2a (tag `v2s2a` after the S2a fix), on branch `s3` stage S3 (tag `v2s3` after the S3 review fix), on branch `s23` the S2a + S3 merge (tag `v2s23-cand`), on branch `s2b` stage S2b, on branch `s4` stage S4, on branch `s6a` stage S6a, on branch `s6m` the S23 + S2b + S4 + S6a merge (stage S6m), on branch `s7a` stage S7a swa_persist (tag `v2s7a-cand2`), and on branch `s8` the merge of S6m with S7a, S7b, S7c, S6d and S7d (stage S8, last section)
+# dep8_v2 dev tree: the modeling_v2 DEP8 target (Muse Spark Open, sm_107)
+
+Current state (s8main, 2026-11-07): the mainline is S0 -> S8 (accepted `v2s8b`) -> the E2E stages to `v2s8fin-g` -> the cleanup branch `s8main` (last section). The stage-by-stage lineage, every tag alias and the status of every branch are in `V/LINEAGE.md`; the audit behind the cleanup is `V/CODE_AUDIT.md`. The sections below are the stage records in the order they were written; a section describes the tree as of its stage, not the current tree.
+
+The first-line title of this file used to list each stage branch (S0 .. S8); those branches are in `V/LINEAGE.md` section 6.
 
 Git repository (local, no remote) mirroring the package paths of TensorRT-LLM image fc6d7acc84:
 
@@ -12,7 +16,8 @@ Git repository (local, no remote) mirroring the package paths of TensorRT-LLM im
 - `tests/unittest/_torch/executor/` (from S0b): the image's tests of the two engine files (`test_py_executor.py`,
   `test_runtime_hooks.py`, unchanged) and the placement test `test_py_executor_context_admission.py`.
 - `INTENDED_PATHS`: the package paths this tree may change; `INTENDED_ENGINE_PATHS` (from S0b): the engine files it may
-  change; `tools/tree_check.sh` enforces both.
+  change; `R/tools/tree_check.sh` enforces both (it is not in this tree; `V/repro_s8/tools/si_tools/tree_check.sh`, which
+  the later gates call, and `V/repro_kit/hecate_tools/tree_check.sh` are byte-identical copies).
 
 The design is `../DESIGN.md` (the spec). Paths below: `R` = the study root `si_static_1027`, `V` = `R/_an/dep8_v2`,
 `P` = the read-only image source `R/_an/dep8_r1/tooling/pristine_src/source/TensorRT-LLM`. The S0b part follows S0a
@@ -7562,3 +7567,42 @@ x 60 batches of random router inputs, round_robin / least_queued / least_tokens,
 adp_router.py loaded by path and sha256-checked; and our ctx config's factory output). Also the image's own
 test_adp_router.py (byte-identical, previous commit) runs against the edited file. Login-node dry run with a stub package
 (pydantic-free subset): 22 passed.
+
+Outcome (later): the served F3-alt check FAILED (e2e_agentx/PREFIX_LOSS.md F3-alt: subagent-start token hit 0.073 vs
+base 0.063, bar >= 0.22); no ctx line ever set kv_prefix. Removed on `s8main` (see the last section); the router file
+is the image's again there.
+
+## s8main: the one mainline after v2s8fin-g (fin-h + tep-b merged, dead levers removed; 2026-11-07)
+
+Branch `s8main` (worktree `V/tree_s8main`), off `v2s8fin-g` (6eee02d). Lineage, tag aliases and branch status:
+`V/LINEAGE.md`; the audit: `V/CODE_AUDIT.md` (finding ids below). Local commits only; no existing tag or branch moved.
+
+The E2E stages between S8 and fin-g (DFlash K0, sched1/2, s8dis Option A + KV digest + cold-page codec, s8dflev lossy
+levers, kfix, s8dist transfer port, K1a/K2, ECC, campaign B, gen_qkv_mxfp8_only, memory levers, kv_prefix, softcap_fused,
+prefix trace, expert_tactics 12288, the Option A warm-up fix) are recorded in `V/jobs/s8fin/README.md` and the
+`e2e_agentx/` documents; `V/LINEAGE.md` section 1b lists each with its tag, effect and status.
+
+Commits on top of fin-g, in order:
+
+| commit | what | audit |
+|---|---|---|
+| merge of `v2s8fin-h` (41b5c60) | F1 depth-aware first-chunk gate, default-off `TLLM_V2_CTX_DEPTH_GATE` | G-05 |
+| merge of `v2s8tep-b` (430259a, with `v2s8tep-a` c727ac6) | TP-additive KV digest 'dl' (debug only); opt-in KV bounce JIT head fan-in | G-02, G-04 |
+| cherry-pick of `v2s8gvb-d` (dab217c) | drafter_tp8 takes the served drafter's projections (an unused LoraLayer is not LoRA in use) | O-01 |
+| remove `vocab_parallel_embed` | withdrawn gen lever (not bitwise on 8 ranks) | F-01, F-08 |
+| remove `softcap_fused` | campaign C2b gen lever, served gv_sc FAIL, dropped | F-02, F-09 |
+| remove kv_prefix | F3-alt served FAIL; adp_router.py is the image's again, still a declared engine file for s8mc | F-03, F-10 |
+| lossy lever knobs | a lever's knob set without its lever raises (`levers.check_knobs`) | F-07 |
+| lint | three unused imports | L-01..L-03 |
+| this section | NOTES title, tree_check path, kvp outcome | D-01..D-03 |
+
+What stays, on purpose (CODE_AUDIT): the lossy levers default-off behind `MUSESPARK_OPEN_DEP8_LOSSY_LEVERS` (and the
+image's cold-page `kv_cache_config` for the codec), xiaow-parity code for diagnostics, OFF in every headline arm (D1-32);
+`vocab_parallel_head_dflash` / `drafter_tp8` default-off (never measured served; the only lossless memory levers left);
+the K1a parameters; the KV digest and prefix trace debug hooks. The S8 latent-issue guards of branch `s8c6` stay out
+(they change served bytecode; a separate gated stage). The two copies of the kfix in history (ff9d0ef / 649bafd and
+their tests) are one patch applied once (LINEAGE section 3).
+
+Gate (pre-registered in `V/cap/PREREG.md` "s8main gate" and RUNS.tsv before it ran): tree_check; the fin A10 lab body;
+the served-path identity check (static code-object identity + GPU fixed-input bitwise under the fing70nl ctx and gen
+env). Tag `v2s8main-a` only on PASS. A disagg arm that first adopts s8main still passes its own SA smoke (KV digest).
