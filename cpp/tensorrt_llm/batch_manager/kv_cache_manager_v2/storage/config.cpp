@@ -20,7 +20,9 @@
 #include "kv_cache_manager_v2/utils/math.h"
 
 #include "tensorrt_llm/common/assert.h"
+#include "tensorrt_llm/common/logger.h"
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -146,6 +148,77 @@ std::map<LayerId, LayerAttr> StorageConfig::layerAttributes() const
 }
 
 // ---------------------------------------------------------------------------
+// [overlay dep8:TRTLLM_KVCM2_KV_GROUP] Opt-in K/V slot order (declared engine edit E1, Muse Spark DEP8 study).
+//
+// Unset, empty or "0" (default): createStorageConfig is unchanged. Set to an integer G >= 2: every coalesced buffer
+// whose buffer ids are exactly per-layer (key, value) pairs [K(l0) V(l0) K(l1) V(l1) ...] and whose layer count is a
+// multiple of G is reordered to [K(l0..l{G-1}) V(l0..l{G-1}) K(lG..l{2G-1}) V(lG..l{2G-1}) ...], so that
+// V(l) = K(l) + G buffers inside the slot (G = 4 with 32 KiB pages puts V at K + 128 KiB, address bit 17).
+// Everything in this manager derives buffer offsets from bufferIds order (bufferAttributes(): base addresses,
+// page-index converters, page strides, aggregated pages), so nothing else here changes. Consumers outside the
+// manager that assume V(l) = K(l) + 1 buffer must opt in separately (the attention op takes an explicit K page
+// offset from a third host_kv_cache_pool_mapping column, E2). The variable is read on every call, i.e. once per
+// KvCacheManager construction, so a caller can scope it to one manager.
+// ---------------------------------------------------------------------------
+namespace
+{
+
+int overlayKvGroupLayersFromEnv()
+{
+    char const* env = std::getenv("TRTLLM_KVCM2_KV_GROUP");
+    if (env == nullptr || env[0] == '\0' || (env[0] == '0' && env[1] == '\0'))
+    {
+        return 0;
+    }
+    char* end = nullptr;
+    long const value = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || value < 2 || value > 4096)
+    {
+        TLLM_LOG_WARNING("[overlay dep8:TRTLLM_KVCM2_KV_GROUP] ignoring invalid value '%s' (want an integer >= 2)", env);
+        return 0;
+    }
+    return static_cast<int>(value);
+}
+
+void overlayKvGroupReorder(CoalescedBuffer& cb, int groupLayers, LifeCycleId lcId)
+{
+    auto& ids = cb.bufferIds;
+    size_t const n = ids.size();
+    size_t const g = static_cast<size_t>(groupLayers);
+    size_t const numLayers = n / 2;
+    bool eligible = n > 0 && n % 2 == 0 && numLayers % g == 0;
+    for (size_t i = 0; eligible && i < numLayers; ++i)
+    {
+        BufferId const& k = ids[2 * i];
+        BufferId const& v = ids[2 * i + 1];
+        eligible = k.role == "key" && v.role == "value" && k.layerId == v.layerId;
+    }
+    if (eligible)
+    {
+        std::vector<BufferId> out;
+        out.reserve(n);
+        for (size_t first = 0; first < numLayers; first += g)
+        {
+            for (size_t j = 0; j < g; ++j)
+            {
+                out.push_back(ids[2 * (first + j)]);
+            }
+            for (size_t j = 0; j < g; ++j)
+            {
+                out.push_back(ids[2 * (first + j) + 1]);
+            }
+        }
+        ids = std::move(out);
+    }
+    TLLM_LOG_INFO("[overlay dep8:TRTLLM_KVCM2_KV_GROUP] life cycle %d: %zu buffers of %zu B %s (G=%d)",
+        static_cast<int>(lcId.value()), n, cb.singleBufferSize,
+        eligible ? "reordered to K/V groups" : "kept in pristine order (not per-layer key/value pairs, or layers % G != 0)",
+        groupLayers);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
 // createStorageConfig — factory function.
 // Mirrors _storage/_config.py::create_storage_config.
 // ---------------------------------------------------------------------------
@@ -153,6 +226,7 @@ StorageConfig createStorageConfig(KVCacheManagerConfig const& config)
 {
     LifeCycleRegistry registry{config};
     int tokensPerBlock = config.tokensPerBlock;
+    int const overlayKvGroup = overlayKvGroupLayersFromEnv(); // [overlay dep8:TRTLLM_KVCM2_KV_GROUP] 0 = off
 
     // Map: lifeCycleId → (bufferSize → list of BufferId).
     // Outer map key is LifeCycleId; inner map key is expanded buffer size.
@@ -198,6 +272,10 @@ StorageConfig createStorageConfig(KVCacheManagerConfig const& config)
             CoalescedBuffer cb;
             cb.singleBufferSize = sz;
             cb.bufferIds = bufIds;
+            if (overlayKvGroup > 0)
+            {
+                overlayKvGroupReorder(cb, overlayKvGroup, lcId); // [overlay dep8:TRTLLM_KVCM2_KV_GROUP]
+            }
             var.coalescedBuffers.push_back(std::move(cb));
         }
         // Sort descending by size.

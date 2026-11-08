@@ -112,6 +112,44 @@ KvCachePoolMapping readKvCachePoolMapping(at::Tensor const& hostKvCachePoolMappi
     return mapping;
 }
 
+// [overlay dep8:kv_page_offset] Declared engine edit E2 (Muse Spark DEP8 study). An optional third column of
+// host_kv_cache_pool_mapping holds the layer's K page offset from the pool pointer, in K pages (bytes_per_block).
+// It lets a pool whose slot is not ordered K(l) V(l) K(l+1) V(l+1) ... (e.g. TRTLLM_KVCM2_KV_GROUP, E1) address
+// layer l's K pages; V pages still follow from the per-pool kv_offset already folded into the block offsets.
+// Returns -1 when the column is absent or negative. Two-column mappings, i.e. every pristine caller, keep exactly
+// the pristine offset layerIdxInCachePool * kvFactor * bytesPerBlock.
+int32_t readKvCachePoolKPageOffset(at::Tensor const& hostKvCachePoolMapping, int64_t const layerIdx)
+{
+    if (hostKvCachePoolMapping.dim() != 2 || hostKvCachePoolMapping.size(1) < 3)
+    {
+        return -1;
+    }
+    TORCH_CHECK(hostKvCachePoolMapping.device().is_cpu(), "host_kv_cache_pool_mapping must be a CPU tensor.");
+    TORCH_CHECK(layerIdx >= 0 && layerIdx < hostKvCachePoolMapping.size(0),
+        "host_kv_cache_pool_mapping layer index is out of bounds.");
+    auto const* data = hostKvCachePoolMapping.data_ptr<int32_t>();
+    int32_t const value = data[layerIdx * hostKvCachePoolMapping.stride(0) + 2 * hostKvCachePoolMapping.stride(1)];
+    return value >= 0 ? value : -1;
+}
+
+int64_t kvCacheIntraPoolOffset(int32_t const kPageOffset, int64_t const pristineOffset, int64_t const bytesPerBlock,
+    int64_t const kvFactor, bool const isFp4KvCache)
+{
+    if (kPageOffset < 0)
+    {
+        return pristineOffset;
+    }
+    TORCH_CHECK(kvFactor == 2 && !isFp4KvCache,
+        "host_kv_cache_pool_mapping K page offset (third column) needs a K+V cache without NVFP4 block scales.");
+    return static_cast<int64_t>(kPageOffset) * bytesPerBlock;
+}
+
+// Lets Python check that this library reads the third mapping column (torch.ops.trtllm.kv_pool_mapping_k_page_offset_abi).
+int64_t kvPoolMappingKPageOffsetAbi()
+{
+    return 1;
+}
+
 std::optional<at::Tensor> TrtllmAttentionWorkspaceManager::makeWorkspaceView(
     at::Tensor const& workspace, int64_t const offset, int64_t const sizeBytes, at::ScalarType const scalarType)
 {
@@ -748,7 +786,13 @@ public:
         auto const block_size = op.mTokensPerBlock * op.mNumKVHeads * op.mHeadSize;
         auto const bytes_per_block = block_size * cache_elem_bits / 8 /*bits*/;
         int32_t const kv_factor = op.isMLAEnabled() ? 1 : 2;
-        auto const intra_pool_offset = layer_idx_in_cache_pool * kv_factor * bytes_per_block;
+        // [overlay dep8:kv_page_offset] explicit K page offset from an optional third mapping column (-1 = pristine).
+        auto const intra_pool_offset
+            = kvCacheIntraPoolOffset(op.useKVCache() && host_kv_cache_pool_mapping.has_value()
+                    ? readKvCachePoolKPageOffset(host_kv_cache_pool_mapping.value(), op.mLayerIdx)
+                    : -1,
+                layer_idx_in_cache_pool * kv_factor * bytes_per_block, bytes_per_block, kv_factor,
+                op.mKVCacheQuantMode.hasFp4KvCache());
 
         // Build KV cache pool pointers from the host tensor.
         use_kv_cache = op.useKVCache() && host_kv_cache_pool_pointers.has_value();
@@ -1700,7 +1744,10 @@ common::op::KvCacheBuffers<kernels::KVBlockArray> buildPagedKvCacheBuffers(
     auto const blockSize = tokens_per_block * kv_head_num * size_per_head;
     auto const bytesPerBlock = blockSize * cacheElemBits / CHAR_BIT;
     int32_t const kvFactor = is_mla_enable ? 1 : 2;
-    auto const intraPoolOffset = layerIdxInCachePool * kvFactor * bytesPerBlock;
+    // [overlay dep8:kv_page_offset]
+    auto const intraPoolOffset
+        = kvCacheIntraPoolOffset(readKvCachePoolKPageOffset(host_kv_cache_pool_mapping.value(), layer_idx),
+            layerIdxInCachePool * kvFactor * bytesPerBlock, bytesPerBlock, kvFactor, quantMode.hasFp4KvCache());
     auto const sizePerToken = static_cast<int32_t>(kv_head_num * size_per_head * cacheElemBits / 8);
 
     auto poolPointers = buildKvCachePoolPointers(host_kv_cache_pool_pointers.value(), poolIndex, intraPoolOffset,
@@ -1733,7 +1780,9 @@ std::tuple<at::Tensor, std::optional<at::Tensor>> buildFlashinferTrtllmGenPagedK
 
     auto const blockSize = tokens_per_block * num_kv_heads * head_dim;
     auto const bytesPerBlock = blockSize * cacheElemBits / CHAR_BIT;
-    auto const intraPoolOffset = layerIdxInCachePool * kv_factor * bytesPerBlock;
+    // [overlay dep8:kv_page_offset]
+    auto const intraPoolOffset = kvCacheIntraPoolOffset(readKvCachePoolKPageOffset(host_kv_cache_pool_mapping, layer_idx),
+        layerIdxInCachePool * kv_factor * bytesPerBlock, bytesPerBlock, kv_factor, isFp4);
 
     auto poolPointers = buildKvCachePoolPointers(host_kv_cache_pool_pointers, poolIndex, intraPoolOffset, blockSize,
         layerIdxInCachePool, static_cast<int32_t>(kv_factor), isFp4);
@@ -1796,4 +1845,6 @@ TRTLLM_NAMESPACE_END
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
     m.def("attention_supports_nvfp4_output", &tensorrt_llm::torch_ext::attention_supports_nvfp4_output);
+    // [overlay dep8:kv_page_offset]
+    m.def("kv_pool_mapping_k_page_offset_abi", &tensorrt_llm::torch_ext::kvPoolMappingKPageOffsetAbi);
 }
