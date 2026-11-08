@@ -7533,10 +7533,13 @@ class PyExecutor:
         own under the request id. Logs the reason once when unsupported.
         """
         reason = None
+        resource_manager = getattr(self, "resource_manager", None)
         if not getattr(self, "_is_kv_manager_v2", False):
             reason = "the KV cache manager is not KVCacheManagerV2"
+        elif resource_manager is None:
+            reason = "no resource manager"
         else:
-            managers = getattr(self.resource_manager, "resource_managers", None)
+            managers = getattr(resource_manager, "resource_managers", None)
             present = [
                 resource_type.name for resource_type in (
                     ResourceManagerType.DRAFT_KV_CACHE_MANAGER,
@@ -7663,7 +7666,7 @@ class PyExecutor:
         if getattr(request, "py_adp_pad_reserve_released", False) is True:
             return
         request.py_adp_pad_reserve_released = True
-        managers = getattr(self.resource_manager, "resource_managers", None)
+        managers = getattr(getattr(self, "resource_manager", None), "resource_managers", None)
         if isinstance(managers, dict):
             kept = (ResourceManagerType.KV_CACHE_MANAGER, ResourceManagerType.SPEC_RESOURCE_MANAGER)
             for resource_type, manager in reversed(list(managers.items())):
