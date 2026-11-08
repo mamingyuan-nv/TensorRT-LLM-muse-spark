@@ -34,6 +34,7 @@ The Connector API is split into two parts:
 To implement a custom KV connector, you need to implement both the scheduler and worker-side interfaces.
 """
 
+import os
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -65,6 +66,12 @@ if TYPE_CHECKING:
 # (tensorrt_llm/logger.py:284-287), so the key survives a run that printed
 # nothing; a test that wants to observe the warning has to clear it first.
 V2_RETENTION_IGNORED_LOG_KEY = "kv_connector_v2_retention_config_ignored"
+
+#: Set to 1 to answer `KvCacheConnectorManager.estimate_prefix_tokens` under
+#: tensor parallelism (a leader broadcast per call; every rank must call it for
+#: the same requests in the same order, as scheduler_v2's admission heuristics
+#: do). Attention DP needs no opt-in: it answers locally.
+TP_ESTIMATE_ENV = "TRTLLM_KV_CONNECTOR_TP_ESTIMATE"
 
 
 def _is_dummy_request(request) -> bool:
@@ -842,6 +849,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._prefix_completion_tracker: PrefixLoadCompletionTracker | None = None
         self._deferred_load_terminations: Dict[int, LlmRequest] = {}
         self._finished_load_terminations: List[LlmRequest] = []
+        #: Reservations whose load failed on this rank (the worker's report),
+        #: until the decision comes back through `finish_prefix_loads`.
+        self._local_failed_prefix_load_ids: Set[int] = set()
+        #: Requests restarted after a failed load: they recompute instead of
+        #: being offered the same stored prefix again, until they retire.
+        self._no_offer_request_ids: Set[int] = set()
+        #: Requests whose prefix load failed, for the executor to restart.
+        self._failed_load_requests: List[LlmRequest] = []
 
     @staticmethod
     def validate_attention_dp(worker_cls: type, scheduler_cls: type) -> None:
@@ -938,6 +953,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if not self.prefix_reservations_enabled:
             return None
         if _is_dummy_request(request):
+            return None
+        if request.request_id in self._no_offer_request_ids:
             return None
         if local_end < 0:
             raise ValueError("A prefix reservation cannot start before the prompt")
@@ -1425,6 +1442,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         if req.request_id in self.finished_async_loading_requests:
             del self.finished_async_loading_requests[req.request_id]
+        self._no_offer_request_ids.discard(req.request_id)
 
         if self.capacity_only:
             # Nothing is registered for a save to read.
@@ -1542,8 +1560,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 set(self.worker.get_finished_prefix_loads())
                 & self._dispatched_prefix_load_ids - self._local_finished_prefix_load_ids
             )
-            self._local_finished_prefix_load_ids.update(finished)
-            self._prefix_completion_tracker.report(finished)
+            # A worker that restarts failed loads reports them separately; such a
+            # load has ended here (nothing is still writing its pages) but its
+            # pages are not to be trusted. Reported negated; see the tracker.
+            failed_report = getattr(self.worker, "get_failed_prefix_loads", None)
+            failed = (
+                set(failed_report()) & self._dispatched_prefix_load_ids
+                - self._local_finished_prefix_load_ids
+                if failed_report is not None
+                else set()
+            )
+            finished -= failed
+            self._local_finished_prefix_load_ids.update(finished | failed)
+            self._local_failed_prefix_load_ids.update(failed)
+            self._prefix_completion_tracker.report(finished | {-rid for rid in failed})
             self._prefix_completion_tracker.poll()
 
         # Return the requests that have finished saving.
@@ -1560,12 +1590,22 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         scheduler is on rank 0 and a per-rank heuristic call would need a
         collective, so 0 is returned there.
         """
-        if (
-            not self.enable_attention_dp
-            or self.capacity_only
-            or self.scheduler is None
-            or _is_dummy_request(request)
-        ):
+        if self.capacity_only or _is_dummy_request(request):
+            return 0
+        if not self.enable_attention_dp:
+            # Tensor parallelism: every rank runs the same admission heuristic
+            # over the same requests in the same order, so the leader can answer
+            # through the usual broadcast. That alignment is an assumption about
+            # the caller, hence its own opt-in.
+            if os.environ.get(TP_ESTIMATE_ENV, "0") != "1":
+                return 0
+
+            def leader_estimate() -> int:
+                estimate = getattr(self.scheduler, "estimate_prefix_tokens", None)
+                return 0 if estimate is None else int(estimate(request, local_end))
+
+            return max(0, int(self._run_on_leader(leader_estimate)))
+        if self.scheduler is None:
             return 0
         estimate = getattr(self.scheduler, "estimate_prefix_tokens", None)
         if estimate is None:
@@ -1595,8 +1635,16 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         return self._prefix_completion_tracker.take_completed()
 
     def finish_prefix_loads(self, reservation_ids: list[int]) -> None:
-        """Apply ordered completion decisions before scheduling on every worker."""
-        for reservation_id in reservation_ids:
+        """Apply ordered completion decisions before scheduling on every worker.
+
+        A negative id is reservation -id ended with a failed load on some rank.
+        Its request is not resumed: it is queued for `take_failed_load_requests`,
+        and the executor drops its allocation and lets it recompute (no connector
+        offer for that request again).
+        """
+        for decision in reservation_ids:
+            reservation_id = abs(decision)
+            failed = decision < 0
             load = self._prefix_loads.get(reservation_id)
             if load is None:
                 continue
@@ -1608,8 +1656,27 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             del self._prefix_load_requests[load.request_id]
             self._dispatched_prefix_load_ids.remove(reservation_id)
             self._local_finished_prefix_load_ids.remove(reservation_id)
+            self._local_failed_prefix_load_ids.discard(reservation_id)
             self._prefix_completion_tracker.forget(reservation_id)
+            if failed and request.request_id not in self._deferred_load_terminations:
+                logger.warning(
+                    f"KV connector: prefix load {reservation_id} of request {request.request_id} "
+                    f"[{load.start}, {load.end}) failed; the request restarts and recomputes"
+                )
+                request.state = LlmRequestState.CONTEXT_INIT
+                self._no_offer_request_ids.add(request.request_id)
+                self._failed_load_requests.append(request)
+                continue
             self._finish_load(request, is_async=load.is_async)
+
+    def take_failed_load_requests(self) -> List[LlmRequest]:
+        """Requests whose prefix load failed, for the executor to drop and restart."""
+        failed, self._failed_load_requests = self._failed_load_requests, []
+        return failed
+
+    def mark_no_offer(self, request: LlmRequest) -> None:
+        """Keep a restarted request off the connector until it retires (survives a reset)."""
+        self._no_offer_request_ids.add(request.request_id)
 
     def shutdown(self) -> None:
         try:

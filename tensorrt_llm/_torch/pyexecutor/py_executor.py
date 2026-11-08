@@ -6131,7 +6131,8 @@ class PyExecutor:
             # rank 0 broadcasts none (its ids name nothing on other ranks).
             if connector.prefix_reservations_enabled and connector.has_pending_loads():
                 self._defer_connector_load_cancellations()
-                connector.apply_local_prefix_load_completions()
+                if connector.apply_local_prefix_load_completions():
+                    self._restart_failed_connector_loads()
         control_pending = len(self.control_requests) != 0
         # A draining control request must still receive transfer completions.
         if control_pending:
@@ -6465,7 +6466,32 @@ class PyExecutor:
             self._defer_connector_load_cancellations()
             self.kv_connector_manager.finish_prefix_loads(
                 finished_prefix_load_ids)
+            self._restart_failed_connector_loads()
         return accepted_new_requests
+
+    def _restart_failed_connector_loads(self) -> None:
+        """Drop the allocation of every request whose connector prefix load failed.
+
+        The decision reached every rank in the same order (TP: the leader's
+        request broadcast; attention DP: the owner alone), and no transfer is
+        still writing those pages (the tracker waited for every rank's load to
+        end). The pages were never committed for reuse (a parked request runs
+        no forward), so freeing them discards what the failed load left. The
+        request is rewound to its first chunk and rescheduled; the connector
+        offers it nothing again, so it recomputes the prefix.
+        """
+        connector = self.kv_connector_manager
+        take = getattr(connector, "take_failed_load_requests", None)
+        if take is None:
+            return
+        from .llm_request import rewind_context_after_cache_drop
+        for request in take():
+            self.kv_cache_manager.free_resources(request)
+            rewind_context_after_cache_drop(request,
+                                            self.kv_cache_manager.tokens_per_block)
+            # free_resources reset the connector's request state; keep it off
+            # the connector for the retry.
+            connector.mark_no_offer(request)
 
     def _update_new_active_requests_queue_latency(
             self, new_requests: List[RequestQueueItem]):

@@ -117,6 +117,12 @@ DEFAULT_PROBE_CHUNK = 4096
 #: Concurrent probe calls per lookup.
 PROBE_THREADS = 4
 
+#: Set to 1 for an asynchronous prefix load that still fails after its retries to restart its request (the runtime
+#: drops the pages and recomputes the prefix, with no store offer for that request again) instead of failing the
+#: server. Works under tensor parallelism (the leader learns a rank failed through the completion reports and every
+#: rank restarts the request) and attention DP (the owner alone). Default off: a failed load is fatal.
+RESTART_FAILED_LOADS_ENV = "TRTLLM_MOONCAKE_STORE_RESTART_FAILED_LOADS"
+
 #: Retries of the pages of a load batch whose get failed, before the load is declared failed (a failed load is fatal:
 #: its tokens were already counted). A transient transfer error (an RDMA timeout, a segment briefly unreachable) then
 #: costs a little latency instead of the server. An absent key fails every retry. 0 restores fail-fast.
@@ -545,6 +551,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._load_retries = max(0, int(os.environ.get(LOAD_RETRIES_ENV, DEFAULT_LOAD_RETRIES)))
         # Reservations whose pages landed, until `get_finished_prefix_loads`.
         self._finished_prefix_loads: List[int] = []
+        # Reservations whose asynchronous load failed (restart mode), until
+        # `get_failed_prefix_loads`.
+        self._failed_prefix_loads: List[int] = []
+        self._restart_failed_loads = os.environ.get(RESTART_FAILED_LOADS_ENV, "0") == "1"
         # The loader thread's first failure, raised on the executor thread.
         self._load_error: Optional[BaseException] = None
 
@@ -1147,6 +1157,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             finished, self._finished_prefix_loads = self._finished_prefix_loads, []
         return finished
 
+    def get_failed_prefix_loads(self) -> List[int]:
+        """Reservations whose asynchronous load failed since the last call (restart mode only)."""
+        with self._load_lock:
+            failed, self._failed_prefix_loads = self._failed_prefix_loads, []
+        return failed
+
     def _queue_async_load(self, prefix_load: PrefixLoadTransfers, stream) -> None:
         """Hand a parked request's pages to the loader thread.
 
@@ -1226,7 +1242,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"of reservation {reservation_id}: {type(exc).__name__}: {exc}"
                 )
                 with self._load_lock:
-                    if self._load_error is None:
+                    if self._restart_failed_loads:
+                        # The load has ended (nothing of it is still in flight),
+                        # so the runtime may drop the pages and recompute.
+                        self._failed_prefix_loads.append(reservation_id)
+                    elif self._load_error is None:
                         self._load_error = exc
                 continue
             with self._load_lock:

@@ -581,6 +581,10 @@ class _AdpWorker(KvCacheConnectorWorker):
         out, self.finished_loads = self.finished_loads, []
         return out
 
+    def get_failed_prefix_loads(self):
+        out, self.failed_loads = getattr(self, "failed_loads", []), []
+        return out
+
 
 class _FlatWorker(_AdpWorker):
     supports_attention_dp = False
@@ -753,3 +757,108 @@ def test_config_reads_the_master_address_from_a_file_or_the_environment(tmp_path
     assert MooncakeStoreConnectorConfig.from_file(str(cfg)).master_server_address == "10.9.9.9:8700"
     cfg.write_text(json.dumps({"master_server_address": "10.0.0.1:50051", "model_key": "m"}))
     assert MooncakeStoreConnectorConfig.from_file(str(cfg)).master_server_address == "10.0.0.1:50051"
+
+
+# ---- failed-load restart (TP-capable) ----
+
+
+def test_tracker_reports_a_failure_negated():
+    from tensorrt_llm._torch.pyexecutor.connectors.prefix_load_completion import (
+        PrefixLoadCompletionTracker,
+    )
+
+    tracker = PrefixLoadCompletionTracker(None)
+    tracker.track(5)
+    tracker.track(6)
+    tracker.report({-5, 6})
+    assert tracker.take_completed() == [-5, 6]
+    assert tracker.take_completed() == []
+
+
+def test_a_failed_prefix_load_restarts_its_request_without_an_offer(adp_manager):
+    request = _llm_request(51)
+    adp_manager.reserve_prefix(request, 0)
+    adp_manager.accept_prefix_load(request, 0, 2 * TOKENS_PER_BLOCK, [[0, 1]])
+    (rid,) = list(adp_manager._prefix_loads)
+    adp_manager._bound_prefix_load_ids.add(rid)
+    adp_manager.mark_prefix_loads_dispatched()
+    adp_manager.worker.failed_loads = [rid]
+    adp_manager.get_finished()
+    assert adp_manager.apply_local_prefix_load_completions() == 1
+    assert adp_manager.take_failed_load_requests() == [request]
+    assert not adp_manager.has_pending_load(request)
+    assert adp_manager.finished_async_loading_requests == {}  # not resumed
+    # The retry is not offered the same stored prefix.
+    assert adp_manager.reserve_prefix(request, 0) is None
+    adp_manager.request_finished(request, [], [[1]])
+    assert adp_manager.reserve_prefix(request, 0) is not None
+
+
+def test_tensor_parallel_estimate_is_opt_in_and_broadcast(monkeypatch):
+    calls = []
+    monkeypatch.setattr(kvc_module, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(kvc_module, "mpi_broadcast", lambda res, root=0: calls.append(res) or res)
+    manager = KvCacheConnectorManager(_AdpWorker(), _AdpScheduler())
+    assert manager.estimate_prefix_tokens(_llm_request(61), 0) == 0 and calls == []
+    monkeypatch.setenv(kvc_module.TP_ESTIMATE_ENV, "1")
+    assert manager.estimate_prefix_tokens(_llm_request(61), 0) == 7 and calls == [7]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device for staging")
+def test_restart_mode_reports_a_failed_async_load_instead_of_raising(
+    store_config, byte_store, monkeypatch
+):
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.metadata import (
+        PrefixLoadTransfers,
+    )
+
+    torch.cuda.set_device(0)
+    monkeypatch.setenv(worker_module.RESTART_FAILED_LOADS_ENV, "1")
+    monkeypatch.setenv(worker_module.LOAD_RETRIES_ENV, "0")
+    page, slots = 1024, 4
+    dst = [torch.zeros(n, dtype=torch.uint8, device="cuda") for n in (page * slots, 2 * page * slots)]
+    layout = device_layout(dst, page_bytes=page, num_slots=slots)
+    with make_worker(byte_store, monkeypatch, rank=1, layout=layout) as worker:
+        load = PrefixLoadTransfers(9, True, RequestTransfers(3, [PageTransfer(b"\x0a" * 16, 0, 1)]))
+        worker.bind_connector_meta(MooncakeStoreMetadata(prefix_loads=[load]))
+        worker.start_load_kv(torch.cuda.current_stream())
+        deadline = time.monotonic() + 10
+        failed = []
+        while not failed and time.monotonic() < deadline:
+            failed = worker.get_failed_prefix_loads()
+            time.sleep(0.02)
+        assert failed == [9]
+        assert worker.get_finished_prefix_loads() == []  # no raise: restart mode
+
+
+# ---- tensor parallelism: shard keys across instances, GC of the own shard ----
+
+
+def test_tp_instances_share_shard_keys_and_gc_removes_only_its_shard(
+    store_config, byte_store, monkeypatch
+):
+    monkeypatch.setenv(worker_module.ENDPOINT_GC_ENV, "1")
+    monkeypatch.setenv(worker_module.ENDPOINT_GC_DELAY_ENV, "0.1")
+    layout = fake_layout(window=WINDOW)
+    hashes = [bytes([i]) * 16 for i in range(3)]
+    with make_worker(byte_store, monkeypatch, rank=2, world=4, attention_dp=False, layout=layout) as a2:
+        with make_worker(byte_store, monkeypatch, rank=2, world=4, attention_dp=False, layout=layout) as b2:
+            assert a2._namespaces[1].prefix == b2._namespaces[1].prefix and "/w4r2/" in a2._namespaces[1].prefix
+            # A block is whole only when all 4 shards hold it.
+            for r in range(4):
+                for h in hashes[:2]:
+                    byte_store.data[a2._peer_namespaces[0][r].key(h)] = b"f" * 64
+            byte_store.data.pop(a2._peer_namespaces[0][3].key(hashes[1]))
+            assert b2.count_prefix_hit(hashes) == 1
+            # Window removals name a block; each rank removes its own shard's key.
+            for r in range(4):
+                byte_store.data[a2._peer_namespaces[1][r].key(hashes[0])] = b"w" * 128
+            a2.bind_connector_meta(MooncakeStoreMetadata(window_removals=[PageRemoval(hashes[0], 1)]))
+            a2.wait_for_save(None)
+            deadline = time.monotonic() + 5
+            while not byte_store.removed and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert byte_store.removed == [a2._namespaces[1].key(hashes[0])]
+            assert all(
+                a2._peer_namespaces[1][r].key(hashes[0]) in byte_store.data for r in (0, 1, 3)
+            )
