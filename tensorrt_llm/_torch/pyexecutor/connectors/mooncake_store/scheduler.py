@@ -681,7 +681,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             elif self._copy_on_save and current:
                 # The pages this pass runs on, all of them: its saves are copied at its wait_for_save, before its
                 # commit or anything after it can move one.
-                state.pages = {group: [int(i) for i in indices] for group, indices in enumerate(current)}
+                state.pages = {group: _int_list(indices) for group, indices in enumerate(current)}
             else:
                 self._record_pages(state, request_data)
             if state.resume_block is None:
