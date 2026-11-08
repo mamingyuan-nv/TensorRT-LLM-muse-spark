@@ -82,6 +82,22 @@ Headline arms from 2026-11-07 17:10 on run every lossy feature OFF (`MUSESPARK_O
 roles, no NVFP4 cold-page codec), with the same gen levers as above. The lossy levers stay in the code, default off,
 for diagnostics.
 
+## The v2s8main-full3 append (2026-11-08, fast-forward)
+
+Dev-tree `s8main` tag `v2s8main-full3` (`6732059`) is replayed by the same rule as the earlier appends; 10 new replayed commits. The replayed commit carries the tag `v2tree-v2s8main-full3`.
+
+What `v2s8main-full3` adds to `v2s8main-full2`:
+- **Connector host-path bundle.** It is always on, with identity tests against the replaced code. It adds the image's `kv_cache_manager_v2.py` as an engine-path file, then edits it.
+- **`prep_vec`.** A default-off ctx/gen lever: vectorized pre-attention prep, with its band table.
+- **`softcap_fused`.** A default-off gen lever, restored with bitwise cells at every verify row count.
+
+Its gate, one pre-registered combined lab gate on the tip, covered:
+- the same items as the previous append;
+- the 4-rank MPI lane from the start;
+- a new-test-file list identical to what the gate adds to its focused suite.
+
+Verification: all 792 dev-tree files of `v2s8main-full3` are blob- and mode-identical in `v2tree-v2s8main-full3`.
+
 ## The v2s8main-full2 append (2026-11-08, fast-forward)
 
 Dev-tree `s8main` tag `v2s8main-full2` (`f6bea04`) is replayed by the same rule as the earlier appends; 23 new replayed commits. The replayed commit carries the tag `v2tree-v2s8main-full2`.
