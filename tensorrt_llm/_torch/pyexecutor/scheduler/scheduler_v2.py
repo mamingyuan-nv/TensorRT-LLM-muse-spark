@@ -731,6 +731,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Opt-in (default off): aged first chunks ahead of the share-mode order;
         # see _init_aged_first.
         self._init_aged_first()
+        # Page-budgeted context admission (default on for a GPU-only pool); see _init_ctx_page_budget.
+        self._init_ctx_page_budget(max_num_tokens)
         self._init_cost_chunking(max_num_tokens, share)
         # Opt-in (default off): skip, before prepare, first chunks the cost cap
         # would round to nothing; see _init_ctx_depth_gate.
@@ -1036,6 +1038,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         deferred_behind_contributor = False
         # Aged first chunk admitted over the started bound this pass (at most one).
         aged_over_req = None
+        # Page budget (F1): tokens the first chunks of this pass may still claim, or None when not engaged.
+        page_left, page_lone = self._ctx_page_budget_start(requests_list, inflight_request_ids, ctx_candidates)
+        page_head_reserved = False
 
         for req in ctx_candidates:
             if budget.requests_full:
@@ -1084,6 +1089,26 @@ class KVCacheV2Scheduler(RequestScheduler):
                     held_by_started_bound = True
                     if diag is not None:
                         diag.count("held_started")
+                    continue
+            page_need = None
+            if (
+                page_left is not None
+                and req.state_value == self._context_init_state_value
+                and req.is_first_context_chunk
+            ):
+                # A first chunk is admitted only if every started context can still finish after it claims its
+                # whole prompt; see _init_ctx_page_budget. Started contexts are never held here.
+                page_need = self._ctx_page_need(req)
+                if page_need > page_left and not page_lone:
+                    self._page_budget_stats["held"] += 1
+                    if req.py_request_id == aged_over_req:
+                        aged_over_req = None
+                    if req.py_request_id in self._aged_this_pass and not page_head_reserved:
+                        # The oldest aged first chunk that does not fit keeps its pages coming: nothing behind it
+                        # may claim them this pass, so the started contexts drain toward it.
+                        page_head_reserved = True
+                        page_left -= page_need
+                        self._page_budget_stats["head_reserved"] += 1
                     continue
             if (
                 backoff is not None
@@ -1170,6 +1195,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                         self._aged_stats["over_bound"] += 1
                 if starts_new and req.py_request_id in self._aged_this_pass:
                     self._aged_stats["admitted"] += 1
+                if page_need is not None and starts_new:
+                    page_left -= page_need
+                    page_lone = False
                 budget.commit(req, tokens, peft_pages)
                 if self._cost_chunking_enabled:
                     # Charged at the same site as the token commit so the two
@@ -1195,6 +1223,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         if new_starts_left is not None:
             self._record_started_bound(held_by_started_bound)
+        if page_left is not None:
+            self._record_ctx_page_budget()
         if self._cost_chunking_enabled:
             self._record_cost_chunking(budget, bool(scheduled_ctx))
         if self._ctx_depth_gate:
@@ -1516,6 +1546,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._aged_waiting_since: dict[int, int] = {}
         self._aged_this_pass: set[int] = set()
         self._aged_over_ids: set[int] = set()
+        self._aged_waiting_t0: dict[int, float] = {}
+        self._aged_min_s = 0.0
         self._aged_refusal_pass = -(1 << 30)
         self._aged_stats: Counter = Counter()
         if os.environ.get("TRTLLM_SCHED_CTX_AGED_FIRST", "0") != "1":
@@ -1534,6 +1566,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             return
         self._aged_first_passes = passes
         self._aged_over_bound = over == "1"
+        min_s = os.environ.get("TRTLLM_SCHED_CTX_AGED_FIRST_MIN_S", "")
+        try:
+            self._aged_min_s = float(min_s) if min_s else self._AGED_MIN_S_DEFAULT
+        except ValueError:
+            raise ValueError(f"TRTLLM_SCHED_CTX_AGED_FIRST_MIN_S must be a number, got {min_s!r}")
+        if self._aged_min_s < 0:
+            raise ValueError(f"TRTLLM_SCHED_CTX_AGED_FIRST_MIN_S must be >= 0, got {min_s!r}")
         logger.info(
             "KVCacheV2Scheduler aged-first context admission: first chunks waiting "
             f"{passes} passes go first; one start over the bound: {self._aged_over_bound}"
@@ -1561,17 +1600,24 @@ class KVCacheV2Scheduler(RequestScheduler):
             elif r.request_id not in inflight_request_ids:
                 waiting.add(r.py_request_id)
         since = self._aged_waiting_since
+        t0 = self._aged_waiting_t0
+        now = time.monotonic()
         for request_id in [rid for rid in since if rid not in waiting]:
             del since[request_id]
+            t0.pop(request_id, None)
         for request_id in waiting:
             since.setdefault(request_id, self._aged_pass)
+            t0.setdefault(request_id, now)
         # An over-bound start stops counting once its prefill has finished.
         self._aged_over_ids &= started
         threshold = self._aged_first_passes
+        min_s = self._aged_min_s
         aged = [
             r
             for r in first
-            if r.py_request_id in waiting and self._aged_pass - since[r.py_request_id] >= threshold
+            if r.py_request_id in waiting
+            and self._aged_pass - since[r.py_request_id] >= threshold
+            and now - t0[r.py_request_id] >= min_s
         ]
         if not aged:
             self._aged_this_pass = set()
@@ -1584,6 +1630,116 @@ class KVCacheV2Scheduler(RequestScheduler):
             stats["max_wait_passes"], self._aged_pass - since[aged[0].py_request_id]
         )
         return aged, [r for r in first if r.py_request_id not in ids]
+
+    # ---- Page-budgeted context admission (F1; default on for a GPU-only KV pool) ----
+
+    #: Wall-clock floor of the aged-first threshold (TRTLLM_SCHED_CTX_AGED_FIRST_MIN_S overrides).
+    _AGED_MIN_S_DEFAULT = 0.0
+
+    def _init_ctx_page_budget(self, max_num_tokens: Optional[int]) -> None:
+        """Read the page-budget knobs (``TRTLLM_SCHED_CTX_PAGE_BUDGET``, on unless set to 0).
+
+        Every started context request holds the pages of its prompt so far and
+        must allocate the rest to finish; it is not preempted while the KV pool
+        has no tier below GPU (``_try_preempt_for_pages`` needs the recompute
+        pause, and suspension needs a lower tier). The started-context bound
+        counts requests, so a burst of deep cold prompts can start more prompt
+        than the pool holds: every started request then waits for pages that
+        only a finished one would free. On an attention-DP server such a rank
+        cannot even pad its batch, the forward is vetoed on every rank, and the
+        paths that release pages stop with it (e2e_agentx/QUEUE_AGING.md 13).
+
+        Engaged only for a pool with no cache tier below GPU. A first context
+        chunk -- a one-chunk turn, a multi-chunk start, an aged one, the aged
+        start over the bound alike -- is admitted only if the remaining prompt
+        of every started context plus its own prompt plus the first chunks
+        already admitted this pass fit in the manager's available tokens less a
+        reserve of one chunk and the attention-DP padding dummy. Started
+        contexts are never held. A request admitted when nothing has started
+        and nothing has been admitted this pass is never held (a prompt larger
+        than the pool behaves as before). When the oldest aged first chunk does
+        not fit, its prompt is reserved for the rest of the pass so nothing
+        behind it claims the pages the started contexts are draining toward it.
+
+        A liveness rule: while the budget does not bind, every decision is the
+        same as without it.
+        """
+        self._ctx_page_budget_on = False
+        self._ctx_page_reserve = 0
+        self._page_budget_stats: Counter = Counter()
+        if os.environ.get("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1") == "0":
+            return
+        if getattr(self.kv_cache_manager, "has_cache_tier_below_gpu", True) is not False:
+            return
+        if max_num_tokens is None:
+            return
+        reserve = os.environ.get("TRTLLM_SCHED_CTX_PAGE_BUDGET_RESERVE", "")
+        self._ctx_page_reserve = (
+            _read_non_negative_int_env("TRTLLM_SCHED_CTX_PAGE_BUDGET_RESERVE", 0)
+            if reserve
+            else int(max_num_tokens) + 64
+        )
+        self._ctx_page_budget_on = True
+        logger.info(
+            "KVCacheV2Scheduler page-budgeted context admission: on (GPU-only KV pool), "
+            f"reserve {self._ctx_page_reserve} tokens"
+        )
+
+    @staticmethod
+    def _ctx_page_need(req: LlmRequest) -> int:
+        """Tokens a first chunk claims from the available pool by the time its prompt is done.
+
+        The whole prompt: the reused prefix is pinned when claimed (it stops
+        being evictable) and the rest is allocated chunk by chunk.
+        """
+        return int(req.prompt_len)
+
+    def _ctx_page_budget_start(
+        self, requests: RequestList, inflight_request_ids: set[int], ctx_candidates: RequestList
+    ) -> tuple[Optional[int], bool]:
+        """(tokens the first chunks of this pass may claim, whether nothing has started), or (None, True) when off.
+
+        The available tokens are read once per pass and only when a first chunk is a candidate.
+        """
+        if not self._ctx_page_budget_on:
+            return None, True
+        ctx_state = self._context_init_state_value
+        if not any(r.state_value == ctx_state and r.is_first_context_chunk for r in ctx_candidates):
+            return None, True
+        try:
+            available = int(
+                self.kv_cache_manager.get_num_available_tokens(token_num_upper_bound=1 << 40)
+            )
+        except (TypeError, ValueError, AttributeError):
+            return None, True
+        connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+        has_pending_load = getattr(connector, "has_pending_load", None) if connector is not None else None
+        committed = 0
+        started = 0
+        for r in requests:
+            if r.state_value == ctx_state:
+                if not r.is_first_context_chunk or (
+                    r.request_id in inflight_request_ids and not r.is_last_context_chunk
+                ):
+                    committed += max(int(r.context_remaining_length), 0)
+                    started += 1
+            elif has_pending_load is not None and has_pending_load(r) is True:
+                committed += max(int(r.context_remaining_length), 0)
+                started += 1
+        stats = self._page_budget_stats
+        stats["passes"] += 1
+        stats["min_left"] = min(stats.get("min_left", 1 << 62), available - self._ctx_page_reserve - committed)
+        return available - self._ctx_page_reserve - committed, started == 0
+
+    def _record_ctx_page_budget(self) -> None:
+        stats = self._page_budget_stats
+        if stats["passes"] >= self._CONTEXT_ADMISSION_LOG_PASSES:
+            logger.info(
+                f"[V2Scheduler] page-budgeted context admission: over {stats['passes']} passes, "
+                f"{stats['held']} first chunks held, {stats['head_reserved']} aged-head reservations, "
+                f"least budget left {stats.get('min_left', 0)} tokens"
+            )
+            stats.clear()
 
     # ---- Opt-in equal-cost context chunking ----
 
