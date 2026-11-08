@@ -728,6 +728,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 "KVCacheV2Scheduler started-context bound: "
                 f"max_started_ctx={self._max_started_ctx}"
             )
+        # Opt-in (default off): aged first chunks ahead of the share-mode order;
+        # see _init_aged_first.
+        self._init_aged_first()
         self._init_cost_chunking(max_num_tokens, share)
         # Opt-in (default off): skip, before prepare, first chunks the cost cap
         # would round to nothing; see _init_ctx_depth_gate.
@@ -1031,6 +1034,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # iteration as a stall even though the contributor is running. Deferring
         # is itself the progress in that case.
         deferred_behind_contributor = False
+        # Aged first chunk admitted over the started bound this pass (at most one).
+        aged_over_req = None
 
         for req in ctx_candidates:
             if budget.requests_full:
@@ -1052,6 +1057,22 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # The started contexts' turn: the reserve is theirs now.
                     reserve_left = 0
                     reserve_cost_left = 0.0
+                elif req.py_request_id in self._aged_this_pass:
+                    # Aged first chunk (TRTLLM_SCHED_CTX_AGED_FIRST): tried ahead of the
+                    # one-chunk turns and the started contexts. It still needs a start
+                    # slot, except one aged start per rank over the bound.
+                    if new_starts_left <= 0 and not self._prompt_fits_one_chunk(req, budget):
+                        if (
+                            self._aged_over_bound
+                            and not self._aged_over_ids
+                            and aged_over_req is None
+                            and self._aged_pass - self._aged_refusal_pass
+                            > self._AGED_REFUSAL_QUIET_PASSES
+                        ):
+                            aged_over_req = req.py_request_id
+                        else:
+                            held_by_started_bound = True
+                            continue
                 elif req.py_request_id in one_chunk_ids:
                     # A one-chunk first chunk may not eat the started share.
                     if not self._prompt_fits_one_chunk(
@@ -1144,6 +1165,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                 scheduled_ctx.append(req)
                 if new_starts_left is not None and starts_new and chunking_flag:
                     new_starts_left -= 1
+                    if req.py_request_id == aged_over_req:
+                        self._aged_over_ids.add(req.py_request_id)
+                        self._aged_stats["over_bound"] += 1
+                if starts_new and req.py_request_id in self._aged_this_pass:
+                    self._aged_stats["admitted"] += 1
                 budget.commit(req, tokens, peft_pages)
                 if self._cost_chunking_enabled:
                     # Charged at the same site as the token commit so the two
@@ -1175,6 +1201,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._record_ctx_depth_gate()
         if backoff is not None:
             backoff.record_pass(has_generation, self._ctx_page_refused)
+        if self._aged_first_passes > 0 and self._ctx_page_refused:
+            self._aged_refusal_pass = self._aged_pass
         if diag is not None:
             diag.end_pass(len(ctx_candidates), len(scheduled_ctx))
         if self._prefill_decode_interval is not None:
@@ -1354,10 +1382,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         first = [
             r for r in ctx_candidates if r.state_value == ctx_state and r.is_first_context_chunk
         ]
+        aged: RequestList = []
+        if self._aged_first_passes > 0:
+            aged, first = self._take_aged_first_chunks(first, requests, inflight_request_ids)
         starts_left = max(self._max_started_ctx - started, 0)
         remaining = budget.remaining_tokens
         if self._started_ctx_reserve <= 0 or remaining is None:
-            return others + continuing + first, starts_left, set(), 0, 0.0
+            return others + aged + continuing + first, starts_left, set(), 0, 0.0
         reserve = min(
             self._started_ctx_reserve, sum(r.context_remaining_length for r in continuing)
         )
@@ -1378,7 +1409,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         one_chunk.sort(key=lambda item: (item[0], item[1]))
         ordered_one = [r for _, _, r in one_chunk]
         return (
-            others + ordered_one + continuing + multi,
+            others + aged + ordered_one + continuing + multi,
             starts_left,
             {r.py_request_id for r in ordered_one},
             reserve,
@@ -1430,12 +1461,129 @@ class KVCacheV2Scheduler(RequestScheduler):
         stats["passes"] += 1
         stats["held"] += int(held)
         if stats["passes"] >= self._CONTEXT_ADMISSION_LOG_PASSES:
+            aged = ""
+            if self._aged_first_passes > 0:
+                a = self._aged_stats
+                aged = (
+                    f"; aged-first after {self._aged_first_passes} passes: {a['admitted']} admitted, "
+                    f"{a['over_bound']} over the bound, oldest wait {a['max_wait_passes']} passes"
+                )
+                a.clear()
             logger.info(
                 f"[V2Scheduler] started-context bound {self._max_started_ctx}: over "
                 f"{stats['passes']} passes, {stats['held']} held first chunks back, "
-                f"at most {stats['max_started']} context requests started"
+                f"at most {stats['max_started']} context requests started" + aged
             )
             stats.clear()
+
+    # ---- Opt-in aged-first context admission ----
+
+    #: No over-bound aged start within this many passes of a context page refusal.
+    _AGED_REFUSAL_QUIET_PASSES = 8
+
+    def _init_aged_first(self) -> None:
+        """Read the default-off aged-first knobs (``TRTLLM_SCHED_CTX_AGED_FIRST``).
+
+        With the started-context bound and its share (``_bound_started_contexts``)
+        every pass tries the first chunks that complete in one chunk first, by
+        size, then the started contexts, then the first chunks that would start
+        a multi-chunk prefill, below the bound. When the context budget is used
+        up pass after pass, a first chunk that does not fit one chunk -- a cold
+        prompt, a prefix that missed, or a deep conversation's ordinary turn that
+        equal-cost chunking prices out of one chunk -- waits for minutes:
+        shortest-prefill-first's own aging does not reach it, because the share
+        order re-sorts the aged requests by size behind every one-chunk turn. A
+        prefix that waits that long ages out of the cache, and the request comes
+        back as a large miss.
+
+        On, a first chunk that has waited ``TRTLLM_SCHED_CTX_AGED_FIRST_PASSES``
+        scheduling passes (default 20) without context tokens is tried before
+        the one-chunk turns and the started contexts, oldest first. It still
+        needs a start slot under the bound N, except that one aged request per
+        rank may start over it (``TRTLLM_SCHED_CTX_AGED_OVER_BOUND``, default 1;
+        0 keeps the bound strict), and only while the KV pool has refused no
+        context pages in the last ``_AGED_REFUSAL_QUIET_PASSES`` passes: the
+        bound exists for page pressure, so under it the bound stays strict. The
+        knob acts on the bound's order, so it
+        needs ``TRTLLM_SCHED_MAX_STARTED_CTX`` > 0 and is ignored without it.
+
+        A scheduling decision only: which pass a request's chunks run in. The KV
+        a request gets and every output are unchanged.
+        """
+        self._aged_first_passes = 0
+        self._aged_over_bound = True
+        self._aged_pass = 0
+        self._aged_waiting_since: dict[int, int] = {}
+        self._aged_this_pass: set[int] = set()
+        self._aged_over_ids: set[int] = set()
+        self._aged_refusal_pass = -(1 << 30)
+        self._aged_stats: Counter = Counter()
+        if os.environ.get("TRTLLM_SCHED_CTX_AGED_FIRST", "0") != "1":
+            return
+        passes = _read_non_negative_int_env("TRTLLM_SCHED_CTX_AGED_FIRST_PASSES", 20)
+        if passes <= 0:
+            raise ValueError("TRTLLM_SCHED_CTX_AGED_FIRST_PASSES must be a positive integer, got 0")
+        over = os.environ.get("TRTLLM_SCHED_CTX_AGED_OVER_BOUND", "1")
+        if over not in ("0", "1"):
+            raise ValueError(f"TRTLLM_SCHED_CTX_AGED_OVER_BOUND must be 0 or 1, got {over!r}")
+        if self._max_started_ctx <= 0:
+            logger.warning(
+                "KVCacheV2Scheduler: TRTLLM_SCHED_CTX_AGED_FIRST=1 needs "
+                "TRTLLM_SCHED_MAX_STARTED_CTX > 0; ignored"
+            )
+            return
+        self._aged_first_passes = passes
+        self._aged_over_bound = over == "1"
+        logger.info(
+            "KVCacheV2Scheduler aged-first context admission: first chunks waiting "
+            f"{passes} passes go first; one start over the bound: {self._aged_over_bound}"
+        )
+
+    def _take_aged_first_chunks(
+        self, first: RequestList, requests: RequestList, inflight_request_ids: set[int]
+    ) -> tuple[RequestList, RequestList]:
+        """Advance the aged-first clock one pass and split *first* into (aged, the rest).
+
+        A request's clock starts at the first pass that sees it waiting as a first
+        chunk (context state, first chunk, not in flight) and is dropped once it
+        no longer waits, i.e. once it has been given context tokens or has left.
+        Aged requests come back oldest first; the rest keep their order.
+        """
+        self._aged_pass += 1
+        ctx_state = self._context_init_state_value
+        waiting: set[int] = set()
+        started: set[int] = set()
+        for r in requests:
+            if r.state_value != ctx_state:
+                continue
+            if not r.is_first_context_chunk:
+                started.add(r.py_request_id)
+            elif r.request_id not in inflight_request_ids:
+                waiting.add(r.py_request_id)
+        since = self._aged_waiting_since
+        for request_id in [rid for rid in since if rid not in waiting]:
+            del since[request_id]
+        for request_id in waiting:
+            since.setdefault(request_id, self._aged_pass)
+        # An over-bound start stops counting once its prefill has finished.
+        self._aged_over_ids &= started
+        threshold = self._aged_first_passes
+        aged = [
+            r
+            for r in first
+            if r.py_request_id in waiting and self._aged_pass - since[r.py_request_id] >= threshold
+        ]
+        if not aged:
+            self._aged_this_pass = set()
+            return [], first
+        aged.sort(key=lambda r: since[r.py_request_id])
+        ids = {r.py_request_id for r in aged}
+        self._aged_this_pass = ids
+        stats = self._aged_stats
+        stats["max_wait_passes"] = max(
+            stats["max_wait_passes"], self._aged_pass - since[aged[0].py_request_id]
+        )
+        return aged, [r for r in first if r.py_request_id not in ids]
 
     # ---- Opt-in equal-cost context chunking ----
 
