@@ -1099,7 +1099,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # A first chunk is admitted only if every started context can still finish after it claims its
                 # whole prompt; see _init_ctx_page_budget. Started contexts are never held here.
                 page_need = self._ctx_page_need(req)
-                if page_need > page_left and not page_lone:
+                if page_need > page_left and not (page_lone and page_need > self._ctx_page_never_fits):
                     self._page_budget_stats["held"] += 1
                     if req.py_request_id == aged_over_req:
                         aged_over_req = None
@@ -1655,10 +1655,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         of every started context plus its own prompt plus the first chunks
         already admitted this pass fit in the GPU pool's free tokens less a
         reserve of one chunk and the attention-DP padding dummy (see
-        _ctx_free_prompt_tokens: free plus evictable pages, now). Started
-        contexts are never held. A request admitted when nothing has started
-        and nothing has been admitted this pass is never held (a prompt larger
-        than the pool behaves as before). When the oldest aged first chunk does
+        _ctx_pool_prompt_tokens: free plus evictable pages, now). Started
+        contexts are never held. A prompt that could not fit even in an empty
+        pool is admitted when nothing has started and nothing has been
+        admitted this pass, as before; any other first chunk waits for the
+        pages (when nothing has started they come back as generations finish
+        and transfers and saves release). When the oldest aged first chunk does
         not fit, its prompt is reserved for the rest of the pass so nothing
         behind it claims the pages the started contexts are draining toward it.
 
@@ -1668,6 +1670,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_page_budget_on = False
         self._ctx_page_reserve = 0
         self._ctx_page_layout: Optional[dict[int, int]] = None
+        self._ctx_page_never_fits = 0
         self._ctx_page_chunk = int(max_num_tokens or 0)
         self._page_budget_stats: Counter = Counter()
         if os.environ.get("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1") == "0":
@@ -1702,16 +1705,19 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> tuple[Optional[int], bool]:
         """(tokens the first chunks of this pass may claim, whether nothing has started), or (None, True) when off.
 
-        The available tokens are read once per pass and only when a first chunk is a candidate.
+        The pool is read once per pass and only when a first chunk is a candidate; it also sets
+        ``_ctx_page_never_fits``, the prompt length above which a first chunk could not fit an empty pool.
         """
         if not self._ctx_page_budget_on:
             return None, True
         ctx_state = self._context_init_state_value
         if not any(r.state_value == ctx_state and r.is_first_context_chunk for r in ctx_candidates):
             return None, True
-        available = self._ctx_free_prompt_tokens()
-        if available is None:
+        pool = self._ctx_pool_prompt_tokens()
+        if pool is None:
             return None, True
+        available, capacity = pool
+        self._ctx_page_never_fits = capacity - self._ctx_page_reserve
         connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
         has_pending_load = getattr(connector, "has_pending_load", None) if connector is not None else None
         committed = 0
@@ -1732,7 +1738,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         return available - self._ctx_page_reserve - committed, started == 0
 
     def _ctx_free_prompt_tokens(self) -> Optional[int]:
-        """Prompt tokens the GPU pool can take now: its free plus evictable pages, in tokens.
+        """Prompt tokens the GPU pool can take now (see _ctx_pool_prompt_tokens), or None."""
+        pool = self._ctx_pool_prompt_tokens()
+        return None if pool is None else pool[0]
+
+    def _ctx_pool_prompt_tokens(self) -> Optional[tuple[int, int]]:
+        """(prompt tokens the GPU pool can take now, prompt tokens it holds when empty).
+
+        Now: its free plus evictable pages, in tokens; empty: its total pages.
 
         Read from the pool groups that hold prompt-length KV: attention life
         cycles whose window is longer than one chunk (``max_num_tokens``), so
@@ -1751,13 +1764,15 @@ class KVCacheV2Scheduler(RequestScheduler):
             layout = self._ctx_page_layout = self._read_ctx_page_layout()
         if not layout:
             return None
-        return self._free_tokens_of(layout)
+        return self._pool_tokens_of(layout)
 
-    def _free_tokens_of(self, layout: dict[int, int]) -> int:
+    def _pool_tokens_of(self, layout: dict[int, int]) -> tuple[int, int]:
         kv = self.kv_cache_manager
         stats = kv._get_storage_statistics(self._ctx_gpu_level)
         tokens_per_block = int(kv.tokens_per_block)
-        return min(int(stats[pg].available) // n * tokens_per_block for pg, n in layout.items())
+        free = min(int(stats[pg].available) // n * tokens_per_block for pg, n in layout.items())
+        capacity = min(int(stats[pg].total) // n * tokens_per_block for pg, n in layout.items())
+        return free, capacity
 
     def _read_ctx_page_layout(self) -> dict[int, int]:
         """{GPU pool group holding prompt-length KV: life cycles sharing it}; empty disengages the budget."""
@@ -1777,7 +1792,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             logger.info(
                 "KVCacheV2Scheduler page-budgeted context admission: budget from GPU pool groups "
                 f"{{group: life cycles}} {layout} (all groups {dict(sorted(sharing.items()))}), "
-                f"tokens_per_block {int(kv.tokens_per_block)}, free now {self._free_tokens_of(layout)} tokens"
+                f"tokens_per_block {int(kv.tokens_per_block)}, "
+                f"(free, capacity) now {self._pool_tokens_of(layout)} tokens"
             )
         else:
             logger.warning(

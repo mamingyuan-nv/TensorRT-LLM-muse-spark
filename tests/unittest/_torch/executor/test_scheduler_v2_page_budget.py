@@ -57,10 +57,11 @@ def env(monkeypatch):
     return monkeypatch
 
 
-def gpu_only_layout(mgr, available, life_cycles=None, tokens_per_block=1, calls=None):
+def gpu_only_layout(mgr, available, life_cycles=None, tokens_per_block=1, calls=None, total=None):
     """Give a mock manager a GPU-only pool layout: {life cycle: (pool group, window, kind)} and per-group stats.
 
-    *available* maps pool group -> free + evictable pages (a callable is read at every call).
+    *available* maps pool group -> free + evictable pages (a callable is read at every call); *total* maps pool
+    group -> its pages when empty (default: 10,000,000 each).
     """
     mgr.has_cache_tier_below_gpu = False
     mgr.tokens_per_block = tokens_per_block
@@ -71,7 +72,9 @@ def gpu_only_layout(mgr, available, life_cycles=None, tokens_per_block=1, calls=
         if calls is not None:
             calls.append(1)
         pages = available() if callable(available) else available
-        return [types.SimpleNamespace(available=pages.get(pg, 0)) for pg in range(max(pages) + 1)]
+        totals = total or {}
+        return [types.SimpleNamespace(available=pages.get(pg, 0), total=totals.get(pg, 10_000_000))
+                for pg in range(max(pages) + 1)]
 
     mgr._get_storage_statistics.side_effect = stats
     # The total-capacity clamp must never stand in for what is free.
@@ -82,7 +85,7 @@ def gpu_only_layout(mgr, available, life_cycles=None, tokens_per_block=1, calls=
 def gpu_only_pool(device_pages: int, calls=None) -> PagePool:
     """PagePool with no cache tier below GPU: one prompt-length pool group, one page per token."""
     pool = PagePool(device_pages)
-    gpu_only_layout(pool.mgr, lambda: {0: pool.free}, calls=calls)
+    gpu_only_layout(pool.mgr, lambda: {0: pool.free}, calls=calls, total={0: device_pages})
     return pool
 
 
@@ -206,9 +209,11 @@ class TestFreeTokens:
 
     def test_long_window_counts_and_the_least_group_binds(self, env):
         life_cycles = {0: (0, 1_048_596, "attention"), 1: (1, 65_536, "attention"), 2: (2, 2_048, "attention")}
-        sched = self._sched(env, life_cycles, {0: 900, 1: 400, 2: 1})
+        pool = PagePool(10_000_000)
+        gpu_only_layout(pool.mgr, {0: 900, 1: 400, 2: 1}, life_cycles, 32, total={0: 5_000, 1: 3_000, 2: 10})
+        sched = make_scheduler(pool.mgr, 8_192)
         assert sched._ctx_page_layout is None
-        assert sched._ctx_free_prompt_tokens() == 400 * 32
+        assert sched._ctx_pool_prompt_tokens() == (400 * 32, 3_000 * 32)
         assert sched._ctx_page_layout == {0: 1, 1: 1}
 
     def test_no_prompt_length_group_disengages(self, env):
@@ -270,6 +275,7 @@ class TestRealManager:
         request = real.suite.make_request(request_id=1, prompt_len=96)
         assert real.suite.schedule(mgr, request)
         assert sched._ctx_free_prompt_tokens() == free0 - 96  # three 32-token blocks
+        assert sched._ctx_pool_prompt_tokens()[1] >= free0  # the empty-pool size does not move
         assert mgr.get_num_available_tokens(token_num_upper_bound=1 << 20) == capacity0  # total, not free
         mgr.free_resources(request)
         assert sched._ctx_free_prompt_tokens() == free0  # free again, or cached and evictable
@@ -413,33 +419,80 @@ def test_lone_request_larger_than_the_pool_is_not_held(env):
     assert [r.py_request_id for r in out.context_requests] == [1]
 
 
-def test_first_chunk_held_while_started_contexts_need_the_pages(env):
+def _held_pass(env, budget, extra=()):
+    """One pass: a started context needs 2,000 of 3,000 free pages; the token budget (4,096) fits everything."""
     env.setenv("TRTLLM_SCHED_MAX_STARTED_CTX", "6")
+    env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET_RESERVE", "64")
+    env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", budget)
+    pool = gpu_only_pool(3_000)
+    sched = make_scheduler(pool.mgr, 4_096)
+    started = _started(0, 2_000, prompt_len=2_200)
+    pool.mgr.prepare_context(started)
+    reqs = [started, make_ctx_request(1, 1_000), *extra]
+    out = sched.schedule_request(reqs, set())
+    return [r.py_request_id for r in out.context_requests], sched
+
+
+def test_first_chunk_held_while_started_contexts_need_the_pages(env):
+    ids, sched = _held_pass(env, "1")  # 2,000 + 1,000 > 3,000 - 64
+    assert ids == [0]
+    assert sched._page_budget_stats["held"] == 1
+    ids, _ = _held_pass(env, "0")  # control: without the budget it starts
+    assert ids == [0, 1]
+
+
+def test_a_first_chunk_that_fits_is_admitted(env):
+    ids, sched = _held_pass(env, "1", extra=(make_ctx_request(2, 900),))  # 2,000 + 900 <= 2,936
+    assert 2 in ids and 1 not in ids
+    assert sched._page_budget_stats["held"] == 1
+
+
+def test_lone_request_that_could_fit_waits_for_the_pages(env):
+    """Nothing started, but the pool is held by others: a prompt that fits an empty pool waits, then starts."""
     pool = gpu_only_pool(3_000)
     sched = make_scheduler(pool.mgr, 256)
-    started = _started(0, 2_000, prompt_len=2_200)
-    pool.mgr.prepare_context(started)  # it holds its claim
+    holder = make_ctx_request(9, 2_500)
+    pool.mgr.prepare_context(holder)
+    pool.mgr.resize_context(holder, 2_500)  # e.g. a finished context waiting for its transfer
     new = make_ctx_request(1, 1_000)
-    out = sched.schedule_request([started, new], set())
-    ids = [r.py_request_id for r in out.context_requests]
-    assert 0 in ids and 1 not in ids
-    assert sched._page_budget_stats["held"] >= 1
+    assert sched.schedule_request([new], set()).context_requests == []
+    assert sched._page_budget_stats["held"] == 1
+    pool.mgr.free_resources(holder)
+    assert [r.py_request_id for r in sched.schedule_request([new], set()).context_requests] == [1]
+
+
+def _aged_pair(env, aged):
+    """Two passes on 3,000 pages, chunk 1,024: a started context with 1,600 left takes the whole first pass; on the
+    second it needs 576 more, so 1,336 are left: the 1,500 head does not fit, a 100 turn would."""
+    _bound(env, n="6", share=None, spf=False, aged=aged)
+    env.setenv("TRTLLM_SCHED_CTX_AGED_FIRST", "1" if aged else "0")
+    env.setenv("TRTLLM_SCHED_CTX_AGED_FIRST_PASSES", "1")
+    env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET_RESERVE", "64")
+    pool = gpu_only_pool(3_000)
+    sched = make_scheduler(pool.mgr, 1_024)
+    started = _started(0, 1_600, prompt_len=1_700)
+    pool.mgr.prepare_context(started)
+    head = make_ctx_request(1, 1_500)
+    small = make_ctx_request(2, 100)
+    out = sched.schedule_request([started, head, small], set())  # pass 1: the clocks start
+    assert [r.py_request_id for r in out.context_requests] == [0]
+    started.context_current_position += started.context_chunk_size  # its forward
+    started.context_remaining_length -= started.context_chunk_size
+    out = sched.schedule_request([started, head, small], set())  # pass 2: head (and turn) aged
+    return [r.py_request_id for r in out.context_requests], sched
 
 
 def test_aged_head_reserves_its_pages(env):
     """A small turn behind an aged first chunk that does not fit is held too, so the head is next."""
-    _bound(env, n="6", share=None, spf=False, aged=True)
-    env.setenv("TRTLLM_SCHED_CTX_AGED_FIRST_PASSES", "1")
-    pool = gpu_only_pool(3_000)
-    sched = make_scheduler(pool.mgr, 256)
-    started = _started(0, 1_600, prompt_len=1_700)
-    head = make_ctx_request(1, 1_200)
-    small = make_ctx_request(2, 100)
-    sched.schedule_request([started, head, small], set())  # pass 1: clocks start
-    out = sched.schedule_request([started, head, small], set())  # pass 2: head aged, does not fit
-    ids = [r.py_request_id for r in out.context_requests]
-    assert 1 not in ids and 2 not in ids and 0 in ids
+    ids, sched = _aged_pair(env, aged=True)
+    assert 0 in ids and 1 not in ids and 2 not in ids
     assert sched._page_budget_stats["head_reserved"] >= 1
+    ids, sched = _aged_pair(env, aged=False)  # control: no aged head, the small turn fits and starts
+    assert ids == [0, 2]
+    assert sched._page_budget_stats["head_reserved"] == 0
+    env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "0")
+    ids, _ = _aged_pair(env, aged=True)  # control: without the budget the head starts over the started one
+    assert 1 in ids
 
 
 # ---------------------------------------------------------------------------
