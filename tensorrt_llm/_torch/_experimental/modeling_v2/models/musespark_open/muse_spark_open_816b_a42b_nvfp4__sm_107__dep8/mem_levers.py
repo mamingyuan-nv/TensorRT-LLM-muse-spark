@@ -10,8 +10,6 @@
   unregistered (set to None) on every ``Linear`` whose quant method is unquantized and whose ``weight_scale`` is a
   1-byte tensor; the FP32 scalars beside it (``kv_scales`` etc.: the FP8 KV cache reads ``kv_scales``) are kept.
   No arithmetic changes.
-* ``vocab_parallel_embed`` (load): ``kernels/vocab_parallel_embed`` -- the token table's vocab shard per rank in
-  MNNVL memory, read in place; bitwise (a copy).
 * ``vocab_parallel_head_dflash`` (load): the S8 ``vocab_parallel_head`` collective (``kernels/vocab_parallel_head``)
   as the LM head of a DFlash deployment, raw BF16 out (no ``fused_softcap`` table: the built-in logits processors
   of the target and of the drafter, which shares this module, run unchanged on its output). Bitwise the built-in
@@ -110,7 +108,6 @@ def _repoint(lm: Any, old: Any, new: Any, attrs) -> list:
     return done
 
 
-_EMBED_PATHS = ("model.embed_tokens", "draft_model.draft_model_full.model.embed_tokens", "draft_model.model.embed_tokens")
 _HEAD_PATHS = ("lm_head", "draft_model.lm_head", "draft_model.draft_model_full.lm_head")
 
 
@@ -121,36 +118,6 @@ def _release(device: torch.device) -> int:
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     return before - torch.cuda.memory_allocated(device)
-
-
-# ---- vocab_parallel_embed ----------------------------------------------------------------------------------------
-def install_vocab_parallel_embed(shell: Any) -> Optional[Dict[str, Any]]:
-    """Replace the loaded full token table by the rank's vocab shard (collective; idempotent)."""
-    from .kernels.vocab_parallel_embed import embed as _embed
-
-    lm = getattr(shell, "llm", shell)
-    full = lm.model.embed_tokens
-    if getattr(full, "dep8_vocab_parallel_embed", False):
-        return None
-    mapping, config = _mapping(shell)
-    refused = _dispatch.agreed_refusal(mapping, _embed.refusal(full, config))
-    if refused is not None:
-        raise ValueError(f"{_dispatch.TAG} dep8 gen lever vocab_parallel_embed cannot serve: {refused}")
-    weight = full.weight
-    device = weight.device
-    new = _embed.Dep8VocabParallelEmbedding(int(weight.shape[0]), int(weight.shape[1]), weight.dtype, mapping, device)
-    new.load_shard(weight)
-    full_bytes = _nbytes(weight)
-    paths = _repoint(lm, full, new, _EMBED_PATHS)
-    del full, weight
-    released = _release(device)
-    logger.info(
-        f"{_dispatch.TAG} dep8 gen lever vocab_parallel_embed installed: vocab rows [{new.vocab_start}, "
-        f"{new.vocab_start + new.vocab_per_rank}) of {new.num_embeddings} on rank {new.me}/{new.tp} in MNNVL memory "
-        f"({new.shard_bytes / 2**20:.1f} MiB/rank), read in place; re-pointed {paths}; the full table "
-        f"({full_bytes / 2**20:.1f} MiB) released (torch allocation -{released / 2**20:.1f} MiB)"
-    )
-    return {"full_bytes": full_bytes, "released": released, "shard_bytes": new.shard_bytes, "paths": paths}
 
 
 # ---- vocab_parallel_head_dflash ----------------------------------------------------------------------------------

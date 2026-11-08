@@ -86,9 +86,6 @@ class) give gen-rank memory back to the KV cache:
 
 * ``free_stale_attn_scales`` (construct, ``construct_mem_levers``): the stale uint8 NVFP4 block scales left on the
   BF16 ``self_attn.qkv_proj`` / ``o_proj`` of every layer by the quant-config exclusion (0.79 GiB per rank).
-* ``vocab_parallel_embed`` (load, ``load_gen_levers``): the token table's vocab shard per rank in MNNVL memory,
-  read in place over NVLink (+2.7 GiB per rank). WITHDRAWN: its lookup was not bitwise on 8 ranks; naming it raises
-  at construction.
 * ``vocab_parallel_head_dflash`` (load, ``load_gen_levers``; ``dflash7`` only): the S8 vocab-parallel head
   collective as the LM head the target and the DFlash drafter share, raw BF16 out (bitwise the built-in head
   GEMM at the certified row counts; +2.7 GiB per rank).
@@ -111,7 +108,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused",
-                            "drafter_topk_fused", "free_stale_attn_scales", "vocab_parallel_embed",
+                            "drafter_topk_fused", "free_stale_attn_scales",
                             "vocab_parallel_head_dflash", "drafter_tp8", "softcap_fused")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
@@ -396,11 +393,6 @@ def construct_mem_levers(text_model: Any, model_config: Any, environ: Mapping[st
         ValueError: ``vocab_parallel_head_dflash`` named on a deployment that is not DFlash with 7 drafts.
     """
     names = requested(environ)
-    if "vocab_parallel_embed" in names:
-        raise ValueError(
-            f"{_dispatch.TAG} dep8 gen lever vocab_parallel_embed is WITHDRAWN: its in-place MNNVL lookup did not match "
-            "the built-in embedding on 8 ranks (test_modeling_v2_mem_levers_8rank.py, its strict-xfail cases)"
-        )
     for lever in ("vocab_parallel_head_dflash", "drafter_tp8"):
         if lever not in names:
             continue
@@ -433,13 +425,11 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         raise ValueError(f"{_dispatch.TAG} dep8 load_gen_levers: stage {stage!r}")
     names = requested(environ)
     done = []
-    if {"vocab_parallel_head_dflash", "vocab_parallel_embed", "drafter_tp8"} & set(names):
+    if {"vocab_parallel_head_dflash", "drafter_tp8"} & set(names):
         from . import mem_levers as _mem
 
         if "vocab_parallel_head_dflash" in names and _mem.install_vocab_parallel_head_dflash(shell) is not None:
             done.append("vocab_parallel_head_dflash")
-        if "vocab_parallel_embed" in names and _mem.install_vocab_parallel_embed(shell) is not None:
-            done.append("vocab_parallel_embed")
         if stage == "post" and "drafter_tp8" in names and _mem.install_drafter_tp8(shell) is not None:
             done.append("drafter_tp8")
     return tuple(done)
