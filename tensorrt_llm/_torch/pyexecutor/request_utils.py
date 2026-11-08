@@ -325,7 +325,7 @@ def partition_context_for_helix(
 
 
 def merge_requests_to_llm_requests(
-    new_requests: List, exclude_last_generation_logits: bool
+    new_requests: List, exclude_last_generation_logits: bool, fast_input_tokens: bool = False
 ) -> List[LlmRequest]:
     """Merge RequestQueueItems to LlmRequests (basic case without CP).
 
@@ -339,7 +339,11 @@ def merge_requests_to_llm_requests(
     req_with_children = []
     for req_item in new_requests:
         req = executor_request_to_llm_request(
-            req_item.id, req_item.request, req_item.child_req_ids, exclude_last_generation_logits
+            req_item.id,
+            req_item.request,
+            req_item.child_req_ids,
+            exclude_last_generation_logits,
+            fast_input_tokens=fast_input_tokens,
         )
         req_with_children.append(req)
         if req.child_requests:
@@ -400,6 +404,7 @@ def merge_requests(
     cp_rank: int,
     cp_size: int,
     exclude_last_generation_logits: bool,
+    fast_input_tokens: bool = False,
 ) -> List[LlmRequest]:
     """Merge RequestQueueItems to LlmRequests based on CP configuration.
 
@@ -433,7 +438,9 @@ def merge_requests(
         else:
             raise NotImplementedError(f"Unsupported cp type {cp_type.name}.")
 
-    return merge_requests_to_llm_requests(new_requests, exclude_last_generation_logits)
+    return merge_requests_to_llm_requests(
+        new_requests, exclude_last_generation_logits, fast_input_tokens=fast_input_tokens
+    )
 
 
 class RequestBroadcaster:

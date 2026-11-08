@@ -53,3 +53,6 @@ tensorrt_llm/_torch/distributed/communicator.py
 tensorrt_llm/_torch/disaggregation/orchestration/coordinator.py
 # From s8mcp (P1 lookup cache / P3 batched staging copies, 2026-11-07): the image's mooncake-store staging.py, added byte-identical first.
 tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/staging.py
+# From s8glm4 (engine edit E4, the int32 LlmRequest build; its C++ half is the rebuilt bindings module of rebuild_fc6d_e4, outside
+# this list): the image's llm_request.py, added byte-identical first, edited in the next commit.
+tensorrt_llm/_torch/pyexecutor/llm_request.py
