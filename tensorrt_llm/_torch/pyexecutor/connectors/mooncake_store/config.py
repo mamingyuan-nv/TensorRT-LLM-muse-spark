@@ -265,6 +265,41 @@ def provisioned_config_path(run_dir: Optional[str]) -> Optional[str]:
     return path if os.path.exists(path) else None
 
 
+#: Seconds `MooncakeStoreConnectorConfig.from_file` waits for a ``file:`` master address to appear.
+MASTER_ADDRESS_WAIT_ENV = "TRTLLM_MOONCAKE_STORE_MASTER_ADDRESS_WAIT_S"
+
+
+def _resolve_indirect_address(value: str) -> str:
+    """``host:port`` from a literal, ``file:<path>`` (first line, waited for) or ``env:<NAME>``."""
+    value = value.strip()
+    if value.startswith("env:"):
+        name = value[len("env:") :]
+        resolved = os.environ.get(name, "").strip()
+        if not resolved:
+            raise ValueError(f"master_server_address names environment variable {name}, which is unset")
+        return resolved
+    if not value.startswith("file:"):
+        return value
+    import time
+
+    address_path = value[len("file:") :]
+    deadline = time.monotonic() + float(os.environ.get(MASTER_ADDRESS_WAIT_ENV, "600"))
+    while True:
+        try:
+            with open(address_path) as handle:
+                resolved = handle.readline().strip()
+            if split_address(resolved) is not None:
+                return resolved
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise ValueError(
+                f"master_server_address file {address_path} holds no host:port after waiting; the "
+                "Mooncake master's launcher records its address there when it starts"
+            )
+        time.sleep(1.0)
+
+
 @dataclass(frozen=True)
 class MooncakeStoreConnectorConfig:
     """Everything needed to open a store handle and name keys in it."""
@@ -320,9 +355,26 @@ class MooncakeStoreConnectorConfig:
 
     @staticmethod
     def from_file(path: str) -> "MooncakeStoreConnectorConfig":
-        """Read the topology from a vLLM-compatible Mooncake JSON config."""
+        """Read the topology from a vLLM-compatible Mooncake JSON config.
+
+        Two indirections let one static file serve a deployment whose master
+        is placed at job start (s8mc; a launcher that records the master's
+        address once it runs): ``master_server_address`` may be
+        ``"file:<path>"`` -- the first line of that file, waited for up to
+        ``MASTER_ADDRESS_WAIT_ENV`` seconds -- or ``"env:<NAME>"``; and
+        ``device_name`` may be ``"auto"`` for this host's fastest active IB
+        HCAs, as a provisioned config would carry.
+        """
         with open(path) as handle:
             raw = json.load(handle)
+        raw = dict(raw)
+        raw["master_server_address"] = _resolve_indirect_address(
+            str(raw.get("master_server_address", "") or "")
+        )
+        if str(raw.get("device_name", "")).strip().lower() == "auto":
+            from .master import resolve_device_name
+
+            raw["device_name"] = resolve_device_name(str(raw.get("protocol", "rdma")), "")
         role = str(raw.get("role", StoreRole.BOTH.value)).strip().lower()
         try:
             parsed_role = StoreRole(role)
