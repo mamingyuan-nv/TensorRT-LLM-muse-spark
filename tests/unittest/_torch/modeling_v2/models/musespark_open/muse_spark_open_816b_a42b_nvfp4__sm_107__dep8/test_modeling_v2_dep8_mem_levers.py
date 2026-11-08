@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""dep8 memory gen levers (``mem_levers``), one rank: names, gating, the stale-scale drop, the shared-module
-re-pointing, the DFlash worker's 0-row head participation, and (GPU) the vocab-parallel head's per-round arithmetic
-against the built-in head GEMM at the DFlash verify-step row counts.
+"""dep8 memory gen levers (``mem_levers``), one rank: names, gating, the stale-scale drop, the embedding lookup's
+bits, the shared-module re-pointing, the DFlash worker's 0-row head participation, and (GPU) the vocab-parallel
+head's per-round arithmetic against the built-in head GEMM at the DFlash verify-step row counts.
 
-The eight-rank collectives (the head under DFlash row counts and capture, drafter_tp8) are
+The eight-rank collectives (the MNNVL embedding read in place, the head under DFlash row counts and capture) are
 ``ops/head/test_modeling_v2_mem_levers_8rank.py``.
 """
 
@@ -21,9 +21,12 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     mem_levers,
     modeling,
 )
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.vocab_parallel_embed import (  # noqa: E501
+    embed as vpe,
+)
 
 ENV = gen_levers.ENV
-MEM = ("free_stale_attn_scales", "vocab_parallel_head_dflash", "drafter_tp8")
+MEM = ("free_stale_attn_scales", "vocab_parallel_embed", "vocab_parallel_head_dflash", "drafter_tp8")
 CUDA = torch.cuda.is_available()
 
 
@@ -41,13 +44,13 @@ def test_the_memory_levers_are_gen_levers_and_no_fast_path():
         assert name not in dispatch.FAST_PATH_NAMES
         for paths in modeling.TARGET_PATHS.values():
             assert name not in paths.served
-    assert gen_levers.requested({ENV: "vocab_parallel_head_dflash,a2a_verify_256"}) == (
-        "a2a_verify_256", "vocab_parallel_head_dflash")
+    assert gen_levers.requested({ENV: "vocab_parallel_embed,a2a_verify_256"}) == ("a2a_verify_256", "vocab_parallel_embed")
 
 
 def test_no_memory_lever_named_does_nothing(monkeypatch):
     calls = []
     monkeypatch.setattr(mem_levers, "free_stale_attn_scales", lambda m: calls.append(m))
+    monkeypatch.setattr(mem_levers, "install_vocab_parallel_embed", lambda s: calls.append(s))
     monkeypatch.setattr(mem_levers, "install_vocab_parallel_head_dflash", lambda s: calls.append(s))
     for env in ({}, {ENV: "a2a_verify_256"}, {ENV: "global_verify_split_kv"}):
         assert gen_levers.construct_mem_levers(object(), _config(_dflash7()), env) == ()
@@ -65,14 +68,45 @@ def test_the_dflash_levers_refuse_other_speculation_at_construction(lever):
 def test_load_installs_in_a_fixed_order_and_the_drafter_only_after_its_load(monkeypatch):
     order = []
     monkeypatch.setattr(mem_levers, "install_vocab_parallel_head_dflash", lambda s: order.append("head") or {})
+    monkeypatch.setattr(mem_levers, "install_vocab_parallel_embed", lambda s: order.append("embed") or None)
     monkeypatch.setattr(mem_levers, "install_drafter_tp8", lambda s: order.append("drafter") or {})
-    env = {ENV: "drafter_tp8,vocab_parallel_head_dflash"}
+    env = {ENV: "drafter_tp8,vocab_parallel_embed,vocab_parallel_head_dflash"}
     assert gen_levers.load_gen_levers(object(), env) == ("vocab_parallel_head_dflash",)
-    assert order == ["head"]
+    assert order == ["head", "embed"]
     assert gen_levers.load_gen_levers(object(), env, stage="post") == ("vocab_parallel_head_dflash", "drafter_tp8")
-    assert order == ["head", "head", "drafter"]
+    assert order == ["head", "embed", "head", "embed", "drafter"]
     with pytest.raises(ValueError, match="stage"):
         gen_levers.load_gen_levers(object(), env, stage="later")
+
+
+# ---- the embedding lookup: bitwise the built-in ------------------------------------------------------------------
+def _builtin_embedding(ids, weight):
+    """The built-in ``Embedding.forward`` under attention DP (tp_mode None): ``pre_comm_embedding_ops``."""
+    from tensorrt_llm._torch.modules.embedding import TensorParallelMode, pre_comm_embedding_ops
+
+    return pre_comm_embedding_ops(ids, weight, 8, 0, None, 0, weight.shape[0], False, 0)
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if CUDA else []))
+@pytest.mark.parametrize("pad", [0, 3])
+def test_the_lookup_is_the_builtin_embedding_bit_for_bit(device, pad):
+    V, H, TP = 1024, 64, 8
+    g = torch.Generator().manual_seed(1106)
+    weight = torch.randn(V, H, generator=g).to(torch.bfloat16).to(device)
+    vs = V // TP
+    # Segments with a gap after each shard (the MNNVL rank stride exceeds the shard): a strided [tp, Vs, H] view.
+    store = torch.full((TP, vs * H + pad * H), float("nan"), dtype=torch.bfloat16, device=device)
+    table = store.as_strided((TP, vs, H), (store.stride(0), H, 1))
+    for r in range(TP):
+        table[r].copy_(weight[r * vs:(r + 1) * vs])
+    for shape in [(208,), (1, 27), (8192,)]:
+        ids = torch.randint(-3, V + 3, shape, generator=g).to(device)
+        ids.view(-1)[:4] = torch.tensor([0, V - 1, -1, V], device=device)
+        for dtype in (torch.int32, torch.int64):
+            got = vpe.lookup(table, ids.to(dtype), V)
+            ref = _builtin_embedding(ids.to(dtype), weight)
+            assert got.shape == ref.shape and got.dtype == ref.dtype
+            assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
 
 
 # ---- shared modules are re-pointed --------------------------------------------------------------------------------
@@ -229,9 +263,31 @@ def test_the_vocab_parallel_head_at_low_m_rows_is_close_and_argmax_equal(head_we
     assert torch.equal(got.float().argmax(-1), ref.float().argmax(-1))
 
 
-def test_the_removed_vocab_parallel_embed_is_an_unknown_lever():
-    with pytest.raises(ValueError, match="not gen levers"):
-        gen_levers.construct_mem_levers(object(), _config(_dflash7()), {ENV: "vocab_parallel_embed"})
+def test_vocab_parallel_embed_constructs_nothing_and_installs_at_load():
+    assert gen_levers.construct_mem_levers(object(), _config(_dflash7()), {ENV: "vocab_parallel_embed"}) == ()
+
+
+@pytest.mark.skipif(not CUDA, reason="DLPack packing of device memory needs a CUDA device")
+def test_typed_segments_keep_bf16_bits_where_the_dlpack_packing_types_float16():
+    from tensorrt_llm._dlpack_utils import pack_strided_memory
+
+    seg_bytes, stride, n = 4096, 8192, 2
+    buf = torch.zeros(stride * n, dtype=torch.uint8, device="cuda")
+    dev = torch.cuda.current_device()
+
+    def make(dtype):
+        return pack_strided_memory(buf.data_ptr(), seg_bytes, stride, n, dtype, dev)
+
+    seg = vpe.typed_segments(make, torch.bfloat16)
+    assert hasattr(seg._dep8_dlpack_base, "_capsule_wrapper")  # the capsule stays alive with the view
+    assert seg.dtype == torch.bfloat16 and tuple(seg.shape) == (n, seg_bytes // 2) and seg.stride() == (stride // 2, 1)
+    src = (torch.randn(n, seg_bytes // 2, device="cuda") * 3).to(torch.bfloat16)
+    seg.copy_(src)
+    torch.cuda.synchronize()
+    raw = buf.view(n, stride)[:, :seg_bytes].contiguous().view(torch.bfloat16)
+    assert torch.equal(raw.view(torch.int16), src.view(torch.int16))
+    # The bug typed_segments avoids (reported, not required: a fixed image would return BF16 here).
+    print(f"pack_strided_memory(torch.bfloat16) gives {make(torch.bfloat16).dtype}")
 
 
 # ---- drafter_tp8 and LoRA: a LoraLayer attribute is not LoRA in use -----------------------------------------------
