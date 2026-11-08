@@ -358,3 +358,23 @@ def test_aged_chunk_is_charged_to_the_cost_budget(env):
     cap = (k + t) * budget
     assert sched._ctx_cost_budget == cap
     assert long_req.context_current_position * (k + 0) <= cap
+
+
+def test_no_over_bound_start_right_after_a_page_refusal(env):
+    """Under page pressure the bound stays strict: a recent refusal blocks the over-bound start."""
+    _set(env, aged="1", passes=2)
+    sched_holder = {}
+    real = make_scheduler
+
+    def patched(mgr, budget, *a, **k):
+        sched = real(mgr, budget, *a, **k)
+        sched._aged_refusal_pass = 1 << 30  # a refusal "now" for every pass of the run
+        sched_holder["s"] = sched
+        return sched
+
+    import test_scheduler_v2_aged_first as me
+
+    env.setattr(me, "make_scheduler", patched)
+    trace, _, (long_req,), _ = _starvation_run(env, steps=10)
+    assert _first_step(trace, long_req.py_request_id) is None
+    assert sched_holder["s"]._aged_over_ids == set()

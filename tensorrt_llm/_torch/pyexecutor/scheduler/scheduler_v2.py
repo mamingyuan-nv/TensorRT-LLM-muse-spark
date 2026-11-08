@@ -1062,7 +1062,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # one-chunk turns and the started contexts. It still needs a start
                     # slot, except one aged start per rank over the bound.
                     if new_starts_left <= 0 and not self._prompt_fits_one_chunk(req, budget):
-                        if self._aged_over_bound and not self._aged_over_ids and aged_over_req is None:
+                        if (
+                            self._aged_over_bound
+                            and not self._aged_over_ids
+                            and aged_over_req is None
+                            and self._aged_pass - self._aged_refusal_pass
+                            > self._AGED_REFUSAL_QUIET_PASSES
+                        ):
                             aged_over_req = req.py_request_id
                         else:
                             held_by_started_bound = True
@@ -1195,6 +1201,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._record_ctx_depth_gate()
         if backoff is not None:
             backoff.record_pass(has_generation, self._ctx_page_refused)
+        if self._aged_first_passes > 0 and self._ctx_page_refused:
+            self._aged_refusal_pass = self._aged_pass
         if diag is not None:
             diag.end_pass(len(ctx_candidates), len(scheduled_ctx))
         if self._prefill_decode_interval is not None:
@@ -1470,6 +1478,9 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # ---- Opt-in aged-first context admission ----
 
+    #: No over-bound aged start within this many passes of a context page refusal.
+    _AGED_REFUSAL_QUIET_PASSES = 8
+
     def _init_aged_first(self) -> None:
         """Read the default-off aged-first knobs (``TRTLLM_SCHED_CTX_AGED_FIRST``).
 
@@ -1490,7 +1501,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         the one-chunk turns and the started contexts, oldest first. It still
         needs a start slot under the bound N, except that one aged request per
         rank may start over it (``TRTLLM_SCHED_CTX_AGED_OVER_BOUND``, default 1;
-        0 keeps the bound strict). The knob acts on the bound's order, so it
+        0 keeps the bound strict), and only while the KV pool has refused no
+        context pages in the last ``_AGED_REFUSAL_QUIET_PASSES`` passes: the
+        bound exists for page pressure, so under it the bound stays strict. The
+        knob acts on the bound's order, so it
         needs ``TRTLLM_SCHED_MAX_STARTED_CTX`` > 0 and is ignored without it.
 
         A scheduling decision only: which pass a request's chunks run in. The KV
@@ -1502,6 +1516,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._aged_waiting_since: dict[int, int] = {}
         self._aged_this_pass: set[int] = set()
         self._aged_over_ids: set[int] = set()
+        self._aged_refusal_pass = -(1 << 30)
         self._aged_stats: Counter = Counter()
         if os.environ.get("TRTLLM_SCHED_CTX_AGED_FIRST", "0") != "1":
             return
