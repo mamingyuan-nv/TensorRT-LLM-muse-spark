@@ -23,7 +23,13 @@ each worker prefixes its own rank namespace, so one broadcast serves all shards.
 from dataclasses import dataclass, field
 from typing import List
 
-__all__ = ["MooncakeStoreMetadata", "PageTransfer", "PrefixLoadTransfers", "RequestTransfers"]
+__all__ = [
+    "MooncakeStoreMetadata",
+    "PageRemoval",
+    "PageTransfer",
+    "PrefixLoadTransfers",
+    "RequestTransfers",
+]
 
 
 @dataclass
@@ -36,6 +42,18 @@ class PageTransfer:
     #: Page slot index within `layer_group_id`, as reported by
     #: `RequestData.new_block_ids_by_layer_group`.
     page_index: int
+
+
+@dataclass
+class PageRemoval:
+    """A stored sliding-window page a conversation no longer resumes from.
+
+    Superseded endpoint window (DEP_MOONCAKE_DESIGN 2.7): removed from the pool
+    once its lease has lapsed, by the worker's endpoint GC (best effort).
+    """
+
+    block_hash: bytes
+    layer_group_id: int
 
 
 @dataclass
@@ -71,7 +89,9 @@ class MooncakeStoreMetadata:
     loads: List[RequestTransfers] = field(default_factory=list)
     saves: List[RequestTransfers] = field(default_factory=list)
     prefix_loads: List[PrefixLoadTransfers] = field(default_factory=list)
+    #: Superseded window pages for the endpoint GC (empty unless it is on).
+    window_removals: List[PageRemoval] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         """Whether there is any work at all this iteration."""
-        return bool(self.loads or self.saves or self.prefix_loads)
+        return bool(self.loads or self.saves or self.prefix_loads or self.window_removals)

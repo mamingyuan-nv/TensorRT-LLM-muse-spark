@@ -43,9 +43,16 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 from ..kv_cache_connector import KvCacheConnectorScheduler, PrefixLoad, RequestData, SchedulerOutput
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
-from .metadata import MooncakeStoreMetadata, PageTransfer, PrefixLoadTransfers, RequestTransfers
+from .metadata import (
+    MooncakeStoreMetadata,
+    PageRemoval,
+    PageTransfer,
+    PrefixLoadTransfers,
+    RequestTransfers,
+)
 from .validation import validate_llm_args
 from .worker import (
+    ENDPOINT_GC_ENV,
     RESAVE_MIN_TOKENS_ENV,
     SYNC_LOAD_ENV,
     MooncakeStoreConnectorWorker,
@@ -177,7 +184,14 @@ class _RequestState:
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
-    """Chooses which pages the Mooncake pool serves and which it receives."""
+    """Chooses which pages the Mooncake pool serves and which it receives.
+
+    Under tensor parallelism it runs on rank 0 for the whole server. Under
+    attention DP one runs on every rank, for the requests that rank owns, next to
+    that rank's worker (`resolve_local_worker` is per process).
+    """
+
+    supports_attention_dp = True
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -204,6 +218,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._async_loads = os.environ.get(SYNC_LOAD_ENV, "0") != "1"
         self._window_first = os.environ.get(WINDOW_FIRST_ENV, "1") != "0"
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
+        self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
+        #: Pages for the worker's endpoint GC, collected while building metadata.
+        self._pending_removals: List[PageRemoval] = []
         self._requests: Dict[int, _RequestState] = {}
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
 
@@ -346,6 +363,42 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         )
         return state, first_block, hit_blocks, window_present_from
 
+    def estimate_prefix_tokens(self, request: LlmRequest, num_computed_tokens: int) -> int:
+        """Tokens the store could supply beyond `num_computed_tokens`, reserving nothing.
+
+        For admission heuristics only: no request state is created or changed
+        (a temporary hash chain is built when the request has none yet), and the
+        probe does not count in the lookup statistics. The answer can be stale
+        by the time the request is scheduled; the reservation re-checks.
+        """
+        if self._config.capacity_only or not self._config.role.loads:
+            return 0
+        scope = _reuse_scope(request)
+        if scope is None:
+            return 0
+        tokens_per_block = self._tokens_per_block
+        # Offers start at a whole block (see `_lookup`), so estimate from the block start.
+        first_block = int(num_computed_tokens) // tokens_per_block
+        tokens = request.get_tokens(0)
+        last_block = (len(tokens) - 1) // tokens_per_block
+        if last_block <= first_block:
+            return 0
+        state = self._requests.get(request.request_id)
+        if state is not None and len(state.chain.hashes) >= last_block:
+            hashes = state.chain.hashes
+        else:
+            chain = BlockHashChain(tokens_per_block, scope=scope)
+            hashes = chain.extend(tokens)
+        candidates = hashes[first_block:last_block]
+        worker = self._require_worker()
+        if self._windowed_groups():
+            hit = worker.find_prefix_hit(
+                candidates, first_block, self._window_rewind_tokens, record_stats=False
+            ).blocks
+        else:
+            hit = worker.count_prefix_hit(candidates)
+        return first_block * tokens_per_block + hit * tokens_per_block - int(num_computed_tokens)
+
     def update_state_after_alloc(self, request: LlmRequest, block_ids: List[int]):
         """No-op: page indices are read from the scheduler output instead.
 
@@ -401,6 +454,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 if saves.pages:
                     state.emitted_saves = True
                     metadata.saves.append(saves)
+        if self._pending_removals:
+            metadata.window_removals, self._pending_removals = self._pending_removals, []
         return metadata
 
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
@@ -575,7 +630,40 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             if not self._window_first:
                 self._append_window_pages(state, transfers, windowed)
             state.saved_window = True
+            if self._endpoint_gc:
+                self._pending_removals.extend(self._superseded_window(state, windowed))
         return transfers
+
+    def _superseded_window(
+        self, state: _RequestState, windowed: Tuple[int, ...]
+    ) -> List[PageRemoval]:
+        """Window pages of the prompt end this request resumed from that its new end no longer reads.
+
+        The request resumed at block `resume_block` (local cache plus store) and
+        has just handed over the window its own prompt ends with. The window
+        that resumption read, [resume - W, resume), minus the sinks and minus
+        what the new window keeps, is a superseded endpoint: nothing later in
+        this conversation reads it, so it only occupies the pool. Another
+        conversation resuming at exactly that end would lose a pool hit, never
+        correctness (a missing window page makes the lookup fall back).
+        """
+        resume = state.resume_block or 0
+        if resume <= 0:
+            return []
+        worker = self._require_worker()
+        tokens_per_block = self._tokens_per_block
+        prompt_end = min(len(state.tokens) // tokens_per_block, len(state.chain.hashes))
+        removals: List[PageRemoval] = []
+        for layer_group_id in windowed:
+            sinks = worker.sink_blocks(layer_group_id)
+            _, old_from = worker.stale_blocks(layer_group_id, resume * tokens_per_block)
+            _, new_from = worker.stale_blocks(layer_group_id, prompt_end * tokens_per_block)
+            for block in range(max(sinks, old_from), min(resume, prompt_end)):
+                if block >= max(sinks, new_from):
+                    # Still read by the new endpoint's window.
+                    continue
+                removals.append(PageRemoval(state.chain.hashes[block], layer_group_id))
+        return removals
 
     def _append_pages(
         self,

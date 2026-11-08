@@ -39,6 +39,8 @@ buffer registration and no save or loader threads, so a node can lend host memor
 pool without an HCA that can pin GPU pages.
 """
 
+import hashlib
+import heapq
 import os
 import threading
 import time
@@ -114,6 +116,29 @@ PROBE_CHUNK_ENV = "TRTLLM_MOONCAKE_STORE_PROBE_CHUNK"
 DEFAULT_PROBE_CHUNK = 4096
 #: Concurrent probe calls per lookup.
 PROBE_THREADS = 4
+
+#: Retries of the pages of a load batch whose get failed, before the load is declared failed (a failed load is fatal:
+#: its tokens were already counted). A transient transfer error (an RDMA timeout, a segment briefly unreachable) then
+#: costs a little latency instead of the server. An absent key fails every retry. 0 restores fail-fast.
+LOAD_RETRIES_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_RETRIES"
+DEFAULT_LOAD_RETRIES = 2
+LOAD_RETRY_BACKOFF_S = 0.05
+
+#: Set to 1 to delete superseded sliding-window endpoint windows from the pool (attention-DP design, DEP_MOONCAKE_DESIGN
+#: 2.7). A conversation that resumed at a stored prompt end and then stores the window of its new prompt end no longer
+#: needs the old window; left in place it ages out by LRU and costs ~1/3 of the pool's write volume. Removal is deferred
+#: past the master's lease TTL, because the lookup that found the old window leased it and Mooncake refuses to remove a
+#: leased object; a removal that is refused (another reader leased it since) is simply dropped. Default off.
+ENDPOINT_GC_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC"
+#: Seconds a superseded window waits before removal; must exceed the master's default_kv_lease_ttl.
+ENDPOINT_GC_DELAY_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_DELAY_S"
+DEFAULT_ENDPOINT_GC_DELAY_S = 75.0
+
+#: Test / validation only: a directory to which every rank appends one line per page it saves or loads,
+#: "<op> <key> <sha256 of the device bytes>", op S = device page read for a save (after the producing pass retired),
+#: op L = device page after a load landed. Equal digests for a key across S and L lines (any ranks, any instances)
+#: prove the pool moved the bytes unchanged (DEP_MOONCAKE_DESIGN 6.2 T1). Costs a device-to-host copy per page.
+DIGEST_DIR_ENV = "TRTLLM_MOONCAKE_STORE_DIGEST_DIR"
 
 #: Prompts that computed at least this many tokens list every full-attention block again at their last chunk, so the
 #: save path refreshes the chain's head and rewrites what the pool evicted during the prefill. 0 turns it off. Read by
@@ -208,6 +233,50 @@ def _interleaved_keys(
     if len(columns) == 1:
         return columns[0]
     return [key for row in zip(*columns) for key in row]
+
+
+class _DeviceBytes:
+    """A zero-copy view of a device byte range for torch (debug digests only)."""
+
+    def __init__(self, address: int, size: int):
+        self.__cuda_array_interface__ = {
+            "shape": (size,),
+            "typestr": "|u1",
+            "data": (address, False),
+            "version": 3,
+        }
+
+
+def _device_page_digest(addresses: Sequence[int], sizes: Sequence[int]) -> str:
+    """sha256 of one page's device bytes, regions concatenated in page order."""
+    digest = hashlib.sha256()
+    for address, size in zip(addresses, sizes):
+        view = torch.as_tensor(_DeviceBytes(int(address), int(size)), device="cuda")
+        digest.update(view.cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def layout_digest(layout: KvCacheLayout) -> str:
+    """A short digest of everything that fixes a page's byte format.
+
+    Under attention DP the store key names no rank, so pages written by any rank
+    or any server sharing the namespace are interchangeable. They are only if
+    the page format agrees: tokens per block, each group's layers, window and
+    sinks, and each region's buffers and size in page order. Mixed into the
+    model key so a format change can never alias a stored page.
+    """
+    parts = [f"tpb={layout.tokens_per_block}", f"dtype={layout.dtype}"]
+    for group in layout.groups:
+        parts.append(
+            f"lg{group.layer_group_id}:layers={','.join(map(str, group.layer_ids))}"
+            f":w={group.window_size}:s={group.num_sink_tokens}"
+        )
+        for region in group.regions:
+            parts.append(
+                f"r{region.size}:"
+                + ",".join(f"{b.layer_id}/{b.role}/{b.expansion}" for b in region.buffers)
+            )
+    return hashlib.blake2b("|".join(parts).encode(), digest_size=6).hexdigest()
 
 
 def _batched(items: Sequence, size: int):
@@ -358,6 +427,10 @@ def _live_blocks(sinks: int, stale_end: int, lo: int, hi: int) -> List[int]:
 class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     """Moves KV pages between this rank's GPU cache and the Mooncake pool."""
 
+    #: Owner-local under attention DP: each rank's worker moves its own
+    #: requests' pages, which hold every KV head, so keys name no rank.
+    supports_attention_dp = True
+
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
 
@@ -370,7 +443,23 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._run_dir = pool.run_dir if pool is not None else None
         self._rank = mpi_rank()
         self._world_size = mpi_world_size()
+        # The shard of the KV this rank's pages hold, as the key names it. Under
+        # tensor parallelism rank r of W holds heads of shard r, so pages are
+        # keyed per shard and a prefix is whole only when all W are stored.
+        # Under attention DP every rank holds all KV heads of the requests it
+        # owns, so its pages are whole pages: one shard (0 of 1), and a page
+        # stored by any rank -- or any server sharing the namespace -- serves
+        # every rank. (Same namespace as a TP1 server of the same checkpoint,
+        # whose pages are byte-compatible.)
+        self._attention_dp = bool(getattr(llm_args, "enable_attention_dp", False))
+        if self._attention_dp:
+            self._shard_rank, self._shard_world = 0, 1
+        else:
+            self._shard_rank, self._shard_world = self._rank, self._world_size
         self._model_key = self._config.resolve_model_key(llm_args.model)
+        self._compression_configured = (
+            getattr(llm_args, "kv_cache_compression_config", None) is not None
+        )
 
         self._addressing: Optional[PageAddressing] = None
         # Namespaces for this rank, used for both directions of transfer.
@@ -453,10 +542,37 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             else None
         )
         self._load_lock = threading.Lock()
+        self._load_retries = max(0, int(os.environ.get(LOAD_RETRIES_ENV, DEFAULT_LOAD_RETRIES)))
         # Reservations whose pages landed, until `get_finished_prefix_loads`.
         self._finished_prefix_loads: List[int] = []
         # The loader thread's first failure, raised on the executor thread.
         self._load_error: Optional[BaseException] = None
+
+        # Superseded endpoint windows awaiting removal: a heap of (due time,
+        # sequence, keys), drained by the GC thread.
+        self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
+        self._endpoint_gc_delay = float(
+            os.environ.get(ENDPOINT_GC_DELAY_ENV, DEFAULT_ENDPOINT_GC_DELAY_S)
+        )
+        self._gc_heap: List[Tuple[float, int, List[str]]] = []
+        self._gc_seq = 0
+        self._gc_cond = threading.Condition()
+        self._gc_thread: Optional[threading.Thread] = None
+        self._gc_stop = False
+        self._gc_stats = {"queued": 0, "removed": 0, "refused": 0, "errors": 0}
+        self._gc_last_report = time.monotonic()
+        digest_dir = os.environ.get(DIGEST_DIR_ENV)
+        self._digest_file = None
+        self._digest_lock = threading.Lock()
+        if digest_dir:
+            os.makedirs(digest_dir, exist_ok=True)
+            self._digest_file = open(
+                os.path.join(
+                    digest_dir, f"pages_{os.uname().nodename}_r{self._rank}_{os.getpid()}.txt"
+                ),
+                "a",
+                buffering=1,
+            )
 
         global _LOCAL_WORKER
         _LOCAL_WORKER = self
@@ -464,6 +580,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         logger.warning(
             f"mooncake-store worker rank {self._rank}/{self._world_size} ready "
+            f"(key shard {self._shard_rank}/{self._shard_world}"
+            f"{', attention DP: owner-local, rank-independent keys' if self._attention_dp else ''}) "
             f"(role={self._config.role.value}, model_key={self._model_key}, "
             f"master={self._config.master_server_address}, "
             f"segment={self._config.global_segment_size / (1 << 30):.1f} GiB "
@@ -520,6 +638,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return
 
         validate_layout(layout)
+        if self._attention_dp:
+            # Rank-independent keys are shared by every server in the namespace,
+            # so the page format joins the model key (see `layout_digest`).
+            self._model_key = f"{self._model_key}~L{layout_digest(layout)}"
+        if self._compression_configured:
+            # PyExecutor refuses every cache tier below GPU before registering a
+            # layout, and a cold-page codec only runs when a page migrates to or
+            # from such a tier (KVCM2 StorageManager). So no page this connector
+            # reads or writes is ever in the codec's format: the pool holds the
+            # device pages' byte image (FP8).
+            logger.warning(
+                f"mooncake-store worker rank {self._rank}: cold-page codec inert under "
+                "mooncake-store (no cold tier): pages are stored and loaded as the device "
+                "byte image"
+            )
         addressing = PageAddressing(layout)
         # Torch's current device is thread-local, so read it here on the
         # executor thread; the save thread would otherwise see device 0.
@@ -533,11 +666,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         for layer_group_id in addressing.layer_group_ids:
             bytes_per_page = addressing.bytes_per_page(layer_group_id)
             self._namespaces[layer_group_id] = self._namespace(
-                self._rank, layer_group_id, bytes_per_page
+                self._shard_rank, layer_group_id, bytes_per_page
             )
             self._peer_namespaces[layer_group_id] = tuple(
                 self._namespace(rank, layer_group_id, bytes_per_page)
-                for rank in range(self._world_size)
+                for rank in range(self._shard_world)
             )
         for group in layout.groups:
             if group.window_size is not None:
@@ -599,8 +732,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     "could not start, so asynchronous prefix loads would never land."
                 ) from startup_error
 
+        if self._endpoint_gc and self._config.role.saves and self._life_cycles:
+            self._gc_thread = threading.Thread(
+                target=self._drain_gc, name=f"mooncake-store-gc-{self._rank}", daemon=True
+            )
+            self._gc_thread.start()
+
         logger.warning(
             f"mooncake-store worker rank {self._rank} registered layout: {addressing.describe()}"
+            f"; keys {next(iter(self._namespaces.values())).prefix.rsplit('/lg', 1)[0]}/..."
+            f"{'; endpoint GC on' if self._gc_thread is not None else ''}"
         )
 
     def _open_staging(self, addressing: PageAddressing) -> None:
@@ -658,7 +799,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             namespace=self._config.namespace,
             model_key=self._model_key,
             rank=rank,
-            world_size=self._world_size,
+            world_size=self._shard_world,
             layer_group_id=layer_group_id,
             tokens_per_block=self._addressing.tokens_per_block,
             bytes_per_page=bytes_per_page,
@@ -723,7 +864,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         return self._count_leading(block_hashes, tuple(self._peer_namespaces))
 
     def find_prefix_hit(
-        self, block_hashes: Sequence[bytes], first_block: int, rewind_tokens: int = 0
+        self,
+        block_hashes: Sequence[bytes],
+        first_block: int,
+        rewind_tokens: int = 0,
+        record_stats: bool = True,
     ) -> PrefixHit:
         """The longest stored prefix a request can resume from, windows included.
 
@@ -753,7 +898,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         started = time.monotonic()
         hit, outcome, fa_end = self._find_prefix_hit(block_hashes, first_block, rewind_tokens)
-        if self._life_cycles and block_hashes and self._addressing is not None:
+        if record_stats and self._life_cycles and block_hashes and self._addressing is not None:
             report = self._lookup_stats.add(
                 outcome,
                 hit.blocks,
@@ -869,9 +1014,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         index = 0
         for layer_group_id, blocks in blocks_by_group.items():
             stored[layer_group_id] = set()
+            width = len(self._peer_namespaces[layer_group_id])
             for block in blocks:
-                statuses = present[index : index + self._world_size]
-                index += self._world_size
+                statuses = present[index : index + width]
+                index += width
                 if all(status == 1 for status in statuses):
                     stored[layer_group_id].add(block)
         return stored
@@ -1119,9 +1265,31 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
                 target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
-            results = self._store.batch_get_into_multi_buffers(
-                list(batch_keys), target_addresses, target_sizes
+            results = list(
+                self._store.batch_get_into_multi_buffers(
+                    list(batch_keys), target_addresses, target_sizes
+                )
             )
+            for attempt in range(self._load_retries):
+                if len(results) != len(batch_keys):
+                    break
+                again = [
+                    i for i, result in enumerate(results) if not isinstance(result, int) or result < 0
+                ]
+                if not again:
+                    break
+                time.sleep(LOAD_RETRY_BACKOFF_S * (attempt + 1))
+                retried = self._store.batch_get_into_multi_buffers(
+                    [batch_keys[i] for i in again],
+                    [target_addresses[i] for i in again],
+                    [target_sizes[i] for i in again],
+                )
+                for i, result in zip(again, retried):
+                    results[i] = result
+                logger.warning(
+                    f"mooncake-store rank {self._rank} retried {len(again)} failed page loads "
+                    f"(attempt {attempt + 1} of {self._load_retries})"
+                )
             failed = [
                 key
                 for key, result in zip(batch_keys, results)
@@ -1144,8 +1312,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # these pages, so the scatter has to complete before either.
                 _sync_stream(handle)
 
+        if self._digest_file is not None:
+            _sync_stream(handle)
+            self._write_digests("L", keys, addresses, sizes)
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
         return sum(sum(page_sizes) for page_sizes in sizes)
+
+    def _write_digests(
+        self, op: str, keys: Sequence[str], addresses: Sequence[List[int]], sizes: Sequence[List[int]]
+    ) -> None:
+        """Append "<op> <key> <sha256>" per page of device bytes (DIGEST_DIR_ENV, tests only)."""
+        if torch.cuda.is_available() and self._device_index is not None:
+            torch.cuda.set_device(self._device_index)
+        lines = [
+            f"{op} {key} {_device_page_digest(page_addresses, page_sizes)}\n"
+            for key, page_addresses, page_sizes in zip(keys, addresses, sizes)
+        ]
+        with self._digest_lock:
+            self._digest_file.writelines(lines)
 
     def wait_for_layer_load(self, layer_idx: int, stream: torch.cuda.Stream):
         """No-op: loads complete in `start_load_kv`.
@@ -1166,6 +1350,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def wait_for_save(self, stream: torch.cuda.Stream):
         """Hand this pass's saves to the background thread, gated on an event."""
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
+        if metadata is not None and self._gc_thread is not None:
+            removals = getattr(metadata, "window_removals", None)
+            if removals:
+                self._queue_window_removals(removals)
         if metadata is None or not self._config.role.saves or not metadata.saves:
             return
 
@@ -1280,6 +1468,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         written = present_count = written_bytes = 0
         if not keys:
             return written, present_count, written_bytes
+        if self._digest_file is not None:
+            # The producing pass has retired (the caller waited on its event).
+            self._write_digests("S", keys, addresses, sizes)
 
         staging = self._save_staging
         handle = _stream_handle(self._save_stream) if staging is not None else 0
@@ -1333,6 +1524,78 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
         return written, present_count, written_bytes
 
+    # ---- endpoint GC ----
+
+    def _queue_window_removals(self, removals) -> None:
+        """Schedule superseded window pages for removal once their leases lapse."""
+        keys = []
+        for removal in removals:
+            namespace = self._namespaces.get(removal.layer_group_id)
+            if namespace is None or removal.layer_group_id not in self._life_cycles:
+                # Only sliding-window pages are ever removed.
+                continue
+            keys.append(namespace.key(removal.block_hash))
+        if not keys:
+            return
+        due = time.monotonic() + self._endpoint_gc_delay
+        with self._gc_cond:
+            self._gc_seq += 1
+            heapq.heappush(self._gc_heap, (due, self._gc_seq, keys))
+            self._gc_stats["queued"] += len(keys)
+            self._gc_cond.notify()
+
+    def _drain_gc(self) -> None:
+        """The GC thread: remove each batch of keys once it is due."""
+        remove_batch = getattr(self._store, "batch_remove", None)
+        while True:
+            with self._gc_cond:
+                while not self._gc_stop and (
+                    not self._gc_heap or self._gc_heap[0][0] > time.monotonic()
+                ):
+                    timeout = (
+                        None if not self._gc_heap else max(0.0, self._gc_heap[0][0] - time.monotonic())
+                    )
+                    self._gc_cond.wait(timeout)
+                if self._gc_stop:
+                    return
+                _, _, keys = heapq.heappop(self._gc_heap)
+            removed = refused = errors = 0
+            try:
+                if remove_batch is not None:
+                    results = list(remove_batch(keys))
+                else:
+                    results = [self._store.remove(key) for key in keys]
+                for result in results:
+                    if isinstance(result, int) and result >= 0:
+                        removed += 1
+                    else:
+                        # Leased (someone looked it up since), already gone, or
+                        # an RPC error: a removal is only ever an optimisation.
+                        refused += 1
+            except Exception as exc:  # noqa: BLE001 - thread boundary, best effort
+                errors += len(keys)
+                logger.warning(
+                    f"mooncake-store rank {self._rank} endpoint GC failed for {len(keys)} keys: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            with self._gc_cond:
+                self._gc_stats["removed"] += removed
+                self._gc_stats["refused"] += refused
+                self._gc_stats["errors"] += errors
+                now = time.monotonic()
+                if now - self._gc_last_report >= LOAD_STATS_INTERVAL:
+                    stats = dict(self._gc_stats)
+                    pending = sum(len(item[2]) for item in self._gc_heap)
+                    self._gc_last_report = now
+                else:
+                    stats = None
+            if stats is not None:
+                logger.info(
+                    f"mooncake-store rank {self._rank} endpoint GC: queued {stats['queued']}, "
+                    f"removed {stats['removed']}, refused {stats['refused']}, errors {stats['errors']}, "
+                    f"{pending} pending (cumulative)"
+                )
+
     # ---- shared ----
 
     def _resolve(
@@ -1364,6 +1627,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     def shutdown(self) -> None:
         """Stop the save and load threads, then release what they used. Idempotent."""
+        if self._gc_thread is not None:
+            with self._gc_cond:
+                self._gc_stop = True
+                self._gc_cond.notify()
+            self._gc_thread.join(timeout=SAVE_DRAIN_TIMEOUT)
+            self._gc_thread = None
         threads = (
             [("save thread", self._save_thread, self._save_queue)] if self._save_thread else []
         )
