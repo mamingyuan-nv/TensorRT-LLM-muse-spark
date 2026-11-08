@@ -774,6 +774,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # Its last saves are addressed after the commit, from the next metadata; the worker already holds it.
             self._finishing[request.request_id] = state
             return True
+        if self._copy_on_save:
+            # Copy-on-save: every page a save reads was copied in its pass, before the pass committed, and anything that
+            # reuses a page is ordered after that copy on the GPU. So no page waits for a put: finishing and preemption
+            # release at once, and a slow or stuck put holds only its ring range, never KV.
+            return False
         return bool(state is not None and state.emitted_saves)
 
     def request_finished_by_layer_group(

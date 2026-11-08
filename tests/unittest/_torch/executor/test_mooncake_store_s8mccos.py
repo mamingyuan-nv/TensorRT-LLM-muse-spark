@@ -559,3 +559,24 @@ def test_a_suspended_request_keeps_its_pages_when_no_tier_is_below_gpu(store_con
         del mgr
         gc.collect()
         torch.cuda.empty_cache()
+
+
+def test_under_copy_on_save_no_page_waits_for_a_put(store_config, monkeypatch):
+    """Finishing (and preempting, through the same answer) never pins pages for saves: they were copied in their pass."""
+    from test_mooncake_store_adp import GcWindowWorker, data, make_request
+
+    from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import SchedulerOutput
+
+    for on in (True, False):
+        monkeypatch.setenv(worker_module.COPY_ON_SAVE_ENV, "1" if on else "0")
+        scheduler = scheduler_module.MooncakeStoreConnectorScheduler(make_llm_args())
+        scheduler._worker = GcWindowWorker()
+        tokens = list(range(6 * ADP_TPB))
+        request = make_request(1, tokens)
+        scheduler.get_num_new_matched_tokens(request, 0)
+        pass_data = data(1, tokens, [10, 11, 12, 13, 14, 15], [20, 21, 22, 23, 24, 25])
+        pass_data.current_block_ids_by_layer_group = [[10, 11, 12, 13, 14, 15], [20, 21, 22, 23, 24, 25]]
+        meta = scheduler.build_connector_meta(SchedulerOutput(new_requests=[pass_data]))
+        assert meta.saves, "the pass handed saves over"
+        # Off: pinned until the puts land (get_finished); on: released at once.
+        assert scheduler.request_finished(request, []) is (not on)
