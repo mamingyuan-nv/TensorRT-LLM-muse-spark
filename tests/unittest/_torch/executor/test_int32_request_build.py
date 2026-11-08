@@ -39,7 +39,9 @@ def _fields(r):
     for name in ("request_id", "py_request_id", "max_new_tokens", "prompt_len", "py_prompt_len", "py_orig_prompt_len",
                  "is_context_only_request", "is_generation_only_request", "py_end_id", "client_id", "priority",
                  "py_draft_tokens", "py_max_new_tokens"):
-        out[name] = getattr(r, name, "<missing>")
+        value = getattr(r, name, "<missing>")
+        # Bound getters (LlmRequest.priority) compare by identity; compare their values.
+        out[name] = value() if callable(value) else value
     out["tokens"] = r.get_tokens(0)
     out["llm_request_type"] = str(r.llm_request_type)
     cpp = getattr(r, "context_phase_params", None)
