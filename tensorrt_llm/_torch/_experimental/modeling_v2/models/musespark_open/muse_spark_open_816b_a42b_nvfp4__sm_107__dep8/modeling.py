@@ -154,6 +154,7 @@ from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
 )
 
 from . import dispatch as _dispatch
+from . import ctx_levers as _ctx_levers
 from . import gen_levers as _gen_levers
 from . import layers as _layers
 from . import levers as _levers
@@ -527,6 +528,9 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
             # never part of the plan or the composition.
             _gen_levers.construct_gen_levers(self.llm.model, model_config, plan)
             _gen_levers.construct_mem_levers(self.llm.model, model_config)
+            # The construct-time ctx levers the environment names (``ctx_levers``; none by default): never part of
+            # the plan or the composition.
+            _ctx_levers.construct_ctx_levers(self.llm.model, model_config, plan)
 
     def load_weights(self, weights, weight_mapper=None):
         """The built-in load, then the plan's load-hook fast paths (``weights``).
