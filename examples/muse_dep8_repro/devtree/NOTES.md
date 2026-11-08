@@ -7595,6 +7595,7 @@ Commits on top of fin-g, in order:
 | lossy lever knobs | a lever's knob set without its lever raises (`levers.check_knobs`) | F-07 |
 | lint | three unused imports | L-01..L-03 |
 | this section | NOTES title, tree_check path, kvp outcome | D-01..D-03 |
+| 56fa690 + this row | the re-pointing test no longer reads the removed `_EMBED_PATHS` (failed the first gate, on e5284db) | F-08 |
 
 What stays, on purpose (CODE_AUDIT): the lossy levers default-off behind `MUSESPARK_OPEN_DEP8_LOSSY_LEVERS` (and the
 image's cold-page `kv_cache_config` for the codec), xiaow-parity code for diagnostics, OFF in every headline arm (D1-32);
