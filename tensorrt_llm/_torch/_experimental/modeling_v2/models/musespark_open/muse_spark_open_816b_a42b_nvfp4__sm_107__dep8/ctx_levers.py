@@ -16,9 +16,10 @@ Every ctx lever is bitwise: it changes which kernel or kernel configuration comp
   the built-in MoE call through FlashInfer's TRTLLM-Gen BF16 MoE) run the FlashInfer BF16 MoE op with the tactic
   ``BF16_EXPERT_TACTICS`` names for the call's dispatched rows instead of the one FlashInfer's autotuner returns.
   Untuned, that autotuner falls back to the tile-64 kernel (``bmm_Bfloat16_..._t128x64x128...``, 1.6-1.8 PF/s at the
-  64,000-row prefill call, S8b nsys 977814); tile 128, config 1 computes the same products in the same K order
-  (no split-K) and is bitwise equal to it on all 64,256 rows of the prefill shape (prefill2/pf_moe, jobs 955439 /
-  955609: FC1 2,688.7 -> 1,782.6 us, FC2 1,213.8 -> 704.9 us). The tactic is named only inside the two layers' own
+  64,000-row prefill call, S8b nsys 977814); tile 128, config 0 computes the same products in the same K order
+  (no split-K) and is bitwise equal to it (the s8ck G0 cell, V/out/s8ck/g0bf16fix_*: every band from 2,048 to 8,192
+  tokens per rank, uniform and 1.42-hot routing, 0 differing elements, deterministic; the fastest of the 8 tactics the
+  runner lists at every band from 16,384 dispatched rows: 64,000 rows 4,733 -> 2,588 us uniform, 6,448 -> 4,009 hot; [128, 0] fastest in 8 of 10 cells, within 0.7 % in the other 2). The tactic is named only inside the two layers' own
   ``run_moe`` (a scoped answer of FlashInfer's ``AutoTuner.choose_one`` for the op ``flashinfer::trtllm_bf16_moe``),
   so no other op and no other layer sees it. A named tactic the runner does not list for the call raises.
 * ``finalize_c14``: the MoE finalize of the prefill call (``finalize_in_workspace``'s sparse band, above 512
@@ -61,7 +62,7 @@ BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
 #: (fewest dispatched rows, (tile, config)): the first entry whose bound the call reaches names its tactic; a call
 #: below every bound keeps the autotuner's answer. Entries are admitted only where the lab cell measured the tactic
 #: bitwise and faster than the default at the band's ends (PREREG_s8ck G0). 16,384 = 8 ranks x 2,048 tokens.
-BF16_EXPERT_TACTICS: Tuple[Tuple[int, Tuple[int, int]], ...] = ((16384, (128, 1)),)
+BF16_EXPERT_TACTICS: Tuple[Tuple[int, Tuple[int, int]], ...] = ((16384, (128, 0)),)
 #: The hidden width of the two layers' expert input (the pooled 4,096).
 BF16_EXPERT_HIDDEN = 4096
 

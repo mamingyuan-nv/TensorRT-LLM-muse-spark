@@ -51,10 +51,10 @@ def test_construct_with_no_lever_installs_nothing(monkeypatch):
     assert called == []
 
 
-def test_the_table_names_tile_128_from_16384_rows_only():
+def test_the_table_names_tile_128_config_0_from_16384_rows_only():
     assert ctx_levers.bf16_tactic_for(16383) is None
-    assert ctx_levers.bf16_tactic_for(16384) == (128, 1)
-    assert ctx_levers.bf16_tactic_for(64000) == (128, 1)
+    assert ctx_levers.bf16_tactic_for(16384) == (128, 0)
+    assert ctx_levers.bf16_tactic_for(64000) == (128, 0)
     table = ((256, (64, 2)), (16384, (128, 1)))
     assert ctx_levers.bf16_tactic_for(255, table) is None
     assert ctx_levers.bf16_tactic_for(300, table) == (64, 2)
@@ -115,7 +115,7 @@ def test_the_named_tactic_is_answered_inside_the_layer_only(fake_flashinfer):
     runner = _Runner()
     leaf = _leaf(64000, runner)
     wrapped = ctx_levers.Bf16ExpertTactics(leaf)
-    assert wrapped("ctx", workspace=None) == [128, 1]
+    assert wrapped("ctx", workspace=None) == [128, 0]
     # outside the wrapped call the tuner is the class's own again
     assert "choose_one" not in fake_flashinfer.get().__dict__
     assert fake_flashinfer.get().choose_one(ctx_levers.BF16_MOE_OP, [runner], None, []) == (runner, "autotuned")
