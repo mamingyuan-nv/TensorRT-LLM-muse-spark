@@ -123,3 +123,56 @@ def test_lockstep_every_rank_derives_the_same_budget(env):
     gathered = [s.estimate_pass_ctx_fill(q) for s, q in zip(ranks, queues)]
     budgets = {s.set_pass_cost_budget(list(gathered)) for s in ranks}
     assert len(budgets) == 1 and next(iter(budgets)) is not None
+
+
+# ---- executor hook (fix 078089f's successor): the dynamic budget runs only under attention DP with ctx_cost_dynamic True
+
+
+class _StopSchedule(RuntimeError):
+    pass
+
+
+def _bare_executor(adp, dynamic):
+    """A bare PyExecutor (object.__new__, as test_py_executor.py builds one) whose scheduler stops _schedule."""
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    ex = object.__new__(PyExecutor)
+    ex.active_requests = [Mock()]
+    ex.inflight_req_ids = set()
+    ex.kv_cache_manager = Mock(spec=[])
+    ex.scheduler = Mock()
+    ex.scheduler.ctx_cost_dynamic = dynamic
+    ex.scheduler.estimate_pass_ctx_fill.return_value = (5, 7)
+    ex.scheduler.schedule_request.side_effect = _StopSchedule
+    ex.dist = Mock()
+    ex.dist.tp_allgather.return_value = [[5, 7], [3, 9]]
+    if adp is not None:
+        ex.enable_attention_dp = adp
+    return PyExecutor, ex
+
+
+def test_executor_hook_sets_the_pass_budget_under_attention_dp():
+    PyExecutor, ex = _bare_executor(adp=True, dynamic=True)
+    with pytest.raises(_StopSchedule):
+        PyExecutor._schedule(ex)
+    ex.scheduler.estimate_pass_ctx_fill.assert_called_once_with(ex.active_requests)
+    ex.dist.tp_allgather.assert_called_once_with([5, 7])
+    ex.scheduler.set_pass_cost_budget.assert_called_once_with([[5, 7], [3, 9]])
+
+
+@pytest.mark.parametrize(
+    "adp, dynamic",
+    [(None, True), (False, True), (True, False), (True, "truthy-but-not-True")],
+    ids=["no-adp-attribute", "adp-off", "knob-off", "non-bool-flag"],
+)
+def test_executor_hook_is_inert_otherwise(adp, dynamic):
+    """No collective and no budget unless attention DP is on and the scheduler's flag is exactly True (a bare
+    executor without enable_attention_dp, or a Mock scheduler, must not raise or gather)."""
+    PyExecutor, ex = _bare_executor(adp=adp, dynamic=dynamic)
+    with pytest.raises(_StopSchedule):
+        PyExecutor._schedule(ex)
+    ex.scheduler.estimate_pass_ctx_fill.assert_not_called()
+    ex.dist.tp_allgather.assert_not_called()
+    ex.scheduler.set_pass_cost_budget.assert_not_called()
