@@ -34,7 +34,7 @@ longest full-attention hit. Full-attention groups are saved block by block.
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -70,6 +70,13 @@ __all__ = ["MooncakeStoreConnectorScheduler"]
 #: page indices read from the cache manager after the commit, and the worker holds the request (counts a save in
 #: flight, from the pass that deferred them) until those saves land. Default off.
 SAVE_REFRESH_AT_EMIT_ENV = "TRTLLM_MOONCAKE_STORE_SAVE_REFRESH_AT_EMIT"
+
+#: Set to 1 to count, and log as warnings, saves whose page the request no longer holds when next observed (s8mcfix
+#: detector; logs only, changes no transfer). After each emission, the pages the saves were addressed with are checked
+#: against the cache manager's current indices at the next metadata and at `request_finished`: a different page means
+#: a commit rebased the block after its save was addressed -- with SAVE_REFRESH_AT_EMIT_ENV off, the save may have
+#: staged a page another request now owns. Also counts page indices that changed between observations at all.
+REBASE_DETECT_ENV = "TRTLLM_MOONCAKE_STORE_REBASE_DETECT"
 
 #: Set to 1 for ONE store lookup per request (s8mcp P1; DEP_MOONCAKE_DESIGN 11.5): the first lookup of a request -- the
 #: pool-aware ADP router's, the admission estimate's or the reservation's -- is remembered with the block it started
@@ -190,6 +197,8 @@ class _RequestState:
         "resume_block",
         "resaved",
         "deferred",
+        "recent_saves",
+        "page_view",
     )
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
@@ -225,6 +234,10 @@ class _RequestState:
         #: Saves deferred to the next metadata (SAVE_REFRESH_AT_EMIT_ENV): one list per pass that deferred, of
         #: (block ordinal, layer group, block hash); each holds the request on the worker until it is emitted and lands.
         self.deferred: List[List[Tuple[int, int, bytes]]] = []
+        #: REBASE_DETECT_ENV: (layer group, block ordinal, page index) of the saves last addressed, checked at the next
+        #: observation of the request's pages; and the page indices last observed, per layer group.
+        self.recent_saves: List[Tuple[int, int, int]] = []
+        self.page_view: Dict[int, List[int]] = {}
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
@@ -264,6 +277,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
         self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
         self._refresh_at_emit = os.environ.get(SAVE_REFRESH_AT_EMIT_ENV, "0") == "1"
+        self._rebase_detect = os.environ.get(REBASE_DETECT_ENV, "0") == "1"
+        #: REBASE_DETECT_ENV totals: saves whose page moved after they were addressed, page indices that changed
+        #: between observations, observations made.
+        self.rebase_stats = {"save_page_moved": 0, "changed_indices": 0, "observations": 0}
         #: Finished requests whose deferred saves are still to be emitted (refresh-at-emit).
         self._finishing: Dict[int, _RequestState] = {}
         #: Holds to end without a save: requests reset while they had deferred saves (refresh-at-emit).
@@ -596,6 +613,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state.tokens.extend(request_data.new_tokens)
             state.chain.extend(state.tokens)
             current = getattr(request_data, "current_block_ids_by_layer_group", None)
+            if self._rebase_detect and current:
+                self._observe_pages(state, current)
             if self._refresh_at_emit and current:
                 # After the previous pass's commit: a rebased block reads back as the radix tree's page.
                 state.pages = {group: [int(i) for i in indices] for group, indices in enumerate(current)}
@@ -635,16 +654,24 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                         state.emitted_saves = True
                         metadata.save_holds.append(request_data.request_id)
                 else:
-                    saves = self._saves_for(state, request_data)
+                    ordinals = [] if self._rebase_detect else None
+                    saves = self._saves_for(state, request_data, ordinals)
                     if saves.pages:
                         state.emitted_saves = True
                         metadata.saves.append(saves)
+                        if ordinals is not None:
+                            state.recent_saves = [
+                                (page.layer_group_id, block, page.page_index)
+                                for page, block in zip(saves.pages, ordinals)
+                            ]
         if self._refresh_at_emit:
             refreshed = getattr(scheduler_output, "refreshed_block_ids_by_layer_group", {}) or {}
             for request_id, state in list(self._finishing.items()):
                 current = refreshed.get(request_id)
                 if current is None:
                     continue
+                if self._rebase_detect:
+                    self._observe_pages(state, current)
                 state.pages = {group: [int(i) for i in indices] for group, indices in enumerate(current)}
                 self._emit_deferred(state, metadata)
                 if not state.deferred:
@@ -683,8 +710,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     ) -> bool:
         """`request_finished` for a cache of several layer groups, a sliding window's.
 
-        The answer does not depend on the page indices, so it is the same.
+        The answer does not depend on the page indices, so it is the same. Under REBASE_DETECT_ENV the indices are the
+        request's final pages, the last observation of its saves.
         """
+        if self._rebase_detect and cache_block_ids_by_layer_group:
+            state = self._requests.get(request.request_id)
+            if state is not None:
+                self._observe_pages(state, cache_block_ids_by_layer_group)
         return self.request_finished(request, [])
 
     def request_reset(self, request: LlmRequest) -> None:
@@ -707,6 +739,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     def _emit_deferred(self, state: _RequestState, metadata: MooncakeStoreMetadata) -> None:
         """The saves earlier passes deferred, addressed with the pages the request holds now; each ends one hold."""
+        recent: List[Tuple[int, int, int]] = []
         for entries in state.deferred:
             transfers = RequestTransfers(state.request.request_id, [], release_hold=True)
             for block, group, block_hash in entries:
@@ -714,8 +747,45 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
                 if page_index != BAD_PAGE_INDEX:
                     transfers.pages.append(PageTransfer(block_hash, group, page_index))
+                    recent.append((group, block, page_index))
             metadata.saves.append(transfers)
         state.deferred = []
+        if self._rebase_detect and recent:
+            state.recent_saves = recent
+
+    def _observe_pages(self, state: _RequestState, current: Sequence[Sequence[int]]) -> None:
+        """REBASE_DETECT_ENV: compare the request's current page indices with its last addressed saves and view."""
+        moved = 0
+        for group, block, page_index in state.recent_saves:
+            indices = current[group] if group < len(current) else ()
+            now = int(indices[block]) if block < len(indices) else BAD_PAGE_INDEX
+            if now != page_index and now != BAD_PAGE_INDEX:
+                moved += 1
+        state.recent_saves = []
+        changed = 0
+        for group, indices in enumerate(current):
+            view = state.page_view.get(group)
+            if view is not None:
+                n = min(len(view), len(indices))
+                if list(indices[:n]) != view[:n]:
+                    changed += sum(
+                        1
+                        for old, new in zip(view[:n], indices[:n])
+                        if old != new and old != BAD_PAGE_INDEX and new != BAD_PAGE_INDEX
+                    )
+            state.page_view[group] = [int(i) for i in indices]
+        stats = self.rebase_stats
+        stats["observations"] += 1
+        stats["changed_indices"] += changed
+        if moved:
+            stats["save_page_moved"] += moved
+            stats["events"] = stats.get("events", 0) + 1
+            if stats["events"] <= 50 or stats["events"] % 100 == 0:
+                logger.warning(
+                    f"mooncake-store REBASE DETECT: {moved} page(s) that saves of request "
+                    f"{state.request.request_id} were addressed with now belong to another block or request (a commit "
+                    f"rebased them; refresh-at-emit {'on' if self._refresh_at_emit else 'off'}); totals {stats}"
+                )
 
     def pool_window_groups(self) -> Tuple[int, ...]:
         """Sliding-window layer groups, in the order lookup details carry them."""
