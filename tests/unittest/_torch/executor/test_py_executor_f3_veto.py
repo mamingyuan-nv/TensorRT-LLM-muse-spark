@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""F3: the overlap loop drains its previous batch when the forward stays vetoed (s8f3, V/s8mcs/F3_PREREG.md).
+
+`_can_queue` is a TP-wide verdict, so a rank with work skips the forward whenever any attention-DP rank has nothing to
+run, and the overlap loop holds that rank's previous batch -- whose forward did run -- for the next iteration that
+queues. In 994365 the veto lasted ten minutes: the held batch's context requests sent no response, registered no KV send
+and kept their pages, and the full pool kept the veto up. After TLLM_VETO_DRAIN_ITERS consecutive vetoed iterations
+(default 4) every rank now processes its previous batch under the veto, as an empty rank already did.
+
+These drive `PyExecutor._executor_loop_overlap` itself with a stub executor: the loop's own control flow decides what
+runs; only the work it calls is mocked.
+"""
+
+import types
+from unittest.mock import MagicMock, Mock
+
+import pytest
+
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+
+class _LoopStub(PyExecutor):
+    """A PyExecutor without __init__: any attribute the loop reads and the test did not set is a MagicMock."""
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        value = MagicMock(name=name)
+        object.__setattr__(self, name, value)
+        return value
+
+
+def _stub(previous_batch, vetoes, can_queue_this_rank=True):
+    """An executor whose scheduler hands out `vetoes` vetoed iterations and then stops."""
+    executor = object.__new__(_LoopStub)
+    executor.device_id = 0
+    profiler = MagicMock()
+    profiler.__enter__.return_value = Mock()
+    executor._profiler = Mock(return_value=profiler)
+    executor.hang_detector = MagicMock()
+    for flag in (
+        "enable_iter_perf_stats",
+        "_resource_governor_enabled",
+        "_is_kv_manager_v2",
+        "_mm_encoder_item_scheduling_enabled",
+        "is_benchmark_disagg",
+        "_kv_connector_moves_kv",
+        "_kv_defer_close_armed",
+        "enable_early_first_token_response",
+        "kv_cache_transceiver",
+    ):
+        setattr(executor, flag, False)
+    executor.drafter = None
+    executor.speculation_gate = None
+    executor.guided_decoder = None
+    executor.iter_counter = 0
+    executor.previous_batch = previous_batch
+    batches = [
+        types.SimpleNamespace(encoder_requests=[], paused_requests=[], generation_requests=[], context_requests=[])
+        for _ in range(vetoes)
+    ]
+    executor._prepare_and_schedule_batch = Mock(side_effect=[(b, None) for b in batches] + [(None, None)])
+    executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
+    executor._can_queue = Mock(side_effect=[(False, can_queue_this_rank)] * vetoes)
+    calls = []
+    for name in ("_update_requests", "_send_kv_async", "_process_previous_batch", "_enqueue_responses"):
+        setattr(executor, name, Mock(side_effect=lambda *a, _n=name, **k: calls.append(_n)))
+    executor._calls = calls
+    return executor
+
+
+def _run(executor, monkeypatch):
+    monkeypatch.setattr(py_executor_module.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(py_executor_module.cudart, "cudaSetDevice", Mock())
+    monkeypatch.setattr(py_executor_module, "CUASSERT", Mock())
+    PyExecutor._executor_loop_overlap(executor)
+
+
+def _previous_batch():
+    return types.SimpleNamespace(
+        sample_state=Mock(name="sample_state"),
+        scheduled_requests=types.SimpleNamespace(all_requests=Mock(return_value=["ctx-last-chunk"])),
+        gpu_forward_events_from_perf_pool=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _default_limit(monkeypatch):
+    monkeypatch.delenv(py_executor_module.VETO_DRAIN_ITERS_ENV, raising=False)
+
+
+def test_a_short_veto_keeps_the_previous_batch_held_as_before(monkeypatch):
+    previous = _previous_batch()
+    executor = _stub(previous, vetoes=3)
+    _run(executor, monkeypatch)
+    assert "_process_previous_batch" not in executor._calls and "_send_kv_async" not in executor._calls
+    assert executor.previous_batch is previous, "held for the next iteration that queues, as before F3"
+    # The response gathers are paired on every pass, as before.
+    assert executor._calls.count("_enqueue_responses") == 3
+
+
+def test_a_persistent_veto_drains_the_previous_batch_on_a_busy_rank(monkeypatch):
+    previous = _previous_batch()
+    executor = _stub(previous, vetoes=6)
+    _run(executor, monkeypatch)
+    # Drained once, on the fourth vetoed pass, in the order a queued pass uses.
+    i = executor._calls.index("_update_requests")
+    assert executor._calls[i : i + 3] == ["_update_requests", "_send_kv_async", "_process_previous_batch"]
+    assert executor._calls.count("_process_previous_batch") == 1
+    executor._send_kv_async.assert_called_once_with(["ctx-last-chunk"])
+    assert executor.previous_batch is None
+    # The three passes before the drain paired the gather; the drain pass ran it through _process_previous_batch;
+    # the two after it pair again.
+    assert executor._calls.count("_enqueue_responses") == 3 + 2
+
+
+def test_every_rank_decides_alike_so_the_gathers_stay_paired(monkeypatch):
+    """A busy rank and an empty rank under the same fleet-wide veto: the same number of gathers on every pass."""
+    busy = _stub(_previous_batch(), vetoes=6, can_queue_this_rank=True)
+    empty = _stub(None, vetoes=6, can_queue_this_rank=False)
+    _run(busy, monkeypatch)
+    _run(empty, monkeypatch)
+    gathers = lambda calls: calls.count("_enqueue_responses") + calls.count("_process_previous_batch")  # noqa: E731
+    assert gathers(busy._calls) == gathers(empty._calls) == 6
+    assert busy._veto_streak == empty._veto_streak == 6
+
+
+def test_the_drain_can_be_turned_off(monkeypatch):
+    monkeypatch.setenv(py_executor_module.VETO_DRAIN_ITERS_ENV, "0")
+    previous = _previous_batch()
+    executor = _stub(previous, vetoes=20)
+    _run(executor, monkeypatch)
+    assert "_process_previous_batch" not in executor._calls and executor.previous_batch is previous
+
+
+def test_a_vetoed_pass_still_polls_and_times_out_context_sends(monkeypatch):
+    """Completed sends are reaped every pass (poll_progress_when_idle, in scheduling) and timed out every pass."""
+    executor = _stub(_previous_batch(), vetoes=2)
+    _run(executor, monkeypatch)
+    assert executor._prepare_and_schedule_batch.call_count == 3  # two vetoed passes + the exit
+    assert executor.disagg.check_transfer_timeouts.call_count == 2
+    assert executor._kv_connector_terminate_requests.call_count == 2
+
+
+@pytest.mark.parametrize("limit", [1, 4, 7])
+def test_the_streak_follows_the_verdict(limit, monkeypatch):
+    monkeypatch.setenv(py_executor_module.VETO_DRAIN_ITERS_ENV, str(limit))
+    executor = object.__new__(_LoopStub)
+    executor.previous_batch = None
+    due = [executor._veto_drain_due(False) for _ in range(limit + 2)]
+    assert due == [False] * (limit - 1) + [True] * 3
+    assert executor._veto_drain_due(True) is False and executor._veto_streak == 0
+    assert executor._veto_drain_due(False) is (limit == 1)
+
+
+def test_no_veto_is_unchanged():
+    executor = object.__new__(_LoopStub)
+    executor.previous_batch = None
+    assert not any(executor._veto_drain_due(True) for _ in range(100))
