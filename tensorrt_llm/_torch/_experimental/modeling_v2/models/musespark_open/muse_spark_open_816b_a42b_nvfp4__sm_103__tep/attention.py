@@ -27,13 +27,8 @@ from .ops.attention.paged_decode_attention import HEAD_DIM as _DECODE_HEAD_DIM
 from .ops.attention.paged_decode_attention import MAX_ROWS as _DECODE_MAX_ROWS
 from .ops.attention.paged_decode_attention import Q_PER_KV as _DECODE_Q_PER_KV
 from .ops.attention.paged_decode_attention import paged_decode_attention, window_splits
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
-    HEAD_DIM as _PREP_HEAD_DIM,
-)
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
-    PreattnPrep,
-    is_rope_table,
-)
+from .ops.attention.preattn_prep import HEAD_DIM as _PREP_HEAD_DIM
+from .ops.attention.preattn_prep import PreattnPrep, is_rope_table
 
 #: Rows a decode step may carry for ``preattn_prep`` to run: 128 requests of a
 #: last accepted token and 7 drafts each (a generation worker of ``max_batch_size``
@@ -129,6 +124,9 @@ class MuseSparkOpenTepAttention(MuseSparkOpenAttention):
     #: An instance attribute, not a call keyword: a replay runs the attention op from its
     #: captured arguments without running ``forward``.
     _zero_padded_rows: bool = False
+    #: Set on the instance by ``layers.adopt_model`` under ``context_prep_rows_vec``: a
+    #: ``context_prep`` call takes the op's vectorized rows kernel (``row_vec``).
+    _context_prep_row_vec: bool = False
 
     @classmethod
     def adopt(cls, attention: MuseSparkOpenAttention) -> "MuseSparkOpenTepAttention":
@@ -223,15 +221,17 @@ class MuseSparkOpenTepAttention(MuseSparkOpenAttention):
 
     def preprocess_qkv(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]):
         op = self._preattn_prep
+        row_vec = False
         if op is not None:
             fits = self._fits_preattn_prep(qkv, position_ids)
         else:
             op = self._context_prep
             fits = op is not None and self._fits_context_prep(qkv, position_ids)
+            row_vec = self._context_prep_row_vec
         if not fits:
             return super().preprocess_qkv(qkv, position_ids)
         rope = not self.skip_rope
-        qkv_out, gate = op(
+        args = (
             qkv,
             self.rotary_emb.rotary_cos_sin if rope else None,
             position_ids if rope else None,
@@ -242,6 +242,7 @@ class MuseSparkOpenTepAttention(MuseSparkOpenAttention):
             self._qkv_layout_inverse is not None,
             LAUNCH_PDL,
         )
+        qkv_out, gate = op(*args, row_vec=True) if row_vec else op(*args)
         return qkv_out, None, None, gate
 
     def _fits_preattn_prep(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]) -> bool:

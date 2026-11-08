@@ -72,10 +72,7 @@ from tensorrt_llm.logger import logger
 from ...attention import MuseSparkOpenTepAttention, MuseSparkOpenTepDecodeAttention
 from ...dispatch import LAUNCH_PDL
 from ...ops.attention.paged_decode_attention import window_splits
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
-    HEAD_DIM,
-    preattn_prep,
-)
+from ...ops.attention.preattn_prep import HEAD_DIM, preattn_prep
 from ...ops.attention.swa_block import (
     MAX_ROWS,
     MULTI_MAX_REQUESTS,

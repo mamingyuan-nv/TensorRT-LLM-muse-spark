@@ -21,3 +21,8 @@ models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/kernels/swa_b
 catalog/moe/fp4_block_scale_moe_runner.py
 # S3: the catalog cublas_mm gains SM_107 and the dep8 vocab-parallel head's cells (DESIGN.md 3.4: the head GEMM).
 catalog/gemm/cublas_mm.py
+# s8tepc (TEP-ctx campaign, Amendment TEP-A3, 2026-11-07): the TEP target directory replaced VERBATIM by the one in xiaow's
+# k0 image (mso-hcvr-bn clean fa69678d35; read-only extract V/tep/xiaow_fa69), and _router_index.py = the same image's file
+# (ours + the additive DeploymentFacts / resolved_facts the fa69 TEP target imports). DEP8 target untouched.
+models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_103__tep/*
+_router_index.py

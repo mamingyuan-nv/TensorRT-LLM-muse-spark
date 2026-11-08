@@ -39,13 +39,7 @@ import triton.language as tl
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, OpWrapper
 
 from .paged_decode_attention import _to_cache_fp8
-from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import (
-    HEAD_DIM,
-    _inverse_rms,
-    _load8,
-    _normalize,
-    _split_projection,
-)
+from .preattn_prep import HEAD_DIM, _inverse_rms, _load8, _normalize, _split_projection
 
 #: ``log2(e)`` as the built-in kernel's ``kLog2e`` float constant (the reference's; the
 #: kernel spells the literal out).
