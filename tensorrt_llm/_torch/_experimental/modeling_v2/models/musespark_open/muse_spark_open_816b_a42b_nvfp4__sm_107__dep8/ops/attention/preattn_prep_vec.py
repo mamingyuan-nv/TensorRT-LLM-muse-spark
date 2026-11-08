@@ -16,9 +16,15 @@ the catalog kernel's, in its order (its helpers are imported): the fp32 squares,
 lane, the three size-2 sums over lane bits 0, 1, 2, ``rsqrt.approx.ftz``, the two BF16 roundings, the FTZ RoPE. So the
 result is the catalog op's bit for bit; rows are independent, so the 32 rows per program change no value.
 
-Measured (V/ctxkern/PREREG_s8ck2.md G0, out/s8ck2/g0pv_*: VR200, 128 / 16 heads): 448 of 448 cells bitwise the catalog
-op (rows 513 to 32,768, RoPE and NoPE, positions from 0 and 141,600, random heads over six decades and a special-value
-set; NaN-poisoned outputs; two runs equal); 8,000 rows 106.98 -> 62.88 us RoPE, 94.94 -> 59.65 us NoPE.
+The rows per program and warps of a launch come from ``PREP_VEC_BANDS`` by the call's row count (a selection only: rows are
+independent, so every band computes the same bits).
+
+Measured (VR200, 128 / 16 heads):
+* the context band (V/ctxkern/PREREG_s8ck2.md G0, out/s8ck2/g0pv_*): 448 of 448 cells bitwise the catalog op (rows 513 to
+  32,768, RoPE and NoPE, positions from 0 and 141,600, random heads over six decades and a special-value set; NaN-poisoned
+  outputs; two runs equal); 8,000 rows 106.98 -> 62.88 us RoPE, 94.94 -> 59.65 us NoPE at 32 rows x 4 warps;
+* the DFlash verify band (the gen analyst's G0, out/s8gw/g0pg_d8cab6568bdc.*.1000606): 2,112 of 2,112 records bitwise (rows
+  48 to 256 at switch 32 and 512, PDL on and off); a 62-layer verify step at 192 rows 0.275 -> 0.156 ms at 16 rows x 2 warps.
 """
 
 from __future__ import annotations
@@ -46,9 +52,21 @@ try:
 except ImportError:  # the pre-3.2 layout
     from triton.language.extra.cuda import libdevice
 
-#: Rows per program (G0: 32 rows and 4 warps were the fastest bitwise candidate; 16 rows ran 82-85 us at 8,000 rows).
-ROW_BLOCK = 32
-NUM_WARPS = 4
+#: ``(first row, rows per program, warps)``, ascending: a call above the kernel switch launches with the last band whose
+#: first row is at most its rows (the first band below that). 33: DFlash verify steps under the gen lever prep_rows (switch 32;
+#: gen G0: 16 x 2 the fastest bitwise shape at 48..256 rows); 513: context steps (ctx G0: 32 x 4 the fastest bitwise
+#: candidate at 8,000 rows, 16 x 4 ran 82-85 us).
+PREP_VEC_BANDS: Tuple[Tuple[int, int, int], ...] = ((33, 16, 2), (513, 32, 4))
+
+
+def band_for(rows: int, bands: Tuple[Tuple[int, int, int], ...] = PREP_VEC_BANDS) -> Tuple[int, int]:
+    """``(rows per program, warps)`` of a ``rows``-row launch."""
+    ordered = sorted(bands)
+    pick = ordered[0][1:]
+    for first, block, warps in ordered:
+        if rows >= first:
+            pick = (block, warps)
+    return pick
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -178,17 +196,19 @@ class PreattnPrepVec(OpWrapper):
         for base in (0, 141600)
     ) + tuple(
         Cell(
-            why=f"DEP8 128/16 heads, {'RoPE' if rope else 'NoPE'}, a 208-row DFlash verify step under the gen lever "
-            f"prep_rows (switch {VERIFY_ROW_KERNEL_MIN_ROWS})",
-            spec=dict(rope=rope, rows=208, base=141600, row_kernel_min_rows=VERIFY_ROW_KERNEL_MIN_ROWS),
+            why=f"DEP8 128/16 heads, {'RoPE' if rope else 'NoPE'}, a {rows}-row DFlash verify step under the gen lever "
+            f"prep_rows (switch {VERIFY_ROW_KERNEL_MIN_ROWS}; the verify band)",
+            spec=dict(rope=rope, rows=rows, base=141600, row_kernel_min_rows=VERIFY_ROW_KERNEL_MIN_ROWS),
         )
         for rope in (False, True)
+        for rows in (48, 128, 192, 208, 256)
     )
 
     note = """
     The catalog preattn_prep's contract (its note), with the rows above the kernel switch on
-    _preattn_prep_rows_vec_kernel: 32 rows of one head per program, four warps, every lane's eight elements one
-    16-byte load and one 16-byte store. Bitwise the catalog op (the reference is the catalog op itself).
+    _preattn_prep_rows_vec_kernel (every lane's eight elements one 16-byte load and one 16-byte store) at the rows per
+    program and warps PREP_VEC_BANDS names: 16 x 2 from 33 rows (DFlash verify steps under prep_rows), 32 x 4 from 513
+    (context steps). Bitwise the catalog op (the reference is the catalog op itself).
     """
 
     def __call__(
@@ -234,7 +254,8 @@ class PreattnPrepVec(OpWrapper):
             (rows, (num_q_heads + 2 * num_kv_heads) * HEAD_DIM), dtype=qkv.dtype, device=qkv.device
         )
         gate_out = torch.empty((rows, num_q_heads * HEAD_DIM), dtype=qkv.dtype, device=qkv.device)
-        _preattn_prep_rows_vec_kernel[(triton.cdiv(rows, ROW_BLOCK), num_q_heads + num_kv_heads)](
+        block, warps = band_for(rows)
+        _preattn_prep_rows_vec_kernel[(triton.cdiv(rows, block), num_q_heads + num_kv_heads)](
             qkv,
             qkv_out,
             gate_out,
@@ -250,8 +271,8 @@ class PreattnPrepVec(OpWrapper):
             NUM_KV_HEADS=num_kv_heads,
             APPLY_ROPE=cos_sin is not None,
             LAUNCH_WITH_PDL=enable_pdl,
-            BLOCK=ROW_BLOCK,
-            num_warps=NUM_WARPS,
+            BLOCK=block,
+            num_warps=warps,
             launch_pdl=enable_pdl,
             **({"TRIGGER_AT_ENTRY": True} if enable_pdl and trigger_at_entry else {}),
         )

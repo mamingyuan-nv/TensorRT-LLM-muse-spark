@@ -38,8 +38,9 @@ Every ctx lever is bitwise: it changes which kernel or kernel configuration comp
   ``Dep8Attention._d8_prep``) runs ``ops/attention/preattn_prep_vec`` instead: the same call, whose rows above the
   op's kernel switch (the context steps) run ``_preattn_prep_rows_vec_kernel`` (each lane's eight elements one 16-byte
   load and store instead of eight 2-byte ones; the same arithmetic in the same order), the catalog op itself at or
-  below it. Bitwise (V/ctxkern/PREREG_s8ck2.md G0: 448 / 448 cells); 8,000 rows 107.0 -> 62.9 us RoPE, 94.9 -> 59.7
-  us NoPE. Named without the ``preattn_prep`` fast path, it raises.
+  below it, with the rows per program its ``PREP_VEC_BANDS`` names (context steps 32 x 4; the gen lever prep_rows' 33..512-row
+  verify steps 16 x 2). Bitwise (V/ctxkern/PREREG_s8ck2.md G0: 448 / 448 cells; the gen band's G0: 2,112 / 2,112); 8,000
+  rows 107.0 -> 62.9 us RoPE, 94.9 -> 59.7 us NoPE. Named without the ``preattn_prep`` fast path, it raises.
 
 The image's fused Torch-order routing above 128 rows is the gen lever ``route_fused`` (``gen_levers``); a ctx
 deployment that wants it names it in ``MUSESPARK_OPEN_DEP8_GEN_LEVERS`` (it reads no role).

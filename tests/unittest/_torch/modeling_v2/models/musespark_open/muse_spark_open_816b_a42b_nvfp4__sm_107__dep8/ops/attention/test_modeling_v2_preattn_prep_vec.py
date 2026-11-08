@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the dep8 ctx lever prep_vec (``ops/attention/preattn_prep_vec``): bit for bit the catalog preattn_prep.
 
-Every cell of ``PreattnPrepVec.CELLS`` (128 / 16 heads, RoPE and NoPE, 513 to 8,192 rows from positions 0 and 141,600,
-and a 208-row step at the gen lever prep_rows' switch): both outputs equal the catalog op's bits, on a projection with
+Every cell of ``PreattnPrepVec.CELLS`` (128 / 16 heads, RoPE and NoPE, 513 to 8,192 rows from positions 0 and 141,600 on
+the context band, and 48 to 256-row verify steps at the gen lever prep_rows' switch on the verify band): both outputs equal the catalog op's bits, on a projection with
 random heads over six decades and on one with special-value heads (zeros, subnormal and smallest-normal heads, heads
 whose norm output is subnormal, +-inf, NaN, values near the BF16 maximum); the outputs are allocated where a NaN
 pattern was just freed (so a skipped store shows); repeated calls are equal; a CUDA-graph replay equals the eager call;
-the PDL launch changes no bit; at or below the switch the call is the catalog op and the vectorized kernel never runs.
+the PDL launch changes no bit; at or below the switch the call is the catalog op and the vectorized kernel never runs;
+every launch takes its rows per program and warps from ``PREP_VEC_BANDS``.
 """
 
 from __future__ import annotations
@@ -151,3 +152,26 @@ def test_the_catalog_preconditions_are_kept():
         op(qkv, None, pos, *rest)
     with pytest.raises(ValueError, match="projection with unit last stride"):
         op(qkv.float(), cos_sin, pos, *rest)
+
+
+class _Recorder:
+    """Records the grid and launch options of the vectorized kernel instead of launching it."""
+
+    def __init__(self):
+        self.launches = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kw):
+            self.launches.append((grid, kw["BLOCK"], kw["num_warps"]))
+        return launch
+
+
+def test_the_bands_name_each_launch(monkeypatch):
+    assert mod.band_for(33) == (16, 2) and mod.band_for(512) == (16, 2)
+    assert mod.band_for(513) == (32, 4) and mod.band_for(8000) == (32, 4) and mod.band_for(1) == (16, 2)
+    rec = _Recorder()
+    monkeypatch.setattr(mod, "_preattn_prep_rows_vec_kernel", rec)
+    for rows, switch in ((192, 32), (512, 32), (513, 32), (8000, None)):
+        spec = dict(rope=True, rows=rows, base=141600, **({} if switch is None else {"row_kernel_min_rows": switch}))
+        op(*args(spec), **kwargs(spec))
+    assert rec.launches == [((12, 144), 16, 2), ((32, 144), 16, 2), ((17, 144), 32, 4), ((250, 144), 32, 4)]
