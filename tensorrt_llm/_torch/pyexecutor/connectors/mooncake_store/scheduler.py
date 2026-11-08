@@ -788,10 +788,15 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._release_only.extend([request.request_id] * len(state.deferred))
 
     def requests_to_refresh(self) -> List[LlmRequest]:
-        """Requests whose current page indices the next metadata needs (refresh-at-emit): deferred saves still owed."""
+        """Finished requests whose current page indices the next metadata needs (refresh-at-emit): deferred saves owed.
+
+        Only `build_connector_meta`'s finishing loop reads the refreshed indices. A scheduled request's pages come with
+        its RequestData, and an unscheduled one's deferred saves wait until it is scheduled again or finishes, so a read
+        for either would be discarded -- and each read is a full page-index read of the request (s8host).
+        """
         if not self._refresh_at_emit:
             return []
-        return [state.request for state in (*self._requests.values(), *self._finishing.values()) if state.deferred]
+        return [state.request for state in self._finishing.values() if state.deferred]
 
     def _emit_deferred(self, state: _RequestState, metadata: MooncakeStoreMetadata) -> None:
         """The saves earlier passes deferred, addressed with the pages the request holds now; each ends one hold."""

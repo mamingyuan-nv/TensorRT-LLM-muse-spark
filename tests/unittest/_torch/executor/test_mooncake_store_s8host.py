@@ -241,7 +241,18 @@ def _current(rng, num_blocks, history, rebased, *, kind):
     return groups
 
 
-def _drive(monkeypatch, *, refresh, detect, reference, seed):
+def _refresh_reads(scheduler, prompts, rebased, rng, *, in_flight):
+    """The refreshed page indices the connector manager hands over: for what `requests_to_refresh` names, or (in_flight,
+    what it named before s8host) also for every in-flight request with deferred saves."""
+    names = {r.request_id for r in scheduler.requests_to_refresh()}
+    if in_flight:
+        names |= {rid for rid, state in scheduler._requests.items() if state.deferred}
+    return {
+        rid: _current(rng, PROMPT_BLOCKS, len(prompts[rid]), rebased[rid], kind="list") for rid in sorted(names)
+    }
+
+
+def _drive(monkeypatch, *, refresh, detect, reference, seed, in_flight=False):
     """Two chunked prompts over many passes, rebases between passes, then their finish; returns everything emitted."""
     monkeypatch.setenv(scheduler_module.SAVE_REFRESH_AT_EMIT_ENV, "1" if refresh else "0")
     monkeypatch.setenv(scheduler_module.REBASE_DETECT_ENV, "1" if detect else "0")
@@ -287,11 +298,7 @@ def _drive(monkeypatch, *, refresh, detect, reference, seed):
             request_data.current_block_ids_by_layer_group = current
             (new_requests if first else cached_requests).append(request_data)
             position[rid] = end
-        refreshed = {
-            r.request_id: _current(rng, PROMPT_BLOCKS, len(prompts[r.request_id]), rebased[r.request_id], kind="list")
-            for r in scheduler.requests_to_refresh()
-            if r.request_id in scheduler._finishing
-        }
+        refreshed = _refresh_reads(scheduler, prompts, rebased, rng, in_flight=in_flight)
         meta = scheduler.build_connector_meta(
             SchedulerOutput(
                 new_requests=new_requests,
@@ -309,11 +316,7 @@ def _drive(monkeypatch, *, refresh, detect, reference, seed):
                 trace.append(("finished", step, rid, scheduler.request_finished_by_layer_group(request, final)))
     # The finishing requests' deferred saves, from their pages after the last commit.
     for _ in range(2):
-        refreshed = {
-            r.request_id: _current(rng, PROMPT_BLOCKS, len(prompts[r.request_id]), rebased[r.request_id], kind="list")
-            for r in scheduler.requests_to_refresh()
-            if r.request_id in scheduler._finishing
-        }
+        refreshed = _refresh_reads(scheduler, prompts, rebased, rng, in_flight=in_flight)
         meta = scheduler.build_connector_meta(SchedulerOutput(refreshed_block_ids_by_layer_group=refreshed))
         trace.append(("drain", _typed(meta)))
     trace.append(("stats", dict(scheduler.rebase_stats)))
@@ -334,3 +337,31 @@ def test_scheduler_emits_the_same_with_the_replaced_code(store_config, monkeypat
         assert fast[-1][1]["observations"] > 0 and fast[-1][1]["changed_indices"] > 0, (
             "the scenario never exercised the detector's count"
         )
+
+
+@pytest.mark.parametrize("detect", [False, True])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_refresh_reads_for_in_flight_requests_change_nothing(store_config, monkeypatch, detect, seed):
+    """`requests_to_refresh` names only finished requests now; the reads it used to ask for in-flight ones as well
+    were never used, so handing them over anyway emits the same."""
+    with monkeypatch.context() as patch:
+        finished_only = _drive(patch, refresh=True, detect=detect, reference=False, seed=seed)
+    with monkeypatch.context() as patch:
+        with_in_flight = _drive(patch, refresh=True, detect=detect, reference=False, seed=seed, in_flight=True)
+    assert finished_only == with_in_flight
+
+
+def test_requests_to_refresh_names_finished_requests_only(store_config, monkeypatch):
+    monkeypatch.setenv(scheduler_module.SAVE_REFRESH_AT_EMIT_ENV, "1")
+    scheduler = MooncakeStoreConnectorScheduler(make_llm_args())
+    scheduler._worker = GcWindowWorker()
+    tokens = list(range(6 * TOKENS_PER_BLOCK))
+    request = make_request(1, tokens)
+    scheduler.get_num_new_matched_tokens(request, 0)
+    request_data = data(1, tokens, list(range(10, 16)), list(range(20, 26)))
+    request_data.current_block_ids_by_layer_group = [list(range(10, 16)), list(range(20, 26))]
+    meta = scheduler.build_connector_meta(SchedulerOutput(new_requests=[request_data]))
+    assert meta.save_holds == [1] and scheduler._requests[1].deferred
+    assert scheduler.requests_to_refresh() == []
+    assert scheduler.request_finished(request, []) is True
+    assert [r.request_id for r in scheduler.requests_to_refresh()] == [1]

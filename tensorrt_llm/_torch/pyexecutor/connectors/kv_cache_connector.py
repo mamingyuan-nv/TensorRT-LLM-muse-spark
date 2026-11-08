@@ -145,8 +145,8 @@ class SchedulerOutput:
     prefix_loads: List["PrefixLoad"] = field(default_factory=list)
 
     # Current page slot indices per layer group, by request ID, for the requests the connector scheduler names in
-    # `requests_to_refresh()` (requests it still owes saves for, scheduled or not). Read after the previous pass's
-    # commit, so a block rebased onto the radix tree's page reads back as that page.
+    # `requests_to_refresh()` (finished requests it still owes saves for). Read after the previous pass's commit, so a
+    # block rebased onto the radix tree's page reads back as that page.
     refreshed_block_ids_by_layer_group: Dict[int, List[List[int]]] = field(default_factory=dict)
 
 
