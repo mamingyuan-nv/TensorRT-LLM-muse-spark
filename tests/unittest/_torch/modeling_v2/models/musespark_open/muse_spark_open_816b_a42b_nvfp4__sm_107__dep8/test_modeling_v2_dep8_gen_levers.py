@@ -200,3 +200,125 @@ def test_drafter_topk_fused_installs_the_hook_on_dflash7_only(monkeypatch):
     assert calls == []
     assert gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env) == ("drafter_topk_fused",)
     assert len(calls) == 1 and "drafter_topk_fused" in calls[0][1]
+
+
+# --- softcap_fused (campaign C2b) --------------------------------------------------------------------------
+
+
+def _isolate_processor_class(monkeypatch):
+    """Snapshot what install_softcap_fused changes on the built-in processor class (restored after the test)."""
+    from tensorrt_llm._torch.models import modeling_musespark_open as _mso
+
+    cls = _mso.MuseSparkOpenLogitsProcessor
+    monkeypatch.setattr(cls, "forward", cls.forward)
+    monkeypatch.setattr(cls, "_d8_softcap_fused", False, raising=False)
+    return cls
+
+
+def test_softcap_fused_needs_dflash7(monkeypatch):
+    _isolate_processor_class(monkeypatch)
+    with pytest.raises(ValueError, match="softcap_fused needs DFlash"):
+        gen_levers.install_softcap_fused(SimpleNamespace(spec_config=None))
+    with pytest.raises(ValueError, match="softcap_fused needs DFlash"):
+        gen_levers.install_softcap_fused(_dflash_config(draft_len=5))
+
+
+def test_softcap_fused_patches_the_class_once_and_spares_reclassed_processors(monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.head import (  # noqa: E501
+        Dep8LogitsProcessor,
+    )
+
+    cls = _isolate_processor_class(monkeypatch)
+    builtin = cls.forward
+    gen_levers.install_softcap_fused(_dflash_config())
+    patched = cls.forward
+    assert patched is not builtin and patched._d8_original is builtin
+    gen_levers.install_softcap_fused(_dflash_config())
+    assert cls.forward is patched  # idempotent
+    import torch
+
+    # A re-classed processor (no op of its own) reaches this class's forward explicitly: the lever hands it the built-in.
+    proc = Dep8LogitsProcessor.__new__(Dep8LogitsProcessor)
+    proc.logit_multiplier, proc.soft_cap = 1.0, 30.0
+    out = Dep8LogitsProcessor.forward(proc, torch.ones(2, 4, dtype=torch.bfloat16), lambda h: h, None, True)
+    assert out.dtype == torch.float32
+
+
+def test_softcap_fused_calls_the_head_never_its_s8_logits_path(monkeypatch):
+    """With vocab_parallel_head_dflash's head (dep8_vocab_parallel, raw BF16 out) the patched forward calls the head
+    itself, as the built-in processor does, never the S8 head's ``logits`` path (certified at 8..32 rows only)."""
+    import torch
+
+    import tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.head.softcap as _sc  # noqa: E501
+    from tensorrt_llm._torch.models import modeling_musespark_open as _mso
+
+    _isolate_processor_class(monkeypatch)
+    calls, seen = [], []
+
+    class Head:
+        dep8_vocab_parallel = True
+
+        def __call__(self, h):
+            calls.append("call")
+            return h
+
+        def logits(self, *a, **k):
+            raise AssertionError("the S8 vocab-parallel logits path must not be taken")
+
+    monkeypatch.setattr(_sc, "softcap", lambda x, m, c: seen.append((tuple(x.shape), m, c)) or x.float())
+    gen_levers.install_softcap_fused(_dflash_config())
+    out = _mso.MuseSparkOpenLogitsProcessor(1.0, 30.0)(torch.ones(3, 5, dtype=torch.bfloat16), Head(), None, True)
+    assert calls == ["call"] and seen == [((3, 5), 1.0, 30.0)] and out.dtype == torch.float32
+
+
+def test_construct_installs_softcap_fused(monkeypatch):
+    seen = []
+    monkeypatch.setattr(gen_levers, "install_softcap_fused", lambda cfg: seen.append(cfg))
+    cfg = _dflash_config()
+    assert gen_levers.construct_gen_levers(object(), cfg, None, {ENV: "softcap_fused"}) == ("softcap_fused",)
+    assert seen == [cfg]
+
+
+#: Every DFlash (dflash7) verify step's logits rows: the target's 8 x B and the drafter's 7 x B, B = 2..32.
+SOFTCAP_VERIFY_ROWS = sorted({8 * b for b in range(2, 33)} | {7 * b for b in range(2, 33)})
+
+
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="the softcap op is a Triton kernel")
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("rows", SOFTCAP_VERIFY_ROWS)
+@pytest.mark.parametrize("multiplier,soft_cap", [(0.0625, 30.0), (1.0, 50.0), (0.17677669529663687, 20.0)])
+@pytest.mark.parametrize("context_logits", [True, False])
+def test_softcap_fused_is_bitwise_the_builtin_processor(monkeypatch, rows, multiplier, soft_cap, context_logits, graph):
+    """Bitwise the built-in processor at every verify row count, both constant sets and the checkpoint's, both row
+    selections (context logits: every row; else each sequence's last), eager and replayed from a CUDA graph."""
+    import torch
+
+    from tensorrt_llm._torch.models import modeling_musespark_open as _mso
+
+    cls = _isolate_processor_class(monkeypatch)
+    torch.manual_seed(rows)
+    vocab, hidden = 202048, 64
+    lm_head = torch.nn.Linear(hidden, vocab, bias=False, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        lm_head.weight.normal_(0, 1.0)  # logits spread over the soft cap's whole range
+    proc = _mso.MuseSparkOpenLogitsProcessor(multiplier, soft_cap)
+    hidden_states = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    md = None if context_logits else SimpleNamespace(seq_lens_cuda=torch.full((rows // 7 or 1,), 7 if rows >= 7 else rows, device="cuda", dtype=torch.int32))
+    with torch.no_grad():
+        ref = proc(hidden_states, lm_head, md, context_logits)
+        gen_levers.install_softcap_fused(_dflash_config())
+        if graph:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                proc(hidden_states, lm_head, md, context_logits)
+            torch.cuda.current_stream().wait_stream(side)
+            captured = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(captured):
+                out = proc(hidden_states, lm_head, md, context_logits)
+            captured.replay()
+            torch.cuda.synchronize()
+        else:
+            out = proc(hidden_states, lm_head, md, context_logits)
+    assert out.dtype == torch.float32 and out.shape == ref.shape
+    assert torch.equal(out.view(torch.int32), ref.view(torch.int32))
