@@ -1612,6 +1612,30 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             return 0
         return max(0, int(estimate(request, local_end)))
 
+    def pool_lookup_detail(self, request, local_end: int) -> Tuple[int, Tuple[int, ...]]:
+        """Attention DP, pool-aware routing (s8mcp P1): (stored prefix end in tokens, each window group's first
+        stored block in `pool_window_groups` order, -1 where the lookup reported none). (0, ()) when unsupported.
+        Side-effect free apart from the connector's lookup cache."""
+        detail = getattr(self.scheduler, "lookup_detail", None)
+        if not self.enable_attention_dp or self.capacity_only or detail is None or _is_dummy_request(request):
+            return 0, ()
+        end, present = detail(request, local_end)
+        return int(end), tuple(int(present.get(g, -1)) for g in self.pool_window_groups())
+
+    def pool_window_groups(self) -> Tuple[int, ...]:
+        groups = getattr(self.scheduler, "pool_window_groups", None)
+        return tuple(groups()) if groups is not None and self.enable_attention_dp else ()
+
+    def seed_pool_lookup(self, request, end_tokens: int, present_from: Tuple[int, ...]) -> None:
+        """Hand this rank's connector the lookup another rank made for `request` (attention DP only).
+
+        `request` carries the request id and what the connector's reuse scope reads; `present_from` is
+        `pool_lookup_detail`'s window tuple."""
+        seed = getattr(self.scheduler, "seed_lookup", None)
+        if seed is None or not self.enable_attention_dp or self.capacity_only:
+            return
+        seed(request, int(end_tokens), dict(zip(self.pool_window_groups(), present_from)))
+
     def apply_local_prefix_load_completions(self) -> int:
         """Attention DP: retire this rank's completed prefix loads, locally.
 

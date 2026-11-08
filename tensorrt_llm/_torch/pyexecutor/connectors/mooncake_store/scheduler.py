@@ -32,6 +32,7 @@ longest full-attention hit. Full-attention groups are saved block by block.
 """
 
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -60,6 +61,19 @@ from .worker import (
 )
 
 __all__ = ["MooncakeStoreConnectorScheduler"]
+
+#: Set to 1 for ONE store lookup per request (s8mcp P1; DEP_MOONCAKE_DESIGN 11.5): the first lookup of a request -- the
+#: pool-aware ADP router's, the admission estimate's or the reservation's -- is remembered with the block it started
+#: from, its absolute end and its windows' first stored blocks, and every later lookup of that request from the same
+#: block or a later one, within LOOKUP_CACHE_TTL_ENV seconds, is answered from it without asking the master. Sound
+#: because a lookup leases every key it found (Mooncake ExistKey grants default_kv_lease_ttl; the master refuses to
+#: evict or remove a leased object), so a remembered hit stays stored for the lease; the TTL here must stay below the
+#: master's lease (deployment: 60 s). A lookup from an earlier block (the local match shrank) asks the master again, and
+#: so does a request hashed in another scope. A remembered answer can only be smaller than a fresh one (a save that
+#: landed since), never larger. Default off.
+LOOKUP_CACHE_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE"
+LOOKUP_CACHE_TTL_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE_S"
+DEFAULT_LOOKUP_CACHE_TTL_S = 20.0
 
 #: Whether a prompt's window pages go to the save thread ahead of its full-attention blocks (on by default; 0 queues
 #: the full-attention blocks first). A lookup that lands between the two then finds the previous prompt end intact
@@ -118,6 +132,23 @@ def _reuse_scope(request: LlmRequest) -> Optional[ReuseScope]:
         )
         return None
     return ReuseScope(cache_salt=request.cache_salt, multimodal_digests=digests)
+
+
+@dataclass
+class _CachedLookup:
+    """A store lookup of one request, remembered for LOOKUP_CACHE_ENV."""
+
+    at: float
+    #: The request's reuse-scope seed: an entry answers only a request hashed the same way.
+    seed: bytes
+    #: Block ordinal the lookup started from; it verified nothing below it.
+    from_block: int
+    #: Absolute block ordinal the stored prefix ends at (exclusive).
+    end_block: int
+    #: Per sliding-window group, the first block of the stored run ending at `end_block`.
+    present_from: Dict[int, int]
+    #: The request's hash chain, when the lookup that filled the entry built one.
+    chain: Optional[BlockHashChain] = None
 
 
 @dataclass
@@ -223,6 +254,14 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._pending_removals: List[PageRemoval] = []
         self._requests: Dict[int, _RequestState] = {}
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
+        self._lookup_cache_on = os.environ.get(LOOKUP_CACHE_ENV, "0") == "1"
+        self._lookup_cache_ttl = float(
+            os.environ.get(LOOKUP_CACHE_TTL_ENV, DEFAULT_LOOKUP_CACHE_TTL_S)
+        )
+        self._lookup_cache: Dict[int, _CachedLookup] = {}
+        self._lookup_cache_purged = 0.0
+        #: Lookups answered from the cache / sent to the master (report and tests).
+        self.lookup_cache_stats = {"hit": 0, "probe": 0, "seeded": 0}
 
         logger.warning(
             f"mooncake-store leader ready (role={self._config.role.value}, "
@@ -300,6 +339,120 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         elif start <= reservation.start:
             reservation.start = max(reservation.start, end)
 
+    # ---- one lookup per request (LOOKUP_CACHE_ENV) ----
+
+    def _cached_hit(
+        self, request_id: int, seed: bytes, first_block: int
+    ) -> Optional[Tuple[int, Dict[int, int]]]:
+        """(blocks from `first_block`, windows' first stored blocks) from a remembered lookup, or None."""
+        if not self._lookup_cache_on:
+            return None
+        entry = self._lookup_cache.get(request_id)
+        if (
+            entry is None
+            or entry.seed != seed
+            or first_block < entry.from_block
+            or time.monotonic() - entry.at > self._lookup_cache_ttl
+        ):
+            return None
+        hit = max(0, entry.end_block - first_block)
+        present = {g: max(b, first_block) for g, b in entry.present_from.items()} if hit else {}
+        self.lookup_cache_stats["hit"] += 1
+        return hit, present
+
+    def _cached_chain(self, request_id: int, seed: bytes) -> Optional[BlockHashChain]:
+        entry = self._lookup_cache.get(request_id)
+        return entry.chain if entry is not None and entry.seed == seed else None
+
+    def _remember(
+        self,
+        request_id: int,
+        seed: bytes,
+        from_block: int,
+        end_block: int,
+        present_from: Dict[int, int],
+        chain: Optional[BlockHashChain] = None,
+        *,
+        seeded: bool = False,
+    ) -> None:
+        if not self._lookup_cache_on:
+            return
+        now = time.monotonic()
+        if chain is None:
+            chain = self._cached_chain(request_id, seed)
+        self._lookup_cache[request_id] = _CachedLookup(
+            now, seed, int(from_block), int(end_block), dict(present_from), chain
+        )
+        self.lookup_cache_stats["seeded" if seeded else "probe"] += 1
+        if now - self._lookup_cache_purged > self._lookup_cache_ttl:
+            self._lookup_cache_purged = now
+            for rid in [r for r, e in self._lookup_cache.items() if now - e.at > self._lookup_cache_ttl]:
+                del self._lookup_cache[rid]
+
+    def seed_lookup(self, request: LlmRequest, end_tokens: int, present_from: Dict[int, int]) -> None:
+        """Remember the pool-aware router's lookup of `request`, made from block 0 on whichever rank probed it.
+
+        `request` need only carry the request id and what the reuse scope reads (salt, LoRA, multimodal fields); a
+        negative window entry means the probing rank reported none, and such a hit is not remembered.
+        """
+        if not self._lookup_cache_on or self._config.capacity_only or not self._config.role.loads:
+            return
+        scope = _reuse_scope(request)
+        if scope is None:
+            return
+        end_block = int(end_tokens) // self._tokens_per_block
+        present = {int(g): int(b) for g, b in present_from.items() if int(b) >= 0}
+        if end_block and set(self._windowed_groups()) - set(present):
+            return
+        self._remember(request.request_id, scope.seed(), 0, end_block, present, seeded=True)
+
+    def lookup_detail(self, request: LlmRequest, num_computed_tokens: int) -> Tuple[int, Dict[int, int]]:
+        """(stored prefix end in tokens, windows' first stored blocks) for the router; (0, {}) when none."""
+        if self._config.capacity_only or not self._config.role.loads:
+            return 0, {}
+        scope = _reuse_scope(request)
+        if scope is None:
+            return 0, {}
+        first_block = int(num_computed_tokens) // self._tokens_per_block
+        hit, present = self._probe_from(request, scope, first_block)
+        return ((first_block + hit) * self._tokens_per_block, present) if hit else (0, {})
+
+    def _probe_from(
+        self, request: LlmRequest, scope: ReuseScope, first_block: int
+    ) -> Tuple[int, Dict[int, int]]:
+        """Side-effect-free lookup from `first_block`: (hit blocks, windows' first stored blocks), cache-aware.
+
+        Records lookup statistics only with the lookup cache on, when it is the request's one lookup.
+        """
+        tokens = request.get_tokens(0)
+        last_block = (len(tokens) - 1) // self._tokens_per_block
+        if last_block <= first_block:
+            return 0, {}
+        seed = scope.seed()
+        cached = self._cached_hit(request.request_id, seed, first_block)
+        if cached is not None:
+            hit = min(cached[0], last_block - first_block)
+            return hit, (cached[1] if hit else {})
+        state = self._requests.get(request.request_id)
+        chain = self._cached_chain(request.request_id, seed)
+        if state is not None and len(state.chain.hashes) >= last_block:
+            chain = state.chain
+        elif chain is None or len(chain.hashes) < last_block:
+            chain = BlockHashChain(self._tokens_per_block, scope=scope)
+            chain.extend(tokens)
+        candidates = chain.hashes[first_block:last_block]
+        worker = self._require_worker()
+        present: Dict[int, int] = {}
+        if self._windowed_groups():
+            found = worker.find_prefix_hit(
+                candidates, first_block, self._window_rewind_tokens, record_stats=self._lookup_cache_on
+            )
+            hit, present = found.blocks, dict(found.window_present_from)
+        else:
+            hit = worker.count_prefix_hit(candidates)
+        self._remember(request.request_id, seed, first_block, first_block + hit, present, chain)
+        return hit, present
+
     def _lookup(
         self, request: LlmRequest, num_computed_tokens: int
     ) -> Optional[Tuple[_RequestState, int, int, Dict[int, int]]]:
@@ -345,14 +498,23 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             return None
 
         window_present_from: Dict[int, int] = {}
-        if self._windowed_groups():
+        seed = scope.seed()
+        cached = self._cached_hit(request.request_id, seed, first_block)
+        if cached is not None:
+            hit_blocks = min(cached[0], len(candidates))
+            window_present_from = cached[1] if hit_blocks else {}
+        elif self._windowed_groups():
             hit = self._require_worker().find_prefix_hit(
                 candidates, first_block, self._window_rewind_tokens
             )
             hit_blocks = hit.blocks
             window_present_from = dict(hit.window_present_from)
+            self._remember(
+                request.request_id, seed, first_block, first_block + hit_blocks, window_present_from
+            )
         else:
             hit_blocks = self._require_worker().count_prefix_hit(candidates)
+            self._remember(request.request_id, seed, first_block, first_block + hit_blocks, {})
         if hit_blocks == 0:
             return None
 
@@ -369,7 +531,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         For admission heuristics only: no request state is created or changed
         (a temporary hash chain is built when the request has none yet), and the
         probe does not count in the lookup statistics. The answer can be stale
-        by the time the request is scheduled; the reservation re-checks.
+        by the time the request is scheduled; the reservation re-checks. With
+        LOOKUP_CACHE_ENV on, the probe is remembered (and counted) instead, and
+        the reservation reuses it.
         """
         if self._config.capacity_only or not self._config.role.loads:
             return 0
@@ -379,24 +543,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         tokens_per_block = self._tokens_per_block
         # Offers start at a whole block (see `_lookup`), so estimate from the block start.
         first_block = int(num_computed_tokens) // tokens_per_block
-        tokens = request.get_tokens(0)
-        last_block = (len(tokens) - 1) // tokens_per_block
-        if last_block <= first_block:
-            return 0
-        state = self._requests.get(request.request_id)
-        if state is not None and len(state.chain.hashes) >= last_block:
-            hashes = state.chain.hashes
-        else:
-            chain = BlockHashChain(tokens_per_block, scope=scope)
-            hashes = chain.extend(tokens)
-        candidates = hashes[first_block:last_block]
-        worker = self._require_worker()
-        if self._windowed_groups():
-            hit = worker.find_prefix_hit(
-                candidates, first_block, self._window_rewind_tokens, record_stats=False
-            ).blocks
-        else:
-            hit = worker.count_prefix_hit(candidates)
+        hit, _ = self._probe_from(request, scope, first_block)
         return first_block * tokens_per_block + hit * tokens_per_block - int(num_computed_tokens)
 
     def update_state_after_alloc(self, request: LlmRequest, block_ids: List[int]):
@@ -473,6 +620,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             overwrite bytes mid-transfer.
         """
         state = self._requests.pop(request.request_id, None)
+        self._lookup_cache.pop(request.request_id, None)
         return bool(state is not None and state.emitted_saves)
 
     def request_finished_by_layer_group(
@@ -491,6 +639,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         and the lookup preceding the next attempt rebuilds the rest.
         """
         self._requests.pop(request.request_id, None)
+        self._lookup_cache.pop(request.request_id, None)
+
+    def pool_window_groups(self) -> Tuple[int, ...]:
+        """Sliding-window layer groups, in the order lookup details carry them."""
+        return tuple(sorted(self._windowed_groups()))
 
     # ---- internals ----
 
@@ -552,8 +705,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state = self._requests.get(request.request_id)
         if state is None:
             # Looked up before the request is scheduled, so `tokens` is its prompt.
+            # The lookup cache may hold this request's chain already (LOOKUP_CACHE_ENV): hash the prompt once.
+            chain = self._cached_chain(request.request_id, scope.seed())
             state = _RequestState(
-                BlockHashChain(self._tokens_per_block, scope=scope),
+                chain if chain is not None else BlockHashChain(self._tokens_per_block, scope=scope),
                 request,
                 len(tokens) // self._tokens_per_block,
             )
