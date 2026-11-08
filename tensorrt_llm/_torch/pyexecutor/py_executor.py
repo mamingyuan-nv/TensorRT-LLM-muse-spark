@@ -1166,8 +1166,9 @@ class PyExecutor:
                     "list has no notion of beams, so non-leading beams would "
                     "save and restore the wrong KV state.")
 
-            if self.enable_attention_dp and not getattr(
-                    self.kv_connector_manager, "enable_attention_dp", False):
+            if self.enable_attention_dp and getattr(
+                    self.kv_connector_manager, "enable_attention_dp",
+                    False) is not True:
                 raise NotImplementedError(
                     "KV Cache Connector is not supported with attention data "
                     "parallelism (enable_attention_dp) unless the connector "
@@ -6124,7 +6125,7 @@ class PyExecutor:
         """Fetch requests from request_queue and enqueue to waiting_queue."""
         connector = self.kv_connector_manager
         connector_adp = connector is not None and getattr(
-            connector, "enable_attention_dp", False)
+            connector, "enable_attention_dp", False) is True
         if connector_adp:
             # Attention DP: each rank owns its reservations, so it retires its
             # own completed prefix loads here, before this iteration schedules;
@@ -6484,8 +6485,11 @@ class PyExecutor:
         take = getattr(connector, "take_failed_load_requests", None)
         if take is None:
             return
+        failed = take()
+        if not isinstance(failed, (list, tuple)) or not failed:
+            return
         from .llm_request import rewind_context_after_cache_drop
-        for request in take():
+        for request in failed:
             self.kv_cache_manager.free_resources(request)
             rewind_context_after_cache_drop(request,
                                             self.kv_cache_manager.tokens_per_block)

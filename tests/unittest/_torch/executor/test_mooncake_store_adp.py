@@ -853,7 +853,8 @@ def test_tp_instances_share_shard_keys_and_gc_removes_only_its_shard(
             # A block is whole only when all 4 shards hold it.
             for r in range(4):
                 for h in hashes[:2]:
-                    byte_store.data[a2._peer_namespaces[0][r].key(h)] = b"f" * 64
+                    for g in (0, 1):
+                        byte_store.data[a2._peer_namespaces[g][r].key(h)] = b"f" * 64
             byte_store.data.pop(a2._peer_namespaces[0][3].key(hashes[1]))
             assert b2.count_prefix_hit(hashes) == 1
             # Window removals name a block; each rank removes its own shard's key.
