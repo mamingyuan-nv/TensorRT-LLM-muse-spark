@@ -46,12 +46,15 @@ def _stub(previous_batch, vetoes, can_queue_this_rank=True):
         "_is_kv_manager_v2",
         "_mm_encoder_item_scheduling_enabled",
         "is_benchmark_disagg",
-        "_kv_connector_moves_kv",
         "_kv_defer_close_armed",
         "enable_early_first_token_response",
         "kv_cache_transceiver",
     ):
         setattr(executor, flag, False)
+    executor.kv_connector_manager = None  # `_kv_connector_moves_kv` reads it
+    executor._disagg_coordinator = MagicMock(name="disagg")  # what the `disagg` property returns
+    executor._veto_streak = 0  # as __init__ sets them
+    executor._veto_drain_iters = py_executor_module.veto_drain_iters_from_env()
     executor.drafter = None
     executor.speculation_gate = None
     executor.guided_decoder = None
@@ -149,6 +152,8 @@ def test_the_streak_follows_the_verdict(limit, monkeypatch):
     monkeypatch.setenv(py_executor_module.VETO_DRAIN_ITERS_ENV, str(limit))
     executor = object.__new__(_LoopStub)
     executor.previous_batch = None
+    executor._veto_streak = 0
+    executor._veto_drain_iters = py_executor_module.veto_drain_iters_from_env()
     due = [executor._veto_drain_due(False) for _ in range(limit + 2)]
     assert due == [False] * (limit - 1) + [True] * 3
     assert executor._veto_drain_due(True) is False and executor._veto_streak == 0
@@ -158,4 +163,6 @@ def test_the_streak_follows_the_verdict(limit, monkeypatch):
 def test_no_veto_is_unchanged():
     executor = object.__new__(_LoopStub)
     executor.previous_batch = None
+    executor._veto_streak = 0
+    executor._veto_drain_iters = py_executor_module.veto_drain_iters_from_env()
     assert not any(executor._veto_drain_due(True) for _ in range(100))

@@ -162,6 +162,10 @@ VETO_DRAIN_ITERS_ENV = "TLLM_VETO_DRAIN_ITERS"
 DEFAULT_VETO_DRAIN_ITERS = 4
 
 
+def veto_drain_iters_from_env() -> int:
+    return int(os.environ.get(VETO_DRAIN_ITERS_ENV, DEFAULT_VETO_DRAIN_ITERS))
+
+
 def _fill_stall_timeout_sec() -> float:
     """Resolve the fill-gate stall bound; malformed values fall back."""
     raw = os.environ.get(BENCHMARK_DISAGG_FILL_STALL_ENV_VAR_NAME)
@@ -794,6 +798,10 @@ class PyExecutor:
         )
 
         self.previous_batch: Optional[BatchState] = None
+        # F3: consecutive forward-vetoed iterations, and the streak after which
+        # the overlap loop drains its previous batch (see _veto_drain_due).
+        self._veto_streak = 0
+        self._veto_drain_iters = veto_drain_iters_from_env()
         self.has_previous_draft_tokens = False
         self.num_scheduled_requests: int = 0
         # Populated at schedule time (see _prepare_and_schedule_batch).
@@ -3832,10 +3840,8 @@ class PyExecutor:
         if can_queue:
             self._veto_streak = 0
             return False
-        self._veto_streak = getattr(self, "_veto_streak", 0) + 1
-        limit = getattr(self, "_veto_drain_iters", None)
-        if limit is None:
-            limit = self._veto_drain_iters = int(os.environ.get(VETO_DRAIN_ITERS_ENV, DEFAULT_VETO_DRAIN_ITERS))
+        self._veto_streak += 1
+        limit = self._veto_drain_iters
         due = limit > 0 and self._veto_streak >= limit
         if due and self.previous_batch is not None:
             logger.warning_once(
