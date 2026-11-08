@@ -359,6 +359,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self.kv_transfer_timeout_ms = cache_transceiver_config.kv_transfer_timeout_ms
         if self.kv_transfer_timeout_ms is None:
             raise ValueError("KvCacheTransceiverV2 requires a finite kv_transfer_timeout_ms")
+        # A DFlash drafter-state capture is not reclaimed by its unbound TTL while this request's send may still
+        # come (s8mcfix): the TTL becomes max(300 s, timeout + 60 s).
+        from ..speculative.dflash import set_disagg_state_transfer_timeout
+
+        set_disagg_state_transfer_timeout(self.kv_transfer_timeout_ms)
         self.kv_transfer_poll_interval_ms = cache_transceiver_config.kv_transfer_poll_interval_ms
         self._sender_future_timeout_ms = (
             cache_transceiver_config.kv_transfer_sender_future_timeout_ms
