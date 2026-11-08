@@ -7607,3 +7607,22 @@ their tests) are one patch applied once (LINEAGE section 3).
 Gate (pre-registered in `V/cap/PREREG.md` "s8main gate" and RUNS.tsv before it ran): tree_check; the fin A10 lab body;
 the served-path identity check (static code-object identity + GPU fixed-input bitwise under the fing70nl ctx and gen
 env). Tag `v2s8main-a` only on PASS. A disagg arm that first adopts s8main still passes its own SA smoke (KV digest).
+
+## s8glm: GLM-port levers R7 / R9a / R9b / G1 / H1 (2026-11-07; e2e_agentx/GLM_PORT_AUDIT.md)
+
+Branch `s8glm` (worktree `V/tree_s8glm`) off `v2s8fin-g` (6eee02d). Every lever is default-off; with all knobs unset the served
+code path is fin-g's (the new branches are behind the knobs; the image tests of the four new engine files run unchanged).
+
+| commit | what |
+|---|---|
+| a976ae4 | the image's request_utils.py, distributed/communicator.py, disaggregation/orchestration/coordinator.py, py_executor_creator.py (+ its test_request_utils.py, test_waiting_queue.py), byte-identical; INTENDED_ENGINE_PATHS +4 |
+| 6294247 | R7 `TLLM_ADP_LIGHT_BROADCAST=1` (GLM 6c08117f2d + 236d8e636e): rank 0 broadcasts a `LightExecutorRequest` view (priority, num_input_tokens, request_type, client_id, scheduling / conversation params, disagg schedule_style); after placement `RequestBroadcaster.deliver_placed_requests` sends each full request + its Python objects by `tp_scatter` (new `safe_scatter`: one length Bcast + one Scatterv, chunked above the int32 limit) only to its owner. Only DefaultADPRouter or ConversationAwareADPRouter without kv_prefix; otherwise a warning and the full broadcast. |
+| 757ee80 | R9a `TLLM_ADP_ERROR_VOTE_GATE=1` (GLM 62ed6c5faf): `DisaggTransferCoordinator.handle_errors_synced` all-gathers the local error count (int64) first and runs the pickled object vote only if some rank has one; same outcome. |
+| d2145aa | R9b `TLLM_COMPUTE_STREAM_PRIORITY=<p>` (GLM c0d9acac18): torch CUDA streams created after `create_py_executor` starts default to priority p (handles from `stream_ptr` / `stream_id`, explicit nonzero priorities and cudart streams keep theirs). |
+| 0c7cff5 | gen levers (`MUSESPARK_OPEN_DEP8_GEN_LEVERS`): `router_pool_overlap_512` (router_pool_overlap band 1..512 local rows; placement only, bitwise; xiaow's LARGE_PREPARE_OVERLAP analog) and `expert_tactic_rows` (row spans from `MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS` override their bucket's expert tactic; load check: pair listed by the runner at every multiple of 8 in the span and tile in the one-hop dispatch's TILES; lossless only for a pair the lab bench measured bitwise). |
+| 9814eee | tests: test_adp_light_broadcast.py, test_disagg_error_vote_gate.py, test_compute_stream_priority.py, test_modeling_v2_dep8_glm_gen_levers.py |
+
+Why the hump lever: the expert tactic is keyed by `last_pow2(dispatched rows / 8)`; DFlash verify steps of max 9..15 requests per
+rank (576..960 dispatched rows) fall in bucket 64, whose shipped pair (16, 136) the runner itself never lists at those rows, and
+the D2x gen ran those steps +2.7..3.8 ms above the step fit (GLM_PORT_AUDIT 4.3). Gate: cap/PREREG.md "GLM-port levers on s8glm".
+Not here: E4 (int32 LlmRequest build; branch s8glm4, its own gate); gen intake behind the forward launch (sized only).

@@ -119,7 +119,8 @@ from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
 from .scheduler import (RequestScheduler, ScheduledRequests,
                         SerializableSchedulerOutput, WaitingQueue,
                         create_waiting_queue)
-from .scheduler.adp_router import ADPRouter, count_retiring_requests
+from .scheduler.adp_router import (ADPRouter, ConversationAwareADPRouter,
+                                   DefaultADPRouter, count_retiring_requests)
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -966,8 +967,11 @@ class PyExecutor:
         self.request_accumulated: List[RequestQueueItem] = []
         self.new_active_requests_queue_latency_ms = 0.0
         self._disable_mpi = mpi_disabled()
-        self.request_broadcaster = RequestBroadcaster(self.dist,
-                                                      self.hang_detector)
+        self._adp_light_broadcast = self._adp_light_broadcast_enabled()
+        self.request_broadcaster = RequestBroadcaster(
+            self.dist,
+            self.hang_detector,
+            light_broadcast=self._adp_light_broadcast)
 
         # Waiting queue for requests that have been fetched but not yet scheduled
         self.waiting_queue: WaitingQueue = create_waiting_queue(
@@ -6120,6 +6124,43 @@ class PyExecutor:
             if validate_mm is not None:
                 validate_mm(mm_data)
 
+    def _adp_light_broadcast_enabled(self) -> bool:
+        """Whether the attention-DP request broadcast sends light requests (TLLM_ADP_LIGHT_BROADCAST=1).
+
+        Default off: unset, every rank receives and unpickles every full new request, as in the image. When on,
+        rank 0 broadcasts a light view of each new request (the fields that admission and placement read on
+        every rank) and, once the router has placed the admitted requests, sends each full request only to the
+        rank it is placed on (RequestBroadcaster). It applies to attention DP over MPI without PP or CP, with a
+        router that places by token counts (DefaultADPRouter, ConversationAwareADPRouter); the KV-cache-aware
+        router (and the kv_prefix placement, needs_prefix_matches) read the prompt tokens on every rank, so under
+        them the full broadcast stays. The decision depends
+        on configuration only, so every rank takes the same path; set the variable identically on every rank of
+        a server. (Port of GLM-5.3 6c08117f2d + 236d8e636e; the int32 LlmRequest build is not part of it.)
+        """
+        if os.environ.get("TLLM_ADP_LIGHT_BROADCAST", "0") != "1":
+            return False
+        enabled = (self.enable_attention_dp and self.dist.world_size > 1
+                   and not self.dist.has_pp and self.dist.cp_size == 1
+                   and not self._disable_mpi
+                   and type(self.adp_router) in (DefaultADPRouter,
+                                                 ConversationAwareADPRouter)
+                   and not self.adp_router.needs_prefix_matches)
+        if self.dist.rank == 0:
+            if enabled:
+                logger.info(
+                    "TLLM_ADP_LIGHT_BROADCAST: the attention-DP request "
+                    "broadcast sends light requests; each full request goes "
+                    f"to the rank it is placed on ({type(self.adp_router).__name__})")
+            else:
+                logger.warning(
+                    "TLLM_ADP_LIGHT_BROADCAST is set but the full attention-DP "
+                    "request broadcast is used: the light broadcast needs "
+                    "attention DP over MPI without PP or CP and a "
+                    "DefaultADPRouter or ConversationAwareADPRouter without "
+                    "kv_prefix placement "
+                    f"(router: {type(self.adp_router).__name__})")
+        return enabled
+
     def _fetch_and_enqueue_requests(self, waiting_queue: WaitingQueue,
                                     total_num_live_requests: int) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue."""
@@ -6411,6 +6452,10 @@ class PyExecutor:
                 self.adp_router.route_requests(
                     all_rank_states, new_requests,
                     self.max_num_active_requests)
+            if self._adp_light_broadcast:
+                # The full requests reach the ranks they are placed on.
+                self.request_broadcaster.deliver_placed_requests(
+                    all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
 
             all_new_flat = [

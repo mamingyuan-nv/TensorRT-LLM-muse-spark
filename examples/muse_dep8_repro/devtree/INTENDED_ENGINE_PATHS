@@ -43,3 +43,11 @@ tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/validation.py
 tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/worker.py
 tensorrt_llm/_torch/pyexecutor/py_executor_creator.py
 tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/config.py
+# From s8glm (GLM-port levers R7/R9, 2026-11-07): the image's request broadcaster (request_utils.py) and communicator
+# (distributed/communicator.py) for the default-off light attention-DP request broadcast (TLLM_ADP_LIGHT_BROADCAST), the
+# disagg orchestration coordinator (disaggregation/orchestration/coordinator.py) for the default-off int64 gate of the
+# ADP error vote (TLLM_ADP_ERROR_VOTE_GATE), and the executor creator (py_executor_creator.py, declared above by s8mc; same image copy) for the
+# default-off compute-stream priority (TLLM_COMPUTE_STREAM_PRIORITY); added byte-identical first, edited in the next commits.
+tensorrt_llm/_torch/pyexecutor/request_utils.py
+tensorrt_llm/_torch/distributed/communicator.py
+tensorrt_llm/_torch/disaggregation/orchestration/coordinator.py

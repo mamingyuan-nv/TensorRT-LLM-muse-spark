@@ -114,6 +114,12 @@ class DisaggTransferCoordinator:
         self._timed_out_ctx_cancelled_ids: Set[int] = set()
         self._timed_out_gen_cancelled_ids: Set[int] = set()
         self._inflight_cancel_unsupported_logged = False
+        # TLLM_ADP_ERROR_VOTE_GATE=1 (default off): under multi-rank ADP, decide with one int64 all-gather of
+        # the local error count whether any rank has a failed transfer before running the pickled object vote
+        # in handle_errors_synced. Same outcome in every case (a vote with no error ids fails nothing); it
+        # replaces two MPI calls plus pickling per iteration in the common no-error case. Read once; set it
+        # identically on every rank of a server. (Port of GLM-5.3 62ed6c5faf.)
+        self._error_vote_int64_gate = os.environ.get("TLLM_ADP_ERROR_VOTE_GATE", "0") == "1"
 
     # -- loop head -----------------------------------------------------------
 
@@ -159,6 +165,11 @@ class DisaggTransferCoordinator:
             for req in self._registry.active_requests()
             if req.state == LlmRequestState.DISAGG_TRANS_ERROR
         ]
+        if self._error_vote_int64_gate and not bool(
+            self._dist.tp_allgather_int64([len(local_error_requests)]).any()
+        ):
+            # No rank has a failed transfer: every rank's vote would be empty and nothing would fail.
+            return
         local_vote = {
             "error_ids": [self._vote_id(req) for req in local_error_requests],
             "blocked_ids": [

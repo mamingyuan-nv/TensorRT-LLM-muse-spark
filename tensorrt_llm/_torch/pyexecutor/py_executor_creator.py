@@ -468,6 +468,39 @@ def log_memory_usage(stage: str):
     )
 
 
+def _apply_compute_stream_priority() -> None:
+    """Default priority of the torch CUDA streams this process creates (TLLM_COMPUTE_STREAM_PRIORITY=<p>, e.g. -1).
+
+    Default off: unset or empty, nothing changes. When set, every ``torch.cuda.Stream()`` made afterwards at the
+    default priority 0 (passed or not) gets priority p: the execution, sample and model aux streams, and so the
+    CUDA graphs captured on them. Streams that wrap an existing handle (``stream_ptr`` / ``stream_id``: e.g.
+    ``torch.cuda.current_stream()``, ``ExternalStream``), streams created with an explicit nonzero priority and
+    streams created through cudart -- the disaggregation KV bounce gather/scatter streams -- keep theirs, so the
+    forward's thread blocks are dispatched ahead of a large KV copy grid instead of queueing behind it (GLM-5.3
+    e2e_1027 F68, F75). Numerics are unchanged: the same kernels run with the same arguments. Applied once per
+    process. (Port of GLM-5.3 c0d9acac18.)
+    """
+    raw = os.environ.get("TLLM_COMPUTE_STREAM_PRIORITY", "")
+    if not raw or getattr(torch.cuda.Stream, "_tllm_priority", None) is not None:
+        return
+    priority = int(raw)
+    stream_new = torch.cuda.Stream.__new__
+
+    def _new(cls, device=None, priority=0, **kwargs):
+        if (cls is torch.cuda.Stream and priority == 0
+                and "stream_ptr" not in kwargs and "stream_id" not in kwargs):
+            priority = torch.cuda.Stream._tllm_priority
+        return stream_new(cls, device=device, priority=priority, **kwargs)
+
+    torch.cuda.Stream._tllm_priority = priority
+    torch.cuda.Stream._tllm_original_new = stream_new
+    torch.cuda.Stream.__new__ = staticmethod(_new)
+    low, high = torch.cuda.Stream.priority_range()
+    logger.info(
+        f"TLLM_COMPUTE_STREAM_PRIORITY: new torch CUDA streams default to priority {priority} "
+        f"(device range {high} highest .. {low} lowest)")
+
+
 def _move_model_engine_metrics(
         py_executor: PyExecutor,
         model_engine: PyTorchModelEngine,
@@ -1354,6 +1387,7 @@ def create_py_executor(
     resource_governor_queue=None,
 ) -> PyExecutor:
     """Create a PyExecutor and roll back a partially initialized DWDP runtime."""
+    _apply_compute_stream_priority()
     previous_dwdp_manager = get_global_dwdp_manager()
     try:
         with monitor_executor_initialization(), _StartupTimer(
