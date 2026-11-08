@@ -2038,6 +2038,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         written = present_count = written_bytes = 0
         if not keys:
             return written, present_count, written_bytes
+        if self._copy_on_save:
+            # No staging pools under copy-on-save: copy into the ring here and put that (a direct call; the save
+            # thread only reaches `_put` with pages already copied).
+            return self._put_through_ring(transfers, keys, addresses, sizes)
         if self._digest_file is not None:
             # The producing pass has retired (the caller waited on its event).
             self._write_digests("S", keys, addresses, sizes)
@@ -2146,6 +2150,28 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{len(pending)} pages"
                 )
         return written, present_count, written_bytes
+
+    def _put_through_ring(self, transfers, keys, addresses, sizes) -> Tuple[int, int, int]:
+        """`_put` under copy-on-save: copy the pages into the ring now, wait for the copy, and put those bytes."""
+        totals = [sum(page_sizes) for page_sizes in sizes]
+        offset = self._snapshot_ring.take(sum(totals))
+        if offset is None:
+            raise RuntimeError(f"copy-on-save ring has no {sum(totals)} B free for a direct put")
+        try:
+            base = self._snapshot_ring.address(offset)
+            stream = torch.cuda.Stream()
+            handle = _stream_handle(stream)
+            slot_addresses, position = [], 0
+            for page_addresses, page_sizes in zip(addresses, sizes):
+                slot_addresses.append(base + position)
+                for address, size in zip(page_addresses, page_sizes):
+                    _memcpy_async(base + position, int(address), int(size), _DEVICE_TO_HOST, handle)
+                    position += int(size)
+            stream.synchronize()
+            meta = self._dg2_meta(transfers) if self._dg2 is not None else None
+            return self._put_snapshot(_Snapshot(offset, keys, slot_addresses, totals, meta))
+        finally:
+            self._snapshot_ring.give_back(offset)
 
     def _put_snapshot(self, snapshot: _Snapshot) -> Tuple[int, int, int]:
         """`_put` for copy-on-save: write the pass's host copies the pool does not hold yet.

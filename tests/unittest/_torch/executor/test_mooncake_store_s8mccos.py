@@ -413,7 +413,6 @@ def _scenario(path):
     """(manager, saving request, the step that gives up its pages, a request factory)."""
     from test_kv_connector_v2_prefix_real_manager import (
         VSWA_MAX_SEQ_LEN,
-        VSWA_PROMPT_LEN,
         VSWA_WINDOW,
         FakeConnectorManager,
         make_manager,
@@ -425,16 +424,18 @@ def _scenario(path):
     connector = FakeConnectorManager(num_matched=0)
     tpb = 32
     if path == "swa":
-        # A small pool, so the window's released pages are handed out rather than the never-used ones.
+        # One sliding group and a small pool: the saver's first chunk is saved, its second chunk's commit moves the
+        # window past it, and the released pages are handed out once the never-used ones are gone.
         mgr = make_manager(
             connector,
             max_batch_size=64,
             max_seq_len=VSWA_MAX_SEQ_LEN,
             kv_cache_config=KvCacheConfig(
-                max_tokens=12 * tpb, enable_block_reuse=True, max_attention_window=[VSWA_WINDOW, VSWA_MAX_SEQ_LEN]
+                max_tokens=8 * tpb, enable_block_reuse=True, max_attention_window=[VSWA_WINDOW]
             ),
         )
-        saver = _request(1, prompt_len=VSWA_PROMPT_LEN)
+        saver = _request(1, prompt_len=4 * tpb)
+        saver.context_chunk_size = 2 * tpb
     elif path in ("preempt", "suspend"):
         mgr = make_manager(
             connector, max_batch_size=64, kv_cache_config=KvCacheConfig(max_tokens=8 * tpb, enable_block_reuse=True)
@@ -448,7 +449,7 @@ def _scenario(path):
         # Same tokens, scheduled first: its commit puts the blocks in the tree; the saver's commit rebases onto them.
         twin, saver = saver, _request(2, prompt_len=PROMPT_LEN)
         assert schedule(mgr, twin)
-    assert schedule(mgr, saver)
+    assert schedule(mgr, saver, num_tokens=2 * tpb if path == "swa" else None)
     batch = run(mgr, *([twin] if twin is not None else []), saver)
 
     def give_up():
@@ -456,6 +457,13 @@ def _scenario(path):
             for request in batch.context_requests:
                 request.move_to_next_context_chunk()
             mgr.update_context_resources(batch)
+        if path == "swa":
+            # The next chunk; its commit moves the window past the saved blocks.
+            assert mgr.prepare_context(saver) and mgr.resize_context(saver, 2 * tpb)
+            saver.context_chunk_size = 2 * tpb
+            following = run(mgr, saver)
+            saver.move_to_next_context_chunk()
+            mgr.update_context_resources(following)
         if path == "preempt":
             # scheduler_v2 `_try_preempt_for_pages`; the fake connector has no saves to wait for.
             connector.request_finished = lambda *_args, **_kwargs: False
