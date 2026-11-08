@@ -455,22 +455,26 @@ class _GenInitHeadroom:
     stalls and ``_detect_deadlock`` fails the server (hex full2 DIAG 997387, 11-08 08:52: rank 2 went
     from 0.925 to 0.992 utilization on one admission, then 21 -> 0 scheduled requests).
 
-    This gate admits a generation-init request only if, in every window's GPU pool groups, its
-    prompt pages fit with a growth reserve left for every request holding KV on the rank:
-    ``min(remaining max_new_tokens, cap) + draft`` tokens each in the full-attention window, two
-    pages each in a sliding window. A held request stays in DISAGG_GENERATION_INIT and is retried
-    the next pass (its context worker keeps the KV). With no other request holding KV there is
-    nothing to starve and the gate admits. Whenever the pool has that room, every decision is the
-    one the scheduler makes without the gate.
+    This gate admits a generation-init request only if, in every GPU pool group, its prompt pages fit
+    with a growth reserve left for every request holding KV on the rank. Pages are counted per pool
+    group over every attention life cycle that shares it (a sliding and a full-attention layer group
+    can share one group): a full-attention life cycle needs ``ceil(tokens / tokens_per_block) + 1``
+    pages, a sliding one at most its window's, and the growth reserve is
+    ``min(remaining max_new_tokens, cap) + draft`` tokens per request in each full-attention life cycle
+    and two pages per request in each sliding one. Free pages are the pool group's ``available``
+    storage slots (free plus evictable), the quantity allocation draws from. A held request stays in
+    DISAGG_GENERATION_INIT and is retried the next pass (its context worker keeps the KV). With no
+    other request holding KV there is nothing to starve and the gate admits. Whenever the pool has
+    that room, every decision is the one the scheduler makes without the gate.
     """
 
-    def __init__(self, free_by_window, groups_by_window, tokens_per_block: int, cap_tokens: int):
-        self.free = {int(w): int(n) for w, n in free_by_window.items()}
-        self.groups = {w: max(1, int(groups_by_window.get(w, 1))) for w in self.free}
+    def __init__(self, groups, tokens_per_block: int, cap_tokens: int):
+        # groups: {pool group: (free pages, [window or None (full attention) per life cycle in the group])}
+        self.free = {int(pg): int(free) for pg, (free, _) in groups.items()}
+        self.windows = {int(pg): list(windows) for pg, (_, windows) in groups.items()}
         self.tpb = max(1, int(tokens_per_block))
         self.cap = int(cap_tokens)
-        self.full = max(self.free) if self.free else None
-        self.reserve = {w: 0 for w in self.free}
+        self.reserve = {pg: 0 for pg in self.free}
         self.holders = 0
 
     def growth_tokens(self, req: LlmRequest, draft: int) -> int:
@@ -486,20 +490,24 @@ class _GenInitHeadroom:
         grow = self.cap if remaining is None else min(remaining, self.cap)
         return grow + max(0, int(draft))
 
-    def _growth_pages(self, window: int, tokens: int) -> int:
-        if window == self.full:
-            return (-(-tokens // self.tpb) + 1) * self.groups[window]
-        return 2 * self.groups[window]
+    def growth_pages(self, pool_group: int, tokens: int) -> int:
+        pages = 0
+        for window in self.windows[pool_group]:
+            pages += (-(-tokens // self.tpb) + 1) if window is None else 2
+        return pages
 
-    def _prompt_pages(self, window: int, tokens: int) -> int:
-        span = tokens if window == self.full else min(tokens, window + self.tpb)
-        return (-(-span // self.tpb) + 1) * self.groups[window]
+    def prompt_pages(self, pool_group: int, tokens: int) -> int:
+        pages = 0
+        for window in self.windows[pool_group]:
+            span = tokens if window is None else min(tokens, window + self.tpb)
+            pages += -(-span // self.tpb) + 1
+        return pages
 
     def hold(self, req: LlmRequest, draft: int) -> None:
         """Reserve growth for a request that already holds KV on this rank."""
         tokens = self.growth_tokens(req, draft)
-        for w in self.free:
-            self.reserve[w] += self._growth_pages(w, tokens)
+        for pg in self.free:
+            self.reserve[pg] += self.growth_pages(pg, tokens)
         self.holders += 1
 
     def refusal(self, req: LlmRequest, prompt_tokens: int, draft: int) -> Optional[str]:
@@ -507,21 +515,21 @@ class _GenInitHeadroom:
         if self.holders == 0:
             return None
         growth = self.growth_tokens(req, draft)
-        for w in self.free:
-            need = self._prompt_pages(w, prompt_tokens) + self._growth_pages(w, growth)
-            if self.free[w] < need + self.reserve[w]:
+        for pg in self.free:
+            need = self.prompt_pages(pg, prompt_tokens) + self.growth_pages(pg, growth)
+            if self.free[pg] < need + self.reserve[pg]:
                 return (
-                    f"window {w}: {self.free[w]} free pages < {need} for the request "
-                    f"+ {self.reserve[w]} reserved for {self.holders} request(s)"
+                    f"pool group {pg}: {self.free[pg]} free pages < {need} for the request "
+                    f"+ {self.reserve[pg]} reserved for {self.holders} request(s)"
                 )
         return None
 
     def commit(self, req: LlmRequest, prompt_tokens: int, draft: int) -> None:
         """Account an admitted request: its prompt pages leave the free count, its growth joins the reserve."""
         growth = self.growth_tokens(req, draft)
-        for w in self.free:
-            self.free[w] -= self._prompt_pages(w, prompt_tokens)
-            self.reserve[w] += self._growth_pages(w, growth)
+        for pg in self.free:
+            self.free[pg] -= self.prompt_pages(pg, prompt_tokens)
+            self.reserve[pg] += self.growth_pages(pg, growth)
         self.holders += 1
 
 
@@ -2292,22 +2300,30 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     def _gen_init_headroom(self, requests_list: RequestList) -> Optional[_GenInitHeadroom]:
         """This pass's generation-init headroom gate, or None when it does not apply: reserve 0, a cache
-        tier below GPU (suspension can free pages there), helix, or a KV manager that does not report
-        free pages per window."""
+        tier below GPU (suspension can free pages there), helix, a non-attention life cycle, or a KV
+        manager that does not report its GPU pool groups (logged once)."""
         mgr = self.kv_cache_manager
         if self._gen_growth_reserve_tokens <= 0 or mgr.has_cache_tier_below_gpu or self.has_cp_helix:
             return None
         try:
-            free = dict(mgr.get_kv_cache_stats().num_free_blocks_per_window_size)
-            groups = {int(w): len(g) for w, g in mgr._storage_pool_groups_by_window().items()}
+            groups = self._gen_headroom_layout(mgr)
         except Exception as err:  # the gate is a guard, never a new failure mode
             if not getattr(self, "_gen_headroom_unavailable_logged", False):
                 self._gen_headroom_unavailable_logged = True
                 logger.warning(f"[V2Scheduler] gen-init headroom gate unavailable ({err!r}); admitting as before")
             return None
-        if not free:
-            return None
-        gate = _GenInitHeadroom(free, groups, mgr.tokens_per_block, self._gen_growth_reserve_tokens)
+        gate = _GenInitHeadroom(groups, mgr.tokens_per_block, self._gen_growth_reserve_tokens)
+        if not getattr(self, "_gen_headroom_first_logged", False):
+            self._gen_headroom_first_logged = True
+            logger.info(
+                "[V2Scheduler] gen-init headroom gate active: free pages per GPU pool group "
+                + ", ".join(
+                    f"{pg}: {free}/{total} (life cycles {['full' if w is None else w for w in windows]})"
+                    for pg, (free, windows, total) in sorted(self._gen_headroom_totals.items())
+                )
+                + f"; tokens_per_block {mgr.tokens_per_block}; growth reserve min(remaining, "
+                f"{self._gen_growth_reserve_tokens}) + draft tokens per request"
+            )
         kv_map = mgr.kv_cache_map
         for r in requests_list:
             if r.state_value == self._disagg_gen_init_state_value or r.is_generation_to_complete_state:
@@ -2315,6 +2331,25 @@ class KVCacheV2Scheduler(RequestScheduler):
             if r.py_request_id in kv_map:
                 gate.hold(r, get_draft_token_length(r))
         return gate
+
+    def _gen_headroom_layout(self, mgr) -> dict:
+        """``{GPU pool group: (free pages, [window, or None for full attention, per life cycle])}``."""
+        from ..kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+
+        stats = mgr._get_storage_statistics(GPU_LEVEL)
+        max_seq_len = int(mgr.max_seq_len)
+        windows_by_group: dict = {}
+        for life_cycle, (pool_group, window, kind) in mgr._stats_life_cycle_metadata().items():
+            if kind != "attention":
+                raise ValueError(f"life cycle {life_cycle} is {kind}")
+            full = window is None or int(window) >= max_seq_len
+            windows_by_group.setdefault(int(pool_group), []).append(None if full else int(window))
+        if not windows_by_group:
+            raise ValueError("no attention life cycle")
+        self._gen_headroom_totals = {
+            pg: (int(stats[pg].available), windows, int(stats[pg].total)) for pg, windows in windows_by_group.items()
+        }
+        return {pg: (int(stats[pg].available), windows) for pg, windows in windows_by_group.items()}
 
     def _note_gen_init_hold(self, req: LlmRequest, why: str) -> None:
         self._gen_init_holds += 1
