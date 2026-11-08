@@ -82,6 +82,27 @@ Headline arms from 2026-11-07 17:10 on run every lossy feature OFF (`MUSESPARK_O
 roles, no NVFP4 cold-page codec), with the same gen levers as above. The lossy levers stay in the code, default off,
 for diagnostics.
 
+## The v2s8main-full2 append (2026-11-08, fast-forward)
+
+Dev-tree `s8main` tag `v2s8main-full2` (`f6bea04`) is replayed by the same rule as the earlier appends; 23 new replayed commits. The replayed commit carries the tag `v2tree-v2s8main-full2`.
+
+What `v2s8main-full2` adds to `v2s8main-full`:
+- the ctx kernel bundle (`MUSESPARK_OPEN_DEP8_CTX_LEVERS`: `bf16_expert_tactics`, `finalize_c14`, `fuse_regbal`);
+- the gen levers `kv_balanced_adp` and `vocab_parallel_embed`, the latter with fixed BF16 MNNVL typing;
+- aged-first context admission (`TRTLLM_SCHED_CTX_AGED_FIRST`);
+- for the Mooncake store save path:
+  - pages refreshed at emit (`TRTLLM_MOONCAKE_STORE_SAVE_REFRESH_AT_EMIT`), which fixes stale page indices after a commit-time rebase;
+  - a rebase detector;
+  - test-only byte-path digests;
+  - N save threads, lease-aware endpoint GC and a numpy region layout;
+- the DFlash drafter-state unbound TTL, max(300 s, transfer timeout + 60 s).
+
+Every lever is default off. The TTL fix is the exception: it is default on and identical in normal operation. The served candidate's knobs live in an env profile outside this repository. The engine libraries are unchanged from `v2s8main-full`.
+
+Its gate, one combined lab gate on the tip, covered the same items as the previous append, plus one 4-rank MPI lane for the vocab-parallel embedding. The gate was pre-registered.
+
+Verification: all 788 dev-tree files of `v2s8main-full2` are blob- and mode-identical in `v2tree-v2s8main-full2`.
+
 ## The v2s8main-full append (2026-11-08, fast-forward)
 
 Dev-tree `s8main` tag `v2s8main-full` (`0f62b29`) is replayed by the same rule. The replayed commit carries the tag
