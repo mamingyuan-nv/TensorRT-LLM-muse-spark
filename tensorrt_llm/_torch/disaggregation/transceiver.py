@@ -120,7 +120,14 @@ class _KvDigest:
         x = view.to(torch.int64)
         return (x * self._w(x.shape[1], x.device)).sum(dim=1)
 
-    def blocks(self, page_table, block_ids_per_groups) -> list:
+    def blocks(self, page_table, block_ids_per_groups, tp: int = 1, tp_rank: int = 0) -> list:
+        """Per-block digests per (layer group, pool view). ``d`` as before (entry-order weights, this
+        rank's own byte positions). ``dl`` (TEP-ctx campaign, v2s8tep): a second digest that is
+        additive over a tensor-parallel head split, so a generation rank holding all heads can be
+        checked against the SUM over the ``tp`` context ranks: every buffer entry is weighted by
+        its (local_layer_id, buffer index within the layer) key, and every word by its position in
+        the full-head buffer (rank ``tp_rank``'s heads start at ``tp_rank * entry size``; HND,
+        head-major buffers). With tp == 1 ``dl`` is the rank's own full-head digest."""
         from tensorrt_llm._torch.disaggregation.resource.utils import get_physical_pool
         from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 
@@ -152,15 +159,23 @@ class _KvDigest:
                 )
                 slots = torch.as_tensor(ids[ords], dtype=torch.int64, device=raw.device)
                 acc = torch.zeros(ords.size, dtype=torch.int64, device=raw.device)
+                accl = torch.zeros(ords.size, dtype=torch.int64, device=raw.device)
+                seen = {}
                 for k, e in enumerate(entries):
+                    lid = int(e["local_layer_id"]); bi = seen.get(lid, 0); seen[lid] = bi + 1
+                    keyw = lid * 8 + bi + 1
                     off, size = int(e["offset"]), int(e["size"])
                     v = raw.as_strided((int(pool.num_slots), size // g), (stride // g, 1), off // g)
                     rows_per_chunk = max(1, (256 << 20) // (v.shape[1] * 8))
                     for c in range(0, slots.numel(), rows_per_chunk):
                         sel = slots[c : c + rows_per_chunk]
                         acc[c : c + sel.numel()] += self._digest_rows(v[sel]) * (k + 1)
+                        n = v.shape[1]
+                        wl = (torch.arange(1, n + 1, dtype=torch.int64, device=raw.device) + tp_rank * n) * self._MUL + 1
+                        accl[c : c + sel.numel()] += (v[sel].to(torch.int64) * wl).sum(dim=1) * keyw
                 out.append(
-                    {"lg": lg_idx, "pool": int(pv.pool_idx), "ords": ords.tolist(), "d": acc.tolist()}
+                    {"lg": lg_idx, "pool": int(pv.pool_idx), "ords": ords.tolist(), "d": acc.tolist(),
+                     "dl": accl.tolist(), "tp": int(tp), "tp_rank": int(tp_rank)}
                 )
         return out
 
@@ -169,11 +184,11 @@ class _KvDigest:
             return None
         return int(self._digest_rows(tensor.reshape(1, -1)).item())
 
-    def write(self, side: str, sid: int, groups: list, dflash: Optional[int]) -> None:
+    def write(self, side: str, sid: int, groups: list, dflash: Optional[int], rank: int = -1) -> None:
         import json
 
         with open(self._path, "a") as f:
-            f.write(json.dumps({"side": side, "sid": int(sid), "groups": groups, "dflash": dflash}) + "\n")
+            f.write(json.dumps({"side": side, "sid": int(sid), "rank": int(rank), "groups": groups, "dflash": dflash}) + "\n")
 
 
 def _log_unproven_kv_transfer(event: QuiescenceFatalEvent) -> None:
@@ -1046,11 +1061,16 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     os.environ[_KV_DIGEST_DIR_ENV], str(self._instance_name), int(self._dist.rank)
                 )
                 self._kv_digest = digest
-            page_table = self._transfer_worker._rank_info.page_table
-            groups = digest.blocks(page_table, self._describe_local(req).block_ids_per_layer_groups)
+            ri = self._transfer_worker._rank_info
+            page_table = ri.page_table
+            tp = int(ri.tp_size_per_dp_group)
+            groups = digest.blocks(
+                page_table, self._describe_local(req).block_ids_per_layer_groups, tp=tp,
+                tp_rank=int(ri.tp_rank) % max(1, tp),
+            )
             st = _dflash_state()
             staged = st.staged_view(session_id, side) if st is not None else None
-            digest.write(side, session_id, groups, digest.slot(staged))
+            digest.write(side, session_id, groups, digest.slot(staged), rank=int(self._dist.rank))
         except Exception as e:  # debug only
             logger.warning(f"KV digest hook failed for session {session_id} ({side}): {e}")
 
