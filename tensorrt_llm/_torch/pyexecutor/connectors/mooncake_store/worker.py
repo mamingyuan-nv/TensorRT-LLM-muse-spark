@@ -45,7 +45,7 @@ import os
 import threading
 import time
 import traceback
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from queue import Queue
@@ -285,6 +285,13 @@ def layout_digest(layout: KvCacheLayout) -> str:
     return hashlib.blake2b("|".join(parts).encode(), digest_size=6).hexdigest()
 
 
+class _Retired:
+    """An event that has already happened (a save queue item with nothing to wait for)."""
+
+    def synchronize(self) -> None:
+        pass
+
+
 def _batched(items: Sequence, size: int):
     for start in range(0, len(items), size):
         yield items[start : start + size]
@@ -522,6 +529,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._batch_size = self._config.transfer_batch_size
         # Save submissions still in flight, per request.
         self._outstanding_saves: Dict[int, int] = defaultdict(int)
+        # Refresh-at-emit (scheduler SAVE_REFRESH_AT_EMIT_ENV): per request, the event of each pass whose saves were
+        # deferred to the next metadata, oldest first, and deferred saves bound before their pass's event existed.
+        self._hold_events: Dict[int, "deque[torch.cuda.Event]"] = defaultdict(deque)
+        self._unevented: List[RequestTransfers] = []
         # Requests the runtime has told us are done producing KV. Their pages
         # stay pinned until we report them back through `get_finished`.
         self._closed_requests: Set[int] = set()
@@ -1367,6 +1378,40 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     # ---- save path ----
 
+    def bind_connector_meta(self, metadata: object):
+        """Bind this iteration's metadata; refresh-at-emit holds and deferred saves take effect here.
+
+        A hold is taken at bind, not in `wait_for_save`, because the runtime asks `get_finished` for a request whose
+        last chunk just ran before any later `wait_for_save` (and a rank whose next batch is empty runs none): its
+        deferred saves must already count as in flight. Deferred saves are queued here too, gated on the event of the
+        pass that computed them, so they do not wait for a pass that may not come.
+        """
+        super().bind_connector_meta(metadata)
+        if metadata is None or not self._config.role.saves:
+            return
+        holds = getattr(metadata, "save_holds", None) or []
+        deferred = [t for t in getattr(metadata, "saves", ()) if getattr(t, "release_hold", False)]
+        if not holds and not deferred:
+            return
+        with self._save_lock:
+            for request_id in holds:
+                self._outstanding_saves[request_id] += 1
+            for transfers in deferred:
+                self._outstanding_saves[transfers.request_id] += 1
+        for transfers in deferred:
+            events = self._hold_events.get(transfers.request_id)
+            event = events.popleft() if events else None
+            if events is not None and not events:
+                del self._hold_events[transfers.request_id]
+            if not transfers.pages:
+                # Only ends a hold (the request was reset): nothing to wait for.
+                self._save_queue.put((_Retired(), [transfers], time.monotonic()))
+            elif event is None:
+                # Its pass has not recorded an event here; the next one is later on the same stream.
+                self._unevented.append(transfers)
+            else:
+                self._save_queue.put((event, [transfers], time.monotonic()))
+
     def wait_for_save(self, stream: torch.cuda.Stream):
         """Hand this pass's saves to the background thread, gated on an event."""
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
@@ -1374,7 +1419,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             removals = getattr(metadata, "window_removals", None)
             if removals:
                 self._queue_window_removals(removals)
-        if metadata is None or not self._config.role.saves or not metadata.saves:
+        if metadata is None or not self._config.role.saves:
+            return
+        holds = getattr(metadata, "save_holds", None) or []
+        # Deferred saves (release_hold) were queued when the metadata was bound.
+        saves = [t for t in metadata.saves if not getattr(t, "release_hold", False)]
+        if not saves and not holds and not self._unevented:
             return
 
         # The pages are written by kernels still queued on this stream, so the
@@ -1383,10 +1433,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         event = torch.cuda.Event()
         event.record(stream)
 
+        for request_id in holds:
+            self._hold_events[request_id].append(event)
+        if self._unevented:
+            late, self._unevented = self._unevented, []
+            self._save_queue.put((event, late, time.monotonic()))
+        if not saves:
+            return
         with self._save_lock:
-            for transfers in metadata.saves:
+            for transfers in saves:
                 self._outstanding_saves[transfers.request_id] += 1
-        self._save_queue.put((event, list(metadata.saves), time.monotonic()))
+        self._save_queue.put((event, saves, time.monotonic()))
 
     def get_finished(
         self, finished_gen_req_ids: List[int], started_loading_req_ids: List[int]
@@ -1465,7 +1522,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             finally:
                 with self._save_lock:
                     for entry in transfers:
-                        remaining = self._outstanding_saves.get(entry.request_id, 0) - 1
+                        # A deferred save also ends the hold its pass took.
+                        done = 2 if getattr(entry, "release_hold", False) else 1
+                        remaining = self._outstanding_saves.get(entry.request_id, 0) - done
                         if remaining <= 0:
                             self._outstanding_saves.pop(entry.request_id, None)
                         else:

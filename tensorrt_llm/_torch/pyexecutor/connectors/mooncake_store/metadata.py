@@ -66,6 +66,8 @@ class RequestTransfers:
 
     request_id: int
     pages: List[PageTransfer] = field(default_factory=list)
+    #: Also ends one hold `MooncakeStoreMetadata.save_holds` took for this request (refresh-at-emit).
+    release_hold: bool = False
 
 
 @dataclass
@@ -91,7 +93,12 @@ class MooncakeStoreMetadata:
     prefix_loads: List[PrefixLoadTransfers] = field(default_factory=list)
     #: Superseded window pages for the endpoint GC (empty unless it is on).
     window_removals: List[PageRemoval] = field(default_factory=list)
+    #: Requests whose saves of this pass's blocks were deferred to the next pass (refresh-at-emit): each counts as a
+    #: save in flight from this pass on, until a `RequestTransfers` with `release_hold` lands.
+    save_holds: List[int] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         """Whether there is any work at all this iteration."""
-        return bool(self.loads or self.saves or self.prefix_loads or self.window_removals)
+        return bool(
+            self.loads or self.saves or self.prefix_loads or self.window_removals or self.save_holds
+        )

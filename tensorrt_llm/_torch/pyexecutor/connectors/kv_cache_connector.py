@@ -123,6 +123,11 @@ class RequestData:
     # BAD_PAGE_INDEX in place, keeping ordinals aligned to token ranges. Empty
     # when block IDs are a single flat space, which `new_block_ids` describes.
     new_block_ids_by_layer_group: List[List[int]] = field(default_factory=list)
+    # Every page slot index the request holds now, per layer group (KVCacheManagerV2 only; empty otherwise). The
+    # deltas above never revise an ordinal they already reported, but a commit can move a block to another page
+    # (`KvCache::_commitBlock` rebases a full block onto the radix tree's copy and releases the request's own page), so a
+    # connector that addresses a block after its commit reads it from here.
+    current_block_ids_by_layer_group: List[List[int]] = field(default_factory=list)
 
 
 # A class to store some basic data regarding all inflight requests.
@@ -138,6 +143,11 @@ class SchedulerOutput:
     # Confirmed transfers, including loads whose requests are parked outside
     # the compute batch. A reservation ID identifies one destination allocation.
     prefix_loads: List["PrefixLoad"] = field(default_factory=list)
+
+    # Current page slot indices per layer group, by request ID, for the requests the connector scheduler names in
+    # `requests_to_refresh()` (requests it still owes saves for, scheduled or not). Read after the previous pass's
+    # commit, so a block rebased onto the radix tree's page reads back as that page.
+    refreshed_block_ids_by_layer_group: Dict[int, List[List[int]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -614,11 +624,13 @@ class KvCacheConnectorSchedulerOutputRequest:
         tokens = req.get_tokens(0)
 
         new_block_ids_by_layer_group: List[List[int]] = []
+        current_block_ids_by_layer_group: List[List[int]] = []
         if is_v2:
             # Block hashes and retention priorities have no V2 accessor yet, so
             # they are reported empty rather than guessed at.
             block_hashes = []
             indices_by_group = kv_cache_manager.get_page_indices_by_layer_group(req)
+            current_block_ids_by_layer_group = indices_by_group
             while len(self.block_ids_by_layer_group) < len(indices_by_group):
                 self.block_ids_by_layer_group.append([])
             for layer_group_id, indices in enumerate(indices_by_group):
@@ -693,6 +705,7 @@ class KvCacheConnectorSchedulerOutputRequest:
             priorities=priorities,
             cache_salt=req.cache_salt,
             new_block_ids_by_layer_group=new_block_ids_by_layer_group,
+            current_block_ids_by_layer_group=current_block_ids_by_layer_group,
         )
 
 
@@ -1359,6 +1372,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = self.scheduler_output_manager.build_scheduler_output(
             scheduled_batch, async_requests, kv_cache_manager
         )
+        refresh = getattr(self.scheduler, "requests_to_refresh", None) if self.scheduler is not None else None
+        read = getattr(kv_cache_manager, "get_page_indices_by_layer_group", None)
+        if refresh is not None and read is not None:
+            for req in refresh():
+                self._scheduler_output.refreshed_block_ids_by_layer_group[req.request_id] = read(req)
         self._scheduler_output.prefix_loads = [
             load
             for reservation_id, load in self._prefix_loads.items()

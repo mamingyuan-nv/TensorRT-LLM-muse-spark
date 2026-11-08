@@ -62,6 +62,15 @@ from .worker import (
 
 __all__ = ["MooncakeStoreConnectorScheduler"]
 
+#: Set to 1 to address saved pages after their pass's commit (s8mcfix; T1 smoke1 996879). A commit can rebase a full
+#: block onto the radix tree's copy and release the request's own page (`KvCache::_commitBlock`; `allowSeqRebasing()` is
+#: always true), but page indices here come from the allocation deltas, which never revise an ordinal, and a pass's saves
+#: are queued before that pass commits -- so a save could stage a released page another request already owns, and store
+#: its bytes under this block's key. With this on, the blocks a pass completes are saved from the next metadata, with
+#: page indices read from the cache manager after the commit, and the worker holds the request (counts a save in
+#: flight, from the pass that deferred them) until those saves land. Default off.
+SAVE_REFRESH_AT_EMIT_ENV = "TRTLLM_MOONCAKE_STORE_SAVE_REFRESH_AT_EMIT"
+
 #: Set to 1 for ONE store lookup per request (s8mcp P1; DEP_MOONCAKE_DESIGN 11.5): the first lookup of a request -- the
 #: pool-aware ADP router's, the admission estimate's or the reservation's -- is remembered with the block it started
 #: from, its absolute end and its windows' first stored blocks, and every later lookup of that request from the same
@@ -180,6 +189,7 @@ class _RequestState:
         "reservations",
         "resume_block",
         "resaved",
+        "deferred",
     )
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
@@ -212,6 +222,9 @@ class _RequestState:
         self.resume_block: Optional[int] = None
         #: Whether its whole prompt was listed again at the last chunk (long prefills only).
         self.resaved = False
+        #: Saves deferred to the next metadata (SAVE_REFRESH_AT_EMIT_ENV): one list per pass that deferred, of
+        #: (block ordinal, layer group, block hash); each holds the request on the worker until it is emitted and lands.
+        self.deferred: List[List[Tuple[int, int, bytes]]] = []
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
@@ -250,6 +263,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._window_first = os.environ.get(WINDOW_FIRST_ENV, "1") != "0"
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
         self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
+        self._refresh_at_emit = os.environ.get(SAVE_REFRESH_AT_EMIT_ENV, "0") == "1"
+        #: Finished requests whose deferred saves are still to be emitted (refresh-at-emit).
+        self._finishing: Dict[int, _RequestState] = {}
+        #: Holds to end without a save: requests reset while they had deferred saves (refresh-at-emit).
+        self._release_only: List[int] = []
         #: Pages for the worker's endpoint GC, collected while building metadata.
         self._pending_removals: List[PageRemoval] = []
         self._requests: Dict[int, _RequestState] = {}
@@ -577,7 +595,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
             state.tokens.extend(request_data.new_tokens)
             state.chain.extend(state.tokens)
-            self._record_pages(state, request_data)
+            current = getattr(request_data, "current_block_ids_by_layer_group", None)
+            if self._refresh_at_emit and current:
+                # After the previous pass's commit: a rebased block reads back as the radix tree's page.
+                state.pages = {group: [int(i) for i in indices] for group, indices in enumerate(current)}
+                self._emit_deferred(state, metadata)
+            else:
+                self._record_pages(state, request_data)
             if state.resume_block is None:
                 # The first chunk starts where the local cache and the store left off. Unlike
                 # `computed_position`, this counts the store's tokens too.
@@ -597,10 +621,37 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state.load_blocks = 0
 
             if self._config.role.saves:
-                saves = self._saves_for(state, request_data)
-                if saves.pages:
-                    state.emitted_saves = True
-                    metadata.saves.append(saves)
+                if self._refresh_at_emit:
+                    ordinals: List[int] = []
+                    saves = self._saves_for(state, request_data, ordinals)
+                    if saves.pages:
+                        # Addressed after this pass commits: from the next metadata, held until then.
+                        state.deferred.append(
+                            [
+                                (block, page.layer_group_id, page.block_hash)
+                                for page, block in zip(saves.pages, ordinals)
+                            ]
+                        )
+                        state.emitted_saves = True
+                        metadata.save_holds.append(request_data.request_id)
+                else:
+                    saves = self._saves_for(state, request_data)
+                    if saves.pages:
+                        state.emitted_saves = True
+                        metadata.saves.append(saves)
+        if self._refresh_at_emit:
+            refreshed = getattr(scheduler_output, "refreshed_block_ids_by_layer_group", {}) or {}
+            for request_id, state in list(self._finishing.items()):
+                current = refreshed.get(request_id)
+                if current is None:
+                    continue
+                state.pages = {group: [int(i) for i in indices] for group, indices in enumerate(current)}
+                self._emit_deferred(state, metadata)
+                if not state.deferred:
+                    del self._finishing[request_id]
+            for request_id in self._release_only:
+                metadata.saves.append(RequestTransfers(request_id, [], release_hold=True))
+            self._release_only = []
         if self._pending_removals:
             metadata.window_removals, self._pending_removals = self._pending_removals, []
         return metadata
@@ -621,6 +672,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """
         state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
+        if state is not None and state.deferred:
+            # Its last saves are addressed after the commit, from the next metadata; the worker already holds it.
+            self._finishing[request.request_id] = state
+            return True
         return bool(state is not None and state.emitted_saves)
 
     def request_finished_by_layer_group(
@@ -638,8 +693,29 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         `pages` and `saved_upto` describe the allocation that was just freed,
         and the lookup preceding the next attempt rebuilds the rest.
         """
-        self._requests.pop(request.request_id, None)
+        state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
+        if state is not None and state.deferred:
+            # Its pages are gone, and with them the deferred saves; only the holds are left to end.
+            self._release_only.extend([request.request_id] * len(state.deferred))
+
+    def requests_to_refresh(self) -> List[LlmRequest]:
+        """Requests whose current page indices the next metadata needs (refresh-at-emit): deferred saves still owed."""
+        if not self._refresh_at_emit:
+            return []
+        return [state.request for state in (*self._requests.values(), *self._finishing.values()) if state.deferred]
+
+    def _emit_deferred(self, state: _RequestState, metadata: MooncakeStoreMetadata) -> None:
+        """The saves earlier passes deferred, addressed with the pages the request holds now; each ends one hold."""
+        for entries in state.deferred:
+            transfers = RequestTransfers(state.request.request_id, [], release_hold=True)
+            for block, group, block_hash in entries:
+                indices = state.pages.get(group, [])
+                page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
+                if page_index != BAD_PAGE_INDEX:
+                    transfers.pages.append(PageTransfer(block_hash, group, page_index))
+            metadata.saves.append(transfers)
+        state.deferred = []
 
     def pool_window_groups(self) -> Tuple[int, ...]:
         """Sliding-window layer groups, in the order lookup details carry them."""
@@ -752,7 +828,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._append_pages(state, transfers, block)
         return transfers
 
-    def _saves_for(self, state: _RequestState, request_data: RequestData) -> RequestTransfers:
+    def _saves_for(
+        self, state: _RequestState, request_data: RequestData, ordinals: Optional[List[int]] = None
+    ) -> RequestTransfers:
+        """This pass's saves; `ordinals`, when given, receives each page's block ordinal (refresh-at-emit)."""
         transfers = RequestTransfers(request_data.request_id)
         windowed = self._windowed_groups()
         limit = self._addressable_blocks(state)
@@ -767,7 +846,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             limit = min(limit, completed // self._tokens_per_block)
         save_window = bool(windowed) and not state.saved_window and self._finishes_prompt(state)
         if save_window and self._window_first:
-            self._append_window_pages(state, transfers, windowed)
+            self._append_window_pages(state, transfers, windowed, ordinals)
         first = state.saved_upto
         if self._resave_min_tokens and not state.resaved and self._finishes_prompt(state):
             computed = len(state.tokens) - (state.resume_block or 0) * self._tokens_per_block
@@ -779,11 +858,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 first = 0
                 state.resaved = True
         for block in range(first, limit):
-            self._append_pages(state, transfers, block, skip=windowed)
+            self._append_pages(state, transfers, block, skip=windowed, ordinals=ordinals)
         state.saved_upto = max(state.saved_upto, limit)
         if save_window:
             if not self._window_first:
-                self._append_window_pages(state, transfers, windowed)
+                self._append_window_pages(state, transfers, windowed, ordinals)
             state.saved_window = True
             if self._endpoint_gc:
                 self._pending_removals.extend(self._superseded_window(state, windowed))
@@ -826,6 +905,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         transfers: RequestTransfers,
         block: int,
         skip: Tuple[int, ...] = (),
+        ordinals: Optional[List[int]] = None,
     ) -> None:
         """Add one block's page from every layer group but `skip`, or none of them."""
         block_hash = state.chain.hashes[block]
@@ -840,6 +920,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 return
             pages.append(PageTransfer(block_hash, layer_group_id, page_index))
         transfers.pages.extend(pages)
+        if ordinals is not None:
+            ordinals.extend([block] * len(pages))
 
     @staticmethod
     def _finishes_prompt(state: _RequestState) -> bool:
@@ -848,7 +930,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         return bool(request.is_context_init_state and request.is_last_context_chunk)
 
     def _append_window_pages(
-        self, state: _RequestState, transfers: RequestTransfers, windowed: Tuple[int, ...]
+        self,
+        state: _RequestState,
+        transfers: RequestTransfers,
+        windowed: Tuple[int, ...],
+        ordinals: Optional[List[int]] = None,
     ) -> None:
         """Add the window pages a later turn resumes from: the ones this prompt ends with.
 
@@ -877,6 +963,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 transfers.pages.append(
                     PageTransfer(state.chain.hashes[block], layer_group_id, page_index)
                 )
+                if ordinals is not None:
+                    ordinals.append(block)
 
     def _append_window_loads(
         self, state: _RequestState, transfers: RequestTransfers, windowed: Tuple[int, ...]
