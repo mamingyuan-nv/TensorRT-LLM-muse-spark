@@ -864,3 +864,97 @@ def test_real_kv_pressure_rejects_reserved_prefix_without_transmission() -> None
         if blocker is not None:
             blocker.close()
         manager.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# s8host: `get_page_indices_by_layer_group` masks the stale ordinals with one
+# slice assignment (`_mask_stale_ordinals`). On real pages, its output must be
+# the per-ordinal loop's, entry for entry and type for type, for the ranges the
+# window names and for any other range a life cycle could return.
+# ---------------------------------------------------------------------------
+
+
+def _page_indices_by_layer_group_loop(manager, request):
+    """The image's `get_page_indices_by_layer_group` (fc6d7acc84), verbatim: the reference."""
+    kv_cache = manager.kv_cache_map.get(request.py_request_id)
+    if kv_cache is None:
+        return [[] for _ in range(len(manager.impl.layer_grouping))]
+    history_length = kv_cache.history_length
+    by_group = []
+    for layer_group_id in range(len(manager.impl.layer_grouping)):
+        indices = list(kv_cache.get_aggregated_page_indices(layer_group_id, valid_only=False))
+        stale_start, stale_end = manager._stale_block_range(layer_group_id, history_length)
+        for ordinal in range(stale_start, min(stale_end, len(indices))):
+            indices[ordinal] = BAD_PAGE_INDEX
+        by_group.append(indices)
+    return by_group
+
+
+def _page_indices_outcome(read, manager, request):
+    try:
+        by_group = read(manager, request)
+    except Exception as error:  # noqa: BLE001 - the exception type is part of what must match
+        return ("raised", type(error))
+    return ("returned", by_group, [[type(i) for i in g] for g in by_group])
+
+
+def _assert_same_page_indices(manager, request):
+    want = _page_indices_outcome(_page_indices_by_layer_group_loop, manager, request)
+    got = _page_indices_outcome(type(manager).get_page_indices_by_layer_group, manager, request)
+    assert got == want
+    return got
+
+
+@pytest.mark.parametrize("num_matched", [0, 32, 64, 96, 128])
+def test_stale_mask_matches_the_per_ordinal_loop_on_real_pages(num_matched):
+    torch.cuda.init()
+    gc.collect()
+    mgr = make_vswa_manager(FakeConnectorManager(num_matched=num_matched))
+    try:
+        sliding, _full = _sliding_and_full(mgr)
+        request = make_request(prompt_len=VSWA_PROMPT_LEN)
+        assert schedule(mgr, request)
+        batch = run(mgr, request)
+        _assert_same_page_indices(mgr, request)
+
+        # The pass commits: history reaches the prompt end, and more ordinals fall out of the window.
+        request.move_to_next_context_chunk()
+        mgr.update_context_resources(batch)
+        history_length = mgr.kv_cache_map[request.py_request_id].history_length
+        _, by_group, types = _assert_same_page_indices(mgr, request)
+        stale_end = max(0, (history_length + 1 - VSWA_WINDOW) // mgr.tokens_per_block)
+        assert 0 < stale_end < len(by_group[sliding]), "the sizes no longer straddle the window edge"
+        assert all(i == BAD_PAGE_INDEX for i in by_group[sliding][:stale_end])
+        # Exact ints throughout: what lets the connector scheduler copy these lists instead of converting them.
+        assert all(t is int for g in types for t in g)
+
+        # Any range a life cycle could name (attention sinks start it above 0), on the same real pages.
+        num_blocks = len(by_group[sliding])
+        for start in range(-num_blocks - 1, num_blocks + 2):
+            for end in range(-2, num_blocks + 3):
+                mgr._stale_block_range = lambda _group, _history, s=start, e=end: (s, e)
+                _assert_same_page_indices(mgr, request)
+        del mgr._stale_block_range
+    finally:
+        mgr.shutdown()
+        del mgr
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_stale_mask_matches_the_per_ordinal_loop_with_sinks(vswa_manager):
+    """The sink-carrying life cycle of `test_attention_sinks_are_never_masked`, through both paths."""
+    sliding, _full = _sliding_and_full(vswa_manager)
+    life_cycles = list(vswa_manager._life_cycle_by_layer_group())
+    life_cycles[sliding] = AttnLifeCycle.make(
+        VSWA_WINDOW, vswa_manager.tokens_per_block, vswa_manager.tokens_per_block
+    )
+    vswa_manager._connector_life_cycle_by_group = life_cycles
+    request = make_request(prompt_len=VSWA_PROMPT_LEN)
+    assert schedule(vswa_manager, request)
+    batch = run(vswa_manager, request)
+    _, by_group, _ = _assert_same_page_indices(vswa_manager, request)
+    assert by_group[sliding][0] != BAD_PAGE_INDEX and BAD_PAGE_INDEX in by_group[sliding]
+    request.move_to_next_context_chunk()
+    vswa_manager.update_context_resources(batch)
+    _assert_same_page_indices(vswa_manager, request)

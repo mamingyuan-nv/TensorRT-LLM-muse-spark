@@ -247,6 +247,23 @@ def _fill_kv_pages(buffer: torch.Tensor, pages: Sequence[int], value: float) -> 
     return True
 
 
+def _mask_stale_ordinals(indices: List[int], stale_start: int, stale_end: int) -> None:
+    """Mask ``range(stale_start, min(stale_end, len(indices)))`` to ``BAD_PAGE_INDEX`` in place.
+
+    One slice assignment instead of one store per ordinal: a long sliding-window
+    request has thousands of stale ordinals, and this runs for every scheduled
+    request on every pass a KV connector is attached. The result is the loop's,
+    element for element. A negative ``stale_start`` (which the loop would read as
+    counting from the end) keeps the loop, so even that edge is unchanged.
+    """
+    stop = min(stale_end, len(indices))
+    if 0 <= stale_start < stop:
+        indices[stale_start:stop] = [BAD_PAGE_INDEX] * (stop - stale_start)
+    elif stale_start < 0:
+        for ordinal in range(stale_start, stop):
+            indices[ordinal] = BAD_PAGE_INDEX
+
+
 class Role:
     KEY = DataRole("key")
     VALUE = DataRole("value")
@@ -4239,8 +4256,7 @@ class KVCacheManagerV2(BaseResourceManager):
         for layer_group_id in range(len(self.impl.layer_grouping)):
             indices = list(kv_cache.get_aggregated_page_indices(layer_group_id, valid_only=False))
             stale_start, stale_end = self._stale_block_range(layer_group_id, history_length)
-            for ordinal in range(stale_start, min(stale_end, len(indices))):
-                indices[ordinal] = BAD_PAGE_INDEX
+            _mask_stale_ordinals(indices, stale_start, stale_end)
             by_group.append(indices)
         return by_group
 

@@ -83,9 +83,11 @@ def test_on_saves_the_pages_held_after_the_commit(store_config, monkeypatch):
     )
     # Nothing addressed yet: one hold for the pass.
     assert meta.saves == [] and meta.save_holds == [1]
-    assert [r.request_id for r in scheduler.requests_to_refresh()] == [1]
+    # Still in flight: its pages come with its next RequestData, so no refresh read is asked for (s8host).
+    assert scheduler.requests_to_refresh() == []
     # The prompt is done; the request finishes while its saves are deferred, and stays pinned.
     assert scheduler.request_finished(request, []) is True
+    assert [r.request_id for r in scheduler.requests_to_refresh()] == [1]
     meta = scheduler.build_connector_meta(
         SchedulerOutput(refreshed_block_ids_by_layer_group={1: [FULL_AFTER, WINDOW_AFTER]})
     )

@@ -56,3 +56,6 @@ tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/staging.py
 # From s8glm4 (engine edit E4, the int32 LlmRequest build; its C++ half is the rebuilt bindings module of rebuild_fc6d_e4, outside
 # this list): the image's llm_request.py, added byte-identical first, edited in the next commit.
 tensorrt_llm/_torch/pyexecutor/llm_request.py
+# From s8host (connector host path, 2026-11-08): the image's KV-cache-manager-V2 (kv_cache/kv_cache_manager_v2.py), for the
+# stale sliding-window ordinal mask of get_page_indices_by_layer_group as one slice assignment; added byte-identical first.
+tensorrt_llm/_torch/pyexecutor/kv_cache/kv_cache_manager_v2.py
