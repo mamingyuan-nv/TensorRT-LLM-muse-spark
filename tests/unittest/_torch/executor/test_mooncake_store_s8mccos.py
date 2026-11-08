@@ -580,3 +580,31 @@ def test_under_copy_on_save_no_page_waits_for_a_put(store_config, monkeypatch):
         assert meta.saves, "the pass handed saves over"
         # Off: pinned until the puts land (get_finished); on: released at once.
         assert scheduler.request_finished(request, []) is (not on)
+
+
+@needs_cuda
+def test_a_stuck_put_holds_only_its_ring_range_and_never_the_pass(store_config, byte_store, monkeypatch):
+    """A put that does not return (a stuck master or lease) holds its ring range and nothing else: every later
+    wait_for_save returns at once, saving what still fits and dropping the rest; once the put returns, all lands."""
+    torch.cuda.set_device(0)
+    _cos(monkeypatch, True, ring_pages=3)
+    pools = _pools(6)
+    layout = device_layout(pools, page_bytes=PAGE, num_slots=SLOTS, window=WINDOW)
+    hashes = list(BlockHashChain(ADP_TPB).extend(list(range(12 * ADP_TPB))))
+    with make_worker(byte_store, monkeypatch, rank=0, world=1, layout=layout) as worker:
+        gate = _hold(worker, "_put_snapshot")
+        stream = torch.cuda.current_stream()
+        for p in range(5):
+            began = time.monotonic()
+            _save_pass(
+                worker, [RequestTransfers(p + 1, [PageTransfer(hashes[2 * p + g], g, p) for g in (0, 1)])], stream
+            )
+            assert time.monotonic() - began < 5.0, "wait_for_save waited on the stuck put"
+        # Pass 1 took two of the three ring pages (its put is stuck), pass 2 got the last one, passes 3-5 got none.
+        assert worker._snapshot_stats.pages == 3 and worker._snapshot_stats.dropped_pages == 7
+        assert worker._snapshot_ring.largest() == 0
+        gate.set()
+        _landed(worker)
+        assert worker._snapshot_ring.largest() == worker._snapshot_ring.capacity
+        assert sorted(worker.get_finished([1, 2, 3, 4, 5], [])[0]) == [1, 2, 3, 4, 5]
+    assert len(byte_store.data) == 3
