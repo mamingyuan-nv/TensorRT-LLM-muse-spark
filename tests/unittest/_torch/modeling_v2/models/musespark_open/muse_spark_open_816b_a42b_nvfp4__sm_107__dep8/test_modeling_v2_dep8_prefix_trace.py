@@ -24,6 +24,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     async_onboard,
     optin,
     prefix_trace,
+    refusal_backoff,
 )
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.kv_slot_colocate.manager import (  # noqa: E501
     KvColocateMixin,
@@ -151,8 +152,10 @@ def test_the_classes_compose_the_trace():
     assert issubclass(cls, KVCacheManagerV2) and issubclass(cls, KvColocateMixin)
     assert cls.__mro__[1] is prefix_trace.PrefixTraceMixin
     opt = optin.optin_class(KVCacheManagerV2)
-    assert opt.__mro__[1:3] == (prefix_trace.PrefixTraceMixin, async_onboard.AsyncOnboardMixin)
-    assert opt.__mro__[3] is KVCacheManagerV2
+    assert opt.__mro__[1:4] == (
+        prefix_trace.PrefixTraceMixin, refusal_backoff.RefusalBackoffMixin, async_onboard.AsyncOnboardMixin
+    )
+    assert opt.__mro__[4] is KVCacheManagerV2
     assert optin.optin_class(KVCacheManagerV2) is opt
     hook = optin.OptInClass()
     assert hook(KVCacheManagerV2, None) is opt
@@ -166,6 +169,7 @@ def test_the_classes_compose_the_trace():
 def test_the_runtime_hooks_install_the_trace_only_when_on(monkeypatch):
     monkeypatch.delenv(prefix_trace.ENV, raising=False)
     monkeypatch.delenv(async_onboard.ENV, raising=False)
+    monkeypatch.delenv(refusal_backoff.ENV, raising=False)
     off = runtime.make_runtime_hooks(object(), dispatch.plan_of("adp_context_admission"))
     assert off.kv_cache_manager_class is None and off.context_admission is not None
     assert runtime.make_runtime_hooks(object(), dispatch.NO_PATHS) is None

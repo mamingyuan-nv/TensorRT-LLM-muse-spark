@@ -465,7 +465,8 @@ def make_runtime_hooks(shell: Any, plan: "_dispatch.Plan") -> Optional[Any]:
     """The ``RuntimeHooks`` of the plan's executor fast paths, or None when it has none.
 
     With an opt-in KV-cache-manager mixin enabled (``MUSESPARK_OPEN_DEP8_PREFIX_TRACE=1``, a diagnostic;
-    ``MUSESPARK_OPEN_DEP8_CTX_ASYNC_ONBOARD=1``, the side-stream context resume) and no fast path setting
+    ``MUSESPARK_OPEN_DEP8_CTX_ASYNC_ONBOARD=1``, the side-stream context resume; ``MUSESPARK_OPEN_DEP8_CTX_REFUSAL_BACKOFF=1``,
+    no re-claim of a page-refused first chunk until a release) and no fast path setting
     ``kv_cache_manager_class``, their class hook is added (kernels/kv_slot_colocate/optin.py); off, nothing here changes.
 
     Raises:
