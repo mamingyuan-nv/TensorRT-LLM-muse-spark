@@ -3,8 +3,10 @@
 """The dep8 target's opt-in KV-cache-manager mixins as one ``RuntimeHooks.kv_cache_manager_class``.
 
 The mixins, each a passthrough unless its environment variable is set when the manager is built:
-  ``prefix_trace.PrefixTraceMixin``    one diagnostic line per first-chunk reuse claim (``MUSESPARK_OPEN_DEP8_PREFIX_TRACE``);
-  ``async_onboard.AsyncOnboardMixin``  context-admission resume on a side stream (``MUSESPARK_OPEN_DEP8_CTX_ASYNC_ONBOARD``).
+  ``prefix_trace.PrefixTraceMixin``        one diagnostic line per first-chunk reuse claim (``MUSESPARK_OPEN_DEP8_PREFIX_TRACE``);
+  ``refusal_backoff.RefusalBackoffMixin``  no re-claim of a page-refused first chunk until a release
+                                           (``MUSESPARK_OPEN_DEP8_CTX_REFUSAL_BACKOFF``);
+  ``async_onboard.AsyncOnboardMixin``      context-admission resume on a side stream (``MUSESPARK_OPEN_DEP8_CTX_ASYNC_ONBOARD``).
 
 ``OptInClass`` is the hook ``runtime.make_runtime_hooks`` installs when at least one of them is enabled and no fast path
 sets ``kv_cache_manager_class`` (served arms that do not mount the E1/E2 libraries); ``kv_slot_colocate``'s class
@@ -20,14 +22,16 @@ from tensorrt_llm.logger import logger
 from ...dispatch import TAG
 from .async_onboard import AsyncOnboardMixin, async_onboard_enabled
 from .prefix_trace import PrefixTraceMixin, trace_enabled
+from .refusal_backoff import RefusalBackoffMixin, refusal_backoff_enabled
 
-#: Outermost first; each forwards what it does not change.
-MIXINS = (PrefixTraceMixin, AsyncOnboardMixin)
+#: Outermost first; each forwards what it does not change. The trace sits outside the backoff, so a skipped claim logs
+#: no line (the line marks a claim the image actually made).
+MIXINS = (PrefixTraceMixin, RefusalBackoffMixin, AsyncOnboardMixin)
 
 
 def any_enabled() -> bool:
     """Whether any opt-in mixin is enabled in this environment."""
-    return trace_enabled() or async_onboard_enabled()
+    return trace_enabled() or refusal_backoff_enabled() or async_onboard_enabled()
 
 
 _CLASSES: Dict[type, type] = {}
