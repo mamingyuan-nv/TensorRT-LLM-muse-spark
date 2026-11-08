@@ -241,3 +241,31 @@ def test_finalize_c14_replaces_finalize_bf16_where_it_is_installed_only(monkeypa
     with pytest.raises(ValueError, match="measured build"):
         ctx_levers.install_finalize_c14(SimpleNamespace(layers=[SimpleNamespace(feed_forward=flat)]))
     assert flat._d8_finalize is finalize_bf16  # refused: nothing changed
+
+
+# --------------------------------------------------------------------------------------------------------- prep_vec
+
+
+def test_prep_vec_replaces_the_catalog_prep_where_it_is_installed_only(monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import preattn_prep
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention.preattn_prep_vec import (  # noqa: E501
+        preattn_prep_vec,
+    )
+
+    monkeypatch.setattr(dispatch, "agreed_install", lambda mapping, install, *a, **k: install())
+    monkeypatch.setattr(layers, "_mapping", lambda model: None)
+    with pytest.raises(ValueError, match="no attention module runs the catalog"):
+        ctx_levers.install_prep_vec(SimpleNamespace(layers=[SimpleNamespace(self_attn=SimpleNamespace(_d8_prep=None))]))
+    runs, other, runs_too = (SimpleNamespace(_d8_prep=preattn_prep), SimpleNamespace(_d8_prep=None),
+                             SimpleNamespace(_d8_prep=preattn_prep, _d8_prep_min_rows=32))
+    model = SimpleNamespace(layers=[SimpleNamespace(self_attn=a) for a in (runs, other, runs_too)])
+    assert ctx_levers.install_prep_vec(model) == 2
+    assert runs._d8_prep is preattn_prep_vec and runs_too._d8_prep is preattn_prep_vec and other._d8_prep is None
+    assert runs_too._d8_prep_min_rows == 32  # the gen lever prep_rows' switch is the op's argument, kept
+
+
+def test_prep_vec_is_a_ctx_lever_constructed_by_name(monkeypatch):
+    assert ctx_levers.requested({ENV: "prep_vec,finalize_c14"}) == ("finalize_c14", "prep_vec")
+    monkeypatch.setattr(ctx_levers, "install_prep_vec", lambda model: 62)
+    done = ctx_levers.construct_ctx_levers(object(), SimpleNamespace(quant_config=None), SimpleNamespace(paths=()), {ENV: "prep_vec"})
+    assert done == ("prep_vec",)

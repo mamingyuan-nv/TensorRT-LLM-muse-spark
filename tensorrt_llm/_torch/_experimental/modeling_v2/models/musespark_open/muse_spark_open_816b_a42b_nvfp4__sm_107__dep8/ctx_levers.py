@@ -34,6 +34,13 @@ Every ctx lever is bitwise: it changes which kernel or kernel configuration comp
   the same instructions and math, bitwise equal to the served build (s6d_rb RB-B, 78 rows). The library reads the
   name itself when it is built (``library.regbal_named``); this module only checks, at construction, that the
   composition has ``context_fuse_fmha`` (named without it, it raises).
+* ``prep_vec``: every attention module that runs the catalog ``preattn_prep`` (``install_preattn_prep``'s
+  ``Dep8Attention._d8_prep``) runs ``ops/attention/preattn_prep_vec`` instead: the same call, whose rows above the
+  op's kernel switch (the context steps) run ``_preattn_prep_rows_vec_kernel`` (each lane's eight elements one 16-byte
+  load and store instead of eight 2-byte ones; the same arithmetic in the same order), the catalog op itself at or
+  below it, with the rows per program its ``PREP_VEC_BANDS`` names (context steps 32 x 4; the gen lever prep_rows' 33..512-row
+  verify steps 16 x 2). Bitwise (V/ctxkern/PREREG_s8ck2.md G0: 448 / 448 cells; the gen band's G0: 2,112 / 2,112); 8,000
+  rows 107.0 -> 62.9 us RoPE, 94.9 -> 59.7 us NoPE. Named without the ``preattn_prep`` fast path, it raises.
 
 The image's fused Torch-order routing above 128 rows is the gen lever ``route_fused`` (``gen_levers``); a ctx
 deployment that wants it names it in ``MUSESPARK_OPEN_DEP8_GEN_LEVERS`` (it reads no role).
@@ -55,7 +62,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 
 #: Every ctx lever, in install order.
-LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "finalize_c14", "fuse_regbal")
+LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "finalize_c14", "fuse_regbal", "prep_vec")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -246,6 +253,40 @@ def install_finalize_c14(text_model: Any) -> int:
     return _dispatch.agreed_install(mapping, install)
 
 
+# ---------------------------------------------------------------------------------------------------------- prep_vec
+
+
+def install_prep_vec(text_model: Any) -> int:
+    """``prep_vec``: ``preattn_prep_vec`` replaces the catalog ``preattn_prep`` on every attention module that runs it
+    (``Dep8Attention._d8_prep``). Returns how many. The refusal is agreed over the TP group.
+
+    Raises:
+        ValueError: when no attention module runs the catalog op (the ``preattn_prep`` fast path is not composed).
+    """
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.attention.preattn_prep import preattn_prep
+
+    from .layers import _mapping
+    from .ops.attention.preattn_prep_vec import preattn_prep_vec
+
+    attentions = [
+        attention
+        for attention in (getattr(layer, "self_attn", None) for layer in getattr(text_model, "layers", ()))
+        if getattr(attention, "_d8_prep", None) is preattn_prep
+    ]
+
+    def install():
+        if not attentions:
+            raise ValueError(
+                f"{_dispatch.TAG} dep8 ctx lever prep_vec cannot serve: no attention module runs the catalog "
+                "preattn_prep (the preattn_prep fast path is not composed)"
+            )
+        for attention in attentions:
+            attention._d8_prep = preattn_prep_vec
+        return len(attentions)
+
+    return _dispatch.agreed_install(_mapping(text_model), install)
+
+
 # ------------------------------------------------------------------------------------------------------- construct
 
 
@@ -277,5 +318,12 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
         if "context_fuse_fmha" not in tuple(getattr(plan, "paths", ()) or ()):
             raise ValueError(f"{_dispatch.TAG} dep8 ctx lever fuse_regbal needs the context_fuse_fmha fast path")
         done.append("fuse_regbal")
+    if "prep_vec" in names:
+        count = install_prep_vec(text_model)
+        done.append("prep_vec")
+        logger.info(
+            f"{_dispatch.TAG} dep8 ctx lever prep_vec: {count} attention modules run preattn_prep_vec (16-byte accesses "
+            "above the kernel switch, bitwise the catalog preattn_prep)"
+        )
     logger.info(f"{_dispatch.TAG} dep8 ctx levers ({ENV}): named {list(names)}; installed / checked {done} (CTX LEVER, not a fast path)")
     return tuple(done)
