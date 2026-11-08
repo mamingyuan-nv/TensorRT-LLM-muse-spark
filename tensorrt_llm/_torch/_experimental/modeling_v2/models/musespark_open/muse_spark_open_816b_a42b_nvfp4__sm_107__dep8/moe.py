@@ -91,6 +91,9 @@ class Dep8MoE(MuseSparkOpenMoE):
     _d8_quant_gain: Optional[torch.Tensor] = None
     #: router_pool_overlap: the side stream router and top-8 run on.
     _d8_overlap: Optional[torch.cuda.Stream] = None
+    #: router_pool_overlap: the largest local row count it overlaps (the gen lever
+    #: ``router_pool_overlap_512`` raises it to ``OVERLAP_LARGE_MAX_ROWS`` on every layer).
+    _d8_overlap_max_rows: int = 128
     #: expert_tactics: ``kernels.expert_tactics.table.ExpertTactics`` (set at load).
     _d8_tactics: Any = None
     #: cute_experts: ``kernels.cute_experts.CuteExpertCall`` (set at load).
@@ -167,7 +170,7 @@ class Dep8MoE(MuseSparkOpenMoE):
         dispatched_counts = [max_tokens] * len(all_rank_num_tokens) if padded else all_rank_num_tokens
 
         # Placement only: the same calls on the same rows, so the same bits either way.
-        if self._d8_overlap is not None and not padded and 0 < num_tokens <= OVERLAP_MAX_ROWS:
+        if self._d8_overlap is not None and not padded and 0 < num_tokens <= self._d8_overlap_max_rows:
             x, router_ids, router_scales = self._d8_prepare_overlapped(hidden_states)
         else:
             with self.nvtx("router"):
@@ -521,6 +524,10 @@ class WorkspaceFinalize:
 #: ``router_pool_overlap``'s band (the built-in prepare overlap's ``_PREPARE_OVERLAP_MAX_TOKENS``):
 #: router and pool on two streams at 1..128 local rows.
 OVERLAP_MAX_ROWS = 128
+#: The band under the gen lever ``router_pool_overlap_512`` (the built-in's
+#: ``_LARGE_PREPARE_OVERLAP_MAX_TOKENS``, xiaow's ``MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP``): 1..512 local rows,
+#: so DFlash verify steps of 17..64 requests overlap the router and top-8 with the pool too.
+OVERLAP_LARGE_MAX_ROWS = 512
 
 #: ``fast_route``'s band (the built-in fused routing kernel's): 1..128 rows.
 FAST_ROUTE_MAX_ROWS = 128

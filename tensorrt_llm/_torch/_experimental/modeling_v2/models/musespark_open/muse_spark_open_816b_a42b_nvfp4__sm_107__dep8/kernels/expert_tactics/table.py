@@ -74,12 +74,49 @@ def bucket_rule(ep_size: int, tune_max_num_tokens: int, use_dp: bool) -> Callabl
     return spec.map_to_tuning_buckets
 
 
+#: The environment value of the gen lever ``expert_tactic_rows``: ``<first>-<last>:<tile>,<config>`` spans of
+#: dispatched rows, ``;``-separated (e.g. ``832-1016:128,23``).
+ROW_OVERRIDES_ENV = "MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS"
+
+#: A named span: (first dispatched row, last dispatched row, (tile, config)).
+RowOverride = Tuple[int, int, Tuple[int, int]]
+
+
+def parse_row_overrides(text: str) -> Tuple[RowOverride, ...]:
+    """``ROW_OVERRIDES_ENV``'s value as sorted spans.
+
+    Raises:
+        ValueError: a malformed span, first > last, first < 1, or overlapping spans.
+    """
+    spans = []
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            span, pair = part.split(":")
+            first, last = (int(x) for x in span.split("-"))
+            tile, config = (int(x) for x in pair.split(","))
+        except ValueError:
+            raise ValueError(f"expert_tactics {ROW_OVERRIDES_ENV}: {part!r} is not <first>-<last>:<tile>,<config>") from None
+        if not 1 <= first <= last:
+            raise ValueError(f"expert_tactics {ROW_OVERRIDES_ENV}: span {first}-{last} is empty or starts below 1")
+        spans.append((first, last, (tile, config)))
+    spans.sort()
+    for (_, last, _), (first, _, _) in zip(spans, spans[1:]):
+        if first <= last:
+            raise ValueError(f"expert_tactics {ROW_OVERRIDES_ENV}: spans overlap at row {first}")
+    return tuple(spans)
+
+
 @dataclasses.dataclass(frozen=True)
 class ExpertTactics:
-    """One layer's table: its call's bucket rule and the tactic per bucket."""
+    """One layer's table: its call's bucket rule and the tactic per bucket, and (gen lever
+    ``expert_tactic_rows``, default none) named row spans whose tactic overrides their bucket's."""
 
     rule: Callable[[int], int]
     table: Dict[int, Tuple[int, int]]
+    overrides: Tuple[RowOverride, ...] = ()
 
     @classmethod
     def for_call(cls, arguments: Dict[str, Any]) -> "ExpertTactics":
@@ -99,6 +136,9 @@ class ExpertTactics:
             KeyError: if the rule's bucket is not in the table (``check_table`` refuses such a
                 table at load, so a served layer never gets here).
         """
+        for first, last, tactic in self.overrides:
+            if first <= rows <= last:
+                return tactic
         bucket = self.rule(rows)
         if bucket not in self.table:
             raise KeyError(f"expert_tactics: no tactic for bucket {bucket} ({rows} dispatched rows)")
@@ -145,6 +185,32 @@ def dispatched_row_ends(bucket: int, ep_size: int, top_bucket: int) -> Tuple[int
     ``max_num_tokens``), so its range is that one count."""
     last = ep_size * bucket if bucket == top_bucket else ep_size * (2 * bucket - 1)
     return ep_size * bucket, last
+
+
+def check_row_overrides(
+    arguments: Dict[str, Any], hidden_size: int, top_k: int, overrides: Tuple[RowOverride, ...], tiles: Tuple[int, ...]
+) -> List[str]:
+    """The named spans outside what the served call can take (empty: every span is servable).
+
+    Every dispatched row count of a span that a dep8 step can produce (the multiples of the EP size in it) must
+    have the span's pair LISTED by the runner at that count (stricter than ``check_table``'s certified unlisted
+    spans: an override never relies on ``muse_dep8_dp_admits``), and the pair's tile must be one whose routing
+    metadata the one-hop dispatch writes (``tiles``: ``a2a_stack.transport.TILES``).
+    """
+    a = arguments
+    runner = _runner(arguments, top_k).get_runner()
+    ep_size = a["num_experts"] // a["local_num_experts"]
+    bad = []
+    for first, last, tactic in overrides:
+        if tactic[0] not in tiles:
+            bad.append(f"rows {first}-{last}: tile {tactic[0]} is not one of the dispatch's tiles {list(tiles)}")
+        start = -(-first // ep_size) * ep_size
+        for rows in range(start, last + 1, ep_size):
+            valid = runner.get_valid_configs(top_k, hidden_size, a["intermediate_size"], a["local_num_experts"], rows)
+            if list(tactic) not in [list(v) for v in valid]:
+                bad.append(f"rows {first}-{last}: {list(tactic)} is not listed by the runner at {rows} rows")
+                break
+    return bad
 
 
 def check_table(arguments: Dict[str, Any], hidden_size: int, top_k: int, tactics: ExpertTactics) -> List[str]:

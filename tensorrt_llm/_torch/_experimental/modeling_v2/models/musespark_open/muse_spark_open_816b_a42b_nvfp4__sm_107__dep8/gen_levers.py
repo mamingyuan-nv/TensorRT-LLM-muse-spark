@@ -50,6 +50,19 @@ live in ``levers``):
   ``_TORCH_ORDER``, set per routing method here) instead of sigmoid + bias, ``torch.topk(sorted=False)``
   and ``_routing_weights``: the same expert ids in the same order and the same weights, bit for bit
   (jobs/s8gvb/route_bench.py), in one launch.
+* ``router_pool_overlap_512`` (construct): ``router_pool_overlap``'s band (the router and top-8 on the side
+  stream beside the pool and pre-expert quant) from 1..128 to 1..512 local rows (``moe.OVERLAP_LARGE_MAX_ROWS``),
+  so DFlash verify steps of 17..64 requests overlap them too, as the built-in does under xiaow's
+  ``MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP`` (inert there under DEP8). Placement only: the same kernels on the
+  same rows, bitwise the one-stream chain. Needs the ``router_pool_overlap`` fast path (raises otherwise).
+* ``expert_tactic_rows`` (load, after ``expert_tactics``): the dispatched-row spans named by
+  ``MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS`` (``<first>-<last>:<tile>,<config>``, ``;``-separated) take that
+  tactic instead of their tuning bucket's, on every flat MoE layer (``ExpertTactics.overrides``; the one-hop
+  dispatch's metadata and the expert call both read ``tactic(rows)``). For the decode hump of 9..15 requests
+  per rank (bucket 64 names tile 16 up to 1,016 dispatched rows). Checked at load on every rank, refusal
+  agreed: each pair listed by the runner at every multiple of 8 in its span and its tile one the dispatch
+  writes. Lossless only for a pair measured bitwise the bucket's tactic at those rows (the lab bench); the
+  lever does not check bits.
 * ``drafter_conv_fused`` (``ops/spec/dflash2_block_conv``, the colleague's TEP entry copied): the DFlash 2
   drafter's block convolutions (4 per drafter layer, 20 per verify step) run as one Triton launch each
   instead of the image's torch chain of ~8 elementwise launches, bitwise (the op rounds where the chain
@@ -110,7 +123,8 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused", "drafter_conv_fused",
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused",
+                            "router_pool_overlap_512", "expert_tactic_rows", "drafter_conv_fused",
                             "drafter_topk_fused", "free_stale_attn_scales", "vocab_parallel_embed",
                             "vocab_parallel_head_dflash", "drafter_tp8", "softcap_fused")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
@@ -195,6 +209,7 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     """
     names = requested(environ)
     params = verify_params(environ)
+    row_overrides(environ)  # a malformed value or the value without its lever raises at construction
     if not names:
         return ()
     installed = []
@@ -223,6 +238,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "route_fused" in names:
         install_route_fused(text_model)
         installed.append("route_fused")
+    if "router_pool_overlap_512" in names:
+        install_router_pool_overlap_512(text_model)
+        installed.append("router_pool_overlap_512")
     if "drafter_conv_fused" in names:
         install_drafter_conv_fused(model_config)
         installed.append("drafter_conv_fused")
@@ -290,6 +308,106 @@ def install_prep_rows(text_model: Any) -> int:
         f"kernel from {VERIFY_ROW_KERNEL_MIN_ROWS + 1} rows (GEN LEVER, bitwise the per-row kernel)"
     )
     return count
+
+
+def install_router_pool_overlap_512(text_model: Any) -> int:
+    """``router_pool_overlap_512``: every flat MoE layer that runs ``router_pool_overlap`` (its side stream set)
+    overlaps up to ``moe.OVERLAP_LARGE_MAX_ROWS`` local rows. Returns how many.
+
+    Raises:
+        ValueError: when no MoE layer runs ``router_pool_overlap`` (the lever would do nothing).
+    """
+    from .moe import OVERLAP_LARGE_MAX_ROWS, Dep8MoE
+
+    count = 0
+    for layer in getattr(text_model, "layers", ()):
+        moe = getattr(layer, "feed_forward", None)
+        if isinstance(moe, Dep8MoE) and moe._d8_overlap is not None:
+            moe._d8_overlap_max_rows = OVERLAP_LARGE_MAX_ROWS
+            count += 1
+    if not count:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever router_pool_overlap_512: no MoE layer runs router_pool_overlap "
+            "(the composition has no overlap fast path)"
+        )
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever router_pool_overlap_512: {count} MoE layers overlap the router with the "
+        f"pool at 1..{OVERLAP_LARGE_MAX_ROWS} local rows (GEN LEVER, placement only, bitwise)"
+    )
+    return count
+
+
+def row_overrides(environ: Mapping[str, str] = os.environ) -> tuple:
+    """The spans of ``expert_tactic_rows`` (``table.ROW_OVERRIDES_ENV``); () when the lever is not named.
+
+    Raises:
+        ValueError: a malformed value, the lever named without spans, or spans without the lever.
+    """
+    from .kernels.expert_tactics.table import ROW_OVERRIDES_ENV, parse_row_overrides
+
+    spans = parse_row_overrides(environ.get(ROW_OVERRIDES_ENV, ""))
+    named = "expert_tactic_rows" in requested(environ)
+    if named and not spans:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever expert_tactic_rows needs {ROW_OVERRIDES_ENV}")
+    if spans and not named:
+        raise ValueError(f"{_dispatch.TAG} dep8 {ROW_OVERRIDES_ENV} set without the gen lever expert_tactic_rows")
+    return spans
+
+
+def install_expert_tactic_rows(shell: Any, environ: Mapping[str, str] = os.environ) -> int:
+    """``expert_tactic_rows``: every flat MoE layer's expert tactics take the named row spans (idempotent).
+    Collective over the TP group (the check runs on every rank, the refusal agreed). Returns how many layers.
+
+    Raises:
+        ValueError: no layer has expert tactics installed, or a span the served call cannot take
+            (``table.check_row_overrides``).
+    """
+    import dataclasses
+
+    from .kernels.a2a_stack import transport as _transport
+    from .kernels.expert_tactics.table import check_row_overrides
+    from .kernels.flat_moe import expert_arguments
+    from .moe import Dep8MoE
+
+    spans = row_overrides(environ)
+    moes = [layer.feed_forward for layer in shell.llm.model.layers if isinstance(layer.feed_forward, Dep8MoE)]
+    moes = [moe for moe in moes if moe._d8_tactics is not None]
+    if moes and all(moe._d8_tactics.overrides == spans for moe in moes):
+        return len(moes)
+
+    def install():
+        if not moes:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever expert_tactic_rows: no layer has expert tactics")
+        checked: dict = {}
+        refusals = []
+        for moe in moes:
+            arguments = expert_arguments(moe.experts.backend)
+            geometry = (moe.expert_hidden_size, moe.top_k) + tuple(
+                (name, int(value)) for name, value in sorted(arguments.items()) if isinstance(value, (bool, int))
+            )
+            if geometry not in checked:
+                checked[geometry] = check_row_overrides(arguments, moe.expert_hidden_size, moe.top_k, spans,
+                                                        tuple(_transport.TILES))
+            refusals.extend(checked[geometry])
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever expert_tactic_rows cannot serve: " + "; ".join(sorted(set(refusals))))
+        for moe in moes:
+            moe._d8_tactics = dataclasses.replace(moe._d8_tactics, overrides=spans)
+        return len(moes)
+
+    count = _dispatch.agreed_install(_weights_mapping(shell), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever expert_tactic_rows: {count} flat MoE layers take "
+        + ", ".join(f"rows {a}-{b} -> {list(t)}" for a, b, t in spans)
+        + " (GEN LEVER; lossless only where the lab bench measured the pair bitwise the bucket's tactic)"
+    )
+    return count
+
+
+def _weights_mapping(shell: Any):
+    from .weights import _mapping
+
+    return _mapping(shell)
 
 
 def install_route_fused(text_model: Any) -> int:
@@ -433,6 +551,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         raise ValueError(f"{_dispatch.TAG} dep8 load_gen_levers: stage {stage!r}")
     names = requested(environ)
     done = []
+    if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
+        done.append("expert_tactic_rows")
     if {"vocab_parallel_head_dflash", "vocab_parallel_embed", "drafter_tp8"} & set(names):
         from . import mem_levers as _mem
 
