@@ -424,11 +424,12 @@ def _scenario(path):
     connector = FakeConnectorManager(num_matched=0)
     tpb = 32
     if path == "swa":
-        # One sliding group and a small pool: the saver's prompt is saved, its commit moves the window past the
-        # first blocks, and their pages are handed out once the never-used ones are gone.
+        # One sliding group: the saver's prompt is saved, and its commit moves the window past the first blocks, whose
+        # pages it releases (they read back as -1) into the tree's reusable cache. Those are handed out once the
+        # never-used pages are gone (the pool has at least 448 blocks), so the other requests fill it.
         mgr = make_manager(
             connector,
-            max_batch_size=64,
+            max_batch_size=128,
             max_seq_len=VSWA_MAX_SEQ_LEN,
             kv_cache_config=KvCacheConfig(
                 max_tokens=8 * tpb, enable_block_reuse=True, max_attention_window=[VSWA_WINDOW]
@@ -466,8 +467,8 @@ def _scenario(path):
             mgr.free_resources(saver)  # what revert_allocate_context does when it drops the allocation
 
     def other(k):
-        small = path in ("swa", "preempt", "suspend")
-        return _request(k, first_token=10_000 * k, prompt_len=tpb if small else 4 * tpb)
+        blocks = {"swa": 7, "preempt": 1, "suspend": 1}.get(path, 4)
+        return _request(k, first_token=10_000 * k, prompt_len=blocks * tpb)
 
     return mgr, saver, give_up, run, other
 
