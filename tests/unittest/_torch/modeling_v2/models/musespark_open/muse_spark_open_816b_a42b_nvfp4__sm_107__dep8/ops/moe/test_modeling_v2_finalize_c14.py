@@ -70,6 +70,8 @@ def test_cell_is_finalize_bf16_bit_for_bit(cell, hot, certifying):
     gemm2, index, weights, gain = make_inputs(cell.spec, zlib.crc32(cell.why.encode()) + hot, hot)
     kernel, warps = kernel_for(rows, True, False)
     ref = finalize_bf16(gemm2, index, weights, gain, EPS, None, kernel, warps, False)
+    # the entry's own reference (the certification runs it): finalize_bf16 itself
+    assert torch.equal(bits(op.reference(gemm2, index, weights, gain, EPS, None, kernel, warps, False)), bits(ref))
     poisoned = torch.full((rows, H), float("nan"), dtype=torch.bfloat16, device="cuda")
     out = op(gemm2, index, weights, gain, EPS, poisoned, kernel, warps, False)
     assert out.data_ptr() == poisoned.data_ptr()
