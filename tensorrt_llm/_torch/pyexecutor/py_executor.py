@@ -3837,11 +3837,14 @@ class PyExecutor:
         decides alike and the response gathers stay paired. A veto shorter than
         that leaves the loop exactly as it was.
         """
+        # Read with defaults: executors assembled without __init__ (the loop-transcript harness) start at none.
         if can_queue:
             self._veto_streak = 0
             return False
-        self._veto_streak += 1
-        limit = self._veto_drain_iters
+        self._veto_streak = getattr(self, "_veto_streak", 0) + 1
+        limit = getattr(self, "_veto_drain_iters", None)
+        if limit is None:
+            limit = self._veto_drain_iters = veto_drain_iters_from_env()
         due = limit > 0 and self._veto_streak >= limit
         if due and self.previous_batch is not None:
             logger.warning_once(
