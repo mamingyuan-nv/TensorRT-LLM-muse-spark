@@ -1,0 +1,96 @@
+# Muse Spark Open DEP8 (modeling_v2, sm_107) — reproduction notes
+
+This branch carries the DEP8 (attention-DP 8 + EP8) `modeling_v2` target for Muse Spark Open 816B-A42B NVFP4 on
+Vera Rubin (sm_107), the engine edits it needs, and the disaggregated-serving levers used by the AgentX E2E runs of
+2026-11-07. It is a faithful replay of a small development repository ("dev tree") onto its TensorRT-LLM base.
+
+## Base
+
+* `fc6d7acc846ab73871ac22323899d5a20d7ce629` (2026-10-27, "[None][fix] modeling_v2 musespark_open tep: draft head
+  transform tables follow the drafter, warn on built-in steps"), the head of PR #21143 and the source commit of the
+  container image the runs used. Nothing here is rebased onto a newer `main`.
+
+## How the history was made
+
+The dev tree tracked only the paths it changed (the `modeling_v2` package, its unit tests, the engine files it edits,
+the pytest harness), starting from byte-identical copies of fc6d's files (dev-tree root `caf402a`). Every dev-tree
+commit was replayed path-preserving: its tree is fc6d's tree with every dev-tree path set to the dev-tree blob, and
+the root's paths the commit no longer has removed (one: the sm_103 TEP `ops/attention/preattn_prep.py`, moved to the
+catalog). Merges are kept; author, committer, dates and messages are unchanged; the two commits whose replayed tree
+equals their parent's (byte-identical "pristine copy" commits) are dropped. Dev-tree files outside `tensorrt_llm/`
+and `tests/` (the lab notebook `NOTES.md`, `INTENDED_PATHS`, `INTENDED_ENGINE_PATHS`, the E1/E2 build package
+`engine/cpp_e1e2/`, the dev tree's `.gitignore`) are kept, unchanged, under `devtree/` in this directory.
+
+Verification: for every dev-tree branch tip and tag, every file of the dev-tree commit is present in the replayed
+commit with the identical blob id and mode (`v2s8fin-g`: 726 / 726), and the replayed tree differs from fc6d in
+nothing else. `COMMIT_MAP.tsv` maps every dev-tree commit to its replayed commit; `TAG_MAP.tsv` maps the dev-tree
+tags (pushed as `v2tree-<tag>`).
+
+## What the runs used
+
+* **Code**: dev-tree tag `v2s8fin-g` (= tip of dev-tree branch `s8fin`, `6eee02d`) = the replayed commit tagged
+  `v2tree-v2s8fin-g` on this branch. The two commits after it here add only the E1/E2 C++ source and this directory.
+* **Image**: `tensorrt-llm-musespark-open-mso-hcv3midc-clean-fc6d7acc84-sm103-sm107-aarch64.sqsh`, sha256
+  `03fe19110ca3962ff67e4401f3187e8dda05e66b7e4ac4612a7a7929f5615f06` (TensorRT-LLM wheel 1.4.0a0 built from fc6d7acc84;
+  NVIDIA PyTorch container 26.09, CUDA 13.4, flashinfer 0.6.18). The runs used it unchanged, read-only.
+* **Overlay** (bind mounts over the image's installed package, all read-only):
+  * the branch's `tensorrt_llm/_torch/_experimental/modeling_v2/` package over
+    `/usr/local/lib/python3.12/dist-packages/tensorrt_llm/_torch/_experimental/modeling_v2/`;
+  * each engine file listed in `devtree/INTENDED_ENGINE_PATHS` (16 files: `pyexecutor/{runtime_hooks,py_executor,_util}.py`,
+    `scheduler/{scheduler_v2,adp_router}.py`, `attention/backends/fmha/flashinfer_trtllm_gen.py`, `speculative/dflash.py`,
+    `disaggregation/{transceiver,native/transfer,native/messenger,native/bounce/{config,core,impl,gather_scatter}}.py`,
+    the NVFP4 cold-page `nvfp4_quantization.py`, `llmapi/llm_args.py`) over the same path under `dist-packages/`;
+  * the two rebuilt libraries (E1/E2, below) over `dist-packages/tensorrt_llm/libs/{libtensorrt_llm.so,libth_common.so}`
+    (both or neither: the Python side refuses a half-mounted pair);
+  * the model at `/model`, the DFlash 2 drafter at `/dflash2`.
+* **Configs**: one srt-slurm `config.yaml` per run, at `R/runs/<arm>/<job>/config.yaml` in the campaign's research
+  root (e.g. arm `dep8v2s8fing70_dis_d1s_p1d1_c312_spx`, job 985712; arm `dep8v2s8fing70_dis_d1x_p1d1_c312_xdr`). Each
+  holds the mounts above (its overlay is an export of the tree at the arm's tag), the env and the engine YAML of both
+  roles. The `v2s8fin-g` disagg row: ctx `max_num_tokens` 12288, equal-cost chunking
+  (`TLLM_V2_CTX_COST_KV_OFFSET=105000`, `TLLM_V2_CTX_COST_KV_DEPTH_THRESHOLD=66000`), `TRTLLM_KV_BOUNCE_DIRECTION=send`,
+  `TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING=1`, `MUSESPARK_OPEN_DEP8_LOSSY_LEVERS=context_mxfp8_dense,l061_experts_nvfp4`;
+  gen `TRTLLM_KV_BOUNCE_DIRECTION=recv`, `TRTLLM_KV_BOUNCE_JIT=1`,
+  `MUSESPARK_OPEN_DEP8_GEN_LEVERS=global_verify_split_kv,a2a_verify_256,drafter_arena_inplace,prep_rows,route_fused,drafter_conv_fused,free_stale_attn_scales,drafter_topk_fused`,
+  `MUSESPARK_OPEN_DEP8_LOSSY_LEVERS=l061_experts_nvfp4,decode_qkv_mxfp8,gen_qkv_mxfp8_only`; both roles
+  `TRTLLM_DFLASH_DISAGG_STATE=1` (Option A), `kv_cache_bounce_size_mb` 9216, DFlash k=7 from `/dflash2`,
+  `modeling_v2: require`. Every lever is off unless its variable names it.
+
+## E1/E2 (C++ engine edit)
+
+The commit "engine E1/E2" applies `devtree/engine/cpp_e1e2/PATCH.diff` (sha256 `3f9711a7...1c84`) to fc6d's
+`cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/config.cpp` (E1: `TRTLLM_KVCM2_KV_GROUP` co-located K/V
+slot order) and `cpp/tensorrt_llm/thop/attentionOp.cpp` (E2: optional third column of `host_kv_cache_pool_mapping` =
+per-layer K page offset, plus the ABI probe `torch.ops.trtllm.kv_pool_mapping_k_page_offset_abi`). The resulting
+blobs equal the sources the served libraries were built from (`5730a828...` / `ddaa55c8...`). Inert unless the
+`kv_slot_colocate` fast path requests it.
+
+Served libraries (incremental `make tensorrt_llm th_common` in the image's build container and build tree; two
+translation units recompile):
+
+| file | sha256 |
+|---|---|
+| `libtensorrt_llm.so` | `f53a47f522f4c094848655a625d382a5335a266656f9965f965ff89538821e2b` |
+| `libth_common.so` | `8f99381e577ca60ea44710813d1c5c7abd2884b5da1aa5b6ba9295baa391e8f0` |
+
+The same build tree without the patch reproduced the image's libraries exactly (md5 `0fbbd77a4b7a8b9986b97dc2447bf939` /
+`38d949a7b509065ed26a19c1e00d9dac`). A rebuild elsewhere is not expected to be byte-identical (different build tree);
+check behavior with the unit tests and the boot lines in `devtree/engine/cpp_e1e2/README.md`.
+
+## Other branches
+
+`minma/muse-spark-11072026-tree/<branch>` holds every other dev-tree branch, replayed the same way. The three branches
+rebased onto a newer colleague delivery (`rb_lev`, `rb_s8`, `rb_s8_neg`, base daaba5ea4d, not available here) are kept
+as their original dev-tree commits under `minma/muse-spark-11072026-devtree-daaba/<branch>` (small trees, not
+TensorRT-LLM trees).
+
+## Provenance of ported code
+
+Most of the target is original work. Ported pieces, by source:
+
+* public NVIDIA/TensorRT-LLM: upstream dc753d7a64 (#20934), the cold-page part of b5ca9730 (#21377), the sm_107 TEP
+  levers context_fp8_dense / decode_qkv_mxfp8 / L061 experts NVFP4 and `multi_request_split_kv` (#21754), the sm_103 TEP
+  `dflash2_block_conv` and `preattn_prep` (in fc6d), equal-cost context chunking (5d9936ec3c / 27e91796bf / 60ce1133c1,
+  PR #18528), vendored TensorRT-LLM headers (fc6d) and CUTLASS headers (BSD-3-Clause) under `ops/moe/_prerouted/include`;
+* not published upstream as of 2026-11-07: the KV bounce levers `TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING`,
+  `TRTLLM_KV_BOUNCE_DIRECTION` and `TRTLLM_KV_BOUNCE_JIT` (ported from a colleague's development branches; commit
+  messages name the sources). Branches `-tree/s8tep*` additionally vendor an unpublished TEP target.
