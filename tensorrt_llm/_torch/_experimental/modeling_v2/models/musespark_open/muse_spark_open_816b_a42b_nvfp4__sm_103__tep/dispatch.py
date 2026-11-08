@@ -1435,6 +1435,36 @@ _ARENA_TAG = "drafter context arena: "
 _LEVER_ERROR = "lever table: "
 
 
+#: TEP-ctx campaign shim (Amendment TEP-A4): the paths that call DFlash-worker methods of the fa69 ENGINE
+#: (speculative/dflash.py: _store_step_context, _commit_context, _settle_context, _drafter_inputs, ...).
+ENGINE_DFLASH_STEP_PATHS = ("context_kv_fork", "verify_fold")
+
+
+def _without_engine_missing_paths(served: TargetPaths) -> TargetPaths:
+    """``served`` minus ``ENGINE_DFLASH_STEP_PATHS`` and every path built on them, when the engine's
+    DFlash worker lacks ``_store_step_context`` (image fc6d7acc84); unchanged otherwise. The built-in
+    DFlash worker then serves the drafter context store and the verify steps."""
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    if hasattr(DFlashWorker, "_store_step_context"):
+        return served
+    drop = {name for name in ENGINE_DFLASH_STEP_PATHS if name in served.served}
+    changed = True
+    while changed:
+        changed = False
+        for name in served.served:
+            if name not in drop and any(dep in drop for dep in DEPENDS_ON.get(name, ())):
+                drop.add(name)
+                changed = True
+    if not drop:
+        return served
+    logger.info(
+        f"{TAG} engine DFlash worker has no _store_step_context: leaving out {sorted(drop)}; "
+        "the built-in DFlash path serves the drafter context store and the verify steps"
+    )
+    return dataclasses.replace(served, served=frozenset(served.served) - frozenset(drop))
+
+
 def compose(
     text_model: Any,
     model_config: Any,
@@ -1476,6 +1506,8 @@ def compose(
     """
     snapshot = _levers.environment() if snapshot is None else snapshot
     served = composition(model_config, compositions, compute_capability)
+    if served is not None:
+        served = _without_engine_missing_paths(served)
     mapping = getattr(model_config, "mapping", None)
     if served is None:
         require_served(model_config, mode, compositions, compute_capability)
