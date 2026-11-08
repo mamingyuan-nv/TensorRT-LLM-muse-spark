@@ -6493,6 +6493,8 @@ class PyExecutor:
             self.kv_cache_manager.free_resources(request)
             rewind_context_after_cache_drop(request,
                                             self.kv_cache_manager.tokens_per_block)
+            # Nothing of the failed load is used any more.
+            request.py_num_connector_matched_tokens = 0
             # free_resources reset the connector's request state; keep it off
             # the connector for the retry.
             connector.mark_no_offer(request)
