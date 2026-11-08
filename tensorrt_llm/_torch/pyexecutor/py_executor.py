@@ -558,6 +558,9 @@ class PyExecutor:
         # _executor_loop_pp uses it -- see _start_pp_rebalance_drain.
         self._pp_rebalance_drain_iters: Optional[int] = None
         self.enable_early_first_token_response = enable_early_first_token_response
+        # See _unsent_context_state (crash guard, default on; 0 restores the old behaviour).
+        self._unsent_ctx_save_guard = os.environ.get(
+            "TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD", "1") == "1"
         self.virtual_memory_pools = virtual_memory_pools
 
         # enqueue and _fetch_new_requests used data
@@ -7992,7 +7995,30 @@ class PyExecutor:
         else:
             if self.kv_connector_manager.request_finished(
                     req, cache_block_ids, by_layer_group):
+                keep_state = self._unsent_context_state(req)
                 self.async_transfer_manager.start_transfer(req)
+                if keep_state is not None:
+                    req.state = keep_state
+
+    def _unsent_context_state(self, req: LlmRequest) -> Optional[LlmRequestState]:
+        """The state a context-only request the transceiver never sent keeps under a connector save (crash guard).
+
+        A context-only request that ended during prefill (cancelled, or on a stop token) is never handed to the
+        transceiver, so it has no context phase params. ``start_transfer`` pins its pages for the connector's saves,
+        which may still read them, but also moves it to DISAGG_CONTEXT_TRANS_IN_PROGRESS, and building its response
+        in that state fails in C++ ``createResult`` on the missing params ("bad optional access"), which kills the
+        context instance (the GLM port's ae5317ef65 hit it; that fix skips the save, which here would free pages a
+        save may still be reading). Keeping the request's own state answers it as an ordinary finished request while
+        its pages stay pinned in the transfer manager until the last save lands. Returns None when the request was
+        sent (or the transceiver owns its state), or with TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD=0.
+        """
+        if not getattr(self, "_unsent_ctx_save_guard", True) or self.kv_cache_transceiver is None:
+            return None
+        if not req.is_context_only_request or req.context_phase_params is not None:
+            return None
+        if req.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS:
+            return None
+        return req.state
 
     def _save_kv_to_connector_async(
             self, scheduled_requests: List[LlmRequest]) -> None:
