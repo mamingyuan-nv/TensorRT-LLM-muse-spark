@@ -34,10 +34,12 @@ from __future__ import annotations
 
 import heapq
 import math
+import os
 import random
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
 from dataclasses import MISSING, astuple, dataclass, field, fields, replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm.logger import logger
@@ -542,6 +544,38 @@ class DefaultADPRouter(ADPRouter):
         return all_ranks_new_requests
 
 
+def _pool_aware_routing() -> bool:
+    return os.environ.get("TRTLLM_ADP_ROUTER_POOL_AWARE", "0") == "1"
+
+
+def _pool_match_length(connector, request_id, input_tokens, cache_salt, lora_task_id) -> int:
+    """Prompt tokens a shared-pool connector could serve for a new request, from its start.
+
+    Asked of the connector's side-effect-free estimate (no reservation, no
+    request state). Text-only requests are described; a failure counts as no
+    pool match, which only weakens the routing preference.
+    """
+    estimate = getattr(connector, "estimate_prefix_tokens", None)
+    if estimate is None or len(input_tokens) < 2:
+        return 0
+    tokens = list(input_tokens)
+    shim = SimpleNamespace(
+        request_id=request_id,
+        py_request_id=request_id,
+        cache_salt=cache_salt,
+        lora_task_id=lora_task_id,
+        multimodal_hashes=None,
+        multimodal_positions=None,
+        multimodal_lengths=None,
+        get_tokens=lambda _beam=0: tokens,
+    )
+    try:
+        return max(0, int(estimate(shim, 0)))
+    except Exception as exc:  # noqa: BLE001 - routing must never fail on a probe
+        logger.warning(f"[adp_router] pool match probe failed, treating as no match: {exc}")
+        return 0
+
+
 class KVCacheAwareADPRouter(ADPRouter):
     """KV cache-aware request router for attention data parallelism.
 
@@ -639,10 +673,20 @@ class KVCacheAwareADPRouter(ADPRouter):
         Must be called after new_requests are available and before route_requests.
         """
         local_matches: list[int] = []
-        for req_item in new_requests:
+        # Pool-aware (TRTLLM_ADP_ROUTER_POOL_AWARE=1, read identically on every
+        # rank): with a shared prefix pool behind the cache (the mooncake-store
+        # connector under attention DP), a rank without the prefix in its radix
+        # tree still serves it from the pool, so a rank's effective match is
+        # max(local match, pool match). The pool match does not depend on the
+        # rank; each request's is probed by one rank (index % tp_size) and
+        # shared in the same allgather, as a third field.
+        pool_aware = _pool_aware_routing() and getattr(
+            self.kv_cache_manager, "kv_connector_manager", None) is not None
+        width = 3 if pool_aware else 2
+        for index, req_item in enumerate(new_requests):
             req = req_item.request
             if req is None:
-                local_matches.extend([req_item.id, 0])
+                local_matches.extend([req_item.id, 0] + ([0] if pool_aware else []))
                 continue
             input_tokens = getattr(req, "input_token_ids", None) or []
             probe_tokens = input_tokens[:-1] if len(input_tokens) > 1 else []
@@ -657,15 +701,27 @@ class KVCacheAwareADPRouter(ADPRouter):
                 cache_salt=cache_salt,
             )
             local_matches.extend([req_item.id, match_len])
+            if pool_aware:
+                pool_len = 0
+                if index % self.dist.tp_size == self.dist.tp_rank:
+                    pool_len = _pool_match_length(
+                        self.kv_cache_manager.kv_connector_manager, req_item.id, input_tokens,
+                        cache_salt, lora_task_id)
+                local_matches.append(pool_len)
 
         all_data = self.dist.tp_allgather(local_matches)
 
+        pool: Dict[int, int] = {}
+        if pool_aware:
+            for rank_data in all_data:
+                for i in range(0, len(rank_data), width):
+                    pool[rank_data[i]] = max(pool.get(rank_data[i], 0), rank_data[i + 2])
         self._all_ranks_prefix_matches = []
         for rank_data in all_data:
             matches: Dict[int, int] = {}
-            for i in range(0, len(rank_data), 2):
+            for i in range(0, len(rank_data), width):
                 req_id = rank_data[i]
-                matches[req_id] = rank_data[i + 1]
+                matches[req_id] = max(rank_data[i + 1], pool.get(req_id, 0))
             self._all_ranks_prefix_matches.append(matches)
 
     def _score_rank(
