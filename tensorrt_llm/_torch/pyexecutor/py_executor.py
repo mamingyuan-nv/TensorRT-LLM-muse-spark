@@ -101,7 +101,7 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
                           LlmRequest, LlmRequestState, LlmResponse,
                           MultimodalEncoderRequestError, get_draft_token_length,
                           initialize_multimodal_encoder_request,
-                          is_multimodal_encoder_ready)
+                          is_multimodal_encoder_ready, probe_fast_input_tokens)
 from .model_engine import ModelEngine
 from .perf_metrics_manager import PerfMetricsManager
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
@@ -968,6 +968,7 @@ class PyExecutor:
         self.new_active_requests_queue_latency_ms = 0.0
         self._disable_mpi = mpi_disabled()
         self._adp_light_broadcast = self._adp_light_broadcast_enabled()
+        self._fast_request_build = self._fast_request_build_enabled()
         self.request_broadcaster = RequestBroadcaster(
             self.dist,
             self.hang_detector,
@@ -6147,6 +6148,31 @@ class PyExecutor:
                     f"(router: {type(self.adp_router).__name__})")
         return enabled
 
+    def _fast_request_build_enabled(self) -> bool:
+        """Whether new LlmRequests take the prompt as an int32 array (TLLM_INT32_REQUEST_BUILD=1, engine edit E4).
+
+        Default off. When set, every rank first builds a small LlmRequest that way (probe_fast_input_tokens, which
+        needs the E4 bindings) and the results are all-gathered: the array build is used only if it works on every
+        rank, so all ranks build the same way and a failure (e.g. the image's bindings) becomes one warning, not an
+        exception. The LlmRequest is the same either way. (Port of GLM-5.3 845537877a.)
+        """
+        if os.environ.get("TLLM_INT32_REQUEST_BUILD", "0") != "1":
+            return False
+        error = probe_fast_input_tokens()
+        errors = self.dist.allgather(error) if self.dist.world_size > 1 else [error]
+        failures = [(rank, e) for rank, e in enumerate(errors) if e is not None]
+        if self.dist.rank == 0:
+            if failures:
+                logger.warning(
+                    "TLLM_INT32_REQUEST_BUILD: the int32 array build of new "
+                    f"LlmRequests failed its startup check on {len(failures)} "
+                    f"rank(s) (rank {failures[0][0]}: {failures[0][1]}); every "
+                    "rank uses the list build")
+            else:
+                logger.info("TLLM_INT32_REQUEST_BUILD: new LlmRequests take the "
+                            "prompt as an int32 array (engine edit E4)")
+        return not failures
+
     def _fetch_and_enqueue_requests(self, waiting_queue: WaitingQueue,
                                     total_num_live_requests: int) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue."""
@@ -6443,7 +6469,8 @@ class PyExecutor:
                               cp_rank=self.dist.cp_rank,
                               cp_size=self.dist.cp_size,
                               exclude_last_generation_logits=self.
-                              _should_exclude_last_generation_logits())
+                              _should_exclude_last_generation_logits(),
+                              fast_input_tokens=self._fast_request_build)
 
     def _handle_special_queue_items(
             self,
