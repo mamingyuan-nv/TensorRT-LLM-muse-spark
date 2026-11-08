@@ -2189,6 +2189,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         keys, meta = snapshot.keys, snapshot.meta
         written = present_count = written_bytes = 0
+        if self._digest_file is not None:
+            # DIGEST_DIR_ENV (tests only): the bytes this put hands the pool, the pass's copy.
+            lines = [
+                f"S {key} {hashlib.sha256(ctypes.string_at(int(a), int(z))).hexdigest()}\n"
+                for key, a, z in zip(keys, snapshot.addresses, snapshot.sizes)
+            ]
+            with self._digest_lock:
+                self._digest_file.writelines(lines)
         if meta is not None and snapshot.before:
             self._dg2_copy("S0", [(keys[i], snapshot.before[i], meta[i]) for i in sorted(snapshot.before)])
         for start in range(0, len(keys), self._batch_size):
