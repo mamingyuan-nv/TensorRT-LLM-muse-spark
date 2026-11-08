@@ -119,6 +119,7 @@ from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
 from .scheduler import (RequestScheduler, ScheduledRequests,
                         SerializableSchedulerOutput, WaitingQueue,
                         create_waiting_queue)
+from .scheduler.scheduler_v2 import note_page_release
 from .scheduler.adp_router import (ADPRouter, ConversationAwareADPRouter,
                                    DefaultADPRouter, count_retiring_requests)
 
@@ -3891,6 +3892,7 @@ class PyExecutor:
         """Revert V2 context KV growth for requests deferred after scheduling."""
         for req in dropped_context_requests:
             if not self.kv_cache_manager.revert_allocate_context(req):
+                note_page_release("revert_freed_dropped_batch", req)
                 # The cache was dropped and the shared cursor rewound, so drop
                 # the paired draft pool too or it describes abandoned progress.
                 if self.enable_joint_kv_cache_reuse:

@@ -38,6 +38,25 @@ from .scheduler import (
     drop_decoder_context_requests_waiting_for_encoder_output,
 )
 
+#: Page releases of started requests since start, by kind (s8mccos: how often the scheduler gives up a started
+#: request's pages, a served-cost term for the ctx role, since the request recomputes or reloads them). Logged at INFO
+#: at most every PAGE_RELEASE_REPORT_S seconds, cumulative. Counting only; nothing here changes a decision.
+PAGE_RELEASE_STATS: "Counter[str]" = Counter()
+PAGE_RELEASE_REPORT_S = 30.0
+_page_release_reported = [time.monotonic()]
+
+
+def note_page_release(kind: str, req: Optional[LlmRequest] = None) -> None:
+    """Count one page release of kind `kind` (and its tokens computed so far), logging the totals periodically."""
+    PAGE_RELEASE_STATS[kind] += 1
+    if req is not None:
+        PAGE_RELEASE_STATS[f"{kind}_tokens"] += int(getattr(req, "context_current_position", 0) or 0)
+    now = time.monotonic()
+    if now - _page_release_reported[0] >= PAGE_RELEASE_REPORT_S:
+        _page_release_reported[0] = now
+        totals = dict(sorted(PAGE_RELEASE_STATS.items()))
+        logger.info(f"[V2Scheduler] page releases of started requests (cumulative): {totals}")
+
 
 class ScheduleAction(enum.Enum):
     """Result of a per-request scheduling attempt."""
@@ -2607,6 +2626,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return True
 
         if not self.kv_cache_manager.revert_allocate_context(req):
+            note_page_release("revert_freed_draft_refusal", req)
             # The target dropped its cache and rewound the shared cursor, so
             # drop the draft pool too or it still describes abandoned progress.
             draft_manager.free_resources(req)
@@ -2978,6 +2998,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         remains "active" on device, which could cause ensure_batch to
         fail if it needs to load a different adapter into a full cache.
         """
+        if self._is_started_request(req) and self.kv_cache_manager.is_request_active(req.py_request_id):
+            note_page_release("suspend_started", req)
         self._clear_request_runtime_state(req)
         self.kv_cache_manager.suspend_request(req)
         if self.draft_kv_cache_manager is not None:
@@ -3286,11 +3308,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         instead of a second request having given up its cache for nothing.
         """
         if not self.kv_cache_manager.preempt_request(req):
+            note_page_release("preempt_deferred_for_saves")
             logger.debug(
                 f"[V2Scheduler] Preemption of request {req.py_request_id} "
                 "deferred until its connector saves retire"
             )
             return False
+        note_page_release("preempt", req)
         self._clear_request_runtime_state(req)
         if self.draft_kv_cache_manager is not None:
             self.draft_kv_cache_manager.free_resources(req)
