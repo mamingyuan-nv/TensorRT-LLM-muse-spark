@@ -119,6 +119,7 @@ from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
 from .scheduler import (RequestScheduler, ScheduledRequests,
                         SerializableSchedulerOutput, WaitingQueue,
                         create_waiting_queue)
+from .scheduler.scheduler_v2 import note_page_release
 from .scheduler.adp_router import (ADPRouter, ConversationAwareADPRouter,
                                    DefaultADPRouter, count_retiring_requests)
 
@@ -154,6 +155,15 @@ BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME = "TLLM_BENCHMARK_REQ_QUEUES_SIZE"
 # is not advancing at all. 0 disables the bound.
 BENCHMARK_DISAGG_FILL_STALL_ENV_VAR_NAME = "TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC"
 _BENCHMARK_DISAGG_FILL_STALL_DEFAULT_SEC = 600.0
+
+# F3 (liveness): consecutive forward-vetoed iterations after which the overlap
+# loop drains its previous batch on every rank (0 = never); see _veto_drain_due.
+VETO_DRAIN_ITERS_ENV = "TLLM_VETO_DRAIN_ITERS"
+DEFAULT_VETO_DRAIN_ITERS = 4
+
+
+def veto_drain_iters_from_env() -> int:
+    return int(os.environ.get(VETO_DRAIN_ITERS_ENV, DEFAULT_VETO_DRAIN_ITERS))
 
 
 def _fill_stall_timeout_sec() -> float:
@@ -802,6 +812,10 @@ class PyExecutor:
         )
 
         self.previous_batch: Optional[BatchState] = None
+        # F3: consecutive forward-vetoed iterations, and the streak after which
+        # the overlap loop drains its previous batch (see _veto_drain_due).
+        self._veto_streak = 0
+        self._veto_drain_iters = veto_drain_iters_from_env()
         self.has_previous_draft_tokens = False
         self.num_scheduled_requests: int = 0
         # Populated at schedule time (see _prepare_and_schedule_batch).
@@ -3822,6 +3836,36 @@ class PyExecutor:
                          speculation_permanently_disabled)
 
     @nvtx_range("_can_queue")
+    def _veto_drain_due(self, can_queue: bool) -> bool:
+        """F3: whether the overlap loop drains its previous batch under a forward veto.
+
+        `_can_queue` is a TP-wide verdict (an allgather of batch sizes), so a rank
+        with work skips the forward whenever any rank has nothing to run, and the
+        overlap loop holds that rank's previous batch -- whose forward did run --
+        for the next iteration that queues. While the veto persists nothing
+        releases what that batch holds: its context requests' responses, their
+        KV send registration, their pages (994365: a full pool kept the veto up
+        for ten minutes until the transfer timeout). After
+        `TLLM_VETO_DRAIN_ITERS` consecutive vetoed iterations (default 4, 0 = never)
+        every rank processes its previous batch under the veto, as an empty rank
+        already does. The streak follows the global verdict, so every rank
+        decides alike and the response gathers stay paired. A veto shorter than
+        that leaves the loop exactly as it was.
+        """
+        if can_queue:
+            self._veto_streak = 0
+            return False
+        self._veto_streak += 1
+        limit = self._veto_drain_iters
+        due = limit > 0 and self._veto_streak >= limit
+        if due and self.previous_batch is not None:
+            logger.warning_once(
+                f"forward vetoed for {self._veto_streak} consecutive iterations (an attention-DP rank "
+                f"cannot form a batch); draining the previous batch so its responses, KV sends and pages "
+                f"are not held ({VETO_DRAIN_ITERS_ENV}={limit})",
+                key="f3_veto_drain")
+        return due
+
     def _can_queue(self, scheduled_batch):
 
         # can_queue_this_rank is for case that the batch is not empty on this rank, but empty on other ranks
@@ -3913,6 +3957,7 @@ class PyExecutor:
         """Revert V2 context KV growth for requests deferred after scheduling."""
         for req in dropped_context_requests:
             if not self.kv_cache_manager.revert_allocate_context(req):
+                note_page_release("revert_freed_dropped_batch", req)
                 # The cache was dropped and the shared cursor rewound, so drop
                 # the paired draft pool too or it describes abandoned progress.
                 if self.enable_joint_kv_cache_reuse:
@@ -4305,8 +4350,13 @@ class PyExecutor:
 
     def _kv_connector_wait_for_save(self):
         if self._kv_connector_moves_kv:
-            self.kv_connector_manager.worker.wait_for_save(
-                torch.cuda.current_stream())
+            worker = self.kv_connector_manager.worker
+            worker.wait_for_save(torch.cuda.current_stream())
+            if getattr(worker, "requires_execution_stream_wait", False):
+                # Copy-on-save: the save copies were ordered on the current
+                # stream, and the KV cache manager reuses pages on the
+                # execution stream (resumes, the next forward), after them.
+                self.execution_stream.wait_stream(torch.cuda.current_stream())
 
     def _is_benchmark_disagg_fill_complete(
             self,
@@ -5604,8 +5654,14 @@ class PyExecutor:
 
                 # If the batch is not empty on this rank, but empty on other ranks,
                 # we need to delay the update of the previous batch's sample state,
-                # and let the later iteration to update it.
-                should_process_previous_batch = can_queue or not can_queue_this_rank
+                # and let the later iteration to update it. Unless the veto
+                # persists: then every rank drains its previous batch now
+                # (F3, _veto_drain_due), or its requests' responses, KV sends
+                # and pages wait for a forward that may never come.
+                drain_previous_batch = self._veto_drain_due(can_queue)
+                should_process_previous_batch = (can_queue
+                                                 or not can_queue_this_rank
+                                                 or drain_previous_batch)
                 if can_queue:
 
                     # The generation requests that do not have batch_idx
@@ -5830,8 +5886,9 @@ class PyExecutor:
                         gpu_forward_end_event=gpu_forward_end,
                         gpu_forward_events_from_perf_pool=
                         gpu_forward_events_from_perf_pool)
-                elif not can_queue_this_rank:
+                elif not can_queue_this_rank or drain_previous_batch:
                     # If the batch is empty on this rank, we need to clear the previous batch.
+                    # A drained previous batch (F3) was processed above, as on an empty rank.
                     self.previous_batch = None
 
                 self.disagg.check_transfer_timeouts(

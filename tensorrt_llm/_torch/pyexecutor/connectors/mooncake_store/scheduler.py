@@ -57,6 +57,7 @@ from .worker import (
     RESAVE_MIN_TOKENS_ENV,
     SYNC_LOAD_ENV,
     MooncakeStoreConnectorWorker,
+    copy_on_save_enabled,
     resolve_local_worker,
 )
 
@@ -319,6 +320,18 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
         self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
         self._refresh_at_emit = os.environ.get(SAVE_REFRESH_AT_EMIT_ENV, "0") == "1"
+        #: Copy-on-save (worker COPY_ON_SAVE_ENV): a pass's saves are addressed with the page indices it runs on and
+        #: handed over in the same pass, whose wait_for_save copies them before its commit, so nothing is deferred.
+        self._copy_on_save = copy_on_save_enabled()
+        #: Whether the first release of a saving request's pages without waiting for its puts was logged (engagement).
+        self._cos_release_logged = False
+        if self._copy_on_save:
+            if self._refresh_at_emit:
+                logger.warning(
+                    f"mooncake-store: {SAVE_REFRESH_AT_EMIT_ENV} is ignored under copy-on-save, which copies a pass's "
+                    "pages before its commit and so needs neither the deferral nor its holds"
+                )
+            self._refresh_at_emit = False
         self._rebase_detect = os.environ.get(REBASE_DETECT_ENV, "0") == "1"
         #: REBASE_DETECT_ENV totals: saves whose page moved after they were addressed, page indices that changed
         #: between observations, observations made.
@@ -327,7 +340,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if self._rebase_detect:
             # The engagement line: the counts below are only ever logged when something moved, or once a minute.
             logger.warning(
-                f"mooncake-store REBASE DETECT on (refresh-at-emit {'on' if self._refresh_at_emit else 'off'})"
+                f"mooncake-store REBASE DETECT on ({self._save_mode()})"
             )
         #: Finished requests whose deferred saves are still to be emitted (refresh-at-emit).
         self._finishing: Dict[int, _RequestState] = {}
@@ -667,6 +680,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 # After the previous pass's commit: a rebased block reads back as the radix tree's page.
                 state.pages = {group: _int_list(indices) for group, indices in enumerate(current)}
                 self._emit_deferred(state, metadata)
+            elif self._copy_on_save and current:
+                # The pages this pass runs on, all of them: its saves are copied at its wait_for_save, before its
+                # commit or anything after it can move one.
+                state.pages = {group: _int_list(indices) for group, indices in enumerate(current)}
             else:
                 self._record_pages(state, request_data)
             if state.resume_block is None:
@@ -735,7 +752,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             logger.info(
                 f"mooncake-store REBASE DETECT totals: save_page_moved={stats['save_page_moved']}, "
                 f"changed_indices={stats['changed_indices']}, observations={stats['observations']} "
-                f"(refresh-at-emit {'on' if self._refresh_at_emit else 'off'})"
+                f"({self._save_mode()})"
             )
         return metadata
 
@@ -759,6 +776,17 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # Its last saves are addressed after the commit, from the next metadata; the worker already holds it.
             self._finishing[request.request_id] = state
             return True
+        if self._copy_on_save:
+            # Copy-on-save: every page a save reads was copied in its pass, before the pass committed, and anything that
+            # reuses a page is ordered after that copy on the GPU. So no page waits for a put: finishing and preemption
+            # release at once, and a slow or stuck put holds only its ring range, never KV.
+            if state is not None and state.emitted_saves and not self._cos_release_logged:
+                self._cos_release_logged = True
+                logger.info(
+                    f"mooncake-store copy-on-save: released request {request.request_id}'s pages without waiting for "
+                    "its puts (first use; its saves were copied in their passes)"
+                )
+            return False
         return bool(state is not None and state.emitted_saves)
 
     def request_finished_by_layer_group(
@@ -786,6 +814,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if state is not None and state.deferred:
             # Its pages are gone, and with them the deferred saves; only the holds are left to end.
             self._release_only.extend([request.request_id] * len(state.deferred))
+
+    def _save_mode(self) -> str:
+        """How saves are addressed, for the detector's lines: under copy-on-save a page moving after its pass's copy
+        is harmless (the copy holds the pass's bytes), so the counts there describe the runtime, not the saves."""
+        if self._copy_on_save:
+            return "copy-on-save on, refresh-at-emit off"
+        return f"refresh-at-emit {'on' if self._refresh_at_emit else 'off'}"
 
     def requests_to_refresh(self) -> List[LlmRequest]:
         """Finished requests whose current page indices the next metadata needs (refresh-at-emit): deferred saves owed.
@@ -839,7 +874,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 logger.warning(
                     f"mooncake-store REBASE DETECT: {moved} page(s) that saves of request "
                     f"{state.request.request_id} were addressed with now belong to another block or request (a commit "
-                    f"rebased them; refresh-at-emit {'on' if self._refresh_at_emit else 'off'}); totals {stats}"
+                    f"rebased them; {self._save_mode()}); totals {stats}"
                 )
 
     def pool_window_groups(self) -> Tuple[int, ...]:

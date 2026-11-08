@@ -128,6 +128,7 @@ def validate_node_budget(
     available_bytes: Optional[int] = None,
     load_threads: int = 1,
     save_threads: int = 1,
+    save_pinned_bytes: Optional[int] = None,
 ) -> None:
     """Reject a segment size this node cannot afford once every rank asks.
 
@@ -147,6 +148,8 @@ def validate_node_budget(
             pinning a staging pool of its own.
         save_threads: Save threads per saving rank, each pinning a staging
             pool of its own.
+        save_pinned_bytes: What a saving rank pins for saves when that is not
+            one staging pool per save thread (copy-on-save's ring).
     """
     from tensorrt_llm._utils import local_mpi_size
 
@@ -163,8 +166,11 @@ def validate_node_budget(
     # DRAM, so it belongs in the sum even when no segment is mounted. Loads get
     # a pool for the executor and one per asynchronous loader thread, saves
     # one per save thread, and a capacity-only rank opens none.
-    directions = (1 + load_threads) * int(config.role.loads) + save_threads * int(config.role.saves)
-    staging_claim = ranks_on_node * directions * MAX_STAGING_BUFFER_BYTES
+    directions = (1 + load_threads) * int(config.role.loads)
+    per_rank = directions * MAX_STAGING_BUFFER_BYTES
+    if config.role.saves:
+        per_rank += save_threads * MAX_STAGING_BUFFER_BYTES if save_pinned_bytes is None else save_pinned_bytes
+    staging_claim = ranks_on_node * per_rank
 
     claimed = segment_claim + staging_claim
     if claimed <= 0:

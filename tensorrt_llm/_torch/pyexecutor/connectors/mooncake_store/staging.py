@@ -31,6 +31,7 @@ memory and the copy engines move that over the host link by DMA.
 
 import os
 import threading
+from collections import deque
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -44,7 +45,13 @@ except ImportError:
 from tensorrt_llm._utils import CUASSERT
 from tensorrt_llm.logger import logger
 
-__all__ = ["MAX_STAGING_BUFFER_BYTES", "HostStagingPool", "plan_slot_geometry", "sync_stream"]
+__all__ = [
+    "MAX_STAGING_BUFFER_BYTES",
+    "HostSnapshotRing",
+    "HostStagingPool",
+    "plan_slot_geometry",
+    "sync_stream",
+]
 
 #: Ceiling on the pinned allocation per direction, bounding what a large page
 #: times a large batch could demand. The memory is pinned for the process's
@@ -362,6 +369,116 @@ class HostStagingPool:
     def reserve(self, total: int) -> None:
         """Assert a page of `total` bytes is stageable, without copying."""
         self._check_fits(total)
+
+
+class HostSnapshotRing:
+    """A registered pinned buffer handed out as contiguous byte ranges and returned in any order (copy-on-save).
+
+    The executor thread takes one range per pass and copies the pass's pages into it; a save thread gives it back once
+    the pool holds those bytes. Ranges are cut from the head, so the free space is the gap from the head round to the
+    oldest range still out, and a range given back before older ones frees its space once they are back too. A take
+    that does not fit returns None rather than waiting, since the executor thread must not block on the pool.
+    """
+
+    def __init__(self, *, capacity: int, store, label: str = "copy-on-save"):
+        if capacity <= 0:
+            raise ValueError(f"capacity must be > 0, got {capacity}")
+        self._capacity = int(capacity)
+        self._store = store
+        self._label = label
+        pin = torch.cuda.is_available()
+        self._buffer = torch.empty(self._capacity, dtype=torch.uint8, pin_memory=pin)
+        self._base = int(self._buffer.data_ptr())
+        status = store.register_buffer(self._base, self._capacity)
+        if status != 0:
+            raise RuntimeError(
+                f"MooncakeDistributedStore.register_buffer failed with status {status} for the {label} ring at "
+                f"[{self._base:#x}, {self._base + self._capacity:#x})."
+            )
+        self._lock = threading.Lock()
+        self._head = 0
+        # [offset, size, given back] per range out, oldest first.
+        self._out: "deque[List]" = deque()
+        self._peak = 0
+        logger.warning(
+            f"mooncake-store {label} ring: {self._capacity / 1024**3:.2f} GiB pinned (pinned={pin})"
+        )
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+    def address(self, offset: int) -> int:
+        return self._base + int(offset)
+
+    def _free_spans(self) -> List[Tuple[int, int]]:
+        if not self._out:
+            return [(0, self._capacity)]
+        tail = self._out[0][0]
+        if self._head > tail:
+            return [(self._head, self._capacity - self._head), (0, tail)]
+        if self._head < tail:
+            return [(self._head, tail - self._head)]
+        return []  # the head has come round to the oldest range: full
+
+    def largest(self) -> int:
+        """The largest range `take` would hand out now."""
+        with self._lock:
+            return max((length for _, length in self._free_spans()), default=0)
+
+    def take(self, size: int) -> Optional[int]:
+        """The offset of a free contiguous range of `size` bytes, now out; None when none is free."""
+        if size <= 0:
+            raise ValueError(f"size must be > 0, got {size}")
+        with self._lock:
+            for start, length in self._free_spans():
+                if size <= length:
+                    self._out.append([start, int(size), False])
+                    self._head = start + int(size)
+                    self._peak = max(self._peak, self._in_use_locked())
+                    return start
+            return None
+
+    def give_back(self, offset: int) -> None:
+        """Return the range taken at `offset`."""
+        with self._lock:
+            for item in self._out:
+                if item[0] == offset and not item[2]:
+                    item[2] = True
+                    break
+            else:
+                raise KeyError(f"no {self._label} range out at offset {offset}")
+            while self._out and self._out[0][2]:
+                self._out.popleft()
+            if not self._out:
+                self._head = 0
+
+    def _in_use_locked(self) -> int:
+        if not self._out:
+            return 0
+        tail = self._out[0][0]
+        if self._head > tail:
+            return self._head - tail
+        return self._capacity - tail + self._head
+
+    def take_peak(self) -> int:
+        """The most bytes out at once since the last call (stats)."""
+        with self._lock:
+            peak, self._peak = self._peak, self._in_use_locked()
+        return peak
+
+    def close(self) -> None:
+        if self._buffer is None:
+            return
+        unregister = getattr(self._store, "unregister_buffer", None)
+        if unregister is not None:
+            status = unregister(self._base)
+            if status != 0:
+                raise RuntimeError(
+                    f"MooncakeDistributedStore.unregister_buffer failed with status {status} for the {self._label} "
+                    f"ring at {self._base:#x}. The buffer is kept alive rather than freed."
+                )
+        self._buffer = None
 
 
 def stage_batch_for_put(
