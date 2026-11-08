@@ -51,3 +51,5 @@ tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/config.py
 tensorrt_llm/_torch/pyexecutor/request_utils.py
 tensorrt_llm/_torch/distributed/communicator.py
 tensorrt_llm/_torch/disaggregation/orchestration/coordinator.py
+# From s8mcp (P1 lookup cache / P3 batched staging copies, 2026-11-07): the image's mooncake-store staging.py, added byte-identical first.
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/staging.py
