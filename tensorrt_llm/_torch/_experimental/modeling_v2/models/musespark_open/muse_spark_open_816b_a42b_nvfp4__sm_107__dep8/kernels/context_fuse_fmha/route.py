@@ -38,7 +38,7 @@ units, no split of the KV over CTAs) stay on the generation kernel.
 from __future__ import annotations
 
 import collections
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence
 
 from tensorrt_llm.logger import logger
 

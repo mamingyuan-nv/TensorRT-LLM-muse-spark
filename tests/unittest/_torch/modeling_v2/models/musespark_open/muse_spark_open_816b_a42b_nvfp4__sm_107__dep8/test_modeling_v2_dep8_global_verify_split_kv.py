@@ -21,9 +21,6 @@ import torch
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_verify_split_kv import (  # noqa: E501
     attention as verify,
 )
-from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention import (  # noqa: E501
-    multi_request_split_kv as mr,
-)
 
 G, H, D, PAGE = 16, 128, 64, 32
 

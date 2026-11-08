@@ -25,7 +25,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from tensorrt_llm._torch.modules.linear import Linear
-from tensorrt_llm.logger import logger
 
 from ...dispatch import TAG
 from ..vocab_parallel_head.head import GATHER_CHUNKS, PUSH_CHUNKS, TIMEOUT_S, _align
