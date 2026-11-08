@@ -166,3 +166,52 @@ def test_no_veto_is_unchanged():
     executor._veto_streak = 0
     executor._veto_drain_iters = py_executor_module.veto_drain_iters_from_env()
     assert not any(executor._veto_drain_due(True) for _ in range(100))
+
+
+@pytest.mark.parametrize("drain", [True, False])
+def test_a_persistent_veto_frees_the_held_batch_pages_on_a_real_manager(monkeypatch, drain):
+    """F3 engaged on a real KVCacheManagerV2 with a full pool -- no waiting request can be scheduled, which is what
+    vetoes the fleet. The held previous batch's request finished its prefill; when the loop drains the batch, its
+    processing ends the request (as `_handle_responses` -> `_terminate_request` -> `free_resources` does) and the waiting
+    request fits. Without the drain the batch stays held and the pool stays full."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("allocates real KV cache pools")
+    from test_kv_connector_v2_prefix_real_manager import FakeConnectorManager, make_manager, run, schedule
+    from test_mooncake_store_rebase import _request
+
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    monkeypatch.setenv(py_executor_module.VETO_DRAIN_ITERS_ENV, "4" if drain else "0")
+    torch.cuda.init()
+    mgr = make_manager(
+        FakeConnectorManager(num_matched=0),
+        max_batch_size=128,
+        kv_cache_config=KvCacheConfig(max_tokens=8 * 32, enable_block_reuse=False),
+    )
+    try:
+        held = _request(1, prompt_len=7 * 32)
+        assert schedule(mgr, held)
+        run(mgr, held)
+        k = 2
+        while True:  # fill the pool: the next request is refused, as on the rank that vetoes the fleet
+            other = _request(k, first_token=10_000 * k, prompt_len=7 * 32)
+            k += 1
+            if not mgr.prepare_context(other) or not mgr.resize_context(other, other.context_remaining_length):
+                break
+            run(mgr, other)
+        waiting = _request(k, first_token=10_000 * k, prompt_len=7 * 32)
+        assert not (mgr.prepare_context(waiting) and mgr.resize_context(waiting, waiting.context_remaining_length))
+        previous = types.SimpleNamespace(
+            sample_state=Mock(name="sample_state"),
+            scheduled_requests=types.SimpleNamespace(all_requests=Mock(return_value=[held])),
+            gpu_forward_events_from_perf_pool=False,
+        )
+        executor = _stub(previous, vetoes=6)
+        executor._process_previous_batch = Mock(side_effect=lambda: mgr.free_resources(held))
+        _run(executor, monkeypatch)
+        assert executor._process_previous_batch.called is drain
+        fits = mgr.prepare_context(waiting) and mgr.resize_context(waiting, waiting.context_remaining_length)
+        assert bool(fits) is drain, "the drained batch's pages are back in the pool; without the drain they are not"
+    finally:
+        mgr.shutdown()

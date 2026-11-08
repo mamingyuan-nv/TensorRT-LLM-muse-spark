@@ -323,6 +323,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         #: Copy-on-save (worker COPY_ON_SAVE_ENV): a pass's saves are addressed with the page indices it runs on and
         #: handed over in the same pass, whose wait_for_save copies them before its commit, so nothing is deferred.
         self._copy_on_save = copy_on_save_enabled()
+        #: Whether the first release of a saving request's pages without waiting for its puts was logged (engagement).
+        self._cos_release_logged = False
         if self._copy_on_save:
             if self._refresh_at_emit:
                 logger.warning(
@@ -778,6 +780,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # Copy-on-save: every page a save reads was copied in its pass, before the pass committed, and anything that
             # reuses a page is ordered after that copy on the GPU. So no page waits for a put: finishing and preemption
             # release at once, and a slow or stuck put holds only its ring range, never KV.
+            if state is not None and state.emitted_saves and not self._cos_release_logged:
+                self._cos_release_logged = True
+                logger.info(
+                    f"mooncake-store copy-on-save: released request {request.request_id}'s pages without waiting for "
+                    "its puts (first use; its saves were copied in their passes)"
+                )
             return False
         return bool(state is not None and state.emitted_saves)
 

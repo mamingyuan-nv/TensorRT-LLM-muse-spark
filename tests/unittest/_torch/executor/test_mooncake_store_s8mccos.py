@@ -608,3 +608,58 @@ def test_a_stuck_put_holds_only_its_ring_range_and_never_the_pass(store_config, 
         assert worker._snapshot_ring.largest() == worker._snapshot_ring.capacity
         assert sorted(worker.get_finished([1, 2, 3, 4, 5], [])[0]) == [1, 2, 3, 4, 5]
     assert len(byte_store.data) == 3
+
+
+@needs_cuda
+@pytest.mark.parametrize("on", [True, False])
+def test_real_manager_preemption_releases_a_saving_request_at_once_under_copy_on_save(store_config, monkeypatch, on):
+    """da4c703 engaged on a real KVCacheManagerV2: the saver's pass handed saves over (their puts have not landed).
+    Preempting it -- KVCacheManagerV2.preempt_request asks the connector's request_finished -- releases its pages at once
+    under copy-on-save, and they go to the next requests; without it the preemption is deferred and the pages kept."""
+    from test_kv_connector_v2_prefix_real_manager import FakeConnectorManager, make_manager, run, schedule
+    from test_mooncake_store_rebase import PROMPT_LEN, _NoWindowWorker, _request
+
+    from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+        KvCacheConnectorSchedulerOutputRequest,
+        SchedulerOutput,
+    )
+
+    torch.cuda.init()
+    gc.collect()
+    monkeypatch.setenv(worker_module.COPY_ON_SAVE_ENV, "1" if on else "0")
+    llm_args = make_llm_args()
+    llm_args.kv_cache_config.tokens_per_block = 32
+    scheduler = scheduler_module.MooncakeStoreConnectorScheduler(llm_args)
+    scheduler._worker = _NoWindowWorker()
+    connector = FakeConnectorManager(num_matched=0)
+    connector.request_finished = lambda request, block_ids, *_rest: scheduler.request_finished(request, block_ids)
+    mgr = make_manager(
+        connector, max_batch_size=64, kv_cache_config=KvCacheConfig(max_tokens=8 * 32, enable_block_reuse=True)
+    )
+    try:
+        saver = _request(1, prompt_len=PROMPT_LEN)
+        assert schedule(mgr, saver)
+        scheduler.get_num_new_matched_tokens(saver, 0)
+        batch = run(mgr, saver)
+        request_data = KvCacheConnectorSchedulerOutputRequest().update_and_build_data(saver, mgr)
+        meta = scheduler.build_connector_meta(SchedulerOutput(new_requests=[request_data]))
+        assert meta.saves and any(t.pages for t in meta.saves), "the pass handed saves over"
+        saved = set(_slots(mgr, saver))
+        saver.move_to_next_context_chunk()
+        mgr.update_context_resources(batch)
+        assert mgr.preempt_request(saver) is on
+        taken = set()
+        for k in range(3, 200):
+            other = _request(k, first_token=10_000 * k, prompt_len=32)
+            if not _try_schedule(mgr, other):
+                break
+            run(mgr, other)
+            taken |= set(_slots(mgr, other)) & saved
+            if taken:
+                break
+        assert bool(taken) is on, "copy-on-save hands the preempted pages on; without it they wait for the puts"
+    finally:
+        mgr.shutdown()
+        del mgr
+        gc.collect()
+        torch.cuda.empty_cache()
