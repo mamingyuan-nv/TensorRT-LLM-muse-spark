@@ -534,6 +534,41 @@ def _pool_aware_routing() -> bool:
     return os.environ.get("TRTLLM_ADP_ROUTER_POOL_AWARE", "0") == "1"
 
 
+def _ctx_route_knobs() -> SimpleNamespace:
+    """KVCacheAwareADPRouter's opt-in context-server knobs, all default off and read identically on every rank.
+
+    TLLM_ADP_NEW_REQ_CAP_PER_RANK=1    no rank takes more than ceil(new / eligible ranks) of a round's new requests while
+                                       another eligible rank is below that (GLM 54a2fa00c2, ported to this router).
+    TLLM_ADP_NEW_CLAIM_CAP_PER_RANK=1  when the best-scoring rank would claim more matched prefix tokens this round than
+                                       ceil(total / eligible ranks), take the best-scoring rank that stays within it among
+                                       those whose match is within one block of the best one's (reuse is never given up).
+                                       A first chunk's claim costs host time per matched block on its rank, and under
+                                       attention DP every rank waits for the slowest (CTX_EFFICIENCY.md headline).
+    TLLM_ADP_ROUTE_BY_REMAINING=1      a rank's load is the context tokens its bound requests still have to compute, not
+                                       their prompts (GLM 2aa147c7aa, ported to this router).
+    TLLM_ADP_ROUTE_COST_K=<K>          with the above, remaining tokens weigh (K + their mean depth) / K, the equal-cost
+                                       chunking model (K = TLLM_V2_CTX_COST_KV_OFFSET), here and in the new-request score.
+    """
+    env = os.environ.get
+    cost_k = int(env("TLLM_ADP_ROUTE_COST_K", "0") or "0")
+    return SimpleNamespace(
+        count_cap=env("TLLM_ADP_NEW_REQ_CAP_PER_RANK", "0") == "1",
+        claim_cap=env("TLLM_ADP_NEW_CLAIM_CAP_PER_RANK", "0") == "1",
+        by_remaining=env("TLLM_ADP_ROUTE_BY_REMAINING", "0") == "1",
+        cost_k=max(cost_k, 0),
+    )
+
+
+def _ctx_work(tokens: float, depth: float, cost_k: int) -> float:
+    """Context work of ``tokens`` new tokens after ``depth`` cached ones: the tokens, or with ``cost_k`` > 0 the tokens
+    weighed by (K + their mean depth) / K."""
+    if tokens <= 0:
+        return 0.0
+    if cost_k <= 0:
+        return float(tokens)
+    return tokens * (cost_k + depth + tokens / 2.0) / cost_k
+
+
 def _pool_match_length(connector, request_id, input_tokens, cache_salt, lora_task_id) -> int:
     """Prompt tokens a shared-pool connector could serve for a new request, from its start.
 
@@ -625,9 +660,17 @@ class KVCacheAwareADPRouter(ADPRouter):
         # Remaining-to-compute tokens for a live request (net of KV cache
         # hits), matching the (req_tokens - match_len) scale used by
         # route_requests scoring.
+        knobs = _ctx_route_knobs()
+
         def _active_tokens(req) -> int:
             if self.dist.has_cp_helix:
                 return max(req.total_input_len_cp - req.cached_tokens, 0)
+            if knobs.by_remaining:
+                # Context still to compute: past the cached prefix and the chunks already run; 0 once done.
+                if req.state != LlmRequestState.CONTEXT_INIT:
+                    return 0
+                done = max(req.context_current_position, req.cached_tokens)
+                return int(_ctx_work(max(req.py_orig_prompt_len - done, 0), done, knobs.cost_k))
             return max(req.py_orig_prompt_len - req.cached_tokens, 0)
 
         num_active_tokens = sum(_active_tokens(req) for req in active_requests)
@@ -769,6 +812,8 @@ class KVCacheAwareADPRouter(ADPRouter):
             return True if val is None else val
 
         sorted_requests = sorted(new_requests, key=get_relax_value)
+        knobs = _ctx_route_knobs()
+        cost_k = knobs.cost_k if knobs.by_remaining else 0
 
         # Strict ``attention_dp_rank`` is honoured first; relaxed requests
         # fall back to the smallest unwarmed rank until every rank has been
@@ -790,11 +835,10 @@ class KVCacheAwareADPRouter(ADPRouter):
             ):
                 all_ranks_num_active_requests[target_dp_rank] += 1
                 # Keep token tally in sync with the soft-balancing phase.
-                effective = max(
-                    _num_input_tokens(req_item.request)
-                    - self._match_len(target_dp_rank, req_item.id),
-                    0,
-                )
+                matched = self._match_len(target_dp_rank, req_item.id)
+                effective = max(_num_input_tokens(req_item.request) - matched, 0)
+                if knobs.cost_k and knobs.by_remaining:
+                    effective = _ctx_work(effective, matched, knobs.cost_k)
                 all_ranks_num_active_tokens[target_dp_rank] += effective
                 scheduled = True
                 all_ranks_new_requests[target_dp_rank].append(req_item)
@@ -833,6 +877,19 @@ class KVCacheAwareADPRouter(ADPRouter):
             if all_ranks_num_active_requests[rank] < expected_num_active_requests
         ]
 
+        # Opt-in per-round spreading of new requests and of their prefix claims (see _ctx_route_knobs).
+        round_new = [0] * tp_size
+        round_claim = [0] * tp_size
+        count_cap = claim_cap = None
+        if eligible_ranks and knobs.count_cap:
+            count_cap = -(-len(remaining_unscheduled) // len(eligible_ranks))
+        if eligible_ranks and knobs.claim_cap:
+            total_claim = sum(
+                max(self._match_len(r, item.id) for r in eligible_ranks) for item in remaining_unscheduled
+            )
+            claim_cap = -(-total_claim // len(eligible_ranks))
+        block = getattr(self.kv_cache_manager, "tokens_per_block", 32) or 32
+
         for req_item in remaining_unscheduled:
             if not eligible_ranks:
                 break
@@ -848,6 +905,9 @@ class KVCacheAwareADPRouter(ADPRouter):
             # so divergence would deadlock the distributed protocol.
             iter_ranks = list(eligible_ranks)
             random.Random(req_id).shuffle(iter_ranks)
+            if count_cap is not None:
+                below = [r for r in iter_ranks if round_new[r] < count_cap]
+                iter_ranks = below or iter_ranks  # every rank capped: the cap is lifted for this request
             best_rank = iter_ranks[0]
             best_score = float("inf")
 
@@ -868,11 +928,20 @@ class KVCacheAwareADPRouter(ADPRouter):
                 max_match_for_req / max(req_tokens, 1)
             ) > self.match_rate_threshold
 
-            for rank in iter_ranks:
+            if cost_k:
+                req_work = _ctx_work(req_tokens, 0, cost_k)
+                load_denom = max(total_load, req_work)
+
+            def _score(rank):
                 match_len = match_lens[rank] if cache_affinity_active else 0
-                score = self._score_rank(
-                    req_tokens, match_len, all_ranks_num_active_tokens[rank], load_denom
-                )
+                if not cost_k:
+                    return self._score_rank(req_tokens, match_len, all_ranks_num_active_tokens[rank], load_denom)
+                work = _ctx_work(max(req_tokens - match_len, 0), match_len, cost_k)
+                return work + self.load_balance_weight * all_ranks_num_active_tokens[rank] / load_denom * req_work
+
+            scores = {}
+            for rank in iter_ranks:
+                score = scores[rank] = _score(rank)
                 # Tie-break on active_tokens to spread traffic when scores
                 # collide; cache-affinity wins are unaffected (lower score).
                 if (score, all_ranks_num_active_tokens[rank]) < (
@@ -882,10 +951,22 @@ class KVCacheAwareADPRouter(ADPRouter):
                     best_score = score
                     best_rank = rank
 
+            if claim_cap is not None and round_claim[best_rank] + match_lens[best_rank] > claim_cap:
+                floor = match_lens[best_rank] - block
+                within = [
+                    r for r in iter_ranks if match_lens[r] >= floor and round_claim[r] + match_lens[r] <= claim_cap
+                ]
+                if within:
+                    best_rank = min(within, key=lambda r: (scores[r], all_ranks_num_active_tokens[r]))
+
             all_ranks_new_requests[best_rank].append(req_item)
             all_ranks_num_active_requests[best_rank] += 1
+            round_new[best_rank] += 1
+            round_claim[best_rank] += match_lens[best_rank]
 
             effective_added = max(req_tokens - match_lens[best_rank], 0)
+            if cost_k:
+                effective_added = _ctx_work(effective_added, match_lens[best_rank], cost_k)
             all_ranks_num_active_tokens[best_rank] += effective_added
 
             # Progressive eviction: rank leaves eligibility once it hits
