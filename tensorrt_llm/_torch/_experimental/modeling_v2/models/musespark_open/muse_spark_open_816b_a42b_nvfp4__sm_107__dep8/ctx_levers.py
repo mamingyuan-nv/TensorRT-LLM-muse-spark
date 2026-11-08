@@ -21,6 +21,12 @@ Every ctx lever is bitwise: it changes which kernel or kernel configuration comp
   955609: FC1 2,688.7 -> 1,782.6 us, FC2 1,213.8 -> 704.9 us). The tactic is named only inside the two layers' own
   ``run_moe`` (a scoped answer of FlashInfer's ``AutoTuner.choose_one`` for the op ``flashinfer::trtllm_bf16_moe``),
   so no other op and no other layer sees it. A named tactic the runner does not list for the call raises.
+* ``fuse_regbal``: the K = 64 build of the ``context_fuse_fmha`` library (the 16 global layers' owned FMHA) carries
+  the REGBAL register split (``ops/attention/_fuse_fmha/library.py`` ``REGBAL_DEFINES``; ``setmaxnreg`` 224 / 56):
+  the same instructions and math, bitwise equal to the served build (s6d_rb RB-B, 78 rows). The library reads the
+  name itself when it is built (``library.regbal_named``); this module only checks, at construction, that the
+  composition has ``context_fuse_fmha`` (named without it, it raises).
+
 The image's fused Torch-order routing above 128 rows is the gen lever ``route_fused`` (``gen_levers``); a ctx
 deployment that wants it names it in ``MUSESPARK_OPEN_DEP8_GEN_LEVERS`` (it reads no role).
 
@@ -41,7 +47,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_CTX_LEVERS"
 
 #: Every ctx lever, in install order.
-LEVERS: Tuple[str, ...] = ("bf16_expert_tactics",)
+LEVERS: Tuple[str, ...] = ("bf16_expert_tactics", "fuse_regbal")
 
 #: FlashInfer's op name of the BF16 MoE call (``flashinfer.fused_moe.core.trtllm_bf16_moe_op``'s ``choose_one``).
 BF16_MOE_OP = "flashinfer::trtllm_bf16_moe"
@@ -195,7 +201,8 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
     names it installed or checked; logs one INFO line when any is named.
 
     Raises:
-        ValueError: for an unknown lever or an installer's (agreed) refusal.
+        ValueError: for an unknown lever, ``fuse_regbal`` named without ``context_fuse_fmha`` in the plan, or an
+            installer's (agreed) refusal.
     """
     names = requested(environ)
     if not names:
@@ -209,5 +216,9 @@ def construct_ctx_levers(text_model: Any, model_config: Any, plan: Any, environ:
             f"{_dispatch.TAG} dep8 ctx lever bf16_expert_tactics: BF16-expert layers {list(indices)} name the FlashInfer "
             f"BF16 MoE tactic {[(low, list(t)) for low, t in BF16_EXPERT_TACTICS]} (fewest dispatched rows, tactic)"
         )
+    if "fuse_regbal" in names:
+        if "context_fuse_fmha" not in tuple(getattr(plan, "paths", ()) or ()):
+            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever fuse_regbal needs the context_fuse_fmha fast path")
+        done.append("fuse_regbal")
     logger.info(f"{_dispatch.TAG} dep8 ctx levers ({ENV}): named {list(names)}; installed / checked {done} (CTX LEVER, not a fast path)")
     return tuple(done)

@@ -6,7 +6,9 @@
 (the kernel) beside this file are built with ``torch.utils.cpp_extension.load(..., is_python_module=False)``
 under torch's extension build root (``TORCH_EXTENSIONS_DIR``), once per MMA K: ``mma_k=64`` adds
 ``-DK64ID=0x20000000u`` (the sm_107a FP8 MMA with K = 64 per instruction, instruction-descriptor bit 29),
-``mma_k=32`` builds the K = 32 instructions every earlier owned FMHA used. The nvcc flags are those of the
+``mma_k=32`` builds the K = 32 instructions every earlier owned FMHA used. The ctx lever ``fuse_regbal``
+(``ctx_levers``; default off) builds the K = 64 library with the register split ``REGBAL_DEFINES`` as well (a
+separate library: its own name and digest); unnamed, the K = 64 build's flags are the served ones. The nvcc flags are those of the
 lab builds that measured the kernel (``NVCC_FLAGS``; its register allocation, and so its speed, depends on
 them). The library name carries a digest of the sources, the flags and the MMA K, so a changed source never
 loads a stale build. The C ABI is bound with ``ctypes`` and checked against the library's own report (ABI
@@ -34,6 +36,10 @@ NVCC_FLAGS: Tuple[str, ...] = ("-O3", "-std=c++17", "-lineinfo", "-Xptxas=-v")
 CFLAGS: Tuple[str, ...] = ("-O2", "-std=c++17")
 #: The instruction-descriptor bit of the K = 64 FP8 MMA.
 K64_DEFINE = "-DK64ID=0x20000000u"
+#: The register split of p5/B3_fmha_ring (``setmaxnreg``: the two softmax warpgroups get 224 registers, warpgroup 2
+#: = PV / QK / producer keeps 56; bitwise equal to the build without it; s6d_rb RB-S isolated -2.5 % per layer on
+#: KORD 2). Only with MMA K 64 and only when the ctx lever ``fuse_regbal`` is named.
+REGBAL_DEFINES: Tuple[str, ...] = ("-DREGBAL=1", "-DREGHI=224", "-DREGLO=56")
 #: ABI version the bindings below are written for (``kAbi`` in the translation unit).
 ABI = 1
 LIBRARY_NAME = "musespark_open_dep8_fuse_fmha"
@@ -41,12 +47,17 @@ LIBRARY_NAME = "musespark_open_dep8_fuse_fmha"
 #: bound leaves 170; 159 before the key-tile order KORD 2), no local memory.
 KERNEL_REGISTERS = 161
 KERNEL_LOCAL_BYTES = 0
+#: The REGBAL build's resources (K = 64): 168 registers at launch (setmaxnreg needs 168 x 384 = 56 x 128 + 2 x 224 x
+#: 128) and 24 B of local memory (spill in the producer's unit / prefetch loops at 56 registers; the S6d REGBAL task
+#: rbdev's reading of the same flags, V/jobs/s6drb).
+REGBAL_KERNEL_REGISTERS = 168
+REGBAL_KERNEL_LOCAL_BYTES = 24
 #: Dynamic shared memory of the served configuration: 4 Q tiles of 8 KiB, 6 K/V stages of 16 KiB, 1 KiB align.
 KERNEL_DYNAMIC_SMEM = 132096
 MMA_KS = (32, 64)
 
 _LOCK = threading.Lock()
-_LOADED: Dict[int, SimpleNamespace] = {}
+_LOADED: Dict[Tuple[int, bool], SimpleNamespace] = {}
 
 
 def arch_target() -> str:
@@ -58,32 +69,41 @@ def arch_target() -> str:
     )
 
 
-def _flags(mma_k: int) -> Tuple[str, ...]:
+def regbal_named() -> bool:
+    """Whether the ctx lever ``fuse_regbal`` is named in this process's environment (``ctx_levers``)."""
+    from .... import ctx_levers as _ctx_levers  # the target package
+
+    return _ctx_levers.enabled("fuse_regbal")
+
+
+def _flags(mma_k: int, regbal: bool = False) -> Tuple[str, ...]:
     if mma_k not in MMA_KS:
         raise ValueError(f"the owned context FMHA is built with MMA K 32 or 64, not {mma_k}")
-    return NVCC_FLAGS + ((K64_DEFINE,) if mma_k == 64 else ())
+    if regbal and mma_k != 64:
+        raise ValueError("the REGBAL register split is built with MMA K 64 only")
+    return NVCC_FLAGS + ((K64_DEFINE,) if mma_k == 64 else ()) + (REGBAL_DEFINES if regbal else ())
 
 
-def source_digest(mma_k: int) -> str:
-    """12 hex digits of SHA-256 over the sources and the flags of the ``mma_k`` build."""
+def source_digest(mma_k: int, regbal: bool = False) -> str:
+    """12 hex digits of SHA-256 over the sources and the flags of the ``mma_k`` (``regbal``) build."""
     digest = hashlib.sha256()
     for name in SOURCES:
         digest.update(name.encode() + b"\0")
         digest.update((SOURCE_DIR / name).read_bytes())
-    digest.update("\0".join(_flags(mma_k) + CFLAGS).encode())
+    digest.update("\0".join(_flags(mma_k, regbal) + CFLAGS).encode())
     return digest.hexdigest()[:12]
 
 
-def build(mma_k: int, verbose: bool = False) -> str:
-    """Compile the ``mma_k`` library (if needed) under torch's extension build root; its path."""
+def build(mma_k: int, verbose: bool = False, regbal: bool = False) -> str:
+    """Compile the ``mma_k`` (``regbal``) library (if needed) under torch's extension build root; its path."""
     from torch.utils.cpp_extension import load
 
     target = arch_target()
-    name = f"{LIBRARY_NAME}_k{mma_k}_sm{target}_{source_digest(mma_k)}"
+    name = f"{LIBRARY_NAME}_k{mma_k}{'_rb' if regbal else ''}_sm{target}_{source_digest(mma_k, regbal)}"
     path = load(
         name=name,
         sources=[str(SOURCE_DIR / SOURCES[0])],
-        extra_cuda_cflags=list(_flags(mma_k)) + [f"-gencode=arch=compute_{target},code=sm_{target}"],
+        extra_cuda_cflags=list(_flags(mma_k, regbal)) + [f"-gencode=arch=compute_{target},code=sm_{target}"],
         extra_cflags=list(CFLAGS),
         extra_include_paths=[str(SOURCE_DIR)],
         is_python_module=False,
@@ -125,14 +145,18 @@ def _bind(path: str, mma_k: int) -> SimpleNamespace:
     return SimpleNamespace(path=path, lib=lib, error=error, kernel_info=kernel_info, mma_k=mma_k)
 
 
-def library(mma_k: int) -> SimpleNamespace:
-    """Build, load and bind the ``mma_k`` library once per process."""
+def library(mma_k: int, regbal: Optional[bool] = None) -> SimpleNamespace:
+    """Build, load and bind the ``mma_k`` library once per process. ``regbal`` None: the K = 64 library carries the
+    REGBAL split exactly when the ctx lever ``fuse_regbal`` is named (``regbal_named``); K = 32 never does."""
+    if regbal is None:
+        regbal = mma_k == 64 and regbal_named()
     with _LOCK:
-        loaded = _LOADED.get(mma_k)
+        loaded = _LOADED.get((mma_k, regbal))
         if loaded is None:
-            loaded = _bind(build(mma_k), mma_k)
-            loaded.digest = source_digest(mma_k)
-            _LOADED[mma_k] = loaded
+            loaded = _bind(build(mma_k, regbal=regbal), mma_k)
+            loaded.digest = source_digest(mma_k, regbal)
+            loaded.regbal = regbal
+            _LOADED[(mma_k, regbal)] = loaded
         return loaded
 
 
@@ -140,10 +164,13 @@ def check_kernel(lib: SimpleNamespace) -> Optional[str]:
     """Why the loaded kernel is not the measured build (registers, local memory, dynamic shared
     memory), or None."""
     regs, local, _, dyn, *_ = lib.kernel_info()
-    if regs != KERNEL_REGISTERS or local != KERNEL_LOCAL_BYTES or dyn != KERNEL_DYNAMIC_SMEM:
+    regbal = getattr(lib, "regbal", False)
+    want_regs = REGBAL_KERNEL_REGISTERS if regbal else KERNEL_REGISTERS
+    want_local = REGBAL_KERNEL_LOCAL_BYTES if regbal else KERNEL_LOCAL_BYTES
+    if regs != want_regs or local != want_local or dyn != KERNEL_DYNAMIC_SMEM:
         return (
-            f"the owned context FMHA (MMA K {lib.mma_k}) compiled to {regs} registers, {local} B of local "
-            f"memory and {dyn} B of dynamic shared memory, the measured build to {KERNEL_REGISTERS}, "
-            f"{KERNEL_LOCAL_BYTES} and {KERNEL_DYNAMIC_SMEM}"
+            f"the owned context FMHA (MMA K {lib.mma_k}{', REGBAL' if regbal else ''}) compiled to {regs} registers, "
+            f"{local} B of local memory and {dyn} B of dynamic shared memory, the measured build to {want_regs}, "
+            f"{want_local} and {KERNEL_DYNAMIC_SMEM}"
         )
     return None

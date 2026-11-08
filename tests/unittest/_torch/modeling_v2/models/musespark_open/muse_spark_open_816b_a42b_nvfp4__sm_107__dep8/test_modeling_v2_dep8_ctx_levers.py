@@ -160,3 +160,47 @@ def test_install_wraps_the_bf16_layers_leaf_once(monkeypatch, fake_flashinfer):
     first = leaves[1].run_moe
     ctx_levers.install_bf16_expert_tactics(model, quant)
     assert leaves[1].run_moe is first  # idempotent
+
+
+# ----------------------------------------------------------------------------------------------------- fuse_regbal
+
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention._fuse_fmha import (  # noqa: E501,E402
+    library as fuse_library,
+)
+
+
+def test_regbal_flags_are_k64_only_and_change_the_digest():
+    assert fuse_library._flags(64) == fuse_library.NVCC_FLAGS + (fuse_library.K64_DEFINE,)
+    assert fuse_library._flags(64, True)[-3:] == fuse_library.REGBAL_DEFINES
+    with pytest.raises(ValueError, match="MMA K 64 only"):
+        fuse_library._flags(32, True)
+    assert fuse_library.source_digest(64) != fuse_library.source_digest(64, True)
+
+
+def test_the_k64_library_carries_regbal_exactly_when_named(monkeypatch):
+    built = []
+    monkeypatch.setattr(fuse_library, "build", lambda mma_k, verbose=False, regbal=False: built.append((mma_k, regbal)) or f"lib{mma_k}{regbal}")
+    monkeypatch.setattr(fuse_library, "_bind", lambda path, mma_k: SimpleNamespace(path=path, mma_k=mma_k))
+    monkeypatch.setattr(fuse_library, "_LOADED", {})
+    monkeypatch.delenv(ENV, raising=False)
+    assert fuse_library.library(64).regbal is False
+    monkeypatch.setenv(ENV, "fuse_regbal")
+    assert fuse_library.library(64).regbal is True
+    assert fuse_library.library(32).regbal is False
+    assert built == [(64, False), (64, True), (32, False)]
+
+
+def test_check_kernel_pins_the_regbal_build_at_168_registers_24_bytes():
+    def lib(regs, local, regbal):
+        return SimpleNamespace(mma_k=64, regbal=regbal,
+                               kernel_info=lambda: (regs, local, 0, fuse_library.KERNEL_DYNAMIC_SMEM, 384, 64, 212))
+    assert fuse_library.check_kernel(lib(168, 24, True)) is None
+    assert fuse_library.check_kernel(lib(161, 0, False)) is None
+    assert "REGBAL" in fuse_library.check_kernel(lib(161, 0, True))
+
+
+def test_fuse_regbal_needs_context_fuse_fmha():
+    with pytest.raises(ValueError, match="needs the context_fuse_fmha"):
+        ctx_levers.construct_ctx_levers(object(), SimpleNamespace(quant_config=None), SimpleNamespace(paths=("flat_moe",)), {ENV: "fuse_regbal"})
+    done = ctx_levers.construct_ctx_levers(object(), SimpleNamespace(quant_config=None), SimpleNamespace(paths=("context_fuse_fmha",)), {ENV: "fuse_regbal"})
+    assert done == ("fuse_regbal",)
