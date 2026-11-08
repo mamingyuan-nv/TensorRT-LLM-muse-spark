@@ -7,8 +7,8 @@ is installed (``runtime.make_runtime_hooks`` is unchanged) and the mixin, where 
 forwards ``prepare_context_cache`` (one attribute check).
 
 On, the manager class carries ``PrefixTraceMixin``: through ``kv_slot_colocate``'s class when that fast path is
-engaged, else through ``PrefixTraceClass``, the trace's own ``RuntimeHooks.kv_cache_manager_class`` (served arms that do
-not mount the E1/E2 libraries). Each target manager logs once that the trace is on, then ONE INFO line per first-chunk
+engaged, else through ``optin.OptInClass``, the opt-in mixins' ``RuntimeHooks.kv_cache_manager_class`` (served arms that
+do not mount the E1/E2 libraries). Each target manager logs once that the trace is on, then ONE INFO line per first-chunk
 reuse claim:
 
     [musespark_open] dep8 prefix_trace rid=<id> rank=<attention-DP rank> conv=<10-hex sha1 of the conversation id or '-'>
@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from typing import Any, Dict
+from typing import Any
 
 from tensorrt_llm.logger import logger
 
@@ -93,32 +93,3 @@ class PrefixTraceMixin:
             f"{TAG} dep8 prefix_trace rid={rid} rank={_rank(self)} conv={conversation_digest(req)} "
             f"prompt={getattr(req, 'prompt_len', -1)} lim={lim} reused={int(reused)} raw={raw}"
         )
-
-
-_TRACED: Dict[type, type] = {}
-
-
-def traced_class(resolved: type) -> type:
-    """``PrefixTraceMixin`` over ``resolved`` (one class per resolved class)."""
-    cls = _TRACED.get(resolved)
-    if cls is None:
-        cls = type(f"Dep8PrefixTrace{resolved.__name__}", (PrefixTraceMixin, resolved), {"__module__": __name__})
-        _TRACED[resolved] = cls
-    return cls
-
-
-class PrefixTraceClass:
-    """The trace's own ``RuntimeHooks.kv_cache_manager_class`` (installed only when enabled and no other fast path
-    sets that field): ``PrefixTraceMixin`` over the executor's ``KVCacheManagerV2``; any other class is kept."""
-
-    def __call__(self, resolved: type, kv_cache_config: Any) -> type:
-        from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-
-        if not (isinstance(resolved, type) and issubclass(resolved, KVCacheManagerV2)):
-            logger.warning_once(
-                f"{TAG} dep8 prefix_trace: the executor resolved {getattr(resolved, '__name__', resolved)}, not "
-                "KVCacheManagerV2; no trace",
-                key="musespark_open.dep8.prefix_trace.declined",
-            )
-            return resolved
-        return traced_class(resolved)
