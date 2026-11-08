@@ -98,6 +98,46 @@ DEFAULT_LOOKUP_CACHE_TTL_S = 20.0
 #: instead of full-attention blocks with no window.
 WINDOW_FIRST_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_FIRST"
 
+#: The one entry type `_int_list` copies as is: `int(i)` returns `i` itself for an exact int.
+_EXACT_INT = frozenset((int,))
+#: Ordinals `_changed_indices` compares per slice before walking them one by one.
+_CHANGED_SCAN_CHUNK = 256
+
+
+def _int_list(indices: Sequence[int]) -> List[int]:
+    """`[int(i) for i in indices]`, as a plain copy when `indices` is a list of ints.
+
+    Refresh-at-emit and the rebase detector read every scheduled request's page indices on every pass, thousands per
+    layer group, and the call per index was most of that host time (s8host). `int(i)` returns `i` itself for an exact
+    int, so for a list of them the copy holds the very objects the comprehension would. Anything else -- another
+    sequence type, or a bool or NumPy integer among the entries -- takes the comprehension. Either way the result is a
+    new list.
+    """
+    if type(indices) is list and set(map(type, indices)) <= _EXACT_INT:
+        return indices.copy()
+    return [int(i) for i in indices]
+
+
+def _changed_indices(view: List[int], indices: Sequence[int]) -> int:
+    """Ordinals below both lengths where the page index differs and neither side is BAD_PAGE_INDEX.
+
+    The common prefix is compared a slice at a time, and only a slice that differs -- the stretch a sliding window just
+    masked, a rebased block -- is walked index by index; a slice that compares equal holds no such ordinal. `view` is a
+    list of ints (`_int_list`), so the count is the per-index walk's over the whole prefix, ordinal for ordinal.
+    """
+    n = min(len(view), len(indices))
+    changed = 0
+    for lo in range(0, n, _CHANGED_SCAN_CHUNK):
+        hi = min(lo + _CHANGED_SCAN_CHUNK, n)
+        old_slice, new_slice = view[lo:hi], list(indices[lo:hi])
+        if old_slice != new_slice:
+            changed += sum(
+                1
+                for old, new in zip(old_slice, new_slice)
+                if old != new and old != BAD_PAGE_INDEX and new != BAD_PAGE_INDEX
+            )
+    return changed
+
 
 def _multimodal_item_digests(request: LlmRequest) -> Optional[Tuple[bytes, ...]]:
     """Content digest per multimodal item of *request*, in prompt order.
@@ -625,7 +665,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 self._observe_pages(state, current)
             if self._refresh_at_emit and current:
                 # After the previous pass's commit: a rebased block reads back as the radix tree's page.
-                state.pages = {group: [int(i) for i in indices] for group, indices in enumerate(current)}
+                state.pages = {group: _int_list(indices) for group, indices in enumerate(current)}
                 self._emit_deferred(state, metadata)
             else:
                 self._record_pages(state, request_data)
@@ -680,7 +720,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                     continue
                 if self._rebase_detect:
                     self._observe_pages(state, current)
-                state.pages = {group: [int(i) for i in indices] for group, indices in enumerate(current)}
+                state.pages = {group: _int_list(indices) for group, indices in enumerate(current)}
                 self._emit_deferred(state, metadata)
                 if not state.deferred:
                     del self._finishing[request_id]
@@ -782,14 +822,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         for group, indices in enumerate(current):
             view = state.page_view.get(group)
             if view is not None:
-                n = min(len(view), len(indices))
-                if list(indices[:n]) != view[:n]:
-                    changed += sum(
-                        1
-                        for old, new in zip(view[:n], indices[:n])
-                        if old != new and old != BAD_PAGE_INDEX and new != BAD_PAGE_INDEX
-                    )
-            state.page_view[group] = [int(i) for i in indices]
+                changed += _changed_indices(view, indices)
+            state.page_view[group] = _int_list(indices)
         stats = self.rebase_stats
         stats["observations"] += 1
         stats["changed_indices"] += changed
