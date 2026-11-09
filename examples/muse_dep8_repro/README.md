@@ -82,6 +82,25 @@ Headline arms from 2026-11-07 17:10 on run every lossy feature OFF (`MUSESPARK_O
 roles, no NVFP4 cold-page codec), with the same gen levers as above. The lossy levers stay in the code, default off,
 for diagnostics.
 
+## The v2s8main-full4 append (2026-11-08, fast-forward)
+
+Dev-tree `s8main` tag `v2s8main-full4` (`3ebf196`) is replayed by the same rule as the earlier appends; 32 new replayed commits. The replayed commit carries the tag `v2tree-v2s8main-full4`.
+
+What `v2s8main-full4` adds to `v2s8main-full3`, with every liveness fix on by default in code:
+- **Page-budgeted context admission (F1) and over-bound starts within the budget (F4).** Scheduler admission is bounded by free GPU pages when no KV tier sits below the GPU.
+- **Generation admission headroom.** A new generation request is admitted only if its growth reserve fits.
+- **Permanent attention-DP padding reserve (F2-d).** It is allocated once and used by the pad dummy.
+- **Release paths outside the can_queue veto (F3) and copy-on-save for the Mooncake store.** Copy-on-save is a default-off knob that the full4 profile turns on.
+- **Two small fixes found by the gates.** Both use defensive reads for executors built without `__init__` in test harnesses.
+
+Its gate was one pre-registered combined lab gate on the tip, with amendments: a re-run after two heads were fixed, then a re-run on a different partition after an environment hang. It covered the same items as the previous append. A separate gate on the F3 fix had to pass as well.
+
+Disclosed, not part of the gate's scope:
+- Three image tests in `test_send_kv_async_split.py` fail on the tree since `v2s8main-full`. A stub in the test lacks attributes that a real executor and request always have, so serving is not affected. The fix lands in the next append.
+- Fifteen `test_resource_manager.py` setup errors occur on the stock image as well (a missing helper script in the container).
+
+Verification: all 799 dev-tree files of `v2s8main-full4` are blob- and mode-identical in `v2tree-v2s8main-full4`.
+
 ## The v2s8main-full3 append (2026-11-08, fast-forward)
 
 Dev-tree `s8main` tag `v2s8main-full3` (`6732059`) is replayed by the same rule as the earlier appends; 10 new replayed commits. The replayed commit carries the tag `v2tree-v2s8main-full3`.
