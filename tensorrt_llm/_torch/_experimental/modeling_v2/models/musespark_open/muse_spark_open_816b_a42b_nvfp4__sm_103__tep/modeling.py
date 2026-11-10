@@ -982,6 +982,11 @@ _SM103_TEP8_MULTI_REQUEST_PATHS = frozenset(
         "wide_moe_allreduce",
         "wide_projection_gathers",
         "projection_publish",
+        # Levers over paths already in this set: the combine gate rides
+        # ``multi_request_split_kv``, the staged build rides ``router_gemm``. Both carry the
+        # rank through the path they build on, so TEP8 serving that path serves these too.
+        "multi_request_combine_gate",
+        "router_staged_gemm",
     }
 )
 #: The fast paths written for any rank count whose output is bitwise the built-in
