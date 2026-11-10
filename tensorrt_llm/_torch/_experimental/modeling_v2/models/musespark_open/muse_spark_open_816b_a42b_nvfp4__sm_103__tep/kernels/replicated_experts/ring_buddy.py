@@ -827,6 +827,16 @@ def _apply_wide(state: "_State", wide_rows: Optional[int], widened: List[int]) -
     widened.append(state.max_rows)
 
 
+def configure(*, wide_balance_rows: Optional[int] = None) -> None:
+    """The one entry ``lever_settings`` calls for this module.
+
+    ``wide_balance_rows`` is ``tep8_wide_balance``'s ``MAX_ROWS``; None (the default) leaves the
+    band off and every cap as the target set it. The band itself belongs to
+    ``ring_buddy_assign``, so this forwards rather than storing a second copy.
+    """
+    _configure_wide_balance(wide_balance_rows)
+
+
 def _configure_wide_balance(rows: Optional[int]) -> None:
     """Hand ``tep8_wide_balance``'s ``MAX_ROWS`` to the assign module, which owns the band.
 
@@ -850,7 +860,6 @@ def install(
     windows: int = 2,
     half: bool = False,
     max_rows: int = MAX_ROWS,
-    wide_balance_rows: Optional[int] = None,
 ) -> List[int]:
     """Replicate and patch every eligible MoE layer of ``text_model``; returns their indices.
 
@@ -919,9 +928,8 @@ def install(
         static_from = block
     failed: Optional[str] = None
     installed, refreshed = [], []
-    # tep8_wide_balance: hand the band to the assign module, then read back the cap that
-    # applies on this ring. None everywhere the lever is off, which leaves every cap as it was.
-    _configure_wide_balance(wide_balance_rows)
+    # tep8_wide_balance: the cap that applies on this ring, from the band ``configure`` handed
+    # to the assign module. None everywhere the lever is off, leaving every cap as it was.
     _wide_rows = _wide_rows_here(ranks)
     # Distinct from ``widened`` below, which collects the indices of three-window layers.
     _wide_widened: List[int] = []
