@@ -321,6 +321,12 @@ FAST_PATHS: Tuple[FastPath, ...] = (
     # replicated_experts, else over the rank's own expert block (the owner-only window).
     FastPath("persistent_experts", "NVFP4 experts as one persistent launch", "load"),
     FastPath(
+        "tep8_wide_balance",
+        "the NVFP4 layers' balanced placement above the stacked cap, on the wide assign program",
+        "load",
+        ("replicated_experts",),
+    ),
+    FastPath(
         "tep8_persistent_batch_experts",
         "stacked NVFP4 expert calls of 9..32 rows on the persistent kernel's batch builds",
         "load",

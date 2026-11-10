@@ -128,7 +128,7 @@ RETIRED: Mapping[str, str] = types.MappingProxyType(
             "(kernels/replicated_experts/ring_buddy.MAX_ROWS_BY_SM_TP)"
         ),
         "TRTLLM_MUSESPARK_TEP8_WIDE_BALANCE_ROWS": (
-            "nothing: the balanced placement has no band above the stacked cap here"
+            PREFIX + "TEP8_WIDE_BALANCE=on, with its MAX_ROWS"
         ),
         "MUSESPARK_OPEN_RING_BUDDY_STATS": "nothing: the placement census is not built here",
         "TRTLLM_MUSESPARK_TEP8_EXPERTS_IN_KERNEL_PLACEMENT": (
@@ -635,6 +635,13 @@ ROUTER_STAGED_BUILDS = ("bulk", "v4", "bulk-prewait", "v4-prewait")
 ROUTER_STAGED_BUILD = "bulk-prewait"
 #: ``drafter_fused_prep__MIN_REQUESTS``: ``ops/spec/drafter_step_prep.DEFAULT_MIN_REQUESTS``.
 DRAFTER_PREP_MIN_REQUESTS = 2
+#: ``tep8_wide_balance__MAX_ROWS``: the band the balanced NVFP4 placement adds above the stacked
+#: cap, from ``ops/moe/ring_buddy_assign.WIDE_BALANCE_MIN_ROWS`` (129) to one wide
+#: ``ring_buddy_assign`` program's rows (``WIDE_MAX_SLOTS // TOP_K``, 512). The default is the
+#: narrow program's ceiling; the band above it is reached only by setting the parameter.
+WIDE_BALANCE_ROWS = 256
+WIDE_BALANCE_MIN_ROWS = 129
+WIDE_BALANCE_ROW_CEILING = 512
 
 
 def _tep4_path_rule() -> Rule:
@@ -753,6 +760,18 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
             Kind.FLAGGED,
             "the drafter's fused step prep, where context_kv_fork is served",
             (Param("MIN_REQUESTS", DRAFTER_PREP_MIN_REQUESTS, 1, 64),),
+        ),
+        "tep8_wide_balance": _ported_tep8(
+            Kind.FLAGGED,
+            "the balanced NVFP4 placement's band above the stacked cap",
+            (
+                Param(
+                    "MAX_ROWS",
+                    WIDE_BALANCE_ROWS,
+                    WIDE_BALANCE_MIN_ROWS,
+                    WIDE_BALANCE_ROW_CEILING,
+                ),
+            ),
         ),
         "tep8_experts_interleaved_fetch": _ported_tep8(
             Kind.FLAGGED, "the expert kernel's interleaved weight fetch"

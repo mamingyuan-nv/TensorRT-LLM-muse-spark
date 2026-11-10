@@ -103,6 +103,15 @@ def apply(plan: "_dispatch.Plan") -> None:
             dict(combine_gate=False),
         ),
         (
+            "kernels.replicated_experts.ring_buddy",
+            dict(
+                wide_balance_rows=(
+                    plan.param("tep8_wide_balance", "MAX_ROWS") if on("tep8_wide_balance") else None
+                )
+            ),
+            dict(wide_balance_rows=None),
+        ),
+        (
             "ops.moe.persistent_experts",
             dict(interleaved_fetch=on("tep8_experts_interleaved_fetch")),
             dict(interleaved_fetch=False),

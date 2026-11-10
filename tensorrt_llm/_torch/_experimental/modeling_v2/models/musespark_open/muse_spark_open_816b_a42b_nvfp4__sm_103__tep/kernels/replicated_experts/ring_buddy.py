@@ -781,6 +781,64 @@ def _is_plain_swiglu(backend) -> bool:
     return int(backend.activation_type) == int(ActivationType.Swiglu)
 
 
+def _wide_layer(kind: str, windows: int, half: bool, balance: bool, ranks: Optional[int]) -> bool:
+    """Whether ``tep8_wide_balance`` extends a layer: an NVFP4 layer's balanced two-window
+    placement on the tep8 ring (the BF16 layers, the owner-only window and the half window
+    keep their caps)."""
+    return kind == "nvfp4" and windows >= 2 and not half and bool(balance) and ranks == 8
+
+
+def _wide_rows_here(ranks: Optional[int]) -> Optional[int]:
+    """``tep8_wide_balance``'s cap where it applies (the tep8 ring of this sm103 target), else
+    None, with a warning when it is set elsewhere.
+
+    Raises:
+        ValueError: for a malformed value, on every rank alike.
+    """
+    from ...ops.moe.ring_buddy_assign import wide_balance_rows
+
+    rows = wide_balance_rows()
+    if rows is None:
+        return None
+    if ranks != 8:
+        logger.warning(
+            f"[musespark_open] tep8_wide_balance MAX_ROWS={rows} has no effect on a ring of "
+            f"{ranks} ranks: it extends the tep8 balanced placement only"
+        )
+        return None
+    return rows
+
+
+def _apply_wide(state: "_State", wide_rows: Optional[int], widened: List[int]) -> None:
+    """``tep8_wide_balance`` on one installed layer: its cap and the wide program, where
+    ``_wide_layer`` admits it; any other layer, or the switch unset, is left as it is.
+
+    Raising ``state.max_rows`` is the whole mechanism: the routing and expert patches gate on
+    ``0 < rows <= state.max_rows``, so a layer admitted here serves the wider calls.
+    """
+    state.wide = False
+    state.wide_base = state.max_rows
+    if wide_rows is None or not _wide_layer(
+        state.kind, state.windows, state.half, state.balance, state.ranks
+    ):
+        return
+    state.wide = True
+    state.max_rows = max(state.max_rows, wide_rows)
+    widened.append(state.max_rows)
+
+
+def _configure_wide_balance(rows: Optional[int]) -> None:
+    """Hand ``tep8_wide_balance``'s ``MAX_ROWS`` to the assign module, which owns the band.
+
+    One ``configure`` reaches this module (``lever_settings``), and the band belongs to
+    ``ring_buddy_assign``; this keeps both in step without a second entry in the settings
+    table. ``_wide_rows_here`` reads it back.
+    """
+    from ...ops.moe.ring_buddy_assign import configure as _assign_configure
+
+    _assign_configure(wide_balance_rows=rows)
+
+
 def install(
     text_model,
     mapping: Mapping,
@@ -792,6 +850,7 @@ def install(
     windows: int = 2,
     half: bool = False,
     max_rows: int = MAX_ROWS,
+    wide_balance_rows: Optional[int] = None,
 ) -> List[int]:
     """Replicate and patch every eligible MoE layer of ``text_model``; returns their indices.
 
@@ -860,6 +919,12 @@ def install(
         static_from = block
     failed: Optional[str] = None
     installed, refreshed = [], []
+    # tep8_wide_balance: hand the band to the assign module, then read back the cap that
+    # applies on this ring. None everywhere the lever is off, which leaves every cap as it was.
+    _configure_wide_balance(wide_balance_rows)
+    _wide_rows = _wide_rows_here(ranks)
+    # Distinct from ``widened`` below, which collects the indices of three-window layers.
+    _wide_widened: List[int] = []
     widened = []
     halved = []
     skipped = {}
@@ -905,6 +970,7 @@ def install(
             layer_half,
             max_rows=max_rows,
         )
+        _apply_wide(state, _wide_rows, _wide_widened)
         moe._replicated_experts = state
         if failed is None:
             _patch_routing(moe, state)
@@ -950,7 +1016,8 @@ def install(
         f"{'(unpacked BF16 routing) ' if bf16_unpacked else ''}"
         f"{f'(three ring windows on {len(widened)} layers) ' if windows == 3 else ''}"
         f"({placement} placement, ring-buddy max_rows={max_rows}"
-        f"{f' ({HALF_MAX_ROWS} on the half-window layers)' if halved else ''}, "
+        f"{f' ({HALF_MAX_ROWS} on the half-window layers)' if halved else ''}"
+        f"{f' ({_wide_rows} on {len(_wide_widened)} NVFP4 layers, tep8_wide_balance)' if _wide_widened else ''}, "
         f"{dict(sorted(kinds.items()))}), refreshed in place on {len(refreshed)}; "
         f"per rank: replicated experts +{added / 2**30:.2f} GiB, torch allocated "
         f"+{allocated_added / 2**30:.2f} GiB, device +{device_added / 2**30:.2f} GiB, of "
