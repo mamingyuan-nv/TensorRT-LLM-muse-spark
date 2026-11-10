@@ -502,6 +502,21 @@ def _ported_tep8(kind: Kind, what: str, params: Tuple[Param, ...] = ()) -> Rule:
     return Rule("LL", kind, _tep8_only(what), params=params)
 
 
+def _ported_served(kind: Kind, why: str, params: Tuple[Param, ...] = ()) -> Rule:
+    """A ported switch this target serves by default wherever the composition carries it.
+
+    These gate a path that is only *served* where the deployment actually has it: the resolver
+    turns a lever off with source ``dependency`` when the path it builds on is off
+    (``dispatch.FastPath.depends_on``), whatever this rule says. So "on" here means "on where
+    the configuration needs it" and nothing wider -- there is no size or role test to write,
+    because the composition has already made it.
+
+    The origin stays ``LL`` rather than ``upstream``, so ``MUSESPARK_OPEN_LEVER__DEFAULT=baseline``
+    still returns the deployment to the pre-port paths with one knob.
+    """
+    return Rule("LL", kind, _always(why), params=params)
+
+
 def _ported(kind: Kind, params: Tuple[Param, ...] = ()) -> Rule:
     """A switch of the sm103 decode stack, ported from an environment variable: default off.
 
@@ -707,8 +722,10 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
         "tep8_wide_direct_pool": _ported_tep8(
             Kind.FLAGGED, "pool_into_route's TP8 wide direct sites"
         ),
-        "tep8_wide_direct_transports": _ported(
-            Kind.FLAGGED, (Param("SITES", WIDE_DIRECT_SITES, choices=WIDE_DIRECT_SITES),)
+        "tep8_wide_direct_transports": _ported_served(
+            Kind.FLAGGED,
+            "the wide direct transports, where wide_projection_gathers is served",
+            (Param("SITES", WIDE_DIRECT_SITES, choices=WIDE_DIRECT_SITES),),
         ),
         "tep8_batch_splitk": _ported_tep8(Kind.BITWISE, "the TP8 batch split-K projection kernels"),
         "finalize_entry_trigger": _ported_tep8(
@@ -719,15 +736,18 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
             "the widened TP8 finalize transport",
             (Param("MAX_TOKENS", FINALIZE_TRANSPORT_TOKENS, 17, 40),),
         ),
-        "multi_request_combine_gate": _ported(Kind.BITWISE),
-        "router_staged_gemm": _ported(
+        "multi_request_combine_gate": _ported_served(
+            Kind.BITWISE, "the split-KV combine gate, where multi_request_split_kv is served"
+        ),
+        "router_staged_gemm": _ported_served(
             Kind.FLAGGED,
+            "the staged router GEMM, where router_gemm is served",
             (Param("BUILD", (ROUTER_STAGED_BUILD,), choices=ROUTER_STAGED_BUILDS),),
         ),
-        # NOT default-on: it resolved off (dependency) in BOTH measured arms, so the
-        # bitwise-clean SPEED-Bench result does not cover it.  Knob-only until it does.
-        "drafter_fused_prep": _ported(
-            Kind.FLAGGED, (Param("MIN_REQUESTS", DRAFTER_PREP_MIN_REQUESTS, 1, 64),)
+        "drafter_fused_prep": _ported_served(
+            Kind.FLAGGED,
+            "the drafter's fused step prep, where context_kv_fork is served",
+            (Param("MIN_REQUESTS", DRAFTER_PREP_MIN_REQUESTS, 1, 64),),
         ),
         "tep8_experts_interleaved_fetch": _ported_tep8(
             Kind.FLAGGED, "the expert kernel's interleaved weight fetch"
