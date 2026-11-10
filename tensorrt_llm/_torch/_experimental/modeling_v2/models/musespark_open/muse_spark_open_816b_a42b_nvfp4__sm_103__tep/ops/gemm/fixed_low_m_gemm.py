@@ -269,6 +269,27 @@ def tactic_error(m: int, k: int, n: int, tactic: tuple[int, int, int, int]) -> s
     return None
 
 
+@functools.lru_cache(maxsize=None)
+def batch_splitk_tactic_error(
+    m: int, k: int, n: int, tactic: tuple[int, int, int, int]
+) -> str | None:
+    """Why ``batch_splitk_gemm`` cannot run ``tactic`` on ``x [m, k] @ weight [n, k].T``, or None.
+
+    The ``OnBatchSplitK`` counterpart of ``tactic_error``: that one asks flashinfer, whose shared
+    memory budget is the smaller of the two, so it refuses the deeper rings this kernel is chosen
+    for. No launch.
+    """
+    try:
+        from . import batch_splitk_gemm as _bsk
+    except ImportError as error:  # pragma: no cover - import guard
+        return f"the batch split-K kernel is not importable ({error})"
+    try:
+        _bsk.validate(_bsk.BatchSplitKTactic(*tactic), m, n, k)
+    except ValueError as error:
+        return f"{type(error).__name__}: {error}"
+    return None
+
+
 def refused_rows(tp_size: int = 8, capability: tuple[int, int] | None = None) -> list[str]:
     """The rows of the ``splitk_tactics(tp_size, capability)`` table the kernel refuses
     (``tactic_error``), one ``"(M, K, N) tactic: reason"`` each; empty when every row
@@ -283,7 +304,15 @@ def refused_rows(tp_size: int = 8, capability: tuple[int, int] | None = None) ->
         return []
     refused = []
     for (m, k, n), tactic in sorted(table.items()):
-        error = tactic_error(m, k, n, tuple(tactic))
+        # An OnBatchSplitK row runs on batch_splitk_gemm's copy of the kernel, not flashinfer's,
+        # and its reduce-scatter epilogue leaves room for a deeper ring -- so it carries stage
+        # counts flashinfer refuses at the same tile, by design. Checking it with
+        # ``tactic_error`` asks the wrong kernel and rejects a row that runs.
+        error = (
+            batch_splitk_tactic_error(m, k, n, tactic)
+            if isinstance(tactic, OnBatchSplitK)
+            else tactic_error(m, k, n, tuple(tactic))
+        )
         if error is not None:
             refused.append(f"({m}, {k}, {n}) {tuple(tactic)}: {error}")
     return refused
