@@ -121,17 +121,18 @@ RETIRED: Mapping[str, str] = types.MappingProxyType(
         "MUSESPARK_OPEN_DRAFTER_FUSED_PREP_MIN_REQUESTS": (
             PREFIX + "DRAFTER_FUSED_PREP=on, with its MIN_REQUESTS"
         ),
+        # The ring-buddy row cap is the target's own again (``ring_buddy.MAX_ROWS_BY_SM_TP``),
+        # so these four have no knob to point at: the paths they switched are gone.
         "MUSESPARK_OPEN_RING_BUDDY_MAX_ROWS": (
-            PREFIX + "TEP8_RING_BUDDY_WIDE=on, with its MAX_ROWS"
+            "nothing: the stacked path's row cap is the target's own "
+            "(kernels/replicated_experts/ring_buddy.MAX_ROWS_BY_SM_TP)"
         ),
         "TRTLLM_MUSESPARK_TEP8_WIDE_BALANCE_ROWS": (
-            PREFIX + "TEP8_WIDE_BALANCE=on, with its MAX_ROWS"
+            "nothing: the balanced placement has no band above the stacked cap here"
         ),
-        "MUSESPARK_OPEN_RING_BUDDY_STATS": (
-            PREFIX + "RING_BUDDY_STATS=on, with its INTERVAL_S (whole seconds)"
-        ),
+        "MUSESPARK_OPEN_RING_BUDDY_STATS": "nothing: the placement census is not built here",
         "TRTLLM_MUSESPARK_TEP8_EXPERTS_IN_KERNEL_PLACEMENT": (
-            PREFIX + "TEP8_EXPERTS_IN_KERNEL_PLACEMENT=on"
+            "nothing: the batch builds take the assign program's placement"
         ),
         "TRTLLM_MUSESPARK_TEP8_EXPERTS_INTERLEAVED_FETCH": (
             PREFIX + "TEP8_EXPERTS_INTERLEAVED_FETCH=on"
@@ -618,23 +619,6 @@ ROUTER_STAGED_BUILDS = ("bulk", "v4", "bulk-prewait", "v4-prewait")
 ROUTER_STAGED_BUILD = "bulk-prewait"
 #: ``drafter_fused_prep__MIN_REQUESTS``: ``ops/spec/drafter_step_prep.DEFAULT_MIN_REQUESTS``.
 DRAFTER_PREP_MIN_REQUESTS = 2
-#: ``tep8_ring_buddy_wide__MAX_ROWS``: the stacked path's row cap on the tep8 ring, replacing
-#: ``kernels/replicated_experts/ring_buddy.MAX_ROWS`` (16). 128 is ``8 * B`` for a 16-request
-#: verify step at K = 7; the ceiling is one ``ring_buddy_assign`` program's rows
-#: (``ops/moe/ring_buddy_assign.MAX_SLOTS // TOP_K``), which ``install`` refuses to exceed.
-RING_BUDDY_MAX_ROWS = 128
-RING_BUDDY_ROW_CEILING = 256
-#: ``tep8_wide_balance__MAX_ROWS``: the band the balanced NVFP4 placement adds above the
-#: stacked cap, from ``ring_buddy_assign.WIDE_BALANCE_MIN_ROWS`` (129) to one wide
-#: ``ring_buddy_assign`` program's rows (``WIDE_MAX_SLOTS // TOP_K``). The default stays at the
-#: narrow program's ceiling; the band above it is reached only by setting the parameter, and
-#: the wide program places every call of more than 64 rows.
-WIDE_BALANCE_ROWS = 256
-WIDE_BALANCE_MIN_ROWS = 129
-WIDE_BALANCE_ROW_CEILING = 512
-#: ``ring_buddy_stats__INTERVAL_S``: seconds between the placement-census reports TP rank 0
-#: logs. Whole seconds only (the knob grammar has no fractional parameter).
-RING_BUDDY_STATS_INTERVAL_S = 60
 
 
 def _tep4_path_rule() -> Rule:
@@ -744,33 +728,6 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
         # bitwise-clean SPEED-Bench result does not cover it.  Knob-only until it does.
         "drafter_fused_prep": _ported(
             Kind.FLAGGED, (Param("MIN_REQUESTS", DRAFTER_PREP_MIN_REQUESTS, 1, 64),)
-        ),
-        "tep8_ring_buddy_wide": _ported_tep8(
-            Kind.FLAGGED,
-            "the TP8 ring-buddy placement's wide row cap",
-            (Param("MAX_ROWS", RING_BUDDY_MAX_ROWS, 1, RING_BUDDY_ROW_CEILING),),
-        ),
-        "tep8_wide_balance": _ported_tep8(
-            Kind.FLAGGED,
-            "the 256-row wide balance",
-            (
-                Param(
-                    "MAX_ROWS",
-                    WIDE_BALANCE_ROWS,
-                    WIDE_BALANCE_MIN_ROWS,
-                    WIDE_BALANCE_ROW_CEILING,
-                ),
-            ),
-        ),
-        # Diagnostics: one extra assign launch per placement, and the in-kernel placement
-        # stands aside for it (``ring_buddy``'s ``_stats is None``), so it is never on by
-        # itself under ``auto``.
-        "ring_buddy_stats": _ported(
-            Kind.FLAGGED,
-            (Param("INTERVAL_S", RING_BUDDY_STATS_INTERVAL_S, 1, 86400),),
-        ),
-        "tep8_experts_in_kernel_placement": _ported_tep8(
-            Kind.FLAGGED, "placement computed inside the expert kernel"
         ),
         "tep8_experts_interleaved_fetch": _ported_tep8(
             Kind.FLAGGED, "the expert kernel's interleaved weight fetch"

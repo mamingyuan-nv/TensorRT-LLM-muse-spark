@@ -304,24 +304,6 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         ("preattn_prep",),
     ),
     FastPath("replicated_experts", "ring-buddy expert replication, balanced", "load"),
-    FastPath(
-        "tep8_ring_buddy_wide",
-        "the balanced tep8 stacked path on decode calls above its 16-row cap",
-        "load",
-        ("replicated_experts",),
-    ),
-    FastPath(
-        "tep8_wide_balance",
-        "the NVFP4 layers' balanced placement above the stacked cap, on the wide assign program",
-        "load",
-        ("replicated_experts",),
-    ),
-    FastPath(
-        "ring_buddy_stats",
-        "a placement census per call, reported on an interval by TP rank 0",
-        "load",
-        ("replicated_experts",),
-    ),
     # persistent_experts and bf16_routed_experts run over the ring-buddy stack with
     # replicated_experts, else over the rank's own expert block (the owner-only window).
     FastPath("persistent_experts", "NVFP4 experts as one persistent launch", "load"),
@@ -330,12 +312,6 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "stacked NVFP4 expert calls of 9..32 rows on the persistent kernel's batch builds",
         "load",
         ("persistent_experts", "replicated_experts"),
-    ),
-    FastPath(
-        "tep8_experts_in_kernel_placement",
-        "the batch builds placing the step's selection themselves, with no assign launch",
-        "load",
-        ("tep8_persistent_batch_experts",),
     ),
     FastPath(
         "tep8_experts_interleaved_fetch",

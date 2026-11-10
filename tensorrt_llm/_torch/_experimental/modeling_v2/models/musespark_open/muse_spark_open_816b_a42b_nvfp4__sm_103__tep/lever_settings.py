@@ -81,9 +81,6 @@ def apply(plan: "_dispatch.Plan") -> None:
     two_shot = on("finalize_two_shot") and tep8
     wide_hops = on("wide_drafter_hops") and tep8
     transport_wide = on("tep8_finalize_transport_wide")
-    rb_wide = on("tep8_ring_buddy_wide")
-    rb_balance = on("tep8_wide_balance")
-    rb_stats = on("ring_buddy_stats")
     settings = (
         # Dense GEMMs.
         (
@@ -104,27 +101,6 @@ def apply(plan: "_dispatch.Plan") -> None:
             "ops.attention.multi_request_split_kv",
             dict(combine_gate=on("multi_request_combine_gate")),
             dict(combine_gate=False),
-        ),
-        # Experts. ``ring_buddy.configure`` also hands the wide band to ``ring_buddy_assign``,
-        # which owns it, so both modules stay in step from this one call.
-        (
-            "kernels.replicated_experts.ring_buddy",
-            dict(
-                in_kernel_placement=on("tep8_experts_in_kernel_placement"),
-                tep8_max_rows=plan.param("tep8_ring_buddy_wide", "MAX_ROWS") if rb_wide else None,
-                wide_balance_rows=(
-                    plan.param("tep8_wide_balance", "MAX_ROWS") if rb_balance else None
-                ),
-                stats_interval_s=(
-                    plan.param("ring_buddy_stats", "INTERVAL_S") if rb_stats else None
-                ),
-            ),
-            dict(
-                in_kernel_placement=False,
-                tep8_max_rows=None,
-                wide_balance_rows=None,
-                stats_interval_s=None,
-            ),
         ),
         (
             "ops.moe.persistent_experts",
