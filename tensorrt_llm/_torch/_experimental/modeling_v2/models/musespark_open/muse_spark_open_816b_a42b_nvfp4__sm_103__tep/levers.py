@@ -727,7 +727,7 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
         "tep8_wide_direct_pool": _ported_tep8(
             Kind.FLAGGED, "pool_into_route's TP8 wide direct sites"
         ),
-        "tep8_wide_direct_transports": _ported_served(
+        "tep8_wide_direct_transports": _ported_tep8(
             Kind.FLAGGED,
             "the wide direct transports, where wide_projection_gathers is served",
             (Param("SITES", WIDE_DIRECT_SITES, choices=WIDE_DIRECT_SITES),),
@@ -741,15 +741,15 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
             "the widened TP8 finalize transport",
             (Param("MAX_TOKENS", FINALIZE_TRANSPORT_TOKENS, 17, 40),),
         ),
-        "multi_request_combine_gate": _ported_served(
+        "multi_request_combine_gate": _ported_tep8(
             Kind.BITWISE, "the split-KV combine gate, where multi_request_split_kv is served"
         ),
-        "router_staged_gemm": _ported_served(
+        "router_staged_gemm": _ported_tep8(
             Kind.FLAGGED,
             "the staged router GEMM, where router_gemm is served",
             (Param("BUILD", (ROUTER_STAGED_BUILD,), choices=ROUTER_STAGED_BUILDS),),
         ),
-        "drafter_fused_prep": _ported_served(
+        "drafter_fused_prep": _ported_tep8(
             Kind.FLAGGED,
             "the drafter's fused step prep, where context_kv_fork is served",
             (Param("MIN_REQUESTS", DRAFTER_PREP_MIN_REQUESTS, 1, 64),),
