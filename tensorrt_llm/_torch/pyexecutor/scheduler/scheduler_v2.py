@@ -406,6 +406,9 @@ class ShortestPrefillFirstOrder:
     too, however much leftover budget it has been given since. A long cold
     prompt that shorter requests keep to a trickle of tokens therefore reaches
     its first token at most N passes plus its own prefill after it arrived.
+    With ``aged_lead_every`` K > 1 such a request goes ahead only on every K-th
+    pass and takes what is left of the budget on the others, so shorter
+    requests keep most passes while it finishes.
 
     The reordering may try a request that has not started prefilling ahead of
     one that has. The scheduler therefore never lets the former preempt the
@@ -416,9 +419,10 @@ class ShortestPrefillFirstOrder:
     per request and only when there is something to reorder.
     """
 
-    def __init__(self, max_wait_passes: int, max_age_passes: int = 0):
+    def __init__(self, max_wait_passes: int, max_age_passes: int = 0, aged_lead_every: int = 1):
         self.max_wait_passes = max_wait_passes
         self.max_age_passes = max_age_passes
+        self.aged_lead_every = max(aged_lead_every, 1)
         self._pass = 0
         self._waiting_since: dict[int, int] = {}
         self._arrived_at: dict[int, int] = {}
@@ -470,12 +474,13 @@ class ShortestPrefillFirstOrder:
         context_reqs = [r for r in pending_ctx if r.state_value == context_init_state_value]
         if not reorder or len(context_reqs) < 2:
             return pending_ctx
+        age_leads = self.max_age_passes > 0 and self._pass % self.aged_lead_every == 0
 
         def admission_key(item):
             arrival, req = item
             waited = self._pass - self._waiting_since[req.py_request_id]
             if waited >= self.max_wait_passes or (
-                self.max_age_passes > 0
+                age_leads
                 and self._pass - self._arrived_at[req.py_request_id] >= self.max_age_passes
             ):
                 return (0, 0, arrival)
@@ -625,6 +630,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._shortest_prefill_first = ShortestPrefillFirstOrder(
                 _read_non_negative_int_env("TRTLLM_SCHED_SPF_MAX_WAIT_PASSES", 128),
                 max_age_passes=_read_non_negative_int_env("TRTLLM_SCHED_SPF_MAX_AGE_PASSES", 0),
+                aged_lead_every=_read_non_negative_int_env("TRTLLM_SCHED_SPF_AGED_LEAD_EVERY", 1),
             )
         self._context_admission_stats: Counter = Counter()
 
@@ -660,7 +666,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"{self._shortest_prefill_first is not None}"
                 + (
                     f" (max_wait_passes={self._shortest_prefill_first.max_wait_passes}, "
-                    f"max_age_passes={self._shortest_prefill_first.max_age_passes})"
+                    f"max_age_passes={self._shortest_prefill_first.max_age_passes}, "
+                    f"aged_lead_every={self._shortest_prefill_first.aged_lead_every})"
                     if self._shortest_prefill_first is not None
                     else ""
                 )
