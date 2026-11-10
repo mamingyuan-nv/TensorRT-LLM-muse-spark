@@ -71,7 +71,6 @@ BF16x3 router's, so top-8 near-ties can flip (N-class).
 
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 import torch
@@ -180,10 +179,9 @@ TEP8_CAPABILITY = (10, 3)
 #: fork's ``router_shard_rows`` launch programmatic (``router_shard_rows(enable_pdl=True)``: the
 #: weight tile streams while the attention hop finishes, the rows and the stores follow the hop;
 #: ``TEP8_ROUTER_SHARD_EARLY_TRIGGER`` also releases the routed pool kernel at the shard's entry)
-#: and launches it with ``TEP8_ROUTER_SHARD_EARLY_TILING``. Same bits. Read once, in
-#: ``install_tep8``; ``0``, empty or unset changes nothing; anything else raises on every rank.
-TEP8_ROUTER_SHARD_EARLY_ENV = "TRTLLM_MUSESPARK_TEP8_ROUTER_SHARD_EARLY"
-#: ``router_shard_rows``' ``rows:per:experts`` tiling under ``TEP8_ROUTER_SHARD_EARLY_ENV``: two rows
+#: and launches it with ``TEP8_ROUTER_SHARD_EARLY_TILING``. Same bits. Armed by the
+#: ``tep8_router_shard_early`` lever, read once in ``install_tep8``.
+#: ``router_shard_rows``' ``rows:per:experts`` tiling under that lever: two rows
 #: and two experts per program (128 / 192 / 256 programs at 16 / 24 / 32 rows, 64 registers, one
 #: wave beside the pool GEMM). Chosen on GB300 in the served 62-layer TEP8 chain (8 ranks, two tray
 #: pairs), paired against the plain launch: -10..-15 / -48..-62 / -104..-113 us per step at 16 / 24 /
@@ -197,18 +195,20 @@ TEP8_ROUTER_SHARD_EARLY_TILING = "16:2:2,24:2:2,32:2:2"
 TEP8_ROUTER_SHARD_EARLY_TRIGGER = "entry"
 
 
-def tep8_router_shard_early(value: Optional[str] = None) -> bool:
-    """``TRTLLM_MUSESPARK_TEP8_ROUTER_SHARD_EARLY`` (or ``value``) as a bool.
+#: ``tep8_router_shard_early``'s decision, set by ``lever_settings.apply`` before any install.
+#: ``False`` until then, so a tree nobody configured keeps the plain launch.
+_EARLY: bool = False
 
-    Raises:
-        ValueError: for a value other than unset, empty, ``0`` or ``1``.
-    """
-    raw = (os.environ.get(TEP8_ROUTER_SHARD_EARLY_ENV, "") if value is None else value).strip()
-    if raw in ("", "0"):
-        return False
-    if raw == "1":
-        return True
-    raise ValueError(f"[musespark_open] {TEP8_ROUTER_SHARD_EARLY_ENV}={raw!r}: expected 0 or 1")
+
+def configure(early: bool = False) -> None:
+    """Set whether the router shard launches early. ``lever_settings`` owns this."""
+    global _EARLY
+    _EARLY = bool(early)
+
+
+def tep8_router_shard_early() -> bool:
+    """Whether the early router shard is armed, from the lever rather than the environment."""
+    return _EARLY
 
 
 def tep8_router_shard_mode(wide: bool = False) -> str:
@@ -298,14 +298,14 @@ def install_tep8(model: MuseSparkOpenModel, mode: str) -> int:
     )
     if early:
         logger.info(
-            f"[musespark_open] tep8 router shard: {TEP8_ROUTER_SHARD_EARLY_ENV}=1: router_shard_rows "
+            "[musespark_open] tep8 router shard: tep8_router_shard_early: router_shard_rows "
             "on the router fork is a programmatic launch (weight tile before its dependency wait, "
             f"dependents released at {'entry' if TEP8_ROUTER_SHARD_EARLY_TRIGGER == 'entry' else 'exit'}"
             f"), tiling rows:per:experts {TEP8_ROUTER_SHARD_EARLY_TILING}; same bits"
         )
     elif tep8_router_shard_early():
         logger.warning(
-            f"[musespark_open] {TEP8_ROUTER_SHARD_EARLY_ENV}=1 needs the tep8_router_shard lever "
+            "[musespark_open] tep8_router_shard_early needs the tep8_router_shard lever "
             f"in rows mode (router_shard_rows); with {mode} it changes nothing"
         )
     return len(layers)

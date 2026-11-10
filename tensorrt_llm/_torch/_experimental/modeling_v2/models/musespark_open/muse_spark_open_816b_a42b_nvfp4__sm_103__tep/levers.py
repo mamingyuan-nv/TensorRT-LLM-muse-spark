@@ -134,6 +134,7 @@ RETIRED: Mapping[str, str] = types.MappingProxyType(
         "TRTLLM_MUSESPARK_TEP8_EXPERTS_IN_KERNEL_PLACEMENT": (
             "nothing: the batch builds take the assign program's placement"
         ),
+        "TRTLLM_MUSESPARK_TEP8_ROUTER_SHARD_EARLY": (PREFIX + "TEP8_ROUTER_SHARD_EARLY=on"),
         "TRTLLM_MUSESPARK_TEP8_EXPERTS_INTERLEAVED_FETCH": (
             PREFIX + "TEP8_EXPERTS_INTERLEAVED_FETCH=on"
         ),
@@ -716,6 +717,10 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
             Kind.FLAGGED, "the stacked expert call launched with its placement's early trigger"
         ),
         "tep8_router_shard": _ported_tep8(Kind.FLAGGED, "the TP8 wide-prologue router shard"),
+        "tep8_router_shard_early": _ported_served(
+            Kind.BITWISE,
+            "the router shard's programmatic launch, where tep8_router_shard is in rows mode",
+        ),
         "tep8_router_shard_wide": _ported_tep8(
             Kind.FLAGGED, "router_shard_wide's built-in bits on the TP8 wide prologue"
         ),

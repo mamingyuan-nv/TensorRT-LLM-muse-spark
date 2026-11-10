@@ -722,11 +722,16 @@ class DenseGemmPlan:
         enable_pdl: bool,
         capability: Optional[Tuple[int, int]] = None,
         wide: Optional[Mapping[str, Tuple[str, ...]]] = None,
+        attn_block: Optional[Mapping[str, Tuple[Optional[str], ...]]] = None,
     ) -> None:
         self.kernels = dict(kernels)
         #: ``wide_dense_gemms``: the kernel of a site's 9..32-row calls (``wide[site][rows - 9]``);
         #: a site it does not name keeps the built-in dispatch at those rows.
         self.wide = dict(wide or {})
+        #: ``attn_block_splitk``: the batch split-K cell of a site's 9..32-row calls
+        #: (``attn_block[site][rows - WIDE_MIN_ROWS]``, ``None`` where the served call runs).
+        #: Empty when the lever is off, which is what ``attn_block_kernel_for`` reads.
+        self.attn_block = dict(attn_block or {})
         #: The 9..32-row table (``set_wide_kernels``) and whether the current forward arms it.
         self.wide_kernels: Dict[str, Tuple[str, ...]] = {}
         self.wide_armed = False
@@ -1386,8 +1391,33 @@ def install(
             "whole replicated weight"
         )
     wide_table = wide_kernel_table(capability, tp_size, sharded, kernels) if wide else {}
+    batch_table: Mapping[str, Tuple[Optional[str], ...]] = {}
+    if _BATCH_SPLITK:
+        if (tuple(capability), tp_size) in BATCH_KERNELS_BY_SM_TP and sharded:
+            batch_table = batch_kernel_table(capability, tp_size, sharded, kernels)
+        else:
+            logger.warning(
+                "[musespark_open] tep8_batch_splitk is measured for SM (10, 3) at "
+                f"TP8 with the sharded pooler and unpooler; SM {tuple(capability)} at TP{tp_size} "
+                f"({'sharded' if sharded else 'replicated'}) keeps the built-in calls"
+            )
+    attn_table: Mapping[str, Tuple[Optional[str], ...]] = {}
+    if _ATTN_BLOCK_SPLITK:
+        if (tuple(capability), tp_size) in ATTN_BLOCK_KERNELS_BY_SM_TP and sharded:
+            attn_table = attn_block_kernel_table(capability, tp_size, sharded)
+        else:
+            logger.warning(
+                "[musespark_open] tep8_attn_block_splitk has no table for SM "
+                f"{tuple(capability)} at TP{tp_size} "
+                f"({'sharded' if sharded else 'replicated'}); the served calls run"
+            )
     plan = DenseGemmPlan(
-        kernels, prefetch=prefetch, enable_pdl=LAUNCH_PDL, capability=capability, wide=wide_table
+        kernels,
+        prefetch=prefetch,
+        enable_pdl=LAUNCH_PDL,
+        capability=capability,
+        wide=wide_table,
+        attn_block=attn_table,
     )
     plan.tp_size = tp_size
     if batch_table:

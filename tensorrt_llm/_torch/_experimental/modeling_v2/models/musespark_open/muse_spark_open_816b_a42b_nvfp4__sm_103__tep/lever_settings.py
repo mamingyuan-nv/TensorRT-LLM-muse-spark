@@ -109,6 +109,11 @@ def apply(plan: "_dispatch.Plan") -> None:
         ),
         # Routing.
         (
+            "kernels.wide_prologue.prologue",
+            dict(early=on("tep8_router_shard_early")),
+            dict(early=False),
+        ),
+        (
             "ops.moe.router_gemm",
             dict(staged=_router_staged_build(plan)),
             dict(staged=None),

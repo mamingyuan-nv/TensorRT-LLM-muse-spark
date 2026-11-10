@@ -235,6 +235,12 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         ("moe_prologue",),
     ),
     FastPath(
+        "tep8_router_shard_early",
+        "the tep8 router shard launched programmatically, its weight tile before the wait",
+        "construct",
+        ("tep8_router_shard",),
+    ),
+    FastPath(
         "tep8_router_shard_wide",
         "that router shard on the built-in wide bits instead of each row's one-request bits",
         "construct",
