@@ -141,6 +141,13 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "construct",
         ("dense_gemms",),
     ),
+    # Different band from wide_dense_gemms above (9..32 rows), so the two sit side by side.
+    FastPath(
+        "tep8_batch_splitk",
+        "TP8 decode projections of 33..160 rows on batched split-K kernels",
+        "construct",
+        ("dense_gemms",),
+    ),
     FastPath(
         "dense_gemm_prefetch",
         "L2 prefetch of the next dense projection's weight",
