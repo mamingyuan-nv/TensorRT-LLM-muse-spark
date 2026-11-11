@@ -231,26 +231,56 @@ def _refuse_under_capture(what: str) -> None:
 _FETCH_LOGGED: list = []
 #: ``tep8_experts_interleaved_fetch``: the batch builds' ``fetch_kb``, 0 while it is off.
 _FETCH_KB = 0
+#: ``tep8_persistent_batch_experts__MAX_ROWS``: the largest stacked call the batch builds
+#: serve, 0 while the lever is off (then only the 8-row and wide builds run).
+_BATCH_ROWS = 0
+#: ``tep8_experts_early_start``: whether the batch builds take their placement's early
+#: trigger. Meaningful only where ``_BATCH_ROWS`` is set.
+_EARLY_START = False
 
 
-def configure(*, interleaved_fetch: bool = False) -> None:
-    """Set the batch builds' interleaved fetch.
+def configure(
+    *,
+    interleaved_fetch: bool = False,
+    batch_rows: int = 0,
+    early_start: bool = False,
+) -> None:
+    """Set the batch builds' reach, early trigger and interleaved fetch.
 
-    ``lever_settings.apply`` sets it from the model's plan before any install; off, the
-    default, leaves ``fetch_kb`` at 0 and the builds fetch as before.
+    ``lever_settings.apply`` sets these from the model's plan before any install, so both
+    ``prepare`` (which compiles the builds) and ``__call__`` (which dispatches to them) see
+    them without the caller passing anything. Off -- the default -- leaves ``fetch_kb`` at 0
+    and no batch build is compiled or taken, exactly as before.
 
     Args:
         interleaved_fetch: the ``tep8_experts_interleaved_fetch`` lever; on, the builds take
             ``BATCH_FETCH_KB`` (``_FETCH_KB``).
+        batch_rows: the ``tep8_persistent_batch_experts`` lever's ``MAX_ROWS`` (9..32), or 0
+            while it is off.
+        early_start: the ``tep8_experts_early_start`` lever.
     """
-    global _FETCH_KB
+    global _FETCH_KB, _BATCH_ROWS, _EARLY_START
     _FETCH_KB = BATCH_FETCH_KB if interleaved_fetch else 0
+    _BATCH_ROWS = int(batch_rows)
+    _EARLY_START = bool(early_start)
 
 
 def batch_fetch_kb() -> int:
     """The batch builds' ``fetch_kb``: ``BATCH_FETCH_KB`` under
     ``tep8_experts_interleaved_fetch``, else 0."""
     return _FETCH_KB
+
+
+def batch_max_rows() -> int:
+    """The largest stacked call the batch builds serve under
+    ``tep8_persistent_batch_experts``, else 0."""
+    return _BATCH_ROWS
+
+
+def batch_early_start() -> bool:
+    """Whether the batch builds take their placement's early trigger
+    (``tep8_experts_early_start``)."""
+    return _EARLY_START
 
 
 def _log_fetch_once(fetch_kb: int) -> None:
@@ -592,8 +622,8 @@ class PersistentExperts(OpWrapper):
         output1_scale_scalar: torch.Tensor,
         output1_scale_gate_scalar: torch.Tensor,
         output2_scale_scalar: torch.Tensor,
-        batch: bool = False,
-        early_start: bool = False,
+        batch: Optional[bool] = None,
+        early_start: Optional[bool] = None,
         fetch_kb: Optional[int] = None,
         place_rank: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -603,7 +633,14 @@ class PersistentExperts(OpWrapper):
         device = hidden_states.device
         rows_in = hidden_states.shape[0]
         num_local = gemm1_weights.shape[0]
-        batch = bool(batch) and rows_in > MAX_ROWS
+        if batch is None:
+            # What ``configure`` left: the batch builds serve 9..``batch_max_rows()`` rows,
+            # and ``prepare`` compiled exactly those. Above that bound the wide build runs.
+            batch = MAX_ROWS < rows_in <= batch_max_rows()
+        else:
+            batch = bool(batch) and rows_in > MAX_ROWS
+        if early_start is None:
+            early_start = batch_early_start()
         early_start = bool(early_start) and batch
         place = -1
         if place_rank is not None:
@@ -680,8 +717,8 @@ class PersistentExperts(OpWrapper):
         gemm2_weights_scale: torch.Tensor,
         early=None,
         wide: bool = False,
-        batch_rows: int = 0,
-        early_start: bool = False,
+        batch_rows: Optional[int] = None,
+        early_start: Optional[bool] = None,
         fetch_kb: Optional[int] = None,
         place_rank: Optional[int] = None,
     ) -> None:
@@ -692,11 +729,16 @@ class PersistentExperts(OpWrapper):
         workspace's ``EarlyExpertIds``) the early-ids variant
         is compiled too; with ``wide``, the wide build and its workspace as well;
         with ``batch_rows`` above ``MAX_ROWS``, every batch build that serves 9..``batch_rows``
-        rows and its workspace, and with ``early_start`` their early-start variants too, all
+        rows and its workspace, and with ``early_start`` their early-start variants too (both
+        by default what ``configure`` left, so the levers reach the builds on their own), all
         with the batch calls' fetch (``fetch_kb``, by default ``batch_fetch_kb()``); with
         ``place_rank`` (0..7, the 64-expert window) their in-kernel placement variants as well.
         """
         device = gemm1_weights.device
+        if batch_rows is None:
+            batch_rows = batch_max_rows()
+        if early_start is None:
+            early_start = batch_early_start()
         if batch_rows > MAX_ROWS:
             fetch = batch_fetch_kb() if fetch_kb is None else int(fetch_kb)
             if fetch and fetch_kb is None:

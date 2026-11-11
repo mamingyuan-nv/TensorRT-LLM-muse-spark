@@ -497,11 +497,15 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
     two_windows = 2 * backend.expert_size_per_partition
     persistent_op = None
     persistent_windows = frozenset()
+    # The rows the persistent kernel serves: its 8-row builds, and under
+    # ``tep8_persistent_batch_experts`` the batch builds ``prepare`` compiles below.
+    persistent_rows = 0
     if persistent:
         from ...ops.moe import persistent_experts as _persistent
 
         if persistent_eligible(backend):
             persistent_op = _persistent
+            persistent_rows = max(_persistent.MAX_ROWS, _persistent.batch_max_rows())
             persistent_windows = frozenset(
                 window for window in (stacks or {}) if window in _persistent.WINDOWS
             )
@@ -523,11 +527,12 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
         served = (
             persistent_op is not None
             and window in persistent_windows
-            and x.fp4_tensor.shape[0] <= persistent_op.MAX_ROWS
+            and x.fp4_tensor.shape[0] <= persistent_rows
         )
         if window > two_windows and not served:
             # The three-window placement runs only where the persistent kernel serves the
-            # call (the prologue's steps of at most 8 rows); every rank shares this shape.
+            # call (the prologue's steps of at most ``persistent_rows``); every rank shares
+            # this shape.
             raise RuntimeError(
                 f"three_window_placement: a {window}-expert placement reached a call "
                 f"of {x.fp4_tensor.shape[0]} rows the persistent expert kernel does not serve"
