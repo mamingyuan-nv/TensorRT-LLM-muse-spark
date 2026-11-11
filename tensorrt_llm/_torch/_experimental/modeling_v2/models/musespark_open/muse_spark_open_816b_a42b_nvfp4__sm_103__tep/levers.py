@@ -854,8 +854,8 @@ def _with_measured(rules: Mapping[str, Rule]) -> Dict[str, Rule]:
 
 
 #: Every lever whose rule is not the default; every other served lever is on under ``auto``
-#: and ``baseline``. ``RULES`` below is this with the measured points layered on.
-_RULES_BASE: Mapping[str, Rule] = (
+#: and ``baseline``. It is rebound below, with the measured points layered on.
+RULES: Mapping[str, Rule] = types.MappingProxyType(
     {
         "lm_head_inbox": Rule(
             "upstream",
@@ -1017,8 +1017,9 @@ _RULES_BASE: Mapping[str, Rule] = (
     }
 )
 
-#: ``_RULES_BASE``, with each lever the measured tep8 gen points pin reading them first.
-RULES: Mapping[str, Rule] = types.MappingProxyType(_with_measured(_RULES_BASE))
+# Rebound, rather than wrapped in place, so the table above stays exactly as it reads: every
+# lever the measured tep8 gen points pin now consults them before its own rule.
+RULES = types.MappingProxyType(_with_measured(RULES))
 
 
 def default_param(name: str, key: str) -> object:
