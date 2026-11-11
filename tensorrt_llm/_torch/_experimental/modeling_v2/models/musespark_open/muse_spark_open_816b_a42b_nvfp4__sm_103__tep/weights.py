@@ -117,6 +117,24 @@ def _install_ring_buddy(
         # sm103 tep8: the balanced placement also takes the 17..32-row decode steps
         # (three and four requests), one ring_buddy_assign program of 256 slots.
         extra["max_rows"] = max_rows
+    batch_rows = _tep8_persistent_batch_rows(
+        compute_capability,
+        mapping,
+        plan.enabled("persistent_experts"),
+        max_rows,
+        plan.param("tep8_persistent_batch_experts", "MAX_ROWS")
+        if plan.enabled("tep8_persistent_batch_experts")
+        else 0,
+    )
+    if batch_rows:
+        extra["persistent_rows"] = batch_rows
+    if _tep8_experts_switch(
+        "tep8_experts_early_start",
+        plan.enabled("tep8_experts_early_start"),
+        batch_rows,
+        EARLY_START_WHAT,
+    ):
+        extra["persistent_early_start"] = True
     _ring_buddy.install(
         text_model,
         mapping,

@@ -15,8 +15,9 @@ a compiler, or change what a worker does, by being imported.
 
 The levers that do not reach their site this way are read at their install instead, where the
 plan is already in scope: ``tep8_router_shard`` and ``tep8_wide_direct_transports``
-(``layers.adopt_model``), ``tep8_wide_direct_pool`` (``weights.install_loaded_features``),
-and ``drafter_fused_prep`` (``drafter``'s ``context_kv_fork`` install).
+(``layers.adopt_model``), ``tep8_persistent_batch_experts``, ``tep8_experts_early_start`` and
+``tep8_wide_direct_pool`` (``weights.install_loaded_features``), and ``drafter_fused_prep``
+(``drafter``'s ``context_kv_fork`` install).
 """
 
 from __future__ import annotations
@@ -117,16 +118,8 @@ def apply(plan: "_dispatch.Plan") -> None:
         ),
         (
             "ops.moe.persistent_experts",
-            dict(
-                interleaved_fetch=on("tep8_experts_interleaved_fetch"),
-                batch_rows=(
-                    plan.param("tep8_persistent_batch_experts", "MAX_ROWS")
-                    if on("tep8_persistent_batch_experts")
-                    else 0
-                ),
-                early_start=on("tep8_experts_early_start"),
-            ),
-            dict(interleaved_fetch=False, batch_rows=0, early_start=False),
+            dict(interleaved_fetch=on("tep8_experts_interleaved_fetch")),
+            dict(interleaved_fetch=False),
         ),
         # Routing.
         (
