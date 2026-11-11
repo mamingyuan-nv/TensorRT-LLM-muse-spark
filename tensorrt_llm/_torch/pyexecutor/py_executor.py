@@ -140,6 +140,25 @@ def _stats_buffer_is_unbounded(max_stats_len: int) -> bool:
     return max_stats_len == _UNBOUNDED_STATS_MAX_LEN
 
 
+# Iteration stats record device memory use. Each torch.cuda.mem_get_info() is
+# an RM ioctl that takes the driver lock; made every iteration it stalls ~1 % of
+# multi-node TEP8 decode steps by 10-100 ms on OCI JHB. Reading it once a second
+# instead leaves stats.gpu_mem_usage at most that stale. One reading per
+# process: an executor process drives one device.
+_MEMINFO_INTERVAL_S = 1.0
+_meminfo_cached: Optional[Tuple[float, Tuple[int, int]]] = None
+
+
+def _iter_stats_mem_get_info() -> Tuple[int, int]:
+    """torch.cuda.mem_get_info() for the iteration stats record, at most once a second."""
+    global _meminfo_cached
+    now = time.monotonic()
+    cached = _meminfo_cached
+    if cached is None or now - cached[0] >= _MEMINFO_INTERVAL_S:
+        cached = _meminfo_cached = (now, torch.cuda.mem_get_info())
+    return cached[1]
+
+
 # Environment variable to enable PyTorch profiler tracing.
 # Set to a path to save detailed tracing of PyTorch operations.
 PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
@@ -2344,7 +2363,7 @@ class PyExecutor:
         stats.num_completed_requests = num_completed_requests
         stats.max_num_active_requests = self.max_num_active_requests
 
-        end, total_gpu_memory = torch.cuda.mem_get_info()
+        end, total_gpu_memory = _iter_stats_mem_get_info()
         stats.gpu_mem_usage = total_gpu_memory - end
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
