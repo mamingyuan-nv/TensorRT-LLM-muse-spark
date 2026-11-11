@@ -466,7 +466,14 @@ def _patch_routing(moe, state: _State) -> None:
     routing.clear_routing_memo = types.MethodType(clear_routing_memo, routing)
 
 
-def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persistent_rows=8):
+def _nvfp4_call(
+    backend,
+    routing,
+    persistent: bool = False,
+    stacks=None,
+    persistent_rows=8,
+    persistent_early_start: bool = False,
+):
     """The stacked call for the native NVFP4 leaf, as its ``run_moe`` makes the built-in one.
 
     ``persistent`` (``persistent_experts``): calls of up to ``persistent_experts``'s
@@ -513,6 +520,8 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
                     window_stacks["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
                     window_stacks["w2_weight"],
                     window_stacks["w2_weight_scale"].view(torch.float8_e4m3fn),
+                    batch_rows=persistent_rows,
+                    early_start=persistent_early_start,
                 )
 
     def call(stacks, x, local_ids, weights_bf16):
@@ -523,11 +532,12 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
         served = (
             persistent_op is not None
             and window in persistent_windows
-            and x.fp4_tensor.shape[0] <= persistent_op.MAX_ROWS
+            and x.fp4_tensor.shape[0] <= persistent_rows
         )
         if window > two_windows and not served:
             # The three-window placement runs only where the persistent kernel serves the
-            # call (the prologue's steps of at most 8 rows); every rank shares this shape.
+            # call (the prologue's steps of at most ``persistent_rows``); every rank shares
+            # this shape.
             raise RuntimeError(
                 f"three_window_placement: a {window}-expert placement reached a call "
                 f"of {x.fp4_tensor.shape[0]} rows the persistent expert kernel does not serve"
@@ -545,6 +555,8 @@ def _nvfp4_call(backend, routing, persistent: bool = False, stacks=None, persist
                 stacks["fc31_scale_c"],
                 stacks["fc31_alpha"],
                 stacks["fc2_alpha"],
+                batch=True,
+                early_start=persistent_early_start,
             )
         tactic = None
         if not AutoTuner.get().is_tuning_mode:
@@ -710,6 +722,7 @@ def _patch_experts(
     persistent: bool = False,
     bf16_unpacked: bool = False,
     persistent_rows: int = 8,
+    persistent_early_start: bool = False,
 ) -> None:
     experts = moe.experts
     backend = _backend(moe)
@@ -722,6 +735,7 @@ def _patch_experts(
             persistent=True,
             stacks=state.by_window,
             persistent_rows=persistent_rows,
+            persistent_early_start=persistent_early_start,
         )
     elif state.kind == "nvfp4":
         stacked_call = _nvfp4_call(backend, routing)
@@ -873,6 +887,7 @@ def install(
     persistent: bool = False,
     bf16_unpacked: bool = False,
     persistent_rows: int = 8,
+    persistent_early_start: bool = False,
     windows: int = 2,
     half: bool = False,
     max_rows: int = MAX_ROWS,
@@ -999,7 +1014,14 @@ def install(
         if failed is None:
             _patch_routing(moe, state)
             try:
-                _patch_experts(moe, state, persistent, bf16_unpacked, persistent_rows)
+                _patch_experts(
+                    moe,
+                    state,
+                    persistent,
+                    bf16_unpacked,
+                    persistent_rows,
+                    persistent_early_start,
+                )
             except Exception as error:  # noqa: BLE001 - every failure must reach the agreement
                 failed = f"layer {index}: {error!r}"
         installed.append(index)
