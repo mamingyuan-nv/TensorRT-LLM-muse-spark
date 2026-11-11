@@ -123,9 +123,26 @@ MAX_ROWS = 16
 #: net faster than the built-in path at 24 / 32 rows.
 MAX_ROWS_BY_SM_TP = {(103, 8): 32}
 
+#: The widest window the persistent kernel's batch builds serve
+#: (``ops/moe/persistent_experts`` asserts ``num_local <= 64`` for one). ``WINDOWS`` also holds
+#: 96, the three-window placement's: its calls keep the 8-row and wide builds, as they did
+#: before the batch builds existed.
+BATCH_MAX_EXPERTS = 64
+
 #: The window the batch builds' in-kernel placement serves: the tep8 ring's two-window 64
 #: (``ops/moe/_persistent_experts/kernel`` compiles it only for ``num_local == 64``).
 IN_KERNEL_PLACEMENT_EXPERTS = 64
+
+
+def takes_batch_builds(window: int) -> bool:
+    """Whether the persistent kernel's batch builds serve a ``window``-expert placement.
+
+    One rule for all three sites that need it -- what ``prepare`` compiles, how many rows the
+    stacked call serves, and whether it asks for a batch build -- so they cannot drift apart.
+    Preparing a 96-expert window with batch rows fails the builds' own ``num_local <= 64``
+    assert at install, which is how they were first found to disagree.
+    """
+    return window <= BATCH_MAX_EXPERTS
 
 
 #: ``tep8_ring_buddy_wide``'s ``MAX_ROWS``, set by ``configure``: it replaces the tep8 entry of
@@ -523,17 +540,24 @@ def _nvfp4_call(
             persistent_windows = frozenset(
                 window for window in (stacks or {}) if window in _persistent.WINDOWS
             )
-            # One compiled kernel per window the layer's placements address.
+            # One compiled kernel per window the layer's placements address. Only a window
+            # the batch builds serve is prepared with them; a wider one (96) would fail their
+            # ``num_local <= 64`` assert at install.
             for window in sorted(persistent_windows):
                 window_stacks = stacks[window]
+                batch_here = persistent_rows if takes_batch_builds(window) else 0
                 _persistent.persistent_experts.prepare(
                     window_stacks["w3_w1_weight"],
                     window_stacks["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
                     window_stacks["w2_weight"],
                     window_stacks["w2_weight_scale"].view(torch.float8_e4m3fn),
-                    batch_rows=persistent_rows,
-                    early_start=persistent_early_start,
-                    place_rank=(persistent_place_rank if persistent_place_rank >= 0 else None),
+                    batch_rows=batch_here,
+                    early_start=persistent_early_start and batch_here > 0,
+                    place_rank=(
+                        persistent_place_rank
+                        if persistent_place_rank >= 0 and window == IN_KERNEL_PLACEMENT_EXPERTS
+                        else None
+                    ),
                 )
 
     def call(stacks, x, local_ids, weights_bf16):
@@ -541,25 +565,27 @@ def _nvfp4_call(
             return None
         x_sf = x.scaling_factor.reshape(-1).view(torch.float8_e4m3fn)
         window = stacks["w3_w1_weight"].shape[0]
-        served = (
-            persistent_op is not None
-            and window in persistent_windows
-            and x.fp4_tensor.shape[0] <= persistent_rows
-        )
+        rows = x.fp4_tensor.shape[0]
+        served = False
+        if persistent_op is not None and window in persistent_windows:
+            # The batch builds reach ``persistent_rows`` on a window of at most 64 experts; a
+            # wider placement keeps the 8-row bound it had before them.
+            cap = persistent_rows if takes_batch_builds(window) else persistent_op.MAX_ROWS
+            served = rows <= cap
         if window > two_windows and not served:
             # The three-window placement runs only where the persistent kernel serves the
-            # call (the prologue's steps of at most ``persistent_rows``); every rank shares
+            # call (the prologue's steps of at most that window's bound); every rank shares
             # this shape.
             raise RuntimeError(
                 f"three_window_placement: a {window}-expert placement reached a call "
-                f"of {x.fp4_tensor.shape[0]} rows the persistent expert kernel does not serve"
+                f"of {rows} rows the persistent expert kernel does not serve"
             )
         if served:
             ids, place = local_ids, None
             if (
                 persistent_place_rank >= 0
                 and window == IN_KERNEL_PLACEMENT_EXPERTS
-                and x.fp4_tensor.shape[0] > persistent_op.MAX_ROWS
+                and rows > persistent_op.MAX_ROWS
                 and state is not None
                 and state.global_ids is not None
             ):
@@ -579,7 +605,7 @@ def _nvfp4_call(
                 stacks["fc31_scale_c"],
                 stacks["fc31_alpha"],
                 stacks["fc2_alpha"],
-                batch=True,
+                batch=takes_batch_builds(window),
                 early_start=persistent_early_start,
                 place_rank=place,
             )
