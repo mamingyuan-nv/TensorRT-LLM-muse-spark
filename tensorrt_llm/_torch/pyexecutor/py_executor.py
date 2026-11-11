@@ -5732,6 +5732,12 @@ class PyExecutor:
                     self._send_kv_async(
                         self.previous_batch.scheduled_requests.all_requests())
 
+                    # The previous forward is done, so a receive admitted
+                    # this iteration (its fence recorded behind that forward)
+                    # can start now rather than at the next iteration's poll.
+                    # Rank-local; a no-op unless receive fences are polled.
+                    self.disagg.publish_ready_gen_receives()
+
                 if self.enable_early_first_token_response:
                     if self.previous_batch is not None and should_process_previous_batch:
                         # Early first-token emission. Must run after

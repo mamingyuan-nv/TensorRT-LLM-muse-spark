@@ -396,6 +396,18 @@ class DisaggTransferCoordinator:
             return {}
         return {req.py_request_id: take(req) for req in requests}
 
+    def publish_ready_gen_receives(self) -> None:
+        """Rank-local, non-blocking: start each admitted receive whose admission
+        readiness event has completed.
+
+        The overlap loop calls this once the previous forward is known to be
+        done, so a receive admitted while that forward was in flight starts then
+        instead of at the next iteration's poll. No collective runs here; the
+        rank-synchronized status poll stays in ``reap_gen_receives``.
+        """
+        if self._defer_unready_gen_receives and self._unpublished_gen_receives:
+            self._publish_ready_gen_receives()
+
     def _publish_ready_gen_receives(self) -> None:
         """Start the asynchronous receive of each waiting request whose
         admission readiness event has completed.
@@ -886,6 +898,9 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         return None
 
     def receive_gen_init(self, admitted: List[LlmRequest]) -> None:
+        return None
+
+    def publish_ready_gen_receives(self) -> None:
         return None
 
     def completed_gen_receives(self, scheduled_batch: "ScheduledRequests") -> List[LlmRequest]:

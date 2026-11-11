@@ -376,6 +376,37 @@ def test_deferral_takes_no_fence_outside_async_transfer_mode(monkeypatch, mode_e
     assert h.taken_fences == []
 
 
+def test_publish_ready_gen_receives_starts_a_ready_receive_without_a_status_poll() -> None:
+    """The overlap loop's publish point starts a receive whose fence has
+    completed since admission. It is rank-local: no status poll runs."""
+    fence = _ScriptedEvent(False, True)
+    h = _deferring_harness({1: fence})
+    req = _gen_init(h, 1)
+    h.coordinator.receive_gen_init([req])
+
+    h.coordinator.publish_ready_gen_receives()
+
+    assert h.transceiver.call_log == [
+        "check_gen_transfer_status:0",
+        "request_and_receive_async:1",
+    ]
+    assert req.state == _RECEIVING
+
+
+def test_publish_ready_gen_receives_is_a_no_op_without_deferral() -> None:
+    """Without deferral every receive starts at admission, so the publish
+    point has nothing to start and queries no fence."""
+    h = CoordinatorHarness()
+    h.kv_cache_manager.take_disagg_receive_ready = Mock()
+    h.coordinator.receive_gen_init([_gen_init(h, 1)])
+    calls = list(h.transceiver.call_log)
+
+    h.coordinator.publish_ready_gen_receives()
+
+    assert h.transceiver.call_log == calls
+    h.kv_cache_manager.take_disagg_receive_ready.assert_not_called()
+
+
 def test_without_deferral_no_fence_is_taken_and_receives_start_at_admission() -> None:
     """The default coordinator leaves the fence to the cache manager and
     starts every receive at admission."""
