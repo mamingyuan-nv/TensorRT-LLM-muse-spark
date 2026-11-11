@@ -862,6 +862,26 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
             Kind.COMPOSITION,
             _always("8-row heads"),
         ),
+        # Default off, on by its knob where a configuration wants it.
+        #
+        # The path's copy-engine gather of the attention input (``ce_gather``, 256 MiB over
+        # 4096..16384-row steps) contends with the NIXL / cuda_ipc writes that send a context
+        # server's KV to the generation servers. Measured on the AgentX GB300 points (pareto04,
+        # one hour, same image, only this lever changed): ctx -> gen sends are bimodal, ~100
+        # GB/s or ~0.6 GB/s, and the slow share tracks prefill load during the send -- 0.2 % at
+        # idle, 32 % at 20-30k tok/s, 70 % above 40k. Slow sends back the context server's four
+        # sender threads up (queue p99 10 s), the generation side waits on KV (receive mean
+        # 1.2 s, p99 16 s) and its slots fill. Off, the same point reads TTFT p90 6.25 s and
+        # 46.3k tok/s/GPU against 12.19 s and 43.1k on; pareto03 and pareto05 move the same way.
+        #
+        # An aggregated server sends no KV, so that contention cannot arise there, but nothing
+        # has measured the path off on one either: a deployment that wants it -- the agg TEP4
+        # line is tuned with it on -- sets MUSESPARK_OPEN_LEVER_CONTEXT_SEQUENCE_PARALLEL=on.
+        "context_sequence_parallel": Rule(
+            "upstream",
+            Kind.COMPOSITION,
+            _knob_only,
+        ),
         "graph_start_qkv_prefetch": Rule(
             "upstream",
             Kind.COMPOSITION,
