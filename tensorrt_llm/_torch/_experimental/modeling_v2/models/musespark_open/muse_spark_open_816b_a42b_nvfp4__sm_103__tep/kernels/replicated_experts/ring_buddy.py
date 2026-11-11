@@ -124,11 +124,21 @@ MAX_ROWS = 16
 MAX_ROWS_BY_SM_TP = {(103, 8): 32}
 
 
+#: ``tep8_ring_buddy_wide``'s ``MAX_ROWS``, set by ``configure``: it replaces the tep8 entry of
+#: ``MAX_ROWS_BY_SM_TP`` so the stacked path takes wider decode calls. None (the default) leaves
+#: the target's own cap, and the ring is 8 ranks or it does not apply.
+_TEP8_MAX_ROWS: Optional[int] = None
+
+
 def max_rows_for(compute_capability, tp_size) -> int:
     """The stacked path's row cap on a device of ``compute_capability`` at ``tp_size``.
 
-    ``MAX_ROWS_BY_SM_TP``'s entry, else ``MAX_ROWS`` (also without a capability).
+    ``tep8_ring_buddy_wide``'s ``MAX_ROWS`` at tep8 when it is set, else ``MAX_ROWS_BY_SM_TP``'s
+    entry, else ``MAX_ROWS`` (also without a capability). Both callers read it here -- ``install``
+    for the layers' caps and ``weights`` for the batch builds -- so one override reaches both.
     """
+    if _TEP8_MAX_ROWS is not None and tp_size == 8:
+        return _TEP8_MAX_ROWS
     sm = _tp_agreement.sm_of(compute_capability)
     return MAX_ROWS_BY_SM_TP.get((sm, tp_size), MAX_ROWS)
 
@@ -827,13 +837,19 @@ def _apply_wide(state: "_State", wide_rows: Optional[int], widened: List[int]) -
     widened.append(state.max_rows)
 
 
-def configure(*, wide_balance_rows: Optional[int] = None) -> None:
+def configure(
+    *, wide_balance_rows: Optional[int] = None, tep8_max_rows: Optional[int] = None
+) -> None:
     """The one entry ``lever_settings`` calls for this module.
 
-    ``wide_balance_rows`` is ``tep8_wide_balance``'s ``MAX_ROWS``; None (the default) leaves the
-    band off and every cap as the target set it. The band itself belongs to
+    ``wide_balance_rows`` is ``tep8_wide_balance``'s ``MAX_ROWS``; the band itself belongs to
     ``ring_buddy_assign``, so this forwards rather than storing a second copy.
+    ``tep8_max_rows`` is ``tep8_ring_buddy_wide``'s, read back by ``max_rows_for``. None (the
+    default) for either leaves the target's own caps in place.
     """
+    global _TEP8_MAX_ROWS
+
+    _TEP8_MAX_ROWS = None if tep8_max_rows is None else int(tep8_max_rows)
     _configure_wide_balance(wide_balance_rows)
 
 

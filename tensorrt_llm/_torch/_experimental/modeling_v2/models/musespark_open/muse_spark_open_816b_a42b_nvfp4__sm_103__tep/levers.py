@@ -124,8 +124,7 @@ RETIRED: Mapping[str, str] = types.MappingProxyType(
         # The ring-buddy row cap is the target's own again (``ring_buddy.MAX_ROWS_BY_SM_TP``),
         # so these four have no knob to point at: the paths they switched are gone.
         "MUSESPARK_OPEN_RING_BUDDY_MAX_ROWS": (
-            "nothing: the stacked path's row cap is the target's own "
-            "(kernels/replicated_experts/ring_buddy.MAX_ROWS_BY_SM_TP)"
+            PREFIX + "TEP8_RING_BUDDY_WIDE=on, with its MAX_ROWS"
         ),
         "TRTLLM_MUSESPARK_TEP8_WIDE_BALANCE_ROWS": (
             PREFIX + "TEP8_WIDE_BALANCE=on, with its MAX_ROWS"
@@ -639,6 +638,12 @@ DRAFTER_PREP_MIN_REQUESTS = 2
 #: cap, from ``ops/moe/ring_buddy_assign.WIDE_BALANCE_MIN_ROWS`` (129) to one wide
 #: ``ring_buddy_assign`` program's rows (``WIDE_MAX_SLOTS // TOP_K``, 512). The default is the
 #: narrow program's ceiling; the band above it is reached only by setting the parameter.
+#: ``tep8_ring_buddy_wide__MAX_ROWS``: the stacked path's row cap on the tep8 ring, replacing the
+#: target's own (``ring_buddy.MAX_ROWS_BY_SM_TP``, 32 at tep8). 128 is ``8 * B`` for a 16-request
+#: verify step at K = 7; the ceiling is one narrow ``ring_buddy_assign`` program's rows
+#: (``MAX_SLOTS // TOP_K``, 256).
+RING_BUDDY_MAX_ROWS = 128
+RING_BUDDY_ROW_CEILING = 256
 WIDE_BALANCE_ROWS = 256
 WIDE_BALANCE_MIN_ROWS = 129
 WIDE_BALANCE_ROW_CEILING = 512
@@ -760,6 +765,11 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
             Kind.FLAGGED,
             "the drafter's fused step prep, where context_kv_fork is served",
             (Param("MIN_REQUESTS", DRAFTER_PREP_MIN_REQUESTS, 1, 64),),
+        ),
+        "tep8_ring_buddy_wide": _ported_tep8(
+            Kind.FLAGGED,
+            "the TP8 ring-buddy placement's wide row cap",
+            (Param("MAX_ROWS", RING_BUDDY_MAX_ROWS, 1, RING_BUDDY_ROW_CEILING),),
         ),
         "tep8_wide_balance": _ported_tep8(
             Kind.FLAGGED,

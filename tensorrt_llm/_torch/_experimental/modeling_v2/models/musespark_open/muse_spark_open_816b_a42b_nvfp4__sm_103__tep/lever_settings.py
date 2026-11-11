@@ -107,9 +107,14 @@ def apply(plan: "_dispatch.Plan") -> None:
             dict(
                 wide_balance_rows=(
                     plan.param("tep8_wide_balance", "MAX_ROWS") if on("tep8_wide_balance") else None
-                )
+                ),
+                tep8_max_rows=(
+                    plan.param("tep8_ring_buddy_wide", "MAX_ROWS")
+                    if on("tep8_ring_buddy_wide")
+                    else None
+                ),
             ),
-            dict(wide_balance_rows=None),
+            dict(wide_balance_rows=None, tep8_max_rows=None),
         ),
         (
             "ops.moe.persistent_experts",
