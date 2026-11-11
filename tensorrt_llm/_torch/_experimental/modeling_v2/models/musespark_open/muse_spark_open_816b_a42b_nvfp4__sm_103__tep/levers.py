@@ -661,8 +661,200 @@ def _vocab_parallel_head(d: Deployment, t: Resolving, p: Mapping[str, object]) -
     return True, "verify heads of 16..1024 rows"
 
 
+# ---------------------------------------------------------------------------
+# The measured tep8 gen points
+#
+# The AgentX GB300 points pin their levers by hand, one environment variable per lever, in the
+# decode role's env of ``agentx/musespark/gb300/nbommi_repro_musespark_gb300/pareto0N.yaml``
+# (ftp/disaggregated-serving-benchmarking MR !177). The tables below are those files, so a
+# deployment that *is* one of the measured points resolves to the point's own choice with no
+# knob set, which is the whole purpose: a recipe should not have to carry the measurement.
+#
+# They cover only the five gen ``max_batch_size`` values those points run. A tep8 gen server of
+# any other size keeps every lever's own rule, by the operator's decision (2026-11-10) not to
+# carry a measured set to a size it was not measured at. That is deliberately not monotone: an
+# 8-request server still runs the wider ported stack while the 24-request point runs the two
+# levers pareto04 measured, because nothing was measured in between.
+# ---------------------------------------------------------------------------
+
+#: The measured point each gen ``max_batch_size`` is, for the rule's own words.
+MEASURED_POINT: Mapping[int, str] = types.MappingProxyType(
+    {1: "pareto01", 3: "pareto02", 4: "pareto03", 24: "pareto04", 31: "pareto05"}
+)
+
+#: Every lever those recipes pin, on or off. A lever outside this set keeps its own rule at every
+#: size: the recipes never pinned it, so the measured points ran it on ``auto`` too and
+#: reproducing them means leaving it alone.
+MEASURED_PINNED: FrozenSet[str] = frozenset(
+    {
+        "drafter_conv_epilogue",
+        "drafter_finish_norm",
+        "drafter_fused_prep",
+        "drafter_multi_request_cells",
+        "drafter_silu_epilogue",
+        "finalize_entry_trigger",
+        "finalize_two_shot",
+        "multi_request_combine_gate",
+        "router_staged_gemm",
+        "swa_block_single_early_loads",
+        "tep8_attn_block_splitk",
+        "tep8_batch_splitk",
+        "tep8_experts_early_start",
+        "tep8_experts_interleaved_fetch",
+        "tep8_fc_shard_wide",
+        "tep8_finalize_transport_wide",
+        "tep8_persistent_batch_experts",
+        "tep8_ring_buddy_wide",
+        "tep8_router_shard",
+        "tep8_router_shard_early",
+        "tep8_router_shard_wide",
+        "tep8_wide_balance",
+        "tep8_wide_direct_pool",
+        "wide_drafter_hops",
+    }
+)
+
+#: The levers each measured point pins ON. Every other name in ``MEASURED_PINNED`` is pinned off
+#: at that size. ``tep8_batch_splitk`` and ``tep8_router_shard_wide`` are on at no point.
+_B3_ON = frozenset(
+    {
+        "drafter_fused_prep",
+        "finalize_entry_trigger",
+        "finalize_two_shot",
+        "multi_request_combine_gate",
+        "tep8_experts_early_start",
+        "tep8_experts_interleaved_fetch",
+        "tep8_fc_shard_wide",
+        "tep8_finalize_transport_wide",
+        "tep8_persistent_batch_experts",
+        "tep8_ring_buddy_wide",
+        "tep8_router_shard",
+        "tep8_router_shard_early",
+        "tep8_wide_direct_pool",
+        "wide_drafter_hops",
+    }
+)
+MEASURED_ON: Mapping[int, FrozenSet[str]] = types.MappingProxyType(
+    {
+        1: frozenset(
+            {"drafter_fused_prep", "finalize_entry_trigger", "swa_block_single_early_loads"}
+        ),
+        3: _B3_ON,
+        # pareto03 is pareto02's set plus the drafter block epilogues and the attention split-K.
+        4: _B3_ON
+        | {
+            "drafter_conv_epilogue",
+            "drafter_finish_norm",
+            "drafter_multi_request_cells",
+            "drafter_silu_epilogue",
+            "tep8_attn_block_splitk",
+        },
+        24: frozenset({"router_staged_gemm", "tep8_wide_balance"}),
+        31: frozenset({"router_staged_gemm", "tep8_ring_buddy_wide", "tep8_wide_balance"}),
+    }
+)
+
+#: pareto02's and pareto03's parameters, which are the same.
+_B34_PARAMS: Mapping[str, Mapping[str, object]] = types.MappingProxyType(
+    {
+        "drafter_fused_prep": {"MIN_REQUESTS": 1},
+        "finalize_two_shot": {"TP8_MAX_ROWS": 128},
+        "tep8_fc_shard_wide": {"MAX_ROWS": 40},
+        "tep8_finalize_transport_wide": {"MAX_TOKENS": 40},
+        "tep8_persistent_batch_experts": {"MAX_ROWS": 32},
+        "tep8_ring_buddy_wide": {"MAX_ROWS": 64},
+        "wide_drafter_hops": {"TP8_MAX_ROWS": 24},
+    }
+)
+
+#: Every parameter those recipes set, by size and lever -- including the ones that match the
+#: lever's own default today, so that a later change to a default cannot silently move a measured
+#: point. A lever on at a size with no entry here keeps its declared default.
+MEASURED_PARAMS: Mapping[int, Mapping[str, Mapping[str, object]]] = types.MappingProxyType(
+    {
+        1: {"drafter_fused_prep": {"MIN_REQUESTS": 1}},
+        # pareto03 sets the same parameters as pareto02; only its on-set is wider.
+        3: _B34_PARAMS,
+        4: _B34_PARAMS,
+        24: {
+            "router_staged_gemm": {"BUILD": (ROUTER_STAGED_BUILD,)},
+            "tep8_wide_balance": {"MAX_ROWS": 256},
+        },
+        31: {
+            "router_staged_gemm": {"BUILD": (ROUTER_STAGED_BUILD,)},
+            "tep8_ring_buddy_wide": {"MAX_ROWS": 128},
+            "tep8_wide_balance": {"MAX_ROWS": 256},
+        },
+    }
+)
+
+
+def _measured_point(d: "Deployment") -> Optional[int]:
+    """The measured tep8 gen point ``d`` is, or None for every other deployment.
+
+    Only an sm103 tep8 server whose role resolved to ``gen``: those recipes are disaggregated
+    generation servers, and a context or aggregated server of the same ``max_batch_size`` was
+    not measured. A role that stayed ``unknown`` is not one either, so such a server keeps the
+    wider rules -- check ``role_source`` when a gen server does not pick its point up.
+    """
+    if d.sm != 103 or d.tp != 8 or d.role is not Role.GEN:
+        return None
+    return d.max_batch_size if d.max_batch_size in MEASURED_ON else None
+
+
+def _measured(name: str, fallback: RuleFn) -> RuleFn:
+    """``fallback``, except at a measured point, where the recipe decides."""
+
+    def rule(d: Deployment, t: Resolving, p: Mapping[str, object]) -> Tuple[bool, str]:
+        size = _measured_point(d)
+        if size is None:
+            return fallback(d, t, p)
+        where = f"max_batch_size {size}: the measured tep8 gen point ({MEASURED_POINT[size]})"
+        return (name in MEASURED_ON[size]), where
+
+    return rule
+
+
+def _measured_default(name: str, param: Param) -> Callable[["Deployment"], object]:
+    """``param``'s default, taken from the recipe at a measured point, else as declared.
+
+    A knob still wins over it (``resolve`` reads ``default_of`` only where the knob is unset).
+    """
+    inherited = param.default_for
+
+    def default_for(d: "Deployment") -> object:
+        size = _measured_point(d)
+        if size is not None:
+            values = MEASURED_PARAMS.get(size, {}).get(name, {})
+            if param.key in values:
+                return values[param.key]
+        return param.default if inherited is None else inherited(d)
+
+    return default_for
+
+
+def _with_measured(rules: Mapping[str, Rule]) -> Dict[str, Rule]:
+    """Every lever the measured points pin, reading them before its own rule.
+
+    Raises:
+        KeyError: for a pinned name this target does not declare.
+    """
+    out = dict(rules)
+    for name in sorted(MEASURED_PINNED):
+        rule = out[name]
+        out[name] = dataclasses.replace(
+            rule,
+            auto=_measured(name, rule.auto),
+            params=tuple(
+                dataclasses.replace(param, default_for=_measured_default(name, param))
+                for param in rule.params
+            ),
+        )
+    return out
+
+
 #: Every lever whose rule is not the default; every other served lever is on under ``auto``
-#: and ``baseline``.
+#: and ``baseline``. It is rebound below, with the measured points layered on.
 RULES: Mapping[str, Rule] = types.MappingProxyType(
     {
         "lm_head_inbox": Rule(
@@ -824,6 +1016,10 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
         **{name: _tep4_path_rule() for name in TEP4_PATHS},
     }
 )
+
+# Rebound, rather than wrapped in place, so the table above stays exactly as it reads: every
+# lever the measured tep8 gen points pin now consults them before its own rule.
+RULES = types.MappingProxyType(_with_measured(RULES))
 
 
 def default_param(name: str, key: str) -> object:
