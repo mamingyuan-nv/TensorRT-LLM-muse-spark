@@ -135,6 +135,13 @@ def _install_ring_buddy(
         EARLY_START_WHAT,
     ):
         extra["persistent_early_start"] = True
+    if _tep8_experts_switch(
+        "tep8_experts_in_kernel_placement",
+        plan.enabled("tep8_experts_in_kernel_placement"),
+        batch_rows,
+        IN_KERNEL_PLACEMENT_WHAT,
+    ):
+        extra["persistent_in_kernel_placement"] = True
     _ring_buddy.install(
         text_model,
         mapping,
@@ -227,6 +234,16 @@ def _tep8_persistent_batch_rows(
 EARLY_START_WHAT = (
     "ring_buddy_assign triggers the persistent expert kernel's batch builds right after its own "
     "dependency wait, and they read their epoch before theirs"
+)
+
+
+#: sm103 tep8, default off; acts only with ``tep8_persistent_batch_experts``, and never with
+#: ``tep8_experts_early_start`` (the batch build serves one or the other). The stacked call
+#: passes the step's global expert ids and the rank's own index, and each CTA derives the
+#: balanced ring placement of ``ops/moe/ring_buddy_assign`` itself.
+IN_KERNEL_PLACEMENT_WHAT = (
+    "the persistent expert kernel's batch builds derive the balanced ring placement themselves "
+    "from the step's global expert ids"
 )
 
 
