@@ -917,6 +917,19 @@ RULES: Mapping[str, Rule] = types.MappingProxyType(
             "the persistent expert kernel's batch builds at TP8",
             (Param("MAX_ROWS", PERSISTENT_BATCH_ROWS, 9, 32),),
         ),
+        # Off under ``auto``: nothing has measured it. The kernel derives
+        # ``ring_buddy_assign``'s balanced placement itself, statement for statement, so the
+        # placement should be the one the assign program produces -- but no arm has run, so it
+        # carries FLAGGED and its own gate rather than a numeric claim. It conflicts with
+        # ``tep8_experts_early_start``: the batch build refuses both at once, and that one is
+        # on at the measured batch-3 and batch-4 points.
+        "tep8_experts_in_kernel_placement": Rule(
+            "LL",
+            Kind.FLAGGED,
+            _knob_only,
+            requires=("tep8_persistent_batch_experts",),
+            conflicts=("tep8_experts_early_start",),
+        ),
         "tep8_experts_early_start": _ported_tep8(
             Kind.FLAGGED, "the stacked expert call launched with its placement's early trigger"
         ),

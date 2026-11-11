@@ -123,6 +123,10 @@ MAX_ROWS = 16
 #: net faster than the built-in path at 24 / 32 rows.
 MAX_ROWS_BY_SM_TP = {(103, 8): 32}
 
+#: The window the batch builds' in-kernel placement serves: the tep8 ring's two-window 64
+#: (``ops/moe/_persistent_experts/kernel`` compiles it only for ``num_local == 64``).
+IN_KERNEL_PLACEMENT_EXPERTS = 64
+
 
 #: ``tep8_ring_buddy_wide``'s ``MAX_ROWS``, set by ``configure``: it replaces the tep8 entry of
 #: ``MAX_ROWS_BY_SM_TP`` so the stacked path takes wider decode calls. None (the default) leaves
@@ -327,6 +331,9 @@ class _State:
         # current layer call, plus its window (local experts) when it is not
         # the two-window 64 (the three-window placement in the prologue's routed kernel).
         self.placement = None
+        # The same call's global expert ids (0..255). Only the batch builds' in-kernel
+        # placement reads them; set and cleared with ``placement``, so the two never disagree.
+        self.global_ids = None
         # The per-rank loads (before, after) of the last placement; kept across
         # memo clears for the shadow validation mode.
         self.last_stats = None
@@ -456,10 +463,12 @@ def _patch_routing(moe, state: _State) -> None:
             if state.half:
                 state.placement += (HALF_SPAN,)
             state.last_stats = stats
+            state.global_ids = selected
         return selected, weights
 
     def clear_routing_memo(self):
         state.placement = None
+        state.global_ids = None
         builtin_clear()
 
     routing.apply = types.MethodType(apply, routing)
@@ -473,6 +482,8 @@ def _nvfp4_call(
     stacks=None,
     persistent_rows=8,
     persistent_early_start: bool = False,
+    persistent_place_rank: int = -1,
+    state=None,
 ):
     """The stacked call for the native NVFP4 leaf, as its ``run_moe`` makes the built-in one.
 
@@ -522,6 +533,7 @@ def _nvfp4_call(
                     window_stacks["w2_weight_scale"].view(torch.float8_e4m3fn),
                     batch_rows=persistent_rows,
                     early_start=persistent_early_start,
+                    place_rank=(persistent_place_rank if persistent_place_rank >= 0 else None),
                 )
 
     def call(stacks, x, local_ids, weights_bf16):
@@ -543,10 +555,22 @@ def _nvfp4_call(
                 f"of {x.fp4_tensor.shape[0]} rows the persistent expert kernel does not serve"
             )
         if served:
+            ids, place = local_ids, None
+            if (
+                persistent_place_rank >= 0
+                and window == IN_KERNEL_PLACEMENT_EXPERTS
+                and x.fp4_tensor.shape[0] > persistent_op.MAX_ROWS
+                and state is not None
+                and state.global_ids is not None
+            ):
+                # A batch build on the 64-expert window: hand it the step's global ids and let
+                # every CTA derive this rank's balanced placement. ``local_ids`` are the assign
+                # program's window ids, which that build does not read.
+                ids, place = state.global_ids, persistent_place_rank
             return persistent_op.persistent_experts(
                 x.fp4_tensor,
                 x_sf,
-                local_ids,
+                ids,
                 weights_bf16,
                 stacks["w3_w1_weight"],
                 stacks["w3_w1_weight_scale"].view(torch.float8_e4m3fn),
@@ -557,6 +581,7 @@ def _nvfp4_call(
                 stacks["fc2_alpha"],
                 batch=True,
                 early_start=persistent_early_start,
+                place_rank=place,
             )
         tactic = None
         if not AutoTuner.get().is_tuning_mode:
@@ -723,9 +748,13 @@ def _patch_experts(
     bf16_unpacked: bool = False,
     persistent_rows: int = 8,
     persistent_early_start: bool = False,
+    persistent_in_kernel_placement: bool = False,
 ) -> None:
     experts = moe.experts
     backend = _backend(moe)
+    # The rank whose balanced placement the batch builds derive. Only the tep8 ring: the
+    # kernel's placement is 8 ranks of 32-expert blocks.
+    place_rank = state.rank if persistent_in_kernel_placement and state.ranks == RANKS else -1
     builtin_forward = experts.forward
     routing = experts.routing_method
     if state.kind == "nvfp4" and persistent:
@@ -736,6 +765,8 @@ def _patch_experts(
             stacks=state.by_window,
             persistent_rows=persistent_rows,
             persistent_early_start=persistent_early_start,
+            persistent_place_rank=place_rank,
+            state=state,
         )
     elif state.kind == "nvfp4":
         stacked_call = _nvfp4_call(backend, routing)
@@ -888,6 +919,7 @@ def install(
     bf16_unpacked: bool = False,
     persistent_rows: int = 8,
     persistent_early_start: bool = False,
+    persistent_in_kernel_placement: bool = False,
     windows: int = 2,
     half: bool = False,
     max_rows: int = MAX_ROWS,
@@ -1021,6 +1053,7 @@ def install(
                     bf16_unpacked,
                     persistent_rows,
                     persistent_early_start,
+                    persistent_in_kernel_placement,
                 )
             except Exception as error:  # noqa: BLE001 - every failure must reach the agreement
                 failed = f"layer {index}: {error!r}"

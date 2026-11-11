@@ -352,6 +352,13 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         ("tep8_persistent_batch_experts",),
     ),
     FastPath(
+        "tep8_experts_in_kernel_placement",
+        "the batch builds deriving the balanced ring placement themselves, from the step's "
+        "global expert ids, instead of reading ring_buddy_assign's window ids",
+        "load",
+        ("tep8_persistent_batch_experts",),
+    ),
+    FastPath(
         "half_window_experts",
         "the ring predecessor's upper expert half on each TP4 rank, balanced per step",
         "load",
