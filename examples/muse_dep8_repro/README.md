@@ -3,9 +3,10 @@
 This branch is the Muse Spark DEP8 + DEP8 disaggregated target on GB300 (sm_103) in its validated "combo7" state. The tag `gb300-combo7` is the branch tip.
 
 - **Base image:** `fc6d7acc84` (the TensorRT-LLM build the served image carries). The branch is a partial overlay of that tree: only the files listed below differ from it, everything else is the unchanged upstream / image file.
-- **Mounted engine libraries:** the E1/E2 rebuilt `libtensorrt_llm.so` and `libth_common.so` (sha256 in the "E1/E2" section below, sources in `devtree/engine/cpp_e1e2/`), plus the engine files declared in `devtree/INTENDED_ENGINE_PATHS`.
+- **Mounted engine libraries:** the three libraries of `engine/full_v1` (OCI `cache/engine_full_v1`): the image fc6d7acc84 source rebuilt with the E4 and E5 patches only (E4: int32 LlmRequest build in the nanobind bindings, switch `TLLM_INT32_REQUEST_BUILD=1`; E5: KV cache manager v2 `mergeEvents` may drop completed events, switch `TRTLLM_KVCM2_MERGE_SKIP_COMPLETED=1`). The E1/E2 patch described below is NOT part of these libraries (it is inert under the DFlash drafter and was dropped). sha256: `libtensorrt_llm.so` 628928b97dace6477b7521fafef6ea911a2bb9c58b69df5a3e8a0ff4dc3a152d (image + E5), `libth_common.so` 618554c3d89c46c67de785d7e4217e80554e749e393728ff2cb16f2b3e0501d8 (identical to the image), `bindings.cpython-312-aarch64-linux-gnu.so` b24f35d9b7f6adba44ed470fc07769813e94dbcf26ecf6a1c0dab658354ffc4f (image + E4). The patch files are `PATCH_E4.diff` (sha256 36da66ad...) and `PATCH_E5.diff` (sha256 5a1957be...) in that directory; their sources are not in this repository. The same hashes appear in the e2e render headers (checked on the OCI files, 2026-11-14).
 - **Validation of combo7 (strict gates + AgentX E2E):** 77.2k Total TPS/GPU, 1.19x the colleague TEP baseline (pareto7), same lossless settings (FP8 KV, no SSD, no KV compression).
 - **Lineage:** one squash commit on top of the previous mainline tip (`3eeef36e10`, dev tag `v2s8main-full4`, replayed as `v2tree-v2s8main-full4`). The squash holds the exact difference from dev `v2s8main-full4` to dev commit `c986aa45076a` (combo7): 92 files added, 122 changed, 14 removed. In short: the GB300 mainline levers and the combo1..combo7 merges (ctx and gen levers, Mooncake store loader / evictor changes, scheduler and connector changes), and the removal in combo7 of the lossy dep8 levers, the NVFP4 cold-page KV compression port, and several experimental scheduler / ADP / bounce knobs. Removed files are removed on this branch too (including `devtree/NOTES.md`). A second commit updates this README and the two maps; `COMMIT_MAP.tsv` records dev `c986aa45076a` -> the squash commit.
+- **Tags:** `gb300-combo7` is the squash plus the first README commit (284663231a, unchanged). `gb300-combo7-r1` (9a5dcfb41c) was pushed by mistake on a commit whose tree equals `gb300-combo7` (no README change); it is kept as is because tags are never moved. `gb300-combo7-r2` is the branch tip with this README correction (code identical to `gb300-combo7`; only this file changed).
 - **File layout and verification:** same path rule as the earlier appends: dev-tree paths under `tensorrt_llm/` and `tests/` keep their path, every other dev-tree path lives under `devtree/`. Every file of the dev tree at combo7 (877 files) is present here with the same blob id and mode; the dev export's `.tree_commit` marker is not a source file and is not included.
 - Absolute cluster paths remain only where earlier pushes already carried them (engine build scripts / README) and in a few test fixtures that read local calibration files; they are inert outside the original cluster.
 
@@ -180,7 +181,27 @@ Its gate (pre-registered, one combined lab gate on the tip) covered:
 
 Verification of the append: all 770 files of dev-tree `v2s8main-full` are present in `v2tree-v2s8main-full` with the same blob id and mode.
 
-## E1/E2 (C++ engine edit)
+## How to run (GB300; everything not verified here is marked)
+
+- **Image:** `tensorrt-llm-musespark-open-mso-hcv3midc-clean-fc6d7acc84-sm103-sm107-aarch64.sqsh` (fc6d7acc84, aarch64, sm103 + sm107).
+- **Engine libraries:** mount the three `engine/full_v1` files read-only over the image's `/usr/local/lib/python3.12/dist-packages/tensorrt_llm/libs/libtensorrt_llm.so`, `.../libs/libth_common.so` and `.../tensorrt_llm/bindings.cpython-312-aarch64-linux-gnu.so` (sha256 above).
+- **Code mount rule:** over the image's installed package `/usr/local/lib/python3.12/dist-packages/tensorrt_llm/`, mount read-only (a) the package directory `tensorrt_llm/_torch/_experimental/modeling_v2` of this branch and (b) each of the 38 files listed in `devtree/INTENDED_ENGINE_PATHS` at its own path (individual file mounts). Nothing else under `tensorrt_llm/` is replaced. Tests are not mounted.
+- **Configs:** the rendered srt-slurm configs are in the OCI work area under `configs/` (`<arm>.yaml` plus `<arm>.RENDER_DIFF.txt`). Reference recipe named by the team: `sysr20ec6v4w_c420` (file `dep8v2s8mainfullfinalb_dis_sysr20ec6v4w_p2d1_c420_gb300.yaml`); note that this render mounts the combo6 code tree. The renders that mount the combo7 export are `..._sysr20ec7da_p2d1_c420_gb300.yaml` and `..._sysr20ec7db_...`. Which render produced the 77.2k validation number was not verified when writing this section.
+- **Key knobs of the c420 render (read from the 7da yaml; not re-run):**
+
+| item | value |
+|---|---|
+| topology | disaggregated; ctx: 2 workers x DEP8 (4 nodes), gen: 1 worker x DEP8 (2 nodes); GB300, 4 GPUs/node |
+| ctx engine | attention DP, EP 8, max_batch_size 24, max_num_tokens 8192, FP8 KV, free_gpu_memory_fraction 0.7, DFlash drafter max_draft_len 7 (`/dflash2`) |
+| gen engine | attention DP, EP 8, max_batch_size 32, max_num_tokens 256, FP8 KV, free_gpu_memory_fraction 0.98, DFlash max_draft_len 7 |
+| KV store | Mooncake shared store with the TRTLLM_MOONCAKE_STORE_* knobs of the render (evictor, endpoint GC lease/exact, copy-on-save, load split) |
+| ctx scheduling | TRTLLM_SCHED_SHORTEST_PREFILL_FIRST=1, TRTLLM_SCHED_MAX_STARTED_CTX=6, TLLM_ADP_ROUTE_BY_REMAINING=1 (ROUTE_COST_K 92000), TLLM_ADP_LIGHT_BROADCAST=1, TLLM_ADP_CTX_LATE_BIND=5 |
+| ctx levers | `MUSESPARK_OPEN_DEP8_CTX_LEVERS`: finalize_c14, finalize_skip, ctx_cute_experts, prep_vec, prep_gate_inplace, router_tiles, router_tail_ctx, ctx_head_split, bf16_expert_tactics (list truncated, see the render) |
+| gen levers | `MUSESPARK_OPEN_DEP8_GEN_LEVERS` on decode: global_verify_split_kv, a2a_verify_256, drafter_arena_inplace, prep_rows, route_fused, router_pool_overlap_512, router_fused_sum, router_tail, drafter_conv_fused, drafter_topk_fused, free_stale_attn_scales, vocab_parallel_embed, prep_append_fold, free_replaced_drafter_head, gen_pad_route (from the 6v4w render) |
+| load | aiperf, dataset `semianalysis_cc_traces_weka_062126`, concurrency 420, 3600 s, seed 42 |
+| model / drafter | `/model` (Muse Spark open 816B-A42B NVFP4), `/dflash2` |
+
+## E1/E2 (C++ engine edit; historical, not mounted by combo7)
 
 The commit "engine E1/E2" applies `devtree/engine/cpp_e1e2/PATCH.diff` (sha256 `3f9711a7...1c84`) to fc6d's
 `cpp/tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/config.cpp` (E1: `TRTLLM_KVCM2_KV_GROUP` co-located K/V
