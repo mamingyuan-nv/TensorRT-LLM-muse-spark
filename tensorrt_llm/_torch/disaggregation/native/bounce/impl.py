@@ -41,6 +41,7 @@ from tensorrt_llm._utils import CUASSERT
 
 from .buffer import SlotAllocator
 from .config import (
+    _HEADROOM_FRACTION,
     DEFAULT_MIN_BYTES,
     DIRECTION_BOTH,
     DIRECTION_RECV,
@@ -52,6 +53,7 @@ from .config import (
     bounce_jit_from_env,
     direction_from_env,
     fit_within_free,
+    headroom_fraction_from_env,
     send_stream_mode_from_env,
 )
 from .core import (
@@ -96,13 +98,24 @@ class VmmBounceTransport(BounceTransport):
         direction = direction_from_env()
         num_regions = 2 if direction == DIRECTION_BOTH else 1
         free_b, total_b = CUASSERT(cudart.cudaMemGetInfo())
+        fraction = headroom_fraction_from_env()
+        if fraction != _HEADROOM_FRACTION:
+            logger.info(
+                f"[kv-bounce] headroom fraction {fraction} (TRTLLM_KV_BOUNCE_HEADROOM_FRACTION; "
+                f"default {_HEADROOM_FRACTION}): {num_regions} region(s) may take "
+                f"{int(free_b * fraction) // _MIB}MiB of {free_b // _MIB}MiB free"
+            )
         want_capacity = cfg.sizing.resolve(
             SizingContext(
                 free_bytes=free_b, total_bytes=total_b, chunk_bytes=chunk, device_id=device_id
             )
         )
         capacity_bytes = fit_within_free(
-            want_capacity, free_bytes=free_b, chunk_bytes=chunk, num_regions=num_regions
+            want_capacity,
+            free_bytes=free_b,
+            chunk_bytes=chunk,
+            max_free_fraction=fraction,
+            num_regions=num_regions,
         )
         if capacity_bytes is None:
             logger.warning(f"[kv-bounce] disabled: only {free_b // _MIB}MiB free")
@@ -400,22 +413,12 @@ class VmmBounceTransport(BounceTransport):
         )
         return True
 
-    def _plan_region(
-        self, recv_req, num_writers: int, extra_bytes: int, *, head_split_fanin: bool = False
-    ):
+    def _plan_region(self, recv_req, num_writers: int, extra_bytes: int):
         """Size a receive region and apply every eligibility gate except the capacity check, which
         differs between the dispatch-time reserve (the whole region) and the just-in-time grant
         (each writer). Returns ``(total, nblocks)``, or False (logged) to fall back to the
         per-fragment path.
-
-        ``head_split_fanin`` (just-in-time grant only, TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN): the writers
-        are the tensor-parallel ranks of ONE pipeline stage of a context instance that splits the KV
-        heads with no duplication (e.g. TP4 context -> attention-DP generation rank). Each writer
-        then sends exactly 1/num_writers of every slot of every layer group, so the equal split is
-        exact even when the groups' slot sizes differ (SWA vs full-attention groups). The
-        non-uniform-slot-bytes gate is skipped for that case only; each writer's grant is still
-        checked against its own cap, so a writer whose bytes differ gets NO and takes the
-        per-fragment path (never an overrun)."""
+        """
         total = 0
         has_state_group = False
         # Block tables are positional with -1 holes (see Chunk); only the
@@ -495,14 +498,7 @@ class VmmBounceTransport(BounceTransport):
                 for g, n_valid in enumerate(valid_counts)
                 if n_valid > 0 and self._block_bytes_per_group[g]
             }
-            if len(present_slot_bytes) > 1 and head_split_fanin:
-                logger.info_once(
-                    f"[kv-bounce] jit: tensor-parallel head-split fan-in across {num_writers} "
-                    f"writers with layer-group slot bytes {sorted(present_slot_bytes)}: each writer "
-                    f"sends 1/{num_writers} of every slot, per-writer caps are exact",
-                    key="kv-bounce-jit-head-fanin",
-                )
-            elif len(present_slot_bytes) > 1:
+            if len(present_slot_bytes) > 1:
                 return self._skip_bounce(
                     f"fan-in across {num_writers} senders with non-uniform layer-group slot bytes "
                     f"{sorted(present_slot_bytes)}; the equal split would overrun a sub-region",
@@ -698,12 +694,10 @@ class VmmBounceTransport(BounceTransport):
         *,
         writer_ranks: Sequence[int],
         extra_bytes: int = 0,
-        head_split_fanin: bool = False,
     ) -> bool:
         """Register a request slice for the just-in-time grant. Applies the same gates as reserve()
         but reserves nothing: each writer asks for its own slot later (grant). The capacity check is
-        per writer. False falls back to the per-fragment path. ``head_split_fanin``: see
-        ``_plan_region`` (default off; the dispatch-time reserve never takes it)."""
+        per writer. False falls back to the per-fragment path."""
         if self._recv_alloc is None:
             return self._skip_bounce(
                 "this transport has no receive region (TRTLLM_KV_BOUNCE_DIRECTION=send)",
@@ -716,9 +710,7 @@ class VmmBounceTransport(BounceTransport):
                 f"just-in-time grant needs distinct writers, got {list(writer_ranks)}",
                 warn_key="kv-bounce-jit-writers",
             )
-        plan = self._plan_region(
-            recv_req, num_writers, extra_bytes, head_split_fanin=head_split_fanin
-        )
+        plan = self._plan_region(recv_req, num_writers, extra_bytes)
         if not plan:
             return False
         total, nblocks = plan
@@ -906,7 +898,6 @@ class NoBounceTransport(BounceTransport):
         *,
         writer_ranks: Sequence[int],
         extra_bytes: int = 0,
-        head_split_fanin: bool = False,
     ) -> bool:
         return False
 

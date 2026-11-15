@@ -35,7 +35,7 @@ class FinalizePush(OpWrapper):
     buffers is after (``push``); with ``push`` the kernel is also the reset owner of the round's LX chunks.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="the smallest stack round at EP8 (160 dispatched rows: the sparse band's first)", spec=dict(rows=160)),
         Cell(why="a decode step of 32 requests per rank (256 dispatched rows)", spec=dict(rows=256)),

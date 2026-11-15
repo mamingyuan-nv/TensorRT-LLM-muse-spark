@@ -400,3 +400,58 @@ def test_invalid_reservation_answer_is_rejected(manager, req, monkeypatch, answe
     with pytest.raises(ValueError):
         manager.reserve_prefix(req, 32)
     assert manager.get_prefix_reservation(req) is None
+
+
+def test_early_parked_load_dispatches_with_another_batch_and_returns(manager, req):
+    """Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH): a load accepted before the pass and parked
+    outside any batch is dispatched by the next batch start (here a batch without it) and its completion returns the
+    request to CONTEXT_INIT, exactly as a load parked from the batch."""
+    reservation = manager.reserve_prefix(req, 32)
+    manager.accept_prefix_load(req, 32, 96, [[10, 11, 12]])
+    assert manager.num_async_prefix_loads() == 1
+    assert manager.park_early_prefix_load(req)
+    assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    assert manager.has_pending_load(req)
+    assert manager.has_undispatched_prefix_loads()
+    manager.build_scheduler_output(ScheduledRequests(), None)
+    dispatch(manager)
+    assert not manager.has_undispatched_prefix_loads()
+    assert [load.reservation_id for load in manager.worker.started] == [reservation.reservation_id]
+    manager.worker.finished = [reservation.reservation_id]
+    finish(manager)
+    assert req.state == LlmRequestState.CONTEXT_INIT
+    assert not manager.has_pending_load(req)
+    assert manager.num_async_prefix_loads() == 0
+
+
+def test_early_park_refuses_without_an_async_load(manager, req):
+    """Nothing to park: no accepted load, or a synchronous one (it completes inside the forward)."""
+    assert not manager.park_early_prefix_load(req)
+    manager.scheduler.is_async = False
+    manager.reserve_prefix(req, 32)
+    manager.accept_prefix_load(req, 32, 96, [[1, 2, 3]])
+    assert manager.num_async_prefix_loads() == 0
+    assert not manager.park_early_prefix_load(req)
+    assert req.state == LlmRequestState.CONTEXT_INIT
+
+
+def test_early_parked_load_released_before_dispatch_unparks(manager, req):
+    """An early-parked load cancelled before any batch start dispatched it leaves no transfer in flight: the request
+    is a plain context request again, so the cancellation path terminates it instead of waiting on a transfer."""
+    reservation = manager.reserve_prefix(req, 32)
+    manager.accept_prefix_load(req, 32, 96, [[10, 11, 12]])
+    assert manager.park_early_prefix_load(req)
+    assert manager.has_undispatched_prefix_loads()
+    manager.release_unstarted_prefix_loads(req)
+    assert req.state == LlmRequestState.CONTEXT_INIT
+    assert not manager.has_pending_load(req)
+    assert not manager.has_undispatched_prefix_loads()
+    assert manager.scheduler.releases == [(reservation.reservation_id, 32, 96)]
+
+
+def test_release_without_a_load_keeps_a_transfer_state(manager, req):
+    """A request in DISAGG_GENERATION_TRANS_IN_PROGRESS for another reason (a generation server receiving KV through
+    the transceiver) and without a connector load keeps its state when termination releases unstarted loads."""
+    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    manager.release_unstarted_prefix_loads(req)
+    assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS

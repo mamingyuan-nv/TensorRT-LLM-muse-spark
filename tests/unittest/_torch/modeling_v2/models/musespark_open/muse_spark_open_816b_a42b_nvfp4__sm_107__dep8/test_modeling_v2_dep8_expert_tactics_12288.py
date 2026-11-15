@@ -8,11 +8,15 @@
   returns the buckets 1..8192 exactly as at 8192 for rows up to 8 x 8192 + 7, and 12288 above; the table adds only
   ``EXPERT_TACTICS_ABOVE_8192[12288]`` and holds every bucket the rule returns; 16384 still has none, so the load
   check still refuses ``max_num_tokens`` 16384.
-* GPU: the load check passes at 12288; every served dispatched row count 65544..98304 (multiples of 8) names the
+* GPU (sm107 only): the load check passes at 12288; every served dispatched row count 65544..98304 (multiples of 8) names the
   12288 entry, which the catalog entry's guard admits and the runner lists there; rows 8..65536 name the same
   tactic at 12288 as at 8192; the entry's output is bitwise the runner's own choice ``[-1, -1]`` at 65544 and
   98304 dispatched rows.
 * ``cute_experts`` does not engage above 8192 tokens per rank: those rounds take the runner with the named tactic.
+
+Every table here is the sm107 one (``for_call(..., sm=107)``): ``for_call`` defaults to the device's SM since the
+sm103 table (GEN r13g), and sm103 has no entry above 8192 (its ctx role keeps its own tactics: the composition
+excludes ``expert_tactics`` there).
 """
 
 from __future__ import annotations
@@ -70,7 +74,7 @@ def test_the_s8_table_is_unchanged():
     assert table.EXPERT_TACTICS == _S8_CERTIFIED
     assert set(table.EXPERT_TACTICS_ABOVE_8192) == {12288}
     for tm in (8192, 4096):
-        assert table.ExpertTactics.for_call(_call(tm)).table == _S8_CERTIFIED
+        assert table.ExpertTactics.for_call(_call(tm), sm=107).table == _S8_CERTIFIED
 
 
 def test_the_rule_at_12288_is_the_engines():
@@ -84,7 +88,7 @@ def test_the_rule_at_12288_is_the_engines():
 
 
 def test_the_12288_table_adds_only_its_entry_and_holds_every_bucket():
-    tactics = table.ExpertTactics.for_call(_call(12288))
+    tactics = table.ExpertTactics.for_call(_call(12288), sm=107)
     assert tactics.table == {**_S8_CERTIFIED, 12288: table.EXPERT_TACTICS_ABOVE_8192[12288]}
     assert table.missing_buckets(tactics.rule, tactics.table, 8) == []
     for rows in (8 * 8193, 8 * 10000, 8 * 12288):
@@ -93,7 +97,7 @@ def test_the_12288_table_adds_only_its_entry_and_holds_every_bucket():
 
 
 def test_16384_is_still_refused():
-    tactics = table.ExpertTactics.for_call(_call(16384))
+    tactics = table.ExpertTactics.for_call(_call(16384), sm=107)
     assert tactics.table == _S8_CERTIFIED
     assert table.missing_buckets(tactics.rule, tactics.table, 8) == [16384]
 
@@ -110,12 +114,17 @@ def test_cute_experts_does_not_engage_above_8192_tokens_per_rank():
         assert call.forms(rows) is None, rows
 
 
-_GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="the runner's configuration table needs the GPU build")
+# The sm107 table's config indices are the sm107 runner's: on another SM they index that runner's list, which the
+# TRTLLM-Gen glue does not range-check (GB300 gates_r14g_a 1775045: two failures, then SIGSEGV in base and cand alike).
+_GPU = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
+    reason="the sm107 table against the sm107 runner (sm103 has no entry above 8192)",
+)
 
 
 @_GPU
 def test_the_load_check_passes_at_12288():
-    tactics = table.ExpertTactics.for_call(_call(12288))
+    tactics = table.ExpertTactics.for_call(_call(12288), sm=107)
     bad = table.check_table(_call(12288), 4096, 8, tactics)
     assert bad == [], "\n".join(bad)
 
@@ -125,14 +134,14 @@ def test_every_served_row_count_above_8192_per_rank_is_admitted(monkeypatch):
     from test_modeling_v2_dep8_expert_tactics import _DEP8_CALL, _is_valid_at
 
     pick = table.EXPERT_TACTICS_ABOVE_8192[12288]
-    tactics = table.ExpertTactics.for_call(_call(12288))
+    tactics = table.ExpertTactics.for_call(_call(12288), sm=107)
     runner = table._runner(_call(12288), 8).get_runner()
     monkeypatch.setitem(_DEP8_CALL, "tune_max_num_tokens", 12288)  # the guard's call at max_num_tokens 12288
     for rows in range(8 * 8193, 8 * 12288 + 1, 8):
         assert tactics.tactic(rows) == pick, rows
         _is_valid_at(rows, pick)  # raises outside the entry's domain
         assert list(pick) in [list(t) for t in runner.get_valid_configs(8, 4096, 4096, 32, rows)], rows
-    t8 = table.ExpertTactics.for_call(_call(8192))
+    t8 = table.ExpertTactics.for_call(_call(8192), sm=107)
     for rows in range(8, 8 * 8192 + 1, 8):
         assert tactics.tactic(rows) == t8.tactic(rows), rows
 

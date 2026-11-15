@@ -9,6 +9,12 @@ one it takes (BF16 out of row stride 4,096, BF16 weights and gain, 16-B aligned 
 call (the tile and hoisted bands, any other layout) is ``finalize_bf16`` itself. Bitwise ``finalize_bf16``'s sparse
 kernel: the C14 kernel reproduces its arithmetic operation for operation (``_finalize_c14/finalize_c14.cu``; lab
 p2/pf_finalize 266/266 checks; the s8ck G0 cell re-checks it against this tree's Triton kernel).
+
+``skip_unrouted`` (keyword, the ctx lever ``finalize_skip``; False everywhere else): the C14 kernel does not store the
+rows of tokens without a local slot (every index of the row < 0 or >= the gemm2 rows): the lab's SKIP flag. Only for a
+caller whose readers never read such a row (``finalize_skip``: a stock-dispatched round's combine region, every filled
+receive slot of which has a local slot). Every other row is stored bit for bit as without it; a call the kernel does not
+take stores every row (``finalize_bf16``).
 """
 
 from __future__ import annotations
@@ -51,7 +57,7 @@ def takes(gemm2_output, index, weights, norm_weight, out, kernel) -> bool:
 class FinalizeC14(OpWrapper):
     """``finalize_bf16`` (same arguments, same result) with the sparse band on the C14 kernel."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="the sparse kernel's first row count (513)", spec=dict(rows=513)),
         Cell(why="the eager 8,000-token context step's 64,000 rows", spec=dict(rows=64000)),
@@ -71,6 +77,8 @@ class FinalizeC14(OpWrapper):
         kernel: str,
         num_warps: int,
         pdl: bool,
+        *,
+        skip_unrouted: bool = False,
     ) -> torch.Tensor:
         rows = routing_weights.shape[0]
         if out is None and kernel == "sparse":
@@ -83,7 +91,7 @@ class FinalizeC14(OpWrapper):
         from ._finalize_c14.library import library
 
         lib = library()
-        rc = lib.lib.dep8_fin_c14(
+        rc = (lib.lib.dep8_fin_c14_skip if skip_unrouted else lib.lib.dep8_fin_c14)(
             gemm2_output.data_ptr(), gemm2_output.stride(0), gemm2_output.shape[0], index.data_ptr(), weights.data_ptr(),
             norm_weight.data_ptr(), out.data_ptr(), rows, float(eps), torch.cuda.current_stream().cuda_stream,
         )
@@ -92,16 +100,22 @@ class FinalizeC14(OpWrapper):
         return out
 
     def reference(self, gemm2_output, expanded_idx_to_permuted_idx, routing_weights, norm_weight, eps, out, kernel,
-                  num_warps, pdl) -> torch.Tensor:
+                  num_warps, pdl, *, skip_unrouted=False) -> torch.Tensor:
         """``finalize_bf16`` itself (the bitwise contract)."""
         ref_out = None if out is None else torch.empty_like(out)
         return finalize_bf16(gemm2_output, expanded_idx_to_permuted_idx, routing_weights, norm_weight, eps, ref_out,
                              kernel, num_warps, pdl)
 
     def is_valid(self, gemm2_output, expanded_idx_to_permuted_idx, routing_weights, norm_weight, eps, out, kernel,
-                 num_warps, pdl) -> None:
+                 num_warps, pdl, *, skip_unrouted=False) -> None:
         finalize_bf16.is_valid(gemm2_output, expanded_idx_to_permuted_idx, routing_weights, norm_weight, eps, out,
                                kernel, num_warps, pdl)
+
+
+def unrouted_rows(index: torch.Tensor, gemm2_rows: int) -> torch.Tensor:
+    """The rows ``skip_unrouted`` does not store (bool ``[rows]``): every slot's index outside ``[0, gemm2_rows)``."""
+    idx = index.reshape(-1, 8)
+    return ~((idx >= 0) & (idx < gemm2_rows)).any(dim=1)
 
 
 finalize_c14 = FinalizeC14()

@@ -25,8 +25,12 @@ expert buffer set (collective).
 With ``static_expert_placement`` the text decoder is loaded by this target's own copy of the
 built-in text loader (``load_text_placed`` / ``load_layer_placed``) whose only change is the
 router / expert-bias / expert block of each MoE layer: the experts are relabelled by the
-shipped placement (``placement/ep8_pooled_nogen.json``), so EP rank ``r`` holds the checkpoint
-experts the placement assigns it. Every other step reuses the built-in loader's helpers by
+shipped placement of the deployment's EP size (``PLACEMENT_FILES``: ``placement/ep8_pooled_nogen.json``
+at EP8, ``placement/ep4_pooled_nogen.json`` at EP4, ``placement/ep16_pooled_nogen.json`` at EP16), so
+EP rank ``r`` holds the checkpoint experts the placement assigns it. A generation server
+(``MUSESPARK_OPEN_DEP8_SERVER_ROLE=gen``) may name another placement file of ``GEN_PLACEMENTS`` in
+``GEN_PLACEMENT_ENV``; the file's bytes
+must have the sha256 listed for it. Every other step reuses the built-in loader's helpers by
 import; the built-in module functions are never patched.
 """
 
@@ -35,8 +39,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import torch
 from tensorrt_llm._torch.models.modeling_musespark_open_omni import (
@@ -63,7 +68,7 @@ def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
     """
     from tensorrt_llm.logger import logger
 
-    from .kernels.expert_tactics.table import ExpertTactics, check_table
+    from .kernels.expert_tactics.table import ExpertTactics, check_table, domain_text
     from .kernels.flat_moe import expert_arguments
     from .moe import Dep8MoE
 
@@ -103,8 +108,8 @@ def install_expert_tactics(shell: Any, plan: "_dispatch.Plan") -> None:
         f"{_dispatch.TAG} dep8 expert_tactics installed: the expert runner of the {len(moes)} flat MoE "
         f"layers takes the named tactic of its tuning bucket ({len(tactics.table)} buckets, "
         f"{min(tactics.table)}..{max(tactics.table)}; bucket 32 {list(tactics.table[32])}), "
-        "checked against the catalog entry's declared domain (listed by the runner, or a certified "
-        "Muse dep8 attention-DP pair) and holding every bucket the layers' rule can return"
+        f"checked against the catalog entry's declared domain ({domain_text(tactics.sm)}) and holding every bucket "
+        "the layers' rule can return"
     )
 
 
@@ -263,18 +268,17 @@ def load(
     Returns the loader's key-accounting summary.
     """
     if plan is None or not plan.enabled("static_expert_placement"):
-        from . import levers as _levers
-
-        if "l061_experts_nvfp4" in _levers.requested():
+        if (os.environ.get(GEN_PLACEMENT_ENV) or "").strip():
             raise ValueError(
-                f"{_dispatch.TAG} dep8 lossy lever l061_experts_nvfp4 refused: it quantizes in this target's placed "
-                "loader, and the plan has no static_expert_placement"
+                f"{_dispatch.TAG} dep8 {GEN_PLACEMENT_ENV} refused: it names the placement of static_expert_placement, "
+                "and the plan has no static_expert_placement"
             )
         return MuseSparkOpenOmniForConditionalGeneration.load_weights(shell, weights, weight_mapper)
     from tensorrt_llm._torch.models.checkpoints.hf import musespark_open_weight_mapper as wm
     from tensorrt_llm.logger import logger
 
-    placement = read_placement()
+    mapping = _mapping(shell)
+    placement = read_placement(*placement_file(ep_size=int(getattr(mapping, "moe_ep_size", 8) or 8)))
     if shell.mm_encoder is None:
         summary = load_text_placed(shell.llm, weights, placement)
     else:
@@ -303,6 +307,49 @@ def load(
 #: pooled traffic that excludes the benchmark's generation phase (file format id
 #: ``dep8_eplb/v1``).
 PLACEMENT_FILE = Path(__file__).resolve().parent / "placement" / "ep8_pooled_nogen.json"
+#: The shipped placement per EP size (DEP8: ``PLACEMENT_FILE``; DEP4: ``ep4_pooled_nogen.json``, fitted by
+#: place_ep4_r22d on the same two corpora's FIT halves to the prefill step's expert rows, no benchmark traffic; DEP16:
+#: ``ep16_pooled_nogen.json``, the same fit by place_r24d at 16 ranks, its round capped at the corpus half -- stated in
+#: the file; no DEP16 context server is planned. Provenance and held-out scores are in each file).
+PLACEMENT_FILES: Dict[int, Path] = {
+    8: PLACEMENT_FILE,
+    4: PLACEMENT_FILE.parent / "ep4_pooled_nogen.json",
+    16: PLACEMENT_FILE.parent / "ep16_pooled_nogen.json",
+}
+#: Names a placement file of ``GEN_PLACEMENTS`` on a generation server; the context server always loads
+#: ``PLACEMENT_FILES[ep_size]``.
+GEN_PLACEMENT_ENV = "MUSESPARK_OPEN_DEP8_GEN_PLACEMENT"
+#: The server role the renders state (``ctx`` / ``gen`` / ``agg``); a generation placement needs ``gen``.
+ROLE_ENV = "MUSESPARK_OPEN_DEP8_SERVER_ROLE"
+ROLES: Tuple[str, ...] = ("ctx", "gen", "agg")
+
+
+def role(environ: Mapping[str, str] = os.environ) -> Optional[str]:
+    """The server role ``ROLE_ENV`` states, or None when unset.
+
+    Raises:
+        ValueError: for a value that is not a role.
+    """
+    value = (environ.get(ROLE_ENV) or "").strip().lower()
+    if not value:
+        return None
+    if value not in ROLES:
+        raise ValueError(f"{_dispatch.TAG} dep8 {ROLE_ENV}={value!r}: not one of {list(ROLES)}")
+    return value
+
+#: The placement files (in ``placement/``) a generation server may name, each with the sha256 its bytes must
+#: have. ``ep8_corpusrefit_gen.json``: fitted on the same two corpora as ``PLACEMENT_FILE`` (their FIT halves,
+#: no benchmark traffic) to the decode step's expert tiles (per rank, the sum over its experts of ceil(rows / 128)
+#: 128-row tiles; loss = max over ranks - mean); its provenance and held-out scores are in the file.
+#: ``ep4_corpusrefit_gen.json``: the same fit at EP4 (place_ep4_r22d: 4 ranks x 64 experts, 512-token decode rounds,
+#: BF16-expert layers 0 / 61 on the rows model); ``ep16_corpusrefit_gen.json``: the same fit at EP16 (place_r24d: 16
+#: ranks x 16 experts, decode rounds of 16 ranks x 26 requests x 8 rows); a file of another EP size than the
+#: deployment's is refused.
+GEN_PLACEMENTS: Dict[str, str] = {
+    "ep8_corpusrefit_gen.json": "2fa4d36e6a87261be838c3bdd6791193773984ba43f9121c05fa43cffe2fe5d9",
+    "ep4_corpusrefit_gen.json": "578d1e5c6f50be4db042509b1e6973bc232344998987a6ca49a0272467508946",
+    "ep16_corpusrefit_gen.json": "85b7f39a8caa752dfc3ba863aad51450091081c88607e64362a1ef8f2352b587",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -314,16 +361,49 @@ class Placement:
     ep_size: int
     num_experts: int
     new_to_old: Dict[int, torch.Tensor]
+    name: str = ""
 
 
-def read_placement(path: Path = PLACEMENT_FILE) -> Placement:
-    """Read and check a placement file: every listed layer gives every expert an owner rank, and
-    every rank owns ``num_experts / ep_size`` experts (kept in ascending checkpoint order).
+def placement_file(environ: Mapping[str, str] = os.environ, ep_size: int = 8) -> Tuple[Path, Optional[str]]:
+    """The placement file this server loads and the sha256 its bytes must have (None: the shipped file, unpinned):
+    ``PLACEMENT_FILES[ep_size]`` unless ``GEN_PLACEMENT_ENV`` names a file of ``GEN_PLACEMENTS``, which only a server
+    whose ``MUSESPARK_OPEN_DEP8_SERVER_ROLE`` is ``gen`` may do (a file of another EP size is refused where it is
+    applied: ``placement_refusal``).
 
     Raises:
-        ValueError: for another format, a layer without an owner per expert, or unequal ranks.
+        ValueError: ``GEN_PLACEMENT_ENV`` set on a server whose role is not ``gen`` (unset included), or naming a
+            file that is not in ``GEN_PLACEMENTS``; an EP size without a shipped placement.
+    """
+    name = (environ.get(GEN_PLACEMENT_ENV) or "").strip()
+    if not name:
+        if ep_size not in PLACEMENT_FILES:
+            raise ValueError(f"{_dispatch.TAG} dep8 static_expert_placement: no shipped placement for EP {ep_size} "
+                             f"(the sizes are {sorted(PLACEMENT_FILES)})")
+        return PLACEMENT_FILES[ep_size], None
+    server_role = role(environ)
+    if server_role != "gen":
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 {GEN_PLACEMENT_ENV}={name!r}: a generation-server placement; needs "
+            f"{ROLE_ENV}=gen, got {server_role!r}"
+        )
+    if name not in GEN_PLACEMENTS:
+        raise ValueError(f"{_dispatch.TAG} dep8 {GEN_PLACEMENT_ENV}={name!r}: not one of {sorted(GEN_PLACEMENTS)}")
+    return PLACEMENT_FILE.parent / name, GEN_PLACEMENTS[name]
+
+
+def read_placement(path: Path = PLACEMENT_FILE, sha256: Optional[str] = None) -> Placement:
+    """Read and check a placement file: its bytes have ``sha256`` (when given), every listed layer
+    gives every expert an owner rank, and every rank owns ``num_experts / ep_size`` experts (kept in
+    ascending checkpoint order).
+
+    Raises:
+        ValueError: for other bytes than ``sha256``, another format, a layer without an owner per
+            expert, or unequal ranks.
     """
     raw = Path(path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if sha256 is not None and digest != sha256:
+        raise ValueError(f"{_dispatch.TAG} placement {path}: sha256 {digest}, want {sha256}")
     doc = json.loads(raw)
     if doc.get("format") != "dep8_eplb/v1":
         raise ValueError(f"{_dispatch.TAG} placement {path}: format {doc.get('format')!r}, want 'dep8_eplb/v1'")
@@ -344,7 +424,7 @@ def read_placement(path: Path = PLACEMENT_FILE) -> Placement:
             )
         new_to_old[int(key)] = torch.tensor([e for ids in ranks for e in ids], dtype=torch.long)
     return Placement(
-        sha256=hashlib.sha256(raw).hexdigest(), ep_size=ep_size, num_experts=num_experts, new_to_old=new_to_old
+        sha256=digest, ep_size=ep_size, num_experts=num_experts, new_to_old=new_to_old, name=Path(path).name
     )
 
 
@@ -403,7 +483,7 @@ def load_text_placed(
     logger.info(
         f"{_dispatch.TAG} dep8 static_expert_placement: placement {placement.sha256[:16]} relabelled "
         f"{len(relabelled)} MoE layers ({relabelled[0] if relabelled else '-'}.."
-        f"{relabelled[-1] if relabelled else '-'})"
+        f"{relabelled[-1] if relabelled else '-'}); file {placement.name or '-'} sha256 {placement.sha256}"
     )
     return summary
 
@@ -500,9 +580,9 @@ def load_layer_placed(
     expert_start, expert_end = wm._local_expert_range(moe.experts, config.num_experts)
     # -- the relabelled block -------------------------------------------------------------------
     if not is_quantized and getattr(getattr(moe.experts, "backend", moe.experts), "has_nvfp4", False):
-        # BF16 experts in the checkpoint, built NVFP4: the lossy lever l061_experts_nvfp4.
-        expert_weights = _l061_expert_weights_placed(
-            weights, experts_prefix, moe, layer_idx, expert_start, expert_end, config, accounting, new_to_old
+        # BF16 experts in the checkpoint, built NVFP4: the checkpoint and the model disagree.
+        raise ValueError(
+            f"{_dispatch.TAG} dep8: layer {layer_idx}'s experts are BF16 in the checkpoint but were built NVFP4"
         )
     elif new_to_old is None:
         expert_weights = wm.build_expert_weights(
@@ -531,53 +611,6 @@ def load_layer_placed(
     moe.experts.load_weights([expert_weights])
     expert_weights.clear()
     return new_to_old is not None
-
-
-def _l061_expert_weights_placed(
-    weights: Any,
-    prefix: str,
-    moe: Any,
-    layer_idx: int,
-    expert_start: int,
-    expert_end: int,
-    config: Any,
-    accounting: Any,
-    new_to_old: Optional[torch.Tensor],
-) -> Dict[str, Any]:
-    """``levers.l061_expert_weights`` of this rank's experts (expert id ``j`` from checkpoint expert
-    ``new_to_old[j]`` when the layer is relabelled), quantized from the BF16 checkpoint.
-
-    Raises:
-        ValueError: if the layer was built NVFP4 without the lever (the checkpoint and the model
-            disagree) or the lever has no FC2 amax for it.
-    """
-    from tensorrt_llm.logger import logger
-
-    from . import levers as _levers
-
-    if "l061_experts_nvfp4" not in _levers.requested():
-        raise ValueError(
-            f"{_dispatch.TAG} dep8: layer {layer_idx}'s experts are BF16 in the checkpoint but were built NVFP4"
-        )
-    table = _levers.l061_fc2_amax()
-    if layer_idx not in table:
-        raise ValueError(f"{_dispatch.TAG} dep8 l061_experts_nvfp4: no FC2 amax for layer {layer_idx}")
-    old_ids = (
-        list(range(expert_start, expert_end))
-        if new_to_old is None
-        else [int(e) for e in new_to_old[expert_start:expert_end]]
-    )
-    w13 = _take_experts(weights, f"{prefix}.w13_weight", old_ids, accounting)
-    w2 = _take_experts(weights, f"{prefix}.w2_weight", old_ids, accounting)
-    fc1_amax = _levers.pre_expert_norm_amax(moe.pre_expert_norm.weight, config.expert_hidden_size)
-    fc2_amax = table[layer_idx]
-    logger.info(
-        f"{_dispatch.TAG} dep8 l061_experts_nvfp4: quantizing layer {layer_idx} experts [{expert_start}, "
-        f"{expert_end}) to NVFP4 at load (FC1 amax bound {fc1_amax:.6g}, FC2 amax {fc2_amax:.6g})"
-    )
-    return _levers.l061_expert_weights(
-        w13, w2, range(expert_start, expert_end), config.num_experts, config.intermediate_size, fc1_amax, fc2_amax
-    )
 
 
 def _permute_router(weight: torch.Tensor, new_to_old: torch.Tensor, num_experts: int) -> torch.Tensor:
@@ -656,13 +689,11 @@ def _build_expert_weights_placed(
 
 
 def install_loaded_features(shell: Any, plan: "_dispatch.Plan") -> None:
-    """Install the plan's load-hook fast paths on a shell whose weights are final, in order, then
-    the lossy levers ``levers.ENV`` names (none by default; ``levers.install_loaded_levers``).
+    """Install the plan's load-hook fast paths on a shell whose weights are final, in order.
 
     Raises:
-        ValueError: if the plan carries a load-hook fast path without an installer, an
-            installer refuses (agreed over the eight ranks), or a named lever is malformed or
-            refused.
+        ValueError: if the plan carries a load-hook fast path without an installer, or an
+            installer refuses (agreed over the eight ranks).
     """
     missing = _dispatch.uninstallable(plan.paths, "load", LOAD_INSTALLERS)
     if missing:
@@ -670,8 +701,3 @@ def install_loaded_features(shell: Any, plan: "_dispatch.Plan") -> None:
     for name, install in LOAD_INSTALLERS:
         if plan.enabled(name):
             install(shell, plan)
-    # The lossy levers the environment names (``levers``): none by default, and then no code
-    # and no collective runs here.
-    from . import levers as _levers
-
-    _levers.install_loaded_levers(shell, plan)

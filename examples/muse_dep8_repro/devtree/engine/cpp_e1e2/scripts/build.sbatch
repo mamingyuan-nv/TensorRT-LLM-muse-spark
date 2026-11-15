@@ -11,8 +11,11 @@
 #                         patch -> apply KD/PATCH.diff (E1+E2), make (tag $TAG, default e1e2_v1)
 set -uo pipefail
 WE=/lustre/fsw/coreai_comparch_inferencex/minma/sa_muse_trtllm/rebuild_fc6d_e1e2
-KD=/lustre/fsw/coreai_comparch_inferencex/minma/sa_muse_trtllm/si_static_1027/_an/dep8_v2/decode2/engine_e1e2
-P=/lustre/fsw/coreai_comparch_inferencex/minma/sa_muse_trtllm/si_static_1027/_an/dep8_r1/tooling/pristine_src/source/TensorRT-LLM
+# KD = this directory (the export's engine/cpp_e1e2: scripts/ and PATCH.diff); set it when submitting, e.g.
+#   KD=<export>/engine/cpp_e1e2 sbatch <export>/engine/cpp_e1e2/scripts/build.sbatch
+# P = the pristine image source tree the patch applies to (an input, not part of the export).
+KD=${KD:?set KD to the engine/cpp_e1e2 directory of the export}
+P=${P:-/lustre/fsw/coreai_comparch_inferencex/minma/sa_muse_trtllm/si_static_1027/_an/dep8_r1/tooling/pristine_src/source/TensorRT-LLM}
 XPATH=/lustre/fsw/coreai_comparch_trtllm/xiaow/mso-hcv3midc-20261026/source/TensorRT-LLM
 BASE=/lustre/fsw/coreai_comparch_trtllm/mguzek/images/artifactory.nvidia.com+sw-tensorrt-llm-docker-local+tensorrt-llm+pytorch-26.09-py3-sbsa-ubuntu24.04-skip-tritondevel-202610050217-19679.sqsh
 STAGES=${STAGES:-copy;pristine;patch}

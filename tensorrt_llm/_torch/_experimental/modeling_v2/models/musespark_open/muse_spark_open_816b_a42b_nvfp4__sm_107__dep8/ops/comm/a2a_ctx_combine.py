@@ -37,7 +37,7 @@ class A2ACtxCombine(OpWrapper):
     has no tokens).
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The dep8 caller engages it at runtime_max_tokens_per_rank >= 129 (prefill and mixed steps, the
     # prefill-graph buckets 256..3072), with the flat MoE chain's BF16 finalize in the workspace

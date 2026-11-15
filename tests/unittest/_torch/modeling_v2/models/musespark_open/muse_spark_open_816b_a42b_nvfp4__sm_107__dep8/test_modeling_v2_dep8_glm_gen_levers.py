@@ -183,7 +183,7 @@ def test_the_lever_and_its_value_come_together():
 
 
 def test_tactic_takes_the_span_pair_inside_and_the_bucket_pair_outside():
-    base = table.ExpertTactics.for_call(_DEP8_CALL)
+    base = table.ExpertTactics.for_call(_DEP8_CALL, sm=107)  # the sm107 table (for_call defaults to the device's SM)
     over = table.ExpertTactics(rule=base.rule, table=base.table, overrides=((832, 1016, (128, 23)),))
     assert base.tactic(832) == base.tactic(1016) == (16, 136)  # bucket 64
     assert over.tactic(824) == (16, 136)

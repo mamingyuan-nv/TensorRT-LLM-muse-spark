@@ -59,6 +59,8 @@ def _stub(previous_batch, vetoes, can_queue_this_rank=True):
     executor._test_disagg = MagicMock(name="disagg")
     executor._veto_streak = 0  # as __init__ sets them
     executor._veto_drain_iters = py_executor_module.veto_drain_iters_from_env()
+    executor._adp_verdict_report_s = 0.0  # ROUND2 verdict counters off, as __init__ sets them without attention DP
+    executor._native_watchdog_s = 0.0  # ROUND3 native-stack watchdog off, as __init__ sets it by default
     executor.drafter = None
     executor.speculation_gate = None
     executor.guided_decoder = None

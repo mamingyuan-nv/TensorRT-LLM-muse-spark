@@ -29,6 +29,7 @@ def test_the_moe_chain_bands_are_the_ops_bands():
     assert moe.FAST_ROUTE_MAX_ROWS == fast_route.MAX_ROWS
     assert moe.OVERLAP_MAX_ROWS == builtin._PREPARE_OVERLAP_MAX_TOKENS
     assert moe.ROUTER_LARGE_ABOVE == moe.FAST_ROUTE_MAX_ROWS
+    assert moe.Dep8MoE._d8_router_large_above == moe.ROUTER_LARGE_ABOVE
 
 
 def test_the_norm_gate_split_is_both_ops_band_edge():

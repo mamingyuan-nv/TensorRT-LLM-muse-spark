@@ -6,20 +6,26 @@
 // (ops/moe/finalize_bf16.py, num_warps 4, BLOCK_H 4096). Port of p2/pf_finalize C14 (lab/fincp.cu, attempt 1, K 8,
 // cfg 4 = NS 6 / MINB 3, the exact variant; 266/266 bitwise checks vs the r4c kernel whose body the v2 sparse kernel
 // is, jobs 959976 / 960038: 89-92 us vs 170-174 us at the 64,000-row prefill call). From "#ifndef FIN_X2" to the end of
-// k_fincp the text is the lab file's, unchanged; only the host side below it is new: one instantiation (BF16 weights
-// and gain), a C ABI bound with ctypes (library.py beside this file), no torch headers.
+// k_fincp the text is the lab file's, unchanged; only the host side below it is new: two instantiations (BF16 weights
+// and gain; the lab's SKIP flag off / on), a C ABI bound with ctypes (library.py beside this file), no torch headers.
 //
 // Per output token: for each local slot z (in slot order) with a valid gemm2 row: s = bf16(row) * (gain + 1),
 // var = sum(s^2) / 4096 (Triton reduction tree), normed = s * rsqrt.approx.ftz(var + eps), acc = fma(normed, w, acc);
 // store bf16(acc). Tokens without a local slot get a zero row. One 128-thread CTA = Triton's 4-warp layout; K tokens
 // per CTA; an NS-stage per-thread cp.async ring; one __syncthreads per row (see the lab file's header for the design).
 //
+// SKIP (the lab's own flag; ctx lever finalize_skip, r25x O4 v2): the zero rows of tokens without a local slot are not
+// stored. In a stock-dispatched round every filled receive slot has a local expert (its target rank is the one whose
+// window holds one of its ids), unless its ids are all invalid -- which only ctx lever bcg_pad_route produces, and
+// finalize_skip refuses next to it -- so a row without a local slot is an unfilled slot, which no combine reads.
 //   dep8_fin_c14_abi()                    ABI version (kAbi)
 //   dep8_fin_c14_last_error()             the last failure of this thread, or ""
 //   dep8_fin_c14_info(out, n)             regs, local bytes, CTAs per SM, NS, MINB, dynamic smem, K (n >= 7)
+//   dep8_fin_c14_info_skip(out, n)        the same for the SKIP kernel
 //   dep8_fin_c14(g2, g2_stride, g2_rows, index, weights, gain, out, T, eps, stream)
 //       out [T, 4096] bf16 (row stride 4096); g2 [g2_rows, >= 4096] bf16, 16-B aligned rows; index [T * 8] int32;
 //       weights [T * 8] bf16; gain [4096] bf16. Returns 0 or a nonzero code (dep8_fin_c14_last_error names it).
+//   dep8_fin_c14_skip(...)                the same arguments; rows without a local slot are not stored
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -277,49 +283,47 @@ k_fincp(const __nv_bfloat16* __restrict__ g2, long long g2_stride, int g2_rows, 
 }
 
 // ---------------------------------------------------------------- host side (new; the lab's was a torch extension)
-constexpr int kAbi = 1;
+constexpr int kAbi = 2;
 // The served configuration: K 8 tokens per CTA, NS 6 ring stages, MINB 3 (4 CTAs per SM resident), exact variant.
 constexpr int kTokensPerCta = 8;
 constexpr int kStages = 6;
 constexpr int kMinBlocks = 3;
-void* kernel() { return (void*)k_fincp<__nv_bfloat16, __nv_bfloat16, kStages, kMinBlocks, false, false>; }
+// skip false: every row stored (finalize_c14); skip true: rows without a local slot not stored (finalize_skip).
+void* kernel(bool skip) {
+  return skip ? (void*)k_fincp<__nv_bfloat16, __nv_bfloat16, kStages, kMinBlocks, true, false>
+              : (void*)k_fincp<__nv_bfloat16, __nv_bfloat16, kStages, kMinBlocks, false, false>;
+}
 size_t smem_bytes() { return (size_t)kStages * ROWB + (size_t)kTokensPerCta * 8 * 16; }
 thread_local char g_error[256] = "";
 int fail(int code, const char* what) {
   snprintf(g_error, sizeof(g_error), "%s", what);
   return code;
 }
-int prepare() {
-  void* k = kernel();
+int prepare(bool skip) {
+  void* k = kernel(skip);
   cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes());
   if (e == cudaSuccess) e = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
   if (e != cudaSuccess) return fail(2, cudaGetErrorString(e));
   return 0;
 }
-}  // namespace
-
-extern "C" int dep8_fin_c14_abi() { return kAbi; }
-extern "C" const char* dep8_fin_c14_last_error() { return g_error; }
-
-extern "C" int dep8_fin_c14_info(long long* out, int n) {
+int info(bool skip, long long* out, int n) {
   if (n < 7) return fail(1, "dep8_fin_c14_info: n < 7");
-  if (int rc = prepare()) return rc;
+  if (int rc = prepare(skip)) return rc;
   cudaFuncAttributes a;
-  cudaError_t e = cudaFuncGetAttributes(&a, kernel());
+  cudaError_t e = cudaFuncGetAttributes(&a, kernel(skip));
   int nb = 0;
-  if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kernel(), NTH, smem_bytes());
+  if (e == cudaSuccess) e = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, kernel(skip), NTH, smem_bytes());
   if (e != cudaSuccess) return fail(2, cudaGetErrorString(e));
   out[0] = a.numRegs; out[1] = (long long)a.localSizeBytes; out[2] = nb; out[3] = kStages; out[4] = kMinBlocks;
   out[5] = (long long)smem_bytes(); out[6] = kTokensPerCta;
   return 0;
 }
-
-extern "C" int dep8_fin_c14(const void* g2, long long g2_stride, int g2_rows, const void* index, const void* weights,
-                            const void* gain, void* out, int T, float eps, void* stream) {
+int launch(bool skip, const void* g2, long long g2_stride, int g2_rows, const void* index, const void* weights,
+           const void* gain, void* out, int T, float eps, void* stream) {
   if (T <= 0) return 0;
   if (((uintptr_t)g2 % 16) != 0 || (g2_stride * 2) % 16 != 0 || ((uintptr_t)index % 16) != 0 || ((uintptr_t)out % 16) != 0)
     return fail(3, "dep8_fin_c14: g2 rows, index and out must be 16-B aligned");
-  if (int rc = prepare()) return rc;
+  if (int rc = prepare(skip)) return rc;
   const __nv_bfloat16* pg2 = (const __nv_bfloat16*)g2;
   long long st = g2_stride;
   int rows = g2_rows;
@@ -332,7 +336,24 @@ extern "C" int dep8_fin_c14(const void* g2, long long g2_stride, int g2_rows, co
   void* args[] = {(void*)&pg2, (void*)&st, (void*)&rows, (void*)&pidx, (void*)&pw, (void*)&pn, (void*)&po, (void*)&Ti,
                   (void*)&Ki, (void*)&e};
   const unsigned grid = (unsigned)((T + Ki - 1) / Ki);
-  cudaError_t err = cudaLaunchKernel(kernel(), dim3(grid), dim3(NTH), args, smem_bytes(), (cudaStream_t)stream);
+  cudaError_t err = cudaLaunchKernel(kernel(skip), dim3(grid), dim3(NTH), args, smem_bytes(), (cudaStream_t)stream);
   if (err != cudaSuccess) return fail(4, cudaGetErrorString(err));
   return 0;
+}
+}  // namespace
+
+extern "C" int dep8_fin_c14_abi() { return kAbi; }
+extern "C" const char* dep8_fin_c14_last_error() { return g_error; }
+
+extern "C" int dep8_fin_c14_info(long long* out, int n) { return info(false, out, n); }
+extern "C" int dep8_fin_c14_info_skip(long long* out, int n) { return info(true, out, n); }
+
+extern "C" int dep8_fin_c14(const void* g2, long long g2_stride, int g2_rows, const void* index, const void* weights,
+                            const void* gain, void* out, int T, float eps, void* stream) {
+  return launch(false, g2, g2_stride, g2_rows, index, weights, gain, out, T, eps, stream);
+}
+
+extern "C" int dep8_fin_c14_skip(const void* g2, long long g2_stride, int g2_rows, const void* index, const void* weights,
+                                 const void* gain, void* out, int T, float eps, void* stream) {
+  return launch(true, g2, g2_stride, g2_rows, index, weights, gain, out, T, eps, stream);
 }

@@ -41,32 +41,60 @@ K64_DEFINE = "-DK64ID=0x20000000u"
 #: KORD 2). Only with MMA K 64 and only when the ctx lever ``fuse_regbal`` is named.
 REGBAL_DEFINES: Tuple[str, ...] = ("-DREGBAL=1", "-DREGHI=224", "-DREGLO=56")
 #: ABI version the bindings below are written for (``kAbi`` in the translation unit).
-ABI = 1
+ABI = 2
 LIBRARY_NAME = "musespark_open_dep8_fuse_fmha"
-#: The measured kernel's compiled resources, both MMA K: 161 registers (the 384-thread, one-CTA-per-SM
-#: bound leaves 170; 159 before the key-tile order KORD 2), no local memory.
-KERNEL_REGISTERS = 161
-KERNEL_LOCAL_BYTES = 0
+#: Per nvcc target, defines added to every build there (``dep8_fuse_fmha.cu``): sm_103a builds the GB300 schedule
+#: (SUSP 0, NSTGV 4, PEEL 0: scheduling only, bitwise the VR schedule's results; OCI lab 1714107; + REGBAL 56 / 224 and
+#: the packed row sum RSUM2 since r13c: register allocation / instruction selection only, bitwise).
+TARGET_DEFINES: Dict[str, Tuple[str, ...]] = {"103a": ("-DDEP8_FUSE_GB300_SCHEDULE=1",)}
+#: The measured kernel's compiled resources per nvcc target, every MMA K built there. FP32 softmax (SM32 1, the served
+#: build since 11-11): sm_103a (K = 32, GB300 schedule = REGBAL 56 / 224 + RSUM2 since r13c) 168 registers at launch, 40 B
+#: of local memory (the role warps at 56 registers; OCI labs 1769572 / 1769691; before r13c 165 / 0, gates_r10h 1745846); sm_107a
+#: NOT YET MEASURED -- the VR build refuses (exact check) until its count is recorded here. Former f16 softmax (SM32 0):
+#: sm_107a 161 (the 384-thread, one-CTA-per-SM bound leaves 170), sm_103a 162 (OCI lab 1714107).
+KERNEL_RESOURCES: Dict[str, Tuple[int, int]] = {"107a": (161, 0), "103a": (168, 40)}
 #: The REGBAL build's resources (K = 64): 168 registers at launch (setmaxnreg needs 168 x 384 = 56 x 128 + 2 x 224 x
 #: 128) and 24 B of local memory (spill in the producer's unit / prefetch loops at 56 registers; the S6d REGBAL task
 #: rbdev's reading of the same flags, V/jobs/s6drb).
 REGBAL_KERNEL_REGISTERS = 168
 REGBAL_KERNEL_LOCAL_BYTES = 24
-#: Dynamic shared memory of the served configuration: 4 Q tiles of 8 KiB, 6 K/V stages of 16 KiB, 1 KiB align.
+#: Dynamic shared memory of the served configuration: 4 Q tiles of 8 KiB, 6 K/V stages of 16 KiB, 1 KiB align;
+#: per target where it differs (sm_103a: 4 K/V stages).
 KERNEL_DYNAMIC_SMEM = 132096
+KERNEL_DYNAMIC_SMEM_BY_TARGET: Dict[str, int] = {"103a": 4 * 8192 + 4 * 16384 + 1024}
 MMA_KS = (32, 64)
 
 _LOCK = threading.Lock()
 _LOADED: Dict[Tuple[int, bool], SimpleNamespace] = {}
 
 
-def arch_target() -> str:
-    capability = torch.cuda.get_device_capability()
-    if capability == (10, 7):
-        return "107a"
-    raise RuntimeError(
-        f"the dep8 owned context FMHA is built for sm_107a, not sm_{capability[0]}{capability[1]}"
-    )
+#: The nvcc target and the MMA K builds of each GPU the kernel builds for: the K = 32 FP8 MMA
+#: (``tcgen05.mma kind::f8f6f4``, K = 32 per instruction) is the Blackwell-family instruction; the K = 64 one
+#: (``K64_DEFINE``, instruction-descriptor bit 29) is sm_107a only. On sm_103a the softmax step's one-instruction
+#: f16x2 down-convert is two instructions, the same truncation except that sm_107a flushes an f16-subnormal sum to
+#: zero (``fuse_fmha.cuh`` ``fhadd_dn``: P is unchanged, a row-sum partial can differ by 2^-11; VR run 1024391).
+ARCH_BUILDS: Dict[Tuple[int, int], Tuple[str, Tuple[int, ...]]] = {
+    (10, 3): ("103a", (32,)),
+    (10, 7): ("107a", MMA_KS),
+}
+
+
+def arch_target(mma_k: int) -> str:
+    """The device's nvcc target (``ARCH_BUILDS``) for an ``mma_k`` build; other devices and builds are refused."""
+    capability = tuple(torch.cuda.get_device_capability())
+    entry = ARCH_BUILDS.get(capability)
+    if entry is None or mma_k not in entry[1]:
+        raise RuntimeError(
+            f"the dep8 owned context FMHA has no MMA K {mma_k} build for sm_{capability[0]}{capability[1]} "
+            f"(builds: {', '.join(f'sm_{t} K {list(ks)}' for t, ks in ARCH_BUILDS.values())})"
+        )
+    return entry[0]
+
+
+def mma_ks_here() -> Tuple[int, ...]:
+    """The MMA K builds of the current device (empty off ``ARCH_BUILDS``)."""
+    entry = ARCH_BUILDS.get(tuple(torch.cuda.get_device_capability()))
+    return entry[1] if entry else ()
 
 
 def regbal_named() -> bool:
@@ -76,21 +104,27 @@ def regbal_named() -> bool:
     return _ctx_levers.enabled("fuse_regbal")
 
 
-def _flags(mma_k: int, regbal: bool = False) -> Tuple[str, ...]:
+def _flags(mma_k: int, regbal: bool = False, target: Optional[str] = None) -> Tuple[str, ...]:
+    """nvcc flags of the ``mma_k`` (``regbal``) build for nvcc ``target`` (its ``TARGET_DEFINES``; None: none)."""
     if mma_k not in MMA_KS:
         raise ValueError(f"the owned context FMHA is built with MMA K 32 or 64, not {mma_k}")
     if regbal and mma_k != 64:
         raise ValueError("the REGBAL register split is built with MMA K 64 only")
-    return NVCC_FLAGS + ((K64_DEFINE,) if mma_k == 64 else ()) + (REGBAL_DEFINES if regbal else ())
+    return (
+        NVCC_FLAGS
+        + ((K64_DEFINE,) if mma_k == 64 else ())
+        + (REGBAL_DEFINES if regbal else ())
+        + TARGET_DEFINES.get(target, ())
+    )
 
 
-def source_digest(mma_k: int, regbal: bool = False) -> str:
-    """12 hex digits of SHA-256 over the sources and the flags of the ``mma_k`` (``regbal``) build."""
+def source_digest(mma_k: int, regbal: bool = False, target: Optional[str] = None) -> str:
+    """12 hex digits of SHA-256 over the sources and the flags of the ``mma_k`` (``regbal``) build for ``target``."""
     digest = hashlib.sha256()
     for name in SOURCES:
         digest.update(name.encode() + b"\0")
         digest.update((SOURCE_DIR / name).read_bytes())
-    digest.update("\0".join(_flags(mma_k, regbal) + CFLAGS).encode())
+    digest.update("\0".join(_flags(mma_k, regbal, target) + CFLAGS).encode())
     return digest.hexdigest()[:12]
 
 
@@ -98,12 +132,12 @@ def build(mma_k: int, verbose: bool = False, regbal: bool = False) -> str:
     """Compile the ``mma_k`` (``regbal``) library (if needed) under torch's extension build root; its path."""
     from torch.utils.cpp_extension import load
 
-    target = arch_target()
-    name = f"{LIBRARY_NAME}_k{mma_k}{'_rb' if regbal else ''}_sm{target}_{source_digest(mma_k, regbal)}"
+    target = arch_target(mma_k)
+    name = f"{LIBRARY_NAME}_k{mma_k}{'_rb' if regbal else ''}_sm{target}_{source_digest(mma_k, regbal, target)}"
     path = load(
         name=name,
         sources=[str(SOURCE_DIR / SOURCES[0])],
-        extra_cuda_cflags=list(_flags(mma_k, regbal)) + [f"-gencode=arch=compute_{target},code=sm_{target}"],
+        extra_cuda_cflags=list(_flags(mma_k, regbal, target)) + [f"-gencode=arch=compute_{target},code=sm_{target}"],
         extra_cflags=list(CFLAGS),
         extra_include_paths=[str(SOURCE_DIR)],
         is_python_module=False,
@@ -122,6 +156,10 @@ def _bind(path: str, mma_k: int) -> SimpleNamespace:
     lib.dep8_fuse_attn.restype = c_i
     lib.dep8_fuse_attn.argtypes = [
         c_vp, c_i, c_vp, c_ll, c_vp, c_i, c_vp, c_vp, c_i, c_vp, c_vp, c_vp, c_i, c_vp, c_i, c_vp,
+    ]
+    lib.dep8_fuse_attn_heads.restype = c_i
+    lib.dep8_fuse_attn_heads.argtypes = [
+        c_vp, c_i, c_vp, c_ll, c_vp, c_i, c_vp, c_vp, c_i, c_vp, c_vp, c_vp, c_i, c_vp, c_i, c_vp, c_i, c_i,
     ]
     lib.dep8_fuse_fold_q.restype = c_i
     lib.dep8_fuse_fold_q.argtypes = [c_vp, c_ll, c_vp, c_i, c_vp, c_vp, c_vp]
@@ -154,7 +192,8 @@ def library(mma_k: int, regbal: Optional[bool] = None) -> SimpleNamespace:
         loaded = _LOADED.get((mma_k, regbal))
         if loaded is None:
             loaded = _bind(build(mma_k, regbal=regbal), mma_k)
-            loaded.digest = source_digest(mma_k, regbal)
+            loaded.target = arch_target(mma_k)
+            loaded.digest = source_digest(mma_k, regbal, loaded.target)
             loaded.regbal = regbal
             _LOADED[(mma_k, regbal)] = loaded
         return loaded
@@ -165,12 +204,15 @@ def check_kernel(lib: SimpleNamespace) -> Optional[str]:
     memory), or None."""
     regs, local, _, dyn, *_ = lib.kernel_info()
     regbal = getattr(lib, "regbal", False)
-    want_regs = REGBAL_KERNEL_REGISTERS if regbal else KERNEL_REGISTERS
-    want_local = REGBAL_KERNEL_LOCAL_BYTES if regbal else KERNEL_LOCAL_BYTES
-    if regs != want_regs or local != want_local or dyn != KERNEL_DYNAMIC_SMEM:
+    if regbal:
+        want_regs, want_local = REGBAL_KERNEL_REGISTERS, REGBAL_KERNEL_LOCAL_BYTES
+    else:
+        want_regs, want_local = KERNEL_RESOURCES[lib.target]
+    want_dyn = KERNEL_DYNAMIC_SMEM_BY_TARGET.get(getattr(lib, "target", None), KERNEL_DYNAMIC_SMEM)
+    if regs != want_regs or local != want_local or dyn != want_dyn:
         return (
             f"the owned context FMHA (MMA K {lib.mma_k}{', REGBAL' if regbal else ''}) compiled to {regs} registers, "
             f"{local} B of local memory and {dyn} B of dynamic shared memory, the measured build to {want_regs}, "
-            f"{want_local} and {KERNEL_DYNAMIC_SMEM}"
+            f"{want_local} and {want_dyn}"
         )
     return None

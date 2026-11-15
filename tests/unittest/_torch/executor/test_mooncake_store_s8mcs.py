@@ -402,3 +402,20 @@ def test_batch_regions_numpy_keeps_the_loop_checks():
         pool, [0, 1], addresses, sizes, True
     )
     assert staging_module._batch_regions(pool, [], [], [], True) == ([], [], [])
+
+
+def test_drop_checkpoint_page_cache_advises_every_file(tmp_path, monkeypatch):
+    """Before the segment mount the checkpoint's file pages are dropped (posix_fadvise DONTNEED on every file, OCI
+    1742958 host OOM); a path that is not a local directory (an HF id) is left alone."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.safetensors").write_bytes(b"x" * 100)
+    (tmp_path / "sub" / "b.safetensors").write_bytes(b"y" * 50)
+    seen = []
+    monkeypatch.setattr(validation.os, "posix_fadvise", lambda fd, off, n, adv: seen.append((off, n, adv)))
+    files, total, seconds = validation.drop_checkpoint_page_cache(str(tmp_path))
+    assert (files, total) == (2, 150) and seconds >= 0
+    assert seen == [(0, 0, validation.os.POSIX_FADV_DONTNEED)] * 2
+    assert validation.drop_checkpoint_page_cache("org/some-model") is None
+    assert validation.drop_checkpoint_page_cache("") is None

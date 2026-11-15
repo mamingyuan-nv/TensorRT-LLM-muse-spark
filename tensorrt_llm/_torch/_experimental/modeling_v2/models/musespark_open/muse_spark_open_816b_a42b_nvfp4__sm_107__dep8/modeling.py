@@ -132,12 +132,26 @@ mode. The composition at (sm107, no speculation) serves these fast paths:
 Every other module is the built-in model's, run through ``PrefillTarget`` and
 ``DecodeTarget``. Each fast path enters ``DEP8_PATHS`` in its own commit, with its
 installer (``layers``, ``weights`` or ``runtime``, by its hook).
+
+On sm103 (GB300) the compositions serve ``SM103_PATHS``: ``DEP8_PATHS`` without the paths
+``SM103_EXCLUDED_PATHS`` names, each with its reason -- an sm107-only instruction (the Rubin CuTe
+DSL expert GEMMs), a VR hardware fact (the die hash of the co-located K/V order), a table of
+VR-measured tactics (the expert tactics and the paths built on them, the dense GEMM table), or a
+path outside the served DFlash composition that is not ported. Every path served there runs on
+any GPU of the family (Python, Triton, the built-in and flashinfer kernels) or is a JIT-built CUDA
+library built for sm_103a (``ops/_jit.ARCH_TARGETS``; the owned context FMHA's MMA K = 32 build,
+``ops/attention/_fuse_fmha/library.ARCH_BUILDS``, with its GB300 cost model,
+``kernels/context_fuse_fmha/route.CONSTANTS``). The built-in modules sm103 then runs -- the dense
+projections, the TRTLLM-Gen experts, the trtllm-gen FMHA where FUSE is not chosen -- are the
+library kernels a GB300 TEP step runs (as the colleague's sm103 DEP4 composition). The built-in fused kernels are on by default on sm103
+(``modeling_musespark_open.fused_kernels_supported``), so the sm103 compositions do not need the
+sm107 opt-in.
 """
 
 from __future__ import annotations
 
 import os
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import torch
 
@@ -157,7 +171,6 @@ from . import dispatch as _dispatch
 from . import ctx_levers as _ctx_levers
 from . import gen_levers as _gen_levers
 from . import layers as _layers
-from . import levers as _levers
 from . import weights as _weights
 
 
@@ -430,10 +443,44 @@ DFLASH_PATHS: frozenset = DEP8_PATHS - DFLASH_EXCLUDED_PATHS
 #: with ``max_draft_len`` 7).
 DFLASH7 = "dflash7"
 
+#: The fast paths of ``DEP8_PATHS`` the sm103 (GB300) compositions do not serve, each with why. A path
+#: leaves this table, in its own commit, with its GB300 correctness gate.
+SM103_EXCLUDED_PATHS = {
+    "cute_experts": "the Rubin CuTe DSL grouped GEMMs (sm107 block-scaled MMA)",
+    "kv_slot_colocate": "the co-located K/V slot order is a VR die-hash fact (and needs engine edits E1/E2)",
+    "global_decode_dielocal": "VR die tables (builds on kv_slot_colocate)",
+    "expert_tactics": "tactics named from a VR autotuner cache (indices into the sm107 runner's table)",
+    "a2a_stack": "its expert step runs the named tactics of expert_tactics",
+    "dense_gemm_table": "low-M runners named from VR measurements (1..32 rows, below every served step)",
+    "global_decode_splitkv": "not ported: outside the served DFlash composition",
+    "swa_persist": "not ported: outside the served DFlash composition",
+    "fused_softcap": "not ported: outside the served DFlash composition",
+    "vocab_parallel_head": "not ported: outside the served DFlash composition",
+}
+#: The fast paths served at sm103, with or without DFlash (the DFlash exclusions are among the above).
+SM103_PATHS: frozenset = DEP8_PATHS - frozenset(SM103_EXCLUDED_PATHS)
+
+#: The preconditions of every sm103 composition (the built-in fused kernels are on by default there).
+_SM103_PRECONDITIONS = (
+    _dispatch.FUSED_RESIDUAL,
+    _dispatch.UNFUSED_PREATTENTION,
+    _dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER,
+)
+
 #: The compositions, per (SM, speculative mode) (``dispatch.CompositionKey``): the fast
 #: paths served, the GPU topology they were validated on, and the composition's own
 #: preconditions; every other deployment runs the built-in modules only.
 TARGET_PATHS = {
+    (103, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
+        served=SM103_PATHS,
+        topology=_dispatch.TWO_TRAYS_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+    ),
+    (103, DFLASH7): _dispatch.TargetPaths(
+        served=SM103_PATHS,
+        topology=_dispatch.TWO_TRAYS_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+    ),
     (107, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
         served=DEP8_PATHS,
         topology=_dispatch.TWO_TRAYS_OF_4,
@@ -456,6 +503,107 @@ TARGET_PATHS = {
     ),
 }
 
+#: DEP4 (attention data-parallel over four ranks on one node of four GPUs, the experts EP4: 64 per rank; user ruling
+#: 11-13: DEP4 first-class beside DEP8). An ALLOW-LIST, not ``SM103_PATHS`` less exclusions: a fast path serves DEP4
+#: only when it is named here, each with the fact that makes it EP-size independent; a path leaves (or joins) in its own
+#: commit with its EP4 gate (bring-up: the one-node DEP4 probe's engagement lines and the DEP4-vs-DEP8 accuracy census).
+#: Every name is a path of ``SM103_PATHS`` (sm103 only: the sm107 DEP4 compositions wait for the VR-only kernels).
+DEP4_PATHS: frozenset = frozenset(
+    {
+        "adp_context_admission",  # per-rank hold (runtime.DEP8_ADMISSION, tokens per rank), agreed over the TP group
+        "preattn_prep",  # rank-local attention (every rank holds every head under attention DP)
+        "attention_norm_gate",  # rank-local attention
+        "context_gen_fmha",  # rank-local attention
+        "context_fuse_fmha",  # rank-local attention; A' (ctx_head_split) plans over tp_size ranks
+        "flat_moe",  # the chain checks len(all_rank_num_tokens) == comm.ep_size, rows = ep_size x tokens per rank
+        "router_bf16x3",  # per-token router (rows only)
+        "fast_route",  # per-token top-8 (rows only)
+        "preexpert_quant",  # per-token norm + quant (rows only)
+        "router_pool_overlap",  # stream placement of per-token ops (rows only)
+        "finalize_in_workspace",  # finalize over the top-8 slots of this rank's tokens (rows = ep_size x tokens)
+        "static_expert_placement",  # PLACEMENT_FILES / GEN_PLACEMENTS per EP size; refuses a file of another size
+        "a2a_decode",  # v2 protocol, EP <= 64 (refuses above; kernels/a2a_decode)
+        "a2a_context_combine",  # ctx combine, EP <= 64 (refuses above; kernels/a2a_context_combine)
+    }
+)
+if not DEP4_PATHS <= SM103_PATHS:
+    raise ValueError(f"{_dispatch.TAG} DEP4 paths outside SM103_PATHS: {sorted(DEP4_PATHS - SM103_PATHS)}")
+
+#: The DEP4 compositions (``dispatch.TargetPaths.ep_size`` 4, on ``dispatch.ONE_TRAY_OF_4``), keyed like
+#: ``TARGET_PATHS``; ``compositions_for`` picks the table by the deployment's attention-DP size.
+TARGET_PATHS_DEP4 = {
+    (103, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
+        served=DEP4_PATHS,
+        topology=_dispatch.ONE_TRAY_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+        ep_size=4,
+    ),
+    (103, DFLASH7): _dispatch.TargetPaths(
+        served=DEP4_PATHS,
+        topology=_dispatch.ONE_TRAY_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+        ep_size=4,
+    ),
+}
+
+
+#: DEP16 (attention data-parallel over sixteen ranks on four nodes of four GPUs in one NVLink domain, the experts EP16:
+#: 16 per rank; user ruling 11-13 evening: DEP16 generation first-class, GLM's VR layout DEP4 ctx + DEP16 gen). An
+#: ALLOW-LIST like ``DEP4_PATHS`` and, today, the same fourteen paths, each EP-size independent by the fact noted there
+#: (rank-local attention; rows-only routing; flat_moe / finalize over ep_size x tokens per rank; a2a_decode and
+#: a2a_context_combine up to EP 64; the placement file of the deployment's EP size). Its own set, so a path joins or
+#: leaves DEP16 in its own commit with its EP16 gate (bring-up: the DEP16 smoke's engagement lines on 16 / 16 ranks and
+#: the accuracy census). sm103 only, as DEP4.
+DEP16_PATHS: frozenset = frozenset(
+    {
+        "adp_context_admission",
+        "preattn_prep",
+        "attention_norm_gate",
+        "context_gen_fmha",
+        "context_fuse_fmha",
+        "flat_moe",
+        "router_bf16x3",
+        "fast_route",
+        "preexpert_quant",
+        "router_pool_overlap",
+        "finalize_in_workspace",
+        "static_expert_placement",
+        "a2a_decode",
+        "a2a_context_combine",
+    }
+)
+if not DEP16_PATHS <= SM103_PATHS:
+    raise ValueError(f"{_dispatch.TAG} DEP16 paths outside SM103_PATHS: {sorted(DEP16_PATHS - SM103_PATHS)}")
+
+#: The DEP16 compositions (``dispatch.TargetPaths.ep_size`` 16, on ``dispatch.FOUR_TRAYS_OF_4``), keyed like
+#: ``TARGET_PATHS``.
+TARGET_PATHS_DEP16 = {
+    (103, _dispatch.NO_SPECULATION): _dispatch.TargetPaths(
+        served=DEP16_PATHS,
+        topology=_dispatch.FOUR_TRAYS_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+        ep_size=16,
+    ),
+    (103, DFLASH7): _dispatch.TargetPaths(
+        served=DEP16_PATHS,
+        topology=_dispatch.FOUR_TRAYS_OF_4,
+        preconditions=_SM103_PRECONDITIONS,
+        ep_size=16,
+    ),
+}
+
+
+def compositions_for(mapping: Any) -> dict:
+    """The composition table of the deployment's attention-DP size: ``TARGET_PATHS_DEP4`` at four ranks,
+    ``TARGET_PATHS_DEP16`` at sixteen, else ``TARGET_PATHS`` (DEP8, and every layout no table serves:
+    ``dispatch.composition`` finds none there)."""
+    size = _dispatch.dep_size(mapping)
+    if size == 4:
+        return TARGET_PATHS_DEP4
+    if size == 16:
+        return TARGET_PATHS_DEP16
+    return TARGET_PATHS
+
 
 def device_compute_capability() -> Optional[Tuple[int, int]]:
     """This rank's compute capability, the fact ``route`` routes on; None without a CUDA device.
@@ -469,7 +617,8 @@ def device_compute_capability() -> Optional[Tuple[int, int]]:
 
 
 class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditionalGeneration):
-    """Muse-Spark-Open-816B-A42B-NVFP4 on sm_107 at dep8: the built-in model with the dep8 core."""
+    """Muse-Spark-Open-816B-A42B-NVFP4 at dep8 (sm107, and sm103 with ``SM103_PATHS``): the built-in model with
+    the dep8 core. The names keep ``sm_107`` for the routing and the claims suite."""
 
     #: The fast paths this model is built with (``dispatch.compose``).
     _plan: "_dispatch.Plan" = _dispatch.NO_PATHS
@@ -479,8 +628,33 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
     @property
     def runtime_hooks(self):
         """The executor hooks this model declares, read by ``runtime_hooks_of``: those of the
-        plan's executor fast paths (``runtime.make_runtime_hooks``), None without one."""
-        return self._runtime_hooks
+        plan's executor fast paths (``runtime.make_runtime_hooks``), None without one; with the gen
+        lever ``gen_pad_route`` also its real-row writer (``forward_rows``); with the ctx lever ``ctx_head_split`` its
+        plan sink (``head_split``); with the gen lever ``step_staging`` its step input stager and sampler store writer
+        (``text_model._d8_runtime_extra``).
+
+        Raises:
+            ValueError: if a lever's field is already set by the plan's executor hooks.
+        """
+        text = getattr(getattr(self, "llm", None), "model", None)
+        writer = getattr(text, "_d8_forward_rows", None)
+        split = getattr(text, "_d8_head_split", None)
+        extra = dict(getattr(text, "_d8_runtime_extra", None) or {})
+        if writer is None and split is None and not extra:
+            return self._runtime_hooks
+        import dataclasses
+
+        from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+        if writer is not None:
+            extra["forward_rows"] = writer
+        if split is not None:
+            extra["head_split"] = split.sink
+        base = self._runtime_hooks or RuntimeHooks()
+        taken = sorted(name for name in extra if getattr(base, name) is not None)
+        if taken:
+            raise ValueError(f"{_dispatch.TAG} dep8: levers set RuntimeHooks fields the plan's hooks set: {taken}")
+        return dataclasses.replace(base, **extra)
 
     def __init__(self, model_config: ModelConfig, *args, **kwargs):
         """Build the built-in model, decide its composition, and adopt its text model.
@@ -494,18 +668,21 @@ class ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8(MuseSparkOpenOmniForConditio
             ValueError: under ``require`` without a composition; under any mode with a
                 precondition of the composition missing (``dispatch.compose``).
         """
-        # The construct-time lossy levers the environment names (``levers``; none by default):
-        # applied to the quant config before the built-in constructor reads it.
-        _levers.construct_levers(model_config)
+        # The lossy levers were removed (combo7; lossless mainline): a stale non-empty knob is refused,
+        # an empty or unset one is harmless.
+        if (os.environ.get("MUSESPARK_OPEN_DEP8_LOSSY_LEVERS") or "").strip():
+            raise ValueError(f"{_dispatch.TAG} dep8 MUSESPARK_OPEN_DEP8_LOSSY_LEVERS is set, but the lossy levers "
+                             "were removed from this target (lossless mainline); unset it")
         mode = resolved_mode(type(self))
         capability = device_compute_capability()
-        _dispatch.require_served(model_config, mode, TARGET_PATHS, capability)
+        compositions = compositions_for(getattr(model_config, "mapping", None))
+        _dispatch.require_served(model_config, mode, compositions, capability)
         super().__init__(model_config, *args, **kwargs)
         plan = _dispatch.compose(
             self.llm.model,
             model_config,
             mode,
-            TARGET_PATHS,
+            compositions,
             capability,
             max_batch_size=resolved_max_batch_size(type(self)),
         )

@@ -181,6 +181,30 @@ def test_router_bf16x3_bands_follow_the_rows_of_the_call(rows, band):
         assert seen[0][:2] == (band, rows) and calls == []
 
 
+@pytest.mark.parametrize("rows, band", [(2, "builtin"), (3, "small"), (32, "small"), (33, "large"),
+                                        (64, "large"), (128, "large"), (129, "large")])
+def test_router_bf16x3_sm103_band_starts_above_32_rows(rows, band):
+    """With the sm103 band start (``_d8_router_large_above`` 32, set by the installer) the large op
+    takes 33..128 rows too; the small band is unchanged."""
+    m, calls, _ = _stand_in([rows] * 8)
+    seen = []
+    m.__dict__.update(
+        _d8_router_ops=(
+            lambda h, w, scale, pdl: seen.append(("small", h.shape[0], pdl)) or torch.zeros(h.shape[0], 256),
+            lambda h, w, scale: seen.append(("large", h.shape[0])) or torch.zeros(h.shape[0], 256),
+        ),
+        _d8_router_large_above=32,
+        _d8_pdl=True,
+        router=SimpleNamespace(weight="w"),
+        metap_multiplier=2.0,
+    )
+    m._d8_router(_hidden(rows))
+    if band == "builtin":
+        assert seen == [] and calls == [("router", rows, None)]
+    else:
+        assert seen[0][:2] == (band, rows) and calls == []
+
+
 @pytest.mark.parametrize("rows, fast", [(1, True), (128, True), (129, False), (0, False)])
 def test_fast_route_band_follows_the_rows_of_the_call(rows, fast):
     m, calls, _ = _stand_in([max(rows, 1)] * 8)

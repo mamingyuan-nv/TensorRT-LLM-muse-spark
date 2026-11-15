@@ -125,7 +125,8 @@ The targets, as `models/<family>/<target>`:
   selects them at construction and `layers.py` composes them into the built-in decoder layers.
 * `musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__dep8`: MuseSparkOpen 816B-A42B NVFP4
   high-concurrency decode and prefill with attention data-parallel and the experts expert-parallel
-  over the same eight ranks on two nodes (DEP8), on sm_107. Each fast path's host code is a package
+  over the same eight ranks on two nodes (DEP8), on sm_107 and on sm_103 (GB300: the paths that are not
+  sm107-only, `SM103_PATHS` in `modeling.py`). Each fast path's host code is a package
   under the target's `kernels/<path>/` and its op entries are under `ops/`. `TARGET_PATHS` in
   `modeling.py` names the paths each (SM, speculative mode) runs, `dispatch.py` selects them at
   construction and `layers.py` composes them into the built-in decoder layers. `runtime.py` holds

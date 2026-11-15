@@ -37,6 +37,13 @@ def make_inputs(spec, seed):
         cols = torch.randint(0, VOCAB, (rows, 24), generator=g, device="cuda")
         x.scatter_(1, cols[:, :12], 0.0)
         x.scatter_(1, cols[:, 12:], -0.0)
+    if spec.get("clustered"):
+        # rows alternate: the 16 largest values start at a 16-aligned column (one group of the first stage's
+        # threshold filter) or one column later (two groups), anywhere in the row incl. the last chunk
+        starts = torch.randint(0, (VOCAB - 32) // 16, (rows,), generator=g, device="cuda") * 16
+        starts = starts + (torch.arange(rows, device="cuda") % 2)
+        cols = starts[:, None] + torch.arange(16, device="cuda")[None, :]
+        x.scatter_(1, cols, 100.0 + torch.arange(16, device="cuda", dtype=torch.float32).expand(rows, 16))
     if spec.get("special"):
         cols = torch.randint(0, VOCAB, (rows, 6), generator=g, device="cuda")
         x.scatter_(1, cols[:, :2], float("nan"))

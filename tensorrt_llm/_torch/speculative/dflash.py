@@ -120,6 +120,43 @@ def set_draft_topk(fn: Callable[..., tuple], source: str) -> None:
     _DRAFT_TOPK, _DRAFT_TOPK_SOURCE = fn, str(source)
 
 
+# Drafter logit fold (default off): a model target may install ``fn(logits, k, draft_model)`` returning
+# ``torch.topk(draft_model.apply_draft_logit_transform(logits), k, dim=-1)``'s ``(values, indices)`` bit for bit from
+# the drafter's BF16 head output, or None when it does not take this call. With it installed, a DFlash 2 step whose
+# selector takes the full-vocabulary top-k (DFlashWorker's own _refine_block_logits, no d2t, BF16 head output, a
+# declared transform) skips the transform's FP32 copy of the logits: _dflash2_global_top_k runs ``fn`` on the BF16
+# logits, and the selector's block logits are a fresh FP32 buffer (select_candidate_path fills every entry). Any
+# other step, or ``fn`` returning None, runs the built-in transform and top-k. The BF16 logits are the drafter head's
+# own output: when the fold is ready (``_logit_fold_ready``: the stock LogitsProcessor, whose context-logits path is
+# ``lm_head(h).float()``), the worker calls ``lm_head(h)`` itself and skips that cast; the transform starts with the same
+# ``.float()``, so a step that declines still computes the built-in values.
+_DRAFT_LOGIT_FOLD: Optional[Callable[..., Optional[tuple]]] = None
+_DRAFT_LOGIT_FOLD_SOURCE = ""
+
+
+def set_draft_logit_fold(fn: Callable[..., Optional[tuple]], source: str) -> None:
+    """Install the drafter's logit-transform fold for this process."""
+    global _DRAFT_LOGIT_FOLD, _DRAFT_LOGIT_FOLD_SOURCE
+    _DRAFT_LOGIT_FOLD, _DRAFT_LOGIT_FOLD_SOURCE = fn, str(source)
+
+
+# Drafter context hoist (default off): on a generation-only step, the drafter's context projection of the verify
+# rows (project_target_hidden of all K + 1 captured rows per request, then precompute_context_kv at their
+# step-start positions) does not depend on this step's acceptance -- acceptance only masks and places those rows --
+# nor on anything the step writes before prepare_1st_drafter_inputs reads them (captured hidden states, _ctx_len,
+# _batch_to_slot are final when _forward_impl starts). With the hoist on, _forward_impl launches those two calls on
+# a side stream right after the target's forward (_launch_ctx_hoist: the side stream waits for the main stream
+# first), so they overlap the sampling and acceptance; prepare_1st_drafter_inputs waits for the side stream's event
+# before the first use (_join_ctx_hoist) and takes the same tensors. Same calls on the same inputs: bitwise.
+_DRAFT_CTX_HOIST_SOURCE = ""
+
+
+def set_draft_ctx_hoist(source: str) -> None:
+    """Turn the drafter context hoist on for this process (``source`` names who did)."""
+    global _DRAFT_CTX_HOIST_SOURCE
+    _DRAFT_CTX_HOIST_SOURCE = str(source)
+
+
 # ---------------------------------------------------------------------------
 # Disaggregated serving: the drafter's context arena travels with the KV.
 #
@@ -584,6 +621,12 @@ class DFlashDisaggState:
                 reason = f"arena shape {(L, cap, nkv, hd)} != ours {self.shape}"
             elif not (0 <= base <= ctx_len and ctx_len - base <= cap):
                 reason = f"inconsistent ctx_len {ctx_len} / base {base}"
+            elif 0 < worker._max_ctx < ctx_len:
+                # The context side served a longer request than this drafter's ctx_len
+                # ceiling: installed, ctx_len would clamp below the window base and the
+                # arena column go negative. Drafting from an empty arena is lossless.
+                # (_max_ctx 0: a worker whose buffers were never sized; nothing to bound.)
+                reason = f"ctx_len {ctx_len} above the drafter's logical max_ctx {worker._max_ctx}"
         if reason is not None:
             self.counters["install_failed"] += 1
             logger.warning(
@@ -1402,6 +1445,10 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_kv_buf = None
         # The manager _ctx_kv_buf is borrowed from, so a swap can be detected.
         self._ctx_kv_manager = None
+        # The target KV cache manager _max_ctx was read from, so its replacement
+        # (estimation probe -> real manager) can be followed
+        # (_refresh_served_length).
+        self._ctx_served_manager = None
         # Static per-slot page table for the private arena. When bound to the
         # manager it is replaced by _ctx_block_tables, refreshed per iteration.
         self._ctx_page_table = None
@@ -1677,37 +1724,10 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_block_tables[:num_seqs].copy_(decoded.to(torch.int32))
         return True
 
-    def _lazy_init_ctx_buffers(
-        self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
-    ):
-        self._validate_draft_attention_backend(draft_model)
-        # Only TrtllmAttentionMetadata builds draft_kv_cache_block_offsets.
-        # Without it the table stays all-zero and every request would read and
-        # write pool block 0 -- silently, at acceptance 1.0.
-        if draft_kv_cache_manager is not None and not hasattr(
-            attn_metadata, "draft_kv_cache_block_offsets"
-        ):
-            logger.warning(
-                f"DFlash: {type(attn_metadata).__name__} carries no draft KV block offsets; "
-                "using the private ctx arena."
-            )
-            draft_kv_cache_manager = None
-
-        if self._ctx_buf_inited:
-            if self._ctx_kv_manager is draft_kv_cache_manager:
-                return
-            # KV cache estimation swaps a probe manager for the real one.
-            # Holding the old pool's tensors across that writes freed memory.
-            logger.info("DFlash: draft KV cache manager replaced, rebinding the ctx cache.")
-            self._ctx_buf_inited = False
-
-        # Recorded even when the buffers stay private, so that the estimation
-        # pass falling back to the arena still rebinds once the real pool lands.
-        self._ctx_kv_manager = draft_kv_cache_manager
-        self._ctx_block_tables = None
-        self._ctx_block_counts = None
-        max_batch = spec_metadata.max_num_requests
-
+    @staticmethod
+    def _served_max_ctx(draft_model, attn_metadata):
+        """(max_ctx, runtime_max, max_pos): the context length the drafter serves, the KV cache
+        manager's length and the drafter's position table it is the minimum of."""
         # ctx_len is 1:1 with the target's positions, so max_seq_len bounds it.
         # max_position_embeddings does not: K3's drafter advertises 1048576,
         # which sizes the arena at hundreds of GiB.
@@ -1727,7 +1747,92 @@ class DFlashWorker(SpecWorkerBase):
         if runtime_max is None:
             runtime_max = getattr(attn_metadata, "max_seq_len", None)
         candidates = [c for c in (runtime_max, max_pos) if c is not None]
-        self._max_ctx = min(candidates) if candidates else 8192
+        return (min(candidates) if candidates else 8192), runtime_max, max_pos
+
+    def _refresh_served_length(self, draft_model, attn_metadata) -> None:
+        """Follow the target KV cache manager when it is replaced after the ctx buffers were sized.
+
+        KV cache estimation runs the warm-up forwards -- the first of which sizes these
+        buffers -- on a probe manager, then builds the real one. The probe can clamp
+        max_seq_len far below the served length (a single pool group costing every
+        layer as full attention: 744,122 of 1,048,596 at an 88 GiB DEP4 generation
+        quota), and _max_ctx clamps ctx_len and every drafted position. A
+        disaggregated generation install then brings a longer request's ctx_len past
+        it, the clamped length falls below the slot's window base and the arena column
+        goes negative (an index_put out of bounds on the request's first steps).
+
+        The windowed dense arena allocates its window, one step and the noise block
+        whatever _max_ctx is, so it takes the real manager's length (nothing is
+        reallocated). Every other arena was allocated from _max_ctx and keeps it:
+        requests past it draft nothing (the overflow skip in _store_prefill_context,
+        the install refusal in DFlashDisaggState.install). Python ints only -- safe
+        inside a CUDA-graph capture -- and run before this forward records any op
+        that reads _max_ctx.
+        """
+        manager = getattr(attn_metadata, "kv_cache_manager", None)
+        if manager is None or manager is self._ctx_served_manager or self._max_ctx <= 0:
+            return
+        self._ctx_served_manager = manager
+        served, _, _ = self._served_max_ctx(draft_model, attn_metadata)
+        old = self._max_ctx
+        if served == old:
+            return
+        windowed_cols_bind = (
+            bool(self._ctx_keep)
+            and not self._ctx_paged
+            and self._ctx_k_buf is not None
+            and min(served, old) + self._compute_block_size >= self._ctx_cols
+        )
+        if not windowed_cols_bind:
+            logger.warning(
+                f"DFlash: the target KV cache manager was replaced and serves up to {served} "
+                f"positions, but the ctx buffers were sized for {old}; requests past {old} "
+                "tokens draft nothing."
+            )
+            return
+        self._max_ctx = served
+        ceiling = dflash_position_ceiling(served, self._compute_block_size, self.max_draft_len)
+        published = int(getattr(draft_model, "_runtime_position_ceiling", 0) or 0)
+        draft_model._runtime_position_ceiling = max(published, ceiling)
+        logger.info(
+            f"DFlash: the target KV cache manager was replaced: logical max_ctx {old} -> {served} "
+            f"(windowed ctx arena, {self._ctx_cols} columns either way; nothing reallocated)"
+        )
+
+    def _lazy_init_ctx_buffers(
+        self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
+    ):
+        self._validate_draft_attention_backend(draft_model)
+        # Only TrtllmAttentionMetadata builds draft_kv_cache_block_offsets.
+        # Without it the table stays all-zero and every request would read and
+        # write pool block 0 -- silently, at acceptance 1.0.
+        if draft_kv_cache_manager is not None and not hasattr(
+            attn_metadata, "draft_kv_cache_block_offsets"
+        ):
+            logger.warning(
+                f"DFlash: {type(attn_metadata).__name__} carries no draft KV block offsets; "
+                "using the private ctx arena."
+            )
+            draft_kv_cache_manager = None
+
+        if self._ctx_buf_inited:
+            if self._ctx_kv_manager is draft_kv_cache_manager:
+                self._refresh_served_length(draft_model, attn_metadata)
+                return
+            # KV cache estimation swaps a probe manager for the real one.
+            # Holding the old pool's tensors across that writes freed memory.
+            logger.info("DFlash: draft KV cache manager replaced, rebinding the ctx cache.")
+            self._ctx_buf_inited = False
+
+        # Recorded even when the buffers stay private, so that the estimation
+        # pass falling back to the arena still rebinds once the real pool lands.
+        self._ctx_kv_manager = draft_kv_cache_manager
+        self._ctx_block_tables = None
+        self._ctx_block_counts = None
+        max_batch = spec_metadata.max_num_requests
+
+        self._max_ctx, runtime_max, max_pos = self._served_max_ctx(draft_model, attn_metadata)
+        self._ctx_served_manager = getattr(attn_metadata, "kv_cache_manager", None)
         # py_executor_creator inflates max_seq_len by at most this much for spec
         # dec (one term is overlap-only), so compare against what is served.
         from .utils import get_num_extra_kv_tokens
@@ -2558,6 +2663,9 @@ class DFlashWorker(SpecWorkerBase):
                 self._saved_ctx_off = self._ctx_off.clone()
             self._saved_req_ctx_pos = dict(self._req_ctx_pos)
             self._ctx_len_restore_pending = True
+        self._ctx_hoist = self._launch_ctx_hoist(
+            draft_model, spec_metadata, attn_metadata, input_ids.shape[0], num_contexts, num_gens
+        )
 
         self._execute_guided_decoder_if_present(logits)
 
@@ -2634,6 +2742,7 @@ class DFlashWorker(SpecWorkerBase):
             draft_model=draft_model,
             total_target_tokens=total_target_tokens,
         )
+        self._join_ctx_hoist()  # a hoist prepare_1st_drafter_inputs did not take still rejoins the main stream
 
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
@@ -2660,13 +2769,32 @@ class DFlashWorker(SpecWorkerBase):
                 gen_gather_ids = gen_gather_ids.clamp(max=hidden_states_out.shape[0] - 1)
 
                 gen_hidden_states = hidden_states_out[gen_gather_ids]
-                gen_logits = draft_model.logits_processor(
-                    gen_hidden_states, draft_model.lm_head, attn_metadata, True
-                )
+                if self._logit_fold_ready(draft_model):
+                    # The stock LogitsProcessor's return_context_logits path is lm_head(h).float(): the fold takes
+                    # lm_head(h) -- the same module call, any gather inside it included -- before that cast (the
+                    # transform's own .float() reproduces it on any decline).
+                    gen_logits = draft_model.lm_head(gen_hidden_states)
+                    if not getattr(self, "_logit_fold_head_logged", False):
+                        self._logit_fold_head_logged = True
+                        head = draft_model.lm_head
+                        logger.info(
+                            f"DFlash drafter logit fold: head {type(head).__name__} (tp_size "
+                            f"{getattr(head, 'tp_size', None)}, gather_output {getattr(head, 'gather_output', None)}, "
+                            f"weight {tuple(getattr(getattr(head, 'weight', None), 'shape', ()))}) -> logits "
+                            f"{tuple(gen_logits.shape)} {gen_logits.dtype}, taken before "
+                            f"{type(draft_model.logits_processor).__name__}'s FP32 cast ({_DRAFT_LOGIT_FOLD_SOURCE})"
+                        )
+                else:
+                    gen_logits = draft_model.logits_processor(
+                        gen_hidden_states, draft_model.lm_head, attn_metadata, True
+                    )
                 # The drafter shares the target's lm_head but not its logits
                 # processor; apply the logit transform its config declares.
                 apply_logit_transform = getattr(draft_model, "apply_draft_logit_transform", None)
-                if apply_logit_transform is not None:
+                self._fold_draft_model = (
+                    draft_model if self._logit_fold_applies(draft_model, apply_logit_transform, gen_logits) else None
+                )
+                if apply_logit_transform is not None and self._fold_draft_model is None:
                     gen_logits = apply_logit_transform(gen_logits)
 
                 vocab_size = gen_logits.shape[-1]
@@ -2919,6 +3047,85 @@ class DFlashWorker(SpecWorkerBase):
             anchor_tokens.long(),
         )
 
+    def _launch_ctx_hoist(
+        self, draft_model, spec_metadata, attn_metadata, total_target_tokens: int, num_contexts: int, num_gens: int
+    ):
+        """The drafter context hoist's launch (see ``set_draft_ctx_hoist``), or None when it does not apply: the
+        hoist is off, the step has context requests or no generation request, the arena is not set up, the drafter
+        has no target-feature projection, or nothing was captured. The expressions are prepare_1st_drafter_inputs'
+        own (same calls, same inputs, same shapes). Returns (done event, main stream, (projected, k_new, v_new))."""
+        if not _DRAFT_CTX_HOIST_SOURCE or num_contexts != 0 or num_gens == 0:
+            return None
+        if not getattr(self, "_ctx_buf_inited", False):
+            return None
+        if not (hasattr(draft_model, "fc") and hasattr(draft_model, "hidden_norm")):
+            return None
+        captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
+        if captured_hs is None:
+            return None
+        main = torch.cuda.current_stream()
+        side = getattr(self, "_ctx_hoist_stream", None)
+        if side is None:
+            side = self._ctx_hoist_stream = torch.cuda.Stream(device=main.device)
+            logger.info(f"DFlash drafter context hoist on ({_DRAFT_CTX_HOIST_SOURCE})")
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            gen_start = attn_metadata.num_ctx_tokens
+            gen_hs = captured_hs[gen_start : gen_start + num_gens * self._draft_tokens_per_req]
+            projected = draft_model.project_target_hidden(gen_hs.reshape(-1, gen_hs.shape[-1]))
+            slots = self._batch_to_slot[num_contexts : num_contexts + num_gens]
+            offsets_kp1 = torch.arange(
+                spec_metadata.runtime_draft_len + 1, dtype=torch.long, device="cuda"
+            )
+            pos_flat = (self._ctx_len[slots].unsqueeze(1) + offsets_kp1.unsqueeze(0)).long().reshape(-1)
+            cache_dtype = self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+            k_new, v_new = draft_model.precompute_context_kv(projected.to(cache_dtype), pos_flat)
+            done = torch.cuda.Event()
+            done.record(side)
+        return done, main, (projected, k_new, v_new)
+
+    def _join_ctx_hoist(self):
+        """Wait for the hoist's side stream on the main stream, once, and hand its (projected, k_new, v_new) over
+        (marked as used on the main stream for the caching allocator); None when no hoist is pending."""
+        hoist = getattr(self, "_ctx_hoist", None)
+        if hoist is None:
+            return None
+        self._ctx_hoist = None
+        done, main, tensors = hoist
+        main.wait_event(done)
+        for t in tensors:
+            if t is not None:
+                t.record_stream(main)
+        return tensors
+
+    def _logit_fold_ready(self, draft_model) -> bool:
+        """Whether the drafter's head output may skip the logits processor's FP32 cast for the installed logit fold:
+        everything ``_logit_fold_applies`` checks except the logits' dtype, and the drafter's logits processor is the
+        stock ``LogitsProcessor`` (whose ``return_context_logits`` path is ``lm_head(h).float()``, nothing else)."""
+        from ..modules.logits_processor import LogitsProcessor
+
+        return (
+            _DRAFT_LOGIT_FOLD is not None
+            and getattr(draft_model, "apply_draft_logit_transform", None) is not None
+            and getattr(draft_model, "has_candidate_selector", False)
+            and type(self)._refine_block_logits is DFlashWorker._refine_block_logits
+            and getattr(self, "_d2t", None) is None
+            and type(getattr(draft_model, "logits_processor", None)) is LogitsProcessor
+        )
+
+    def _logit_fold_applies(self, draft_model, apply_logit_transform, gen_logits: torch.Tensor) -> bool:
+        """Whether this step's drafter logits go to the installed logit fold untransformed (see
+        ``set_draft_logit_fold``): a declared transform, a DFlash 2 selector, DFlashWorker's own (identity)
+        _refine_block_logits, no d2t, BF16 logits."""
+        return (
+            _DRAFT_LOGIT_FOLD is not None
+            and apply_logit_transform is not None
+            and getattr(draft_model, "has_candidate_selector", False)
+            and type(self)._refine_block_logits is DFlashWorker._refine_block_logits
+            and getattr(self, "_d2t", None) is None
+            and gen_logits.dtype == torch.bfloat16
+        )
+
     def _dflash2_global_top_k(
         self,
         gen_logits: torch.Tensor,
@@ -2939,6 +3146,16 @@ class DFlashWorker(SpecWorkerBase):
         full-vocab (the common single-rank case) and a fresh tensor otherwise.
         """
         shard = gen_logits.shape[-1]
+        fold_model = getattr(self, "_fold_draft_model", None)
+        if fold_model is not None:
+            # The fold was chosen for this step: gen_logits are the head's BF16 output, untransformed.
+            self._fold_draft_model = None
+            folded = _DRAFT_LOGIT_FOLD(gen_logits, top_k, fold_model) if shard == full_vocab else None
+            if folded is not None:
+                unary_logits, candidate_ids = folded
+                block_logits = torch.empty(gen_logits.shape, dtype=torch.float32, device=gen_logits.device)
+                return candidate_ids, unary_logits, block_logits
+            gen_logits = fold_model.apply_draft_logit_transform(gen_logits)
         if shard == full_vocab:
             if _DRAFT_TOPK is not None:
                 unary_logits, candidate_ids = _DRAFT_TOPK(gen_logits, top_k)
@@ -3078,7 +3295,11 @@ class DFlashWorker(SpecWorkerBase):
                 # captured slice is already the full set we need to project.
                 gen_hs = captured_hs[gen_start : gen_start + num_gens * total_tokens_per_req]
                 gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
-                projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                hoisted = self._join_ctx_hoist()
+                if hoisted is None:
+                    projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                else:
+                    projected_to_store = hoisted[0]
                 gen_num_accepted_long = gen_num_accepted.long()
                 if self._ctx_base is None:
                     col_idx = self._ctx_len[slots].unsqueeze(1) + offsets_kp1.unsqueeze(0)
@@ -3114,9 +3335,12 @@ class DFlashWorker(SpecWorkerBase):
                 cache_dtype = (
                     self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
                 )
-                k_new, v_new = draft_model.precompute_context_kv(
-                    proj_flat.to(cache_dtype), pos_flat
-                )
+                if hoisted is None:
+                    k_new, v_new = draft_model.precompute_context_kv(
+                        proj_flat.to(cache_dtype), pos_flat
+                    )
+                else:
+                    k_new, v_new = hoisted[1], hoisted[2]
                 mask_bc = mask_1d.view(-1, 1, 1, 1).to(k_new.dtype)
                 k_new.mul_(mask_bc)
                 if v_new is not None:

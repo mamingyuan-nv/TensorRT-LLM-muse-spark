@@ -59,7 +59,7 @@ class A2AV2Combine(OpWrapper):
     reduced into ``out`` (``[local_num_tokens, hidden]`` BF16; None when the rank has no tokens).
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The dep8 caller combines the flat MoE chain's BF16 finalize (hidden 4,096, top 8) at every
     # decode batch size 1..32 and at the prefill-graph buckets up to 128 tokens per rank. The cells

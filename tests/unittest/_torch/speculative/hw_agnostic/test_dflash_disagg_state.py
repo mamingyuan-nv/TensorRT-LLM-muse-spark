@@ -174,6 +174,7 @@ def test_the_latest_capture_is_the_one_sent(monkeypatch):
         ("nothing_arrived", "magic absent"),
         ("no_receive_slot", "no staging slot"),
         ("no_arena_slot", "no free drafter arena slot"),
+        ("beyond_max_ctx", "above the drafter's logical max_ctx 999"),
     ],
 )
 def test_install_refuses_and_counts(monkeypatch, case, reason):
@@ -192,6 +193,12 @@ def test_install_refuses_and_counts(monkeypatch, case, reason):
     elif case == "no_receive_slot":
         gen.received(10, rid=10)  # receive_slot never ran (pool exhausted)
         rid = 10
+    elif case == "beyond_max_ctx":
+        # smk4g 1825681: the generation drafter's ctx_len ceiling below the context side's request
+        _transfer(ctx, gen, 7, 7)
+        gen.received(7, rid=7)
+        rid = 7
+        gen_w._max_ctx = 999  # the context side's ctx_len is 1000
     else:
         _transfer(ctx, gen, 7, 7)
         gen.received(7, rid=7)
@@ -204,6 +211,46 @@ def test_install_refuses_and_counts(monkeypatch, case, reason):
     assert len(warnings) == 1 and "install FAILED" in warnings[0] and reason in warnings[0]
     assert int(gen_w._ctx_k_buf.abs().sum()) == 0 and gen_w._ctx_len_host == [0] * SLOTS
     assert len(gen._free) == 4 and int(gen.pool[:, :64].sum()) == 0
+
+
+def test_install_at_the_drafter_ceiling_is_accepted(monkeypatch):
+    """ctx_len equal to the generation drafter's logical max_ctx installs (the refusal is strictly above it)."""
+    ctx_w, ctx = _ctx_side(monkeypatch)
+    gen_w = _worker(monkeypatch, fill=False)
+    gen_w._max_ctx = 1000
+    gen, _ = _registry()
+    _transfer(ctx, gen, 7, 7)
+    gen.received(7, rid=7)
+    assert gen.install(gen_w, 7, 2) is True
+    torch.cuda.synchronize()
+    assert gen_w._ctx_len_host[2] == 1000 and gen.counters["install_failed"] == 0
+
+
+def test_install_refuses_above_a_lowered_ceiling(monkeypatch):
+    """The real KV cache manager serves LESS than the probe (new < old): _refresh_served_length lowers _max_ctx, the
+    published position ceiling keeps the larger value, and the install refusal follows _max_ctx (main's review)."""
+    from unittest.mock import MagicMock
+
+    ctx_w, ctx = _ctx_side(monkeypatch)  # ctx_len 1000
+    gen_w = _worker(monkeypatch, fill=False)
+    gen_w._max_ctx, gen_w._compute_block_size, gen_w._ctx_cols = 1200, 8, CAP
+    gen_w._ctx_served_manager = MagicMock(max_seq_len=1200)
+    drafter = MagicMock()
+    drafter.config = MagicMock(max_position_embeddings=1 << 20)
+    drafter._runtime_position_ceiling = dflash.dflash_position_ceiling(1200, 8, 7)
+    metadata = MagicMock(spec=["kv_cache_manager"])
+    metadata.kv_cache_manager = MagicMock(max_seq_len=999)
+    gen_w._refresh_served_length(drafter, metadata)
+    assert gen_w._max_ctx == 999 and drafter._runtime_position_ceiling == dflash.dflash_position_ceiling(1200, 8, 7)
+    gen, _ = _registry()
+    _transfer(ctx, gen, 7, 7)
+    gen.received(7, rid=7)
+    warnings = []
+    monkeypatch.setattr(dflash.logger, "warning", lambda msg, *a, **k: warnings.append(str(msg)))
+    assert gen.install(gen_w, 7, 2) is False
+    torch.cuda.synchronize()
+    assert len(warnings) == 1 and "above the drafter's logical max_ctx 999" in warnings[0]
+    assert gen_w._ctx_len_host == [0] * SLOTS and gen.counters["install_failed"] == 1
 
 
 def test_requests_without_a_transfer_are_left_alone(monkeypatch):

@@ -106,11 +106,16 @@ NQ = 2
 RESCALE_LOG2 = 1.0
 P_PRE_LOG2 = 7.0
 #: Pages (8 KB of K and V each) a CTA's ring holds in flight, by the number of E4M3 terms Q enters
-#: as (``ring_stages``). At deep contexts the split kernel streams the cache and the ring depth
-#: sets its rate. sm107: 16 pages for either Q; ``configure`` starts from these depths.
-_SM107_RING_STAGES = {1: 16, 2: 16}
+#: as, per SM version (``ring_stages``; the GPUs this entry runs on are this table's keys). At deep
+#: contexts the split kernel streams the cache and the ring depth sets its rate. sm103: each build
+#: takes the deepest ring one CTA's shared memory holds next to its Q buffers, 20 pages with a
+#: one-term Q (the served E4M3 Q) and 16 with a two-term Q (24 and 20 do not launch) -- the
+#: colleague's sm103 TEP table for this kernel (a CTA serves one pair of KV heads at any heads per
+#: rank, so its buffers are the same here). sm107: 16 pages for either Q; ``configure`` starts from
+#: these depths.
+_RING_STAGES_BY_SM = {103: {1: 20, 2: 16}, 107: {1: 16, 2: 16}}
 #: The ring depths the builds take (``ring_stages``), as ``configure`` last set them.
-RING_STAGES = dict(_SM107_RING_STAGES)
+RING_STAGES_BY_SM = {sm: dict(depths) for sm, depths in _RING_STAGES_BY_SM.items()}
 
 
 def configure(*, sm107_stages: Optional[int] = None) -> None:
@@ -126,30 +131,38 @@ def configure(*, sm107_stages: Optional[int] = None) -> None:
     Raises:
         ValueError: for a depth that is not a positive multiple of 4 (pages per 128-key tile).
     """
-    global RING_STAGES
-    table = dict(_SM107_RING_STAGES)
+    global RING_STAGES_BY_SM
+    table = {sm: dict(depths) for sm, depths in _RING_STAGES_BY_SM.items()}
     if sm107_stages is not None:
         if sm107_stages <= 0 or sm107_stages % 4:
             raise ValueError(
                 f"multi_request_split_kv: the ring depth is a positive multiple of 4, got "
                 f"{sm107_stages}"
             )
-        table[1] = int(sm107_stages)
-    RING_STAGES = table
+        table[107][1] = int(sm107_stages)
+    RING_STAGES_BY_SM = table
+
+
+def device_sm(device) -> int:
+    """The SM number of ``device`` (``(10, 3)`` -> 103), the key of ``RING_STAGES_BY_SM``."""
+    major, minor = torch.cuda.get_device_capability(device)
+    return 10 * major + minor
 
 
 def ring_stages(device_index: int, q_terms: int) -> int:
     """The ring depth of a build whose Q enters as ``q_terms`` E4M3 terms on the device.
 
     Raises:
-        ValueError: on any device but an sm107 one.
+        ValueError: on a device ``RING_STAGES_BY_SM`` does not list.
     """
-    major, minor = torch.cuda.get_device_capability(device_index)
-    if (major, minor) != (10, 7):
+    sm = device_sm(device_index)
+    table = RING_STAGES_BY_SM.get(sm)
+    if table is None:
         raise ValueError(
-            f"multi_request_split_kv: no ring depth for sm{10 * major + minor} (supported: [107])"
+            f"multi_request_split_kv: no ring depth for sm{sm} "
+            f"(supported: {sorted(RING_STAGES_BY_SM)})"
         )
-    return RING_STAGES[q_terms]
+    return table[q_terms]
 
 
 def default_num_work(kv_heads: int, sm_count: int) -> int:
@@ -471,7 +484,7 @@ class MultiRequestSplitKv(OpWrapper):
     ``G`` in ``RANK_KV_HEADS``; an int32 ``[B, 2, pages]`` table with a unit last stride;
     contiguous int32 ``seq_lens [B]``; a BF16 ``out`` of Q's shape with a unit last stride;
     partial buffers of at least ``num_work + B`` slots; ``1 <= num_work <= min(SMs,
-    COMBINE_MAX_SLOTS)``; one sm_107 device. The first
+    COMBINE_MAX_SLOTS)``; one sm_103 or sm_107 device (``RING_STAGES_BY_SM``). The first
     call per device and build compiles the kernel, which must not happen inside a CUDA-graph
     capture (``precompile``).
     """
@@ -571,10 +584,12 @@ class MultiRequestSplitKv(OpWrapper):
             or nq not in (1, 2)
             or any(t.device != q.device or t.data_ptr() % 16 for t in tensors)
             or q.device.type != "cuda"
-            or torch.cuda.get_device_capability(q.device) != (10, 7)
+            or device_sm(q.device) not in RING_STAGES_BY_SM
         ):
             raise ValueError(
-                "multi_request_split_kv takes, on one sm_107 device and 16-byte "
+                "multi_request_split_kv takes, on one "
+                + " / ".join(f"sm_{sm}" for sm in sorted(RING_STAGES_BY_SM))
+                + " device and 16-byte "
                 f"aligned: BF16 or E4M3 q [B M, 8 G * {HEAD_DIM}] (1 <= M <= {MAX_ROWS}, 1 <= B <= "
                 f"{MAX_REQUESTS}), a contiguous FP8 E4M3 pool [blocks, G, {PAGE}, {HEAD_DIM}], "
                 "an int32 [B, 2, pages] table, contiguous int32 seq_lens [B], a BF16 out of q's "

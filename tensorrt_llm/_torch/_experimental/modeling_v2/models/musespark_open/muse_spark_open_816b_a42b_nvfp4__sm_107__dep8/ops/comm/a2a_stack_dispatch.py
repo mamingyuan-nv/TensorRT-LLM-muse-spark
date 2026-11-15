@@ -17,7 +17,7 @@ the routing kernel's job, so the experts run without it. CTAs of source 0 also w
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
@@ -75,7 +75,7 @@ class A2AStackDispatch(OpWrapper):
     for its experts and the routing metadata of its rows is written.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The dep8 caller is the flat MoE chain of the 60 NVFP4 layers at the rounds the stack takes: 20..128 tokens per
     # rank at EP8 (the finalize's sparse band starts at 160 dispatched rows), the metadata at the tactic's tile
@@ -133,12 +133,20 @@ class A2AStackDispatch(OpWrapper):
         timeout_cycles: int,
         trigger_late: bool = True,
         pdl: bool = True,
+        token_grid: bool = False,
+        stamps: Optional[torch.Tensor] = None,
+        lean: bool = False,
     ) -> None:
         """``lx`` / ``workspace`` / ``hop`` are the symmetric MNNVL views ``[ep_size, bytes]``; ``payloads`` are this
         rank's NVFP4 rows ``[L, 2048]``, block scales ``[L, 256]``, top-8 ids (``token_selected_slots`` itself) and
         BF16 scales ``[L, 8]``; ``metadata`` = (expanded-to-permuted ``[ep * rmax * 8]``, permuted-to-token, CTA batch,
         CTA limit, non-exiting CTAs ``[1]``, permuted size ``[1]``), int32, for the experts' ``tile`` (a power of
-        two: the tactic's)."""
+        two: the tactic's). ``token_grid`` (G2a v1) launches the same dispatch on the token grid
+        (``lxm_dispatch_tok_kernel``: rmax CTAs, each over the ep peers; the same writes). ``stamps`` (lab only,
+        stack16; token grid): an int64 tensor of ``rmax x 32`` per-CTA phase clocks the dispatch's STAMP
+        instantiation writes; served rounds pass None. ``lean`` (r25a, gen lever ``a2a_dispatch_lean``; token grid only):
+        the LEAN instantiation -- the same writes and values, the receive / histogram polls issued per group of
+        sources."""
         from ._a2a import library
 
         lib = library.a2a_stack()
@@ -158,7 +166,18 @@ class A2AStackDispatch(OpWrapper):
         a.par, a.loc_off, a.nloc = int(parity), int(ep_rank) * a.ep_base, a.ep_base
         a.tile_log2 = int(tile).bit_length() - 1
         a.trig_mode = 1 if trigger_late else 0
-        rc = lib.lib.dep8_a2a_stack_dispatch(lib.ctypes.byref(a), 1 if pdl else 0, torch.cuda.current_stream().cuda_stream)
+        if lean and not token_grid:
+            raise ValueError("a2a_stack_dispatch: lean needs the token grid (gen lever a2a_dispatch_tok)")
+        if lean:
+            entry = lib.lib.dep8_a2a_stack_dispatch_tok_lean
+        else:
+            entry = lib.lib.dep8_a2a_stack_dispatch_tok if token_grid else lib.lib.dep8_a2a_stack_dispatch
+        if stamps is not None:
+            if not token_grid or stamps.dtype != torch.int64 or stamps.numel() < a.rmax * 32:
+                raise ValueError("a2a_stack_dispatch: stamps need the token grid and an int64 rmax x 32 tensor")
+            a.stamps = stamps.data_ptr()
+            entry = lib.lib.dep8_a2a_stack_dispatch_tok_lean_stamp if lean else lib.lib.dep8_a2a_stack_dispatch_tok_stamp
+        rc = entry(lib.ctypes.byref(a), 1 if pdl else 0, torch.cuda.current_stream().cuda_stream)
         if rc != 0:
             raise RuntimeError(f"a2a_stack_dispatch: launch failed (rc={rc}; < 0: outside the kernel's envelope)")
 
@@ -232,6 +251,9 @@ class A2AStackDispatch(OpWrapper):
         timeout_cycles: int,
         trigger_late: bool = True,
         pdl: bool = True,
+        token_grid: bool = False,
+        stamps: Optional[torch.Tensor] = None,
+        lean: bool = False,
     ) -> None:
         # Each guard is an input the launch accepts and the kernel answers wrongly; what the launch refuses
         # loudly (rmax, ep, L > rmax, the local-expert window, parity) is not restated.
@@ -249,6 +271,7 @@ class A2AStackDispatch(OpWrapper):
                 "every payload must be contiguous and 16-B aligned: rows are read as 16-B words at row * bytes"
             )
         assert token_selected_slots.dtype == torch.int32, "the ids are read as int32"
+        assert not lean or token_grid, "lean is an instantiation of the token-grid dispatch: it needs token_grid"
         assert int(tile) > 0 and int(tile) & (int(tile) - 1) == 0, (
             f"tile {tile} is not a power of two: the kernel takes its log2 and pads every expert to a multiple of it"
         )

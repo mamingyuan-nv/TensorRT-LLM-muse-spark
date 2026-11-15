@@ -84,7 +84,7 @@ class NormGateRetiled(OpWrapper):
     projection consuming the result are outside.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="one decode row (a rank holding one request)", spec=dict(rows=1)),
         Cell(why="a decode step of 32 requests (the workload)", spec=dict(rows=32)),

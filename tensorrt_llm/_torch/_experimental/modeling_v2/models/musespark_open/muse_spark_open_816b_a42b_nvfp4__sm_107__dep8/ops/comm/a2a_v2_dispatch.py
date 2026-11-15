@@ -19,7 +19,7 @@ word of the separate symmetric sync region that the kernels themselves advance.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
@@ -49,7 +49,7 @@ class A2AV2Dispatch(OpWrapper):
     at their workspace offsets; on every target: its sync region's LL rows and headers.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The dep8 caller sends the flat MoE chain's four payloads (NVFP4 rows 2,048 B, their block
     # scales 256 B, the top-8 ids 32 B, the BF16 routing scales 16 B: 2,352 B per token) at every
@@ -78,8 +78,9 @@ class A2AV2Dispatch(OpWrapper):
 
     The fence-protocol variant (``ll=False``: plain rows, one ``fence.acq_rel.sys`` per CTA and a
     per-(source, slot) flag) is the same contract; the target ships the LL rows (measured faster).
-    Rows above 4,096 payload bytes do not fit an LL row and are refused by the launch; the dep8
-    BF16-expert layers (8,240 B rows) therefore stay on the stock kernels.
+    Rows above 4,096 payload bytes do not fit an LL row and are refused by the LL launch; the dep8
+    BF16-expert layers (8,240 B rows) stay on the stock kernels unless the gen lever ``a2a_bf16_rows``
+    sends them through the fence variant (no row limit: plain rows into the workspace).
     """
 
     def __call__(
@@ -99,10 +100,13 @@ class A2AV2Dispatch(OpWrapper):
         invalid_token_expert_id: int,
         timeout_cycles: int,
         ll: bool = True,
+        real_rows: Optional[torch.Tensor] = None,
     ) -> None:
         """``workspace`` / ``sync`` are the symmetric MNNVL views ``[ep_size, bytes]`` (row ``r`` is
         rank ``r``'s memory); ``payloads`` are this rank's ``[L, row]`` rows, 16-B aligned and
-        contiguous; ``timeout_cycles`` is the spin budget before the kernel traps."""
+        contiguous; ``timeout_cycles`` is the spin budget before the kernel traps. ``real_rows`` (gen lever
+        ``gen_pad_route``; None: off) is a device int32 word read at run time: the rows at and past it (CUDA-graph
+        padding, a suffix of the ``L`` rows) route nowhere -- no payload is sent for them, their combine rows are zero."""
         from ._a2a import library
 
         v2 = library.a2a_v2()
@@ -126,6 +130,7 @@ class A2AV2Dispatch(OpWrapper):
         a.expert_payload, a.invalid_id = int(expert_id_payload_index), int(invalid_token_expert_id)
         a.timeout = int(timeout_cycles)
         a.stamps = 0
+        a.real_rows = 0 if real_rows is None else real_rows.data_ptr()
         rc = v2.lib.dep8_a2a_v2_dispatch(
             v2.ctypes.byref(a), 1 if ll else 0, torch.cuda.current_stream().cuda_stream
         )
@@ -141,6 +146,7 @@ class A2AV2Dispatch(OpWrapper):
         runtime_max_tokens_per_rank: int,
         expert_id_payload_index: int,
         invalid_token_expert_id: int,
+        per_rank_real_rows: Optional[Sequence[int]] = None,
     ) -> Dict[str, List[Any]]:
         """What every rank holds after the round, from the group's inputs in rank order.
 
@@ -151,6 +157,8 @@ class A2AV2Dispatch(OpWrapper):
         ``topk_target[s]`` / ``topk_send[s]`` (``[L_s, 8]`` int32, -1 for a repeated target).
         Slots are in token order, which is what this kernel writes (the stock kernel's slot order
         is its atomics' order, so its receive layout equals this one only as a set per source).
+        ``per_rank_real_rows`` (``gen_pad_route``): source ``s``'s rows at and past ``per_rank_real_rows[s]`` route
+        nowhere (their ``topk_target`` / ``topk_send`` stay -1).
         """
         rmax = int(runtime_max_tokens_per_rank)
         first = per_rank_payloads[0]
@@ -168,7 +176,8 @@ class A2AV2Dispatch(OpWrapper):
             count = [0] * ep_size
             tt = torch.full(slots.shape, -1, dtype=torch.int32)
             ts = torch.full(slots.shape, -1, dtype=torch.int32)
-            for t in range(slots.shape[0]):
+            routed = slots.shape[0] if per_rank_real_rows is None else max(0, min(slots.shape[0], int(per_rank_real_rows[s])))
+            for t in range(routed):
                 seen = []
                 for k in range(slots.shape[1]):
                     r = int(targets[t, k])
@@ -202,6 +211,7 @@ class A2AV2Dispatch(OpWrapper):
         invalid_token_expert_id: int,
         timeout_cycles: int,
         ll: bool = True,
+        real_rows: Optional[torch.Tensor] = None,
     ) -> None:
         # Each guard is an input the launch accepts and the kernel answers wrongly (it reads or
         # writes memory it was not given); what the launch refuses loudly is not restated.
@@ -234,6 +244,10 @@ class A2AV2Dispatch(OpWrapper):
         assert end <= workspace.shape[1], (
             f"the receive regions end at {end} B, past the {workspace.shape[1]} B workspace row"
         )
+        if real_rows is not None:
+            assert real_rows.dtype == torch.int32 and real_rows.numel() >= 1 and real_rows.is_cuda, (
+                "real_rows must be a CUDA int32 word: the kernel reads one int32 at its address"
+            )
         report = library.a2a_v2().sizes(ep_size)
         need = report[2] if not ll else report[3] - ep_size * report[4] * report[7]
         assert sync.shape[1] >= need, (

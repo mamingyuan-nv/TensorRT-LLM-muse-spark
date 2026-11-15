@@ -53,11 +53,27 @@ from ..global_decode_splitkv.decode import runtime_refusal
 MIN_GAIN = 0.015
 #: Shortest chunk the generation route takes (one generation-kernel tile: 16 query tokens).
 MIN_Q = 16
+#: The generation kernel's cost per (query, key) pair relative to the context kernel's, ``a + b q / prefix``, per GPU
+#: (SM number). sm107 (VR): fitted on a 21-case sweep, checked on 33 cases (the overlay). sm103 (GB300): the context
+#: kernel there (trtllm-gen ``fmhaSm103a...PersistentContext``) is relatively faster: on 41 calls (OCI lab 1715835,
+#: ``r4/lab_route_r4.py``: both kernels forced through this route on a real layer, whole call) the implied factor is
+#: 1.15-1.29 for chunks of >= 480 tokens, so ``a`` = 1.20; with it the decision equals the measured faster kernel on
+#: every case the route considers (chunks of 16-8,192 on prefixes of 750-139,008). Calls the sm107 model gives the
+#: generation kernel that run the context kernel on sm103: 1 x 1,600 @ 139,008 (6.76 -> 6.24 ms), the mixed call
+#: 1,600:139,008 + 700:2,000 + ... (6.78 -> 6.24), 5 x 1,600 @ 6,400 (1.97 -> 1.77).
+PAIR_COST: dict = {107: (1.045, 0.25), 103: (1.20, 0.25)}
+#: Whether a context call may run the generation kernel at all (main 11-11 precision-parity ruling: no). flashinfer's
+#: trtllm-gen generation launcher always allows the multi-CTA-KV split (``use_multi_block = true``,
+#: trtllm_fmha_kernel_launcher.cu:258-261) and its autotuned kernel selection splits a call's KV across CTAs when the grid
+#: is small; the split variant keeps 16-bit partial O (fmhaReduction.cu), where pareto7's context kernel keeps FP32 to the
+#: BF16 output (1742199 rank 0: 48 MultiCtasKv launches next to 744 unsplit ones). The split cannot be predicted from
+#: here, so no context call takes the generation route; the cost model and the route stay for an A/B (tests set it).
+GENERATION_ROUTE_FOR_CONTEXT: bool = False
 # PAGE, HEAD_DIM, GROUP: the KV page width, head width and query heads per KV head the
 # generation cubins are certified at for this route, imported from the op (a light module).
 
 
-def prefers_generation_kernel(q_len: int, kv_len: int, min_gain: float = MIN_GAIN) -> bool:
+def prefers_generation_kernel(q_len: int, kv_len: int, min_gain: float = MIN_GAIN, sm: int = 107) -> bool:
     """Whether the generation kernel is predicted to beat the context kernel on a call whose
     longest chunk is ``q_len`` new tokens and longest KV is ``kv_len`` (prefix = kv - q).
 
@@ -66,7 +82,8 @@ def prefers_generation_kernel(q_len: int, kv_len: int, min_gain: float = MIN_GAI
     tile ``t`` over ``prefix + min(q, 256 (t + 1))`` keys; the generation kernel ``q`` rows
     over ``prefix + (q + 1) / 2`` keys on average at ``1.045 + 0.25 q / prefix`` times the
     context kernel's cost per pair (fitted on a 21-case sweep, checked on 33 cases, where
-    every routed case was faster). Only a prefix of at least ``4 q`` is considered.
+    every routed case was faster) on sm107; on another GPU ``sm`` its ``PAIR_COST``. Only a prefix of
+    at least ``4 q`` is considered.
     """
     q = float(q_len)
     prefix = float(kv_len) - q
@@ -74,7 +91,8 @@ def prefers_generation_kernel(q_len: int, kv_len: int, min_gain: float = MIN_GAI
         return False
     tiles = float((int(q_len) + 255) // 256)
     ctx_work = 256.0 * (tiles * prefix + 256.0 * tiles * (tiles - 1.0) / 2.0 + q)
-    gen_work = q * (prefix + (q + 1.0) / 2.0) * (1.045 + 0.25 * q / prefix)
+    a, b = PAIR_COST[sm]
+    gen_work = q * (prefix + (q + 1.0) / 2.0) * (a + b * q / prefix)
     return ctx_work >= gen_work * (1.0 + min_gain)
 
 
@@ -124,6 +142,12 @@ def engine_entries_missing() -> Optional[str]:
     return missing_engine_entries()
 
 
+def device_sm() -> int:
+    """SM number of the current CUDA device (``(10, 3)`` -> 103)."""
+    major, minor = torch.cuda.get_device_capability()
+    return 10 * int(major) + int(minor)
+
+
 def call_maxima(md: Any) -> tuple:
     """``(longest chunk, longest KV length)`` of a pure context step: the host lengths the
     engine hands its context call (``prompt_lens_cpu_runtime``, ``kv_lens_runtime``)."""
@@ -138,6 +162,9 @@ class LayerContextFmha:
     def __init__(self, attention: Any, kernel: Any) -> None:
         self.kernel = kernel
         self.layer_idx = attention.layer_idx
+        #: The GPU's SM number for ``PAIR_COST`` (read at the first decision; a GPU without its own constants uses
+        #: sm107's).
+        self.sm: Optional[int] = None
         #: ``library.Dep8ContextFmha`` on the layer's backend's current manager (last armed call).
         self.lib = None
         #: ``runtime_refusal`` at the first call: None (unknown), "" (serves) or the reason.
@@ -193,8 +220,19 @@ class LayerContextFmha:
         """The kernel choice for this call, or None (the built-in attention runs)."""
         if not self.eligible(attention, q, md, output):
             return None
+        if not GENERATION_ROUTE_FOR_CONTEXT:
+            self.declined += 1
+            logger.info_once(
+                f"{TAG} dep8 context_gen_fmha: the generation route is off for context calls (its multi-CTA-KV split "
+                "keeps 16-bit partial O; precision parity with the stock context kernel): the context kernel runs",
+                key="musespark_open.dep8.context_gen_fmha.route_off",
+            )
+            return None
         q_len, kv_len = call_maxima(md)
-        if not prefers_generation_kernel(q_len, kv_len):
+        if self.sm is None:
+            sm = device_sm()
+            self.sm = sm if sm in PAIR_COST else 107
+        if not prefers_generation_kernel(q_len, kv_len, sm=self.sm):
             self.declined += 1
             return None
         logger.info_once(

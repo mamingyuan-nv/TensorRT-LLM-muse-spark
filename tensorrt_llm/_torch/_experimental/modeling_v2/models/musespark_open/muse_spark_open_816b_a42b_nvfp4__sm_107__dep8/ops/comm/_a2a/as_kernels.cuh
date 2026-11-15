@@ -145,6 +145,20 @@ DEP8_DI void lx_trap(char const* what, int me, int peer, int slot)
     asm volatile("trap;");
 }
 
+// lean dispatch (r25a): sources per receive group of lxm_dispatch_tok_kernel<..., LEAN = true> (L1). 4 sources keep
+// vq + v0 (8 registers each) in flight under launch_bounds(160, 5); a compile-only build may try 6 / 8.
+#ifndef AS_LEAN_RX_BATCH
+#define AS_LEAN_RX_BATCH 4
+#endif
+
+// lab-only role stamps of the token-grid dispatch's STAMP builds (r25a): slot i written by thread t
+#define AS_STAMP_T(i, t)                                                                                               \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (STAMP && tid == (t))                                                                                       \
+            st[(i)] = gtime();                                                                                         \
+    } while (0)
+
 #define AS_STAMP(i)                                                                                                    \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -465,6 +479,530 @@ __global__ void __launch_bounds__(160, 5) lxm_dispatch_kernel(const LXMArgs a)
                     }
                 }
                 a.e2p[row * 8 + k] = perm;
+            }
+        }
+    }
+    if (blockIdx.x == 0 && tid == 0)
+        *reinterpret_cast<uint32_t volatile*>(my_sy + kHyOffEpochD) = e;
+    if (a.trig_mode == 1)
+    {
+        if (a.spin_post_ns > 0 && tid == 0)
+            spin_ns(a.spin_post_ns);
+        __syncthreads(); // the CTA triggers only after warp 0's META stores
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+    if (STAMP)
+    {
+        __syncthreads();
+        AS_STAMP(6);
+    }
+}
+
+// ==================================================================================================================
+// lxm dispatch, token grid (G2a v1, GEN r20g 11-13): the same one-hop dispatch with the same global writes as
+// lxm_dispatch_kernel, decomposed as grid = rmax CTAs, CTA c = source token / slot c, looping over the ep peers j on
+// both sides (block 160, the same thread roles). Token c's within-source ranks are computed once (the rmax * ep grid
+// recomputes them in each of the ep CTAs of token c), the source histograms of all targets are built by CTA 0 in one
+// pass, the receive side polls the ep histograms once per CTA (not once per (c, j)), and the grid is one wave.
+// Every write keeps its address, value and writer condition with j looped (CPU emulation: emu_g2a_r20g.py).
+// EP-generalized (stack16, r24d 11-14): <MAX_SRC, MAX_LOC> bounds every [source][local expert] array; the EP x local
+// product is the model's 256 experts at every size, so the arrays keep their 256 ints. <8, 32> serves EP <= 8 and is
+// the pre-stack16 kernel (the same source with the literals named); <16, 16> serves EP 9..16. A source's META
+// histogram is MAX_LOC / 8 chunks of 8 u16 counts: the sender threads 148.., the receiver's chunk loop and the layout
+// [ep][64 B] agree on it, and fin2's reset of 4 chunks per source covers both sizes. CPU emulation: emu_stack16_r24d.py.
+// ==================================================================================================================
+template <int MAX_SRC, int MAX_LOC, bool META, bool STAMP, bool LEAN = false>
+__global__ void __launch_bounds__(160, 5) lxm_dispatch_tok_kernel(const LXMArgs a)
+{
+    static_assert(MAX_SRC * MAX_LOC == 256, "the [source][local expert] arrays hold the model's 256 experts");
+    static_assert(MAX_LOC % 8 == 0 && MAX_LOC <= 32, "the warp-0 table holds one expert per lane; 8 counts per chunk");
+    static_assert(MAX_SRC * 8 <= 160 && 148 + MAX_LOC / 8 <= 160, "thread roles of the 160-thread block");
+    constexpr int kHistChunks = MAX_LOC / 8; // 16-B chunks of 8 u16 counts per source
+    constexpr int kHistLog2 = kHistChunks == 4 ? 2 : (kHistChunks == 2 ? 1 : 0);
+    static_assert((1 << kHistLog2) == kHistChunks, "the chunk count is a power of two");
+    // lean (r25a, LEAN = true): sources per receive group (L1) and histogram chunks per META thread (L2)
+    constexpr int kRxBatch = AS_LEAN_RX_BATCH;
+    constexpr int kHistPer = (MAX_SRC * kHistChunks + 11) / 12;
+    static_assert(kRxBatch >= 1 && kRxBatch <= 16 && 12 * kHistPer >= MAX_SRC * kHistChunks && kHistPer <= 8,
+        "lean receive groups");
+    __shared__ int s_wcnt[5][8];
+    __shared__ int s_hloc[MAX_SRC][MAX_LOC];
+    __shared__ int s_hist[MAX_SRC][MAX_LOC];
+    __shared__ int s_srcoff[MAX_SRC][MAX_LOC];
+    __shared__ int s_ctaoff[MAX_LOC];
+    __shared__ int s_rids[MAX_SRC][8];
+    __shared__ int s_rwr[MAX_SRC][8];
+    int const tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int const c = blockIdx.x;
+    int64_t const n = (int64_t) a.ep * a.rmax;
+    uint64_t* st = STAMP ? a.stamps + (size_t) blockIdx.x * 32 : nullptr;
+    bool const has_tok = c < a.L;
+    uint8_t* const my_sy = a.sy0 + (int64_t) a.me * a.sy_stride;
+    if (META)
+    {
+        for (int i = tid; i < MAX_SRC * MAX_LOC; i += blockDim.x)
+            (&s_hloc[0][0])[i] = 0;
+        if (tid < 40)
+            s_wcnt[tid >> 3][tid & 7] = 0;
+        if (tid < MAX_SRC * 8)
+        {
+            (&s_rids[0][0])[tid] = -1;
+            (&s_rwr[0][0])[tid] = 0;
+        }
+        __syncthreads();
+    }
+    AS_STAMP(0);
+    cudaGridDependencySynchronize();
+    AS_STAMP(1);
+    if (a.trig_mode == 0)
+        cudaTriggerProgrammaticLaunchCompletion();
+    // ---- loads after the wait: epoch, token c's ids (lanes 0-7 of every warp), the payload chunk, (META) token tid's ids
+    uint32_t const e = *reinterpret_cast<uint32_t volatile const*>(my_sy + kHyOffEpochC) + 1u;
+    int const q2 = tid < 2 ? kQIds + tid : tid - 2;
+    int const id2 = (has_tok && lane < 8) ? a.experts[c * 8 + lane] : -1;
+    uint4 vpay = make_uint4(0, 0, 0, 0);
+    if (has_tok && tid >= 2 && tid < 147)
+    {
+        uint8_t const* sp;
+        if (q2 < 128)
+            sp = a.q + (int64_t) c * 2048 + q2 * 16;
+        else if (q2 < 144)
+            sp = a.qs + (int64_t) c * 256 + (q2 - 128) * 16;
+        else
+            sp = a.sc + (int64_t) c * 16;
+        vpay = *reinterpret_cast<uint4 const*>(sp);
+    }
+    int4 ta = make_int4(-1, -1, -1, -1), tb = make_int4(-1, -1, -1, -1);
+    if (META && tid < a.L)
+    {
+        ta = reinterpret_cast<int4 const*>(a.experts)[tid * 2];
+        tb = reinterpret_cast<int4 const*>(a.experts)[tid * 2 + 1];
+    }
+    // lean (L3): the second META pass's ids (tokens blockDim.x + tid) load here, with the first pass's, instead of after
+    // the first pass's ballots (one dependent load round trip less; the same addresses, values and condition)
+    int4 ua0 = make_int4(-1, -1, -1, -1), ub0 = make_int4(-1, -1, -1, -1);
+    if (LEAN && META && (int) blockDim.x + tid < a.L)
+    {
+        ua0 = reinterpret_cast<int4 const*>(a.experts)[((int) blockDim.x + tid) * 2];
+        ub0 = reinterpret_cast<int4 const*>(a.experts)[((int) blockDim.x + tid) * 2 + 1];
+    }
+    if ((int) ((e >> 1) & 1u) != a.par)
+        lx_trap("parity mismatch (host layer counter vs epoch words)", a.me, (int) e, a.par);
+    int64_t const pbase = (int64_t) a.par * lx_par_bytes(a.ep);
+    int const r = id2 >= 0 ? v2_target_rank(id2, a.ep_base, a.ep_rem) : -1000 - lane;
+    // the combine's tables (the j == 0 CTAs of the rmax * ep grid)
+    if (tid < 32 && has_tok)
+    {
+        unsigned const same = __match_any_sync(0xffffffffu, r);
+        bool const keep = id2 >= 0 && (__ffs(same) - 1) == lane;
+        if (lane < 8)
+        {
+            reinterpret_cast<int*>(a.ws0 + (int64_t) a.me * a.ws_stride + a.off_topk_target)[c * 8 + lane]
+                = keep ? r : -1;
+            reinterpret_cast<int*>(a.ws0 + (int64_t) a.me * a.ws_stride + a.off_topk_send)[c * 8 + lane]
+                = keep ? c : -1;
+        }
+    }
+    int const bsel = (q2 >= kQIds && q2 < kQWr) ? 4 * (q2 - kQIds) : 0;
+    int const i0 = __shfl_sync(0xffffffffu, id2, bsel), i1 = __shfl_sync(0xffffffffu, id2, bsel + 1);
+    int const i2 = __shfl_sync(0xffffffffu, id2, bsel + 2), i3 = __shfl_sync(0xffffffffu, id2, bsel + 3);
+    int64_t const my_row = (int64_t) a.me * a.rmax + c; // row of my token c at every target
+    // ---- META, once per token: within-source ranks of token c's experts; CTA 0: the histograms of every target ----
+    if (META)
+    {
+        bool const tv = tid < a.L;
+        int const t_ids[8] = {ta.x, ta.y, ta.z, ta.w, tb.x, tb.y, tb.z, tb.w};
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+        {
+            int const idk = __shfl_sync(0xffffffffu, id2, k);
+            bool hit = false;
+#pragma unroll
+            for (int u = 0; u < 8; ++u)
+                hit |= t_ids[u] == idk;
+            bool const m = tv && has_tok && tid < c && idk >= 0 && hit;
+            unsigned const bm = __ballot_sync(0xffffffffu, m);
+            if (lane == 0 && bm)
+                s_wcnt[warp][k] += __popc(bm);
+        }
+        if (c == 0 && tv)
+        {
+#pragma unroll
+            for (int u = 0; u < 8; ++u)
+                if (t_ids[u] >= 0)
+                {
+                    int const jj = v2_target_rank(t_ids[u], a.ep_base, a.ep_rem);
+                    int const el = t_ids[u] - jj * a.ep_base;
+                    if (jj >= 0 && jj < a.ep && el >= 0 && el < a.nloc)
+                        atomicAdd(&s_hloc[jj][el], 1);
+                }
+        }
+        for (int base = blockDim.x; base < a.L; base += blockDim.x)
+        {
+            int const t = base + tid;
+            bool const tv2 = t < a.L;
+            int4 ua = make_int4(-1, -1, -1, -1), ub = make_int4(-1, -1, -1, -1);
+            if (LEAN && base == (int) blockDim.x)
+            {
+                ua = ua0;
+                ub = ub0;
+            }
+            else if (tv2)
+            {
+                ua = reinterpret_cast<int4 const*>(a.experts)[t * 2];
+                ub = reinterpret_cast<int4 const*>(a.experts)[t * 2 + 1];
+            }
+            int const u_ids[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+            {
+                int const idk = __shfl_sync(0xffffffffu, id2, k);
+                bool hit = false;
+#pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    hit |= u_ids[u] == idk;
+                bool const m = tv2 && has_tok && t < c && idk >= 0 && hit;
+                unsigned const bm = __ballot_sync(0xffffffffu, m);
+                if (lane == 0 && bm)
+                    s_wcnt[warp][k] += __popc(bm);
+            }
+            if (c == 0 && tv2)
+            {
+#pragma unroll
+                for (int u = 0; u < 8; ++u)
+                    if (u_ids[u] >= 0)
+                    {
+                        int const jj = v2_target_rank(u_ids[u], a.ep_base, a.ep_rem);
+                        int const el = u_ids[u] - jj * a.ep_base;
+                        if (jj >= 0 && jj < a.ep && el >= 0 && el < a.nloc)
+                            atomicAdd(&s_hloc[jj][el], 1);
+                    }
+            }
+        }
+        __syncthreads();
+    }
+    AS_STAMP(2);
+    // ---- send: ids + payload (+ META wr chunk, + CTA 0's histogram) to every peer j (sends never depend on receives)
+    uint32_t wr4[4] = {0u, 0u, 0u, 0u};
+    if (META && tid == kQWr)
+    {
+        uint32_t w[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            w[k] = (uint32_t) (s_wcnt[0][k] + s_wcnt[1][k] + s_wcnt[2][k] + s_wcnt[3][k] + s_wcnt[4][k]);
+        wr4[0] = w[0] | (w[1] << 16);
+        wr4[1] = w[2] | (w[3] << 16);
+        wr4[2] = w[4] | (w[5] << 16);
+        wr4[3] = w[6] | (w[7] << 16);
+    }
+    for (int j = 0; j < a.ep; ++j)
+    {
+        bool const routed = __ballot_sync(0xffffffffu, lane < 8 && id2 >= 0 && r == j) != 0u;
+        uint8_t* const tgt = a.lx0 + (int64_t) j * a.lx_stride + pbase;
+        if (tid < 147 && (q2 >= kQIds || routed))
+        {
+            uint4 v = vpay;
+            if (q2 >= kQIds)
+                v = routed ? make_uint4((uint32_t) i0, (uint32_t) i1, (uint32_t) i2, (uint32_t) i3)
+                           : make_uint4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);
+            v = make_uint4(canon_w(v.x), canon_w(v.y), canon_w(v.z), canon_w(v.w));
+            uint8_t* dp = tgt + lx_off(n, my_row, q2);
+            if (j == a.me)
+                *reinterpret_cast<uint4*>(dp) = v;
+            else
+                stv4(dp, v);
+        }
+        if (META)
+        {
+            if (c == 0 && tid >= 148 && tid < 148 + kHistChunks)
+            {
+                int const h = tid - 148;
+                uint32_t const* hl = reinterpret_cast<uint32_t const*>(&s_hloc[j][0]) + 8 * h;
+                stv4(tgt + lx_hist_off(n, a.me, h),
+                    make_uint4(hl[0] | (hl[1] << 16), hl[2] | (hl[3] << 16), hl[4] | (hl[5] << 16), hl[6] | (hl[7] << 16)));
+            }
+            if (tid == kQWr && routed && j != a.me)
+                stv4(tgt + lx_off(n, my_row, kQWr), make_uint4(wr4[0], wr4[1], wr4[2], wr4[3]));
+            if (j == a.me && tid < 8)
+            {
+                s_rids[j][tid] = routed ? __shfl_sync(0x000000ffu, id2, tid) : -1;
+                s_rwr[j][tid] = s_wcnt[0][tid] + s_wcnt[1][tid] + s_wcnt[2][tid] + s_wcnt[3][tid] + s_wcnt[4][tid];
+            }
+        }
+    }
+    AS_STAMP(3);
+    // ---- receive slot c from every source j != me (poll in place: the arrays are the expert input) ----
+    uint8_t* const mine = a.lx0 + (int64_t) a.me * a.lx_stride + pbase;
+    if (tid < 147 || (META && tid == kQWr))
+    {
+        if constexpr (LEAN)
+        {
+            // lean (L1): the sources in groups of kRxBatch. Every pending source's loads of the group (this thread's
+            // chunk, and the ids chunk it is gated on) are issued before any is tested, so a group whose rows have
+            // landed costs one load round trip (the served loop pays one per source). Per source: the served break
+            // condition, the served META captures (values as loaded when the condition first holds), the same trap.
+            int const q = tid < 147 ? q2 : kQWr;
+            bool const idq = q == kQIds || q == kQIds + 1;
+            // lx_off(n, row, q) is affine in row for a fixed chunk q (n is the round's), so row j * rmax + c of source j
+            // is the source-0 address + j x (the address step of rmax rows): the same addresses as lx_off per source,
+            // without recomputing its chunk-dependent expression for every source of every group.
+            uint8_t const* const pq0 = mine + lx_off(n, c, q);
+            uint8_t const* const p00 = mine + lx_off(n, c, kQIds);
+            int64_t const sq = lx_off(n, (int64_t) a.rmax + c, q) - lx_off(n, c, q);
+            int64_t const s0 = lx_off(n, (int64_t) a.rmax + c, kQIds) - lx_off(n, c, kQIds);
+            for (int jb = 0; jb < a.ep; jb += kRxBatch)
+            {
+                unsigned pend = 0u;
+#pragma unroll
+                for (int u = 0; u < kRxBatch; ++u)
+                    if (jb + u < a.ep && jb + u != a.me)
+                        pend |= 1u << u;
+                long long const t0 = clock64();
+                while (pend != 0u)
+                {
+                    uint4 vq[kRxBatch], v0[kRxBatch];
+#pragma unroll
+                    for (int u = 0; u < kRxBatch; ++u)
+                        if ((pend >> u) & 1u)
+                        {
+                            vq[u] = ldv4(pq0 + (int64_t) (jb + u) * sq);
+                            if (!idq)
+                                v0[u] = ldv4(p00 + (int64_t) (jb + u) * s0);
+                        }
+#pragma unroll
+                    for (int u = 0; u < kRxBatch; ++u)
+                    {
+                        if (!((pend >> u) & 1u))
+                            continue;
+                        bool const ok = idq ? w_ok(vq[u]) : (w_ok(v0[u]) && ((int) v0[u].x == -1 || w_ok(vq[u])));
+                        if (!ok)
+                            continue;
+                        pend &= ~(1u << u);
+                        if (META)
+                        {
+                            int const j = jb + u;
+                            if (idq)
+                            {
+                                int const o = 4 * (q - kQIds);
+                                s_rids[j][o] = (int) vq[u].x;
+                                s_rids[j][o + 1] = (int) vq[u].y;
+                                s_rids[j][o + 2] = (int) vq[u].z;
+                                s_rids[j][o + 3] = (int) vq[u].w;
+                            }
+                            else if (q == kQWr && (int) v0[u].x != -1)
+                            {
+                                s_rwr[j][0] = (int) (vq[u].x & 0xffffu);
+                                s_rwr[j][1] = (int) (vq[u].x >> 16);
+                                s_rwr[j][2] = (int) (vq[u].y & 0xffffu);
+                                s_rwr[j][3] = (int) (vq[u].y >> 16);
+                                s_rwr[j][4] = (int) (vq[u].z & 0xffffu);
+                                s_rwr[j][5] = (int) (vq[u].z >> 16);
+                                s_rwr[j][6] = (int) (vq[u].w & 0xffffu);
+                                s_rwr[j][7] = (int) (vq[u].w >> 16);
+                            }
+                        }
+                    }
+                    if (pend != 0u && clock64() - t0 > a.timeout)
+                        v2_timeout_trap("lxm dispatch", a.me, jb + __ffs((int) pend) - 1, c);
+                }
+            }
+        }
+        else
+        {
+            for (int j = 0; j < a.ep; ++j)
+            {
+                if (j == a.me)
+                    continue;
+                int64_t const row = (int64_t) j * a.rmax + c;
+                int const q = tid < 147 ? q2 : kQWr;
+                uint8_t const* pq = mine + lx_off(n, row, q);
+                uint8_t const* p0 = mine + lx_off(n, row, kQIds);
+                long long const t0 = clock64();
+                uint4 vq, v0;
+                while (true)
+                {
+                    vq = ldv4(pq);
+                    if (q == kQIds || q == kQIds + 1)
+                    {
+                        if (w_ok(vq))
+                            break;
+                    }
+                    else
+                    {
+                        v0 = ldv4(p0);
+                        if (w_ok(v0) && ((int) v0.x == -1 || w_ok(vq)))
+                            break;
+                    }
+                    if (clock64() - t0 > a.timeout)
+                        v2_timeout_trap("lxm dispatch", a.me, j, c);
+                }
+                if (META)
+                {
+                    if (q == kQIds || q == kQIds + 1)
+                    {
+                        int const o = 4 * (q - kQIds);
+                        s_rids[j][o] = (int) vq.x;
+                        s_rids[j][o + 1] = (int) vq.y;
+                        s_rids[j][o + 2] = (int) vq.z;
+                        s_rids[j][o + 3] = (int) vq.w;
+                    }
+                    else if (q == kQWr && (int) v0.x != -1)
+                    {
+                        s_rwr[j][0] = (int) (vq.x & 0xffffu);
+                        s_rwr[j][1] = (int) (vq.x >> 16);
+                        s_rwr[j][2] = (int) (vq.y & 0xffffu);
+                        s_rwr[j][3] = (int) (vq.y >> 16);
+                        s_rwr[j][4] = (int) (vq.z & 0xffffu);
+                        s_rwr[j][5] = (int) (vq.z >> 16);
+                        s_rwr[j][6] = (int) (vq.w & 0xffffu);
+                        s_rwr[j][7] = (int) (vq.w >> 16);
+                    }
+                }
+            }
+    
+        }
+    }
+    AS_STAMP_T(7, 2);
+    AS_STAMP_T(8, kQWr);
+    if (META && tid >= 148)
+    {
+        if constexpr (LEAN)
+        {
+            // lean (L2): this thread's (<= kHistPer) histogram chunks loaded together, then only the pending ones
+            // re-polled; the served unpack into s_hist and the same trap.
+            unsigned pend = 0u;
+#pragma unroll
+            for (int k = 0; k < kHistPer; ++k)
+                if (tid - 148 + 12 * k < a.ep * kHistChunks)
+                    pend |= 1u << k;
+            long long const t0 = clock64();
+            while (pend != 0u)
+            {
+                uint4 vh[kHistPer];
+#pragma unroll
+                for (int k = 0; k < kHistPer; ++k)
+                    if ((pend >> k) & 1u)
+                    {
+                        int const i = tid - 148 + 12 * k;
+                        vh[k] = ldv4(mine + lx_hist_off(n, i >> kHistLog2, i & (kHistChunks - 1)));
+                    }
+#pragma unroll
+                for (int k = 0; k < kHistPer; ++k)
+                    if (((pend >> k) & 1u) && w_ok(vh[k]))
+                    {
+                        int const i = tid - 148 + 12 * k;
+                        int* hs = &s_hist[i >> kHistLog2][8 * (i & (kHistChunks - 1))];
+                        hs[0] = (int) (vh[k].x & 0xffffu);
+                        hs[1] = (int) (vh[k].x >> 16);
+                        hs[2] = (int) (vh[k].y & 0xffffu);
+                        hs[3] = (int) (vh[k].y >> 16);
+                        hs[4] = (int) (vh[k].z & 0xffffu);
+                        hs[5] = (int) (vh[k].z >> 16);
+                        hs[6] = (int) (vh[k].w & 0xffffu);
+                        hs[7] = (int) (vh[k].w >> 16);
+                        pend &= ~(1u << k);
+                    }
+                if (pend != 0u && clock64() - t0 > a.timeout)
+                {
+                    int const i = tid - 148 + 12 * (__ffs((int) pend) - 1);
+                    v2_timeout_trap("lxm histogram", a.me, i >> kHistLog2, i & (kHistChunks - 1));
+                }
+            }
+        }
+        else
+        {
+            for (int i = tid - 148; i < a.ep * kHistChunks; i += 12)
+            {
+                int const s = i >> kHistLog2, h = i & (kHistChunks - 1);
+                uint8_t const* ph = mine + lx_hist_off(n, s, h);
+                long long const t0 = clock64();
+                uint4 vh = ldv4(ph);
+                while (!w_ok(vh))
+                {
+                    if (clock64() - t0 > a.timeout)
+                        v2_timeout_trap("lxm histogram", a.me, s, h);
+                    vh = ldv4(ph);
+                }
+                int* hs = &s_hist[s][8 * h];
+                hs[0] = (int) (vh.x & 0xffffu);
+                hs[1] = (int) (vh.x >> 16);
+                hs[2] = (int) (vh.y & 0xffffu);
+                hs[3] = (int) (vh.y >> 16);
+                hs[4] = (int) (vh.z & 0xffffu);
+                hs[5] = (int) (vh.z >> 16);
+                hs[6] = (int) (vh.w & 0xffffu);
+                hs[7] = (int) (vh.w >> 16);
+            }
+    
+        }
+    }
+    AS_STAMP_T(9, 148);
+    AS_STAMP(4);
+    if (META)
+    {
+        __syncthreads();
+        AS_STAMP(10);
+        if (warp == 0)
+        {
+            int const el = lane;
+            int tot = 0;
+            if (el < a.nloc)
+                for (int s = 0; s < a.ep; ++s)
+                {
+                    s_srcoff[s][el] = tot;
+                    tot += s_hist[s][el];
+                }
+            int const tile = 1 << a.tile_log2;
+            int const ncta = el < a.nloc ? (tot + tile - 1) >> a.tile_log2 : 0;
+            int inc = ncta;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1)
+            {
+                int const nn = __shfl_up_sync(0xffffffffu, inc, off);
+                if (lane >= off)
+                    inc += nn;
+            }
+            int const off0 = inc - ncta;
+            int const total = __shfl_sync(0xffffffffu, inc, 31);
+            if (el < a.nloc)
+                s_ctaoff[el] = off0;
+            if (a.spin_pre_ns > 0 && lane == 0)
+                spin_ns(a.spin_pre_ns);
+            __syncwarp();
+            if (el < a.nloc && (el % a.rmax) == c)
+                for (int jj = 0; jj < ncta; ++jj)
+                {
+                    a.cta_batch[off0 + jj] = el;
+                    int const lim1 = (off0 + jj + 1) << a.tile_log2;
+                    int const lim2 = (off0 << a.tile_log2) + tot;
+                    a.cta_mnlim[off0 + jj] = lim1 < lim2 ? lim1 : lim2;
+                }
+            if (c == 0 && lane == 0)
+            {
+                *a.num_nonexit = total;
+                *a.perm_size = total << a.tile_log2;
+            }
+            __syncwarp();
+            // rows (j, c) for every source j: lane = 8 j' + k covers 4 sources per pass
+            for (int jb = 0; jb < a.ep; jb += 4)
+            {
+                int const j = jb + (lane >> 3), k = lane & 7;
+                if (j < a.ep)
+                {
+                    int64_t const row = (int64_t) j * a.rmax + c;
+                    int perm = -1;
+                    int const id = s_rids[j][k];
+                    if (s_rids[j][0] != -1)
+                    {
+                        int const e2 = id - a.loc_off;
+                        if (id >= 0 && e2 >= 0 && e2 < a.nloc)
+                        {
+                            perm = (s_ctaoff[e2] << a.tile_log2) + s_srcoff[j][e2] + s_rwr[j][k];
+                            a.p2t[perm] = (int) row;
+                        }
+                    }
+                    a.e2p[row * 8 + k] = perm;
+                }
             }
         }
     }

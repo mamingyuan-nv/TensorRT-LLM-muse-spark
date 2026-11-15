@@ -30,7 +30,7 @@ class A2AStackCombine(OpWrapper):
     included); it returns when this rank's tokens are reduced into ``out`` (``[local_num_tokens, hidden]`` BF16).
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The dep8 caller combines the stack rounds of the 60 NVFP4 layers: 20..128 tokens per rank at EP8, hidden
     # 4,096, top 8. The cells span those row counts, the one-contribution shape and zero-token ranks.

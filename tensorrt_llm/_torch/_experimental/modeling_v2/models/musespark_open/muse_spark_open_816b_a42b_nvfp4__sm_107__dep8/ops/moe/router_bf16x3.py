@@ -102,7 +102,7 @@ class RouterBf16x3(OpWrapper):
     the logits is after.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="the band's first row count (fewer rows keep the built-in projection kernel)", spec=dict(rows=3)),
         Cell(why="a decode step of 8 requests (16-row tile)", spec=dict(rows=8)),

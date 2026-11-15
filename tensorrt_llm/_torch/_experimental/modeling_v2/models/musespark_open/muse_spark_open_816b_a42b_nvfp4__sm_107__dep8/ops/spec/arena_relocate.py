@@ -92,7 +92,7 @@ class ArenaRelocate(OpWrapper):
     caller's (``dflash.DFlashWorker._advance_ctx_window``).
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="the served arena: 26 verify slots, 5 layers, window 2,048 + 16, runway 256",

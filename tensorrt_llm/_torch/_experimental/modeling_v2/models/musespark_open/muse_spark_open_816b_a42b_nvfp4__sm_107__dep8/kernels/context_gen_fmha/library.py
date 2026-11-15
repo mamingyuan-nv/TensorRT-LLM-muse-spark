@@ -36,6 +36,8 @@ from tensorrt_llm._torch.attention.backends.fmha.utils import (
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.quantization.mode import QuantMode
 
+from . import capture as _capture
+
 from ...dispatch import TAG
 
 
@@ -279,6 +281,8 @@ class Dep8ContextFmha(FlashInferTrtllmGenFmha):
         if params.is_cross:
             raise RuntimeError(f"{TAG} dep8 context_gen_fmha: cross attention reached the context route")
         prepared = kernel.prepare(self, params)
+        if _capture.CAPTURE is not None:   # r25c A2 served-operand capture (MUSESPARK_OPEN_DEP8_ATTN_CAPTURE; off by default)
+            _capture.CAPTURE.maybe(int(params.attn.local_layer_idx), prepared)
         kernel.attend(self, params, prepared)
         engine_context_postprocess(self, params)
         self.d8_calls += 1

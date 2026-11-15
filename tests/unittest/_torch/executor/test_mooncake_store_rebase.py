@@ -121,11 +121,10 @@ def test_commit_rebase_releases_the_page_a_save_was_given(rebasing_manager):
     assert reused, "the released pages never came back from the allocator"
 
 
-# ---- the connector against the same sequence: off saves the released pages, refresh-at-emit the held ones ----
+# ---- the connector against the same sequence: without copy-on-save it saves the released pages ----
 
 
-@pytest.mark.parametrize("refresh", [False, True])
-def test_connector_saves_from_the_pages_held_after_the_commit(rebasing_manager, store_config, monkeypatch, refresh):
+def test_connector_saves_from_the_pages_the_commit_released(rebasing_manager, store_config, monkeypatch):
     from test_mooncake_store_adp import make_llm_args
 
     from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
@@ -145,7 +144,6 @@ def test_connector_saves_from_the_pages_held_after_the_commit(rebasing_manager, 
             return 0
 
     mgr, _connector = rebasing_manager
-    monkeypatch.setenv(scheduler_module.SAVE_REFRESH_AT_EMIT_ENV, "1" if refresh else "0")
     llm_args = make_llm_args()
     llm_args.kv_cache_config.tokens_per_block = TOKENS_PER_BLOCK
     scheduler = scheduler_module.MooncakeStoreConnectorScheduler(llm_args)
@@ -165,22 +163,8 @@ def test_connector_saves_from_the_pages_held_after_the_commit(rebasing_manager, 
     mgr.update_context_resources(batch)  # the commit rebases `second` onto `first`'s pages
     held = {(g, p) for g, pages in enumerate(mgr.get_page_indices_by_layer_group(second)) for p in pages}
 
-    if not refresh:
-        saved = {(p.layer_group_id, p.page_index) for t in meta.saves for p in t.pages}
-        assert saved and not saved <= held, "off: the save names pages the commit released (the T1 bug)"
-        return
-    assert meta.saves == [] and meta.save_holds == [second.request_id]
-    assert scheduler.request_finished(second, []) is True  # last chunk done, saves still owed: pinned
-    meta = scheduler.build_connector_meta(
-        SchedulerOutput(
-            refreshed_block_ids_by_layer_group={
-                r.request_id: mgr.get_page_indices_by_layer_group(r) for r in scheduler.requests_to_refresh()
-            }
-        )
-    )
     saved = {(p.layer_group_id, p.page_index) for t in meta.saves for p in t.pages}
-    assert meta.saves and all(t.release_hold for t in meta.saves)
-    assert saved and saved <= held, "refresh-at-emit: every saved page is one the request holds after its commit"
+    assert saved and not saved <= held, "the save names pages the commit released (the T1 bug)"
 
 
 # ---- s8host: the scheduler's page-list fast paths emit what the replaced code did, on real pages ----
@@ -199,8 +183,7 @@ class _NoWindowWorker:
 
 
 @pytest.mark.parametrize("layout", ["full", "vswa"])
-@pytest.mark.parametrize("refresh", [False, True])
-def test_s8host_scheduler_is_identical_on_real_pages(store_config, monkeypatch, layout, refresh):
+def test_s8host_scheduler_is_identical_on_real_pages(store_config, monkeypatch, layout):
     """Two schedulers fed the same real manager reads, one with the replaced code patched in; everything they emit,
     hold and count must match. The sliding-window layout carries stale ordinals (sentinels) and the commit rebases."""
     import copy
@@ -221,7 +204,6 @@ def test_s8host_scheduler_is_identical_on_real_pages(store_config, monkeypatch, 
     make = make_manager if layout == "full" else make_vswa_manager
     mgr = make(connector, max_batch_size=16)
     prompt_len = PROMPT_LEN if layout == "full" else 5 * TOKENS_PER_BLOCK
-    monkeypatch.setenv(scheduler_module.SAVE_REFRESH_AT_EMIT_ENV, "1" if refresh else "0")
     monkeypatch.setenv(scheduler_module.REBASE_DETECT_ENV, "1")
     llm_args = make_llm_args()
     llm_args.kv_cache_config.tokens_per_block = TOKENS_PER_BLOCK
@@ -255,17 +237,7 @@ def test_s8host_scheduler_is_identical_on_real_pages(store_config, monkeypatch, 
         final = mgr.get_page_indices_by_layer_group(second)
         if layout == "vswa":
             assert any(BAD_PAGE_INDEX in group for group in final), "no stale ordinal reached the scheduler"
-        if refresh:
-            both(lambda s: s.request_finished(second, []))
-            refreshed = {r.request_id: mgr.get_page_indices_by_layer_group(r) for r in fast.requests_to_refresh()}
-            assert refreshed
-            both(
-                lambda s: s.build_connector_meta(
-                    SchedulerOutput(refreshed_block_ids_by_layer_group=copy.deepcopy(refreshed))
-                )
-            )
-        else:
-            both(lambda s: s.request_finished_by_layer_group(second, copy.deepcopy(final)))
+        both(lambda s: s.request_finished_by_layer_group(second, copy.deepcopy(final)))
         for scheduler in (fast, replaced):
             assert scheduler.rebase_stats["observations"] > 0
         assert fast.rebase_stats == replaced.rebase_stats

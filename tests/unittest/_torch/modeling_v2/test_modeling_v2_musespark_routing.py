@@ -7,9 +7,9 @@ Driven through ``modeling_v2_resolve`` with synthetic configs, as in
 capability monkeypatched so the decision logic runs on any device.
 
 The two targets are told apart by the parallel layout alone. TEP shards the
-attention heads over its ranks; DEP8 keeps every head on every rank (attention
-data parallelism) and splits only the experts, over exactly eight ranks, on
-sm_107. A layout that is neither raises ``NoTarget``, which ``require`` turns
+attention heads over its ranks; the DEP target keeps every head on every rank (attention
+data parallelism) and splits only the experts, over eight ranks (DEP8), four (DEP4) or sixteen (DEP16), on
+sm_103 or sm_107. A layout that is neither raises ``NoTarget``, which ``require`` turns
 into an error naming the facts and ``auto`` turns into the built-in model.
 """
 
@@ -31,6 +31,7 @@ pytestmark = pytest.mark.cpu_only
 
 _SM103 = (10, 3)
 _SM107 = (10, 7)
+_SM100 = (10, 0)
 _DUMMY_MODEL = "/tmp/dummy_model"
 _FAMILY = "models.musespark_open."
 _TEP_TARGET = (
@@ -47,6 +48,9 @@ _TEP8 = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1)
 _TEP4 = dict(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1)
 _DEP8 = dict(_TEP8, enable_attention_dp=True, gpus_per_node=4)
 _DEP4 = dict(_TEP4, enable_attention_dp=True, gpus_per_node=4)
+_DEP16 = dict(world_size=16, tp_size=16, moe_ep_size=16, moe_tp_size=1, enable_attention_dp=True, gpus_per_node=4)
+_DEP32 = dict(world_size=32, tp_size=32, moe_ep_size=32, moe_tp_size=1, enable_attention_dp=True, gpus_per_node=4)
+_DEP2 = dict(world_size=2, tp_size=2, moe_ep_size=2, moe_tp_size=1, enable_attention_dp=True, gpus_per_node=4)
 # Attention DP with the experts over four ranks: four-way TP x two pipeline stages.
 _ADP_EP4 = dict(
     world_size=8, tp_size=4, pp_size=2, moe_ep_size=4, moe_tp_size=1, enable_attention_dp=True
@@ -111,24 +115,46 @@ def test_tep_layouts_still_reach_the_tep_target(monkeypatch, capability, layout)
     assert _qualified(target) == _TEP_TARGET
 
 
-# 2. DEP8 on sm107 reaches the DEP8 target, in both modes that resolve.
+# 2. DEP8 on sm103 or sm107 reaches the DEP8 target, in both modes that resolve.
+@pytest.mark.parametrize("capability", [_SM103, _SM107], ids=["sm103", "sm107"])
 @pytest.mark.parametrize("mode", ["auto", "require"])
-def test_dep8_on_sm107_reaches_the_dep8_target(monkeypatch, mode):
-    _on(monkeypatch, _SM107)
+def test_dep8_reaches_the_dep8_target(monkeypatch, mode, capability):
+    _on(monkeypatch, capability)
     target = modeling_v2_resolve(_model_config(**_DEP8), _llm_args(mode))
     assert _qualified(target) == _DEP8_TARGET
 
 
-# 3-6. Near misses of the DEP8 layout: no target.
+# 2b. DEP4 (attention DP over four ranks, the experts EP4) reaches the same target, which decides its
+# compositions per size (modeling.TARGET_PATHS_DEP4; user ruling 11-13).
+@pytest.mark.parametrize("capability", [_SM103, _SM107], ids=["sm103", "sm107"])
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_dep4_reaches_the_dep8_target(monkeypatch, mode, capability):
+    _on(monkeypatch, capability)
+    target = modeling_v2_resolve(_model_config(**_DEP4), _llm_args(mode))
+    assert _qualified(target) == _DEP8_TARGET
+
+
+# 2c. DEP16 (attention DP over sixteen ranks, the experts EP16; GLM's VR generation layout) reaches the same target
+# (modeling.TARGET_PATHS_DEP16; user ruling 11-13 evening).
+@pytest.mark.parametrize("capability", [_SM103, _SM107], ids=["sm103", "sm107"])
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_dep16_reaches_the_dep8_target(monkeypatch, mode, capability):
+    _on(monkeypatch, capability)
+    target = modeling_v2_resolve(_model_config(**_DEP16), _llm_args(mode))
+    assert _qualified(target) == _DEP8_TARGET
+
+
+# 3-6. Near misses of the DEP layouts: no target.
 @pytest.mark.parametrize(
     "capability, layout",
     [
-        (_SM103, _DEP8),  # 3. the DEP8 layout on sm103: its fast paths are sm107 kernels
-        (_SM107, _DEP4),  # 4. attention DP over four ranks
+        (_SM100, _DEP8),  # 3. the DEP8 layout on a GPU the target has no compositions for
+        (_SM107, _DEP2),  # 4. attention DP over two ranks (no DEP size)
+        (_SM107, _DEP32),  # 4b. attention DP over thirty-two ranks (no DEP size)
         (_SM107, _ADP_EP4),  # 5. attention DP with the experts over four ranks
         (_SM107, _DEP8_MOE_TP2),  # 6. eight-rank attention DP, experts tensor-parallel 2
     ],
-    ids=["dep8-sm103", "dep4-sm107", "adp-ep4-sm107", "dep8-moe-tp2-sm107"],
+    ids=["dep8-sm100", "dep2-sm107", "dep32-sm107", "adp-ep4-sm107", "dep8-moe-tp2-sm107"],
 )
 def test_dep8_near_misses_have_no_target(monkeypatch, capability, layout):
     _on(monkeypatch, capability)
@@ -139,20 +165,20 @@ def test_dep8_near_misses_have_no_target(monkeypatch, capability, layout):
 
 
 # 7. require names the facts that missed.
-def test_require_on_sm103_names_attention_dp_and_the_capability(monkeypatch):
-    _on(monkeypatch, _SM103)
+def test_require_on_sm100_names_attention_dp_and_the_capability(monkeypatch):
+    _on(monkeypatch, _SM100)
     with pytest.raises(ValueError) as excinfo:
         modeling_v2_resolve(_model_config(**_DEP8), _llm_args("require"))
     message = str(excinfo.value)
     assert "attention_dp=True" in message
-    assert "compute capability (10, 3)" in message
+    assert "compute capability (10, 0)" in message
     # The message also names what each target serves.
     assert "TEP" in message and "DEP8" in message
 
 
 # 8. auto falls back to the built-in model.
-def test_auto_on_sm103_falls_back_to_the_builtin_model(monkeypatch):
-    _on(monkeypatch, _SM103)
+def test_auto_on_sm100_falls_back_to_the_builtin_model(monkeypatch):
+    _on(monkeypatch, _SM100)
     assert modeling_v2_resolve(_model_config(**_DEP8), _llm_args("auto")) is None
 
 

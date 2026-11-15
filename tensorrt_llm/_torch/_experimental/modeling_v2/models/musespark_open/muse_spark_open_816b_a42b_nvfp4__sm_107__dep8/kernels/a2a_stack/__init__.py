@@ -42,6 +42,38 @@ from . import transport
 SPARSE_MIN_ROWS = 160
 
 
+#: a2a_dispatch_tok's engagement line is logged once per process, at the first token-grid dispatch (eager or capture).
+_TOKEN_GRID_SEEN = []
+#: a2a_dispatch_lean's engagement line (r25a): once per process, at the first lean dispatch (eager or capture).
+_LEAN_SEEN = []
+#: Sources per receive group of the lean dispatch (``AS_LEAN_RX_BATCH`` of the library build, as_kernels.cuh).
+LEAN_RX_BATCH = 4
+
+
+def token_grid_instantiation(ep: int) -> Tuple[int, int]:
+    """The ``<MAX_SRC, MAX_LOC>`` instantiation of ``lxm_dispatch_tok_kernel`` the library launches for ``ep`` ranks
+    (stack16): ``<8, 32>`` (the pre-stack16 kernel) up to 8 ranks, ``<16, 16>`` for 9..16."""
+    return (8, 32) if ep <= 8 else (16, 16)
+
+
+def _note_token_grid(ep: int, rmax: int) -> None:
+    from tensorrt_llm.logger import logger
+
+    _TOKEN_GRID_SEEN.append((ep, rmax))
+    src, loc = token_grid_instantiation(ep)
+    logger.info(f"{TAG} dep8 a2a_dispatch_tok: first token-grid dispatch (lxm_dispatch_tok_kernel, ep {ep}, rmax {rmax})"
+                f" -- instantiation <{src}, {loc}>")
+
+
+def _note_lean(ep: int, rmax: int) -> None:
+    from tensorrt_llm.logger import logger
+
+    _LEAN_SEEN.append((ep, rmax))
+    src, loc = token_grid_instantiation(ep)
+    logger.info(f"{TAG} dep8 a2a_dispatch_lean: first lean token-grid dispatch (lxm_dispatch_tok_kernel LEAN, ep {ep}, "
+                f"rmax {rmax}, receive groups of {LEAN_RX_BATCH} sources) -- instantiation <{src}, {loc}>")
+
+
 def min_tokens(ep_size: int) -> int:
     """The smallest round the stack takes: its dispatched rows (``ep_size x`` tokens per rank) in the sparse band."""
     return max(1, math.ceil(SPARSE_MIN_ROWS / ep_size))
@@ -60,6 +92,15 @@ class StackProtocol:
         self.state = state
         self.timeout_cycles = int(timeout_cycles)
         self.pdl = bool(pdl)
+        #: G2a v1 (GEN r20g): the dispatch on the token grid (``lxm_dispatch_tok_kernel``, the same writes); off
+        #: by default, set by the lab harness (and later by a gen lever).
+        self.token_grid = False
+        #: Lab only (stack16 op-matrix lab): an int64 ``rmax x 32`` tensor the token-grid dispatch's STAMP
+        #: instantiation writes per-CTA phase clocks into; None (every served round) launches the served kernel.
+        self.stamps = None
+        #: r25a (gen lever a2a_dispatch_lean): the token-grid dispatch's LEAN instantiation -- the same writes and
+        #: values, the receive / histogram polls issued per group of sources (needs ``token_grid``).
+        self.lean = False
         self.min_tokens = min_tokens(state.ep)
         self.max_tokens = transport.MAX_TOKENS
         #: The refusal of a round outside the stack's band (expected: not logged).
@@ -105,6 +146,9 @@ class StackProtocol:
             or any(p.dim() != 2 or p.shape[1] * p.element_size() != w for p, w in zip(payloads, (2048, 256, 32, 16)))
         ):
             return "the payloads are not the NVFP4 rows (2,048 + 256 B), the top-8 int32 ids and the BF16 scales"
+        if comm.ep_size > 8 and not self.token_grid:
+            # stack16: only the token-grid dispatch has the <16, 16> instantiation; the rmax x ep grid serves <= 8 ranks.
+            return f"EP {comm.ep_size} needs the token-grid dispatch (gen lever a2a_dispatch_tok)"
         tile, _config = self.tactic(comm.ep_size * rmax)
         if tile not in transport.TILES:
             return f"the expert tactic of {comm.ep_size * rmax} rows has tile {tile}, not one of {transport.TILES}"
@@ -135,6 +179,10 @@ class StackProtocol:
         tile, _config = self.tactic(ep * rmax)
         par = state.next_parity()
         meta = state.buffers
+        if self.token_grid and not _TOKEN_GRID_SEEN:
+            _note_token_grid(ep, rmax)
+        if self.lean and self.token_grid and not _LEAN_SEEN:
+            _note_lean(ep, rmax)
         a2a_stack_dispatch(
             token_selected_slots,
             payloads,
@@ -152,6 +200,9 @@ class StackProtocol:
             self.timeout_cycles,
             trigger_late=bool(transport.DISPATCH_TRIGGER_LATE),
             pdl=self.pdl,
+            token_grid=self.token_grid,
+            stamps=self.stamps,
+            lean=self.lean and self.token_grid,
         )
         comm._dispatch_state["d8_stack_round"] = (par, rmax)
         views = state.lx_views(par, ep * rmax)
@@ -268,9 +319,10 @@ def layer_refusal(moe: Any, comm: Any) -> Optional[str]:
                        "of 160 and more rows is then the tile kernel, which the stack's finalize does not reproduce")
     ep = getattr(comm, "ep_size", 0)
     experts = getattr(comm, "num_experts", 0)
-    if not 1 <= ep <= 8 or experts % max(ep, 1) or experts // max(ep, 1) > 32:
-        reasons.append(f"{experts} experts over {ep} ranks: the routing metadata takes at most 32 local experts and "
-                       "8 ranks, evenly")
+    local = experts // max(ep, 1)
+    if not 1 <= ep <= 16 or experts % max(ep, 1) or local > (32 if ep <= 8 else 16):
+        reasons.append(f"{experts} experts over {ep} ranks: the routing metadata takes at most 32 local experts over "
+                       "<= 8 ranks or 16 over 9..16 ranks (stack16), evenly")
     if getattr(comm, "top_k", 0) != 8:
         reasons.append(f"top_k {getattr(comm, 'top_k', None)}")
     if getattr(moe, "expert_hidden_size", 0) != 4096:

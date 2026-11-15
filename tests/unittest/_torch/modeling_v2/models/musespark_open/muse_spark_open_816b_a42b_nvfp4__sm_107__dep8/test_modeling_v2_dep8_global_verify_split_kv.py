@@ -190,3 +190,31 @@ def test_the_kernel_at_16_kv_heads_matches_an_fp64_reference(rows):
     ref = _reference(kw, rows)
     rel = float((got - ref).norm() / ref.norm())
     assert rel < 0.03, rel
+
+
+def test_the_ring_depth_is_the_devices_and_configure_moves_only_sm107(monkeypatch):
+    """sm103 takes the colleague's sm103 depths (20 one-term, 16 two-term), sm107 16 / 16 unless ``configure``
+    sets its one-term ring; any other GPU is refused. Host only (the capability is stood in)."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention import (  # noqa: E501
+        multi_request_split_kv as mr,
+    )
+
+    capability = {}
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability["cc"])
+    try:
+        capability["cc"] = (10, 3)
+        assert (mr.ring_stages(0, 1), mr.ring_stages(0, 2)) == (20, 16)
+        capability["cc"] = (10, 7)
+        assert (mr.ring_stages(0, 1), mr.ring_stages(0, 2)) == (16, 16)
+        mr.configure(sm107_stages=24)
+        assert mr.ring_stages(0, 1) == 24
+        capability["cc"] = (10, 3)
+        assert mr.ring_stages(0, 1) == 20
+        mr.configure()
+        capability["cc"] = (10, 7)
+        assert mr.ring_stages(0, 1) == 16
+        capability["cc"] = (10, 0)
+        with pytest.raises(ValueError, match="no ring depth for sm100"):
+            mr.ring_stages(0, 1)
+    finally:
+        mr.configure()

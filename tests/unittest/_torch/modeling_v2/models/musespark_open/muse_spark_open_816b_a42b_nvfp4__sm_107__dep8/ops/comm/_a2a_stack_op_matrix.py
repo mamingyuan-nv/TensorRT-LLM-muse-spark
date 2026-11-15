@@ -5,6 +5,7 @@ MPI rank per GPU).
 
     srun -N1 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP4, 128 experts)
     srun -N2 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP8, 256 experts)
+    srun -N4 --ntasks-per-node=4 --mpi=pmix python3 _a2a_stack_op_matrix.py --out DIR      (EP16, 256 experts; stack16)
 
 Not collected by pytest (leading underscore): an MPI world of one rank per GPU over MNNVL. One real
 ``NVLinkOneSided`` workspace re-classed by the target's own installers (``a2a_decode``, ``a2a_context_combine``) on a
@@ -34,7 +35,25 @@ ranks; a VERDICT line and file at the end):
   to the even boundary, regions clean, rounds after it bitwise;
 * interleave: ``--rounds`` rounds of a random maximum 1..160 and random per-rank counts up to it, random routing (the
   stack's band, v2 below it, the stock kernels above 128), each round bitwise its v2 round; kernel pairs tallied;
-* agreed load: every rank holds the same library digests; a build failure injected on one rank raises everywhere.
+* agreed load: every rank holds the same library digests; a build failure injected on one rank raises everywhere;
+* stack16 (r24d 11-14): at EP16 every rank holds 16 local experts (256 experts) and the stack protocol dispatches on
+  the token grid (``lxm_dispatch_tok_kernel<16, 16>``: the rmax x ep grid serves <= 8 ranks), the tactics are the
+  16-local sm103 table; ``one_rank`` routing then sends up to 2,048 rows to one local expert (the hot-expert case);
+* stamp (``--stamp``; r25a's decision (b)): the served token-grid dispatch's STAMP instantiation inside full stack
+  rounds at 256 and 160 tokens per rank (uniform routing): ``rounds`` rounds per CUDA graph, each with its own
+  ``rmax x 32`` stamp buffer, replayed ``replays`` times; per round and rank the median over CTAs of phase 3 -> 4
+  (the receive section) and of 1 -> 6; the last arriver = the MIN over ranks of the per-rank median, per round;
+* lean (``--lean``; r25a): the token-grid dispatch's LEAN instantiation (receive / histogram polls per group of
+  sources) against the served token-grid dispatch on identical inputs, at EP8 (<8, 32>) and EP16 (<16, 16>): per case
+  one stack round each way -- LX views, routing metadata, FC2 rows, combine output bitwise -- then graph-timed rounds
+  served / lean / served / lean; with ``--stamp`` the stamp section also runs on the lean build (``stamp_lean``);
+* timing (``--timing``; GEN r13g item (b)): at 152 and 256 tokens per rank (uniform counts, uniform routing), the stack
+  round vs the v2 round on the same inputs -- each first compared (``compare_rounds``: output bitwise / class), then 8
+  rounds of each captured in one CUDA graph and replayed 10 x: microseconds per round, every rank (max and median over
+  ranks reported). ``--only-timing`` skips the certification sections.
+
+The expert tactic of a round is the device's ``expert_tactics`` table (``EXPERT_TACTICS_BY_SM``: the sm107 table's
+config indices are not sm103's).
 """
 
 from __future__ import annotations
@@ -57,7 +76,8 @@ RANK, EP = COMM.Get_rank(), COMM.Get_size()
 torch.cuda.set_device(RANK % torch.cuda.device_count())
 
 D8 = "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8"
-HIDDEN, TOPK, NLOC, INTER, MAX_TOKENS = 4096, 8, 32, 4096, 8192
+HIDDEN, TOPK, INTER, MAX_TOKENS = 4096, 8, 4096, 8192
+NLOC = 16 if EP > 8 else 32  # stack16: 256 experts over 16 ranks; EP4 / EP8 keep 32 local experts
 EXPERTS = NLOC * EP
 TIMEOUT = 50_000_000_000
 EPS = 1e-5
@@ -90,6 +110,8 @@ def ndiff(a, b):
 
 def art_of(tokens):
     if tokens == "uneven":
+        if EP == 16:
+            return [32, 0, 7, 1, 19, 0, 5, 3, 32, 1, 0, 7, 2, 19, 4, 0]
         return ([32, 0, 7, 1, 19, 0, 5, 3] if EP == 8 else [32, 0, 7, 19])[:EP]
     return [int(tokens)] * EP
 
@@ -166,17 +188,25 @@ class Env:
         self.buffers = self.m.kernels_a2a_stack._buffers(EP, need)
         tr = self.m.kernels_a2a_stack_transport
         self.state = nos._workspace_state[tr.STATE_KEY] = tr.StackState(nos, self.stack_lib, self.buffers)
-        table = self.m.kernels_expert_tactics_table.EXPERT_TACTICS
+        table = self.table()
         tactic = self.tactic
         self.tactics = types.SimpleNamespace(tactic=lambda rows: tactic(rows // EP), table=table)
         stand_in_moe = types.SimpleNamespace(_d8_tactics=self.tactics)
         self.stack = self.m.kernels_a2a_stack.StackProtocol(stand_in_moe, self.state, TIMEOUT, True)
+        self.stack.token_grid = EP > 8  # stack16: only the token grid has the <16, 16> instantiation
         nos._d8_protocols = (self.stack, self.v2)
+
+    def table(self):
+        """The device's expert_tactics table of this lab's local-expert count (the 16-local one at EP16)."""
+        tt = self.m.kernels_expert_tactics_table
+        sm = tt.device_sm()
+        local = tt.EXPERT_TACTICS_BY_SM_LOCAL.get((sm, NLOC))
+        return local if local is not None else tt.expert_tactics_for(sm)
 
     def tactic(self, rmax):
         """expert_tactics' (tile, config) for a round of ``rmax`` tokens per rank; the runner's default config of that
         tile when the table's is not valid at this EP's row count (both rounds then run that one)."""
-        table = self.m.kernels_expert_tactics_table.EXPERT_TACTICS
+        table = self.table()
         tile, config = table[1 << (int(rmax).bit_length() - 1)]
         ok, default = self.moe_lib.valid(tile, 0, EP * rmax, 8, HIDDEN, INTER, NLOC, config)
         return tile, (config if ok else default)
@@ -536,10 +566,322 @@ def interleave(env, rounds):
     emit(what="interleave", rounds=rounds, stack_round_pairs=tally, all_bitwise=ok)
 
 
+def capture_rounds(env, static, art, use_stack):
+    """One CUDA graph of ``len(static)`` rounds (an even count: the stack's parity rule) of one protocol: the stack
+    round as ``capture_stack_rounds``, or the v2 round (the v2 protocol's dispatch, the catalog runner with the round's
+    tactic, ``finalize_bf16`` into the combine region, the v2 combine)."""
+    if use_stack:
+        return capture_stack_rounds(env, static, art)
+    from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
+        fp4_block_scale_moe_runner,
+    )
+
+    comm, a, bf = env.comm, env.args, env.m.ops_moe_finalize_bf16
+    rmax = max(art)
+    rows = EP * rmax
+    tile, config = env.tactic(rmax)
+    kernel, warps = bf.kernel_for(rows, True, False)
+    g = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    COMM.Barrier()
+    outs = []
+    saved = comm._d8_protocols
+    comm._d8_protocols = (env.v2,)
+    try:
+        with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
+            for i in range(len(static)):
+                comm._d8_flat_chain_round = True
+                x, sf, ids, sc = comm.dispatch(*static[i], list(art), use_dp_padding=False)
+                comm._d8_flat_chain_round = False
+                out = fp4_block_scale_moe_runner(
+                    None, None, x, sf.flatten().view(torch.float8_e4m3fn), a["gemm1_weights"],
+                    a["gemm1_weights_scale"], None, None, None, None, a["gemm2_weights"], a["gemm2_weights_scale"], None,
+                    a["output1_scale_scalar"], a["output1_scale_gate_scalar"], a["output2_scale_scalar"], EXPERTS, 8,
+                    None, None, INTER, RANK * NLOC, NLOC, None, 1, False, 0, topk_weights=sc, topk_ids=ids, output=None,
+                    tune_max_num_tokens=8192, use_dp=True, tactic=[tile, config])
+                payload = comm.get_combine_payload_tensor_in_workspace(rmax, HIDDEN, torch.bfloat16).view(rows, HIDDEN)
+                bf.finalize_bf16(out[0], out[2], sc, env.nw, EPS, payload, kernel, warps, True)
+                comm.payload_in_workspace = True
+                outs.append(comm.combine(payload, all_rank_max_num_tokens=rmax))
+                comm.payload_in_workspace = False
+    finally:
+        comm._d8_protocols = saved
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    return g, outs
+
+
+def timing(env, rows_list=(152, 256), rounds=8, replays=10):
+    """The stack round vs the v2 round at ``rows_list`` tokens per rank: exactness (``compare_rounds``) and
+    microseconds per round from a graph of ``rounds`` rounds replayed ``replays`` times (median), every rank."""
+    import statistics
+
+    for rows in rows_list:
+        art = [rows] * EP
+        res, _, _ = compare_rounds(env, f"timing/cmp/{rows}", art, "uniform")
+        exact = dict(stack_took=check(res["stack_took"], f"timing {rows}: the stack did not take the round"),
+                     out_bitwise_v2=everywhere(res["out_eq_v2"]),
+                     fc2_rows_equal=everywhere(res.get("fc2_rows_equal", False)),
+                     metadata_exact=everywhere(res.get("metadata_exact", False)))
+        us = {}
+        for name, use_stack in (("stack", True), ("v2", False)):
+            static = [source_inputs(f"timing/{rows}/{i}", RANK, rows, "uniform") for i in range(rounds)]
+            for i in range(2):
+                stack_round(env, static[i], art, pick_stack=use_stack)
+            g, _outs = capture_rounds(env, static, art, use_stack)
+            ts = []
+            for _ in range(replays):
+                torch.cuda.synchronize()
+                COMM.Barrier()
+                a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                a.record()
+                g.replay()
+                b.record()
+                b.synchronize()
+                ts.append(a.elapsed_time(b) * 1e3 / rounds)
+            del g
+            us[name] = COMM.allgather(round(statistics.median(ts), 2))
+        emit(what="timing", rows_per_rank=rows, rounds_per_graph=rounds, replays=replays, exact=exact,
+             stack_us_per_rank=us["stack"], v2_us_per_rank=us["v2"],
+             stack_us_max=max(us["stack"]), v2_us_max=max(us["v2"]),
+             stack_us_median=statistics.median(us["stack"]), v2_us_median=statistics.median(us["v2"]),
+             clean=check(env.state.non_sentinel() == (0, 0), f"timing {rows} hygiene"))
+
+
+def g2a(env, cases=((20, "uniform"), (152, "uniform"), (256, "uniform"), (256, "one_rank"), ("uneven", "uniform")),
+        rounds=8, replays=10):
+    """G2a v1 (GEN r20g): the dispatch on the token grid (``StackProtocol.token_grid``) against the served grid on
+    identical inputs: (1) per case, one stack round each way -- the received LX views (x, sf, ids, sc), the routing
+    metadata (e2p, p2t, CTA tables, totals: the valid prefix), the FC2 rows and the combine output compared bitwise;
+    (2) per row count 152 / 256, a CUDA graph of ``rounds`` stack rounds each way, replayed ``replays`` times (median
+    us per round per rank, all ranks)."""
+    import statistics
+
+    if EP > 8:
+        emit(what="g2a_skipped", ep=EP, why="stack16: EP > 8 has only the token-grid dispatch (no served grid to compare)")
+        return
+    stack = env.stack
+    for tokens, routing in cases:
+        art = art_of(tokens) if tokens == "uneven" else [int(tokens)] * EP
+        pay = source_inputs(f"g2a/{tokens}/{routing}", RANK, art[RANK], routing)
+        res = {}
+        for tg in (False, True):
+            stack.token_grid = tg
+            out, info = stack_round(env, pay, art)
+            res[tg] = (out, info)
+        stack.token_grid = False
+        (o0, i0), (o1, i1) = res[False], res[True]
+        took = i0.get("protocol") == "a2a_stack" and i1.get("protocol") == "a2a_stack"
+        lx_eq = took and all(torch.equal(bits(a), bits(b)) for a, b in zip(i0["lx"], i1["lx"]))
+        meta_eq = False
+        if took:
+            n_nonexit = int(i0["meta"][4].item())
+            perm = int(i0["meta"][5].item())
+            meta_eq = (torch.equal(i0["meta"][0], i1["meta"][0]) and torch.equal(i0["meta"][2][:n_nonexit], i1["meta"][2][:n_nonexit])
+                       and torch.equal(i0["meta"][3][:n_nonexit], i1["meta"][3][:n_nonexit])
+                       and torch.equal(i0["meta"][4], i1["meta"][4]) and torch.equal(i0["meta"][5], i1["meta"][5]))
+            valid = i0["meta"][0][i0["meta"][0] >= 0].long()
+            meta_eq = meta_eq and torch.equal(i0["meta"][1][valid], i1["meta"][1][valid]) and perm == int(i1["meta"][5].item())
+        g2_eq = took and torch.equal(bits(i0["g2"]), bits(i1["g2"]))
+        out_eq = torch.equal(bits(o0), bits(o1))
+        emit(what="g2a_exact", tokens=tokens, routing=routing, art=art, stack_took=check(took, f"g2a {tokens}: stack did not take"),
+             lx_bitwise=check(lx_eq, f"g2a {tokens}/{routing}: LX views differ"),
+             metadata_bitwise=check(meta_eq, f"g2a {tokens}/{routing}: routing metadata differs"),
+             fc2_bitwise=check(g2_eq, f"g2a {tokens}/{routing}: FC2 rows differ"),
+             out_bitwise=check(out_eq, f"g2a {tokens}/{routing}: combine output differs"),
+             clean=check(env.state.non_sentinel() == (0, 0), f"g2a {tokens} hygiene"))
+    for rows in (152, 256):
+        art = [rows] * EP
+        us = {}
+        for name, tg in (("served", False), ("token", True), ("served2", False), ("token2", True)):
+            stack.token_grid = tg
+            static = [source_inputs(f"g2a_t/{rows}/{i}", RANK, rows, "uniform") for i in range(rounds)]
+            for i in range(2):
+                stack_round(env, static[i], art)
+            g, _outs = capture_stack_rounds(env, static, art)
+            ts = []
+            for _ in range(replays):
+                torch.cuda.synchronize()
+                COMM.Barrier()
+                a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                a.record()
+                g.replay()
+                b.record()
+                b.synchronize()
+                ts.append(a.elapsed_time(b) * 1e3 / rounds)
+            del g
+            us[name] = COMM.allgather(round(statistics.median(ts), 2))
+        stack.token_grid = False
+        emit(what="g2a_timing", rows_per_rank=rows, rounds_per_graph=rounds, replays=replays,
+             **{f"{k}_us_per_rank": v for k, v in us.items()},
+             **{f"{k}_us_max": max(v) for k, v in us.items()},
+             **{f"{k}_us_median": statistics.median(v) for k, v in us.items()},
+             clean=check(env.state.non_sentinel() == (0, 0), f"g2a timing {rows} hygiene"))
+
+
+def stamp(env, rows_list=(256, 160), rounds=8, replays=10, lean=False):
+    """r25a's decision (b): the served token-grid dispatch's STAMP instantiation inside full stack rounds (uniform
+    routing). Each of the ``rounds`` captured rounds has its own ``rmax x 32`` stamp buffer; after every replay each
+    rank reads its buffers: per round, the median over CTAs of st[4] - st[3] (phase 3 -> 4, the receive section) and
+    st[6] - st[1]; the last arriver per round = the MIN over ranks of the per-rank median of phase 3 -> 4."""
+    import statistics
+
+    stack = env.stack
+    saved_grid, saved_lean = stack.token_grid, stack.lean
+    stack.token_grid, stack.lean = True, lean
+    for rows in rows_list:
+        art = [rows] * EP
+        bufs = [torch.zeros(rows * 32, dtype=torch.int64, device="cuda") for _ in range(rounds)]
+        static = [source_inputs(f"stamp/{rows}/{i}", RANK, rows, "uniform") for i in range(rounds)]
+        for i in range(2):
+            stack_round(env, static[i], art)
+        # capture_stack_rounds' capture, each round with its own stamp buffer (an even round count: the parity rule)
+        g = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        COMM.Barrier()
+        with torch.cuda.stream(stream), torch.cuda.graph(g, stream=stream):
+            for i in range(rounds):
+                stack.stamps = bufs[i]
+                comm = env.comm
+                comm._d8_flat_chain_round = True
+                x, sf, ids, sc = comm.dispatch(*static[i], list(art), use_dp_padding=False)
+                comm._d8_flat_chain_round = False
+                _par, rmax = comm._dispatch_state["d8_stack_round"]
+                payload = experts_and_push(env, x, sf, ids, sc)
+                comm.combine(payload, all_rank_max_num_tokens=rmax)
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        stack.stamps = None
+        recv, whole, pre, table, span, ticks = [], [], [], [], [], set()
+        roles = []  # r25a: per round (data rx end, wr rx end, histogram end, CTA barrier, tables) relative to phase 3
+        for _ in range(replays):
+            torch.cuda.synchronize()
+            COMM.Barrier()
+            g.replay()
+            torch.cuda.synchronize()
+            for b in bufs:
+                st = b.view(rows, 32).double().cpu()
+                recv.append(statistics.median((st[:, 4] - st[:, 3]).tolist()) / 1e3)
+                whole.append(statistics.median((st[:, 6] - st[:, 1]).tolist()) / 1e3)
+                pre.append(statistics.median((st[:, 3] - st[:, 1]).tolist()) / 1e3)  # prologue + META + sends
+                table.append(statistics.median((st[:, 6] - st[:, 4]).tolist()) / 1e3)  # warp 0's table build
+                # r25a role stamps (slots 7 data tid 2 / 8 wr / 9 histogram tid 148 / 10 after the CTA barrier)
+                roles.append([round(statistics.median((st[:, k] - st[:, 3]).tolist()) / 1e3, 3) for k in (7, 8, 9, 10)]
+                             + [round(statistics.median((st[:, 6] - st[:, 10]).tolist()) / 1e3, 3)])
+                # the dispatch kernel's span on this rank after its grid-dependency wait: last CTA end - first CTA start
+                span.append((float(st[:, 6].max()) - float(st[:, 1].min())) / 1e3)
+            # %globaltimer granularity check (r25a): distinct sub-us residues of one buffer's stamps
+            ticks |= {int(v) % 1000 for v in bufs[0].view(rows, 32)[:, [1, 3, 4, 6]].flatten().tolist()}
+        del g
+        per_rank = COMM.allgather(recv)
+        whole_all = COMM.allgather(whole)
+        roles_all = COMM.allgather(roles)
+        last = [min(per_rank[r][i] for r in range(EP)) for i in range(len(recv))]
+        min_rank = [min(range(EP), key=lambda r: per_rank[r][i]) for i in range(len(recv))]
+        emit(what="stamp_lean" if lean else "stamp", ep=EP, rows_per_rank=rows, rounds=rounds, replays=replays,
+             last_arriver_phase34_us_median=round(statistics.median(last), 3),
+             last_arriver_phase34_us_p10_p90=[round(sorted(last)[len(last) // 10], 3),
+                                              round(sorted(last)[(9 * len(last)) // 10], 3)],
+             rank_median_phase34_us=[round(statistics.median(v), 3) for v in per_rank],
+             min_rank_phase16_us_median=round(statistics.median(
+                 [whole_all[min_rank[i]][i] for i in range(len(recv))]), 3),
+             phase13_us_median=round(statistics.median(pre), 3), phase46_us_median=round(statistics.median(table), 3),
+             timer_distinct_residues_ns=len(ticks),
+             # min (last-arriver) rank, median over rounds: [data rx end, wr rx end, histogram end, CTA barrier] - st[3],
+             # then st[6] - barrier (warp 0's tables + trigger)
+             min_rank_roles_us=[round(statistics.median([roles_all[min_rank[i]][i][k] for i in range(len(recv))]), 3)
+                                for k in range(5)],
+             dispatch_span_us_median=round(statistics.median(span), 3),
+             dispatch_span_us_max_rank_median=round(max(statistics.median(v) for v in COMM.allgather(span)), 3),
+             round_trip_us=round(statistics.median(last) / max(EP - 1, 1), 3),
+             clean=check(env.state.non_sentinel() == (0, 0), f"stamp {rows} hygiene"))
+    stack.token_grid, stack.lean = saved_grid, saved_lean
+
+
+def lean_section(env, cases=((20, "uniform"), (152, "uniform"), (256, "uniform"), (256, "one_rank"), ("uneven", "uniform")),
+                 rounds=8, replays=10):
+    """r25a: the lean token-grid dispatch (``StackProtocol.lean``) against the served token-grid dispatch on identical
+    inputs, at this EP's instantiation (<8, 32> at EP8, <16, 16> at EP16): (1) per case, one stack round each way -- the
+    received LX views, the routing metadata (valid prefix), the FC2 rows and the combine output compared bitwise (the
+    g2a comparison); (2) per row count 160 / 256, CUDA graphs of ``rounds`` stack rounds served / lean / served / lean,
+    replayed ``replays`` times (median us per round per rank)."""
+    import statistics
+
+    stack = env.stack
+    saved_grid, saved_lean = stack.token_grid, stack.lean
+    stack.token_grid = True
+    for tokens, routing in cases:
+        art = art_of(tokens) if tokens == "uneven" else [int(tokens)] * EP
+        pay = source_inputs(f"lean/{tokens}/{routing}", RANK, art[RANK], routing)
+        res = {}
+        for ln in (False, True):
+            stack.lean = ln
+            out, info = stack_round(env, pay, art)
+            res[ln] = (out, info)
+        stack.lean = False
+        (o0, i0), (o1, i1) = res[False], res[True]
+        took = i0.get("protocol") == "a2a_stack" and i1.get("protocol") == "a2a_stack"
+        lx_eq = took and all(torch.equal(bits(a), bits(b)) for a, b in zip(i0["lx"], i1["lx"]))
+        meta_eq = False
+        if took:
+            n_nonexit = int(i0["meta"][4].item())
+            perm = int(i0["meta"][5].item())
+            meta_eq = (torch.equal(i0["meta"][0], i1["meta"][0]) and torch.equal(i0["meta"][2][:n_nonexit], i1["meta"][2][:n_nonexit])
+                       and torch.equal(i0["meta"][3][:n_nonexit], i1["meta"][3][:n_nonexit])
+                       and torch.equal(i0["meta"][4], i1["meta"][4]) and torch.equal(i0["meta"][5], i1["meta"][5]))
+            valid = i0["meta"][0][i0["meta"][0] >= 0].long()
+            meta_eq = meta_eq and torch.equal(i0["meta"][1][valid], i1["meta"][1][valid]) and perm == int(i1["meta"][5].item())
+        g2_eq = took and torch.equal(bits(i0["g2"]), bits(i1["g2"]))
+        out_eq = torch.equal(bits(o0), bits(o1))
+        emit(what="lean_exact", ep=EP, tokens=tokens, routing=routing, art=art,
+             stack_took=check(took, f"lean {tokens}: stack did not take"),
+             lx_bitwise=check(lx_eq, f"lean {tokens}/{routing}: LX views differ"),
+             metadata_bitwise=check(meta_eq, f"lean {tokens}/{routing}: routing metadata differs"),
+             fc2_bitwise=check(g2_eq, f"lean {tokens}/{routing}: FC2 rows differ"),
+             out_bitwise=check(out_eq, f"lean {tokens}/{routing}: combine output differs"),
+             clean=check(env.state.non_sentinel() == (0, 0), f"lean {tokens} hygiene"))
+    for rows in (160, 256):
+        art = [rows] * EP
+        us = {}
+        for name, ln in (("served", False), ("lean", True), ("served2", False), ("lean2", True)):
+            stack.lean = ln
+            static = [source_inputs(f"lean_t/{rows}/{i}", RANK, rows, "uniform") for i in range(rounds)]
+            for i in range(2):
+                stack_round(env, static[i], art)
+            g, _outs = capture_stack_rounds(env, static, art)
+            ts = []
+            for _ in range(replays):
+                torch.cuda.synchronize()
+                COMM.Barrier()
+                a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                a.record()
+                g.replay()
+                b.record()
+                b.synchronize()
+                ts.append(a.elapsed_time(b) * 1e3 / rounds)
+            del g
+            us[name] = COMM.allgather(round(statistics.median(ts), 2))
+        stack.lean = False
+        emit(what="lean_timing", ep=EP, rows_per_rank=rows, rounds_per_graph=rounds, replays=replays,
+             **{f"{k}_us_per_rank": v for k, v in us.items()},
+             **{f"{k}_us_max": max(v) for k, v in us.items()},
+             **{f"{k}_us_median": statistics.median(v) for k, v in us.items()},
+             clean=check(env.state.non_sentinel() == (0, 0), f"lean timing {rows} hygiene"))
+    stack.token_grid, stack.lean = saved_grid, saved_lean
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--rounds", type=int, default=60)
+    ap.add_argument("--timing", action="store_true", help="also time the stack round vs the v2 round (152 / 256)")
+    ap.add_argument("--only-timing", action="store_true", help="the setup and the timing section only")
+    ap.add_argument("--g2a", action="store_true", help="G2a v1: token-grid dispatch vs served, bitwise + timing, only")
+    ap.add_argument("--stamp", action="store_true", help="also r25a's phase 3 -> 4 measurement (stack16 lab)")
+    ap.add_argument("--lean", action="store_true", help="r25a lean dispatch: bitwise + timing vs served (and, with "
+                    "--stamp, the lean build's stamps), only")
     args = ap.parse_args()
     t0 = time.time()
     env = Env()
@@ -551,6 +893,28 @@ def main():
          clean_at_start=check(env.state.non_sentinel() == (0, 0), "regions not sentinel at start"),
          secs=round(time.time() - t0, 1))
 
+    if args.lean:
+        lean_section(env)
+        if args.stamp:
+            stamp(env)
+            stamp(env, lean=True)
+        verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, secs=round(time.time() - t0, 1))
+        emit(**verdict)
+        if RANK == 0:
+            os.makedirs(args.out, exist_ok=True)
+            with open(os.path.join(args.out, f"VERDICT_lean_ep{EP}.json"), "w") as f:
+                json.dump(verdict, f, indent=1)
+        return
+    if args.g2a:
+        g2a(env)
+        verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, secs=round(time.time() - t0, 1))
+        emit(**verdict)
+        return
+    if args.only_timing:
+        timing(env)
+        verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, secs=round(time.time() - t0, 1))
+        emit(**verdict)
+        return
     lib = env.m.ops_moe__prerouted_library
     real = lib.library
     lib.library = (lambda: (_ for _ in ()).throw(RuntimeError("injected build failure"))) if RANK == 1 else real
@@ -574,6 +938,10 @@ def main():
     abandon(env)
     abandon_replay(env)
     interleave(env, args.rounds)
+    if args.timing:
+        timing(env)
+    if args.stamp:
+        stamp(env)
 
     verdict = dict(what="verdict", all_pass=everywhere(not FAILS), fails=FAILS, ep=EP, secs=round(time.time() - t0, 1))
     emit(**verdict)

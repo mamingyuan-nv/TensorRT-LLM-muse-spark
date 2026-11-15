@@ -51,7 +51,9 @@ from ...ops.attention import multi_request_split_kv as _mr
 #: Fewest sequences of a pure decode step this path intercepts: the measured crossover against the built-in
 #: trtllm-gen FMHA at 8 query rows per request on one VR GPU (median of 10; 32k / 136k keys): 2 requests
 #: 0.66x / 1.04x, 4 0.91x / 1.07x, 6 1.03x / 1.12x, 8 1.38x / 1.61x, 16 1.52x / 1.65x, 32 1.20x / 1.26x,
-#: 40 1.24x / 1.34x (speed-up of this path).
+#: 40 1.24x / 1.34x (speed-up of this path). GB300 keeps it: served under CUDA graphs (OCI bench 1710107, 64k and
+#: 140k contexts) the decode step at 6..10 requests is 1.3..2.0 ms faster with this path than with the built-in
+#: kernel (an eager one-layer lab, 1709106, had shown the opposite: it timed host launch overhead).
 MIN_REQUESTS = 6
 #: Query rows per request the kernel is written for (one accepted token and up to seven drafts).
 MAX_ROWS = _mr.MAX_ROWS
@@ -212,6 +214,13 @@ class VerifyCall:
             enable_pdl=bool(kwargs["enable_pdl"]),
         )
         self.launched = True
+        logger.info_once(
+            f"{TAG} dep8 global_verify_split_kv in use: first multi_request_split_kv launch on this rank "
+            f"({'CUDA-graph capture' if _capturing() else 'eager'}), {kwargs['seq_lens'].numel()} requests x "
+            f"{kwargs['q_len_per_req']} rows, ring {_mr.ring_stages(query.device.index, 1)} pages on "
+            f"sm{_mr.device_sm(query.device)}",
+            key="musespark_open.dep8.global_verify_split_kv.first_launch",
+        )
 
 
 def _flashinfer_gen_fmha_class():

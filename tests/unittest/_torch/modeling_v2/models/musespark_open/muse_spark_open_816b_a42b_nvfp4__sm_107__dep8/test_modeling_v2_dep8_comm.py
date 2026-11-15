@@ -255,6 +255,24 @@ def test_v2_refuses_the_bf16_expert_layers_rows_eplb_and_a_rank_mask():
     assert "int32" in protocol.dispatch_refusal(_builtin_comm(), 32, payloads64, ids64, 2, {})
 
 
+def test_the_wide_rows_lever_takes_the_bf16_expert_layers_rows_on_the_fence_dispatch():
+    """gen lever a2a_bf16_rows: the 8,240 B rows are taken (fence dispatch), the flat chain's 2,352 B stay LL."""
+    protocol = a2a_decode.V2Protocol(timeout_cycles=1, max_tokens=256, ll_row_bytes=8192, wide_rows=True)
+    rows = _bf16_rows(4)
+    bf16 = d8comm._payloads(rows["hidden_states"], None, rows["token_selected_slots"], rows["token_final_scales"])
+    assert protocol.dispatch_refusal(_builtin_comm(), 192, bf16, rows["token_selected_slots"], 1, {}) is None
+    assert protocol.uses_ll(bf16) is False
+    rows = _nvfp4_rows(4)
+    nvfp4 = list(rows.values())
+    assert protocol.dispatch_refusal(_builtin_comm(), 192, nvfp4, rows["token_selected_slots"], 2, {}) is None
+    assert protocol.uses_ll(nvfp4) is True
+    # the envelope and the other refusals are unchanged
+    assert protocol.dispatch_refusal(_builtin_comm(), 257, bf16, bf16[1], 1, {}) == protocol.EXPECTED
+    assert "EPLB" in protocol.dispatch_refusal(_builtin_comm(), 32, bf16, bf16[1], 1, {"eplb_local_stats": torch.zeros(1)})
+    # without the lever: refused, as before
+    assert a2a_decode.V2Protocol(1, 256, 8192).dispatch_refusal(_builtin_comm(), 32, bf16, bf16[1], 1, {}) is not None
+
+
 def test_the_choice_reads_agreed_facts_only():
     """Eight ranks with different local rows (0..31), the same all_rank_num_tokens: one choice."""
     art = [32, 0, 7, 1, 19, 0, 5, 3]
@@ -576,3 +594,20 @@ def test_install_caps_the_v2_envelope_at_128_unless_the_gen_lever_is_named(insta
     shell, comms = _shell()
     a2a_decode.install(shell, dispatch.plan_of("a2a_decode"))
     assert comms[0]._d8_protocols[0].max_tokens == 256
+
+
+def test_install_gives_the_protocol_wide_rows_only_when_the_gen_lever_is_named(install_env, monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.comm._a2a import (  # noqa: E501
+        library,
+    )
+
+    lib = SimpleNamespace(max_ep=64, max_tokens=256, ll_row_bytes=8192, digest="d1g3st")
+    monkeypatch.setattr(library, "load_agreed", lambda mapping, key: lib)
+    monkeypatch.setenv("MUSESPARK_OPEN_DEP8_GEN_LEVERS", "a2a_verify_256")
+    shell, comms = _shell()
+    a2a_decode.install(shell, dispatch.plan_of("a2a_decode"))
+    assert comms[0]._d8_protocols[0].wide_rows is False
+    monkeypatch.setenv("MUSESPARK_OPEN_DEP8_GEN_LEVERS", "a2a_verify_256,a2a_bf16_rows")
+    shell, comms = _shell()
+    a2a_decode.install(shell, dispatch.plan_of("a2a_decode"))
+    assert comms[0]._d8_protocols[0].wide_rows is True

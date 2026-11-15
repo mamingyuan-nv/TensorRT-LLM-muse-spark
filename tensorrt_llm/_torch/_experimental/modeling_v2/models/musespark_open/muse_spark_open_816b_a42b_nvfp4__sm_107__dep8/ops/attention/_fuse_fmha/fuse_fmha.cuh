@@ -7,7 +7,8 @@
 // Built by dep8_fuse_fmha.cu, which pins the served configuration of the knobs below before including this file.
 //
 // Knobs that change numerics:
-//   FUSE=1  : softmax inner step x = rz_f16x2(S' + (POFF - m)) by ONE add.rz.ftz.f16x2.f32x2.f32x2 (SASS FHADD2) instead of
+//   FUSE=1  : queries pre-scaled (S' in exp2 units). With SM32 0 the softmax inner step was
+//             x = rz_f16x2(S' + (POFF - m)) by ONE add.rz.ftz.f16x2.f32x2.f32x2 (SASS FHADD2) instead of
 //             FFMA2 (s * c + nm) + F2FP. Requires the S accumulator in exp2 units, i.e. queries quantized upstream as
 //             e4m3(Q * c), and bmm1[1] == 1.0. A precision change against a kernel that scales S in f32: not bitwise.
 //   K64ID   : != 0 selects the sm_107a FP8 MMA with K = 64 per instruction (instruction-descriptor bit 29). Same products,
@@ -21,8 +22,17 @@
 //                 range (the chunk, recent keys) is processed late, as in the production order, and an attention sink
 //                 in tile 0 (BOS) is processed last, as in order 1.
 //   F16C=1  : per-tile row-sum partials combined in f16, then f32.
+//   SM32=1  : FP32 softmax, the stock sm_103a context kernel's recipe (its SASS: FFMA2 S * scale - m, one MUFU.EX2 f32 per
+//             element; main 11-11 ruling: FUSE must not compute the softmax in a narrower format than pareto7's kernel):
+//             exponent argument x = fma(S', c, POFF - m c) in f32, 2^x by ex2.approx.ftz.f32 per element, P = e4m3 of
+//             the f32 value (cvt.rn.satfinite.e4m3x2.f32), row sum of the f32 values in f32. Overrides FUSE's f16 step and
+//             F16C. POFF defaults to log2(448) (P <= 448, the stock kernel's P scale) instead of 8.
 //   LAZYF=1 : rescale factor 2^((m_old - m_new) c) computed only when the warp's running max moved.
-// The others (DESC, PFAST, KVSPLIT, NSTGV, PEEL, TPGV, SUSP*, REGBAL) change scheduling or register allocation only:
+// The others (DESC, PFAST, KVSPLIT, NSTGV, PEEL, TPGV, SUSP*, REGBAL, RSUM2) change scheduling, instruction selection or
+// register allocation only:
+//   RSUM2=1 : the SM32 row sum by packed f32x2 adds (add.rn.f32x2) into the same two accumulator pairs in the same order
+//             as the scalar adds: the same IEEE adds, half the instructions (bitwise equal to RSUM2 0; r13c labs C4 / C5).
+//             The aliasing variant keeps the scalar adds.
 //   REGBAL=1 (ctx lever fuse_regbal; default 0): setmaxnreg inside the role regions: warpgroup 2 (PV, QK, producer:
 //             warps 8-11) gives registers back down to REGLO, the two softmax warpgroups take them up to REGHI (at
 //             launch 168 x 384 = 64,512 = REGLO x 128 + 2 x REGHI x 128 for REGHI 224 / REGLO 56). Same instructions
@@ -57,8 +67,15 @@
 #ifndef INSTR
 #define INSTR 0      // 1 = per-warp phase clock sums (rec + 4 * grid: [grid][12 warps][8] long long)
 #endif
+#ifndef SM32
+#define SM32 0       // 1 = FP32 softmax (f32 exponent argument, ex2.approx.ftz.f32, f32 row sum): the stock kernel's class
+#endif
 #ifndef POFF
+#if SM32
+#define POFF 8.807354922057604f   // log2(448): P <= 448 (e4m3 max), the stock kernel's P scale
+#else
 #define POFF 8.0f    // P = 2^(x - m + POFF): 8 -> P <= 256 with the exact max; 8.8 -> P <= 446 (e4m3 max 448)
+#endif
 #endif
 #ifndef TAUL
 #define TAUL 0.0f    // lazy max threshold (log2 units): keep the running max unless some row of the warp exceeds it by more
@@ -74,6 +91,7 @@
 #define KORD (REV ? 1 : 0)   // key-tile order of a unit: 0 first-to-last, 1 last-to-first, 2 tiles 1 .. last, then tile 0
 #endif
 static_assert(KORD >= 0 && KORD <= 2, "KORD is 0, 1 or 2");
+static_assert(!(SM32 && TAUL > 0.f), "SM32 sets P <= 448 (POFF = log2 448): a lazy max (TAUL > 0) would clamp P but not L");
 #ifndef F16C
 #define F16C 0       // 1 = per-tile row-sum partials combined in f16 (hadd2 x3, the fmha_mma loop), then f32
 #endif
@@ -116,6 +134,9 @@ static_assert(KORD >= 0 && KORD <= 2, "KORD is 0, 1 or 2");
 #ifndef CTL_NOSUM
 #define CTL_NOSUM 0  // 1 = timing control: no row sum (wrong output)
 #endif
+#ifndef RSUM2
+#define RSUM2 0      // 1 = SM32 row sum by packed f32x2 adds (same adds, same order: bitwise)
+#endif
 #ifndef LDX
 #define LDX 32       // S load width of the non-aliasing step: 32 (4 x LDTM.STAT.x32) or 128 (1 x LDTM.STAT.x128)
 #endif
@@ -148,6 +169,11 @@ __device__ __forceinline__ void fmul2s(float& d0, float& d1, float a0, float a1,
   asm("{.reg .b64 ra, rb, rd;\n mov.b64 ra, {%2, %3};\n mov.b64 rb, {%4, %4};\n mul.rn.ftz.f32x2 rd, ra, rb;\n mov.b64 {%0, %1}, rd;}\n"
       : "=f"(d0), "=f"(d1) : "f"(a0), "f"(a1), "f"(b));
 }
+// {a0, a1} += {b0, b1}: two IEEE round-to-nearest f32 adds in one FADD2 (no ftz, as the scalar += it replaces)
+__device__ __forceinline__ void fadd2acc(float& a0, float& a1, float b0, float b1) {
+  asm("{.reg .b64 ra, rb, rd;\n mov.b64 ra, {%0, %1};\n mov.b64 rb, {%2, %3};\n add.rn.f32x2 rd, ra, rb;\n mov.b64 {%0, %1}, rd;}\n"
+      : "+f"(a0), "+f"(a1) : "f"(b0), "f"(b1));
+}
 __device__ __forceinline__ float ex2f(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 __device__ __forceinline__ uint32_t ex2h2(uint32_t x) { uint32_t y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(x)); return y; }
 __device__ __forceinline__ uint32_t cvt_h2_f32(float hi, float lo) { uint32_t d; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo)); return d; }
@@ -158,12 +184,31 @@ __device__ __forceinline__ float h2sum_f32(uint32_t a) {
   asm("{.reg .b16 l, h;\n mov.b32 {l, h}, %2;\n cvt.f32.f16 %0, l;\n cvt.f32.f16 %1, h;}\n" : "=f"(lo), "=f"(hi) : "r"(a));
   return lo + hi;
 }
-// rz_f16x2({a0, a1} + {b, b}) in one FHADD2.F16x2.F32x2.F32x2.FTZ.RZ (sm_107a; lo lane = a0, as cvt_h2_f32(a1, a0))
+// rz_f16x2({a0, a1} + {b, b}) in one FHADD2.F16x2.F32x2.F32x2.FTZ.RZ (sm_107a; lo lane = a0, as cvt_h2_f32(a1, a0)).
+// sm_103a has no f16x2 = f32x2 + f32x2 add: there the sum is truncated to f32 (add.rz.ftz.f32x2), then to f16
+// (cvt.rz.f16x2.f32). Every f16 value is an f32 value, so truncating toward zero to f32 and then to f16 equals
+// truncating the exact sum to f16 once (0 mismatches in 21.4 M pairs on GB300). The two forms differ where that sum is
+// an f16 SUBNORMAL (|x| < 2^-14): sm_107a's FHADD2 .FTZ flushes such a result to the zero of its sign, the sm_103a
+// form keeps it (VR micro-run 11-10, hecate 1024391: 803,350 of 803,350 subnormal results flushed on sm_107a, 0 on the
+// split form). In the kernel x = S' + (POFF - m) lies there only when a score is within 2^-14 of m - POFF; ex2 then gives
+// 0x3C00 (sm_107a, x = -0) vs 0x3BFF (sm_103a, x < 0): P is e4m3 1.0 either way, the f16 row-sum partial differs by 2^-11.
 __device__ __forceinline__ uint32_t fhadd_dn(float a0, float a1, float b) {
   uint32_t d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
+  asm("{.reg .b64 ra, rb, rs;\n .reg .f32 s0, s1;\n mov.b64 ra, {%1, %2};\n mov.b64 rb, {%3, %3};\n"
+      " add.rz.ftz.f32x2 rs, ra, rb;\n mov.b64 {s0, s1}, rs;\n cvt.rz.f16x2.f32 %0, s1, s0;}\n"
+      : "=r"(d) : "f"(a0), "f"(a1), "f"(b));
+#else
   asm("{.reg .b64 ra, rb;\n mov.b64 ra, {%1, %2};\n mov.b64 rb, {%3, %3};\n add.rz.ftz.f16x2.f32x2.f32x2 %0, ra, rb;}\n"
       : "=r"(d) : "f"(a0), "f"(a1), "f"(b));
+#endif
   return d;
+}
+__device__ __forceinline__ uint32_t pack4_e4m3_f32(float a, float b, float c, float d) {   // bytes a, b, c, d (low to high)
+  uint32_t r;
+  asm("{.reg .b16 lo, hi;\n cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\n cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\n mov.b32 %0, {lo, hi};}\n"
+      : "=r"(r) : "f"(a), "f"(b), "f"(c), "f"(d));
+  return r;
 }
 __device__ __forceinline__ uint32_t pack4_e4m3_h2(uint32_t ab, uint32_t cd) {
   uint32_t r;
@@ -623,8 +668,25 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
         mrun = mnew;
         const float nm = fmaf(-mrun, c, POFF);
         uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+        float f0 = 0.f, f1 = 0.f, f2 = 0.f, f3 = 0.f;   // SM32 row-sum partials
 #pragma unroll
         for (int q = 0; q < NP; q++) {
+          if constexpr (SM32) {   // FP32 softmax: x = fma(S', c, nm) (c == 1 under FUSE: exact), 2^x per element in f32
+            float x[4];
+            ffma2s(x[0], x[1], __uint_as_float(s[4 * q]), __uint_as_float(s[4 * q + 1]), c, nm);
+            ffma2s(x[2], x[3], __uint_as_float(s[4 * q + 2]), __uint_as_float(s[4 * q + 3]), c, nm);
+#pragma unroll
+            for (int e = 0; e < 4; e++) x[e] = ex2f(x[e]);
+            if (!CTL_NOSUM && RSUM2) {
+              if (q & 1) { fadd2acc(f2, f3, x[0], x[1]); fadd2acc(f2, f3, x[2], x[3]); }
+              else { fadd2acc(f0, f1, x[0], x[1]); fadd2acc(f0, f1, x[2], x[3]); }
+            } else if (!CTL_NOSUM) {
+              if (q & 1) { f2 += x[0]; f3 += x[1]; f2 += x[2]; f3 += x[3]; }
+              else { f0 += x[0]; f1 += x[1]; f0 += x[2]; f1 += x[3]; }
+            }
+            pw[q] = pack4_e4m3_f32(x[0], x[1], x[2], x[3]);
+            continue;
+          }
           uint32_t he[2];
 #pragma unroll
           for (int h = 0; h < 2; h++) {
@@ -644,6 +706,7 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
           pw[q] = pack4_e4m3_h2(he[0], he[1]);
         }
         float tsum = CTL_NOSUM ? 1.0f
+                   : SM32 ? (f0 + f1) + (f2 + f3)
                    : F16C ? h2sum_f32(hadd2(hadd2(h0, h1), hadd2(h2, h3)))
                           : (h2sum_f32(h0) + h2sum_f32(h1)) + (h2sum_f32(h2) + h2sum_f32(h3));
 #pragma unroll
@@ -719,7 +782,7 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
           const bool any = __any_sync(0xffffffffu, mnew > mrun);
           const float fsc = ex2f((mrun - mnew) * c);
           mrun = mnew;
-          const float nm = fmaf(-mrun, c, 8.0f);
+          const float nm = fmaf(-mrun, c, SM32 ? POFF : 8.0f);
           if (any && j >= 1) {   // O settled: F(gt) implies QK(gt) was issued after PV(gt-1) completed
             uint32_t ov[64];
             tld32(oaddr, ov); tld32(oaddr + 32, ov + 32);
@@ -734,6 +797,7 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
           }
           // pass 2: 64-key chunks; P(k) goes to columns [8k, 8k + 8), already read
           uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+          float f0 = 0.f, f1 = 0.f, f2 = 0.f, f3 = 0.f;   // SM32 row-sum partials
 #pragma unroll
           for (int k2 = 0; k2 < NL; k2 += 2) {
             tld32(saddr + 32 * k2, s); tld32(saddr + 32 * (k2 + 1), s + 32);
@@ -744,6 +808,17 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
             }
 #pragma unroll
             for (int q = 0; q < 16; q++) {
+              if constexpr (SM32) {
+                float x[4];
+                ffma2s(x[0], x[1], __uint_as_float(s[4 * q]), __uint_as_float(s[4 * q + 1]), c, nm);
+                ffma2s(x[2], x[3], __uint_as_float(s[4 * q + 2]), __uint_as_float(s[4 * q + 3]), c, nm);
+#pragma unroll
+                for (int e = 0; e < 4; e++) x[e] = ex2f(x[e]);
+                if (q & 1) { f2 += x[0]; f3 += x[1]; f2 += x[2]; f3 += x[3]; }
+                else { f0 += x[0]; f1 += x[1]; f0 += x[2]; f1 += x[3]; }
+                pw[q] = pack4_e4m3_f32(x[0], x[1], x[2], x[3]);
+                continue;
+              }
               uint32_t he[2];
 #pragma unroll
               for (int h = 0; h < 2; h++) {
@@ -761,7 +836,8 @@ __global__ void __launch_bounds__(384, 1) ofmha_kernel(const __grid_constant__ O
                          :: "r"(paddr + 8u * k2), "r"(pw[0]), "r"(pw[1]), "r"(pw[2]), "r"(pw[3]), "r"(pw[4]), "r"(pw[5]), "r"(pw[6]),
                             "r"(pw[7]), "r"(pw[8]), "r"(pw[9]), "r"(pw[10]), "r"(pw[11]), "r"(pw[12]), "r"(pw[13]), "r"(pw[14]), "r"(pw[15]));
           }
-          const float tsum = (h2sum_f32(h0) + h2sum_f32(h1)) + (h2sum_f32(h2) + h2sum_f32(h3));
+          const float tsum = SM32 ? (f0 + f1) + (f2 + f3)
+                                  : (h2sum_f32(h0) + h2sum_f32(h1)) + (h2sum_f32(h2) + h2sum_f32(h3));
           sumL = fmaf(sumL, fsc, tsum);
           wait_st(); fence_before(); bar_arrive_elect(su32(&bPF[g]));    // P-full(gt)
           continue;

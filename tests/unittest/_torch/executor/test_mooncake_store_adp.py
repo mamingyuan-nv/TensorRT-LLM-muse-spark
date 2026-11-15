@@ -800,14 +800,12 @@ def test_a_failed_prefix_load_restarts_its_request_without_an_offer(adp_manager)
     assert adp_manager.reserve_prefix(request, 0) is not None
 
 
-def test_tensor_parallel_estimate_is_opt_in_and_broadcast(monkeypatch):
+def test_tensor_parallel_estimate_is_zero(monkeypatch):
     calls = []
     monkeypatch.setattr(kvc_module, "mpi_rank", lambda: 0)
     monkeypatch.setattr(kvc_module, "mpi_broadcast", lambda res, root=0: calls.append(res) or res)
     manager = KvCacheConnectorManager(_AdpWorker(), _AdpScheduler())
     assert manager.estimate_prefix_tokens(_llm_request(61), 0) == 0 and calls == []
-    monkeypatch.setenv(kvc_module.TP_ESTIMATE_ENV, "1")
-    assert manager.estimate_prefix_tokens(_llm_request(61), 0) == 7 and calls == [7]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device for staging")
@@ -869,41 +867,3 @@ def test_tp_instances_share_shard_keys_and_gc_removes_only_its_shard(
             assert all(
                 a2._peer_namespaces[1][r].key(hashes[0]) in byte_store.data for r in (0, 1, 3)
             )
-
-
-# ---- pool-aware KV-cache-aware ADP routing ----
-
-
-def test_pool_aware_router_raises_every_ranks_match_to_the_pool_match(monkeypatch):
-    from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as router_module
-
-    class Dist:
-        tp_size, tp_rank = 2, 0
-        mapping = SimpleNamespace(dp_size=2)
-
-        def __init__(self):
-            self.sent = None
-
-        def tp_allgather(self, data):
-            self.sent = list(data)
-            # rank 1: no local match anywhere; it probed request index 1 (id 21) in the pool.
-            other = [20, 0, 0, 21, 0, 4000] if len(data) == 6 else [20, 0, 21, 0]
-            return [list(data), other]
-
-    connector = SimpleNamespace(estimate_prefix_tokens=lambda req, local: 9000 if req.request_id == 20 else 1)
-    kvm = SimpleNamespace(
-        enable_block_reuse=True,
-        kv_connector_manager=connector,
-        probe_prefix_match_length=lambda tokens, lora, cache_salt=None: 100,
-    )
-    items = [
-        SimpleNamespace(id=i, request=SimpleNamespace(input_token_ids=list(range(10000)), lora_config=None,
-                                                        cache_salt=None))
-        for i in (20, 21)
-    ]
-    for pool_aware, expected in (("0", [{20: 100, 21: 100}, {20: 0, 21: 0}]),
-                                 ("1", [{20: 9000, 21: 4000}, {20: 9000, 21: 4000}])):
-        monkeypatch.setenv("TRTLLM_ADP_ROUTER_POOL_AWARE", pool_aware)
-        router = router_module.KVCacheAwareADPRouter(Dist(), kvm)
-        router.gather_prefix_matches(items)
-        assert router._all_ranks_prefix_matches == expected

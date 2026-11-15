@@ -14,7 +14,13 @@ checkpoint layer with recording stand-in load targets (the real checkpoint runs 
 * a layer the placement cannot apply to (EP 4 under an EP-8 file) is refused, not loaded
   silently in the checkpoint's order; a malformed file is refused;
 * the shipped file: 62 layers, 256 experts over 8 ranks, every layer a permutation with 32
-  experts per rank.
+  experts per rank;
+* the generation-server placement (``GEN_PLACEMENT_ENV``): every file of ``GEN_PLACEMENTS`` is a
+  valid placement over the shipped file's layers with its pinned sha256; only a ``gen`` server may
+  name one (``ctx``, ``agg`` and an unset role are refused, as are an unlisted name, other bytes, and
+  the knob without ``static_expert_placement``); through the served entry point ``weights.load`` a
+  gen server loads the named file (router rows, bias and its experts relabelled by that file, the
+  INFO line naming the file and its sha256), and without the knob it loads the shipped file.
 """
 
 from __future__ import annotations
@@ -25,6 +31,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+    dispatch as d8_dispatch,
+)
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
     weights as d8_weights,
 )
@@ -228,3 +237,118 @@ def test_a_layer_the_placement_does_not_list_loads_as_the_builtin():
     ref, _ = run_builtin(weights, LAYER, 8, 2)
     got, _, relabelled = run_placed(weights, LAYER, 8, 2, placement_of(torch.arange(E), layer=LAYER + 1))
     assert not relabelled and all(same(got[k], ref[k]) for k in ref)
+
+
+# ---- the generation-server placement (GEN_PLACEMENT_ENV) -------------------------------------------
+
+GEN_NAME = "ep8_corpusrefit_gen.json"
+
+
+def gen_env(role, name=GEN_NAME):
+    env = {d8_weights.GEN_PLACEMENT_ENV: name}
+    if role is not None:
+        env[d8_weights.ROLE_ENV] = role
+    return env
+
+
+@pytest.mark.parametrize("name", sorted(d8_weights.GEN_PLACEMENTS))
+def test_every_gen_placement_file_is_a_placement_with_its_pinned_sha(name):
+    placement = d8_weights.read_placement(d8_weights.PLACEMENT_FILE.parent / name, d8_weights.GEN_PLACEMENTS[name])
+    # the shipped file of the same EP size (DEP8: PLACEMENT_FILE; DEP4: PLACEMENT_FILES[4])
+    shipped = d8_weights.read_placement(d8_weights.PLACEMENT_FILES[placement.ep_size])
+    assert placement.sha256 == d8_weights.GEN_PLACEMENTS[name] and placement.name == name
+    assert (placement.ep_size, placement.num_experts) == (shipped.ep_size, shipped.num_experts)
+    assert sorted(placement.new_to_old) == sorted(shipped.new_to_old)
+    for layer, n2o in placement.new_to_old.items():
+        assert sorted(n2o.tolist()) == list(range(256)), layer
+    assert any(not torch.equal(placement.new_to_old[k], shipped.new_to_old[k]) for k in shipped.new_to_old)
+
+
+def test_the_placement_file_a_server_loads():
+    assert d8_weights.placement_file({}) == (d8_weights.PLACEMENT_FILE, None)
+    assert d8_weights.placement_file({d8_weights.ROLE_ENV: "gen"}) == (d8_weights.PLACEMENT_FILE, None)
+    assert d8_weights.placement_file(gen_env("gen")) == (
+        d8_weights.PLACEMENT_FILE.parent / GEN_NAME, d8_weights.GEN_PLACEMENTS[GEN_NAME]
+    )
+
+
+@pytest.mark.parametrize("role", ["ctx", "agg", None])
+def test_only_a_gen_server_may_name_a_placement(role):
+    with pytest.raises(ValueError, match="needs MUSESPARK_OPEN_DEP8_SERVER_ROLE=gen"):
+        d8_weights.placement_file(gen_env(role))
+
+
+@pytest.mark.parametrize("name", ["ep8_pooled_nogen.json", "../placement/" + GEN_NAME, "nope.json"])
+def test_an_unlisted_gen_placement_is_refused(name):
+    with pytest.raises(ValueError, match="not one of"):
+        d8_weights.placement_file(gen_env("gen", name))
+
+
+def test_other_bytes_than_the_pinned_sha_are_refused(tmp_path):
+    path = tmp_path / GEN_NAME
+    raw = (d8_weights.PLACEMENT_FILE.parent / GEN_NAME).read_bytes()
+    path.write_bytes(raw + b"\n")
+    with pytest.raises(ValueError, match="sha256"):
+        d8_weights.read_placement(path, d8_weights.GEN_PLACEMENTS[GEN_NAME])
+
+
+def test_the_knob_without_the_placement_is_refused(monkeypatch):
+    monkeypatch.setenv(d8_weights.ROLE_ENV, "gen")
+    monkeypatch.setenv(d8_weights.GEN_PLACEMENT_ENV, GEN_NAME)
+    with pytest.raises(ValueError, match="plan has no static_expert_placement"):
+        d8_weights.load(SimpleNamespace(), {}, None, d8_dispatch.NO_PATHS)
+
+
+def served_load(rank, monkeypatch):
+    """``weights.load`` -- the served entry point -- on a one-layer text model (layer 0, BF16 experts, EP 8)
+    with the plan ``static_expert_placement``. Returns the shell, the flattened layer, the checkpoint
+    weights and the INFO lines."""
+    from tensorrt_llm.logger import logger
+
+    lines = []
+    monkeypatch.setattr(logger, "info", lambda msg, *a, **k: lines.append(str(msg)))
+    weights = checkpoint_layer(0, quantized=False, seed=rank)
+    gen = torch.Generator().manual_seed(100 + rank)
+    weights.update({
+        "model.embed_tokens.weight": torch.randn(8, H, generator=gen),
+        "model.norm.weight": torch.randn(H, generator=gen),
+        "lm_head.weight": torch.randn(8, H, generator=gen),
+    })
+    layer = stub_layer(8, rank)
+    model = SimpleNamespace(
+        config=CONFIG, lm_head=Rec(),
+        model=SimpleNamespace(embed_tokens=Rec(), norm=SimpleNamespace(weight=Rec()), layers=[layer]),
+    )
+    shell = SimpleNamespace(mm_encoder=None, llm=model)
+    plan = d8_dispatch.Plan(frozenset({"static_expert_placement"}))
+    d8_weights.load(shell, weights, None, plan)
+    return shell, flatten(layer), weights, lines
+
+
+@pytest.mark.parametrize("rank", [0, 6])
+def test_a_gen_server_loads_the_named_placement_through_the_served_path(rank, monkeypatch):
+    monkeypatch.setenv(d8_weights.ROLE_ENV, "gen")
+    monkeypatch.setenv(d8_weights.GEN_PLACEMENT_ENV, GEN_NAME)
+    shell, got, weights, lines = served_load(rank, monkeypatch)
+    sha = d8_weights.GEN_PLACEMENTS[GEN_NAME]
+    assert shell._d8_placement_applied.sha256 == sha and shell._d8_placement_applied.name == GEN_NAME
+    n2o = d8_weights.read_placement(d8_weights.PLACEMENT_FILE.parent / GEN_NAME, sha).new_to_old[0]
+    assert not torch.equal(n2o, d8_weights.read_placement().new_to_old[0])
+    p = "model.layers.0.feed_forward"
+    assert same(got["router[0].weight"], weights[f"{p}.router.weight"][n2o])
+    assert same(got["expert_bias[0]"], weights[f"{p}.expert_bias"][n2o])
+    for j in range(32 * rank, 32 * rank + 32):
+        o = int(n2o[j])
+        assert same(got[f"experts.{j}.w1.weight"], weights[f"{p}.experts.w13_weight"][o, :I])
+        assert same(got[f"experts.{j}.w2.weight"], weights[f"{p}.experts.w2_weight"][o])
+    assert any(f"file {GEN_NAME} sha256 {sha}" in line and "relabelled 1 MoE layers (0..0)" in line for line in lines)
+
+
+def test_without_the_knob_a_gen_server_loads_the_shipped_placement(monkeypatch):
+    monkeypatch.setenv(d8_weights.ROLE_ENV, "gen")
+    monkeypatch.delenv(d8_weights.GEN_PLACEMENT_ENV, raising=False)
+    shell, got, weights, lines = served_load(2, monkeypatch)
+    shipped = d8_weights.read_placement()
+    assert shell._d8_placement_applied.sha256 == shipped.sha256
+    assert same(got["router[0].weight"], weights["model.layers.0.feed_forward.router.weight"][shipped.new_to_old[0]])
+    assert any(f"file {d8_weights.PLACEMENT_FILE.name} sha256 {shipped.sha256}" in line for line in lines)

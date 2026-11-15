@@ -109,3 +109,31 @@ def test_a_failed_build_is_agreed_on_every_rank(monkeypatch):
     assert jit.load_agreed(None, lambda: "lib", "dep8 x: the y library") == "lib"
     with pytest.raises(RuntimeError, match=r"this rank: RuntimeError\('boom'\)"):
         jit.load_agreed(None, lambda: (_ for _ in ()).throw(RuntimeError("boom")), "dep8 x: the y library")
+
+
+@pytest.mark.parametrize("capability, target", [((10, 3), "103a"), ((10, 7), "107a")], ids=["sm103", "sm107"])
+def test_the_arch_target_is_the_devices_entry(monkeypatch, capability, target):
+    """sm103 builds sm_103a and sm107 sm_107a (the VR name and gencode unchanged); the a2a library's
+    name and gencode follow the device."""
+    import torch
+    from torch.utils import cpp_extension
+
+    jit = importlib.import_module(f"{D8}.ops._jit")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: capability)
+    assert jit.arch_target("x") == target
+    calls = []
+    monkeypatch.setattr(cpp_extension, "load", lambda **kwargs: calls.append(kwargs) or f"/x/{kwargs['name']}.so")
+    lib = importlib.import_module(f"{D8}.ops.comm._a2a.library")
+    digest = lib.source_digest(lib.A2A_V2)
+    assert lib.build(lib.A2A_V2) == f"/x/{lib.A2A_V2.library_name}_sm{target}_{digest}.so"
+    assert f"-gencode=arch=compute_{target},code=sm_{target}" in calls[-1]["extra_cuda_cflags"]
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (9, 0), (12, 0)], ids=["sm100", "sm90", "sm120"])
+def test_an_unlisted_gpu_is_refused(monkeypatch, capability):
+    import torch
+
+    jit = importlib.import_module(f"{D8}.ops._jit")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: capability)
+    with pytest.raises(RuntimeError, match=f"not sm_{capability[0]}{capability[1]}"):
+        jit.arch_target("the dep8 kernels")

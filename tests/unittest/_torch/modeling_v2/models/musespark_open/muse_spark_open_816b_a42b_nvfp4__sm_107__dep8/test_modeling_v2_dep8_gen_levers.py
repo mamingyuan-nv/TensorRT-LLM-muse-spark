@@ -202,6 +202,53 @@ def test_drafter_topk_fused_installs_the_hook_on_dflash7_only(monkeypatch):
     assert len(calls) == 1 and "drafter_topk_fused" in calls[0][1]
 
 
+def test_drafter_logit_fold_installs_the_hook_on_dflash7_only(monkeypatch):
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    calls = []
+    monkeypatch.setattr(_dflash, "set_draft_logit_fold", lambda fn, source: calls.append((fn, source)))
+    env = {ENV: "drafter_logit_fold"}
+    for config in (SimpleNamespace(spec_config=None), _dflash_config(3)):
+        with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
+            gen_levers.construct_gen_levers(object(), config, dispatch.NO_PATHS, env)
+    assert calls == []
+    assert gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env) == ("drafter_logit_fold",)
+    assert len(calls) == 1 and "drafter_logit_fold" in calls[0][1]
+    fold = calls[0][0]
+    # a drafter without a transform is never folded (the built-in top-k ranks its BF16 logits); no table is built
+    assert fold(None, 16, SimpleNamespace(logit_multiplier=1.0, logit_softcap=None)) is None
+
+
+def test_drafter_topk_v2_rides_on_drafter_logit_fold(monkeypatch):
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    calls = []
+    monkeypatch.setattr(_dflash, "set_draft_logit_fold", lambda fn, source: calls.append((fn, source)))
+    with pytest.raises(ValueError, match="drafter_topk_v2 needs drafter_logit_fold"):
+        gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, {ENV: "drafter_topk_v2"})
+    assert calls == []
+    env = {ENV: "drafter_topk_v2,drafter_logit_fold"}
+    installed = gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env)
+    assert installed == ("drafter_logit_fold", "drafter_topk_v2")
+    assert len(calls) == 1 and "drafter_logit_fold" in calls[0][1]
+    # a drafter without a transform is never folded, with or without v2; no table is built
+    assert calls[0][0](None, 16, SimpleNamespace(logit_multiplier=1.0, logit_softcap=None)) is None
+
+
+def test_drafter_ctx_hoist_turns_the_hoist_on_on_dflash7_only(monkeypatch):
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    calls = []
+    monkeypatch.setattr(_dflash, "set_draft_ctx_hoist", lambda source: calls.append(source))
+    env = {ENV: "drafter_ctx_hoist"}
+    for config in (SimpleNamespace(spec_config=None), _dflash_config(3)):
+        with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
+            gen_levers.construct_gen_levers(object(), config, dispatch.NO_PATHS, env)
+    assert calls == []
+    assert gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, env) == ("drafter_ctx_hoist",)
+    assert len(calls) == 1 and "drafter_ctx_hoist" in calls[0]
+
+
 # --- softcap_fused (campaign C2b) --------------------------------------------------------------------------
 
 
@@ -245,7 +292,7 @@ def test_softcap_fused_patches_the_class_once_and_spares_reclassed_processors(mo
 
 
 def test_softcap_fused_calls_the_head_never_its_s8_logits_path(monkeypatch):
-    """With vocab_parallel_head_dflash's head (dep8_vocab_parallel, raw BF16 out) the patched forward calls the head
+    """With the vocab-parallel head (dep8_vocab_parallel, raw BF16 out) the patched forward calls the head
     itself, as the built-in processor does, never the S8 head's ``logits`` path (certified at 8..32 rows only)."""
     import torch
 
@@ -322,3 +369,149 @@ def test_softcap_fused_is_bitwise_the_builtin_processor(monkeypatch, rows, multi
             out = proc(hidden_states, lm_head, md, context_logits)
     assert out.dtype == torch.float32 and out.shape == ref.shape
     assert torch.equal(out.view(torch.int32), ref.view(torch.int32))
+
+
+def test_sm103_expert_stack_installs_both_paths_on_sm103_only(monkeypatch):
+    """GEN r13g item (b): the gen role's form of expert_tactics + a2a_stack on GB300 (the ctx role keeps its tactics)."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+        weights,
+    )
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.expert_tactics import (  # noqa: E501
+        table,
+    )
+
+    assert "sm103_expert_stack" in gen_levers.LEVERS
+    assert {"expert_tactics", "a2a_stack"} <= set(modeling.SM103_EXCLUDED_PATHS)
+    calls = []
+    monkeypatch.setattr(weights, "install_expert_tactics", lambda shell, plan: calls.append("expert_tactics"))
+    monkeypatch.setattr(weights, "install_a2a_stack", lambda shell, plan: calls.append("a2a_stack"))
+    shell = SimpleNamespace(llm=SimpleNamespace(model=SimpleNamespace(layers=[])),
+                            _plan=SimpleNamespace(paths=frozenset({"a2a_decode"})))
+    monkeypatch.setattr(table, "device_sm", lambda: 107)
+    with pytest.raises(ValueError, match="sm103 form"):
+        gen_levers.install_sm103_expert_stack(shell)
+    monkeypatch.setattr(table, "device_sm", lambda: 103)
+    with pytest.raises(ValueError, match="a2a_decode"):
+        gen_levers.install_sm103_expert_stack(SimpleNamespace(llm=shell.llm, _plan=SimpleNamespace(paths=frozenset())))
+    assert calls == []
+    assert gen_levers.install_sm103_expert_stack(shell) is True
+    assert calls == ["expert_tactics", "a2a_stack"]
+    assert gen_levers.load_gen_levers(shell, {ENV: "sm103_expert_stack"}) == ("sm103_expert_stack",)
+
+
+def test_a2a_dispatch_tok_switches_every_stack_protocol(monkeypatch):
+    """GEN r20g G2a v1: the lever sets StackProtocol.token_grid on every MoE communication object's a2a_stack protocol
+    (idempotent), refuses (agreed) when no layer carries the protocol, and installs at load right after
+    sm103_expert_stack (which installs the protocol)."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.a2a_stack import (  # noqa: E501
+        StackProtocol,
+    )
+
+    assert "a2a_dispatch_tok" in gen_levers.LEVERS
+    assert gen_levers.LEVERS.index("a2a_dispatch_tok") == gen_levers.LEVERS.index("sm103_expert_stack") + 1
+    monkeypatch.setattr(gen_levers, "_weights_mapping", lambda shell: None)
+    monkeypatch.setattr(dispatch, "agreed_refusal", lambda mapping, reason: reason)
+    stacks = [object.__new__(StackProtocol) for _ in range(3)]
+    for p in stacks:
+        p.token_grid = False
+
+    def shell_with(protocol_lists):
+        layers_ = [SimpleNamespace(feed_forward=SimpleNamespace(experts=SimpleNamespace(
+            comm=None if pl is None else SimpleNamespace(_d8_protocols=pl)))) for pl in protocol_lists]
+        return SimpleNamespace(llm=SimpleNamespace(model=SimpleNamespace(layers=layers_)))
+
+    with pytest.raises(ValueError, match="needs the a2a_stack protocol"):
+        gen_levers.install_a2a_dispatch_tok(shell_with([None, (object(),)]))
+    shell = shell_with([(stacks[0], object()), None, (stacks[1],), (stacks[2],)])
+    assert gen_levers.install_a2a_dispatch_tok(shell) is True
+    assert all(p.token_grid for p in stacks)
+    assert gen_levers.install_a2a_dispatch_tok(shell) is False
+    assert gen_levers.load_gen_levers(shell, {ENV: "a2a_dispatch_tok"}) == ()
+
+
+
+def test_a2a_dispatch_lean_switches_every_token_grid_stack_protocol(monkeypatch):
+    """r25a lean dispatch: the lever sets StackProtocol.lean on every a2a_stack protocol (idempotent), refuses (agreed)
+    when no layer carries the protocol or one is not on the token grid (a2a_dispatch_tok first), and installs at load
+    right after a2a_dispatch_tok."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.a2a_stack import (  # noqa: E501
+        StackProtocol,
+    )
+
+    assert gen_levers.LEVERS.index("a2a_dispatch_lean") == gen_levers.LEVERS.index("a2a_dispatch_tok") + 1
+    monkeypatch.setattr(gen_levers, "_weights_mapping", lambda shell: None)
+    monkeypatch.setattr(dispatch, "agreed_refusal", lambda mapping, reason: reason)
+    stacks = [object.__new__(StackProtocol) for _ in range(3)]
+    for p in stacks:
+        p.token_grid, p.lean = False, False
+
+    def shell_with(protocol_lists):
+        layers_ = [SimpleNamespace(feed_forward=SimpleNamespace(experts=SimpleNamespace(
+            comm=None if pl is None else SimpleNamespace(_d8_protocols=pl)))) for pl in protocol_lists]
+        return SimpleNamespace(llm=SimpleNamespace(model=SimpleNamespace(layers=layers_)))
+
+    with pytest.raises(ValueError, match="needs every a2a_stack protocol on the token grid"):
+        gen_levers.install_a2a_dispatch_lean(shell_with([None, (object(),)]))
+    shell = shell_with([(stacks[0], object()), None, (stacks[1],), (stacks[2],)])
+    with pytest.raises(ValueError, match="needs every a2a_stack protocol on the token grid"):
+        gen_levers.install_a2a_dispatch_lean(shell)
+    assert not any(p.lean for p in stacks), "a refused install switches nothing"
+    assert gen_levers.load_gen_levers(shell, {ENV: "a2a_dispatch_tok,a2a_dispatch_lean"}) == ("a2a_dispatch_tok",
+                                                                                              "a2a_dispatch_lean")
+    assert all(p.token_grid and p.lean for p in stacks)
+    assert gen_levers.install_a2a_dispatch_lean(shell) is False
+    assert gen_levers.load_gen_levers(shell, {ENV: "a2a_dispatch_tok,a2a_dispatch_lean"}) == ()
+
+def test_step_folds_check_at_load_and_install_at_post(monkeypatch):
+    """GEN r22g item 3: verify_fold / path_walk_tail refuse a non-dflash7 deployment at either stage, do nothing at
+    "load" on dflash7, and at "post" need the worker (and, for path_walk_tail, a DFlash 2 selector), then hand both to
+    step_fold.install with the levers named; an installed lever is not reported again."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        step_fold,
+    )
+
+    assert gen_levers.LEVERS.index("verify_fold") == gen_levers.LEVERS.index("drafter_window_attention") + 1
+    assert gen_levers.LEVERS.index("path_walk_tail") == gen_levers.LEVERS.index("verify_fold") + 1
+    calls = []
+
+    def fake_install(worker, **kw):
+        calls.append(kw)
+        changed = False
+        for name, attr in (("path_walk_tail", "_fold_path_walk_tail"), ("verify_fold", "_fold_verify")):
+            if kw.get(name) and not getattr(worker, attr, False):
+                setattr(worker, attr, True)
+                changed = True
+        return changed
+
+    monkeypatch.setattr(step_fold, "install", fake_install)
+    draft = SimpleNamespace(candidate_selector=SimpleNamespace(top_k=16))
+
+    def shell(config, worker="new", draft=draft):
+        worker = SimpleNamespace(max_draft_len=7) if worker == "new" else worker
+        return SimpleNamespace(llm=SimpleNamespace(model_config=config, spec_worker=worker, draft_model=draft))
+
+    both = ("verify_fold", "path_walk_tail")
+    for config in (SimpleNamespace(spec_config=None), _dflash_config(3)):
+        for stage in ("load", "post"):
+            with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
+                gen_levers.install_step_folds(shell(config), both, stage)
+    assert gen_levers.install_step_folds(shell(_dflash_config()), both, "load") == ()
+    assert gen_levers.install_step_folds(shell(_dflash_config()), ("prep_rows",), "post") == ()
+    with pytest.raises(ValueError, match="candidate selector"):
+        gen_levers.install_step_folds(shell(_dflash_config(), draft=SimpleNamespace(candidate_selector=None)),
+                                      ("path_walk_tail",), "post")
+    with pytest.raises(ValueError, match="needs the DFlash worker"):
+        gen_levers.install_step_folds(shell(_dflash_config(), worker=None), ("verify_fold",), "post")
+    assert calls == []
+    # verify_fold alone needs no selector
+    assert gen_levers.install_step_folds(shell(_dflash_config(), draft=SimpleNamespace(candidate_selector=None)),
+                                         ("verify_fold",), "post") == ("verify_fold",)
+    sh = shell(_dflash_config())
+    assert gen_levers.install_step_folds(sh, both, "post") == both
+    assert calls[-1] == dict(path_walk_tail=True, verify_fold=True, store_fold=False,
+                             tep_package=gen_levers.TEP_PACKAGE, top_k=16, positions=7)
+    assert gen_levers.LEVERS.index("store_fold") == gen_levers.LEVERS.index("path_walk_tail") + 1
+    assert gen_levers.install_step_folds(sh, both, "post") == ()
+    assert gen_levers.load_gen_levers(shell(_dflash_config()), {ENV: "path_walk_tail,verify_fold"}, stage="load") == ()
+    assert gen_levers.load_gen_levers(shell(_dflash_config()), {ENV: "path_walk_tail,verify_fold"},
+                                      stage="post") == both

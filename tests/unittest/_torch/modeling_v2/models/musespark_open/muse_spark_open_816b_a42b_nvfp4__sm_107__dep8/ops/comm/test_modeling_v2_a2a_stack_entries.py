@@ -7,7 +7,7 @@ The stack's entries are collectives; their multi-rank cells run in ``_a2a_stack_
 (four or eight MPI ranks over MNNVL, started by the lab). One rank (``ep 1``, plain device memory for the regions,
 32 experts so the routing metadata's local window is the whole set) still runs every kernel of a round, so here:
 
-* the libraries build for sm_107a and bind (ABI versions, struct sizes, the layout report: LX 4,980,736 B and
+* the libraries build for the device (sm_103a or sm_107a) and bind (ABI versions, struct sizes, the layout report: LX 4,980,736 B and
   hop 26,525,696 B per rank at 8 ranks), the prerouted glue's runner sizes;
 * every launch refuses arguments outside its envelope before launching;
 * ``finalize_push`` without push is bitwise ``finalize_bf16``'s hoisted and sparse kernels (the served finalize of
@@ -74,12 +74,14 @@ INTER = 4096  # the Muse dep8 expert width (expert_tactics' geometry)
 
 
 def tactic_for(tokens_per_rank):
-    """expert_tactics' named tactic for a round of ``tokens_per_rank`` (its bucket: the largest power of two)."""
-    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.expert_tactics.table import (  # noqa: E501
-        EXPERT_TACTICS,
+    """expert_tactics' named tactic for a round of ``tokens_per_rank`` (its bucket: the largest power of two), from the
+    device's table: config indices are per architecture (the sm107 table's indices run out of the sm103 runner's
+    config list -- the rc 139 of gates_r12e on GB300, GEN r13g item (b))."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.expert_tactics import (  # noqa: E501
+        table,
     )
 
-    return EXPERT_TACTICS[1 << (int(tokens_per_rank).bit_length() - 1)]
+    return table.expert_tactics_for(table.device_sm())[1 << (int(tokens_per_rank).bit_length() - 1)]
 
 
 def bits(t):
@@ -97,7 +99,7 @@ def ndiff(a, b):
 @pytest.mark.parametrize("entry", [a2a_stack_dispatch, a2a_stack_combine, finalize_push, prerouted_experts],
                          ids=lambda e: type(e).__name__)
 def test_declarations(entry):
-    assert entry.ARCHS == frozenset({Arch.SM_107})
+    assert entry.ARCHS == frozenset({Arch.SM_103, Arch.SM_107})  # sm103: lab 1774088 (EP8 op matrix on GB300)
     whys = [cell.why for cell in entry.CELLS]
     assert whys and len(whys) == len(set(whys))
 
@@ -113,7 +115,9 @@ def test_the_libraries_build_and_bind():
     moe = moe_library.library()
     assert len(moe.digest) == 12 and moe.digest in moe.path
     assert moe.fine_grained() is False
-    sizes = moe.sizes(32, 0, 256, 8, HID, 2048, 256, 0, 32, 236)
+    # the first five sizes depend on the tile only; the config is one the device's runner lists for tile 32 there
+    ok, default = moe.valid(32, 0, 256, 8, HID, 2048, 32, 236)
+    sizes = moe.sizes(32, 0, 256, 8, HID, 2048, 256, 0, 32, 236 if ok else default)
     assert sizes[:5] == (3040, 3040, 3040, 3041, 95), sizes
 
 

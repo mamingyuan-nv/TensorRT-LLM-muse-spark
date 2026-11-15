@@ -74,11 +74,24 @@ def args(spec, special=False):
 
 
 def kwargs(spec):
-    return {} if "row_kernel_min_rows" not in spec else {"row_kernel_min_rows": spec["row_kernel_min_rows"]}
+    kw = {} if "row_kernel_min_rows" not in spec else {"row_kernel_min_rows": spec["row_kernel_min_rows"]}
+    if spec.get("gate_inplace"):
+        kw["gate_inplace"] = True
+    return kw
 
 
 def bits(t):
-    return t.contiguous().view(torch.int16)
+    """Row-major int16 image, one row per token (a 3-D in-place gate [rows, heads, 64] compares with the [rows, heads x 64]
+    copy)."""
+    return t.contiguous().view(torch.int16).reshape(t.shape[0], -1)
+
+
+def assert_gate_in_place(gate, qkv):
+    """The ctx lever prep_gate_inplace: the gate is the projection's gate columns (head h: h x 128 + 64), not a copy."""
+    rows = qkv.shape[0]
+    assert gate.shape == (rows, H, D) and gate.stride() == (qkv.stride(0), 2 * D, 1)
+    assert gate.untyped_storage().data_ptr() == qkv.untyped_storage().data_ptr()
+    assert gate.data_ptr() == qkv.data_ptr() + D * qkv.element_size()
 
 
 def poisoned_call(a, kw, **extra):
@@ -98,12 +111,101 @@ def test_cell_is_the_catalog_op_bit_for_bit(cell, special, certifying):
     op.is_valid(*a, **kw)
     out, gate = poisoned_call(a, kw)
     ref_out, ref_gate = op.reference(*a, **kw)
-    cat_out, cat_gate = preattn_prep(*a, **kw)
+    cat_out, cat_gate = preattn_prep(*a, **{k: v for k, v in kw.items() if k != "gate_inplace"})
     assert torch.equal(bits(ref_out), bits(cat_out)) and torch.equal(bits(ref_gate), bits(cat_gate))
     assert torch.equal(bits(out), bits(ref_out)), f"{int((bits(out) != bits(ref_out)).sum())} of {out.numel()} differ"
     assert torch.equal(bits(gate), bits(ref_gate)), "the gate differs"
+    if kw.get("gate_inplace"):
+        assert_gate_in_place(gate, a[0])
     again_out, again_gate = op(*a, **kw)
     assert torch.equal(bits(again_out), bits(out)) and torch.equal(bits(again_gate), bits(gate))
+
+
+@pytest.mark.parametrize("rows", [513, 8192])
+@pytest.mark.parametrize("rope", [False, True], ids=["NoPE", "RoPE"])
+def test_gate_in_place_feeds_the_norm_gate_the_same_bits(rope, rows):
+    """prep_gate_inplace end to end: the served large-band norm-gate (the image RmsNormGate, attention_norm_gate's op
+    above 128 rows) on the in-place gate equals it on the catalog op's gate copy, bit for bit; the BF16 operand of the
+    in-place call is the catalog op's; a CUDA-graph replay of the in-place prep + norm-gate equals the eager call."""
+    from tensorrt_llm._torch.cute_dsl_kernels.blackwell.rmsnorm_gate import rmsnorm_gate
+
+    spec = dict(rope=rope, rows=rows, base=141600)
+    a = args(spec)
+    g = torch.Generator(device="cuda").manual_seed(rows + rope)
+    attn = (torch.randn(rows, H * D, generator=g, device="cuda") * 3).to(torch.bfloat16)
+    copy_out, copy_gate = op(*a)
+    in_out, in_gate = op(*a, gate_inplace=True)
+    assert torch.equal(bits(in_out), bits(copy_out))
+    assert_gate_in_place(in_gate, a[0])
+    ref = rmsnorm_gate(attn, copy_gate, EPS)
+    got = rmsnorm_gate(attn, in_gate, EPS)
+    assert torch.equal(bits(got), bits(ref)), f"{int((bits(got) != bits(ref)).sum())} norm-gate values differ"
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        rmsnorm_gate(attn, op(*a, gate_inplace=True)[1], EPS)  # warm-up (compiles outside the capture)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_out, g_gate = op(*a, gate_inplace=True)
+        g_ng = rmsnorm_gate(attn, g_gate, EPS)
+    g_out.view(torch.int16).fill_(0x7FC1)
+    g_ng.view(torch.int16).fill_(0x7FC1)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(g_out), bits(copy_out)) and torch.equal(bits(g_ng), bits(ref))
+
+
+@pytest.mark.parametrize("rows", [513, 8192])
+def test_gate_in_place_survives_graph_pool_reuse_until_the_norm_gate(rows):
+    """Under a prefill CUDA-graph capture at a size above the kernel switch the projection is a pool allocation of the
+    graph; the in-place gate (a view) keeps it alive, so allocations captured between the prep and the norm-gate (the
+    attention's own buffers; here NaN-filled blocks of the projection's size) cannot take its block. The served
+    attention forward also holds the projection in a local until it returns (Attention.forward: ``qkv =
+    self.qkv_proj(...)``), so the block's lifetime is the same as without the lever."""
+    from tensorrt_llm._torch.cute_dsl_kernels.blackwell.rmsnorm_gate import rmsnorm_gate
+
+    spec = dict(rope=True, rows=rows, base=141600)
+    a = args(spec)
+    src, rest = a[0], a[1:]
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    attn = (torch.randn(rows, H * D, generator=g, device="cuda") * 3).to(torch.bfloat16)
+    ref_out, ref_gate = op(src, *rest)
+    ref = rmsnorm_gate(attn, ref_gate, EPS)
+
+    def step():
+        proj = src * 1  # the projection: a fresh allocation (the graph pool's under capture)
+        out, gate = op(proj, *rest, gate_inplace=True)
+        del proj  # only the view references it now
+        junk = [torch.full_like(src, float("nan")) for _ in range(2)]  # would take the block if it were free
+        ng = rmsnorm_gate(attn, gate, EPS)
+        del junk
+        return out, ng
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step()  # warm-up (compiles outside the capture)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_out, g_ng = step()
+    for _ in range(2):
+        g_out.view(torch.int16).fill_(0x7FC1)
+        g_ng.view(torch.int16).fill_(0x7FC1)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(g_out), bits(ref_out)) and torch.equal(bits(g_ng), bits(ref))
+
+
+def test_gate_in_place_at_or_below_the_switch_is_the_catalog_copy(monkeypatch):
+    spec = dict(rope=True, rows=512, base=141600)
+    a = args(spec)
+    monkeypatch.setattr(mod, "_preattn_prep_rows_vec_kernel", _Forbidden())
+    out, gate = op(*a, gate_inplace=True)
+    ref_out, ref_gate = preattn_prep(*a)
+    assert torch.equal(bits(out), bits(ref_out)) and torch.equal(bits(gate), bits(ref_gate))
+    assert gate.is_contiguous() and gate.untyped_storage().data_ptr() != a[0].untyped_storage().data_ptr()
 
 
 @pytest.mark.parametrize("rope", [False, True], ids=["NoPE", "RoPE"])
@@ -175,3 +277,25 @@ def test_the_bands_name_each_launch(monkeypatch):
         spec = dict(rope=True, rows=rows, base=141600, **({} if switch is None else {"row_kernel_min_rows": switch}))
         op(*args(spec), **kwargs(spec))
     assert rec.launches == [((12, 144), 16, 2), ((32, 144), 16, 2), ((17, 144), 32, 4), ((250, 144), 32, 4)]
+
+
+class _KwRecorder:
+    def __init__(self):
+        self.kw = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kw):
+            self.kw.append(kw)
+        return launch
+
+
+def test_gate_in_place_launches_without_the_gate_copy_and_allocates_no_gate(monkeypatch):
+    rec = _KwRecorder()
+    monkeypatch.setattr(mod, "_preattn_prep_rows_vec_kernel", rec)
+    spec = dict(rope=True, rows=8000, base=141600)
+    a = args(spec)
+    _, gate = op(*a, gate_inplace=True)
+    _, gate_copy = op(*a)
+    assert rec.kw[0].get("WRITE_GATE") is False and "WRITE_GATE" not in rec.kw[1]
+    assert_gate_in_place(gate, a[0])
+    assert gate_copy.is_contiguous() and gate_copy.shape == (8000, H * D)

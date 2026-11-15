@@ -28,6 +28,7 @@ wrongly.
 
 from __future__ import annotations
 
+import importlib
 import zlib
 
 import pytest
@@ -38,6 +39,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 )
 
 op = module.context_fuse_fmha
+library = importlib.import_module(module.__name__.rsplit(".", 1)[0] + "._fuse_fmha.library")
 
 __extra_import_path__ = ["../../../../..", "."]
 from _decode_cases import FP8, HEAD_DIM, HEADS, PAGE, pool, rel_l2  # noqa: E402
@@ -90,7 +92,15 @@ def step(case: str, seed: int):
     return _STEPS[case]
 
 
+def built_here(mma_k: int) -> None:
+    """Skip an item whose MMA K this GPU has no build of (sm_103a builds K = 32 only; its refusal of K = 64 is
+    ``test_an_mma_k_not_built_here_is_refused``)."""
+    if mma_k not in library.mma_ks_here():
+        pytest.skip(f"no MMA K {mma_k} build on sm_{''.join(map(str, torch.cuda.get_device_capability()))}")
+
+
 def run(args, mma_k: int, rows_extra: int = 0) -> torch.Tensor:
+    built_here(mma_k)
     out = torch.full(
         (args["q"].shape[0] + rows_extra, HEADS * HEAD_DIM), float("nan"), dtype=torch.bfloat16, device="cuda"
     )
@@ -103,8 +113,9 @@ def bits(t: torch.Tensor) -> torch.Tensor:
 
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why for c in op.CELLS])
 def test_cell(cell, certifying):
-    certifying(op)
     case, mma_k = cell.spec["case"], cell.spec["mma_k"]
+    built_here(mma_k)
+    certifying(op)
     args, news, _ = step(case, zlib.crc32(case.encode()))
     out = run(args, mma_k, rows_extra=3)
     tokens = sum(news)
@@ -222,6 +233,7 @@ def test_a_graph_replay_is_the_eager_call(case, mma_k):
 
 @pytest.mark.parametrize("case", ["5x1600@139008", "3x1001@4097", "1x8192@0"])
 def test_the_two_mma_k_builds_agree_to_well_under_the_error(case):
+    built_here(64)
     args, _, _ = step(case, zlib.crc32(case.encode()))
     k64, k32 = run(args, 64), run(args, 32)
     ref = op.reference(**args, out=k64, mma_k=64).reshape(-1, HEADS * HEAD_DIM)
@@ -229,6 +241,17 @@ def test_the_two_mma_k_builds_agree_to_well_under_the_error(case):
     print(f"{case}: K64 {e64:.5%} K32 {e32:.5%} vs the reference; K64 vs K32 {between:.5%}")
     assert between <= 1e-3
     assert abs(e64 - e32) <= 0.02 * e32
+
+
+def test_an_mma_k_not_built_here_is_refused():
+    """A device builds only its ``library.ARCH_BUILDS`` MMA K (sm_103a: K = 32; sm_107a: 32 and 64); asking for another
+    raises before any compile."""
+    missing = [k for k in library.MMA_KS if k not in library.mma_ks_here()]
+    if not missing:
+        pytest.skip("every MMA K is built on this GPU")
+    for k in missing:
+        with pytest.raises(RuntimeError, match=f"no MMA K {k} build"):
+            library.arch_target(k)
 
 
 def test_the_unit_table_is_the_kernels_order():
@@ -246,8 +269,8 @@ def test_guard():
     out = torch.empty(args["q"].shape[0], HEADS * HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     good = dict(args, out=out, mma_k=64)
     op.is_valid(**good)
-    with pytest.raises(ValueError, match="bmm1"):
-        op.is_valid(**dict(good, bmm1=torch.tensor([SCALE, C], dtype=torch.float32, device="cuda")))
+    # unfolded queries: scale words {s, c} with c != 1 are the served contract (the SM32 kernel scales the scores by c)
+    op.is_valid(**dict(good, bmm1=torch.tensor([SCALE, C], dtype=torch.float32, device="cuda")))
     with pytest.raises(ValueError, match="MMA K"):
         op.is_valid(**dict(good, mma_k=16))
     with pytest.raises(ValueError, match="units"):
@@ -264,3 +287,55 @@ def test_guard():
         op.is_valid(**dict(good, block_tables=table))
     with pytest.raises(ValueError, match="q must be"):
         op.is_valid(**dict(good, q=args["q"].view(torch.uint8)))
+
+
+# ----------------------------------------------------------------------------------------------- head split (A')
+
+def _split_units(units: torch.Tensor, first: int, count: int, rebase: bool) -> torch.Tensor:
+    """The units of KV heads ``first .. first + count - 1`` in the kernel's order; ``rebase``: KV head - ``first``."""
+    keep = (units[:, 1] >= first) & (units[:, 1] < first + count)
+    sel = units[keep].clone()
+    if rebase:
+        sel[:, 1] -= first
+    return sel.contiguous()
+
+
+@pytest.mark.parametrize("mma_k", [64, 32])
+@pytest.mark.parametrize("first", [0, 6, 14])
+@pytest.mark.parametrize("case", ["2x512@4096", "3x1001@4097", "1x1024@0"])
+def test_a_head_split_is_bitwise_the_full_call(case, first, mma_k):
+    """Head split (HEAD_OFFLOAD.md section 7): a helper runs 2 KV heads of a chunk from a COMPACT pool [sub-pages, 2, 32, 64]
+    and compact queries [tokens, 16, 64] (the receive buffers), units rebased to KV heads 0 / 1, into a compact output
+    [tokens, 16 x 64]; the owner runs its kept heads from the served pool with the units filtered. Both are bitwise the
+    full call's columns of those heads (the kernel addresses heads only through its two tensor maps and the O column), and
+    the owner's filtered launch writes no other column."""
+    args, _, _ = step(case, zlib.crc32(case.encode()))
+    full = run(args, mma_k)
+    q3 = args["q"].view(args["q"].shape[0], HEADS, HEAD_DIM)
+    cols = slice(8 * first * HEAD_DIM, 8 * (first + 2) * HEAD_DIM)
+    # helper: compact receive buffers
+    helper = dict(args, q=q3[:, 8 * first:8 * (first + 2)].contiguous(),
+                  kv_pool=args["kv_pool"][:, first:first + 2].contiguous(),
+                  units=_split_units(args["units"], first, 2, rebase=True))
+    out = torch.full((q3.shape[0], 16 * HEAD_DIM), float("nan"), dtype=torch.bfloat16, device="cuda")
+    op(**helper, out=out, mma_k=mma_k)
+    assert torch.equal(bits(out), bits(full[:, cols]))
+    # owner: the served buffers, its kept heads only
+    owner = dict(args, units=_split_units(args["units"], first, 2, rebase=False))
+    out = torch.full_like(full, float("nan"))
+    op(**owner, out=out, mma_k=mma_k)
+    assert torch.equal(bits(out[:, cols]), bits(full[:, cols]))
+    rest = torch.ones(out.shape[1], dtype=torch.bool, device="cuda")
+    rest[cols] = False
+    assert bool(torch.isnan(out[:, rest]).all())
+
+
+def test_the_head_split_entry_refuses_a_query_head_count_off_the_groups():
+    built_here(32)
+    args, _, _ = step("1x1024@0", 7)
+    q3 = args["q"].view(args["q"].shape[0], HEADS, HEAD_DIM)
+    bad = dict(args, q=q3[:, :24].contiguous(), kv_pool=args["kv_pool"][:, :2].contiguous(),
+               units=_split_units(args["units"], 0, 2, rebase=True))
+    out = torch.empty((q3.shape[0], 24 * HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="qheads == 8 x kvheads"):
+        op(**bad, out=out, mma_k=32)

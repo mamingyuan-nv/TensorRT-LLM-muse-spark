@@ -244,7 +244,9 @@ def test_the_executor_orders_its_execution_stream_after_the_copy(store_config, b
         worker.bind_connector_meta(MooncakeStoreMetadata(saves=[transfers]))
         executor = SimpleNamespace(
             _kv_connector_moves_kv=True,
-            kv_connector_manager=SimpleNamespace(worker=worker),
+            # the executor confirms the pass's save listing right after wait_for_save (ROOT_CAUSE_NEU F1, 6467e8b);
+            # the stand-in manager had predated it (the test failed on the missing attribute, not on the ordering)
+            kv_connector_manager=SimpleNamespace(worker=worker, confirm_forwarded_saves=lambda: None),
             execution_stream=torch.cuda.Stream(),
         )
         PyExecutor._kv_connector_wait_for_save(executor)
@@ -347,10 +349,9 @@ def test_scheduler_hands_saves_over_in_their_pass_with_current_pages(store_confi
     from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import SchedulerOutput
 
     monkeypatch.setenv(worker_module.COPY_ON_SAVE_ENV, "1")
-    monkeypatch.setenv(scheduler_module.SAVE_REFRESH_AT_EMIT_ENV, "1")  # ignored under copy-on-save
     scheduler = scheduler_module.MooncakeStoreConnectorScheduler(make_llm_args())
     scheduler._worker = GcWindowWorker()
-    assert scheduler._copy_on_save and not scheduler._refresh_at_emit
+    assert scheduler._copy_on_save
     tokens = list(range(6 * ADP_TPB))
     request = make_request(1, tokens)
     scheduler.get_num_new_matched_tokens(request, 0)
@@ -358,10 +359,9 @@ def test_scheduler_hands_saves_over_in_their_pass_with_current_pages(store_confi
     # The allocation deltas say one thing, the pages the pass runs on another (a rebase at an earlier commit).
     pass_data.current_block_ids_by_layer_group = [[30, 31, 32, 33, 14, 15], [20, 21, 22, 23, 44, 45]]
     meta = scheduler.build_connector_meta(SchedulerOutput(new_requests=[pass_data]))
-    assert meta.save_holds == [] and meta.saves and not any(t.release_hold for t in meta.saves)
+    assert meta.saves
     pages = {(p.layer_group_id, p.page_index) for t in meta.saves for p in t.pages}
     assert {(0, 30), (0, 31), (0, 32), (0, 33)} <= pages and not {(0, 10), (0, 11)} & pages
-    assert scheduler.requests_to_refresh() == []
 
 
 # ---- real KVCacheManagerV2: the four paths that hand a saved page to another request ----

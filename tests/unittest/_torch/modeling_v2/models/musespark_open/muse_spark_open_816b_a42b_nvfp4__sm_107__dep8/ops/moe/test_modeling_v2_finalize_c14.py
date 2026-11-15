@@ -7,6 +7,11 @@ the output equals ``finalize_bf16``'s bit for bit, written into a caller buffer 
 the zero rows of tokens without a local slot too) and into a fresh one; repeated calls are bitwise equal; a CUDA-graph
 replay equals the eager call; the loaded kernel is the measured build (``check_kernel``); a call the kernel does not
 take (FP32 weights) falls back to ``finalize_bf16``.
+
+``skip_unrouted`` (the ctx lever finalize_skip): the SKIP kernel leaves exactly the rows without a local slot untouched
+(still NaN) and stores every other row bit for bit as ``finalize_bf16``; it is the measured build's resources; a graph
+replay equals the eager call. The read-set proof (no combine reads such a row) is the GPU-free
+test_modeling_v2_dep8_finalize_skip.py and the multi-rank lab ``_a2a_op_matrix.py --finalize-skip``.
 """
 
 from __future__ import annotations
@@ -112,3 +117,53 @@ def test_a_call_the_kernel_does_not_take_is_finalize_bf16(monkeypatch):
     out = op(gemm2, index, w32, gain, EPS, None, kernel, warps, False)
     assert called == []
     assert torch.equal(bits(out), bits(finalize_bf16(gemm2, index, w32, gain, EPS, None, kernel, warps, False)))
+
+
+# ------------------------------------------------------------------------------------- skip_unrouted (finalize_skip)
+
+
+def test_the_skip_kernel_is_the_measured_build():
+    assert library.check_kernel(library.library(), skip=True) is None
+
+
+@pytest.mark.parametrize("rows", [65536, 56832, 32768, 1032], ids=lambda r: f"rows{r}")
+@pytest.mark.parametrize("hot", [False, True], ids=["uniform", "hot"])
+def test_skip_leaves_exactly_the_unrouted_rows_untouched(rows, hot):
+    gemm2, index, weights, gain = make_inputs({"rows": rows, "pad_rows": True}, rows + hot, hot)
+    kernel, warps = kernel_for(rows, True, False)
+    assert kernel == "sparse"
+    ref = finalize_bf16(gemm2, index, weights, gain, EPS, None, kernel, warps, False)
+    unrouted = mod.unrouted_rows(index, gemm2.shape[0])
+    assert 0 < int(unrouted.sum()) < rows
+    out = torch.full((rows, H), float("nan"), dtype=torch.bfloat16, device="cuda")
+    got = op(gemm2, index, weights, gain, EPS, out, kernel, warps, False, skip_unrouted=True)
+    assert got.data_ptr() == out.data_ptr()
+    stored = ~torch.isnan(out.float()).all(dim=1)
+    assert torch.equal(stored, ~unrouted), "the stored rows are not exactly the rows with a local slot"
+    assert torch.equal(bits(out[~unrouted]), bits(ref[~unrouted]))
+    for _ in range(3):
+        again = torch.full_like(out, float("nan"))
+        op(gemm2, index, weights, gain, EPS, again, kernel, warps, False, skip_unrouted=True)
+        assert torch.equal(bits(again[~unrouted]), bits(out[~unrouted]))
+
+
+def test_a_skip_graph_replay_is_the_eager_call():
+    gemm2, index, weights, gain = make_inputs({"rows": 65536, "pad_rows": True}, 21)
+    kernel, warps = kernel_for(65536, True, False)
+    unrouted = mod.unrouted_rows(index, gemm2.shape[0])
+    eager = torch.full((65536, H), float("nan"), dtype=torch.bfloat16, device="cuda")
+    op(gemm2, index, weights, gain, EPS, eager, kernel, warps, False, skip_unrouted=True)
+    out = torch.full_like(eager, float("nan"))
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        op(gemm2, index, weights, gain, EPS, out, kernel, warps, False, skip_unrouted=True)
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        op(gemm2, index, weights, gain, EPS, out, kernel, warps, False, skip_unrouted=True)
+    out.fill_(float("nan"))
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(out[~unrouted]), bits(eager[~unrouted]))
+    assert bool(torch.isnan(out[unrouted].float()).all())

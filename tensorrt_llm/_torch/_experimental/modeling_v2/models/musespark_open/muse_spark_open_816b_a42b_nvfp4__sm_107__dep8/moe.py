@@ -82,6 +82,9 @@ class Dep8MoE(MuseSparkOpenMoE):
 
     #: router_bf16x3: ``(small, large)`` -- the 3..32-row op and the above-128-row op.
     _d8_router_ops: Optional[Tuple[Any, Any]] = None
+    #: router_bf16x3: the large op's band starts above this many rows (set at install from the GPU:
+    #: ``ROUTER_LARGE_ABOVE``, 32 on sm103 -- ``router_bf16x3_large.MIN_ROWS_EXCLUSIVE_BY_SM``).
+    _d8_router_large_above: int = 128
     #: fast_route: the 1..128-row top-8 op.
     _d8_fast_route: Any = None
     #: preexpert_quant: the fused pre-expert RMSNorm + NVFP4 quant op.
@@ -94,12 +97,25 @@ class Dep8MoE(MuseSparkOpenMoE):
     #: router_pool_overlap: the largest local row count it overlaps (the gen lever
     #: ``router_pool_overlap_512`` raises it to ``OVERLAP_LARGE_MAX_ROWS`` on every layer).
     _d8_overlap_max_rows: int = 128
+    #: gen lever router_tail: ``ops.moe.router_tail`` (the router GEMM + split-K sum + top-8 + BF16 scales in two
+    #: launches, bitwise the served router_fused_sum + route_fused / fast_route chain).
+    _d8_router_tail: Any = None
+    #: ctx lever router_tail_ctx: ``ctx_levers.RouterTailCtxRoute`` (the GEMM's partials + ``ops.moe.router_tail_ctx``,
+    #: bitwise the served reduce x scale + Torch-order routing + BF16 cast where the served split is 4), else None.
+    _d8_router_tail_ctx: Any = None
+    #: gen lever router_staged: ``router_route`` runs the staged router GEMM in its band (the same partials).
+    _d8_router_staged: bool = False
     #: expert_tactics: ``kernels.expert_tactics.table.ExpertTactics`` (set at load).
     _d8_tactics: Any = None
-    #: cute_experts: ``kernels.cute_experts.CuteExpertCall`` (set at load).
+    #: cute_experts: ``kernels.cute_experts.CuteExpertCall`` (sm107, set at load); the ctx lever ctx_cute_experts:
+    #: ``kernels.ctx_cute_experts.CtxCuteCall`` (sm103, set at construction). Either answers ``forms(rows)`` (None: the
+    #: TRTLLM-Gen call) and returns the unfinalized triple.
     _d8_cute: Any = None
     #: finalize_in_workspace: the BF16 finalize op.
     _d8_finalize: Any = None
+    #: ctx lever finalize_skip: ``ctx_levers.FinalizeSkip`` -- for an in-workspace round, whether the C14 finalize skips
+    #: the rows without a local slot (``skip_unrouted``): only a stock-dispatched round.
+    _d8_finalize_skip: Any = None
     #: Programmatic dependent launch for the target's own kernels (a composition precondition).
     _d8_pdl: bool = False
 
@@ -174,10 +190,11 @@ class Dep8MoE(MuseSparkOpenMoE):
             x, router_ids, router_scales = self._d8_prepare_overlapped(hidden_states)
         else:
             with self.nvtx("router"):
-                logits = self._d8_router(hidden_states)
                 if padded:
-                    logits = _pad_rows(logits, max_tokens)
-                router_ids, router_scales = self._d8_routing(logits)
+                    logits = _pad_rows(self._d8_router(hidden_states), max_tokens)
+                    router_ids, router_scales = self._d8_routing(logits)
+                else:
+                    _, router_ids, router_scales = self._d8_route(hidden_states)
             with self.nvtx("pool"):
                 x = self._d8_expert_input(self._d8_pool(hidden_states), fused=not padded)
                 if padded:
@@ -245,8 +262,7 @@ class Dep8MoE(MuseSparkOpenMoE):
         with self.nvtx("pool"):
             x = self._d8_expert_input(self._d8_pool(hidden_states), fused=True)
         with torch.cuda.stream(side), self.nvtx("router"):
-            logits = self._d8_router(hidden_states)
-            ids, scales = self._d8_routing(logits)
+            logits, ids, scales = self._d8_route(hidden_states)
         main.wait_stream(side)
         if not torch.cuda.is_current_stream_capturing():
             hidden_states.record_stream(side)
@@ -254,9 +270,49 @@ class Dep8MoE(MuseSparkOpenMoE):
                 tensor.record_stream(main)
         return x, ids, scales
 
+    def _d8_route(self, hidden_states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(logits, ids, scales)`` of an unpadded step: the router, the top-8 and the scale cast.
+        ``router_tail`` (gen lever): in its band (``router_tail_rows``) one ``router_route`` call -- the same GEMM,
+        then the tail kernel that reproduces the served split-K sum tree, routing body and BF16 cast; elsewhere the
+        served ``_d8_router`` + ``_d8_routing``."""
+        ctx_tail = self._d8_router_tail_ctx
+        if ctx_tail is not None:
+            routed = ctx_tail.route(self, hidden_states)
+            if routed is not None:
+                return routed
+        tail = self._d8_router_tail
+        if tail is not None and self.router_tail_rows(hidden_states):
+            routing = self.experts.routing_method
+            ids, scales, logits = tail.router_route(
+                hidden_states,
+                self.router.weight,
+                self.metap_multiplier,
+                routing.e_score_correction_bias,
+                routing.renorm_eps,
+                self._d8_pdl,
+                staged=self._d8_router_staged,
+            )
+            return logits, ids, scales
+        logits = self._d8_router(hidden_states)
+        ids, scales = self._d8_routing(logits)
+        return logits, ids, scales
+
+    def router_tail_rows(self, hidden_states: torch.Tensor) -> bool:
+        """Whether ``router_tail`` takes this call: the served chain there is the TEP ``router_gemm`` (the large
+        op wrapped by ``router_fused_sum``, ``_d8_router_large_above`` < rows <= 512) followed by ``fast_route`` at
+        <= 128 rows or the Torch-order fused routing above (``route_fused``); both checked at install."""
+        rows = hidden_states.shape[0]
+        return (
+            self._d8_router_large_above < rows <= self._d8_router_tail.MAX_ROWS
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and (rows > FAST_ROUTE_MAX_ROWS or self._d8_fast_route is not None)
+        )
+
     def _d8_router(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """FP32 router logits times the metap multiplier. ``router_bf16x3``: the BF16x3 split-K
-        router at 3..32 rows and the CuTe BF16x3 router above 128 rows, decided from the rows
+        router at 3..32 rows and the CuTe BF16x3 router above 128 rows (above 32 on sm103:
+        ``_d8_router_large_above``), decided from the rows
         of the call (the bucket's under a prefill graph); every other row count, and a call
         the ops do not take, the built-in ``router_logits``."""
         ops = self._d8_router_ops
@@ -265,7 +321,7 @@ class Dep8MoE(MuseSparkOpenMoE):
             ops is not None
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
-            and (ROUTER_SMALL_ROWS[0] <= rows <= ROUTER_SMALL_ROWS[1] or rows > ROUTER_LARGE_ABOVE)
+            and (ROUTER_SMALL_ROWS[0] <= rows <= ROUTER_SMALL_ROWS[1] or rows > self._d8_router_large_above)
         ):
             small, large = ops
             if rows <= ROUTER_SMALL_ROWS[1]:
@@ -406,6 +462,11 @@ class Dep8MoE(MuseSparkOpenMoE):
         elif output_dtype != torch.bfloat16:
             out = torch.empty((rows, self.expert_hidden_size), dtype=output_dtype, device=gemm2_output.device)
         kernel, num_warps = kernel_for(rows, self._large_finalize_sparse, self._large_finalize_4warps)
+        skip = (
+            self._d8_finalize_skip is not None
+            and in_workspace
+            and self._d8_finalize_skip(comm, index, gemm2_output.shape[0], self.layer_idx)
+        )
         payload = op(
             gemm2_output,
             index,
@@ -416,6 +477,7 @@ class Dep8MoE(MuseSparkOpenMoE):
             kernel,
             num_warps,
             self._d8_pdl,
+            **({"skip_unrouted": True} if skip else {}),
         )
         if in_workspace and payload.data_ptr() != out.data_ptr():
             raise RuntimeError(f"{TAG} dep8 finalize_in_workspace: the finalize did not write the combine region")

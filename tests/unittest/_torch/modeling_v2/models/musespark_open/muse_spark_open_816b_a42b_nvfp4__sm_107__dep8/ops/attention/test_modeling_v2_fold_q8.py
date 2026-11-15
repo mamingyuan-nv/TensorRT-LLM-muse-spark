@@ -20,7 +20,13 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
     fold_q8 as module,
 )
 
+from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.attention._fuse_fmha import (  # noqa: E501
+    library as fuse_library,
+)
+
 op = module.fold_q8
+#: The largest MMA K this GPU builds (sm_107a 64, sm_103a 32): the build the single-K items run.
+TOP_K = fuse_library.mma_ks_here()[-1]
 
 __extra_import_path__ = ["../../../../..", "."]
 from _validating import certifying  # noqa: E402,F401
@@ -50,6 +56,8 @@ def run(qkv, tokens, mma_k, rows=None):
 @pytest.mark.parametrize("mma_k", [64, 32])
 @pytest.mark.parametrize("cell", op.CELLS, ids=[c.why for c in op.CELLS])
 def test_cell(cell, mma_k, certifying):
+    if mma_k not in fuse_library.mma_ks_here():
+        pytest.skip(f"no MMA K {mma_k} build of the owned context FMHA library on this GPU")
     certifying(op)
     tokens, width, scale = cell.spec["tokens"], cell.spec["width"], cell.spec["scale"]
     qkv = operand(tokens, width, scale, tokens + width)
@@ -64,7 +72,7 @@ def test_cell(cell, mma_k, certifying):
 
 def test_rows_past_the_call_are_not_written():
     qkv = operand(40, 10240, 2.0, 3)
-    q8, _, _ = run(qkv, 33, 64, rows=40)
+    q8, _, _ = run(qkv, 33, TOP_K, rows=40)
     assert (q8[33:].view(torch.uint8) == SENTINEL).all()
     assert not (q8[:33].view(torch.uint8) == SENTINEL).all()
 
@@ -72,7 +80,7 @@ def test_rows_past_the_call_are_not_written():
 def test_a_nan_input_stays_nan():
     qkv = operand(4, 10240, 2.0, 4)
     qkv[2, 777] = float("nan")
-    q8, _, _ = run(qkv, 4, 64)
+    q8, _, _ = run(qkv, 4, TOP_K)
     flat = q8.float().view(4, -1)
     assert torch.isnan(flat[2, 777])
     assert int(torch.isnan(flat).sum()) == 1

@@ -573,3 +573,24 @@ def test_unset_and_zero_give_identical_decisions(env, extra_env):
     env.setenv(_ENV, "0")
     zero = simulate(**run)
     assert unset["trace"] == zero["trace"]
+
+
+# A request parked on an asynchronous prefix load counts against the started-context bound
+# ---------------------------------------------------------------------------
+
+
+def test_a_parked_loader_holds_a_started_slot(env):
+    """Bound 1. A request parked on an asynchronous prefix load counts as started (it holds pages): a new start waits."""
+    from types import SimpleNamespace
+
+    env.setenv(_ENV, "1")
+    pool = PagePool(10_000)
+    loader = make_ctx_request(9, 1000)
+    loader.state_value = -1  # parked (DISAGG_GENERATION_TRANS_IN_PROGRESS): outside the schedulable range
+    pool.mgr.kv_connector_manager = SimpleNamespace(
+        prefix_reservations_enabled=True, has_pending_load=lambda r: r.py_request_id == 9
+    )
+    sched = make_scheduler(pool.mgr, 600)
+    new = make_ctx_request(2, 1000)
+    out = sched.schedule_request([new, loader], set())
+    assert [r.py_request_id for r in out.context_requests] == []

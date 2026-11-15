@@ -86,7 +86,8 @@ def _bind_a2a_v2(path: str) -> SimpleNamespace:
                     ("recv_off", c_i64 * 4), ("ws0", c_vp), ("ws_stride", c_i64), ("sy0", c_vp),
                     ("sy_stride", c_i64), ("off_topk_target", c_i64), ("off_topk_send", c_i64), ("np", c_i),
                     ("ep", c_i), ("me", c_i), ("L", c_i), ("rmax", c_i), ("ep_base", c_i), ("ep_rem", c_i),
-                    ("expert_payload", c_i), ("invalid_id", c_i), ("timeout", c_i64), ("stamps", c_vp)]
+                    ("expert_payload", c_i), ("invalid_id", c_i), ("timeout", c_i64), ("stamps", c_vp),
+                    ("real_rows", c_vp)]
 
     class CombineArgs(ctypes.Structure):
         _fields_ = [("ws0", c_vp), ("ws_stride", c_i64), ("sy0", c_vp), ("sy_stride", c_i64), ("comb_off", c_i64),
@@ -125,7 +126,7 @@ def _bind_a2a_v2(path: str) -> SimpleNamespace:
     )
 
 
-A2A_V2 = Spec("a2a_v2", "musespark_open_dep8_a2a_v2", ("dep8_a2a_v2.cu", "a2a_v2.cuh"), 2, _bind_a2a_v2)
+A2A_V2 = Spec("a2a_v2", "musespark_open_dep8_a2a_v2", ("dep8_a2a_v2.cu", "a2a_v2.cuh"), 3, _bind_a2a_v2)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -196,6 +197,16 @@ def _bind_a2a_stack(path: str) -> SimpleNamespace:
     lib.dep8_a2a_stack_sizes.argtypes = [ctypes.POINTER(c_i64), c_i]
     lib.dep8_a2a_stack_dispatch.restype = c_i
     lib.dep8_a2a_stack_dispatch.argtypes = [ctypes.POINTER(DispatchArgs), c_i, c_vp]
+    lib.dep8_a2a_stack_dispatch_tok.restype = c_i
+    lib.dep8_a2a_stack_dispatch_tok.argtypes = [ctypes.POINTER(DispatchArgs), c_i, c_vp]
+    # lab only (stack16): the served token-grid dispatch's STAMP instantiation (DispatchArgs.stamps = rmax x 32 u64)
+    lib.dep8_a2a_stack_dispatch_tok_stamp.restype = c_i
+    lib.dep8_a2a_stack_dispatch_tok_stamp.argtypes = [ctypes.POINTER(DispatchArgs), c_i, c_vp]
+    # r25a: the lean token-grid dispatch (gen lever a2a_dispatch_lean) + its STAMP instantiation (lab only)
+    lib.dep8_a2a_stack_dispatch_tok_lean.restype = c_i
+    lib.dep8_a2a_stack_dispatch_tok_lean.argtypes = [ctypes.POINTER(DispatchArgs), c_i, c_vp]
+    lib.dep8_a2a_stack_dispatch_tok_lean_stamp.restype = c_i
+    lib.dep8_a2a_stack_dispatch_tok_lean_stamp.argtypes = [ctypes.POINTER(DispatchArgs), c_i, c_vp]
     lib.dep8_a2a_stack_finalize.restype = c_i
     lib.dep8_a2a_stack_finalize.argtypes = [ctypes.POINTER(FinalizeArgs), c_i, c_i, c_vp]
     lib.dep8_a2a_stack_combine.restype = c_i

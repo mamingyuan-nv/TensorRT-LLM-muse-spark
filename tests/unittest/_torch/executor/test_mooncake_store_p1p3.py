@@ -216,53 +216,6 @@ def test_a_seed_without_every_window_is_not_remembered(store_config, monkeypatch
     assert count == 8 * TOKENS_PER_BLOCK and pool.probes == 0
 
 
-def test_router_seeds_every_ranks_cache_from_the_probing_rank(monkeypatch):
-    from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as router_module
-
-    monkeypatch.setenv("TRTLLM_ADP_ROUTER_POOL_AWARE", "1")
-    monkeypatch.setenv(scheduler_module.LOOKUP_CACHE_ENV, "1")
-    seeded = []
-
-    class Connector:
-        def pool_window_groups(self):
-            return (1,)
-
-        def pool_lookup_detail(self, request, local_end):
-            assert local_end == 0 and len(request.get_tokens(0)) == 10000
-            return (9000, (200,)) if request.request_id == 20 else (0, (-1,))
-
-        def seed_pool_lookup(self, request, end_tokens, present_from):
-            seeded.append((request.request_id, request.cache_salt, end_tokens, present_from))
-
-    class Dist:
-        tp_size, tp_rank = 2, 0
-        mapping = SimpleNamespace(dp_size=2)
-
-        def tp_allgather(self, data):
-            assert len(data) == 2 * 4  # per request: id, local match, pool match, one window field
-            other = [20, 0, 0, -1, 21, 0, 4000, 120]  # rank 1 probed request index 1 (id 21)
-            return [list(data), other]
-
-    kvm = SimpleNamespace(
-        enable_block_reuse=True,
-        kv_connector_manager=Connector(),
-        probe_prefix_match_length=lambda tokens, lora, cache_salt=None: 100,
-    )
-    items = [
-        SimpleNamespace(
-            id=i,
-            request=SimpleNamespace(
-                input_token_ids=list(range(10000)), lora_config=None, cache_salt="s%d" % i
-            ),
-        )
-        for i in (20, 21)
-    ]
-    router = router_module.KVCacheAwareADPRouter(Dist(), kvm)
-    router.gather_prefix_matches(items)
-    assert router._all_ranks_prefix_matches == [{20: 9000, 21: 4000}, {20: 9000, 21: 4000}]
-    assert seeded == [(20, "s20", 9000, (200,)), (21, "s21", 4000, (120,))]
-
-
 # ---- P3: batched staging copies ----
 
 

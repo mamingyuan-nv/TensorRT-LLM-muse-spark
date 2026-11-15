@@ -28,6 +28,16 @@ from ...dispatch import TAG
 from . import transport
 
 
+#: gen lever ``gen_pad_route``: the process's real-row word (a CUDA int32 tensor of one element) every v2 dispatch reads,
+#: or None (off: every row of a round routes). Process-wide like the protocol object: one target model per process.
+_REAL_ROWS: List[Optional[torch.Tensor]] = [None]
+
+
+def set_real_rows(word: Optional[torch.Tensor]) -> None:
+    """``gen_pad_route``: every later v2 dispatch of this process routes only the rows before ``word`` (None: all)."""
+    _REAL_ROWS[0] = word
+
+
 class V2Protocol:
     """The v2 round protocol: ``a2a_v2_dispatch`` + ``a2a_v2_combine`` over ``transport``'s region."""
 
@@ -35,10 +45,15 @@ class V2Protocol:
     #: The dispatch kernel writes invalid expert ids into the empty receive slots itself.
     sanitizes = True
 
-    def __init__(self, timeout_cycles: int, max_tokens: int, ll_row_bytes: int) -> None:
+    def __init__(self, timeout_cycles: int, max_tokens: int, ll_row_bytes: int, wide_rows: bool = False) -> None:
         self.timeout_cycles = int(timeout_cycles)
         self.max_tokens = int(max_tokens)
         self.ll_row_bytes = int(ll_row_bytes)
+        #: gen lever ``a2a_bf16_rows``: a round whose dispatch row exceeds the LL row (the BF16-expert layers' 8,240 B)
+        #: runs the fence-protocol dispatch (``a2a_v2_dispatch(ll=False)``: plain rows into the workspace, one
+        #: ``fence.acq_rel.sys`` per CTA and a per-(source, slot) flag) instead of the stock kernels. The row size is
+        #: a construction fact of the layer, so every rank takes the same variant for the same round.
+        self.wide_rows = bool(wide_rows)
         #: The refusal of a prefill-sized round (expected: not logged).
         self.EXPECTED = f"rounds outside 1..{self.max_tokens} tokens per rank"
 
@@ -72,9 +87,14 @@ class V2Protocol:
             if nbytes <= 0 or nbytes % 16:
                 return f"a payload of {tuple(payload.shape[1:])} {payload.dtype} is not whole 16-B rows"
             row += nbytes
-        if 2 * row > self.ll_row_bytes:
+        if 2 * row > self.ll_row_bytes and not self.wide_rows:
             return f"a dispatch row of {row} B exceeds the LL row ({self.ll_row_bytes // 2} B of payload)"
         return None
+
+    def uses_ll(self, payloads: Sequence[torch.Tensor]) -> bool:
+        """The LL dispatch for rows that fit an LL row; the fence dispatch for wider rows (``wide_rows`` only)."""
+        row = sum(p.shape[1] * p.element_size() for p in payloads)
+        return transport.DISPATCH_LL and 2 * row <= self.ll_row_bytes
 
     def dispatch(
         self,
@@ -111,7 +131,9 @@ class V2Protocol:
             expert_id_payload_index,
             int(comm.invalid_token_expert_id),
             self.timeout_cycles,
-            ll=transport.DISPATCH_LL,
+            ll=self.uses_ll(payloads),
+            # gen lever gen_pad_route: the rank's real-row word (None: every row routes)
+            real_rows=_REAL_ROWS[0],
         )
         row = comm.workspace[comm.ep_rank]
         recv = []
@@ -233,14 +255,15 @@ def install(shell: Any, plan: Any) -> None:
     # K2's kernels take 256 tokens per rank; the rounds taken stop at 128 unless the gen lever a2a_verify_256 is
     # named (gen_levers).
     protocol = V2Protocol(transport.timeout_cycles(), _gen_levers.a2a_round_max(min(transport.MAX_TOKENS, v2.max_tokens)),
-                          v2.ll_row_bytes)
+                          v2.ll_row_bytes, wide_rows=_gen_levers.enabled("a2a_bf16_rows"))
     for _, comm in comms:
         Dep8NVLinkOneSided.adopt(comm)
         comm._d8_protocols = (protocol,) + tuple(p for p in comm._d8_protocols if not isinstance(p, V2Protocol))
     logger.info(
         f"{TAG} dep8 a2a_decode installed: the MoE dispatch / combine of all {len(comms)} layers run "
         f"rounds of 1..{protocol.max_tokens} tokens per rank whose rows fit an LL row on the v2 kernels "
-        f"(library {v2.digest}, LL dispatch, pull combine split {transport.COMBINE_SPLIT}); "
+        + ("(wider rows on the v2 fence dispatch: gen lever a2a_bf16_rows) " if protocol.wide_rows else "")
+        + f"(library {v2.digest}, LL dispatch, pull combine split {transport.COMBINE_SPLIT}); "
         f"{len(regions)} sync region(s) of {max(regions.values()) / 2**20:.1f} MiB per rank; "
         "other rounds on the stock kernels"
     )

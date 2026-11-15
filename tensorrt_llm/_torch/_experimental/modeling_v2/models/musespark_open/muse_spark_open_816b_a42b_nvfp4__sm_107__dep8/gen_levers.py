@@ -9,8 +9,8 @@ It is on only for a deployment whose environment names it::
 
     MUSESPARK_OPEN_DEP8_GEN_LEVERS=<lever>[,<lever>...]   unset or empty: no gen lever
     MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS=<int>  global_verify_split_kv's fewest sequences (2..; default 6)
-    MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING=<int>          its one-term (E4M3 Q) ring depth in pages (multiple of 4; 16)
-    MUSESPARK_OPEN_DEP8_GEN_ADP_REQUEST_TOKENS=<int>       kv_balanced_adp's KV tokens per request (>= 0; 68000)
+    MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING=<int>          its one-term (E4M3 Q) ring depth in pages on sm107 (multiple of 4; 16);
+                                                           sm103 keeps its table's 20 (the INFO line says so)
 
 The levers (lossless in kind: no new low-precision format; the AgentX parity rule's lossy levers
 live in ``levers``):
@@ -31,6 +31,13 @@ live in ``levers``):
   bitwise equal to the 128-token one on 1..128-token rounds: EP4/EP8 op matrices); without this
   lever the protocols take rounds of at most ``A2A_DEFAULT_MAX_TOKENS`` (128) tokens per rank,
   the envelope before K2.
+* ``a2a_bf16_rows`` (read by ``a2a_decode``'s install): the two BF16-expert layers' rounds (8,240 B dispatch rows: BF16
+  hidden 4,096 + ids + scales, wider than the v2 LL row's 4,096 B of payload) run the v2 protocol with its
+  fence-protocol dispatch (``a2a_v2_dispatch(ll=False)``) and the v2 pull combine instead of the stock prepare /
+  dispatch / sanitize kernels and the stock or persistent combine. Same receive layout and the same combine reference
+  as the stock round (bitwise, the op matrix). Rounds within the protocol's envelope only (1..128, 1..256 with
+  ``a2a_verify_256``). Measured served cost of the stock path at the DEP8 gen-only shape (B 24 / rank, nsys 1716043):
+  1.3 ms per step median, 2.6 max rank, for the two layers.
 * ``drafter_arena_inplace`` (``ops/spec/arena_relocate``): the DFlash drafter's windowed (VANILLA)
   context arena keeps each generation slot's window in place and moves a per-slot column offset,
   instead of shifting every slot's whole 2,064-column window left every verify step
@@ -56,6 +63,58 @@ live in ``levers``):
   so DFlash verify steps of 17..64 requests overlap them too, as the built-in does under xiaow's
   ``MUSESPARK_OPEN_LARGE_PREPARE_OVERLAP`` (inert there under DEP8). Placement only: the same kernels on the
   same rows, bitwise the one-stream chain. Needs the ``router_pool_overlap`` fast path (raises otherwise).
+* ``router_fused_sum`` (construct, after ``router_bf16x3``): the flat chain's router above its small band (33..512 rows
+  on sm103: DFlash verify steps of 5..64 requests) runs the colleague's TEP ``ops/moe/router_gemm`` -- the same CuTe
+  BF16x3 GEMM and split count, its split-K sum and the metap scale in ONE PDL kernel -- instead of
+  ``router_bf16x3_large`` (the GEMM, a Triton reduce, then a torch multiply). Not bitwise ``router_bf16x3_large`` (the
+  scale is applied inside the sum's FP32 tree); same error class (lab OCI 1720737, 128 / 192 / 256 rows: max |err| /
+  max |logit| 1.7e-7 / 2.5e-7 / 2.8e-7 vs 1.7e-7 / 2.7e-7 / 2.8e-7, every row's top-8 equal to float64's; graph replay over
+  60 cold weights 13.1 vs 16.0 us per call at 192 rows). Rows outside 9..512 keep the served ops.
+* ``router_tail`` (construct, after ``router_fused_sum`` and ``route_fused``; ``ops/moe/router_tail``): in the band
+  where the flat chain's router is the TEP ``router_gemm`` (above ``_d8_router_large_above``, 33 on sm103, up to 512 rows)
+  and its routing is ``fast_route`` (<= 128 rows) or the Torch-order fused routing (above), the GEMM's split-K sum x the
+  metap scale, the top-8 and the BF16 scale cast run as ONE kernel instead of three (``Dep8MoE._d8_route``): bitwise the
+  served chain (lab OCI 1734667, 62 layers eager + graph; its test), the tail 8.81 -> 5.57 us at 248 rows on the router
+  side stream that the dispatch waits for. Refuses a layer without router_fused_sum / route_fused, or whose routing
+  scales are not BF16.
+* ``router_staged`` (construct, after ``router_tail``; ``ops/moe/router_gemm_staged``): in ``router_tail``'s
+  ``router_route``, the router GEMM calls of 129..256 rows (two 128-row tiles; ``router_tail.staged_takes``) run the
+  leader's staged build of the same CuTe BF16x3 GEMM (c8e7ae6, ``Sm100BF16x3RouterGemmStaged``: the same tile,
+  pipeline, K tiles per CTA, MMAs and per-element add, the partial tile leaving through shared memory as one bulk copy
+  per row, the CTA's weight tiles loaded before ``griddepcontrol.wait``): the same partials bit for bit, so the same
+  logits, experts and weights (lab OCI 1778286: 28 cases x 4 builds; GEN r14g). At 256 rows beside the pool GEMM +
+  pre-expert quant the router's exposed time per layer 15.67 -> 10.65 us (mgS1g measured 0.79 ms/step of dispatch
+  waits on the router side stream). Refuses a layer without ``router_tail``.
+* ``prep_append_fold`` (construct; ``kernels/prep_append_fold``): on a pure decode step of 2..128 requests of up to 8 rows
+  each, every layer's ``preattn_prep`` runs as the colleague's TEP ``multi_request_prep_append`` -- the prep plus the K/V
+  append, the E4M3 query, the FMHA scale words and the cumulative query lengths in ONE launch -- and the built-in
+  generation preprocess (``computeSeqAndPaddingOffsets`` + ``applyBiasRopeUpdateKVCacheV2``) stands down for that call
+  (TEP ``attention_forward.eliding``; a call that does not match what the prep wrote runs the real preprocess, which
+  rewrites the same bytes). Bitwise on served state (graph-shadow arm mg10s2 1743279: 0 live-owned differences over 70,180
+  calls; only the shared CUDA-graph padding dummy's page differs, racy in the built-in path too), with a padding-page guard
+  that raises if a padding row ever writes a live request's page (needs ``gen_pad_route``'s real-row word).
+* ``sm103_expert_stack`` (load, ``load_gen_levers``; sm103 only): the gen role's form of the composition's
+  ``expert_tactics`` + ``a2a_stack`` on GB300, where the sm103 composition excludes both (modeling.py
+  ``SM103_EXCLUDED_PATHS``) so that the ctx role, which shares the composition key (its config carries DFlash), keeps
+  its own expert tactics. Installs ``weights.install_expert_tactics`` (the device's table, ``EXPERT_TACTICS_SM103``,
+  checked at load) and ``weights.install_a2a_stack`` (the one-hop dispatch, prerouted experts, finalize push and
+  polling combine on the 60 NVFP4 layers' rounds of 20..256 tokens per rank with ``a2a_verify_256``), both collective
+  and idempotent, after the plan's load-hook fast paths (``a2a_decode`` is installed). Value-exact (a payload word equal
+  to the dispatch sentinel arrives as 0); EP8 op matrix on GB300 ALL PASS, 152 / 256 tokens per rank 176.8 / 198.2 us
+  per round vs v2 190.7 / 210.3 (lab 1774088, GEN r13g). Refuses on any other SM.
+* ``a2a_dispatch_tok`` (load, after ``sm103_expert_stack``; G2a v1, GEN r20g): every a2a_stack round's dispatch
+  runs on the token grid (``lxm_dispatch_tok_kernel``: rmax CTAs, each over the ep peers) instead of the rmax x ep
+  grid -- the same global writes (LX rows, routing metadata, combine tables), token c's within-source ranks computed
+  once, the histograms polled once per CTA, one wave. Bitwise on the EP8 op matrix (5 cases: LX views, metadata,
+  FC2 rows, combine output) and -6.6 us per round at 256 tokens per rank (stack round 201.8 -> 194.4 us, lab
+  1819595, 2 GB300 nodes). Needs the a2a_stack protocol installed (refusal agreed).
+* ``a2a_dispatch_lean`` (load, after ``a2a_dispatch_tok``; r25a, GEN a2a): the token-grid dispatch's LEAN
+  instantiation (``lxm_dispatch_tok_kernel<..., LEAN = true>``, EP8 ``<8, 32>`` and EP16 ``<16, 16>``): the same global
+  writes and values; the receive side issues the polls of a group of ``LEAN_RX_BATCH`` (4) sources before testing any
+  (the served loop pays one load round trip per source: STAMP phase 3 -> 4 = 5.89 / 12.8 us at EP8 / EP16 x 256 rows,
+  ~0.84 us per source, labs 1843189 / 1843190), the histogram chunks of a META thread together, and the second META
+  pass's id loads next to the first's. Needs ``a2a_dispatch_tok`` (every a2a_stack protocol on the token grid;
+  refusal agreed).
 * ``expert_tactic_rows`` (load, after ``expert_tactics``): the dispatched-row spans named by
   ``MUSESPARK_OPEN_DEP8_EXPERT_TACTIC_ROWS`` (``<first>-<last>:<tile>,<config>``, ``;``-separated) take that
   tactic instead of their tuning bucket's, on every flat MoE layer (``ExpertTactics.overrides``; the one-hop
@@ -64,16 +123,6 @@ live in ``levers``):
   agreed: each pair listed by the runner at every multiple of 8 in its span and its tile one the dispatch
   writes. Lossless only for a pair measured bitwise the bucket's tactic at those rows (the lab bench); the
   lever does not check bits.
-* ``kv_balanced_adp`` (construct; attention DP only): the attention-DP request placement (the engine's
-  ``DefaultADPRouter``) places by step cost instead of by request count (``scheduler/adp_router.py``
-  ``set_step_cost_placement``): a rank's load is the KV its active requests hold (prompt + generated tokens) plus
-  ``ADP_REQUEST_TOKENS_ENV`` (68,000) tokens per request, the served DFlash verify step's per-request cost over its
-  per-busiest-rank-KV-token cost (D2x 995857: 0.182 ms per request, 2.67 ms per M tokens; GEN_WALL.md section 1), and
-  each new request goes, longest first, to the least-loaded rank below ``max_num_active_requests``. The default
-  placement fills the ranks with the fewest requests and leaves the busiest rank at 1.17-1.22x the mean KV, which sets
-  the K1a step and the KV wall. Placement only: no request, kernel or arithmetic changes; the router stays a
-  ``DefaultADPRouter`` (the light broadcast's router check). Ignored by a server whose configuration selects another
-  router (conversation affinity, KV-cache-aware routing): only ``DefaultADPRouter`` reads it.
 * ``drafter_conv_fused`` (``ops/spec/dflash2_block_conv``, the colleague's TEP entry copied): the DFlash 2
   drafter's block convolutions (4 per drafter layer, 20 per verify step) run as one Triton launch each
   instead of the image's torch chain of ~8 elementwise launches, bitwise (the op rounds where the chain
@@ -85,15 +134,92 @@ live in ``levers``):
   instead of PyTorch's multi-block radix select; bit for bit ``torch.topk`` (values and indices, ties in its
   bitonic-sort order). Installed through
   ``speculative/dflash.py`` ``set_draft_topk``. DFlash (``dflash7``) deployments only.
+* ``drafter_logit_fold`` (``ops/spec/vocab_topk``'s ``vocab_topk_fold``): the drafter's logit transform (FP32 copy,
+  x multiplier, / softcap, tanh, x softcap: five passes over ``7 x B`` x 202,048 logits) folded into that top-16,
+  which reads the head's BF16 output once and looks every value up in a 65,536-entry table that the drafter's own
+  ``apply_draft_logit_transform`` computed for every BF16 bit pattern (built at the first eager draft step, never
+  inside a CUDA-graph capture: a capture before it declines, logged once, and records the built-in path); bit for
+  bit ``torch.topk`` of the transformed logits (the transform is elementwise). The selector's block logits are a
+  fresh FP32 buffer it fills itself. Installed through ``speculative/dflash.py`` ``set_draft_logit_fold``; steps the
+  fold does not take run the built-in transform. DFlash (``dflash7``) deployments only.
+* ``drafter_topk_v2`` (``ops/spec/vocab_topk_v2``; needs ``drafter_logit_fold``): that fold's first launch replaced by
+  one that ranks the raw 16-bit radix keys of the BF16 logits two per word (no table load per logit), keeps the
+  candidates at or above the tie group of a 16th-of-64-part-maxima threshold and keys only those through the table;
+  the fold's merge launch unchanged. Bit for bit the fold (values and indices, tie order) for every input; the
+  transform's tie groups are checked over all 65,536 keys when the table is built (a transform that fails declines
+  to the fold, one WARNING). GB300 lab: 80.4 vs 240.7 us at 224 rows (GEN r25g 1845450). From ``MIN_ROWS`` (21)
+  rows; fewer rows (or an odd vocabulary) take the fold. One INFO line per distinct row count names the path.
+* ``drafter_ctx_hoist`` (``speculative/dflash.py`` ``set_draft_ctx_hoist``): on a generation-only step the
+  drafter's context projection of the verify rows (``project_target_hidden`` of the K + 1 captured rows per
+  request, ``precompute_context_kv`` at their step-start positions) runs on a side stream from right after the
+  target's forward, overlapping the sampling and acceptance; ``prepare_1st_drafter_inputs`` waits for it before the
+  first use. Neither call depends on the step's acceptance (it only masks and places their rows). Same calls on
+  the same inputs: bitwise. DFlash (``dflash7``) deployments only.
+* ``drafter_window_attention`` (``kernels/drafter_window_attention``, the colleague's TEP window ops called unchanged):
+  the DFlash drafter's windowed block attention (``_dflash_flash_attention``, FlashAttention-2's
+  ``flash_attn_with_kvcache``) runs ``dflash_window_attention_wide`` at 33..1,024 block rows and
+  ``dflash_window_attention`` below, the query heads of a KV head in one tile and the splits bounded to the window;
+  other calls run FA2. Not bitwise FA2 (the colleague's error gate vs float64). Installed at load on the drafter
+  instance (both load stages, idempotent; rank-local, no collective). DFlash (``dflash7``) deployments only.
+* ``verify_fold`` (post-load; ``kernels/step_fold`` + ``ops/spec/verify_fold``, the colleague's TEP ``dflash_verify_fold``
+  design vectorized over the requests; GEN r22g item 3): on a generation-only verify step the strict acceptance, the
+  forced override (counter, pool draw), the ``_seq_lens_cuda`` clone, the rewind and ``kv_lens_cuda += 1``, and
+  ``prepare_1st_drafter_inputs``' integer values (bonus tokens, context lengths, query / context positions, offsets,
+  embedding ids, the store's physical columns / write mask / slot rows / in-place window offsets) run as one launch
+  after the built-in sampler, instead of ~57 launches (~45 on the sampling branch the context hoist's join waits for,
+  ~12 after the join in 1820208_B). The store's tensor statements (the hoist's join, the masked K / V scatter, the
+  length and window updates) stay built-in. Bitwise every value and state the built-in writes. Re-classes the DFlash
+  worker (rank-local, idempotent); the kernel is built at the first eager sampler call (the CUDA-graph warmup), never
+  inside a capture. DFlash (``dflash7``) deployments with the dense (VANILLA) drafter arena only.
+* ``store_fold`` (post-load; ``kernels/step_fold`` + ``ops/spec/store_fold``; GEN r22g C2; needs ``verify_fold``): on a
+  folded step over the in-place windowed drafter arena, the store's tensor statements (the masked K / V scatter into the
+  arena, ``_ctx_len += accepted`` and its clamp, the window base / offset advance and reset, the drafter's lengths and view
+  rows, the ``seq_lens`` fill; ~35 launches, ~0.10 ms per step on the main stream after the hoist's join in mgS9A) run as
+  three launches around the unchanged relocation op. Bitwise every live slot's arena columns and lengths; built with the
+  fold kernel at the first eager sampler call.
+* ``path_walk_tail`` (post-load; ``kernels/step_fold``, the colleague's TEP ``ops/spec/draft_path_walk_tail`` called
+  unchanged; GEN r22g item 3): on a generation-only verify step with greedy drafting, the DFlash 2 selector's walk, the
+  greedy draft argmax over the vocabulary, the KV-length rewind and the next step's input tokens run as one launch
+  after the selector's own gate projection, codebook gathers and einsum, instead of the unary add, the per-position
+  gather / copy / argmax, the ``[B, K, vocab]`` FP32 fill and scatter, the vocabulary argmax, the rewind and the
+  next-token gather / concat (36 launches, 178 us per step on the critical path in 1820208_B). Bitwise the built-in
+  draft tokens, next input tokens and ``kv_lens_cuda`` (same FP32 add, torch's argmax tie / NaN / all -inf rules).
+  Re-classes the DFlash worker (``llm.spec_worker``; rank-local, no collective, idempotent) and builds the walk kernel
+  at install, outside any capture. DFlash (``dflash7``) deployments with a DFlash 2 selector only.
+* ``dense_lt_algos`` (construct; ``kernels/dense_lt_algos``; GB300 only): PyTorch TunableOp, lookup only (tuning off,
+  nothing recorded or written), loaded with GB300's cuBLASLt picks for the fused QKV+gate and the MoE pooler at 192 / 232
+  rows (24 / 29 requests per rank at K = 7): 56.5 -> 52.1 and 19.2 -> 15.5 us per call at 192 rows (lab OCI 1728842).
+  Bitwise the served GEMMs on every in-file and off-file case measured (lab OCI 1729061: the four sites at 8..256 rows,
+  drafter and vocab-head shapes, ``torch.matmul`` and ``F.linear``). Round 8: 16 picks -- also the pooler / QKV+gate at
+  the rows of 27..31 requests per rank, the drafter gate_up and the vocab head (labs 1729494, 1729860; bitwise gate
+  1729894). Process-wide (one TunableOp table): gen role only; another device refuses.
+* ``gen_pad_route`` (construct; attention DP only): under attention DP every rank's decode CUDA graph runs the
+  busiest rank's batch size, the engine pads the others with CUDA-graph dummy requests, and their rows (identical
+  hidden states) all route to the same eight experts: with unequal per-rank counts (a KV-weighted placement, any served
+  gen) one rank's experts compute every rank's padding and the whole step waits in the combine. With the lever the
+  executor writes the rank's real rows of each step (``(1 + max_draft_len)`` per real generation request, context
+  tokens counted whole; an upper bound, the real rows are a prefix) into a device word right before the forward
+  (``runtime_hooks.ForwardRowsWriter``), and every v2 dispatch (``kernels/a2a_decode``, ``a2a_v2.cuh``
+  ``v2_routed_rows``) routes only the rows before it: a padding row is sent nowhere, its combine row is zero. No
+  extra launch; every real row's routing, payload and result are unchanged (bitwise); an ADP-dummy-only rank routes
+  nothing. Rounds on other protocols (the stock kernels above the envelope) are unchanged.
+* ``step_staging`` (construct; ``kernels/step_staging``, GEN r23g B): the work between two decode CUDA graphs as at most
+  two launches -- the colleague's sm103 TEP ``StepInputStaging`` (the prepare's host-to-device writes and device gathers
+  recorded as descriptors and issued as one ``ops/runtime/step_commit`` launch after the prepare; the block offsets over
+  the readable columns only) and ``SampleStoreWriter`` (the sampler store's four ``index_copy_`` and three host
+  snapshots in one launch), imported unchanged, with the colleague's attention-DP refusal replaced by the audited
+  attention-DP prepare (``AdpStepInputStaging``; ``kernels/step_staging`` docstring). The same words at the same
+  addresses (bitwise); a write the stager cannot take runs the built-in statement. Executor hooks
+  (``RuntimeHooks.step_input_stager`` / ``sampler_store_writer``) the shell's ``runtime_hooks`` declares. Shadow arm
+  ``MUSESPARK_OPEN_DEP8_STEP_STAGING_SHADOW=1`` (diagnostic): the built-in writes stay live and the recorded writes go
+  to shadow storages, compared on the device every window. DFlash (``dflash7``) deployments only.
 * ``softcap_fused`` (``ops/head/softcap``, campaign C2b): the logits epilogue of ``MuseSparkOpenLogitsProcessor``
   (the base processor's FP32 cast -- a non-vectorized copy of ``[rows, 202,048]`` -- then ``* multiplier``, ``/ soft_cap``,
   ``tanh``, ``soft_cap *``) runs as the one-kernel ``softcap`` op, bitwise the five-op chain on every BF16 value. Under
   DFlash the composition leaves ``fused_softcap`` out because the drafter scores its drafts through the target's head AND
   its logits processor (a parallel-draft mode hands the drafter the target's processor): bitwise, the op changes neither,
   so this lever brings it back for both calls of a verify step (target 8 x B rows, drafter 7 x B). The patched forward is
-  the base processor's row selection and head call verbatim, then the op -- so it composes with
-  ``vocab_parallel_head_dflash`` (whose head returns the raw BF16 full-vocabulary logits) as with the full head.
-  Installed on the processor class (process-wide; the gen role only); a re-classed processor keeps its own path. DFlash
+  the base processor's row selection and head call verbatim, then the op. Installed on the processor class (process-wide; the gen role only); a re-classed processor keeps its own path. DFlash
   (``dflash7``) deployments only.
 
 ``global_verify_split_kv``'s two parameters (only with the lever named; set without it, they raise): the fewest
@@ -114,13 +240,11 @@ class) give gen-rank memory back to the KV cache:
   place over NVLink (+2.7 GiB per rank); the drafter shares the module. A copy: bitwise the built-in embedding. (Withdrawn
   on 11-06 for a non-bitwise pair check; the cause was the image's DLPack typing of BF16 as float16, fixed by typing
   the segments through bytes, ``kernels/vocab_parallel_embed`` ``typed_segments``.)
-* ``vocab_parallel_head_dflash`` (load, ``load_gen_levers``; ``dflash7`` only): the S8 vocab-parallel head
-  collective as the LM head the target and the DFlash drafter share, raw BF16 out (bitwise the built-in head
-  GEMM at the certified row counts; +2.7 GiB per rank).
-* ``drafter_tp8`` (post-load, ``load_gen_levers(stage="post")``, once the drafter's weights are loaded; ``dflash7``
-  only): the DFlash drafter's ``mem_levers.DRAFTER_TP8_SITES`` projections column-split over the eight ranks
-  (``kernels/adp_column_linear``: the head's collective with 256 slot rows per round), bitwise where the built-in
-  GEMM has no split-K; the DFlash worker makes a rank that drafts nothing take part with 0 rows.
+* ``free_replaced_drafter_head`` (load + post-load, ``load_gen_levers``; ``mem_levers``): the DFlash drafter is built
+  with its own full ``lm_head`` (3.08 GiB on Muse), which ``load_weights_from_target_model`` replaces by the target's;
+  loader state keeps the replaced weight allocated into serving (mgN32 1743251 census: still resident at the
+  KV-estimation forward, so the KV quota is 3.08 GiB smaller). Recorded at the load stage, its storage released at the
+  post-load walk when no module refers to it. No arithmetic changes (bitwise); engagement line with the MiB released.
 """
 
 from __future__ import annotations
@@ -135,10 +259,16 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "drafter_arena_inplace", "prep_rows", "route_fused",
-                            "router_pool_overlap_512", "expert_tactic_rows", "drafter_conv_fused",
-                            "drafter_topk_fused", "kv_balanced_adp", "free_stale_attn_scales", "vocab_parallel_embed",
-                            "vocab_parallel_head_dflash", "drafter_tp8", "softcap_fused")
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
+                            "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
+                            "a2a_dispatch_tok", "a2a_dispatch_lean",
+                            "expert_tactic_rows",
+                            "drafter_conv_fused",
+                            "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
+                            "drafter_window_attention",
+                            "verify_fold", "path_walk_tail", "store_fold", "free_stale_attn_scales", "vocab_parallel_embed",
+                            "softcap_fused", "dense_lt_algos", "prep_append_fold",
+                            "free_replaced_drafter_head", "step_staging", "gen_pad_route")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
 #: The speculative key ``global_verify_split_kv`` needs (``dispatch.speculation_of`` of DFlash, 7 drafts).
@@ -148,9 +278,6 @@ DFLASH_KEY = "dflash7"
 ARENA_RUNWAY = 256
 MIN_REQUESTS_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS"
 RING_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING"
-ADP_REQUEST_TOKENS_ENV = "MUSESPARK_OPEN_DEP8_GEN_ADP_REQUEST_TOKENS"
-#: kv_balanced_adp's KV tokens per request: the served verify step's 0.182 ms per request / 2.67 ms per M tokens.
-ADP_REQUEST_TOKENS = 68_000
 
 
 def _items(value) -> Tuple[str, ...]:
@@ -214,22 +341,20 @@ def verify_params(environ: Mapping[str, str] = os.environ) -> dict:
     return {"min_requests": min_requests, "ring": ring}
 
 
-def adp_request_tokens(environ: Mapping[str, str] = os.environ) -> Optional[int]:
-    """``kv_balanced_adp``'s KV tokens per request (``ADP_REQUEST_TOKENS`` unless ``ADP_REQUEST_TOKENS_ENV`` sets it);
-    None when the lever is not named.
+def _ring_note() -> str:
+    """For the INFO line on a device other than sm107: ``RING_ENV`` sets sm107's one-term ring only
+    (``multi_request_split_kv.configure``), so name the depth this device's table gives. Empty on sm107 (and
+    without a device)."""
+    import torch
 
-    Raises:
-        ValueError: a malformed or negative value, or the value set while ``kv_balanced_adp`` is not named.
-    """
-    value = _int_env(environ, ADP_REQUEST_TOKENS_ENV)
-    named = enabled("kv_balanced_adp", environ)
-    if value is not None and not named:
-        raise ValueError(f"{_dispatch.TAG} dep8 {ADP_REQUEST_TOKENS_ENV} set without the gen lever kv_balanced_adp")
-    if value is not None and value < 0:
-        raise ValueError(f"{_dispatch.TAG} dep8 {ADP_REQUEST_TOKENS_ENV}={value}: a non-negative token count")
-    if not named:
-        return None
-    return ADP_REQUEST_TOKENS if value is None else value
+    from .ops.attention import multi_request_split_kv as _mr
+
+    if not torch.cuda.is_available():
+        return ""
+    sm = _mr.device_sm(torch.cuda.current_device())
+    if sm == 107:
+        return ""
+    return f" (sm107 only; sm{sm} runs its table's {_mr.RING_STAGES_BY_SM.get(sm, {}).get(1)})"
 
 
 def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
@@ -243,9 +368,11 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     names = requested(environ)
     params = verify_params(environ)
     row_overrides(environ)  # a malformed value or the value without its lever raises at construction
-    request_tokens = adp_request_tokens(environ)  # likewise
     if not names:
         return ()
+    if "drafter_topk_v2" in names and "drafter_logit_fold" not in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2 needs drafter_logit_fold (it replaces that "
+                         "fold's first launch)")
     installed = []
     if "global_verify_split_kv" in names:
         spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
@@ -275,42 +402,137 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "router_pool_overlap_512" in names:
         install_router_pool_overlap_512(text_model)
         installed.append("router_pool_overlap_512")
+    if "router_fused_sum" in names:
+        install_router_fused_sum(text_model)
+        installed.append("router_fused_sum")
+    if "router_tail" in names:
+        install_router_tail(text_model)
+        installed.append("router_tail")
+    if "router_staged" in names:
+        install_router_staged(text_model)
+        installed.append("router_staged")
+    if "prep_append_fold" in names:
+        from .kernels.prep_append_fold import layer as _fold
+
+        _fold.install(text_model)
+        installed.append("prep_append_fold")
     if "drafter_conv_fused" in names:
         install_drafter_conv_fused(model_config)
         installed.append("drafter_conv_fused")
     if "drafter_topk_fused" in names:
         install_drafter_topk_fused(model_config)
         installed.append("drafter_topk_fused")
-    if "kv_balanced_adp" in names:
-        install_kv_balanced_adp(model_config, request_tokens)
-        installed.append("kv_balanced_adp")
+    if "drafter_logit_fold" in names:
+        install_drafter_logit_fold(model_config, topk_v2="drafter_topk_v2" in names)
+        installed.append("drafter_logit_fold")
+        if "drafter_topk_v2" in names:
+            installed.append("drafter_topk_v2")
+    if "drafter_ctx_hoist" in names:
+        install_drafter_ctx_hoist(model_config)
+        installed.append("drafter_ctx_hoist")
     if "softcap_fused" in names:
         install_softcap_fused(model_config)
         installed.append("softcap_fused")
+    if "dense_lt_algos" in names:
+        install_dense_lt_algos()
+        installed.append("dense_lt_algos")
+    if "step_staging" in names:
+        install_step_staging(text_model, model_config, environ)
+        installed.append("step_staging")
+    if "gen_pad_route" in names:
+        install_gen_pad_route(text_model, model_config)
+        installed.append("gen_pad_route")
+    ring_note = _ring_note() if "global_verify_split_kv" in installed else ""
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
-        f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}); "
+        f"(verify split-KV min_requests {params['min_requests'] or 'default'}, ring {params['ring'] or 'default'}"
+        f"{ring_note}); "
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
 
 
-def install_kv_balanced_adp(model_config: Any, request_tokens: int) -> None:
-    """Turn on the engine router's step-cost placement in this process (``kv_balanced_adp``).
+class RealRowsWriter:
+    """``gen_pad_route``'s ``runtime_hooks.ForwardRowsWriter``: the device word every v2 dispatch reads (the rank's
+    real rows of the step) and its per-step write."""
+
+    #: The word's value when every row must route (a context step, or before the first forward).
+    ALL_ROWS = 1 << 30
+
+    def __init__(self, per_request: int, device: Any = None) -> None:
+        import torch
+
+        self.per_request = int(per_request)
+        self.rows = torch.full((1,), self.ALL_ROWS, dtype=torch.int32, device=device if device is not None else "cuda")
+        self._last: Optional[int] = None
+        self.steps = 0
+        #: Per-step host observers (``observer(step)``, after the word is written), e.g. ``prep_append_fold``'s
+        #: padding-page guard poll: the list on the model (``text_model._d8_step_observers``) at install.
+        self.observers: list = []
+
+    def real_rows(self, scheduled_requests: Any) -> int:
+        """An upper bound of the step's real rows, which are a prefix of its rows (the engine appends its CUDA-graph
+        padding after them): ``per_request`` per real generation request; any context request -> ``ALL_ROWS``."""
+        if any(not r.is_attention_dp_dummy for r in scheduled_requests.context_requests):
+            return self.ALL_ROWS
+        gen = sum(1 for r in scheduled_requests.generation_requests
+                  if not r.is_attention_dp_dummy and not getattr(r, "is_cuda_graph_dummy", False))
+        return self.per_request * gen
+
+    def before_forward(self, scheduled_requests: Any) -> None:
+        rows = self.real_rows(scheduled_requests)
+        if rows != self._last:  # in stream order before this forward; an unchanged word needs no write
+            self.rows.fill_(rows)
+            self._last = rows
+        if self.steps == 0:
+            logger.info(f"{_dispatch.TAG} dep8 gen lever gen_pad_route: first forward, real rows {rows} "
+                        f"({self.per_request} per generation request)")
+        self.steps += 1
+        for observer in self.observers:
+            observer(self.steps)
+
+
+def install_step_staging(text_model: Any, model_config: Any, environ: Mapping[str, str] = os.environ) -> None:
+    """``step_staging``: the attention-DP step input staging and the sampler store writer as the shell's executor
+    hooks (``kernels/step_staging.install``: ``text_model._d8_runtime_extra``). Rank-local, idempotent.
 
     Raises:
-        ValueError: the deployment is not attention DP (there is no attention-DP placement to change).
+        ValueError: on a deployment that is not DFlash with 7 drafts (the audited prepare is DFlash's).
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever step_staging needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from .kernels import step_staging as _staging
+
+    _staging.install(text_model, model_config, environ)
+
+
+def install_gen_pad_route(text_model: Any, model_config: Any) -> int:
+    """``gen_pad_route``: the real-row word on every v2 dispatch of this process and its writer on the model
+    (``text_model._d8_forward_rows``, exposed as ``RuntimeHooks.forward_rows``). Returns the rows per request.
+
+    Raises:
+        ValueError: the deployment is not attention DP (no attention-DP padding to skip).
     """
     mapping = getattr(model_config, "mapping", None)
     if mapping is None or not getattr(mapping, "enable_attention_dp", False):
-        raise ValueError(f"{_dispatch.TAG} dep8 gen lever kv_balanced_adp needs attention DP")
-    from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as _adp_router
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever gen_pad_route needs attention DP")
+    spec = getattr(model_config, "spec_config", None)
+    per_request = 1 + int(getattr(spec, "max_draft_len", 0) or 0) if spec is not None else 1
+    writer = RealRowsWriter(per_request)
+    writer.observers = getattr(text_model, "_d8_step_observers", [])
+    from .kernels import a2a_decode as _a2a_decode
 
-    _adp_router.set_step_cost_placement(int(request_tokens))
+    _a2a_decode.set_real_rows(writer.rows)
+    text_model._d8_forward_rows = writer
     logger.info(
-        f"{_dispatch.TAG} dep8 gen lever kv_balanced_adp: attention-DP placement by step cost (held KV tokens + "
-        f"{int(request_tokens)} tokens per request) in DefaultADPRouter (GEN LEVER, not a fast path)"
+        f"{_dispatch.TAG} dep8 gen lever gen_pad_route: v2 dispatches route only each step's real rows "
+        f"({per_request} per generation request; CUDA-graph padding rows reach no expert) (GEN LEVER, not a fast path)"
     )
+    return per_request
 
 
 def install_drafter_arena_inplace(model_config: Any) -> None:
@@ -334,6 +556,123 @@ def install_drafter_arena_inplace(model_config: Any) -> None:
     _dflash.set_window_arena_inplace(
         arena_relocate, ARENA_RUNWAY, source=f"{_dispatch.TAG} dep8 gen lever drafter_arena_inplace"
     )
+
+
+#: The package of the colleague's sm103 TEP target (``router_fused_sum`` calls its ``ops/moe/router_gemm`` unchanged).
+TEP_PACKAGE = (
+    "tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open."
+    "muse_spark_open_816b_a42b_nvfp4__sm_103__tep"
+)
+
+
+def install_router_fused_sum(text_model: Any) -> int:
+    """``router_fused_sum``: the large router op of every flat MoE layer becomes the TEP ``router_gemm`` at its rows
+    (9..512), the served large op elsewhere (idempotent). Returns how many layers.
+
+    Raises:
+        ValueError: when no flat MoE layer carries the ``router_bf16x3`` ops (the lever would do nothing).
+    """
+    import importlib
+
+    tep = importlib.import_module(TEP_PACKAGE + ".ops.moe.router_gemm")
+    count = 0
+    for layer in getattr(text_model, "layers", ()):
+        moe = getattr(layer, "feed_forward", None)
+        ops = getattr(moe, "_d8_router_ops", None)
+        if ops is None:
+            continue
+        small, large = ops
+        if not getattr(large, "_d8_fused_sum", False):
+            served = large
+
+            def fused(hidden_states, weight, scale, _served=served):
+                if tep.MIN_ROWS <= hidden_states.shape[0] <= tep.MAX_ROWS:
+                    return tep.router_gemm(hidden_states, weight, scale)
+                return _served(hidden_states, weight, scale)
+
+            fused._d8_fused_sum = True
+            moe._d8_router_ops = (small, fused)
+        count += 1
+    if not count:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_fused_sum: no flat MoE layer runs router_bf16x3")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever router_fused_sum: {count} MoE routers run the TEP router_gemm (BF16x3 GEMM, "
+        f"split-K sum + scale in one PDL kernel) at {tep.MIN_ROWS}..{tep.MAX_ROWS} rows above the small band "
+        "(GEN LEVER, budgeted: not bitwise router_bf16x3_large)"
+    )
+    return count
+
+
+def install_router_tail(text_model: Any) -> int:
+    """``router_tail``: every flat MoE layer's router band runs ``ops.moe.router_tail.router_route``
+    (``Dep8MoE._d8_route``). Returns how many layers (idempotent).
+
+    Raises:
+        ValueError: a flat MoE layer whose large router op is not ``router_fused_sum``'s, whose routing method does not
+            run the Torch-order fused routing (``route_fused``), or whose routing scales are not BF16; no flat MoE layer.
+    """
+    import torch
+
+    from .ops.moe import router_tail as _tail
+
+    count = 0
+    for index, layer in enumerate(getattr(text_model, "layers", ())):
+        moe = getattr(layer, "feed_forward", None)
+        ops = getattr(moe, "_d8_router_ops", None)
+        if ops is None:
+            continue
+        if not getattr(ops[1], "_d8_fused_sum", False):
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_tail: layer {index}'s router is not "
+                             "router_fused_sum's TEP router_gemm (name router_fused_sum)")
+        experts = moe.experts
+        routing = experts.routing_method
+        if not (getattr(routing, "_full_routing_all_batches", False) and getattr(routing, "_full_routing_torch_order", False)):
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_tail: layer {index}'s routing above 128 rows is not "
+                             "the Torch-order fused kernel (name route_fused)")
+        dtype = experts.backend.input_requirement.routing_scales_dtype
+        if dtype != torch.bfloat16:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_tail: layer {index}'s routing scales are {dtype}, "
+                             "the tail stores BF16")
+        moe._d8_router_tail = _tail
+        count += 1
+    if not count:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_tail: no flat MoE layer runs router_bf16x3")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever router_tail: {count} MoE layers run the router GEMM + one tail kernel "
+        f"(split-K sum x scale, top-8, BF16 scales) above the small band up to {_tail.MAX_ROWS} rows "
+        "(GEN LEVER, bitwise the served three-kernel tail)"
+    )
+    return count
+
+
+def install_router_staged(text_model: Any) -> int:
+    """``router_staged``: every flat MoE layer that runs ``router_tail`` takes the staged router GEMM in its band
+    (``Dep8MoE._d8_router_staged``). Returns how many layers (idempotent).
+
+    Raises:
+        ValueError: a flat MoE layer without ``router_tail``; no flat MoE layer.
+    """
+    from .ops.moe import router_tail as _tail
+
+    count = 0
+    for index, layer in enumerate(getattr(text_model, "layers", ())):
+        moe = getattr(layer, "feed_forward", None)
+        if getattr(moe, "_d8_router_ops", None) is None:
+            continue
+        if getattr(moe, "_d8_router_tail", None) is None:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_staged: layer {index} does not run router_tail "
+                             "(name router_tail)")
+        moe._d8_router_staged = True
+        count += 1
+    if not count:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_staged: no flat MoE layer runs router_bf16x3")
+    epi_mode, prologue = _tail.STAGED_BUILD
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever router_staged: {count} MoE layers run the staged router GEMM (c8e7ae6, build "
+        f"{epi_mode}{' + weight prologue' if prologue else ''}) at {_tail.STAGED_MIN_ROWS}..{_tail.STAGED_MAX_ROWS} rows "
+        "(GEN LEVER, bitwise the served GEMM)"
+    )
+    return count
 
 
 def install_prep_rows(text_model: Any) -> int:
@@ -459,6 +798,103 @@ def install_expert_tactic_rows(shell: Any, environ: Mapping[str, str] = os.envir
     return count
 
 
+def install_sm103_expert_stack(shell: Any) -> bool:
+    """``sm103_expert_stack``: ``expert_tactics`` + ``a2a_stack`` on the gen role of a GB300 deployment (module
+    docstring). Returns whether the stack protocol was newly installed (False: already there). Collective over the
+    TP group (both installers agree their refusals).
+
+    Raises:
+        ValueError: on a device other than sm103, without the plan's ``a2a_decode``, or when either installer refuses.
+    """
+    from tensorrt_llm.logger import logger
+
+    from . import weights as _weights
+    from .comm import moe_comms
+    from .kernels.a2a_stack import StackProtocol
+    from .kernels.expert_tactics.table import device_sm
+
+    sm = device_sm()
+    if sm != 103:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever sm103_expert_stack is the sm103 form of expert_tactics + "
+                         f"a2a_stack; on sm{sm} the composition serves them (do not name the lever)")
+    plan = getattr(shell, "_plan", None)
+    if plan is None or "a2a_decode" not in plan.paths:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever sm103_expert_stack needs the plan's a2a_decode")
+    comms = [comm for _, comm in moe_comms(shell.llm.model) if comm is not None]
+    before = any(isinstance(p, StackProtocol) for comm in comms for p in getattr(comm, "_d8_protocols", ()))
+    _weights.install_expert_tactics(shell, plan)
+    _weights.install_a2a_stack(shell, plan)
+    if before:
+        return False
+    logger.info(f"{_dispatch.TAG} dep8 gen lever sm103_expert_stack: expert_tactics (sm103 table) + a2a_stack installed "
+                f"on the gen role ({len(comms)} MoE communication objects)")
+    return True
+
+
+def install_a2a_dispatch_tok(shell: Any) -> bool:
+    """``a2a_dispatch_tok``: every a2a_stack protocol of the model's MoE communication objects dispatches on the token
+    grid (``StackProtocol.token_grid``; module docstring). Returns whether this call switched any (False: already on).
+    Collective over the TP group (refusal agreed).
+
+    Raises:
+        ValueError: no MoE communication object carries the a2a_stack protocol (name ``sm103_expert_stack`` first).
+    """
+    from tensorrt_llm.logger import logger
+
+    from .comm import moe_comms
+    from .kernels.a2a_stack import StackProtocol
+
+    comms = [comm for _, comm in moe_comms(shell.llm.model) if comm is not None]
+    stacks = [p for comm in comms for p in getattr(comm, "_d8_protocols", ()) if isinstance(p, StackProtocol)]
+
+    def install():
+        if not stacks:
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_dispatch_tok needs the a2a_stack protocol "
+                             f"(sm103_expert_stack, installed before it)")
+        changed = sum(1 for p in stacks if not p.token_grid)
+        for p in stacks:
+            p.token_grid = True
+        return changed
+
+    changed = _dispatch.agreed_install(_weights_mapping(shell), install)
+    if changed:
+        logger.info(f"{_dispatch.TAG} dep8 gen lever a2a_dispatch_tok: {len(stacks)} a2a_stack protocols dispatch on the "
+                    f"token grid (lxm_dispatch_tok_kernel; same writes as the rmax x ep grid)")
+    return changed > 0
+
+
+def install_a2a_dispatch_lean(shell: Any) -> bool:
+    """``a2a_dispatch_lean``: every a2a_stack protocol of the model's MoE communication objects dispatches with the
+    token-grid kernel's LEAN instantiation (``StackProtocol.lean``; module docstring). Returns whether this call
+    switched any (False: already on). Collective over the TP group (refusal agreed).
+
+    Raises:
+        ValueError: no a2a_stack protocol, or one not on the token grid (name ``a2a_dispatch_tok`` first).
+    """
+    from tensorrt_llm.logger import logger
+
+    from .comm import moe_comms
+    from .kernels.a2a_stack import LEAN_RX_BATCH, StackProtocol
+
+    comms = [comm for _, comm in moe_comms(shell.llm.model) if comm is not None]
+    stacks = [p for comm in comms for p in getattr(comm, "_d8_protocols", ()) if isinstance(p, StackProtocol)]
+
+    def install():
+        if not stacks or not all(p.token_grid for p in stacks):
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever a2a_dispatch_lean needs every a2a_stack protocol on the "
+                             f"token grid (sm103_expert_stack and a2a_dispatch_tok, installed before it)")
+        changed = sum(1 for p in stacks if not p.lean)
+        for p in stacks:
+            p.lean = True
+        return changed
+
+    changed = _dispatch.agreed_install(_weights_mapping(shell), install)
+    if changed:
+        logger.info(f"{_dispatch.TAG} dep8 gen lever a2a_dispatch_lean: {len(stacks)} a2a_stack protocols dispatch with "
+                    f"the lean token-grid kernel (receive groups of {LEAN_RX_BATCH} sources; same writes and values)")
+    return changed > 0
+
+
 def _weights_mapping(shell: Any):
     from .weights import _mapping
 
@@ -561,23 +997,134 @@ def install_drafter_topk_fused(model_config: Any) -> None:
     )
 
 
+def install_drafter_logit_fold(model_config: Any, topk_v2: bool = False) -> None:
+    """``drafter_logit_fold``: hand ``speculative/dflash.py`` the fold of the drafter's logit transform into the
+    full-vocabulary top-16 (``vocab_topk_fold``). The table is built per drafter (and its multiplier / softcap) at
+    the first EAGER step that takes the fold, logged once; under a CUDA-graph capture with no table yet the fold
+    declines (one WARNING; that graph records the built-in path), so no graph ever reads a table another graph's
+    replay fills. A call the op does not take returns None (the built-in runs).
+
+    ``topk_v2`` (gen lever ``drafter_topk_v2``): beside the table, on the same eager step, ``tie_lo`` of it (checked
+    over all 65,536 keys; a failure keeps the fold, one WARNING); then calls of at least ``MIN_ROWS`` rows with an even
+    vocabulary run ``vocab_topk_fold_v2`` (the same bits), the others the fold. One INFO line per distinct row count.
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    import torch
+
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    from .ops.spec.vocab_topk import transform_table, vocab_topk_fold
+    from .ops.spec.vocab_topk_v2 import MIN_ROWS, tie_lo, vocab_topk_fold_v2
+
+    tables = {}
+    los = {}
+    warned = []
+    paths = set()
+
+    def fold(logits, k, draft_model):
+        multiplier = getattr(draft_model, "logit_multiplier", 1.0)
+        softcap = getattr(draft_model, "logit_softcap", None)
+        if multiplier == 1.0 and softcap is None:
+            return None  # no transform: the built-in top-k ranks the BF16 logits themselves
+        key = (id(draft_model), multiplier, softcap, logits.device)
+        if key not in tables:
+            if torch.cuda.is_current_stream_capturing():
+                # Never under a capture: the table's kernels would be recorded into that graph and the tensor would hold
+                # values only after it replayed, while every later graph would read it. This graph captures the
+                # built-in transform + top-k; an eager step (the engine's warm-up runs one first) builds the table.
+                if not warned:
+                    warned.append(key)
+                    logger.warning(
+                        f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold declined inside a CUDA-graph capture: no "
+                        "transform table yet (built only on an eager step); this graph runs the built-in transform"
+                    )
+                return None
+            try:
+                tables[key] = transform_table(draft_model.apply_draft_logit_transform, logits.device)
+            except ValueError as exc:  # a transform that is not FP32-valued: never folded
+                tables[key] = None
+                logger.warning(f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold declined: {exc}")
+            else:
+                logger.info(
+                    f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold: transform table built for multiplier "
+                    f"{multiplier!r} softcap {softcap!r} on {logits.device} (eager)"
+                )
+                if topk_v2:
+                    try:
+                        lo = tie_lo(tables[key])
+                    except ValueError as exc:  # the transform's tie groups are not R intervals: the fold stays
+                        los[key] = None
+                        logger.warning(f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2 declined: {exc}; the fold runs")
+                    else:
+                        assert lo.is_cuda and not lo.is_meta, "drafter_topk_v2: lo must be a materialized CUDA tensor"
+                        los[key] = lo
+                        logger.info(
+                            f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2: tie groups of the transform checked over "
+                            f"65,536 keys (eager); v2 first launch from {MIN_ROWS} rows"
+                        )
+        table = tables[key]
+        if table is None:
+            return None
+        try:
+            vocab_topk_fold.is_valid(logits, k, table)
+        except ValueError:
+            return None
+        lo = los.get(key)
+        if lo is not None:
+            rows = logits.numel() // logits.shape[-1]
+            v2 = rows >= MIN_ROWS and logits.shape[-1] % 2 == 0 and logits.data_ptr() % 4 == 0  # BF16 pairs
+            if (rows, v2) not in paths:
+                paths.add((rows, v2))
+                target = "vocab_topk_fold_v2" if v2 else f"vocab_topk_fold (below {MIN_ROWS} rows / odd / unaligned)"
+                logger.info(
+                    f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2: {rows} rows x {logits.shape[-1]} -> {target}"
+                )
+            if v2:
+                return vocab_topk_fold_v2(logits, k, table, lo)
+        return vocab_topk_fold(logits, k, table)
+
+    _dflash.set_draft_logit_fold(fold, source=f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold: the drafter's logit transform is folded into the "
+        "full-vocabulary top-16 (vocab_topk_fold, GEN LEVER, bitwise torch.topk of the transformed logits)"
+    )
+
+
+def install_drafter_ctx_hoist(model_config: Any) -> None:
+    """``drafter_ctx_hoist``: turn on ``speculative/dflash.py``'s drafter context hoist (see the lever list).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts.
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_ctx_hoist needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    _dflash.set_draft_ctx_hoist(f"{_dispatch.TAG} dep8 gen lever drafter_ctx_hoist")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever drafter_ctx_hoist: the drafter's context projection of the verify rows runs "
+        "on a side stream under the sampling and acceptance (GEN LEVER, bitwise: same calls, same inputs)"
+    )
+
+
 def construct_mem_levers(text_model: Any, model_config: Any, environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
     """The construct-time memory levers ``ENV`` names (``mem_levers``), on the adopted text model; the names it
     applied. Also refuses, at construction, a load-time memory lever the deployment cannot take.
 
-    Raises:
-        ValueError: ``vocab_parallel_head_dflash`` named on a deployment that is not DFlash with 7 drafts.
     """
     names = requested(environ)
-    for lever in ("vocab_parallel_head_dflash", "drafter_tp8"):
-        if lever not in names:
-            continue
-        spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
-        if spec != DFLASH_KEY:
-            raise ValueError(
-                f"{_dispatch.TAG} dep8 gen lever {lever} needs DFlash with 7 drafts ({DFLASH_KEY}); "
-                f"this deployment's speculation is {spec!r}"
-            )
     done = []
     if "free_stale_attn_scales" in names:
         from . import mem_levers as _mem
@@ -595,30 +1142,162 @@ def construct_mem_levers(text_model: Any, model_config: Any, environ: Mapping[st
 def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: str = "load") -> Tuple[str, ...]:
     """The load-time memory levers ``ENV`` names (``mem_levers``), after the plan's load-hook fast paths; the names
     installed now (an already installed lever is skipped: idempotent). ``stage`` "load" (the target's
-    ``load_weights``) or "post" (the post-load walk, after the drafter's weights): ``drafter_tp8`` installs only at
-    "post". Collective over the TP group when a load-time lever is named: every rank calls this at the same point."""
+    ``load_weights``) or "post" (the post-load walk, after the drafter's weights). Collective over the TP group when a load-time lever is named: every rank calls this at the same point."""
     if stage not in ("load", "post"):
         raise ValueError(f"{_dispatch.TAG} dep8 load_gen_levers: stage {stage!r}")
     names = requested(environ)
     done = []
+    if "drafter_window_attention" in names and install_drafter_window_attention(shell, stage):
+        done.append("drafter_window_attention")
+    done.extend(install_step_folds(shell, names, stage))
+    if "sm103_expert_stack" in names and install_sm103_expert_stack(shell):
+        done.append("sm103_expert_stack")
+    if "a2a_dispatch_tok" in names and install_a2a_dispatch_tok(shell):
+        done.append("a2a_dispatch_tok")
+    if "a2a_dispatch_lean" in names and install_a2a_dispatch_lean(shell):
+        done.append("a2a_dispatch_lean")
     if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
         done.append("expert_tactic_rows")
-    if {"vocab_parallel_head_dflash", "vocab_parallel_embed", "drafter_tp8"} & set(names):
+    if "vocab_parallel_embed" in names:
         from . import mem_levers as _mem
 
-        if "vocab_parallel_head_dflash" in names and _mem.install_vocab_parallel_head_dflash(shell) is not None:
-            done.append("vocab_parallel_head_dflash")
-        if "vocab_parallel_embed" in names and _mem.install_vocab_parallel_embed(shell) is not None:
+        if _mem.install_vocab_parallel_embed(shell) is not None:
             done.append("vocab_parallel_embed")
-        if stage == "post" and "drafter_tp8" in names and _mem.install_drafter_tp8(shell) is not None:
-            done.append("drafter_tp8")
+    if "free_replaced_drafter_head" in names:
+        from . import mem_levers as _mem
+
+        if stage == "load":
+            _mem.record_drafter_head(shell)
+        elif _mem.free_replaced_drafter_head(shell) is not None:
+            done.append("free_replaced_drafter_head")
     return tuple(done)
+
+
+def install_drafter_window_attention(shell: Any, stage: str = "post") -> bool:
+    """``drafter_window_attention``: wrap the loaded drafter's VANILLA block attention
+    (``kernels/drafter_window_attention``). Returns True when this call wrapped it (False: already wrapped, or no
+    drafter yet at the "load" stage).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts, or a drafter the wrapper cannot take; at the
+            "post" stage, when there is still no drafter.
+    """
+    lm = getattr(shell, "llm", shell)
+    config = getattr(lm, "model_config", None) or getattr(shell, "model_config", None)
+    spec = _dispatch.speculation_of(getattr(config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever drafter_window_attention needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    draft = getattr(lm, "draft_model", None)
+    if draft is None:
+        if stage == "post":
+            raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_window_attention: no drafter after the load")
+        return False
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .kernels import drafter_window_attention as _dwa
+
+    if isinstance(getattr(draft, "_dflash_flash_attention", None), _dwa.DrafterWindowAttention):
+        return False
+    why = _dwa.wrap(draft, bool(get_env_enable_pdl()))
+    if why is not None:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_window_attention cannot serve: {why}")
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever drafter_window_attention installed: the drafter's windowed block attention "
+        f"runs the TEP window ops (wide at {_dwa.WIDE_ROWS[0]}..{_dwa.WIDE_ROWS[1]} block rows, one-request below; "
+        "other calls FlashAttention-2) (GEN LEVER, not bitwise FA2: the colleague's float64 error gate)"
+    )
+    return True
+
+
+#: The gen levers ``kernels/step_fold`` installs on the DFlash worker.
+STEP_FOLD_LEVERS = ("verify_fold", "path_walk_tail", "store_fold")
+
+
+def install_step_folds(shell: Any, names: Tuple[str, ...], stage: str = "post") -> Tuple[str, ...]:
+    """``verify_fold`` / ``path_walk_tail``: re-class the DFlash worker for the folded step bookkeeping
+    (``kernels/step_fold``). At the "load" stage it only checks the deployment (the drafter's selector is read after
+    the drafter's weights load); installs at "post". Returns the levers this call turned on (rank-local, idempotent).
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts; at "post", without a spec worker (or, for
+            ``path_walk_tail``, a drafter with a DFlash 2 candidate selector), or on a worker the folds cannot take
+            (``step_fold.unsupported_reason``).
+    """
+    wanted = tuple(name for name in STEP_FOLD_LEVERS if name in names)
+    if not wanted:
+        return ()
+    lm = getattr(shell, "llm", shell)
+    config = getattr(lm, "model_config", None) or getattr(shell, "model_config", None)
+    spec = _dispatch.speculation_of(getattr(config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever {','.join(wanted)} needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    if stage != "post":
+        return ()
+    worker = getattr(lm, "spec_worker", None)
+    draft = getattr(lm, "draft_model", None)
+    selector = getattr(draft, "candidate_selector", None)
+    if worker is None or ("path_walk_tail" in wanted and selector is None):
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever {','.join(wanted)} needs the DFlash worker (and, for path_walk_tail, a "
+            f"DFlash 2 drafter with a candidate selector) after the load (worker {type(worker).__name__}, drafter "
+            f"{type(draft).__name__}, selector {type(selector).__name__})"
+        )
+    from .kernels import step_fold as _step_fold
+
+    flags = {"verify_fold": "_fold_verify", "path_walk_tail": "_fold_path_walk_tail", "store_fold": "_fold_store"}
+    before = {name: bool(getattr(worker, flags[name], False)) for name in wanted}
+    walk = "path_walk_tail" in wanted
+    if not _step_fold.install(
+        worker,
+        path_walk_tail=walk,
+        verify_fold="verify_fold" in wanted,
+        store_fold="store_fold" in wanted,
+        tep_package=TEP_PACKAGE if walk else None,
+        top_k=int(selector.top_k) if walk else None,
+        positions=int(worker.max_draft_len) if walk else None,
+    ):
+        return ()
+    done = tuple(name for name in wanted if not before[name])
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen levers {','.join(done)}: DFlash worker re-classed as {type(worker).__name__} "
+        + ("(verify_fold: acceptance + step bookkeeping in one launch, built at the first eager sampler call) "
+           if "verify_fold" in done else "")
+        + (f"(path_walk_tail: the TEP draft_path_walk_tail, top-k {int(selector.top_k)}, K {int(worker.max_draft_len)}, "
+           "built at install) " if "path_walk_tail" in done else "")
+        + "(GEN LEVER, bitwise the built-in step)"
+    )
+    return done
+
+
+def install_dense_lt_algos(tunable: Any = None, capability: Optional[Tuple[int, int]] = None) -> int:
+    """``dense_lt_algos``: TunableOp on, lookup only, with GB300's cuBLASLt picks for the decode dense projections
+    (``kernels/dense_lt_algos``). Rank-local; every rank of a GB300 gen loads the same table. Returns the entry count.
+
+    Raises:
+        ValueError: on another device, or when TunableOp refuses the table (``kernels.dense_lt_algos.install``).
+    """
+    from .kernels import dense_lt_algos as _lt
+
+    loaded = _lt.install(tunable=tunable, capability=capability)
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever dense_lt_algos: TunableOp lookup-only (tuning off, nothing recorded or written) "
+        f"with {len(loaded)} GB300 cuBLASLt picks: "
+        + ", ".join(f"{params} -> {algo.split('_splitk')[0]}" for _, params, algo in loaded)
+        + " (GEN LEVER, bitwise the served GEMMs: lab OCI 1729061)"
+    )
+    return len(loaded)
 
 
 def install_softcap_fused(model_config: Any) -> None:
     """``softcap_fused``: ``MuseSparkOpenLogitsProcessor`` (the target's processor, shared with the DFlash drafter) runs
     the base processor's row selection and head call verbatim, then the ``softcap`` op instead of the FP32 cast and the
-    four-op epilogue (process-wide, idempotent). The head may be the full head or ``vocab_parallel_head_dflash``'s
+    four-op epilogue (process-wide, idempotent). The head may be the full head or the vocab-parallel head's
     (raw BF16 full-vocabulary logits either way).
 
     Raises:
@@ -657,7 +1336,14 @@ def install_softcap_fused(model_config: Any) -> None:
                 else:
                     hidden_states = hidden_states[-1]
             logits = lm_head(hidden_states)
-        return softcap(logits, self.logit_multiplier, self.soft_cap)
+        out = softcap(logits, self.logit_multiplier, self.soft_cap)
+        # Engagement (host only, also under CUDA-graph capture): the served processor reached the op.
+        logger.info_once(
+            f"{_dispatch.TAG} dep8 gen lever softcap_fused in use: first logits epilogue on the softcap op "
+            f"({tuple(logits.shape)} {logits.dtype} -> FP32)",
+            key="musespark_open.dep8.softcap_fused.first_call",
+        )
+        return out
 
     fused_forward._d8_original = original
     cls.forward = fused_forward

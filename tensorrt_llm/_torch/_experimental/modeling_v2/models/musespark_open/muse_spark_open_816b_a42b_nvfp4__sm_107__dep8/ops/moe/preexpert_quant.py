@@ -102,7 +102,7 @@ class PreexpertQuant(OpWrapper):
     and the scales is after.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="one row (a rank holding one request)", spec=dict(rows=1)),
         Cell(why="a decode step of 32 requests (the workload)", spec=dict(rows=32)),

@@ -213,7 +213,19 @@ struct V2DispatchArgs
     int32_t invalid_id;
     int64_t timeout; // clock64 cycles
     uint64_t* stamps;
+    // gen lever gen_pad_route (nullptr: off): device word, the rank's real rows of the step (a prefix of the L rows).
+    // A row at or past it -- a CUDA-graph padding row -- has no target: it is sent nowhere, its combine row is zero.
+    int32_t const* real_rows;
 };
+
+// The rows of the round that route: L, or the real-row prefix gen_pad_route names (read after the grid dependency).
+DEP8_DI int v2_routed_rows(V2DispatchArgs const& a)
+{
+    if (a.real_rows == nullptr)
+        return a.L;
+    int const r = *a.real_rows;
+    return r < 0 ? 0 : (r < a.L ? r : a.L);
+}
 
 struct V2CombineArgs
 {
@@ -294,11 +306,12 @@ __global__ void __launch_bounds__(256) v2_dispatch_kernel(const V2DispatchArgs a
 
     // routing of all local tokens (dedup per token like route_dispatch_token: keep the first k per target rank)
     int const nids = a.L * TOPK;
+    int const nrouted = v2_routed_rows(a) * TOPK; // gen_pad_route: padding rows route nowhere
     for (int base = 0; base < nids; base += blockDim.x)
     {
         int const i = base + tid;
         int r = -1 - lane;
-        if (i < nids)
+        if (i < nrouted)
             r = v2_target_rank(a.experts[i], a.ep_base, a.ep_rem);
         if (STAMP && base == 0 && tid == 0)
         {
@@ -307,7 +320,7 @@ __global__ void __launch_bounds__(256) v2_dispatch_kernel(const V2DispatchArgs a
         }
         unsigned const same = __match_any_sync(0xffffffffu, r);
         unsigned const grp = ((1u << TOPK) - 1u) << (lane & ~(TOPK - 1));
-        bool const keep = (i < nids) && ((__ffs(same & grp) - 1) == lane);
+        bool const keep = (i < nrouted) && ((__ffs(same & grp) - 1) == lane);
         if (i < nids)
             s_rk[i] = keep ? (int8_t) r : (int8_t) -1;
         unsigned long long m = keep ? (1ull << r) : 0ull;
@@ -574,11 +587,12 @@ __global__ void __launch_bounds__(512) v2ll_dispatch_kernel(const V2DispatchArgs
     }
 
     int const nids = a.L * TOPK;
+    int const nrouted = v2_routed_rows(a) * TOPK; // gen_pad_route: padding rows route nowhere
     for (int base = 0; base < nids; base += blockDim.x)
     {
         int const i = base + tid;
         int r = -1 - lane;
-        if (i < nids)
+        if (i < nrouted)
             r = v2_target_rank(a.experts[i], a.ep_base, a.ep_rem);
         if (STAMP && base == 0 && tid == 0)
         {
@@ -587,7 +601,7 @@ __global__ void __launch_bounds__(512) v2ll_dispatch_kernel(const V2DispatchArgs
         }
         unsigned const same = __match_any_sync(0xffffffffu, r);
         unsigned const grp = ((1u << TOPK) - 1u) << (lane & ~(TOPK - 1));
-        bool const keep = (i < nids) && ((__ffs(same & grp) - 1) == lane);
+        bool const keep = (i < nrouted) && ((__ffs(same & grp) - 1) == lane);
         if (i < nids)
             s_rk[i] = keep ? (int8_t) r : (int8_t) -1;
         unsigned long long m = keep ? (1ull << r) : 0ull;

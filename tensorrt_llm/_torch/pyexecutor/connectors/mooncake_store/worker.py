@@ -46,9 +46,9 @@ import os
 import threading
 import time
 import traceback
-from collections import defaultdict, deque
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from queue import Queue
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -78,7 +78,13 @@ from .staging import (
 )
 from .staging import _memcpy_async, _memcpy_batch
 from .staging import sync_stream as _sync_stream
-from .validation import validate_layout, validate_llm_args, validate_node_budget
+from .validation import (
+    DROP_PAGE_CACHE_ENV,
+    drop_checkpoint_page_cache,
+    validate_layout,
+    validate_llm_args,
+    validate_node_budget,
+)
 
 __all__ = ["MooncakeStoreConnectorWorker", "PrefixHit", "resolve_local_worker"]
 
@@ -96,6 +102,10 @@ SAVE_DRAIN_TIMEOUT = 30.0
 
 #: Seconds between the loader, save and lookup statistics reports.
 LOAD_STATS_INTERVAL = 30.0
+#: Opt-in (default off): split each asynchronous load's time into the wait for the pages' release (`ready`, GPU
+#: events around the stream wait), the store reads (host time in batch_get) and the host-to-device copies (GPU events
+#: around each batch's unstage), reported as per-load means in the loader's periodic INFO line.
+LOAD_SPLIT_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_SPLIT"
 
 #: Asynchronous prefix-load threads per loading rank, each with a staging pool
 #: and stream of its own.
@@ -194,7 +204,7 @@ DEFAULT_ENDPOINT_GC_RETRIES = 2
 #: or reassigns it -- a commit rebase, a sliding window moving on, the scheduler evicting a started request for pages,
 #: a context allocation rolled back and freed -- is ordered after the copy on the GPU, and the stored bytes are the
 #: pass's by construction. The scheduler addresses the saves with the page indices the pass ran on and hands them over
-#: in the same pass (SAVE_REFRESH_AT_EMIT and its holds are not used). The host memory is one pinned ring per saving
+#: in the same pass. The host memory is one pinned ring per saving
 #: rank (COPY_ON_SAVE_GIB_ENV), in place of the save threads' staging pools. A pass whose pages do not all fit what is
 #: free saves those that fit, in order, and drops the rest, counted: a dropped save is a missing cache entry, never
 #: wrong bytes. Default off.
@@ -202,6 +212,13 @@ COPY_ON_SAVE_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE"
 #: Pinned GiB per saving rank for copy-on-save's ring.
 COPY_ON_SAVE_GIB_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_GIB"
 DEFAULT_COPY_ON_SAVE_GIB = 1.0
+
+#: Pool ledger (tools/pool_ledger.py reads it): one INFO line per finished request (scheduler), per prompt-end save
+#: and per superseded-window removal batch of a request (worker). On by default; 0 turns the lines off.
+LEDGER_ENV = "TRTLLM_MOONCAKE_STORE_LEDGER"
+#: Requests with ring-cut pages counted at once, at most. A request cut and never finished stays counted; past this
+#: many the counts are cleared (a gap in the ledger, never a leak).
+LEDGER_DROPS_CAP = 4096
 
 
 def copy_on_save_enabled() -> bool:
@@ -441,6 +458,15 @@ class _LoadStats:
         self.since = now
         self.loads = self.pages = self.loaded_bytes = 0
         self.busy = self.waited = self.max_wait = 0.0
+        self.split_n = 0
+        self.ready_ms = self.get_ms = self.h2d_ms = 0.0
+
+    def add_split(self, ready_ms: float, get_ms: float, h2d_ms: float) -> None:
+        """Count one load's split (LOAD_SPLIT_ENV); reported with the next interval's line."""
+        self.split_n += 1
+        self.ready_ms += ready_ms
+        self.get_ms += get_ms
+        self.h2d_ms += h2d_ms
 
     def add(self, pages: int, loaded_bytes: int, wait: float, busy: float) -> Optional[str]:
         """Count one load; past the interval, return the report and start a new one."""
@@ -460,6 +486,12 @@ class _LoadStats:
             f"{self.loaded_bytes / (1 << 30) / max(self.busy, 1e-9):.1f} GiB/s while busy); "
             f"queue wait mean {self.waited / self.loads:.3f}s max {self.max_wait:.3f}s"
         )
+        if self.split_n:
+            n = self.split_n
+            report += (
+                f"; split over {n} loads (per load, ms): ready-wait {self.ready_ms / n:.1f}, get {self.get_ms / n:.1f}, "
+                f"H2D {self.h2d_ms / n:.1f}, busy {1000.0 * self.busy / max(self.loads, 1):.1f}"
+            )
         self._reset(now)
         return report
 
@@ -473,12 +505,17 @@ class _SaveStats:
     def _reset(self, now: float) -> None:
         self.since = now
         self.batches = self.written = self.present = self.written_bytes = 0
-        self.busy = self.waited = self.max_wait = 0.0
+        self.busy = self.waited = self.max_wait = self.cpu = 0.0
 
     def add(
-        self, written: int, present: int, written_bytes: int, wait: float, busy: float
+        self, written: int, present: int, written_bytes: int, wait: float, busy: float, cpu: float = 0.0
     ) -> Optional[str]:
-        """Count one queued save; past the interval, return the report and start a new one."""
+        """Count one queued save; past the interval, return the report and start a new one.
+
+        `cpu` is the save thread's own CPU time for the save (time.thread_time): an upper bound of the time it held
+        the GIL, which is what can delay the executor thread's launches.
+        """
+        self.cpu += cpu
         self.batches += 1
         self.written += written
         self.present += present
@@ -492,7 +529,7 @@ class _SaveStats:
             return None
         report = (
             f"{self.batches} batches, {self.written} pages written ({self.written_bytes / (1 << 30):.2f} GiB), "
-            f"{self.present} already stored, in {elapsed:.0f}s ({self.busy:.1f}s busy); "
+            f"{self.present} already stored, in {elapsed:.0f}s ({self.busy:.1f}s busy, {self.cpu:.1f}s thread cpu); "
             f"queue wait mean {self.waited / self.batches:.3f}s max {self.max_wait:.3f}s"
         )
         self._reset(now)
@@ -553,6 +590,11 @@ class PrefixHit:
     #: every page up to the hit's end. A replay the runtime cuts short reads its
     #: window from further back, which is sound only down to this block.
     window_present_from: Dict[int, int] = field(default_factory=dict)
+    #: For the pool ledger only (not compared): the lookup's outcome (`_LookupStats.OUTCOMES`, or "probe_failed"),
+    #: where the full-attention hit ends (absolute block), and the window pages stored / needed at that end.
+    outcome: str = field(default="", compare=False)
+    fa_end: int = field(default=-1, compare=False)
+    end_window: Tuple[int, int] = field(default=(0, 0), compare=False)
 
 
 def _live_blocks(sinks: int, stale_end: int, lo: int, hi: int) -> List[int]:
@@ -631,6 +673,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if self._copy_on_save
             else 0
         )
+        if os.environ.get(DROP_PAGE_CACHE_ENV, "0") == "1" and self._config.global_segment_size > 0:
+            dropped = drop_checkpoint_page_cache(str(getattr(llm_args, "model", "") or ""))
+            if dropped is not None:
+                logger.info(
+                    f"mooncake-store rank {self._rank}: dropped the checkpoint page cache before mounting the segment "
+                    f"({dropped[0]} files, {dropped[1] / (1 << 30):.1f} GiB, {dropped[2]:.1f} s; {DROP_PAGE_CACHE_ENV})"
+                )
         validate_node_budget(
             self._config,
             load_threads=self._num_load_threads,
@@ -665,16 +714,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._snapshot_ring: Optional[HostSnapshotRing] = None
         self._snapshot_stream: Optional[torch.cuda.Stream] = None
         self._snapshot_stats = _SnapshotStats()
+        #: Pool ledger: per request whose pages the ring cut, [window pages dropped from its prompt-end pass, its other
+        #: pages dropped from that pass, window pages dropped from earlier passes (rewind tail), full-attention pages
+        #: dropped from earlier passes, removals withheld]. Written on the executor thread (drop path only), read by
+        #: the request's prompt-end save line on the save thread.
+        self._ledger_drops: Dict[int, List[int]] = {}
+        self._ledger = os.environ.get(LEDGER_ENV, "1") != "0"
         # This rank's device, captured on the executor thread; see _drain_saves.
         self._device_index: Optional[int] = None
         # Pages per store call. Staging narrows this to the slots it can afford.
         self._batch_size = self._config.transfer_batch_size
         # Save submissions still in flight, per request.
         self._outstanding_saves: Dict[int, int] = defaultdict(int)
-        # Refresh-at-emit (scheduler SAVE_REFRESH_AT_EMIT_ENV): per request, the event of each pass whose saves were
-        # deferred to the next metadata, oldest first, and deferred saves bound before their pass's event existed.
-        self._hold_events: Dict[int, "deque[torch.cuda.Event]"] = defaultdict(deque)
-        self._unevented: List[RequestTransfers] = []
+        #: Pool-evictor endpoint descriptors whose request still has saves in flight, and requests one of whose save
+        #: items did not store every page (guarded by `_save_lock`). `endpoint_publisher(endpoint, clean)` is called
+        #: on a save thread once a request's last save is done; None (no evictor) drops them.
+        self._endpoints_waiting: Dict[int, object] = {}
+        self._endpoint_unclean: Set[int] = set()
+        self.endpoint_publisher = None
         # Requests the runtime has told us are done producing KV. Their pages
         # stay pinned until we report them back through `get_finished`.
         self._closed_requests: Set[int] = set()
@@ -717,7 +774,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._endpoint_gc_delay = float(
             os.environ.get(ENDPOINT_GC_DELAY_ENV, DEFAULT_ENDPOINT_GC_DELAY_S)
         )
-        self._gc_heap: List[Tuple[float, int, List[str], int]] = []
+        #: (due time, sequence, keys, attempt, the request each key's removal came from).
+        self._gc_heap: List[Tuple[float, int, List[str], int, List[Optional[int]]]] = []
         self._gc_lease_aware = os.environ.get(ENDPOINT_GC_LEASE_AWARE_ENV, "0") == "1"
         self._gc_retries = max(
             0, int(os.environ.get(ENDPOINT_GC_RETRIES_ENV, DEFAULT_ENDPOINT_GC_RETRIES))
@@ -728,7 +786,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._gc_stop = False
         self._gc_stats = {
             "queued": 0, "removed": 0, "refused": 0, "errors": 0, "retried": 0, "gone": 0, "gave_up": 0,
+            "withheld": 0,
         }
+        #: Whether the first removal kept back because its new end was not fully stored was logged (engagement).
+        self._gc_withheld_logged = False
         self._gc_last_report = time.monotonic()
         digest_dir = os.environ.get(DIGEST_DIR_ENV)
         self._digest_file = None
@@ -936,10 +997,23 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
             self._gc_thread.start()
 
+        if self._config.role.saves:
+            # Pool evictor (TRTLLM_MOONCAKE_STORE_EVICTOR, unset = off): the save threads send it each prompt end
+            # once all of its request's saves have landed (`_retire_save_item`).
+            from .eviction import EndpointPublisher
+
+            self.endpoint_publisher = EndpointPublisher.from_env(self)
+
         logger.warning(
             f"mooncake-store worker rank {self._rank} registered layout: {addressing.describe()}"
             f"; keys {next(iter(self._namespaces.values())).prefix.rsplit('/lg', 1)[0]}/..."
             f"{'; endpoint GC on' if self._gc_thread is not None else ''}"
+            + (
+                " (lease-aware; a superseded window is removed only after the pass that stores its request's new end "
+                "stored every page it listed)"
+                if self._gc_thread is not None and self._gc_lease_aware
+                else ""
+            )
         )
 
     def _open_staging(self, addressing: PageAddressing) -> None:
@@ -1078,6 +1152,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return 0
         return self._count_leading(block_hashes, tuple(self._peer_namespaces))
 
+    def count_stored_full_attention(self, block_hashes: Sequence[bytes]) -> int:
+        """How many leading blocks of `block_hashes` have every full-attention page stored on every rank.
+
+        For the scheduler's save dedupe (TRTLLM_MOONCAKE_STORE_SAVE_DEDUPE): the window groups hold pages only near
+        stored prompt ends, so a prefix's full-attention pages are checked on their own. A failed probe counts as
+        nothing stored.
+        """
+        if not block_hashes or self._addressing is None:
+            return 0
+        full_groups = tuple(g for g in self._peer_namespaces if g not in self._life_cycles)
+        return self._count_leading(block_hashes, full_groups) if full_groups else 0
+
     def find_prefix_hit(
         self,
         block_hashes: Sequence[bytes],
@@ -1112,7 +1198,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             first block from which the store holds every page up to its end.
         """
         started = time.monotonic()
-        hit, outcome, fa_end = self._find_prefix_hit(block_hashes, first_block, rewind_tokens)
+        hit, outcome, fa_end, end_window = self._find_prefix_hit(block_hashes, first_block, rewind_tokens)
         if record_stats and self._life_cycles and block_hashes and self._addressing is not None:
             report = self._lookup_stats.add(
                 outcome,
@@ -1122,18 +1208,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
             if report:
                 logger.info(f"mooncake-store rank {self._rank} lookups: {report}")
-        return hit
+        if end_window is None:
+            return replace(hit, outcome="probe_failed", fa_end=fa_end)
+        return replace(hit, outcome=outcome, fa_end=fa_end, end_window=end_window)
 
     def _find_prefix_hit(
         self, block_hashes: Sequence[bytes], first_block: int, rewind_tokens: int
-    ) -> Tuple[PrefixHit, str, int]:
-        """`find_prefix_hit`, which of `_LookupStats.OUTCOMES` it came to, and where the full-attention hit ends."""
+    ) -> Tuple[PrefixHit, str, int, Optional[Tuple[int, int]]]:
+        """`find_prefix_hit`, which of `_LookupStats.OUTCOMES` it came to, where the full-attention hit ends, and the
+        window pages (stored, needed) at that end -- None when a window probe failed."""
         if not block_hashes or self._addressing is None:
-            return PrefixHit(0), "fa_miss", first_block
+            return PrefixHit(0), "fa_miss", first_block, (0, 0)
         full_groups = tuple(g for g in self._peer_namespaces if g not in self._life_cycles)
         hit = self._count_leading(block_hashes, full_groups) if full_groups else len(block_hashes)
         if not self._life_cycles or hit == 0:
-            return PrefixHit(hit), ("full" if hit else "fa_miss"), first_block + hit
+            return PrefixHit(hit), ("full" if hit else "fa_miss"), first_block + hit, (0, 0)
 
         tokens_per_block = self._addressing.tokens_per_block
         end = first_block + hit
@@ -1151,7 +1240,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
         stored = self._probe_window_blocks(block_hashes, first_block, probed)
         if stored is None:
-            return PrefixHit(0), "window_miss", end
+            return PrefixHit(0), "window_miss", end, None
+        end_window = self._window_count(stored, first_block, end)
 
         for candidate in range(end, lowest_end - 1, -1):
             if self._window_complete(stored, first_block, candidate):
@@ -1159,10 +1249,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 hit_at = PrefixHit(
                     candidate - first_block, self._present_from(stored, first_block, candidate)
                 )
-                return hit_at, outcome, end
+                return hit_at, outcome, end, end_window
 
         if not self._window_fallback or lowest_end <= first_block + 1:
-            return PrefixHit(0), "window_miss", end
+            return PrefixHit(0), "window_miss", end, end_window
 
         # The fallback: probe each window group's blocks below what the first
         # call covered, then take the latest earlier end with a complete window.
@@ -1173,7 +1263,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             below[layer_group_id] = list(range(low, first_probed))
         more = self._probe_window_blocks(block_hashes, first_block, below)
         if more is None:
-            return PrefixHit(0), "window_miss", end
+            return PrefixHit(0), "window_miss", end, None
         for layer_group_id, blocks in more.items():
             stored[layer_group_id] |= blocks
         # Missing-block prefix sums per group over [first_block, end), so each
@@ -1207,8 +1297,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     ),
                     "recovered",
                     end,
+                    end_window,
                 )
-        return PrefixHit(0), "window_miss", end
+        return PrefixHit(0), "window_miss", end, end_window
+
+    def window_blocks_stored(
+        self, block_hashes: Sequence[bytes], blocks_by_group: Dict[int, List[int]]
+    ) -> Optional[Dict[int, Set[int]]]:
+        """Which of the given sliding-window blocks (ordinals into `block_hashes`) have their page stored on every
+        rank, per layer group, in one existence call; None if the probe failed (the scheduler's exact-end endpoint
+        GC, ENDPOINT_GC_EXACT_ENV)."""
+        if self._addressing is None:
+            return None
+        if not any(blocks_by_group.values()):
+            return {layer_group_id: set() for layer_group_id in blocks_by_group}
+        return self._probe_window_blocks(block_hashes, 0, blocks_by_group)
 
     def _probe_window_blocks(
         self, block_hashes: Sequence[bytes], first_block: int, blocks_by_group: Dict[int, List[int]]
@@ -1236,6 +1339,22 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if all(status == 1 for status in statuses):
                     stored[layer_group_id].add(block)
         return stored
+
+    def _window_count(self, stored: Dict[int, Set[int]], first_block: int, end: int) -> Tuple[int, int]:
+        """(stored, needed) window pages at `end` over every window group, blocks below `first_block` excluded."""
+        history_length = end * self._addressing.tokens_per_block
+        present = needed = 0
+        for layer_group_id in self._life_cycles:
+            blocks = stored[layer_group_id]
+            live = _live_blocks(
+                self.sink_blocks(layer_group_id),
+                self.stale_blocks(layer_group_id, history_length)[1],
+                first_block,
+                end,
+            )
+            needed += len(live)
+            present += sum(1 for block in live if block in blocks)
+        return present, needed
 
     def _window_complete(
         self, stored: Dict[int, Set[int]], first_block: int, candidate: int
@@ -1427,12 +1546,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         finally:
             started.set()
         stats = _LoadStats()
+        want_split = stream is not None and os.environ.get(LOAD_SPLIT_ENV, "0") == "1"
         while True:
             item = self._load_queue.get()
             if item is None:
                 return
             reservation_id, transfers, ready, queued_at = item
             began = time.monotonic()
+            split = {"stream": stream, "get_s": 0.0, "h2d": []} if want_split else None
+            if split is not None:
+                e0 = torch.cuda.Event(enable_timing=True)
+                e0.record(stream)
             try:
                 if ready is not None:
                     if stream is not None:
@@ -1441,7 +1565,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         stream.wait_event(ready)
                     else:
                         ready.synchronize()
-                loaded_bytes = self._load_pages([transfers], staging, handle)
+                if split is not None:
+                    er = torch.cuda.Event(enable_timing=True)
+                    er.record(stream)
+                loaded_bytes = self._load_pages([transfers], staging, handle, split)
             except Exception as exc:
                 self._release([transfers], "load")
                 # Thread boundary: the executor thread raises it on its next
@@ -1461,6 +1588,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._release([transfers], "load")
             with self._load_lock:
                 self._finished_prefix_loads.append(reservation_id)
+            if split is not None:
+                # Every event completed: _load_pages synchronized the stream after the last batch.
+                stats.add_split(
+                    e0.elapsed_time(er), 1000.0 * split["get_s"], sum(a.elapsed_time(b) for a, b in split["h2d"])
+                )
             report = stats.add(
                 len(transfers.pages), loaded_bytes, began - queued_at, time.monotonic() - began
             )
@@ -1471,7 +1603,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
 
     def _load_pages(
-        self, transfers: Sequence[RequestTransfers], staging: Optional[HostStagingPool], handle: int
+        self,
+        transfers: Sequence[RequestTransfers],
+        staging: Optional[HostStagingPool],
+        handle: int,
+        split: Optional[dict] = None,
     ) -> int:
         """Fetch pages batch by batch and land them on the device before returning.
 
@@ -1502,6 +1638,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
                 target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
+            t_get = time.monotonic()
             results = list(
                 self._store.batch_get_into_multi_buffers(
                     list(batch_keys), target_addresses, target_sizes
@@ -1527,6 +1664,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} retried {len(again)} failed page loads "
                     f"(attempt {attempt + 1} of {self._load_retries})"
                 )
+            if split is not None:
+                split["get_s"] += time.monotonic() - t_get
             failed = [
                 key
                 for key, result in zip(batch_keys, results)
@@ -1553,7 +1692,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if staging is not None:
                 # Only reached once every page in the batch landed, so no slot
                 # holding a failed read is copied over a device page.
+                if split is not None:
+                    h0 = torch.cuda.Event(enable_timing=True)
+                    h0.record(split["stream"])
                 unstage_batch_after_get(staging, batch_addresses, batch_sizes, handle)
+                if split is not None:
+                    h1 = torch.cuda.Event(enable_timing=True)
+                    h1.record(split["stream"])
+                    split["h2d"].append((h0, h1))
                 # The next batch reuses the slots and the forward pass reads
                 # these pages, so the scatter has to complete before either.
                 _sync_stream(handle)
@@ -1702,70 +1848,25 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     # ---- save path ----
 
-    def bind_connector_meta(self, metadata: object):
-        """Bind this iteration's metadata; refresh-at-emit holds and deferred saves take effect here.
-
-        A hold is taken at bind, not in `wait_for_save`, because the runtime asks `get_finished` for a request whose
-        last chunk just ran before any later `wait_for_save` (and a rank whose next batch is empty runs none): its
-        deferred saves must already count as in flight. Deferred saves are queued here too, gated on the event of the
-        pass that computed them, so they do not wait for a pass that may not come.
-        """
-        super().bind_connector_meta(metadata)
-        if metadata is None or not self._config.role.saves:
-            return
-        holds = getattr(metadata, "save_holds", None) or []
-        deferred = [t for t in getattr(metadata, "saves", ()) if getattr(t, "release_hold", False)]
-        if not holds and not deferred:
-            return
-        with self._save_lock:
-            for request_id in holds:
-                self._outstanding_saves[request_id] += 1
-            for transfers in deferred:
-                self._outstanding_saves[transfers.request_id] += 1
-        for transfers in deferred:
-            events = self._hold_events.get(transfers.request_id)
-            event = events.popleft() if events else None
-            if events is not None and not events:
-                del self._hold_events[transfers.request_id]
-            if not transfers.pages:
-                # Only ends a hold (the request was reset): nothing to wait for.
-                self._save_queue.put((_Retired(), [transfers], time.monotonic()))
-                continue
-            self._claim([transfers], "save")
-            if event is None:
-                # Its pass has not recorded an event here; the next one is later on the same stream.
-                self._unevented.append(transfers)
-            else:
-                self._save_queue.put((event, [transfers], time.monotonic()))
-
     def wait_for_save(self, stream: torch.cuda.Stream):
         """Hand this pass's saves to the background thread, gated on an event."""
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         held_removals = None
-        # Deferred saves (refresh-at-emit, release_hold) were queued when the metadata was bound.
-        saves = (
-            [t for t in metadata.saves if not getattr(t, "release_hold", False)]
-            if metadata is not None
-            else []
-        )
+        saves = list(metadata.saves) if metadata is not None else []
         if metadata is not None and self._gc_thread is not None:
             removals = getattr(metadata, "window_removals", None)
             if removals:
                 if self._gc_lease_aware and self._config.role.saves and saves:
                     # Queued by the save thread once this pass's saves, the new
-                    # windows among them, have landed. (Under refresh-at-emit a
-                    # pass hands over no saves of its own, so its removals are
-                    # queued here, at hand-over; the retries still apply.)
+                    # windows among them, have landed.
                     held_removals = list(removals)
                 else:
                     self._queue_window_removals(removals)
         if metadata is None or not self._config.role.saves:
             return
-        holds = getattr(metadata, "save_holds", None) or []
-        if not saves and not holds and not self._unevented:
+        if not saves:
             return
         if self._copy_on_save:
-            # The scheduler neither defers saves nor takes holds under copy-on-save.
             self._snapshot_and_queue(saves, stream, held_removals)
             return
 
@@ -1775,13 +1876,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         event = torch.cuda.Event()
         event.record(stream)
 
-        for request_id in holds:
-            self._hold_events[request_id].append(event)
-        if self._unevented:
-            late, self._unevented = self._unevented, []
-            self._save_queue.put((event, late, time.monotonic()))
-        if not saves:
-            return
         with self._save_lock:
             for transfers in saves:
                 self._outstanding_saves[transfers.request_id] += 1
@@ -1822,14 +1916,40 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         dropped_bytes = sum(totals[kept:])
         if dropped:
             trimmed, left = [], kept
+            short_requests = set()
             for entry in saves:
                 take = min(left, len(entry.pages))
                 left -= take
+                if take < len(entry.pages):
+                    short_requests.add(entry.request_id)
+                    if self._ledger:
+                        self._count_ledger_drops(entry, take)
                 trimmed.append(
                     entry
                     if take == len(entry.pages)
-                    else RequestTransfers(entry.request_id, entry.pages[:take], release_hold=entry.release_hold)
+                    else RequestTransfers(
+                        entry.request_id,
+                        entry.pages[:take],
+                        end_block=entry.end_block,
+                        end_hash=entry.end_hash,
+                        skipped=entry.skipped,
+                    )
                 )
+            if held_removals:
+                # A request whose pages were cut keeps the end it resumed from: its new end may be the part that was
+                # not saved, and removing the old one too would leave the next turn neither (CODE_REVIEW 1109 H2).
+                kept_removals = [
+                    removal
+                    for removal in held_removals
+                    if getattr(removal, "request_id", None) is not None
+                    and removal.request_id not in short_requests
+                ]
+                for request_id in short_requests & {getattr(r, "request_id", None) for r in held_removals}:
+                    counts = self._ledger_drops.get(request_id)
+                    if counts is not None:
+                        counts[4] = 1
+                self._withhold_removals(len(held_removals) - len(kept_removals), "its pass's pages did not fit the ring")
+                held_removals = kept_removals or None
             if self._snapshot_stats.dropped_pages == 0:
                 logger.warning(
                     f"mooncake-store rank {self._rank} copy-on-save: the ring had {room} B free, so {dropped} of "
@@ -1894,6 +2014,47 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
             )
 
+    def _count_ledger_drops(self, entry: RequestTransfers, take: int) -> None:
+        """Pool ledger: count the pages of `entry` the ring cut, `entry.pages[take:]`, by kind (drop path only)."""
+        cut = entry.pages[take:]
+        windowed = sum(1 for page in cut if page.layer_group_id in self._life_cycles)
+        counts = self._ledger_drops.get(entry.request_id)
+        if counts is None:
+            if len(self._ledger_drops) >= LEDGER_DROPS_CAP:
+                self._ledger_drops.clear()
+            counts = self._ledger_drops[entry.request_id] = [0, 0, 0, 0, 0]
+        base = 0 if entry.end_block is not None else 2
+        counts[base] += windowed
+        counts[base + 1] += len(cut) - windowed
+
+    def _log_end_saves(self, ends, transfers, landed: bool, written: int, present: int, removals, stored: bool) -> None:
+        """Pool ledger: one line per prompt-end save in a retired save item (save thread).
+
+        window = window-group pages of the end's pass that reached the put / that the pass listed; pages = the same
+        for all its pages; dropped / fa_dropped = pages the ring cut over all the request's passes / of them
+        full-attention; put_missing = pages of the whole item neither written nor found stored (a failed put or
+        batch; not attributable to one request); gc = what became of the removals of the end it resumed from;
+        skipped = full-attention pages the save dedupe left out over all the request's passes (stored already).
+        """
+        listed = sum(len(entry.pages) for entry in transfers)
+        missing = max(0, listed - written - present) if landed else listed
+        removing = {getattr(removal, "request_id", None) for removal in removals} if removals else ()
+        now = time.time()
+        for entry in ends:
+            counts = self._ledger_drops.pop(entry.request_id, None) or (0, 0, 0, 0, 0)
+            window = sum(1 for page in entry.pages if page.layer_group_id in self._life_cycles)
+            if entry.request_id in removing:
+                gc = "queued" if stored else "withheld"
+            else:
+                gc = "withheld" if counts[4] else "-"
+            logger.info(
+                f"mooncake-store ledger save: rank={self._rank} req={entry.request_id} end_block={entry.end_block} "
+                f"end_hash={entry.end_hash.hex()[:12]} window={window}/{window + counts[0]} "
+                f"pages={len(entry.pages)}/{len(entry.pages) + counts[0] + counts[1]} "
+                f"dropped={sum(counts[:4])} fa_dropped={counts[1] + counts[3]} put_missing={missing} gc={gc} "
+                f"skipped={entry.skipped} t={now:.3f}"
+            )
+
     @staticmethod
     def _device_copy(addresses: Sequence[int], sizes: Sequence[int]) -> torch.Tensor:
         """A device copy of one page's bytes on the current stream (DIGEST2 under copy-on-save)."""
@@ -1926,7 +2087,46 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             for request_id in finished_saving:
                 self._closed_requests.discard(request_id)
                 self._outstanding_saves.pop(request_id, None)
+                self._endpoint_unclean.discard(request_id)
         return finished_saving, list(started_loading_req_ids)
+
+    def _retire_save_item(
+        self, transfers: Sequence[RequestTransfers], landed: bool, written: int, present: int
+    ) -> None:
+        """End one save queue item's bookkeeping (save thread): its requests' outstanding saves, and the pool
+        evictor's endpoint descriptors, published once their request's last save is done, flagged unclean if any of
+        its items did not store every page it carried (a failed batch, a failed put, a copy-on-save ring drop)."""
+        publish = []
+        with self._save_lock:
+            if not landed or written + present < sum(len(entry.pages) for entry in transfers):
+                self._endpoint_unclean.update(entry.request_id for entry in transfers)
+            for entry in transfers:
+                remaining = self._outstanding_saves.get(entry.request_id, 0) - 1
+                if remaining <= 0:
+                    self._outstanding_saves.pop(entry.request_id, None)
+                else:
+                    self._outstanding_saves[entry.request_id] = remaining
+                endpoint = getattr(entry, "endpoint", None)
+                if endpoint is not None:
+                    self._endpoints_waiting[entry.request_id] = endpoint
+                if remaining <= 0 and entry.request_id in self._endpoints_waiting:
+                    publish.append((
+                        self._endpoints_waiting.pop(entry.request_id),
+                        entry.request_id not in self._endpoint_unclean,
+                    ))
+                    self._endpoint_unclean.discard(entry.request_id)
+        for endpoint, clean in publish:
+            self._publish_endpoint(endpoint, clean)
+
+    def _publish_endpoint(self, endpoint: object, clean: bool) -> None:
+        """Hand a request's saved endpoint to the pool evictor (save thread; never the executor thread)."""
+        publisher = self.endpoint_publisher
+        if publisher is None:
+            return
+        try:
+            publisher(endpoint, clean)
+        except Exception as exc:  # noqa: BLE001 - the evictor is advisory; a save must not fail on it
+            logger.warning(f"mooncake-store: endpoint publish failed: {type(exc).__name__}: {exc}")
 
     def _drain_saves(self, index: int = 0, started: Optional[threading.Event] = None) -> None:
         staging = self._save_stagings[index] if index < len(self._save_stagings) else None
@@ -1971,6 +2171,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             removals = item[3] if len(item) > 3 else None
             snapshot: Optional[_Snapshot] = item[4] if len(item) > 4 else None
             began = time.monotonic()
+            began_cpu = time.thread_time()
             written = present = written_bytes = 0
             landed = False
             try:
@@ -1993,25 +2194,28 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     if landed and snapshot.started is not None:
                         self._snapshot_stats.gpu_ms.append(snapshot.started.elapsed_time(snapshot.finished))
                     self._snapshot_ring.give_back(snapshot.offset)
-                with self._save_lock:
-                    for entry in transfers:
-                        # A deferred save also ends the hold its pass took.
-                        done = 2 if getattr(entry, "release_hold", False) else 1
-                        remaining = self._outstanding_saves.get(entry.request_id, 0) - done
-                        if remaining <= 0:
-                            self._outstanding_saves.pop(entry.request_id, None)
-                        else:
-                            self._outstanding_saves[entry.request_id] = remaining
+                self._retire_save_item(transfers, landed, written, present)
                 if snapshot is None:
                     # (Copy-on-save released its claims when the copy was ordered.)
                     self._release(transfers, "save")
-            if removals and landed:
+            # Copy-on-save: every page the snapshot carried is either written or found present, else a put failed.
+            stored = landed and (snapshot is None or written + present >= len(snapshot.keys))
+            if removals and stored:
                 # Lease-aware GC: the delay runs from now, when the windows that
                 # supersede these are in the pool. A pass whose saves were
                 # dropped keeps its old windows, the newest ones stored.
                 self._queue_window_removals(removals)
+            elif removals:
+                self._withhold_removals(
+                    len(removals), "its pass's put failed" if landed else "its pass's save batch was dropped"
+                )
+            if self._ledger:
+                ends = [entry for entry in transfers if getattr(entry, "end_block", None) is not None]
+                if ends:
+                    self._log_end_saves(ends, transfers, landed, written, present, removals, stored)
             report = stats.add(
-                written, present, written_bytes, began - queued_at, time.monotonic() - began
+                written, present, written_bytes, began - queued_at, time.monotonic() - began,
+                time.thread_time() - began_cpu,
             )
             if report:
                 logger.info(
@@ -2264,20 +2468,36 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def _queue_window_removals(self, removals) -> None:
         """Schedule superseded window pages for removal once their leases lapse."""
         keys = []
+        owners = []
         for removal in removals:
             namespace = self._namespaces.get(removal.layer_group_id)
             if namespace is None or removal.layer_group_id not in self._life_cycles:
                 # Only sliding-window pages are ever removed.
                 continue
             keys.append(namespace.key(removal.block_hash))
+            owners.append(getattr(removal, "request_id", None))
         if not keys:
             return
         due = time.monotonic() + self._endpoint_gc_delay
         with self._gc_cond:
             self._gc_seq += 1
-            heapq.heappush(self._gc_heap, (due, self._gc_seq, keys, 0))
+            heapq.heappush(self._gc_heap, (due, self._gc_seq, keys, 0, owners))
             self._gc_stats["queued"] += len(keys)
             self._gc_cond.notify()
+
+    def _withhold_removals(self, count: int, why: str) -> None:
+        """Count superseded-window removals kept back because the new end may not be stored (H2), and log the first."""
+        if count <= 0:
+            return
+        with self._gc_cond:
+            self._gc_stats["withheld"] += count
+            first = not self._gc_withheld_logged
+            self._gc_withheld_logged = True
+        if first:
+            logger.warning(
+                f"mooncake-store rank {self._rank} endpoint GC: kept {count} superseded window page(s) in the pool "
+                f"because {why}: a window is removed only once its request's new end is stored"
+            )
 
     def _drain_gc(self) -> None:
         """The GC thread: remove each batch of keys once it is due."""
@@ -2293,43 +2513,72 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._gc_cond.wait(timeout)
                 if self._gc_stop:
                     return
-                _, _, keys, attempt = heapq.heappop(self._gc_heap)
+                _, _, keys, attempt, owners = heapq.heappop(self._gc_heap)
             removed = refused = errors = retried = gone = gave_up = 0
+            # Pool ledger: per superseding request, [removed, refused, gone, retried, gave up].
+            tally: Dict[Optional[int], List[int]] = {}
             try:
                 if remove_batch is not None:
                     results = list(remove_batch(keys))
                 else:
                     results = [self._store.remove(key) for key in keys]
                 refused_keys = []
-                for key, result in zip(keys, results):
+                refused_owners = []
+                for key, owner, result in zip(keys, owners, results):
+                    counts = tally.setdefault(owner, [0, 0, 0, 0, 0])
                     if isinstance(result, int) and result >= 0:
                         removed += 1
+                        counts[0] += 1
                     else:
                         # Leased (someone looked it up since), already gone, or
                         # an RPC error: a removal is only ever an optimisation.
                         refused += 1
+                        counts[1] += 1
                         refused_keys.append(key)
+                        refused_owners.append(owner)
                 if refused_keys and self._gc_lease_aware:
                     # Still stored means leased again (or a transient error):
                     # try once more after another delay. Gone is gone.
                     status = self._store.batch_is_exist(refused_keys)
-                    still = [key for key, state in zip(refused_keys, status) if state == 1]
+                    still = [
+                        (key, owner) for key, owner, state in zip(refused_keys, refused_owners, status) if state == 1
+                    ]
                     gone = len(refused_keys) - len(still)
+                    for owner, state in zip(refused_owners, status):
+                        if state != 1:
+                            tally[owner][2] += 1
                     if still and attempt < self._gc_retries:
                         retried = len(still)
                         with self._gc_cond:
                             self._gc_seq += 1
                             heapq.heappush(
                                 self._gc_heap,
-                                (time.monotonic() + self._endpoint_gc_delay, self._gc_seq, still, attempt + 1),
+                                (
+                                    time.monotonic() + self._endpoint_gc_delay,
+                                    self._gc_seq,
+                                    [key for key, _ in still],
+                                    attempt + 1,
+                                    [owner for _, owner in still],
+                                ),
                             )
                     else:
                         gave_up = len(still)
+                    for _, owner in still:
+                        tally[owner][3 if retried else 4] += 1
             except Exception as exc:  # noqa: BLE001 - thread boundary, best effort
                 errors += len(keys)
                 logger.warning(
                     f"mooncake-store rank {self._rank} endpoint GC failed for {len(keys)} keys: "
                     f"{type(exc).__name__}: {exc}"
+                )
+            now = time.time()
+            for owner, (owner_removed, owner_refused, owner_gone, owner_retry, owner_gave_up) in (
+                tally.items() if self._ledger else ()
+            ):
+                logger.info(
+                    f"mooncake-store ledger gc: rank={self._rank} req={owner} removed={owner_removed} "
+                    f"refused={owner_refused} gone={owner_gone} retry={owner_retry} gave_up={owner_gave_up} "
+                    f"attempt={attempt} t={now:.3f}"
                 )
             with self._gc_cond:
                 self._gc_stats["removed"] += removed
@@ -2354,7 +2603,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         if self._gc_lease_aware
                         else ""
                     )
-                    + f"{pending} pending (cumulative)"
+                    + f"withheld {stats['withheld']}, {pending} pending (cumulative)"
                 )
 
     # ---- shared ----
@@ -2417,6 +2666,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 return
         self._save_threads = []
         self._load_threads = []
+        publisher, self.endpoint_publisher = self.endpoint_publisher, None
+        if publisher is not None:
+            # Its only callers, the save threads, are gone.
+            publisher.close()
         if self._probe_pool is not None:
             # Lookups run on the scheduler thread, which is done by now.
             self._probe_pool.shutdown(wait=True)

@@ -305,7 +305,7 @@ def test_the_route_on_the_colocated_order_is_bitwise_the_image_order(case, layer
         logical.append(torch.randn(pages, 2, KV_HEADS, PAGE, HEAD_DIM, device="cuda", generator=g).to(FP8))
     width = (HEADS + 2 * KV_HEADS) * HEAD_DIM
     qkv = (torch.randn(sum(news), width, device="cuda", generator=g) * 2.0).to(torch.bfloat16)
-    routed = route.prefers_generation_kernel(*route.call_maxima(types.SimpleNamespace(
+    routed = route.GENERATION_ROUTE_FOR_CONTEXT and route.prefers_generation_kernel(*route.call_maxima(types.SimpleNamespace(
         num_contexts=len(news), prompt_lens_cpu_runtime=torch.tensor(news),
         kv_lens_runtime=torch.tensor([n + p for n, p in zip(news, prefixes)]))))
     image = _Side(_image_class(), attention, news, prefixes, logical, noise=seed + 1)

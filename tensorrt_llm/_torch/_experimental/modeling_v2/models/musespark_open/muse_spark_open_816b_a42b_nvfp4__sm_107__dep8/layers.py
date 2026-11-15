@@ -385,7 +385,7 @@ def install_context_fuse_fmha(
     ``depends_on``) is re-classed so that the owned FUSE kernel is its first choice where FUSE's cost
     model predicts a gain (``kernels/context_fuse_fmha``).
 
-    Builds and loads the kernel's JIT library (the served MMA K, ``route.SERVED_MMA_K``), checks that
+    Builds and loads the kernel's JIT library (the device's served MMA K, ``route.CONSTANTS``), checks that
     the loaded kernel is the measured build (161 registers, no local memory, the served dynamic shared
     memory), and runs the fold and the kernel once on a tiny synthetic layer (``kernel.warm_up``) before
     any layer changes; the refusal is agreed over the TP group. Returns the library's description.
@@ -402,7 +402,6 @@ def install_context_fuse_fmha(
     from .kernels.context_gen_fmha import route as _gen_route
     from .ops.attention._fuse_fmha import library as _library
     from .ops.attention.context_fuse_fmha import context_fuse_fmha
-    from .ops.attention.fold_q8 import fold_q8
 
     attentions = [a for a in _attentions(model) if not a.is_sliding]
 
@@ -419,42 +418,39 @@ def install_context_fuse_fmha(
         refusals = [f"layer {a.layer_idx}: {why}" for a in attentions if (why := _route.fuse_refusal(a))]
         if refusals:
             raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha cannot serve " + "; ".join(refusals))
+        major, minor = torch.cuda.get_device_capability()
+        sm = 10 * major + minor
         try:
-            lib = _library.library(_route.SERVED_MMA_K)
+            lib = _library.library(_route.constants(sm).served_mma_k)
         except Exception as error:  # a build or load failure on this rank, agreed below
             raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha: the library did not load: {error!r}")
         wrong = _library.check_kernel(lib)
         if wrong is not None:
             raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha: {wrong}")
         try:
-            _kernel.warm_up(context_fuse_fmha, fold_q8, lib.mma_k)
+            _kernel.warm_up(context_fuse_fmha, lib.mma_k)
         except Exception as error:  # a launch failure on this rank, agreed below
             raise ValueError(f"{_dispatch.TAG} dep8 context_fuse_fmha: the warm-up call failed: {error!r}")
         sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-        fuse = _kernel.FuseKernel(context_fuse_fmha, fold_q8, lib.mma_k, sms)
+        fuse = _kernel.FuseKernel(context_fuse_fmha, lib.mma_k, sms, sm)
         first = min(a.layer_idx for a in attentions)
         for attention in attentions:
             _route.LayerContextFmhaFuse.adopt(attention._d8_ctx_fmha, fuse, reporter=attention.layer_idx == first)
         regs, local, static, dyn, *_ = lib.kernel_info()
         return (
             f"library {lib.path.rsplit('/', 1)[-1]} (sources {lib.digest}), MMA K {lib.mma_k}, {regs} registers, "
-            f"{local} B local, {static} B static + {dyn} B dynamic shared memory, {sms} SMs"
+            f"{local} B local, {static} B static + {dyn} B dynamic shared memory, {sms} SMs, routing margin "
+            f"{_route.constants(sm).min_gain}"
         )
 
     described = _dispatch.agreed_install(_mapping(model), install)
     logger.info(
         f"{_dispatch.TAG} dep8 context_fuse_fmha installed: on the pure context steps of the {len(attentions)} "
         f"global layers {[a.layer_idx for a in attentions]} the owned FUSE kernel runs where its cost model "
-        f"predicts a gain of at least {_fuse_route_module().MIN_GAIN} over the context route's other choices, "
+        f"predicts a gain of at least the routing margin over the context route's other choices, "
         f"the context route's own choice otherwise; {described}"
     )
     return described
-
-
-def _fuse_route_module():
-    from .kernels.context_fuse_fmha import route
-
-    return route
 
 
 def install_swa_persist(
@@ -587,7 +583,8 @@ def install_router_bf16x3(
     model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
 ) -> Any:
     """``router_bf16x3``: the flat chain's router runs ``router_bf16x3`` at 3..32 rows and
-    ``router_bf16x3_large`` above 128 rows.
+    ``router_bf16x3_large`` above the GPU's band start (128 rows; 32 on sm103,
+    ``router_bf16x3_large.MIN_ROWS_EXCLUSIVE_BY_SM``).
 
     Raises:
         ValueError: if a layer's router is not the FP32 ``[256, 8192]`` linear the ops take.
@@ -595,9 +592,11 @@ def install_router_bf16x3(
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     from .ops.moe.router_bf16x3 import router_bf16x3
+    from .ops.moe import router_bf16x3_large as _large
     from .ops.moe.router_bf16x3_large import router_bf16x3_large
 
     moes = _flat_moes(model, "router_bf16x3")
+    large_above = _large.min_rows_exclusive(_large.device_sm())
 
     def install():
         refusals = [
@@ -611,6 +610,7 @@ def install_router_bf16x3(
         pdl = bool(get_env_enable_pdl())
         for _, moe in moes:
             moe._d8_router_ops = (router_bf16x3, router_bf16x3_large)
+            moe._d8_router_large_above = large_above
             moe._d8_pdl = pdl
         return router_bf16x3, router_bf16x3_large
 
@@ -618,7 +618,7 @@ def install_router_bf16x3(
     logger.info(
         f"{_dispatch.TAG} dep8 router_bf16x3 installed: the router of the {len(moes)} flat MoE layers "
         "runs router_bf16x3 at 3..32 rows and router_bf16x3_large (CuTe BF16x3, split-K >= 4) "
-        "above 128 rows; the built-in router elsewhere"
+        f"above {large_above} rows (sm{_large.device_sm()}); the built-in router elsewhere"
     )
     return ops
 

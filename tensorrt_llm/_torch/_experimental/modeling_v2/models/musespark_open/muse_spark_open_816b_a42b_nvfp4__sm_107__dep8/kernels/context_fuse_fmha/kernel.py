@@ -10,14 +10,24 @@ lengths:
 
 * ``prepare``: the engine's own context preprocess (``library.engine_context_preprocess``: the K/V
   append into the paged cache, the e4m3 queries, the scale words ``{s, c}``, the layer's pool view
-  and page table -- every byte it writes is the built-in's), then ``fold_q8`` from the same fused
-  BF16 operand: ``e4m3(Q * c)`` and ``{s / c, 1}``, reading ``c`` from the preprocess's device word;
-* ``attend``: ``context_fuse_fmha`` on the folded queries, the preprocess's pool view and page table,
-  the call's request and unit tables, into the engine's output rows.
+  and page table -- every byte it writes is the built-in's);
+* ``attend``: ``context_fuse_fmha`` on the preprocess's e4m3 queries and scale words -- the queries the
+  built-in kernel reads, rounded at the same point ``e4m3(Q)``; FUSE's FP32 softmax scales the scores
+  by ``c`` in its exponent FMA -- the preprocess's pool view and page table, the call's request and
+  unit tables, into the engine's output rows.
+
+Until r13c FUSE read queries folded by ``fold_q8``, ``e4m3(Q * c)``: a second rounding point, as accurate
+on average (accuracy census 1774677: per-row errors 0.5 % lower) but different from the built-in's on
+every row. On calls whose error is carried by a few rows the norm-weighted rel-L2 then landed on either
+side of the built-in's (1x16@700000: +40 % on two seeds, -15 % on a third). Labs 1774716 / 1775046:
+query rounding is ~99 % of either kernel's error vs fp64; the kernels' own arithmetic is 0.003-0.009
+and equal within noise. Reading the built-in's queries removes that difference and the fold launch.
 
 The request and unit tables depend on the call's lengths only. ``FuseKernel.decide`` builds them on
-the host once per length tuple (the 16 global layers of a step share them), copies them to the device
-from pinned memory without a sync, and keeps the last few in a small cache.
+the host once per length tuple (the 16 global layers of a step share them), puts the units in the
+kernel's order (``route.order_units``: largest first, balanced over the CTAs; bitwise the same output
+as any order), copies them to the device from pinned memory without a sync, and keeps the last few in
+a small cache.
 """
 
 from __future__ import annotations
@@ -38,8 +48,8 @@ CACHE_ENTRIES = 8
 
 @dataclasses.dataclass
 class FusePrepared:
-    """What ``BoundFuse.prepare`` hands ``attend``: the engine preprocess's operands, the folded queries
-    and their scale words."""
+    """What ``BoundFuse.prepare`` hands ``attend``: the engine preprocess's operands, its e4m3 queries and
+    its scale words ``{s, c}``."""
 
     base: Prepared
     q: torch.Tensor
@@ -49,12 +59,26 @@ class FusePrepared:
 class BoundFuse:
     """FUSE for one call's lengths (the kernel choice the context route arms)."""
 
-    def __init__(self, kernel: "FuseKernel", tokens: int, reqs: torch.Tensor, units: torch.Tensor) -> None:
+    def __init__(self, kernel: "FuseKernel", tokens: int, reqs: torch.Tensor, units: torch.Tensor,
+                 units_host: Optional[torch.Tensor] = None, reqs_host: Optional[torch.Tensor] = None) -> None:
         self.kernel = kernel
         self.name = kernel.name
         self.tokens = tokens
         self.reqs = reqs
+        #: The device units in the kernel's order (``route.order_units``).
         self.units = units
+        #: The units on the host in ``tables``' request-major order (ctx_head_split filters an owner's moved heads out of
+        #: them, then ``order`` re-orders the rest for their own grid) and the filtered lists.
+        self.units_host = units_host
+        self.reqs_host = reqs_host
+        self.split_units: dict = {}
+
+    def order(self, units_host: torch.Tensor) -> torch.Tensor:
+        """Any subset of this call's host units (request-major) in the kernel's order for its own grid (unchanged when the
+        binding carries no host request table)."""
+        if self.reqs_host is None:
+            return units_host
+        return _route.order_units(self.reqs_host, units_host, self.kernel.sms, self.kernel.mma_k, self.kernel.sm)
 
     def prepare(self, lib: Any, params: Any) -> FusePrepared:
         base = engine_context_preprocess(lib, params)
@@ -67,10 +91,13 @@ class BoundFuse:
             raise RuntimeError(
                 f"{TAG} dep8 context_fuse_fmha: the call has {params.num_tokens} tokens, its lengths {self.tokens}"
             )
-        source = params.qkv_input if params.qkv_input is not None else params.query_input
-        q = torch.empty(self.tokens, _route.HEADS, 64, dtype=torch.float8_e4m3fn, device=source.device)
-        words = torch.empty(2, dtype=torch.float32, device=source.device)
-        self.kernel.fold(source, self.tokens, base.bmm1_scale, q, words, self.kernel.mma_k)
+        q, words = base.q, base.bmm1_scale
+        if (q.dtype != torch.float8_e4m3fn or tuple(q.shape) != (self.tokens, _route.HEADS, 64) or not q.is_contiguous()
+                or words.dtype != torch.float32 or words.numel() < 2 or not words.is_contiguous()):
+            raise RuntimeError(
+                f"{TAG} dep8 context_fuse_fmha: the preprocess's queries {q.dtype} {tuple(q.shape)} / scale words "
+                f"{words.dtype} {tuple(words.shape)} are not the e4m3 [tokens, 128, 64] / fp32 [2] FUSE reads"
+            )
         return FusePrepared(base=base, q=q, bmm1=words)
 
     def attend(self, lib: Any, params: Any, prepared: FusePrepared) -> None:
@@ -81,17 +108,30 @@ class BoundFuse:
         if layout_refusal is not None:
             raise RuntimeError(f"{TAG} dep8 context_fuse_fmha: {layout_refusal}")
         table = base.block_tables if base.block_tables.is_contiguous() else base.block_tables.contiguous()
+        units = self.units
+        # ctx_head_split: on a split step this rank owns the plan's chunk of this call -> push its moved heads, run the
+        # kept ones, collect the helpers' O (kernels/head_split/runtime; no plan: this call unchanged)
+        from ..head_split import runtime as _hs
+
+        hs = _hs.ACTIVE
+        call = hs.owner_call() if hs is not None else None
+        role = hs.sink.role if call is not None else None
+        if role is not None:
+            hs.owner_push(role, call, base.kv_pool, table, prepared.q, prepared.bmm1, base.bmm2_scale, self.kernel.mma_k)
+            units = hs.owner_units(self.units_host, call, role.kept_heads, self.split_units, self.order)
         self.kernel.attend_op(
             prepared.q,
             base.kv_pool,
             table,
             self.reqs,
-            self.units,
+            units,
             prepared.bmm1,
             base.bmm2_scale,
             rows,
             self.kernel.mma_k,
         )
+        if role is not None:
+            hs.owner_collect(role, call, rows)
 
 
 def operand_layout_refusal(kv_pool: torch.Tensor, block_tables: torch.Tensor, rows: torch.Tensor) -> Optional[str]:
@@ -119,15 +159,17 @@ def operand_layout_refusal(kv_pool: torch.Tensor, block_tables: torch.Tensor, ro
 
 class FuseKernel:
     """The FUSE kernel choice of every global layer of a rank: the op entries, the served MMA K, the
-    device's SM count and the per-length-tuple decision cache."""
+    device's SM count and SM number (``route.CONSTANTS``) and the per-length-tuple decision cache."""
 
-    def __init__(self, attend_op: Any, fold_op: Any, mma_k: int, sms: int) -> None:
+    def __init__(self, attend_op: Any, mma_k: int, sms: int, sm: int) -> None:
         self.attend_op = attend_op
-        self.fold = fold_op
         self.mma_k = mma_k
         self.sms = sms
+        self.sm = sm
         self.name = "fuse_k64" if mma_k == 64 else "fuse"
         self._cache: "collections.OrderedDict[Tuple, Optional[BoundFuse]]" = collections.OrderedDict()
+        #: ``decide_forced``'s bindings (split owner calls), apart from the cost model's verdicts.
+        self._forced: "collections.OrderedDict[Tuple, BoundFuse]" = collections.OrderedDict()
 
     def decide(self, q_lens: Tuple[int, ...], kv_lens: Tuple[int, ...], tokens: int) -> Optional[BoundFuse]:
         """The bound choice for a call with these lengths, or None (the cost model declines)."""
@@ -136,24 +178,48 @@ class FuseKernel:
             self._cache.move_to_end(key)
             return self._cache[key]
         bound = None
-        if sum(q_lens) == tokens and _route.prefers_fuse(q_lens, kv_lens, self.sms, self.mma_k):
-            from ...ops.attention.context_fuse_fmha import tables
-
-            reqs, units = tables(q_lens, kv_lens)
-            device = torch.device("cuda", torch.cuda.current_device())
-            bound = BoundFuse(
-                self,
-                tokens,
-                reqs.pin_memory().to(device, non_blocking=True),
-                units.pin_memory().to(device, non_blocking=True),
-            )
+        if sum(q_lens) == tokens and _route.prefers_fuse(q_lens, kv_lens, self.sms, self.mma_k, self.sm):
+            bound = self._bind(q_lens, kv_lens, tokens)
         self._cache[key] = bound
         while len(self._cache) > CACHE_ENTRIES:
             self._cache.popitem(last=False)
         return bound
 
+    def decide_forced(self, q_lens: Tuple[int, ...], kv_lens: Tuple[int, ...], tokens: int) -> Optional[BoundFuse]:
+        """FUSE for a call the cost model may decline (``ctx_head_split``: an owner's call the step's plan splits, whose
+        helpers wait for its push): the same tables and kernel as ``decide``'s, built whatever ``prefers_fuse`` says, in a
+        cache of its own so ``decide``'s verdicts (unsplit calls) are unchanged. None only for lengths FUSE cannot serve
+        (an empty chunk, or the lengths not summing to the call's tokens)."""
+        if not q_lens or min(q_lens) < 1 or sum(q_lens) != tokens or any(kv < q for q, kv in zip(q_lens, kv_lens)):
+            return None
+        key = (q_lens, kv_lens)
+        if key in self._forced:
+            self._forced.move_to_end(key)
+            return self._forced[key]
+        bound = self._bind(q_lens, kv_lens, tokens)
+        self._forced[key] = bound
+        while len(self._forced) > CACHE_ENTRIES:
+            self._forced.popitem(last=False)
+        return bound
 
-def warm_up(attend_op: Any, fold_op: Any, mma_k: int) -> None:
+    def _bind(self, q_lens: Tuple[int, ...], kv_lens: Tuple[int, ...], tokens: int) -> BoundFuse:
+        """The call's request and unit tables on the device (from pinned memory, no sync) and its ``BoundFuse``."""
+        from ...ops.attention.context_fuse_fmha import tables
+
+        reqs, units = tables(q_lens, kv_lens)
+        ordered = _route.order_units(reqs, units, self.sms, self.mma_k, self.sm)
+        device = torch.device("cuda", torch.cuda.current_device())
+        return BoundFuse(
+            self,
+            tokens,
+            reqs.pin_memory().to(device, non_blocking=True),
+            ordered.pin_memory().to(device, non_blocking=True),
+            units,
+            reqs,
+        )
+
+
+def warm_up(attend_op: Any, mma_k: int) -> None:
     """One call of each kernel on a tiny synthetic layer (one request of 32 new tokens on 32 cached
     ones), so the first served call does not load the module, set the kernel's shared-memory limit or
     find the tensor-map encoder; synchronizes the device. The output is checked to be finite.
@@ -168,24 +234,21 @@ def warm_up(attend_op: Any, fold_op: Any, mma_k: int) -> None:
     from torch.utils._python_dispatch import _disable_current_modes
 
     with _disable_current_modes():
-        _warm_up(attend_op, fold_op, mma_k)
+        _warm_up(attend_op, mma_k)
 
 
-def _warm_up(attend_op: Any, fold_op: Any, mma_k: int) -> None:
+def _warm_up(attend_op: Any, mma_k: int) -> None:
     from ...ops.attention.context_fuse_fmha import tables
 
     device = torch.device("cuda", torch.cuda.current_device())
     tokens = 32
-    qkv = torch.zeros(tokens, (_route.HEADS + 2 * _route.KV_HEADS) * 64, dtype=torch.bfloat16, device=device)
     words = torch.tensor([0.125, 0.125 * 1.4426950408889634], dtype=torch.float32, device=device)
-    q = torch.empty(tokens, _route.HEADS, 64, dtype=torch.float8_e4m3fn, device=device)
-    fold_words = torch.empty(2, dtype=torch.float32, device=device)
-    fold_op(qkv, tokens, words, q, fold_words, mma_k)
+    q = torch.zeros(tokens, _route.HEADS, 64, dtype=torch.float8_e4m3fn, device=device)
     pool = torch.zeros(4, _route.KV_HEADS, 32, 64, dtype=torch.float8_e4m3fn, device=device)
     table = torch.tensor([[[0, 2], [1, 3]]], dtype=torch.int32, device=device)
     reqs, units = tables([tokens], [2 * tokens])
     out = torch.full((tokens, _route.HEADS * 64), float("nan"), dtype=torch.bfloat16, device=device)
-    attend_op(q, pool, table, reqs.to(device), units.to(device), fold_words,
+    attend_op(q, pool, table, reqs.to(device), units.to(device), words,
               torch.ones(1, dtype=torch.float32, device=device), out, mma_k)
     torch.cuda.synchronize(device)
     if not bool(torch.isfinite(out).all()):

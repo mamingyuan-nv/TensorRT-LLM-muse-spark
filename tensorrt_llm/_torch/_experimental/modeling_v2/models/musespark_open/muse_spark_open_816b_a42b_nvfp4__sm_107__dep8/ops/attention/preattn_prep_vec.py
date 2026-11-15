@@ -19,6 +19,18 @@ result is the catalog op's bit for bit; rows are independent, so the 32 rows per
 The rows per program and warps of a launch come from ``PREP_VEC_BANDS`` by the call's row count (a selection only: rows are
 independent, so every band computes the same bits).
 
+``gate_inplace`` (the ctx lever ``prep_gate_inplace``; above the kernel switch only): the gate is not copied. The catalog
+op's gate output is a pure copy of the projection's gate columns (head ``h``'s 64 values at ``h * 128 + 64``), so the
+call returns that view of the projection itself, ``qkv[:, :2 * q_size].view(rows, heads, 128)[:, :, 64:]`` (strides
+``(row stride, 128, 1)``; the norm-gate reads a 3-D gate by its strides), and the kernel's q programs skip the gate load
+and store (``WRITE_GATE`` off: nothing else changes). The BF16 operand is bit for bit the same; the gate values are the
+projection's own. The projection stays alive while the view does (until the norm-gate); the served attention forward
+holds it in a local until it returns anyway (``Attention.forward``: ``qkv = self.qkv_proj(...)``), so no block lives
+longer than before, captured or eager. Nothing between the prep and the norm-gate writes the projection: the prep and the
+attention backend read ``q`` (the prep's BF16 operand), not the projection. Measured (lab OCI 1839895,
+GB300, CUDA graph, operands > L2): 8,192 rows 104.5 -> 60.0 us RoPE, 94.7 -> 52.7 us NoPE; the image RmsNormGate on the
+view 64.1 vs 63.7 us on the copy, bitwise.
+
 Measured (VR200, 128 / 16 heads):
 * the context band (V/ctxkern/PREREG_s8ck2.md G0, out/s8ck2/g0pv_*): 448 of 448 cells bitwise the catalog op (rows 513 to
   32,768, RoPE and NoPE, positions from 0 and 141,600, random heads over six decades and a special-value set; NaN-poisoned
@@ -88,6 +100,7 @@ def _preattn_prep_rows_vec_kernel(
     LAUNCH_WITH_PDL: tl.constexpr,
     BLOCK: tl.constexpr,
     TRIGGER_AT_ENTRY: tl.constexpr = False,
+    WRITE_GATE: tl.constexpr = True,
 ):
     """The catalog ``_preattn_prep_rows_kernel`` (checkpoint QKV layout) over ``BLOCK`` rows of one head, with each
     lane's eight elements moved as one 16-byte access."""
@@ -107,14 +120,21 @@ def _preattn_prep_rows_vec_kernel(
     out_row = qkv_out_ptr + row * qkv_out_stride
     d = tl.arange(0, D)[None, :]
     valid2 = valid[:, None]
-    if is_q:
-        gate_in = head * 2 * D + D
-        gate = tl.load(in_row[:, None] + gate_in + d, mask=valid2)
-        tl.store(gate_out_ptr + row[:, None] * gate_out_stride + head * D + d, gate, mask=valid2)
+    if WRITE_GATE:
+        if is_q:
+            gate_in = head * 2 * D + D
+            gate = tl.load(in_row[:, None] + gate_in + d, mask=valid2)
+            tl.store(gate_out_ptr + row[:, None] * gate_out_stride + head * D + d, gate, mask=valid2)
+        else:
+            v_in = 2 * NUM_Q_HEADS * D + NUM_KV_HEADS * D + kv_head * D
+            value = tl.load(in_row[:, None] + v_in + d, mask=valid2)
+            tl.store(out_row[:, None] + (NUM_Q_HEADS + NUM_KV_HEADS) * D + kv_head * D + d, value, mask=valid2)
     else:
-        v_in = 2 * NUM_Q_HEADS * D + NUM_KV_HEADS * D + kv_head * D
-        value = tl.load(in_row[:, None] + v_in + d, mask=valid2)
-        tl.store(out_row[:, None] + (NUM_Q_HEADS + NUM_KV_HEADS) * D + kv_head * D + d, value, mask=valid2)
+        # prep_gate_inplace: no gate copy (the caller reads the gate from the projection); the V copy as above.
+        if head >= NUM_Q_HEADS:
+            v_in = 2 * NUM_Q_HEADS * D + NUM_KV_HEADS * D + kv_head * D
+            value = tl.load(in_row[:, None] + v_in + d, mask=valid2)
+            tl.store(out_row[:, None] + (NUM_Q_HEADS + NUM_KV_HEADS) * D + kv_head * D + d, value, mask=valid2)
     in_off = tl.where(is_q, head * 2 * D, 2 * NUM_Q_HEADS * D + kv_head * D)
     out_off = tl.where(is_q, head * D, NUM_Q_HEADS * D + kv_head * D)
     scale = tl.where(is_q, q_scale, 1.0)
@@ -180,7 +200,7 @@ def _preattn_prep_rows_vec_kernel(
 class PreattnPrepVec(OpWrapper):
     """The catalog ``preattn_prep`` (same arguments, same bits) with the many-row kernel on 16-byte accesses."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     #: ``spec``: RoPE or NoPE, rows, the first row's position, and the kernel switch when not the default.
     CELLS: tuple[Cell, ...] = tuple(
@@ -194,6 +214,14 @@ class PreattnPrepVec(OpWrapper):
         for rope in (False, True)
         for rows in (513, 1600, 2304, 8000, 8192)
         for base in (0, 141600)
+    ) + tuple(
+        Cell(
+            why=f"DEP8 128/16 heads, {'RoPE' if rope else 'NoPE'}, {rows} rows from position 141,600, gate in place "
+            "(ctx lever prep_gate_inplace)",
+            spec=dict(rope=rope, rows=rows, base=141600, gate_inplace=True),
+        )
+        for rope in (False, True)
+        for rows in (513, 8000, 8192)
     ) + tuple(
         Cell(
             why=f"DEP8 128/16 heads, {'RoPE' if rope else 'NoPE'}, a {rows}-row DFlash verify step under the gen lever "
@@ -224,7 +252,10 @@ class PreattnPrepVec(OpWrapper):
         enable_pdl: bool = False,
         trigger_at_entry: bool = False,
         row_kernel_min_rows: int = ROW_KERNEL_MIN_ROWS,
+        gate_inplace: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``gate_inplace``: above the kernel switch the gate is returned as a view of ``qkv`` (no copy; see the module
+        note); at or below it the call is the catalog op's (its gate copy), whatever the flag."""
         if qkv_permuted or qkv.dim() != 2 or qkv.shape[0] <= row_kernel_min_rows:
             return preattn_prep(qkv, cos_sin, position_ids, num_q_heads, num_kv_heads, eps, q_scale, qkv_permuted,
                                 enable_pdl, trigger_at_entry, row_kernel_min_rows)
@@ -253,18 +284,22 @@ class PreattnPrepVec(OpWrapper):
         qkv_out = torch.empty(
             (rows, (num_q_heads + 2 * num_kv_heads) * HEAD_DIM), dtype=qkv.dtype, device=qkv.device
         )
-        gate_out = torch.empty((rows, num_q_heads * HEAD_DIM), dtype=qkv.dtype, device=qkv.device)
+        if gate_inplace:
+            # the gate columns of the projection (head h: h * 128 + 64 .. + 128); the kernel writes no gate
+            gate_out = qkv[:, : 2 * num_q_heads * HEAD_DIM].view(rows, num_q_heads, 2 * HEAD_DIM)[:, :, HEAD_DIM:]
+        else:
+            gate_out = torch.empty((rows, num_q_heads * HEAD_DIM), dtype=qkv.dtype, device=qkv.device)
         block, warps = band_for(rows)
         _preattn_prep_rows_vec_kernel[(triton.cdiv(rows, block), num_q_heads + num_kv_heads)](
             qkv,
             qkv_out,
-            gate_out,
+            qkv_out if gate_inplace else gate_out,
             cos_sin,
             positions,
             rows,
             qkv.stride(0),
             qkv_out.stride(0),
-            gate_out.stride(0),
+            qkv_out.stride(0) if gate_inplace else gate_out.stride(0),
             eps,
             q_scale,
             NUM_Q_HEADS=num_q_heads,
@@ -275,17 +310,20 @@ class PreattnPrepVec(OpWrapper):
             num_warps=warps,
             launch_pdl=enable_pdl,
             **({"TRIGGER_AT_ENTRY": True} if enable_pdl and trigger_at_entry else {}),
+            **({"WRITE_GATE": False} if gate_inplace else {}),
         )
         return qkv_out, gate_out
 
     def reference(self, qkv, cos_sin, position_ids, num_q_heads, num_kv_heads, eps, q_scale, qkv_permuted,
-                  enable_pdl=False, trigger_at_entry=False, row_kernel_min_rows=ROW_KERNEL_MIN_ROWS):
-        """The catalog ``preattn_prep`` itself (the bitwise contract), at the same kernel switch."""
+                  enable_pdl=False, trigger_at_entry=False, row_kernel_min_rows=ROW_KERNEL_MIN_ROWS, gate_inplace=False):
+        """The catalog ``preattn_prep`` itself (the bitwise contract), at the same kernel switch. ``gate_inplace`` does
+        not change the contract: the gate's values (a view instead of a copy) are the catalog gate's."""
         return preattn_prep(qkv, cos_sin, position_ids, num_q_heads, num_kv_heads, eps, q_scale, qkv_permuted,
                             False, False, row_kernel_min_rows)
 
     def is_valid(self, qkv, cos_sin, position_ids, num_q_heads, num_kv_heads, eps, q_scale, qkv_permuted,
-                 enable_pdl=False, trigger_at_entry=False, row_kernel_min_rows=ROW_KERNEL_MIN_ROWS) -> None:
+                 enable_pdl=False, trigger_at_entry=False, row_kernel_min_rows=ROW_KERNEL_MIN_ROWS,
+                 gate_inplace=False) -> None:
         preattn_prep.is_valid(qkv, cos_sin, position_ids, num_q_heads, num_kv_heads, eps, q_scale, qkv_permuted,
                               enable_pdl, trigger_at_entry, row_kernel_min_rows)
 

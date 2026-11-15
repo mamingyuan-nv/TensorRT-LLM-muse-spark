@@ -38,7 +38,7 @@ class PreroutedExperts(OpWrapper):
     ``gemm2_output`` through ``expanded_idx_to_permuted_idx`` is after.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     # The rows of the stack's band at EP8 at the tactic expert_tactics names for each (bucket 16: [8, 145], 32:
     # [32, 236], 64: [16, 136], 128: [128, 23]), the hot rank and rows without a local expert.
     CELLS: tuple[Cell, ...] = (

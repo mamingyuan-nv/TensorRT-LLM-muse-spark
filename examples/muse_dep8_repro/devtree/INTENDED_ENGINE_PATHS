@@ -59,3 +59,19 @@ tensorrt_llm/_torch/pyexecutor/llm_request.py
 # From s8host (connector host path, 2026-11-08): the image's KV-cache-manager-V2 (kv_cache/kv_cache_manager_v2.py), for the
 # stale sliding-window ordinal mask of get_page_indices_by_layer_group as one slice assignment; added byte-identical first.
 tensorrt_llm/_torch/pyexecutor/kv_cache/kv_cache_manager_v2.py
+# From s8evict (E4 pool evictor, 2026-11-08; s8evict/EVICTION_DESIGN.md): a NEW module, not in the image -- the endpoint
+# publisher (rank side) and the pool-evictor process (python -m ...mooncake_store.eviction).
+tensorrt_llm/_torch/pyexecutor/connectors/mooncake_store/eviction.py
+# From s8gb300-r7-hs (context head split, HEAD_OFFLOAD.md section 9; 2026-11-11): a NEW module, not in the image -- the
+# per-step head-split plan the executor builds for RuntimeHooks.head_split (runtime_hooks.py / py_executor.py above).
+tensorrt_llm/_torch/pyexecutor/head_split_plan.py
+# From s8gb300-r10sys (main 11-12, OCI reaper killed mgS1e after ~38 min of idle GPUs): the image's GPU keepalive, added
+# byte-identical first, then the idle keepalive (from worker ready on every role; yields before every forward).
+tensorrt_llm/_torch/pyexecutor/gpu_keepalive.py
+# From s8gb300-r25x-cute (ctx lever ctx_cute_experts, CTXMOE_R25X 13-14; 2026-11-14): the image's three CuTe DSL MoE engine
+# files (blobs b0e36582 / 8c9d85e6 / ad1c0e8d = 684a76b's parent, hashed in the served image fc6d7acc84 by OCI 1841859), added
+# byte-identical first, then 684a76b's default-off modes: the SM100-family FC1 gather kernel's trtllm_gen_gated_layout and the
+# FC2 grouped GEMM's trtllm_gen_n_shuffle, plumbed through their runners (part of the kernel cache key / unique id).
+tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py
+tensorrt_llm/_torch/cute_dsl_kernels/blackwell/blockscaled_contiguous_gather_grouped_gemm_act_fusion.py
+tensorrt_llm/_torch/cute_dsl_kernels/blackwell/blockscaled_contiguous_grouped_gemm.py

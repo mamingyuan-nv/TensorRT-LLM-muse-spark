@@ -196,6 +196,32 @@ class FixedSizing(Sizing):
 
 # bounce takes at most this fraction of the free memory left after the cache pool
 _HEADROOM_FRACTION = 0.5
+# Opt-in override of that fraction (default 0.5 keeps today's clamp). The KV estimate is taken in a
+# profiling pass that already holds the bounce region at its configured size, so the final pass's
+# free memory includes that region plus the CUDA-graph / activation headroom the estimate reserved.
+# At 0.5 the final region can be clamped below the size the estimate charged, and the difference
+# is stranded (neither KV nor bounce). A larger fraction lets the final region keep the charged size;
+# pair it with a configured size the final pass can grant (kv_cache_bounce_size_mb).
+_HEADROOM_FRACTION_ENV = "TRTLLM_KV_BOUNCE_HEADROOM_FRACTION"
+_HEADROOM_FRACTION_MAX = 0.95
+
+
+def headroom_fraction_from_env() -> float:
+    """Read the free-memory fraction the bounce regions may take together. Unset or empty is 0.5;
+    a value that is not a number in (0, 0.95] raises ValueError, so a recipe typo cannot silently
+    change the clamp."""
+    raw = os.environ.get(_HEADROOM_FRACTION_ENV)
+    if raw is None or raw.strip() == "":
+        return _HEADROOM_FRACTION
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{_HEADROOM_FRACTION_ENV}={raw!r} is not a number") from None
+    if not 0.0 < value <= _HEADROOM_FRACTION_MAX:
+        raise ValueError(
+            f"{_HEADROOM_FRACTION_ENV}={value} must be in (0, {_HEADROOM_FRACTION_MAX}]"
+        )
+    return value
 
 
 def fit_within_free(
@@ -203,11 +229,14 @@ def fit_within_free(
     *,
     free_bytes: int,
     chunk_bytes: int,
-    max_free_fraction: float = _HEADROOM_FRACTION,
+    max_free_fraction: Optional[float] = None,
     num_regions: int = 2,
 ) -> Optional[int]:
     """Clamp each region so all ``num_regions`` together stay within the allowed fraction of free
-    memory, rounded down to a chunk. Returns None if not even one chunk fits."""
+    memory (None: TRTLLM_KV_BOUNCE_HEADROOM_FRACTION, default 0.5), rounded down to a chunk. Returns
+    None if not even one chunk fits."""
+    if max_free_fraction is None:
+        max_free_fraction = headroom_fraction_from_env()
     budget_per_dir = (
         int(free_bytes * max_free_fraction) // num_regions // chunk_bytes
     ) * chunk_bytes

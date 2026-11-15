@@ -73,7 +73,7 @@ class ContextGenFmha(OpWrapper):
     preprocess) and its postprocess are outside.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = tuple(
         Cell(why=why, spec=dict(case=case))
         for case, why in (

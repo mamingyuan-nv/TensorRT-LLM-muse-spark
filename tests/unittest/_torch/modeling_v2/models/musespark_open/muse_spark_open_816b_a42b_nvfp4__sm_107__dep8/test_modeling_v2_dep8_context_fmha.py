@@ -80,6 +80,47 @@ def test_the_cost_model_is_the_overlays(case):
     assert route.prefers_generation_kernel(q_len, kv_len) == (OVERLAY_CHOICE[case] == "gen")
 
 
+#: GB300 (sm103): the context kernel and the generation-kernel route per call, ms (whole ``_attn_impl`` call, both
+#: kernels forced through this route on a real layer; OCI lab 1715835, ``r4/lab_route_r4.py``).
+SM103_CTX_GEN_MS = {
+    "1600:139008+700:2000+1:500+333:64+1024:0": (6.235, 6.782), "1x1024@0": (0.329, 0.311),
+    "1x1600@139008": (6.235, 6.763), "1x2048@139008": (7.229, 8.640), "1x4096@139008": (13.603, 16.689),
+    "1x512@139008": (2.118, 2.517), "1x800@20000": (0.676, 0.652), "1x8192@0": (1.028, 1.258),
+    "1x8192@131072": (25.104, 31.910), "1x8192@65536": (13.120, 16.723), "1x8192@8192": (2.588, 3.272),
+    "2x1024@16384": (0.994, 1.183), "2x1600@139008": (12.238, 13.414), "2x256@139008": (2.134, 2.512),
+    "2x256@512": (0.337, 0.342), "2x300@4096": (0.369, 0.352), "2x4000@60000": (11.754, 14.658),
+    "2x4096@120000": (22.787, 28.873), "3x1001@4097": (0.514, 0.571), "3x2730@90000": (17.945, 21.824),
+    "4x2000@30000": (6.107, 7.508), "4x2048@100000": (19.154, 23.997), "5x1000@139008": (17.432, 20.692),
+    "5x1600@139008": (30.145, 32.327), "5x1600@16384": (3.872, 4.310), "5x1600@2000": (0.866, 0.917),
+    "5x1600@60000": (12.837, 14.370), "5x1600@6400": (1.770, 1.969), "5x16@139008": (5.107, 0.691),
+    "5x200@139008": (5.160, 4.333), "5x2048@139008": (34.010, 41.436), "5x3000@100000": (35.515, 44.020),
+    "5x480@16000": (1.201, 1.299), "5x500@139008": (9.226, 10.400), "5x64@139008": (5.108, 1.892),
+    "5x800@139008": (17.397, 16.440), "6x1365@120000": (27.091, 28.992), "7x1170@50000": (10.934, 12.489),
+    "8x1000@139008": (27.520, 32.758), "8x150@750": (0.353, 0.340), "8x900@0": (0.370, 0.360),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", sorted(SM103_CTX_GEN_MS))
+def test_the_sm103_cost_model_picks_the_measured_faster_kernel(case):
+    news, prefixes = parse(case)
+    q_len, kv_len = max(news), max(n + p for n, p in zip(news, prefixes))
+    ctx_ms, gen_ms = SM103_CTX_GEN_MS[case]
+    if q_len < route.MIN_Q or kv_len - q_len < 4 * q_len:  # never considered (both GPUs)
+        assert not route.prefers_generation_kernel(q_len, kv_len, sm=103)
+        return
+    assert route.prefers_generation_kernel(q_len, kv_len, sm=103) == (gen_ms < ctx_ms), (ctx_ms, gen_ms)
+
+
+def test_sm103_runs_the_context_kernel_where_sm107_would_take_the_generation_kernel():
+    for case in ("1x1600@139008", "1600:139008+700:2000+1:500+333:64+1024:0", "5x1600@6400"):
+        news, prefixes = parse(case)
+        q_len, kv_len = max(news), max(n + p for n, p in zip(news, prefixes))
+        assert route.prefers_generation_kernel(q_len, kv_len) and route.prefers_generation_kernel(q_len, kv_len, sm=107)
+        assert not route.prefers_generation_kernel(q_len, kv_len, sm=103)
+        ctx_ms, gen_ms = SM103_CTX_GEN_MS[case]
+        assert ctx_ms < gen_ms
+
+
 def test_the_cost_model_bounds():
     assert not route.prefers_generation_kernel(15, 15 + 10_000)  # chunks below 16
     assert not route.prefers_generation_kernel(1600, 1600 + 4 * 1600 - 1)  # prefix below 4 q
@@ -273,13 +314,14 @@ def bits(t: torch.Tensor) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("case", ["2x64@4096", "2x300@4096", "1x800@20000"])
-def test_a_routed_call_is_the_generation_kernel_on_the_engine_append(case):
+def test_a_routed_call_is_the_generation_kernel_on_the_engine_append(case, monkeypatch):
+    monkeypatch.setattr(route, "GENERATION_ROUTE_FOR_CONTEXT", True)  # the route itself (off when served)
     attention, num_layers = global_layer()
     ctx = attention._d8_ctx_fmha
     step = Step(attention, num_layers, case, zlib.crc32(case.encode()))
     try:
         assert ctx.eligible(attention, step.qkv, step.md, None)
-        assert route.prefers_generation_kernel(*route.call_maxima(step.md))
+        assert route.prefers_generation_kernel(*route.call_maxima(step.md), sm=route.device_sm())
         step.poison_chunk()
         ours_calls, lib_calls = ctx.calls, ctx.lib.d8_calls if ctx.lib else 0
         theirs = builtin(attention, step.qkv, step.md).clone()
@@ -300,6 +342,26 @@ def test_a_routed_call_is_the_generation_kernel_on_the_engine_append(case):
         step.close()
 
 
+@pytest.mark.parametrize("case", ["2x64@4096", "1x800@20000"])
+def test_the_generation_route_is_off_for_context_calls_by_default(case):
+    """Precision parity (main 11-11): a call the cost model would give the generation kernel runs the built-in context
+    kernel, bitwise, and counts as declined."""
+    assert route.GENERATION_ROUTE_FOR_CONTEXT is False
+    attention, num_layers = global_layer()
+    ctx = attention._d8_ctx_fmha
+    step = Step(attention, num_layers, case, zlib.crc32(case.encode()))
+    try:
+        assert ctx.eligible(attention, step.qkv, step.md, None)
+        assert route.prefers_generation_kernel(*route.call_maxima(step.md), sm=route.device_sm())
+        assert ctx.choose(attention, step.qkv, step.md, None) is None
+        calls = ctx.calls
+        theirs = builtin(attention, step.qkv, step.md).clone()
+        ours = dep8(attention, step.qkv, step.md)
+        assert torch.equal(bits(ours), bits(theirs)) and ctx.calls == calls
+    finally:
+        step.close()
+
+
 @pytest.mark.parametrize("case", ["2x256@512", "1x1024@0"])
 def test_a_call_the_cost_model_declines_is_the_builtin_bitwise(case):
     attention, num_layers = global_layer()
@@ -307,7 +369,7 @@ def test_a_call_the_cost_model_declines_is_the_builtin_bitwise(case):
     step = Step(attention, num_layers, case, zlib.crc32(case.encode()))
     try:
         assert ctx.eligible(attention, step.qkv, step.md, None)
-        assert not route.prefers_generation_kernel(*route.call_maxima(step.md))
+        assert not route.prefers_generation_kernel(*route.call_maxima(step.md), sm=route.device_sm())
         calls, declined = ctx.calls, ctx.declined
         theirs = builtin(attention, step.qkv, step.md).clone()
         ours = dep8(attention, step.qkv, step.md)
@@ -333,9 +395,10 @@ def test_a_decode_step_is_not_routed():
 
 
 @pytest.mark.parametrize("case, bucket", [("2x64@4096", 256), ("3x200@6000", 768)])
-def test_bcg_context_rows_replayed_equal_eager(case, bucket):
+def test_bcg_context_rows_replayed_equal_eager(case, bucket, monkeypatch):
     """T-BCG-1: segments before and after the attention captured, the attention eager between
     them on the live metadata and the bucket-padded queries; two replays with fresh queries."""
+    monkeypatch.setattr(route, "GENERATION_ROUTE_FOR_CONTEXT", True)  # the route itself (off when served)
     attention, num_layers = global_layer()
     ctx = attention._d8_ctx_fmha
     step = Step(attention, num_layers, case, zlib.crc32(case.encode()))

@@ -39,7 +39,7 @@ class FoldQ8(OpWrapper):
     ``q8``.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = tuple(
         Cell(why=why, spec=dict(tokens=tokens, width=width, scale=scale))
         for tokens, width, scale, why in (

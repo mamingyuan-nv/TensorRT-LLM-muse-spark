@@ -6,8 +6,9 @@ What is proven here, without a GPU or a checkpoint:
 
 * every fast path has exactly one installer, under the hook it names, and every
   composition and plan is closed under ``depends_on`` (the registries the shell walks);
-* ``composition`` serves exactly the structural deployment it names -- sm107, the DEP8
-  layout on two nodes of four, an NVFP4 checkpoint, no speculation -- and nothing else;
+* ``composition`` serves exactly the structural deployments it names -- sm103 or sm107, the
+  DEP8 layout on two nodes of four, an NVFP4 checkpoint, no speculation or DFlash 7 -- and
+  nothing else;
 * ``require`` raises before construction without a composition, ``auto`` runs the
   built-in modules through the target (``NO_PATHS``);
 * a missing precondition raises under every mode, agreed over the eight ranks, and the
@@ -43,6 +44,7 @@ pytestmark = pytest.mark.cpu_only
 
 _SM107 = (10, 7)
 _SM103 = (10, 3)
+_SM100 = (10, 0)
 _DEP8 = dict(world_size=8, tp_size=8, moe_ep_size=8, moe_tp_size=1, enable_attention_dp=True)
 _INSTALLERS = {
     "construct": layers.CONSTRUCT_INSTALLERS + layers.HEAD_INSTALLERS,
@@ -132,8 +134,13 @@ def test_every_served_path_is_a_fast_path_and_every_composition_is_closed():
             )
 
 
-def test_the_compositions_are_sm107_without_speculation_and_with_dflash7():
-    assert set(modeling.TARGET_PATHS) == {(107, dispatch.NO_SPECULATION), (107, modeling.DFLASH7)}
+def test_the_compositions_are_sm103_and_sm107_without_speculation_and_with_dflash7():
+    assert set(modeling.TARGET_PATHS) == {
+        (103, dispatch.NO_SPECULATION),
+        (103, modeling.DFLASH7),
+        (107, dispatch.NO_SPECULATION),
+        (107, modeling.DFLASH7),
+    }
     dflash = modeling.TARGET_PATHS[107, modeling.DFLASH7]
     assert modeling.DFLASH_EXCLUDED_PATHS == {
         "kv_slot_colocate",
@@ -160,6 +167,40 @@ def test_the_composition_without_speculation_is_this_stages_paths_on_two_trays()
         dispatch.UNFUSED_PREATTENTION,
         dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER,
     }
+
+
+def test_the_sm103_compositions_are_the_dep8_paths_without_the_sm107_only_ones():
+    """sm103 serves DEP8_PATHS less the paths SM103_EXCLUDED_PATHS names (sm107 ISA, VR facts or tables, and
+    the DFlash exclusions, none ported), with and without DFlash; the built-in fused kernels are on by
+    default there, so SM107_FUSED_KERNELS is not a precondition."""
+    assert set(modeling.SM103_EXCLUDED_PATHS) <= modeling.DEP8_PATHS
+    assert modeling.DFLASH_EXCLUDED_PATHS <= set(modeling.SM103_EXCLUDED_PATHS)
+    assert modeling.SM103_PATHS == {
+        "adp_context_admission",
+        "preattn_prep",
+        "attention_norm_gate",
+        "flat_moe",
+        "router_bf16x3",
+        "fast_route",
+        "preexpert_quant",
+        "router_pool_overlap",
+        "finalize_in_workspace",
+        "static_expert_placement",
+        "a2a_decode",
+        "a2a_context_combine",
+        "context_gen_fmha",
+        "context_fuse_fmha",
+    }
+    none = modeling.TARGET_PATHS[103, dispatch.NO_SPECULATION]
+    dflash = modeling.TARGET_PATHS[103, modeling.DFLASH7]
+    for served in (none, dflash):
+        assert served.served == modeling.SM103_PATHS
+        assert served.topology is dispatch.TWO_TRAYS_OF_4
+        assert set(served.preconditions) == {
+            dispatch.FUSED_RESIDUAL,
+            dispatch.UNFUSED_PREATTENTION,
+            dispatch.NVLINK_ONE_SIDED_ON_EVERY_MOE_LAYER,
+        }
 
 
 def test_every_precondition_names_only_fast_paths():
@@ -196,9 +237,10 @@ def test_the_installers_refuse_a_plan_path_they_cannot_install(monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def test_the_served_deployment_has_its_composition():
-    served = dispatch.composition(_model_config(), modeling.TARGET_PATHS, _SM107)
-    assert served is modeling.TARGET_PATHS[107, "none"]
+@pytest.mark.parametrize("capability, sm", [(_SM103, 103), (_SM107, 107)], ids=["sm103", "sm107"])
+def test_the_served_deployment_has_its_composition(capability, sm):
+    served = dispatch.composition(_model_config(), modeling.TARGET_PATHS, capability)
+    assert served is modeling.TARGET_PATHS[sm, "none"]
 
 
 _SPEC = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="DFLASH"), max_draft_len=7)
@@ -210,11 +252,11 @@ _EAGLE3 = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="EAGLE3_ONE_MODEL")
 @pytest.mark.parametrize(
     "config, capability",
     [
-        (_model_config(), _SM103),
+        (_model_config(), _SM100),
         (_model_config(), None),
         (_model_config(spec_config=_SPEC6), _SM107),
         (_model_config(spec_config=_EAGLE3), _SM107),
-        (_model_config(spec_config=_SPEC), _SM103),
+        (_model_config(spec_config=_SPEC), _SM100),
         (_model_config(quant_algo=None), _SM107),
         (_model_config(gpus_per_node=8), _SM107),
         (
@@ -226,7 +268,7 @@ _EAGLE3 = SimpleNamespace(spec_dec_mode=SimpleNamespace(name="EAGLE3_ONE_MODEL")
         (_model_config(**dict(_DEP8, enable_attention_dp=False)), _SM107),
     ],
     ids=[
-        "sm103", "no-device", "dflash6", "eagle3", "dflash7-sm103", "bf16-checkpoint", "one-node-of-8",
+        "sm100", "no-device", "dflash6", "eagle3", "dflash7-sm100", "bf16-checkpoint", "one-node-of-8",
         "dep4", "tep8",
     ],
 )
@@ -243,9 +285,10 @@ def test_the_speculation_key():
     assert dispatch.speculation_of(_SPEC6) == "dflash6"
 
 
-def test_the_dflash7_deployment_has_its_composition():
-    served = dispatch.composition(_model_config(spec_config=_SPEC), modeling.TARGET_PATHS, _SM107)
-    assert served is modeling.TARGET_PATHS[107, modeling.DFLASH7]
+@pytest.mark.parametrize("capability, sm", [(_SM103, 103), (_SM107, 107)], ids=["sm103", "sm107"])
+def test_the_dflash7_deployment_has_its_composition(capability, sm):
+    served = dispatch.composition(_model_config(spec_config=_SPEC), modeling.TARGET_PATHS, capability)
+    assert served is modeling.TARGET_PATHS[sm, modeling.DFLASH7]
 
 
 # --------------------------------------------------------------------------
@@ -336,6 +379,16 @@ def test_the_dflash7_composition_composes_its_paths(eight_ranks, mode):
         _text_model(), _model_config(spec_config=_SPEC), mode, modeling.TARGET_PATHS, _SM107, 32
     )
     assert plan.paths == modeling.DFLASH_PATHS
+
+
+@pytest.mark.parametrize("spec_config", [None, _SPEC], ids=["none", "dflash7"])
+@pytest.mark.parametrize("mode", [ModelingV2Mode.AUTO, ModelingV2Mode.REQUIRE])
+def test_the_sm103_compositions_compose_without_the_sm107_switch(eight_ranks, monkeypatch, mode, spec_config):
+    monkeypatch.setenv("MUSESPARK_OPEN_SM107_FUSED_KERNELS", "0")
+    plan = dispatch.compose(
+        _text_model(), _model_config(spec_config=spec_config), mode, modeling.TARGET_PATHS, _SM103, 32
+    )
+    assert plan.paths == modeling.SM103_PATHS
 
 
 def test_no_composition_is_the_builtin_modules_under_auto_and_an_error_under_require(eight_ranks):

@@ -31,7 +31,7 @@ class RmsnormGate(OpWrapper):
     raises ``ValueError`` on anything else.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="the first row count of the band (129)", spec=dict(rows=129)),
         Cell(why="a prefill CUDA-graph bucket (1,792 rows)", spec=dict(rows=1792)),

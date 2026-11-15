@@ -8,7 +8,7 @@ using namespace dep8a2a;
 
 EXPORT int dep8_a2a_v2_abi()
 {
-    return 2;
+    return 3; // 3: V2DispatchArgs.real_rows (gen lever gen_pad_route)
 }
 
 // out[0..7] = sizeof(V2DispatchArgs), sizeof(V2CombineArgs), fence-protocol sync bytes, LL sync bytes for `ep`,

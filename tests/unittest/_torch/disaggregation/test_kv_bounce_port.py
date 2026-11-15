@@ -52,7 +52,7 @@ _ENV = (
     "TRTLLM_KV_BOUNCE_DIRECTION",
     "TRTLLM_KV_BOUNCE_JIT",
     "TRTLLM_KV_BOUNCE_JIT_WAIT_MS",
-    "TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN",
+    "TRTLLM_KV_BOUNCE_HEADROOM_FRACTION",
 )
 
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="bounce regions live on the GPU")
@@ -72,6 +72,7 @@ def test_env_defaults_are_the_legacy_behaviour():
     assert bcfg.direction_from_env() == bcfg.DIRECTION_BOTH
     assert bcfg.bounce_jit_from_env() is False
     assert bcfg.bounce_jit_wait_ms_from_env() == bcfg.DEFAULT_JIT_WAIT_MS == 1000
+    assert bcfg.headroom_fraction_from_env() == 0.5
 
 
 @pytest.mark.parametrize("raw,want", [("0", 0), ("1", 1), ("2", 2), (" ", 0)])
@@ -89,6 +90,10 @@ def test_send_stream_mode_values(monkeypatch, raw, want):
         ("TRTLLM_KV_BOUNCE_JIT", "true"),
         ("TRTLLM_KV_BOUNCE_JIT_WAIT_MS", "-1"),
         ("TRTLLM_KV_BOUNCE_JIT_WAIT_MS", "1.5"),
+        ("TRTLLM_KV_BOUNCE_HEADROOM_FRACTION", "0"),
+        ("TRTLLM_KV_BOUNCE_HEADROOM_FRACTION", "0.96"),
+        ("TRTLLM_KV_BOUNCE_HEADROOM_FRACTION", "-0.5"),
+        ("TRTLLM_KV_BOUNCE_HEADROOM_FRACTION", "half"),
     ],
 )
 def test_env_typos_fail_loudly(monkeypatch, name, raw):
@@ -99,6 +104,7 @@ def test_env_typos_fail_loudly(monkeypatch, name, raw):
             "TRTLLM_KV_BOUNCE_DIRECTION": bcfg.direction_from_env,
             "TRTLLM_KV_BOUNCE_JIT": bcfg.bounce_jit_from_env,
             "TRTLLM_KV_BOUNCE_JIT_WAIT_MS": bcfg.bounce_jit_wait_ms_from_env,
+            "TRTLLM_KV_BOUNCE_HEADROOM_FRACTION": bcfg.headroom_fraction_from_env,
         }[name]()
 
 
@@ -123,6 +129,32 @@ def test_one_region_gets_the_budget_two_regions_share():
     )
     assert bcfg.fit_within_free(want, free_bytes=chunk, chunk_bytes=chunk, num_regions=1) is None
 
+
+
+@pytest.mark.parametrize("raw,want", [("0.75", 0.75), (" 0.95 ", 0.95), ("0.5", 0.5), ("", 0.5)])
+def test_headroom_fraction_values(monkeypatch, raw, want):
+    monkeypatch.setenv("TRTLLM_KV_BOUNCE_HEADROOM_FRACTION", raw)
+    assert bcfg.headroom_fraction_from_env() == want
+
+
+def test_headroom_fraction_lets_the_final_pass_keep_the_charged_size(monkeypatch):
+    """g7 gen rank 0: the profiling pass charged 9216 MiB; the final pass had 14227 MiB free after
+    the KV pool, so 0.5 clamped the region to 7104 MiB and stranded the rest. With the configured
+    size at 7104 MiB the estimate charges 7104 MiB, and 0.75 lets the final pass grant all of it
+    from the ~12.1 GiB then free; 0.5 would clamp it again."""
+    chunk = 32 * _MIB
+    want = 7104 * _MIB
+    free_final = 14227 * _MIB - (9216 - 7104) * _MIB
+    assert bcfg.fit_within_free(want, free_bytes=free_final, chunk_bytes=chunk, num_regions=1) < want
+    monkeypatch.setenv("TRTLLM_KV_BOUNCE_HEADROOM_FRACTION", "0.75")
+    assert bcfg.fit_within_free(want, free_bytes=free_final, chunk_bytes=chunk, num_regions=1) == want
+    # an explicit fraction still wins over the env (callers that pass one keep their contract)
+    assert (
+        bcfg.fit_within_free(
+            want, free_bytes=free_final, chunk_bytes=chunk, max_free_fraction=0.5, num_regions=1
+        )
+        < want
+    )
 
 # --------------------------------------------------------------------------------------------- #
 # just-in-time state machine (CPU)
@@ -593,40 +625,6 @@ def test_grant_wire_formats():
         tx._GRANT_REPLY.unpack(b"\x00" * 24)
 
 
-# --- TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN (TEP-ctx campaign, v2s8tep): a just-in-time grant for a
-# tensor-parallel head-split fan-in (TP context ranks -> one attention-DP generation rank) whose
-# layer groups differ in slot bytes (Muse: SWA vs full-attention groups). Default off.
-
-
-@pytest.mark.parametrize("raw,want", [(None, False), ("", False), ("0", False), ("1", True)])
-def test_head_fanin_env_values(monkeypatch, raw, want):
-    if raw is not None:
-        monkeypatch.setenv("TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN", raw)
-    assert tx._bounce_jit_head_fanin_from_env() is want
-
-
-@pytest.mark.parametrize("raw", ["2", "on", "true", " yes"])
-def test_head_fanin_env_typos_fail_loudly(monkeypatch, raw):
-    monkeypatch.setenv("TRTLLM_KV_BOUNCE_JIT_HEAD_FANIN", raw)
-    with pytest.raises(ValueError):
-        tx._bounce_jit_head_fanin_from_env()
-
-
-@pytest.mark.parametrize(
-    "pp,dup,writers,extra,want",
-    [
-        (1, 1, 4, 0, True),  # TP4 context -> one attention-DP generation rank
-        (1, 1, 1, 0, False),  # one writer: the uniform-bytes gate never applies anyway
-        (2, 1, 4, 0, False),  # PP fan-in: writers hold different layers
-        (1, 2, 4, 0, False),  # head duplication: some ranks send nothing
-        (1, 1, 4, 42 << 20, False),  # drafter / state bytes ride one writer only
-    ],
-)
-def test_head_split_fanin_predicate(pp, dup, writers, extra, want):
-    ov = SimpleNamespace(overlap_pp_size=pp, duplicate_head_factor=dup)
-    assert tx.Receiver._head_split_fanin(ov, writers, extra) is want
-
-
 def _hetero_transport(direction, slot_bytes, capacity_mb=64):
     torch.zeros(1, device="cuda")
     return bimpl.VmmBounceTransport(
@@ -642,78 +640,9 @@ def _hetero_transport(direction, slot_bytes, capacity_mb=64):
 
 
 @gpu
-def test_head_split_fanin_four_writers_heterogeneous_groups_bitwise():
-    """Four TP writers, two layer groups of different slot bytes (16 KiB and 8 KiB per slot on the
-    receiver; each writer owns a quarter of every slot). Without the flag the registration falls
-    back (the legacy gate); with it each writer is granted exactly total / 4, a writer asking one
-    byte more gets NO, and after the four gathers / writes / scatters every quarter of every slot
-    equals its writer's source bit for bit and the region is empty again."""
-    sa, sb, na, nb, nw = 16384, 8192, 96, 160, 4
-    send = _hetero_transport("send", (sa, sb))
-    recv = _hetero_transport("recv", (sa, sb))
-    try:
-        req = SimpleNamespace(
-            block_ids_per_layer_groups=[np.arange(na), np.arange(nb)], unique_rid=11, slice_id=0,
-            bounce_dst_base=None,
-        )
-        assert not recv.register_jit(req, writer_ranks=tuple(range(nw)))  # legacy gate
-        assert not recv.is_bounced((11, 0))
-        assert recv.register_jit(req, writer_ranks=tuple(range(nw)), head_split_fanin=True)
-        total = na * sa + nb * sb
-        assert recv._recv_alloc._in_use == {}
-        dst_a = torch.zeros((na, sa), dtype=torch.uint8, device="cuda")
-        dst_b = torch.zeros((nb, sb), dtype=torch.uint8, device="cuda")
-        g = torch.Generator(device="cuda").manual_seed(5)
-        srcs = []
-        done = threading.Event()
-        result = {"calls": 0}
-
-        def on_done(ok):
-            result["ok"] = ok
-            result["calls"] += 1
-            done.set()
-
-        for r in range(nw):
-            qa, qb = sa // nw, sb // nw
-            src_a = torch.randint(0, 255, (na, qa), dtype=torch.uint8, device="cuda", generator=g)
-            src_b = torch.randint(0, 255, (nb, qb), dtype=torch.uint8, device="cuda", generator=g)
-            srcs.append((src_a, src_b))
-            sp = np.array([src_a[i].data_ptr() for i in range(na)] + [src_b[i].data_ptr() for i in range(nb)], dtype=np.int64)
-            dp = np.array([dst_a[i].data_ptr() + r * qa for i in range(na)] + [dst_b[i].data_ptr() + r * qb for i in range(nb)], dtype=np.int64)
-            sz = np.array([qa] * na + [qb] * nb, dtype=np.int64)
-            nbytes = int(sz.sum())
-            assert nbytes * nw == total
-            assert recv.grant((11, 0), r, nbytes + 1)[0] == JitVerdict.NO  # above the exact cap
-            verdict, base, cap = recv.grant((11, 0), r, nbytes)
-            assert verdict == JitVerdict.GRANT and cap == nbytes
-            wm = _write_meta(sp, dp, sz)
-            wm.bounce_dst_base, wm.bounce_dst_capacity = base, cap
-            request, slot = bimpl.build_send_request(send, wm, fallback=lambda: "per-fragment")
-            assert slot is not None and request != "per-fragment"
-            src_addr = send._send_alloc._in_use[slot][0] + send._send_alloc._buf.base_ptr
-            _memcpy(base, src_addr, nbytes)  # the NIXL write
-            send.release_send(slot)
-            tail = bimpl.decode_result_tail([b"", b""] + bimpl.encode_result_tail(wm))
-            bimpl.scatter_write_result(recv, (11, 0), r, tail[0], tail[1], tail[2], on_done)
-        assert done.wait(30) and result["ok"]
-        for r, (src_a, src_b) in enumerate(srcs):
-            qa, qb = sa // nw, sb // nw
-            assert torch.equal(dst_a[:, r * qa:(r + 1) * qa], src_a)
-            assert torch.equal(dst_b[:, r * qb:(r + 1) * qb], src_b)
-        deadline = time.time() + 10
-        while recv._recv_alloc._in_use and time.time() < deadline:
-            time.sleep(0.05)
-        assert recv._recv_alloc._in_use == {}
-        assert not recv.is_bounced((11, 0))
-    finally:
-        send.close()
-        recv.close()
-
-
-@gpu
-def test_head_split_fanin_flag_does_not_touch_the_dispatch_time_reserve():
-    """The dispatch-time reserve keeps the legacy gate for heterogeneous groups (the flag is a
-    just-in-time-grant-only exception)."""
+def test_heterogeneous_group_slot_bytes_fall_back_to_the_per_fragment_path():
+    """A fan-in whose layer groups differ in slot bytes is refused by both the dispatch-time
+    reserve and the just-in-time registration (the equal split would overrun a sub-region)."""
     recv = _hetero_transport("recv", (16384, 8192))
     try:
         req = SimpleNamespace(
@@ -721,6 +650,8 @@ def test_head_split_fanin_flag_does_not_touch_the_dispatch_time_reserve():
             bounce_dst_base=None,
         )
         assert not recv.reserve(req, 4)
+        assert not recv.is_bounced((12, 0))
+        assert not recv.register_jit(req, writer_ranks=(0, 1, 2, 3))
         assert not recv.is_bounced((12, 0))
     finally:
         recv.close()

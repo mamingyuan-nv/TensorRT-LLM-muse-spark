@@ -21,9 +21,10 @@ each worker prefixes its own rank namespace, so one broadcast serves all shards.
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import Dict, List, Optional
 
 __all__ = [
+    "EndpointRef",
     "MooncakeStoreMetadata",
     "PageRemoval",
     "PageTransfer",
@@ -54,6 +55,27 @@ class PageRemoval:
 
     block_hash: bytes
     layer_group_id: int
+    #: The request whose new prompt end supersedes this page. Under copy-on-save the worker removes the page only when
+    #: that request's pass stored every page it listed (the new end landed); None: not attributed, the pass decides.
+    request_id: Optional[int] = None
+
+
+@dataclass
+class EndpointRef:
+    """A prompt end whose window (and, under the rewind-tail knob, its tail) this request's last pass saved.
+
+    For the pool evictor (TRTLLM_MOONCAKE_STORE_EVICTOR): the request's hash chain by reference (append-only; slice
+    [0, end_block) when used, never copy it on the executor thread), the block the request resumed from, and the
+    endpoint unit's sliding-window blocks per layer group (`MooncakeStoreConnectorScheduler.endpoint_unit_blocks`).
+    """
+
+    end_block: int
+    resume_block: int
+    chain: object
+    unit_blocks: Dict[int, List[int]]
+    #: The end whose superseded window the endpoint GC queued with this save (0: none), so the evictor drops it from its
+    #: index (the end the request resumed from).
+    gc_end: int = 0
 
 
 @dataclass
@@ -66,8 +88,14 @@ class RequestTransfers:
 
     request_id: int
     pages: List[PageTransfer] = field(default_factory=list)
-    #: Also ends one hold `MooncakeStoreMetadata.save_holds` took for this request (refresh-at-emit).
-    release_hold: bool = False
+    #: The prompt end this pass's window save completes, for the pool evictor (set only with it configured).
+    endpoint: Optional[EndpointRef] = None
+    #: On the pass that saves the request's prompt-end window: that end (exclusive block ordinal) and its block hash,
+    #: for the pool ledger's save line. None on every other pass.
+    end_block: Optional[int] = None
+    end_hash: bytes = b""
+    #: On the same pass: full-attention pages the save dedupe left out over all the request's passes (stored already).
+    skipped: int = 0
 
 
 @dataclass
@@ -93,12 +121,7 @@ class MooncakeStoreMetadata:
     prefix_loads: List[PrefixLoadTransfers] = field(default_factory=list)
     #: Superseded window pages for the endpoint GC (empty unless it is on).
     window_removals: List[PageRemoval] = field(default_factory=list)
-    #: Requests whose saves of this pass's blocks were deferred to the next pass (refresh-at-emit): each counts as a
-    #: save in flight from this pass on, until a `RequestTransfers` with `release_hold` lands.
-    save_holds: List[int] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         """Whether there is any work at all this iteration."""
-        return bool(
-            self.loads or self.saves or self.prefix_loads or self.window_removals or self.save_holds
-        )
+        return bool(self.loads or self.saves or self.prefix_loads or self.window_removals)

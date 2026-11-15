@@ -366,7 +366,9 @@ class CuteExperts(OpWrapper):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """The TRTLLM-Gen runner's unfinalized call on the same tensors (the bitwise target), with the
         named ``tactic`` (the dep8 target's tactic for the round's bucket; None asks the autotuner).
-        Returns its ``(gemm2_output, expanded_idx_to_permuted_idx)``."""
+        Returns its ``(gemm2_output, expanded_idx_to_permuted_idx)``. The window is the leaf's
+        (``w1.shape[0]`` local experts: 32 under EP8, 64 under EP4); also the bitwise target of the
+        sm103 op ``cute_experts_sm103``."""
         from tensorrt_llm._torch._experimental.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
             fp4_block_scale_moe_runner,
         )
@@ -395,7 +397,7 @@ class CuteExperts(OpWrapper):
             None,
             INTERMEDIATE,
             int(local_expert_offset),
-            LOCAL_EXPERTS,
+            e,  # the leaf's window: 32 local experts under EP8, 64 under EP4 (DEP4)
             None,
             1,
             False,

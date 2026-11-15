@@ -7,14 +7,19 @@ A context step of this workload is a chunk of new tokens per request on a long c
 persistent, warp-specialized tcgen05 kernel: each CTA runs a static list of work units -- one
 request, one KV head, 32 new tokens, i.e. the 8 query heads of the KV head x 32 tokens = 256
 query rows in two 128-row warpgroups -- over the request's paged FP8 K/V in 128-key tiles 1, 2,
-..., the last, then tile 0. Its softmax inner step is one ``add.rz.f16x2.f32x2`` per pair of
-scores: the scores arrive already in base-2 units because the queries were rounded to e4m3
-*after* multiplying by the log2-form softmax scale ``c = s * log2 e`` (``fold_q8``), so the
-kernel reads ``bmm1[1] == 1``.
+..., the last, then tile 0. The served context route hands it the engine preprocess's e4m3 queries
+``e4m3(Q)`` -- the built-in kernel's own -- and scale words ``bmm1 = {s, c}``, ``c = s * log2 e``; the
+served build (``SM32 1``) computes the softmax in FP32 as the stock sm_103a context kernel does:
+exponent argument ``S * c + (POFF - m c)`` in f32 (one FFMA), one ``ex2.approx.ftz.f32`` per element,
+f32 row sum. (Queries folded to ``e4m3(Q * c)`` with ``bmm1 = {s / c, 1}``, as served before r13c, give
+the same scores up to their rounding; the f16 build ``SM32 0`` needs ``bmm1[1] == 1``.)
 
-Numerics (not bitwise to the trtllm-gen context or generation kernels): the queries are rounded
-at ``e4m3(Q * c)`` instead of ``e4m3(Q)``, the exponent argument is rounded toward zero to f16, P is
-``e4m3(2^(x - m + 8))`` with f16 row-sum partials, O is rescaled lazily. P is rounded against the
+Numerics (not bitwise to the trtllm-gen context or generation kernels; same formats): the queries
+are the built-in's ``e4m3(Q)``, the exponent argument and 2^x are f32, P is
+``e4m3(2^(x - m + log2 448))`` (the stock kernel's P scale), the row sum is f32, O is rescaled
+lazily. (The former build ``SM32 0`` rounded the exponent argument toward zero to f16, used
+``ex2.approx.f16x2`` and f16 row-sum partials with P ``e4m3(2^(x - m + 8))``: a narrower softmax
+than pareto7's kernel, kept only as an A/B build flag.) P is rounded against the
 running max of the tiles processed so far, so the tile order decides which keys a dominant key
 coarsens (their P falls into e4m3's subnormal range or to zero): tiles 1 .. last run in the
 production kernel's order, so a dominant key late in the visible range coarsens no more keys than
@@ -31,8 +36,9 @@ builds are not bitwise equal; their errors agree to about five digits.
 from __future__ import annotations
 
 import math
-from typing import List, Sequence, Tuple
+from typing import Sequence, Tuple
 
+import numpy as np
 import torch
 
 from tensorrt_llm._torch._experimental.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -52,20 +58,23 @@ def tables(q_lens: Sequence[int], kv_lens: Sequence[int]) -> Tuple[torch.Tensor,
 
     ``reqs[r] = (first query row, new tokens, KV length, 0)``; ``units`` are ``(request, KV head,
     first new token, 0)`` in the kernel's static order (request-major, then KV head, then 32-token
-    block): CTA ``b`` of a grid of ``G`` runs units ``b, b + G, ...``.
+    block): CTA ``b`` of a grid of ``G`` runs units ``b, b + G, ...``. Built with numpy (once per length tuple on the
+    served path: the host cost of a context step).
     """
-    reqs: List[List[int]] = []
-    units: List[List[int]] = []
-    offset = 0
-    for r, (n, kv) in enumerate(zip(q_lens, kv_lens)):
-        reqs.append([offset, int(n), int(kv), 0])
-        offset += int(n)
-        blocks = range(0, int(n), UNIT_TOKENS)
-        for h in range(KV_HEADS):
-            units.extend([r, h, t0, 0] for t0 in blocks)
+    q = np.asarray([int(n) for n in q_lens], dtype=np.int64)
+    kv = np.asarray([int(k) for k in kv_lens], dtype=np.int64)
+    first = np.zeros_like(q)
+    first[1:] = np.cumsum(q)[:-1]
+    reqs = np.stack([first, q, kv, np.zeros_like(q)], axis=1)
+    blocks = (q + UNIT_TOKENS - 1) // UNIT_TOKENS
+    units = np.zeros((int(blocks.sum()) * KV_HEADS, 4), dtype=np.int64)
+    units[:, 0] = np.repeat(np.arange(len(q)), blocks * KV_HEADS)
+    if len(units):
+        units[:, 1] = np.concatenate([np.repeat(np.arange(KV_HEADS), b) for b in blocks])
+        units[:, 2] = np.concatenate([np.tile(np.arange(b) * UNIT_TOKENS, KV_HEADS) for b in blocks])
     return (
-        torch.tensor(reqs, dtype=torch.int32).reshape(-1, 4),
-        torch.tensor(units, dtype=torch.int32).reshape(-1, 4),
+        torch.from_numpy(reqs.astype(np.int32)).reshape(-1, 4),
+        torch.from_numpy(units.astype(np.int32)).reshape(-1, 4),
     )
 
 
@@ -74,19 +83,20 @@ class ContextFuseFmha(OpWrapper):
     ``kv_len_r - new_r + 1 + i`` keys, for row ``t`` = the ``i``-th new token of request ``r``;
     ``softmax2`` is the base-2 softmax (weights ``2^s`` normalized).
 
-    ``q`` is ``[tokens, H, D]`` e4m3 (already multiplied by the log2-form softmax scale), requests
-    back to back; ``kv_pool`` the layer's ``[sub-pages, G, page, D]`` e4m3 pool view, read as K and
+    ``q`` is ``[tokens, H, D]`` e4m3 (the engine preprocess's queries; scores are scaled by
+    ``bmm1[1]``, the log2-form softmax scale ``c``), requests back to back; ``kv_pool`` the layer's ``[sub-pages, G, page, D]`` e4m3 pool view, read as K and
     as V through ``block_tables`` ``[B, 2, max pages]`` int32 (row 0 K sub-pages, row 1 V
     sub-pages); ``reqs`` / ``units`` the device tables of ``tables`` (int32, ``[B, 4]`` / ``[U, 4]``);
-    ``bmm1`` ``[2]`` fp32 with ``bmm1[1] == 1`` (``bmm1[0]`` is not read); ``bmm2`` ``[1]`` fp32;
+    ``bmm1`` ``[2]`` fp32 ``{s, c}`` (``bmm1[0]`` is not read; the f16 build ``SM32 0`` needs
+    ``bmm1[1] == 1``, i.e. queries folded by ``fold_q8``); ``bmm2`` ``[1]`` fp32;
     ``out`` BF16 rows of ``H * D`` contiguous values (``[>= tokens, H * D]`` or ``[>= tokens, H, D]``),
     the call's rows written in place and returned; ``mma_k`` 32 or 64 (the library build).
 
-    Fusion boundary: the K/V append, the page table and the scale words (the engine's context
-    preprocess) and the query fold (``fold_q8``) are outside.
+    Fusion boundary: the K/V append, the e4m3 queries, the page table and the scale words (the
+    engine's context preprocess) are outside.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = tuple(
         Cell(why=f"{why} (MMA K {k})", spec=dict(case=case, mma_k=k))
         for case, why in (
@@ -111,7 +121,7 @@ class ContextFuseFmha(OpWrapper):
 
     note = """
     Not bitwise to the trtllm-gen context kernel it replaces (another query rounding point,
-    an RZ f16 exponent argument, e4m3 P). The test gates the op against the reference of its own
+    another FP32 summation order; FP32 softmax, e4m3 P as the stock kernel). The test gates the op against the reference of its own
     inputs within a band, the mask exactly (a key past a row's causal limit and a stale page
     tail past a request's KV length change no output bit, NaN bytes there included), repeat
     calls bitwise, and a CUDA-graph replay bitwise to the eager call.
@@ -137,7 +147,10 @@ class ContextFuseFmha(OpWrapper):
         loaded = library(mma_k)
         nunits = int(units.shape[0])
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        rc = loaded.lib.dep8_fuse_attn(
+        # head split (compact receive buffers): q [tokens, 8 x kvh, 64], pool [sub-pages, kvh, 32, 64]; the served
+        # layout (128, 16) takes the same entry with the same maps
+        qheads, kvheads = int(q.shape[1]) if q.dim() == 3 else HEADS, int(kv_pool.shape[1])
+        rc = loaded.lib.dep8_fuse_attn_heads(
             q.data_ptr(),
             int(q.shape[0]),
             kv_pool.data_ptr(),
@@ -154,6 +167,8 @@ class ContextFuseFmha(OpWrapper):
             None,
             min(sms, max(nunits, 1)),
             torch.cuda.current_stream(q.device).cuda_stream,
+            qheads,
+            kvheads,
         )
         if rc:
             raise RuntimeError(f"context_fuse_fmha: launch failed ({rc}): {loaded.error()}")
@@ -230,7 +245,6 @@ class ContextFuseFmha(OpWrapper):
           ``[tokens, 128, 64]``, a pool not contiguous ``[sub-pages, 16, 32, 64]`` of one-byte
           values, a page table not contiguous int32 ``[B, 2, pages]``, output rows that are not
           8,192 contiguous BF16 values or fewer than the call's tokens;
-        * ``bmm1[1] != 1`` -- the kernel adds scores to the running max without scaling them;
         * request rows that are not back to back from 0, more new tokens than KV length, a page
           table too short for a request's KV length or naming a sub-page outside the pool;
         * units that do not cover each (request, KV head, 32-token block) exactly once -- rows
@@ -260,8 +274,6 @@ class ContextFuseFmha(OpWrapper):
         for name, table in (("reqs", reqs), ("units", units)):
             if table.dtype != torch.int32 or table.dim() != 2 or table.shape[1] != 4 or not table.is_contiguous():
                 raise ValueError(f"context_fuse_fmha: {name} must be contiguous int32 [n, 4]")
-        if float(bmm1.reshape(-1)[1]) != 1.0:
-            raise ValueError("context_fuse_fmha: bmm1[1] must be 1 (the queries carry the softmax scale)")
         rows = [[int(x) for x in row] for row in reqs.tolist()]
         if len(rows) != block_tables.shape[0]:
             raise ValueError("context_fuse_fmha: one page-table row per request")

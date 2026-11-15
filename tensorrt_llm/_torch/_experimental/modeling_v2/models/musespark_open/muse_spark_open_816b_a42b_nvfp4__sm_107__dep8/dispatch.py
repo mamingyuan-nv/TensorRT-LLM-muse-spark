@@ -139,7 +139,7 @@ FAST_PATHS: Tuple[FastPath, ...] = (
         "router_bf16x3",
         "the flat MoE chain's router: a BF16x3 tensor-core split-K kernel and a fixed-order PDL "
         "reduce at 3..32 rows (ops/moe/router_bf16x3), the built-in CuTe BF16x3 router GEMM "
-        "with split-K >= 4 above 128 rows (ops/moe/router_bf16x3_large); not bitwise the "
+        "with split-K >= 4 above 128 rows, above 32 on sm103 (ops/moe/router_bf16x3_large); not bitwise the "
         "built-in TF32x3 router (accuracy-gated)",
         "construct",
         depends_on=("flat_moe",),
@@ -399,30 +399,49 @@ class Topology:
         )
 
 
+#: The TP group on one node of four GPUs (DEP4; the TEP target's ``ONE_TRAY_OF_4``).
+ONE_TRAY_OF_4 = Topology("one node of 4 in one NVLink domain", 1)
 #: The TP group over two nodes of four GPUs in one NVLink domain.
 TWO_TRAYS_OF_4 = Topology("two nodes of 4 in one NVLink domain", 2)
+#: The TP group over four nodes of four GPUs in one NVLink domain (DEP16; GLM's VR generation layout).
+FOUR_TRAYS_OF_4 = Topology("four nodes of 4 in one NVLink domain", 4)
+
+#: The attention-DP sizes this target serves (``dep_size``): eight ranks (DEP8, two nodes of four), four ranks
+#: (DEP4, one node of four) and sixteen ranks (DEP16, four nodes of four). Each size has its own compositions
+#: (``modeling.TARGET_PATHS`` / ``modeling.TARGET_PATHS_DEP4`` / ``modeling.TARGET_PATHS_DEP16``); a composition
+#: states its size (``TargetPaths.ep_size``).
+DEP_SIZES = (8, 4, 16)
 
 
-def dep8_layout(mapping: Any) -> bool:
-    """Attention data-parallel over eight ranks, experts expert-parallel over the same eight.
+def dep_size(mapping: Any) -> Optional[int]:
+    """N when attention is data-parallel over N ranks with the experts expert-parallel over the same N (N in
+    ``DEP_SIZES``; moe_tp 1, pp 1, cp 1), else None.
 
-    The layout this target's identity names (its routing branch checks the same facts);
+    The layouts this target's identity names (its routing branch checks the same facts);
     read again here so a class built without routing does not compose on another layout.
     """
-    return (
-        mapping is not None
-        and mapping.world_size == 8
-        and mapping.tp_size == 8
-        and mapping.moe_ep_size == 8
+    if mapping is None:
+        return None
+    size = mapping.world_size
+    served = (
+        size in DEP_SIZES
+        and mapping.tp_size == size
+        and mapping.moe_ep_size == size
         and mapping.moe_tp_size == 1
         and mapping.pp_size == 1
         and mapping.cp_size == 1
         and bool(mapping.enable_attention_dp)
     )
+    return int(size) if served else None
+
+
+def dep8_layout(mapping: Any) -> bool:
+    """Attention data-parallel over eight ranks, experts expert-parallel over the same eight (``dep_size`` 8)."""
+    return dep_size(mapping) == 8
 
 
 def describe_layout(mapping: Any) -> str:
-    """The layout facts ``dep8_layout`` reads, in words."""
+    """The layout facts ``dep_size`` reads, in words."""
     if mapping is None:
         return "no mapping"
     return (
@@ -496,6 +515,8 @@ class TargetPaths:
     served: FrozenSet[str]
     topology: Topology
     preconditions: Tuple["Precondition", ...] = ()
+    #: The attention-DP size the composition serves (``dep_size``): 8 (DEP8), 4 (DEP4) or 16 (DEP16).
+    ep_size: int = 8
 
     def __post_init__(self) -> None:
         unknown = sorted(set(self.served) - FAST_PATH_NAMES)
@@ -504,6 +525,8 @@ class TargetPaths:
         missing = sorted(closure(self.served) - set(self.served))
         if missing:
             raise ValueError(f"{TAG} a served fast path builds on unserved {missing}")
+        if self.ep_size not in DEP_SIZES:
+            raise ValueError(f"{TAG} a composition for attention DP over {self.ep_size} ranks; sizes {DEP_SIZES}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -569,9 +592,10 @@ def served_compositions(compositions: Mapping[CompositionKey, TargetPaths]) -> s
         )
         or "none"
     )
+    sizes = " or ".join(str(n) for n in sorted({c.ep_size for c in compositions.values()}, reverse=True)) or "8"
     return (
-        f"{keys}, each with an NVFP4 checkpoint and attention data-parallel over 8 ranks with "
-        "the experts expert-parallel over the same 8 (moe_tp 1, pp 1, cp 1)"
+        f"{keys}, each with an NVFP4 checkpoint and attention data-parallel over {sizes} ranks with "
+        f"the experts expert-parallel over the same {sizes} (moe_tp 1, pp 1, cp 1)"
     )
 
 
@@ -584,16 +608,18 @@ def composition(
 
     Every fact read here is structural: the GPU architecture (``compute_capability``,
     read once from the device by the caller, as ``route`` gets it), the parallel
-    layout (``dep8_layout``), where its ranks sit (``Topology``), the speculative
+    layout (``dep_size``), where its ranks sit (``Topology``), the speculative
     mode (``speculation_of``) and the checkpoint quantization. An architecture or a
-    speculative mode without an entry has no composition.
+    speculative mode without an entry has no composition, and neither has a layout
+    whose size is not the entry's (``TargetPaths.ep_size``).
     """
     mapping = getattr(model_config, "mapping", None)
-    if mapping is None or not dep8_layout(mapping) or not nvfp4_checkpoint(model_config):
+    size = dep_size(mapping)
+    if size is None or not nvfp4_checkpoint(model_config):
         return None
     key = (sm_of(compute_capability), speculation_of(getattr(model_config, "spec_config", None)))
     served = compositions.get(key)
-    if served is None or not served.topology.holds(mapping):
+    if served is None or served.ep_size != size or not served.topology.holds(mapping):
         return None
     return served
 

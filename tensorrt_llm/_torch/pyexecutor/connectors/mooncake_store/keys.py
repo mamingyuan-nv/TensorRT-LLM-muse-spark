@@ -108,6 +108,11 @@ class BlockHashChain:
         """Hashes computed so far, indexed by block ordinal."""
         return self._hashes
 
+    @property
+    def seed(self) -> bytes:
+        """The reuse scope's seed the chain starts from."""
+        return self._seed
+
     def extend(self, tokens: Sequence[int]) -> Sequence[bytes]:
         """Grow the chain to cover every full block of `tokens`.
 

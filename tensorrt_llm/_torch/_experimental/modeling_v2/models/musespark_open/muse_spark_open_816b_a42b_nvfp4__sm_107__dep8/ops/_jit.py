@@ -8,12 +8,14 @@ translation unit, the rest the files it includes), its nvcc flags, its host comp
 defines, and whether the source directory is on the include path. ``build`` compiles it with
 ``torch.utils.cpp_extension.load(..., is_python_module=False)`` under torch's extension build
 root (``TORCH_EXTENSIONS_DIR``), passing each library exactly its own flags (no flag is shared
-between libraries: a kernel's register allocation can depend on them), for sm_107a only. The
-library name is ``<name>_sm107a_<digest>``, the digest 12 hex digits of SHA-256 over the sources
-(name and bytes) and the flags, so a changed source or flag never loads a stale build. ``load``
-builds, loads and binds a library once per process (the binding is the library module's own
-``ctypes`` code); ``load_agreed`` does it on every rank of the TP group and agrees on the outcome,
-so a rank whose build fails does not leave its peers waiting in a collective it cannot run.
+between libraries: a kernel's register allocation can depend on them), for the device's
+architecture-specific target (``ARCH_TARGETS``: sm_103a on GB300, sm_107a on VR). The library name
+is ``<name>_sm<target>_<digest>`` (``..._sm107a_<digest>`` on VR, as before sm103 was added), the
+digest 12 hex digits of SHA-256 over the sources (name and bytes) and the flags, so a changed source
+or flag never loads a stale build. ``load`` builds, loads and binds a library once per process
+(the binding is the library module's own ``ctypes`` code); ``load_agreed`` does it on every rank of
+the TP group and agrees on the outcome, so a rank whose build fails does not leave its peers
+waiting in a collective it cannot run.
 """
 
 from __future__ import annotations
@@ -55,12 +57,23 @@ class Spec:
     what: str = "the dep8 kernels"
 
 
+#: The nvcc target of each GPU the libraries built here are written for (compute capability ->
+#: ``<sm>a``). Their sources use sm_90+ PTX only (system-scope acquire / release, cp.async,
+#: griddepcontrol; no tcgen05), so one source builds for both. A library with an ISA of one GPU
+#: (the owned context FMHA's K = 64 FP8 MMA, the sliding-window kernel) carries its own arch function.
+ARCH_TARGETS: Dict[Tuple[int, int], str] = {(10, 3): "103a", (10, 7): "107a"}
+
+
 def arch_target(what: str) -> str:
-    """``107a`` on an sm_107 device; every other device is refused."""
-    capability = torch.cuda.get_device_capability()
-    if capability == (10, 7):
-        return "107a"
-    raise RuntimeError(f"{what}: built for sm_107a only, not sm_{capability[0]}{capability[1]}")
+    """The device's ``ARCH_TARGETS`` entry (``103a`` on sm_103, ``107a`` on sm_107); other devices are refused."""
+    capability = tuple(torch.cuda.get_device_capability())
+    target = ARCH_TARGETS.get(capability)
+    if target is None:
+        raise RuntimeError(
+            f"{what}: built for sm_{'/sm_'.join(ARCH_TARGETS.values())} only, "
+            f"not sm_{capability[0]}{capability[1]}"
+        )
+    return target
 
 
 def source_digest(spec: Spec) -> str:

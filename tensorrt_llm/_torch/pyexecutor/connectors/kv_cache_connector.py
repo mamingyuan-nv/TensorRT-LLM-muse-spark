@@ -67,12 +67,6 @@ if TYPE_CHECKING:
 # nothing; a test that wants to observe the warning has to clear it first.
 V2_RETENTION_IGNORED_LOG_KEY = "kv_connector_v2_retention_config_ignored"
 
-#: Set to 1 to answer `KvCacheConnectorManager.estimate_prefix_tokens` under
-#: tensor parallelism (a leader broadcast per call; every rank must call it for
-#: the same requests in the same order, as scheduler_v2's admission heuristics
-#: do). Attention DP needs no opt-in: it answers locally.
-TP_ESTIMATE_ENV = "TRTLLM_KV_CONNECTOR_TP_ESTIMATE"
-
 
 def _is_dummy_request(request) -> bool:
     """Whether *request* is a padding request with no prompt of its own.
@@ -143,11 +137,6 @@ class SchedulerOutput:
     # Confirmed transfers, including loads whose requests are parked outside
     # the compute batch. A reservation ID identifies one destination allocation.
     prefix_loads: List["PrefixLoad"] = field(default_factory=list)
-
-    # Current page slot indices per layer group, by request ID, for the requests the connector scheduler names in
-    # `requests_to_refresh()` (finished requests it still owes saves for). Read after the previous pass's commit, so a
-    # block rebased onto the radix tree's page reads back as that page.
-    refreshed_block_ids_by_layer_group: Dict[int, List[List[int]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1104,12 +1093,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def release_unstarted_prefix_loads(self, request: LlmRequest) -> None:
         """Abandon accepted work only while no worker has been authorized to write."""
+        released = False
         for reservation_id, load in list(self._prefix_loads.items()):
             if (
                 load.request_id != request.request_id
                 or reservation_id in self._dispatched_prefix_load_ids
             ):
                 continue
+            released = True
             self._release_prefix_range(request, load, load.start, load.end)
             del self._prefix_loads[reservation_id]
             self._prefix_completion_tracker.forget(reservation_id)
@@ -1129,10 +1120,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     item for item in output.cached_requests if item.request_id != request.request_id
                 ]
             if self._bound_scheduler_output is not None:
-                metadata = self._run_on_leader(
-                    lambda: self.scheduler.build_connector_meta(self._bound_scheduler_output)
-                )
+                # A stateful scheduler (the Mooncake store's) would replay this output's per-request deltas -- new
+                # tokens, pages, save progress -- a second time if it built again; one that can narrow the metadata it
+                # already built to the trimmed output does that instead (the leader's 8138385).
+                rebuild = getattr(self.scheduler, "narrow_connector_meta", None) or self.scheduler.build_connector_meta
+                metadata = self._run_on_leader(lambda: rebuild(self._bound_scheduler_output))
                 self.worker.bind_connector_meta(metadata)
+        if (
+            released
+            and request.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            and not self.has_pending_load(request)
+        ):
+            # Parked only on the load just abandoned (an early-admitted load cancelled before its dispatch): no
+            # transfer is in flight, so the request is a plain context request again and terminates as one.
+            request.state = LlmRequestState.CONTEXT_INIT
 
     def defer_load_termination(self, request: LlmRequest) -> bool:
         """Remember termination while a load still owns the request's pages."""
@@ -1372,16 +1373,33 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = self.scheduler_output_manager.build_scheduler_output(
             scheduled_batch, async_requests, kv_cache_manager
         )
-        refresh = getattr(self.scheduler, "requests_to_refresh", None) if self.scheduler is not None else None
-        read = getattr(kv_cache_manager, "get_page_indices_by_layer_group", None)
-        if refresh is not None and read is not None:
-            for req in refresh():
-                self._scheduler_output.refreshed_block_ids_by_layer_group[req.request_id] = read(req)
         self._scheduler_output.prefix_loads = [
             load
             for reservation_id, load in self._prefix_loads.items()
             if reservation_id not in self._dispatched_prefix_load_ids
         ]
+
+    def num_async_prefix_loads(self) -> int:
+        """Asynchronous prefix loads accepted on this rank and not yet retired (dispatched or not)."""
+        return sum(1 for load in self._prefix_loads.values() if load.is_async)
+
+    def has_undispatched_prefix_loads(self) -> bool:
+        """Whether an accepted prefix load has not been handed to the worker yet (early admission's dispatch check)."""
+        return any(rid not in self._dispatched_prefix_load_ids for rid in self._prefix_loads)
+
+    def park_early_prefix_load(self, request: LlmRequest) -> bool:
+        """Park a request whose asynchronous prefix load was just accepted during the scheduling scan (early
+        admission), outside any batch: the state change and canonical-request record that
+        ``take_scheduled_requests_pending_load`` makes for a parked batch member. The load is dispatched with the
+        next batch start (``build_scheduler_output`` lists every undispatched prefix load); completion returns the
+        request to CONTEXT_INIT (``_finish_load``). False (nothing changed) when no asynchronous load of it exists."""
+        if not any(
+            load.request_id == request.request_id and load.is_async for load in self._prefix_loads.values()
+        ):
+            return False
+        request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        self._prefix_load_requests[request.request_id] = request
+        return True
 
     def take_scheduled_requests_pending_load(self, scheduled_requests: ScheduledRequests):
         """
@@ -1421,6 +1439,30 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     allowed_context_requests.append(req)
             setattr(scheduled_requests, key, allowed_context_requests)
 
+    def count_scheduled_requests_pending_load(self, scheduled_requests: ScheduledRequests) -> int:
+        """How many context requests `take_scheduled_requests_pending_load` will take out of this batch, known before
+        `prepare_resources` (ROUND2 section 1).
+
+        Those are the requests already loading asynchronously (as the take sees them) and the first chunks whose prefix
+        reservation loads asynchronously: the reservation is made while scheduling (`KVCacheManagerV2.prepare_context`),
+        `prepare_resources` accepts it for every context request of the batch it is given, and the take then parks the
+        request. The executor pads a rank whose whole batch will park, so the fleet does not veto its forward.
+        """
+        if self.capacity_only:
+            return 0
+        loading = set(self.new_async_requests.loading)
+        loading.update(load.request_id for load in self._prefix_loads.values() if load.is_async)
+        count = 0
+        for key in ("context_requests_chunking", "context_requests_last_chunk"):  # the lists the take walks
+            for req in getattr(scheduled_requests, key):
+                if req.request_id in loading:
+                    count += 1
+                    continue
+                reservation = self._prefix_reservations.get(req.request_id)
+                if reservation is not None and reservation.is_async:
+                    count += 1
+        return count
+
     def handle_metadata(self) -> object:
         if self._scheduler_output is None:
             return
@@ -1436,6 +1478,24 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = None
 
         self.worker.bind_connector_meta(metadata)
+
+    def confirm_forwarded_saves(self) -> None:
+        """The bound metadata's pass ran its forward (`wait_for_save` was called): its saves stand."""
+        confirm = getattr(self.scheduler, "confirm_forwarded_saves", None)
+        if confirm is not None:
+            confirm()
+
+    def revert_unforwarded_saves(self) -> None:
+        """The bound metadata's pass was vetoed after `handle_metadata` (no forward, so no `wait_for_save`).
+
+        The scheduler undoes that metadata's save listing, so the requests, scheduled again, list those saves in the
+        pass that computes them; the worker drops the metadata. A no-op when nothing unforwarded was built. Rank-local:
+        the veto is decided alike on every rank, and only a rank with a scheduler holds save progress.
+        """
+        revert = getattr(self.scheduler, "revert_unforwarded_saves", None)
+        if revert is not None:
+            revert()
+        self.worker._clear_connector_meta()
 
     def request_finished(
         self,
@@ -1611,48 +1671,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if self.capacity_only or _is_dummy_request(request):
             return 0
         if not self.enable_attention_dp:
-            # Tensor parallelism: every rank runs the same admission heuristic
-            # over the same requests in the same order, so the leader can answer
-            # through the usual broadcast. That alignment is an assumption about
-            # the caller, hence its own opt-in.
-            if os.environ.get(TP_ESTIMATE_ENV, "0") != "1":
-                return 0
-
-            def leader_estimate() -> int:
-                estimate = getattr(self.scheduler, "estimate_prefix_tokens", None)
-                return 0 if estimate is None else int(estimate(request, local_end))
-
-            return max(0, int(self._run_on_leader(leader_estimate)))
+            return 0
         if self.scheduler is None:
             return 0
         estimate = getattr(self.scheduler, "estimate_prefix_tokens", None)
         if estimate is None:
             return 0
         return max(0, int(estimate(request, local_end)))
-
-    def pool_lookup_detail(self, request, local_end: int) -> Tuple[int, Tuple[int, ...]]:
-        """Attention DP, pool-aware routing (s8mcp P1): (stored prefix end in tokens, each window group's first
-        stored block in `pool_window_groups` order, -1 where the lookup reported none). (0, ()) when unsupported.
-        Side-effect free apart from the connector's lookup cache."""
-        detail = getattr(self.scheduler, "lookup_detail", None)
-        if not self.enable_attention_dp or self.capacity_only or detail is None or _is_dummy_request(request):
-            return 0, ()
-        end, present = detail(request, local_end)
-        return int(end), tuple(int(present.get(g, -1)) for g in self.pool_window_groups())
-
-    def pool_window_groups(self) -> Tuple[int, ...]:
-        groups = getattr(self.scheduler, "pool_window_groups", None)
-        return tuple(groups()) if groups is not None and self.enable_attention_dp else ()
-
-    def seed_pool_lookup(self, request, end_tokens: int, present_from: Tuple[int, ...]) -> None:
-        """Hand this rank's connector the lookup another rank made for `request` (attention DP only).
-
-        `request` carries the request id and what the connector's reuse scope reads; `present_from` is
-        `pool_lookup_detail`'s window tuple."""
-        seed = getattr(self.scheduler, "seed_lookup", None)
-        if seed is None or not self.enable_attention_dp or self.capacity_only:
-            return
-        seed(request, int(end_tokens), dict(zip(self.pool_window_groups(), present_from)))
 
     def apply_local_prefix_load_completions(self) -> int:
         """Attention DP: retire this rank's completed prefix loads, locally.

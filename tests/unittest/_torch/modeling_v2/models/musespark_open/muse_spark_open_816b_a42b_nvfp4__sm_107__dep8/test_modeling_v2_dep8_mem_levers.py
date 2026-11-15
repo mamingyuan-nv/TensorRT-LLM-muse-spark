@@ -26,7 +26,7 @@ from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_sp
 )
 
 ENV = gen_levers.ENV
-MEM = ("free_stale_attn_scales", "vocab_parallel_embed", "vocab_parallel_head_dflash", "drafter_tp8")
+MEM = ("free_stale_attn_scales", "vocab_parallel_embed")
 CUDA = torch.cuda.is_available()
 
 
@@ -51,30 +51,20 @@ def test_no_memory_lever_named_does_nothing(monkeypatch):
     calls = []
     monkeypatch.setattr(mem_levers, "free_stale_attn_scales", lambda m: calls.append(m))
     monkeypatch.setattr(mem_levers, "install_vocab_parallel_embed", lambda s: calls.append(s))
-    monkeypatch.setattr(mem_levers, "install_vocab_parallel_head_dflash", lambda s: calls.append(s))
     for env in ({}, {ENV: "a2a_verify_256"}, {ENV: "global_verify_split_kv"}):
         assert gen_levers.construct_mem_levers(object(), _config(_dflash7()), env) == ()
         assert gen_levers.load_gen_levers(object(), env) == ()
     assert calls == []
 
 
-@pytest.mark.parametrize("lever", ["vocab_parallel_head_dflash", "drafter_tp8"])
-def test_the_dflash_levers_refuse_other_speculation_at_construction(lever):
-    with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
-        gen_levers.construct_mem_levers(object(), _config(None), {ENV: lever})
-    assert gen_levers.construct_mem_levers(object(), _config(_dflash7()), {ENV: lever}) == ()
-
-
-def test_load_installs_in_a_fixed_order_and_the_drafter_only_after_its_load(monkeypatch):
+def test_load_installs_the_embedding_at_each_stage(monkeypatch):
     order = []
-    monkeypatch.setattr(mem_levers, "install_vocab_parallel_head_dflash", lambda s: order.append("head") or {})
-    monkeypatch.setattr(mem_levers, "install_vocab_parallel_embed", lambda s: order.append("embed") or None)
-    monkeypatch.setattr(mem_levers, "install_drafter_tp8", lambda s: order.append("drafter") or {})
-    env = {ENV: "drafter_tp8,vocab_parallel_embed,vocab_parallel_head_dflash"}
-    assert gen_levers.load_gen_levers(object(), env) == ("vocab_parallel_head_dflash",)
-    assert order == ["head", "embed"]
-    assert gen_levers.load_gen_levers(object(), env, stage="post") == ("vocab_parallel_head_dflash", "drafter_tp8")
-    assert order == ["head", "embed", "head", "embed", "drafter"]
+    monkeypatch.setattr(mem_levers, "install_vocab_parallel_embed", lambda s: order.append("embed") or {})
+    env = {ENV: "vocab_parallel_embed"}
+    assert gen_levers.load_gen_levers(object(), env) == ("vocab_parallel_embed",)
+    assert order == ["embed"]
+    assert gen_levers.load_gen_levers(object(), env, stage="post") == ("vocab_parallel_embed",)
+    assert order == ["embed", "embed"]
     with pytest.raises(ValueError, match="stage"):
         gen_levers.load_gen_levers(object(), env, stage="later")
 
@@ -290,49 +280,107 @@ def test_typed_segments_keep_bf16_bits_where_the_dlpack_packing_types_float16():
     print(f"pack_strided_memory(torch.bfloat16) gives {make(torch.bfloat16).dtype}")
 
 
-# ---- drafter_tp8 and LoRA: a LoraLayer attribute is not LoRA in use -----------------------------------------------
-def _builtin_linear(n=64, k=32):
-    from tensorrt_llm._torch.modules.linear import Linear
-
-    lin = Linear(k, n, bias=False, dtype=torch.bfloat16)
-    lin.lora = SimpleNamespace(name="a LoraLayer the drafter builds with no LoRA configured")
-    return lin
-
-
-def test_drafter_tp8_takes_a_projection_that_carries_an_unused_lora_layer():
-    """The served DFlash drafter builds its attention projections with a LoraLayer even with no LoRA configured
-    (the gvb_mem boot refusal); the built-in Linear applies it only when a call passes lora_params."""
-    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.adp_column_linear import (  # noqa: E501
-        linear as cl,
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocations")
+def test_release_counts_bytes_freed_since_a_sample_taken_before_the_del():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+        mem_levers as _ml,
     )
 
-    assert cl.Dep8AdpColumnLinear.refusal(_builtin_linear(), 8) is None
+    dev = torch.device("cuda", torch.cuda.current_device())
+    x = torch.empty(8 * 2**20, dtype=torch.uint8, device=dev)
+    before = torch.cuda.memory_allocated(dev)
+    del x
+    assert _ml._release(dev, before) >= 8 * 2**20
 
 
-def test_a_split_projection_fails_loudly_on_real_lora_params():
-    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.adp_column_linear import (  # noqa: E501
-        linear as cl,
+
+def _dflash_shell(dev):
+    shell = torch.nn.Module()
+    shell.llm = torch.nn.Module()
+    shell.llm.lm_head = torch.nn.Linear(256, 2048, bias=False, device=dev)  # the target's head
+    shell.llm.draft_model = torch.nn.Module()
+    shell.llm.draft_model.draft_model_full = torch.nn.Module()
+    shell.llm.draft_model.draft_model_full.lm_head = torch.nn.Linear(256, 2048, bias=False, device=dev)  # its own
+    shell.llm.draft_model.lm_head = shell.llm.draft_model.draft_model_full.lm_head
+    return shell
+
+
+
+def _ml():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+        mem_levers,
     )
 
-    lin = _builtin_linear()
-    ran = []
-    lin.__class__ = cl.Dep8AdpColumnLinear
-    lin._d8_full_out = 64
-    lin._d8_ws = SimpleNamespace(run=lambda x, w: ran.append(1) or torch.zeros(x.shape[0], 64, dtype=x.dtype))
-    x = torch.zeros(3, 32, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="LoRA parameters reached a column-split drafter projection"):
-        lin(x, lora_params={"lora_ranks": [8]})
-    assert ran == []
-    assert lin(x, lora_params=None).shape == (3, 64) and lin(x).shape == (3, 64) and len(ran) == 2
+    return mem_levers
 
 
-def test_drafter_tp8_refuses_a_lora_deployment(monkeypatch):
-    monkeypatch.setattr(dispatch, "agreed_refusal", lambda mapping, local: local)
-    head = object()
-    draft = SimpleNamespace(collective_modules_in_order=None,
-                            draft_model_full=SimpleNamespace(lm_head=head, model=SimpleNamespace(layers=[])))
-    config = SimpleNamespace(mapping=SimpleNamespace(enable_attention_dp=True, tp_size=8), lora_config=object())
-    shell = SimpleNamespace(llm=SimpleNamespace(draft_model=draft, lm_head=head, model_config=config))
-    with pytest.raises(ValueError, match="configures LoRA"):
-        mem_levers.install_drafter_tp8(shell)
 
+def _share(shell):  # load_weights_from_target_model
+    shell.llm.draft_model.draft_model_full.lm_head = shell.llm.lm_head
+    shell.llm.draft_model.lm_head = shell.llm.lm_head
+
+
+
+HEAD_BYTES = 256 * 2048 * 4
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocations")
+def test_free_replaced_drafter_head_releases_the_replaced_unreferenced_head_once():
+    ml = _ml()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    shell = _dflash_shell(dev)
+    own = shell.llm.draft_model.draft_model_full.lm_head
+    assert ml.record_drafter_head(shell) and not ml.record_drafter_head(shell)
+    _share(shell)
+    holder = [own._parameters]  # loader state keeps the replaced weight alive
+    released = ml.free_replaced_drafter_head(shell)
+    assert released >= HEAD_BYTES and own.weight.untyped_storage().nbytes() == 0
+    assert ml.free_replaced_drafter_head(shell) is None  # once
+    assert shell.llm.lm_head.weight.untyped_storage().nbytes() == HEAD_BYTES  # the shared head untouched
+    assert holder
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocations")
+def test_free_replaced_drafter_head_keeps_a_head_still_in_use_or_still_referenced():
+    ml = _ml()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    shell = _dflash_shell(dev)  # not replaced
+    own = shell.llm.draft_model.draft_model_full.lm_head
+    assert ml.record_drafter_head(shell)
+    assert ml.free_replaced_drafter_head(shell) is None and own.weight.untyped_storage().nbytes() == HEAD_BYTES
+    shell = _dflash_shell(dev)  # replaced but still referenced by a module path
+    own = shell.llm.draft_model.draft_model_full.lm_head
+    assert ml.record_drafter_head(shell)
+    _share(shell)
+    shell.llm.extra = own
+    assert ml.free_replaced_drafter_head(shell) is None and own.weight.untyped_storage().nbytes() == HEAD_BYTES
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocations")
+def test_free_replaced_drafter_head_releases_a_storage_kept_only_by_an_alias():
+    # review of 9add506: the Parameter may die while a tensor on the same storage lives; the strong storage reference
+    # recorded at the load stage still releases it (no false "already released")
+    ml = _ml()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    shell = _dflash_shell(dev)
+    assert ml.record_drafter_head(shell)
+    alias = shell.llm.draft_model.draft_model_full.lm_head.weight.data
+    _share(shell)  # the own head module and its Parameter die here
+    assert alias.untyped_storage().nbytes() == HEAD_BYTES
+    assert ml.free_replaced_drafter_head(shell) >= HEAD_BYTES and alias.untyped_storage().nbytes() == 0
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA allocations")
+def test_free_replaced_drafter_head_records_nothing_without_an_own_head():
+    ml = _ml()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    shell = _dflash_shell(dev)
+    _share(shell)  # already shared at the load stage
+    assert not ml.record_drafter_head(shell) and ml.free_replaced_drafter_head(shell) is None
+    plain = torch.nn.Module()
+    plain.llm = torch.nn.Module()
+    assert not ml.record_drafter_head(plain)  # no drafter

@@ -6,8 +6,8 @@ The entries are collectives: their cells run on four or eight ranks with a real 
 workspace, in the multi-rank matrix beside this file (``_a2a_op_matrix.py``, started by the lab
 with one MPI rank per GPU; CI has no MNNVL group). What one GPU can prove is proven here:
 
-* the library builds for sm_107a and binds: ABI version, argument struct sizes, the layout report
-  (256 tokens per rank, 64 ranks, 8 KB LL rows; the LL dispatch + pull combine sync region of
+* the library builds for the device (sm_103a or sm_107a) and binds: ABI version, argument struct sizes, the
+  layout report (256 tokens per rank, 64 ranks, 8 KB LL rows; the LL dispatch + pull combine sync region of
   17,301,504 B at eight ranks);
 * every launch refuses arguments outside its envelope before launching (no memory is touched);
 * the references: the dispatch's receive layout in token order with the targets de-duplicated per
@@ -52,7 +52,7 @@ _ROUTINGS = {"uniform", "one_rank"}
 
 @pytest.mark.parametrize("entry", [a2a_v2_dispatch, a2a_v2_combine, a2a_ctx_combine], ids=lambda e: type(e).__name__)
 def test_declarations(entry):
-    assert entry.ARCHS == frozenset({Arch.SM_107})
+    assert entry.ARCHS == frozenset({Arch.SM_103, Arch.SM_107})
     whys = [cell.why for cell in entry.CELLS]
     assert len(whys) == len(set(whys))
 

@@ -211,6 +211,16 @@ class Dep8Attention(MuseSparkOpenAttention):
         op = self._d8_prep
         if op is None or not self._fits_prep(qkv, position_ids):
             return super().preprocess_qkv(qkv, position_ids)
+        md = self._d8_fold_md
+        if md is not None:
+            folded = self._d8_fold_prep(qkv, position_ids, md)
+            if folded is not None:
+                return folded
+        return self._d8_prep_call(qkv, position_ids)
+
+    def _d8_prep_call(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]):
+        """The catalog ``preattn_prep`` on a projection ``_fits_prep`` took."""
+        op = self._d8_prep
         rope = not self.skip_rope
         qkv_out, gate = op(
             qkv,
@@ -223,8 +233,36 @@ class Dep8Attention(MuseSparkOpenAttention):
             False,
             self._d8_pdl,
             **({} if self._d8_prep_min_rows is None else {"row_kernel_min_rows": self._d8_prep_min_rows}),
+            **({"gate_inplace": True} if self._d8_prep_gate_inplace else {}),
         )
         return qkv_out, None, None, gate
+
+    # ------------------------------------------------------------------
+    # prep_append_fold (gen lever; ``kernels.prep_append_fold.layer``)
+    # ------------------------------------------------------------------
+
+    #: The model's ``PrepAppendFold`` (shared by every layer), else None.
+    _d8_fold: Any = None
+    #: Set by ``forward`` for one call: the metadata of a step the fold takes; the folded call ``preprocess_qkv`` ran
+    #: (for ``_attn_impl``).
+    _d8_fold_md: Any = None
+    _d8_folded: Any = None
+
+    def _d8_fold_prep(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor], md):
+        """The fold's ``(qkv, None, None, gate)`` for this call, or None (served on the built-in path)."""
+        fold = self._d8_fold
+        reason = fold.decline(self, qkv, md)
+        if reason is None:
+            try:
+                qkv_out, gate, folded = fold.prep(self, qkv, position_ids, md)
+            except ValueError as error:  # the op refuses the operands before launching anything
+                reason = f"the op refused the operands ({str(error)[:60]})"
+            else:
+                self._d8_folded = folded
+                return qkv_out, None, None, gate
+        if not fold.mr._is_shape_decline(reason):
+            fold.declined(reason)
+        return None
 
     #: ``preattn_prep``'s launch with programmatic dependent launch (``TRTLLM_ENABLE_PDL``,
     #: read once by the installer, as the built-in flashinfer kernels follow it).
@@ -232,6 +270,10 @@ class Dep8Attention(MuseSparkOpenAttention):
     #: The catalog op's kernel switch (``row_kernel_min_rows``) under the gen lever ``prep_rows``
     #: (``gen_levers``); None: the op's default (the per-(row, head) kernel up to 512 rows).
     _d8_prep_min_rows: Optional[int] = None
+    #: ctx lever ``prep_gate_inplace``: ``preattn_prep_vec`` returns the gate as a view of the projection above its kernel
+    #: switch (no gate copy); ``apply_output_gate``'s large band reads it by its strides. Set only on modules whose
+    #: ``_d8_prep`` is ``preattn_prep_vec`` (``ctx_levers.install_prep_gate_inplace``).
+    _d8_prep_gate_inplace: bool = False
 
     def _fits_prep(self, qkv: torch.Tensor, position_ids: Optional[torch.Tensor]) -> bool:
         """Whether this projection is one the op takes; a pure function of its shape.
@@ -365,6 +407,20 @@ class Dep8Attention(MuseSparkOpenAttention):
         call = None
         if swaf is not None and not overlap_sp_output_projection and not pad_sp_output_projection:
             call = swaf.plan(self, position_ids, hidden_states, attn_metadata, kwargs)
+        fold = self._d8_fold
+        if call is None and fold is not None and fold.takes(attn_metadata):
+            self._d8_fold_md = attn_metadata
+            try:
+                return super().forward(
+                    position_ids,
+                    hidden_states,
+                    attn_metadata,
+                    overlap_sp_output_projection=overlap_sp_output_projection,
+                    pad_sp_output_projection=pad_sp_output_projection,
+                    **kwargs,
+                )
+            finally:
+                self._d8_fold_md = self._d8_folded = None
         if call is None:
             return super().forward(
                 position_ids,
@@ -394,8 +450,47 @@ class Dep8Attention(MuseSparkOpenAttention):
     #: ``global_verify_split_kv``: the layer's verify-step decode FMHA (``kernels.global_verify_split_kv``
     #: ``LayerVerify``); set on the global layers of the DFlash composition only.
     _d8_verify: Any = None
+    #: ctx lever ``ctx_head_split``: the rank's ``kernels.head_split.runtime.HeadSplitRuntime``; set on the global layers.
+    _d8_head_split: Any = None
+    _d8_hs_inside: bool = False
 
-    def _attn_impl(
+    def _attn_impl(self, q, k, v, attn_metadata, *args, **kwargs):
+        """``ctx_head_split`` around the layer's attention on a step with an accepted plan (else the layer's own path):
+        the owner's split chunk is found in the call (its FUSE call pushes / filters / collects), the helper runs its
+        received shares after the layer's own attention, every rank frees its receive parity, the last global layer
+        closes the step (``kernels/head_split/runtime``)."""
+        hs = self._d8_head_split
+        role = hs.sink.role if hs is not None and not self._d8_hs_inside else None
+        if role is None:
+            return self._d8_attn_impl(q, k, v, attn_metadata, *args, **kwargs)
+        gidx = hs.gidx[self.layer_idx]
+        if gidx == 0:
+            hs.log_digest(role)
+        call, why = None, ""
+        if role.chunk is not None:
+            try:
+                call = hs.owner_call_for(role, attn_metadata, gidx)
+            except RuntimeError as exc:  # a plan / batch mismatch: run unsplit and release the helpers (no hang)
+                why = str(exc)
+        hs.set_owner_call(call)
+        hs._local.pushed = False
+        self._d8_hs_inside = True
+        try:
+            result = self._d8_attn_impl(q, k, v, attn_metadata, *args, **kwargs)
+        finally:
+            self._d8_hs_inside = False
+            hs.set_owner_call(None)
+        if role.chunk is not None and not hs._local.pushed:
+            # the plan's fuse_takes verdict and the live route disagreed (or the chunk was not in the call)
+            hs.owner_degrade(role, gidx, why or "the call did not run FUSE")
+        if role.incoming:
+            hs.helper_run(role, gidx)
+        hs.parity_free(role, gidx)
+        if gidx == len(hs.gidx) - 1:
+            hs.end_step()
+        return result
+
+    def _d8_attn_impl(
         self,
         q,
         k,
@@ -413,6 +508,31 @@ class Dep8Attention(MuseSparkOpenAttention):
         relative_attention_max_distance=0,
         has_lora=False,
     ):
+        folded = self._d8_folded
+        if folded is not None:
+            # prep_append_fold: the call below runs with the built-in preprocess standing down for the folded prep
+            self._d8_folded = None
+            fold = self._d8_fold
+            with fold.scope(folded):
+                result = self._attn_impl(
+                    q,
+                    k,
+                    v,
+                    attn_metadata,
+                    attention_mask,
+                    mrope_rotary_cos_sin,
+                    mrope_position_deltas,
+                    attention_window_size,
+                    attention_mask_data,
+                    output=output,
+                    output_sf=output_sf,
+                    attention_sinks=attention_sinks,
+                    relative_attention_bias=relative_attention_bias,
+                    relative_attention_max_distance=relative_attention_max_distance,
+                    has_lora=has_lora,
+                )
+            fold.after(self.layer_idx, folded)
+            return result
         call = self._d8_swaf_call
         if call is not None:  # swa_persist planned this call in forward (never under a breakable graph)
             return self._d8_swaf.run(self, q, call), None

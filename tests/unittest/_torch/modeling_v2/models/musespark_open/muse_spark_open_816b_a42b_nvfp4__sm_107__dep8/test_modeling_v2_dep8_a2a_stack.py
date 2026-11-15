@@ -18,7 +18,10 @@ test, ``ops/comm/_a2a_stack_op_matrix.py`` and the S7c lab harness):
 * the installer refuses on any flat-chain layer (no tactics table, the large-finalize switch off, 64 local
   experts, biases, an odd number of layers, fine-grained sync) before installing on any, puts the stack ahead of
   v2 on the 60 flat-chain layers only, sizes one persistent buffer set over the band's tactics, keeps one region
-  set per shared workspace, and is idempotent.
+  set per shared workspace, and is idempotent;
+* the gen lever ``sm103_expert_stack`` on the served GB300 construction (no tactics table, v2 re-class only): the
+  sm103 table on every flat layer through ``check_table``'s sm103 rule, then the stack with every round of the band
+  20..256 on [128, 4] (a stack tile), engagement logged once, idempotent.
 """
 
 from __future__ import annotations
@@ -534,3 +537,128 @@ def test_install_with_the_gen_lever_a2a_verify_256_takes_rounds_up_to_256(instal
     stack = comms[1]._d8_protocols[0]
     assert isinstance(stack, a2a_stack.StackProtocol) and stack.max_tokens == 256
     assert stack.EXPECTED == "rounds outside 20..256 tokens per rank"
+
+
+def test_gen_lever_sm103_expert_stack_on_the_served_gb300_construction(install_env, monkeypatch):
+    """GEN r14g: the gen lever ``sm103_expert_stack`` through its real installers on the served GB300 construction,
+    where the composition excludes ``expert_tactics`` and ``a2a_stack`` (modeling ``SM103_EXCLUDED_PATHS``): the 60
+    flat-chain layers come without a tactics table, their communications with a2a_decode's v2 protocol. Every flat
+    layer takes the sm103 table (``check_table``'s sm103 rule, against a runner that lists each bucket's entry at
+    every dispatched row count of the bucket); the stack goes ahead of v2 with rounds up to 256 tokens per rank
+    (``a2a_verify_256``); every round of the band 20..256 names [128, 4], a stack tile, so the persistent buffer set
+    covers every call shape of the band; the engagement line is logged once; a second install is a no-op."""
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8 import (  # noqa: E501
+        gen_levers,
+    )
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        flat_moe,
+    )
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.expert_tactics import (  # noqa: E501
+        table,
+    )
+    from tensorrt_llm.logger import logger
+
+    record, _ = install_env
+    monkeypatch.setenv("MUSESPARK_OPEN_DEP8_GEN_LEVERS", "a2a_verify_256,sm103_expert_stack")
+    monkeypatch.setattr(table, "device_sm", lambda: 103)
+    call = dict(num_experts=256, local_num_experts=32, local_expert_offset=0, intermediate_size=4096,
+                tune_max_num_tokens=8192, use_dp=True, routing_method_type=0, act_type=0)
+    monkeypatch.setattr(flat_moe, "expert_arguments", lambda backend: dict(call))
+    rule = table.bucket_rule(8, 8192, True)
+    queried = []
+
+    class _Runner:
+        def get_valid_configs(self, top_k, hidden, intermediate, local_experts, rows):
+            queried.append(rows)
+            return [list(table.EXPERT_TACTICS_SM103[rule(rows)])]
+
+    monkeypatch.setattr(table, "_runner", lambda arguments, top_k: SimpleNamespace(get_runner=_Runner))
+    info = []
+    monkeypatch.setattr(logger, "info", lambda msg, *args, **kwargs: info.append(str(msg)))
+    shell, comms = _shell()
+    flat = [layer.feed_forward for layer in shell.llm.model.layers[1:61]]
+    for moe in flat:
+        moe._d8_tactics = None  # sm103: expert_tactics is not in the composition
+        moe.top_k = 8
+    shell._plan = SimpleNamespace(paths=frozenset({"a2a_decode"}))
+
+    assert gen_levers.install_sm103_expert_stack(shell) is True
+    assert all(moe._d8_tactics.sm == 103 and moe._d8_tactics.table == table.EXPERT_TACTICS_SM103 for moe in flat)
+    assert sorted(set(queried)) == list(range(1, 65537)), "check_table reads every row count 1..8 x 8192"
+    assert all(isinstance(c._d8_protocols[0], a2a_stack.StackProtocol) for c in comms[1:61])
+    assert all(isinstance(c._d8_protocols[1], a2a_decode.V2Protocol) for c in comms[1:61])
+    assert [type(p).__name__ for p in comms[0]._d8_protocols] == ["_RecordingV2"]
+    stack = comms[1]._d8_protocols[0]
+    assert (stack.min_tokens, stack.max_tokens) == (20, 256)
+    assert {a2a_stack.tactic_of(flat[0], 8 * r) for r in range(20, 257)} == {(128, 4)}
+    assert sorted(set(record["sizes"])) == [8 * r for r in range(20, 257)], "a buffer set over every call of the band"
+    assert sum("gen lever sm103_expert_stack: expert_tactics (sm103 table) + a2a_stack installed" in m for m in info) == 1
+    assert any("dep8 expert_tactics installed" in m and "listed by the sm103 runner at every row count" in m for m in info)
+    assert any("dep8 a2a_stack installed" in m for m in info)
+    loads = list(record["loads"])
+    assert gen_levers.install_sm103_expert_stack(shell) is False, "idempotent"
+    assert record["loads"] == loads and all(sum(isinstance(p, a2a_stack.StackProtocol) for p in c._d8_protocols) == 1
+                                            for c in comms[1:61])
+
+
+# ---- stack16 (r24d 11-14): EP 9..16 on the token grid, the 16-local tactics table ------------------------------------
+
+
+def test_stack16_the_token_grid_instantiation_follows_the_ep_size():
+    assert [a2a_stack.token_grid_instantiation(ep) for ep in (1, 2, 4, 8)] == [(8, 32)] * 4
+    assert [a2a_stack.token_grid_instantiation(ep) for ep in (9, 12, 16)] == [(16, 16)] * 3
+    assert a2a_stack.min_tokens(16) == 10, "160 dispatched rows: the sparse finalize's band at EP16"
+
+
+def test_stack16_install_takes_sixteen_ranks_of_sixteen_local_experts(install_env, monkeypatch):
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels import (  # noqa: E501
+        flat_moe,
+    )
+
+    record, ranks = install_env
+    ranks.contributions = None
+    monkeypatch.setattr(flat_moe, "expert_arguments",
+                        lambda backend: dict(act_type=0, intermediate_size=4096, num_experts=256, local_expert_offset=0,
+                                             local_num_experts=16))
+    monkeypatch.setattr(_EightRanks, "tp_allgather", lambda self, obj, small_payload=False: [obj] * 16)
+    shell, comms = _shell(ep=16)
+    a2a_stack.install(shell, dispatch.plan_of("a2a_stack"))
+    stack = comms[1]._d8_protocols[0]
+    assert isinstance(stack, a2a_stack.StackProtocol) and stack.min_tokens == 10
+    assert sorted(set(record["sizes"])) == [16 * r for r in range(10, 257)], "EP16 rows: 16 x tokens per rank"
+
+
+@pytest.mark.parametrize("ep, experts", [(32, 256), (16, 512), (12, 256)])
+def test_stack16_install_refuses_outside_the_two_instantiations(install_env, monkeypatch, ep, experts):
+    monkeypatch.setattr(_EightRanks, "tp_allgather", lambda self, obj, small_payload=False: [obj] * ep)
+    shell, _ = _shell(ep=ep, experts=experts)
+    with pytest.raises(ValueError, match="16 over 9..16 ranks"):
+        a2a_stack.install(shell, dispatch.plan_of("a2a_stack"))
+
+
+def test_stack16_an_ep16_round_needs_the_token_grid():
+    stack = _RecordingStack()
+    rows = _nvfp4_rows(3)
+    comm = _builtin_comm(ep=16)
+    why = stack.dispatch_refusal(comm, 32, _payloads(rows), rows["token_selected_slots"], 2, {})
+    assert why == "EP 16 needs the token-grid dispatch (gen lever a2a_dispatch_tok)"
+    stack.token_grid = True
+    assert stack.dispatch_refusal(comm, 32, _payloads(rows), rows["token_selected_slots"], 2, {}) is None
+    eight = _RecordingStack()
+    assert eight.dispatch_refusal(_builtin_comm(), 32, _payloads(rows), rows["token_selected_slots"], 2, {}) is None, (
+        "EP8 keeps both grids")
+
+
+def test_stack16_the_sm103_tactics_of_sixteen_local_experts():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.expert_tactics import (  # noqa: E501
+        table,
+    )
+
+    args = dict(num_experts=256, tune_max_num_tokens=256, use_dp=True)
+    l16 = table.ExpertTactics.for_call(dict(args, local_num_experts=16), sm=103)
+    l32 = table.ExpertTactics.for_call(dict(args, local_num_experts=32), sm=103)
+    assert l16.table == table.EXPERT_TACTICS_SM103_L16 and l32.table == table.EXPERT_TACTICS_SM103, (
+        "the 32-local (DEP8) table is unchanged")
+    assert table.ExpertTactics.for_call(dict(args, local_num_experts=16), sm=107).table == table.EXPERT_TACTICS
+    stack_buckets = [b for b in l16.table if b >= 8 and b <= 256]
+    assert all(l16.table[b][0] in stack_transport.TILES for b in stack_buckets), "the EP16 band's tiles are stack tiles"

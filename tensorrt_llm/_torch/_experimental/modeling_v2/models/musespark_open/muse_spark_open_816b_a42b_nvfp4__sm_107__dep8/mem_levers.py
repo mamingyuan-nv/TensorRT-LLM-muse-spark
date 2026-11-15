@@ -12,12 +12,6 @@
   No arithmetic changes.
 * ``vocab_parallel_embed`` (load): ``kernels/vocab_parallel_embed`` -- the token table's vocab shard per rank in
   MNNVL memory, read in place; bitwise (a copy).
-* ``vocab_parallel_head_dflash`` (load): the S8 ``vocab_parallel_head`` collective (``kernels/vocab_parallel_head``)
-  as the LM head of a DFlash deployment, raw BF16 out (no ``fused_softcap`` table: the built-in logits processors
-  of the target and of the drafter, which shares this module, run unchanged on its output). Bitwise the built-in
-  head GEMM wherever both are cuBLAS without split-K (certified by ``test_modeling_v2_dep8_mem_levers.py`` at the
-  DFlash row counts). The drafter's head call is a collective: ``speculative/dflash.py`` makes a rank with no
-  generation request take part with 0 rows (``collective_over_tp``).
 
 The load installers are collectives over the TP group, called on every rank at the same point (after the target's
 load-hook fast paths); the drafter takes the target's modules by reference afterwards
@@ -27,7 +21,7 @@ load-hook fast paths); the drafter takes the target's modules by reference after
 from __future__ import annotations
 
 import gc
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -114,13 +108,156 @@ _EMBED_PATHS = ("model.embed_tokens", "draft_model.draft_model_full.model.embed_
 _HEAD_PATHS = ("lm_head", "draft_model.lm_head", "draft_model.draft_model_full.lm_head")
 
 
-def _release(device: torch.device) -> int:
+def _storage_key(t: torch.Tensor):
+    try:
+        st = t.untyped_storage()
+        return st.data_ptr(), st.nbytes()
+    except Exception:  # noqa: BLE001 -- a tensor without a storage (meta, sparse, a subclass)
+        return None
+
+
+def _module_paths(root: Any, limit: int = 50_000) -> Dict[int, List[str]]:
+    """``id(module) -> [paths]`` under ``root``, every path a module is reachable by (shared modules included); a module
+    that is its own ancestor is not descended into again (no recursion)."""
+    paths: Dict[int, List[str]] = {}
+    stack = [(root, "", frozenset())]
+    while stack and sum(len(v) for v in paths.values()) < limit:
+        module, path, ancestors = stack.pop()
+        if not isinstance(module, torch.nn.Module) or id(module) in ancestors:
+            continue
+        paths.setdefault(id(module), []).append(path or "<root>")
+        inner = ancestors | {id(module)}
+        for name, child in module._modules.items():
+            if child is not None:
+                stack.append((child, f"{path}.{name}" if path else name, inner))
+    return paths
+
+
+def _tensor_paths(root: Any, device: torch.device) -> Tuple[Dict[int, List[str]], Dict[int, List[str]]]:
+    """``(storage ptr -> parameter / buffer / tensor-attribute paths, id(module) -> module paths)`` under ``root``."""
+    mpaths = _module_paths(root) if isinstance(root, torch.nn.Module) else {}
+    modules = {}
+    if isinstance(root, torch.nn.Module):
+        stack, seen = [root], set()
+        while stack:
+            m = stack.pop()
+            if id(m) in seen or not isinstance(m, torch.nn.Module):
+                continue
+            seen.add(id(m))
+            modules[id(m)] = m
+            stack.extend(c for c in m._modules.values() if c is not None)
+    names: Dict[int, List[str]] = {}
+    for mid, m in modules.items():
+        items = list(m._parameters.items()) + list(m._buffers.items())
+        items += [(k, v) for k, v in vars(m).items() if issubclass(type(v), torch.Tensor) and k not in ("_parameters", "_buffers")]
+        for attr, t in items:
+            if isinstance(t, torch.Tensor) and t.device == device:
+                key = _storage_key(t)
+                if key is not None:
+                    for mp in mpaths.get(mid, ["?"])[:4]:
+                        names.setdefault(key[0], []).append(f"{mp}.{attr}" if mp != "<root>" else attr)
+    return names, mpaths
+
+
+def _release(device: torch.device, before: Optional[int] = None) -> int:
+    """Bytes the allocator gave back since ``before`` (``memory_allocated`` sampled BEFORE the last references were
+    dropped: a ``del`` frees at once, so sampling after it reads 0 -- the "-0.0 MiB" of mgK32 1740670)."""
     torch.cuda.synchronize(device)
-    before = torch.cuda.memory_allocated(device)
+    if before is None:
+        before = torch.cuda.memory_allocated(device)
     gc.collect()
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     return before - torch.cuda.memory_allocated(device)
+
+
+# ---- free_replaced_drafter_head -----------------------------------------------------------------------------------
+def record_drafter_head(shell: Any) -> bool:
+    """``free_replaced_drafter_head``, load stage: remember the DFlash drafter's own ``lm_head`` (module and, strongly, its
+    weight's storage) before ``load_weights_from_target_model`` replaces it by the target's. True when recorded now."""
+    import weakref
+
+    if getattr(shell, "_d8_drafter_own_head", None) is not None:
+        return False
+    lm = getattr(shell, "llm", shell)
+    full = getattr(getattr(lm, "draft_model", None), "draft_model_full", None)
+    head = getattr(full, "lm_head", None)
+    if head is None or head is getattr(lm, "lm_head", None):
+        return False
+    weight = getattr(head, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.device.type != "cuda":
+        return False
+    key = _storage_key(weight)
+    if key is None:
+        return False
+    # the storage itself, held strongly until the post stage: a Parameter that dies while an alias on the same storage
+    # lives must not read as "released" (review of 9add506)
+    shell._d8_drafter_own_head = (weakref.ref(head), weight.untyped_storage(), key, tuple(weight.shape), weight.device)
+    return True
+
+
+def _default_pool_block(device: torch.device, addr: int) -> Optional[bool]:
+    """Whether ``addr`` starts an active block of the default caching-allocator pool (True), of another pool -- a
+    virtual-memory / sleep or GMS pool -- (False), or no active block (None)."""
+    try:
+        snap = torch.cuda.memory._snapshot()
+        segments = snap["segments"] if isinstance(snap, dict) else snap
+    except Exception:  # noqa: BLE001
+        segments = torch.cuda.memory_snapshot()
+    for seg in segments:
+        if seg.get("device", device.index) != device.index:
+            continue
+        for blk in seg.get("blocks", []):
+            if blk.get("address") == addr and blk.get("state") in ("active_allocated", "active_pending_free"):
+                return tuple(seg.get("segment_pool_id", (0, 0)) or (0, 0)) == (0, 0)
+    return None
+
+
+def free_replaced_drafter_head(shell: Any) -> Optional[int]:
+    """``free_replaced_drafter_head``, post-load stage: release the storage of the drafter's own ``lm_head`` once the
+    drafter shares the target's head, no module path of ``shell`` refers to that storage, and the storage is a block of
+    the default caching-allocator pool (not a virtual-memory / GMS pool). mgN32 1743251 census: 3.083 GiB still
+    allocated at the KV-estimation forward, held only by loader state. The storage is resized to 0, so a stale use
+    fails loudly instead of reading freed memory. Returns the bytes released, or None when nothing was freed (reason
+    logged). Rank-local; no collective."""
+    tag = f"{_dispatch.TAG} dep8 gen lever free_replaced_drafter_head"
+    if getattr(shell, "_d8_drafter_head_done", False):
+        return None
+    shell._d8_drafter_head_done = True
+    rec = getattr(shell, "_d8_drafter_own_head", None)
+    if rec is None:
+        logger.info(f"{tag}: nothing recorded at the load stage (no own drafter head there, or a load path without "
+                    "load_weights, e.g. GMS-RO / dummy): nothing to release")
+        return None
+    shell._d8_drafter_own_head = None  # drop the strong storage reference whatever happens below
+    head_ref, storage, key, shape, device = rec
+    lm = getattr(shell, "llm", shell)
+    full = getattr(getattr(lm, "draft_model", None), "draft_model_full", None)
+    if full is not None and getattr(full, "lm_head", None) is head_ref():
+        logger.warning(f"{tag}: the drafter still uses its own lm_head {shape}; kept")
+        return None
+    names, _ = _tensor_paths(shell, device)
+    if key[0] in names:
+        logger.warning(f"{tag}: the drafter's replaced lm_head {shape} is still referenced by {names[key[0]][:4]}; kept")
+        return None
+    pool = _default_pool_block(device, key[0])
+    if pool is not True:
+        logger.warning(f"{tag}: the replaced lm_head's storage is " + ("not an active allocator block" if pool is None
+                       else "in a non-default allocator pool (virtual memory / GMS)") + "; kept")
+        return None
+    torch.cuda.synchronize(device)
+    before = torch.cuda.memory_allocated(device)
+    try:
+        storage.resize_(0)
+    except RuntimeError as error:  # a storage the allocator does not own (not resizable)
+        logger.warning(f"{tag}: cannot release the replaced lm_head's storage ({error}); kept")
+        return None
+    del storage
+    released = _release(device, before)
+    logger.info(f"{tag} installed: the drafter's own lm_head {shape} ({key[1] / GIB:.3f} GiB), replaced by the target's "
+                f"head and referenced by no module, released at the post-load walk (torch allocation "
+                f"-{released / 2**20:.1f} MiB)")
+    return released
 
 
 # ---- vocab_parallel_embed ----------------------------------------------------------------------------------------
@@ -142,8 +279,9 @@ def install_vocab_parallel_embed(shell: Any) -> Optional[Dict[str, Any]]:
     new.load_shard(weight)
     full_bytes = _nbytes(weight)
     paths = _repoint(lm, full, new, _EMBED_PATHS)
+    before = torch.cuda.memory_allocated(device)
     del full, weight
-    released = _release(device)
+    released = _release(device, before)
     logger.info(
         f"{_dispatch.TAG} dep8 gen lever vocab_parallel_embed installed: vocab rows [{new.vocab_start}, "
         f"{new.vocab_start + new.vocab_per_rank}) of {new.num_embeddings} on rank {new.me}/{new.tp} in MNNVL memory "
@@ -151,97 +289,3 @@ def install_vocab_parallel_embed(shell: Any) -> Optional[Dict[str, Any]]:
         f"({full_bytes / 2**20:.1f} MiB) released (torch allocation -{released / 2**20:.1f} MiB)"
     )
     return {"full_bytes": full_bytes, "released": released, "shard_bytes": new.shard_bytes, "paths": paths}
-
-
-# ---- vocab_parallel_head_dflash ----------------------------------------------------------------------------------
-def install_vocab_parallel_head_dflash(shell: Any) -> Optional[Dict[str, Any]]:
-    """Replace the loaded full LM head of a DFlash deployment by the vocab-parallel head (collective; idempotent)."""
-    from .kernels.vocab_parallel_head import head as _head
-    from .ops.head._lm_head import library as _library
-
-    lm = getattr(shell, "llm", shell)
-    full = lm.lm_head
-    if getattr(full, "dep8_vocab_parallel", False):
-        return None
-    mapping, config = _mapping(shell)
-    refused = _dispatch.agreed_refusal(mapping, _head.refusal(full, config))
-    if refused is not None:
-        raise ValueError(f"{_dispatch.TAG} dep8 gen lever vocab_parallel_head_dflash cannot serve: {refused}")
-    lib = _library.load_agreed(mapping)
-    weight = full.weight
-    device = weight.device
-    head = _head.Dep8VocabParallelHead(int(full.num_embeddings), int(full.embedding_dim), weight.dtype, mapping, lib,
-                                       device)
-    with torch.no_grad():
-        head.weight.copy_(weight[head.vocab_start: head.vocab_start + head.vocab_per_rank])
-    # Every call is a collective over the TP group: the DFlash worker makes a rank with no draft rows take part.
-    head.collective_over_tp = True
-    full_bytes = _nbytes(weight)
-    paths = _repoint(lm, full, head, _HEAD_PATHS)
-    del full, weight
-    released = _release(device)
-    logger.info(
-        f"{_dispatch.TAG} dep8 gen lever vocab_parallel_head_dflash installed: {_head.describe(head)}; raw BF16 out "
-        f"(the built-in logits processors of the target and the drafter run on it); re-pointed {paths}; the full head "
-        f"({full_bytes / 2**20:.1f} MiB) released (torch allocation -{released / 2**20:.1f} MiB)"
-    )
-    return {"full_bytes": full_bytes, "released": released, "paths": paths}
-
-
-# ---- drafter_tp8 ------------------------------------------------------------------------------------------------
-#: The drafter projections drafter_tp8 column-splits, in forward order per layer. Only sites whose built-in GEMM at
-#: the verify step's rows (B x 8 > 32) has no split-K, so the column split is bitwise (drafter shard bench,
-#: V/e2e_agentx/GEN_VERIFY_B_mem.md); the drafter's fc is called in prefill too (a rank-local row count), so it stays
-#: replicated.
-DRAFTER_TP8_SITES = ("qkv_proj", "o_proj", "gate_up_proj")
-
-
-def install_drafter_tp8(shell: Any, sites=DRAFTER_TP8_SITES) -> Optional[Dict[str, Any]]:
-    """Column-split the loaded drafter's projections ``sites`` over the TP group (collective; idempotent). Runs only
-    once the drafter shares the target's head (``load_weights_from_target_model`` ran: its weights are loaded);
-    returns None otherwise or when already installed."""
-    from .kernels.adp_column_linear import linear as _cl
-    from .ops.head._lm_head import library as _library
-
-    lm = getattr(shell, "llm", shell)
-    draft = getattr(lm, "draft_model", None)
-    if draft is None or getattr(draft, "collective_modules_in_order", None):
-        return None
-    full_model = getattr(draft, "draft_model_full", None)
-    if full_model is None or getattr(full_model, "lm_head", None) is not lm.lm_head:
-        return None  # drafter weights not loaded yet: the post-load walk installs it
-    mapping, config = _mapping(shell)
-    found = _cl.drafter_sites(draft, sites)
-    local = None
-    if not mapping.enable_attention_dp or mapping.tp_size <= 1:
-        local = "drafter_tp8 splits over attention-DP ranks"
-    elif getattr(config, "lora_config", None) is not None:
-        local = "the deployment configures LoRA (lora_config); a column-split projection has no LoRA path"
-    else:
-        for path, linear in found:
-            why = "missing" if linear is None else _cl.Dep8AdpColumnLinear.refusal(linear, mapping.tp_size)
-            if why is not None:
-                local = f"{path}: {why}"
-                break
-    refused = _dispatch.agreed_refusal(mapping, local)
-    if refused is not None:
-        raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_tp8 cannot serve: {refused}")
-    # The fused context K/V weight copies k/v rows out of every layer's qkv_proj: build it before the split.
-    draft._build_fused_kv_buffers()
-    lib = _library.load_agreed(mapping)
-    device = found[0][1].weight.device
-    max_k = max(int(l.weight.shape[1]) for _, l in found)
-    max_ns = max(int(l.weight.shape[0]) // mapping.tp_size for _, l in found)
-    ws = _cl.AdpColumnWorkspace(mapping, lib, max_k, max_ns, device)
-    full_bytes = 0
-    for _, linear in found:
-        full_bytes += _cl.Dep8AdpColumnLinear.adopt(linear, ws)
-    draft.collective_modules_in_order = tuple(linear for _, linear in found)
-    draft._d8_tp8_workspace = ws
-    released = _release(device)
-    logger.info(
-        f"{_dispatch.TAG} dep8 gen lever drafter_tp8 installed: {_cl.describe(ws, found)}; sites {list(sites)}; full "
-        f"weights {full_bytes / 2**30:.3f} GiB -> shards {full_bytes / mapping.tp_size / 2**30:.3f} GiB (torch allocation "
-        f"-{released / 2**20:.1f} MiB)"
-    )
-    return {"full_bytes": full_bytes, "released": released, "workspace": ws.bytes, "sites": len(found)}

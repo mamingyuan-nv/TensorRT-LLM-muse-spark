@@ -221,7 +221,7 @@ class FinalizeBf16(OpWrapper):
     combine reading ``out`` is after.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="one row per rank (8 dispatched rows), tile kernel", spec=dict(rows=8)),
         Cell(why="the last row count of the tile kernel's band (159)", spec=dict(rows=159)),

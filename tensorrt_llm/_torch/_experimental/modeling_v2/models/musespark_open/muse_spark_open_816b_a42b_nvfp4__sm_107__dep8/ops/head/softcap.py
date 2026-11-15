@@ -60,7 +60,8 @@ def constants(multiplier: float, soft_cap: float) -> Tuple[float, float, float]:
 class Softcap(OpWrapper):
     """``soft_cap * tanh((logits.float() * multiplier) / soft_cap)`` -> FP32, any shape."""
 
-    ARCHS = frozenset({Arch.SM_107})
+    #: SM_103 (GB300): the in-tree cells re-driven on sm_103a for the GEN r12 gen lever softcap_fused on GB300.
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: Tuple[Cell, ...] = (
         Cell(
             why="every BF16 value once (the head's logits are BF16): bitwise the built-in epilogue",

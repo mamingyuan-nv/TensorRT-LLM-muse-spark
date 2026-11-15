@@ -176,7 +176,7 @@ class Dflash2BlockConv(OpWrapper):
     the caller's.
     """
 
-    ARCHS = frozenset({Arch.SM_107})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         Cell(why="one request's block (8 rows)", spec=dict(rows=8)),
         Cell(why="a DEP8 verify step of 6 requests (48 rows)", spec=dict(rows=48)),
