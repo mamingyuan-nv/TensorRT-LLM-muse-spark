@@ -1,3 +1,14 @@
+# GB300 mainline: combo7 (`minma/muse-spark-gb300`, tag `gb300-combo7`)
+
+This branch is the Muse Spark DEP8 + DEP8 disaggregated target on GB300 (sm_103) in its validated "combo7" state. The tag `gb300-combo7` is the branch tip.
+
+- **Base image:** `fc6d7acc84` (the TensorRT-LLM build the served image carries). The branch is a partial overlay of that tree: only the files listed below differ from it, everything else is the unchanged upstream / image file.
+- **Mounted engine libraries:** the E1/E2 rebuilt `libtensorrt_llm.so` and `libth_common.so` (sha256 in the "E1/E2" section below, sources in `devtree/engine/cpp_e1e2/`), plus the engine files declared in `devtree/INTENDED_ENGINE_PATHS`.
+- **Validation of combo7 (strict gates + AgentX E2E):** 77.2k Total TPS/GPU, 1.19x the colleague TEP baseline (pareto7), same lossless settings (FP8 KV, no SSD, no KV compression).
+- **Lineage:** one squash commit on top of the previous mainline tip (`3eeef36e10`, dev tag `v2s8main-full4`, replayed as `v2tree-v2s8main-full4`). The squash holds the exact difference from dev `v2s8main-full4` to dev commit `c986aa45076a` (combo7): 92 files added, 122 changed, 14 removed. In short: the GB300 mainline levers and the combo1..combo7 merges (ctx and gen levers, Mooncake store loader / evictor changes, scheduler and connector changes), and the removal in combo7 of the lossy dep8 levers, the NVFP4 cold-page KV compression port, and several experimental scheduler / ADP / bounce knobs. Removed files are removed on this branch too (including `devtree/NOTES.md`). A second commit updates this README and the two maps; `COMMIT_MAP.tsv` records dev `c986aa45076a` -> the squash commit.
+- **File layout and verification:** same path rule as the earlier appends: dev-tree paths under `tensorrt_llm/` and `tests/` keep their path, every other dev-tree path lives under `devtree/`. Every file of the dev tree at combo7 (877 files) is present here with the same blob id and mode; the dev export's `.tree_commit` marker is not a source file and is not included.
+- Absolute cluster paths remain only where earlier pushes already carried them (engine build scripts / README) and in a few test fixtures that read local calibration files; they are inert outside the original cluster.
+
 # Muse Spark Open DEP8 (modeling_v2, sm_107) — reproduction notes
 
 This branch carries the DEP8 (attention-DP 8 + EP8) `modeling_v2` target for Muse Spark Open 816B-A42B NVFP4 on
@@ -192,10 +203,7 @@ check behavior with the unit tests and the boot lines in `devtree/engine/cpp_e1e
 
 ## Other branches
 
-`minma/muse-spark-11072026-tree/<branch>` holds every other dev-tree branch, replayed the same way. The three branches
-rebased onto a newer colleague delivery (`rb_lev`, `rb_s8`, `rb_s8_neg`, base daaba5ea4d, not available here) are kept
-as their original dev-tree commits under `minma/muse-spark-11072026-devtree-daaba/<branch>` (small trees, not
-TensorRT-LLM trees).
+The other branches of this repository were retired on 2026-11-14. Every one of them is preserved as a tag `archive/<original branch name>` pointing at its last commit (for example `archive/minma/muse-spark-11072026` is the previous mainline tip 3eeef36e10, and `archive/minma/muse-spark-11072026-tree/<branch>` are the dev-tree branches replayed the same way).
 
 ## Provenance of ported code
 
