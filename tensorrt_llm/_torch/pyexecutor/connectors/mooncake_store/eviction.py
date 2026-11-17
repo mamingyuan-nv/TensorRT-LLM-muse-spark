@@ -766,6 +766,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--demote-small-tokens", type=int, default=0,
                         help="order prompt ends shallower than this many tokens --demote-small-s older (0: off)")
     parser.add_argument("--demote-small-s", type=float, default=300.0)
+    parser.add_argument("--capacity-cap-gib", type=float, default=0.0,
+                        help="treat the pool as at most this many GiB: --high / --low apply to min(the master's capacity, "
+                             "this), so the pool a run uses does not depend on how much host memory its nodes could lend "
+                             "(0: off, the master's capacity)")
     args = parser.parse_args(argv)
     if not args.config:
         parser.error(f"--config or {CONFIG_PATH_ENV} is required")
@@ -780,8 +784,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     def remove(keys: List[str]) -> List[int]:
         return store.batch_remove(keys, False)
 
+    cap_bytes = int(args.capacity_cap_gib * (1 << 30))
+    cap_state = {"logged_gib": -1}
+
     def fill() -> Tuple[int, int]:
-        return read_pool_fill(args.metrics)
+        allocated, capacity = read_pool_fill(args.metrics)
+        if cap_bytes > 0 and capacity > 0:
+            if abs(capacity / (1 << 30) - cap_state["logged_gib"]) >= 10:  # segments mount one by one
+                cap_state["logged_gib"] = capacity / (1 << 30)
+                _note(f"mooncake-store evictor: --capacity-cap-gib {args.capacity_cap_gib:.0f}: pool capacity "
+                      f"{capacity / (1 << 30):.0f} GiB -> watermarks apply to {min(capacity, cap_bytes) / (1 << 30):.0f} GiB"
+                      f"{' (the cap does NOT bind)' if capacity <= cap_bytes else ''}")
+            capacity = min(capacity, cap_bytes)
+        return allocated, capacity
 
     evictor = PoolEvictor(remove, fill, high=args.high, low=args.low, demote_small_tokens=args.demote_small_tokens,
                           demote_small_s=args.demote_small_s)
