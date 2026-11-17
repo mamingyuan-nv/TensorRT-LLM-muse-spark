@@ -45,15 +45,22 @@ ids) while the context hoist's branch waits at the join, and ~12 more on the mai
 physical columns, write mask, slot rows and in-place window offsets). With the lever ``_sample_and_accept_draft_tokens_base``
 runs the built-in sampler and then the fold; ``_prepare_attn_metadata_for_dflash``, ``_prepare_kv_for_draft_forward``
 and ``prepare_1st_drafter_inputs`` take the fold's outputs (``FOLD_CONSUMERS``; the store's tensor work -- the context
-hoist's join, the masked K / V scatter into the arena, the length and window updates -- stays the built-in statements in
-the built-in order). Every tensor the built-in writes is written with the same bits (graph inputs of the next step --
-``kv_lens_cuda``, the forced-acceptance counter -- in place, at the same addresses). Scope (else the built-in methods):
+hoist's join, the masked K / V scatter into the arena (``_store_step_context``'s statements), then the built-in
+``_commit_context``: the length update, the dummy slot emptied, the window settled (``_settle_context``) and the
+drafter's lengths -- stays the built-in statements in the built-in order). Every tensor the built-in writes is written
+with the same bits (graph inputs of the next step -- ``kv_lens_cuda``, the forced-acceptance counter -- in place, at the
+same addresses). Scope (else the built-in methods):
 a step outside the eager CUDA-graph warmup with no context rows, 1..64 requests, K <= 63, non-ragged verification,
 the dense (VANILLA, unpaged, no per-request block table) drafter arena, the built-in ``prepare_for_spec_dec``, and a
 built fold kernel. The kernel is built at the first eager call of the target sampler (the CUDA-graph runner's warmup),
 never inside a capture. Once the fold ran in a step it has applied ``kv_lens_cuda += 1`` and owes the rewind, so each
 consumer refuses (``FoldStateError``) a call that is not this step's, and ``_forward_impl`` refuses a step whose fold a
 consumer did not take.
+
+b690 port (dflash.py at b690aa1aff): the built-in step empties the dummy slot (length, window base and, in place, window
+offset) after every length update (``_advance_ctx_len`` / ``_empty_dummy_slot``), so every step starts with the dummy
+slot at (0, 0, 0); the fold reads it as the built-in does, its written-out store calls the built-in commit, and
+``store_fold``'s length kernel empties the dummy slot at the same point (between the clamp and the window advance).
 
 Install (``install``): the DFlash worker (``llm.spec_worker``) is re-classed as ``StepFoldDFlashWorker`` composed with
 its class (rank-local, no collective, idempotent; each lever's flag is turned on, never off); a worker class that
@@ -259,8 +266,11 @@ class StepFoldDFlashWorker(DFlashWorker):
         return _vf.FORCE_FIXED, base_total, max_total, 0.0
 
     def _fold_col_max(self) -> int:
-        """The store's column bound in ``prepare_1st_drafter_inputs`` (dense arena, no per-request block table)."""
-        return self._ctx_cols - 1 if self._ctx_keep else self._max_ctx - 1
+        """The store's column bound in ``_store_step_context`` (dense arena, no per-request block table): the slot's
+        logical width in place, the arena's width otherwise (windowed), ``_max_ctx`` for the full-length arena."""
+        if not self._ctx_keep:
+            return self._max_ctx - 1
+        return (self._ctx_cols if self._ctx_off is not None else self._ctx_k_buf.size(2)) - 1
 
     def _fold_arena_ok(self) -> bool:
         """The dense drafter arena the fold's store indices are written for."""
@@ -303,6 +313,9 @@ class StepFoldDFlashWorker(DFlashWorker):
             and draft_tokens.shape[0] == num_gens
             and 1 <= num_gens <= _vf.MAX_REQUESTS
             and 1 <= draft_tokens.shape[1] <= 63
+            # The fold's rows per request (K + 1) are the store's: _store_step_context stores
+            # gen_hs.shape[0] // num_gens = _draft_tokens_per_req rows per request.
+            and draft_tokens.shape[1] + 1 == self._draft_tokens_per_req
             and draft_tokens.stride(-1) == 1
             and not draft_tokens.dtype.is_floating_point
             and logits.shape[0] == num_gens * (draft_tokens.shape[1] + 1)
@@ -379,7 +392,7 @@ class StepFoldDFlashWorker(DFlashWorker):
                 torch.zeros((k + 1,), **i64), torch.zeros((k + 1,), **i64), torch.zeros((1,), **i64),
                 torch.zeros((1,), **i64), torch.zeros((2,), **i64), torch.zeros((2,), **i64), torch.zeros((2,), **i64),
                 int(self._max_ctx), int(self._ctx_keep), int(self._ctx_inplace.runway), lambda *a: None,
-                torch.zeros_like(seq_lens), int(k + 1),
+                torch.zeros_like(seq_lens), int(k + 1), dummy_slot=1,
             )  # fmt: skip
         self.__dict__["_fold_verify_built"] = True
         logger.info(f"dep8 gen lever verify_fold: fold kernel built (target {target_dtype}, drafts {draft_dtype}, "
@@ -505,7 +518,8 @@ class StepFoldDFlashWorker(DFlashWorker):
         total_target_tokens=0,
     ):
         """The built-in method on a step whose fold ran, its integer values from the fold, every tensor statement of
-        the store unchanged and in the built-in order (``speculative/dflash.py``); otherwise the built-in."""
+        the store unchanged and in the built-in order (``speculative/dflash.py``: ``_store_step_context``'s masked
+        scatter, then the built-in ``_commit_context``); otherwise the built-in."""
         method = "prepare_1st_drafter_inputs"
         step = self._fold_folded()
         if step is None:
@@ -564,7 +578,7 @@ class StepFoldDFlashWorker(DFlashWorker):
                     k_new, v_new, self._ctx_k_buf, self._ctx_v_buf, fold.write_mask, fold.slot_flat, fold.col_flat,
                     slots, fold.num_accepted_long, self._ctx_len, self._ctx_base, self._ctx_off, int(self._max_ctx),
                     int(self._ctx_keep), int(self._ctx_inplace.runway), self._ctx_inplace.relocate,
-                    attn_metadata._seq_lens_cuda, int(total_tokens_per_req),
+                    attn_metadata._seq_lens_cuda, int(total_tokens_per_req), dummy_slot=int(self._dummy_slot),
                 )  # fmt: skip
                 if not self.__dict__.get("_d8_store_engaged"):
                     self.__dict__["_d8_store_engaged"] = True
@@ -584,21 +598,15 @@ class StepFoldDFlashWorker(DFlashWorker):
             self._ctx_k_buf[slot_long, :, col_long] = k_new
             if v_new is not None:
                 self._ctx_v_buf[slot_long, :, col_long] = v_new
-            self._ctx_len[slots] += fold.num_accepted_long
-            self._ctx_len.clamp_(max=self._max_ctx)
-            if self._ctx_keep:
-                if self._ctx_off is not None:
-                    self._advance_ctx_window(slots)
-                else:
-                    self._compact_ctx_window(slots)
-        if self._ctx_base is None:
-            num_ctx_per_req_t = self._ctx_len[slots]
+            # The built-in commit (b690): the length update and clamp, the dummy slot emptied, the window
+            # settled (compacted, or in place advanced), then the lengths the drafter reads.
+            num_ctx_per_req_t = self._commit_context(slots, fold.num_accepted_long, gen_rows_out)
         else:
-            num_ctx_per_req_t = self._ctx_len[slots] - self._ctx_base[slots]
+            num_ctx_per_req_t = self._drafter_context_lengths(slots, gen_rows_out)
         attn_metadata._seq_lens_cuda[0:num_gens] = total_tokens_per_req
         attn_metadata._seq_lens[0:num_gens] = total_tokens_per_req
-        vrows = slots if self._ctx_off is None else self._ctx_virtual_rows(slots)
-        return self._fold_inputs(noise_embed_2d, fold, num_ctx_per_req_t, vrows, bonus)
+        # The built-in's inputs (slots, or in place the view rows _ctx_virtual_rows; no block table here).
+        return self._drafter_inputs(noise_embed_2d, fold.query_positions, num_ctx_per_req_t, slots, gen_rows_out, bonus)
 
     def _fold_inputs(self, noise_embed_2d, fold, num_ctx_per_req_t, batch_idx, bonus) -> dict:
         """``prepare_1st_drafter_inputs``' return value on the dense arena (no per-request block table)."""

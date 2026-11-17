@@ -8,7 +8,8 @@ the context hoist's join, ~0.10 ms per step in 1820208_B / mgS9A):
 
 * ``mask = write_mask.view(-1, 1, 1, 1).to(k.dtype)``; ``k_new.mul_(mask)``; ``v_new.mul_(mask)``;
   ``k_buf[slot_flat, :, col_flat] = k_new``; ``v_buf[slot_flat, :, col_flat] = v_new``;
-* ``ctx_len[slots] += accepted``; ``ctx_len.clamp_(max=max_ctx)``;
+* ``ctx_len[slots] += accepted``; ``ctx_len.clamp_(max=max_ctx)``; the dummy slot emptied (b690's
+  ``_advance_ctx_len`` -> ``_empty_dummy_slot``: ``len``, ``base`` and the in-place ``off`` of ``_dummy_slot`` to 0);
 * ``_advance_ctx_window(slots)``: ``phys = len[slots] - base[slots]``, ``shift = (phys - keep).clamp_(min=0)``,
   ``base[slots] += shift``, ``off = off_buf[slots] + shift``, ``off_buf[slots] = off``, the relocation op, then
   ``off_buf[slots] = where(off > runway, 0, off)``;
@@ -17,11 +18,13 @@ the context hoist's join, ~0.10 ms per step in 1820208_B / mgS9A):
 
 Here: ``store_rows`` (one program per (stored row, layer x plane, element block): the row times its mask, written
 to the slot's storage column -- the same BF16 product the built-in's ``mul_`` rounds, then the same store),
-``store_lens`` (one program: the length update, the whole-buffer clamp, the window base / offset advance; outputs the
-relocation's ``off`` / ``ncols``), the unchanged relocation op, and ``store_post`` (one program: the offset reset, the
-drafter's lengths and view rows, the ``seq_lens`` fill). Integer arithmetic and an exact BF16 multiply by 1 or 0:
-bitwise the built-in on every live slot. CUDA-graph padding repeats the dummy slot; repeated slots race in the
-built-in's index writes and here alike (only the dummy's own state is affected).
+``store_lens`` (one program: the length update, the whole-buffer clamp, the dummy slot emptied, the window base /
+offset advance; outputs the relocation's ``off`` / ``ncols``), the unchanged relocation op, and ``store_post`` (one
+program: the offset reset, the drafter's lengths and view rows, the ``seq_lens`` fill). Integer arithmetic and an
+exact BF16 multiply by 1 or 0: bitwise the built-in on every live slot. CUDA-graph padding repeats the dummy slot;
+repeated slots race in the built-in's length add and here alike, and both then empty the dummy slot (``dummy_slot``),
+so its state, lengths and view rows are (0, 0, 0) / 0 / ``dummy * L * region`` whatever the race left. Without
+``dummy_slot`` (None) the kernel is the pre-b690 one (no emptying).
 """
 
 from __future__ import annotations
@@ -69,9 +72,10 @@ def _d8_store_rows_kernel(k_new_ptr, v_new_ptr, k_buf_ptr, v_buf_ptr, mask_ptr, 
         tl.store(v_buf_ptr + dst, (x.to(tl.float32) * keep).to(x.dtype), mask=m)
 
 
-@triton.jit(do_not_specialize=["num_gens", "num_slots", "max_ctx", "keep"])
+@triton.jit(do_not_specialize=["num_gens", "num_slots", "max_ctx", "keep", "dummy_slot"])
 def _d8_store_lens_kernel(slots_ptr, acc_ptr, len_ptr, base_ptr, off_buf_ptr, off_out_ptr, ncols_ptr, num_gens,
-                          num_slots, max_ctx, keep, BLOCK_G: tl.constexpr, CLAMP_BLOCK: tl.constexpr):
+                          num_slots, max_ctx, keep, dummy_slot, BLOCK_G: tl.constexpr, CLAMP_BLOCK: tl.constexpr,
+                          EMPTY_DUMMY: tl.constexpr):
     g = tl.arange(0, BLOCK_G)
     in_g = g < num_gens
     slot = tl.load(slots_ptr + g, mask=in_g, other=0)
@@ -87,6 +91,13 @@ def _d8_store_lens_kernel(slots_ptr, acc_ptr, len_ptr, base_ptr, off_buf_ptr, of
         v = tl.load(len_ptr + i, mask=k, other=0)
         tl.store(len_ptr + i, tl.minimum(v, max_ctx), mask=k)
     tl.debug_barrier()
+    if EMPTY_DUMMY:
+        # _empty_dummy_slot (b690's _advance_ctx_len, after the clamp): the dummy slot at (0, 0, 0)
+        zero = tl.zeros([], dtype=tl.int64)
+        tl.store(len_ptr + dummy_slot, zero)
+        tl.store(base_ptr + dummy_slot, zero)
+        tl.store(off_buf_ptr + dummy_slot, zero)
+        tl.debug_barrier()
     # _advance_ctx_window: phys, shift, base += shift, off = off_buf[slots] + shift, off_buf[slots] = off
     length = tl.load(len_ptr + slot, mask=in_g, other=0)
     base = tl.load(base_ptr + slot, mask=in_g, other=0)
@@ -130,14 +141,15 @@ class Dep8StoreFold(OpWrapper):
     ``k_new`` / ``v_new`` ``[g * (K + 1), L, nkv, hd]`` (v may be None), ``k_buf`` / ``v_buf``
     ``[slots, L, region, nkv, hd]`` contiguous, ``write_mask`` / ``slot_flat`` / ``col_flat`` from ``verify_fold``,
     ``slots`` = ``_batch_to_slot[:g]``, ``accepted`` int64 [g], ``ctx_len`` / ``ctx_base`` / ``ctx_off`` int64,
-    ``relocate`` the arena's relocation op; ``seq_lens`` (int32, its first g set to ``fill``). Returns
+    ``relocate`` the arena's relocation op; ``seq_lens`` (int32, its first g set to ``fill``); ``dummy_slot`` the
+    worker's ``_dummy_slot``, emptied after the clamp as b690's built-in does (None: not emptied). Returns
     ``StoreFoldOut``; writes the arena, ``ctx_len`` / ``ctx_base`` / ``ctx_off`` and ``seq_lens`` in place.
     """
 
     ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     def __call__(self, k_new, v_new, k_buf, v_buf, write_mask, slot_flat, col_flat, slots, accepted, ctx_len,
-                 ctx_base, ctx_off, max_ctx, keep, runway, relocate, seq_lens, fill):
+                 ctx_base, ctx_off, max_ctx, keep, runway, relocate, seq_lens, fill, *, dummy_slot=None):
         g = int(slots.shape[0])
         rows = int(k_new.shape[0])
         layers, region = int(k_buf.shape[1]), int(k_buf.shape[2])
@@ -156,7 +168,8 @@ class Dep8StoreFold(OpWrapper):
         ncols = torch.empty_like(off)
         _d8_store_lens_kernel[(1,)](
             slots, accepted, ctx_len, ctx_base, ctx_off, off, ncols, g, ctx_len.numel(), int(max_ctx), int(keep),
-            BLOCK_G=MAX_REQUESTS, CLAMP_BLOCK=CLAMP_BLOCK, num_warps=1,
+            0 if dummy_slot is None else int(dummy_slot), BLOCK_G=MAX_REQUESTS, CLAMP_BLOCK=CLAMP_BLOCK,
+            EMPTY_DUMMY=dummy_slot is not None, num_warps=1,
         )  # fmt: skip
         relocate(k_buf, v_buf, slots, off, ncols, runway)
         out = StoreFoldOut(num_ctx=torch.empty_like(off), vrows=torch.empty_like(off))
@@ -167,9 +180,10 @@ class Dep8StoreFold(OpWrapper):
         return out
 
     def reference(self, k_new, v_new, k_buf, v_buf, write_mask, slot_flat, col_flat, slots, accepted, ctx_len,
-                  ctx_base, ctx_off, max_ctx, keep, runway, relocate, seq_lens, fill):
+                  ctx_base, ctx_off, max_ctx, keep, runway, relocate, seq_lens, fill, *, dummy_slot=None):
         """The built-in statements (``prepare_1st_drafter_inputs`` with ``verify_fold``'s indices, then
-        ``_advance_ctx_window``), in their order."""
+        ``_commit_context``: ``_advance_ctx_len`` with ``_empty_dummy_slot``, then ``_advance_ctx_window``), in their
+        order."""
         g = int(slots.shape[0])
         mask_bc = write_mask.reshape(-1).view(-1, 1, 1, 1).to(k_new.dtype)
         k_new.mul_(mask_bc)
@@ -180,6 +194,10 @@ class Dep8StoreFold(OpWrapper):
             v_buf[slot_flat, :, col_flat] = v_new
         ctx_len[slots] += accepted
         ctx_len.clamp_(max=max_ctx)
+        if dummy_slot is not None:
+            ctx_len[dummy_slot].zero_()
+            ctx_base[dummy_slot].zero_()
+            ctx_off[dummy_slot].zero_()
         phys = ctx_len[slots] - ctx_base[slots]
         shift = (phys - keep).clamp_(min=0)
         ctx_base[slots] += shift
@@ -193,7 +211,7 @@ class Dep8StoreFold(OpWrapper):
         return StoreFoldOut(num_ctx=num_ctx, vrows=slots * (layers * region) + ctx_off[slots])
 
     def is_valid(self, k_new, v_new, k_buf, v_buf, write_mask, slot_flat, col_flat, slots, accepted, ctx_len,
-                 ctx_base, ctx_off, max_ctx, keep, runway, relocate, seq_lens, fill) -> None:
+                 ctx_base, ctx_off, max_ctx, keep, runway, relocate, seq_lens, fill, *, dummy_slot=None) -> None:
         g = int(slots.shape[0])
         assert 1 <= g <= MAX_REQUESTS, f"1..{MAX_REQUESTS} requests, got {g}"
         assert k_new.is_contiguous() and k_buf.is_contiguous() and (v_new is None) == (v_buf is None)
@@ -203,6 +221,7 @@ class Dep8StoreFold(OpWrapper):
         for t in (slot_flat, col_flat, slots, accepted, ctx_len, ctx_base, ctx_off):
             assert t.dtype == torch.int64 and t.is_contiguous()
         assert seq_lens.is_contiguous() and seq_lens.numel() >= g
+        assert dummy_slot is None or 0 <= int(dummy_slot) < ctx_len.numel(), f"dummy slot {dummy_slot} out of range"
 
 
 dep8_store_fold = Dep8StoreFold()

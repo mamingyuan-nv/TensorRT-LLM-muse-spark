@@ -170,13 +170,17 @@ live in ``levers``):
   ~12 after the join in 1820208_B). The store's tensor statements (the hoist's join, the masked K / V scatter, the
   length and window updates) stay built-in. Bitwise every value and state the built-in writes. Re-classes the DFlash
   worker (rank-local, idempotent); the kernel is built at the first eager sampler call (the CUDA-graph warmup), never
-  inside a capture. DFlash (``dflash7``) deployments with the dense (VANILLA) drafter arena only.
+  inside a capture. DFlash (``dflash7``) deployments with the dense (VANILLA) drafter arena only. Engages only where the
+  built-in takes ``_sample_and_accept_draft_tokens_base`` (strict acceptance: greedy or exact-match sampled batches);
+  a rejection-sampled step (``use_rejection_sampling`` on a non-greedy batch) runs the built-in methods. On b690 the
+  written-out store ends in the built-in ``_commit_context`` (the dummy slot emptied every step).
 * ``store_fold`` (post-load; ``kernels/step_fold`` + ``ops/spec/store_fold``; GEN r22g C2; needs ``verify_fold``): on a
   folded step over the in-place windowed drafter arena, the store's tensor statements (the masked K / V scatter into the
   arena, ``_ctx_len += accepted`` and its clamp, the window base / offset advance and reset, the drafter's lengths and view
   rows, the ``seq_lens`` fill; ~35 launches, ~0.10 ms per step on the main stream after the hoist's join in mgS9A) run as
   three launches around the unchanged relocation op. Bitwise every live slot's arena columns and lengths; built with the
-  fold kernel at the first eager sampler call.
+  fold kernel at the first eager sampler call. On b690 its length kernel also empties the dummy slot (b690's commit);
+  that kernel change is gated until validated on a GPU (``STORE_FOLD_VALIDATED_ENV``; skipped with one WARNING).
 * ``path_walk_tail`` (post-load; ``kernels/step_fold``, the colleague's TEP ``ops/spec/draft_path_walk_tail`` called
   unchanged; GEN r22g item 3): on a generation-only verify step with greedy drafting, the DFlash 2 selector's walk, the
   greedy draft argmax over the vocabulary, the KV-length rewind and the next step's input tokens run as one launch
@@ -278,6 +282,12 @@ DFLASH_KEY = "dflash7"
 ARENA_RUNWAY = 256
 MIN_REQUESTS_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS"
 RING_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING"
+#: b690 port gate of ``store_fold``: its length kernel gained the b690 dummy-slot emptying (``ops/spec/store_fold``,
+#: ``dummy_slot``) and was not yet run on a GPU in this tree. Unless this is "1" (set it once
+#: ``test_store_fold_op_is_bitwise_its_reference`` and ``test_worker_fold_is_bitwise_the_builtin_eager[store]`` /
+#: ``..._graph_replay_...[store]`` pass on GB300), a named ``store_fold`` is skipped with one WARNING and the folded
+#: step stores through the built-in statements (``verify_fold``'s written-out store, then b690's ``_commit_context``).
+STORE_FOLD_VALIDATED_ENV = "MUSESPARK_OPEN_DEP8_STORE_FOLD_B690_VALIDATED"
 
 
 def _items(value) -> Tuple[str, ...]:
@@ -370,6 +380,8 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     row_overrides(environ)  # a malformed value or the value without its lever raises at construction
     if not names:
         return ()
+    aligned_mode_notes(getattr(model_config, "spec_config", None),
+                       tuple(n for n in names if n == "drafter_arena_inplace"))
     if "drafter_topk_v2" in names and "drafter_logit_fold" not in names:
         raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2 needs drafter_logit_fold (it replaces that "
                          "fold's first launch)")
@@ -533,6 +545,33 @@ def install_gen_pad_route(text_model: Any, model_config: Any) -> int:
         f"({per_request} per generation request; CUDA-graph padding rows reach no expert) (GEN LEVER, not a fast path)"
     )
     return per_request
+
+
+#: Gen levers built on the dense (VANILLA) drafter arena: inert under a paged (TRTLLM / FA4) drafter
+#: (``drafter_window_attention`` refuses one at load).
+DENSE_ARENA_LEVERS = ("drafter_arena_inplace", "verify_fold", "store_fold")
+#: Gen levers that engage only where the built-in step is greedy / exact-match (no rejection sampling).
+GREEDY_ONLY_LEVERS = ("verify_fold", "store_fold", "path_walk_tail")
+
+
+def aligned_mode_notes(spec_config: Any, names: Tuple[str, ...]) -> Tuple[str, ...]:
+    """Log-only: the named levers that stay inert in the aligned speculative mode of this ``spec_config`` (a non-VANILLA
+    drafter attention backend: the paged draft KV has no dense arena; ``use_rejection_sampling``: sampled batches take
+    the built-in rejection sampler, ``_sample_dflash2_block``). Returns them; one WARNING when any (see
+    ``examples/muse_dep8_repro/ALIGNED_SPEC_DECODE.md``). Changes nothing."""
+    backend = str(getattr(spec_config, "attention_backend", "VANILLA") or "VANILLA").upper()
+    rejection = bool(getattr(spec_config, "use_rejection_sampling", False))
+    inert = []
+    for name in names:
+        if (backend != "VANILLA" and name in DENSE_ARENA_LEVERS) or (rejection and name in GREEDY_ONLY_LEVERS):
+            inert.append(name)
+    if inert:
+        logger.warning(
+            f"{_dispatch.TAG} dep8 gen levers {','.join(inert)} named with drafter attention_backend {backend} and "
+            f"use_rejection_sampling {rejection}: they engage only on the dense VANILLA drafter arena and / or "
+            "greedy batches, and stay inert on the steps they do not take (the built-in step runs there)"
+        )
+    return tuple(inert)
 
 
 def install_drafter_arena_inplace(model_config: Any) -> None:
@@ -1149,7 +1188,7 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
     done = []
     if "drafter_window_attention" in names and install_drafter_window_attention(shell, stage):
         done.append("drafter_window_attention")
-    done.extend(install_step_folds(shell, names, stage))
+    done.extend(install_step_folds(shell, names, stage, environ))
     if "sm103_expert_stack" in names and install_sm103_expert_stack(shell):
         done.append("sm103_expert_stack")
     if "a2a_dispatch_tok" in names and install_a2a_dispatch_tok(shell):
@@ -1216,10 +1255,12 @@ def install_drafter_window_attention(shell: Any, stage: str = "post") -> bool:
 STEP_FOLD_LEVERS = ("verify_fold", "path_walk_tail", "store_fold")
 
 
-def install_step_folds(shell: Any, names: Tuple[str, ...], stage: str = "post") -> Tuple[str, ...]:
+def install_step_folds(shell: Any, names: Tuple[str, ...], stage: str = "post",
+                       environ: Mapping[str, str] = os.environ) -> Tuple[str, ...]:
     """``verify_fold`` / ``path_walk_tail``: re-class the DFlash worker for the folded step bookkeeping
     (``kernels/step_fold``). At the "load" stage it only checks the deployment (the drafter's selector is read after
     the drafter's weights load); installs at "post". Returns the levers this call turned on (rank-local, idempotent).
+    ``store_fold`` is skipped (one WARNING at "post") unless ``STORE_FOLD_VALIDATED_ENV`` is "1" (the b690 port gate).
 
     Raises:
         ValueError: on a deployment that is not DFlash with 7 drafts; at "post", without a spec worker (or, for
@@ -1239,6 +1280,16 @@ def install_step_folds(shell: Any, names: Tuple[str, ...], stage: str = "post") 
         )
     if stage != "post":
         return ()
+    aligned_mode_notes(getattr(config, "spec_config", None), wanted)
+    if "store_fold" in wanted and environ.get(STORE_FOLD_VALIDATED_ENV, "0") != "1":
+        logger.warning(
+            f"{_dispatch.TAG} dep8 gen lever store_fold skipped: its length kernel empties the dummy slot as b690's "
+            f"DFlash commit does and has not been validated on a GPU in this tree (set {STORE_FOLD_VALIDATED_ENV}=1 "
+            "after its tests pass); folded steps store through the built-in statements"
+        )
+        wanted = tuple(name for name in wanted if name != "store_fold")
+        if not wanted:
+            return ()
     worker = getattr(lm, "spec_worker", None)
     draft = getattr(lm, "draft_model", None)
     selector = getattr(draft, "candidate_selector", None)
