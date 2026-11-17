@@ -19,8 +19,10 @@ between that pool and its own GPU KV cache. It is also the only place that
 knows how a page is addressed and how a key is spelled, which is why the
 leader, colocated with rank 0's worker, asks it to run prefix lookups.
 
-Loads are synchronous: the runtime has already told the scheduler those tokens
-are computed, so a failed load is a wrong answer rather than a slow one.
+Loads must land before the request computes: the runtime has already counted
+those tokens, so a failed load is a wrong answer rather than a slow one. A
+confirmed prefix reservation loads on a loader thread while its request waits
+outside the batch (`SYNC_LOAD_ENV` loads it in the executor's step instead).
 
 Saves are asynchronous and gated on a CUDA event, since the pages are complete
 only once the forward pass that wrote them has retired and blocking the
@@ -28,18 +30,25 @@ executor loop on an RDMA write is the cost the store exists to avoid. The
 scheduler reports such a request as saving asynchronously, which keeps its
 pages pinned until `get_finished` says the writes landed. A save that fails is
 logged and dropped: a write that did not land costs a future cache miss and
-nothing else, so the request retires either way. Only the save thread failing
-to start is fatal, because that would strand every request behind pages
-nothing will release.
+nothing else, so the request retires either way. Only a save or loader thread
+failing to start is fatal, because that would strand every request behind pages
+nothing will release or loads nothing will run.
 
 A capacity-only worker opens its handle and stops there, with no layout, no
-buffer registration and no save thread, so a node can lend host memory to the
+buffer registration and no save or loader threads, so a node can lend host memory to the
 pool without an HCA that can pin GPU pages.
 """
 
+import ctypes
+import hashlib
+import heapq
+import os
 import threading
+import time
 import traceback
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from queue import Queue
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -48,6 +57,7 @@ import torch
 from tensorrt_llm._utils import mpi_rank, mpi_world_size
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
+from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
 
 from ..kv_cache_connector import KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
@@ -55,19 +65,28 @@ from .addressing import PageAddressing
 from .config import CONFIG_PATH_ENV, MooncakeStoreConnectorConfig, local_address, pool_config
 from .keys import KeyNamespace
 from .ledger import record_segment
-from .metadata import MooncakeStoreMetadata, RequestTransfers
+from .metadata import MooncakeStoreMetadata, PrefixLoadTransfers, RequestTransfers
 from .staging import (
+    _DEVICE_TO_HOST,
     MAX_STAGING_BUFFER_BYTES,
+    HostSnapshotRing,
     HostStagingPool,
     describe_batch_for_get,
     plan_slot_geometry,
     stage_batch_for_put,
     unstage_batch_after_get,
 )
+from .staging import _memcpy_async, _memcpy_batch
 from .staging import sync_stream as _sync_stream
-from .validation import validate_layout, validate_llm_args, validate_node_budget
+from .validation import (
+    DROP_PAGE_CACHE_ENV,
+    drop_checkpoint_page_cache,
+    validate_layout,
+    validate_llm_args,
+    validate_node_budget,
+)
 
-__all__ = ["MooncakeStoreConnectorWorker", "resolve_local_worker"]
+__all__ = ["MooncakeStoreConnectorWorker", "PrefixHit", "resolve_local_worker"]
 
 #: Set by the worker's constructor so the leader, which the executor builds in
 #: the same process on rank 0, can reach the store handle without a second
@@ -76,10 +95,208 @@ __all__ = ["MooncakeStoreConnectorWorker", "resolve_local_worker"]
 _LOCAL_WORKER: Optional["MooncakeStoreConnectorWorker"] = None
 _LOCAL_WORKER_READY = threading.Event()
 
-#: Seconds `shutdown` gives the save thread to drain its queue and return.
+#: Seconds `shutdown` gives the save thread, and each loader thread, to drain its queue and return.
 #: Sized for a backlog of pages over a congested fabric rather than a healthy
 #: one, since what follows the wait is only safe once the thread has stopped.
 SAVE_DRAIN_TIMEOUT = 30.0
+
+#: Seconds between the loader, save and lookup statistics reports.
+LOAD_STATS_INTERVAL = 30.0
+#: Opt-in (default off): split each asynchronous load's time into the wait for the pages' release (`ready`, GPU
+#: events around the stream wait), the store reads (host time in batch_get) and the host-to-device copies (GPU events
+#: around each batch's unstage), reported as per-load means in the loader's periodic INFO line.
+LOAD_SPLIT_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_SPLIT"
+
+#: Asynchronous prefix-load threads per loading rank, each with a staging pool
+#: and stream of its own.
+LOAD_THREADS_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_THREADS"
+DEFAULT_LOAD_THREADS = 2
+
+
+#: Set to 1 for reserved prefixes to load synchronously, in the executor's step that computes the rest of the prompt,
+#: instead of on loader threads; read by the scheduler, and here to start no loader threads. Asynchronous loads (the
+#: default) park the request until its pages are on the device while the others keep running, so a load costs that
+#: request time instead of the batch.
+SYNC_LOAD_ENV = "TRTLLM_MOONCAKE_STORE_SYNC_LOAD"
+
+#: Whether a lookup that finds no window within the rewind looks further back for an
+#: earlier prompt end whose window is stored, instead of reporting a miss (on by default; 0 turns it off).
+WINDOW_FALLBACK_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_FALLBACK"
+
+#: Keys per existence-probe call, 0 for one call. A lookup over a long prefix probes one key per block per rank, which
+#: the master answers on one RPC thread while the scheduler waits; split, the calls run concurrently on the master's
+#: thread pool.
+PROBE_CHUNK_ENV = "TRTLLM_MOONCAKE_STORE_PROBE_CHUNK"
+DEFAULT_PROBE_CHUNK = 4096
+#: Concurrent probe calls per lookup.
+PROBE_THREADS = 4
+
+#: Set to 1 for an asynchronous prefix load that still fails after its retries to restart its request (the runtime
+#: drops the pages and recomputes the prefix, with no store offer for that request again) instead of failing the
+#: server. Works under tensor parallelism (the leader learns a rank failed through the completion reports and every
+#: rank restarts the request) and attention DP (the owner alone). Default off: a failed load is fatal.
+RESTART_FAILED_LOADS_ENV = "TRTLLM_MOONCAKE_STORE_RESTART_FAILED_LOADS"
+
+#: Retries of the pages of a load batch whose get failed, before the load is declared failed (a failed load is fatal:
+#: its tokens were already counted). A transient transfer error (an RDMA timeout, a segment briefly unreachable) then
+#: costs a little latency instead of the server. An absent key fails every retry. 0 restores fail-fast.
+LOAD_RETRIES_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_RETRIES"
+DEFAULT_LOAD_RETRIES = 2
+LOAD_RETRY_BACKOFF_S = 0.05
+
+#: Set to 1 to delete superseded sliding-window endpoint windows from the pool (attention-DP design, DEP_MOONCAKE_DESIGN
+#: 2.7). A conversation that resumed at a stored prompt end and then stores the window of its new prompt end no longer
+#: needs the old window; left in place it ages out by LRU and costs ~1/3 of the pool's write volume. Removal is deferred
+#: past the master's lease TTL, because the lookup that found the old window leased it and Mooncake refuses to remove a
+#: leased object; a removal that is refused (another reader leased it since) is simply dropped. Default off.
+ENDPOINT_GC_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC"
+#: Seconds a superseded window waits before removal; must exceed the master's default_kv_lease_ttl.
+ENDPOINT_GC_DELAY_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_DELAY_S"
+DEFAULT_ENDPOINT_GC_DELAY_S = 75.0
+
+#: Test / validation only: a directory to which every rank appends one line per page it saves or loads,
+#: "<op> <key> <sha256 of the device bytes>", op S = device page read for a save (after the producing pass retired),
+#: op L = device page after a load landed. Equal digests for a key across S and L lines (any ranks, any instances)
+#: prove the pool moved the bytes unchanged (DEP_MOONCAKE_DESIGN 6.2 T1). Costs a device-to-host copy per page.
+DIGEST_DIR_ENV = "TRTLLM_MOONCAKE_STORE_DIGEST_DIR"
+
+#: DIAGNOSTIC only (s8mcdg, T1 follow-up 11-08): a directory for the corrected byte-path digests and the page alias check.
+#: Lines "<op> <key> <sha256 or -> <t> <rank> <request> <layer group> <page index>"; op:
+#:   S0 device page when `_put` starts (after the pass event)      SS staged bytes exactly as handed to the put
+#:   SD device page right after the staging copy synced            SP page already stored (no put; no digest)
+#:   SR put result for the page (in the digest column)              LG bytes the store returned, before the scatter
+#:   LD device page right after its batch's scatter synced          LE device page again at the end of the load
+#: Window-group pages are always digested; full-attention pages 1 in DIGEST2_SAMPLE_ENV (by key). Independently of
+#: the digests, every page queued for a save or a load is claimed as (layer group, page index) until that save or load
+#: ends, and a claim by another request for another block on a page still claimed writes
+#: "A <layer group> <page> <t> <rank> <request> <kind> <block hash> <holder request> <holder kind> <holder hash>"
+#: and a warning: two owners of one device page at once. Unset, nothing here runs.
+DIGEST2_DIR_ENV = "TRTLLM_MOONCAKE_STORE_DIGEST2_DIR"
+DIGEST2_SAMPLE_ENV = "TRTLLM_MOONCAKE_STORE_DIGEST2_SAMPLE"
+
+#: Prompts that computed at least this many tokens list every full-attention block again at their last chunk, so the
+#: save path refreshes the chain's head and rewrites what the pool evicted during the prefill. 0 turns it off. Read by
+#: the scheduler.
+RESAVE_MIN_TOKENS_ENV = "TRTLLM_MOONCAKE_STORE_RESAVE_MIN_TOKENS"
+
+
+#: Save threads per saving rank (s8mcs), each with a staging pool and stream of its own, draining the one save queue.
+#: A save thread stages a batch one cudaMemcpyAsync per page, and every such call gives up the GIL, so behind a busy
+#: executor thread each page waits for the GIL again (s8mcs/SAVE_PATH.md: ~3 ms a page against a spinning thread, ~0.3
+#: GiB/s). More threads pass the GIL among themselves instead. Each pins one more staging pool. Default 1.
+SAVE_THREADS_ENV = "TRTLLM_MOONCAKE_STORE_SAVE_THREADS"
+DEFAULT_SAVE_THREADS = 1
+
+#: Set to 1 for lease-aware endpoint GC (s8mcs; acts only with ENDPOINT_GC_ENV). (a) A pass's superseded windows are
+#: queued once that pass's saves have landed, not when the pass is handed over, so the delay runs from the moment the
+#: new window is readable: leases taken on the old window before then (a continuation that resumed from it while the
+#: new one was still queued) lapse within the delay. (b) A removal refused while its key is still stored (leased again)
+#: is retried after another delay, up to ENDPOINT_GC_RETRIES_ENV times; a key no longer stored is not retried.
+#: Default off: removals are queued at hand-over and a refused one is dropped.
+ENDPOINT_GC_LEASE_AWARE_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_LEASE_AWARE"
+ENDPOINT_GC_RETRIES_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_RETRIES"
+DEFAULT_ENDPOINT_GC_RETRIES = 2
+
+
+#: Set to 1 for copy-on-save (s8mccos; the T1 residual of the full2 smokes 997387/995730, s8mcs/SAVE_PATH.md §14):
+#: every page a pass saves is copied to pinned host memory in `wait_for_save`, right after the pass's forward and before
+#: its commit, and the save thread puts those host bytes. Nothing reads the GPU page after that, so whatever later frees
+#: or reassigns it -- a commit rebase, a sliding window moving on, the scheduler evicting a started request for pages,
+#: a context allocation rolled back and freed -- is ordered after the copy on the GPU, and the stored bytes are the
+#: pass's by construction. The scheduler addresses the saves with the page indices the pass ran on and hands them over
+#: in the same pass. The host memory is one pinned ring per saving
+#: rank (COPY_ON_SAVE_GIB_ENV), in place of the save threads' staging pools. A pass whose pages do not all fit what is
+#: free saves those that fit, in order, and drops the rest, counted: a dropped save is a missing cache entry, never
+#: wrong bytes. Default off.
+COPY_ON_SAVE_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE"
+#: Pinned GiB per saving rank for copy-on-save's ring.
+COPY_ON_SAVE_GIB_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_GIB"
+DEFAULT_COPY_ON_SAVE_GIB = 1.0
+
+#: Pool ledger (tools/pool_ledger.py reads it): one INFO line per finished request (scheduler), per prompt-end save
+#: and per superseded-window removal batch of a request (worker). On by default; 0 turns the lines off.
+LEDGER_ENV = "TRTLLM_MOONCAKE_STORE_LEDGER"
+#: Requests with ring-cut pages counted at once, at most. A request cut and never finished stays counted; past this
+#: many the counts are cleared (a gap in the ledger, never a leak).
+LEDGER_DROPS_CAP = 4096
+
+
+def copy_on_save_enabled() -> bool:
+    """COPY_ON_SAVE_ENV, read the same way by the scheduler and the worker."""
+    return os.environ.get(COPY_ON_SAVE_ENV, "0") == "1"
+
+
+@dataclass
+class _Snapshot:
+    """One pass's pages in the copy-on-save ring: a queue item's payload for the save thread."""
+
+    offset: int
+    keys: List[str]
+    addresses: List[int]
+    sizes: List[int]
+    meta: Optional[List[Tuple[int, int, int, bytes]]]
+    #: DIGEST2 only: per digested page index, its device bytes copied right before and right after the snapshot.
+    before: Dict[int, torch.Tensor] = field(default_factory=dict)
+    after: Dict[int, torch.Tensor] = field(default_factory=dict)
+    #: Timing events around the copies (the copy-on-save stats line reports their elapsed time).
+    started: Optional[torch.cuda.Event] = None
+    finished: Optional[torch.cuda.Event] = None
+
+
+class _SnapshotStats:
+    """Copy-on-save totals, reported once per `LOAD_STATS_INTERVAL` from the executor thread."""
+
+    def __init__(self):
+        self._reset(time.monotonic())
+
+    def _reset(self, now: float) -> None:
+        self.since = now
+        self.passes = self.pages = self.bytes = self.dropped_pages = self.dropped_bytes = 0
+        self.host_s = self.max_host_s = 0.0
+        self.gpu_ms: List[float] = []
+
+    def add(self, pages: int, nbytes: int, dropped_pages: int, dropped_bytes: int, host_s: float) -> bool:
+        self.passes += 1
+        self.pages += pages
+        self.bytes += nbytes
+        self.dropped_pages += dropped_pages
+        self.dropped_bytes += dropped_bytes
+        self.host_s += host_s
+        self.max_host_s = max(self.max_host_s, host_s)
+        return time.monotonic() - self.since >= LOAD_STATS_INTERVAL
+
+    def report(self, peak: int, capacity: int) -> str:
+        elapsed = time.monotonic() - self.since
+        gpu = sorted(self.gpu_ms)
+        gpu_part = (
+            f"copy {sum(gpu) / len(gpu):.2f} ms/pass mean, p90 {gpu[int(0.9 * (len(gpu) - 1))]:.2f}, max {gpu[-1]:.2f}"
+            if gpu
+            else "copy n/a"
+        )
+        total = self.pages + self.dropped_pages
+        line = (
+            f"{self.passes} passes, {self.pages} pages copied ({self.bytes / (1 << 30):.2f} GiB), "
+            f"{self.dropped_pages} dropped ({self.dropped_bytes / (1 << 30):.2f} GiB, "
+            f"{100.0 * self.dropped_pages / max(1, total):.2f} %) in {elapsed:.0f}s; {gpu_part}; "
+            f"host {1e3 * self.host_s / max(1, self.passes):.2f} ms/pass mean, max {1e3 * self.max_host_s:.2f}; "
+            f"ring peak {peak / (1 << 30):.2f} of {capacity / (1 << 30):.2f} GiB"
+        )
+        self._reset(time.monotonic())
+        return line
+
+
+def _save_thread_count() -> int:
+    count = int(os.environ.get(SAVE_THREADS_ENV, DEFAULT_SAVE_THREADS))
+    if count < 1:
+        raise ValueError(f"{SAVE_THREADS_ENV} must be at least 1, got {count}")
+    return count
+
+
+def _load_thread_count() -> int:
+    count = int(os.environ.get(LOAD_THREADS_ENV, DEFAULT_LOAD_THREADS))
+    if count < 1:
+        raise ValueError(f"{LOAD_THREADS_ENV} must be at least 1, got {count}")
+    return count
 
 
 def resolve_local_worker(timeout: float = 60.0) -> "MooncakeStoreConnectorWorker":
@@ -144,6 +361,77 @@ def _open_store(config: MooncakeStoreConnectorConfig):
     return store, hostname
 
 
+def _interleaved_keys(
+    namespaces: Sequence[KeyNamespace], block_hashes: Sequence[bytes]
+) -> List[str]:
+    """Every namespace's key of every block, block by block in namespace order.
+
+    Built per namespace from its fixed prefix, then interleaved: a lookup over a long prompt builds one key per block
+    per rank on the scheduler's path, and calling `KeyNamespace.key` per key costs several times as much.
+    """
+    if not namespaces or not block_hashes:
+        return []
+    hexes = [block_hash.hex() for block_hash in block_hashes]
+    columns = []
+    for namespace in namespaces:
+        prefix = namespace.prefix + "/"
+        columns.append([prefix + digest for digest in hexes])
+    if len(columns) == 1:
+        return columns[0]
+    return [key for row in zip(*columns) for key in row]
+
+
+class _DeviceBytes:
+    """A zero-copy view of a device byte range for torch (debug digests only)."""
+
+    def __init__(self, address: int, size: int):
+        self.__cuda_array_interface__ = {
+            "shape": (size,),
+            "typestr": "|u1",
+            "data": (address, False),
+            "version": 3,
+        }
+
+
+def _device_page_digest(addresses: Sequence[int], sizes: Sequence[int]) -> str:
+    """sha256 of one page's device bytes, regions concatenated in page order."""
+    digest = hashlib.sha256()
+    for address, size in zip(addresses, sizes):
+        view = torch.as_tensor(_DeviceBytes(int(address), int(size)), device="cuda")
+        digest.update(view.cpu().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def layout_digest(layout: KvCacheLayout) -> str:
+    """A short digest of everything that fixes a page's byte format.
+
+    Under attention DP the store key names no rank, so pages written by any rank
+    or any server sharing the namespace are interchangeable. They are only if
+    the page format agrees: tokens per block, each group's layers, window and
+    sinks, and each region's buffers and size in page order. Mixed into the
+    model key so a format change can never alias a stored page.
+    """
+    parts = [f"tpb={layout.tokens_per_block}", f"dtype={layout.dtype}"]
+    for group in layout.groups:
+        parts.append(
+            f"lg{group.layer_group_id}:layers={','.join(map(str, group.layer_ids))}"
+            f":w={group.window_size}:s={group.num_sink_tokens}"
+        )
+        for region in group.regions:
+            parts.append(
+                f"r{region.size}:"
+                + ",".join(f"{b.layer_id}/{b.role}/{b.expansion}" for b in region.buffers)
+            )
+    return hashlib.blake2b("|".join(parts).encode(), digest_size=6).hexdigest()
+
+
+class _Retired:
+    """An event that has already happened (a save queue item with nothing to wait for)."""
+
+    def synchronize(self) -> None:
+        pass
+
+
 def _batched(items: Sequence, size: int):
     for start in range(0, len(items), size):
         yield items[start : start + size]
@@ -160,8 +448,166 @@ def _stream_handle(stream: Optional[torch.cuda.Stream]) -> int:
     return int(stream.cuda_stream)
 
 
+class _LoadStats:
+    """The loader thread's running totals, reported once per `LOAD_STATS_INTERVAL`."""
+
+    def __init__(self):
+        self._reset(time.monotonic())
+
+    def _reset(self, now: float) -> None:
+        self.since = now
+        self.loads = self.pages = self.loaded_bytes = 0
+        self.busy = self.waited = self.max_wait = 0.0
+        self.split_n = 0
+        self.ready_ms = self.get_ms = self.h2d_ms = 0.0
+
+    def add_split(self, ready_ms: float, get_ms: float, h2d_ms: float) -> None:
+        """Count one load's split (LOAD_SPLIT_ENV); reported with the next interval's line."""
+        self.split_n += 1
+        self.ready_ms += ready_ms
+        self.get_ms += get_ms
+        self.h2d_ms += h2d_ms
+
+    def add(self, pages: int, loaded_bytes: int, wait: float, busy: float) -> Optional[str]:
+        """Count one load; past the interval, return the report and start a new one."""
+        self.loads += 1
+        self.pages += pages
+        self.loaded_bytes += loaded_bytes
+        self.busy += busy
+        self.waited += wait
+        self.max_wait = max(self.max_wait, wait)
+        now = time.monotonic()
+        elapsed = now - self.since
+        if elapsed < LOAD_STATS_INTERVAL:
+            return None
+        report = (
+            f"{self.loads} loads, {self.pages} pages, {self.loaded_bytes / (1 << 30):.2f} GiB "
+            f"in {elapsed:.0f}s ({self.busy:.1f}s busy, "
+            f"{self.loaded_bytes / (1 << 30) / max(self.busy, 1e-9):.1f} GiB/s while busy); "
+            f"queue wait mean {self.waited / self.loads:.3f}s max {self.max_wait:.3f}s"
+        )
+        if self.split_n:
+            n = self.split_n
+            report += (
+                f"; split over {n} loads (per load, ms): ready-wait {self.ready_ms / n:.1f}, get {self.get_ms / n:.1f}, "
+                f"H2D {self.h2d_ms / n:.1f}, busy {1000.0 * self.busy / max(self.loads, 1):.1f}"
+            )
+        self._reset(now)
+        return report
+
+
+class _SaveStats:
+    """The save thread's running totals, reported once per `LOAD_STATS_INTERVAL`."""
+
+    def __init__(self):
+        self._reset(time.monotonic())
+
+    def _reset(self, now: float) -> None:
+        self.since = now
+        self.batches = self.written = self.present = self.written_bytes = 0
+        self.busy = self.waited = self.max_wait = self.cpu = 0.0
+
+    def add(
+        self, written: int, present: int, written_bytes: int, wait: float, busy: float, cpu: float = 0.0
+    ) -> Optional[str]:
+        """Count one queued save; past the interval, return the report and start a new one.
+
+        `cpu` is the save thread's own CPU time for the save (time.thread_time): an upper bound of the time it held
+        the GIL, which is what can delay the executor thread's launches.
+        """
+        self.cpu += cpu
+        self.batches += 1
+        self.written += written
+        self.present += present
+        self.written_bytes += written_bytes
+        self.busy += busy
+        self.waited += wait
+        self.max_wait = max(self.max_wait, wait)
+        now = time.monotonic()
+        elapsed = now - self.since
+        if elapsed < LOAD_STATS_INTERVAL:
+            return None
+        report = (
+            f"{self.batches} batches, {self.written} pages written ({self.written_bytes / (1 << 30):.2f} GiB), "
+            f"{self.present} already stored, in {elapsed:.0f}s ({self.busy:.1f}s busy, {self.cpu:.1f}s thread cpu); "
+            f"queue wait mean {self.waited / self.batches:.3f}s max {self.max_wait:.3f}s"
+        )
+        self._reset(now)
+        return report
+
+
+class _LookupStats:
+    """Lookup outcomes on the leader, reported once per `LOAD_STATS_INTERVAL`.
+
+    full: the window at the full-attention hit's end is stored. rewound: one within the rewind is. recovered: an
+    earlier end found by the fallback. window_miss: full-attention blocks but no usable window. fa_miss: not even
+    the first full-attention block.
+    """
+
+    OUTCOMES = ("full", "rewound", "recovered", "window_miss", "fa_miss")
+
+    def __init__(self):
+        self._reset(time.monotonic())
+
+    def _reset(self, now: float) -> None:
+        self.since = now
+        self.counts = dict.fromkeys(self.OUTCOMES, 0)
+        self.hit_blocks = self.lost_blocks = 0
+        self.probe_seconds = 0.0
+        self.max_probe = 0.0
+
+    def add(
+        self, outcome: str, hit_blocks: int, lost_blocks: int, probe_seconds: float
+    ) -> Optional[str]:
+        self.counts[outcome] += 1
+        self.hit_blocks += hit_blocks
+        self.lost_blocks += lost_blocks
+        self.probe_seconds += probe_seconds
+        self.max_probe = max(self.max_probe, probe_seconds)
+        now = time.monotonic()
+        elapsed = now - self.since
+        if elapsed < LOAD_STATS_INTERVAL:
+            return None
+        total = sum(self.counts.values())
+        report = (
+            f"{total} lookups ("
+            + ", ".join(f"{name} {count}" for name, count in self.counts.items())
+            + f"), {self.hit_blocks} blocks hit, {self.lost_blocks} blocks behind the full-attention hit lost, "
+            f"probe mean {self.probe_seconds / max(1, total) * 1e3:.1f}ms max {self.max_probe * 1e3:.1f}ms "
+            f"in {elapsed:.0f}s"
+        )
+        self._reset(now)
+        return report
+
+
+@dataclass(frozen=True)
+class PrefixHit:
+    """How far a request can resume from the store, and what backs it."""
+
+    #: Leading candidate blocks the store can replay.
+    blocks: int
+    #: Per sliding-window group, the first block from which the store holds
+    #: every page up to the hit's end. A replay the runtime cuts short reads its
+    #: window from further back, which is sound only down to this block.
+    window_present_from: Dict[int, int] = field(default_factory=dict)
+    #: For the pool ledger only (not compared): the lookup's outcome (`_LookupStats.OUTCOMES`, or "probe_failed"),
+    #: where the full-attention hit ends (absolute block), and the window pages stored / needed at that end.
+    outcome: str = field(default="", compare=False)
+    fa_end: int = field(default=-1, compare=False)
+    end_window: Tuple[int, int] = field(default=(0, 0), compare=False)
+
+
+def _live_blocks(sinks: int, stale_end: int, lo: int, hi: int) -> List[int]:
+    """Block ordinals in ``[lo, hi)`` a window still reads: its sinks and its tail."""
+    return [*range(lo, min(sinks, hi)), *range(max(lo, sinks, stale_end), hi)]
+
+
 class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     """Moves KV pages between this rank's GPU cache and the Mooncake pool."""
+
+    #: Owner-local under attention DP: each rank's worker moves its own
+    #: requests' pages, which hold every KV head, so keys name no rank.
+    supports_attention_dp = True
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -175,7 +621,23 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._run_dir = pool.run_dir if pool is not None else None
         self._rank = mpi_rank()
         self._world_size = mpi_world_size()
+        # The shard of the KV this rank's pages hold, as the key names it. Under
+        # tensor parallelism rank r of W holds heads of shard r, so pages are
+        # keyed per shard and a prefix is whole only when all W are stored.
+        # Under attention DP every rank holds all KV heads of the requests it
+        # owns, so its pages are whole pages: one shard (0 of 1), and a page
+        # stored by any rank -- or any server sharing the namespace -- serves
+        # every rank. (Same namespace as a TP1 server of the same checkpoint,
+        # whose pages are byte-compatible.)
+        self._attention_dp = bool(getattr(llm_args, "enable_attention_dp", False))
+        if self._attention_dp:
+            self._shard_rank, self._shard_world = 0, 1
+        else:
+            self._shard_rank, self._shard_world = self._rank, self._world_size
         self._model_key = self._config.resolve_model_key(llm_args.model)
+        self._compression_configured = (
+            getattr(llm_args, "kv_cache_compression_config", None) is not None
+        )
 
         self._addressing: Optional[PageAddressing] = None
         # Namespaces for this rank, used for both directions of transfer.
@@ -183,11 +645,47 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The same namespaces for every rank. A prefix is only reusable when all
         # shards of it are present, so a lookup has to ask about all of them.
         self._peer_namespaces: Dict[int, Tuple[KeyNamespace, ...]] = {}
+        # The cache's own life cycle per sliding-window group, which decides
+        # the blocks such a group still reads at a given history length.
+        self._life_cycles: Dict[int, AttnLifeCycle] = {}
 
         # Checked before the segment is mounted, since the kernel answers an
         # unaffordable total by killing the process rather than by failing the
         # allocation.
-        validate_node_budget(self._config)
+        # No loader threads, and no staging pools for them, when reserved prefixes load synchronously.
+        self._num_load_threads = (
+            _load_thread_count()
+            if self._config.role.loads and os.environ.get(SYNC_LOAD_ENV, "0") != "1"
+            else 0
+        )
+        # A sliding-window layout is served through prefix reservations only; see register_kv_cache_layout.
+        self._prefix_aware_scheduling = bool(
+            getattr(
+                getattr(llm_args, "scheduler_config", None), "enable_prefix_aware_scheduling", True
+            )
+        )
+        # Save threads, each with a staging pool and stream of its own (SAVE_THREADS_ENV).
+        self._num_save_threads = _save_thread_count() if self._config.role.saves else 0
+        # Copy-on-save: one pinned ring per saving rank instead of the save threads' staging pools.
+        self._copy_on_save = bool(self._config.role.saves) and copy_on_save_enabled()
+        self._snapshot_bytes = (
+            int(float(os.environ.get(COPY_ON_SAVE_GIB_ENV, DEFAULT_COPY_ON_SAVE_GIB)) * (1 << 30))
+            if self._copy_on_save
+            else 0
+        )
+        if os.environ.get(DROP_PAGE_CACHE_ENV, "0") == "1" and self._config.global_segment_size > 0:
+            dropped = drop_checkpoint_page_cache(str(getattr(llm_args, "model", "") or ""))
+            if dropped is not None:
+                logger.info(
+                    f"mooncake-store rank {self._rank}: dropped the checkpoint page cache before mounting the segment "
+                    f"({dropped[0]} files, {dropped[1] / (1 << 30):.1f} GiB, {dropped[2]:.1f} s; {DROP_PAGE_CACHE_ENV})"
+                )
+        validate_node_budget(
+            self._config,
+            load_threads=self._num_load_threads,
+            save_threads=max(1, self._num_save_threads),
+            save_pinned_bytes=self._snapshot_bytes if self._copy_on_save else None,
+        )
 
         self._store, self._segment_host = _open_store(self._config)
         record_segment(
@@ -202,21 +700,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._save_queue: "Queue[Optional[Tuple[torch.cuda.Event, List[RequestTransfers]]]]" = (
             Queue()
         )
-        self._save_thread: Optional[threading.Thread] = None
-        #: Set once the save thread has finished its device and stream setup,
-        #: whether or not that succeeded.
-        self._save_started = threading.Event()
+        # The save threads, one by default; they share the queue above.
+        self._save_threads: List[threading.Thread] = []
         self._save_lock = threading.Lock()
         # Host staging, when the pool cannot register device memory.
         self._load_staging: Optional[HostStagingPool] = None
+        # One staging pool per save thread; `_save_staging` and `_save_stream`
+        # are the first thread's.
+        self._save_stagings: List[HostStagingPool] = []
         self._save_staging: Optional[HostStagingPool] = None
         self._save_stream: Optional[torch.cuda.Stream] = None
+        # Copy-on-save: the ring, the stream its copies run on, and the stats line.
+        self._snapshot_ring: Optional[HostSnapshotRing] = None
+        self._snapshot_stream: Optional[torch.cuda.Stream] = None
+        self._snapshot_stats = _SnapshotStats()
+        #: Pool ledger: per request whose pages the ring cut, [window pages dropped from its prompt-end pass, its other
+        #: pages dropped from that pass, window pages dropped from earlier passes (rewind tail), full-attention pages
+        #: dropped from earlier passes, removals withheld]. Written on the executor thread (drop path only), read by
+        #: the request's prompt-end save line on the save thread.
+        self._ledger_drops: Dict[int, List[int]] = {}
+        self._ledger = os.environ.get(LEDGER_ENV, "1") != "0"
         # This rank's device, captured on the executor thread; see _drain_saves.
         self._device_index: Optional[int] = None
         # Pages per store call. Staging narrows this to the slots it can afford.
         self._batch_size = self._config.transfer_batch_size
         # Save submissions still in flight, per request.
         self._outstanding_saves: Dict[int, int] = defaultdict(int)
+        #: Pool-evictor endpoint descriptors whose request still has saves in flight, and requests one of whose save
+        #: items did not store every page (guarded by `_save_lock`). `endpoint_publisher(endpoint, clean)` is called
+        #: on a save thread once a request's last save is done; None (no evictor) drops them.
+        self._endpoints_waiting: Dict[int, object] = {}
+        self._endpoint_unclean: Set[int] = set()
+        self.endpoint_publisher = None
         # Requests the runtime has told us are done producing KV. Their pages
         # stay pinned until we report them back through `get_finished`.
         self._closed_requests: Set[int] = set()
@@ -224,6 +739,85 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # `register_kv_cache_layout`. A failure inside the loop is dropped
         # there instead.
         self._save_startup_error: Optional[BaseException] = None
+        # Asynchronous prefix loads run on threads of their own, each with its
+        # own staging slots and stream, while their requests wait outside the
+        # batch. The threads share one queue.
+        self._load_queue: "Queue[Optional[Tuple[int, RequestTransfers, Optional[torch.cuda.Event], float]]]" = Queue()
+        self._load_threads: List[threading.Thread] = []
+        self._load_startup_error: Optional[BaseException] = None
+        self._async_load_stagings: List[HostStagingPool] = []
+        self._window_fallback = os.environ.get(WINDOW_FALLBACK_ENV, "1") != "0"
+        self._lookup_stats = _LookupStats()
+        self._probe_chunk = int(os.environ.get(PROBE_CHUNK_ENV, DEFAULT_PROBE_CHUNK))
+        # Lookups run on the leader's scheduler, so only a loading role probes.
+        self._probe_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(
+                max_workers=PROBE_THREADS, thread_name_prefix=f"mooncake-store-probe-{self._rank}"
+            )
+            if self._config.role.loads and self._probe_chunk > 0
+            else None
+        )
+        self._load_lock = threading.Lock()
+        self._load_retries = max(0, int(os.environ.get(LOAD_RETRIES_ENV, DEFAULT_LOAD_RETRIES)))
+        # Reservations whose pages landed, until `get_finished_prefix_loads`.
+        self._finished_prefix_loads: List[int] = []
+        # Reservations whose asynchronous load failed (restart mode), until
+        # `get_failed_prefix_loads`.
+        self._failed_prefix_loads: List[int] = []
+        self._restart_failed_loads = os.environ.get(RESTART_FAILED_LOADS_ENV, "0") == "1"
+        # The loader thread's first failure, raised on the executor thread.
+        self._load_error: Optional[BaseException] = None
+
+        # Superseded endpoint windows awaiting removal: a heap of (due time,
+        # sequence, keys), drained by the GC thread.
+        self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
+        self._endpoint_gc_delay = float(
+            os.environ.get(ENDPOINT_GC_DELAY_ENV, DEFAULT_ENDPOINT_GC_DELAY_S)
+        )
+        #: (due time, sequence, keys, attempt, the request each key's removal came from).
+        self._gc_heap: List[Tuple[float, int, List[str], int, List[Optional[int]]]] = []
+        self._gc_lease_aware = os.environ.get(ENDPOINT_GC_LEASE_AWARE_ENV, "0") == "1"
+        self._gc_retries = max(
+            0, int(os.environ.get(ENDPOINT_GC_RETRIES_ENV, DEFAULT_ENDPOINT_GC_RETRIES))
+        )
+        self._gc_seq = 0
+        self._gc_cond = threading.Condition()
+        self._gc_thread: Optional[threading.Thread] = None
+        self._gc_stop = False
+        self._gc_stats = {
+            "queued": 0, "removed": 0, "refused": 0, "errors": 0, "retried": 0, "gone": 0, "gave_up": 0,
+            "withheld": 0,
+        }
+        #: Whether the first removal kept back because its new end was not fully stored was logged (engagement).
+        self._gc_withheld_logged = False
+        self._gc_last_report = time.monotonic()
+        digest_dir = os.environ.get(DIGEST_DIR_ENV)
+        self._digest_file = None
+        self._digest_lock = threading.Lock()
+        if digest_dir:
+            os.makedirs(digest_dir, exist_ok=True)
+            self._digest_file = open(
+                os.path.join(
+                    digest_dir, f"pages_{os.uname().nodename}_r{self._rank}_{os.getpid()}.txt"
+                ),
+                "a",
+                buffering=1,
+            )
+
+        digest2_dir = os.environ.get(DIGEST2_DIR_ENV)
+        self._dg2 = None
+        self._dg2_lock = threading.Lock()
+        self._dg2_sample = max(1, int(os.environ.get(DIGEST2_SAMPLE_ENV, "64")))
+        # (layer group, page index) -> [(request, kind, block hash, t)] of the saves and loads holding it.
+        self._claims: Dict[Tuple[int, int], List[Tuple[int, str, bytes, float]]] = defaultdict(list)
+        self._alias_count = 0
+        if digest2_dir:
+            os.makedirs(digest2_dir, exist_ok=True)
+            self._dg2 = open(
+                os.path.join(digest2_dir, f"dg2_{os.uname().nodename}_r{self._rank}_{os.getpid()}.txt"),
+                "a",
+                buffering=1,
+            )
 
         global _LOCAL_WORKER
         _LOCAL_WORKER = self
@@ -231,6 +825,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         logger.warning(
             f"mooncake-store worker rank {self._rank}/{self._world_size} ready "
+            f"(key shard {self._shard_rank}/{self._shard_world}"
+            f"{', attention DP: owner-local, rank-independent keys' if self._attention_dp else ''}) "
             f"(role={self._config.role.value}, model_key={self._model_key}, "
             f"master={self._config.master_server_address}, "
             f"segment={self._config.global_segment_size / (1 << 30):.1f} GiB "
@@ -246,6 +842,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
     # ---- registration ----
+
+    @property
+    def _save_thread(self) -> Optional[threading.Thread]:
+        """The first save thread, or None once none is running."""
+        return self._save_threads[0] if self._save_threads else None
 
     @property
     def capacity_only(self) -> bool:
@@ -287,6 +888,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return
 
         validate_layout(layout)
+        if self._attention_dp:
+            # Rank-independent keys are shared by every server in the namespace,
+            # so the page format joins the model key (see `layout_digest`).
+            self._model_key = f"{self._model_key}~L{layout_digest(layout)}"
+        if self._compression_configured:
+            # PyExecutor refuses every cache tier below GPU before registering a
+            # layout, and a cold-page codec only runs when a page migrates to or
+            # from such a tier (KVCM2 StorageManager). So no page this connector
+            # reads or writes is ever in the codec's format: the pool holds the
+            # device pages' byte image (FP8).
+            logger.warning(
+                f"mooncake-store worker rank {self._rank}: cold-page codec inert under "
+                "mooncake-store (no cold tier): pages are stored and loaded as the device "
+                "byte image"
+            )
         addressing = PageAddressing(layout)
         # Torch's current device is thread-local, so read it here on the
         # executor thread; the save thread would otherwise see device 0.
@@ -300,23 +916,45 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         for layer_group_id in addressing.layer_group_ids:
             bytes_per_page = addressing.bytes_per_page(layer_group_id)
             self._namespaces[layer_group_id] = self._namespace(
-                self._rank, layer_group_id, bytes_per_page
+                self._shard_rank, layer_group_id, bytes_per_page
             )
             self._peer_namespaces[layer_group_id] = tuple(
                 self._namespace(rank, layer_group_id, bytes_per_page)
-                for rank in range(self._world_size)
+                for rank in range(self._shard_world)
+            )
+        for group in layout.groups:
+            if group.window_size is not None:
+                self._life_cycles[group.layer_group_id] = AttnLifeCycle.make(
+                    group.window_size, group.num_sink_tokens, layout.tokens_per_block
+                )
+        if self._life_cycles and self._config.role.loads and not self._prefix_aware_scheduling:
+            raise ValueError(
+                "The mooncake-store connector serves sliding-window layer groups only through prefix "
+                "reservations, which scheduler_config.enable_prefix_aware_scheduling=False turns off. Without "
+                "them the runtime can honour a stored prefix only up to a point whose window the lookup never "
+                "verified (its fallback when the full offer does not fit), and the load would then read a "
+                "window page nothing wrote. Leave enable_prefix_aware_scheduling on."
             )
 
         if self._config.role.saves:
-            self._save_thread = threading.Thread(
-                target=self._drain_saves,
-                name=f"mooncake-store-save-{self._rank}",
-                daemon=True,
-            )
-            self._save_thread.start()
+            started = []
+            for index in range(self._num_save_threads):
+                # Set once the thread has finished its device and stream setup,
+                # whether or not that succeeded.
+                event = threading.Event()
+                thread = threading.Thread(
+                    target=self._drain_saves,
+                    args=(index, event),
+                    name=f"mooncake-store-save-{self._rank}" + (f"-{index}" if index else ""),
+                    daemon=True,
+                )
+                thread.start()
+                self._save_threads.append(thread)
+                started.append(event)
             # A thread that cannot bind this rank's device has to fail bringup
             # here, or its requests stay pinned on saves nothing will consume.
-            self._save_started.wait()
+            for event in started:
+                event.wait()
             with self._save_lock:
                 startup_error, self._save_startup_error = self._save_startup_error, None
             if startup_error is not None:
@@ -326,8 +964,56 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     "could never write to the pool."
                 ) from startup_error
 
+        if self._config.role.loads:
+            started = []
+            for index in range(self._num_load_threads):
+                # Set once the thread has finished its device and stream setup,
+                # whether or not that succeeded.
+                event = threading.Event()
+                thread = threading.Thread(
+                    target=self._drain_loads,
+                    args=(index, event),
+                    name=f"mooncake-store-load-{self._rank}-{index}",
+                    daemon=True,
+                )
+                thread.start()
+                self._load_threads.append(thread)
+                started.append(event)
+            # As for the save thread: a loader that cannot bind this rank's
+            # device would leave every parked request waiting for good.
+            for event in started:
+                event.wait()
+            with self._load_lock:
+                startup_error, self._load_startup_error = self._load_startup_error, None
+            if startup_error is not None:
+                raise RuntimeError(
+                    f"mooncake-store: the load thread for rank {self._rank} "
+                    "could not start, so asynchronous prefix loads would never land."
+                ) from startup_error
+
+        if self._endpoint_gc and self._config.role.saves and self._life_cycles:
+            self._gc_thread = threading.Thread(
+                target=self._drain_gc, name=f"mooncake-store-gc-{self._rank}", daemon=True
+            )
+            self._gc_thread.start()
+
+        if self._config.role.saves:
+            # Pool evictor (TRTLLM_MOONCAKE_STORE_EVICTOR, unset = off): the save threads send it each prompt end
+            # once all of its request's saves have landed (`_retire_save_item`).
+            from .eviction import EndpointPublisher
+
+            self.endpoint_publisher = EndpointPublisher.from_env(self)
+
         logger.warning(
             f"mooncake-store worker rank {self._rank} registered layout: {addressing.describe()}"
+            f"; keys {next(iter(self._namespaces.values())).prefix.rsplit('/lg', 1)[0]}/..."
+            f"{'; endpoint GC on' if self._gc_thread is not None else ''}"
+            + (
+                " (lease-aware; a superseded window is removed only after the pass that stores its request's new end "
+                "stored every page it listed)"
+                if self._gc_thread is not None and self._gc_lease_aware
+                else ""
+            )
         )
 
     def _open_staging(self, addressing: PageAddressing) -> None:
@@ -352,13 +1038,41 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 store=self._store,
                 label="load",
             )
-        if self._config.role.saves:
-            self._save_staging = HostStagingPool(
-                slot_bytes=slot_bytes,
-                num_slots=num_slots,
-                store=self._store,
-                label="save",
+            # Each loader thread's own slots, so none waits on another's or the
+            # executor's.
+            self._async_load_stagings = [
+                HostStagingPool(
+                    slot_bytes=slot_bytes,
+                    num_slots=num_slots,
+                    store=self._store,
+                    label=f"async-load-{index}",
+                )
+                for index in range(self._num_load_threads)
+            ]
+        if self._config.role.saves and self._copy_on_save:
+            # The pages are copied into the ring on the executor's side; the save threads only put host bytes.
+            self._snapshot_ring = HostSnapshotRing(capacity=self._snapshot_bytes, store=self._store)
+            if self._snapshot_bytes < max_bytes_per_page:
+                raise ValueError(
+                    f"{COPY_ON_SAVE_GIB_ENV} gives a {self._snapshot_bytes} B ring, smaller than one "
+                    f"{max_bytes_per_page} B page"
+                )
+            logger.warning(
+                f"mooncake-store rank {self._rank}: copy-on-save on ({self._snapshot_bytes / (1 << 30):.2f} GiB "
+                "pinned ring; pages are copied at wait_for_save, before the pass commits)"
             )
+        elif self._config.role.saves:
+            # Each save thread's own slots, so none waits on another's.
+            self._save_stagings = [
+                HostStagingPool(
+                    slot_bytes=slot_bytes,
+                    num_slots=num_slots,
+                    store=self._store,
+                    label="save" if index == 0 else f"save-{index}",
+                )
+                for index in range(self._num_save_threads)
+            ]
+            self._save_staging = self._save_stagings[0]
         self._batch_size = min(self._config.transfer_batch_size, num_slots)
         if self._batch_size < self._config.transfer_batch_size:
             logger.warning(
@@ -374,7 +1088,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             namespace=self._config.namespace,
             model_key=self._model_key,
             rank=rank,
-            world_size=self._world_size,
+            world_size=self._shard_world,
             layer_group_id=layer_group_id,
             tokens_per_block=self._addressing.tokens_per_block,
             bytes_per_page=bytes_per_page,
@@ -392,6 +1106,35 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Whether a KV cache layout has been registered yet."""
         return self._addressing is not None
 
+    @property
+    def windowed_group_ids(self) -> Tuple[int, ...]:
+        """Layer groups with a sliding window, in layout order.
+
+        Such a group keeps only the tail of a sequence, so the scheduler saves
+        its pages where prompts end and a lookup has to land on one of those.
+        """
+        return tuple(self._life_cycles)
+
+    def sink_blocks(self, layer_group_id: int) -> int:
+        """Leading blocks a sliding-window group keeps however far it moves."""
+        life_cycle = self._life_cycles.get(layer_group_id)
+        return 0 if life_cycle is None else int(life_cycle.num_sink_blocks)
+
+    def stale_blocks(self, layer_group_id: int, history_length: int) -> Tuple[int, int]:
+        """Block ordinals ``[start, end)`` a group no longer reads at ``history_length``.
+
+        Answered by the cache's own life cycle, as
+        `KVCacheManagerV2._stale_block_range` is, so the blocks a lookup asks
+        for are the ones the runtime gives pages to. Empty for full attention.
+        """
+        life_cycle = self._life_cycles.get(layer_group_id)
+        if life_cycle is None:
+            return 0, 0
+        stale = life_cycle.get_stale_range(history_length, self._addressing.tokens_per_block)
+        # Read `beg`/`end` rather than unpacking: only the pure-Python
+        # `HalfOpenRange` is a tuple subclass, the bound one is not.
+        return int(stale.beg), int(stale.end)
+
     def count_prefix_hit(self, block_hashes: Sequence[bytes]) -> int:
         """How many leading blocks of `block_hashes` are fully present.
 
@@ -407,67 +1150,522 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         if not block_hashes or self._addressing is None:
             return 0
+        return self._count_leading(block_hashes, tuple(self._peer_namespaces))
 
+    def count_stored_full_attention(self, block_hashes: Sequence[bytes]) -> int:
+        """How many leading blocks of `block_hashes` have every full-attention page stored on every rank.
+
+        For the scheduler's save dedupe (TRTLLM_MOONCAKE_STORE_SAVE_DEDUPE): the window groups hold pages only near
+        stored prompt ends, so a prefix's full-attention pages are checked on their own. A failed probe counts as
+        nothing stored.
+        """
+        if not block_hashes or self._addressing is None:
+            return 0
+        full_groups = tuple(g for g in self._peer_namespaces if g not in self._life_cycles)
+        return self._count_leading(block_hashes, full_groups) if full_groups else 0
+
+    def find_prefix_hit(
+        self,
+        block_hashes: Sequence[bytes],
+        first_block: int,
+        rewind_tokens: int = 0,
+        record_stats: bool = True,
+    ) -> PrefixHit:
+        """The longest stored prefix a request can resume from, windows included.
+
+        Full-attention groups need every block of the prefix. A sliding-window
+        group needs only the blocks it still reads where the prefix ends, and
+        the store holds those only near the ends of earlier prompts, so the
+        search starts at the longest full-attention hit and walks back up to
+        `rewind_tokens`, taking the first prompt end whose window is complete.
+        With no window this is `count_prefix_hit`.
+
+        When no end within the rewind has its window, the full-attention blocks
+        can still reach past the last stored window (a save that has not landed
+        yet, or a window evicted on its own). Rather than give up the whole
+        prefix, the search then probes the window pages further back and
+        resumes at the latest earlier end whose window is complete.
+
+        Args:
+            block_hashes: Candidate hashes in block order.
+            first_block: Block ordinal of `block_hashes[0]`. Everything before it
+                is on device already, window included.
+            rewind_tokens: How far back from the full-attention hit to look for
+                a prompt end whose window is stored.
+
+        Returns:
+            The usable prefix in blocks, and for each sliding-window group the
+            first block from which the store holds every page up to its end.
+        """
+        started = time.monotonic()
+        hit, outcome, fa_end, end_window = self._find_prefix_hit(block_hashes, first_block, rewind_tokens)
+        if record_stats and self._life_cycles and block_hashes and self._addressing is not None:
+            report = self._lookup_stats.add(
+                outcome,
+                hit.blocks,
+                max(0, fa_end - first_block - hit.blocks),
+                time.monotonic() - started,
+            )
+            if report:
+                logger.info(f"mooncake-store rank {self._rank} lookups: {report}")
+        if end_window is None:
+            return replace(hit, outcome="probe_failed", fa_end=fa_end)
+        return replace(hit, outcome=outcome, fa_end=fa_end, end_window=end_window)
+
+    def _find_prefix_hit(
+        self, block_hashes: Sequence[bytes], first_block: int, rewind_tokens: int
+    ) -> Tuple[PrefixHit, str, int, Optional[Tuple[int, int]]]:
+        """`find_prefix_hit`, which of `_LookupStats.OUTCOMES` it came to, where the full-attention hit ends, and the
+        window pages (stored, needed) at that end -- None when a window probe failed."""
+        if not block_hashes or self._addressing is None:
+            return PrefixHit(0), "fa_miss", first_block, (0, 0)
+        full_groups = tuple(g for g in self._peer_namespaces if g not in self._life_cycles)
+        hit = self._count_leading(block_hashes, full_groups) if full_groups else len(block_hashes)
+        if not self._life_cycles or hit == 0:
+            return PrefixHit(hit), ("full" if hit else "fa_miss"), first_block + hit, (0, 0)
+
+        tokens_per_block = self._addressing.tokens_per_block
+        end = first_block + hit
+        # The search for a stored prompt end goes back at most `rewind_tokens`;
+        # past that, only the fallback looks.
+        lowest_end = max(first_block + 1, end - -(-rewind_tokens // tokens_per_block))
+
+        # Every block some candidate end reads, probed in one call: the sinks,
+        # and the tail from where the lowest end's window starts.
+        probed: Dict[int, List[int]] = {}
+        for layer_group_id in self._life_cycles:
+            _, stale_end = self.stale_blocks(layer_group_id, lowest_end * tokens_per_block)
+            probed[layer_group_id] = _live_blocks(
+                self.sink_blocks(layer_group_id), stale_end, first_block, end
+            )
+        stored = self._probe_window_blocks(block_hashes, first_block, probed)
+        if stored is None:
+            return PrefixHit(0), "window_miss", end, None
+        end_window = self._window_count(stored, first_block, end)
+
+        for candidate in range(end, lowest_end - 1, -1):
+            if self._window_complete(stored, first_block, candidate):
+                outcome = "full" if candidate == end else "rewound"
+                hit_at = PrefixHit(
+                    candidate - first_block, self._present_from(stored, first_block, candidate)
+                )
+                return hit_at, outcome, end, end_window
+
+        if not self._window_fallback or lowest_end <= first_block + 1:
+            return PrefixHit(0), "window_miss", end, end_window
+
+        # The fallback: probe each window group's blocks below what the first
+        # call covered, then take the latest earlier end with a complete window.
+        below: Dict[int, List[int]] = {}
+        for layer_group_id, blocks in probed.items():
+            low = max(first_block, self.sink_blocks(layer_group_id))
+            first_probed = next((b for b in blocks if b >= low), end)
+            below[layer_group_id] = list(range(low, first_probed))
+        more = self._probe_window_blocks(block_hashes, first_block, below)
+        if more is None:
+            return PrefixHit(0), "window_miss", end, None
+        for layer_group_id, blocks in more.items():
+            stored[layer_group_id] |= blocks
+        # Missing-block prefix sums per group over [first_block, end), so each
+        # candidate's window is checked in constant time.
+        missing: Dict[int, List[int]] = {}
+        for layer_group_id, blocks in stored.items():
+            sums = [0]
+            for block in range(first_block, end):
+                sums.append(sums[-1] + (block not in blocks))
+            missing[layer_group_id] = sums
+        for candidate in range(lowest_end - 1, first_block, -1):
+            history_length = candidate * tokens_per_block
+            complete = True
+            for layer_group_id, sums in missing.items():
+                sinks = self.sink_blocks(layer_group_id)
+                tail_from = min(
+                    candidate,
+                    max(first_block, sinks, self.stale_blocks(layer_group_id, history_length)[1]),
+                )
+                sink_hi = max(first_block, min(sinks, candidate))
+                if (
+                    sums[sink_hi - first_block]
+                    or sums[candidate - first_block] - sums[tail_from - first_block]
+                ):
+                    complete = False
+                    break
+            if complete:
+                return (
+                    PrefixHit(
+                        candidate - first_block, self._present_from(stored, first_block, candidate)
+                    ),
+                    "recovered",
+                    end,
+                    end_window,
+                )
+        return PrefixHit(0), "window_miss", end, end_window
+
+    def window_blocks_stored(
+        self, block_hashes: Sequence[bytes], blocks_by_group: Dict[int, List[int]]
+    ) -> Optional[Dict[int, Set[int]]]:
+        """Which of the given sliding-window blocks (ordinals into `block_hashes`) have their page stored on every
+        rank, per layer group, in one existence call; None if the probe failed (the scheduler's exact-end endpoint
+        GC, ENDPOINT_GC_EXACT_ENV)."""
+        if self._addressing is None:
+            return None
+        if not any(blocks_by_group.values()):
+            return {layer_group_id: set() for layer_group_id in blocks_by_group}
+        return self._probe_window_blocks(block_hashes, 0, blocks_by_group)
+
+    def _probe_window_blocks(
+        self, block_hashes: Sequence[bytes], first_block: int, blocks_by_group: Dict[int, List[int]]
+    ) -> Optional[Dict[int, Set[int]]]:
+        """Which of the given window-group blocks every rank holds, or None if the probe failed."""
         keys: List[str] = []
-        for block_hash in block_hashes:
-            for namespaces in self._peer_namespaces.values():
-                keys.extend(namespace.key(block_hash) for namespace in namespaces)
-        keys_per_block = len(keys) // len(block_hashes)
+        for layer_group_id, blocks in blocks_by_group.items():
+            keys.extend(
+                _interleaved_keys(
+                    self._peer_namespaces[layer_group_id],
+                    [block_hashes[block - first_block] for block in blocks],
+                )
+            )
+        present = self._probe(keys) if keys else []
+        if present is None:
+            return None
+        stored: Dict[int, Set[int]] = {}
+        index = 0
+        for layer_group_id, blocks in blocks_by_group.items():
+            stored[layer_group_id] = set()
+            width = len(self._peer_namespaces[layer_group_id])
+            for block in blocks:
+                statuses = present[index : index + width]
+                index += width
+                if all(status == 1 for status in statuses):
+                    stored[layer_group_id].add(block)
+        return stored
 
+    def _window_count(self, stored: Dict[int, Set[int]], first_block: int, end: int) -> Tuple[int, int]:
+        """(stored, needed) window pages at `end` over every window group, blocks below `first_block` excluded."""
+        history_length = end * self._addressing.tokens_per_block
+        present = needed = 0
+        for layer_group_id in self._life_cycles:
+            blocks = stored[layer_group_id]
+            live = _live_blocks(
+                self.sink_blocks(layer_group_id),
+                self.stale_blocks(layer_group_id, history_length)[1],
+                first_block,
+                end,
+            )
+            needed += len(live)
+            present += sum(1 for block in live if block in blocks)
+        return present, needed
+
+    def _window_complete(
+        self, stored: Dict[int, Set[int]], first_block: int, candidate: int
+    ) -> bool:
+        """Whether every window group holds the blocks it reads at `candidate`."""
+        history_length = candidate * self._addressing.tokens_per_block
+        return all(
+            set(
+                _live_blocks(
+                    self.sink_blocks(layer_group_id),
+                    self.stale_blocks(layer_group_id, history_length)[1],
+                    first_block,
+                    candidate,
+                )
+            )
+            <= stored[layer_group_id]
+            for layer_group_id in self._life_cycles
+        )
+
+    @staticmethod
+    def _present_from(
+        stored: Dict[int, Set[int]], first_block: int, candidate: int
+    ) -> Dict[int, int]:
+        """Per window group, the first block of the stored run that ends at `candidate`."""
+        present_from = {}
+        for layer_group_id, blocks in stored.items():
+            block = candidate
+            while block - 1 >= first_block and block - 1 in blocks:
+                block -= 1
+            present_from[layer_group_id] = block
+        return present_from
+
+    def _count_leading(self, block_hashes: Sequence[bytes], group_ids: Sequence[int]) -> int:
+        """Leading blocks whose pages every rank holds in each of `group_ids`."""
+        namespaces = [
+            namespace
+            for layer_group_id in group_ids
+            for namespace in self._peer_namespaces[layer_group_id]
+        ]
+        keys = _interleaved_keys(namespaces, block_hashes)
+        keys_per_block = len(namespaces)
+
+        present = self._probe(keys)
+        if present is None:
+            return 0
+
+        # Mooncake reports 1 for present, 0 for absent and a negative value for
+        # a failed probe. Anything but a definite 1 is treated as a miss, and
+        # the hit ends at the block holding the first one.
+        first_miss = next(
+            (index for index, status in enumerate(present) if status != 1), len(present)
+        )
+        return first_miss // keys_per_block
+
+    def _probe(self, keys: List[str]) -> Optional[List[int]]:
+        """`batch_is_exist` over `keys`, or None when the probe itself failed.
+
+        Long key lists go out as concurrent chunks of `PROBE_CHUNK_ENV` keys, answered in order.
+        """
+        chunk = self._probe_chunk
+        if self._probe_pool is None or chunk <= 0 or len(keys) <= chunk:
+            chunks = [keys]
+        else:
+            chunks = [keys[start : start + chunk] for start in range(0, len(keys), chunk)]
         try:
-            present = self._store.batch_is_exist(keys)
+            if len(chunks) == 1:
+                answers = [self._store.batch_is_exist(chunks[0])]
+            else:
+                futures = [
+                    self._probe_pool.submit(self._store.batch_is_exist, part) for part in chunks
+                ]
+                answers = [future.result() for future in futures]
         except Exception as exc:
             logger.warning(
                 f"mooncake-store lookup failed; treating as a miss: "
                 f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
             )
-            return 0
+            return None
 
-        if len(present) != len(keys):
-            logger.warning(
-                f"mooncake-store batch_is_exist returned {len(present)} results for "
-                f"{len(keys)} keys; treating as a miss"
-            )
-            return 0
-
-        hit_blocks = 0
-        for index in range(len(block_hashes)):
-            window = present[index * keys_per_block : (index + 1) * keys_per_block]
-            # Mooncake reports 1 for present, 0 for absent and a negative value
-            # for a failed probe. Anything but a definite 1 is treated as a miss.
-            if not all(status == 1 for status in window):
-                break
-            hit_blocks += 1
-        return hit_blocks
+        present: List[int] = []
+        for part, answer in zip(chunks, answers):
+            if len(answer) != len(part):
+                logger.warning(
+                    f"mooncake-store batch_is_exist returned {len(answer)} results for "
+                    f"{len(part)} keys; treating as a miss"
+                )
+                return None
+            present.extend(answer)
+        return present
 
     # ---- load path ----
 
     def start_load_kv(self, stream: torch.cuda.Stream):
-        """Pull every scheduled page into its GPU slot before the forward pass."""
+        """Pull this pass's pages into their GPU slots, or hand them to the loader thread.
+
+        Synchronous loads land before the forward pass. An asynchronous prefix
+        load's request is parked outside the batch, so its pages go to the
+        loader thread and are reported through `get_finished_prefix_loads`.
+        """
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
-        if metadata is None or not metadata.loads:
+        if metadata is None:
             return
+        self._raise_load_error()
 
-        keys, addresses, sizes, total_pages = self._resolve(metadata.loads)
+        now: List[RequestTransfers] = list(metadata.loads)
+        finished: List[int] = []
+        for prefix_load in getattr(metadata, "prefix_loads", ()):
+            if prefix_load.is_async:
+                self._queue_async_load(prefix_load, stream)
+            else:
+                now.append(prefix_load.transfers)
+                finished.append(prefix_load.reservation_id)
+        if now:
+            staging = self._load_staging
+            self._claim(now, "syncload")
+            self._load_pages(now, staging, _stream_handle(stream) if staging is not None else 0)
+            self._release(now, "syncload")
+        if finished:
+            with self._load_lock:
+                self._finished_prefix_loads.extend(finished)
+
+    def get_finished_prefix_loads(self) -> List[int]:
+        """Reservations whose pages are on this rank's device since the last call."""
+        self._raise_load_error()
+        with self._load_lock:
+            finished, self._finished_prefix_loads = self._finished_prefix_loads, []
+        return finished
+
+    def get_failed_prefix_loads(self) -> List[int]:
+        """Reservations whose asynchronous load failed since the last call (restart mode only)."""
+        with self._load_lock:
+            failed, self._failed_prefix_loads = self._failed_prefix_loads, []
+        return failed
+
+    def _queue_async_load(self, prefix_load: PrefixLoadTransfers, stream) -> None:
+        """Hand a parked request's pages to the loader thread.
+
+        The pages were just allocated, and their previous owner's last forward
+        may still be queued on the executor's stream, so the loader waits for
+        an event recorded there before it writes them.
+        """
+        if not prefix_load.transfers.pages:
+            with self._load_lock:
+                self._finished_prefix_loads.append(prefix_load.reservation_id)
+            return
+        ready = None
+        if torch.cuda.is_available():
+            ready = torch.cuda.Event()
+            ready.record(stream)
+        self._claim([prefix_load.transfers], "load")
+        self._load_queue.put(
+            (prefix_load.reservation_id, prefix_load.transfers, ready, time.monotonic())
+        )
+
+    def _raise_load_error(self) -> None:
+        """Surface a loader-thread failure on the executor thread.
+
+        A parked request whose pages did not all land can neither run nor be
+        reported done, and under tensor parallelism the ranks cannot agree to
+        restart it, so the failure is fatal, as on the synchronous path.
+        """
+        with self._load_lock:
+            error = self._load_error
+        if error is not None:
+            raise RuntimeError(
+                f"mooncake-store: an asynchronous prefix load failed on rank {self._rank}"
+            ) from error
+
+    def _drain_loads(self, index: int, started: threading.Event) -> None:
+        """A loader thread: one parked request at a time, on its own stream and staging."""
+        try:
+            if self._device_index is not None:
+                # A new thread starts on device 0; see `_drain_saves`.
+                torch.cuda.set_device(self._device_index)
+            staging = self._async_load_stagings[index] if self._async_load_stagings else None
+            stream = (
+                torch.cuda.Stream() if staging is not None and torch.cuda.is_available() else None
+            )
+            handle = _stream_handle(stream)
+        except Exception as exc:
+            logger.error(
+                f"mooncake-store load thread failed to start on rank {self._rank}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            with self._load_lock:
+                if self._load_startup_error is None:
+                    self._load_startup_error = exc
+            return
+        finally:
+            started.set()
+        stats = _LoadStats()
+        want_split = stream is not None and os.environ.get(LOAD_SPLIT_ENV, "0") == "1"
+        while True:
+            item = self._load_queue.get()
+            if item is None:
+                return
+            reservation_id, transfers, ready, queued_at = item
+            began = time.monotonic()
+            split = {"stream": stream, "get_s": 0.0, "h2d": []} if want_split else None
+            if split is not None:
+                e0 = torch.cuda.Event(enable_timing=True)
+                e0.record(stream)
+            try:
+                if ready is not None:
+                    if stream is not None:
+                        # The store fills host slots and may run ahead; only
+                        # the scatters onto the pages wait for their release.
+                        stream.wait_event(ready)
+                    else:
+                        ready.synchronize()
+                if split is not None:
+                    er = torch.cuda.Event(enable_timing=True)
+                    er.record(stream)
+                loaded_bytes = self._load_pages([transfers], staging, handle, split)
+            except Exception as exc:
+                self._release([transfers], "load")
+                # Thread boundary: the executor thread raises it on its next
+                # call, rather than leaving the request parked forever.
+                logger.error(
+                    f"mooncake-store rank {self._rank} failed the asynchronous load "
+                    f"of reservation {reservation_id}: {type(exc).__name__}: {exc}"
+                )
+                with self._load_lock:
+                    if self._restart_failed_loads:
+                        # The load has ended (nothing of it is still in flight),
+                        # so the runtime may drop the pages and recompute.
+                        self._failed_prefix_loads.append(reservation_id)
+                    elif self._load_error is None:
+                        self._load_error = exc
+                continue
+            self._release([transfers], "load")
+            with self._load_lock:
+                self._finished_prefix_loads.append(reservation_id)
+            if split is not None:
+                # Every event completed: _load_pages synchronized the stream after the last batch.
+                stats.add_split(
+                    e0.elapsed_time(er), 1000.0 * split["get_s"], sum(a.elapsed_time(b) for a, b in split["h2d"])
+                )
+            report = stats.add(
+                len(transfers.pages), loaded_bytes, began - queued_at, time.monotonic() - began
+            )
+            if report:
+                logger.info(
+                    f"mooncake-store rank {self._rank} loader {index}: {report}, "
+                    f"{self._load_queue.qsize()} queued"
+                )
+
+    def _load_pages(
+        self,
+        transfers: Sequence[RequestTransfers],
+        staging: Optional[HostStagingPool],
+        handle: int,
+        split: Optional[dict] = None,
+    ) -> int:
+        """Fetch pages batch by batch and land them on the device before returning.
+
+        Shared by the executor thread (synchronous loads, on its stream) and the
+        loader thread (on its own stream and staging pool).
+
+        Returns:
+            The bytes loaded.
+        """
+        keys, addresses, sizes, total_pages = self._resolve(transfers)
         if not keys:
-            return
+            return 0
+        meta = self._dg2_meta(transfers) if self._dg2 is not None else None
+        chosen = (
+            [self._dg2_selected(m[1], k) for k, m in zip(keys, meta)] if meta is not None else None
+        )
 
-        staging = self._load_staging
-        handle = _stream_handle(stream) if staging is not None else 0
-
-        for batch in zip(
-            _batched(keys, self._batch_size),
-            _batched(addresses, self._batch_size),
-            _batched(sizes, self._batch_size),
+        for start, batch in zip(
+            range(0, len(keys), self._batch_size),
+            zip(
+                _batched(keys, self._batch_size),
+                _batched(addresses, self._batch_size),
+                _batched(sizes, self._batch_size),
+            ),
         ):
             batch_keys, batch_addresses, batch_sizes = batch
             if staging is None:
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
                 target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
-            results = self._store.batch_get_into_multi_buffers(
-                list(batch_keys), target_addresses, target_sizes
+            t_get = time.monotonic()
+            results = list(
+                self._store.batch_get_into_multi_buffers(
+                    list(batch_keys), target_addresses, target_sizes
+                )
             )
+            for attempt in range(self._load_retries):
+                if len(results) != len(batch_keys):
+                    break
+                again = [
+                    i for i, result in enumerate(results) if not isinstance(result, int) or result < 0
+                ]
+                if not again:
+                    break
+                time.sleep(LOAD_RETRY_BACKOFF_S * (attempt + 1))
+                retried = self._store.batch_get_into_multi_buffers(
+                    [batch_keys[i] for i in again],
+                    [target_addresses[i] for i in again],
+                    [target_sizes[i] for i in again],
+                )
+                for i, result in zip(again, retried):
+                    results[i] = result
+                logger.warning(
+                    f"mooncake-store rank {self._rank} retried {len(again)} failed page loads "
+                    f"(attempt {attempt + 1} of {self._load_retries})"
+                )
+            if split is not None:
+                split["get_s"] += time.monotonic() - t_get
             failed = [
                 key
                 for key, result in zip(batch_keys, results)
@@ -482,15 +1680,157 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{len(batch_keys)} pages; the affected KV slots were already "
                     f"reported as computed. First failure: {failed[:1]}"
                 )
+            picked = (
+                [i for i in range(len(batch_keys)) if chosen[start + i]] if meta is not None else []
+            )
+            if picked and staging is not None:
+                # What the pool returned, before it touches the device.
+                self._dg2_host(
+                    "LG",
+                    [(batch_keys[i], target_addresses[i][0], target_sizes[i][0], meta[start + i]) for i in picked],
+                )
             if staging is not None:
                 # Only reached once every page in the batch landed, so no slot
                 # holding a failed read is copied over a device page.
+                if split is not None:
+                    h0 = torch.cuda.Event(enable_timing=True)
+                    h0.record(split["stream"])
                 unstage_batch_after_get(staging, batch_addresses, batch_sizes, handle)
+                if split is not None:
+                    h1 = torch.cuda.Event(enable_timing=True)
+                    h1.record(split["stream"])
+                    split["h2d"].append((h0, h1))
                 # The next batch reuses the slots and the forward pass reads
                 # these pages, so the scatter has to complete before either.
                 _sync_stream(handle)
+            if picked:
+                self._dg2_device(
+                    "LD",
+                    [(batch_keys[i], batch_addresses[i], batch_sizes[i], meta[start + i]) for i in picked],
+                )
 
+        if self._digest_file is not None:
+            _sync_stream(handle)
+            self._write_digests("L", keys, addresses, sizes)
+        if meta is not None:
+            # Again just before the request is released: a page changed since its scatter had another writer.
+            self._dg2_device(
+                "LE", [(k, a, z, m) for k, a, z, m, c in zip(keys, addresses, sizes, meta, chosen) if c]
+            )
         logger.debug(f"mooncake-store rank {self._rank} loaded {total_pages} pages")
+        return sum(sum(page_sizes) for page_sizes in sizes)
+
+    def _write_digests(
+        self, op: str, keys: Sequence[str], addresses: Sequence[List[int]], sizes: Sequence[List[int]]
+    ) -> None:
+        """Append "<op> <key> <sha256>" per page of device bytes (DIGEST_DIR_ENV, tests only)."""
+        if torch.cuda.is_available() and self._device_index is not None:
+            torch.cuda.set_device(self._device_index)
+        lines = [
+            f"{op} {key} {_device_page_digest(page_addresses, page_sizes)}\n"
+            for key, page_addresses, page_sizes in zip(keys, addresses, sizes)
+        ]
+        with self._digest_lock:
+            self._digest_file.writelines(lines)
+
+    # ---- DIGEST2 diagnostic (s8mcdg) ----
+
+    @staticmethod
+    def _dg2_meta(transfers: Sequence[RequestTransfers]) -> List[Tuple[int, int, int, bytes]]:
+        """(request, layer group, page index, block hash) per page, in `_resolve`'s order."""
+        return [
+            (entry.request_id, page.layer_group_id, page.page_index, page.block_hash)
+            for entry in transfers
+            for page in entry.pages
+        ]
+
+    def _dg2_selected(self, layer_group_id: int, key: str) -> bool:
+        if layer_group_id in self._life_cycles:
+            return True
+        try:
+            return int(key[-8:], 16) % self._dg2_sample == 0
+        except ValueError:
+            return False
+
+    def _dg2_write(self, lines: List[str]) -> None:
+        if lines:
+            with self._dg2_lock:
+                self._dg2.writelines(lines)
+
+    def _dg2_device(self, op, items) -> None:
+        """Digest device pages now: items of (key, addresses, sizes, (request, group, page, hash))."""
+        if torch.cuda.is_available() and self._device_index is not None:
+            torch.cuda.set_device(self._device_index)
+        now = time.time()
+        self._dg2_write(
+            [
+                f"{op} {key} {_device_page_digest(a, z)} {now:.6f} {self._rank} {m[0]} {m[1]} {m[2]}\n"
+                for key, a, z, m in items
+            ]
+        )
+
+    def _dg2_host(self, op, items) -> None:
+        """Digest host staging slots now: items of (key, slot address, size, meta)."""
+        now = time.time()
+        self._dg2_write(
+            [
+                f"{op} {key} {hashlib.sha256(ctypes.string_at(int(a), int(z))).hexdigest()} {now:.6f} "
+                f"{self._rank} {m[0]} {m[1]} {m[2]}\n"
+                for key, a, z, m in items
+            ]
+        )
+
+    def _dg2_mark(self, op, items, values) -> None:
+        now = time.time()
+        self._dg2_write(
+            [f"{op} {key} {v} {now:.6f} {self._rank} {m[0]} {m[1]} {m[2]}\n" for (key, m), v in zip(items, values)]
+        )
+
+    def _claim(self, transfers: Sequence[RequestTransfers], kind: str) -> None:
+        """Record the pages a save or load now owns; report a page another request's save or load still owns."""
+        if self._dg2 is None:
+            return
+        now = time.time()
+        aliases = []
+        with self._dg2_lock:
+            for entry in transfers:
+                for page in entry.pages:
+                    slot = (page.layer_group_id, page.page_index)
+                    holders = self._claims[slot]
+                    for rid, other_kind, block_hash, _t in holders:
+                        if rid != entry.request_id and block_hash != page.block_hash:
+                            aliases.append(
+                                f"A {slot[0]} {slot[1]} {now:.6f} {self._rank} {entry.request_id} {kind} "
+                                f"{page.block_hash.hex()} {rid} {other_kind} {block_hash.hex()}\n"
+                            )
+                    holders.append((entry.request_id, kind, page.block_hash, now))
+            if aliases:
+                self._dg2.writelines(aliases)
+                self._alias_count += len(aliases)
+                count = self._alias_count
+        if aliases and (count <= 20 or count % 1000 < len(aliases)):
+            logger.warning(
+                f"mooncake-store rank {self._rank} DIGEST2 alias: {len(aliases)} page(s) of request "
+                f"{transfers[0].request_id if transfers else '?'} ({kind}) still owned by another request's save or "
+                f"load ({count} so far): {aliases[0].strip()}"
+            )
+
+    def _release(self, transfers: Sequence[RequestTransfers], kind: str) -> None:
+        if self._dg2 is None:
+            return
+        with self._dg2_lock:
+            for entry in transfers:
+                for page in entry.pages:
+                    slot = (page.layer_group_id, page.page_index)
+                    holders = self._claims.get(slot)
+                    if not holders:
+                        continue
+                    for i, (rid, other_kind, block_hash, _t) in enumerate(holders):
+                        if rid == entry.request_id and other_kind == kind and block_hash == page.block_hash:
+                            del holders[i]
+                            break
+                    if not holders:
+                        del self._claims[slot]
 
     def wait_for_layer_load(self, layer_idx: int, stream: torch.cuda.Stream):
         """No-op: loads complete in `start_load_kv`.
@@ -511,7 +1851,23 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def wait_for_save(self, stream: torch.cuda.Stream):
         """Hand this pass's saves to the background thread, gated on an event."""
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
-        if metadata is None or not metadata.saves or not self._config.role.saves:
+        held_removals = None
+        saves = list(metadata.saves) if metadata is not None else []
+        if metadata is not None and self._gc_thread is not None:
+            removals = getattr(metadata, "window_removals", None)
+            if removals:
+                if self._gc_lease_aware and self._config.role.saves and saves:
+                    # Queued by the save thread once this pass's saves, the new
+                    # windows among them, have landed.
+                    held_removals = list(removals)
+                else:
+                    self._queue_window_removals(removals)
+        if metadata is None or not self._config.role.saves:
+            return
+        if not saves:
+            return
+        if self._copy_on_save:
+            self._snapshot_and_queue(saves, stream, held_removals)
             return
 
         # The pages are written by kernels still queued on this stream, so the
@@ -521,9 +1877,189 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         event.record(stream)
 
         with self._save_lock:
-            for transfers in metadata.saves:
+            for transfers in saves:
                 self._outstanding_saves[transfers.request_id] += 1
-        self._save_queue.put((event, list(metadata.saves)))
+        self._claim(saves, "save")
+        self._save_queue.put((event, saves, time.monotonic(), held_removals))
+
+    @property
+    def requires_execution_stream_wait(self) -> bool:
+        """Whether the executor must order its execution stream after `wait_for_save`'s stream (copy-on-save).
+
+        The copies are ordered on the stream `wait_for_save` is given, and the KV cache manager reuses pages on the
+        executor's execution stream (resumes, the next forward), which has to come after them.
+        """
+        return self._copy_on_save
+
+    def _snapshot_and_queue(self, saves: List[RequestTransfers], stream: torch.cuda.Stream, held_removals) -> None:
+        """Copy-on-save: copy this pass's pages into the ring now, ordered on `stream`, and queue their put.
+
+        `stream` follows the pass's forward, so the copy reads the pages as the pass left them; it is issued on a stream
+        of the worker's own (the batched copy API refuses the legacy default stream) that waits for `stream`, and
+        `stream` then waits for the copy, so everything later on it -- and on the execution stream, which the executor
+        orders after it (`requires_execution_stream_wait`) -- comes after the copy. Pages that do not fit the ring's
+        free space are dropped from the end of the pass.
+        """
+        began = time.monotonic()
+        keys, addresses, sizes, _ = self._resolve(saves)
+        meta = self._dg2_meta(saves) if self._dg2 is not None else None
+        totals = [sum(page_sizes) for page_sizes in sizes]
+        ring = self._snapshot_ring
+        room = ring.largest()
+        kept = need = 0
+        for total in totals:
+            if need + total > room:
+                break
+            need += total
+            kept += 1
+        dropped = len(keys) - kept
+        dropped_bytes = sum(totals[kept:])
+        if dropped:
+            trimmed, left = [], kept
+            short_requests = set()
+            for entry in saves:
+                take = min(left, len(entry.pages))
+                left -= take
+                if take < len(entry.pages):
+                    short_requests.add(entry.request_id)
+                    if self._ledger:
+                        self._count_ledger_drops(entry, take)
+                trimmed.append(
+                    entry
+                    if take == len(entry.pages)
+                    else RequestTransfers(
+                        entry.request_id,
+                        entry.pages[:take],
+                        end_block=entry.end_block,
+                        end_hash=entry.end_hash,
+                        skipped=entry.skipped,
+                    )
+                )
+            if held_removals:
+                # A request whose pages were cut keeps the end it resumed from: its new end may be the part that was
+                # not saved, and removing the old one too would leave the next turn neither (CODE_REVIEW 1109 H2).
+                kept_removals = [
+                    removal
+                    for removal in held_removals
+                    if getattr(removal, "request_id", None) is not None
+                    and removal.request_id not in short_requests
+                ]
+                for request_id in short_requests & {getattr(r, "request_id", None) for r in held_removals}:
+                    counts = self._ledger_drops.get(request_id)
+                    if counts is not None:
+                        counts[4] = 1
+                self._withhold_removals(len(held_removals) - len(kept_removals), "its pass's pages did not fit the ring")
+                held_removals = kept_removals or None
+            if self._snapshot_stats.dropped_pages == 0:
+                logger.warning(
+                    f"mooncake-store rank {self._rank} copy-on-save: the ring had {room} B free, so {dropped} of "
+                    f"{len(keys)} pages of this pass ({dropped_bytes} B) are not saved"
+                )
+        else:
+            trimmed = saves
+        with self._save_lock:
+            for entry in saves:
+                self._outstanding_saves[entry.request_id] += 1
+        # Recorded for the alias diagnostic at the moment the pages are read, and released once the copy is ordered:
+        # a page reassigned after this is reassigned after the copy.
+        self._claim(trimmed, "save")
+        snapshot = None
+        event: object = _Retired()
+        if kept:
+            offset = ring.take(need)
+            if offset is None:  # cannot happen: `need` fits the largest free range, taken on this thread only
+                raise RuntimeError("copy-on-save ring refused a range it reported free")
+            base = ring.address(offset)
+            dsts: List[int] = []
+            srcs: List[int] = []
+            lens: List[int] = []
+            slot_addresses: List[int] = []
+            position = 0
+            for index in range(kept):
+                slot_addresses.append(base + position)
+                for address, size in zip(addresses[index], sizes[index]):
+                    dsts.append(base + position)
+                    srcs.append(int(address))
+                    lens.append(int(size))
+                    position += int(size)
+            if self._snapshot_stream is None:
+                self._snapshot_stream = torch.cuda.Stream()
+            copy_stream = self._snapshot_stream
+            copy_stream.wait_stream(stream)
+            snapshot = _Snapshot(offset, keys[:kept], slot_addresses, totals[:kept], meta[:kept] if meta else None)
+            picked = (
+                [i for i in range(kept) if self._dg2_selected(meta[i][1], keys[i])] if meta is not None else []
+            )
+            with torch.cuda.stream(copy_stream):
+                for i in picked:
+                    snapshot.before[i] = self._device_copy(addresses[i], sizes[i])
+                snapshot.started = torch.cuda.Event(enable_timing=True)
+                snapshot.finished = torch.cuda.Event(enable_timing=True)
+                snapshot.started.record(copy_stream)
+                handle = _stream_handle(copy_stream)
+                if not _memcpy_batch(dsts, srcs, lens, handle):
+                    for dst, src, size in zip(dsts, srcs, lens):
+                        _memcpy_async(dst, src, size, _DEVICE_TO_HOST, handle)
+                snapshot.finished.record(copy_stream)
+                for i in picked:
+                    snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
+            event = torch.cuda.Event()
+            event.record(copy_stream)
+            stream.wait_event(event)
+        self._release(trimmed, "save")
+        self._save_queue.put((event, trimmed, time.monotonic(), held_removals, snapshot))
+        if self._snapshot_stats.add(kept, need, dropped, dropped_bytes, time.monotonic() - began):
+            logger.info(
+                f"mooncake-store rank {self._rank} copy-on-save: "
+                f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
+            )
+
+    def _count_ledger_drops(self, entry: RequestTransfers, take: int) -> None:
+        """Pool ledger: count the pages of `entry` the ring cut, `entry.pages[take:]`, by kind (drop path only)."""
+        cut = entry.pages[take:]
+        windowed = sum(1 for page in cut if page.layer_group_id in self._life_cycles)
+        counts = self._ledger_drops.get(entry.request_id)
+        if counts is None:
+            if len(self._ledger_drops) >= LEDGER_DROPS_CAP:
+                self._ledger_drops.clear()
+            counts = self._ledger_drops[entry.request_id] = [0, 0, 0, 0, 0]
+        base = 0 if entry.end_block is not None else 2
+        counts[base] += windowed
+        counts[base + 1] += len(cut) - windowed
+
+    def _log_end_saves(self, ends, transfers, landed: bool, written: int, present: int, removals, stored: bool) -> None:
+        """Pool ledger: one line per prompt-end save in a retired save item (save thread).
+
+        window = window-group pages of the end's pass that reached the put / that the pass listed; pages = the same
+        for all its pages; dropped / fa_dropped = pages the ring cut over all the request's passes / of them
+        full-attention; put_missing = pages of the whole item neither written nor found stored (a failed put or
+        batch; not attributable to one request); gc = what became of the removals of the end it resumed from;
+        skipped = full-attention pages the save dedupe left out over all the request's passes (stored already).
+        """
+        listed = sum(len(entry.pages) for entry in transfers)
+        missing = max(0, listed - written - present) if landed else listed
+        removing = {getattr(removal, "request_id", None) for removal in removals} if removals else ()
+        now = time.time()
+        for entry in ends:
+            counts = self._ledger_drops.pop(entry.request_id, None) or (0, 0, 0, 0, 0)
+            window = sum(1 for page in entry.pages if page.layer_group_id in self._life_cycles)
+            if entry.request_id in removing:
+                gc = "queued" if stored else "withheld"
+            else:
+                gc = "withheld" if counts[4] else "-"
+            logger.info(
+                f"mooncake-store ledger save: rank={self._rank} req={entry.request_id} end_block={entry.end_block} "
+                f"end_hash={entry.end_hash.hex()[:12]} window={window}/{window + counts[0]} "
+                f"pages={len(entry.pages)}/{len(entry.pages) + counts[0] + counts[1]} "
+                f"dropped={sum(counts[:4])} fa_dropped={counts[1] + counts[3]} put_missing={missing} gc={gc} "
+                f"skipped={entry.skipped} t={now:.3f}"
+            )
+
+    @staticmethod
+    def _device_copy(addresses: Sequence[int], sizes: Sequence[int]) -> torch.Tensor:
+        """A device copy of one page's bytes on the current stream (DIGEST2 under copy-on-save)."""
+        parts = [torch.as_tensor(_DeviceBytes(int(a), int(z)), device="cuda") for a, z in zip(addresses, sizes)]
+        return torch.cat(parts) if len(parts) > 1 else parts[0].clone()
 
     def get_finished(
         self, finished_gen_req_ids: List[int], started_loading_req_ids: List[int]
@@ -551,9 +2087,50 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             for request_id in finished_saving:
                 self._closed_requests.discard(request_id)
                 self._outstanding_saves.pop(request_id, None)
+                self._endpoint_unclean.discard(request_id)
         return finished_saving, list(started_loading_req_ids)
 
-    def _drain_saves(self) -> None:
+    def _retire_save_item(
+        self, transfers: Sequence[RequestTransfers], landed: bool, written: int, present: int
+    ) -> None:
+        """End one save queue item's bookkeeping (save thread): its requests' outstanding saves, and the pool
+        evictor's endpoint descriptors, published once their request's last save is done, flagged unclean if any of
+        its items did not store every page it carried (a failed batch, a failed put, a copy-on-save ring drop)."""
+        publish = []
+        with self._save_lock:
+            if not landed or written + present < sum(len(entry.pages) for entry in transfers):
+                self._endpoint_unclean.update(entry.request_id for entry in transfers)
+            for entry in transfers:
+                remaining = self._outstanding_saves.get(entry.request_id, 0) - 1
+                if remaining <= 0:
+                    self._outstanding_saves.pop(entry.request_id, None)
+                else:
+                    self._outstanding_saves[entry.request_id] = remaining
+                endpoint = getattr(entry, "endpoint", None)
+                if endpoint is not None:
+                    self._endpoints_waiting[entry.request_id] = endpoint
+                if remaining <= 0 and entry.request_id in self._endpoints_waiting:
+                    publish.append((
+                        self._endpoints_waiting.pop(entry.request_id),
+                        entry.request_id not in self._endpoint_unclean,
+                    ))
+                    self._endpoint_unclean.discard(entry.request_id)
+        for endpoint, clean in publish:
+            self._publish_endpoint(endpoint, clean)
+
+    def _publish_endpoint(self, endpoint: object, clean: bool) -> None:
+        """Hand a request's saved endpoint to the pool evictor (save thread; never the executor thread)."""
+        publisher = self.endpoint_publisher
+        if publisher is None:
+            return
+        try:
+            publisher(endpoint, clean)
+        except Exception as exc:  # noqa: BLE001 - the evictor is advisory; a save must not fail on it
+            logger.warning(f"mooncake-store: endpoint publish failed: {type(exc).__name__}: {exc}")
+
+    def _drain_saves(self, index: int = 0, started: Optional[threading.Event] = None) -> None:
+        staging = self._save_stagings[index] if index < len(self._save_stagings) else None
+        stream: Optional[torch.cuda.Stream] = None
         try:
             # A new thread starts on device 0, so adopt the device captured on
             # the executor thread. Otherwise the stream below belongs to
@@ -561,10 +2138,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # the copy fails with cudaErrorInvalidValue on every rank but 0.
             if self._device_index is not None:
                 torch.cuda.set_device(self._device_index)
-            if self._save_staging is not None and torch.cuda.is_available():
+            if staging is not None and torch.cuda.is_available():
                 # Owned by this thread so the gather never queues behind the
                 # executor's work.
-                self._save_stream = torch.cuda.Stream()
+                stream = torch.cuda.Stream()
+                if index == 0:
+                    self._save_stream = stream
         except Exception as exc:
             # Fatal, unlike a failure in the transfer loop below: a thread that
             # died here leaves every later save outstanding against nothing, so
@@ -579,15 +2158,29 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._save_startup_error = exc
             return
         finally:
-            self._save_started.set()
+            if started is not None:
+                started.set()
+        handle = _stream_handle(stream) if staging is not None else 0
+        label = f"saves (thread {index})" if self._num_save_threads > 1 else "saves"
+        stats = _SaveStats()
         while True:
             item = self._save_queue.get()
             if item is None:
                 return
-            event, transfers = item
+            event, transfers, queued_at = item[:3]
+            removals = item[3] if len(item) > 3 else None
+            snapshot: Optional[_Snapshot] = item[4] if len(item) > 4 else None
+            began = time.monotonic()
+            began_cpu = time.thread_time()
+            written = present = written_bytes = 0
+            landed = False
             try:
                 event.synchronize()
-                self._put(transfers)
+                if snapshot is not None:
+                    written, present, written_bytes = self._put_snapshot(snapshot)
+                else:
+                    written, present, written_bytes = self._put(transfers, staging, handle)
+                landed = True
             except Exception as exc:
                 # Broad on purpose: this is the thread boundary. The batch is
                 # dropped and the request retired by the `finally` below, the
@@ -597,26 +2190,86 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
                 )
             finally:
-                with self._save_lock:
-                    for entry in transfers:
-                        remaining = self._outstanding_saves.get(entry.request_id, 0) - 1
-                        if remaining <= 0:
-                            self._outstanding_saves.pop(entry.request_id, None)
-                        else:
-                            self._outstanding_saves[entry.request_id] = remaining
+                if snapshot is not None:
+                    if landed and snapshot.started is not None:
+                        self._snapshot_stats.gpu_ms.append(snapshot.started.elapsed_time(snapshot.finished))
+                    self._snapshot_ring.give_back(snapshot.offset)
+                self._retire_save_item(transfers, landed, written, present)
+                if snapshot is None:
+                    # (Copy-on-save released its claims when the copy was ordered.)
+                    self._release(transfers, "save")
+            # Copy-on-save: every page the snapshot carried is either written or found present, else a put failed.
+            stored = landed and (snapshot is None or written + present >= len(snapshot.keys))
+            if removals and stored:
+                # Lease-aware GC: the delay runs from now, when the windows that
+                # supersede these are in the pool. A pass whose saves were
+                # dropped keeps its old windows, the newest ones stored.
+                self._queue_window_removals(removals)
+            elif removals:
+                self._withhold_removals(
+                    len(removals), "its pass's put failed" if landed else "its pass's save batch was dropped"
+                )
+            if self._ledger:
+                ends = [entry for entry in transfers if getattr(entry, "end_block", None) is not None]
+                if ends:
+                    self._log_end_saves(ends, transfers, landed, written, present, removals, stored)
+            report = stats.add(
+                written, present, written_bytes, began - queued_at, time.monotonic() - began,
+                time.thread_time() - began_cpu,
+            )
+            if report:
+                logger.info(
+                    f"mooncake-store rank {self._rank} {label}: {report}, {self._save_queue.qsize()} queued"
+                )
 
-    def _put(self, transfers: Sequence[RequestTransfers]) -> None:
+    def _put(
+        self,
+        transfers: Sequence[RequestTransfers],
+        staging: Optional[HostStagingPool] = None,
+        handle: Optional[int] = None,
+    ) -> Tuple[int, int, int]:
+        """Write the pages the pool does not hold yet.
+
+        Args:
+            transfers: The pass's pages.
+            staging: The calling save thread's slots; the first thread's by default.
+            handle: The calling save thread's stream handle; the first thread's by default.
+
+        Returns:
+            Pages written, pages already stored, and the bytes written.
+        """
         keys, addresses, sizes, _ = self._resolve(transfers)
+        written = present_count = written_bytes = 0
         if not keys:
-            return
+            return written, present_count, written_bytes
+        if self._copy_on_save:
+            # No staging pools under copy-on-save: copy into the ring here and put that (a direct call; the save
+            # thread only reaches `_put` with pages already copied).
+            return self._put_through_ring(transfers, keys, addresses, sizes)
+        if self._digest_file is not None:
+            # The producing pass has retired (the caller waited on its event).
+            self._write_digests("S", keys, addresses, sizes)
+        meta = self._dg2_meta(transfers) if self._dg2 is not None else None
+        chosen = (
+            [self._dg2_selected(m[1], k) for k, m in zip(keys, meta)] if meta is not None else None
+        )
+        if meta is not None:
+            self._dg2_device(
+                "S0", [(k, a, z, m) for k, a, z, m, c in zip(keys, addresses, sizes, meta, chosen) if c]
+            )
 
-        staging = self._save_staging
-        handle = _stream_handle(self._save_stream) if staging is not None else 0
+        if staging is None:
+            staging = self._save_staging
+        if handle is None:
+            handle = _stream_handle(self._save_stream) if staging is not None else 0
 
-        for batch in zip(
-            _batched(keys, self._batch_size),
-            _batched(addresses, self._batch_size),
-            _batched(sizes, self._batch_size),
+        for start, batch in zip(
+            range(0, len(keys), self._batch_size),
+            zip(
+                _batched(keys, self._batch_size),
+                _batched(addresses, self._batch_size),
+                _batched(sizes, self._batch_size),
+            ),
         ):
             batch_keys, batch_addresses, batch_sizes = batch
             # Skip pages another rank or another instance already wrote. The
@@ -628,6 +2281,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 for index, status in enumerate(present)
                 if status != 1  # absent, or a failed probe we retry as a write
             ]
+            present_count += len(batch_keys) - len(pending)
+            if meta is not None:
+                skipped = set(range(len(batch_keys))) - set(pending)
+                self._dg2_mark(
+                    "SP",
+                    [(batch_keys[i], meta[start + i]) for i in sorted(skipped) if chosen[start + i]],
+                    ["-"] * len(skipped),
+                )
             if not pending:
                 continue
             source_addresses = [batch_addresses[i] for i in pending]
@@ -640,18 +2301,309 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
                 # The store reads the slots on this thread, so fill them first.
                 _sync_stream(handle)
+            picked = (
+                [(j, i) for j, i in enumerate(pending) if chosen[start + i]] if meta is not None else []
+            )
+            if picked and staging is not None:
+                # What the pool is handed, and the device page at the same instant.
+                self._dg2_host(
+                    "SS",
+                    [(batch_keys[i], source_addresses[j][0], source_sizes[j][0], meta[start + i]) for j, i in picked],
+                )
+                self._dg2_device(
+                    "SD",
+                    [(batch_keys[i], batch_addresses[i], batch_sizes[i], meta[start + i]) for j, i in picked],
+                )
             results = self._store.batch_put_from_multi_buffers(
                 [batch_keys[i] for i in pending],
                 source_addresses,
                 source_sizes,
             )
-            failures = sum(1 for result in results if not isinstance(result, int) or result < 0)
+            if picked:
+                self._dg2_mark(
+                    "SR",
+                    [(batch_keys[i], meta[start + i]) for j, i in picked],
+                    [results[j] if j < len(results) else "missing" for j, i in picked],
+                )
+            failed = [
+                i for i, result in enumerate(results) if not isinstance(result, int) or result < 0
+            ]
+            if failed and self._num_save_threads > 1:
+                # Two save threads can race on a page two passes share (same
+                # content hash); the loser's write is refused because the key
+                # is already stored, which is a page present, not a failure.
+                again = self._store.batch_is_exist([batch_keys[pending[i]] for i in failed])
+                stored = {i for i, status in zip(failed, again) if status == 1}
+                present_count += len(stored)
+                failed = [i for i in failed if i not in stored]
+                pending = [p for i, p in enumerate(pending) if i not in stored]
+                results = [r for i, r in enumerate(results) if i not in stored]
+                source_sizes = [z for i, z in enumerate(source_sizes) if i not in stored]
+            failures = len(failed)
+            written += len(pending) - failures
+            written_bytes += sum(
+                sum(source_sizes[i])
+                for i, result in enumerate(results)
+                if isinstance(result, int) and result >= 0
+            )
             if failures:
                 # A dropped write only costs a future cache miss, which is not
                 # worth failing a request that already answered.
                 logger.warning(
                     f"mooncake-store rank {self._rank} failed to save {failures} of "
                     f"{len(pending)} pages"
+                )
+        return written, present_count, written_bytes
+
+    def _put_through_ring(self, transfers, keys, addresses, sizes) -> Tuple[int, int, int]:
+        """`_put` under copy-on-save: copy the pages into the ring now, wait for the copy, and put those bytes."""
+        totals = [sum(page_sizes) for page_sizes in sizes]
+        offset = self._snapshot_ring.take(sum(totals))
+        if offset is None:
+            raise RuntimeError(f"copy-on-save ring has no {sum(totals)} B free for a direct put")
+        try:
+            base = self._snapshot_ring.address(offset)
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            handle = _stream_handle(stream)
+            meta = self._dg2_meta(transfers) if self._dg2 is not None else None
+            snapshot = _Snapshot(offset, keys, [], totals, meta)
+            picked = [i for i in range(len(keys)) if self._dg2_selected(meta[i][1], keys[i])] if meta else []
+            position = 0
+            with torch.cuda.stream(stream):
+                for i in picked:
+                    snapshot.before[i] = self._device_copy(addresses[i], sizes[i])
+                for page_addresses, page_sizes in zip(addresses, sizes):
+                    snapshot.addresses.append(base + position)
+                    for address, size in zip(page_addresses, page_sizes):
+                        _memcpy_async(base + position, int(address), int(size), _DEVICE_TO_HOST, handle)
+                        position += int(size)
+                for i in picked:
+                    snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
+            stream.synchronize()
+            return self._put_snapshot(snapshot)
+        finally:
+            self._snapshot_ring.give_back(offset)
+
+    def _put_snapshot(self, snapshot: _Snapshot) -> Tuple[int, int, int]:
+        """`_put` for copy-on-save: write the pass's host copies the pool does not hold yet.
+
+        DIGEST2 under copy-on-save: S0 and SD are the device page copied right before and right after the snapshot (on
+        the copy's stream), SS the ring bytes handed to the pool.
+        """
+        keys, meta = snapshot.keys, snapshot.meta
+        written = present_count = written_bytes = 0
+        if self._digest_file is not None:
+            # DIGEST_DIR_ENV (tests only): the bytes this put hands the pool, the pass's copy.
+            lines = [
+                f"S {key} {hashlib.sha256(ctypes.string_at(int(a), int(z))).hexdigest()}\n"
+                for key, a, z in zip(keys, snapshot.addresses, snapshot.sizes)
+            ]
+            with self._digest_lock:
+                self._digest_file.writelines(lines)
+        if meta is not None and snapshot.before:
+            self._dg2_copy("S0", [(keys[i], snapshot.before[i], meta[i]) for i in sorted(snapshot.before)])
+        for start in range(0, len(keys), self._batch_size):
+            batch = list(range(start, min(start + self._batch_size, len(keys))))
+            present = self._store.batch_is_exist([keys[i] for i in batch])
+            pending = [i for i, status in zip(batch, present) if status != 1]
+            present_count += len(batch) - len(pending)
+            if meta is not None:
+                skipped = [i for i in sorted(set(batch) - set(pending)) if i in snapshot.before]
+                self._dg2_mark("SP", [(keys[i], meta[i]) for i in skipped], ["-"] * len(skipped))
+            if not pending:
+                continue
+            picked = [i for i in pending if i in snapshot.before]
+            if picked:
+                self._dg2_host("SS", [(keys[i], snapshot.addresses[i], snapshot.sizes[i], meta[i]) for i in picked])
+                self._dg2_copy("SD", [(keys[i], snapshot.after[i], meta[i]) for i in picked])
+            results = self._store.batch_put_from_multi_buffers(
+                [keys[i] for i in pending],
+                [[snapshot.addresses[i]] for i in pending],
+                [[snapshot.sizes[i]] for i in pending],
+            )
+            if picked:
+                at = {i: j for j, i in enumerate(pending)}
+                self._dg2_mark(
+                    "SR",
+                    [(keys[i], meta[i]) for i in picked],
+                    [results[at[i]] if at[i] < len(results) else "missing" for i in picked],
+                )
+            failed = [j for j, result in enumerate(results) if not isinstance(result, int) or result < 0]
+            if failed and self._num_save_threads > 1:
+                # As in `_put`: a page two passes share, written by the other thread first, is present.
+                again = self._store.batch_is_exist([keys[pending[j]] for j in failed])
+                stored = {j for j, status in zip(failed, again) if status == 1}
+                present_count += len(stored)
+                failed = [j for j in failed if j not in stored]
+                pending = [p for j, p in enumerate(pending) if j not in stored]
+                results = [r for j, r in enumerate(results) if j not in stored]
+            written += len(pending) - len(failed)
+            written_bytes += sum(
+                snapshot.sizes[pending[j]]
+                for j, result in enumerate(results)
+                if isinstance(result, int) and result >= 0
+            )
+            if failed:
+                logger.warning(
+                    f"mooncake-store rank {self._rank} failed to save {len(failed)} of {len(pending)} pages"
+                )
+        return written, present_count, written_bytes
+
+    def _dg2_copy(self, op, items) -> None:
+        """Digest device copies taken at the snapshot: items of (key, device tensor, meta)."""
+        if torch.cuda.is_available() and self._device_index is not None:
+            torch.cuda.set_device(self._device_index)
+        now = time.time()
+        self._dg2_write(
+            [
+                f"{op} {key} {hashlib.sha256(tensor.cpu().numpy().tobytes()).hexdigest()} {now:.6f} {self._rank} "
+                f"{m[0]} {m[1]} {m[2]}\n"
+                for key, tensor, m in items
+            ]
+        )
+
+    # ---- endpoint GC ----
+
+    def _queue_window_removals(self, removals) -> None:
+        """Schedule superseded window pages for removal once their leases lapse."""
+        keys = []
+        owners = []
+        for removal in removals:
+            namespace = self._namespaces.get(removal.layer_group_id)
+            if namespace is None or removal.layer_group_id not in self._life_cycles:
+                # Only sliding-window pages are ever removed.
+                continue
+            keys.append(namespace.key(removal.block_hash))
+            owners.append(getattr(removal, "request_id", None))
+        if not keys:
+            return
+        due = time.monotonic() + self._endpoint_gc_delay
+        with self._gc_cond:
+            self._gc_seq += 1
+            heapq.heappush(self._gc_heap, (due, self._gc_seq, keys, 0, owners))
+            self._gc_stats["queued"] += len(keys)
+            self._gc_cond.notify()
+
+    def _withhold_removals(self, count: int, why: str) -> None:
+        """Count superseded-window removals kept back because the new end may not be stored (H2), and log the first."""
+        if count <= 0:
+            return
+        with self._gc_cond:
+            self._gc_stats["withheld"] += count
+            first = not self._gc_withheld_logged
+            self._gc_withheld_logged = True
+        if first:
+            logger.warning(
+                f"mooncake-store rank {self._rank} endpoint GC: kept {count} superseded window page(s) in the pool "
+                f"because {why}: a window is removed only once its request's new end is stored"
+            )
+
+    def _drain_gc(self) -> None:
+        """The GC thread: remove each batch of keys once it is due."""
+        remove_batch = getattr(self._store, "batch_remove", None)
+        while True:
+            with self._gc_cond:
+                while not self._gc_stop and (
+                    not self._gc_heap or self._gc_heap[0][0] > time.monotonic()
+                ):
+                    timeout = (
+                        None if not self._gc_heap else max(0.0, self._gc_heap[0][0] - time.monotonic())
+                    )
+                    self._gc_cond.wait(timeout)
+                if self._gc_stop:
+                    return
+                _, _, keys, attempt, owners = heapq.heappop(self._gc_heap)
+            removed = refused = errors = retried = gone = gave_up = 0
+            # Pool ledger: per superseding request, [removed, refused, gone, retried, gave up].
+            tally: Dict[Optional[int], List[int]] = {}
+            try:
+                if remove_batch is not None:
+                    results = list(remove_batch(keys))
+                else:
+                    results = [self._store.remove(key) for key in keys]
+                refused_keys = []
+                refused_owners = []
+                for key, owner, result in zip(keys, owners, results):
+                    counts = tally.setdefault(owner, [0, 0, 0, 0, 0])
+                    if isinstance(result, int) and result >= 0:
+                        removed += 1
+                        counts[0] += 1
+                    else:
+                        # Leased (someone looked it up since), already gone, or
+                        # an RPC error: a removal is only ever an optimisation.
+                        refused += 1
+                        counts[1] += 1
+                        refused_keys.append(key)
+                        refused_owners.append(owner)
+                if refused_keys and self._gc_lease_aware:
+                    # Still stored means leased again (or a transient error):
+                    # try once more after another delay. Gone is gone.
+                    status = self._store.batch_is_exist(refused_keys)
+                    still = [
+                        (key, owner) for key, owner, state in zip(refused_keys, refused_owners, status) if state == 1
+                    ]
+                    gone = len(refused_keys) - len(still)
+                    for owner, state in zip(refused_owners, status):
+                        if state != 1:
+                            tally[owner][2] += 1
+                    if still and attempt < self._gc_retries:
+                        retried = len(still)
+                        with self._gc_cond:
+                            self._gc_seq += 1
+                            heapq.heappush(
+                                self._gc_heap,
+                                (
+                                    time.monotonic() + self._endpoint_gc_delay,
+                                    self._gc_seq,
+                                    [key for key, _ in still],
+                                    attempt + 1,
+                                    [owner for _, owner in still],
+                                ),
+                            )
+                    else:
+                        gave_up = len(still)
+                    for _, owner in still:
+                        tally[owner][3 if retried else 4] += 1
+            except Exception as exc:  # noqa: BLE001 - thread boundary, best effort
+                errors += len(keys)
+                logger.warning(
+                    f"mooncake-store rank {self._rank} endpoint GC failed for {len(keys)} keys: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            now = time.time()
+            for owner, (owner_removed, owner_refused, owner_gone, owner_retry, owner_gave_up) in (
+                tally.items() if self._ledger else ()
+            ):
+                logger.info(
+                    f"mooncake-store ledger gc: rank={self._rank} req={owner} removed={owner_removed} "
+                    f"refused={owner_refused} gone={owner_gone} retry={owner_retry} gave_up={owner_gave_up} "
+                    f"attempt={attempt} t={now:.3f}"
+                )
+            with self._gc_cond:
+                self._gc_stats["removed"] += removed
+                self._gc_stats["refused"] += refused
+                self._gc_stats["errors"] += errors
+                self._gc_stats["retried"] += retried
+                self._gc_stats["gone"] += gone
+                self._gc_stats["gave_up"] += gave_up
+                now = time.monotonic()
+                if now - self._gc_last_report >= LOAD_STATS_INTERVAL:
+                    stats = dict(self._gc_stats)
+                    pending = sum(len(item[2]) for item in self._gc_heap)
+                    self._gc_last_report = now
+                else:
+                    stats = None
+            if stats is not None:
+                logger.info(
+                    f"mooncake-store rank {self._rank} endpoint GC: queued {stats['queued']}, "
+                    f"removed {stats['removed']}, refused {stats['refused']}, errors {stats['errors']}, "
+                    + (
+                        f"retried {stats['retried']}, gone {stats['gone']}, gave up {stats['gave_up']}, "
+                        if self._gc_lease_aware
+                        else ""
+                    )
+                    + f"withheld {stats['withheld']}, {pending} pending (cumulative)"
                 )
 
     # ---- shared ----
@@ -684,10 +2636,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         return keys, addresses, sizes, pages
 
     def shutdown(self) -> None:
-        """Stop the save thread, then release what it was reading. Idempotent."""
-        thread = self._save_thread
-        if thread is not None:
-            self._save_queue.put(None)
+        """Stop the save and load threads, then release what they used. Idempotent."""
+        if self._gc_thread is not None:
+            with self._gc_cond:
+                self._gc_stop = True
+                self._gc_cond.notify()
+            self._gc_thread.join(timeout=SAVE_DRAIN_TIMEOUT)
+            self._gc_thread = None
+        threads = [("save thread", thread, self._save_queue) for thread in self._save_threads]
+        threads += [("load thread", thread, self._load_queue) for thread in self._load_threads]
+        # One sentinel per thread: a loader stops at the first one it takes,
+        # after the loads queued ahead of it.
+        for _, _, queue in threads:
+            queue.put(None)
+        for label, thread, _ in threads:
             thread.join(timeout=SAVE_DRAIN_TIMEOUT)
             if thread.is_alive():
                 # The thread reads the KV pools through the store handle and
@@ -696,13 +2658,22 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # end: the process is going down anyway, the thread is a daemon
                 # and does not hold it open, and a later call retries the join.
                 logger.error(
-                    f"mooncake-store rank {self._rank}: the save thread did not stop "
-                    f"within {SAVE_DRAIN_TIMEOUT:g}s, so the store handle and its "
+                    f"mooncake-store rank {self._rank}: the {label} "
+                    f"did not stop within {SAVE_DRAIN_TIMEOUT:g}s, so the store handle and its "
                     "staging buffers are left in place rather than freed under a "
                     "transfer still reading them."
                 )
                 return
-            self._save_thread = None
+        self._save_threads = []
+        self._load_threads = []
+        publisher, self.endpoint_publisher = self.endpoint_publisher, None
+        if publisher is not None:
+            # Its only callers, the save threads, are gone.
+            publisher.close()
+        if self._probe_pool is not None:
+            # Lookups run on the scheduler thread, which is done by now.
+            self._probe_pool.shutdown(wait=True)
+            self._probe_pool = None
         store, self._store = self._store, None
         if store is not None:
             try:
@@ -715,8 +2686,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Released only after the store is closed, since it holds registrations
         # against this memory.
         self._load_staging = None
+        self._async_load_stagings = []
+        self._save_stagings = []
         self._save_staging = None
         self._save_stream = None
+        self._snapshot_ring = None
         global _LOCAL_WORKER
         if _LOCAL_WORKER is self:
             _LOCAL_WORKER = None

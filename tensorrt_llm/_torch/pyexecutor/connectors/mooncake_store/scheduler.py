@@ -22,23 +22,192 @@ do the moving. That needs two pieces of per-request bookkeeping:
 * the page slot index per block ordinal, accumulated across iterations. The
   manager reports only newly allocated indices each step, but a block is
   allocated before it is full and is savable only once it is full.
+
+A sliding-window layer group keeps only the blocks its window still reads, so
+its pages are saved once per prompt, in the prompt's last chunk: the blocks the
+window still reads where the prompt ends. That is what the next turn of a
+conversation resumes from, so a lookup resumes only at a prompt end whose
+window is stored, searching back up to `swa_endpoint_rewind_tokens` from the
+longest full-attention hit. Full-attention groups are saved block by block.
 """
 
-from typing import Dict, List, Optional, Tuple
+import os
+import time
+import dataclasses
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
 
+from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
-from ..kv_cache_connector import KvCacheConnectorScheduler, RequestData, SchedulerOutput
+from ..kv_cache_connector import KvCacheConnectorScheduler, PrefixLoad, RequestData, SchedulerOutput
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
-from .metadata import MooncakeStoreMetadata, PageTransfer, RequestTransfers
+from .metadata import (
+    EndpointRef,
+    MooncakeStoreMetadata,
+    PageRemoval,
+    PageTransfer,
+    PrefixLoadTransfers,
+    RequestTransfers,
+)
 from .validation import validate_llm_args
-from .worker import MooncakeStoreConnectorWorker, resolve_local_worker
+from .worker import (
+    ENDPOINT_GC_ENV,
+    LEDGER_ENV,
+    RESAVE_MIN_TOKENS_ENV,
+    SYNC_LOAD_ENV,
+    MooncakeStoreConnectorWorker,
+    PrefixHit,
+    copy_on_save_enabled,
+    resolve_local_worker,
+)
 
 __all__ = ["MooncakeStoreConnectorScheduler"]
+
+#: Set to 1 to count, and log as warnings, saves whose page the request no longer holds when next observed (s8mcfix
+#: detector; logs only, changes no transfer). After each emission, the pages the saves were addressed with are checked
+#: against the cache manager's current indices at the next metadata and at `request_finished`: a different page means
+#: a commit rebased the block after its save was addressed -- without copy-on-save, the save may have
+#: staged a page another request now owns. Also counts page indices that changed between observations at all.
+REBASE_DETECT_ENV = "TRTLLM_MOONCAKE_STORE_REBASE_DETECT"
+#: Seconds between the detector's totals lines (and a line at start when it is on).
+REBASE_REPORT_INTERVAL_S = 60.0
+
+#: Set to 1 for ONE store lookup per request (s8mcp P1; DEP_MOONCAKE_DESIGN 11.5): the first lookup of a request -- the
+#: pool-aware ADP router's, the admission estimate's or the reservation's -- is remembered with the block it started
+#: from, its absolute end and its windows' first stored blocks, and every later lookup of that request from the same
+#: block or a later one, within LOOKUP_CACHE_TTL_ENV seconds, is answered from it without asking the master. Sound
+#: because a lookup leases every key it found (Mooncake ExistKey grants default_kv_lease_ttl; the master refuses to
+#: evict or remove a leased object), so a remembered hit stays stored for the lease; the TTL here must stay below the
+#: master's lease (deployment: 60 s). A lookup from an earlier block (the local match shrank) asks the master again, and
+#: so does a request hashed in another scope. A remembered answer can only be smaller than a fresh one (a save that
+#: landed since), never larger. Default off.
+LOOKUP_CACHE_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE"
+LOOKUP_CACHE_TTL_ENV = "TRTLLM_MOONCAKE_STORE_LOOKUP_CACHE_S"
+DEFAULT_LOOKUP_CACHE_TTL_S = 20.0
+#: Seconds between lookup report lines: the lookup cache's counters (LOOKUP_CACHE_ENV on) and the claim lookup's
+#: part timers (ADMISSION_DIAG_ENV on).
+LOOKUP_REPORT_INTERVAL_S = 60.0
+#: The V2 scheduler's admission diagnostics switch; with it on, the claim lookup's parts are timed too.
+ADMISSION_DIAG_ENV = "TRTLLM_SCHED_ADMISSION_DIAG"
+
+#: Whether a prompt's window pages go to the save thread ahead of its full-attention blocks (on by default; 0 queues
+#: the full-attention blocks first). A lookup that lands between the two then finds the previous prompt end intact
+#: instead of full-attention blocks with no window.
+WINDOW_FIRST_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_FIRST"
+
+#: Set to 1 to store, with each prompt end's sliding window, the window's rewind tail: the blocks the windows of every
+#: resume point in [E - T, E] read, T = swa_endpoint_rewind_tokens (A7; V/s8mcs/A7_REWIND_TAIL_DESIGN.md). A later
+#: turn that resumes up to T tokens below the stored end (a "shrink" turn) then finds its window stored, through the
+#: lookup's existing rewind, instead of missing. The tail's blocks leave the device window chunk by chunk, so each is
+#: saved in the pass that computes it; only copy-on-save copies a pass's pages before its commit releases them, so the
+#: knob is refused without it. Default off.
+WINDOW_REWIND_TAIL_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL"
+#: The tail's length in tokens (rounded down to whole blocks, at most swa_endpoint_rewind_tokens, which bounds how far
+#: back the lookup looks). 512 by default: shrink turns step back a median 372 / p90 575 tokens, and a longer tail costs
+#: pool bytes the other turns' hits need (system analyst's replay, SYSTEM_BOTTLENECKS.md 9.5).
+WINDOW_REWIND_TAIL_TOKENS_ENV = "TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL_TOKENS"
+DEFAULT_WINDOW_REWIND_TAIL_TOKENS = 512
+#: The pool evictor's address (its own knob, read here only to decide whether endpoint descriptors are attached).
+EVICTOR_ENV = "TRTLLM_MOONCAKE_STORE_EVICTOR"
+#: Set to 1 for the exact-end endpoint GC (N = 1 only; r18p's "n1t", V/oci1109/HANDOFF_R18E.md). The window a request
+#: resumed from is retired only when its resume point p is a whole stored prompt end: every window page of p's endpoint
+#: unit [unit_from(p), p) is in the store, as the lookup that served p found it (its stored run reaches unit_from(p)) or,
+#: for what that lookup did not cover (a local-cache resume, or blocks below its first block), as one existence probe
+#: finds it. A resume inside another end E's rewind tail (p in [E - T, E)) or at a local block that is no stored end
+#: otherwise removes [unit_from(p), p): E's commit page and most of its unit, while the evictor keeps E indexed (its
+#: gc_end is p, not E) -- a zombie end that no lookup can use. A per-minute INFO line counts the decisions. Default off:
+#: the endpoint GC exactly as before.
+ENDPOINT_GC_EXACT_ENV = "TRTLLM_MOONCAKE_STORE_ENDPOINT_GC_EXACT"
+
+#: Set to 1 to leave out of a request's saves the full-attention pages already known to be stored (V/oci1109/ROUND1.md
+#: A): the blocks [from, fa_end) its own lookup found stored -- a request that resumes below them (recovered,
+#: window_miss) recomputes them and would list them again; after a seeded router lookup, which reports only the stored
+#: end, [0, end) and the leading stored run past it (one full-attention probe at the first listing) -- and the leading
+#: stored run of a local-cache prefix it is about to list again (no store offer beyond the local match), found with one
+#: existence probe of its full-attention keys at the first listing. Under copy-on-save every listed page is copied into the ring before the save thread checks
+#: what the pool holds (S2 1697262: 81 % of the pages put were stored already, 11 % of the listed pages dropped). Only
+#: saves are left out, so a missing page is a later miss, never other bytes; the probes lease what they find, and
+#: everything after the first absent block of a local prefix is still listed (an evicted chain head is written back).
+#: Window pages and the rewind tail stay on the save thread's exact check. Default off.
+SAVE_DEDUPE_ENV = "TRTLLM_MOONCAKE_STORE_SAVE_DEDUPE"
+#: Requests with a master-probe count kept for the ledger at once, at most (a router probe on a rank that does not own
+#: the request is never finished there); past this many the counts are cleared (a gap in the ledger, never a leak).
+PROBE_COUNTS_CAP = 4096
+#: ENDPOINT_GC_EXACT_ENV decision counters: retired at a whole end the lookup showed / a probe confirmed; kept because the
+#: lookup showed a gap in p's unit (a rewind-tail point, a run cut short) / a probe found one missing / the probe failed;
+#: probes made.
+_GC_EXACT_KEYS = ("retired_lookup", "retired_probe", "kept_lookup", "kept_probe", "kept_probe_failed", "probes")
+
+#: Pool ledger: the outcome recorded for a lookup answered from an entry another rank's probe seeded.
+_SEEDED = PrefixHit(0, outcome="seeded")
+
+
+def _save_progress(state: "_RequestState") -> tuple:
+    """What a pass's save listing advances on a request (revert_unforwarded_saves restores it)."""
+    return (
+        state.saved_upto,
+        state.saved_window,
+        dict(state.window_saved_upto),
+        state.resaved,
+        state.emitted_saves,
+        state.skipped,
+    )
+
+
+def _restore_save_progress(state: "_RequestState", progress: tuple) -> None:
+    (
+        state.saved_upto,
+        state.saved_window,
+        state.window_saved_upto,
+        state.resaved,
+        state.emitted_saves,
+        state.skipped,
+    ) = progress
+
+#: The one entry type `_int_list` copies as is: `int(i)` returns `i` itself for an exact int.
+_EXACT_INT = frozenset((int,))
+#: Ordinals `_changed_indices` compares per slice before walking them one by one.
+_CHANGED_SCAN_CHUNK = 256
+
+
+def _int_list(indices: Sequence[int]) -> List[int]:
+    """`[int(i) for i in indices]`, as a plain copy when `indices` is a list of ints.
+
+    Refresh-at-emit and the rebase detector read every scheduled request's page indices on every pass, thousands per
+    layer group, and the call per index was most of that host time (s8host). `int(i)` returns `i` itself for an exact
+    int, so for a list of them the copy holds the very objects the comprehension would. Anything else -- another
+    sequence type, or a bool or NumPy integer among the entries -- takes the comprehension. Either way the result is a
+    new list.
+    """
+    if type(indices) is list and set(map(type, indices)) <= _EXACT_INT:
+        return indices.copy()
+    return [int(i) for i in indices]
+
+
+def _changed_indices(view: List[int], indices: Sequence[int]) -> int:
+    """Ordinals below both lengths where the page index differs and neither side is BAD_PAGE_INDEX.
+
+    The common prefix is compared a slice at a time, and only a slice that differs -- the stretch a sliding window just
+    masked, a rebased block -- is walked index by index; a slice that compares equal holds no such ordinal. `view` is a
+    list of ints (`_int_list`), so the count is the per-index walk's over the whole prefix, ordinal for ordinal.
+    """
+    n = min(len(view), len(indices))
+    changed = 0
+    for lo in range(0, n, _CHANGED_SCAN_CHUNK):
+        hi = min(lo + _CHANGED_SCAN_CHUNK, n)
+        old_slice, new_slice = view[lo:hi], list(indices[lo:hi])
+        if old_slice != new_slice:
+            changed += sum(
+                1
+                for old, new in zip(old_slice, new_slice)
+                if old != new and old != BAD_PAGE_INDEX and new != BAD_PAGE_INDEX
+            )
+    return changed
 
 
 def _multimodal_item_digests(request: LlmRequest) -> Optional[Tuple[bytes, ...]]:
@@ -94,6 +263,36 @@ def _reuse_scope(request: LlmRequest) -> Optional[ReuseScope]:
     return ReuseScope(cache_salt=request.cache_salt, multimodal_digests=digests)
 
 
+@dataclass
+class _CachedLookup:
+    """A store lookup of one request, remembered for LOOKUP_CACHE_ENV."""
+
+    at: float
+    #: The request's reuse-scope seed: an entry answers only a request hashed the same way.
+    seed: bytes
+    #: Block ordinal the lookup started from; it verified nothing below it.
+    from_block: int
+    #: Absolute block ordinal the stored prefix ends at (exclusive).
+    end_block: int
+    #: Per sliding-window group, the first block of the stored run ending at `end_block`.
+    present_from: Dict[int, int]
+    #: The request's hash chain, when the lookup that filled the entry built one.
+    chain: Optional[BlockHashChain] = None
+    #: The probe that filled the entry (pool ledger); None for an entry another rank's probe seeded.
+    found: Optional[PrefixHit] = None
+
+
+@dataclass
+class _Reservation:
+    """What `reserve_prefix` promised, in tokens, and the windows it verified."""
+
+    start: int
+    end: int
+    #: Per sliding-window group, the first block from which the store held every
+    #: page up to the promised end.
+    window_present_from: Dict[int, int] = field(default_factory=dict)
+
+
 class _RequestState:
     """Per-request bookkeeping that has to outlive a single iteration."""
 
@@ -105,10 +304,40 @@ class _RequestState:
         "load_first_block",
         "load_blocks",
         "emitted_saves",
+        "request",
+        "window_present_from",
+        "saved_window",
+        "prompt_blocks",
+        "reservations",
+        "resume_block",
+        "resaved",
+        "recent_saves",
+        "page_view",
+        "window_saved_upto",
+        "prompt_len",
+        "local_tokens",
+        "resume_tokens",
+        "found",
+        "fa_stored",
+        "fa_end_exact",
+        "local_stored_end",
+        "skipped",
+        "resume_window",
     )
 
-    def __init__(self, chain: BlockHashChain):
+    def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
         self.chain = chain
+        #: The request itself, read for where this iteration's chunk starts and
+        #: whether it finishes the prompt.
+        self.request = request
+        #: Full blocks of the prompt, the only blocks saved under speculative
+        #: decoding.
+        self.prompt_blocks = prompt_blocks
+        #: Per sliding-window group, the first block of the offer's window the
+        #: store was found to hold.
+        self.window_present_from: Dict[int, int] = {}
+        #: Whether the window pages the prompt ends with were handed over.
+        self.saved_window = False
         #: The request's tokens, accumulated from the per-step deltas.
         self.tokens: List[int] = []
         #: Page slot index per block ordinal, per layer group.
@@ -119,10 +348,49 @@ class _RequestState:
         self.load_first_block = 0
         self.load_blocks = 0
         self.emitted_saves = False
+        #: Open prefix reservations by id, until released.
+        self.reservations: Dict[int, _Reservation] = {}
+        #: The block the request's computation started at (the prefix the local cache
+        #: and the store gave it), read at its first scheduled chunk.
+        self.resume_block: Optional[int] = None
+        #: Whether its whole prompt was listed again at the last chunk (long prefills only).
+        self.resaved = False
+        #: REBASE_DETECT_ENV: (layer group, block ordinal, page index) of the saves last addressed, checked at the next
+        #: observation of the request's pages; and the page indices last observed, per layer group.
+        self.recent_saves: List[Tuple[int, int, int]] = []
+        self.page_view: Dict[int, List[int]] = {}
+        #: WINDOW_REWIND_TAIL_ENV: per sliding-window group, the first tail block not yet handed to a save.
+        self.window_saved_upto: Dict[int, int] = {}
+        #: Pool ledger: the prompt's tokens, the local cache's match at the last lookup, where the first chunk started
+        #: (local cache plus store), and that lookup's outcome ("seeded": another rank probed; "none": no probe).
+        self.prompt_len = 0
+        self.local_tokens = 0
+        self.resume_tokens: Optional[int] = None
+        self.found: Optional[PrefixHit] = None
+        #: Save dedupe (SAVE_DEDUPE_ENV): the block range [from, end) whose full-attention pages the last lookup found
+        #: stored (None: no lookup answered), and whether `end` is where they stop (a probe of this rank) or only the
+        #: stored prompt end a seeded router lookup reported (they may reach further: probed at the first listing);
+        #: the end of the stored leading run of the local prefix below `from`, once probed at the first listing (None:
+        #: not probed); full-attention pages left out of the saves so far.
+        self.fa_stored: Optional[Tuple[int, int]] = None
+        self.fa_end_exact = False
+        self.local_stored_end: Optional[int] = None
+        self.skipped = 0
+        #: ENDPOINT_GC_EXACT_ENV: the store hit the request resumed from -- (the lookup's first block, its hit end
+        #: block, its window_present_from) -- recorded with the offer the first chunk used (synchronous loads) or the
+        #: confirmed prefix load (asynchronous); None: no store load.
+        self.resume_window: Optional[Tuple[int, int, Dict[int, int]]] = None
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
-    """Chooses which pages the Mooncake pool serves and which it receives."""
+    """Chooses which pages the Mooncake pool serves and which it receives.
+
+    Under tensor parallelism it runs on rank 0 for the whole server. Under
+    attention DP one runs on every rank, for the requests that rank owns, next to
+    that rank's worker (`resolve_local_worker` is per process).
+    """
+
+    supports_attention_dp = True
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -130,12 +398,165 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         validate_llm_args(llm_args)
         self._config = MooncakeStoreConnectorConfig.resolve(llm_args)
         self._tokens_per_block = int(llm_args.kv_cache_config.tokens_per_block)
+        # How far back from the longest full-attention hit a lookup searches for
+        # a prompt end whose window is stored.
+        reuse_config = getattr(llm_args.kv_cache_config, "block_reuse_config", None)
+        self._window_rewind_tokens = int(
+            getattr(reuse_config, "swa_endpoint_rewind_tokens", 0) or 0
+        )
+        # Rejected draft tokens shrink a request's page list during generation,
+        # and the freed slot goes to whichever request allocates next, while the
+        # page indices here only ever grow. Prompt blocks are allocated and
+        # filled before the first draft, so saving only those never names a
+        # slot another request owns. A disaggregated context server, which never
+        # generates, loses nothing by it.
+        spec_config = getattr(llm_args, "speculative_config", None)
+        self._prompt_blocks_only = bool(
+            spec_config is not None and (getattr(spec_config, "max_draft_len", 0) or 0) > 0
+        )
+        self._async_loads = os.environ.get(SYNC_LOAD_ENV, "0") != "1"
+        self._window_first = os.environ.get(WINDOW_FIRST_ENV, "1") != "0"
+        #: WINDOW_REWIND_TAIL_ENV: the tail length in blocks (0 = off); checked against copy-on-save below.
+        self._tail_blocks = 0
+        self._tail_logged = False
+        self._attach_endpoints = bool(os.environ.get(EVICTOR_ENV, ""))
+        self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
+        self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
+        #: ENDPOINT_GC_EXACT_ENV: retire the resumed-from window only at a whole stored end; decision counts since the
+        #: last report, in all, and the report clock.
+        exact = os.environ.get(ENDPOINT_GC_EXACT_ENV, "0") == "1"
+        self._gc_exact = exact and self._endpoint_gc
+        if exact and not self._gc_exact:
+            logger.error(
+                f"{ENDPOINT_GC_EXACT_ENV}=1 ignored: it refines the rank-side endpoint GC, which needs "
+                f"{ENDPOINT_GC_ENV}=1 (now {int(self._endpoint_gc)})"
+            )
+        elif self._gc_exact:
+            logger.info(
+                f"mooncake-store endpoint GC exact-end check on ({ENDPOINT_GC_EXACT_ENV}=1): the window a request "
+                "resumed from is retired only when its resume point is a whole stored prompt end (the lookup's stored "
+                "run, else one existence probe of the missing window pages)"
+            )
+        self.gc_exact_stats = {key: 0 for key in _GC_EXACT_KEYS}
+        self._gc_exact_reported_counts = dict(self.gc_exact_stats)
+        self._gc_exact_probe_s = 0.0
+        self._gc_exact_reported = time.monotonic()
+        self._gc_exact_kept_logged = False
+        self._ledger = os.environ.get(LEDGER_ENV, "1") != "0"
+        self._save_dedupe = os.environ.get(SAVE_DEDUPE_ENV, "0") == "1"
+        #: Whether the first dedupe that left pages out was logged (engagement).
+        self._dedupe_logged = False
+        #: The last metadata's save listing until its pass runs (V/oci1109/ROOT_CAUSE_NEU.md F1): per listed request the
+        #: save progress before the listing, and the GC removals pending before it; None once confirmed or reverted.
+        self._save_undo: Optional[Tuple[List[Tuple[_RequestState, tuple]], List[PageRemoval], list]] = None
+        #: Passes whose save listing was reverted (vetoed forwards), since the last report, and in all; report clock.
+        self._reverted = self._reverted_total = 0
+        self._reverted_reported = time.monotonic()
+        #: Pool ledger: master probes made on this rank per request (the req line's probes=), and whether the first
+        #: one was logged (engagement).
+        self._probes: Dict[int, int] = {}
+        self._probe_logged = False
+        #: Copy-on-save (worker COPY_ON_SAVE_ENV): a pass's saves are addressed with the page indices it runs on and
+        #: handed over in the same pass, whose wait_for_save copies them before its commit.
+        self._copy_on_save = copy_on_save_enabled()
+        #: Whether the first release of a saving request's pages without waiting for its puts was logged (engagement).
+        self._cos_release_logged = False
+        if self._copy_on_save:
+            if self._resave_min_tokens:
+                # Under copy-on-save every listed page is first copied into the ring, before the put checks what the
+                # pool holds. A long prompt's re-save lists its whole chain again (~4k pages for 130k tokens), so the
+                # pass outgrows the ring and the pages cut off its end -- this request's newest blocks and every later
+                # request's new pages -- are never saved (run 1006687: 13.4 % of ring pages dropped, 82 % of the
+                # copied pages already stored). Refused here, as the rewind tail is refused without copy-on-save.
+                logger.warning(
+                    f"mooncake-store: {RESAVE_MIN_TOKENS_ENV}={self._resave_min_tokens} ignored under copy-on-save: "
+                    "a re-save copies pages the pool already holds into the ring and crowds out new ones"
+                )
+                self._resave_min_tokens = 0
+        logger.info(
+            "mooncake-store re-save of long prompts: "
+            + (
+                f"on at >= {self._resave_min_tokens} computed tokens"
+                if self._resave_min_tokens
+                else f"off ({RESAVE_MIN_TOKENS_ENV}={os.environ.get(RESAVE_MIN_TOKENS_ENV, '0')}, "
+                f"copy-on-save {'on' if self._copy_on_save else 'off'})"
+            )
+        )
+        if self._save_dedupe:
+            logger.info(
+                "mooncake-store save dedupe on: full-attention pages a request's lookup found stored, and the stored "
+                f"leading run of a local prefix listed again, are not saved again ({SAVE_DEDUPE_ENV})"
+            )
+        if os.environ.get(WINDOW_REWIND_TAIL_ENV, "0") == "1":
+            if not self._copy_on_save:
+                logger.warning(
+                    f"mooncake-store: {WINDOW_REWIND_TAIL_ENV}=1 ignored: the rewind tail is saved pass by pass as it "
+                    "leaves the window, which is correct only under copy-on-save (TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE=1)"
+                )
+            elif self._window_rewind_tokens < self._tokens_per_block:
+                logger.warning(
+                    f"mooncake-store: {WINDOW_REWIND_TAIL_ENV}=1 ignored: swa_endpoint_rewind_tokens "
+                    f"({self._window_rewind_tokens}) is shorter than a block, so there is no tail"
+                )
+            else:
+                tail_tokens = min(
+                    int(os.environ.get(WINDOW_REWIND_TAIL_TOKENS_ENV, DEFAULT_WINDOW_REWIND_TAIL_TOKENS)),
+                    self._window_rewind_tokens,
+                )
+                self._tail_blocks = max(0, tail_tokens) // self._tokens_per_block
+                logger.info(
+                    f"mooncake-store: window rewind tail on: each prompt end stores the windows of every resume "
+                    f"point within {self._tail_blocks} blocks ({self._tail_blocks * self._tokens_per_block} tokens) "
+                    f"below it (lookup rewind {self._window_rewind_tokens} tokens)"
+                )
+        self._rebase_detect = os.environ.get(REBASE_DETECT_ENV, "0") == "1"
+        #: REBASE_DETECT_ENV totals: saves whose page moved after they were addressed, page indices that changed
+        #: between observations, observations made.
+        self.rebase_stats = {"save_page_moved": 0, "changed_indices": 0, "observations": 0}
+        self._rebase_reported = time.monotonic()
+        if self._rebase_detect:
+            # The engagement line: the counts below are only ever logged when something moved, or once a minute.
+            logger.warning(
+                f"mooncake-store REBASE DETECT on ({self._save_mode()})"
+            )
+        #: Pages for the worker's endpoint GC, collected while building metadata.
+        self._pending_removals: List[PageRemoval] = []
+        #: The last build's output, metadata and what it listed (requests, reservations), for `narrow_connector_meta`;
+        #: and how many times re-bound metadata was narrowed (the leader's 8138385; counter line).
+        self._last_output: Optional[SchedulerOutput] = None
+        self._last_meta: Optional[MooncakeStoreMetadata] = None
+        self._last_listed: frozenset = frozenset()
+        self._last_reservations: frozenset = frozenset()
+        self._narrowed = 0
         self._requests: Dict[int, _RequestState] = {}
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
+        self._lookup_cache_on = os.environ.get(LOOKUP_CACHE_ENV, "0") == "1"
+        self._lookup_cache_ttl = float(
+            os.environ.get(LOOKUP_CACHE_TTL_ENV, DEFAULT_LOOKUP_CACHE_TTL_S)
+        )
+        self._lookup_cache: Dict[int, _CachedLookup] = {}
+        self._lookup_cache_purged = 0.0
+        #: Lookups answered from the cache / sent to the master (report and tests).
+        self.lookup_cache_stats = {"hit": 0, "probe": 0, "seeded": 0}
+        #: Why remembered lookups did not answer.
+        self.lookup_cache_detail = {"miss_shallower": 0, "miss_expired": 0}
+        #: Host seconds of the claim lookup's parts (ADMISSION_DIAG_ENV): prompt read, hash chain, master probe.
+        self.lookup_parts: Optional[Dict[str, float]] = (
+            {"lookups": 0, "tokens_s": 0.0, "hash_s": 0.0, "master_s": 0.0, "master_calls": 0}
+            if os.environ.get(ADMISSION_DIAG_ENV, "0") == "1"
+            else None
+        )
+        self._lookup_reported = time.monotonic()
+        self._lookup_reported_counts: Dict[str, int] = {}
+        if self._lookup_cache_on:
+            logger.info(
+                f"mooncake-store lookup cache on (TTL {self._lookup_cache_ttl:g} s)"
+            )
 
         logger.warning(
             f"mooncake-store leader ready (role={self._config.role.value}, "
-            f"tokens_per_block={self._tokens_per_block})"
+            f"tokens_per_block={self._tokens_per_block}, "
+            f"reserved prefixes load {'asynchronously' if self._async_loads else 'synchronously'})"
         )
 
     def wait_for_initialization(self):
@@ -156,31 +577,236 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         Returns:
             Tokens the store can supply, and `False` for a synchronous load.
         """
+        found = self._lookup(request, num_computed_tokens)
+        if found is None:
+            return 0, False
+        state, first_block, hit_blocks, window_present_from = found
+        state.load_first_block = first_block
+        state.load_blocks = hit_blocks
+        state.window_present_from = window_present_from
+        return hit_blocks * self._tokens_per_block, False
+
+    def reserve_prefix(
+        self, request: LlmRequest, num_computed_tokens: int, reservation_id: int
+    ) -> Tuple[int, bool]:
+        """Promise the longest stored prefix beyond the local match, loaded later.
+
+        The runtime confirms all or part of the promise when it admits the
+        request, and the pages move only then, from `SchedulerOutput.prefix_loads`.
+        Nothing is pinned in the pool: a page evicted in between fails its load,
+        which is fatal under tensor parallelism, as on the synchronous path.
+
+        Returns:
+            Tokens promised from `num_computed_tokens`, and whether they load
+            asynchronously, with the request parked outside the batch meanwhile.
+        """
+        found = self._lookup(request, num_computed_tokens)
+        if found is None:
+            return 0, False
+        state, first_block, hit_blocks, window_present_from = found
+        start = first_block * self._tokens_per_block
+        end = start + hit_blocks * self._tokens_per_block
+        state.reservations[reservation_id] = _Reservation(start, end, window_present_from)
+        return end - start, self._async_loads
+
+    def release_prefix_reservation(
+        self, request: LlmRequest, reservation_id: int, start: int, end: int
+    ) -> None:
+        """Forget the released part of a reservation.
+
+        The pool holds no pin for it, so there is nothing to hand back: the
+        record only serves to check a confirmed load against the windows its
+        lookup verified.
+        """
+        state = self._requests.get(request.request_id)
+        reservation = None if state is None else state.reservations.get(reservation_id)
+        if reservation is None:
+            return
+        if start <= reservation.start and end >= reservation.end:
+            del state.reservations[reservation_id]
+        elif end >= reservation.end:
+            reservation.end = min(reservation.end, start)
+        elif start <= reservation.start:
+            reservation.start = max(reservation.start, end)
+
+    # ---- one lookup per request (LOOKUP_CACHE_ENV) ----
+
+    def _cached_hit(
+        self, request_id: int, seed: bytes, first_block: int
+    ) -> Optional[Tuple[int, Dict[int, int]]]:
+        """(blocks from `first_block`, windows' first stored blocks) from a remembered lookup, or None."""
+        if not self._lookup_cache_on:
+            return None
+        entry = self._lookup_cache.get(request_id)
+        if entry is None or entry.seed != seed:
+            return None
+        if first_block < entry.from_block:
+            self.lookup_cache_detail["miss_shallower"] += 1
+            return None
+        if time.monotonic() - entry.at > self._lookup_cache_ttl:
+            self.lookup_cache_detail["miss_expired"] += 1
+            return None
+        hit = max(0, entry.end_block - first_block)
+        present = {g: max(b, first_block) for g, b in entry.present_from.items()} if hit else {}
+        self.lookup_cache_stats["hit"] += 1
+        return hit, present
+
+    def _cached_chain(self, request_id: int, seed: bytes) -> Optional[BlockHashChain]:
+        entry = self._lookup_cache.get(request_id)
+        return entry.chain if entry is not None and entry.seed == seed else None
+
+    def _remember(
+        self,
+        request_id: int,
+        seed: bytes,
+        from_block: int,
+        end_block: int,
+        present_from: Dict[int, int],
+        chain: Optional[BlockHashChain] = None,
+        *,
+        seeded: bool = False,
+        found: Optional[PrefixHit] = None,
+    ) -> None:
+        if not self._lookup_cache_on:
+            return
+        now = time.monotonic()
+        if chain is None:
+            chain = self._cached_chain(request_id, seed)
+        self._lookup_cache[request_id] = _CachedLookup(
+            now, seed, int(from_block), int(end_block), dict(present_from), chain, found
+        )
+        self.lookup_cache_stats["seeded" if seeded else "probe"] += 1
+        if now - self._lookup_cache_purged > self._lookup_cache_ttl:
+            self._lookup_cache_purged = now
+            for rid in [r for r, e in self._lookup_cache.items() if now - e.at > self._lookup_cache_ttl]:
+                del self._lookup_cache[rid]
+
+    def seed_lookup(self, request: LlmRequest, end_tokens: int, present_from: Dict[int, int]) -> None:
+        """Remember the pool-aware router's lookup of `request`, made from block 0 on whichever rank probed it.
+
+        `request` need only carry the request id and what the reuse scope reads (salt, LoRA, multimodal fields); a
+        negative window entry means the probing rank reported none, and such a hit is not remembered.
+        """
+        if not self._lookup_cache_on or self._config.capacity_only or not self._config.role.loads:
+            return
+        scope = _reuse_scope(request)
+        if scope is None:
+            return
+        end_block = int(end_tokens) // self._tokens_per_block
+        present = {int(g): int(b) for g, b in present_from.items() if int(b) >= 0}
+        if end_block and set(self._windowed_groups()) - set(present):
+            return
+        self._remember(request.request_id, scope.seed(), 0, end_block, present, seeded=True)
+
+    def lookup_detail(self, request: LlmRequest, num_computed_tokens: int) -> Tuple[int, Dict[int, int]]:
+        """(stored prefix end in tokens, windows' first stored blocks) for the router; (0, {}) when none."""
+        if self._config.capacity_only or not self._config.role.loads:
+            return 0, {}
+        scope = _reuse_scope(request)
+        if scope is None:
+            return 0, {}
+        first_block = int(num_computed_tokens) // self._tokens_per_block
+        hit, present = self._probe_from(request, scope, first_block)
+        return ((first_block + hit) * self._tokens_per_block, present) if hit else (0, {})
+
+    def _probe_from(
+        self, request: LlmRequest, scope: ReuseScope, first_block: int
+    ) -> Tuple[int, Dict[int, int]]:
+        """Side-effect-free lookup from `first_block`: (hit blocks, windows' first stored blocks), cache-aware.
+
+        Records lookup statistics only with the lookup cache on, when it is the request's one lookup.
+        """
+        tokens = request.get_tokens(0)
+        last_block = (len(tokens) - 1) // self._tokens_per_block
+        if last_block <= first_block:
+            return 0, {}
+        seed = scope.seed()
+        cached = self._cached_hit(request.request_id, seed, first_block)
+        if cached is not None:
+            hit = min(cached[0], last_block - first_block)
+            return hit, (cached[1] if hit else {})
+        state = self._requests.get(request.request_id)
+        chain = self._cached_chain(request.request_id, seed)
+        if state is not None and len(state.chain.hashes) >= last_block:
+            chain = state.chain
+        elif chain is None or len(chain.hashes) < last_block:
+            chain = BlockHashChain(self._tokens_per_block, scope=scope)
+            chain.extend(tokens)
+        candidates = chain.hashes[first_block:last_block]
+        worker = self._require_worker()
+        present: Dict[int, int] = {}
+        found = None
+        self._count_probe(request.request_id)
+        if self._windowed_groups():
+            found = worker.find_prefix_hit(
+                candidates, first_block, self._window_rewind_tokens, record_stats=self._lookup_cache_on
+            )
+            hit, present = found.blocks, dict(found.window_present_from)
+        else:
+            hit = worker.count_prefix_hit(candidates)
+        self._remember(request.request_id, seed, first_block, first_block + hit, present, chain, found=found)
+        return hit, present
+
+    def _count_probe(self, request_id: int) -> None:
+        """Pool ledger: one master probe for `request_id` on this rank (the req line's probes=)."""
+        if not self._ledger:
+            return
+        if len(self._probes) >= PROBE_COUNTS_CAP and request_id not in self._probes:
+            self._probes.clear()
+        self._probes[request_id] = self._probes.get(request_id, 0) + 1
+        if not self._probe_logged:
+            self._probe_logged = True
+            logger.info(
+                f"mooncake-store lookup: request {request_id} probed the pool on rank {mpi_rank()} (first use; master "
+                "probes per request and rank are on the ledger req line, probes=)"
+            )
+
+    def _lookup(
+        self, request: LlmRequest, num_computed_tokens: int
+    ) -> Optional[Tuple[_RequestState, int, int, Dict[int, int]]]:
+        """The stored prefix after the local match: state, first block, blocks, windows.
+
+        None when there is nothing to offer, including for a request whose pages
+        no key can name; such a request gets no state and so no saves either.
+        """
         if self._config.capacity_only:
             # Neither a lookup nor a save will read the hash chain this would
             # otherwise build, which costs a SHA-256 over the whole prompt of
             # every request.
-            return 0, False
+            return None
 
         scope = _reuse_scope(request)
         if scope is None:
             # Leaving it without a `_RequestState` suppresses its saves too,
             # since `build_connector_meta` skips requests it has no state for.
-            return 0, False
+            return None
 
+        self._maybe_report_lookups()
+        parts = self.lookup_parts
+        started = time.perf_counter() if parts is not None else 0.0
         tokens = request.get_tokens(0)
+        if parts is not None:
+            read = time.perf_counter()
+            parts["tokens_s"] += read - started
         state = self._state_for(request, tokens, scope)
+        if parts is not None:
+            parts["hash_s"] += time.perf_counter() - read
+            parts["lookups"] += 1
         state.load_first_block = 0
         state.load_blocks = 0
+        state.window_present_from = {}
+        state.local_tokens = int(num_computed_tokens)
+        state.found = None
+        state.fa_stored = None
 
         if not self._config.role.loads:
-            return 0, False
+            return None
 
         # A partial local match means the boundary block is half computed on
         # device. Overwriting it with a stored page would discard tokens the
         # runtime already counted, so only whole-block offers are made.
         if num_computed_tokens % self._tokens_per_block:
-            return 0, False
+            return None
 
         first_block = num_computed_tokens // self._tokens_per_block
         # Stop one token short of the prompt: the runtime still has to run a
@@ -189,20 +815,74 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         last_block = (len(tokens) - 1) // self._tokens_per_block
         candidates = state.chain.hashes[first_block:last_block]
         if not candidates:
-            return 0, False
+            return None
 
-        hit_blocks = self._require_worker().count_prefix_hit(candidates)
+        window_present_from: Dict[int, int] = {}
+        seed = scope.seed()
+        cached = self._cached_hit(request.request_id, seed, first_block)
+        probe_started = time.perf_counter() if parts is not None and cached is None else 0.0
+        if cached is not None:
+            hit_blocks = min(cached[0], len(candidates))
+            window_present_from = cached[1] if hit_blocks else {}
+            entry = self._lookup_cache[request.request_id]
+            state.found = entry.found or _SEEDED
+            # A seeded entry knows the stored end (window complete there, so every full-attention page below it too),
+            # not where the full-attention pages stop.
+            state.fa_end_exact = entry.found is not None and entry.found.fa_end >= 0
+            state.fa_stored = (entry.from_block, entry.found.fa_end if state.fa_end_exact else entry.end_block)
+        else:
+            self._count_probe(request.request_id)
+            if self._windowed_groups():
+                hit = self._require_worker().find_prefix_hit(
+                    candidates, first_block, self._window_rewind_tokens
+                )
+                hit_blocks = hit.blocks
+                window_present_from = dict(hit.window_present_from)
+                state.found = hit
+                self._remember(
+                    request.request_id, seed, first_block, first_block + hit_blocks, window_present_from, found=hit
+                )
+            else:
+                hit_blocks = self._require_worker().count_prefix_hit(candidates)
+                state.found = PrefixHit(
+                    hit_blocks, outcome="full" if hit_blocks else "fa_miss", fa_end=first_block + hit_blocks
+                )
+                self._remember(request.request_id, seed, first_block, first_block + hit_blocks, {}, found=state.found)
+            state.fa_stored = (first_block, max(first_block, state.found.fa_end))
+            state.fa_end_exact = True
+        if parts is not None and cached is None:
+            parts["master_s"] += time.perf_counter() - probe_started
+            parts["master_calls"] += 1
         if hit_blocks == 0:
-            return 0, False
+            return None
 
-        state.load_first_block = first_block
-        state.load_blocks = hit_blocks
         logger.debug(
             f"mooncake-store matched {hit_blocks} blocks "
             f"({hit_blocks * self._tokens_per_block} tokens) "
             f"for request {request.request_id}"
         )
-        return hit_blocks * self._tokens_per_block, False
+        return state, first_block, hit_blocks, window_present_from
+
+    def estimate_prefix_tokens(self, request: LlmRequest, num_computed_tokens: int) -> int:
+        """Tokens the store could supply beyond `num_computed_tokens`, reserving nothing.
+
+        For admission heuristics only: no request state is created or changed
+        (a temporary hash chain is built when the request has none yet), and the
+        probe does not count in the lookup statistics. The answer can be stale
+        by the time the request is scheduled; the reservation re-checks. With
+        LOOKUP_CACHE_ENV on, the probe is remembered (and counted) instead, and
+        the reservation reuses it.
+        """
+        if self._config.capacity_only or not self._config.role.loads:
+            return 0
+        scope = _reuse_scope(request)
+        if scope is None:
+            return 0
+        tokens_per_block = self._tokens_per_block
+        # Offers start at a whole block (see `_lookup`), so estimate from the block start.
+        first_block = int(num_computed_tokens) // tokens_per_block
+        hit, _ = self._probe_from(request, scope, first_block)
+        return first_block * tokens_per_block + hit * tokens_per_block - int(num_computed_tokens)
 
     def update_state_after_alloc(self, request: LlmRequest, block_ids: List[int]):
         """No-op: page indices are read from the scheduler output instead.
@@ -212,11 +892,71 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         `RequestData.new_block_ids_by_layer_group`.
         """
 
+    def update_state_after_alloc_by_layer_group(
+        self, request: LlmRequest, block_ids_by_layer_group: List[List[int]]
+    ):
+        """No-op, as `update_state_after_alloc`: the scheduler output carries these."""
+
     # ---- work lists ----
+
+    #: The MooncakeStoreMetadata fields `narrow_connector_meta` filters by request / reservation.
+    NARROWED_FIELDS = ("loads", "saves", "prefix_loads", "window_removals")
+
+    def narrow_connector_meta(self, scheduler_output: SchedulerOutput) -> MooncakeStoreMetadata:
+        """The metadata last built for `scheduler_output`, minus what the output no longer lists (the leader's 8138385).
+
+        `KvCacheConnectorManager.release_unstarted_prefix_loads` trims the bound output (an abandoned reservation and its
+        request) and asks for metadata again. `build_connector_meta` is stateful -- every listed request's new tokens are
+        appended to its chain, its page map recorded, its save progress advanced, its superseded windows queued -- so a
+        second build of the same output would replay those deltas for every co-listed request: doubled tokens (wrong
+        block hashes and ordinals for its later saves and the endpoint) and empty load / save lists for this pass (the
+        offers were consumed and the progress advanced by the first build). The pages this pass already named do not
+        change, so the first metadata is kept minus the requests and reservations the output dropped: their loads,
+        saves and superseded-window removals (their new end is not saved, so the old window must stay).
+        Entries of requests the output never listed stay. A different output
+        object is built normally.
+        """
+        if self._last_meta is None or self._last_output is not scheduler_output:
+            return self.build_connector_meta(scheduler_output)
+        listed = frozenset(
+            data.request_id for data in (*scheduler_output.new_requests, *scheduler_output.cached_requests)
+        )
+        reservations = frozenset(load.reservation_id for load in scheduler_output.prefix_loads)
+        dropped = self._last_listed - listed
+        dropped_res = self._last_reservations - reservations
+        last = self._last_meta
+        # dataclasses.replace: a field added to MooncakeStoreMetadata later is carried over, not silently dropped (main's
+        # review); NARROWED_FIELDS lists the per-request / per-reservation ones this method filters (a test pins the set).
+        narrowed = dataclasses.replace(
+            last,
+            loads=[entry for entry in last.loads if entry.request_id not in dropped],
+            saves=[entry for entry in last.saves if entry.request_id not in dropped],
+            prefix_loads=[item for item in last.prefix_loads if item.reservation_id not in dropped_res],
+            window_removals=[item for item in last.window_removals if item.request_id not in dropped],
+        )
+        self._last_meta, self._last_listed, self._last_reservations = narrowed, listed, reservations
+        self._narrowed += 1
+        logger.info(
+            f"mooncake-store metadata narrowed after a released reservation: requests {sorted(dropped)}, reservations "
+            f"{sorted(dropped_res)} dropped; {len(narrowed.saves)} saves, {len(narrowed.loads)} loads, "
+            f"{len(narrowed.prefix_loads)} prefix loads kept; narrowed {self._narrowed} times so far (no rebuild)"
+        )
+        return narrowed
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MooncakeStoreMetadata:
         """Turn this iteration's scheduled requests into load and save lists."""
         metadata = MooncakeStoreMetadata()
+        self._last_output, self._last_meta = scheduler_output, metadata
+        self._last_listed = frozenset(
+            data.request_id for data in (*scheduler_output.new_requests, *scheduler_output.cached_requests)
+        )
+        self._last_reservations = frozenset(load.reservation_id for load in scheduler_output.prefix_loads)
+        undo: List[Tuple[_RequestState, tuple]] = []
+        pending_before = list(self._pending_removals)
+        # Confirmed reservations, each listed once; an asynchronous one's
+        # request is parked outside the batch until its pages are reported.
+        for load in scheduler_output.prefix_loads:
+            metadata.prefix_loads.append(self._prefix_load_transfers(load))
         for request_data in (*scheduler_output.new_requests, *scheduler_output.cached_requests):
             state = self._requests.get(request_data.request_id)
             if state is None:
@@ -226,7 +966,28 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
             state.tokens.extend(request_data.new_tokens)
             state.chain.extend(state.tokens)
-            self._record_pages(state, request_data)
+            current = getattr(request_data, "current_block_ids_by_layer_group", None)
+            if self._rebase_detect and current:
+                self._observe_pages(state, current)
+            if self._copy_on_save and current:
+                # The pages this pass runs on, all of them: its saves are copied at its wait_for_save, before its
+                # commit or anything after it can move one.
+                state.pages = {group: _int_list(indices) for group, indices in enumerate(current)}
+            else:
+                self._record_pages(state, request_data)
+            if state.resume_block is None:
+                # The first chunk starts where the local cache and the store left off. Unlike
+                # `computed_position`, this counts the store's tokens too.
+                position = int(getattr(state.request, "context_current_position", 0) or 0)
+                state.resume_block = position // self._tokens_per_block
+                state.resume_tokens = position
+                if state.resume_window is None and state.load_blocks:
+                    # The synchronous offer this chunk runs with (a confirmed prefix load recorded its own).
+                    state.resume_window = (
+                        state.load_first_block,
+                        state.load_first_block + state.load_blocks,
+                        dict(state.window_present_from),
+                    )
 
             loads = self._loads_for(state, request_data)
             if loads.pages:
@@ -241,11 +1002,69 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state.load_blocks = 0
 
             if self._config.role.saves:
-                saves = self._saves_for(state, request_data)
+                undo.append((state, _save_progress(state)))
+                ordinals = [] if self._rebase_detect else None
+                saves = self._saves_for(state, request_data, ordinals)
                 if saves.pages:
                     state.emitted_saves = True
                     metadata.saves.append(saves)
+                    if ordinals is not None:
+                        state.recent_saves = [
+                            (page.layer_group_id, block, page.page_index)
+                            for page, block in zip(saves.pages, ordinals)
+                        ]
+        if self._pending_removals:
+            metadata.window_removals, self._pending_removals = self._pending_removals, []
+        listed = undo or metadata.window_removals
+        self._save_undo = (undo, pending_before) if listed else None
+        if self._rebase_detect and time.monotonic() - self._rebase_reported >= REBASE_REPORT_INTERVAL_S:
+            self._rebase_reported = time.monotonic()
+            stats = self.rebase_stats
+            logger.info(
+                f"mooncake-store REBASE DETECT totals: save_page_moved={stats['save_page_moved']}, "
+                f"changed_indices={stats['changed_indices']}, observations={stats['observations']} "
+                f"({self._save_mode()})"
+            )
         return metadata
+
+    def confirm_forwarded_saves(self) -> None:
+        """The pass of the last metadata ran (its `wait_for_save` was called): its save listing stands."""
+        self._save_undo = None
+
+    def revert_unforwarded_saves(self) -> None:
+        """The last metadata's pass was vetoed after it was built (ROOT_CAUSE_NEU F1): undo its save listing.
+
+        Under attention DP the executor builds and binds a pass's metadata, then removes the requests parked on an
+        asynchronous prefix load; a rank left empty vetoes every rank's forward, so no `wait_for_save` copies or puts
+        that metadata's saves and the next pass's metadata replaces it. The vetoed requests did not compute and are
+        scheduled again with the same chunk; with their save progress (`saved_upto`, `saved_window`, the rewind tail,
+        the dedupe count) restored and the GC removals that were pending put back, that pass lists the same pages, the
+        prompt end and its removals again (diag 1699942: 30.9 % of prompt ends were never saved). Loads are not
+        reverted: they were dispatched before the veto. Nothing is saved from the vetoed pass, whose pages hold no new KV.
+        """
+        if self._save_undo is None:
+            return
+        undo, pending_before = self._save_undo
+        self._save_undo = None
+        for state, progress in undo:
+            if self._requests.get(state.request.request_id) is state:
+                _restore_save_progress(state, progress)
+        self._pending_removals = pending_before + self._pending_removals
+        self._reverted += 1
+        self._reverted_total += 1
+        if self._reverted_total == 1:
+            logger.info(
+                f"mooncake-store: reverted the save listing of a vetoed pass ({len(undo)} request(s), "
+                f"{len(pending_before)} pending GC removal(s) put back); the requests list those saves again when their "
+                "chunk runs (first use; a per-minute count follows when it recurs)"
+            )
+        now = time.monotonic()
+        if now - self._reverted_reported >= LOOKUP_REPORT_INTERVAL_S:
+            logger.info(
+                f"mooncake-store: reverted the save listing of {self._reverted} vetoed pass(es) in "
+                f"{now - self._reverted_reported:.0f}s ({self._reverted_total} in all)"
+            )
+            self._reverted, self._reverted_reported = 0, now
 
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
         """Report whether pages must stay pinned for in-flight saves.
@@ -262,7 +1081,69 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             overwrite bytes mid-transfer.
         """
         state = self._requests.pop(request.request_id, None)
+        self._lookup_cache.pop(request.request_id, None)
+        probes = self._probes.pop(request.request_id, 0)
+        if state is not None and self._ledger:
+            self._log_ledger(state, probes)
+        if self._copy_on_save:
+            # Copy-on-save: every page a save reads was copied in its pass, before the pass committed, and anything that
+            # reuses a page is ordered after that copy on the GPU. So no page waits for a put: finishing and preemption
+            # release at once, and a slow or stuck put holds only its ring range, never KV.
+            if state is not None and state.emitted_saves and not self._cos_release_logged:
+                self._cos_release_logged = True
+                logger.info(
+                    f"mooncake-store copy-on-save: released request {request.request_id}'s pages without waiting for "
+                    "its puts (first use; its saves were copied in their passes)"
+                )
+            return False
         return bool(state is not None and state.emitted_saves)
+
+    def _log_ledger(self, state: _RequestState, probes: int) -> None:
+        """Pool ledger: one line per finished request (tools/pool_ledger.py joins it with the save and GC lines).
+
+        Tokens: isl (prompt), local (the device cache's match at the last lookup), resume (where the first chunk
+        started: local cache plus store; -1 if never scheduled), pool = resume - local, computed = isl - resume.
+        Blocks: end_block (the prompt end its window save stores), fa_end_block (where the lookup's full-attention hit
+        ended; -1 unknown). Hashes (12 hex of the block hash, which covers the whole prefix): root (blocks 0..3),
+        end_hash (block end_block - 1), resume_hash (the block before resume). reason: the lookup's outcome -- full,
+        rewound, recovered, window_miss, fa_miss, probe_failed; seeded (another rank probed: outcome unknown here) or
+        none (no probe: a partial-block local match, nothing beyond it, or a role that does not load). end_window:
+        window pages stored / needed at fa_end_block, beyond the local match. probes: master probes this rank made for
+        the request (its own lookups and, under the pool-aware router, its routing probe; a seeded answer is none).
+        skipped: full-attention pages the save dedupe left out (SAVE_DEDUPE_ENV).
+        """
+        hashes = state.chain.hashes
+        resume = -1 if state.resume_tokens is None else state.resume_tokens
+        resume_block = max(0, resume) // self._tokens_per_block
+        end_block = min(state.prompt_len // self._tokens_per_block, len(hashes))
+        found = state.found
+        reason = (found.outcome or "unknown") if found is not None else "none"
+        known = found is not None and found.fa_end >= 0
+        logger.info(
+            f"mooncake-store ledger req: rank={mpi_rank()} req={state.request.request_id} "
+            f"root={hashes[min(3, len(hashes) - 1)].hex()[:12] if hashes else '-'} isl={state.prompt_len} "
+            f"local={state.local_tokens} resume={resume} pool={max(0, resume - state.local_tokens)} "
+            f"computed={state.prompt_len - resume if resume >= 0 else -1} end_block={end_block} "
+            f"end_hash={hashes[end_block - 1].hex()[:12] if 0 < end_block <= len(hashes) else '-'} "
+            f"resume_hash={hashes[resume_block - 1].hex()[:12] if 0 < resume_block <= len(hashes) else '-'} "
+            f"reason={reason} fa_end_block={found.fa_end if known else -1} "
+            f"end_window={f'{found.end_window[0]}/{found.end_window[1]}' if known else '-'} probes={probes} "
+            f"skipped={state.skipped} t={time.time():.3f}"
+        )
+
+    def request_finished_by_layer_group(
+        self, request: LlmRequest, cache_block_ids_by_layer_group: List[List[int]]
+    ) -> bool:
+        """`request_finished` for a cache of several layer groups, a sliding window's.
+
+        The answer does not depend on the page indices, so it is the same. Under REBASE_DETECT_ENV the indices are the
+        request's final pages, the last observation of its saves.
+        """
+        if self._rebase_detect and cache_block_ids_by_layer_group:
+            state = self._requests.get(request.request_id)
+            if state is not None:
+                self._observe_pages(state, cache_block_ids_by_layer_group)
+        return self.request_finished(request, [])
 
     def request_reset(self, request: LlmRequest) -> None:
         """Forget a request whose pages were released for it to run again.
@@ -270,7 +1151,80 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         `pages` and `saved_upto` describe the allocation that was just freed,
         and the lookup preceding the next attempt rebuilds the rest.
         """
-        self._requests.pop(request.request_id, None)
+        state = self._requests.pop(request.request_id, None)
+        self._lookup_cache.pop(request.request_id, None)
+
+    def _maybe_report_lookups(self) -> None:
+        """Once per LOOKUP_REPORT_INTERVAL_S: the lookup cache's counters and the claim lookup's part timers."""
+        parts = self.lookup_parts
+        if not self._lookup_cache_on and parts is None:
+            return
+        now = time.monotonic()
+        elapsed = now - self._lookup_reported
+        if elapsed < LOOKUP_REPORT_INTERVAL_S:
+            return
+        self._lookup_reported = now
+        fields = []
+        if self._lookup_cache_on:
+            counts = {**self.lookup_cache_stats, **self.lookup_cache_detail}
+            last = self._lookup_reported_counts
+            d = {key: value - last.get(key, 0) for key, value in counts.items()}
+            self._lookup_reported_counts = counts
+            asked = d["hit"] + d["probe"]
+            fields.append(
+                f"cache hit {d['hit']}, probe {d['probe']}, seeded {d['seeded']}, "
+                f"miss shallower {d['miss_shallower']}, miss expired {d['miss_expired']}, "
+                f"hit rate {100.0 * d['hit'] / max(1, asked):.1f} %"
+            )
+        if parts is not None:
+            n = max(1, int(parts["lookups"]))
+            m = max(1, int(parts["master_calls"]))
+            fields.append(
+                f"claim lookups {int(parts['lookups'])}: prompt read {parts['tokens_s'] * 1e3:.0f} ms "
+                f"({parts['tokens_s'] * 1e3 / n:.2f} ms each), hash {parts['hash_s'] * 1e3:.0f} ms "
+                f"({parts['hash_s'] * 1e3 / n:.2f} ms each), master {int(parts['master_calls'])} calls "
+                f"{parts['master_s'] * 1e3:.0f} ms ({parts['master_s'] * 1e3 / m:.2f} ms each)"
+            )
+            for key in parts:
+                parts[key] = 0 if key in ("lookups", "master_calls") else 0.0
+        logger.info(f"mooncake-store lookup report over {elapsed:.0f}s: " + "; ".join(fields))
+
+    def _save_mode(self) -> str:
+        """How saves are addressed, for the detector's lines: under copy-on-save a page moving after its pass's copy
+        is harmless (the copy holds the pass's bytes), so the counts there describe the runtime, not the saves."""
+        return f"copy-on-save {'on' if self._copy_on_save else 'off'}"
+
+    def _observe_pages(self, state: _RequestState, current: Sequence[Sequence[int]]) -> None:
+        """REBASE_DETECT_ENV: compare the request's current page indices with its last addressed saves and view."""
+        moved = 0
+        for group, block, page_index in state.recent_saves:
+            indices = current[group] if group < len(current) else ()
+            now = int(indices[block]) if block < len(indices) else BAD_PAGE_INDEX
+            if now != page_index and now != BAD_PAGE_INDEX:
+                moved += 1
+        state.recent_saves = []
+        changed = 0
+        for group, indices in enumerate(current):
+            view = state.page_view.get(group)
+            if view is not None:
+                changed += _changed_indices(view, indices)
+            state.page_view[group] = _int_list(indices)
+        stats = self.rebase_stats
+        stats["observations"] += 1
+        stats["changed_indices"] += changed
+        if moved:
+            stats["save_page_moved"] += moved
+            stats["events"] = stats.get("events", 0) + 1
+            if stats["events"] <= 50 or stats["events"] % 100 == 0:
+                logger.warning(
+                    f"mooncake-store REBASE DETECT: {moved} page(s) that saves of request "
+                    f"{state.request.request_id} were addressed with now belong to another block or request (a commit "
+                    f"rebased them; {self._save_mode()}); totals {stats}"
+                )
+
+    def pool_window_groups(self) -> Tuple[int, ...]:
+        """Sliding-window layer groups, in the order lookup details carry them."""
+        return tuple(sorted(self._windowed_groups()))
 
     # ---- internals ----
 
@@ -279,12 +1233,73 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._worker = resolve_local_worker()
         return self._worker
 
+    def _windowed_groups(self) -> Tuple[int, ...]:
+        """Sliding-window layer groups of the registered layout."""
+        return tuple(getattr(self._require_worker(), "windowed_group_ids", ()))
+
+    def _prefix_load_transfers(self, load: PrefixLoad) -> PrefixLoadTransfers:
+        """The pages a confirmed reservation fills, into the pages the runtime allocated.
+
+        A sliding-window group has pages only for the blocks its window reads at
+        the load's end, and each of those has to be one the lookup found
+        stored, or the replay would read a page nothing wrote.
+        """
+        state = self._requests.get(load.request_id)
+        reservation = None if state is None else state.reservations.get(load.reservation_id)
+        if reservation is None:
+            raise RuntimeError(
+                f"mooncake-store: prefix load {load.reservation_id} of request "
+                f"{load.request_id} has no reservation behind it"
+            )
+        tokens_per_block = self._tokens_per_block
+        first, end = load.start // tokens_per_block, load.end // tokens_per_block
+        # ENDPOINT_GC_EXACT_ENV: the lookup behind this load (its first block bounds the stored run it reported).
+        state.resume_window = (
+            reservation.start // tokens_per_block,
+            reservation.end // tokens_per_block,
+            dict(reservation.window_present_from),
+        )
+        windowed = self._windowed_groups()
+        worker = self._require_worker()
+        transfers = RequestTransfers(load.request_id)
+        for layer_group_id, indices in enumerate(load.block_ids_by_layer_group):
+            is_window = layer_group_id in windowed
+            # Sinks sit below the window's tail and every lookup requires them.
+            sinks = worker.sink_blocks(layer_group_id) if is_window else 0
+            present_from = reservation.window_present_from.get(layer_group_id, end)
+            for block in range(first, end):
+                page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
+                if page_index == BAD_PAGE_INDEX and is_window:
+                    # The window has passed this block, so nothing reads it.
+                    continue
+                if page_index == BAD_PAGE_INDEX or (is_window and sinks <= block < present_from):
+                    raise RuntimeError(
+                        f"mooncake-store: request {load.request_id} loads blocks "
+                        f"[{first}, {end}) and layer group {layer_group_id} would read "
+                        f"block {block}, which the store was not found to hold. Loading "
+                        "the rest would leave that page unwritten."
+                    )
+                transfers.pages.append(
+                    PageTransfer(state.chain.hashes[block], layer_group_id, page_index)
+                )
+        # The store already has what it supplies, so none of it is written back.
+        state.saved_upto = max(state.saved_upto, end)
+        return PrefixLoadTransfers(load.reservation_id, load.is_async, transfers)
+
     def _state_for(
         self, request: LlmRequest, tokens: List[int], scope: ReuseScope
     ) -> _RequestState:
         state = self._requests.get(request.request_id)
         if state is None:
-            state = _RequestState(BlockHashChain(self._tokens_per_block, scope=scope))
+            # Looked up before the request is scheduled, so `tokens` is its prompt.
+            # The lookup cache may hold this request's chain already (LOOKUP_CACHE_ENV): hash the prompt once.
+            chain = self._cached_chain(request.request_id, scope.seed())
+            state = _RequestState(
+                chain if chain is not None else BlockHashChain(self._tokens_per_block, scope=scope),
+                request,
+                len(tokens) // self._tokens_per_block,
+            )
+            state.prompt_len = len(tokens)
             self._requests[request.request_id] = state
         # The lookup runs before the request is scheduled, so the chain has to
         # be ready before any scheduler output exists.
@@ -309,6 +1324,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     def _loads_for(self, state: _RequestState, request_data: RequestData) -> RequestTransfers:
         transfers = RequestTransfers(request_data.request_id)
+        if state.load_blocks:
+            windowed = self._windowed_groups()
+            if windowed:
+                self._append_window_loads(state, transfers, windowed)
+                return transfers
         limit = self._addressable_blocks(state)
         for offset in range(state.load_blocks):
             block = state.load_first_block + offset
@@ -320,19 +1340,332 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._append_pages(state, transfers, block)
         return transfers
 
-    def _saves_for(self, state: _RequestState, request_data: RequestData) -> RequestTransfers:
+    def _saves_for(
+        self, state: _RequestState, request_data: RequestData, ordinals: Optional[List[int]] = None
+    ) -> RequestTransfers:
+        """This pass's saves; `ordinals`, when given, receives each page's block ordinal."""
         transfers = RequestTransfers(request_data.request_id)
+        windowed = self._windowed_groups()
         limit = self._addressable_blocks(state)
-        for block in range(state.saved_upto, limit):
-            self._append_pages(state, transfers, block)
+        if self._prompt_blocks_only:
+            limit = min(limit, state.prompt_blocks)
+        request = state.request
+        chunk_size = getattr(request, "context_chunk_size", None)
+        if getattr(request, "is_context_init_state", False) and chunk_size is not None:
+            # The cache allocates a little past the chunk (a drafter's extra KV tokens), so a page can exist for a
+            # block only the next chunk computes. Save just the blocks this forward completes.
+            completed = int(request.context_current_position) + int(chunk_size)
+            limit = min(limit, completed // self._tokens_per_block)
+        save_window = bool(windowed) and not state.saved_window and self._finishes_prompt(state)
+        if self._tail_blocks and windowed and getattr(request, "is_context_init_state", False):
+            self._append_tail_pages(state, transfers, windowed, limit, ordinals)
+        if save_window and self._window_first:
+            self._append_window_pages(state, transfers, windowed, ordinals)
+        first = state.saved_upto
+        resaving = False
+        if self._resave_min_tokens and not state.resaved and self._finishes_prompt(state):
+            computed = len(state.tokens) - (state.resume_block or 0) * self._tokens_per_block
+            if computed >= self._resave_min_tokens:
+                # A long prefill wrote its first blocks minutes ago and never touched them again, so the pool can
+                # evict the head of the chain before the conversation's next turn arrives. Listing the whole prompt
+                # once more makes `_put` refresh what the pool still holds and rewrite what it evicted, from pages
+                # this request still holds.
+                first = 0
+                state.resaved = True
+                resaving = True
+        # A re-save lists stored pages on purpose (it refreshes them), so the dedupe stays out of that pass.
+        stored = self._stored_ranges(state, first, limit) if self._save_dedupe and not resaving else []
+        start = first
+        for lo, hi in (*stored, (limit, limit)):
+            for block in range(start, lo):
+                self._append_pages(state, transfers, block, skip=windowed, ordinals=ordinals)
+            start = hi
+        if stored:
+            self._count_skipped(state, stored, windowed)
         state.saved_upto = max(state.saved_upto, limit)
+        if save_window:
+            if not self._window_first:
+                self._append_window_pages(state, transfers, windowed, ordinals)
+            state.saved_window = True
+            transfers.skipped = state.skipped
+            transfers.end_block = self._prompt_end(state)
+            if transfers.end_block > 0:
+                transfers.end_hash = state.chain.hashes[transfers.end_block - 1]
+            gc_end = 0
+            if self._endpoint_gc:
+                removals, gc_end = self._retire_windows(state, windowed, request_data.request_id)
+                self._pending_removals.extend(removals)
+            if self._attach_endpoints:
+                end = self._prompt_end(state)
+                transfers.endpoint = EndpointRef(
+                    end, int(state.resume_block or 0), state.chain, self.endpoint_unit_blocks(end), gc_end,
+                )
         return transfers
 
-    def _append_pages(self, state: _RequestState, transfers: RequestTransfers, block: int) -> None:
-        """Add one block's page from every layer group, or none of them."""
+    def _stored_ranges(self, state: _RequestState, first: int, limit: int) -> List[Tuple[int, int]]:
+        """Disjoint, ascending block ranges within [first, limit) whose full-attention pages are known to be stored
+        (SAVE_DEDUPE_ENV): the leading stored run of a local prefix this request lists again, and what its lookup
+        found stored (for a seeded lookup, extended by one probe of the leading stored run past its end).
+
+        The local prefix [first, from) is listed again only when the store offered nothing beyond the local match
+        (an offer moves `saved_upto` past it); its full-attention keys are probed once, at the first listing, and only
+        the leading stored run is left out, so a chain with an evicted block is written back from that block on.
+        """
+        if state.fa_stored is None or first >= limit:
+            return []
+        if not state.fa_end_exact:
+            # A seeded lookup: a request that resumes below a lost end recomputes blocks whose full-attention pages
+            # may still be stored past the end it reported; their leading stored run is probed once.
+            lookup_from, lookup_end = state.fa_stored
+            hashes = state.chain.hashes[lookup_end:min(len(state.chain.hashes), state.prompt_blocks)]
+            state.fa_stored = (lookup_from, lookup_end + self._require_worker().count_stored_full_attention(hashes))
+            state.fa_end_exact = True
+        lookup_from, lookup_end = state.fa_stored
+        ranges = []
+        if first < lookup_from:
+            if state.local_stored_end is None:
+                hashes = state.chain.hashes[first:lookup_from]
+                state.local_stored_end = first + self._require_worker().count_stored_full_attention(hashes)
+            ranges.append((first, min(state.local_stored_end, limit)))
+        ranges.append((max(first, lookup_from), min(lookup_end, limit)))
+        merged: List[Tuple[int, int]] = []
+        for lo, hi in ranges:
+            if lo >= hi:
+                continue
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    def _count_skipped(
+        self, state: _RequestState, stored: List[Tuple[int, int]], windowed: Tuple[int, ...]
+    ) -> None:
+        """Count the full-attention pages `stored` left out of this pass (ledger) and log the first such pass."""
+        groups = sum(1 for layer_group_id in state.pages if layer_group_id not in windowed)
+        pages = groups * sum(hi - lo for lo, hi in stored)
+        state.skipped += pages
+        if pages and not self._dedupe_logged:
+            self._dedupe_logged = True
+            logger.info(
+                f"mooncake-store save dedupe: request {state.request.request_id} leaves out {pages} full-attention "
+                f"pages already stored, blocks {stored} (lookup found [{state.fa_stored[0]}, {state.fa_stored[1]}), "
+                f"local prefix stored up to {state.local_stored_end}) (first use; {SAVE_DEDUPE_ENV})"
+            )
+
+    # ---- endpoint units (WINDOW_REWIND_TAIL_ENV; the pool evictor's unit) ----
+
+    def _prompt_end(self, state: _RequestState) -> int:
+        """The prompt's last whole block (exclusive), as `_append_window_pages` stores it."""
+        return min(len(state.tokens) // self._tokens_per_block, len(state.chain.hashes))
+
+    def _unit_from(self, layer_group_id: int, end_block: int) -> int:
+        """First non-sink block of `end_block`'s endpoint unit in a sliding-window group.
+
+        The windows of every resume point p in [end - T, end] (T the tail, 0 when off): [stale_from(end - T), end).
+        """
+        worker = self._require_worker()
+        lowest = max(0, end_block - self._tail_blocks)
+        _, stale_from = worker.stale_blocks(layer_group_id, lowest * self._tokens_per_block)
+        return max(int(stale_from), int(worker.sink_blocks(layer_group_id)))
+
+    def endpoint_unit_blocks(self, end_block: int) -> Dict[int, List[int]]:
+        """Per sliding-window group, the blocks a prompt end at `end_block` stores: its sinks, its window and (with
+        WINDOW_REWIND_TAIL_ENV) the windows of the resume points up to T blocks below it. The one definition of the
+        endpoint unit: what the last passes save, what the endpoint GC removes when a later end supersedes it, and
+        what the pool evictor keeps or evicts together."""
+        worker = self._require_worker()
+        units: Dict[int, List[int]] = {}
+        for layer_group_id in self._windowed_groups():
+            sinks = min(int(worker.sink_blocks(layer_group_id)), end_block)
+            units[layer_group_id] = [*range(sinks), *range(self._unit_from(layer_group_id, end_block), end_block)]
+        return units
+
+    def _append_tail_pages(
+        self,
+        state: _RequestState,
+        transfers: RequestTransfers,
+        windowed: Tuple[int, ...],
+        limit: int,
+        ordinals: Optional[List[int]] = None,
+    ) -> None:
+        """The rewind tail's blocks this pass completes, while the window still holds them (WINDOW_REWIND_TAIL_ENV).
+
+        The tail is [unit_from(E), window_from(E)) per sliding-window group: the window at E itself is saved by the
+        prompt's last pass as always (it is held there), the tail below it leaves the device window chunk by chunk.
+        A block is handed over in the pass that computes it (or, below the resume point, the first pass that still
+        holds it); copy-on-save copies the pass's pages before its commit, so the bytes are this pass's.
+        """
+        end = min(state.prompt_blocks, len(state.chain.hashes))
+        worker = self._require_worker()
+        logged = False
+        for layer_group_id in windowed:
+            indices = state.pages.get(layer_group_id, [])
+            tail_from = self._unit_from(layer_group_id, end)
+            _, window_from = worker.stale_blocks(layer_group_id, end * self._tokens_per_block)
+            tail_end = min(int(window_from), end)
+            start = max(tail_from, state.window_saved_upto.get(layer_group_id, tail_from))
+            stop = min(tail_end, limit)
+            for block in range(start, stop):
+                page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
+                if page_index == BAD_PAGE_INDEX:
+                    continue
+                transfers.pages.append(PageTransfer(state.chain.hashes[block], layer_group_id, page_index))
+                if ordinals is not None:
+                    ordinals.append(block)
+                logged = True
+            if stop > start:
+                state.window_saved_upto[layer_group_id] = stop
+        if logged and not self._tail_logged:
+            self._tail_logged = True
+            logger.info(
+                f"mooncake-store window rewind tail saved: request {state.request.request_id}, end block {end}, "
+                f"tail blocks from {min(self._unit_from(g, end) for g in windowed)} "
+                f"({WINDOW_REWIND_TAIL_ENV})"
+            )
+
+    def _retire_windows(
+        self, state: _RequestState, windowed: Tuple[int, ...], request_id: Optional[int] = None
+    ) -> Tuple[List[PageRemoval], int]:
+        """The superseded-window removals this prompt end queues now, and the end block they belong to (0: none):
+        the window this request resumed from (`_superseded_window`)."""
+        removals = self._superseded_window(state, windowed, request_id)
+        if removals and self._gc_exact and not self._resume_unit_whole(state, windowed):
+            return [], 0
+        return removals, (int(state.resume_block or 0) if removals else 0)
+
+    def _resume_unit_whole(self, state: _RequestState, windowed: Tuple[int, ...]) -> bool:
+        """ENDPOINT_GC_EXACT_ENV: whether the store holds every window page of the resume point's endpoint unit
+        [unit_from(g, p), p), i.e. p is a whole stored prompt end whose window this request now supersedes.
+
+        Where the store hit the request resumed from covers p (its first block < p <= its end), that lookup's stored
+        run decides: reaching unit_from(p) means whole; stopping above it means a gap (p is a point in another end's
+        rewind tail, or the run was cut where the lookup stopped probing): not whole, nothing removed. A run that
+        stops exactly at the lookup's first block says nothing below it (those blocks were on device), so that part is
+        probed. Without a covering hit (a local-cache resume) the unit is probed. One existence call for all groups;
+        a failed probe keeps the window."""
+        resume = int(state.resume_block or 0)
+        hit = state.resume_window
+        stats = self.gc_exact_stats
+        to_probe: Dict[int, List[int]] = {}
+        verdict: Optional[bool] = None
+        for layer_group_id in windowed:
+            unit_from = self._unit_from(layer_group_id, resume)
+            if unit_from >= resume:
+                continue
+            present_from = None
+            if hit is not None and hit[0] < resume <= hit[1]:
+                present_from = hit[2].get(layer_group_id)
+            if present_from is None:
+                to_probe[layer_group_id] = list(range(unit_from, resume))
+            elif present_from <= unit_from:
+                continue
+            elif present_from == hit[0]:
+                to_probe[layer_group_id] = list(range(unit_from, present_from))
+            else:
+                verdict = False
+                stats["kept_lookup"] += 1
+                self._gc_exact_kept(state, resume, f"layer group {layer_group_id}'s stored run starts at block "
+                                    f"{present_from}, above the unit's {unit_from} (the lookup's)")
+                break
+        if verdict is None and not to_probe:
+            verdict = True
+            stats["retired_lookup"] += 1
+        elif verdict is None:
+            stats["probes"] += 1
+            started = time.perf_counter()
+            stored = self._require_worker().window_blocks_stored(state.chain.hashes, to_probe)
+            self._gc_exact_probe_s += time.perf_counter() - started
+            if stored is None:
+                verdict = False
+                stats["kept_probe_failed"] += 1
+            else:
+                missing = {g: [b for b in blocks if b not in stored.get(g, ())] for g, blocks in to_probe.items()}
+                missing = {g: blocks for g, blocks in missing.items() if blocks}
+                verdict = not missing
+                stats["retired_probe" if verdict else "kept_probe"] += 1
+                if missing:
+                    g, blocks = next(iter(missing.items()))
+                    self._gc_exact_kept(state, resume, f"layer group {g} misses {len(blocks)} of the probed window "
+                                        f"pages from block {blocks[0]} (probe)")
+        self._maybe_report_gc_exact()
+        return verdict
+
+    def _gc_exact_kept(self, state: _RequestState, resume: int, why: str) -> None:
+        """The first window kept by the exact-end check, logged once (engagement)."""
+        if self._gc_exact_kept_logged:
+            return
+        self._gc_exact_kept_logged = True
+        logger.info(
+            f"mooncake-store endpoint GC exact-end check: request {state.request.request_id} resumed at block {resume}, "
+            f"which is no whole stored prompt end ({why}): its window is kept, nothing removed, gc_end 0 (first use; "
+            f"per-minute counts follow)"
+        )
+
+    def _maybe_report_gc_exact(self) -> None:
+        """Once per LOOKUP_REPORT_INTERVAL_S with decisions: the exact-end check's counts since the last report."""
+        now = time.monotonic()
+        elapsed = now - self._gc_exact_reported
+        if elapsed < LOOKUP_REPORT_INTERVAL_S:
+            return
+        counts = dict(self.gc_exact_stats)
+        d = {key: counts[key] - self._gc_exact_reported_counts.get(key, 0) for key in _GC_EXACT_KEYS}
+        self._gc_exact_reported, self._gc_exact_reported_counts = now, counts
+        probe_ms, self._gc_exact_probe_s = self._gc_exact_probe_s * 1e3, 0.0
+        logger.info(
+            f"mooncake-store endpoint GC exact-end check, last {elapsed:.0f}s: retired {d['retired_lookup']} "
+            f"(lookup) + {d['retired_probe']} (probe); kept {d['kept_lookup']} (lookup gap) + {d['kept_probe']} "
+            f"(probe gap) + {d['kept_probe_failed']} (probe failed); probes {d['probes']}, {probe_ms:.0f} ms "
+            f"({probe_ms / max(1, d['probes']):.1f} ms each); in all retired "
+            f"{counts['retired_lookup'] + counts['retired_probe']}, kept "
+            f"{counts['kept_lookup'] + counts['kept_probe'] + counts['kept_probe_failed']}"
+        )
+
+    def _superseded_window(
+        self, state: _RequestState, windowed: Tuple[int, ...], request_id: Optional[int] = None
+    ) -> List[PageRemoval]:
+        """Window pages of the prompt end this request resumed from that its new end no longer reads.
+
+        The request resumed at block `resume_block` (local cache plus store) and
+        has just handed over the window its own prompt ends with. The window
+        that resumption read, [resume - W, resume), minus the sinks and minus
+        what the new window keeps, is a superseded endpoint: nothing later in
+        this conversation reads it, so it only occupies the pool. Another
+        conversation resuming at exactly that end would lose a pool hit, never
+        correctness (a missing window page makes the lookup fall back).
+        """
+        resume = state.resume_block or 0
+        if resume <= 0:
+            return []
+        prompt_end = self._prompt_end(state)
+        removals: List[PageRemoval] = []
+        for layer_group_id in windowed:
+            # unit(resume) - unit(prompt_end) - sinks: the old end's window (and tail, WINDOW_REWIND_TAIL_ENV) that
+            # the new end's unit does not keep. With the tail off this is [stale_from(resume), resume) below the new
+            # window, as before.
+            old_from = self._unit_from(layer_group_id, resume)
+            new_from = self._unit_from(layer_group_id, prompt_end)
+            for block in range(old_from, min(resume, prompt_end)):
+                if block >= new_from:
+                    # Still in the new endpoint's unit.
+                    continue
+                removals.append(PageRemoval(state.chain.hashes[block], layer_group_id, request_id))
+        return removals
+
+    def _append_pages(
+        self,
+        state: _RequestState,
+        transfers: RequestTransfers,
+        block: int,
+        skip: Tuple[int, ...] = (),
+        ordinals: Optional[List[int]] = None,
+    ) -> None:
+        """Add one block's page from every layer group but `skip`, or none of them."""
         block_hash = state.chain.hashes[block]
         pages: List[PageTransfer] = []
         for layer_group_id, indices in state.pages.items():
+            if layer_group_id in skip:
+                continue
             page_index = indices[block]
             if page_index == BAD_PAGE_INDEX:
                 # A sliding window dropped the block in this group, and a
@@ -340,3 +1673,85 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 return
             pages.append(PageTransfer(block_hash, layer_group_id, page_index))
         transfers.pages.extend(pages)
+        if ordinals is not None:
+            ordinals.extend([block] * len(pages))
+
+    @staticmethod
+    def _finishes_prompt(state: _RequestState) -> bool:
+        """Whether this iteration computes the last chunk of the request's prompt."""
+        request = state.request
+        return bool(request.is_context_init_state and request.is_last_context_chunk)
+
+    def _append_window_pages(
+        self,
+        state: _RequestState,
+        transfers: RequestTransfers,
+        windowed: Tuple[int, ...],
+        ordinals: Optional[List[int]] = None,
+    ) -> None:
+        """Add the window pages a later turn resumes from: the ones this prompt ends with.
+
+        Only the blocks the window still reads at the prompt's end. The commit
+        that closes the last chunk releases every block below that window in
+        the same iteration, before the save thread copies anything, so a page
+        further back (the rewind margin) may already hold another request's KV.
+        A lookup therefore resumes exactly at a stored prompt end, or through
+        the fallback at an earlier one.
+        """
+        worker = self._require_worker()
+        tokens_per_block = self._tokens_per_block
+        chunk_start = int(state.request.context_current_position)
+        prompt_end = min(len(state.tokens) // tokens_per_block, len(state.chain.hashes))
+        earliest_resume = prompt_end * tokens_per_block
+        for layer_group_id in windowed:
+            indices = state.pages.get(layer_group_id, [])
+            sinks = worker.sink_blocks(layer_group_id)
+            _, needed_from = worker.stale_blocks(layer_group_id, earliest_resume)
+            _, held_from = worker.stale_blocks(layer_group_id, chunk_start)
+            first = max(needed_from, held_from, sinks)
+            for block in (*range(min(sinks, prompt_end)), *range(first, prompt_end)):
+                page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
+                if page_index == BAD_PAGE_INDEX:
+                    continue
+                transfers.pages.append(
+                    PageTransfer(state.chain.hashes[block], layer_group_id, page_index)
+                )
+                if ordinals is not None:
+                    ordinals.append(block)
+
+    def _append_window_loads(
+        self, state: _RequestState, transfers: RequestTransfers, windowed: Tuple[int, ...]
+    ) -> None:
+        """Loads for a layout with sliding windows, up to where the runtime resumes.
+
+        The runtime may honour less of the offer than was made. It resumes at
+        this chunk's start and gives a window group pages only for the blocks
+        it reads from there, so those are what is loaded, with every honoured
+        full-attention block. A window block the lookup did not find stored
+        means the replay would read a page nothing wrote, which is refused.
+        """
+        worker = self._require_worker()
+        resume = int(state.request.context_current_position) // self._tokens_per_block
+        end = min(state.load_first_block + state.load_blocks, resume)
+        end = min(end, self._addressable_blocks(state))
+        for layer_group_id, indices in state.pages.items():
+            is_window = layer_group_id in windowed
+            # Sinks sit below the window's tail and every lookup requires them.
+            sinks = worker.sink_blocks(layer_group_id) if is_window else 0
+            present_from = state.window_present_from.get(layer_group_id, end)
+            for block in range(state.load_first_block, end):
+                page_index = indices[block]
+                if page_index == BAD_PAGE_INDEX and is_window:
+                    # The window has passed this block, so nothing reads it.
+                    continue
+                if page_index == BAD_PAGE_INDEX or (is_window and sinks <= block < present_from):
+                    raise RuntimeError(
+                        f"mooncake-store: request {transfers.request_id} resumes at "
+                        f"block {resume} of the {state.load_first_block + state.load_blocks} "
+                        f"offered, and layer group {layer_group_id} would read block "
+                        f"{block}, which the store was not found to hold. Loading the "
+                        "rest would leave that page unwritten."
+                    )
+                transfers.pages.append(
+                    PageTransfer(state.chain.hashes[block], layer_group_id, page_index)
+                )

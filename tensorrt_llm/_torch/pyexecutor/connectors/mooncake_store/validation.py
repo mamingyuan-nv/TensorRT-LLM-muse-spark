@@ -16,15 +16,18 @@
 
 Every rejection here is a configuration whose failure mode is a wrong answer
 rather than a slow one: KV replayed without all of the state it was computed
-with. Beam search, attention data parallelism and Mamba caches are rejected for
-all connectors in `py_executor`, so they are not repeated here.
+with. Beam search and Mamba caches are rejected for all connectors in
+`py_executor`, so they are not repeated here. Attention data parallelism is
+accepted for this connector, which runs owner-local there (one scheduler and
+worker per rank, rank-independent keys; `supports_attention_dp`).
 
 Checks run at construction, before any request is admitted, so a bad deployment
 fails at startup instead of after the first cache hit.
 """
 
 import os
-from typing import TYPE_CHECKING, Optional
+import time
+from typing import TYPE_CHECKING, Optional, Tuple
 
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
@@ -60,6 +63,27 @@ def validate_llm_args(llm_args: TorchLlmArgs) -> None:
             "Keys are namespaced per rank, so each stage would store only its own "
             "layers and a prefix hit would require every stage to agree; that path "
             "is untested. Run with tensor parallelism only."
+        )
+
+    if getattr(llm_args.kv_cache_config, "enable_swa_scratch_reuse", False):
+        raise NotImplementedError(
+            "The mooncake-store connector does not support "
+            "kv_cache_config.enable_swa_scratch_reuse. The connector saves a "
+            "sliding window's pages at the end of a prompt from the page indices "
+            "the cache reported when it allocated them, and scratch reuse lets a "
+            "prefill write a window block into a page it does not keep."
+        )
+
+    spec_config = getattr(llm_args, "speculative_config", None)
+    recompute_tail = (
+        getattr(spec_config, "context_recompute_tail", 0) if spec_config is not None else 0
+    )
+    if recompute_tail:
+        raise NotImplementedError(
+            "The mooncake-store connector does not support "
+            "speculative_config.context_recompute_tail. The runtime trims a reserved prefix to leave that tail for "
+            "the drafter after the lookup verified the sliding window at the full end, so the window the trimmed "
+            "load needs was never checked against the store. Leave context_recompute_tail at 0."
         )
 
     # Only configs with an index-V cache declare the setting.
@@ -98,11 +122,51 @@ def _available_host_memory() -> Optional[int]:
         return None
 
 
+#: Same switch as the engine's post-startup page-cache drop of the checkpoint (the image's KV host tier); the connector
+#: honours it earlier, right before the segment is mounted.
+DROP_PAGE_CACHE_ENV = "TRTLLM_KV_HOST_TIER_DROP_PAGE_CACHE"
+
+
+def drop_checkpoint_page_cache(model_dir: str) -> Optional[Tuple[int, int, float]]:
+    """Evict the checkpoint's file pages from the page cache (posix_fadvise DONTNEED) before the segment is mounted.
+
+    `validate_node_budget` measures against `MemAvailable`, which counts the page cache the weight load just filled
+    (~500 GiB of checkpoint on a GB300 node). Four ranks then mount and pin their segments at once (~436 GiB), so the
+    kernel must reclaim ~200 GiB of file pages within the seconds of the mount; when it cannot keep up, the step is
+    OOM-killed (OCI 1742958, 11-11: 4 oom_kill events 3 s after the mount, MemAvailable ~750 GiB). Dropping the pages
+    first turns the claim into free memory. Pages still mapped by a process stay; the call is idempotent across the
+    node's ranks. Returns (files, bytes, seconds), or None when `model_dir` is not a local directory.
+    """
+    if not model_dir or not os.path.isdir(model_dir):
+        return None
+    began = time.monotonic()
+    files = total = 0
+    for root, _, names in os.walk(model_dir):
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                total += os.fstat(fd).st_size
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                files += 1
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    return files, total, time.monotonic() - began
+
+
 def validate_node_budget(
     config: "MooncakeStoreConnectorConfig",
     *,
     ranks_on_node: Optional[int] = None,
     available_bytes: Optional[int] = None,
+    load_threads: int = 1,
+    save_threads: int = 1,
+    save_pinned_bytes: Optional[int] = None,
 ) -> None:
     """Reject a segment size this node cannot afford once every rank asks.
 
@@ -118,6 +182,12 @@ def validate_node_budget(
             Defaults to the local MPI communicator's size.
         available_bytes: Host memory to measure against. Defaults to the
             kernel's own figure.
+        load_threads: Asynchronous loader threads per loading rank, each
+            pinning a staging pool of its own.
+        save_threads: Save threads per saving rank, each pinning a staging
+            pool of its own.
+        save_pinned_bytes: What a saving rank pins for saves when that is not
+            one staging pool per save thread (copy-on-save's ring).
     """
     from tensorrt_llm._utils import local_mpi_size
 
@@ -131,10 +201,14 @@ def validate_node_budget(
 
     segment_claim = ranks_on_node * max(0, config.global_segment_size)
     # Staging is pinned for the process's lifetime and comes out of the same
-    # DRAM, so it belongs in the sum even when no segment is mounted. One pool
-    # per direction, and a capacity-only rank opens neither.
-    directions = int(config.role.loads) + int(config.role.saves)
-    staging_claim = ranks_on_node * directions * MAX_STAGING_BUFFER_BYTES
+    # DRAM, so it belongs in the sum even when no segment is mounted. Loads get
+    # a pool for the executor and one per asynchronous loader thread, saves
+    # one per save thread, and a capacity-only rank opens none.
+    directions = (1 + load_threads) * int(config.role.loads)
+    per_rank = directions * MAX_STAGING_BUFFER_BYTES
+    if config.role.saves:
+        per_rank += save_threads * MAX_STAGING_BUFFER_BYTES if save_pinned_bytes is None else save_pinned_bytes
+    staging_claim = ranks_on_node * per_rank
 
     claimed = segment_claim + staging_claim
     if claimed <= 0:
@@ -187,17 +261,14 @@ def validate_node_budget(
 
 
 def validate_layout(layout: "KvCacheLayout") -> None:
-    """Reject KV cache geometries this connector cannot key correctly."""
-    windowed = [group.layer_group_id for group in layout.groups if group.window_size is not None]
-    if windowed:
-        raise NotImplementedError(
-            "The mooncake-store connector does not support sliding-window "
-            f"attention (layer groups {windowed} declare a window size). A page's "
-            "validity then depends on where the window sits, which is a property "
-            "of the request that read it rather than of the tokens it holds, so "
-            "content-addressed reuse across instances is not sound."
-        )
+    """Reject KV cache geometries this connector cannot key correctly.
 
+    Sliding-window groups are accepted. A page's bytes are fixed by the tokens
+    up to and including its block, which its key already chains, so a stored
+    page is never wrong for a request that shares the prefix. What a window
+    changes is which pages exist: the scheduler saves a window's pages only at
+    the end of each prompt, and a lookup resumes only where those are present.
+    """
     if not layout.groups:
         raise ValueError(
             "The KV cache layout describes no layer groups, so there is nothing "
