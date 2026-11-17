@@ -28,6 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheBufferRef,
@@ -215,6 +216,9 @@ def device(monkeypatch, events):
     monkeypatch.setattr(hbm_lend, "_read_device_memory", fake.read)
     monkeypatch.setattr(hbm_lend, "_reset_torch_peaks", fake.peak_resets.append)
     # The worker captures no device on a host without CUDA; the lend then asks torch, which this stands in for.
+    # On a GPU host the worker would capture torch's real current device (0) instead of DEVICE, so the tests
+    # see a host without CUDA wherever they run.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(
         hbm_lend, "_resolve_device", lambda index: DEVICE if index is None else index
     )
@@ -695,7 +699,17 @@ def fake_driver(monkeypatch):
     bindings = pytest.importorskip("cuda.bindings")
     driver = FakeDriver()
     monkeypatch.setattr(bindings, "driver", driver, raising=False)
+    # The owning device is read through the device_segment extension, which the stand-in driver also answers.
+    monkeypatch.setattr(hbm_lend, "_pointer_device", lambda ptr, device_index: driver.pointer_device)
     return driver
+
+
+def test_the_default_allocator_does_not_trust_cuda_pythons_device_ordinal(fake_driver):
+    """cuda-python 13.4.1 reports DEVICE_ORDINAL 0 for memory on any device (GB300 probe); the check must not use it."""
+    fake_driver.cuPointerGetAttribute = lambda attribute, ptr: (0, 0)
+    buffer = hbm_lend.make_allocator("cudamalloc").allocate(64 * MIB, DEVICE)
+    assert buffer.device_index == DEVICE
+    buffer.release()
 
 
 def test_the_default_allocator_starts_the_range_on_a_2_mib_boundary(fake_driver):

@@ -228,6 +228,19 @@ def _device_segment_api() -> Tuple[Callable, Callable]:
     return module.mount_device_segment, module.unmount_device_segment
 
 
+def _pointer_device(ptr: int, device_index: int) -> Optional[int]:
+    """The ordinal of the device that owns `ptr`, read by the device_segment extension's own cuPointerGetAttribute.
+
+    Not cuda-python's: cuda-python 13.4.1 `cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, ptr)` returns 0
+    for memory on every device of a 4-GPU process (GB300, T1_hbm_unit/ordinal_probe.py: the allocation lands on the
+    right device - its free memory drops and the extension reports the right ordinal - yet the binding says 0),
+    which refused every lend off device 0 (H1a/H1c attempt 01).
+    """
+    module = importlib.import_module(f"{__package__}.device_segment")
+    ordinal = module.pointer_info(int(ptr), device_index).get("device_ordinal")
+    return ordinal if isinstance(ordinal, int) else None
+
+
 # ---- allocators ----
 
 
@@ -302,16 +315,9 @@ class CuMemAllocAllocator:
             _in_context(context, lambda: _cu(driver.cuMemFree(dptr), "cuMemFree"))
 
         try:
-            ordinal = _cu(
-                driver.cuPointerGetAttribute(
-                    driver.CUpointer_attribute.CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, dptr
-                ),
-                "cuPointerGetAttribute(DEVICE_ORDINAL)",
-            )
-            if int(ordinal) != device_index:
-                raise RuntimeError(
-                    f"cuMemAlloc placed the buffer on device {int(ordinal)}, not {device_index}"
-                )
+            ordinal = _pointer_device(base, device_index)
+            if ordinal != device_index:
+                raise RuntimeError(f"cuMemAlloc placed the buffer on device {ordinal}, not {device_index}")
         except BaseException:
             release()
             raise
