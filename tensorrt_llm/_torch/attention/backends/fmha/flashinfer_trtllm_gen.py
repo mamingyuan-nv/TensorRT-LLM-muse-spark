@@ -78,6 +78,64 @@ if TYPE_CHECKING:
         TrtllmAttentionMetadata,
     )
 
+#: ``TRTLLM_FP8_CTX_ZERO_V_TAIL=1`` (default off): before the trtllm-gen paged context kernel runs on an 8-bit KV cache,
+#: zero the V rows past each context request's KV length in its last page. The kernel loads whole pages and multiplies
+#: masked (zero) probabilities into those rows, so a stale non-finite byte there (e4m3 0x7F / 0xFF) turns every query row
+#: of the request into NaN (measured on GB300: E6/debug/D2_nan_kernels). The context preprocess already does this for
+#: FP16 / BF16 caches (zeroPagedVCacheTail, NVBug 6641268) but skips quantized caches. A context request owns its last
+#: page exclusively (a partial block is never shared), so only its own unused rows are written; rows at or below the KV
+#: length are untouched, so the output is bitwise unchanged whenever those rows were finite.
+_FP8_CTX_ZERO_V_TAIL = os.environ.get("TRTLLM_FP8_CTX_ZERO_V_TAIL", "0") == "1"
+#: ``TRTLLM_FP8_CTX_V_TAIL_AUDIT=<N>`` (diagnostic, default 0 = off; needs the zeroing above): count the e4m3 NaN bytes
+#: (0x7F / 0xFF) the zeroing removes, on the device, and log the running totals every N zeroing calls (one host sync per N
+#: calls). Tells whether stale non-finite bytes reach context pages in a real run, and how often.
+_FP8_CTX_V_TAIL_AUDIT_EVERY = int(os.environ.get("TRTLLM_FP8_CTX_V_TAIL_AUDIT", "0") or 0)
+_V_TAIL_AUDIT = {"calls": 0, "nan_bytes": None, "pages_hit": None}
+
+
+def _zero_context_v_tails(
+    kv_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+) -> None:
+    """Zero the V rows past ``kv_lens[b]`` in request b's last page (``kv_pool`` is ``[blocks, kv_heads, page, dim]``,
+    ``block_tables`` ``[batch, 2 (K, V), pages]``). No host sync: requests whose length fills the page write back
+    their own unchanged page."""
+    if batch_size <= 0:
+        return
+    lens = kv_lens[:batch_size].to(torch.int64)
+    rem = torch.remainder(lens, tokens_per_block)
+    last = torch.div(lens - 1, tokens_per_block, rounding_mode="floor").clamp_min(0)
+    pages = block_tables[:batch_size, 1, :].gather(1, last.unsqueeze(1)).squeeze(1).to(torch.int64)
+    slots = torch.arange(tokens_per_block, device=lens.device)
+    stale = (slots.unsqueeze(0) >= rem.unsqueeze(1)) & (rem.unsqueeze(1) > 0)
+    pool = kv_pool.view(torch.uint8)
+    rows = pool.index_select(0, pages)
+    if _FP8_CTX_V_TAIL_AUDIT_EVERY > 0:
+        _audit_v_tails(rows, stale)
+    rows.masked_fill_(stale[:, None, :, None], 0)
+    pool.index_copy_(0, pages, rows)
+
+
+def _audit_v_tails(rows: torch.Tensor, stale: torch.Tensor) -> None:
+    """TRTLLM_FP8_CTX_V_TAIL_AUDIT: accumulate the e4m3 NaN bytes in the rows about to be zeroed (device side)."""
+    nan_bytes = ((rows & 0x7F) == 0x7F) & stale[:, None, :, None]
+    per_page = nan_bytes.flatten(1).sum(dim=1)
+    audit = _V_TAIL_AUDIT
+    if audit["nan_bytes"] is None:
+        audit["nan_bytes"] = torch.zeros((), dtype=torch.int64, device=rows.device)
+        audit["pages_hit"] = torch.zeros((), dtype=torch.int64, device=rows.device)
+    audit["nan_bytes"] += per_page.sum()
+    audit["pages_hit"] += (per_page > 0).sum()
+    audit["calls"] += 1
+    if audit["calls"] % _FP8_CTX_V_TAIL_AUDIT_EVERY == 0:
+        logger.warning(
+            f"FP8 context V-tail audit: {audit['calls']} zeroing calls, {int(audit['pages_hit'].item())} last-page "
+            f"V tails held e4m3 NaN bytes ({int(audit['nan_bytes'].item())} bytes zeroed)"
+        )
+
 
 def _install_flashinfer_mla_decode_tuning_config_cache() -> None:
     """Work around an autotuner cache pathology on flashinfer 0.6.15's MLA decode path.
@@ -1127,6 +1185,20 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             if params.is_cross
             else AttentionMaskType(fwd.mask_type) == AttentionMaskType.causal
         )
+        if (
+            _FP8_CTX_ZERO_V_TAIL
+            and not params.is_cross
+            and kv_pool is not None
+            and kv_pool.element_size() == 1
+            and not has_fp4_kv
+        ):
+            _zero_context_v_tails(
+                kv_pool,
+                block_tables,
+                params.sequence_lengths,
+                params.batch_size,
+                params.tokens_per_block,
+            )
         # TRTLLM_MULTI_INSTANCE_CONTEXT_FMHA=1 (off by default): a full-attention context call the
         # multi-instance context FMHA serves runs there; every other call runs flashinfer's below.
         ran_multi_instance = _multi_instance_context.requested() and (
