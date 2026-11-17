@@ -3,7 +3,8 @@
 """Where a MuseSparkOpenOmniForCausalLM config lands. Read this file and you know.
 
 ``route`` is one forward-reading decision on three facts: the GPU, the model
-and the parallel layout (TEP). When they do not fit, ``route`` raises ``NoTarget``
+and the parallel layout (TEP, or DEP: attention data-parallel over 8, 4 or 16 ranks with the experts
+EP over the same ranks). When they do not fit, ``route`` raises ``NoTarget``
 stating every fact it read. In ``auto`` the engine then uses the built-in
 MuseSparkOpen implementation; in ``require`` it raises that error.
 
@@ -13,9 +14,11 @@ flat ``MuseSparkOpenConfig`` and writes ``MuseSparkOpenOmniForCausalLM`` as its
 architecture, so ``_router_index`` keys on that name and every criterion below is
 read off the flat config.
 
-There is one target per GPU architecture: ``muse_spark_open_816b_a42b_nvfp4__sm_103__tep``
+There is one TEP target per GPU architecture: ``muse_spark_open_816b_a42b_nvfp4__sm_103__tep``
 on sm103 and ``muse_spark_open_816b_a42b_nvfp4__sm_107__tep`` on sm107. They share no
-code. Each claims every tensor-parallel size of its layout. Which fast paths a
+code. Each claims every tensor-parallel size of its layout. The DEP target
+``muse_spark_open_816b_a42b_nvfp4__sm_107__dep8`` (one target, its compositions per size and per
+architecture, sm103 and sm107) claims attention DP over ``_DEP_SIZES`` ranks. Which fast paths a
 deployment runs is the target's own decision at construction
 (``dispatch.compose``): the composition of its tensor-parallel size when the GPU
 topology and the speculative decoding mode are the ones the compositions are
@@ -50,6 +53,12 @@ from ..._router_index import NoTarget
 # (its ``dispatch.SM107_FUSED_KERNELS``).
 _SM103 = (10, 3)
 _SM107 = (10, 7)
+#: The DEP target's architectures: sm103 and sm107, each with its own compositions (the DEP
+#: target's ``modeling.TARGET_PATHS``; sm103's leaves out the sm107-only kernels and VR tables).
+_DEP8_SMS = (_SM103, _SM107)
+#: The attention-DP sizes the DEP target claims: eight ranks (``modeling.TARGET_PATHS``), four ranks
+#: (``modeling.TARGET_PATHS_DEP4``) and sixteen ranks (``modeling.TARGET_PATHS_DEP16``).
+_DEP_SIZES = (8, 4, 16)
 
 # The checkpoint's config shape, read off the flat config; see the gpt_oss routing
 # module for what shape-sniffing does and does not pin. The attention fields fix
@@ -90,6 +99,24 @@ def _tep(m: Any) -> bool:
     )
 
 
+def _dep(m: Any) -> bool:
+    """Attention data-parallel over eight, four or sixteen ranks (``_DEP_SIZES``), experts EP over the same ranks.
+
+    Attention DP decides which attention weights a rank loads (all 128/16 heads on every
+    rank; the built-in model refuses sharded projections under it), so it selects a
+    target, as in the deepseek dep4 routing (``models/deepseek_v3/routing.py``).
+    """
+    return (
+        m.world_size in _DEP_SIZES
+        and m.tp_size == m.world_size
+        and m.moe_ep_size == m.world_size
+        and m.moe_tp_size == 1
+        and m.pp_size == 1
+        and m.cp_size == 1
+        and m.enable_attention_dp
+    )
+
+
 def route(
     pretrained_config: Any,
     mapping: Any,
@@ -114,6 +141,17 @@ def route(
     # Muse-Spark-Open-816B-A42B on sm103 or sm107, tensor-parallel attention and
     # expert-parallel MoE over the same ranks.
     capability = tuple(compute_capability)
+
+    # Muse-Spark-Open-816B-A42B on sm103 or sm107, data-parallel attention over eight, four or
+    # sixteen ranks and expert-parallel MoE over the same ranks (disjoint from _tep: attention DP).
+    if shape == _SHAPE and capability in _DEP8_SMS and _dep(mapping):
+        # fmt: off
+        # isort: off
+        from .muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.modeling import ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
+        # isort: on
+        # fmt: on
+        return ModelingV2MuseSparkOpen816bA42bNvfp4Sm107Dep8
+
     served = capability in (_SM103, _SM107) and shape == _SHAPE and _tep(mapping)
     if not served:
         raise NoTarget(
@@ -123,7 +161,9 @@ def route(
             f"moe_tp={mapping.moe_tp_size} attention_dp={mapping.enable_attention_dp}; the "
             "musespark_open targets are Muse-Spark-Open-816B-A42B on sm103 and on sm107, "
             "attention tensor-parallel and the experts expert-parallel over the same ranks at "
-            "any size (moe_tp 1, pp 1, cp 1, no attention DP)"
+            "any size (moe_tp 1, pp 1, cp 1, no attention DP), and DEP8 / DEP4 / DEP16 on sm103 and "
+            "sm107 (attention DP over 8, 4 or 16 ranks, the experts EP over the same ranks, moe_tp 1, "
+            "pp 1, cp 1)"
         )
 
     # One line per target, and at this depth, on purpose: the claims suite reads the

@@ -1,0 +1,126 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Gen lever ``dense_lt_algos``: the decode dense projections at full-batch rows on a pinned cuBLASLt algorithm.
+
+At a DFlash verify step of 24 (29) requests per rank every decoder layer multiplies 192 (232) rows by the replicated
+BF16 projections. Above 32 rows the served ``Linear`` reaches cuBLAS through ``torch.matmul`` / ``F.linear``, whose
+heuristic leaves two of the four sites well above the HBM floor on GB300 (one GB300, graph replay over 62 cold weights,
+lab OCI 1728842): the fused QKV+gate ``[18432, 8192]`` 56.5 us vs 41.9, the MoE pooler ``[4096, 8192]`` 19.2 vs 9.3.
+PyTorch's TunableOp, tuned once offline on GB300 at those shapes, names a cuBLASLt algorithm (``Gemm_Cublaslt_id_66``,
+no split-K) that runs them at 52.1 / 15.5 us (192 rows) and 55.6 / 16.7 us (232 rows).
+Round 8 extends the table to the rows of 25..31 requests per rank (unequal per-rank counts under a KV-weighted placement
+pad every rank to the largest; the max-batch gen runs 29..31) and to two more BF16 GEMMs of the step: the DFlash
+drafter's gate_up ``[57344, 8192]`` (5 per step) and the 202,048-row vocab head (labs 1729494, 1729860; graph replay
+over cold weights): drafter gate_up 169.9 -> 150.0 (192), 179.7 -> 158.8 (232), 185.2 -> 161.3 us (240); head 576.8 ->
+527.8 (192), 621.1 -> 564.1 (232), 628.9 -> 569.7 (240), 630.2 -> 584.5 us (248); pooler 19.4 -> 15.9 us at 216..248;
+qkv+gate 58.3 -> 55.4 us at 240. At 200..224 rows the default is already within 2 % of the best for qkv+gate, the
+drafter gate_up and the head, and on the o / unpool projections at every row count (no entry).
+
+This lever serves those picks without any tuning at run time: TunableOp on, tuning OFF, untuned-shape recording off,
+no results file written at exit, and ``RESULTS`` (the (shape, rows) picks plus TunableOp's validators: PyTorch,
+cuBLASLt and device) loaded once. A GEMM whose signature is in the file runs the named algorithm; every other GEMM
+finds no entry and runs TunableOp's default op, the very call the served path makes without it.
+
+Numerics: lossless. Lab OCI 1729061 (``jobs/r7/lab_tunable_r7.py``): with the file loaded, every case is BITWISE the
+run without TunableOp -- the four sites at 8 / 64 / 128 / 192 / 232 / 256 rows (in-file and off-file), a drafter
+8192 x 8192 and fc 40960 -> 8192 and the 202,048-row vocab head at 192 rows, through ``torch.matmul`` and ``F.linear``
+-- and off-file timings are unchanged. Round-8 table (16 entries): lab 1729894 (``jobs/r8/lab_tunable_r8.py``), every
+in-file shape, its rows +- 8 and the off-file drafter / head shapes bitwise ON vs OFF (matmul and linear, 2 inputs).
+The named algorithm accumulates each output in FP32 in the default's K order
+(no split-K), which is why its bits equal the default's.
+
+Scope: GB300 (sm103) only -- the picks and the validators are GB300's; another device refuses at install. Process-wide
+(TunableOp has one results table per process), so install it on the gen role only. CUDA-graph safe: the lookup is
+host-side at capture, a replay runs the captured kernel.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from typing import Any, List, Tuple
+
+#: The device this table was tuned on: (major, minor) compute capability.
+CAPABILITY = (10, 3)
+
+#: TunableOp results, GB300 (PyTorch 2.14.0a0+b2c75dd062.nv26.09, cuBLASLt 130800): target qkv+gate / pooler at
+#: 192 / 232 rows (lab OCI 1728842); drafter gate_up 57344 x 8192 and the vocab head at 192 / 232 (lab 1729494);
+#: round 8 (lab 1729860): qkv+gate at 240, pooler at 216 / 224 / 240 / 248, drafter gate_up at 240, head at 240 / 248
+#: -- the rows a verify step of 27..31 requests per rank pads to; only picks faster than the default by >= 2 % and
+#: >= 1 us in both labs (1729860, 1729894: the head picks at 216 / 224 were not) and bitwise it.
+#: Round 13g (labs OCI 1768546 / 1768659 tune, 1769161 gate): pooler and head at 256 rows (32 requests per rank: the max
+#: batch), o_proj at 152 and drafter gate_up / head at 152 / 168 (the E2E gen's 19 / 21 per rank); same rule.
+RESULTS = """Validator,PT_VERSION,2.14.0
+Validator,CUBLASLT_VERSION,130800
+Validator,CUDA_DEVICE,10.3:NVIDIA GB300
+GemmTunableOp_BFloat16_TN,tn_4096_192_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_26_stages_35_splitk_1_red_0_swizzle_0_custom_3_inner_0_cluster_6,0.0164928
+GemmTunableOp_BFloat16_TN,tn_4096_216_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_164_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_5,0.0173096
+GemmTunableOp_BFloat16_TN,tn_4096_224_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_321_stages_35_splitk_1_red_0_swizzle_0_custom_3_inner_0_cluster_6,0.0175928
+GemmTunableOp_BFloat16_TN,tn_4096_232_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_17_stages_35_splitk_1_red_0_swizzle_0_custom_3_inner_0_cluster_6,0.0169555
+GemmTunableOp_BFloat16_TN,tn_4096_240_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_164_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_5,0.0175072
+GemmTunableOp_BFloat16_TN,tn_4096_248_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_164_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_5,0.0175248
+GemmTunableOp_BFloat16_TN,tn_4096_256_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_164_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_5,0.017491999873891474
+GemmTunableOp_BFloat16_TN,tn_8192_152_8192_ld_8192_8192_8192,Gemm_Cublaslt_id_66_tile_326_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.029883199837058786
+GemmTunableOp_BFloat16_TN,tn_18432_192_8192_ld_8192_8192_18432,Gemm_Cublaslt_id_66_tile_32_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.0573613
+GemmTunableOp_BFloat16_TN,tn_18432_232_8192_ld_8192_8192_18432,Gemm_Cublaslt_id_66_tile_416_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.0609882
+GemmTunableOp_BFloat16_TN,tn_18432_240_8192_ld_8192_8192_18432,Gemm_Cublaslt_id_66_tile_416_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.0608264
+GemmTunableOp_BFloat16_TN,tn_57344_152_8192_ld_8192_8192_57344,Gemm_Cublaslt_id_66_tile_29_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.1487184002995491
+GemmTunableOp_BFloat16_TN,tn_57344_168_8192_ld_8192_8192_57344,Gemm_Cublaslt_id_66_tile_409_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.15397200062870983
+GemmTunableOp_BFloat16_TN,tn_57344_192_8192_ld_8192_8192_57344,Gemm_Cublaslt_id_66_tile_32_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.1551280
+GemmTunableOp_BFloat16_TN,tn_57344_232_8192_ld_8192_8192_57344,Gemm_Cublaslt_id_66_tile_416_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.1629232
+GemmTunableOp_BFloat16_TN,tn_57344_240_8192_ld_8192_8192_57344,Gemm_Cublaslt_id_66_tile_474_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.1657192
+GemmTunableOp_BFloat16_TN,tn_202048_168_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_409_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5280063986778262
+GemmTunableOp_BFloat16_TN,tn_202048_192_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_32_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5316952
+GemmTunableOp_BFloat16_TN,tn_202048_232_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_416_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5546608
+GemmTunableOp_BFloat16_TN,tn_202048_240_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_416_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5597512
+GemmTunableOp_BFloat16_TN,tn_202048_248_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_201_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_6,0.5643192
+GemmTunableOp_BFloat16_TN,tn_202048_256_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_201_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_6,0.5682728022336961
+"""
+
+
+def entries(text: str = RESULTS) -> List[Tuple[str, str, str]]:
+    """``(op signature, params signature, algorithm)`` of every result line of ``text`` (validators excluded)."""
+    rows = []
+    for line in text.splitlines():
+        fields = line.strip().split(",")
+        if len(fields) >= 3 and fields[0] != "Validator":
+            rows.append((fields[0], fields[1], fields[2]))
+    return rows
+
+
+def install(tunable: Any = None, capability: Tuple[int, int] = None) -> List[Tuple[str, str, str]]:
+    """Load ``RESULTS`` into TunableOp, lookup only. Returns the entries the results table now holds.
+
+    Raises:
+        ValueError: on a device other than ``CAPABILITY``, when TunableOp refuses the file (a validator mismatch:
+            another PyTorch / cuBLASLt build), or when an entry is missing from the loaded table afterwards.
+    """
+    import torch
+
+    if tunable is None:
+        import torch.cuda.tunable as tunable
+    if capability is None:
+        capability = tuple(torch.cuda.get_device_capability())
+    if tuple(capability) != CAPABILITY:
+        raise ValueError(f"dense_lt_algos: the table is GB300's (sm{CAPABILITY[0]}{CAPABILITY[1]}); this device is "
+                         f"sm{capability[0]}{capability[1]}")
+    tunable.enable(True)
+    tunable.tuning_enable(False)
+    if hasattr(tunable, "record_untuned_enable"):
+        tunable.record_untuned_enable(False)
+    if hasattr(tunable, "write_file_on_exit"):
+        tunable.write_file_on_exit(False)
+    fd, path = tempfile.mkstemp(prefix="dep8_dense_lt_algos_", suffix=".csv")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(RESULTS)
+        if not tunable.read_file(path):
+            raise ValueError("dense_lt_algos: TunableOp refused the GB300 results file (validator mismatch: another "
+                             "PyTorch / cuBLASLt build or device)")
+    finally:
+        os.unlink(path)
+    loaded = {(str(r[0]), str(r[1])): str(r[2]) for r in tunable.get_results()}
+    missing = [e for e in entries() if loaded.get((e[0], e[1])) != e[2]]
+    if missing:
+        raise ValueError(f"dense_lt_algos: entries not loaded: {missing}")
+    return entries()

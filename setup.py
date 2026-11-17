@@ -238,6 +238,22 @@ package_data += [
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/rs_sampler/*.cu',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/rs_sampler/*.cuh',
+    # The musespark_open DEP target (attention DP over 4 / 8 / 16 ranks): CUDA sources and vendored headers its ops
+    # compile at first use (ops/_jit.py), and its static expert placements.
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.cu',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.cuh',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.h',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.hpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.cpp',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.sha256',
+    '_torch/_experimental/modeling_v2/models/musespark_open/'
+    'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/placement/*.json',
 ]
 
 
