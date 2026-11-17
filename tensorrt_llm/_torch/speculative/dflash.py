@@ -51,6 +51,10 @@ _PAGED_ATTENTION_BACKENDS = ("TRTLLM", "FA4")
 # window; the arena then keeps only the most recent window tokens per slot.
 _WINDOWED_CTX_ARENA_ENV = "TRTLLM_DFLASH_WINDOWED_CTX_ARENA"
 
+# Debug only (default off): before the shared-KV allocation check, log the rows that would trip it (one host sync per
+# drafter step outside graph capture). See DFlashWorker._log_allocation_shortfall.
+_ALLOC_CHECK_DEBUG = os.environ.get("TRTLLM_DFLASH_ALLOC_CHECK_DEBUG", "0") == "1"
+
 
 def windowed_ctx_arena_enabled() -> bool:
     return os.environ.get(_WINDOWED_CTX_ARENA_ENV, "0") == "1"
@@ -1807,6 +1811,44 @@ class DFlashWorker(SpecWorkerBase):
         )
         return True
 
+    def _log_allocation_shortfall(
+        self,
+        num_ctx: torch.Tensor,
+        allocated: torch.Tensor,
+        slots: torch.Tensor,
+        rows: torch.Tensor,
+        block_size: int,
+    ) -> None:
+        """Debug only (``TRTLLM_DFLASH_ALLOC_CHECK_DEBUG=1``): name the rows that will trip the allocation check.
+
+        Syncs the host once per call (never inside a graph capture), so it is off by default; it changes no value.
+        """
+        bad = num_ctx > allocated
+        if not bool(bad.any()):
+            return
+        request_ids = getattr(self, "_debug_request_ids", None) or []
+        rows_l, slots_l = rows.tolist(), slots.tolist()
+        num_ctx_l, allocated_l = num_ctx.tolist(), allocated.tolist()
+        counts_l = self._ctx_block_counts[rows].tolist()
+        details = []
+        for i in bad.nonzero().flatten().tolist():
+            row = rows_l[i]
+            details.append(
+                dict(
+                    row=row,
+                    request_id=request_ids[row] if row < len(request_ids) else None,
+                    slot=slots_l[i],
+                    dummy_slot=slots_l[i] == self._dummy_slot,
+                    num_ctx=num_ctx_l[i],
+                    allocated_limit=allocated_l[i],
+                    block_count=counts_l[i],
+                )
+            )
+        logger.error(
+            f"DFlash allocation shortfall (debug): page_size={self._ctx_page_size} block_size={block_size} "
+            f"batch_request_ids={request_ids} rows={details}"
+        )
+
     @staticmethod
     def _check_block_within_allocation(
         num_ctx: torch.Tensor, allocated_ctx_limit: torch.Tensor, block_size: int
@@ -2647,6 +2689,8 @@ class DFlashWorker(SpecWorkerBase):
                 self._ctx_block_counts, self._ctx_page_size, block_size
             )[rows]
             if self._ctx_unified_cache:
+                if _ALLOC_CHECK_DEBUG and not torch.cuda.is_current_stream_capturing():
+                    self._log_allocation_shortfall(num_ctx, allocated, slots, rows, block_size)
                 self._check_block_within_allocation(num_ctx, allocated, block_size)
             num_ctx = torch.minimum(num_ctx, allocated)
         return num_ctx
@@ -3614,6 +3658,8 @@ class DFlashWorker(SpecWorkerBase):
         """
         num_contexts = attn_metadata.num_contexts
         batch_size = attn_metadata.num_seqs
+        if _ALLOC_CHECK_DEBUG:
+            self._debug_request_ids = list(spec_metadata.request_ids or [])
         num_gens = batch_size - num_contexts
 
         # Resolve mask_token_id and block_size once, cache for subsequent calls
