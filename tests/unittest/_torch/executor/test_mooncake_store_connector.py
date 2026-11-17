@@ -188,7 +188,8 @@ def fake_store(monkeypatch):
     monkeypatch.setattr(worker_module, "_open_store", lambda _config: (store, "10.0.0.1"))
     # The node budget is a property of the machine the test happens to run on,
     # which is not what any of these tests are about.
-    monkeypatch.setattr(worker_module, "validate_node_budget", lambda _config: None)
+    # The overlay's worker also passes its thread counts and pinned bytes (load_threads=, save_threads=, ...).
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda _config, **_kwargs: None)
     yield store
     for worker in store.workers:
         worker.shutdown()
