@@ -210,3 +210,127 @@ The deployment: ctx DEP4/8, gen DEP8/16, Mooncake, KVCM v2.
   - gen KV prefetch (refuses ADP);
   - `TRTLLM_MULTI_INSTANCE_CONTEXT_FMHA`: D8 replaces `run_context`, and our vendored `context_mi_fmha` uses a different
     P prescale. Never enable both.
+
+## dflash.py and drafter levers
+
+Sources:
+- ours: `speculative/dflash.py`, the D8 drafter levers and their tests at e0f9d3f172;
+- b690: `speculative/dflash.py` (0f6cff3c0f unified draft KV, ff0697bc9f split store, aaba1deabc TRTLLM drafter + RS).
+
+dflash.py starts from b690's file. The 3-way merge (base fc6d) gave 5 conflicts, all resolved by hand. Then every hunk
+of ours was re-applied on b690's structure.
+
+### What was ported
+
+- Hooks (ours 17-19, 58-158), unchanged: `WindowArenaInplace` / `set_window_arena_inplace`, `set_draft_topk`,
+  `set_draft_logit_fold`, `set_draft_ctx_hoist`.
+- Option A (`TRTLLM_DFLASH_DISAGG_STATE`) and its TTL, unchanged:
+  - `DFlashDisaggState` (fabric VMM staging, warmup skip, ready release);
+  - `set_disagg_state_transfer_timeout`, `set_disagg_state_warmup`.
+
+  One reorder, the S1 collision: `DFlashSpecMetadata.prepare` now collects the new slots and installs them after
+  b690's batched `worker._write_ctx_len(assigned)`. Installed inside the loop, as in ours, the deferred `{slot: 0}`
+  write would overwrite the installed length and base (host and device). The request would then draft from an empty
+  window. `test_prepare_installs_on_first_slot_assignment` now also checks the device lengths.
+- In-place arena, rebuilt inside b690's helpers:
+  - `_store_step_context` bounds the columns by the slot's logical width `_ctx_cols` in place, and by
+    `_ctx_k_buf.size(2)` otherwise (b690's bound, unchanged). The dense write adds `_ctx_off[slot]`.
+  - `_settle_context` calls `_advance_ctx_window` in place, `_compact_ctx_window` otherwise.
+  - `_drafter_inputs` returns the one-column-stride views and `_ctx_virtual_rows` in place.
+  - `_empty_dummy_slot` also zeroes `_ctx_off[dummy]`. b690 empties the dummy slot after every length add; in place,
+    "empty" includes the window offset, as for any slot reset to length 0.
+  - The arena attributes are read with getattr in the helpers, because b690's own tests borrow them on fake workers.
+    Class-level defaults cover workers built with `object.__new__`.
+- Context hoist: `_store_step_context(..., *, hoisted=None)`. The new parameter is keyword-only; b690's TEP
+  `context_kv_fork` calls the method positionally. With the hoist, the store skips the projection and
+  `precompute_context_kv`. `prepare_1st_drafter_inputs` joins the hoist where it calls the store.
+  - The hoist's positions now use b690's rows per request (`gen_hs.shape[0] // num_gens`), not `runtime_draft_len + 1`.
+    The two are equal whenever the target runs `max_draft_len + 1` rows.
+- Served-length follow (`_refresh_served_length`): ported, but now **opt-in**. The switch is
+  `TRTLLM_DFLASH_SERVED_LENGTH_FOLLOW=1`; unset, it follows `TRTLLM_DFLASH_DISAGG_STATE`. Our DEP recipe sets the
+  latter, so it needs no new line. Unset, the worker keeps the length it was sized with, as b690 does.
+  (`_served_max_ctx` is the same computation as b690's inline code.)
+- S2: 0-row drafter collectives, kept. Dormant: no b690 module sets `collective_over_tp` or
+  `collective_modules_in_order`.
+- Logit fold and full-vocabulary top-k hooks: as in ours. The fold's table is built from the drafter's own
+  `apply_draft_logit_transform`, which on b690 is the one-pass soft cap. Its bitwise reference therefore moved with it,
+  automatically.
+- py_executor.py: the getattr workaround for `set_disagg_state_warmup` is replaced by the direct import (ours).
+- transceiver.py is not touched. Commit (11)'s getattr lookup of `set_disagg_state_transfer_timeout` now resolves to
+  the ported function. That function only sets the TTL global; it acts only when Option A is on.
+
+### Unset switches == b690
+
+With none of our switches set (Option A, served-length follow, an installed in-place arena, hoist, fold, top-k), every
+b690 path runs the same statements in the same order:
+
+- the hooks return early (`_launch_ctx_hoist`, `_logit_fold_ready`, `_join_ctx_hoist`);
+- `_store_step_context` issues b690's launches;
+- `prepare` installs nothing;
+- `_lazy_init_ctx_buffers` allocates b690's shapes.
+
+Host-only additions: an `installs` list in `prepare`, a few attribute reads, and the `set_disagg_state_warmup` global.
+The competitor's TRTLLM / unified-KV recipes take none of the new branches.
+
+### Drafter levers (D8)
+
+Audited against b690's step:
+- the dummy slot is emptied every step;
+- `_settle_context` compaction;
+- the fused draft logit transform;
+- the RS hooks in `interface.py`;
+- forced-acceptance semantics.
+
+`interface.py`'s strict acceptance and `_apply_force_accepted_tokens` are unchanged in b690, so the fold's force plan
+stands. `prepare_for_spec_dec` and the attention metadata are unchanged too.
+
+- `verify_fold`: the kernel is unchanged.
+  - Under b690 the step starts with the dummy slot at (0, 0, 0), and the fold reads it as the built-in does.
+  - The written-out store in `step_fold.prepare_1st_drafter_inputs` now ends in the built-in `_commit_context`: length
+    add, clamp, dummy emptied, `_settle_context`. With no target features it uses `_drafter_context_lengths`, and its
+    inputs come from `_drafter_inputs`.
+  - `_fold_col_max` mirrors the ported column bound.
+  - New guard: K + 1 must equal `_draft_tokens_per_req`, the rows per request that b690's store takes.
+  - It engages only where the built-in takes `_sample_and_accept_draft_tokens_base`. A rejection-sampled batch runs
+    the built-in methods.
+- `store_fold`: `_d8_store_lens_kernel` gained `dummy_slot` and `EMPTY_DUMMY`. After the whole-buffer clamp it zeroes
+  the dummy's length, base and offset, then advances the window, which is b690's order. The reference and `is_valid`
+  follow, and step_fold passes `int(self._dummy_slot)`; the build call passes 1 so the same variant is compiled.
+  **Gated off**: `gen_levers.install_step_folds` skips `store_fold` with one WARNING unless
+  `MUSESPARK_OPEN_DEP8_STORE_FOLD_B690_VALIDATED=1`. The kernel change has not run on a GPU. Set it after these pass
+  on GB300:
+  - `test_store_fold_op_is_bitwise_its_reference[dummy_emptied]`;
+  - `test_worker_fold_is_bitwise_the_builtin_eager[store=True]`;
+  - `test_worker_fold_graph_replay_is_bitwise_the_builtin[store=True]`.
+
+  Until then, folded steps store through the built-in statements.
+- `path_walk_tail`: unchanged. `_apply_dflash2_selector`, `select_candidate_path`, the TEP `draft_path_walk_tail`
+  and `sample_draft_tokens`' greedy branch are b690-unchanged. It declines advanced (RS) draft sampling.
+- `drafter_arena_inplace`, `drafter_ctx_hoist`: re-implemented inside the b690 helpers (above); `arena_relocate` is
+  unchanged.
+- `drafter_topk_fused`, `drafter_logit_fold`, `drafter_topk_v2`: unchanged. The reference is b690's transform via the
+  table.
+- New, log-only: `gen_levers.aligned_mode_notes` names the dense-arena and greedy-only levers that stay inert under a
+  non-VANILLA drafter or RS. See ALIGNED_SPEC_DECODE.md.
+
+### Tests
+
+- Ported, from ours: the 6 `speculative/hw_agnostic/test_dflash_*` files (Option A, ready, TTL, served length, fabric
+  NIXL, in-place arena).
+- Ported, the D8 tests of these levers:
+  - `test_modeling_v2_dep8_{verify_fold,path_walk_tail,drafter_ctx_hoist,gen_levers}.py`;
+  - `ops/spec/test_modeling_v2_{arena_relocate,vocab_topk,vocab_topk_fold,vocab_topk_v2}.py`.
+- Updated:
+  - The worker stand-ins set `_dummy_slot`.
+  - verify_fold: `assert_same` also pins the emptied dummy slot, and the store_fold op test gains a stale dummy
+    entry.
+  - served length: an autouse fixture turns the follow on, and a new test pins the unset (b690) behaviour.
+  - New tests: the in-place dummy offset, `_settle_context` advancing in place, the store_fold gate, and
+    `aligned_mode_notes`.
+- Only `py_compile`d here; nothing was run.
+
+### Recipe changes needed
+
+- Set `MUSESPARK_OPEN_DEP8_STORE_FOLD_B690_VALIDATED=1` on gen once the store_fold tests above pass; otherwise
+  `store_fold` is skipped.
+- None for the served-length follow: it rides on `TRTLLM_DFLASH_DISAGG_STATE=1`.
