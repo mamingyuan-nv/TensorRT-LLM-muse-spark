@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import queue
@@ -30,6 +31,7 @@ from typing import TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List, Opti
 import msgpack
 import numpy as np
 import torch
+import zmq
 
 try:
     from cuda.bindings import runtime as cudart
@@ -103,6 +105,14 @@ _FALLBACK_TX_WAIT_SLICE_S = 1.0
 _FALLBACK_TX_OVERALL_TIMEOUT_S = 60.0
 
 
+def _dflash_state():
+    """The DFlash drafter-state registry when TRTLLM_DFLASH_DISAGG_STATE=1, else None (lazy import)."""
+    if os.environ.get("TRTLLM_DFLASH_DISAGG_STATE", "0") != "1":
+        return None
+    from tensorrt_llm._torch.speculative.dflash import disagg_state_registry
+
+    return disagg_state_registry()
+
 class _TransferNotSubmittedError(RuntimeError):
     """The sender rejected an operation before the backend could access memory."""
 
@@ -122,23 +132,31 @@ class RecvReqInfo:
     aux_slot: Optional[int] = None
     slice_id: Optional[int] = None
     bounce_dst_base: Optional[int] = None
+    # [dst_ptr, nbytes] of the receiver's DFlash drafter-state staging slot
+    # (TRTLLM_DFLASH_DISAGG_STATE=1); absent otherwise.
+    dflash_state: Optional[list] = None
+    # Just-in-time grant (TRTLLM_KV_BOUNCE_JIT on the receiver): each writer asks the receiver for
+    # its bounce slot (BOUNCE_GRANT_REQUEST) right before it gathers, instead of carrying a base here.
+    bounce_jit: bool = False
 
     def to_bytes(self) -> bytes:
-        return msgpack.packb(
-            {
-                "sender_req_id": self.sender_req_id,
-                "instance_name": self.instance_name,
-                "instance_rank": self.instance_rank,
-                "block_ids_per_layer_groups": [
-                    arr.tobytes() for arr in self.block_ids_per_layer_groups
-                ],
-                "unique_rid": self.unique_rid,
-                "dst_start_token": self.dst_start_token,
-                "aux_slot": self.aux_slot,
-                "slice_id": self.slice_id,
-                "bounce_dst_base": self.bounce_dst_base,
-            }
-        )
+        d = {
+            "sender_req_id": self.sender_req_id,
+            "instance_name": self.instance_name,
+            "instance_rank": self.instance_rank,
+            "block_ids_per_layer_groups": [arr.tobytes() for arr in self.block_ids_per_layer_groups],
+            "unique_rid": self.unique_rid,
+            "dst_start_token": self.dst_start_token,
+            "aux_slot": self.aux_slot,
+            "slice_id": self.slice_id,
+            "bounce_dst_base": self.bounce_dst_base,
+        }
+        if self.dflash_state is not None:
+            d["dflash_state"] = [int(x) for x in self.dflash_state]
+        # Only a just-in-time request carries the flag, so the message is unchanged otherwise.
+        if self.bounce_jit:
+            d["bounce_jit"] = True
+        return msgpack.packb(d)
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "RecvReqInfo":
@@ -179,6 +197,13 @@ class WriteMeta:
     is_last_slice: bool = False
     meta_type: WriteMetaType = WriteMetaType.KV
     bounce_dst_base: Optional[int] = None
+    # Bytes of non-KV fragments appended to a KV write (the DFlash drafter state);
+    # excluded from the attested KV write size the receiver verifies.
+    extra_bytes: int = 0
+    # Size of this writer's granted bounce slot (just-in-time grant); None otherwise.
+    bounce_dst_capacity: Optional[int] = None
+    # The receiver grants this writer's bounce slot on request (see RecvReqInfo.bounce_jit).
+    bounce_jit: bool = False
 
 
 class MessageType:
@@ -190,6 +215,10 @@ class MessageType:
     AUX_AGENT_RESULT = b"AUX_AGENT_RESULT"
     CANCEL_SESSION = b"CANCEL_SESSION"
     SESSION_QUIESCED = b"SESSION_QUIESCED"
+    # Just-in-time bounce grant (TRTLLM_KV_BOUNCE_JIT): a context writer's request on its
+    # per-thread DEALER to the receiver ROUTER, and the receiver's in-line reply.
+    BOUNCE_GRANT_REQUEST = b"BOUNCE_GRANT_REQUEST"
+    BOUNCE_GRANT = b"BOUNCE_GRANT"
 
 
 class PeerIncompatibleError(ValueError):
@@ -599,6 +628,17 @@ _AGENT_RESULT_BY_CODE = {
 }
 
 
+# BOUNCE_GRANT_REQUEST: instance_rank, unique_rid, receiver_slice_id, nbytes, nonce. The signed
+# fields match _KV_RESULT_PREFIX.
+_GRANT_REQ = struct.Struct("<qqqqQ")
+# BOUNCE_GRANT: nonce, verdict (bounce.core.JitVerdict: NO=0, GRANT=1, RETRY=2), base, capacity.
+_GRANT_REPLY = struct.Struct("<QBqq")
+# One grant round trip; a reply that does not arrive in time sends that flow per-fragment.
+_JIT_REPLY_TIMEOUT_S = 0.1
+# Pause between grant requests while the receive region is full.
+_JIT_RETRY_SLEEP_S = 0.002
+
+
 def _make_kv_result_msg(
     instance_rank, unique_rid, slice_id, is_last_slice, agent_result, transfer_size=0, tail=None
 ):
@@ -950,6 +990,14 @@ class Sender(SenderBase):
         self._shutdown = False
         self._shutdown_requested = False
         self._instance_rank = self._registrar.self_rank_info.instance_rank
+        # Just-in-time bounce grant: how long one flow keeps asking while the receiver's region is
+        # full (TRTLLM_KV_BOUNCE_JIT_WAIT_MS), and the nonce that pairs each request with its reply.
+        self._bounce_jit_wait_s = 0.0
+        if getattr(bounce, "enabled", False):
+            from .bounce.config import bounce_jit_wait_ms_from_env
+
+            self._bounce_jit_wait_s = bounce_jit_wait_ms_from_env() / 1000.0
+        self._jit_nonce = itertools.count(1)
         # Guards concurrent add() from the listener thread.
         self._loaded_remote_agents: set[str] = set()
         self._loaded_remote_agents_lock = threading.Lock()
@@ -1143,6 +1191,83 @@ class Sender(SenderBase):
         if endpoint not in dealers:
             dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
         return dealers[endpoint]
+
+    def _request_bounce_grant(self, write_meta: WriteMeta) -> bool:
+        """Ask the receiver for this writer's bounce slot (TRTLLM_KV_BOUNCE_JIT). On GRANT, set the
+        write's bounce base and capacity and return True. RETRY (region full) is asked again until
+        the wait budget runs out; NO, a missing reply or the budget leave no base, so the flow takes
+        the per-fragment path. The request goes on the per-thread DEALER that later carries this
+        flow's result, so the receiver always sees the request before the result."""
+        from .bounce.core import JitVerdict
+
+        nbytes = int(write_meta.sizes.sum())
+        nonce_source = getattr(self, "_jit_nonce", None)
+        if nonce_source is None:
+            nonce_source = self._jit_nonce = itertools.count(1)
+        deadline = time.monotonic() + getattr(self, "_bounce_jit_wait_s", 0.0)
+        try:
+            dealer = self._get_or_connect_thread_dealer(write_meta.peer_endpoint)
+            while True:
+                nonce = next(nonce_source)
+                dealer.send(
+                    [
+                        MessageType.BOUNCE_GRANT_REQUEST,
+                        _GRANT_REQ.pack(
+                            int(self._instance_rank),
+                            int(write_meta.unique_rid),
+                            int(write_meta.receiver_slice_id),
+                            nbytes,
+                            nonce,
+                        ),
+                    ]
+                )
+                reply = self._await_bounce_grant(dealer, nonce)
+                if reply is None:
+                    logger.warning_once(
+                        "[kv-bounce] jit: no grant reply within "
+                        f"{_JIT_REPLY_TIMEOUT_S}s; this flow takes the per-fragment path",
+                        key="kv-bounce-jit-reply-timeout",
+                    )
+                    return False
+                verdict, base, capacity = reply
+                if verdict == JitVerdict.GRANT:
+                    write_meta.bounce_dst_base = base
+                    write_meta.bounce_dst_capacity = capacity
+                    return True
+                if verdict != JitVerdict.RETRY:
+                    return False
+                if time.monotonic() + _JIT_RETRY_SLEEP_S >= deadline:
+                    logger.warning_once(
+                        "[kv-bounce] jit: receive region stayed full for the grant wait budget "
+                        "(TRTLLM_KV_BOUNCE_JIT_WAIT_MS); this flow takes the per-fragment path",
+                        key="kv-bounce-jit-wait-exhausted",
+                    )
+                    return False
+                time.sleep(_JIT_RETRY_SLEEP_S)
+        except (zmq.ZMQError, struct.error, ValueError) as e:
+            logger.warning(
+                f"[kv-bounce] jit: grant request failed for {write_meta.unique_rid} "
+                f"slice={write_meta.slice_id}: {e}; using the per-fragment path"
+            )
+            return False
+
+    @staticmethod
+    def _await_bounce_grant(dealer, nonce: int) -> Optional[tuple[int, int, int]]:
+        """Wait one reply timeout for the grant that answers ``nonce``. Replies to an earlier
+        request (a stale nonce) are dropped. Returns (verdict, base, capacity) or None."""
+        deadline = time.monotonic() + _JIT_REPLY_TIMEOUT_S
+        while True:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0 or not dealer.poll(remaining_ms):
+                return None
+            message = dealer.receive()
+            if len(message) != 2 or message[0] != MessageType.BOUNCE_GRANT:
+                logger.warning(f"[kv-bounce] jit: dropping unexpected reply {message[:1]!r}")
+                continue
+            reply_nonce, verdict, base, capacity = _GRANT_REPLY.unpack(message[1])
+            if reply_nonce != nonce:
+                continue  # the late answer to an earlier attempt
+            return int(verdict), int(base), int(capacity)
 
     def _get_result_dealer(
         self, endpoint: Optional[str], *, legacy_shared: bool = False
@@ -1434,6 +1559,15 @@ class Sender(SenderBase):
 
         from .bounce import build_send_request, encode_result_tail
 
+        # Just-in-time grant: ask the receiver for this writer's slot before any send-slot reserve
+        # or gather, so a waiting writer holds nothing. Without a grant the flow goes per-fragment.
+        if (
+            write_meta.bounce_jit
+            and write_meta.src_ptrs.size > 0
+            and getattr(self._bounce, "can_send", False)
+        ):
+            self._request_bounce_grant(write_meta)
+
         agent_result = AgentResult.SUCCESS
         send_slot_id = None
         submitted_and_completed = False
@@ -1523,7 +1657,7 @@ class Sender(SenderBase):
         # logging off.
         transfer_size = 0
         if submitted_and_completed and agent_result == AgentResult.SUCCESS:
-            transfer_size = int(write_meta.sizes.sum())
+            transfer_size = int(write_meta.sizes.sum()) - int(write_meta.extra_bytes)
         result_msg = _make_kv_result_msg(
             self._instance_rank,
             write_meta.unique_rid,
@@ -1814,6 +1948,21 @@ class Sender(SenderBase):
             dst_frags = np.array([], dtype=np.int64)
             kv_sizes = np.array([], dtype=np.int64)
 
+        extra_bytes = 0
+        if req_info.dflash_state is not None and task._chunk.is_last:
+            frag = self._dflash_state_fragment(task._unique_rid, req_info, expected_transfers)
+            if frag is not None:
+                # Cut into pieces no larger than the largest KV fragment: the bounce gather/scatter
+                # launches (fragments x pieces of the largest one), so one 42 MB fragment among
+                # 64 KB ones would inflate that grid by ~600x. Pieces stay 16-byte multiples.
+                p_src, p_dst, p_sizes = self._dflash_pieces(
+                    *frag, int(kv_sizes.max()) if kv_sizes.size else int(frag[2])
+                )
+                src_frags = np.concatenate([src_frags, p_src])
+                dst_frags = np.concatenate([dst_frags, p_dst])
+                kv_sizes = np.concatenate([kv_sizes, p_sizes])
+                extra_bytes = int(frag[2])
+
         if timer:
             timer.record_prepare_args_end(peer_ri.instance_rank)
             timer.record_transfer_sizes(peer_ri.instance_rank, int(kv_sizes.sum()), dst_frags.size)
@@ -1823,6 +1972,7 @@ class Sender(SenderBase):
             src_ptrs=src_frags,
             dst_ptrs=dst_frags,
             sizes=kv_sizes,
+            extra_bytes=extra_bytes,
             dst_device_id=dst_device_id,
             expected_transfers=expected_transfers,
             peer_name=peer_ri.instance_name + str(peer_ri.instance_rank),
@@ -1833,7 +1983,35 @@ class Sender(SenderBase):
             receiver_slice_id=req_info.slice_id if req_info.slice_id is not None else 0,
             is_last_slice=task._chunk.is_last,
             bounce_dst_base=req_info.bounce_dst_base,
+            bounce_jit=req_info.bounce_jit,
         )
+
+    @staticmethod
+    def _dflash_pieces(src: int, dst: int, nbytes: int, max_piece: int):
+        """One contiguous range as pieces of at most ``max_piece`` bytes (16-byte multiples)."""
+        piece = max(16, min(int(max_piece), int(nbytes)) // 16 * 16)
+        offs = np.arange(0, int(nbytes), piece, dtype=np.int64)
+        return int(src) + offs, int(dst) + offs, np.minimum(piece, int(nbytes) - offs)
+
+    @staticmethod
+    def _dflash_state_fragment(unique_rid: int, req_info: RecvReqInfo, expected_transfers: int):
+        """(src, dst, nbytes) of the DFlash drafter state for this request's last KV slice, or None.
+
+        Only a one-writer pairing carries it (attention DP on both sides, or TP 1 per DP group):
+        with several context ranks writing one generation rank, each would write the whole slot.
+        """
+        st = _dflash_state()
+        if st is None:
+            return None
+        if expected_transfers != 1:
+            st.counters["ctx_multi_writer_skipped"] += 1
+            st._fail_once(
+                "multi",
+                f"DFlash disagg state: {expected_transfers} context ranks write one generation "
+                "rank; the drafter state is not sent (needs one writer per request)",
+            )
+            return None
+        return st.fragment(unique_rid, req_info.dflash_state)
 
     def _build_aux_write_meta(self, task: AuxSendTask, req_info: RecvReqInfo) -> WriteMeta:
         peer_ri = self._registrar.get_peer_rank_info(req_info.instance_name, req_info.instance_rank)
@@ -2774,6 +2952,9 @@ class TxSession(TxSessionBase):
         if self._aux_buffer is not None and self.aux_slot is not None:
             self._aux_buffer.free_slot(self.aux_slot)
             self.aux_slot = None
+        st = _dflash_state()
+        if st is not None:
+            st.release_sent(self.disagg_request_id)
         # Unregister from Sender; keep fields alive for in-flight worker threads.
         if self._sender is not None:
             self._sender.clear_session(self.disagg_request_id)
@@ -2980,6 +3161,12 @@ class Receiver(ReceiverBase):
         self._registrar = peer_registrar
         self._agent = agent
         self._bounce = bounce
+        # Opt-in just-in-time per-writer grant (TRTLLM_KV_BOUNCE_JIT); the receiver decides it.
+        self._bounce_jit = False
+        if getattr(bounce, "enabled", False):
+            from .bounce.config import bounce_jit_from_env
+
+            self._bounce_jit = bounce_jit_from_env()
         # Internal component gate only. Production wiring is added after the
         # complete Phase 1 ownership path is available and qualified.
         self._enforce_physical_ownership = enforce_physical_ownership
@@ -3118,6 +3305,8 @@ class Receiver(ReceiverBase):
                 "both ctx_request_id and disagg_request_id are None for task "
                 f"unique_rid={task._unique_rid}"
             )
+        st = _dflash_state()
+        dflash_state = st.receive_slot(task._unique_rid) if st is not None else None
         # Receiver's cached prefix is implicit in block_ids size; sender derives dst_start.
         return RecvReqInfo(
             sender_req_id=sender_req_id,
@@ -3128,6 +3317,7 @@ class Receiver(ReceiverBase):
             dst_start_token=None,
             aux_slot=task._aux_slot,
             slice_id=task.slice_id,
+            dflash_state=dflash_state,
         )
 
     @staticmethod
@@ -3280,13 +3470,36 @@ class Receiver(ReceiverBase):
                     receiver_page_table=self._registrar.self_extractor.page_table,
                     dst_slot=mamba_dst_slot,
                 )
+        # Recurrent-state bytes only (the drafter state below is not recurrent state): the
+        # just-in-time grant keeps its colleague-port rule of leaving recurrent state on the
+        # dispatch-time reserve.
+        recurrent_bytes = extra_bytes
+        if receiver_req.dflash_state is not None:
+            # The DFlash drafter-state slot rides the same coalesced write (last slice).
+            extra_bytes += int(receiver_req.dflash_state[1])
         # Fan-in writers split layers only across PP stages; read the overlap only for a fan-in.
-        bounced = allow_bounce and self._bounce.reserve(
-            receiver_req,
-            task.expected_transfers,
-            extra_bytes=extra_bytes,
-            writers_split_layers=task.expected_transfers > 1 and topo_overlap.overlap_pp_size > 1,
+        writers_split_layers = task.expected_transfers > 1 and topo_overlap.overlap_pp_size > 1
+        use_jit = allow_bounce and self._bounce_jit_eligible(
+            sender_dp_rank, recurrent_bytes, task.expected_transfers, extra_bytes - recurrent_bytes
         )
+        if use_jit:
+            # No region is reserved here: each writer is granted its own slot on request. The cap
+            # covers the drafter-state bytes the one writer appends to its last slice.
+            bounced = self._bounce.register_jit(
+                receiver_req,
+                writer_ranks=tuple(peer_overlap.ranks),
+                extra_bytes=extra_bytes,
+                writers_split_layers=writers_split_layers,
+            )
+            if bounced:
+                receiver_req.bounce_jit = True
+        else:
+            bounced = allow_bounce and self._bounce.reserve(
+                receiver_req,
+                task.expected_transfers,
+                extra_bytes=extra_bytes,
+                writers_split_layers=writers_split_layers,
+            )
         session = self._get_session(task._unique_rid)
         if session is None:
             raise RuntimeError(
@@ -3295,7 +3508,8 @@ class Receiver(ReceiverBase):
             )
         sender_endpoints = {peer_infos.sender_endpoints[rank] for rank in peer_overlap.ranks}
         # Fan-in: each sender gets its own sub-region base (writers must not overwrite); else serialize once.
-        fanin_bounce = bounced and task.expected_transfers > 1
+        # A just-in-time request carries no base, so every writer gets the same message.
+        fanin_bounce = bounced and task.expected_transfers > 1 and not use_jit
         key = (receiver_req.unique_rid, receiver_req.slice_id)
         receiver_req_bytes = None if fanin_bounce else receiver_req.to_bytes()
         if not self._enforce_physical_ownership:
@@ -3353,6 +3567,41 @@ class Receiver(ReceiverBase):
             self._bounce.release_idle_reservation(key)
             task.cancel_unpublished()
         return
+
+    def _bounce_jit_eligible(
+        self,
+        sender_dp_rank: Optional[int],
+        recurrent_bytes: int,
+        expected_transfers: int = 1,
+        drafter_bytes: int = 0,
+    ) -> bool:
+        """Whether a bounce-eligible request takes the just-in-time grant. An ineligible request
+        under TRTLLM_KV_BOUNCE_JIT=1 keeps the dispatch-time reserve (logged once per reason).
+
+        Port note (DEP8): the DFlash drafter-state slot (TRTLLM_DFLASH_DISAGG_STATE, Option A) is
+        appended by the one writer of a one-writer pairing to its last slice, so it rides a
+        just-in-time grant like KV bytes: the writer's cap includes it. Recurrent (mamba/KDA)
+        state stays on the dispatch-time reserve as in the colleague's rule."""
+        if not getattr(self, "_bounce_jit", False):
+            return False
+        reason = None
+        if not getattr(self._bounce, "can_recv", False):
+            reason = "no-recv-region"
+        elif self._enforce_physical_ownership:
+            reason = "physical-ownership"
+        elif sender_dp_rank is None:
+            reason = "adp-broadcast"
+        elif recurrent_bytes:
+            reason = "recurrent-state"
+        elif drafter_bytes and expected_transfers != 1:
+            reason = "drafter-state-fan-in"
+        if reason is None:
+            return True
+        logger.warning_once(
+            f"[kv-bounce] jit: not eligible ({reason}); using the dispatch-time reserve",
+            key=f"kv-bounce-jit-ineligible-{reason}",
+        )
+        return False
 
     @staticmethod
     def _extract_info_endpoint(params: DisaggregatedParams) -> str:
@@ -3450,6 +3699,39 @@ class Receiver(ReceiverBase):
                 logger.warning(f"send_cancel_to_senders: failed for rid={unique_rid}: {e}")
         return sent
 
+    def abandon_unpublished_receive(self, params: DisaggregatedParams, unique_rid: int) -> set[str]:
+        """Tell the context peer that a receive which was never published is abandoned (g13).
+
+        A generation request that ends before its receive is published (the disagg coordinator holds publication until
+        the admission readiness event completes, ``defer_unready_gen_receives``) owns no RxSession, so no sender endpoint
+        was ever recorded and ``RxSession.cancel`` has nobody to notify; the context peer keeps its send session and its
+        DFlash staging slot until the transfer timeout.
+        This sends the same CANCEL_SESSION the started path sends, to the context ranks ``dispatch_task`` would have
+        published to. It publishes nothing: the message carries only the request id, no destination address, so the peer
+        cannot write into the pages this request held (the receive-ready ordering invariant holds by construction).
+        Idempotent on the peer: a live session is cancelled once, an unknown id is parked as a pre-cancel.
+
+        Best effort and non-blocking: only a context server this receiver already knows (``_sender_ep_instance_map``)
+        is addressed, so no instance-info round trip runs on the executor thread. Returns the endpoints that were sent
+        to (empty: peer unknown, ownership-enforced mode, or the send failed).
+        """
+        if self._enforce_physical_ownership:
+            return set()  # that mode's cancel carries an acknowledgement handshake a never-published receive cannot complete
+        info_endpoint = self._extract_info_endpoint(params)
+        peer_infos = self._sender_ep_instance_map.get(info_endpoint)
+        if peer_infos is None:
+            return set()
+        sender_dp_rank = params.ctx_dp_rank
+        if sender_dp_rank is not None:
+            ranks = set(self._registrar.get_peer_overlap(peer_infos, sender_dp_rank).ranks)
+        else:  # generation-first ADP: the request was broadcast to every DP group, so every group is told
+            ranks = set()
+            for dp in range(peer_infos.dp_size):
+                ranks.update(self._registrar.get_peer_overlap(peer_infos, dp).ranks)
+        return self.send_cancel_to_senders(
+            unique_rid, {peer_infos.sender_endpoints[rank] for rank in ranks}
+        )
+
     def _start_listener(self):
         def handle_message(messages: list[bytes]) -> bool:
             send_id = messages[0]
@@ -3477,11 +3759,38 @@ class Receiver(ReceiverBase):
                         self._handle_cancel_session(msg)
                     except Exception as e:
                         logger.error(f"Receiver: error handling CANCEL_SESSION: {e}")
+                case MessageType.BOUNCE_GRANT_REQUEST:
+                    try:
+                        self._handle_bounce_grant(send_id, msg)
+                    except Exception as e:
+                        logger.error(f"Receiver: error handling BOUNCE_GRANT_REQUEST: {e}")
                 case _:
                     logger.error(f"Receiver received unknown message type: {msg[0]}")
             return True
 
         self._messenger.start_listener(handle_message)
+
+    def _handle_bounce_grant(self, send_id: bytes, message: list[bytes]) -> None:
+        """Answer a writer's just-in-time grant request in-line on the ROUTER (this runs on the
+        listener thread that owns the socket). Never blocks; anything unexpected answers NO."""
+        from .bounce.core import JitVerdict
+
+        nonce = 0
+        verdict, base, capacity = int(JitVerdict.NO), 0, 0
+        try:
+            peer_rank, unique_rid, receiver_slice_id, nbytes, nonce = _GRANT_REQ.unpack(message[1])
+            session = self._get_session(unique_rid)
+            if session is not None and 0 <= receiver_slice_id < len(session._kv_tasks):
+                # the same key the result path uses for this writer's report
+                key = (session.disagg_request_id, session._kv_tasks[receiver_slice_id].slice_id)
+                verdict, base, capacity = self._bounce.grant(key, peer_rank, nbytes)
+        except Exception as e:  # any fault answers NO: the writer then goes per-fragment
+            logger.error(f"Receiver: bounce grant failed: {e}")
+            verdict, base, capacity = int(JitVerdict.NO), 0, 0
+        self._messenger.send(
+            [MessageType.BOUNCE_GRANT, _GRANT_REPLY.pack(nonce, verdict, base, capacity)],
+            recipient=send_id,
+        )
 
     def _process_session_quiesced(self, message: list[bytes]) -> None:
         """Dispatch no-future-access proof only to the matching live request."""
@@ -4378,6 +4687,11 @@ class RxSession(RxSessionBase):
         if self._aux_buffer is not None and self.aux_slot is not None:
             self._aux_buffer.free_slot(self.aux_slot)
             self.aux_slot = None
+        st = _dflash_state()
+        if st is not None:
+            # A completed receive filed its slot for the install already (received()); this
+            # frees one a failed or cancelled receive still holds.
+            st.receive_failed(self.disagg_request_id)
         # Unregister from Receiver; keep fields alive for in-flight listener messages.
         if self._receiver is not None:
             # Reclaim any bounce region still live at teardown (closed mid-transfer) so it isn't
@@ -4602,6 +4916,10 @@ class TransferWorker:
             retirement_watchdog=getattr(self, "_retirement_watchdog", None),
         )
 
+    def abandon_unpublished_receive(self, params: DisaggregatedParams, unique_rid: int) -> set[str]:
+        """Tell the context peer of a receive that was never published that it is abandoned (g13)."""
+        return self._receiver.abandon_unpublished_receive(params, unique_rid)
+
     def has_all_peer_req_infos_for_send(self, unique_rid: int) -> bool:
         return self._sender.has_all_peer_req_infos(unique_rid)
 
@@ -4643,6 +4961,7 @@ class TransferWorker:
             self._register_kv_cache()
             if self._aux_buffer is not None:
                 self._register_aux_buffer()
+            self._attach_dflash_state()
             from .bounce import create_bounce
 
             self._bounce = create_bounce(
@@ -4689,6 +5008,28 @@ class TransferWorker:
             logger.debug(f"Registered KV cache memory with transfer agent: {memory_descs}")
             self._registered_mem.append(reg_memory_desc)
 
+    def _attach_dflash_state(self):
+        """Register the DFlash drafter-state staging pool (TRTLLM_DFLASH_DISAGG_STATE=1).
+
+        The pool is allocated with the drafter arena (warmup, after this worker exists), so the
+        registration usually happens later; it then refreshes this rank's exported agent
+        descriptor, which peers load when they first register with it (after warmup).
+        """
+        st = _dflash_state()
+        if st is None:
+            return
+        device_id = self._config.device_id
+
+        def register(ptr: int, nbytes: int) -> None:
+            desc = RegMemoryDescs("VRAM", [(ptr, nbytes, device_id, "dflash_disagg_state")])
+            self._agent.register_memory(desc)
+            self._registered_mem.append(desc)
+            if self._rank_info.transfer_engine_info:
+                self._rank_info.transfer_engine_info = bytes(self._agent.get_local_agent_desc())
+            logger.info(f"DFlash disagg state: registered {nbytes} B staging pool with the transfer agent")
+
+        st.attach(register)
+
     def _register_aux_buffer(self):
         assert self._aux_buffer is not None
         aux_meta = self._aux_buffer.meta
@@ -4722,6 +5063,11 @@ class TransferWorker:
         if getattr(self, "_shutdown", False):
             return
         self.request_shutdown()
+        st = _dflash_state()
+        if st is not None:
+            # This agent's registration of the staging pool goes with it; a later worker
+            # (the final executor after KV estimation) attaches and registers again.
+            st.detach()
         watchdog = getattr(self, "_retirement_watchdog", None)
         if watchdog is not None:
             watchdog.require_retired()

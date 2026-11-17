@@ -82,6 +82,10 @@ class DisaggTransferCoordinator:
     # Class-level default, so a coordinator assembled without ``__init__``
     # keeps the blocking receive fence.
     _defer_unready_gen_receives = False
+    # g13 (_abandon_unpublished_receive): context peers told / not told about a receive dropped
+    # before publication. Class-level so an assembled coordinator counts from zero too.
+    _abandoned_cancelled_to_ctx = 0
+    _abandoned_notify_failed = 0
 
     def __init__(
         self,
@@ -114,6 +118,12 @@ class DisaggTransferCoordinator:
         # Context sends that failed after leaving the transfer manager; applied
         # at the next rank-synchronized error pass.
         self._pending_ctx_transfer_failures: Set[int] = set()
+        # Failed context sends whose last claim released after they left the active list: terminated
+        # here (see release_transfer); their count and full-attention page estimate feed the warning.
+        self._failed_release_terminated = 0
+        self._failed_release_pages = 0
+        self._failed_release_reported = 0  # the count at the last periodic stats line
+        self._failed_release_next_stats = 0.0
         # Timed-out generation requests whose error response waits for the
         # ADP-safe consensus point.
         self._pending_timed_out_requests: List[LlmRequest] = []
@@ -121,6 +131,12 @@ class DisaggTransferCoordinator:
         self._timed_out_ctx_cancelled_ids: Set[int] = set()
         self._timed_out_gen_cancelled_ids: Set[int] = set()
         self._inflight_cancel_unsupported_logged = False
+        # TLLM_ADP_ERROR_VOTE_GATE=1 (default off): under multi-rank ADP, decide with one int64 all-gather of
+        # the local error count whether any rank has a failed transfer before running the pickled object vote
+        # in handle_errors_synced. Same outcome in every case (a vote with no error ids fails nothing); it
+        # replaces two MPI calls plus pickling per iteration in the common no-error case. Read once; set it
+        # identically on every rank of a server. (Port of GLM-5.3 62ed6c5faf.)
+        self._error_vote_int64_gate = os.environ.get("TLLM_ADP_ERROR_VOTE_GATE", "0") == "1"
         # When a forward is still in flight at admission, as under the overlap
         # scheduler, an asynchronous receive whose admission readiness event
         # has not completed is published by a later poll instead of blocking
@@ -176,6 +192,11 @@ class DisaggTransferCoordinator:
             for req in self._registry.active_requests()
             if req.state == LlmRequestState.DISAGG_TRANS_ERROR
         ]
+        if self._error_vote_int64_gate and not bool(
+            self._dist.tp_allgather_int64([len(local_error_requests)]).any()
+        ):
+            # No rank has a failed transfer: every rank's vote would be empty and nothing would fail.
+            return
         local_vote = {
             "error_ids": [self._vote_id(req) for req in local_error_requests],
             "blocked_ids": [
@@ -424,8 +445,10 @@ class DisaggTransferCoordinator:
                 LlmRequestState.DISAGG_GENERATION_INIT,
                 LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
             ):
-                # Failed or finished before publication; nothing to start.
+                # Failed or finished before publication; nothing to start. The
+                # context peer was never addressed, so tell it (g13).
                 del self._unpublished_gen_receives[request_id]
+                self._abandon_unpublished_receive(req)
                 continue
             if ready is not None and not ready.query():
                 continue
@@ -441,6 +464,48 @@ class DisaggTransferCoordinator:
         for req in requests:
             if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS:
                 req.py_kv_transfer_start_time = time.monotonic()
+
+    def _abandon_unpublished_receive(self, req: LlmRequest) -> None:
+        """Tell the context peer that a receive dropped before publication will never start (g13).
+
+        A request leaves ``_unpublished_gen_receives`` unpublished when it fails or finishes while
+        its admission readiness event is pending (``_publish_ready_gen_receives``) or is freed then
+        (``forget_request``). Without a published receive it has no recv session, so the normal
+        cancel path (``request_cancellation`` -> ``cancel_request``) reaches nobody, and the context
+        peer would keep its send session (and a DFlash drafter-state staging slot) until the
+        transfer timeout. This sends the CANCEL_SESSION a started receive's cancel sends; it
+        carries only the request id, so nothing is published and the fence's ordering guarantee
+        (no destination writable before the event completes) is untouched. Idempotent on the peer,
+        rank-local, no collective, never raises. A transceiver without
+        ``abandon_unpublished_receive`` (the C++ one, test fakes) is left as it was.
+        """
+        abandon = getattr(self._transceiver, "abandon_unpublished_receive", None)
+        if abandon is None:
+            return
+        try:
+            sent = bool(abandon(req))
+        except Exception as error:
+            sent = False
+            logger.warning(
+                f"[DisaggCoordinator] could not tell the context peer that unpublished request "
+                f"{req.py_request_id} is gone; the transfer timeout releases it: {error!r}"
+            )
+        if sent:
+            self._abandoned_cancelled_to_ctx += 1
+        else:
+            self._abandoned_notify_failed += 1
+        if self._abandoned_cancelled_to_ctx + self._abandoned_notify_failed == 1:
+            logger.info(
+                f"[DisaggCoordinator] first receive dropped before publication, request "
+                f"{req.py_request_id}: "
+                + (
+                    "cancel sent to the context peer (it retires the send session and frees the "
+                    "DFlash staging slot)"
+                    if sent
+                    else "the context peer was not told (unknown peer or send failed; the transfer "
+                    "timeout releases it)"
+                )
+            )
 
     def poll_progress_when_idle(self) -> None:
         """Reap completed context KV transfers so their blocks can be freed.
@@ -591,6 +656,7 @@ class DisaggTransferCoordinator:
                 self.release_transfer(request)
 
         self._check_transfer_errors("context requests")
+        self._maybe_log_failed_release_stats()
 
     @nvtx_range("reap_gen_receives")
     def reap_gen_receives(self, at_least: int = 0) -> None:
@@ -637,12 +703,63 @@ class DisaggTransferCoordinator:
                 self._effects.terminate_request(request)
             return
         if self._transfers.end_transfer(request):
-            if transfer_failed:
-                return
             # Skip if the PP=1 early path already terminated this request;
             # under PP>1 that path is off, so terminate here on completion.
-            if not self._force_terminate_ctx_for_partial_reuse:
-                self._effects.terminate_request(request)
+            if self._force_terminate_ctx_for_partial_reuse:
+                return
+            if transfer_failed:
+                self._note_failed_release_terminated(request)
+            self._effects.terminate_request(request)
+
+    def _note_failed_release_terminated(self, request: LlmRequest) -> None:
+        """Count and log a failed send whose last claim released after it left the active list.
+
+        Such a request has no other owner: the synchronized error pass only sees requests still on
+        the active list, and the transfer manager just dropped its last claim. Returning without
+        terminating it kept its KV pages allocated for good: every failed context send of a
+        disaggregated server (seen at 5 ctx : 3 gen, where the UCX cuda_ipc import of a decode peer
+        failed on the large transfers) pinned prompt_len / tokens_per_block pages until the pool
+        refused everything and the V2 scheduler declared a deadlock (P1 attempt 1, 11-15). The
+        error response is the generation side's to send; here the pages are released.
+        """
+        self._failed_release_terminated += 1
+        try:  # the figures are for the log only: never let them stand between the pages and their release
+            prompt_len = int(getattr(request, "prompt_len", 0) or 0)
+            tokens_per_block = int(getattr(self._kv_cache_manager, "tokens_per_block", 0) or 0)
+        except (TypeError, ValueError):
+            prompt_len = tokens_per_block = 0
+        pages = -(-prompt_len // tokens_per_block) if tokens_per_block > 0 else 0
+        self._failed_release_pages += pages
+        # A failure storm (the P1 incident: ~60 per worker in two minutes) must not flood the log: the first
+        # _FAILED_RELEASE_WARN_FIRST events and then every _FAILED_RELEASE_WARN_EVERY-th are logged one by one;
+        # the exact counters stay and the periodic stats line (_maybe_log_failed_release_stats) reports them.
+        n = self._failed_release_terminated
+        if n <= self._FAILED_RELEASE_WARN_FIRST or n % self._FAILED_RELEASE_WARN_EVERY == 0:
+            logger.warning(
+                f"[DisaggCoordinator] released the KV pages of failed transfer rid={request.py_request_id} "
+                f"(prompt {prompt_len} tokens, ~{pages} full-attention pages; "
+                f"{n} failed sends so far, ~{self._failed_release_pages} pages)"
+            )
+
+    _FAILED_RELEASE_WARN_FIRST = 10
+    _FAILED_RELEASE_WARN_EVERY = 100
+    _FAILED_RELEASE_STATS_S = 60.0
+
+    def _maybe_log_failed_release_stats(self) -> None:
+        """One INFO line per minute while failed context sends keep being released (nothing when none are)."""
+        n = self._failed_release_terminated
+        if n == self._failed_release_reported:
+            return
+        now = time.monotonic()
+        if now < self._failed_release_next_stats:
+            return
+        logger.info(
+            f"[DisaggCoordinator] failed context sends released over the last "
+            f"{self._FAILED_RELEASE_STATS_S:.0f} s or more: {n - self._failed_release_reported}; "
+            f"total {n}, ~{self._failed_release_pages} full-attention pages given back"
+        )
+        self._failed_release_reported = n
+        self._failed_release_next_stats = now + self._FAILED_RELEASE_STATS_S
 
     # -- timeouts and cancellation -------------------------------------------
 
@@ -716,7 +833,11 @@ class DisaggTransferCoordinator:
         """Drop per-request cancellation bookkeeping once the request is freed."""
         self._timed_out_ctx_cancelled_ids.discard(request_id)
         self._timed_out_gen_cancelled_ids.discard(request_id)
-        self._unpublished_gen_receives.pop(request_id, None)
+        unpublished = self._unpublished_gen_receives.pop(request_id, None)
+        if unpublished is not None:
+            # Freed while its receive waited on the admission fence: never published, so the
+            # context peer is told here (g13).
+            self._abandon_unpublished_receive(unpublished[0])
 
     @nvtx_range("cancel_timed_out_gen_transfers")
     def _cancel_timed_out_gen_transfers(self) -> None:
