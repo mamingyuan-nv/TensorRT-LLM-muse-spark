@@ -769,7 +769,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--capacity-cap-gib", type=float, default=0.0,
                         help="treat the pool as at most this many GiB: --high / --low apply to min(the master's capacity, "
                              "this), so the pool a run uses does not depend on how much host memory its nodes could lend "
-                             "(0: off, the master's capacity)")
+                             "(0: off, the master's capacity). HBM lent by ctx ranks "
+                             "(TRTLLM_MOONCAKE_STORE_LEND_HBM) is mounted as more pool segments, so a cap sized for "
+                             "host memory alone keeps the pool at its host size: add the lent HBM (e.g. 32 ranks x "
+                             "TRTLLM_MOONCAKE_STORE_LEND_HBM_GIB)")
     args = parser.parse_args(argv)
     if not args.config:
         parser.error(f"--config or {CONFIG_PATH_ENV} is required")
