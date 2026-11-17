@@ -63,6 +63,7 @@ from ..kv_cache_connector import KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
 from .addressing import PageAddressing
 from .config import CONFIG_PATH_ENV, MooncakeStoreConnectorConfig, local_address, pool_config
+from .hbm_lend import HbmLender, lend_hbm_enabled
 from .keys import KeyNamespace
 from .ledger import record_segment
 from .metadata import MooncakeStoreMetadata, PrefixLoadTransfers, RequestTransfers
@@ -819,6 +820,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 buffering=1,
             )
 
+        #: HBM this rank lent to the pool (TRTLLM_MOONCAKE_STORE_LEND_HBM, see hbm_lend.py): mounted at the end of
+        #: `register_kv_cache_layout`, unmounted and freed by `shutdown`. None unless lending.
+        self._hbm_lender: Optional[HbmLender] = None
+
         global _LOCAL_WORKER
         _LOCAL_WORKER = self
         _LOCAL_WORKER_READY.set()
@@ -1015,6 +1020,27 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 else ""
             )
         )
+
+        if lend_hbm_enabled():
+            self._lend_hbm()
+
+    def _lend_hbm(self) -> None:
+        """Lend the rank's spare HBM to the pool as a device segment (TRTLLM_MOONCAKE_STORE_LEND_HBM=1).
+
+        Here because this is the connector's first call after warmup: `PyExecutor.__init__` runs
+        `model_engine.warmup` (torch.compile, autotuner, CUDA graph capture, the max-shape memory-pool prepopulation)
+        before `_maybe_init_kv_connector_manager` registers the layout, and the save and load threads and their
+        staging are up by now. Never raises: a rank that cannot lend serves without lending. See hbm_lend.py.
+        """
+        try:
+            self._hbm_lender = HbmLender.lend(
+                self._store, rank=self._rank, device_index=self._device_index
+            )
+        except Exception as exc:  # noqa: BLE001 - `lend` reports its own failures; this guards a defect in it
+            self._hbm_lender = None
+            logger.warning(
+                f"mooncake-store rank {self._rank}: not lending HBM to the pool: {type(exc).__name__}: {exc}"
+            )
 
     def _open_staging(self, addressing: PageAddressing) -> None:
         """Allocate and register the pinned slots pages will pass through.
@@ -2077,6 +2103,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             Requests that have finished saving, and requests that have finished
             loading.
         """
+        if self._hbm_lender is not None:
+            # Rate-limited free-memory sample for the HBM lend watch line, on the executor thread between steps.
+            self._hbm_lender.maybe_report()
         with self._save_lock:
             self._closed_requests.update(finished_gen_req_ids)
             finished_saving = [
@@ -2674,6 +2703,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # Lookups run on the scheduler thread, which is done by now.
             self._probe_pool.shutdown(wait=True)
             self._probe_pool = None
+        # Lent HBM leaves the pool through the store handle, so before it closes. Every thread of this worker that
+        # read the pool has stopped above; a peer reading the segment at this moment sees a failed get, exactly as it
+        # would for this rank's host segment when `close` below unmounts it.
+        hbm_lender, self._hbm_lender = getattr(self, "_hbm_lender", None), None
+        if hbm_lender is not None:
+            hbm_lender.unmount()
         store, self._store = self._store, None
         if store is not None:
             try:
@@ -2683,6 +2718,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store close failed: {type(exc).__name__}: {exc}\n"
                     f"{traceback.format_exc()}"
                 )
+        if hbm_lender is not None:
+            # Like the staging buffers below: freed once the store, which may hold a registration of it, is closed.
+            # Not at all when the unmount failed.
+            hbm_lender.free()
         # Released only after the store is closed, since it holds registrations
         # against this memory.
         self._load_staging = None

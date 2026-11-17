@@ -174,7 +174,9 @@ def validate_node_budget(
     at 160 GiB want 1280 GiB of a node that has around 956 GiB. Unchecked, that
     surfaces as the OOM killer minutes later rather than as a failed
     allocation. A server that lends nothing is still checked: its staging
-    buffers are pinned either way.
+    buffers are pinned either way. HBM lent to the pool
+    (TRTLLM_MOONCAKE_STORE_LEND_HBM, hbm_lend.py) is device memory and is
+    deliberately not part of this sum.
 
     Args:
         config: The resolved connector configuration.
