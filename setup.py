@@ -254,6 +254,8 @@ package_data += [
     'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/ops/**/*.sha256',
     '_torch/_experimental/modeling_v2/models/musespark_open/'
     'muse_spark_open_816b_a42b_nvfp4__sm_107__dep8/placement/*.json',
+    # The Mooncake store connector's device-segment extension, compiled at first use (device_segment.py).
+    '_torch/pyexecutor/connectors/mooncake_store/csrc/*.cpp',
 ]
 
 
