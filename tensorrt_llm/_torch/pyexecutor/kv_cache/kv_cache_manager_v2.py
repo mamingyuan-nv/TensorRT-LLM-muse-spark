@@ -253,6 +253,23 @@ def _fill_kv_pages(buffer: torch.Tensor, pages: Sequence[int], value: float) -> 
     return True
 
 
+def _mask_stale_ordinals(indices: List[int], stale_start: int, stale_end: int) -> None:
+    """Mask ``range(stale_start, min(stale_end, len(indices)))`` to ``BAD_PAGE_INDEX`` in place.
+
+    One slice assignment instead of one store per ordinal: a long sliding-window
+    request has thousands of stale ordinals, and this runs for every scheduled
+    request on every pass a KV connector is attached. The result is the loop's,
+    element for element. A negative ``stale_start`` (which the loop would read as
+    counting from the end) keeps the loop, so even that edge is unchanged.
+    """
+    stop = min(stale_end, len(indices))
+    if 0 <= stale_start < stop:
+        indices[stale_start:stop] = [BAD_PAGE_INDEX] * (stop - stale_start)
+    elif stale_start < 0:
+        for ordinal in range(stale_start, stop):
+            indices[ordinal] = BAD_PAGE_INDEX
+
+
 class Role:
     KEY = DataRole("key")
     VALUE = DataRole("value")
@@ -5235,8 +5252,7 @@ class KVCacheManagerV2(BaseResourceManager):
         for layer_group_id in range(len(self.impl.layer_grouping)):
             indices = list(kv_cache.get_aggregated_page_indices(layer_group_id, valid_only=False))
             stale_start, stale_end = self._stale_block_range(layer_group_id, history_length)
-            for ordinal in range(stale_start, min(stale_end, len(indices))):
-                indices[ordinal] = BAD_PAGE_INDEX
+            _mask_stale_ordinals(indices, stale_start, stale_end)
             by_group.append(indices)
         return by_group
 
@@ -5400,26 +5416,68 @@ class KVCacheManagerV2(BaseResourceManager):
             ):
                 continue
             reservation = self.kv_connector_manager.get_prefix_reservation(req)
-            by_group = self.get_page_indices_by_layer_group(req)
-            flat = by_group[0] if len(by_group) == 1 else []
-            if reservation is not None:
-                kv_cache = self.kv_cache_map[req.py_request_id]
-                allocation_valid = (
-                    kv_cache.is_active
-                    and kv_cache.history_length >= reservation.end
-                    and req.context_current_position == reservation.end
-                    and kv_cache.capacity >= reservation.end + req.context_chunk_size
+            if reservation is not None and not self._reserved_prefix_allocated(req, reservation):
+                raise RuntimeError(
+                    f"Request {req.request_id} has no allocation for its reserved KV prefix"
                 )
-                if not allocation_valid:
-                    raise RuntimeError(
-                        f"Request {req.request_id} has no allocation for its reserved KV prefix"
-                    )
-                self.kv_connector_manager.accept_prefix_load(
-                    req, reservation.start, reservation.end, by_group
-                )
-                req.py_connector_served_position = reservation.end
-            self.kv_connector_manager.update_state_after_alloc(req, flat, by_group)
-            req.py_connector_allocation_reported = True
+            self._accept_connector_prefix_reservation(req, reservation)
+
+    def _reserved_prefix_allocated(self, req: LlmRequest, reservation) -> bool:
+        """Whether ``req``'s cache holds the reserved prefix and the chunk after it (the load's destination)."""
+        kv_cache = self.kv_cache_map.get(req.py_request_id)
+        return (
+            kv_cache is not None
+            and kv_cache.is_active
+            and kv_cache.history_length >= reservation.end
+            and req.context_current_position == reservation.end
+            and kv_cache.capacity >= reservation.end + req.context_chunk_size
+        )
+
+    def _accept_connector_prefix_reservation(self, req: LlmRequest, reservation) -> None:
+        """Confirm ``req``'s reservation (if any) against its allocation and report the allocation, exactly once."""
+        by_group = self.get_page_indices_by_layer_group(req)
+        flat = by_group[0] if len(by_group) == 1 else []
+        if reservation is not None:
+            self.kv_connector_manager.accept_prefix_load(
+                req, reservation.start, reservation.end, by_group
+            )
+            req.py_connector_served_position = reservation.end
+        self.kv_connector_manager.update_state_after_alloc(req, flat, by_group)
+        req.py_connector_allocation_reported = True
+
+    def try_admit_early_prefix_load(self, req: LlmRequest, max_inflight: int) -> bool:
+        """Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH): accept and park ``req`` now if its first chunk
+        was just claimed with an asynchronous connector prefix reservation, instead of charging it to the forward and
+        parking it after the batch is built. Called by the scheduler before the pass for a first chunk the rank sees
+        for the first time, right after the claim. Refused (False, nothing
+        changed) unless: reservations are on, ``req`` is a real first chunk not yet reported, its reservation is
+        asynchronous and non-empty, its allocation holds the reserved prefix and chunk, and fewer than
+        ``max_inflight`` asynchronous prefix loads are in flight on this rank. On acceptance the load is the same
+        object the batch path would create (``accept_prefix_load`` + ``update_state_after_alloc``), dispatched at
+        the next batch start; the connector parks the request (DISAGG_GENERATION_TRANS_IN_PROGRESS) and its
+        completion returns it to CONTEXT_INIT holding the allocation, as for a load parked from the batch. Returns
+        whether the request was parked; an accepted reservation that produced no asynchronous load (the trim left
+        nothing) returns False and the request continues as an ordinary scheduled request (already reported).
+        """
+        if (
+            not self._connector_reservations_enabled()
+            or req.is_dummy
+            or not req.is_first_context_chunk
+            or req.py_connector_allocation_reported
+        ):
+            return False
+        manager = self.kv_connector_manager
+        if not manager.should_add_sequence(req):
+            return False
+        reservation = manager.get_prefix_reservation(req)
+        if reservation is None or not reservation.is_async or reservation.end <= reservation.start:
+            return False
+        if manager.num_async_prefix_loads() >= max_inflight:
+            return False
+        if not self._reserved_prefix_allocated(req, reservation):
+            return False
+        self._accept_connector_prefix_reservation(req, reservation)
+        return manager.park_early_prefix_load(req)
 
     def _connector_may_serve(self, req: LlmRequest) -> bool:
         """Whether the connector is allowed to serve a prefix for ``req``."""
