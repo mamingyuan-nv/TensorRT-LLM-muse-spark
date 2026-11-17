@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from enum import IntEnum
@@ -89,6 +90,11 @@ from .gpu_keepalive import GpuKeepalive
 from .guided_decoder import GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
 from .handle_logits import HandleLogits
+from .head_split_plan import build_plan as build_head_split_plan
+from .head_split_plan import owner_ratio as head_split_owner_ratio
+from .head_split_plan import planner_from_env as head_split_planner_from_env
+from .head_split_plan import rank_row as head_split_rank_row
+from .head_split_plan import splittable as head_split_splittable
 from .hang_detector import (HangDetector, all_ranks_crashed,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
@@ -101,7 +107,7 @@ from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
                           LlmRequest, LlmRequestState, LlmResponse,
                           MultimodalEncoderRequestError, get_draft_token_length,
                           initialize_multimodal_encoder_request,
-                          is_multimodal_encoder_ready)
+                          is_multimodal_encoder_ready, probe_fast_input_tokens)
 from .model_engine import ModelEngine
 from .perf_metrics_manager import PerfMetricsManager
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
@@ -119,7 +125,12 @@ from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
 from .scheduler import (RequestScheduler, ScheduledRequests,
                         SerializableSchedulerOutput, WaitingQueue,
                         create_waiting_queue)
-from .scheduler.adp_router import ADPRouter, count_retiring_requests
+from .scheduler.scheduler_v2 import note_page_release
+from .scheduler.adp_router import (CTX_LATE_BIND_ENV, ADPRouter,
+                                   ConversationAwareADPRouter,
+                                   DefaultADPRouter, count_retiring_requests,
+                                   ctx_late_bind_slots, late_bind_room,
+                                   unplaced_requests)
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -165,6 +176,7 @@ PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
 
 # Environment variable to control the benchmark disagg fill target.
 BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME = "TLLM_BENCHMARK_REQ_QUEUES_SIZE"
+NATIVE_WATCHDOG_ENV = "TLLM_EXECUTOR_NATIVE_WATCHDOG_S"
 
 # How long the benchmark-disagg fill gate may retry without making ANY
 # transfer progress before the rank gives up. Generous by default: a fill that
@@ -172,6 +184,46 @@ BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME = "TLLM_BENCHMARK_REQ_QUEUES_SIZE"
 # is not advancing at all. 0 disables the bound.
 BENCHMARK_DISAGG_FILL_STALL_ENV_VAR_NAME = "TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC"
 _BENCHMARK_DISAGG_FILL_STALL_DEFAULT_SEC = 600.0
+
+# F3 (liveness): consecutive forward-vetoed iterations after which the overlap
+# loop drains its previous batch on every rank (0 = never); see _veto_drain_due.
+VETO_DRAIN_ITERS_ENV = "TLLM_VETO_DRAIN_ITERS"
+DEFAULT_VETO_DRAIN_ITERS = 4
+
+# Set to 1 on a CONTEXT-ONLY server under attention DP with the overlap loop (the prefill role of a disaggregated
+# deployment; default off): the loop's response gathers of an iteration become one. Each gather is a full barrier of
+# the attention-DP ranks (safe_gather: an MPI_Allgather of the payload lengths, then Gatherv), and a context iteration
+# had three (OCI 1758163 / 1758203: 3 x 21-25 ms of _enqueue_responses per ~640 ms step). The first-token responses
+# (before the forward; none on a context-only server) are held instead of gathered, the pending-transfer flush after
+# the forward is not issued, and both go out with the iteration's response gather (_handle_responses); the requests the
+# flush would terminate are terminated right after that gather published their responses. The role decides, so every
+# rank of the instance issues the same collectives in the same order. See _enqueue_responses.
+ONE_RESPONSE_GATHER_ENV = "TLLM_ADP_CTX_ONE_RESPONSE_GATHER"
+ONE_RESPONSE_GATHER_REPORT_S = 60.0
+#: The deployment's per-role declaration (ctx | gen | agg; every role of the renders sets it). ONE_RESPONSE_GATHER_ENV
+#: acts only where it says ctx (see one_response_gather_refusal).
+DEPLOYMENT_ROLE_ENV = "MUSESPARK_OPEN_DEP8_SERVER_ROLE"
+
+
+def one_response_gather_refusal(enable_attention_dp: bool, disable_overlap_scheduler: bool,
+                                kv_cache_transceiver: Optional[KvCacheTransceiver]) -> Optional[str]:
+    """Why ONE_RESPONSE_GATHER_ENV=1 must not act on this executor, or None: it is for a context-only server of a
+    disaggregated deployment (attention DP, the overlap loop, a KV cache transceiver, DEPLOYMENT_ROLE_ENV=ctx); on a
+    generation server it would hold first-token responses for an iteration."""
+    role = os.environ.get(DEPLOYMENT_ROLE_ENV, "")
+    if not enable_attention_dp:
+        return "attention DP is off (no response gather to merge)"
+    if disable_overlap_scheduler:
+        return "the overlap loop is off"
+    if kv_cache_transceiver is None:
+        return "no KV cache transceiver (not a disaggregated server)"
+    if role != "ctx":
+        return f"{DEPLOYMENT_ROLE_ENV}={role or '<unset>'}, not ctx (a generation or aggregated server)"
+    return None
+
+
+def veto_drain_iters_from_env() -> int:
+    return int(os.environ.get(VETO_DRAIN_ITERS_ENV, DEFAULT_VETO_DRAIN_ITERS))
 
 
 def _fill_stall_timeout_sec() -> float:
@@ -205,6 +257,12 @@ def _fill_stall_timeout_sec() -> float:
 # Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
 # Default: "0" (only rank 0 prints, matching existing behavior).
 PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
+
+# TLLM_CTX_PAIRS_LOG=1 (diagnostic, default off): every rank logs, for each forward with context chunks, the exact attention
+# work it was scheduled -- chunks, tokens and sum over its chunks of n_i * (prefix_i + n_i / 2) (query x key pairs of a causal
+# chunk over its cached prefix) -- for the served ctx step model (ROUND6 1.4). Decision-time quantities only; no effect on
+# scheduling.
+_CTX_PAIRS_LOG = os.environ.get("TLLM_CTX_PAIRS_LOG", "0") == "1"
 
 # C++ LlmRequest.pause() requires a prompt-length cap. Recompute pause should
 # replay all generated tokens in PyTorch instead of inheriting TRT build-time
@@ -413,6 +471,22 @@ class PendingEncoderStep:
     result: Optional[EncoderStepResult] = None
 
 
+#: F2: the request id of each attention-DP rank's padding reserve -- the KV cache of a generation dummy, the exact
+#: allocation the empty-batch pad makes, held for the executor's lifetime and used by the pad whenever it cannot allocate
+#: its own (``PyExecutor._acquire_adp_pad_reserve``).
+#: Below the KV manager's guard page id (``CUDA_GRAPH_DUMMY_REQUEST_ID - (1 << 20)``), outside the CUDA-graph dummy window.
+ADP_PAD_RESERVE_REQUEST_ID = (1 << 64) - 1 - (1 << 21)
+#: ``TRTLLM_ADP_PAD_RESERVE=0`` turns the reserve off (default on with attention DP).
+ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
+#: ROUND2 section 1: ``TLLM_ADP_PAD_PENDING_LOAD=1`` pads an attention-DP rank whose whole scheduled batch waits on
+#: asynchronous KV prefix loads. The connector takes those requests out of the batch after the fleet agreed to forward,
+#: which used to leave the rank empty and veto every rank's forward. Default off.
+ADP_PAD_PENDING_LOAD_ENV = "TLLM_ADP_PAD_PENDING_LOAD"
+#: Seconds between the per-rank ``ADP forward verdicts`` INFO lines (attention DP only; 0 turns them off).
+ADP_VERDICT_REPORT_ENV = "TLLM_ADP_VERDICT_REPORT_S"
+DEFAULT_ADP_VERDICT_REPORT_S = 60.0
+
+
 class PyExecutor:
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -542,6 +616,39 @@ class PyExecutor:
             model_engine, "mm_encoder_item_scheduling_enabled", False)
         self.scheduler = scheduler
         self.enable_attention_dp = model_engine.enable_attention_dp
+        # ROUND2 section 1: pad a rank whose whole batch waits on async KV loads; per-rank forward-verdict counters.
+        self._adp_pad_pending_load = (self.enable_attention_dp and os.environ.get(ADP_PAD_PENDING_LOAD_ENV, "0") == "1")
+        self._adp_verdict_report_s = (float(os.environ.get(ADP_VERDICT_REPORT_ENV, DEFAULT_ADP_VERDICT_REPORT_S))
+                                      if self.enable_attention_dp else 0.0)
+        # The model's attention-DP context admission (runtime_hooks.ContextAdmission), or None.
+        self._context_admission = (
+            runtime_hooks_of(getattr(model_engine, "model",
+                                     None)).context_admission
+            if self.enable_attention_dp else None)
+        # The model's real-row writer (runtime_hooks.ForwardRowsWriter), or None.
+        self._forward_rows = runtime_hooks_of(
+            getattr(model_engine, "model", None)).forward_rows
+        # The model's context head-split sink (runtime_hooks.HeadSplitSink) under attention DP, or None: every rank adds
+        # its forwarded chunks' row to the batch-size all-gather of _can_queue and builds the same plan before the forward.
+        self._head_split = (runtime_hooks_of(getattr(model_engine, "model", None)).head_split
+                            if self.enable_attention_dp else None)
+        self._head_split_rows = None
+        self._head_split_step = 0
+        self._head_split_logged = 0
+        self._head_split_stats = Counter()
+        self._head_split_report_t = time.monotonic()
+        # The plan's share-count rule (TLLM_HEAD_SPLIT_PLANNER: greedy = today's, search = K3's planner v2); it travels in the
+        # gathered row, so ranks that read different settings get no plan instead of different plans.
+        self._head_split_planner = head_split_planner_from_env() if self._head_split is not None else 0
+        # TLLM_HEAD_SPLIT_ROWS_LOG=<N>: log the gathered rows and the plan of every N-th forward (exact input for offline replay of the planner; 0 = only the first 10 plans)
+        self._head_split_rows_every = int(os.environ.get("TLLM_HEAD_SPLIT_ROWS_LOG", "0") or 0)
+        if self._head_split is not None:
+            logger.info("context head split on: the model takes a per-step plan (deep chunks above the step's mean "
+                        "global-attention work ship 2-KV-head shares to ranks below it), built on every attention-DP "
+                        "rank from the rows gathered with the forward's batch sizes; share-count planner "
+                        f"{'search' if self._head_split_planner & 1 else 'greedy'}"
+                        f"{', several shares per helper' if self._head_split_planner & 2 else ''} "
+                        "(TLLM_HEAD_SPLIT_PLANNER, TLLM_HEAD_SPLIT_MULTI)")
         self.dist = dist
         self.sampler = sampler
         # Opt-in in-graph sampling: let the engine sample inside its forward CUDA
@@ -562,6 +669,14 @@ class PyExecutor:
                                           None)
         self.guided_decoder = guided_decoder
         self.disable_overlap_scheduler = disable_overlap_scheduler
+        # TLLM_ADP_CTX_ONE_RESPONSE_GATHER: one response gather per overlap-loop iteration on a context-only server
+        # (decided once the KV cache transceiver is known, below).
+        self._one_response_gather = False
+        self._response_hold: List[Tuple[int, LlmResponse]] = []
+        self._defer_response_gather = False
+        self._one_gather_stats = Counter()
+        self._one_gather_report_t = time.monotonic()
+        self._one_gather_skipped_t: Optional[float] = None
         self.enable_kv_pool_rebalance = enable_kv_pool_rebalance
         # Iteration throttle for the KV pool rebalance check.  See
         # _can_pause_for_rebalance / _agreed_need_adjustment.
@@ -571,6 +686,9 @@ class PyExecutor:
         # _executor_loop_pp uses it -- see _start_pp_rebalance_drain.
         self._pp_rebalance_drain_iters: Optional[int] = None
         self.enable_early_first_token_response = enable_early_first_token_response
+        # See _unsent_context_state (crash guard, default on; 0 restores the old behaviour).
+        self._unsent_ctx_save_guard = os.environ.get(
+            "TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD", "1") == "1"
         self.virtual_memory_pools = virtual_memory_pools
 
         # enqueue and _fetch_new_requests used data
@@ -790,6 +908,11 @@ class PyExecutor:
         # to the normal forward/termination lifecycle only after every ADP rank
         # can queue; otherwise only this exact allocation is rolled back.
         self._pending_adp_dummy_request: Optional[LlmRequest] = None
+        # F2: the padding reserve (``_acquire_adp_pad_reserve``), the request that allocated its KV cache; None until
+        # held, then held for good. ``_adp_pad_reserve_in_use`` is True while one pad uses it.
+        self._adp_pad_reserve: Optional[LlmRequest] = None
+        self._adp_pad_reserve_in_use = False
+        self._adp_pad_reserve_takeovers = 0
         self.async_transfer_manager = AsyncTransferManager(
             self.resource_manager,
             should_store_blocks=self.enable_disagg_partial_reuse_store)
@@ -809,8 +932,13 @@ class PyExecutor:
             attention_dp_config=self.llm_args.attention_dp_config,
             async_transfer_manager=self.async_transfer_manager,
         )
+        self._init_ctx_late_bind()
 
         self.previous_batch: Optional[BatchState] = None
+        # F3: consecutive forward-vetoed iterations, and the streak after which
+        # the overlap loop drains its previous batch (see _veto_drain_due).
+        self._veto_streak = 0
+        self._veto_drain_iters = veto_drain_iters_from_env()
         self.has_previous_draft_tokens = False
         self.num_scheduled_requests: int = 0
         # Populated at schedule time (see _prepare_and_schedule_batch).
@@ -960,6 +1088,14 @@ class PyExecutor:
 
         self.hang_detector = HangDetector(timeout=hang_detection_timeout,
                                           on_detected=on_detected)
+        #: NATIVE_WATCHDOG_ENV (ROUND3, 1717185): seconds without an executor
+        #: iteration after which faulthandler prints every thread's stack,
+        #: including threads frozen inside a native call with the GIL held,
+        #: which the HangDetector (a Python thread) cannot report. Re-armed
+        #: each iteration; set it below the HangDetector timeout. 0 = off.
+        self._native_watchdog_s = float(
+            os.environ.get(NATIVE_WATCHDOG_ENV, "0") or "0")
+        self._native_watchdog_armed = False
         (self._hang_diagnostics, self._hang_diagnostic_forward_event
          ) = create_executor_hang_diagnostics(self.global_rank,
                                               self.hang_detector,
@@ -993,8 +1129,12 @@ class PyExecutor:
         self.request_accumulated: List[RequestQueueItem] = []
         self.new_active_requests_queue_latency_ms = 0.0
         self._disable_mpi = mpi_disabled()
-        self.request_broadcaster = RequestBroadcaster(self.dist,
-                                                      self.hang_detector)
+        self._adp_light_broadcast = self._adp_light_broadcast_enabled()
+        self._fast_request_build = self._fast_request_build_enabled()
+        self.request_broadcaster = RequestBroadcaster(
+            self.dist,
+            self.hang_detector,
+            light_broadcast=self._adp_light_broadcast)
 
         # Waiting queue for requests that have been fetched but not yet scheduled
         self.waiting_queue: WaitingQueue = create_waiting_queue(
@@ -1052,6 +1192,7 @@ class PyExecutor:
         if kv_cache_transceiver is not None:
             self.hang_detector.register_status_provider(
                 kv_cache_transceiver.get_status_dump)
+        self._init_one_response_gather()
         cache_transceiver_config = getattr(self.llm_args,
                                            "cache_transceiver_config", None)
         max_tokens_in_buffer = getattr(cache_transceiver_config,
@@ -1145,6 +1286,12 @@ class PyExecutor:
         self.kv_connector_manager = kv_connector_manager
 
         self._maybe_init_kv_connector_manager()
+        # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
+        # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
+        # (_dispatch_parked_prefix_loads). Off by default.
+        self._parked_load_dispatch = self._parked_load_dispatch_engaged(
+            kv_connector_manager, self.scheduler)
+        self._parked_load_dispatch_logged = False
 
         self.dwdp_manager = dwdp_manager
 
@@ -1193,13 +1340,16 @@ class PyExecutor:
                     "list has no notion of beams, so non-leading beams would "
                     "save and restore the wrong KV state.")
 
-            if self.enable_attention_dp:
+            if self.enable_attention_dp and getattr(
+                    self.kv_connector_manager, "enable_attention_dp",
+                    False) is not True:
                 raise NotImplementedError(
                     "KV Cache Connector is not supported with attention data "
-                    "parallelism (enable_attention_dp). Dummy requests "
-                    "inserted for cross-DP balancing flow through the "
-                    "connector scheduler / worker hooks and are not "
-                    "distinguished from real requests.")
+                    "parallelism (enable_attention_dp) unless the connector "
+                    "runs owner-local (supports_attention_dp, one scheduler per "
+                    "rank). Dummy requests inserted for cross-DP balancing "
+                    "would otherwise flow through the connector scheduler / "
+                    "worker hooks and are not distinguished from real requests.")
 
             if self.kv_cache_manager is None:
                 raise ValueError(
@@ -1208,7 +1358,14 @@ class PyExecutor:
             is_kv_cache_manager_v2 = isinstance(self.kv_cache_manager,
                                                 KVCacheManagerV2)
 
-            if is_kv_cache_manager_v2 and self.max_draft_len > 0:
+            from .connectors.registry import uses_connector
+
+            # mooncake-store saves only prompt blocks under speculative
+            # decoding, which are filled before the first draft.
+            if (is_kv_cache_manager_v2 and self.max_draft_len > 0
+                    and not uses_connector(
+                        getattr(self.llm_args, "kv_connector_config", None),
+                        "mooncake-store")):
                 raise NotImplementedError(
                     "KV Cache Connector is not supported with speculative "
                     "decoding. Rejected draft tokens "
@@ -1370,7 +1527,11 @@ class PyExecutor:
                 "another tier have their GPU slot reassigned, which would "
                 "invalidate the addresses registered with the connector. Set "
                 "KvCacheConfig.host_cache_size=0 and "
-                "KvCacheConfig.disk_cache_size=0 to run GPU-only.")
+                "KvCacheConfig.disk_cache_size=0 to run GPU-only. (With "
+                "kv_cache_compression_config, e.g. cold-page NVFP4, pages "
+                "would also change format on the way to that tier; the "
+                "connector stores only the device FP8 byte image, so the "
+                "codec is inert when the GPU is the only tier.)")
 
     def _release_transfer(self, request: LlmRequest) -> None:
         """Release one transfer claim held by the KV connector or transceiver.
@@ -1404,6 +1565,82 @@ class PyExecutor:
             self._enqueue_responses(responses)
         for request in requests_to_terminate:
             self._terminate_request(request)
+
+    def _init_one_response_gather(self) -> None:
+        """Decide TLLM_ADP_CTX_ONE_RESPONSE_GATHER once the KV cache transceiver is known (constructor). Every rank of
+        the instance sees the same configuration, so all decide alike (no collective)."""
+        if os.environ.get(ONE_RESPONSE_GATHER_ENV, "0") != "1":
+            return
+        refusal = one_response_gather_refusal(self.enable_attention_dp, self.disable_overlap_scheduler,
+                                              self.kv_cache_transceiver)
+        if refusal is not None:
+            logger.error(f"{ONE_RESPONSE_GATHER_ENV}=1 ignored: {refusal}; every response gather of the overlap loop "
+                         "stays as it is")
+            return
+        self._one_response_gather = True
+        logger.info(
+            f"ctx response gathers per iteration: 1 ({ONE_RESPONSE_GATHER_ENV}=1, {DEPLOYMENT_ROLE_ENV}=ctx): the "
+            "overlap loop holds its first-token responses and skips its pending-transfer flush; both go out with the "
+            "iteration's response gather, and the flush's terminations run after it")
+
+    def _flush_pending_transfer_responses_in_loop(self):
+        """The overlap loop's pending-transfer flush after the forward. Under TLLM_ADP_CTX_ONE_RESPONSE_GATHER it issues
+        no gather on any rank: the buffered responses go out with the iteration's response gather (the next
+        `_enqueue_responses` on every rank: `_handle_responses`' or its pairing call), which then terminates the
+        buffered requests, as this flush would have."""
+        if not getattr(self, "_one_response_gather", False):
+            self._flush_pending_transfer_responses()
+            return
+        self._one_gather_stats["iterations"] += 1
+        if self._pending_transfer_responses and self._one_gather_skipped_t is None:
+            self._one_gather_skipped_t = time.monotonic()
+
+    def _call_holding_responses(self, fn, *args):
+        """Run one of the overlap loop's response steps. Under TLLM_ADP_CTX_ONE_RESPONSE_GATHER the responses it enqueues
+        are held for the iteration's response gather instead of gathered here (no collective, on every rank alike)."""
+        if not getattr(self, "_one_response_gather", False):
+            return fn(*args)
+        self._defer_response_gather = True
+        try:
+            return fn(*args)
+        finally:
+            self._defer_response_gather = False
+
+    def _merge_held_responses(self, responses: List[Tuple[int, LlmResponse]]):
+        """TLLM_ADP_CTX_ONE_RESPONSE_GATHER: this gather's payload = the held first-token responses, the buffered
+        transfer responses, then the caller's (the order the three separate gathers delivered them in), and the requests
+        to terminate once it has published them. Counted for the 60-s line."""
+        held, self._response_hold = self._response_hold, []
+        pending, self._pending_transfer_responses = self._pending_transfer_responses, []
+        terminations, self._pending_response_terminations = self._pending_response_terminations, []
+        st = self._one_gather_stats
+        st["gathers"] += 1
+        st["merged_transfer"] += len(pending)
+        st["terminated_after"] += len(terminations)
+        if self._one_gather_skipped_t is not None:
+            delay_ms = 1000.0 * (time.monotonic() - self._one_gather_skipped_t)
+            st["delay_ms"] += delay_ms
+            st["delayed_gathers"] += 1
+            st["delay_max_ms"] = max(st["delay_max_ms"], delay_ms)
+            self._one_gather_skipped_t = None
+        return held + pending + responses, terminations
+
+    def _report_one_gather(self) -> None:
+        """One INFO line per ONE_RESPONSE_GATHER_REPORT_S on rank 0 (TLLM_ADP_CTX_ONE_RESPONSE_GATHER). Decision-neutral."""
+        now = time.monotonic()
+        if now - self._one_gather_report_t < ONE_RESPONSE_GATHER_REPORT_S:
+            return
+        st = self._one_gather_stats
+        if self.dist.rank == 0:
+            it, n = st["iterations"], st["delayed_gathers"]
+            logger.info(
+                f"ctx response gathers per iteration: {st['gathers'] / max(1, it):.2f} over "
+                f"{now - self._one_gather_report_t:.0f} s ({ONE_RESPONSE_GATHER_ENV}): loop iterations {it}, response "
+                f"gathers {st['gathers']}, first-token responses held {st['held_first_token']}, transfer responses "
+                f"merged {st['merged_transfer']} in {n} gathers (added delay mean {st['delay_ms'] / max(1, n):.1f} ms, "
+                f"max {st['delay_max_ms']:.1f} ms), terminations after the gather {st['terminated_after']}")
+        st.clear()
+        self._one_gather_report_t = now
 
     def _flush_iter_stats_synced(self):
         """ADP-safe drain of the TLLM_METRICS_ALL_RANKS dict-gather collective.
@@ -1439,6 +1676,30 @@ class PyExecutor:
 
     # Performance metrics methods are in PerfMetricsManager (self.perf_manager)
 
+    def _arm_native_watchdog(self) -> None:
+        """Re-arm the native-stack watchdog for this iteration (NATIVE_WATCHDOG_ENV; no-op when off).
+
+        faulthandler.dump_traceback_later runs on a C-level thread, so it still
+        prints when every Python thread is stuck: each re-arm cancels the last.
+        """
+        seconds = getattr(self, "_native_watchdog_s", 0.0)
+        if seconds <= 0:
+            return
+        import faulthandler
+        if not self._native_watchdog_armed:
+            self._native_watchdog_armed = True
+            faulthandler.enable(all_threads=True)
+            logger.info(
+                f"executor native watchdog on: every thread's stack is printed "
+                f"to stderr after {seconds:g} s without an iteration "
+                f"({NATIVE_WATCHDOG_ENV}; first use, rank {self.dist.rank})")
+        faulthandler.dump_traceback_later(seconds, repeat=False, exit=False)
+
+    def _disarm_native_watchdog(self) -> None:
+        if getattr(self, "_native_watchdog_armed", False):
+            import faulthandler
+            faulthandler.cancel_dump_traceback_later()
+
     def _event_loop_wrapper(self):
         crashed = False
         self._event_loop_completed = False
@@ -1449,7 +1710,15 @@ class PyExecutor:
                 "TLLM_LINE_PROFILER_PATH")) and not self.is_warmup
             with host_profiler_context(enable=enable_profiler), \
                  customized_gc_thresholds(self.garbage_collection_gen0_threshold):
-                self.event_loop()
+                # Worker ready (warm-up done): the idle GPU keepalive starts on every role (TRTLLM_GPU_KEEPALIVE=1;
+                # gpu_keepalive.py). Rank-local, no collective.
+                keepalive = getattr(self, "_gpu_keepalive", None)
+                if keepalive is not None and not self.is_warmup:
+                    keepalive.start_idle(os.environ.get(DEPLOYMENT_ROLE_ENV, ""))
+                try:
+                    self.event_loop()
+                finally:
+                    self._disarm_native_watchdog()
         except Exception as e:
             # A raise AFTER the loop reached its own normal-exit `break` (from
             # the profiler's or hang detector's __exit__, or from the enclosing
@@ -1533,6 +1802,14 @@ class PyExecutor:
         self.model_engine.is_warmup = value
         if self.draft_model_engine is not None:
             self.draft_model_engine.is_warmup = value
+        # DFlash disaggregated drafter state (TRTLLM_DFLASH_DISAGG_STATE=1): no staging captures for
+        # warmup / estimation dummies, and boot captures released when warmup ends (no-op otherwise).
+        # getattr: a dflash module without the drafter-state port (b690's own) has nothing to tell.
+        from ..speculative import dflash as _dflash
+        set_disagg_state_warmup = getattr(_dflash, "set_disagg_state_warmup",
+                                          None)
+        if set_disagg_state_warmup is not None:
+            set_disagg_state_warmup(value)
 
     def start_worker(self):
         with self.worker_lock:
@@ -2981,6 +3258,7 @@ class PyExecutor:
             iter_stats = None
             while True:
                 self.hang_detector.checkpoint()
+                self._arm_native_watchdog()
                 profile_step()
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
@@ -3010,6 +3288,7 @@ class PyExecutor:
 
                 iter_stats = self._init_iter_stats_if_sampled(len(new_requests))
 
+                self._acquire_adp_pad_reserve()
                 self._pad_attention_dp_dummy_request()
 
                 # Stage 0: first PP rank schedules requests and propagates the result to all other PP ranks.
@@ -3808,14 +4087,63 @@ class PyExecutor:
                          speculation_permanently_disabled)
 
     @nvtx_range("_can_queue")
+    def _veto_drain_due(self, can_queue: bool) -> bool:
+        """F3: whether the overlap loop drains its previous batch under a forward veto.
+
+        `_can_queue` is a TP-wide verdict (an allgather of batch sizes), so a rank
+        with work skips the forward whenever any rank has nothing to run, and the
+        overlap loop holds that rank's previous batch -- whose forward did run --
+        for the next iteration that queues. While the veto persists nothing
+        releases what that batch holds: its context requests' responses, their
+        KV send registration, their pages (994365: a full pool kept the veto up
+        for ten minutes until the transfer timeout). After
+        `TLLM_VETO_DRAIN_ITERS` consecutive vetoed iterations (default 4, 0 = never)
+        every rank processes its previous batch under the veto, as an empty rank
+        already does. The streak follows the global verdict, so every rank
+        decides alike and the response gathers stay paired. A veto shorter than
+        that leaves the loop exactly as it was.
+        """
+        # Read with defaults: executors assembled without __init__ (the loop-transcript harness) start at none.
+        if can_queue:
+            self._veto_streak = 0
+            return False
+        self._veto_streak = getattr(self, "_veto_streak", 0) + 1
+        limit = getattr(self, "_veto_drain_iters", None)
+        if limit is None:
+            limit = self._veto_drain_iters = veto_drain_iters_from_env()
+        due = limit > 0 and self._veto_streak >= limit
+        if due and self.previous_batch is not None:
+            logger.warning_once(
+                f"forward vetoed for {self._veto_streak} consecutive iterations (an attention-DP rank "
+                f"cannot form a batch); draining the previous batch so its responses, KV sends and pages "
+                f"are not held ({VETO_DRAIN_ITERS_ENV}={limit})",
+                key="f3_veto_drain")
+        return due
+
     def _can_queue(self, scheduled_batch):
 
         # can_queue_this_rank is for case that the batch is not empty on this rank, but empty on other ranks
         # For bs == 1, we cannot pad dummy request to make the batch non-empty since it will cause the batch size to be 2.
         # 1 for dummy request, 1 for the yet-to-complete but not-yet-updated request.
         if self.enable_attention_dp:
-            tp_batch_sizes = self.dist.tp_allgather_int64(
-                [scheduled_batch.batch_size])[:, 0].tolist()
+            # getattr: minimal executors (test stubs, subclasses built without __init__) have no sink
+            head_split = getattr(self, "_head_split", None)
+            row = [scheduled_batch.batch_size]
+            if head_split is not None:
+                # The batch this rank forwards if every rank can queue (the last call before the forward runs after the
+                # KV connector took out the chunks that wait on a prefix load).
+                # The kernel runs only a pure context forward: no generation request (an attention-DP gen dummy
+                # included) and no dummy context request.
+                ctx = scheduled_batch.context_requests
+                pure = (not getattr(scheduled_batch, "generation_requests", ())
+                        and not any(getattr(r, "is_dummy", False) for r in ctx))
+                row += head_split_rank_row(ctx, head_split, pure, getattr(self, "_head_split_planner", 0))
+            gathered = self.dist.tp_allgather_int64(row)
+            tp_batch_sizes = gathered[:, 0].tolist()
+            if head_split is not None:
+                self._head_split_rows = gathered[:, 1:].tolist()
+            # Kept for the forward-verdict counters (_note_forward_verdict): no second gather.
+            self._last_tp_batch_sizes = tp_batch_sizes
             can_queue = 0 not in tp_batch_sizes
             can_queue_this_rank = scheduled_batch.batch_size > 0
         else:
@@ -3867,7 +4195,16 @@ class PyExecutor:
         """
         dummy_request = self._pending_adp_dummy_request
         self._pending_adp_dummy_request = None
+        if dummy_request is not None and can_queue and getattr(dummy_request, "py_pending_load_pad", False) is True:
+            self._adp_pending_load_pads = getattr(self, "_adp_pending_load_pads", 0) + 1  # ROUND2 1: a forwarded pad
         if dummy_request is None or can_queue:
+            return
+
+        if getattr(dummy_request, "py_from_adp_pad_reserve", False) is True:
+            # F2: give back what this use took (a sequence slot, if resources
+            # were prepared); the reserve's KV cache stays for the next pad.
+            self.active_requests.remove(dummy_request)
+            PyExecutor._release_adp_pad_reserve_use(self, dummy_request)
             return
 
         dummy_request.state = LlmRequestState.GENERATION_COMPLETE
@@ -3892,6 +4229,7 @@ class PyExecutor:
         """Revert V2 context KV growth for requests deferred after scheduling."""
         for req in dropped_context_requests:
             if not self.kv_cache_manager.revert_allocate_context(req):
+                note_page_release("revert_freed_dropped_batch", req)
                 # The cache was dropped and the shared cursor rewound, so drop
                 # the paired draft pool too or it describes abandoned progress.
                 if self.enable_joint_kv_cache_reuse:
@@ -4063,6 +4401,7 @@ class PyExecutor:
 
         iter_stats = self._init_iter_stats_if_sampled(len(new_requests))
 
+        self._acquire_adp_pad_reserve()
         self._pad_attention_dp_dummy_request()
 
         self._prefetch_for_context_requests()
@@ -4205,10 +4544,47 @@ class PyExecutor:
         } if scheduled_batch is not None else set())
         self.kv_cache_manager.release_unused_connector_reservations(accepted)
 
+    @staticmethod
+    def _parked_load_dispatch_engaged(kv_connector_manager, scheduler) -> bool:
+        """Whether the scheduler accepted the mode that parks prefix loads outside a batch: bind-time prefetch
+        (TRTLLM_SCHED_BIND_PREFETCH)."""
+        return kv_connector_manager is not None and getattr(scheduler, "_bind_prefetch", False) is True
+
+    def _dispatch_parked_prefix_loads(self) -> None:
+        """Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, default off): a load the scheduler accepted
+        and parked is handed to the connector's worker at that pass's batch start. When that start did
+        not happen (a vetoed forward, a gate retry, a dropped companion request), dispatch it here, at the top of the
+        next iteration, the way a vetoed batch start does: build the metadata of an empty batch (it lists every
+        undispatched prefix load), bind it, mark the loads dispatched, start them, and undo the metadata's save listing
+        (no forward follows). Rank-local: the scheduler enables bind-time prefetch only under attention DP or one rank."""
+        if not getattr(self, "_parked_load_dispatch", False) or not self._kv_connector_moves_kv:
+            return
+        connector = self.kv_connector_manager
+        if not connector.has_undispatched_prefix_loads():
+            return
+        connector.build_scheduler_output(ScheduledRequests(), self.kv_cache_manager)
+        connector.handle_metadata()
+        connector.mark_prefix_loads_dispatched()
+        connector.worker.start_load_kv(torch.cuda.current_stream())
+        connector.revert_unforwarded_saves()
+        if not self._parked_load_dispatch_logged:
+            self._parked_load_dispatch_logged = True
+            logger.info(
+                "bind-time prefetch: dispatched parked prefix loads whose batch start did not run "
+                "(first occurrence on this rank)")
+
     def _kv_connector_start_batch(self, scheduled_batch):
         if self._kv_connector_moves_kv:
             self.kv_connector_manager.take_scheduled_requests_pending_load(
                 scheduled_batch)
+            pad = getattr(self, "_pending_adp_dummy_request", None)
+            if (pad is not None and getattr(pad, "py_pending_load_pad", False) is True
+                    and scheduled_batch.num_context_requests):
+                # ROUND2 1: the pad assumed every context request would park; one did not (not expected to happen).
+                logger.warning_once(
+                    f"attention-DP pending-load pad: {scheduled_batch.num_context_requests} context request(s) were "
+                    f"not parked by the KV connector and run in the same forward as the padding dummy",
+                    key="adp_pending_load_pad_mispredicted")
             self.kv_connector_manager.handle_metadata()
             self.kv_connector_manager.mark_prefix_loads_dispatched()
             self.kv_connector_manager.worker.start_load_kv(
@@ -4293,8 +4669,14 @@ class PyExecutor:
 
     def _kv_connector_wait_for_save(self):
         if self._kv_connector_moves_kv:
-            self.kv_connector_manager.worker.wait_for_save(
-                torch.cuda.current_stream())
+            worker = self.kv_connector_manager.worker
+            worker.wait_for_save(torch.cuda.current_stream())
+            self.kv_connector_manager.confirm_forwarded_saves()
+            if getattr(worker, "requires_execution_stream_wait", False):
+                # Copy-on-save: the save copies were ordered on the current
+                # stream, and the KV cache manager reuses pages on the
+                # execution stream (resumes, the next forward), after them.
+                self.execution_stream.wait_stream(torch.cuda.current_stream())
 
     def _is_benchmark_disagg_fill_complete(
             self,
@@ -4608,6 +4990,7 @@ class PyExecutor:
             can_forward = not self.is_benchmark_disagg
             while True:
                 self.hang_detector.checkpoint()
+                self._arm_native_watchdog()
                 profile_step()
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
@@ -4619,6 +5002,7 @@ class PyExecutor:
                     self._maybe_rebalance_kv_pools()
 
                 self.disagg.handle_errors_synced()
+                self._dispatch_parked_prefix_loads()
 
                 scheduled_batch, iter_stats = self._prepare_and_schedule_batch()
 
@@ -4669,6 +5053,7 @@ class PyExecutor:
                 gpu_forward_events_from_perf_pool = False
 
                 can_queue, _ = self._can_queue(scheduled_batch)
+                first_can_queue = can_queue
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
 
@@ -4694,6 +5079,10 @@ class PyExecutor:
                 # if using a kv connector, we need to call can_queue again since scheduled_batch might have changed
                 if self._kv_connector_moves_kv:
                     can_queue, _ = self._can_queue(scheduled_batch)
+                    if not can_queue:
+                        # The metadata bound above will not be saved: undo its save listing (ROOT_CAUSE_NEU F1).
+                        self.kv_connector_manager.revert_unforwarded_saves()
+                self._note_forward_verdict(scheduled_batch, first_can_queue, can_queue)
 
                 if not can_queue:
                     self._revert_gen_alloc(scheduled_batch)
@@ -5504,6 +5893,7 @@ class PyExecutor:
             can_forward = not self.is_benchmark_disagg
             while True:
                 self.hang_detector.checkpoint()
+                self._arm_native_watchdog()
                 profile_step()
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
@@ -5515,6 +5905,7 @@ class PyExecutor:
                     self._maybe_rebalance_kv_pools()
 
                 self.disagg.handle_errors_synced()
+                self._dispatch_parked_prefix_loads()
 
                 # Need to wait for the copy of previous iteration before
                 # modifying any host memory copied to GPU. Scheduler V2
@@ -5565,6 +5956,7 @@ class PyExecutor:
 
                 can_queue, can_queue_this_rank = self._can_queue(
                     scheduled_batch)
+                first_can_queue = can_queue
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
 
@@ -5604,6 +5996,10 @@ class PyExecutor:
                 if self._kv_connector_moves_kv:
                     can_queue, can_queue_this_rank = self._can_queue(
                         scheduled_batch)
+                    if not can_queue:
+                        # The metadata bound above will not be saved: undo its save listing (ROOT_CAUSE_NEU F1).
+                        self.kv_connector_manager.revert_unforwarded_saves()
+                self._note_forward_verdict(scheduled_batch, first_can_queue, can_queue)
 
                 if not can_queue:
                     self._revert_gen_alloc(scheduled_batch)
@@ -5614,8 +6010,14 @@ class PyExecutor:
 
                 # If the batch is not empty on this rank, but empty on other ranks,
                 # we need to delay the update of the previous batch's sample state,
-                # and let the later iteration to update it.
-                should_process_previous_batch = can_queue or not can_queue_this_rank
+                # and let the later iteration to update it. Unless the veto
+                # persists: then every rank drains its previous batch now
+                # (F3, _veto_drain_due), or its requests' responses, KV sends
+                # and pages wait for a forward that may never come.
+                drain_previous_batch = self._veto_drain_due(can_queue)
+                should_process_previous_batch = (can_queue
+                                                 or not can_queue_this_rank
+                                                 or drain_previous_batch)
                 if can_queue:
 
                     # The generation requests that do not have batch_idx
@@ -5629,8 +6031,10 @@ class PyExecutor:
                     )
 
                     if self.kv_cache_transceiver:
-                        # Return the first token to the client
-                        self._handle_first_token_response(scheduled_batch)
+                        # Return the first token to the client (held for the iteration's response gather under
+                        # TLLM_ADP_CTX_ONE_RESPONSE_GATHER)
+                        self._call_holding_responses(
+                            self._handle_first_token_response, scheduled_batch)
 
                     # init_disagg_gen_requests must be before engine forward, where the prev_seq_slot is updated.
                     if self.guided_decoder is not None and self.kv_cache_transceiver:
@@ -5743,17 +6147,20 @@ class PyExecutor:
                         # Early first-token emission. Must run after
                         # `_update_requests` (so `py_decoding_iter` is current)
                         # and `_send_kv_async` (so disagg ctx state has advanced).
-                        self._emit_first_token_responses(
+                        self._call_holding_responses(
+                            self._emit_first_token_responses,
                             self.previous_batch.scheduled_requests)
                     else:
                         # Pair the attention-DP gather invoked by
                         # `_emit_first_token_responses` on the active branch.
-                        self._enqueue_responses([])
+                        self._call_holding_responses(self._enqueue_responses, [])
 
                 # Flush outside the conditional so that all DP ranks
                 # participate in the tp_gather collective even when
-                # should_process_previous_batch differs between ranks.
-                self._flush_pending_transfer_responses()
+                # should_process_previous_batch differs between ranks
+                # (under TLLM_ADP_CTX_ONE_RESPONSE_GATHER: merged into the
+                # iteration's response gather, see the method).
+                self._flush_pending_transfer_responses_in_loop()
 
                 if self.drafter is not None and self.use_spec_decode and should_process_previous_batch:
                     # Cleanup previous draft resources used in the draft model
@@ -5846,8 +6253,9 @@ class PyExecutor:
                         gpu_forward_end_event=gpu_forward_end,
                         gpu_forward_events_from_perf_pool=
                         gpu_forward_events_from_perf_pool)
-                elif not can_queue_this_rank:
+                elif not can_queue_this_rank or drain_previous_batch:
                     # If the batch is empty on this rank, we need to clear the previous batch.
+                    # A drained previous batch (F3) was processed above, as on an empty rank.
                     self.previous_batch = None
 
                 self.disagg.check_transfer_timeouts(
@@ -6167,16 +6575,96 @@ class PyExecutor:
             if validate_mm is not None:
                 validate_mm(mm_data)
 
+    def _adp_light_broadcast_enabled(self) -> bool:
+        """Whether the attention-DP request broadcast sends light requests (TLLM_ADP_LIGHT_BROADCAST=1).
+
+        Default off: unset, every rank receives and unpickles every full new request, as in the image. When on,
+        rank 0 broadcasts a light view of each new request (the fields that admission and placement read on
+        every rank) and, once the router has placed the admitted requests, sends each full request only to the
+        rank it is placed on (RequestBroadcaster). It applies to attention DP over MPI without PP or CP, with a
+        router that places by token counts (DefaultADPRouter, ConversationAwareADPRouter); the KV-cache-aware
+        router (and the kv_prefix placement, needs_prefix_matches) read the prompt tokens on every rank, so under
+        them the full broadcast stays. The decision depends
+        on configuration only, so every rank takes the same path; set the variable identically on every rank of
+        a server. (Port of GLM-5.3 6c08117f2d + 236d8e636e; the int32 LlmRequest build is not part of it.)
+        """
+        if os.environ.get("TLLM_ADP_LIGHT_BROADCAST", "0") != "1":
+            return False
+        enabled = (self.enable_attention_dp and self.dist.world_size > 1
+                   and not self.dist.has_pp and self.dist.cp_size == 1
+                   and not self._disable_mpi
+                   and type(self.adp_router) in (DefaultADPRouter,
+                                                 ConversationAwareADPRouter)
+                   and not self.adp_router.needs_prefix_matches)
+        if self.dist.rank == 0:
+            if enabled:
+                logger.info(
+                    "TLLM_ADP_LIGHT_BROADCAST: the attention-DP request "
+                    "broadcast sends light requests; each full request goes "
+                    f"to the rank it is placed on ({type(self.adp_router).__name__})")
+            else:
+                logger.warning(
+                    "TLLM_ADP_LIGHT_BROADCAST is set but the full attention-DP "
+                    "request broadcast is used: the light broadcast needs "
+                    "attention DP over MPI without PP or CP and a "
+                    "DefaultADPRouter or ConversationAwareADPRouter without "
+                    "kv_prefix placement "
+                    f"(router: {type(self.adp_router).__name__})")
+        return enabled
+
+    def _fast_request_build_enabled(self) -> bool:
+        """Whether new LlmRequests take the prompt as an int32 array (TLLM_INT32_REQUEST_BUILD=1, engine edit E4).
+
+        Default off. When set, every rank first builds a small LlmRequest that way (probe_fast_input_tokens, which
+        needs the E4 bindings) and the results are all-gathered: the array build is used only if it works on every
+        rank, so all ranks build the same way and a failure (e.g. the image's bindings) becomes one warning, not an
+        exception. The LlmRequest is the same either way. (Port of GLM-5.3 845537877a.)
+        """
+        if os.environ.get("TLLM_INT32_REQUEST_BUILD", "0") != "1":
+            return False
+        error = probe_fast_input_tokens()
+        errors = self.dist.allgather(error) if self.dist.world_size > 1 else [error]
+        failures = [(rank, e) for rank, e in enumerate(errors) if e is not None]
+        if self.dist.rank == 0:
+            if failures:
+                logger.warning(
+                    "TLLM_INT32_REQUEST_BUILD: the int32 array build of new "
+                    f"LlmRequests failed its startup check on {len(failures)} "
+                    f"rank(s) (rank {failures[0][0]}: {failures[0][1]}); every "
+                    "rank uses the list build")
+            else:
+                logger.info("TLLM_INT32_REQUEST_BUILD: new LlmRequests take the "
+                            "prompt as an int32 array (engine edit E4)")
+        return not failures
+
     def _fetch_and_enqueue_requests(self, waiting_queue: WaitingQueue,
                                     total_num_live_requests: int) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue."""
         connector = self.kv_connector_manager
+        connector_adp = connector is not None and getattr(
+            connector, "enable_attention_dp", False) is True
+        if connector_adp:
+            # Attention DP: each rank owns its reservations, so it retires its
+            # own completed prefix loads here, before this iteration schedules;
+            # rank 0 broadcasts none (its ids name nothing on other ranks).
+            if connector.prefix_reservations_enabled and connector.has_pending_loads():
+                self._defer_connector_load_cancellations()
+                if connector.apply_local_prefix_load_completions():
+                    self._restart_failed_connector_loads()
         control_pending = len(self.control_requests) != 0
         # A draining control request must still receive transfer completions.
-        if control_pending and not (connector is not None
-                                    and connector.prefix_reservations_enabled
-                                    and connector.has_pending_loads()):
-            return
+        if control_pending:
+            pending_loads = (connector is not None
+                             and connector.prefix_reservations_enabled
+                             and connector.has_pending_loads())
+            if connector_adp:
+                # Pending loads are rank-local under attention DP, but whether
+                # to skip the request broadcast below must agree on every rank,
+                # or some ranks enter it while others return. Control requests
+                # are broadcast, so every rank reaches this gather together.
+                pending_loads = any(self.dist.tp_allgather(pending_loads))
+            if not pending_loads:
+                return
 
         # Calculate timeout. Never wait once the shutdown sentinel has been
         # consumed: no further item will arrive to wake a blocking get(), so
@@ -6212,7 +6700,7 @@ class PyExecutor:
                 new_requests.extend(
                     self.executor_request_queue.get_from_request_queue(timeout))
 
-        if connector is not None and self.dist.rank == 0:
+        if connector is not None and self.dist.rank == 0 and not connector_adp:
             completed = connector.take_finished_prefix_loads()
             if completed:
                 # Apply completions even when a shutdown or control item stops
@@ -6227,6 +6715,11 @@ class PyExecutor:
         # empty iterations.
         new_requests, py_request_objects = self.request_broadcaster.broadcast(
             new_requests)
+        if new_requests:
+            # Served work is coming (pool loads, admission): stop the idle keepalive now, not at the forward.
+            keepalive = getattr(self, "_gpu_keepalive", None)
+            if keepalive is not None:
+                keepalive.yield_for_work()
 
         # Validate and filter requests
         new_requests = self._handle_special_queue_items(new_requests)
@@ -6367,16 +6860,79 @@ class PyExecutor:
             waiting_queue.prepend_requests(deferred)
         return admitted
 
+    def _init_ctx_late_bind(self) -> None:
+        """Fair queueing for context admission (TLLM_ADP_CTX_LATE_BIND=<U>, attention DP, default off).
+
+        New requests stay in the waiting queue every rank shares, in arrival
+        order, and are bound to a rank only while it holds fewer than U
+        unstarted context requests (adp_router.is_unstarted_context): each
+        round pops at most the summed room and the router places at most a
+        rank's room on it; a request no rank can take goes back to the front
+        of the queue. Every rank computes the same pop and placement from the
+        allgathered rank states, so the shared queue stays identical.
+        """
+        self._ctx_late_bind = (ctx_late_bind_slots()
+                               if self.enable_attention_dp else 0)
+        self._late_bind_held_iters = 0
+        self._late_bind_iters = 0
+        self._late_bind_requeued = 0
+        self._late_bind_max_waiting = 0
+        self._late_bind_first_hold_logged = False
+        if not self._ctx_late_bind:
+            return
+        if isinstance(self.adp_router, ConversationAwareADPRouter):
+            if self.dist.rank == 0:
+                logger.warning(
+                    f"{CTX_LATE_BIND_ENV}={self._ctx_late_bind} is set but "
+                    "conversation-affinity routing is on; late binding is off")
+            self._ctx_late_bind = 0
+            return
+        if self.dist.rank == 0:
+            logger.info(
+                f"{CTX_LATE_BIND_ENV}={self._ctx_late_bind}: fair queueing for "
+                "context admission on: new requests stay in the shared "
+                "waiting queue (arrival order) and are bound to a rank only "
+                f"while it holds fewer than {self._ctx_late_bind} unstarted "
+                f"context requests ({type(self.adp_router).__name__})")
+
+    def _note_late_bind(self, room: List[int], num_waiting: int,
+                        num_popped: int, num_requeued: int) -> None:
+        """Late-binding engagement: first hold (INFO), then a summary every 2,000 fetch rounds that held work."""
+        self._late_bind_iters += 1
+        held = num_waiting - num_popped + num_requeued
+        if held > 0:
+            self._late_bind_held_iters += 1
+            self._late_bind_requeued += num_requeued
+            self._late_bind_max_waiting = max(self._late_bind_max_waiting,
+                                              held)
+        if self.dist.rank != 0:
+            return
+        if held > 0 and not self._late_bind_first_hold_logged:
+            self._late_bind_first_hold_logged = True
+            logger.info(
+                f"{CTX_LATE_BIND_ENV}: first hold: {held} request(s) stay in "
+                f"the shared waiting queue; room per rank {room}")
+        if self._late_bind_iters % 2000 == 0 and self._late_bind_held_iters:
+            logger.info(
+                f"{CTX_LATE_BIND_ENV}: {self._late_bind_held_iters} of "
+                f"{self._late_bind_iters} fetch rounds held requests back; "
+                f"max waiting {self._late_bind_max_waiting}; put back "
+                f"{self._late_bind_requeued}; room per rank now {room}")
+
     def _pop_from_waiting_queue(
         self,
         waiting_queue: WaitingQueue,
         total_num_active_requests: int,
-        all_ranks_num_active_requests: Optional[List[int]] = None
+        all_ranks_num_active_requests: Optional[List[int]] = None,
+        late_room: Optional[List[int]] = None,
     ) -> List[RequestQueueItem]:
         """Pop requests from waiting_queue based on available capacity."""
         admission_capacity = self._get_request_admission_capacity()
 
         max_new_requests = admission_capacity - total_num_active_requests
+        if late_room is not None:
+            # Late binding: no more than the ranks can still be bound this round.
+            max_new_requests = min(max_new_requests, sum(late_room))
 
         # Benchmark disagg fill-phase admission throttle (slow-start ramp).
         if (self.is_benchmark_disagg and self._benchmark_fill_phase_active
@@ -6454,9 +7010,14 @@ class PyExecutor:
         self._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests)
 
         # 3. Pop requests from waiting queue
+        # (getattr: executors built without __init__, as in unit-test harnesses, have late binding off)
+        late_slots = getattr(self, "_ctx_late_bind", 0)
+        late_room = (late_bind_room(all_rank_states, late_slots)
+                     if late_slots and all_rank_states is not None else None)
+        num_waiting = len(waiting_queue)
         new_requests = self._pop_from_waiting_queue(
             waiting_queue, total_num_active_requests,
-            all_ranks_num_active_requests)
+            all_ranks_num_active_requests, late_room)
 
         # 4. Update performance metrics (before DP scheduling to clear all start_times)
         if self.enable_iter_perf_stats and self.dist.rank == 0:
@@ -6471,10 +7032,29 @@ class PyExecutor:
             if self.adp_router.needs_prefix_matches and new_requests:
                 self.adp_router.gather_prefix_matches(new_requests)
 
-            all_ranks_new_requests, self.expected_num_active_requests = \
-                self.adp_router.route_requests(
-                    all_rank_states, new_requests,
-                    self.max_num_active_requests)
+            if late_room is None:
+                all_ranks_new_requests, self.expected_num_active_requests = \
+                    self.adp_router.route_requests(
+                        all_rank_states, new_requests,
+                        self.max_num_active_requests)
+            else:
+                all_ranks_new_requests, self.expected_num_active_requests = \
+                    self.adp_router.route_requests(
+                        all_rank_states, new_requests,
+                        self.max_num_active_requests, rank_room=late_room)
+                # A request no rank had room for goes back to the front of the
+                # shared queue, in order (every rank does the same).
+                unplaced = unplaced_requests(new_requests,
+                                             all_ranks_new_requests)
+                if unplaced:
+                    waiting_queue.prepend_requests(unplaced)
+                    self.num_fetch_requests -= len(unplaced)
+                self._note_late_bind(late_room, num_waiting,
+                                     len(new_requests), len(unplaced))
+            if self._adp_light_broadcast:
+                # The full requests reach the ranks they are placed on.
+                self.request_broadcaster.deliver_placed_requests(
+                    all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
 
             all_new_flat = [
@@ -6494,7 +7074,8 @@ class PyExecutor:
                               cp_rank=self.dist.cp_rank,
                               cp_size=self.dist.cp_size,
                               exclude_last_generation_logits=self.
-                              _should_exclude_last_generation_logits())
+                              _should_exclude_last_generation_logits(),
+                              fast_input_tokens=self._fast_request_build)
 
     def _handle_special_queue_items(
             self,
@@ -6531,7 +7112,37 @@ class PyExecutor:
             self._defer_connector_load_cancellations()
             self.kv_connector_manager.finish_prefix_loads(
                 finished_prefix_load_ids)
+            self._restart_failed_connector_loads()
         return accepted_new_requests
+
+    def _restart_failed_connector_loads(self) -> None:
+        """Drop the allocation of every request whose connector prefix load failed.
+
+        The decision reached every rank in the same order (TP: the leader's
+        request broadcast; attention DP: the owner alone), and no transfer is
+        still writing those pages (the tracker waited for every rank's load to
+        end). The pages were never committed for reuse (a parked request runs
+        no forward), so freeing them discards what the failed load left. The
+        request is rewound to its first chunk and rescheduled; the connector
+        offers it nothing again, so it recomputes the prefix.
+        """
+        connector = self.kv_connector_manager
+        take = getattr(connector, "take_failed_load_requests", None)
+        if take is None:
+            return
+        failed = take()
+        if not isinstance(failed, (list, tuple)) or not failed:
+            return
+        from .llm_request import rewind_context_after_cache_drop
+        for request in failed:
+            self.kv_cache_manager.free_resources(request)
+            rewind_context_after_cache_drop(request,
+                                            self.kv_cache_manager.tokens_per_block)
+            # Nothing of the failed load is used any more.
+            request.py_num_connector_matched_tokens = 0
+            # free_resources reset the connector's request state; keep it off
+            # the connector for the retry.
+            connector.mark_no_offer(request)
 
     def _update_new_active_requests_queue_latency(
             self, new_requests: List[RequestQueueItem]):
@@ -6924,8 +7535,23 @@ class PyExecutor:
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)
 
-        scheduler_output = self.scheduler.schedule_request(
-            self.active_requests, self.inflight_req_ids)
+        if getattr(self, "enable_attention_dp", False) and getattr(self.scheduler, "ctx_cost_dynamic", False) is True:
+            # Dynamic equal-cost budget (TLLM_V2_CTX_COST_DYNAMIC, default off; ctx-efficiency 8.2b): every
+            # rank exchanges its fill estimate and sets the same rule's budget for this pass. Every rank runs
+            # _schedule every iteration under attention DP, so the collective is symmetric. The same gathered list
+            # gives every rank the step max M for the lockstep stop-reason counter, which acts inside
+            # schedule_request below, rank-local and with no
+            # collective of its own, so every rank still reaches the collectives that follow (ADP balancing
+            # allgather, context-admission hook, _can_queue batch sizes) in the same order whatever it scheduled.
+            # NVTX sub-ranges of _schedule (r9 item 6b; decision-neutral): the fill-estimate exchange is a pickled
+            # all-gather (a barrier of the attention-DP ranks), measured apart from the scheduler's own Python.
+            with nvtx_range("_schedule.fill_allgather"):
+                estimate = self.scheduler.estimate_pass_ctx_fill(self.active_requests)
+                self.scheduler.set_pass_cost_budget(self.dist.tp_allgather(list(estimate)))
+
+        with nvtx_range("_schedule.schedule_request"):
+            scheduler_output = self.scheduler.schedule_request(
+                self.active_requests, self.inflight_req_ids)
 
         scheduled_encoder_requests = scheduler_output.encoder_requests
         should_batch_encoder_requests = (self.is_encoder_decoder
@@ -6939,9 +7565,16 @@ class PyExecutor:
 
         scheduled_context_requests = scheduler_output.context_requests
         if self.enable_attention_dp and self.attention_dp_enable_balance:
-            scheduled_context_requests = self._balance_adp_requests(
-                scheduler_output.context_requests,
-                scheduler_output.generation_requests)
+            with nvtx_range("_schedule.adp_balance"):
+                scheduled_context_requests = self._balance_adp_requests(
+                    scheduler_output.context_requests,
+                    scheduler_output.generation_requests)
+        admission = getattr(self, "_context_admission", None)
+        if self.enable_attention_dp and admission is not None:
+            # Every rank, every schedule, after balancing: the model may hold context requests.
+            with nvtx_range("_schedule.admission"):
+                scheduled_context_requests = admission.admit(
+                    self, scheduled_context_requests, scheduler_output)
 
         # If no generation requests, no need to wait, to avoid dead waiting
         should_check_waiting = (not self.is_encoder_decoder
@@ -7439,6 +8072,168 @@ class PyExecutor:
         elif has_gen:
             self._adp_dummy_is_gen = True
 
+    def _adp_pad_reserve_enabled(self) -> bool:
+        on = getattr(self, "_adp_pad_reserve_on", None)
+        if on is None:
+            on = (bool(getattr(self, "enable_attention_dp", False))
+                  and os.environ.get(ADP_PAD_RESERVE_ENV, "1").strip() != "0"
+                  and PyExecutor._adp_pad_reserve_supported(self))
+            self._adp_pad_reserve_on = on
+        return on
+
+    def _adp_pad_reserve_supported(self) -> bool:
+        """Whether one KV cache can serve every pad (F2): each use must leave it as it was.
+
+        KVCacheManagerV2 does -- the V2 scheduler never grows a dummy appended after scheduling, its
+        ``prepare_resources`` does nothing for generation requests, and ``update_resources`` rewinds a dummy by 0 -- but
+        V1's ``prepare_resources`` adds a token per use, and the draft, cross and compression managers keep KV of their
+        own under the request id. Logs the reason once when unsupported.
+        """
+        reason = None
+        resource_manager = getattr(self, "resource_manager", None)
+        if not getattr(self, "_is_kv_manager_v2", False):
+            reason = "the KV cache manager is not KVCacheManagerV2"
+        elif resource_manager is None:
+            reason = "no resource manager"
+        else:
+            managers = getattr(resource_manager, "resource_managers", None)
+            present = [
+                resource_type.name for resource_type in (
+                    ResourceManagerType.DRAFT_KV_CACHE_MANAGER,
+                    ResourceManagerType.CROSS_KV_CACHE_MANAGER,
+                    ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+                if isinstance(managers, dict) and managers.get(resource_type) is not None
+            ]
+            if present:
+                reason = f"{', '.join(present)} keeps KV of its own under the request id"
+        if reason is not None:
+            logger.info(f"attention-DP pad reserve off: {reason}")
+        return reason is None
+
+    def _adp_free_pages(self) -> str:
+        """Free / total GPU pages per pool group, for the log; '?' when the manager does not report them."""
+        try:
+            from .kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+            stats = self.kv_cache_manager._get_storage_statistics(GPU_LEVEL)
+            return ", ".join(f"{pg}: {st.available}/{st.total}" for pg, st in enumerate(stats))
+        except Exception:  # a log line only
+            return "?"
+
+    def _acquire_adp_pad_reserve(self) -> None:
+        """Hold one generation padding dummy's KV cache on this attention-DP rank, for good (F2).
+
+        ``_can_queue`` vetoes the forward pass on every rank when any rank
+        schedules an empty batch, and ``_pad_empty_attention_dp_batch`` cannot
+        help a rank whose pool cannot allocate even the dummy: one full rank
+        then freezes the whole attention-DP group (completion handling and
+        ``_update_request_states`` run only under ``if can_queue``), as it did
+        on a context server (994365) and a generation server (997387). The
+        reserve is that dummy's allocation -- ``add_dummy_requests`` with the
+        empty-batch pad's own arguments, plus its speculative slot -- made
+        once under ``ADP_PAD_RESERVE_REQUEST_ID`` and never freed. It keeps its
+        pages and its IndexMapper slot whatever the pool does, and it stays
+        active, so neither a full pool, nor saturated IndexMapper slots, nor
+        ``resume``'s utilization gate (``max_util_for_resume``) can stop a pad
+        from using it (``_take_adp_pad_reserve_as_dummy``); each use gives back
+        only what the use took (``_release_adp_pad_reserve_use``). It costs the
+        pool exactly the dummy's footprint and changes a decision only within
+        that footprint of full. Called before each iteration's padding until it
+        is held. Off without attention DP, with ``TRTLLM_ADP_PAD_RESERVE=0`` or
+        where one KV cache cannot serve every pad
+        (``_adp_pad_reserve_supported``); never in warmup.
+        """
+        if (getattr(self, "_adp_pad_reserve", None) is not None
+                or getattr(self, "is_warmup", False)
+                or not PyExecutor._adp_pad_reserve_enabled(self)):
+            return
+        reserve_ids = [ADP_PAD_RESERVE_REQUEST_ID]
+        try:
+            reserved = self.kv_cache_manager.add_dummy_requests(
+                request_ids=reserve_ids,
+                token_nums=None,
+                is_gen=True,
+                prepare_resource=True,
+                max_num_draft_tokens=self.max_total_draft_tokens,
+            )
+        except (OutOfPagesError, NoFreeSlotsError):
+            reserved = None
+        if not reserved:
+            return
+        reserve = reserved[0]
+        spec_resource_manager = self.resource_manager.get_resource_manager(
+            ResourceManagerType.SPEC_RESOURCE_MANAGER)
+        if spec_resource_manager is not None:
+            try:
+                spec_resource_manager.add_dummy_requests(reserve_ids)
+            except NoFreeSlotsError:
+                self.kv_cache_manager.free_resources(reserve)
+                return
+        self._adp_pad_reserve = reserve
+        self._adp_pad_reserve_in_use = False
+        if not getattr(self, "_adp_pad_reserve_logged", False):
+            self._adp_pad_reserve_logged = True
+            logger.info(
+                f"attention-DP pad reserve held for good (request id {ADP_PAD_RESERVE_REQUEST_ID}, a generation dummy "
+                f"of {1 + self.max_total_draft_tokens} tokens); free/total GPU pages per pool group after it: "
+                f"{PyExecutor._adp_free_pages(self)}")
+
+    def _take_adp_pad_reserve_as_dummy(self) -> Optional[LlmRequest]:
+        """One use of the reserve as this iteration's padding dummy (F2).
+
+        A fresh generation dummy request under the reserve's id -- the request the pad would have built, but with no
+        allocation: its KV cache is the reserve's. Fresh, so it carries nothing a previous forward set on a request.
+        None when no reserve is held or a use is still open.
+        """
+        if getattr(self, "_adp_pad_reserve", None) is None or getattr(self, "_adp_pad_reserve_in_use", False):
+            return None
+        kv_cache_map = getattr(self.kv_cache_manager, "kv_cache_map", None)
+        if isinstance(kv_cache_map, dict):
+            kv_cache = kv_cache_map.get(ADP_PAD_RESERVE_REQUEST_ID)
+            if kv_cache is None or not kv_cache.is_active:
+                logger.error(
+                    f"attention-DP pad reserve lost its KV cache ({'freed' if kv_cache is None else 'inactive'}); "
+                    f"this pad cannot use it")
+                if kv_cache is None:
+                    self._adp_pad_reserve = None  # re-acquired once the pool allows
+                return None
+        uses = self.kv_cache_manager.add_dummy_requests(
+            request_ids=[ADP_PAD_RESERVE_REQUEST_ID],
+            token_nums=None,
+            is_gen=True,
+            prepare_resource=False,
+            max_num_draft_tokens=self.max_total_draft_tokens,
+        )
+        if not uses:
+            return None
+        use = uses[0]
+        use.py_from_adp_pad_reserve = True
+        self._adp_pad_reserve_in_use = True
+        self._adp_pad_reserve_takeovers = getattr(self, "_adp_pad_reserve_takeovers", 0) + 1
+        taken = self._adp_pad_reserve_takeovers
+        if taken == 1 or taken % 1000 == 0:
+            logger.warning(
+                f"attention-DP pad reserve used as the padding dummy of a rank that cannot allocate one "
+                f"({taken} time(s)); free/total GPU pages per pool group: {PyExecutor._adp_free_pages(self)}")
+        return use
+
+    def _release_adp_pad_reserve_use(self, request: LlmRequest) -> None:
+        """End one use of the reserve (F2): give back what the use took -- its sequence slot, any PEFT state -- and keep
+        the KV cache and speculative slot under the reserve's id for the next pad. Once per use: every use shares the
+        id, so a repeated termination must not free a later use's slot."""
+        if getattr(request, "py_adp_pad_reserve_released", False) is True:
+            return
+        request.py_adp_pad_reserve_released = True
+        managers = getattr(getattr(self, "resource_manager", None), "resource_managers", None)
+        if isinstance(managers, dict):
+            kept = (ResourceManagerType.KV_CACHE_MANAGER, ResourceManagerType.SPEC_RESOURCE_MANAGER)
+            for resource_type, manager in reversed(list(managers.items())):
+                if resource_type not in kept and manager is not None and hasattr(manager, "free_resources"):
+                    manager.free_resources(request)
+        prefetched = getattr(self, "_prefetched_request_ids", None)
+        if prefetched is not None:
+            prefetched.discard(request.py_request_id)
+        self._adp_pad_reserve_in_use = False
+
     @nvtx_range("_pad_attention_dp_dummy_request")
     def _pad_attention_dp_dummy_request(self):
         """Pad an idle attention-DP rank with a role-matched dummy request."""
@@ -7605,8 +8400,18 @@ class PyExecutor:
         """
         if not self.enable_attention_dp:
             return
-        if scheduled_batch is None or scheduled_batch.batch_size != 0:
+        admission = getattr(self, "_context_admission", None)
+        if admission is not None and admission.idle_hold(self):
+            return  # the model's context admission holds every rank idle: no forward
+        if scheduled_batch is None:
             return
+        parking = 0
+        if scheduled_batch.batch_size != 0:
+            # ROUND2 section 1: a batch whose every request the KV connector will park on an async prefix load is
+            # empty by the time the fleet's second can_queue check runs; pad it now, like an empty batch.
+            parking = PyExecutor._scheduled_pending_load_count(self, scheduled_batch)
+            if parking == 0 or parking < scheduled_batch.batch_size:
+                return
         if not self.active_requests or self.expected_num_active_requests <= 0:
             return
         # Unlike the pre-schedule path, this one pads a rank that already holds
@@ -7624,44 +8429,55 @@ class PyExecutor:
         if any(request.py_request_id == ATTENTION_DP_DUMMY_REQUEST_ID
                for request in self.active_requests):
             return
-        if not self._has_adp_dummy_kv_capacity(None):
-            logger.warning_once(
-                "attention-DP rank scheduled an empty batch and cannot afford "
-                "even a padding dummy; the forward pass is vetoed fleet-wide "
-                "this iteration",
-                key="attention_dp_empty_batch_no_pad_capacity")
-            return
-
+        has_capacity = self._has_adp_dummy_kv_capacity(None)
         dummy_request_ids = [ATTENTION_DP_DUMMY_REQUEST_ID]
-        try:
-            # Degrade to an empty batch rather than propagate: the ranks have
-            # yet to agree on can_queue, so a rank-local raise would strand the
-            # peers in the collectives that follow.
-            dummy_requests = self.kv_cache_manager.add_dummy_requests(
-                request_ids=dummy_request_ids,
-                token_nums=None,
-                is_gen=True,
-                prepare_resource=True,
-                max_num_draft_tokens=self.max_total_draft_tokens,
-            )
-        except (OutOfPagesError, NoFreeSlotsError):
-            dummy_requests = None
+        dummy_requests = None
+        if has_capacity:
+            try:
+                # Degrade to an empty batch rather than propagate: the ranks have
+                # yet to agree on can_queue, so a rank-local raise would strand the
+                # peers in the collectives that follow.
+                dummy_requests = self.kv_cache_manager.add_dummy_requests(
+                    request_ids=dummy_request_ids,
+                    token_nums=None,
+                    is_gen=True,
+                    prepare_resource=True,
+                    max_num_draft_tokens=self.max_total_draft_tokens,
+                )
+            except (OutOfPagesError, NoFreeSlotsError):
+                dummy_requests = None
         if not dummy_requests:
-            logger.warning_once(
-                "Could not allocate the attention-DP empty-batch padding "
-                "dummy; retrying next iteration",
-                key="attention_dp_empty_batch_pad_alloc_failed")
+            # F2: the reserve holds this very dummy's KV cache for good.
+            reserve_use = PyExecutor._take_adp_pad_reserve_as_dummy(self)
+            if reserve_use is not None:
+                dummy_requests = [reserve_use]
+        if not dummy_requests:
+            if not has_capacity:
+                logger.warning_once(
+                    "attention-DP rank scheduled an empty batch and cannot afford "
+                    "even a padding dummy; the forward pass is vetoed fleet-wide "
+                    "this iteration",
+                    key="attention_dp_empty_batch_no_pad_capacity")
+            else:
+                logger.warning_once(
+                    "Could not allocate the attention-DP empty-batch padding "
+                    "dummy; retrying next iteration",
+                    key="attention_dp_empty_batch_pad_alloc_failed")
             return
 
         dummy_request = dummy_requests[0]
         spec_resource_manager = self.resource_manager.get_resource_manager(
             ResourceManagerType.SPEC_RESOURCE_MANAGER)
-        if spec_resource_manager is not None:
+        if (spec_resource_manager is not None
+                and getattr(dummy_request, "py_from_adp_pad_reserve", False) is not True):
             try:
                 spec_resource_manager.add_dummy_requests(dummy_request_ids)
             except NoFreeSlotsError:
                 self.kv_cache_manager.free_resources(dummy_request)
-                return
+                # F2: the reserve holds its own speculative slot.
+                dummy_request = PyExecutor._take_adp_pad_reserve_as_dummy(self)
+                if dummy_request is None:
+                    return
 
         dummy_request.is_attention_dp_dummy = True
         # Never grown by the V2 scheduler, so `_revert_gen_alloc` must skip it.
@@ -7672,6 +8488,96 @@ class PyExecutor:
         # cannot queue: no forward runs then, so the usual dummy teardown in
         # `_handle_responses` is not reached this iteration.
         self._pending_adp_dummy_request = dummy_request
+        if parking:
+            # Counted when the fleet forwards with it (_finalize_adp_dummy_allocation), not when a veto rolls it back.
+            dummy_request.py_pending_load_pad = True
+            if not getattr(self, "_adp_pending_load_pad_logged", False):
+                self._adp_pending_load_pad_logged = True
+                logger.info(
+                    f"attention-DP pending-load pad: the {parking} scheduled request(s) of this rank all wait on "
+                    f"asynchronous KV prefix loads; the rank forwards a generation dummy instead of vetoing every "
+                    f"rank's forward ({ADP_PAD_PENDING_LOAD_ENV}=1, first use; counts on the 'ADP forward verdicts' "
+                    f"line)")
+
+    def _scheduled_pending_load_count(self, scheduled_batch: ScheduledRequests) -> int:
+        """Requests of this rank's scheduled batch that the KV connector will park on an asynchronous prefix load
+        (``KvCacheConnectorManager.count_scheduled_requests_pending_load``); 0 unless ``TLLM_ADP_PAD_PENDING_LOAD=1``
+        and the connector moves KV."""
+        if not getattr(self, "_adp_pad_pending_load", False) or not getattr(self, "_kv_connector_moves_kv", False):
+            return 0
+        return self.kv_connector_manager.count_scheduled_requests_pending_load(scheduled_batch)
+
+    def _note_forward_verdict(self, scheduled_batch: ScheduledRequests, first_can_queue: bool,
+                              can_queue: bool) -> None:
+        """Per-rank counters of the attention-DP forward verdict, one record per iteration (ROUND2 sections 1 and 3).
+
+        Called once per iteration after the final ``can_queue``. The wall time between two calls is charged to the
+        earlier verdict, so 'veto wall' is the time the fleet spent in iterations vetoed while some rank had work.
+        Uses the batch sizes ``_can_queue`` already gathered (no collective). Every ``TLLM_ADP_VERDICT_REPORT_S``
+        seconds (default 60; 0 = off) one INFO line per rank reports and resets the counts.
+        """
+        period = getattr(self, "_adp_verdict_report_s", 0.0)
+        if not period:
+            return
+        now = time.monotonic()
+        st = getattr(self, "_adp_verdicts", None)
+        if st is None:
+            st = self._adp_verdicts = {"since": now, "last": None, "last_wasted": False}
+        if st["last"] is not None:
+            dt = now - st["last"]
+            st["wall"] = st.get("wall", 0.0) + dt
+            if st["last_wasted"]:
+                st["veto_wall"] = st.get("veto_wall", 0.0) + dt
+        st["last"] = now
+        st["iters"] = st.get("iters", 0) + 1
+        sizes = getattr(self, "_last_tp_batch_sizes", None) or []
+        work = bool(sizes) and max(sizes) > 0
+        st["last_wasted"] = (not can_queue) and work
+        real = ([r for r in self.active_requests if not r.is_attention_dp_dummy]
+                if not can_queue or scheduled_batch.num_context_requests else [])
+        if not can_queue:
+            key = "veto_second" if first_can_queue else "veto_first"
+            st[key] = st.get(key, 0) + 1
+            if work:
+                st["veto_work"] = st.get("veto_work", 0) + 1
+            if scheduled_batch.batch_size == 0:
+                if first_can_queue:
+                    why = "async_load_admission"
+                elif not real:
+                    # A pad dummy that the scheduler did not schedule leaves the rank as empty as an idle one.
+                    why = ("dummy_not_scheduled" if any(r.is_attention_dp_dummy for r in self.active_requests)
+                           else "idle")
+                elif all(r.is_disagg_generation_transmission_in_progress for r in real):
+                    why = "all_parked"
+                else:
+                    why = "nothing_fitted"
+                st["empty_" + why] = st.get("empty_" + why, 0) + 1
+        elif scheduled_batch.num_context_requests:
+            st["ctx_steps"] = st.get("ctx_steps", 0) + 1
+            st["ctx_tokens"] = st.get("ctx_tokens", 0) + sum(
+                r.context_chunk_size for r in scheduled_batch.context_requests if not r.is_attention_dp_dummy)
+            waiting = len(real) - sum(1 for r in scheduled_batch.all_requests() if not r.is_attention_dp_dummy)
+            if waiting > 0:
+                st["ctx_wait_steps"] = st.get("ctx_wait_steps", 0) + 1
+                parked = sum(1 for r in real if r.is_disagg_generation_transmission_in_progress)
+                if parked >= waiting:
+                    st["ctx_wait_parked"] = st.get("ctx_wait_parked", 0) + 1
+        if now - st["since"] < period:
+            return
+        g = lambda k: st.get(k, 0)
+        steps = g("ctx_steps")
+        pads = getattr(self, "_adp_pending_load_pads", 0)
+        self._adp_pending_load_pads = 0
+        logger.info(
+            f"ADP forward verdicts over {now - st['since']:.0f} s: {g('iters')} iterations; vetoed "
+            f"{g('veto_first') + g('veto_second')} (first check {g('veto_first')}, after the async-load removal "
+            f"{g('veto_second')}; {g('veto_work')} while a rank had work, {st.get('veto_wall', 0.0):.1f} s of "
+            f"{st.get('wall', 0.0):.1f} s wall); pending-load pads {pads}; empty here at a veto: idle {g('empty_idle')}, "
+            f"async-load admission {g('empty_async_load_admission')}, all parked {g('empty_all_parked')}, nothing fitted "
+            f"{g('empty_nothing_fitted')}, dummy not scheduled {g('empty_dummy_not_scheduled')}; ctx steps {steps}, {g('ctx_tokens')} tokens "
+            f"({g('ctx_tokens') / steps if steps else 0:.0f}/step), {g('ctx_wait_steps')} with requests waiting here "
+            f"({g('ctx_wait_parked')} only on async loads)")
+        self._adp_verdicts = {"since": now, "last": now, "last_wasted": st["last_wasted"]}
 
     @nvtx_range("_prepare_disagg_gen_resources")
     def _prepare_disagg_gen_resources(self, requests: List[LlmRequest]) -> None:
@@ -7966,7 +8872,30 @@ class PyExecutor:
         else:
             if self.kv_connector_manager.request_finished(
                     req, cache_block_ids, by_layer_group):
+                keep_state = self._unsent_context_state(req)
                 self.async_transfer_manager.start_transfer(req)
+                if keep_state is not None:
+                    req.state = keep_state
+
+    def _unsent_context_state(self, req: LlmRequest) -> Optional[LlmRequestState]:
+        """The state a context-only request the transceiver never sent keeps under a connector save (crash guard).
+
+        A context-only request that ended during prefill (cancelled, or on a stop token) is never handed to the
+        transceiver, so it has no context phase params. ``start_transfer`` pins its pages for the connector's saves,
+        which may still read them, but also moves it to DISAGG_CONTEXT_TRANS_IN_PROGRESS, and building its response
+        in that state fails in C++ ``createResult`` on the missing params ("bad optional access"), which kills the
+        context instance (the GLM port's ae5317ef65 hit it; that fix skips the save, which here would free pages a
+        save may still be reading). Keeping the request's own state answers it as an ordinary finished request while
+        its pages stay pinned in the transfer manager until the last save lands. Returns None when the request was
+        sent (or the transceiver owns its state), or with TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD=0.
+        """
+        if not getattr(self, "_unsent_ctx_save_guard", True) or self.kv_cache_transceiver is None:
+            return None
+        if not req.is_context_only_request or req.context_phase_params is not None:
+            return None
+        if req.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS:
+            return None
+        return req.state
 
     def _save_kv_to_connector_async(
             self, scheduled_requests: List[LlmRequest]) -> None:
@@ -8044,14 +8973,108 @@ class PyExecutor:
                 f"Cross-iter MM encoder prefetch failed; falling back to "
                 f"in-iter encode.\n{traceback.format_exc()}")
 
+    def _take_head_split_plan(self):
+        """The head-split plan of the forward about to run, from the rows the last _can_queue gathered (consumed here), or
+        None. Every attention-DP rank forwards on the same iterations, so the step counter and the plan agree on all
+        ranks; a forward without gathered rows gets None and does not count (model warm-up never reaches _forward_step).
+        Without a KV connector that moves KV the only _can_queue runs before prepare_resources, so its rows may not
+        describe the forward: no plan then."""
+        rows, self._head_split_rows = self._head_split_rows, None
+        if rows is None:
+            return None
+        self._head_split_step += 1
+        plan = (build_head_split_plan(self._head_split_step, rows, self._head_split)
+                if self._kv_connector_moves_kv else None)
+        self._note_head_split(rows, plan)
+        every = getattr(self, "_head_split_rows_every", 0)
+        periodic = every > 0 and self._head_split_step % every == 0 and self.dist.rank == 0
+        if periodic and plan is None:
+            logger.info(f"context head split: step {self._head_split_step} rows {rows} -> no plan")
+        elif plan is not None and (self._head_split_logged < 10 or periodic):
+            self._head_split_logged += 1
+            logger.info(f"context head split: step {plan.step} rows {rows} -> chunks "
+                        f"{[(c.owner_rank, c.req_id, c.prefix_len, c.new_len) for c in plan.chunks]} shares "
+                        f"{[(s.owner_rank, s.helper_rank, s.first_kv_head) for s in plan.shares]} digest {plan.digest}")
+        return plan
+
+    def _note_head_split(self, rows, plan) -> None:
+        """Engagement counters of the head-split plan, one INFO line per 60 s on rank 0 (the plan is the same on every
+        rank): forwards with gathered rows, plans built, owners, shares, steps declined because a rank above the mean had a
+        call the fused kernel may not run, steps where a rank above the mean was skipped because its deepest chunk is not
+        worth splitting (head_split_plan.splittable), and split owners charged a ratio above 1 (head_split_plan.owner_ratio
+        at the owner's kept-head count) with their mean ratio. Decision-neutral."""
+        st = self._head_split_stats
+        st["forwards"] += 1
+        total = sum(int(r[4]) for r in rows)
+        above = [r for r in rows if total > 0 and len(rows) * int(r[4]) > total]
+        if any(not int(r[3]) for r in above):
+            st["declined"] += 1
+        if any(int(r[3]) and not head_split_splittable(r[1], r[2]) for r in above):
+            st["skipped"] += 1
+        if plan is not None:
+            st["plans"] += 1
+            st["owners"] += len(plan.chunks)
+            st["shares"] += len(plan.shares)
+            pairs = Counter((s_.owner_rank, s_.helper_rank) for s_ in plan.shares)
+            if len(pairs) != len(plan.shares):   # K3 multi-share: shares beyond the first of their (owner, helper) pair
+                st["multi_plans"] += 1
+                st["multi_shares"] += len(plan.shares) - len(pairs)
+            heads = int(rows[0][6])
+            for c in plan.chunks:
+                sent = sum(1 for s_ in plan.shares if s_.owner_rank == c.owner_rank and s_.req_id == c.req_id)
+                ratio = head_split_owner_ratio(rows[c.owner_rank], heads - 2 * sent)
+                if ratio > 1.0:
+                    st["charged"] += 1
+                    st["charged_ratio"] += ratio
+        now = time.monotonic()
+        if now - self._head_split_report_t < 60.0:
+            return
+        if self.dist.rank == 0:
+            logger.info(f"context head split over {now - self._head_split_report_t:.0f} s: forwards {st['forwards']}, "
+                        f"plans built {st['plans']}, owners {st['owners']}, shares {st['shares']}, declined "
+                        f"{st['declined']} (a rank above the mean with a call the fused kernel may not run), skipped "
+                        f"{st['skipped']} (a rank above the mean whose deepest chunk is not worth splitting), owners "
+                        f"charged a ratio > 1: {st['charged']} (mean "
+                        f"{st['charged_ratio'] / max(1, st['charged']):.3f})"
+                        + (f", multi-share plans {st['multi_plans']} ({st['multi_shares']} repeated shares)"
+                           if getattr(self, "_head_split_planner", 0) & 2 else ""))
+        st.clear()
+        self._head_split_report_t = now
+
+    def _log_ctx_pairs(self, scheduled_requests: ScheduledRequests) -> None:
+        """TLLM_CTX_PAIRS_LOG: this rank's scheduled context work of this forward (see the module constant)."""
+        chunks = tokens = deepest = 0
+        pairs = 0.0
+        for req in scheduled_requests.context_requests:
+            if getattr(req, "is_dummy", False):
+                continue
+            start, n = int(req.context_current_position), int(req.context_chunk_size)
+            chunks += 1
+            tokens += n
+            pairs += n * (start + n / 2.0)
+            deepest = max(deepest, start)
+        logger.info(f"ctx pairs: iter {self.iter_counter} rank {self.dist.rank} chunks {chunks} tokens {tokens} "
+                    f"pairs {int(pairs)} max_prefix {deepest}")
+
     def _forward_step(self,
                       scheduled_requests: ScheduledRequests,
                       new_tensors_device: Optional[SampleStateTensors] = None):
+        # Before any GPU work of the step: no idle-keepalive chunk may run alongside a forward (it waits for the
+        # chunks in flight and restarts the idle clock; gpu_keepalive.yield_for_work). Rank-local.
+        keepalive = getattr(self, "_gpu_keepalive", None)
+        if keepalive is not None:
+            keepalive.yield_for_work()
         self._maybe_record_hang_diagnostic_phase(
             "forward_call",
             scheduled_requests,
             forward_completion="clear",
         )
+        # First, before anything that can fail on one rank: the head-split step counter must advance on every rank.
+        head_split = getattr(self, "_head_split", None)
+        if head_split is not None:
+            head_split.set_plan(self._take_head_split_plan())
+        if _CTX_PAIRS_LOG and scheduled_requests.context_requests:
+            self._log_ctx_pairs(scheduled_requests)
         ExpertStatistic.set_iter(self.iter_counter)
         # Router Replay (R3): the capturer is owned by the model engine (None
         # when the feature is off or for engines that do not support it).
@@ -8085,6 +9108,10 @@ class PyExecutor:
         )
         def forward(scheduled_requests, resource_manager, new_tensors_device,
                     cache_indirection_buffer):
+            # getattr: minimal executors (test stubs, subclasses built without __init__) have no writer
+            forward_rows = getattr(self, "_forward_rows", None)
+            if forward_rows is not None:
+                forward_rows.before_forward(scheduled_requests)
             return self.model_engine.forward(
                 scheduled_requests,
                 resource_manager,
@@ -8539,6 +9566,10 @@ class PyExecutor:
                 raise self._fatal_error
 
     def _terminate_request(self, request: LlmRequest) -> None:
+        if getattr(request, "py_from_adp_pad_reserve", False) is True:
+            # F2: one use of the padding reserve ends; its KV cache is kept.
+            PyExecutor._release_adp_pad_reserve_use(self, request)
+            return
         connector = getattr(self, "kv_connector_manager", None)
         if connector is not None:
             connector.release_unstarted_prefix_loads(request)
@@ -8689,6 +9720,27 @@ class PyExecutor:
 
     @nvtx_range("_enqueue_responses")
     def _enqueue_responses(self, responses: Iterable[Tuple[int, LlmResponse]]):
+        """Publish responses (a gather of the attention-DP ranks to rank 0). Under TLLM_ADP_CTX_ONE_RESPONSE_GATHER: held
+        while the overlap loop runs a step through `_call_holding_responses`; otherwise merged with what is held and
+        buffered (`_merge_held_responses`), published in ONE gather, and the buffered requests terminated after it."""
+        # getattr: executors assembled without __init__ (test harnesses) run the default path.
+        if not getattr(self, "_one_response_gather", False):
+            self._publish_responses(responses)
+            return
+        responses = list(responses)
+        if self._defer_response_gather:
+            if responses:
+                self._response_hold.extend(responses)
+                self._one_gather_stats["held_first_token"] += len(responses)
+            return
+        responses, terminations = self._merge_held_responses(responses)
+        self._publish_responses(responses)
+        # As _flush_pending_transfer_responses: terminated only after the gather published their responses.
+        for request in terminations:
+            self._terminate_request(request)
+        self._report_one_gather()
+
+    def _publish_responses(self, responses: Iterable[Tuple[int, LlmResponse]]):
         self._maybe_record_hang_diagnostic_phase("enqueueing_responses")
         if 0 not in self.dist.mapping.tp_group and not self.gather_all_responses:
             self._maybe_record_hang_diagnostic_phase("response_enqueue_skipped")
