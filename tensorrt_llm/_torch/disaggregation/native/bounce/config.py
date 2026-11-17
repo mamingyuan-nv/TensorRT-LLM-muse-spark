@@ -53,6 +53,112 @@ def _env_int_gate(name: str, default: int) -> int:
     return value
 
 
+# Opt-in creation mode for the sender's gather stream (default 0 keeps today's blocking stream).
+# A blocking stream implicitly waits on the legacy default stream, so a gather can queue behind a
+# whole forward step; a non-blocking stream does not. The gather's KV inputs are already complete
+# when a send starts (see VmmBounceTransport._new_stream), so no ordering is lost.
+# - 0 or unset: cudaStreamCreate (blocking, legacy behavior)
+# - 1: cudaStreamCreateWithFlags(cudaStreamNonBlocking)
+# - 2: cudaStreamCreateWithPriority(cudaStreamNonBlocking, greatest priority)
+_SEND_STREAM_NONBLOCKING_ENV = "TRTLLM_KV_BOUNCE_SEND_STREAM_NONBLOCKING"
+SEND_STREAM_BLOCKING = 0
+SEND_STREAM_NONBLOCKING = 1
+SEND_STREAM_NONBLOCKING_HIGH_PRIORITY = 2
+_SEND_STREAM_MODES = (
+    SEND_STREAM_BLOCKING,
+    SEND_STREAM_NONBLOCKING,
+    SEND_STREAM_NONBLOCKING_HIGH_PRIORITY,
+)
+
+
+def send_stream_mode_from_env() -> int:
+    """Read the send-stream creation mode from the env. Unset or empty is 0; any value other than
+    0, 1 or 2 raises ValueError, because silently keeping the blocking stream would hide a typo in
+    a benchmark recipe."""
+    raw = os.environ.get(_SEND_STREAM_NONBLOCKING_ENV)
+    if raw is None or raw.strip() == "":
+        return SEND_STREAM_BLOCKING
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"{_SEND_STREAM_NONBLOCKING_ENV}={raw!r} is not an integer; expected one of "
+            f"{_SEND_STREAM_MODES}"
+        ) from None
+    if value not in _SEND_STREAM_MODES:
+        raise ValueError(
+            f"{_SEND_STREAM_NONBLOCKING_ENV}={value} is not supported; expected one of "
+            f"{_SEND_STREAM_MODES}"
+        )
+    return value
+
+
+# Opt-in role scope for the bounce regions (default "both" keeps today's two regions). A context
+# (prefill) worker only sends KV and a generation (decode) worker only receives it, so one of the two
+# regions is never used; scoping the transport to its role gives the used region the whole budget.
+# - "both" or unset: one send and one receive region (legacy)
+# - "recv": receive region only (generation workers)
+# - "send": send region only (context workers)
+_DIRECTION_ENV = "TRTLLM_KV_BOUNCE_DIRECTION"
+DIRECTION_BOTH = "both"
+DIRECTION_RECV = "recv"
+DIRECTION_SEND = "send"
+_DIRECTIONS = (DIRECTION_BOTH, DIRECTION_RECV, DIRECTION_SEND)
+
+
+def direction_from_env() -> str:
+    """Read the region scope from the env. Unset or empty is "both"; any other value than "both",
+    "recv" or "send" raises ValueError, so a recipe typo cannot silently change the regions."""
+    raw = os.environ.get(_DIRECTION_ENV)
+    if raw is None or raw.strip() == "":
+        return DIRECTION_BOTH
+    value = raw.strip().lower()
+    if value not in _DIRECTIONS:
+        raise ValueError(
+            f"{_DIRECTION_ENV}={raw!r} is not supported; expected one of {_DIRECTIONS}"
+        )
+    return value
+
+
+# Opt-in just-in-time per-writer receive grant (default 0 keeps the dispatch-time reserve). Read on
+# the generation (receiver) side, which decides; the context side follows the flag in the request.
+# With it on, no receive region is reserved at dispatch: each context writer asks for a slot of its
+# own size right before it gathers, and its slot is released as soon as its own fragments are
+# scattered, so a slot is not held through the sender's queue or the sibling writers.
+_JIT_ENV = "TRTLLM_KV_BOUNCE_JIT"
+# Total time (ms) a context writer keeps asking while the receive region is full before it takes
+# the per-fragment path for that one flow. Read on the context (sender) side.
+_JIT_WAIT_MS_ENV = "TRTLLM_KV_BOUNCE_JIT_WAIT_MS"
+DEFAULT_JIT_WAIT_MS = 1000
+
+
+def bounce_jit_from_env() -> bool:
+    """Read the just-in-time grant switch. Unset or empty is off; any value other than 0 or 1
+    raises ValueError, so a recipe typo cannot silently keep the dispatch-time reserve."""
+    raw = os.environ.get(_JIT_ENV)
+    if raw is None or raw.strip() == "":
+        return False
+    value = raw.strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{_JIT_ENV}={raw!r} is not supported; expected 0 or 1")
+    return value == "1"
+
+
+def bounce_jit_wait_ms_from_env() -> int:
+    """Read the sender's grant wait budget in ms. Unset or empty is the default; a value that is
+    not an integer of at least 0 raises ValueError."""
+    raw = os.environ.get(_JIT_WAIT_MS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_JIT_WAIT_MS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{_JIT_WAIT_MS_ENV}={raw!r} is not an integer") from None
+    if value < 0:
+        raise ValueError(f"{_JIT_WAIT_MS_ENV}={value} must be >= 0")
+    return value
+
+
 def _round_up(a: int, b: int) -> int:
     return (a + b - 1) // b * b
 
@@ -90,6 +196,32 @@ class FixedSizing(Sizing):
 
 # bounce takes at most this fraction of the free memory left after the cache pool
 _HEADROOM_FRACTION = 0.5
+# Opt-in override of that fraction (default 0.5 keeps today's clamp). The KV estimate is taken in a
+# profiling pass that already holds the bounce region at its configured size, so the final pass's
+# free memory includes that region plus the CUDA-graph / activation headroom the estimate reserved.
+# At 0.5 the final region can be clamped below the size the estimate charged, and the difference
+# is stranded (neither KV nor bounce). A larger fraction lets the final region keep the charged size;
+# pair it with a configured size the final pass can grant (kv_cache_bounce_size_mb).
+_HEADROOM_FRACTION_ENV = "TRTLLM_KV_BOUNCE_HEADROOM_FRACTION"
+_HEADROOM_FRACTION_MAX = 0.95
+
+
+def headroom_fraction_from_env() -> float:
+    """Read the free-memory fraction the bounce regions may take together. Unset or empty is 0.5;
+    a value that is not a number in (0, 0.95] raises ValueError, so a recipe typo cannot silently
+    change the clamp."""
+    raw = os.environ.get(_HEADROOM_FRACTION_ENV)
+    if raw is None or raw.strip() == "":
+        return _HEADROOM_FRACTION
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{_HEADROOM_FRACTION_ENV}={raw!r} is not a number") from None
+    if not 0.0 < value <= _HEADROOM_FRACTION_MAX:
+        raise ValueError(
+            f"{_HEADROOM_FRACTION_ENV}={value} must be in (0, {_HEADROOM_FRACTION_MAX}]"
+        )
+    return value
 
 
 def fit_within_free(
@@ -97,11 +229,17 @@ def fit_within_free(
     *,
     free_bytes: int,
     chunk_bytes: int,
-    max_free_fraction: float = _HEADROOM_FRACTION,
+    max_free_fraction: Optional[float] = None,
+    num_regions: int = 2,
 ) -> Optional[int]:
-    """Clamp each region so the two together stay within the allowed fraction of free memory, rounded
-    to a chunk. Returns None if not even one chunk fits."""
-    budget_per_dir = (int(free_bytes * max_free_fraction) // 2 // chunk_bytes) * chunk_bytes
+    """Clamp each region so all ``num_regions`` together stay within the allowed fraction of free
+    memory (None: TRTLLM_KV_BOUNCE_HEADROOM_FRACTION, default 0.5), rounded down to a chunk. Returns
+    None if not even one chunk fits."""
+    if max_free_fraction is None:
+        max_free_fraction = headroom_fraction_from_env()
+    budget_per_dir = (
+        int(free_bytes * max_free_fraction) // num_regions // chunk_bytes
+    ) * chunk_bytes
     if budget_per_dir < chunk_bytes:
         return None
     capacity_bytes = min(capacity_bytes, budget_per_dir)
