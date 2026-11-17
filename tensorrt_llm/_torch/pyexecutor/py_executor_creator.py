@@ -468,6 +468,39 @@ def log_memory_usage(stage: str):
     )
 
 
+def _apply_compute_stream_priority() -> None:
+    """Default priority of the torch CUDA streams this process creates (TLLM_COMPUTE_STREAM_PRIORITY=<p>, e.g. -1).
+
+    Default off: unset or empty, nothing changes. When set, every ``torch.cuda.Stream()`` made afterwards at the
+    default priority 0 (passed or not) gets priority p: the execution, sample and model aux streams, and so the
+    CUDA graphs captured on them. Streams that wrap an existing handle (``stream_ptr`` / ``stream_id``: e.g.
+    ``torch.cuda.current_stream()``, ``ExternalStream``), streams created with an explicit nonzero priority and
+    streams created through cudart -- the disaggregation KV bounce gather/scatter streams -- keep theirs, so the
+    forward's thread blocks are dispatched ahead of a large KV copy grid instead of queueing behind it (GLM-5.3
+    e2e_1027 F68, F75). Numerics are unchanged: the same kernels run with the same arguments. Applied once per
+    process. (Port of GLM-5.3 c0d9acac18.)
+    """
+    raw = os.environ.get("TLLM_COMPUTE_STREAM_PRIORITY", "")
+    if not raw or getattr(torch.cuda.Stream, "_tllm_priority", None) is not None:
+        return
+    priority = int(raw)
+    stream_new = torch.cuda.Stream.__new__
+
+    def _new(cls, device=None, priority=0, **kwargs):
+        if (cls is torch.cuda.Stream and priority == 0
+                and "stream_ptr" not in kwargs and "stream_id" not in kwargs):
+            priority = torch.cuda.Stream._tllm_priority
+        return stream_new(cls, device=device, priority=priority, **kwargs)
+
+    torch.cuda.Stream._tllm_priority = priority
+    torch.cuda.Stream._tllm_original_new = stream_new
+    torch.cuda.Stream.__new__ = staticmethod(_new)
+    low, high = torch.cuda.Stream.priority_range()
+    logger.info(
+        f"TLLM_COMPUTE_STREAM_PRIORITY: new torch CUDA streams default to priority {priority} "
+        f"(device range {high} highest .. {low} lowest)")
+
+
 def _move_model_engine_metrics(
         py_executor: PyExecutor,
         model_engine: PyTorchModelEngine,
@@ -1019,9 +1052,12 @@ def _create_py_executor(
         # Rejected draft tokens shrink a request's page list, and the freed slot
         # goes to whichever request allocates next. The connector is only told
         # about pages appended since the last report, so it would keep
-        # addressing a slot another request now owns.
+        # addressing a slot another request now owns. mooncake-store saves only
+        # prompt blocks under speculative decoding, which are filled before the
+        # first draft, so it never does.
         if (spec_config is not None and spec_config.max_draft_len > 0
-                and v2_selection is True):
+                and v2_selection is True
+                and not uses_connector(kv_connector_config, "mooncake-store")):
             raise NotImplementedError(
                 "KV connector is not supported with speculative decoding. "
                 "Disable speculative decoding to run a connector.")
@@ -1036,11 +1072,6 @@ def _create_py_executor(
                 "in this configuration. Set kv_cache_config.use_kv_cache_manager_v2=True."
             )
 
-        if mapping.enable_attention_dp:
-            raise NotImplementedError(
-                "KV connector is not supported with attention data parallelism (enable_attention_dp=True)."
-            )
-
         try:
             module = importlib.import_module(
                 kv_connector_config.connector_module)
@@ -1049,6 +1080,17 @@ def _create_py_executor(
             scheduler_cls = getattr(
                 module, kv_connector_config.connector_scheduler_class)
 
+            # Attention DP needs an owner-local connector: one scheduler per
+            # rank, KV keyed independently of the rank. Refused before anything
+            # is constructed for a connector that has not declared it.
+            if mapping.enable_attention_dp:
+                if scheduler_cls is None:
+                    raise NotImplementedError(
+                        "KV connector under attention data parallelism needs a "
+                        "scheduler class on every rank.")
+                KvCacheConnectorManager.validate_attention_dp(
+                    worker_cls, scheduler_cls)
+
             rank = tensorrt_llm.mpi_rank()
             # Some connector API implementations may need to establish out-of-band communication between the scheduler and workers.
             # In this case, the worker may be dependent on the scheduler, or vice-versa.
@@ -1056,7 +1098,8 @@ def _create_py_executor(
             with ThreadPoolExecutor(max_workers=2) as executor:
                 connector_worker_task = executor.submit(worker_cls, llm_args)
 
-                if scheduler_cls is not None and rank == 0:
+                if scheduler_cls is not None and (
+                        rank == 0 or mapping.enable_attention_dp):
                     connector_scheduler_task = executor.submit(
                         scheduler_cls, llm_args)
                     connector_scheduler = connector_scheduler_task.result()
@@ -1072,7 +1115,9 @@ def _create_py_executor(
                     forward_pass_callable)
 
             kv_connector_manager = KvCacheConnectorManager(
-                connector_worker, connector_scheduler)
+                connector_worker,
+                connector_scheduler,
+                enable_attention_dp=mapping.enable_attention_dp)
 
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")
@@ -1342,6 +1387,7 @@ def create_py_executor(
     resource_governor_queue=None,
 ) -> PyExecutor:
     """Create a PyExecutor and roll back a partially initialized DWDP runtime."""
+    _apply_compute_stream_priority()
     previous_dwdp_manager = get_global_dwdp_manager()
     try:
         with monitor_executor_initialization(), _StartupTimer(

@@ -1517,16 +1517,48 @@ def is_multimodal_encoder_ready(request: LlmRequest) -> bool:
     return state is None or state.progress is MultimodalEncoderProgress.READY
 
 
+def probe_fast_input_tokens() -> Optional[str]:
+    """Build a small LlmRequest from an int32 prompt array (engine edit E4).
+
+    Returns None if the bindings' ``Request.input_token_ids_array`` and the LlmRequest constructor give the
+    prompt back, else a description of what failed (e.g. the image's bindings without E4).
+    """
+    prompt = [3, 1, 4, 1, 5, 9, 2, 6]
+    try:
+        request = ExecutorRequest(prompt, 1)
+        tokens = request.input_token_ids_array
+        if str(tokens.dtype) != "int32" or tokens.tolist() != prompt:
+            return f"input_token_ids_array returned {tokens!r}"
+        llm_request = executor_request_to_llm_request(0, request, None, False, fast_input_tokens=True)
+        if llm_request.get_tokens(0) != prompt:
+            return "the LlmRequest built from the array holds other tokens"
+    except (AttributeError, RuntimeError, TypeError, ValueError) as e:
+        return f"{type(e).__name__}: {e}"
+    return None
+
+
 def executor_request_to_llm_request(
         req_id: int,
         executor_request: ExecutorRequest,
         child_req_ids: List[int],
         exclude_last_generation_logits: bool,
         input_token_ids: Optional[List] = None,
-        position_ids: Optional[List] = None) -> LlmRequest:
+        position_ids: Optional[List] = None,
+        fast_input_tokens: bool = False) -> LlmRequest:
+    """Build the LlmRequest of an executor request.
+
+    With ``fast_input_tokens`` (engine edit E4; and no ``input_token_ids``), the prompt reaches the LlmRequest
+    constructor as an int32 array (one copy each way) instead of a Python list (one Python int per token,
+    converted back in the constructor); the LlmRequest is the same.
+    """
     sampling_config = executor_request.sampling_config
 
-    input_tokens = input_token_ids if input_token_ids is not None else executor_request.input_token_ids
+    if input_token_ids is not None:
+        input_tokens = input_token_ids
+    elif fast_input_tokens:
+        input_tokens = executor_request.input_token_ids_array
+    else:
+        input_tokens = executor_request.input_token_ids
 
     llm_request_type = REQUEST_TYPE_MAPPING[executor_request.request_type]
     # Kept in its native list[list[int]] form, like py_bad_words. The
@@ -1702,6 +1734,10 @@ def executor_request_to_llm_request(
 def rewind_context_after_cache_drop(request: LlmRequest,
                                     tokens_per_block: int) -> None:
     """Reset context progress after callers release the request's KV caches."""
+    if getattr(request, "py_bind_prefetch", False) is True:
+        # A bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH) whose cache was dropped (failed-load restart,
+        # release) is a fresh first chunk that recomputes.
+        request.py_bind_prefetch = False
     request.set_prepopulated_prompt_len(0, tokens_per_block)
     # Clearing prepopulation does not rewind the native context cursor.
     request.context_current_position = 0
