@@ -1806,12 +1806,8 @@ class PyExecutor:
             self.draft_model_engine.is_warmup = value
         # DFlash disaggregated drafter state (TRTLLM_DFLASH_DISAGG_STATE=1): no staging captures for
         # warmup / estimation dummies, and boot captures released when warmup ends (no-op otherwise).
-        # getattr: a dflash module without the drafter-state port (b690's own) has nothing to tell.
-        from ..speculative import dflash as _dflash
-        set_disagg_state_warmup = getattr(_dflash, "set_disagg_state_warmup",
-                                          None)
-        if set_disagg_state_warmup is not None:
-            set_disagg_state_warmup(value)
+        from ..speculative.dflash import set_disagg_state_warmup
+        set_disagg_state_warmup(value)
 
     def start_worker(self):
         with self.worker_lock:
