@@ -807,6 +807,70 @@ class DFlashForCausalLM(nn.Module):
             self._is_neox = True
 
         self._rope_initialized = True
+        self._cover_runtime_positions()
+
+    def _cover_runtime_positions(self) -> None:
+        """Grow the RoPE table to the position ceiling the worker published.
+
+        The table above holds the config's ``max_position_embeddings`` rows, but the
+        forward indexes up to ``_runtime_position_ceiling - 1``
+        (``dflash_position_ceiling``: a request whose context sits at ``max_ctx``
+        still reads ``max_ctx + j`` for the block's ``j``). When ``max_ctx`` equals
+        ``max_position_embeddings`` (Muse Spark DFlash2: both 1,048,576) those last
+        positions fall off the table: a device-side index assert. CUDA-graph warmup
+        reaches them with its longest dummy request whenever the step accepts more
+        than one token (rejection sampling on uninitialized draft probabilities
+        accepts all of them); a served request does near the end of a
+        ``max_seq_len`` context.
+
+        The grown table comes from the same RoPE parameters with only
+        ``max_positions`` raised, so every existing row is kept bit for bit (checked;
+        on a mismatch the old rows are kept and only the new tail is appended), and
+        every attention module that shared the old table is rebound to the new one so
+        no second copy stays resident.
+        """
+        ceiling = int(self._runtime_position_ceiling or 0)
+        table = self._rotary_cos_sin
+        if table is None or ceiling <= table.shape[0]:
+            return
+        old_len = table.shape[0]
+        attn0 = self.model.layers[0].self_attn
+        if attn0.rotary_emb is not None:
+            params = attn0.rotary_emb.rope_params
+        elif attn0.pos_embd_params is not None:
+            params = attn0.pos_embd_params.rope
+        else:
+            params = None
+        if params is not None:
+            grown = replace(params, max_positions=ceiling)
+            new = grown.create_rope_const_params(interleave=False)[1].reshape(ceiling, 2, -1)
+        else:
+            config = self.config
+            head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+            rope_theta = getattr(config, "rope_theta", 1000000.0)
+            inv_freq = 1.0 / (
+                rope_theta
+                ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device="cuda") / head_dim)
+            )
+            freqs = torch.outer(torch.arange(ceiling, dtype=torch.float32, device="cuda"), inv_freq)
+            new = torch.stack(
+                [freqs.cos().to(config.torch_dtype), freqs.sin().to(config.torch_dtype)], dim=1
+            )
+        new = new.to(device=table.device, dtype=table.dtype)
+        exact = bool(torch.equal(new[:old_len], table))
+        if not exact:
+            new = torch.cat([table, new[old_len:]], dim=0)
+        for layer in self.model.layers:
+            rotary = getattr(layer.self_attn, "rotary_emb", None)
+            if rotary is not None and rotary.rotary_cos_sin.data_ptr() == table.data_ptr():
+                rotary.rotary_cos_sin = new
+                rotary.max_positions = ceiling
+        self._rotary_cos_sin = new
+        self._cos_sin_cache_fp32 = None
+        logger.info(
+            f"DFlash: RoPE table grown {old_len} -> {ceiling} positions to cover the runtime "
+            f"position ceiling ({'existing rows identical' if exact else 'existing rows kept, tail appended'})"
+        )
 
     def project_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project captured target hidden states into the draft hidden space.
@@ -1194,10 +1258,15 @@ class DFlashForCausalLM(nn.Module):
         apply_rope_with_cos_sin_cache_inplace requires fp32 regardless of
         the query/key dtype.
         """
-        if self._cos_sin_cache_fp32 is not None:
-            return self._cos_sin_cache_fp32
         if not self._rope_initialized:
             self._init_rope()
+        elif (
+            int(self._runtime_position_ceiling or 0) > self._rotary_cos_sin.shape[0]
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self._cover_runtime_positions()  # resets _cos_sin_cache_fp32
+        if self._cos_sin_cache_fp32 is not None:
+            return self._cos_sin_cache_fp32
         max_pos = self._rotary_cos_sin.shape[0]
         self._cos_sin_cache_fp32 = (
             self._rotary_cos_sin.view(max_pos, -1).to(torch.float32).contiguous()
@@ -1372,6 +1441,12 @@ class DFlashForCausalLM(nn.Module):
         """
         if not self._rope_initialized:
             self._init_rope()
+        elif (
+            int(self._runtime_position_ceiling or 0) > self._rotary_cos_sin.shape[0]
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # The worker raised the ceiling after the table was built (served-length follow).
+            self._cover_runtime_positions()
 
         # rotary_cos_sin: [max_pos, 2, rot_dim//2]
         rope_cache = self._rotary_cos_sin[positions]  # [B, seq, 2, rot_dim//2]
