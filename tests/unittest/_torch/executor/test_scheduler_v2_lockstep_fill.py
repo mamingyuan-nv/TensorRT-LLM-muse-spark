@@ -44,10 +44,10 @@ def fenv(env):
     for name in (
         DYN,
         "TRTLLM_SCHED_CTX_AGED_FIRST",
-        "TRTLLM_SCHED_CTX_PAGE_BUDGET",
         "TRTLLM_SCHED_CONNECTOR_AWARE_ESTIMATE",
     ):
         env.delenv(name, raising=False)
+    env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # as the DEP recipes set it: a GPU-only pool is page-budgeted
     return env
 
 

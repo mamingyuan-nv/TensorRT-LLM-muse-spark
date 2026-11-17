@@ -132,6 +132,21 @@ def test_grace_zero_is_off(monkeypatch):
     ka.close()
 
 
+def test_unset_is_off_and_yield_touches_nothing_as_in_b690(monkeypatch):
+    """TRTLLM_GPU_KEEPALIVE_IDLE_S unset: no idle thread, and a forward's yield neither takes the lock nor waits for the
+    fill-gate chunks b690's keepalive may have in flight."""
+    monkeypatch.delenv(gk.IDLE_ENV_VAR_NAME, raising=False)
+    ka = gk.GpuKeepalive(0)
+    assert gk._idle_grace_seconds() == 0.0 and not ka.start_idle("ctx")
+    sentinel = object()
+    ka._inflight.append(sentinel)  # a fill-gate chunk still queued
+    before = ka._last_work
+    ka.yield_for_work()
+    assert list(ka._inflight) == [sentinel] and ka._last_work == before
+    ka._inflight.clear()
+    ka.close()
+
+
 # ---- the real executor paths ----
 
 

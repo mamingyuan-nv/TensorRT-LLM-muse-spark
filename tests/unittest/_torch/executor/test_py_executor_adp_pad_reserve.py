@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""F2: the attention-DP padding reserve of PyExecutor (default on with attention DP and KVCacheManagerV2).
+"""F2: the attention-DP padding reserve of PyExecutor (attention DP and KVCacheManagerV2; on with
+TRTLLM_ADP_PAD_RESERVE=1, as the Muse Spark DEP recipes set it; unset it is off, b690's pad).
 
 A rank whose pool cannot allocate its empty-batch padding dummy schedules an empty batch, and ``_can_queue`` then vetoes
 the forward on every attention-DP rank. Each rank therefore allocates that very dummy's KV cache once, under
@@ -43,7 +44,7 @@ DUMMY = pe.ATTENTION_DP_DUMMY_REQUEST_ID
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    monkeypatch.delenv(pe.ADP_PAD_RESERVE_ENV, raising=False)
+    monkeypatch.setenv(pe.ADP_PAD_RESERVE_ENV, "1")  # as the DEP recipes set it; the default (off) has its own test
     return monkeypatch
 
 
@@ -239,7 +240,7 @@ def test_with_room_the_padding_calls_equal_the_reserve_off_ones(clean_env):
         if env_off:
             clean_env.setenv(pe.ADP_PAD_RESERVE_ENV, "0")
         else:
-            clean_env.delenv(pe.ADP_PAD_RESERVE_ENV, raising=False)
+            clean_env.setenv(pe.ADP_PAD_RESERVE_ENV, "1")
         stub = _rank()
         PyExecutor._acquire_adp_pad_reserve(stub)
         scheduled = _pad(stub)
@@ -256,3 +257,11 @@ def test_the_reserve_id_is_distinct_from_every_other_permanent_id():
     ids = {RESERVE, DUMMY, kvm.CUDA_GRAPH_DUMMY_REQUEST_ID, kvm._GUARD_PAGE_REQUEST_ID}
     assert len(ids) == 4
     assert RESERVE < kvm.CUDA_GRAPH_DUMMY_REQUEST_ID - (1 << 20)
+
+
+def test_unset_the_reserve_is_off_as_in_b690(clean_env):
+    """b690 has no padding reserve: with TRTLLM_ADP_PAD_RESERVE unset nothing is allocated for it."""
+    clean_env.delenv(pe.ADP_PAD_RESERVE_ENV, raising=False)
+    stub = _rank()
+    PyExecutor._acquire_adp_pad_reserve(stub)
+    assert getattr(stub, "_adp_pad_reserve", None) is None

@@ -361,9 +361,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             raise ValueError("KvCacheTransceiverV2 requires a finite kv_transfer_timeout_ms")
         # A DFlash drafter-state capture is not reclaimed by its unbound TTL while this request's send may still
         # come (s8mcfix): the TTL becomes max(300 s, timeout + 60 s).
-        from ..speculative.dflash import set_disagg_state_transfer_timeout
+        # getattr: a dflash module without the drafter-state port (b690's own) has no TTL to set.
+        from ..speculative import dflash as _dflash
 
-        set_disagg_state_transfer_timeout(self.kv_transfer_timeout_ms)
+        set_disagg_state_transfer_timeout = getattr(_dflash, "set_disagg_state_transfer_timeout", None)
+        if set_disagg_state_transfer_timeout is not None:
+            set_disagg_state_transfer_timeout(self.kv_transfer_timeout_ms)
         self.kv_transfer_poll_interval_ms = cache_transceiver_config.kv_transfer_poll_interval_ms
         self._sender_future_timeout_ms = (
             cache_transceiver_config.kv_transfer_sender_future_timeout_ms
@@ -1681,8 +1684,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Tell the context peer that ``req``'s receive, which never started, is abandoned (g13).
 
         ``cancel_request`` only reaches a peer through a recv session's recorded sender endpoints; a request that ends
-        before ``request_and_receive_async`` (TLLM_V2_ADMIT_NOSYNC parks it until its receive-ready event completes) has
-        none, so the context worker would keep the send session and the DFlash staging slot until the transfer timeout.
+        before ``request_and_receive_async`` (the disagg coordinator holds publication until the admission readiness
+        event completes, ``defer_unready_gen_receives``) has none, so the context worker would keep the send session and
+        the DFlash staging slot until the transfer timeout.
         Publishes nothing (the message carries only the request id). Returns True when a cancel was sent;
         False when there is nothing to tell: a recv session exists (``cancel_request`` owns that case), no context peer
         is known yet, or the ownership-enforced mode is on. Never raises: a failed notice is bounded by the timeout.

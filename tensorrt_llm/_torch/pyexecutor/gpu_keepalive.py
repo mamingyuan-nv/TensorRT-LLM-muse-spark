@@ -42,7 +42,8 @@ Idle keepalive (r9b 11-12; OCI's idle-GPU reaper cancelled a gen-only arm after
 ~38 min of idle GPUs while its prefill waited): from worker ready
 (:meth:`start_idle`, called once by the executor loop after warm-up, on every
 role) a daemon thread launches the same chunks once no forward has run for
-``TRTLLM_GPU_KEEPALIVE_IDLE_S`` seconds (default 60; 0 = off). The executor
+``TRTLLM_GPU_KEEPALIVE_IDLE_S`` seconds (default 0 = off, b690's fill-gate-only
+keepalive; the Muse Spark DEP recipes set 60). The executor
 calls :meth:`yield_for_work` before every forward and when a fetch brings new
 requests: it waits for the chunks in flight (at most depth x period) under the
 lock the thread launches under, and restarts the idle clock, so no chunk runs
@@ -70,7 +71,7 @@ KEEPALIVE_ENV_VAR_NAME = "TRTLLM_GPU_KEEPALIVE"
 
 _PERIOD_SEC = 0.1  # chunk length; keep under NVML's ~1/6 s utilization sample
 IDLE_ENV_VAR_NAME = "TRTLLM_GPU_KEEPALIVE_IDLE_S"
-_IDLE_DEFAULT_SEC = 60.0  # no forward for this long -> idle keepalive (the reaper fires after ~38 min)
+_IDLE_DEFAULT_SEC = 0.0  # off unless set (b690); the DEP recipes set 60 (the OCI reaper fires after ~38 min)
 _IDLE_POLL_SEC = 1.0  # idle thread poll while waiting out the grace
 _IDLE_JOIN_SEC = 2.0
 _GRID_MULT = 2  # CTAs per SM, so every SM gets a warp even if another kernel holds some
@@ -112,7 +113,7 @@ if _HAVE_TRITON:
 
 
 def _idle_grace_seconds() -> float:
-    """``TRTLLM_GPU_KEEPALIVE_IDLE_S``: seconds without a forward before the idle keepalive runs (default 60, 0 = off)."""
+    """``TRTLLM_GPU_KEEPALIVE_IDLE_S``: seconds without a forward before the idle keepalive runs (default 0 = off)."""
     raw = os.environ.get(IDLE_ENV_VAR_NAME, "")
     try:
         return max(float(raw), 0.0) if raw else _IDLE_DEFAULT_SEC
@@ -513,7 +514,10 @@ class GpuKeepalive:
     def yield_for_work(self) -> None:
         """Before served GPU work (every forward; a fetch that brought requests): wait for the chunks in flight and
         restart the idle clock, under the lock the idle thread launches under -- so no chunk overlaps the work and none
-        starts within the grace after it. Never raises; a no-op cost (one lock) when nothing is in flight."""
+        starts within the grace after it. Never raises; a no-op cost (one lock) when nothing is in flight, and
+        nothing at all without the idle thread (TRTLLM_GPU_KEEPALIVE_IDLE_S unset: b690's fill-gate keepalive only)."""
+        if self._idle_thread is None:
+            return
         with self._lock:
             self._last_work = time.monotonic()
             if not self._inflight and not self._idle_chunks:

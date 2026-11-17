@@ -23,6 +23,7 @@ import tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 as sv2
 def env(monkeypatch):
     for name in _ENVS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # as the DEP recipes set it (unset: off, b690)
     return monkeypatch
 
 

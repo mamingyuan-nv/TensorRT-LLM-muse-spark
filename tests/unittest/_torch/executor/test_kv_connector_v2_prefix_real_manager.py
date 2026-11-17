@@ -1059,6 +1059,7 @@ def test_bind_prefetch_starts_the_load_before_the_pass(
     Without the prefetch A is admitted and charged next to C (it would then park from the batch). With it, A's
     reservation is accepted against its real allocation and A parks before the pass, so only C is scheduled; A holds
     the reserved prefix and one chunk, and takes no started slot."""
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # bind prefetch needs it; the DEP recipes set it
     if prefetch:
         monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH", "1")
     else:
@@ -1097,6 +1098,7 @@ def test_bind_prefetch_burst_never_starves_a_running_chunk(monkeypatch) -> None:
     until its prompt is done (its allocation is never refused); the page test (F1 plus the reserve) defers the burst
     before the allocator has to refuse anything (allocator refusals are counted in deferred_reserve too, so at least
     one deferral must have come from the page test itself)."""
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # bind prefetch needs it; the DEP recipes set it
     monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH", "1")
     monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH_MAX_INFLIGHT", "1000")
     torch.cuda.init()
@@ -1175,6 +1177,7 @@ def test_bind_prefetch_failed_load_falls_back_to_recompute(
     clears the prefetch flag; the next pass schedules the whole prompt (recompute) and does not prefetch it again."""
     from tensorrt_llm._torch.pyexecutor.llm_request import rewind_context_after_cache_drop
 
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # bind prefetch needs it; the DEP recipes set it
     monkeypatch.setenv("TRTLLM_SCHED_BIND_PREFETCH", "1")
     connector.load_async = True
     connector.num_matched = PROMPT_LEN

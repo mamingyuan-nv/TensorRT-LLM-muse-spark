@@ -48,6 +48,7 @@ def env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TRTLLM_SCHED_MAX_STARTED_CTX", "1")
     monkeypatch.setenv("TLLM_ADP_NEW_REQ_CAP_PER_RANK", "1")
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # as the DEP recipes set it (unset: off, b690)
     return monkeypatch
 
 

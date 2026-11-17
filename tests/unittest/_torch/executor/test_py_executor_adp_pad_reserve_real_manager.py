@@ -58,7 +58,7 @@ _spec.loader.exec_module(_tpe)
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    monkeypatch.delenv(pe.ADP_PAD_RESERVE_ENV, raising=False)
+    monkeypatch.setenv(pe.ADP_PAD_RESERVE_ENV, "1")  # as the DEP recipes set it (unset: off, b690)
 
 
 def _make_manager(max_batch_size):

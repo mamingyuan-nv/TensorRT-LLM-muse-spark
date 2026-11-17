@@ -1493,8 +1493,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         the veto is decided alike on every rank, and only a rank with a scheduler holds save progress.
         """
         revert = getattr(self.scheduler, "revert_unforwarded_saves", None)
-        if revert is not None:
-            revert()
+        if revert is None:
+            return  # a connector without save progress to undo keeps its bound metadata, as before
+        revert()
         self.worker._clear_connector_meta()
 
     def request_finished(

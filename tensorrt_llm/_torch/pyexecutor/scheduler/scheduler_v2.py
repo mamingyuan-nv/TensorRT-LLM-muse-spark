@@ -40,7 +40,9 @@ from .scheduler import (
 
 #: Page releases of started requests since start, by kind (s8mccos: how often the scheduler gives up a started
 #: request's pages, a served-cost term for the ctx role, since the request recomputes or reloads them). Logged at INFO
-#: at most every PAGE_RELEASE_REPORT_S seconds, cumulative. Counting only; nothing here changes a decision.
+#: at most every PAGE_RELEASE_REPORT_S seconds, cumulative. Counting only; nothing here changes a decision. Off unless
+#: ``TRTLLM_SCHED_PAGE_RELEASE_LOG=1`` (a measurement aid; b690 logs no such line).
+PAGE_RELEASE_LOG_ENV = "TRTLLM_SCHED_PAGE_RELEASE_LOG"
 PAGE_RELEASE_STATS: "Counter[str]" = Counter()
 PAGE_RELEASE_REPORT_S = 30.0
 _page_release_reported = [time.monotonic()]
@@ -48,6 +50,8 @@ _page_release_reported = [time.monotonic()]
 
 def note_page_release(kind: str, req: Optional[LlmRequest] = None) -> None:
     """Count one page release of kind `kind` (and its tokens computed so far), logging the totals periodically."""
+    if os.environ.get(PAGE_RELEASE_LOG_ENV, "0") != "1":
+        return
     PAGE_RELEASE_STATS[kind] += 1
     if req is not None:
         PAGE_RELEASE_STATS[f"{kind}_tokens"] += int(getattr(req, "context_current_position", 0) or 0)
@@ -455,10 +459,12 @@ class _AdmissionDiagnostics:
 CONNECTOR_AWARE_ESTIMATE_ENV = "TRTLLM_SCHED_CONNECTOR_AWARE_ESTIMATE"
 
 
-#: Default growth headroom, in tokens, that the disaggregated generation-init gate reserves for each request already
-#: holding KV on a rank whose pool has no cache tier below GPU (``TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS``; 0 turns
-#: the gate off).
+#: Growth headroom, in tokens, that the disaggregated generation-init gate reserves for each request already holding
+#: KV on a rank whose pool has no cache tier below GPU, when ``TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS`` asks for the
+#: gate without a value of its own (the Muse Spark DEP recipes set it to this). Unset or 0: the gate is off (b690).
 GEN_GROWTH_RESERVE_TOKENS = 2048
+#: The gate's default: off, as b690 admits.
+DEFAULT_GEN_GROWTH_RESERVE_TOKENS = 0
 
 
 class _GenInitHeadroom:
@@ -816,9 +822,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         self.cross_kv_cache_manager = cross_kv_cache_manager
         self.enable_prefix_aware_scheduling = enable_prefix_aware_scheduling
         self.enable_recompute_pause = enable_recompute_pause
-        # Disaggregated generation-init admission headroom (default on; see _GenInitHeadroom).
+        # Disaggregated generation-init admission headroom (default off; see _GenInitHeadroom).
         self._gen_growth_reserve_tokens = _read_non_negative_int_env(
-            "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS", GEN_GROWTH_RESERVE_TOKENS
+            "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS", DEFAULT_GEN_GROWTH_RESERVE_TOKENS
         )
         self._gen_init_holds = 0
         # Every input to the prefix-aware skip is fixed for this scheduler's
@@ -956,7 +962,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Opt-in (default off): aged first chunks ahead of the share-mode order;
         # see _init_aged_first.
         self._init_aged_first()
-        # Page-budgeted context admission (default on for a GPU-only pool); see _init_ctx_page_budget.
+        # Page-budgeted context admission (opt-in, for a GPU-only pool); see _init_ctx_page_budget.
         self._init_ctx_page_budget(max_num_tokens)
         self._init_cost_chunking(max_num_tokens, share)
         # Opt-in (default off): bind-time pool prefetch; see _init_bind_prefetch.
@@ -1921,13 +1927,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         return aged, [r for r in first if r.py_request_id not in ids]
 
-    # ---- Page-budgeted context admission (F1; default on for a GPU-only KV pool) ----
+    # ---- Page-budgeted context admission (F1; opt-in, for a GPU-only KV pool) ----
 
     #: Wall-clock floor of the aged-first threshold (TRTLLM_SCHED_CTX_AGED_FIRST_MIN_S overrides).
     _AGED_MIN_S_DEFAULT = 0.0
 
     def _init_ctx_page_budget(self, max_num_tokens: Optional[int]) -> None:
-        """Read the page-budget knobs (``TRTLLM_SCHED_CTX_PAGE_BUDGET``, on unless set to 0).
+        """Read the page-budget knobs (``TRTLLM_SCHED_CTX_PAGE_BUDGET=1`` turns it on; default off, b690's admission).
 
         Every started context request holds the pages of its prompt so far and
         must allocate the rest to finish; it is not preempted while the KV pool
@@ -1964,7 +1970,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_page_chunk = int(max_num_tokens or 0)
         self._page_budget_stats: Counter = Counter()
         self._ctx_alloc_started_logged = False
-        if os.environ.get("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1") == "0":
+        if os.environ.get("TRTLLM_SCHED_CTX_PAGE_BUDGET", "0") != "1":
             return
         if getattr(self.kv_cache_manager, "has_cache_tier_below_gpu", True) is not False:
             return

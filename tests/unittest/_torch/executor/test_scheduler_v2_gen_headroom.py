@@ -34,7 +34,7 @@ SWA_PROMPT = -(-(SWA + TPB) // TPB) + 1  # 130 pages in the sliding life cycle
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.setenv(ENV, str(sv2.GEN_GROWTH_RESERVE_TOKENS))  # as the DEP recipes set it (unset: off, b690)
     for name in ("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "TRTLLM_SCHED_PREFILL_DECODE_INTERVAL"):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
@@ -175,9 +175,18 @@ def test_admission_that_would_eat_the_reserve_is_refused_and_commit_accounts_it(
 # ---------------------------------------------------------------- the scheduler
 
 
-def test_on_by_default_with_the_documented_reserve():
+def test_on_with_the_documented_reserve():
     mgr, _ = make_manager(10)
     assert make_scheduler(mgr)._gen_growth_reserve_tokens == sv2.GEN_GROWTH_RESERVE_TOKENS == 2048
+
+
+def test_unset_the_gate_is_off_as_in_b690(clean_env):
+    clean_env.delenv(ENV, raising=False)
+    mgr, _ = make_manager(10)
+    assert make_scheduler(mgr)._gen_growth_reserve_tokens == sv2.DEFAULT_GEN_GROWTH_RESERVE_TOKENS == 0
+    tight = FULL_PROMPT + SWA_PROMPT + 10  # admitted without the gate, as b690 does
+    mgr_off, _, _ = run(tight, [decoding(1), decoding(2), incoming(9)], holding_ids={1, 2})
+    assert mgr_off.prepared == [9]
 
 
 def test_with_room_the_decisions_equal_the_gate_off_ones(clean_env):

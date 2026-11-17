@@ -50,6 +50,7 @@ def penv(env):
                  "TRTLLM_SCHED_CTX_PAGE_BUDGET_RESERVE", "TRTLLM_SCHED_STARTED_CTX_SHARE",
                  "TRTLLM_SCHED_CONNECTOR_AWARE_ESTIMATE", "TRTLLM_SCHED_CTX_AGED_FIRST"):
         env.delenv(name, raising=False)
+    env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # bind prefetch needs the page budget (the DEP recipes set it)
     return env
 
 
@@ -406,6 +407,7 @@ def identity_runs(env):
     for name, values in _IDENTITY_SCENARIOS:
         for key in _IDENTITY_ENVS + ("TRTLLM_SCHED_CTX_PAGE_BUDGET",):
             env.delenv(key, raising=False)
+        env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # the page-budgeted stand-in the golden was taken on
         for key, value in values.items():
             env.setenv(key, value)
         reuse = {2: 16000, 4: 50000}

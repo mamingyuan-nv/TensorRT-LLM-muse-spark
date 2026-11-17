@@ -61,6 +61,8 @@ SERVED_ENV = {  # the served prefill scheduler environment (L4s / c6c renders) t
     "TLLM_V2_CTX_COST_KV_OFFSET": "105000", "TLLM_V2_CTX_COST_KV_DEPTH_THRESHOLD": "66000",
     "TLLM_V2_CTX_COST_DYNAMIC": "1", "TRTLLM_SCHED_CTX_AGED_FIRST": "1", "TRTLLM_SCHED_CTX_AGED_FIRST_PASSES": "3",
     "TRTLLM_SCHED_PREFILL_DECODE_INTERVAL": "7",
+    # opt-in on this branch (unset = b690's behaviour); the served recipes set them
+    "TRTLLM_SCHED_CTX_PAGE_BUDGET": "1", "TRTLLM_ADP_PAD_RESERVE": "1", "TLLM_VETO_DRAIN_ITERS": "4",
 }
 
 

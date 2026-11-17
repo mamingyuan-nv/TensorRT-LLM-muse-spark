@@ -186,9 +186,10 @@ BENCHMARK_DISAGG_FILL_STALL_ENV_VAR_NAME = "TRTLLM_BENCHMARK_DISAGG_FILL_STALL_S
 _BENCHMARK_DISAGG_FILL_STALL_DEFAULT_SEC = 600.0
 
 # F3 (liveness): consecutive forward-vetoed iterations after which the overlap
-# loop drains its previous batch on every rank (0 = never); see _veto_drain_due.
+# loop drains its previous batch on every rank; see _veto_drain_due. Default 0
+# (never: b690's loop); the Muse Spark DEP recipes set 4.
 VETO_DRAIN_ITERS_ENV = "TLLM_VETO_DRAIN_ITERS"
-DEFAULT_VETO_DRAIN_ITERS = 4
+DEFAULT_VETO_DRAIN_ITERS = 0
 
 # Set to 1 on a CONTEXT-ONLY server under attention DP with the overlap loop (the prefill role of a disaggregated
 # deployment; default off): the loop's response gathers of an iteration become one. Each gather is a full barrier of
@@ -476,15 +477,16 @@ class PendingEncoderStep:
 #: its own (``PyExecutor._acquire_adp_pad_reserve``).
 #: Below the KV manager's guard page id (``CUDA_GRAPH_DUMMY_REQUEST_ID - (1 << 20)``), outside the CUDA-graph dummy window.
 ADP_PAD_RESERVE_REQUEST_ID = (1 << 64) - 1 - (1 << 21)
-#: ``TRTLLM_ADP_PAD_RESERVE=0`` turns the reserve off (default on with attention DP).
+#: ``TRTLLM_ADP_PAD_RESERVE=1`` turns the reserve on (attention DP; default off: b690's pad). The Muse Spark DEP
+#: recipes set it.
 ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
 #: ROUND2 section 1: ``TLLM_ADP_PAD_PENDING_LOAD=1`` pads an attention-DP rank whose whole scheduled batch waits on
 #: asynchronous KV prefix loads. The connector takes those requests out of the batch after the fleet agreed to forward,
 #: which used to leave the rank empty and veto every rank's forward. Default off.
 ADP_PAD_PENDING_LOAD_ENV = "TLLM_ADP_PAD_PENDING_LOAD"
-#: Seconds between the per-rank ``ADP forward verdicts`` INFO lines (attention DP only; 0 turns them off).
+#: Seconds between the per-rank ``ADP forward verdicts`` INFO lines (attention DP only; default 0 = off).
 ADP_VERDICT_REPORT_ENV = "TLLM_ADP_VERDICT_REPORT_S"
-DEFAULT_ADP_VERDICT_REPORT_S = 60.0
+DEFAULT_ADP_VERDICT_REPORT_S = 0.0
 
 
 class PyExecutor:
@@ -686,9 +688,9 @@ class PyExecutor:
         # _executor_loop_pp uses it -- see _start_pp_rebalance_drain.
         self._pp_rebalance_drain_iters: Optional[int] = None
         self.enable_early_first_token_response = enable_early_first_token_response
-        # See _unsent_context_state (crash guard, default on; 0 restores the old behaviour).
+        # See _unsent_context_state (crash guard; default off = b690's behaviour, the DEP recipes set 1).
         self._unsent_ctx_save_guard = os.environ.get(
-            "TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD", "1") == "1"
+            "TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD", "0") == "1"
         self.virtual_memory_pools = virtual_memory_pools
 
         # enqueue and _fetch_new_requests used data
@@ -4097,7 +4099,7 @@ class PyExecutor:
         releases what that batch holds: its context requests' responses, their
         KV send registration, their pages (994365: a full pool kept the veto up
         for ten minutes until the transfer timeout). After
-        `TLLM_VETO_DRAIN_ITERS` consecutive vetoed iterations (default 4, 0 = never)
+        `TLLM_VETO_DRAIN_ITERS` consecutive vetoed iterations (default 0 = never; the DEP recipes set 4)
         every rank processes its previous batch under the veto, as an empty rank
         already does. The streak follows the global verdict, so every rank
         decides alike and the response gathers stay paired. A veto shorter than
@@ -8076,7 +8078,7 @@ class PyExecutor:
         on = getattr(self, "_adp_pad_reserve_on", None)
         if on is None:
             on = (bool(getattr(self, "enable_attention_dp", False))
-                  and os.environ.get(ADP_PAD_RESERVE_ENV, "1").strip() != "0"
+                  and os.environ.get(ADP_PAD_RESERVE_ENV, "0").strip() == "1"
                   and PyExecutor._adp_pad_reserve_supported(self))
             self._adp_pad_reserve_on = on
         return on
@@ -8138,7 +8140,7 @@ class PyExecutor:
         only what the use took (``_release_adp_pad_reserve_use``). It costs the
         pool exactly the dummy's footprint and changes a decision only within
         that footprint of full. Called before each iteration's padding until it
-        is held. Off without attention DP, with ``TRTLLM_ADP_PAD_RESERVE=0`` or
+        is held. Off without attention DP, unless ``TRTLLM_ADP_PAD_RESERVE=1``, or
         where one KV cache cannot serve every pad
         (``_adp_pad_reserve_supported``); never in warmup.
         """
@@ -8514,7 +8516,7 @@ class PyExecutor:
         Called once per iteration after the final ``can_queue``. The wall time between two calls is charged to the
         earlier verdict, so 'veto wall' is the time the fleet spent in iterations vetoed while some rank had work.
         Uses the batch sizes ``_can_queue`` already gathered (no collective). Every ``TLLM_ADP_VERDICT_REPORT_S``
-        seconds (default 60; 0 = off) one INFO line per rank reports and resets the counts.
+        seconds (default 0 = off) one INFO line per rank reports and resets the counts.
         """
         period = getattr(self, "_adp_verdict_report_s", 0.0)
         if not period:
@@ -8887,9 +8889,9 @@ class PyExecutor:
         context instance (the GLM port's ae5317ef65 hit it; that fix skips the save, which here would free pages a
         save may still be reading). Keeping the request's own state answers it as an ordinary finished request while
         its pages stay pinned in the transfer manager until the last save lands. Returns None when the request was
-        sent (or the transceiver owns its state), or with TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD=0.
+        sent (or the transceiver owns its state), or unless TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD=1 (default off).
         """
-        if not getattr(self, "_unsent_ctx_save_guard", True) or self.kv_cache_transceiver is None:
+        if not getattr(self, "_unsent_ctx_save_guard", False) or self.kv_cache_transceiver is None:
             return None
         if not req.is_context_only_request or req.context_phase_params is not None:
             return None

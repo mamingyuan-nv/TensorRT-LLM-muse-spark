@@ -3,7 +3,8 @@
 """Mock unit tests for page-budgeted context admission (F1) and the aged-first wall-clock floor (F4).
 
 On a KV pool with no tier below GPU, a first context chunk is admitted only if every started context can still
-finish after it claims its prompt (TRTLLM_SCHED_CTX_PAGE_BUDGET, on unless 0). The free tokens are the GPU pool's
+finish after it claims its prompt (TRTLLM_SCHED_CTX_PAGE_BUDGET=1, as the Muse Spark DEP recipes set it; unset it is
+off, b690's admission). The free tokens are the GPU pool's
 free plus evictable pages of the pool groups that hold prompt-length KV. Gates G1 (deadlock soak) and G2 (identity
 while the budget does not bind, on the closed-loop workloads of the started-bound, aged-first and equal-cost suites)
 of cap/PREREG.md "Queue aging F1 + F4". No GPU required.
@@ -54,6 +55,7 @@ _ENVS = (
 def env(monkeypatch):
     for name in _ENVS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "1")  # as the DEP recipes set it (unset: off, b690)
     return monkeypatch
 
 
@@ -163,10 +165,18 @@ _SOAK = dict(device_pages=4_000, max_num_tokens=256, prompt_lens=(1_800, 1_500, 
 
 
 class TestConfiguration:
-    def test_on_by_default_for_a_gpu_only_pool(self, env):
+    def test_on_when_set_for_a_gpu_only_pool(self, env):
         sched = make_scheduler(gpu_only_pool(100).mgr, 64)
         assert sched._ctx_page_budget_on is True
         assert sched._ctx_page_reserve == 64 + 64
+
+    def test_unset_it_is_off_as_in_b690(self, env):
+        env.delenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", raising=False)
+        pool = gpu_only_pool(100)
+        sched = make_scheduler(pool.mgr, 64)
+        assert sched._ctx_page_budget_on is False
+        sched.schedule_request([make_ctx_request(1, 10)], set())
+        assert not pool.mgr._get_storage_statistics.called
 
     def test_zero_turns_it_off(self, env):
         env.setenv("TRTLLM_SCHED_CTX_PAGE_BUDGET", "0")

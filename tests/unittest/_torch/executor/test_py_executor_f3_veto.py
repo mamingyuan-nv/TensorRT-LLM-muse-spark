@@ -6,7 +6,8 @@
 run, and the overlap loop holds that rank's previous batch -- whose forward did run -- for the next iteration that
 queues. In 994365 the veto lasted ten minutes: the held batch's context requests sent no response, registered no KV send
 and kept their pages, and the full pool kept the veto up. After TLLM_VETO_DRAIN_ITERS consecutive vetoed iterations
-(default 4) every rank now processes its previous batch under the veto, as an empty rank already did.
+(the Muse Spark DEP recipes set 4; unset it is 0, b690's loop) every rank now processes its previous batch under the
+veto, as an empty rank already did.
 
 These drive `PyExecutor._executor_loop_overlap` itself with a stub executor: the loop's own control flow decides what
 runs; only the work it calls is mocked.
@@ -99,8 +100,17 @@ def _previous_batch():
 
 
 @pytest.fixture(autouse=True)
-def _default_limit(monkeypatch):
+def _recipe_limit(monkeypatch):
+    monkeypatch.setenv(py_executor_module.VETO_DRAIN_ITERS_ENV, "4")  # as the DEP recipes set it
+
+
+def test_unset_the_loop_never_drains_as_in_b690(monkeypatch):
     monkeypatch.delenv(py_executor_module.VETO_DRAIN_ITERS_ENV, raising=False)
+    assert py_executor_module.veto_drain_iters_from_env() == 0
+    previous = _previous_batch()
+    executor = _stub(previous, vetoes=20)
+    _run(executor, monkeypatch)
+    assert "_process_previous_batch" not in executor._calls and executor.previous_batch is previous
 
 
 def test_a_short_veto_keeps_the_previous_batch_held_as_before(monkeypatch):

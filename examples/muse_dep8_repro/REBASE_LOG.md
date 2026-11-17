@@ -1,130 +1,212 @@
-# Muse Spark DEP on b690: rebase log (commits 6-10)
+# Muse Spark DEP on b690: rebase log (commits 6-11)
 
 Source: `minma/muse-spark-gb300` @ e0f9d3f172 (base fc6d7acc84). Target: b690aa1aff ("b690"). Each engine file was
 merged with `git merge-file --diff3` (base fc6d, ours e0f9d3f172, theirs b690). Conflicts were then resolved by hand,
-and every hunk was checked for what it does at runtime. Where both sides fixed the same thing, b690's code was kept.
-"Unset" means none of our environment switches is set. The competitor recipes checked were
-`agentx/musespark/gb300/e2e_pareto/pareto00..07.yaml` on the benchmarking repo's `main`: TEP (no attention DP), no KV
-connector, the Python transceiver, disaggregated generation servers with `host_cache_size: 0`, and pareto06/07 set
-`TRTLLM_GPU_KEEPALIVE=1`.
+and every hunk was checked for what it does at runtime.
+
+The rules, in priority order:
+
+1. With none of our switches set, the code behaves exactly as b690 does. The competitor recipes must not regress.
+2. Nothing that raises our DEP performance is lost.
+3. b690's system optimizations stay reachable behind their own switches.
+
+Where both sides implement the same thing, one implementation is kept and the reason is recorded.
+
+The competitor recipes checked were `agentx/musespark/gb300/e2e_pareto/pareto00..07.yaml` on the benchmarking repo's
+`origin/main` (397ad8df). All eight run TEP (`enable_attention_dp: false`) and none has a `kv_connector_config`.
+pareto00-05 are disaggregated over the Python transceiver; their generation servers use `host_cache_size: 0` and
+their context servers a host tier. pareto06/07 are aggregated with a host tier and set `TRTLLM_GPU_KEEPALIVE=1`.
 
 ## (6) executor hooks and scheduler
 
 - runtime_hooks.py: the dataclass fields and protocols of both sides, unioned. b690's fields come first, then ours.
-  The module docstring now names both sides' hooks.
-- _util.py: the clean merge, which adds our E2 hook call (no-op without the hook). b690's
-  `self._kv_cache_manager_cls is not KVCacheManagerV2` check (DFlash KV unification) is kept. A hook-returned subclass
-  would block unification. That does not matter with the VANILLA drafter, so it was left as is.
-- py_executor.py: all 87 of our hunks and b690's 13 merge with no conflict. The interactions were checked by hand:
+- _util.py: our E2 hook call, a no-op without the hook. b690's `_kv_cache_manager_cls is not KVCacheManagerV2` check
+  (DFlash KV unification) is kept. A hook-returned subclass would block unification; with the VANILLA drafter that
+  does not matter.
+- py_executor.py: all 87 of our hunks plus b690's 13 merge with no conflict. The interactions were checked by hand:
   - b690's `_step_loop_stream` wraps our loop.
   - b690's `publish_ready_gen_receives` runs after `_send_kv_async`, so it is also reached on the F3 drain path.
-  - b690's gen KV prefetch is non-ADP only, so it does not touch our late bind.
-  - The D8 `adp_context_admission` precondition strings still hold: checked with an AST scan of `__init__`,
-    `_schedule` and `_pad_empty_attention_dp_batch`.
-  - Changed: the `is_warmup` setter now looks up `set_disagg_state_warmup` with getattr. b690's dflash.py does not have
-    it yet; the dflash port is a later step.
-- scheduler_v2.py: the clean merge plus three edits.
-  - The gen-init headroom gate sizes a request as `prepare_disagg_gen_init` allocates it:
-    `getattr(mgr, "_kv_alloc_extra_tokens", mgr.num_extra_kv_tokens)`.
+  - b690's gen KV prefetch is non-ADP only.
+  - The D8 `adp_context_admission` precondition strings still hold: checked with an AST scan.
+  - The DFlash warmup hook is looked up with getattr until dflash.py is ported.
+- scheduler_v2.py: the clean merge, plus three edits.
+  - The gen-init headroom gate sizes a request as `prepare_disagg_gen_init` allocates it (`_kv_alloc_extra_tokens`).
   - The g11 skip clause is removed.
-  - The growth-reserve exemption returns to its pre-g11 form (ours at 4415906cf6). b690 moves a deferred request to
-    TRANS_IN_PROGRESS at once, so it keeps its growth reserve, as g11's parked request did.
-- Not combined: b690's SPF knobs and our aged-first/started bound both re-order context admission. Leave
-  `TRTLLM_SCHED_SPF_*` unset while ours are on.
-- Dropped (g11, ours 22d088929b): the `py_admit_deferred` benchmark-fill check (b690's deferred request is no longer
-  INIT) and both scheduler clauses.
+  - The growth-reserve exemption returns to its pre-g11 form. b690's deferred receive is already
+    TRANS_IN_PROGRESS, so it keeps its growth reserve.
+- Dropped (g11, 22d088929b): the `py_admit_deferred` benchmark-fill check and both scheduler clauses.
 
 ## (7) KV cache manager v2
 
-- Kept from ours: K5 `_mask_stale_ordinals`, which returns the loop's result element for element, and the
-  bind-prefetch helpers. The reservation loop is split into `_reserved_prefix_allocated` and
-  `_accept_connector_prefix_reservation` with the same checks. The only difference: `kv_cache_map.get` instead of `[]`
-  in the error path.
-- The one conflict was resolved to b690's `take_disagg_receive_ready`. All of g11 is dropped (`_admit_nosync`, five
-  methods, the `prepare_resources` skip). g11 treated "no event" as ready; with b690 taking the event, that would
-  publish a receive before its fence.
+- Kept from ours:
+  - K5 `_mask_stale_ordinals`: the same list, element for element.
+  - The bind-prefetch helpers. The reservation loop is split into two helpers with the same checks.
+- The one conflict went to b690's `take_disagg_receive_ready`. All of g11 is dropped (`_admit_nosync`, five methods,
+  the `prepare_resources` skip).
 
 ## (8) disaggregated transport
 
-- bounce/impl.py has two traps.
-  - The 3-way merge put b690's `writers_split_layers` gate into our `_plan_region`, which has no such parameter. That
-    is a NameError on any fan-in. Fix: the keyword is threaded through `reserve`, `_plan_region` and `register_jit`, on
-    the real, disabled and abstract (core.py) transports.
-  - Our `_scatter_blocking` kept the per-writer `scatter_contiguous` loop. b690 showed that loop unsafe: the pinned
-    metadata buffer is refilled between calls without a sync. Fix: it is now b690's single batched copy; both the
-    dispatch-time scatter and each JIT writer use it.
-- bounce/impl.py, smaller change: the blocking default send stream is created with b690's no-argument
-  `_new_stream()`. b690's `test_bounce.py` stubs `_new_stream` as `lambda self: 0`, and our one-argument call broke
-  every test that uses `_make_transport`.
-- transfer.py: the one conflict is resolved to our JIT/reserve split, with `writers_split_layers` computed once (b690's
-  formula) and passed to both branches. b690's stricter `_fanin_bounce_safe` and `validate_draft_layers` are kept.
-- coordinator.py starts from b690's file. R9a (`TLLM_ADP_ERROR_VOTE_GATE`) and dl1 are applied verbatim.
-- g13 is re-hooked on b690's two drop paths:
-  - `_publish_ready_gen_receives`, when the request failed or finished before publication;
-  - `forget_request`, when it pops a still-unpublished entry.
-
-  Both call `_abandon_unpublished_receive`. It is idempotent per request (the entry is removed before the call),
-  rank-local, never raises, and does nothing for a transceiver without the method. Its counters live at class level, so
-  a coordinator built without `__init__` still works.
-- Dropped (g11): `_admit_nosync`, `_deferred_receives`, `_split_admitted_by_ready`, `_start_deferred_receives`, and the
-  release/sync calls in `receive_gen_init`.
-- Left for later: the docstrings of transceiver.py (copied in (2)) still mention `TLLM_V2_ADMIT_NOSYNC`.
-  `transfer._dflash_state()` imports `disagg_state_registry` from dflash.py, so `TRTLLM_DFLASH_DISAGG_STATE=1` fails
-  until dflash.py is ported.
+- bounce/impl.py:
+  - `writers_split_layers` is threaded through `reserve`, `_plan_region` and `register_jit`, plus the disabled and
+    abstract transports. The 3-way merge left a NameError on any fan-in.
+  - `_scatter_blocking` is now b690's single batched copy.
+  - The blocking send stream is made with b690's no-argument `_new_stream()`, which its `test_bounce.py` stub needs.
+- transfer.py: our JIT/reserve split, with b690's formula for `writers_split_layers` passed to both branches. b690's
+  stricter `_fanin_bounce_safe` and `validate_draft_layers` are kept.
+- coordinator.py: b690's file, with R9a (`TLLM_ADP_ERROR_VOTE_GATE`) and dl1 applied verbatim.
+- g13 is re-hooked on b690's two drop paths: `_publish_ready_gen_receives` ("failed or finished before publication")
+  and `forget_request`, when it pops a receive that was never published.
+- Dropped (g11): `_admit_nosync`, `_deferred_receives`, `_split_admitted_by_ready`, `_start_deferred_receives`, and
+  the release/sync calls in `receive_gen_init`.
 
 ## (9) docs / flashinfer
 
-- README: b690's text, plus our DEP bullet updated to DEP8/DEP4/DEP16.
+- README: b690's text, plus our DEP bullet (DEP8/DEP4/DEP16).
 - flashinfer_trtllm_gen.py is unchanged. Ours (1c7730de41) is upstream dc753d7a64, hunk for hunk, and dc753d7a64 is
   an ancestor of b690.
 
 ## (10) tests
 
-- Ported 37 of our test files (36 copied, `test_runtime_hooks.py` union-merged) and added one new file:
-  - executor: runtime hooks, the `_util` hook, py_executor, scheduler_v2, the KVCM v2 prefix/mask tests,
-    unsent-ctx save, keepalive, light broadcast;
-  - disaggregation: g13 wire, R9a, dl1, bounce/JIT.
-- The loop-stub tests were updated for b690's `_step_loop_stream`:
-  - f3_veto: `model_engine = None`;
-  - one_response_gather: `_step_loop_stream` is stubbed to `nullcontext`, because the test mocks every `self.X(` the
-    loop calls.
-- `test_scheduler_v2_gen_headroom.py`: the Mock manager now sets `_kv_alloc_extra_tokens = 0`, and the g11 stub line
-  is removed.
-- The g13 tests' wording now refers to b690's fence deferral. New `test_disagg_unpublished_receive_abandon.py` covers
-  g13 on both drop paths, using b690's harness.
-- One test added to `test_kv_bounce_port.py`: JIT registration of a TP fan-in with groups of different slot bytes
-  (`writers_split_layers=False`).
-- Retired (g11): `test_disagg_coordinator_admit_nosync{,_dropped,_real_manager}.py`,
-  `test_disagg_admit_nosync_dropped_peer_released{,_real_manager}.py`,
-  `executor/test_kv_manager_v2_admit_nosync_real_manager.py`, and the `py_admit_deferred` stub line of
-  `test_benchmark_disagg.py` (b690's file is kept).
-- Not ported here, because they cover the copy-only commits (1)-(5): the mooncake_store tests,
-  `test_adp_late_bind.py`, `test_adp_router_*`, `test_head_split_plan.py`, `test_int32_request_build.py`,
-  `test_compute_stream_priority.py`, `test_kv_connector_{reservations,pending_load_count}.py`, `test_kv_digest_tp.py`,
-  the dflash tests and the 95 D8 tests.
-- Verification: no torch, numpy or pytest is installed locally, so every file was only `py_compile`d. Nothing was run.
+- 37 of our test files (36 copied, `test_runtime_hooks.py` union-merged) and one new file. The new
+  `test_disagg_unpublished_receive_abandon.py` covers g13 on b690's drop paths.
+- The loop-stub tests were updated for `_step_loop_stream`. The g11 tests are retired.
+- Not ported here (next step, another agent):
+  - the tests of the copy-only commits (1)-(5): the mooncake_store tests, adp_router, head_split_plan, int32 build,
+    stream priority, connector reservations / pending-load count, KV digest;
+  - the dflash tests;
+  - the 95 D8 tests.
 
-## Where unset behaviour differs from b690
+  `test_py_executor_f3_veto.py`'s real-manager case imports `test_mooncake_store_rebase` from that set.
+- Verification: no torch, numpy or pytest is installed locally, so every file was only `py_compile`d.
 
-ADP-only, so not reached by the competitor's TEP recipes:
+## (11) parity with b690 when our switches are unset; overlap decisions
 
-- F2 pad reserve (`TRTLLM_ADP_PAD_RESERVE`, default on): one generation dummy's pages are held per rank.
-- F3 veto drain (`TLLM_VETO_DRAIN_ITERS=4`): engages after 4 vetoes. In the non-ADP case it has no effect, because
-  there `can_queue == can_queue_this_rank`.
-- `TLLM_ADP_VERDICT_REPORT_S=60`: one INFO line per minute.
+### Default flips (constraint 1)
 
-Reached by the competitor:
+Each of these used to be on by default and was reachable on a TEP, aggregated or non-Mooncake path. Each is now off
+unless set. Our DEP recipe must now set them explicitly.
 
-- Gen-init growth reserve (`TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS=2048`, default on for a GPU-only pool). It engages
-  on the competitor's disaggregated gens and holds gen-init admissions near a full pool. For b690's exact behaviour set
-  it to 0.
-- Idle keepalive (`TRTLLM_GPU_KEEPALIVE_IDLE_S=60`). It engages wherever `TRTLLM_GPU_KEEPALIVE=1` (pareto06/07): GPU
-  chunks run after 60 s without a forward, and each forward first waits for them (at most 0.2 s). Set it to 0 for
-  b690's behaviour.
-- g13: a CANCEL_SESSION goes to the context peer for a receive dropped before publication (rare: cancel or failure
-  inside one step).
-- dl1: a failed context send's pages are released (failure path only).
-- Log-only additions: page-release counts, the bounce send-stream mode, F1 "on" (it decides nothing without context
-  candidates) and the first-use line of the headroom gate.
-- No change: KVCM K5 (the same list), bounce/transfer with the switches unset (the same regions, stream, wire bytes and
-  batched scatter), and the RuntimeHooks/_util hooks (None).
+| switch | was | now | reachable before on | our recipe sets |
+|---|---|---|---|---|
+| `TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS` | 2048 | 0 | any disagg gen with a GPU-only pool (pareto00-05 gens) | gen: 2048 |
+| `TRTLLM_GPU_KEEPALIVE_IDLE_S` | 60 | 0 | wherever `TRTLLM_GPU_KEEPALIVE=1` (pareto06/07). Also `yield_for_work` is now inert without the idle thread, so a forward never waits on fill-gate chunks as b690's never did. | ctx+gen: 60 |
+| `TRTLLM_SCHED_CTX_PAGE_BUDGET` | on for a GPU-only pool | off unless 1 | any KVCM v2 context server or aggregated server without a host tier | ctx: 1 |
+| `TLLM_VETO_DRAIN_ITERS` | 4 | 0 | ADP + overlap, any model (b690's DEP targets) | ctx+gen: 4 |
+| `TRTLLM_ADP_PAD_RESERVE` | on | off unless 1 | ADP + KVCM v2 | ctx+gen: 1 |
+| `TLLM_CTX_UNSENT_CONNECTOR_SAVE_GUARD` | 1 | 0 | any KV connector on a disagg context server | ctx: 1 |
+| `TLLM_ADP_VERDICT_REPORT_S` (log) | 60 | 0 | ADP | optional: 60 |
+| page-release counts (log) | always | `TRTLLM_SCHED_PAGE_RELEASE_LOG=1` | any KVCM v2 preempt/suspend | optional |
+| `[kv-bounce] send stream mode` (log) | always | only for a non-default mode | any bounce transport | - |
+
+Two more changes outside the flips:
+
+- `KvCacheConnectorManager.revert_unforwarded_saves` now clears the worker's bound metadata only when the scheduler
+  implements `revert_unforwarded_saves`. That is our Mooncake scheduler; other connectors keep b690's behaviour.
+- transceiver.py (copied in (2)) looked up the dflash TTL hook directly. b690's dflash.py has no such hook, so every
+  Python transceiver failed at construction, including pareto00-05. It now uses getattr. Its docstrings no longer
+  mention `TLLM_V2_ADMIT_NOSYNC`.
+
+Recipe changes needed:
+
+- Add the "our recipe sets" column above.
+- Remove `TLLM_V2_ADMIT_NOSYNC`.
+
+### Our remaining default-on behaviour, and why the competitor recipes cannot reach it
+
+- **dl1** (failed context send releases its pages) and **g13** (CANCEL_SESSION for a receive dropped before
+  publication) have no switch. They act only on the failure and cancel paths of a disaggregated transfer. Kept on by
+  decision. pareto06/07 have no transceiver. pareto00-05 reach them only when a send fails, or when a request is
+  cancelled or fails inside the one step its receive waits on the fence. b690 would leak there until the 600 s timeout.
+- **Mooncake store** defaults (`TRTLLM_MOONCAKE_STORE_LEDGER=1`, `_WINDOW_FIRST=1`, `_WINDOW_FALLBACK=1`, async loads,
+  `_LOAD_THREADS`, `_PROBE_CHUNK`, `_LOAD_RETRIES`, `_MASTER_ADDRESS_WAIT_S` and the endpoint-GC sub-defaults) act only
+  with `kv_connector_config: connector: mooncake-store`. None of pareto0* has a connector.
+- **`kv_cache_connector.py` always-on changes** act only with a KV connector, and none of pareto0* has one:
+  dummy-request filtering, the `current_block_ids_by_layer_group` field, negative-id failed loads (only when a worker
+  reports failures, which only ours does), the `num_sink_tokens` layout field, and the ADP owner-local branches (gated
+  by `enable_attention_dp`, which b690 refuses with a connector).
+- **Sub-knob defaults** of opt-in features are inert unless the parent switch is set:
+  - `TRTLLM_SCHED_CTX_AGED_FIRST_PASSES=20` and `_AGED_OVER_BOUND=1` (need `TRTLLM_SCHED_CTX_AGED_FIRST=1`);
+  - `TLLM_ADP_ROUTE_NEW_REQ_TOKENS=8192` (needs `TLLM_ADP_ROUTE_BY_REMAINING=1`);
+  - `TLLM_V2_CTX_COST_HOL_FLOOR_TOKENS` (needs cost chunking);
+  - `TRTLLM_SCHED_BIND_PREFETCH_{MAX_INFLIGHT,RESERVE_TOKENS}` (need `TRTLLM_SCHED_BIND_PREFETCH=1`);
+  - `TRTLLM_KV_BOUNCE_JIT_WAIT_MS=1000` (needs `TRTLLM_KV_BOUNCE_JIT=1`);
+  - `TLLM_HEAD_SPLIT_PLANNER=greedy` (needs a model with a head-split hook, i.e. D8);
+  - `TRTLLM_KV_BOUNCE_HEADROOM_FRACTION=0.5`, which equals b690's fixed clamp.
+- **Behaviour-neutral, always on:**
+  - K5 mask: the same list as b690's loop.
+  - The scheduler's lockstep stop-reason dict: host bookkeeping only, no output unless dynamic cost is on.
+  - NVTX sub-ranges in `_schedule`.
+  - `_last_tp_batch_sizes` (ADP only).
+  - The extra `trtllm_gen_*=False` arguments of the CuTe DSL runners and the `tactic=None` path of the catalog MoE
+    runner: b690's call as before.
+  - RuntimeHooks fields: None unless the D8 model declares them.
+
+### Overlaps judged for a DEP disaggregated deployment
+
+The deployment: ctx DEP4/8, gen DEP8/16, Mooncake, KVCM v2.
+
+- **Receive fence polling (b690 3752d88e8e + c65e7d7698) vs g11.** Same mechanism: do not block the executor thread
+  on the gen-init receive-ready event; poll it and publish when it has completed. b690's is better for DEP:
+  - It takes ownership of the event, so there is no "no event = ready" ambiguity.
+  - It moves the request to TRANS_IN_PROGRESS at once, so the scheduler needs no `py_admit_deferred` flag and the
+    benchmark-fill check is unaffected.
+  - It publishes right after the previous forward completes, where g11 waited for the next iteration's poll: lower
+    publish latency.
+  - It is on by default exactly for our gen (KVCM v2, overlap, PP1, no connector) and is rank-local, so it is
+    ADP-safe.
+
+  Cost: one `event.query()` per waiting request per poll. Risk: none known; it is b690's default path. Kept b690's,
+  dropped g11, re-hooked g13 (the leak g11 had fixed now lives on b690's drop paths).
+- **Stream-ordered events (b690 b5ca973040, `TLLM_KV_CACHE_MANAGER_V2_STREAM_ORDERED_EVENTS`) vs E5
+  (`TLLM_KVCM2_MERGE_SKIP_COMPLETED`).** Both are C++ (`cudaEvent.cpp`), handled at the C++ step.
+  - E5 drops completed events before `mergeEvents`, saving the temporary-stream merge (two waits and a record).
+  - b690's `mergeEvents` keeps the latest event per known stream and then drops completed ones: a superset of E5. It
+    also elides same-stream waits in `waitInStream`, at the cost of an event-record registry.
+  - Better in principle: b690's. But it is unmeasured on our DEP4 ctx, and E5 is what our recipe runs.
+  - Decision for the C++ step: keep both reachable. Make E5's pre-pass skip itself when stream-ordered mode is on, so
+    the two never do the same work. A/B `STREAM_ORDERED_EVENTS=1` against `MERGE_SKIP_COMPLETED=1` on ctx DEP4; drop
+    E5 if it shows no loss.
+- **SPF aging (b690 fff1a0353b / 797881ad0a / f09f7092c4) vs our aged-first (`TRTLLM_SCHED_CTX_AGED_FIRST`) and
+  started bound.** Same goal: no starvation of long cold prompts. The mechanisms differ.
+  - b690's acts inside the shortest-prefill-first sort key (max-age lead, paced; first-chunk tier).
+  - Ours acts in `_bound_started_contexts`, which re-orders after SPF (aged, then one-chunk, then continuing, then
+    multi). It is coupled to the started-context bound and share our DEP ctx needs against page pressure with deep
+    prompts, and it adds a wall-clock floor and a one-start-over-bound exception gated on recent page refusals.
+  - With our bound on, b690's tiers are re-sorted away, so its knobs cannot act; with it off, b690's work as designed.
+  - Not redundant code: disjoint functions. For DEP, ours is the right one. b690's knobs stay reachable; leave them
+    unset while ours are on. An A/B candidate only with the started bound off.
+- **SWA endpoint retire (b690 ae209aeca2, `TRTLLM_KV_SWA_ENDPOINT_RETIRE`) vs our Mooncake endpoint GC
+  (`TRTLLM_MOONCAKE_STORE_ENDPOINT_GC`).** Different tiers, so not redundant.
+  - b690 frees superseded per-conversation SWA endpoint pages in one rank's GPU radix tree. It needs a later turn of
+    the same `conversation_id` on the same manager.
+  - Ours removes superseded window objects from the shared store, for all ranks, lease-aware.
+  - Under DEP with load-balanced ctx routing a turn rarely returns to the same rank (1 in 32), and conversation ids need
+    the client's `x-session-id`. So for DEP, endpoint GC is the one that matters.
+  - Keep both. b690's is an A/B candidate only with conversation-sticky routing. Its interplay with Mooncake
+    copy-on-save and pending saves is UNVERIFIED: do not combine without a test.
+- **Scheduler headroom.** Our gen-init growth reserve has no b690 counterpart. b690 contributed `_kv_alloc_extra_tokens`
+  (a drafter block that shares the manager), which our gate now uses for sizing. b690's gen KV prefetch admits beyond
+  `max_num_active_requests` but refuses ADP, so it is not applicable to DEP.
+- **Receive and bounce paths.** Both sides fixed TP head fan-in: ours with `_JIT_HEAD_FANIN` (removed in combo7), b690
+  with `writers_split_layers`. Kept b690's and threaded it into our JIT path. b690's batched scatter replaces our
+  per-writer loop (a correctness fix). Our JIT grant, direction-scoped regions and non-blocking send stream have no b690
+  counterpart and stay opt-in.
+- **Duplicate fix:** FlashInfer split-KV per launch (dc753d7a64) is identical on both sides; b690's file is kept.
+
+### b690 optimizations reachable on this branch: A/B candidates for DEP
+
+- Receive fence polling: on by default for our gen; replaces g11. Compare against g11's numbers.
+- `TRTLLM_TORCH_MEM_SAFETY_MARGIN_MB` with the cuBLAS prewarm (b690 default 32 MiB, already active). Try a larger
+  margin together with a higher `free_gpu_memory_fraction` on ctx.
+- KVCM v2 host-overhead switches `TLLM_KV_CACHE_MANAGER_V2_KEY_CHAIN_MEMO`, `_STREAM_ORDERED_EVENTS` and
+  `_LAZY_SLOT_SCRUB`. They need the C++ rebuild from b690; ctx DEP4 has thousands of blocks per admission.
+- `TRTLLM_KV_DEFER_CLOSE=1` (deferred cache close in the overlap loop).
+- SPF `TRTLLM_SCHED_SPF_MAX_AGE_PASSES`, `_AGED_LEAD_EVERY` and `_FIRST_CHUNK_MAX_WAIT_PASSES`: only with the started
+  bound off.
+- `TRTLLM_KV_SWA_ENDPOINT_RETIRE`: only with conversation-sticky routing; see above.
+- RuntimeHooks `step_loop_on_execution_stream` and `overlap_offsets_applier`: the D8 gen composition would have to
+  declare them; this is a code change in D8, not an env switch.
+- Not applicable to DEP:
+  - gen KV prefetch (refuses ADP);
+  - `TRTLLM_MULTI_INSTANCE_CONTEXT_FMHA`: D8 replaces `run_context`, and our vendored `context_mi_fmha` uses a different
+    P prescale. Never enable both.

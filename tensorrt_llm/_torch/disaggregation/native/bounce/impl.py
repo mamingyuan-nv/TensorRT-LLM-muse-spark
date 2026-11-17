@@ -193,7 +193,8 @@ class VmmBounceTransport(BounceTransport):
                 if self._send_stream_mode == SEND_STREAM_BLOCKING
                 else self._new_stream(self._send_stream_mode)
             )
-            logger.info(f"[kv-bounce] send stream mode={self._send_stream_mode}")
+            if self._send_stream_mode != SEND_STREAM_BLOCKING:
+                logger.info(f"[kv-bounce] send stream mode={self._send_stream_mode}")
 
         self._init_recv_state()
         self._scatter_thread: Optional[threading.Thread] = None
