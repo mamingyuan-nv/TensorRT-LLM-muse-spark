@@ -79,6 +79,7 @@ from .staging import (
     unstage_batch_after_get,
 )
 from .staging import _memcpy_async, _memcpy_batch
+from .store_health import LoadBreaker, StoreSelfTest, selftest_enabled
 from .staging import sync_stream as _sync_stream
 from .validation import (
     DROP_PAGE_CACHE_ENV,
@@ -956,6 +957,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             role=self._config.role.value,
             model_key=self._model_key,
         )
+        #: Job-wide circuit breaker for store loads (store_health.py; BREAKER_ENV), on loading ranks; the startup
+        #: self-test (SELFTEST_ENV) runs at the end of `register_kv_cache_layout`.
+        self._breaker: Optional[LoadBreaker] = (
+            LoadBreaker(self._store, self._rank, os.uname().nodename)
+            if self._config.role.loads and not self._config.capacity_only
+            else None
+        )
+        self._selftest: Optional[StoreSelfTest] = None
 
         self._save_queue: "Queue[Optional[Tuple[torch.cuda.Event, List[RequestTransfers]]]]" = (
             Queue()
@@ -1349,6 +1358,37 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         if lend_hbm_enabled():
             self._lend_hbm()
+        if self._config.role.loads and selftest_enabled():
+            self._run_selftest(addressing)
+
+    def _run_selftest(self, addressing: PageAddressing) -> None:
+        """SELFTEST_ENV (store_health.py): after this rank's segments are mounted, write patterned objects of this
+        job's page-object sizes onto every pool segment, read them back bitwise, then read every other loading rank's
+        for a while on a background thread; any mismatch trips the load circuit breaker. Never raises."""
+        lender = self._hbm_lender
+        buffer = getattr(lender, "_buffer", None) if lender is not None else None
+        try:
+            self._selftest = StoreSelfTest(
+                self._store,
+                rank=self._rank,
+                object_sizes=[
+                    addressing.bytes_per_page(group) + self._trailer_bytes for group in addressing.layer_group_ids
+                ],
+                breaker=self._breaker,
+                master_server_address=self._config.master_server_address,
+                run_dir=self._run_dir,
+                hbm_range=(int(buffer.ptr), int(buffer.size)) if buffer is not None else None,
+            )
+            self._selftest.run()
+        except Exception as exc:  # noqa: BLE001 - a self-test that cannot run must not fail bring-up
+            logger.warning(
+                f"mooncake-store rank {self._rank}: store self-test did not run: {type(exc).__name__}: {exc}"
+            )
+
+    def store_loads_disabled(self) -> bool:
+        """Whether the load circuit breaker (store_health.py) turned store loads off for this job. Called from the
+        scheduler's lookups; at most one existence probe per BREAKER_POLL_S."""
+        return self._breaker is not None and self._breaker.loads_disabled()
 
     # ---- intra-worker shared L1 (TRTLLM_KV_L1_PEER) ----
 
@@ -3100,6 +3140,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             bad.update(mismatched)
         bad_pages = sorted(bad)
         bad_keys = [keys[i] for i in bad_pages]
+        breaker = getattr(self, "_breaker", None)
+        if breaker is not None:
+            # With the checksum a load counts as bad when a page failed verification; without it, on a non-finite hit.
+            breaker.note_load(
+                bool(mismatched) if verify else bool(elements),
+                f"rank {self._rank} request(s) {sorted({entry.request_id for entry in transfers})}: "
+                f"{len(mismatched)} mismatched, {elements} non-finite of {len(keys)} pages",
+            )
         with self._scan_lock:
             totals = self._scan_totals
             totals["loads"] += 1
@@ -3199,6 +3247,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"elements; failed and recomputed when asynchronous); checksum: {totals['ck_pages']} pages verified, "
             f"{totals['ck_mismatch_pages']} mismatched in {totals['ck_mismatch_loads']} loads, "
             f"{totals['ck_unverified']} unverified"
+            + (f"; STORE LOADS DISABLED by the circuit breaker ({self._breaker.reason})"
+               if self._breaker is not None and self._breaker.tripped else "")
         )
 
     def _put_tombstones(self, keys: Sequence[str]) -> int:
@@ -3565,6 +3615,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         peer = getattr(self, "_l1_peer", None)
         if peer is not None:
             peer.begin_shutdown()
+        selftest = getattr(self, "_selftest", None)
+        if selftest is not None:
+            selftest.stop()
+            self._selftest = None
         if self._gc_thread is not None:
             with self._gc_cond:
                 self._gc_stop = True

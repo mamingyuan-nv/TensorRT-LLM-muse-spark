@@ -883,6 +883,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
         if not self._config.role.loads:
             return None
+        if self._store_loads_disabled():
+            # The load circuit breaker (store_health.py) tripped: offer nothing; the state above keeps the saves.
+            return None
 
         # A partial local match means the boundary block is half computed on
         # device. Overwriting it with a stored page would discard tokens the
@@ -963,7 +966,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         tokens_per_block = self._tokens_per_block
         # Offers start at a whole block (see `_lookup`), so estimate from the block start.
         first_block = int(num_computed_tokens) // tokens_per_block
-        hit, _ = self._probe_from(request, scope, first_block)
+        if self._store_loads_disabled():
+            hit = 0  # the load circuit breaker tripped (store_health.py)
+        else:
+            hit, _ = self._probe_from(request, scope, first_block)
         estimate = first_block * tokens_per_block + hit * tokens_per_block - int(num_computed_tokens)
         if self._l1_peer_on:
             service = get_l1_peer_service()
@@ -1347,6 +1353,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         return tuple(sorted(self._windowed_groups()))
 
     # ---- internals ----
+
+    def _store_loads_disabled(self) -> bool:
+        """Whether the worker's load circuit breaker (store_health.py) turned store loads off for this job."""
+        check = getattr(self._require_worker(), "store_loads_disabled", None)
+        return bool(check()) if check is not None else False
 
     def _require_worker(self) -> MooncakeStoreConnectorWorker:
         if self._worker is None:

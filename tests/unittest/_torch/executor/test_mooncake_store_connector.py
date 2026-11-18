@@ -673,6 +673,15 @@ def test_scheduler_never_offers_the_whole_prompt(store_config):
     assert matched == 2 * TOKENS_PER_BLOCK
 
 
+def test_scheduler_offers_nothing_once_the_load_breaker_tripped(store_config):
+    scheduler = make_scheduler(store_config, hit_blocks=4)
+    scheduler._worker.store_loads_disabled = lambda: True
+    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert scheduler._worker.queries == []  # not even probed
+    assert scheduler.estimate_prefix_tokens(request, 0) == 0
+
+
 def test_scheduler_declines_partial_local_matches(store_config):
     scheduler = make_scheduler(store_config, hit_blocks=2)
     request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))

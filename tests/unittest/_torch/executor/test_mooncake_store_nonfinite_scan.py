@@ -352,6 +352,21 @@ def test_whole_foreign_object_with_its_own_trailer_fails():
     assert removed == ["k1"]
 
 
+@cuda
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_every_verified_load_feeds_the_breaker(corrupt):
+    good = [_page(40), _page(41)]
+    trailers = [_trailer(p, f"k{i}") for i, p in enumerate(good)]
+    loaded = [p.clone() for p in good]
+    if corrupt:
+        loaded[0][100] ^= 1
+    stub, transfers, _ = _load_stub([p.cuda() for p in loaded])
+    noted = []
+    stub._breaker = types.SimpleNamespace(note_load=lambda bad, what="": noted.append((bad, what)))
+    W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None, trailers=trailers)
+    assert [bad for bad, _ in noted] == [corrupt] and "request(s) [9]" in noted[0][1]
+
+
 def test_key_term_depends_on_key_region_and_size():
     base = W.key_term("k", 0, 4096)
     assert base != W.key_term("k2", 0, 4096) and base != W.key_term("k", 1, 4096) and base != W.key_term("k", 0, 8192)
