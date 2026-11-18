@@ -21,6 +21,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -50,6 +51,7 @@ from .config import (
     SEND_STREAM_NONBLOCKING,
     SEND_STREAM_NONBLOCKING_HIGH_PRIORITY,
     SizingContext,
+    bounce_jit_fair_ms_from_env,
     bounce_jit_from_env,
     direction_from_env,
     fit_within_free,
@@ -78,6 +80,12 @@ _RESERVE_TIMEOUT_S = 0.2  # max wait for a bounce region before falling back to 
 _CLOSE_JOIN_S = 2.0  # max wait for the scatter thread to drain on close
 _QUARANTINE_GRACE_S = 60.0  # how long an orphaned region is held out of reuse
 _JIT_STATS_PERIOD_S = 60.0  # at most one just-in-time grant counter summary per period
+# A refused writer that has not asked again for this long gave up (it took the per-fragment path, or
+# its request ended): it no longer holds back other grants. A parked writer asks every few ms, but
+# its worker may be busy with another flow's gather and write for tens of ms in between.
+_JIT_WAITER_TTL_S = 0.25
+# Sender-side fallback reasons (the flow takes the per-fragment path), as counted in the line.
+_JIT_FALLBACKS = ("budget", "no", "timeout", "error", "shutdown")
 
 
 class VmmBounceTransport(BounceTransport):
@@ -232,7 +240,10 @@ class VmmBounceTransport(BounceTransport):
         # it before any CUDA sync, allocator call, or callback.
         self._reserved_map: Dict[RidSlice, Union[TransferContext, JitTransferContext]] = {}
         self._reserved_map_lock = threading.Lock()
-        # Just-in-time grant counters (TRTLLM_KV_BOUNCE_JIT), guarded by the same lock.
+        # Just-in-time grant counters (TRTLLM_KV_BOUNCE_JIT), guarded by the same lock. The
+        # receiver counts the grants it answered; the sender (note_jit_send) counts its asks, the
+        # flows it parked on a RETRY, the longest park this period, and the flows that took the
+        # per-fragment path.
         self._jit_stats = {
             "grants": 0,
             "retries": 0,
@@ -240,8 +251,19 @@ class VmmBounceTransport(BounceTransport):
             "scatters": 0,
             "inflight_bytes": 0,
             "inflight_bytes_max": 0,
+            "fair_refusals": 0,
+            "waiter_max_ms": 0.0,
+            "asks": 0,
+            "parked": 0,
+            "parked_now": 0,
+            "park_max_ms": 0.0,
+            **{f"fallback_{reason}": 0 for reason in _JIT_FALLBACKS},
         }
         self._jit_stats_next_log = 0.0
+        # Receiver-side fairness: writers refused a grant, oldest first refusal first:
+        # (rid_slice, rank) -> [nbytes, first refused at, last asked at].
+        self._jit_waiters: "OrderedDict[tuple, list]" = OrderedDict()
+        self._jit_fair_s = bounce_jit_fair_ms_from_env() / 1000.0
 
     def _start_scatter_worker(self, name: str) -> None:
         # Scatter runs on its own thread: it ends in a blocking sync, so keeping it off the
@@ -789,9 +811,27 @@ class VmmBounceTransport(BounceTransport):
                     lease = ctx.lease(rank)
                     verdict, base, cap = JitVerdict.GRANT, lease.base, lease.nbytes
                 elif decision is JitGrantCheck.ALLOCATE:
+                    now = time.monotonic()
+                    key = (rid_slice, rank)
+                    head = self._starved_waiter(now, key)
                     res = self._recv_alloc.reserve(nbytes, timeout=0)
+                    if (
+                        res is not None
+                        and head is not None
+                        and not self._recv_alloc.can_fit(head[0])
+                    ):
+                        # This grant would leave no contiguous room for an older, starved writer:
+                        # refuse it until that writer is in (the region drains meanwhile).
+                        self._recv_alloc.release(res[0])
+                        res = None
+                        self._jit_stats["fair_refusals"] += 1
                     if res is None:
                         verdict = JitVerdict.RETRY
+                        waiter = self._jit_waiters.get(key)
+                        if waiter is None:
+                            self._jit_waiters[key] = [nbytes, now, now]
+                        else:
+                            waiter[0], waiter[2] = nbytes, now
                     else:
                         slot_id, addr = res
                         ctx.on_granted(rank, slot_id, addr, nbytes)
@@ -800,10 +840,48 @@ class VmmBounceTransport(BounceTransport):
                         self._jit_stats["inflight_bytes_max"] = max(
                             self._jit_stats["inflight_bytes_max"], self._jit_stats["inflight_bytes"]
                         )
+                        waiter = self._jit_waiters.pop(key, None)
+                        if waiter is not None:
+                            self._jit_stats["waiter_max_ms"] = max(
+                                self._jit_stats["waiter_max_ms"], (now - waiter[1]) * 1e3
+                            )
             stat = {JitVerdict.GRANT: "grants", JitVerdict.RETRY: "retries"}.get(verdict, "no")
             self._jit_stats[stat] += 1
         self._maybe_log_jit_stats()
         return int(verdict), int(base), int(cap)
+
+    def _starved_waiter(self, now: float, key: tuple) -> Optional[list]:
+        """The oldest refused writer other than ``key`` that has waited at least the fairness
+        threshold, or None (fairness off, nobody starved, or ``key`` is the oldest). Drops writers
+        that stopped asking. Call with the reservation lock held."""
+        if self._jit_fair_s <= 0:
+            return None
+        while self._jit_waiters:
+            oldest_key, waiter = next(iter(self._jit_waiters.items()))
+            if now - waiter[2] > _JIT_WAITER_TTL_S:
+                del self._jit_waiters[oldest_key]  # gave up or ended
+                continue
+            if oldest_key == key or now - waiter[1] < self._jit_fair_s:
+                return None
+            return waiter
+        return None
+
+    def note_jit_send(self, event: str, value: float = 0.0) -> None:
+        """Count one sender-side grant event: "ask", "park", "unpark" (value = seconds parked), or
+        "fallback_<reason>" (the flow takes the per-fragment path)."""
+        with self._reserved_map_lock:
+            st = self._jit_stats
+            if event == "ask":
+                st["asks"] += 1
+            elif event == "park":
+                st["parked"] += 1
+                st["parked_now"] += 1
+            elif event == "unpark":
+                st["parked_now"] -= 1
+                st["park_max_ms"] = max(st["park_max_ms"], value * 1e3)
+            elif event in st:
+                st[event] += 1
+        self._maybe_log_jit_stats()
 
     def _is_jit(self, rid_slice: RidSlice) -> bool:
         with self._reserved_map_lock:
@@ -868,10 +946,20 @@ class VmmBounceTransport(BounceTransport):
                 return
             self._jit_stats_next_log = now + _JIT_STATS_PERIOD_S
             st = dict(self._jit_stats)
+            waiters = len(self._jit_waiters)
+            # the maxima are per period
+            self._jit_stats["waiter_max_ms"] = 0.0
+            self._jit_stats["park_max_ms"] = 0.0
+        fallbacks = sum(st[f"fallback_{reason}"] for reason in _JIT_FALLBACKS)
         logger.info(
             f"[kv-bounce] jit: grants={st['grants']} retries={st['retries']} no={st['no']} "
             f"scatters={st['scatters']} inflight_bytes={st['inflight_bytes']} "
-            f"inflight_bytes_max={st['inflight_bytes_max']}"
+            f"inflight_bytes_max={st['inflight_bytes_max']} fair_refusals={st['fair_refusals']} "
+            f"waiters={waiters} waiter_max_ms={st['waiter_max_ms']:.0f}; sender: asks={st['asks']} "
+            f"parked={st['parked']} parked_now={st['parked_now']} "
+            f"park_max_ms={st['park_max_ms']:.0f} fallbacks={fallbacks} ("
+            + " ".join(f"{reason}={st[f'fallback_{reason}']}" for reason in _JIT_FALLBACKS)
+            + ")"
         )
 
     def close(self) -> None:
@@ -973,6 +1061,7 @@ def create_bounce(agent, cfg, *, device_id: int, page_table) -> BounceTransport:
     send_stream_mode_from_env()
     direction_from_env()
     bounce_jit_from_env()
+    bounce_jit_fair_ms_from_env()
     try:
         transport = VmmBounceTransport.from_config(
             agent, cfg, device_id=device_id, block_bytes_per_group=block_bytes_per_group(page_table)

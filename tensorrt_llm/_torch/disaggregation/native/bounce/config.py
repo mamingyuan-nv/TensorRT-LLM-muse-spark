@@ -159,6 +159,46 @@ def bounce_jit_wait_ms_from_env() -> int:
     return value
 
 
+# Parking (sender side, default on): a flow whose grant ask is answered RETRY gives its worker
+# thread back. It is parked with its wait deadline and asked again every 2 ms between the other
+# flows the thread serves; later flows of the same (request, peer) wait behind it, so a peer's
+# slices keep their order. 0 restores the blocking loop (the thread sleeps between asks, and every
+# flow hashed to it waits).
+_JIT_PARK_ENV = "TRTLLM_KV_BOUNCE_JIT_PARK"
+# Receiver-side fairness (generation side): once a writer has been refused for this long (ms), a
+# grant that would leave no contiguous room for it is refused too, so a stream of small flows
+# cannot starve a large one (the grant is all-or-nothing on the writer's bytes). 0 turns it off.
+_JIT_FAIR_MS_ENV = "TRTLLM_KV_BOUNCE_JIT_FAIR_MS"
+DEFAULT_JIT_FAIR_MS = 50
+
+
+def bounce_jit_park_from_env() -> bool:
+    """Read the sender's parking switch. Unset or empty is on; any value other than 0 or 1 raises
+    ValueError."""
+    raw = os.environ.get(_JIT_PARK_ENV)
+    if raw is None or raw.strip() == "":
+        return True
+    value = raw.strip()
+    if value not in ("0", "1"):
+        raise ValueError(f"{_JIT_PARK_ENV}={raw!r} is not supported; expected 0 or 1")
+    return value == "1"
+
+
+def bounce_jit_fair_ms_from_env() -> int:
+    """Read the receiver's starvation threshold in ms. Unset or empty is the default; a value that
+    is not an integer of at least 0 raises ValueError."""
+    raw = os.environ.get(_JIT_FAIR_MS_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_JIT_FAIR_MS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{_JIT_FAIR_MS_ENV}={raw!r} is not an integer") from None
+    if value < 0:
+        raise ValueError(f"{_JIT_FAIR_MS_ENV}={value} must be >= 0")
+    return value
+
+
 def _round_up(a: int, b: int) -> int:
     return (a + b - 1) // b * b
 

@@ -26,16 +26,19 @@ The NIXL write is stood in for by a cudaMemcpy of the same source slot, destinat
 """
 
 import itertools
+import queue
 import struct
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
 
 from tensorrt_llm._torch.disaggregation.native import transfer as tx
+from tensorrt_llm._torch.disaggregation.native.bounce import buffer as bbuf
 from tensorrt_llm._torch.disaggregation.native.bounce import config as bcfg
 from tensorrt_llm._torch.disaggregation.native.bounce import impl as bimpl
 from tensorrt_llm._torch.disaggregation.native.bounce.core import (
@@ -53,6 +56,8 @@ _ENV = (
     "TRTLLM_KV_BOUNCE_JIT",
     "TRTLLM_KV_BOUNCE_JIT_WAIT_MS",
     "TRTLLM_KV_BOUNCE_HEADROOM_FRACTION",
+    "TRTLLM_KV_BOUNCE_JIT_PARK",
+    "TRTLLM_KV_BOUNCE_JIT_FAIR_MS",
 )
 
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="bounce regions live on the GPU")
@@ -676,3 +681,321 @@ def test_tp_fanin_with_heterogeneous_group_slot_bytes_registers_the_jit_grant():
         assert not recv.is_bounced((13, 0))
     finally:
         recv.close()
+
+
+# --------------------------------------------------------------------------------------------- #
+# head-of-line: a flow refused a grant parks and gives its worker thread back
+# --------------------------------------------------------------------------------------------- #
+class _ParkDealer:
+    """A DEALER stand-in for the worker tests. Grant asks are answered from ``verdicts`` (keyed by
+    (rid, slice); an iterator of JitVerdict, None = no reply; GRANT once it is exhausted or absent).
+    Every other message (a result, a rejection) is logged in ``log``."""
+
+    def __init__(self, verdicts, log):
+        self.verdicts, self.log, self.inbox, self.asks = verdicts, log, [], []
+
+    def send(self, msg):
+        if msg[0] != tx.MessageType.BOUNCE_GRANT_REQUEST:
+            self.log.append(("sent", bytes(msg[-1])))
+            return
+        rank, rid, sl, nbytes, nonce = tx._GRANT_REQ.unpack(msg[1])
+        self.asks.append((rid, sl))
+        verdict = next(self.verdicts.get((rid, sl), iter(())), JitVerdict.GRANT)
+        if verdict is None:
+            return
+        granted = verdict == JitVerdict.GRANT
+        self.inbox.append(
+            [
+                tx.MessageType.BOUNCE_GRANT,
+                tx._GRANT_REPLY.pack(
+                    nonce, int(verdict), 0x1000 * rid if granted else 0, nbytes if granted else 0
+                ),
+            ]
+        )
+
+    def poll(self, timeout_ms):
+        return bool(self.inbox)
+
+    def receive(self):
+        return self.inbox.pop(0)
+
+
+class _ScriptQueue:
+    """The worker's queue: hands out the scripted items, then (until nothing is parked or held)
+    reports empty, then the shutdown sentinel."""
+
+    def __init__(self, sender, items, stop_early=False):
+        self.sender, self.items, self.stop_early = sender, list(items), stop_early
+
+    def get(self, timeout=None):
+        if self.items:
+            return self.items.pop(0)
+        if not self.stop_early and (self.sender._parked[0] or self.sender._held[0]):
+            time.sleep(min(timeout if timeout is not None else 0.001, 0.005))
+            raise queue.Empty
+        return None
+
+    def put(self, item):
+        self.items.append(item)
+
+
+def _park_sender(monkeypatch, verdicts, *, wait_ms=1000, park=True, items=(), stop_early=False):
+    log, notes = [], []
+    s = tx.Sender.__new__(tx.Sender)
+    s._instance_rank, s._device_id, s._num_threads = 3, 0, 1
+    s._bounce_jit_wait_s, s._jit_park, s._jit_nonce = wait_ms / 1000.0, park, itertools.count(1)
+    s._enforce_physical_ownership = False
+    s._thread_local = threading.local()
+    s._pending_settlements = [{}]
+    s._bounce = SimpleNamespace(can_send=True, note_jit_send=lambda e, v=0.0: notes.append((e, v)))
+    tasks = [SimpleNamespace(_perf_timer=None, status=None) for _ in range(4)]
+    session = SimpleNamespace(lock=threading.Lock(), status="transferring", kv_tasks=tasks)
+    s._sessions_lock = threading.Lock()
+    s._get_session = lambda rid: session
+    dealer = _ParkDealer(verdicts, log)
+    s._get_or_connect_thread_dealer = lambda endpoint: dealer
+    s._finish_kv_delivery = lambda wm, sess, task, timer: log.append(
+        ("done", wm.unique_rid, wm.slice_id, wm.bounce_dst_base)
+    )
+    s._send_task_queues = [_ScriptQueue(s, items, stop_early)]
+    monkeypatch.setattr(tx.torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(tx.cudart, "cudaSetDevice", Mock(return_value=0))
+    monkeypatch.setattr(tx, "CUASSERT", Mock())
+    return s, dealer, log, notes
+
+
+def _flow(rid, slice_id=0, peer=9):
+    ptrs = np.array([1, 2], dtype=np.int64)
+    return tx.WriteMeta(
+        task=Mock(),
+        expected_transfers=1,
+        peer_name="gen",
+        peer_rank=peer,
+        peer_endpoint="tcp://gen:1",
+        unique_rid=rid,
+        src_ptrs=ptrs,
+        dst_ptrs=ptrs + 10,
+        sizes=np.array([4096, 4096], dtype=np.int64),
+        slice_id=slice_id,
+        receiver_slice_id=slice_id,
+        bounce_jit=True,
+    )
+
+
+def _done(log):
+    return [(e[1], e[2]) for e in log if e[0] == "done"]
+
+
+def test_a_retry_parks_the_flow_and_the_thread_serves_other_streams(monkeypatch):
+    retry = JitVerdict.RETRY
+    verdicts = {(7, 0): iter([retry, retry, retry, JitVerdict.GRANT])}
+    s, dealer, log, notes = _park_sender(monkeypatch, verdicts, items=[_flow(7), _flow(8)])
+    s._process_task_queue(0)
+    # Request 8 came after 7 but did not wait for the receiver to make room for 7.
+    assert _done(log) == [(8, 0), (7, 0)]
+    assert all(e[3] for e in log if e[0] == "done")  # both granted
+    assert dealer.asks.count((7, 0)) == 4
+    events = [e for e, _ in notes]
+    assert events.count("park") == 1 and events.count("unpark") == 1
+    assert not [e for e in events if e.startswith("fallback")]
+    assert [v for e, v in notes if e == "unpark"][0] > 0
+
+
+def test_a_parked_stream_keeps_its_order_behind_its_first_flow(monkeypatch):
+    retry = JitVerdict.RETRY
+    verdicts = {(7, 0): iter([retry, retry, JitVerdict.GRANT])}
+    rejection = ("tcp://gen:1", [tx.MessageType.KV_AGENT_RESULT, b"rejected"], (7, 9))
+    items = [_flow(7, 0), _flow(7, 1), rejection, _flow(8, 0)]
+    s, dealer, log, notes = _park_sender(monkeypatch, verdicts, items=items)
+    s._process_task_queue(0)
+    # The other stream goes first; within request 7 / peer 9: slice 0, slice 1, then the rejection.
+    assert _done(log) == [(8, 0), (7, 0), (7, 1)]
+    assert log.index(("sent", b"rejected")) > log.index(("done", 7, 1, 0x7000))
+    # Slice 1 was not even asked for before slice 0 had its grant.
+    assert dealer.asks.index((7, 1)) > max(i for i, a in enumerate(dealer.asks) if a == (7, 0))
+
+
+def test_a_flow_whose_budget_runs_out_goes_per_fragment_without_holding_the_thread(monkeypatch):
+    verdicts = {(7, 0): itertools.repeat(JitVerdict.RETRY)}
+    s, dealer, log, notes = _park_sender(
+        monkeypatch, verdicts, wait_ms=40, items=[_flow(7), _flow(8)]
+    )
+    t0 = time.monotonic()
+    s._process_task_queue(0)
+    assert _done(log) == [(8, 0), (7, 0)]
+    assert [e[3] for e in log if e[0] == "done"] == [0x8000, None]  # 7 has no bounce base
+    assert (
+        time.monotonic() - t0 >= 0.035 and dealer.asks.count((7, 0)) > 2
+    )  # gives up 2 ms early, as before
+    assert [e for e, _ in notes].count("fallback_budget") == 1
+
+
+@pytest.mark.parametrize(
+    "verdict,reason", [(JitVerdict.NO, "fallback_no"), (None, "fallback_timeout")]
+)
+def test_no_or_no_reply_goes_per_fragment_at_once(monkeypatch, verdict, reason):
+    s, dealer, log, notes = _park_sender(
+        monkeypatch, {(7, 0): iter([verdict])}, items=[_flow(7), _flow(8)]
+    )
+    s._process_task_queue(0)
+    assert _done(log) == [(7, 0), (8, 0)] and dealer.asks.count((7, 0)) == 1
+    assert [e for e, _ in notes if e.startswith("fallback")] == [reason]
+    assert "park" not in [e for e, _ in notes]
+
+
+def test_shutdown_sends_parked_flows_per_fragment_then_what_waited(monkeypatch):
+    verdicts = {(7, 0): itertools.repeat(JitVerdict.RETRY)}
+    s, dealer, log, notes = _park_sender(
+        monkeypatch, verdicts, wait_ms=10_000, items=[_flow(7, 0), _flow(7, 1)], stop_early=True
+    )
+    t0 = time.monotonic()
+    s._process_task_queue(0)
+    assert time.monotonic() - t0 < 2.0
+    assert _done(log) == [(7, 0), (7, 1)]
+    assert [e[3] for e in log if e[0] == "done"] == [None, 0x7000]
+    assert [e for e, _ in notes].count("fallback_shutdown") == 1
+    assert not s._parked[0] and not s._held[0]
+
+
+def test_parking_off_keeps_the_blocking_loop(monkeypatch):
+    retry = JitVerdict.RETRY
+    verdicts = {(7, 0): iter([retry, retry, JitVerdict.GRANT])}
+    s, dealer, log, notes = _park_sender(
+        monkeypatch, verdicts, park=False, items=[_flow(7), _flow(8)]
+    )
+    s._process_task_queue(0)
+    assert _done(log) == [(7, 0), (8, 0)]  # 8 waited behind 7, as before
+    assert "park" not in [e for e, _ in notes]
+
+
+def test_park_and_fair_knobs(monkeypatch):
+    assert bcfg.bounce_jit_park_from_env() is True
+    monkeypatch.setenv("TRTLLM_KV_BOUNCE_JIT_PARK", "0")
+    assert bcfg.bounce_jit_park_from_env() is False
+    monkeypatch.setenv("TRTLLM_KV_BOUNCE_JIT_PARK", "yes")
+    with pytest.raises(ValueError):
+        bcfg.bounce_jit_park_from_env()
+    assert bcfg.bounce_jit_fair_ms_from_env() == bcfg.DEFAULT_JIT_FAIR_MS == 50
+    monkeypatch.setenv("TRTLLM_KV_BOUNCE_JIT_FAIR_MS", "0")
+    assert bcfg.bounce_jit_fair_ms_from_env() == 0
+    for bad in ("-1", "fast"):
+        monkeypatch.setenv("TRTLLM_KV_BOUNCE_JIT_FAIR_MS", bad)
+        with pytest.raises(ValueError):
+            bcfg.bounce_jit_fair_ms_from_env()
+
+
+# --------------------------------------------------------------------------------------------- #
+# receiver fairness: a starved large writer is not passed over by a stream of small ones
+# --------------------------------------------------------------------------------------------- #
+def _host_allocator(capacity):
+    """A SlotAllocator over no memory (its bookkeeping only)."""
+    alloc = bbuf.SlotAllocator.__new__(bbuf.SlotAllocator)
+    alloc._buf = SimpleNamespace(base_ptr=0x100000, size=capacity)
+    alloc._cap, alloc._in_use, alloc._quarantine, alloc._next_slot_id = capacity, {}, {}, 0
+    alloc._cv = threading.Condition(threading.Lock())
+    return alloc
+
+
+def test_can_fit_reserves_nothing():
+    alloc = _host_allocator(10 * _MIB)
+    a = alloc.reserve(4 * _MIB, timeout=0)
+    alloc.reserve(4 * _MIB, timeout=0)
+    assert alloc.can_fit(2 * _MIB) and not alloc.can_fit(3 * _MIB) and not alloc.can_fit(11 * _MIB)
+    alloc.release(a[0])
+    assert alloc.can_fit(4 * _MIB) and len(alloc._in_use) == 1
+
+
+def _fair_transport(monkeypatch, fair_ms, clock):
+    if fair_ms is not None:
+        monkeypatch.setenv("TRTLLM_KV_BOUNCE_JIT_FAIR_MS", str(fair_ms))
+    monkeypatch.setattr(
+        bimpl, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep)
+    )
+    monkeypatch.setattr(bimpl, "logger", SimpleNamespace(info=lambda *a, **k: None))
+    t = bimpl.VmmBounceTransport.__new__(bimpl.VmmBounceTransport)
+    t._init_recv_state()
+    t._recv_alloc = _host_allocator(10 * _MIB)
+    for rid in range(1, 6):
+        t._reserved_map[(rid, 0)] = JitTransferContext(
+            rid_slice=(rid, 0), writer_ranks=(0,), writer_caps={0: 10 * _MIB}
+        )
+    return t
+
+
+def _ask(t, rid, mib):
+    verdict, base, cap = t.grant((rid, 0), 0, mib * _MIB)
+    return JitVerdict(verdict), base
+
+
+def _free(t, rid):
+    lease = t._reserved_map[(rid, 0)].lease(0)
+    t._recv_alloc.release(lease.slot_id)
+
+
+def test_a_starved_large_writer_is_not_passed_over_by_small_ones(monkeypatch):
+    clock = [100.0]
+    t = _fair_transport(monkeypatch, None, clock)  # default 50 ms
+    assert _ask(t, 1, 4)[0] == JitVerdict.GRANT and _ask(t, 2, 4)[0] == JitVerdict.GRANT
+    assert _ask(t, 3, 8)[0] == JitVerdict.RETRY  # 8 MiB does not fit beside 4 + 4
+    clock[0] += 0.01
+    _free(t, 1)
+    assert _ask(t, 4, 2)[0] == JitVerdict.GRANT  # 3 has waited 10 ms only: no protection yet
+    _free(t, 4)
+    clock[0] += 0.05
+    assert _ask(t, 3, 8)[0] == JitVerdict.RETRY  # still no 8 MiB gap (2 is held); it keeps asking
+    # 3 is starved now: a small grant that would leave it no room is refused.
+    assert _ask(t, 5, 2)[0] == JitVerdict.RETRY and t._jit_stats["fair_refusals"] == 1
+    clock[0] += 0.01
+    _free(t, 2)
+    # The region drained: 5 fits beside 3's 8 MiB now, and 3 gets in.
+    assert _ask(t, 5, 2)[0] == JitVerdict.GRANT
+    assert _ask(t, 3, 8)[0] == JitVerdict.GRANT
+    assert (3, 0) not in {k[0] for k in t._jit_waiters}
+    assert t._jit_stats["waiter_max_ms"] == pytest.approx(70.0)
+
+
+def test_fairness_off_and_a_writer_that_stopped_asking(monkeypatch):
+    clock = [100.0]
+    t = _fair_transport(monkeypatch, 0, clock)
+    _ask(t, 1, 4), _ask(t, 2, 4)
+    assert _ask(t, 3, 8)[0] == JitVerdict.RETRY
+    _free(t, 1)
+    clock[0] += 1.0
+    assert _ask(t, 4, 2)[0] == JitVerdict.GRANT and t._jit_stats["fair_refusals"] == 0
+    # On: a starved writer that stopped asking (it went per-fragment) holds nobody back.
+    clock2 = [200.0]
+    t2 = _fair_transport(monkeypatch, 50, clock2)
+    _ask(t2, 1, 4), _ask(t2, 2, 4)
+    assert _ask(t2, 3, 8)[0] == JitVerdict.RETRY
+    _free(t2, 1)
+    clock2[0] += 0.3  # past the waiter TTL since its last ask
+    assert _ask(t2, 4, 2)[0] == JitVerdict.GRANT and t2._jit_stats["fair_refusals"] == 0
+
+
+def test_the_counter_line_carries_the_sender_side(monkeypatch):
+    lines = []
+    t = bimpl.VmmBounceTransport.__new__(bimpl.VmmBounceTransport)
+    t._init_recv_state()
+    monkeypatch.setattr(bimpl, "logger", SimpleNamespace(info=lines.append))
+    t._jit_stats_next_log = float("inf")
+    for event, value in (
+        ("ask", 0),
+        ("ask", 0),
+        ("park", 0),
+        ("unpark", 0.12),
+        ("fallback_budget", 0),
+    ):
+        t.note_jit_send(event, value)
+    assert lines == []  # at most one line per period
+    t._jit_stats_next_log = 0.0
+    t._maybe_log_jit_stats()
+    assert len(lines) == 1 and lines[0].startswith(
+        "[kv-bounce] jit: grants=0 retries=0 no=0 scatters=0"
+    )
+    assert (
+        "sender: asks=2 parked=1 parked_now=0 park_max_ms=120 fallbacks=1 "
+        "(budget=1 no=0 timeout=0 error=0 shutdown=0)" in lines[0]
+    )
+    assert t._jit_stats["park_max_ms"] == 0.0  # per period
+    # The disabled transport takes the same calls.
+    bimpl.NoBounceTransport().note_jit_send("park")
