@@ -304,7 +304,8 @@ def _zero_v_tails_reference(
     batch_size: int,
     tokens_per_block: int,
 ) -> None:
-    """Torch twin of :func:`zero_v_tails` (CPU, unit tests)."""
+    """Torch twin of :func:`zero_v_tails` (CPU, unit tests). Works on the raw bits (masked_fill has no e4m3 kernel)."""
+    v_pages = v_pages.view({1: torch.uint8, 2: torch.int16, 4: torch.int32}[v_pages.element_size()])
     lens = kv_lens[:batch_size].to(torch.int64)
     rem = torch.remainder(lens, tokens_per_block)
     last = torch.div(lens - 1, tokens_per_block, rounding_mode="floor").clamp_min(0)
