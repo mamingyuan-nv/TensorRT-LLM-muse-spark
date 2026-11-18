@@ -361,7 +361,8 @@ def test_every_verified_load_feeds_the_breaker(corrupt):
     loaded = [p.clone() for p in good]
     if corrupt:
         loaded[0][100] ^= 1
-    stub, transfers, _ = _load_stub([p.cuda() for p in loaded])
+    loaded = [p.cuda() for p in loaded]  # kept alive: the stub holds only their addresses
+    stub, transfers, _ = _load_stub(loaded)
     noted = []
     stub._breaker = types.SimpleNamespace(note_load=lambda bad, what="": noted.append((bad, what)))
     W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None, trailers=trailers)

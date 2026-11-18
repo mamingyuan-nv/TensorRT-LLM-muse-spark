@@ -640,6 +640,9 @@ def l1_env(monkeypatch):
     """L1-exclusive on with copy-on-save, sized in pages of the fake layout (a fixed window)."""
     monkeypatch.setenv(l1_exclusive.L1_EXCLUSIVE_ENV, "1")
     monkeypatch.setenv(worker_module.COPY_ON_SAVE_ENV, "1")
+    # The store self-test (store_health.py, default on) writes its own objects into the fake store at registration;
+    # these tests assert the exact set of stored keys.
+    monkeypatch.setenv("TRTLLM_MOONCAKE_STORE_SELFTEST", "0")
     set_sizes(monkeypatch, ring_pages=64, window_pages=16, iter_pages=32)
 
 
