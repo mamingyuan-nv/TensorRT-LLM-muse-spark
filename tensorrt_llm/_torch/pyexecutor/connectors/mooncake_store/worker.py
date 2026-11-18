@@ -244,6 +244,9 @@ class _Snapshot:
     finished: Optional[torch.cuda.Event] = None
     #: L1-exclusive pre-save (l1_exclusive.py): called on the save thread with (landed, written, present, bytes).
     on_put: Optional[Callable[[bool, int, int, int], None]] = None
+    #: L1-exclusive byte guard: called on the save thread once the copy completed, before the put; returns the
+    #: snapshot to put (the same, or one without the pages it refused).
+    verify: Optional[Callable[["_Snapshot"], "_Snapshot"]] = None
 
 
 class _SnapshotStats:
@@ -2226,6 +2229,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             try:
                 event.synchronize()
                 if snapshot is not None:
+                    if snapshot.verify is not None:
+                        snapshot = snapshot.verify(snapshot)
                     written, present, written_bytes = self._put_snapshot(snapshot)
                 else:
                     written, present, written_bytes = self._put(transfers, staging, handle)
