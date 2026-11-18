@@ -513,6 +513,9 @@ class Lease:
     #: When the generation rank released it, and the ranges it was told to put back.
     released: float = 0.0
     relay_ranges: List[List[int]] = field(default_factory=list)
+    #: The unit's chain hashes (a reference, not a copy): what went is named even if the unit left the index meanwhile
+    #: (a later turn on the same path retired it: that turn's end holds the blocks now, and needs them back).
+    path: bytes = b""
 
     def removed_blocks(self) -> int:
         return range_blocks(self.removed)
@@ -573,7 +576,7 @@ class LeaseBook:
         floor = max(0, int(floor))
         if floor >= unit.end:
             return False
-        self.live[lease_id] = Lease(lease_id, unit.uid, floor, unit.end, now, int(rank))
+        self.live[lease_id] = Lease(lease_id, unit.uid, floor, unit.end, now, int(rank), path=unit.path)
         self.stats["granted"] += 1
         return True
 
@@ -594,8 +597,8 @@ class LeaseBook:
             return {"status": "unknown"}, b""
         lease.released = now
         unit = self.index.units.get(lease.uid)
-        if not lease.removed or unit is None:
-            # Nothing went, or the whole end left the index (nothing to restore it into).
+        if not lease.removed:
+            # Nothing went.
             self._tombstone(lease_id)
             self.stats["release_none"] += 1
             return {"status": "none"}, b""
@@ -604,7 +607,8 @@ class LeaseBook:
         if range_blocks(ranges) < lease.removed_blocks():
             # The generation rank holds fewer prompt blocks than went: the rest cannot come back.
             self.stats["release_short"] += 1
-            self._broken(unit)
+            if unit is not None:
+                self._broken(unit)
         if not ranges:
             self._tombstone(lease_id)
             return {"status": "none"}, b""
@@ -617,7 +621,7 @@ class LeaseBook:
         header = {
             "status": "relay",
             "id": int(lease_id),
-            "end": int(unit.end),
+            "end": int(lease.end),
             "ranges": ranges,
             "groups": [int(g) for g in self.index.global_groups],
             "ns": {str(g): self.index.namespaces[g] for g in self.index.global_groups},
@@ -625,7 +629,7 @@ class LeaseBook:
             "tpb": int(self.index.tokens_per_block),
         }
         width = HASH_DIGEST_BYTES
-        return header, b"".join(unit.path[lo * width:hi * width] for lo, hi in ranges)
+        return header, b"".join(lease.path[lo * width:hi * width] for lo, hi in ranges)
 
     def landed(self, lease_id: int, failed: Sequence[Sequence[int]], now: float) -> None:
         """The relay of `lease_id` is over; `failed` lists the [lo, hi) ranges it could not put back."""

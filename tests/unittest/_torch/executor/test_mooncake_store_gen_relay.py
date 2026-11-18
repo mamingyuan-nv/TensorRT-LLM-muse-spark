@@ -429,6 +429,26 @@ def test_ctx_hit_during_a_lease_shares_the_blocks_and_the_relay_still_restores_w
     assert header["ranges"] == [[2, 8]]
 
 
+def test_a_leased_end_retired_by_a_later_turn_still_gets_its_blocks_back():
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a_tokens = prompt(0, 8)
+    a = ctx.prefill(a_tokens, lease_id=1)
+    evictor.run_pass()
+    # The same conversation's next turn (overlapping the decode) resumed at A's end; the endpoint GC retires A.
+    hashes = chain(a_tokens + prompt(900, 2))
+    frames = eviction.endpoint_message(
+        end_block=10, resume_block=8, hashes=hashes, unit_blocks={WIN: [9]}, commit={WIN: 9}, namespaces=NS,
+        bytes_per_page={WIN: WIN_BYTES, FA: FA_BYTES}, window_groups=(WIN,), tokens_per_block=TPB, clean=True,
+        gc_end=8, rank=0)
+    evictor.receive(json.loads(frames[1]), frames[2])
+    assert a[7] not in evictor.index.units
+    header, blob = release(evictor, 1, 8)
+    # Still named: the later turn's end holds those blocks now and needs them back.
+    assert header["status"] == "relay" and header["ranges"] == [[2, 8]] and blob == b"".join(a[2:8])
+    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [], 0))
+    assert evictor.leases.stats["landed_ok_blocks"] == 6
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # generation rank
 
