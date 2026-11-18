@@ -87,6 +87,7 @@ ENVS = (
     l1_exclusive.PRESAVE_LEAD_S_ENV,
     l1_exclusive.RING_RESERVE_ENV,
     l1_exclusive.APPLY_BLOCKS_ENV,
+    l1_exclusive.APPLY_MS_ENV,
     l1_exclusive.RESOLVE_ENV,
     l1_exclusive.PRESAVE_MIB_PER_ITER_ENV,
     l1_exclusive.PRESAVE_MATCHES_ENV,
@@ -1315,6 +1316,70 @@ def test_rescue_waits_for_the_save_threads_to_free_the_ring(fake_store, l1_env, 
         assert sum(copy.pages for copy in ops.copies) == 12 and len(ops.copies) >= 3
         assert presaver.mirror.counts["removed_rescued"] == 12
         wait_for(lambda: len(fake_store.objects) == 12)
+
+
+def test_a_removal_cut_by_the_bounded_apply_is_rescued_in_the_part_that_removes_it(
+    fake_store, l1_env, monkeypatch
+):
+    """Replay 1979051: a drain of more removals than the per-iteration bound was applied in parts, and the blocks of
+    a part that was not the drain's last were rescued only at the next drain point, after their pages had been
+    written again (8.6 % of the copies dropped by the byte guard)."""
+    rescue_env(monkeypatch)
+    monkeypatch.setenv(l1_exclusive.APPLY_BLOCKS_ENV, "2")
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops = FakeSink(), FakeOps()
+        presaver, kvm = engage(worker, NoLookups(), ops, sink)
+        tokens = prompt(1000, 3)
+        commit_with_pages(presaver, kvm, worker, sink, tokens, [3, 5, 7])
+        iterate(worker, kvm)
+        # Evicted after the after-schedule drain (or while a drain point was skipped): the next drain point takes
+        # the removals in two parts; every one is copied before that drain point returns.
+        sink.push(removed(tokens, [2, 1, 0]))
+        iterate(worker, kvm)
+        assert sum(copy.pages for copy in ops.copies) == 3
+        for slot in (3, 5, 7):
+            device.scribble(slot)  # the pages' next owner
+        wait_for(lambda: presaver._stats.guard["checked"] == 3)
+        assert presaver._stats.guard["dropped"] == 0
+        iterate(worker, kvm)  # the drain's last part: the removals are counted
+        assert presaver.mirror.counts["removed_rescued"] == 3 and not presaver._backlog
+
+
+def test_the_after_schedule_drain_applies_only_removals(fake_store, l1_env, monkeypatch):
+    rescue_env(monkeypatch)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops = FakeSink(), FakeOps()
+        presaver, kvm = engage(worker, NoLookups(), ops, sink)
+        old, new = prompt(1000, 2), prompt(2000, 3)
+        commit_with_pages(presaver, kvm, worker, sink, old, [1, 2])
+        iterate(worker, kvm)
+        # A commit made while scheduling and the evictions of the allocations: the stored run waits for the next
+        # iteration (its blocks are not tracked yet), the evicted blocks are rescued now.
+        sink.push(stored(new), removed(old, [1, 0]))
+        worker.start_load_kv("load stream")
+        assert presaver.mirror.counts["removed_rescued"] == 2
+        assert not any(w in presaver.mirror.nodes for w in wires(new))
+        iterate(worker, kvm)
+        assert all(w in presaver.mirror.nodes for w in wires(new)) and not presaver._backlog
+
+
+def test_stored_runs_are_taken_in_within_a_time_budget_one_part_at_least(
+    fake_store, l1_env, monkeypatch
+):
+    monkeypatch.setenv(l1_exclusive.APPLY_MS_ENV, "0")
+    monkeypatch.setattr(l1_exclusive, "APPLY_PART", 2)
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink = FakeSink()
+        presaver, kvm = engage(worker, NoLookups(), sink=sink)
+        tokens = prompt(1000, 6)
+        sink.push(stored(tokens))
+        iterate(worker, kvm)
+        # No time to spare: one part of two blocks per iteration, the rest waits in order.
+        assert len(presaver.mirror.nodes) == 2 and presaver._backlog_blocks == 4
+        iterate(worker, kvm, 2)
+        assert len(presaver.mirror.nodes) == 6 and not presaver._backlog
 
 
 def test_removals_go_ahead_of_waiting_stored_runs(fake_store, l1_env, monkeypatch):

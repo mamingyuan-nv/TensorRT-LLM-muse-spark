@@ -149,6 +149,11 @@ DEMOTE_ENV = "TRTLLM_MOONCAKE_STORE_L1_DEMOTE"
 #: stores ~512 blocks per 16k tokens, plus what loads and evictions add).
 APPLY_BLOCKS_ENV = "TRTLLM_MOONCAKE_STORE_L1_APPLY_BLOCKS_PER_ITER"
 DEFAULT_APPLY_BLOCKS = 4096
+#: Host milliseconds the stored runs taken in at the top of an iteration may take (at least one part each time: the
+#: rest waits, removals of known blocks go ahead regardless), and the part size the time is checked between.
+APPLY_MS_ENV = "TRTLLM_MOONCAKE_STORE_L1_APPLY_MS"
+DEFAULT_APPLY_MS = 15.0
+APPLY_PART = 512
 #: Iterations a backlog is worked off in (when nothing more arrives): while one lasts, the per-iteration bound is at
 #: least its largest size / this, so a sustained stream of more blocks than the bound neither starves the pre-save
 #: for long nor ends in one huge apply.
@@ -230,6 +235,7 @@ class L1Settings:
     resolve_ms: float = DEFAULT_RESOLVE_MS
     rescue: bool = True
     rescue_wait_ms: float = DEFAULT_RESCUE_WAIT_MS
+    apply_ms: float = DEFAULT_APPLY_MS
 
     @staticmethod
     def from_env() -> "L1Settings":
@@ -260,6 +266,7 @@ class L1Settings:
             rescue_wait_ms=max(
                 0.0, float(os.environ.get(RESCUE_WAIT_MS_ENV, DEFAULT_RESCUE_WAIT_MS))
             ),
+            apply_ms=max(0.0, float(os.environ.get(APPLY_MS_ENV, DEFAULT_APPLY_MS))),
         )
 
 
@@ -543,7 +550,7 @@ class _Stats:
     """Per-interval totals of the executor thread (the mirror keeps its own cumulative counts). `puts` and `guard`
     (cumulative) and the demote counts are written by save and loader threads under the pre-saver's lock."""
 
-    PHASES = ("apply", "resolve", "select", "queue")
+    PHASES = ("apply", "resolve", "select", "queue", "sched_drain", "sched_rescue")
 
     def __init__(self):
         self.reset(time.monotonic())
@@ -1082,15 +1089,15 @@ class L1Presaver:
     def after_schedule(self, stream=None) -> None:
         """The second drain of an iteration, right after its allocations and before anything writes the pages they
         took (the worker's `start_load_kv`, executor thread): blocks they evicted are rescued (`_rescue`), fenced on
-        this iteration's streams and `stream`. Stored runs taken in here are ordered after the next iteration's
-        marker (a commit made while scheduling may precede its forward)."""
+        this iteration's streams and `stream`. Only removals of known blocks are applied here (`_remove_ahead`), so
+        the cost is the evicted blocks' (and their copies'); stored runs wait for the top of the next iteration."""
         if not self.engaged or self._sink is None or not self._fence:
             return
         began = time.perf_counter()
         try:
             if stream is not None and not any(stream == s for s in self._fence):
                 self._fence.append(stream)
-            self._take_in(self.iteration + 1)
+            self._take_in(self.iteration + 1, apply=False)
             self._errors = 0
         except Exception as exc:  # noqa: BLE001 - a pre-save is an optimisation; the forward must go on
             self._errors += 1
@@ -1103,16 +1110,20 @@ class L1Presaver:
         finally:
             self._stats.after_ms.append(1e3 * (time.perf_counter() - began))
 
-    def _take_in(self, iteration: int) -> None:
+    def _take_in(self, iteration: int, apply: bool = True) -> None:
         """Apply this iteration's share of what waits for the mirror: the backlog, then the new drain, in order.
 
         At most `apply_blocks` blocks of events (more while a large backlog lasts: it is worked off in at most
-        `CATCH_UP_ITERS` iterations once nothing more arrives; all of it once it outgrew the mirror's cap). Each drain
-        is applied as its own `L1Mirror.apply`, in parts when the bound cuts it (`final=False` until its end); a run
-        the bound cuts is split at a block boundary (`_split_event`), or taken whole when it cannot be. Holds and
-        releases that came while events waited run between the drains they came between.
+        `CATCH_UP_ITERS` iterations once nothing more arrives; all of it once it outgrew the mirror's cap), and no
+        more than `apply_ms` of host time once a part went in (parts of APPLY_PART blocks). Each drain is applied
+        as its own `L1Mirror.apply`, in parts when a bound cuts it (`final=False` until its end); a run a bound cuts
+        is split at a block boundary (`_split_event`), or taken whole when it cannot be. Holds and releases that
+        came while events waited run between the drains they came between. Removals of known blocks left waiting
+        go ahead (`_remove_ahead`); with `apply` False that is all that is applied (the after-schedule drain).
         """
         backlog = self._backlog
+        stats = self._stats
+        began = time.perf_counter()
         drained = self._sink.drain_iteration_events()
         if drained or backlog:
             for event in drained:
@@ -1120,6 +1131,14 @@ class L1Presaver:
                 backlog.append(("event", event, blocks))
                 self._backlog_blocks += blocks
             backlog.append(("end", None, 0))
+        if not apply:
+            drained_at = time.perf_counter()
+            stats.phase("sched_drain", drained_at - began)
+            if backlog:
+                self._remove_ahead(iteration)
+            stats.phase("sched_rescue", time.perf_counter() - drained_at)
+            return
+        deadline = began + self._settings.apply_ms * 1e-3
         limit = self._settings.apply_blocks
         if limit <= 0 or self._backlog_blocks > self.mirror.cap:
             budget = self._backlog_blocks
@@ -1128,29 +1147,40 @@ class L1Presaver:
                 self._catch_up_rate, limit, -(-self._backlog_blocks // CATCH_UP_ITERS)
             )
         part: List = []
+        in_part = 0
+        progressed = False
         while backlog:
             kind, item, blocks = backlog[0]
             if kind == "end":
                 backlog.popleft()
                 self.mirror.apply(part, iteration, final=True)
-                part = []
+                part, in_part = [], 0
             elif kind == "call":
                 backlog.popleft()
                 item[0](*item[1])
             else:
-                if blocks > budget:
-                    if budget <= 0:
-                        break
-                    head, tail = _split_event(item, budget, self.tokens_per_block)
-                    if head is not None:
-                        backlog[0] = ("event", tail, blocks - budget)
-                        part.append(head)
-                        self._backlog_blocks -= budget
-                        break
-                backlog.popleft()
-                part.append(item)
-                self._backlog_blocks -= blocks
-                budget -= blocks
+                if budget <= 0 or (progressed and time.perf_counter() >= deadline):
+                    break
+                take = min(blocks, budget, APPLY_PART)
+                head = None
+                if take < blocks:
+                    head, tail = _split_event(item, take, self.tokens_per_block)
+                if head is not None:
+                    backlog[0] = ("event", tail, blocks - take)
+                    part.append(head)
+                else:
+                    take = (
+                        blocks  # whole (or a stored run with a partial block, which is not split)
+                    )
+                    backlog.popleft()
+                    part.append(item)
+                self._backlog_blocks -= take
+                budget -= take
+                in_part += take
+                progressed = True
+                if in_part >= APPLY_PART:
+                    self.mirror.apply(part, iteration, final=False)
+                    part, in_part = [], 0
         if part:
             self.mirror.apply(part, iteration, final=False)
         if backlog:

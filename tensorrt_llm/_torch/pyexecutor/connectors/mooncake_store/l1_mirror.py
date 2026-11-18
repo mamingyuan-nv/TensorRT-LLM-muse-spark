@@ -230,6 +230,8 @@ class L1Mirror:
         self.removed_total = 0
         #: Removed blocks of a drain applied in parts, until its last part (a re-store in a later part keeps them).
         self._carry: Dict[int, MirrorNode] = {}
+        #: Removed blocks offered to the rescue, until they are counted: wire -> whether it copied them.
+        self._offered: Dict[int, bool] = {}
         #: Nodes of blocks that left, to reuse, oldest first, and the iteration each left in (two queues: no tuple per
         #: block for the garbage collector to track).
         self._spare: Deque[MirrorNode] = deque()
@@ -298,10 +300,12 @@ class L1Mirror:
         sequence, kvCache.cpp; or evicts and recommits it within one iteration) keeps its node and its history, is not
         counted as having left, and is resolved again: its page may be another one now. A drain may be applied in
         consecutive parts: every part but its last passes `final=False`, and the blocks removed so far wait for the
-        last part, exactly as within one call.
+        last part to be counted, exactly as within one call. They are offered to the rescue in the part that removes
+        them, though: their pages may be reused right after this drain point, long before the drain's last part.
         """
         removed = self._carry
         self._iteration = iteration
+        fresh: List[MirrorNode] = []
         for event in events:
             token_ids = getattr(event, "token_ids", None)
             if token_ids is None:
@@ -313,8 +317,11 @@ class L1Mirror:
                         continue
                     self._unlink(node)
                     removed[node.wire] = node
+                    fresh.append(node)
             else:
                 self._store_run(event, token_ids, iteration, removed)
+        if fresh:
+            self._offer(fresh)
         if not final:
             return
         self._carry = {}
@@ -356,19 +363,30 @@ class L1Mirror:
             and not self.in_store(node, now)
         )
 
+    def _offer(self, nodes: List[MirrorNode]) -> None:
+        """Offer blocks that just left the tree to the rescue (blocks promoted from the store last). A rescued block
+        counts as saved from then on (it may come back in the same drain: a re-attach)."""
+        if self.rescue is None:
+            return
+        now = self._clock()
+        offered = [n for n in nodes if self.rescuable(n, now) and n.wire not in self._offered]
+        if not offered:
+            return
+        offered.sort(key=lambda n: n.store_copy == PROMOTED)
+        rescued = set(self.rescue(offered))
+        for node in offered:
+            self._offered[node.wire] = node.wire in rescued
+            if node.wire in rescued:
+                node.saved_at = now
+                node.store_copy = NO_COPY
+
     def _leave(self, nodes: List[MirrorNode], iteration: int) -> None:
-        """Blocks that left the tree: offered to the rescue (blocks promoted from the store last), then counted."""
-        rescued = ()
-        offered = ()
-        if self.rescue is not None and nodes:
-            now = self._clock()
-            offered = [n for n in nodes if self.rescuable(n, now)]
-            if offered:
-                offered.sort(key=lambda n: n.store_copy == PROMOTED)
-                rescued = set(self.rescue(offered))
-                offered = {n.wire for n in offered}
+        """Blocks that left the tree: offered to the rescue unless they were when removed, then counted."""
+        self._offer(nodes)
+        offered = self._offered
         for node in nodes:
-            self._account_removal(node, node.wire in rescued, node.wire in offered)
+            outcome = offered.pop(node.wire, None)
+            self._account_removal(node, outcome is True, outcome is not None)
             self._retire(node, iteration)
 
     def _retire(self, node: MirrorNode, iteration: int) -> None:
@@ -417,6 +435,7 @@ class L1Mirror:
             if node is not None:
                 self.counts["restored"] += 1
                 self.removed_total -= 1
+                self._offered.pop(wire, None)
             else:
                 node = self._new_node(wire)
             conn = None
