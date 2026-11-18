@@ -1544,7 +1544,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         Synchronous loads land before the forward pass. An asynchronous prefix
         load's request is parked outside the batch, so its pages go to the
         loader thread and are reported through `get_finished_prefix_loads`.
+
+        L1-exclusive first rescues what this iteration's allocations evicted,
+        before any load or the forward can write those pages.
         """
+        presaver = self.l1_presaver
+        if presaver is not None:
+            presaver.after_schedule(stream)
         self._poll_l1_peer()
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         if metadata is None:

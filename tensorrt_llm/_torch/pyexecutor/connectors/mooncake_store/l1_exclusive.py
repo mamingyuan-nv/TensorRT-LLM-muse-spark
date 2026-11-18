@@ -26,6 +26,9 @@ Pieces:
   cache salt, LoRA or multimodal digests); sliding-window prompt-end window saves are unchanged.
 * `l1_mirror.L1Mirror`: KVCM's FA eviction order, from a private native event sink (kv_cache_manager_v2.py attaches
   one when this is on and no KV cache events are configured) and the scheduler's holds and releases.
+* Resolution from the page table: the scheduler's hold carries the request's page per block (`hold(..., pages=)`), so
+  a block is resolved when its stored event is taken in, with no lookup; what no hold gave a page (or two holds gave two
+  pages) is resolved as below.
 * Resolution, at store time: each iteration, the blocks stored since the last one get their pages from a match on the
   path to the end of their run (a prefill chunk: one match per chunk resolves all of it), while the request that
   committed them still holds them (the match is pruned to the last sliding-window endpoint whose window is on the
@@ -56,8 +59,23 @@ Pieces:
 * L2 dedup: after an asynchronous load lands every FA block of a stored prompt end in this rank's L1, the evictor is
   told to remove that end's FA blocks no other retained end shares first when the pool needs room (never window pages;
   eviction.py demotion).
+* Rescue at eviction (TRTLLM_MOONCAKE_STORE_L1_RESCUE, default on): the pre-save works ahead of the evictions it
+  predicts, but KVCM evicts what it evicts -- a 28 GiB prefix load evicts 28 GiB in one allocation, and holds the
+  mirror never sees (a donor's pin, a transient cache) reorder its LRU. So the sink is also drained right after the
+  iteration's allocations, before anything can write the pages they took (the worker's `start_load_kv`: before the
+  loads it starts, the forward and anything else on either executor stream), and every block that just left, is
+  resolved and the store does not hold is copied into the ring then, both streams fenced on the copy, with the same
+  byte guard. If the ring is short the executor thread waits for the save threads to free it, at most
+  TRTLLM_MOONCAKE_STORE_L1_RESCUE_WAIT_MS per iteration (the GPU is still on the previous forward under the overlap
+  scheduler); what does not fit is lost ("rescue short"). Blocks a load promoted from the store go last.
+* Bounded apply without a stall: stored runs are taken in within APPLY_BLOCKS per drain point, but removals of known
+  blocks are applied at once (they are cheap and say which pages are about to be reused), so the pre-save and the
+  rescue go on while a burst of stored events waits.
+* Store copies: blocks the request's lookup found in the store count as in it (never pre-saved, not lost); blocks an
+  asynchronous load promoted are not pre-saved and are rescued last (l1_mirror.py).
 * Loss f: FA blocks that leave L1 without a copy are recomputed if asked for again; one INFO line per 30 s counts them
-  by reason with the eviction rate, the pre-save volume, the mirror and the per-iteration cost by phase.
+  by reason with the eviction rate, the pre-save and rescue volume, the mirror and the per-iteration cost by phase.
+  f counts blocks only this rank held: lost / (lost + pre-saved + rescued).
 
 Needs copy-on-save (TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE=1) and attention DP (or one rank).
 """
@@ -81,7 +99,7 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from .l1_mirror import DEFAULT_SEED, L1Mirror, MirrorNode, wire_hash
+from .l1_mirror import DEFAULT_SEED, IN_STORE, PROMOTED, L1Mirror, MirrorNode, wire_hash
 from .metadata import PageTransfer, RequestTransfers
 from .staging import _DEVICE_TO_HOST, _memcpy_async, _memcpy_batch
 from .worker import COPY_ON_SAVE_ENV, LOAD_STATS_INTERVAL, _Snapshot
@@ -135,6 +153,17 @@ DEFAULT_APPLY_BLOCKS = 4096
 #: least its largest size / this, so a sustained stream of more blocks than the bound neither starves the pre-save
 #: for long nor ends in one huge apply.
 CATCH_UP_ITERS = 8
+#: 0 turns off the rescue at eviction (default on): blocks that just left the cache, are resolved and the store does not
+#: hold are copied right after the iteration's allocations, before anything reuses their pages.
+RESCUE_ENV = "TRTLLM_MOONCAKE_STORE_L1_RESCUE"
+#: Milliseconds per iteration the executor thread may wait for ring space for a rescue (the save threads free it as
+#: their puts land; ~20 GiB/s per thread was measured). 0: copy what fits, never wait.
+RESCUE_WAIT_MS_ENV = "TRTLLM_MOONCAKE_STORE_L1_RESCUE_WAIT_MS"
+DEFAULT_RESCUE_WAIT_MS = 200.0
+#: Largest share of the ring one rescue batch takes (the save threads drain one batch while the next is copied).
+RESCUE_BATCH_SHARE = 0.5
+#: Host seconds between looks at the ring while a rescue waits for room.
+RESCUE_POLL_S = 0.0005
 #: How blocks' pages are found at store time: "cache" a transient suspended KV cache created on the blocks' path and
 #: closed right away, under the KV cache manager's API lock (safe beside the cross-worker pin thread of
 #: TRTLLM_KV_L1_GLOBAL, which creates and closes caches off the executor thread; three calls that drop the GIL and
@@ -152,6 +181,10 @@ RATE_SLOW_TAU_S = 10.0
 SAMPLE_BYTES = 32
 #: Pinned host bytes for the references being captured (a few iterations' worth; ~180k pages at 96 B).
 SAMPLE_BUFFER_BYTES = 16 << 20
+#: References captured per iteration at most (a load resolved from its page table brings tens of thousands of blocks at
+#: once; ~2-3 us of host time each): blocks only this rank holds first, then promoted ones, then store copies; the rest
+#: wait for the next iterations with their pages.
+CAPTURES_PER_ITER = 8192
 #: Pending blocks no run end covers looked at per iteration, once every run end had its turn (retries, chains whose
 #: end left the cache).
 RESOLVE_CANDIDATES = 64
@@ -195,6 +228,8 @@ class L1Settings:
     apply_blocks: int = DEFAULT_APPLY_BLOCKS
     resolver: str = "cache"
     resolve_ms: float = DEFAULT_RESOLVE_MS
+    rescue: bool = True
+    rescue_wait_ms: float = DEFAULT_RESCUE_WAIT_MS
 
     @staticmethod
     def from_env() -> "L1Settings":
@@ -221,6 +256,10 @@ class L1Settings:
                 os.environ.get(RESOLVE_ENV, "").strip().lower(), "auto"
             ),
             resolve_ms=max(0.0, float(os.environ.get(RESOLVE_MS_ENV, DEFAULT_RESOLVE_MS))),
+            rescue=os.environ.get(RESCUE_ENV, "1") != "0",
+            rescue_wait_ms=max(
+                0.0, float(os.environ.get(RESCUE_WAIT_MS_ENV, DEFAULT_RESCUE_WAIT_MS))
+            ),
         )
 
 
@@ -533,6 +572,16 @@ class _Stats:
         #: The slowest slot lookup (host ms) and the longest path looked up (blocks).
         self.lookup_ms_max = 0.0
         self.lookup_blocks_max = 0
+        #: Rescues: blocks copied at eviction (and bytes), blocks offered that did not fit, executor milliseconds spent
+        #: waiting for ring room (total and most in one iteration), host milliseconds of the after-schedule drains.
+        self.rescued_blocks = 0
+        self.rescued_bytes = 0
+        self.rescue_short = 0
+        self.rescue_wait_ms = 0.0
+        self.rescue_wait_ms_max = 0.0
+        self.after_ms: List[float] = []
+        #: Removals applied ahead of waiting stored events.
+        self.removed_ahead = 0
 
     def phase(self, name: str, seconds: float) -> None:
         entry = self.phase_ms[name]
@@ -658,6 +707,13 @@ class L1Presaver:
         self.rate_slow = 0.0
         self._last_step: Optional[float] = None
         self.window_bytes = settings.window_min_bytes
+        #: This iteration's executor streams (the hook's, plus the stream `after_schedule` was given): every copy is
+        #: fenced on them. Empty until the first hook.
+        self._fence: List = []
+        #: Seconds the rescue may still wait for ring room in this iteration.
+        self._rescue_wait_left = 0.0
+        if settings.rescue:
+            self.mirror.rescue = self._rescue
 
     @classmethod
     def create(cls, worker) -> Optional["L1Presaver"]:
@@ -767,9 +823,33 @@ class L1Presaver:
         else:
             function(*args)
 
-    def hold(self, request_id: int, hashes: Sequence[bytes], upto: int) -> None:
-        # `hashes` only grows (the request's chain); blocks [0, upto) are fixed now.
-        self._mirror_call(self.mirror.hold, request_id, hashes, upto)
+    def hold(
+        self,
+        request_id: int,
+        hashes: Sequence[bytes],
+        upto: int,
+        pages=None,
+        stored: Optional[Tuple[int, int]] = None,
+        promoted: Optional[Tuple[int, int]] = None,
+    ) -> None:
+        """A running request holds blocks [0, upto) of its chain (`hashes` only grows; blocks [0, upto) are fixed).
+
+        Args:
+            pages: The request's page table: page indices by block ordinal per layer group, a mapping (the
+                scheduler's `pages`) or a sequence indexed by layer group id; the newly held blocks are resolved with
+                it (only appended to by the caller, so kept by reference while KV events wait).
+            stored: Blocks [from, end) the request's lookup found in the store.
+            promoted: Blocks [from, end) of an asynchronous load whose store copy the evictor demotes.
+        """
+        rows = None
+        if pages is not None:
+            get = (
+                pages.get
+                if hasattr(pages, "get")
+                else (lambda g: pages[g] if 0 <= g < len(pages) else None)
+            )
+            rows = [get(group) for group in self.fa_groups]
+        self._mirror_call(self.mirror.hold, request_id, hashes, upto, rows, stored, promoted)
 
     def release(
         self, request_id: int, pages_by_layer_group: Optional[Sequence[Sequence[int]]] = None
@@ -785,14 +865,16 @@ class L1Presaver:
                 slots = [None if row is None else list(row) for row in slots]
         self._mirror_call(self.mirror.release, request_id, slots)
 
-    def note_promotion(self, request_id: int, end_hash: bytes, blocks: int) -> None:
-        """An asynchronous load will bring `blocks` full-attention blocks ending at `end_hash` into this L1."""
+    def note_promotion(self, request_id: int, end_hash: bytes, blocks: int) -> bool:
+        """An asynchronous load will bring `blocks` full-attention blocks ending at `end_hash` into this L1. True when
+        the evictor will be told to demote their store copy once the load lands (then they are promoted)."""
         if not self._settings.demote or getattr(self._worker, "endpoint_publisher", None) is None:
-            return
+            return False
         with self._lock:
             if len(self._promotions) >= PROMOTIONS_CAP:
                 self._promotions.clear()
             self._promotions[request_id] = (end_hash, int(blocks))
+        return True
 
     # ---- loader side (loader threads) ----
 
@@ -954,6 +1036,8 @@ class L1Presaver:
         t0 = time.perf_counter()
         self.iteration += 1
         iteration = self.iteration
+        self._fence = list(fence)
+        self._rescue_wait_left = self._settings.rescue_wait_ms * 1e-3
         self._ready[iteration] = self._ops.mark(fence)
         while len(self._ready) > READY_EVENTS:
             self._ready.popitem(last=False)
@@ -971,11 +1055,10 @@ class L1Presaver:
         t2 = time.perf_counter()
         stats.phase("resolve", t2 - t1)
         if self._backlog:
-            # The mirror is behind KVCM: a block it shows may already have left the cache, so nothing is picked until
-            # it caught up (resolution goes on: the tree answers it, for blocks a request is known to hold).
+            # Stored runs wait (bounded apply); removals of known blocks did not (`_remove_ahead`), so what the mirror
+            # shows is still in the cache and the pre-save goes on.
             stats.behind += 1
             stats.behind_blocks = max(stats.behind_blocks, self._backlog_blocks)
-            return
         ring = self._worker._snapshot_ring
         budget = min(
             self._settings.iter_bytes,
@@ -990,9 +1073,35 @@ class L1Presaver:
             picked = self.mirror.select(self.window_bytes, budget)
         t3 = time.perf_counter()
         stats.phase("select", t3 - t2)
-        if picked:
-            self._queue_copy(picked, fence)
+        if picked and self._queue_copy(picked, fence):
+            self.mirror.mark_saved(picked)
+            stats.queued_blocks += len(picked)
+            stats.queued_bytes += len(picked) * self.block_bytes
         stats.phase("queue", time.perf_counter() - t3)
+
+    def after_schedule(self, stream=None) -> None:
+        """The second drain of an iteration, right after its allocations and before anything writes the pages they
+        took (the worker's `start_load_kv`, executor thread): blocks they evicted are rescued (`_rescue`), fenced on
+        this iteration's streams and `stream`. Stored runs taken in here are ordered after the next iteration's
+        marker (a commit made while scheduling may precede its forward)."""
+        if not self.engaged or self._sink is None or not self._fence:
+            return
+        began = time.perf_counter()
+        try:
+            if stream is not None and not any(stream == s for s in self._fence):
+                self._fence.append(stream)
+            self._take_in(self.iteration + 1)
+            self._errors = 0
+        except Exception as exc:  # noqa: BLE001 - a pre-save is an optimisation; the forward must go on
+            self._errors += 1
+            logger.error(
+                f"mooncake-store rank {self._rank} L1-exclusive after-schedule drain failed ({self._errors} in a "
+                f"row): {type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            )
+            if self._errors >= MAX_ERRORS:
+                self._disable(f"{self._errors} pre-save failures in a row")
+        finally:
+            self._stats.after_ms.append(1e3 * (time.perf_counter() - began))
 
     def _take_in(self, iteration: int) -> None:
         """Apply this iteration's share of what waits for the mirror: the backlog, then the new drain, in order.
@@ -1044,8 +1153,42 @@ class L1Presaver:
                 budget -= blocks
         if part:
             self.mirror.apply(part, iteration, final=False)
-        if not backlog:
+        if backlog:
+            self._remove_ahead(iteration)
+        else:
             self._catch_up_rate = 0
+
+    def _remove_ahead(self, iteration: int) -> None:
+        """While stored runs wait, apply the waiting removals of blocks the mirror knows that no waiting stored event
+        names (a block detached and attached again stays in order): their pages are about to be reused, so they are
+        rescued now, and the pre-save does not pick them."""
+        backlog = self._backlog
+        stores: set = set()
+        removals: List[int] = []
+        for index, (kind, item, blocks) in enumerate(backlog):
+            if kind != "event" or not blocks:
+                continue
+            if getattr(item, "token_ids", None) is not None:
+                stores.update(int(wire) for wire in item.block_hashes)
+            else:
+                removals.append(index)
+        nodes = self.mirror.nodes
+        ahead: List[int] = []
+        for index in removals:
+            _, item, blocks = backlog[index]
+            keep = []
+            for wire in item.block_hashes:
+                wire = int(wire)
+                if wire in nodes and wire not in stores:
+                    ahead.append(wire)
+                else:
+                    keep.append(wire)
+            if len(keep) != blocks:
+                backlog[index] = ("event", SimpleNamespace(block_hashes=keep), len(keep))
+                self._backlog_blocks -= blocks - len(keep)
+        if ahead:
+            self.mirror.remove_now(ahead, iteration)
+            self._stats.removed_ahead += len(ahead)
 
     def _update_rate(self) -> None:
         """Follow the eviction rate: full-attention bytes leaving L1 per second, a fast and a slow estimate."""
@@ -1095,8 +1238,10 @@ class L1Presaver:
         return None, tuple(found)
 
     def _resolve(self, iteration: int, fence: Sequence) -> None:
-        """Resolve the blocks stored lately, a whole chunk per match: a tip (the newest pending block of a stored run,
-        `L1Mirror.tips`) is matched on its path, which gives the pages of every pending block above it as well.
+        """Capture the references of blocks resolved from page tables (`L1Mirror.resolved_now`: no lookup), at most
+        CAPTURES_PER_ITER per iteration; then resolve the blocks stored lately that no hold gave a page, a whole chunk
+        per match: a tip (the newest pending block of a stored run, `L1Mirror.tips`) is matched on its path, which
+        gives the pages of every pending block above it as well.
 
         Order: tips their request released first, the earliest released first -- they are the next to go cold, and
         once the request's KV cache closes, their sliding window (and with it the match) can go too -- then the held
@@ -1129,14 +1274,19 @@ class L1Presaver:
         left = 0
         # Blocks resolved earlier whose reference found no room then go first (still the block's page while the
         # block is in the tree: a committed page never changes).
-        resolved: List[MirrorNode] = [
-            n
-            for n, epoch in self._capture_wait
-            if n.epoch == epoch
-            and mirror.nodes.get(n.wire) is n
-            and n.slots is not None
-            and n.ref is None
-        ]
+        waiting, mirror.resolved_now = self._capture_wait + mirror.resolved_now, []
+        resolved: List[MirrorNode] = []
+        seen = set()
+        for n, epoch in waiting:
+            if (
+                n.epoch == epoch
+                and mirror.nodes.get(n.wire) is n
+                and n.slots is not None
+                and n.ref is None
+                and id(n) not in seen
+            ):
+                seen.add(id(n))
+                resolved.append(n)
         self._capture_wait = []
         tried = set()
         try:
@@ -1167,6 +1317,12 @@ class L1Presaver:
             if left:
                 stats.tips_left_iters += 1
                 stats.tips_left = max(stats.tips_left, left)
+            if len(resolved) > CAPTURES_PER_ITER:
+                resolved.sort(
+                    key=lambda n: 2 if n.store_copy == IN_STORE else int(n.store_copy == PROMOTED)
+                )
+                self._capture_wait.extend((n, n.epoch) for n in resolved[CAPTURES_PER_ITER:])
+                del resolved[CAPTURES_PER_ITER:]
             if resolved:
                 self._capture(resolved, iteration, fence)
 
@@ -1331,16 +1487,53 @@ class L1Presaver:
 
     # ---- the copy ----
 
-    def _queue_copy(self, nodes: List[MirrorNode], fence: Sequence) -> None:
+    def _rescue(self, nodes: List[MirrorNode]) -> List[int]:
+        """Copy blocks KVCM just evicted (the mirror's `rescue`): resolved, not in the store, blocks a load promoted
+        last. Called at a drain, before anything reuses their pages: right after the iteration's allocations
+        (`after_schedule`), or at the top of the next iteration for anything evicted later. Batches of at most half
+        the ring; while the ring is short the executor thread waits for the save threads, within this iteration's
+        RESCUE_WAIT_MS. Returns the wires copied (the rest are lost, "rescue short")."""
+        fence = self._fence
+        if not fence or self._ops is None:
+            return []
+        ring = self._worker._snapshot_ring
+        per_block = self.block_bytes + self.ref_len
+        batch_cap = max(1, int(ring.capacity * RESCUE_BATCH_SHARE) // per_block)
+        stats = self._stats
+        rescued: List[int] = []
+        waited = 0.0
+        index = 0
+        while index < len(nodes):
+            count = min(len(nodes) - index, batch_cap, ring.largest() // per_block)
+            if count > 0:
+                batch = nodes[index : index + count]
+                if self._queue_copy(batch, fence):
+                    rescued.extend(node.wire for node in batch)
+                    index += count
+                    continue
+            if waited >= self._rescue_wait_left:
+                break
+            began = time.perf_counter()
+            time.sleep(RESCUE_POLL_S)
+            waited += time.perf_counter() - began
+        self._rescue_wait_left = max(0.0, self._rescue_wait_left - waited)
+        stats.rescued_blocks += index
+        stats.rescued_bytes += index * self.block_bytes
+        stats.rescue_short += len(nodes) - index
+        stats.rescue_wait_ms += 1e3 * waited
+        stats.rescue_wait_ms_max = max(stats.rescue_wait_ms_max, 1e3 * waited)
+        return rescued
+
+    def _queue_copy(self, nodes: List[MirrorNode], fence: Sequence) -> bool:
         """Copy `nodes`' pages into the ring, then their samples once more from the device, and queue the put (with
-        the byte guard) on the save threads, as copy-on-save does."""
+        the byte guard) on the save threads, as copy-on-save does. False when the ring had no room for them."""
         worker = self._worker
         need = len(nodes) * (self.block_bytes + self.ref_len)
         ring = worker._snapshot_ring
         offset = ring.take(need)
         if offset is None:
             self._stats.ring_full += 1
-            return
+            return False
         queued = issued = False
         try:
             base = ring.address(offset)
@@ -1442,9 +1635,7 @@ class L1Presaver:
                     if drain is not None:
                         drain()
                 ring.give_back(offset)
-        self.mirror.mark_saved(nodes)
-        self._stats.queued_blocks += len(nodes)
-        self._stats.queued_bytes += len(nodes) * self.block_bytes
+        return True
 
     # ---- report ----
 
@@ -1466,7 +1657,7 @@ class L1Presaver:
         self._reported_puts, self._reported_guard = puts, guard
         gib = float(1 << 30)
         block_gib = self.block_bytes / gib
-        leaving = d["lost"] + d["removed_presaved"]
+        leaving = d["lost"] + d["removed_presaved"] + d["removed_rescued"]
         host = sorted(stats.host_ms)
         host_part = (
             f"{sum(host) / len(host):.2f} ms/iter mean, p90 {host[int(0.9 * (len(host) - 1))]:.2f}, max {host[-1]:.2f}"
@@ -1477,6 +1668,12 @@ class L1Presaver:
         phases = ", ".join(
             f"{name} {total / iters:.2f}/{peak:.1f}"
             for name, (total, peak) in stats.phase_ms.items()
+        )
+        after = sorted(stats.after_ms)
+        after_part = (
+            f"{sum(after) / len(after):.2f} ms mean, max {after[-1]:.2f} over {len(after)}"
+            if after
+            else "n/a"
         )
         copy_ms, copies = self._ops.take_copy_ms() if self._ops is not None else (0.0, 0)
         sink_stats = getattr(self._sink, "stats", None)
@@ -1489,14 +1686,20 @@ class L1Presaver:
             f"{stats.queued_bytes / gib / elapsed:.3f} GiB/s) in {elapsed:.0f}s; puts written {p['written']} "
             f"present {p['present']} failed {p['failed']} ({d['put_failed']} blocks sent back); byte "
             f"guard checked {g['checked']} dropped {g['dropped']}; L1 removals {d['removed']}: presaved "
-            f"{d['removed_presaved']}, lost {d['lost']} ({d['lost'] * block_gib:.2f} GiB, f "
+            f"{d['removed_presaved']}, rescued {d['removed_rescued']}, in store {d['removed_in_store']}, promoted "
+            f"{d['removed_promoted']}, lost {d['lost']} ({d['lost'] * block_gib:.2f} GiB, f "
             f"{100.0 * d['lost'] / max(1, leaving):.2f} %: never tried {d['lost_never_tried']}, unresolved "
-            f"{d['lost_unresolved']}, guard {d['lost_guard']}), held {d['removed_held']}, untracked "
-            f"{d['removed_untracked']}, unknown {d['removed_unknown']}; mirror {mirror.tracked} blocks "
+            f"{d['lost_unresolved']}, guard {d['lost_guard']}, rescue short {d['lost_rescue_short']}), held "
+            f"{d['removed_held']}, untracked {d['removed_untracked']}, unknown {d['removed_unknown']}; rescue "
+            f"{stats.rescued_blocks} blocks ({stats.rescued_bytes / gib:.2f} GiB), short {stats.rescue_short}, "
+            f"waited {stats.rescue_wait_ms:.0f} ms (at most {stats.rescue_wait_ms_max:.0f} in one iteration), "
+            f"removals ahead of stored runs {stats.removed_ahead}, after-schedule {after_part}; "
+            f"mirror {mirror.tracked} blocks "
             f"({mirror.tracked * block_gib:.1f} GiB: cold saved {len(mirror.cold_saved)}, lru {len(mirror.lru)}, held "
             f"{mirror.held}, unresolved {len(mirror.pending)}), untracked {mirror.untracked}; resolved {d['resolved']} "
-            f"(unreachable {d['resolve_unreachable']}, partial {d['resolve_partial']}, unheld "
-            f"{d['resolve_unheld']}, conflict "
+            f"(from page tables {d['resolved_from_pages']}, page mismatch {d['page_mismatch']}, marked in store "
+            f"{d['marked_in_store']}, promoted {d['marked_promoted']}; unreachable {d['resolve_unreachable']}, "
+            f"partial {d['resolve_partial']}, unheld {d['resolve_unheld']}, conflict "
             f"{d['resolve_conflict']}, release mismatch {d['release_mismatch']}) in {stats.matches} slot lookups, "
             f"{len(mirror.tips)} run ends waiting (left over in {stats.tips_left_iters} iters, at most "
             f"{stats.tips_left}), slowest lookup {stats.lookup_ms_max:.1f} ms (longest path "

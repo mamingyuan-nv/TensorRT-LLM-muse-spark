@@ -93,6 +93,8 @@ ENVS = (
     l1_exclusive.RESOLVE_MS_ENV,
     l1_exclusive.TRUST_S_ENV,
     l1_exclusive.DEMOTE_ENV,
+    l1_exclusive.RESCUE_ENV,
+    l1_exclusive.RESCUE_WAIT_MS_ENV,
     worker_module.COPY_ON_SAVE_ENV,
     worker_module.COPY_ON_SAVE_GIB_ENV,
     "TRTLLM_MOONCAKE_STORE_EVICTOR",
@@ -1097,7 +1099,7 @@ def test_presave_waits_for_the_oldest_retained_iteration_of_old_blocks(fake_stor
         assert copy.after is ops.marks[-l1_exclusive.READY_EVENTS][0]
 
 
-def test_bounded_apply_takes_a_burst_in_over_iterations_and_picks_nothing_meanwhile(
+def test_bounded_apply_takes_a_burst_in_over_iterations_and_presaves_meanwhile(
     fake_store, l1_env, monkeypatch
 ):
     monkeypatch.setenv(l1_exclusive.APPLY_BLOCKS_ENV, "2")
@@ -1112,9 +1114,10 @@ def test_bounded_apply_takes_a_burst_in_over_iterations_and_picks_nothing_meanwh
         sink.push(stored(tokens))
         presaver.hold(2, chain(tokens), 6)  # comes while the burst waits: applied after it
         iterate(worker, kvm)
-        # Two blocks of the run taken in (split at a block boundary), the rest waits; nothing is picked meanwhile.
+        # Two blocks of the run taken in (split at a block boundary), the rest waits; the cold block the mirror knows
+        # is pre-saved meanwhile (removals of known blocks never wait behind stored runs).
         assert len(presaver.mirror.nodes) == 1 + 2 and presaver._stats.behind == 1
-        assert ops.copies == []
+        assert len(ops.copies) == 1 and ops.copies[0].srcs == [device.address(1)]
         iterate(worker, kvm, 2)
         assert len(presaver.mirror.nodes) == 1 + 6 and not presaver._backlog
         # The hold was applied after the burst, in order: the burst's blocks are held, the old block is cold.
@@ -1124,7 +1127,222 @@ def test_bounded_apply_takes_a_burst_in_over_iterations_and_picks_nothing_meanwh
             range(6)
         )
         iterate(worker, kvm)
-        assert len(ops.copies) == 1 and ops.copies[0].srcs == [device.address(1)]
+        assert len(ops.copies) == 1
+
+
+class NoLookups(FakeMatcher):
+    """A resolver that must not be needed: every block got its page from a hold's page table."""
+
+    def __call__(self, tokens, life_cycle_id):
+        raise AssertionError("resolved by a lookup although the hold carried the page table")
+
+
+def commit_with_pages(
+    presaver, kvm, worker, sink, tokens, slots, request_id=7, release=True, **marks
+):
+    """A request holds its chain with its page table (as the scheduler does), commits it, and ends."""
+    presaver.hold(request_id, chain(tokens), len(slots), pages={0: list(slots)}, **marks)
+    sink.push(stored(tokens))
+    iterate(worker, kvm, 2)
+    if release:
+        presaver.release(request_id, [list(slots)])
+
+
+def test_mirror_takes_pages_and_store_copies_from_holds():
+    mirror = make_mirror()
+    a, b = prompt(100, 4), prompt(500, 2)
+    # Held before its stored event (the pass that computes it): kept until the event comes.
+    mirror.hold(1, chain(a), 4, pages=[[3, 5, 7, 9]], stored=(0, 2), promoted=(0, 1))
+    assert len(mirror.expected) == 4
+    mirror.apply([stored(a)], 1)
+    nodes = [mirror.nodes[w] for w in wires(a)]
+    assert [n.slots for n in nodes] == [(3,), (5,), (7,), (9,)] and not mirror.expected
+    assert [n for n, _ in mirror.resolved_now] == nodes
+    assert mirror.counts["resolved_from_pages"] == 4
+    # Block 0 was promoted by a load, block 1 is in the store, blocks 2-3 only here.
+    assert [n.store_copy for n in nodes] == [2, 1, 0, 0]
+    assert mirror.in_store(nodes[1]) and not mirror.in_store(nodes[0])
+    # Held after its stored event (a local prefix the request reuses): resolved on the spot.
+    mirror.apply([stored(b)], 2)
+    mirror.hold(2, chain(b), 2, pages=[[11, BAD_PAGE_INDEX]])
+    first, second = (mirror.nodes[w] for w in wires(b))
+    assert first.slots == (11,) and second.slots is None
+    # Two holds, two pages for one block not stored yet: the lookup decides.
+    c = prompt(900, 1)
+    mirror.hold(3, chain(c), 1, pages=[[12]])
+    mirror.hold(4, chain(c), 1, pages=[[13]])
+    mirror.apply([stored(c)], 3)
+    assert mirror.nodes[wires(c)[0]].slots is None and mirror.counts["page_mismatch"] == 1
+    # A later hold with another page leaves a resolved block's page alone.
+    mirror.hold(5, chain(a), 1, pages=[[15]])
+    assert nodes[0].slots == (3,) and mirror.counts["page_mismatch"] == 2
+    for node in nodes:
+        mirror.set_ref(node, b"r")
+    mirror.release(1)
+    mirror.release(5)
+    # Neither store copy is pre-saved while a rescue stands by; the blocks only this rank holds are.
+    mirror.rescue = lambda leaving: []
+    assert mirror.select(4 * PAGE, 4 * PAGE) == [nodes[3], nodes[2]]
+    # Without a rescue a promoted block is pre-saved like any other (its store copy may go first).
+    mirror.rescue = None
+    assert mirror.select(4 * PAGE, 4 * PAGE) == [nodes[3], nodes[2], nodes[0]]
+    mirror.apply([removed(a, [3, 2, 1, 0])], 4)
+    counts = mirror.counts
+    assert counts["removed_in_store"] == 1 and counts["removed_promoted"] == 1
+    assert counts["lost"] == 2 and counts["lost_never_tried"] == 2
+
+
+def test_mirror_offers_leaving_blocks_to_the_rescue_unique_ones_first():
+    mirror = make_mirror()
+    tokens = prompt(100, 5)
+    mirror.hold(1, chain(tokens), 5, pages=[[1, 2, 3, 4, 5]], stored=(4, 5), promoted=(0, 1))
+    mirror.apply([stored(tokens)], 1)
+    nodes = [mirror.nodes[w] for w in wires(tokens)]
+    for node in nodes[:4]:
+        mirror.set_ref(node, b"r")
+    mirror.release(1)
+    offered = []
+
+    def rescue(candidates):
+        offered.append([n.depth for n in candidates])
+        return [n.wire for n in candidates[:2]]
+
+    mirror.rescue = rescue
+    mirror.apply([removed(tokens, [4, 3, 2, 1, 0])], 2)
+    # Block 4 is in the store: not offered. The other four are, leaves first, the promoted block 0 last; the rescue
+    # took the first two.
+    assert offered == [[3, 2, 1, 0]]
+    counts = mirror.counts
+    assert counts["removed_rescued"] == 2 and counts["removed_in_store"] == 1
+    assert counts["lost_rescue_short"] == 1 and counts["removed_promoted"] == 1
+    assert counts["lost"] == 1
+
+
+def test_page_table_resolution_needs_no_lookup(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops = FakeSink(), FakeOps()
+        presaver, kvm = engage(worker, NoLookups(), ops, sink)
+        tokens = prompt(1000, 4)
+        commit_with_pages(presaver, kvm, worker, sink, tokens, [3, 5, 7, 9])
+        assert all(n.resolved for n in presaver.mirror.by_conn.values())
+        iterate(worker, kvm)
+        wait_for(lambda: len(fake_store.objects) == 4)
+        namespace = worker._namespaces[0]
+        for block, slot in enumerate([3, 5, 7, 9]):
+            assert fake_store.objects[namespace.key(chain(tokens)[block])] == device.page(slot)
+
+
+def rescue_env(monkeypatch, ring_pages=64, wait_ms=0.0):
+    """No pre-save window (nothing is saved ahead), so every block that leaves is the rescue's."""
+    set_sizes(monkeypatch, ring_pages=ring_pages, window_pages=0, iter_pages=32)
+    monkeypatch.setenv(l1_exclusive.PRESAVE_LEAD_S_ENV, "0")
+    monkeypatch.setenv(l1_exclusive.RESCUE_WAIT_MS_ENV, repr(wait_ms))
+
+
+def test_rescue_copies_evicted_blocks_before_anything_reuses_their_pages(
+    fake_store, l1_env, monkeypatch
+):
+    rescue_env(monkeypatch)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops = FakeSink(), FakeOps()
+        presaver, kvm = engage(worker, NoLookups(), ops, sink)
+        tokens = prompt(1000, 4)
+        commit_with_pages(presaver, kvm, worker, sink, tokens, [3, 5, 7, 9])
+        iterate(worker, kvm)
+        assert ops.copies == []  # no window: nothing saved ahead
+        expected = {s: device.page(s) for s in (3, 5, 7, 9)}
+        # The iteration's allocations evict the chain; the drain right after them (start_load_kv) copies it before
+        # the forward, the loads and anything on either stream can write those pages ...
+        sink.push(removed(tokens, [3, 2, 1, 0]))
+        worker.start_load_kv("load stream")
+        (copy,) = ops.copies
+        assert copy.srcs == [device.address(s) for s in (9, 7, 5, 3)]
+        assert copy.fence == ["current", "execution", "load stream"]
+        # ... so the pages' next owner may write them now.
+        for slot in (3, 5, 7, 9):
+            device.scribble(slot)
+        wait_for(lambda: len(fake_store.objects) == 4)
+        namespace = worker._namespaces[0]
+        for block, slot in enumerate([3, 5, 7, 9]):
+            assert fake_store.objects[namespace.key(chain(tokens)[block])] == expected[slot]
+        counts = presaver.mirror.counts
+        assert counts["removed_rescued"] == 4 and counts["lost"] == 0
+        wait_for(lambda: presaver._stats.guard["checked"] == 4)
+        assert presaver._stats.guard["dropped"] == 0
+        assert "rescued 4" in presaver.report()
+
+
+def test_rescue_takes_what_fits_and_waits_for_the_ring_only_within_its_budget(
+    fake_store, l1_env, monkeypatch
+):
+    rescue_env(monkeypatch, ring_pages=16)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops = FakeSink(), FakeOps()
+        presaver, kvm = engage(worker, NoLookups(), ops, sink)
+        per_block = PAGE + presaver.ref_len
+        tokens = prompt(1000, 6)
+        commit_with_pages(presaver, kvm, worker, sink, tokens, [1, 2, 3, 4, 5, 6])
+        iterate(worker, kvm)
+        ring = worker._snapshot_ring
+        # The passes' own saves hold all of the ring but room for two blocks; no time to wait.
+        busy = ring.take(ring.capacity - 2 * per_block)
+        sink.push(removed(tokens, [5, 4, 3, 2, 1, 0]))
+        worker.start_load_kv("load stream")
+        assert sum(copy.pages for copy in ops.copies) == 2
+        counts = presaver.mirror.counts
+        assert counts["removed_rescued"] == 2 and counts["lost_rescue_short"] == 4
+        assert presaver._stats.rescue_short == 4
+        ring.give_back(busy)
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+
+
+def test_rescue_waits_for_the_save_threads_to_free_the_ring(fake_store, l1_env, monkeypatch):
+    rescue_env(monkeypatch, ring_pages=8, wait_ms=5000.0)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops = FakeSink(), FakeOps()
+        presaver, kvm = engage(worker, NoLookups(), ops, sink)
+        tokens = prompt(1000, 12)
+        slots = list(range(1, 13))
+        commit_with_pages(presaver, kvm, worker, sink, tokens, slots)
+        iterate(worker, kvm)
+        # Twelve blocks, a ring with room for four at a time: batches of two, each waiting for earlier puts.
+        sink.push(removed(tokens, list(range(11, -1, -1))))
+        worker.start_load_kv("load stream")
+        assert sum(copy.pages for copy in ops.copies) == 12 and len(ops.copies) >= 3
+        assert presaver.mirror.counts["removed_rescued"] == 12
+        wait_for(lambda: len(fake_store.objects) == 12)
+
+
+def test_removals_go_ahead_of_waiting_stored_runs(fake_store, l1_env, monkeypatch):
+    rescue_env(monkeypatch)
+    monkeypatch.setenv(l1_exclusive.APPLY_BLOCKS_ENV, "2")
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops = FakeSink(), FakeOps()
+        presaver, kvm = engage(worker, NoLookups(), ops, sink)
+        old = prompt(1000, 2)
+        commit_with_pages(presaver, kvm, worker, sink, old, [1, 2], request_id=1)
+        iterate(worker, kvm)
+        burst, again = prompt(2000, 6), prompt(3000, 1)
+        sink.push(stored(again))
+        iterate(worker, kvm)
+        node = presaver.mirror.nodes[wires(again)[0]]
+        # A burst of stored blocks, the eviction it causes, and block `again` detached and attached again.
+        sink.push(stored(burst), removed(old, [1, 0]), removed(again, [0]), stored(again))
+        worker.start_load_kv("load stream")
+        mirror = presaver.mirror
+        # The evicted blocks were taken out (and rescued) although most of the burst still waits ...
+        assert presaver._backlog and mirror.counts["removed_rescued"] == 2
+        assert presaver._stats.removed_ahead == 2 and not any(w in mirror.nodes for w in wires(old))
+        # ... but a removal a waiting stored event undoes stays in order.
+        assert mirror.nodes[wires(again)[0]] is node
+        iterate(worker, kvm, 4)
+        assert not presaver._backlog and mirror.nodes[wires(again)[0]] is node
+        assert mirror.counts["restored"] == 1
 
 
 def test_a_drain_cut_between_a_removal_and_its_restore_keeps_the_node(
@@ -1369,20 +1587,30 @@ class FakePresaver:
 
     def __init__(self):
         self.holds = []
+        self.hold_details = []
         self.releases = []
         self.promotions = []
 
     def covers(self, hashes):
         return hashes.seed == DEFAULT_SEED
 
-    def hold(self, request_id, hashes, upto):
+    def hold(self, request_id, hashes, upto, pages=None, stored=None, promoted=None):
         self.holds.append((request_id, list(hashes[:upto])))
+        self.hold_details.append(
+            (
+                request_id,
+                None if pages is None else {g: list(p) for g, p in pages.items()},
+                stored,
+                promoted,
+            )
+        )
 
     def release(self, request_id, pages=None):
         self.releases.append((request_id, pages))
 
     def note_promotion(self, request_id, end_hash, blocks):
         self.promotions.append((request_id, end_hash, blocks))
+        return True
 
 
 class FakeLeaderWorker:
@@ -1513,6 +1741,31 @@ def test_scheduler_notes_promotions_of_asynchronous_loads(store_config):
         )
         scheduler.build_connector_meta(SchedulerOutput(prefix_loads=[load]))
     assert presaver.promotions == [(1, chain(tokens)[1], 2)]
+
+
+def test_scheduler_holds_with_the_page_table_and_what_the_store_holds(store_config):
+    presaver = FakePresaver()
+    scheduler = make_scheduler(presaver, hit_blocks=2)
+    tokens = prompt(1000, 4)
+    request = make_request(1, tokens)
+    promised, is_async = scheduler.reserve_prefix(request, 0, 5)
+    assert promised == 2 * TPB
+    load = PrefixLoad(
+        reservation_id=5,
+        request_id=1,
+        start=0,
+        end=2 * TPB,
+        is_async=True,
+        block_ids_by_layer_group=[[4, 5, 6, 7]],
+        tokens=tokens,
+        cache_salt=None,
+    )
+    scheduler.build_connector_meta(
+        SchedulerOutput(prefix_loads=[load], new_requests=[request_data(1, tokens, [[4, 5, 6, 7]])])
+    )
+    # Pages by block from the request's page table; the lookup found blocks [0, 2) stored, and the asynchronous load
+    # of those two promoted them (their store copy is demoted).
+    assert presaver.hold_details[-1] == (1, {0: [4, 5, 6, 7]}, (0, 2), (0, 2))
 
 
 # ---- demotion ----
