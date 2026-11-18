@@ -188,6 +188,15 @@ def run_ctx(args):
     context = zmq.Context()
     push = context.socket(zmq.PUSH)
     push.connect(f"tcp://{Path(args.evictor_addr).read_text().split()[0]}")
+    link = m.gen_relay.EvictorLink(Path(args.relay_addr).read_text().split()[0])
+    lease_ids = [lease for _, _, lease, _ in REQUESTS]
+
+    def describe():
+        """The evictor's view of the test leases (read-only: unlike a store probe, it leases no key)."""
+        seq = link.next_seq()
+        header = {"op": "describe", "ids": lease_ids, "seq": seq}
+        reply = link.request([b"", m.gen_relay.RELAY_MAGIC, json.dumps(header).encode()], seq, 10.0)
+        return reply[0]["leases"] if reply is not None else {}
 
     def key(group, h):
         return f"{ns[group]}/{h.hex()}"
@@ -239,19 +248,27 @@ def run_ctx(args):
         chains[name] = chain(m, tokens_of(name, blocks))
         failed = store_prompt(chains[name], lease)
         res.gate(f"stored {name} ({blocks} blocks, lease {lease})", failed == 0, f"{failed} pages failed")
-    time.sleep(2)
+    # The puts leased every page for the master's --default_kv_lease_ttl (and the evictor sweeps no lease younger than
+    # --lease-min-age-s): pressure before that would only be refused. Never probe a leased key from here on
+    # (batch_is_exist leases it again, job 1982223): progress is read from the evictor (describe).
+    time.sleep(args.read_lease_s + 2.0)
     # Pressure: other conversations until every leased block above the floor went (oldest lease first).
     started = time.monotonic()
     fillers = 0
-    leased = [n for n, _, _, _ in REQUESTS]
+    state = describe()
     while time.monotonic() - started < args.pressure_s:
-        gone = {n: int((~present(chains[n][FLOOR:])).sum()) for n in leased}
-        if all(gone[n] == len(chains[n]) - FLOOR for n in leased):
+        state = describe()
+        if all(v.get("state") == "live" and v.get("removed") == v.get("leasable") for v in state.values()):
             break
+        if any(v.get("state") != "live" for v in state.values()):
+            break  # a lease ended (expired?): the gates below say which
         filler = chain(m, tokens_of(f"filler{fillers}", FILLER_BLOCKS))
         store_prompt(filler)
         fillers += 1
         time.sleep(0.3)
+    res.info(f"evictor view after pressure: {json.dumps(state)}")
+    res.gate("every lease still live when the generation rank finishes", all(v.get("state") == "live"
+             for v in state.values()), ", ".join(f"{k}: {v.get('state')}" for k, v in state.items()))
     res.info(f"pressure: {fillers} filler conversations ({fillers * FILLER_BLOCKS / 1024:.0f} GiB) in "
              f"{time.monotonic() - started:.0f} s")
     for name, blocks, _, _ in REQUESTS:
@@ -292,8 +309,9 @@ def run_ctx(args):
         elif kind == "mixup":
             other = chain(m, tokens_of(name, blocks, salt="-gen"))
             stray = int(present(other).sum())
+            # Its end was marked unclean (holes nothing fills), so the LRU order may already have taken the rest.
             res.gate(f"{name}: nothing put for a lease naming another prompt", wrong == 0 and stray == 0
-                     and missing == blocks - FLOOR, f"{missing} missing (expected {blocks - FLOOR}), {wrong} wrong, "
+                     and missing >= blocks - FLOOR, f"{missing} missing (at least {blocks - FLOOR}), {wrong} wrong, "
                      f"{stray} pages of the generation rank's prompt in the pool")
         else:
             res.gate(f"{name}: never released, nothing put", wrong == 0 and missing == blocks - FLOOR,
@@ -387,6 +405,14 @@ def run_gen(args):
         real_send(job, link)
 
     relay._send_landed = record
+    lifetime = {}
+    real_count = relay._count
+
+    def count(key, n=1):  # the 30-s report resets the relay's own counters
+        lifetime[key] = lifetime.get(key, 0) + n
+        real_count(key, n)
+
+    relay._count = count
     (out / "gen_ready").write_text(host)
 
     # The executor loop: poll, finish requests, ~1.5 ms of Python host work, ~44 ms on the GPU (GIL released).
@@ -397,7 +423,7 @@ def run_gen(args):
             acc += i * i
         return (time.perf_counter() - started) * 1e3
 
-    def loop(seconds, finish=(), every_s=0.5):
+    def loop(seconds, finish=(), every_s=1.0):
         work, call_us, released, steps = [], [], [], 0
         pending = list(finish)
         next_finish = time.monotonic()
@@ -439,6 +465,8 @@ def run_gen(args):
              f"take+poll per step mean {sum(calls) / len(calls):.0f} us, max {max(calls):.0f} us")
     holds = {rid: hold for rid, hold in released}
     res.gate("every finished request released", len(holds) == len(finish), f"{len(holds)}/{len(finish)}")
+    res.gate("every release found its lease (none unknown)", not lifetime.get("release_unknown"),
+             f"relay counts: {lifetime}")
     res.info("hold ms by lease: " + ", ".join(f"{rid}: {1e3 * h:.0f}" for rid, h in sorted(holds.items())))
     res.gate("every relayed lease landed", all(r.py_request_id in landed for r in finish),
              f"{len(landed)}/{len(finish)}: " + ", ".join(f"{k}: failed {v[1]}" for k, v in sorted(landed.items())))
@@ -475,7 +503,9 @@ def main():
                          "hold is measured)")
     ap.add_argument("--pressure-s", type=float, default=600.0)
     ap.add_argument("--baseline-s", type=float, default=20.0)
-    ap.add_argument("--lease-ttl-s", type=float, default=120.0)
+    ap.add_argument("--lease-ttl-s", type=float, default=240.0,
+                    help="the evictor's --lease-ttl-s: longer than storing + pressure + relays, shorter than the run")
+    ap.add_argument("--read-lease-s", type=float, default=10.0, help="the master's --default_kv_lease_ttl, s")
     ap.add_argument("--old-fillers", type=int, default=6)
     args = ap.parse_args()
     return run_ctx(args) if args.role == "ctx" else run_gen(args)

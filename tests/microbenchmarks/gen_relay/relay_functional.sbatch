@@ -13,12 +13,15 @@
 # real pool evictor with its relay socket and the context role (it mounts the 64 GiB pool segment); node 0 runs the
 # generation role on GPU 0 with the real GenRelay (CUDA copies into a pinned ring, puts over RDMA to node 1). Lease ->
 # lease-first eviction -> relay -> byte-for-byte read-back, an id mix-up, a context hit during a lease, a lease never
-# released (expires after FUNC_LEASE_TTL_S), and the host time the relay adds per emulated decode step.
+# released (expires after FUNC_LEASE_TTL_S), and the host time the relay adds per emulated decode step. The evictor
+# runs at 0.9 / 0.85, 0.1-s passes: the relays put ~30 GiB back into a full 64 GiB pool within seconds, a burst the
+# production watermarks (0.97 / 0.965 of ~9 TiB, spread over the fleet) never see in one segment.
 #
 #   GR_IMG=/path/image.sqsh GR_REPO=/path/TensorRT-LLM-genrelay GR_OUT=/path/out sbatch [-q interactive] relay_functional.sbatch
 #
 # env: GR_IMG, GR_REPO (required), GR_OUT; FUNC_SEGMENT_GIB (64), FUNC_RING_GIB (8), FUNC_HOLD_MAX_S (10),
-#      FUNC_LEASE_TTL_S (120).
+#      FUNC_LEASE_TTL_S (240; must outlast storing + pressure + relays: job 1982223 used 120 and its leases expired
+#      during a 600-s pressure phase).
 # Result: $GR_OUT/ctx_RESULT.txt and gen_RESULT.txt (PASS/FAIL lines, OVERALL), master.log, evictor.log, ctx.log, gen.log.
 set -uo pipefail
 IMG=${GR_IMG:?set GR_IMG to the container image}
@@ -28,7 +31,7 @@ mkdir -p "$OUT"
 NODES=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))
 GEN_NODE=${NODES[0]}; CTX_NODE=${NODES[1]}
 echo "job $SLURM_JOB_ID gen node $GEN_NODE ctx node $CTX_NODE image $IMG repo $REPO ($(git -C "$REPO" rev-parse --short HEAD 2>/dev/null)) out $OUT"
-SEG=${FUNC_SEGMENT_GIB:-64}; RING=${FUNC_RING_GIB:-8}; HOLD=${FUNC_HOLD_MAX_S:-10}; TTL=${FUNC_LEASE_TTL_S:-120}
+SEG=${FUNC_SEGMENT_GIB:-64}; RING=${FUNC_RING_GIB:-8}; HOLD=${FUNC_HOLD_MAX_S:-10}; TTL=${FUNC_LEASE_TTL_S:-240}
 COMMON="--mpi=none --ntasks=1 --nodes=1 --cpu-bind=none --container-image=$IMG --no-container-mount-home --container-mounts=$REPO:$REPO,$OUT:$OUT"
 F=$REPO/tests/microbenchmarks/gen_relay/relay_functional.py
 S=$REPO/tests/microbenchmarks/gen_relay/relay_stress.py
@@ -50,8 +53,9 @@ cat > $out/mc.json <<JSON
  "transfer_batch_size": 512, "stage_through_host": true}
 JSON
 python3 $S --role evictor --src $repo -- --bind=tcp://0.0.0.0:8720 --address-file=$out/evictor.addr \
-  --metrics=http://127.0.0.1:8702/metrics --config=$out/mc.json --high=0.97 --low=0.965 --interval=0.25 \
-  --relay-bind=tcp://0.0.0.0:8721 --relay-address-file=$out/relay.addr --lease-ttl-s=$ttl > $out/evictor.log 2>&1 &
+  --metrics=http://127.0.0.1:8702/metrics --config=$out/mc.json --high=0.9 --low=0.85 --interval=0.1 \
+  --relay-bind=tcp://0.0.0.0:8721 --relay-address-file=$out/relay.addr --lease-ttl-s=$ttl --lease-min-age-s=10 \
+  > $out/evictor.log 2>&1 &
 EVICTOR=$!
 for i in $(seq 1 300); do [ -s $out/relay.addr ] && break; sleep 1; done
 python3 $F --role ctx --src $repo --out $out --config $out/mc.json --evictor-addr $out/evictor.addr \

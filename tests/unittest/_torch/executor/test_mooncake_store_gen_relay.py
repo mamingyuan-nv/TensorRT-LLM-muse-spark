@@ -158,6 +158,7 @@ def make_pool(fill_bytes=None, **kwargs):
             return state["fill"], 1000
         return sum(len(v) for v in store.data.values()), 1000
 
+    kwargs.setdefault("lease_min_age_s", 0.0)  # the master read lease is modelled only where a test says so
     evictor = eviction.PoolEvictor(lambda keys: store.batch_remove(keys, False), fill, high=0.9, low=0.8,
                                    clock=clock, **kwargs)
     lock = threading.RLock()
@@ -448,6 +449,164 @@ def test_a_leased_end_retired_by_a_later_turn_still_gets_its_blocks_back():
     assert header["status"] == "relay" and header["ranges"] == [[2, 8]] and blob == b"".join(a[2:8])
     eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [], 0))
     assert evictor.leases.stats["landed_ok_blocks"] == 6
+
+
+class LeasingStore(FakeStore):
+    """Mooncake's read lease, as the master implements it (functional job 1982223): an existence probe, a read and a
+    put lease the object for --default_kv_lease_ttl; removing a leased object answers OBJECT_HAS_LEASE and removes
+    nothing."""
+
+    def __init__(self, clock, ttl_s=10.0):
+        super().__init__()
+        self.clock, self.ttl_s = clock, ttl_s
+        self.until = {}
+
+    def _lease(self, key):
+        self.until[key] = self.clock() + self.ttl_s
+
+    def put_bytes(self, key, value):
+        super().put_bytes(key, value)
+        self._lease(key)
+
+    def batch_is_exist(self, keys):
+        out = super().batch_is_exist(keys)
+        for key, status in zip(keys, out):
+            if status == 1:
+                self._lease(key)
+        return out
+
+    def batch_remove(self, keys, force=False):
+        out = []
+        with self.lock:
+            for key in keys:
+                if key not in self.data:
+                    out.append(eviction.OBJECT_NOT_FOUND)
+                elif self.until.get(key, 0.0) > self.clock():
+                    out.append(eviction.OBJECT_HAS_LEASE)
+                else:
+                    del self.data[key]
+                    out.append(0)
+        return out
+
+
+def leasing_pool(min_age_s, ttl_s=10.0, lease_ttl_s=1800.0):
+    clock = Clock()
+    store = LeasingStore(clock, ttl_s)
+    state = {"fill": 950}
+    evictor = eviction.PoolEvictor(lambda keys: store.batch_remove(keys, False), lambda: (state["fill"], 1000),
+                                   high=0.9, low=0.8, clock=clock, lease_min_age_s=min_age_s, lease_ttl_s=lease_ttl_s)
+    lock = threading.RLock()
+    return store, evictor, Ctx(store, evictor, lock), lock, clock, state
+
+
+def test_probing_a_leased_prompt_keeps_its_blocks_under_the_master_read_lease():
+    """Job 1982223, failure 1: the harness probed the leased blocks (batch_is_exist) every ~0.5 s while it applied
+    pressure; each probe renewed the master's read lease, so every sweep was refused (refused 33280, 0 removed) and
+    the evictor fell back to LRU. Real PoolEvictor, store with Mooncake's lease semantics."""
+    store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0)
+    older = [ctx.prefill(prompt(5000 + 100 * i, 8)) for i in range(6)]  # older, unleased conversations
+    clock.now += 1
+    a = ctx.prefill(prompt(0, 8), lease_id=1)
+    for step in range(40):  # 20 s of probing every 0.5 s, an eviction pass every 4 s
+        clock.now += 0.5
+        store.batch_is_exist([fa_key(h) for h in a[2:]])
+        if step % 8 == 7:
+            evictor.run_pass()
+    lease = evictor.leases.live[1]
+    assert lease.removed == [] and evictor.leases.stats["refused_keys"] > 0
+    assert all(fa_key(h) in store.data for h in a[2:])
+    # The pressure went to the LRU order instead (the oldest unleased conversations).
+    assert fa_key(older[0][-1]) not in store.data and fa_key(older[-1][-1]) in store.data
+    # Probing stops: once the read lease lapsed, the next retry removes the leasable blocks, never the floor.
+    clock.now += 10.5
+    evictor.run_pass()
+    assert lease.removed == [[2, 8]]
+    assert all(fa_key(h) in store.data for h in a[:2])
+
+
+def test_a_lease_is_not_swept_before_the_master_read_lease_of_its_own_save_lapsed():
+    """The fix on the evictor side: the context rank's own save and lookup lease the request's blocks for the master's
+    TTL; a lease is first swept --lease-min-age-s after its grant, so no removal RPC is wasted on refusals."""
+    store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=10.0)
+    a = ctx.prefill(prompt(0, 8), lease_id=1)  # the puts lease every page for 10 s
+    removes = []
+    real = evictor._remove
+
+    def counted(keys):
+        removes.extend(keys)
+        return real(keys)
+
+    evictor._remove = counted
+    clock.now += 5.0
+    evictor.run_pass()
+    assert not [k for k in removes if k.startswith(NS[FA])] and evictor.leases.stats["refused_keys"] == 0
+    assert evictor.leases.stats["too_young"] >= 1
+    clock.now += 5.5
+    evictor.run_pass()
+    assert evictor.leases.live[1].removed == [[2, 8]] and evictor.leases.stats["refused_keys"] == 0
+
+
+def test_a_release_after_the_lease_expired_is_unknown_and_nothing_is_relayed():
+    """Job 1982223, failure 2: the leases (--lease-ttl-s 120) expired during the 600-s pressure phase, before the
+    generation rank finished the requests: every release answered "unknown" and nothing was relayed. Real
+    PoolEvictor and a real GenRelay talking to it."""
+    store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0, ttl_s=0.0, lease_ttl_s=120.0)
+    gen = Gen(store, evictor, lock)
+    try:
+        tokens = prompt(0, 12)
+        hashes = ctx.prefill(tokens, lease_id=41)
+        evictor.run_pass()
+        assert evictor.leases.live[41].removed == [[2, 12]]
+        clock.now += 121
+        state["fill"] = 100
+        evictor.run_pass()  # expiry: the end has holes nothing will fill
+        assert 41 not in evictor.leases.live and evictor.leases.stats["expired"] == 1
+        assert not evictor.index.units[hashes[11]].clean
+        store.puts.clear()
+        taken, _ = gen.finish(gen.admit(41, tokens))
+        assert taken and store.puts == []
+        assert gen.relay._stats.counts.get("release_unknown") == 1
+        assert evictor.leases.stats["release_unknown"] == 1
+        # The harness now checks the lease is still live before it finishes the requests (describe).
+        reply = eviction.handle_relay_frames(
+            evictor, [b"h", b"", eviction.RELAY_MAGIC, json.dumps({"op": "describe", "ids": [41, 99]}).encode()])
+        described = json.loads(reply[3])
+        assert described["leases"] == {"41": {"state": "released"}, "99": {"state": "unknown"}}
+    finally:
+        assert gen.relay.close(timeout_s=5.0)
+
+
+def test_the_lru_order_never_evicts_an_end_whose_lease_is_live_or_relaying():
+    """Job 1982223: with its leases refused and expired, the LRU order evicted the leased ends whole (their floor
+    blocks and window went: "below the floor 0/512 kept"). A conversation in flight on a generation rank is the
+    newest there is; its end is skipped while its lease is live or relaying, and evictable again after."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a = ctx.prefill(prompt(0, 8), lease_id=1)  # the oldest end, leased
+    clock.now += 1
+    b = ctx.prefill(prompt(100, 8))
+    evictor.run_pass()  # the lease sweep covers the need
+    assert evictor.leases.live[1].removed == [[2, 8]]
+    evictor.run_pass()  # nothing leasable left: the LRU order skips A and takes B
+    assert a[7] in evictor.index.units and b[7] not in evictor.index.units
+    assert evictor.stats["skipped_leased"] >= 1 and all(fa_key(h) in store.data for h in a[:2])
+    release(evictor, 1, 8)  # relaying: still skipped
+    evictor.run_pass()
+    assert a[7] in evictor.index.units
+    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [[2, 8]], 0))  # landed, failed
+    assert not evictor.leases.holds(a[7])
+    evictor.run_pass()  # no lease holds it now (and it is unclean): it goes
+    assert a[7] not in evictor.index.units
+
+
+def test_describe_reports_live_leases_without_touching_them():
+    store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0, ttl_s=0.0)
+    ctx.prefill(prompt(0, 8), lease_id=7)
+    evictor.run_pass()
+    reply = eviction.handle_relay_frames(
+        evictor, [b"h", b"", eviction.RELAY_MAGIC, json.dumps({"op": "describe", "ids": [7]}).encode()])
+    lease = json.loads(reply[3])["leases"]["7"]
+    assert lease["state"] == "live" and lease["removed"] == 6 and lease["leasable"] == 6 and lease["swept"]
+    assert 7 in evictor.leases.live
 
 
 # ---------------------------------------------------------------------------------------------------------------

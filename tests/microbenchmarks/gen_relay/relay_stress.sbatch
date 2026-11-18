@@ -23,7 +23,9 @@
 #      80 = 2.4 completions/s, the 12-node share of c840), STRESS_SEGMENT_GIB (per client, default 96 = a context
 #      rank), STRESS_DONOR_GIB (default 256; 0 none), STRESS_HIGH / STRESS_LOW (evictor watermarks, default
 #      0.97 / 0.965 as the recipes), STRESS_INTERVAL (evictor pass, default 0.25 s), STRESS_BUDGET_GIBPS (relay budget,
-#      default 0 = none), STRESS_TARGET_GIBPS (relay rate the run must reach, default 7.3 = 87.7 GiB/s / 12 nodes).
+#      default 0 = none), STRESS_TARGET_GIBPS (relay rate the run must reach, default 4.7 =
+#      87.7 GiB/s / 12 nodes x 0.64:
+#      leases are first swept 10 s after their grant, once the master read lease of their own save lapsed).
 # Master-rate variant (the whole cluster's op rate through one master, ~90k 1 MiB puts/s, pessimistic per segment):
 #   STRESS_PROCS=12 STRESS_LANES=960 STRESS_SEGMENT_GIB=40 STRESS_TARGET_GIBPS=88 sbatch relay_stress.sbatch
 # Result: $GR_OUT/SUMMARY.txt (PASS/FAIL gates, OVERALL), master.log, evictor.log, monitor.tsv, client*.{log,json*}.
@@ -42,7 +44,7 @@ set -uo pipefail
 repo=$0; out=$1; s1=$2
 SECONDS_RUN=${STRESS_SECONDS:-3000}; STEADY=${STRESS_STEADY_S:-900}; NP=${STRESS_PROCS:-4}; LANES=${STRESS_LANES:-80}
 SEG=${STRESS_SEGMENT_GIB:-96}; DONOR=${STRESS_DONOR_GIB:-256}; HIGH=${STRESS_HIGH:-0.97}; LOW=${STRESS_LOW:-0.965}
-INTERVAL=${STRESS_INTERVAL:-0.25}; BUDGET=${STRESS_BUDGET_GIBPS:-0}; TARGET=${STRESS_TARGET_GIBPS:-7.3}
+INTERVAL=${STRESS_INTERVAL:-0.25}; BUDGET=${STRESS_BUDGET_GIBPS:-0}; TARGET=${STRESS_TARGET_GIBPS:-4.7}
 S=$repo/tests/microbenchmarks/gen_relay/relay_stress.py
 IP=$(hostname -I 2>/dev/null | awk "{print \$1}"); [ -n "$IP" ] || IP=$(python3 -c "import socket; print(socket.gethostbyname(socket.gethostname()))")
 export MC_GID_INDEX=3 MC_ENABLE_DEST_DEVICE_AFFINITY=1 GLOG_logtostderr=1 PYTHONUNBUFFERED=1 TLLM_LOG_LEVEL=INFO
@@ -72,7 +74,7 @@ fi
 python3 $S --role evictor --src $repo -- --bind=tcp://0.0.0.0:8720 --address-file=$out/evictor.addr \
   --metrics=http://127.0.0.1:8702/metrics --config=$out/mc.json --high=$HIGH --low=$LOW --interval=$INTERVAL \
   --relay-bind=tcp://0.0.0.0:8721 --relay-address-file=$out/relay.addr --lease-budget-gibps=$BUDGET \
-  --lease-ttl-s=1800 > $out/evictor.log 2>&1 &
+  --lease-ttl-s=1800 --lease-min-age-s=10 > $out/evictor.log 2>&1 &
 EVICTOR=$!
 for i in $(seq 1 300); do [ -s $out/relay.addr ] && [ -s $out/evictor.addr ] && break; sleep 1; done
 EV=$(awk "{print \$1}" $out/evictor.addr); RL=$(awk "{print \$1}" $out/relay.addr)
