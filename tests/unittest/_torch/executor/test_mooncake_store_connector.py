@@ -55,6 +55,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.metadata import (
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import (
     MooncakeStoreConnectorScheduler,
 )
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.store_health import SELFTEST_ENV
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
     MooncakeStoreConnectorWorker,
 )
@@ -190,6 +191,10 @@ def fake_store(monkeypatch):
     # which is not what any of these tests are about.
     # The overlay's worker also passes its thread counts and pinned bytes (load_threads=, save_threads=, ...).
     monkeypatch.setattr(worker_module, "validate_node_budget", lambda _config, **_kwargs: None)
+    # The startup self-test (store_health.py, tested in test_mooncake_store_health.py) would put and get its own
+    # objects through this store during registration: they would lead `put_calls` / `get_calls`, and a test that makes
+    # the store's put block would hold registration for every self-test put.
+    monkeypatch.setenv(SELFTEST_ENV, "0")
     yield store
     for worker in store.workers:
         worker.shutdown()
@@ -218,6 +223,14 @@ def make_worker(
         yield worker
     finally:
         worker.shutdown()
+
+
+def queue_save(worker, transfers):
+    """Hand the save thread one item shaped as `wait_for_save` queues it: (event, transfers, queued_at, removals),
+    minus the CUDA event this host has no device for."""
+    worker._save_queue.put(
+        (SimpleNamespace(synchronize=lambda: None), transfers, time.monotonic(), None)
+    )
 
 
 def make_request(
@@ -361,16 +374,10 @@ def test_a_save_that_raises_is_dropped_and_its_request_still_retires(
     with make_worker(fake_store, layout=make_layout()) as worker:
         monkeypatch.setattr(fake_store, "batch_is_exist", refuse)
 
-        # What `wait_for_save` hands the thread, minus the CUDA event this host
-        # has no device for.
+        # What `wait_for_save` does: count the submission, then queue it.
         with worker._save_lock:
             worker._outstanding_saves[42] += 1
-        worker._save_queue.put(
-            (
-                SimpleNamespace(synchronize=lambda: None),
-                [RequestTransfers(42, [PageTransfer(b"\x01" * 16, 0, 1)])],
-            )
-        )
+        queue_save(worker, [RequestTransfers(42, [PageTransfer(b"\x01" * 16, 0, 1)])])
 
         deadline = time.monotonic() + 5.0
         while worker._outstanding_saves.get(42) and time.monotonic() < deadline:
@@ -433,16 +440,21 @@ class StubStagingPool:
 def fake_cuda(monkeypatch):
     """Present a CUDA device on a host that has none, recording set_device calls.
 
-    The device bookkeeping around the save thread is control flow, so testing
-    it should not need a GPU. The two things that path does need one for, the
-    staging slots registration pins and the stream the thread opens over them,
-    are stood in for, so claiming a device cannot reach a real allocation.
+    The device bookkeeping around the save and load threads is control flow,
+    so testing it should not need a GPU. The two things that path does need one
+    for, the staging slots registration pins and the stream each thread opens
+    over them, are stood in for, so claiming a device cannot reach a real
+    allocation. The stream stand-in carries the one attribute a thread reads off
+    it at startup, its raw handle (0, the default stream; nothing is issued on
+    it here).
     """
     recorded = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
     monkeypatch.setattr(torch.cuda, "set_device", lambda index: recorded.append(index))
-    monkeypatch.setattr(torch.cuda, "Stream", lambda *_args, **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        torch.cuda, "Stream", lambda *_args, **_kwargs: SimpleNamespace(cuda_stream=0)
+    )
     monkeypatch.setattr(worker_module, "HostStagingPool", StubStagingPool)
     return recorded
 
@@ -534,12 +546,14 @@ def test_the_ranks_device_is_captured_and_adopted_by_the_save_thread(
     with make_worker(fake_store, layout=make_layout()) as worker:
         assert worker._device_index == 3
 
-        deadline = time.monotonic() + 5.0
-        while 3 not in fake_cuda and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert 3 in fake_cuda, f"save thread set devices {fake_cuda}, expected the rank's 3"
-        # Never the thread-local default.
-        assert 0 not in fake_cuda
+        # Registration returns only once every save and load thread finished its
+        # device and stream setup, so each has bound the rank's device by now --
+        # and never the thread-local default.
+        threads = worker._num_save_threads + worker._num_load_threads
+        assert worker._num_load_threads >= 1
+        assert fake_cuda == [3] * threads, (
+            f"threads set devices {fake_cuda}, expected the rank's 3 x {threads}"
+        )
 
 
 def test_a_save_thread_that_cannot_start_fails_registration(
@@ -586,12 +600,7 @@ def test_shutdown_leaves_the_store_open_under_a_save_still_reading(
     with make_worker(fake_store, layout=make_layout()) as worker:
         # Queued directly: what matters is a thread inside the store call, not
         # how the pass that produced the pages reached it.
-        worker._save_queue.put(
-            (
-                SimpleNamespace(synchronize=lambda: None),
-                [RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 0)])],
-            )
-        )
+        queue_save(worker, [RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 0)])])
         assert reading.wait(30.0), "the save thread never reached the store"
 
         worker.shutdown()
