@@ -44,6 +44,16 @@ numpy slice of the KV cache's zero-copy base page index view per full-attention 
 ask round trip, the copy and put rates. Block sets travel and are kept as [lo, hi) ranges (per request); the copy
 plan is one numpy table per chunk and one cudaMemcpyBatchAsync; the per-page work the store API needs (key strings)
 and the hash check (GIL handed off every 256 blocks) run on the relay and put threads.
+
+Relay traffic is paced and yields to KV transfers (RelaySettings rate / burst / copy chunk / put batch / yield). The
+relay is opportunistic capacity: it must never be what slows the context -> generation KV transfers. K4R c920
+(job 1983972) ran it unpaced -- 1 GiB device -> host copies at ~190 GB/s and 256-page puts at ~35 GB/s per call on
+every generation rank -- and the transfers' p99 went from 0.1-0.3 s (K4, no relay) to 10-150 s while the bounce
+receive regions refused grants (JIT grant retries 3.2 M vs 38 k). Now the puts take their bytes from a token bucket
+(long-run rate, burst allowance; the ring absorbs a burst of finished requests and drains at that rate), copy chunks
+and put batches are small, and while this rank's KV receive path is under pressure (`busy`: its bounce receive region
+refused a grant lately or is three quarters full) a copy chunk or put batch waits for it to clear, up to a bound. A
+copy never waits past its hold deadline: what cannot be copied by then is not relayed (the pages go back on time).
 """
 
 import dataclasses
@@ -85,11 +95,29 @@ DEFAULT_ASK_TIMEOUT_MS = 1000.0
 #: Milliseconds a finished request's pages are held at most (from `take`); what is not copied by then is dropped.
 HOLD_MAX_MS_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_HOLD_MAX_MS"
 DEFAULT_HOLD_MAX_MS = 3000.0
-#: Pages per store put call, and put threads.
+#: Pages per store put call (64 = 64 MiB of 1 MiB full-attention pages: a put call never holds the rails for long),
+#: and put threads.
 PUT_BATCH_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_PUT_BATCH"
-DEFAULT_PUT_BATCH = 256
+DEFAULT_PUT_BATCH = 64
 PUT_THREADS_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_PUT_THREADS"
 DEFAULT_PUT_THREADS = 2
+#: Relay pacing per generation rank: the long-run put rate in GiB/s (0: unpaced) and the burst the puts may send at
+#: once after an idle spell. 4 GiB/s is above what a rank relays on average (K4R c920: 0.2-2 GiB/s per rank per
+#: 30 s) and ~10x below the unpaced put calls (35-45 GB/s each, two threads). The device -> host copies have their
+#: own rate, off by default: they free the generation pages, the ring absorbs the burst.
+RATE_GIBPS_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_RATE_GIBPS"
+DEFAULT_RATE_GIBPS = 4.0
+COPY_RATE_GIBPS_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_COPY_RATE_GIBPS"
+DEFAULT_COPY_RATE_GIBPS = 0.0
+BURST_MIB_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_BURST_MIB"
+DEFAULT_BURST_MIB = 256.0
+#: Bytes per device -> host copy call (was min(ring / 4, 1 GiB)).
+COPY_CHUNK_MIB_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_COPY_CHUNK_MIB"
+DEFAULT_COPY_CHUNK_MIB = 256.0
+#: Milliseconds a copy chunk or put batch waits at most while this rank's KV receive path is busy (0: never waits).
+YIELD_MS_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_YIELD_MS"
+DEFAULT_YIELD_MS = 50.0
+YIELD_POLL_S = 0.001
 #: Seconds between two "alive" messages to the evictor (it grants leases only while a relay is alive).
 HEARTBEAT_S = 5.0
 #: Blocks hashed between two GIL hand-offs while the relay thread checks a request's chain.
@@ -122,6 +150,11 @@ class RelaySettings:
     hold_max_s: float = DEFAULT_HOLD_MAX_MS / 1e3
     put_batch: int = DEFAULT_PUT_BATCH
     put_threads: int = DEFAULT_PUT_THREADS
+    rate_bytes_per_s: float = DEFAULT_RATE_GIBPS * (1 << 30)
+    copy_rate_bytes_per_s: float = DEFAULT_COPY_RATE_GIBPS * (1 << 30)
+    burst_bytes: int = int(DEFAULT_BURST_MIB * (1 << 20))
+    copy_chunk_bytes: int = int(DEFAULT_COPY_CHUNK_MIB * (1 << 20))
+    yield_max_s: float = DEFAULT_YIELD_MS / 1e3
 
     @staticmethod
     def from_env() -> "RelaySettings":
@@ -132,16 +165,107 @@ class RelaySettings:
             hold_max_s=float(os.environ.get(HOLD_MAX_MS_ENV, DEFAULT_HOLD_MAX_MS)) / 1e3,
             put_batch=int(os.environ.get(PUT_BATCH_ENV, DEFAULT_PUT_BATCH)),
             put_threads=int(os.environ.get(PUT_THREADS_ENV, DEFAULT_PUT_THREADS)),
+            rate_bytes_per_s=float(os.environ.get(RATE_GIBPS_ENV, DEFAULT_RATE_GIBPS)) * (1 << 30),
+            copy_rate_bytes_per_s=float(os.environ.get(COPY_RATE_GIBPS_ENV, DEFAULT_COPY_RATE_GIBPS)) * (1 << 30),
+            burst_bytes=int(float(os.environ.get(BURST_MIB_ENV, DEFAULT_BURST_MIB)) * (1 << 20)),
+            copy_chunk_bytes=int(float(os.environ.get(COPY_CHUNK_MIB_ENV, DEFAULT_COPY_CHUNK_MIB)) * (1 << 20)),
+            yield_max_s=float(os.environ.get(YIELD_MS_ENV, DEFAULT_YIELD_MS)) / 1e3,
         )
-        if (settings.floor_tokens < 0 or settings.ring_bytes <= 0 or settings.ask_timeout_s <= 0
-                or settings.hold_max_s <= 0 or settings.put_batch <= 0 or settings.put_threads <= 0):
-            raise ValueError(f"bad gen relay settings: {settings}")
+        settings.check()
         return settings
+
+    def check(self) -> None:
+        if (self.floor_tokens < 0 or self.ring_bytes <= 0 or self.ask_timeout_s <= 0 or self.hold_max_s <= 0
+                or self.put_batch <= 0 or self.put_threads <= 0 or self.rate_bytes_per_s < 0
+                or self.copy_rate_bytes_per_s < 0 or self.burst_bytes <= 0
+                or self.copy_chunk_bytes <= 0 or self.yield_max_s < 0):
+            raise ValueError(f"bad gen relay settings: {self}")
+
+
+class Pacer:
+    """A long-run byte rate with a burst allowance, shared by the threads of one relay stage (GCRA: the budget is kept
+    as the theoretical time the stage would be done, which may run at most `burst / rate` ahead of now).
+
+    `wait(n)` reserves n bytes and sleeps until they may go; with a deadline the bytes are refused (None, nothing
+    reserved) when they could not go before it. Rate 0 never waits."""
+
+    def __init__(self, rate_bytes_per_s: float, burst_bytes: int, *, clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] = time.sleep):
+        self._rate = float(rate_bytes_per_s)
+        self._ahead_s = (float(burst_bytes) / self._rate) if self._rate > 0 else 0.0
+        self._tat = float("-inf")
+        self._lock = threading.Lock()
+        self._clock, self._sleep = clock, sleep
+
+    @property
+    def rate(self) -> float:
+        return self._rate
+
+    def reserve(self, nbytes: int, now: float, deadline: Optional[float] = None) -> Optional[float]:
+        """Reserve `nbytes` at `now`: the seconds the caller must wait before sending them, or None (nothing
+        reserved) when that wait ends past `deadline`."""
+        if self._rate <= 0 or nbytes <= 0:
+            return 0.0
+        with self._lock:
+            tat = max(self._tat, now)
+            wait = max(0.0, tat - self._ahead_s - now)
+            if deadline is not None and now + wait > deadline:
+                return None
+            self._tat = tat + float(nbytes) / self._rate
+        return wait
+
+    def wait(self, nbytes: int, deadline: Optional[float] = None) -> Optional[float]:
+        wait = self.reserve(nbytes, self._clock(), deadline)
+        if wait:
+            self._sleep(wait)
+        return wait
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # protocol (generation rank <-> evictor), frames of a DEALER socket: [b"", RELAY_MAGIC, JSON header(, blob)]
 # Block sets travel as [lo, hi) ranges (a leased end loses one suffix): per request, never per block.
+
+
+class ReceivePressure:
+    """Whether this rank's KV receive path is under pressure, from its bounce transport's just-in-time grant counters
+    (`_jit_stats`: `retries` counts grants refused because the receive region was full, `inflight_bytes` the bytes
+    granted and not yet scattered): busy while a refusal happened in the last `window_s`, or while the granted bytes
+    fill at least `fill` of the region (K4 c720, no relay: 35-55 % on average, refusals rare; the refusals are the
+    congestion signal, the fill one anticipates it). Lock-free reads of ints the bounce thread updates (a stale value
+    only shifts a yield by one poll)."""
+
+    def __init__(self, stats: Dict[str, int], capacity_bytes: int, *, window_s: float = 0.2, fill: float = 0.75,
+                 clock: Callable[[], float] = time.monotonic):
+        self._stats = stats
+        self._capacity = int(capacity_bytes)
+        self._window_s = float(window_s)
+        self._fill = float(fill)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._retries = int(stats.get("retries", 0))
+        self._refused_at = float("-inf")
+
+    @staticmethod
+    def of_executor(executor) -> Optional["ReceivePressure"]:
+        """The probe of a generation executor's bounce transport, or None when it has no JIT receive region."""
+        worker = getattr(getattr(executor, "kv_cache_transceiver", None), "_transfer_worker", None)
+        bounce = getattr(worker, "_bounce", None)
+        stats = getattr(bounce, "_jit_stats", None)
+        region = getattr(bounce, "_recv_alloc", None)
+        if not isinstance(stats, dict) or region is None:
+            return None
+        return ReceivePressure(stats, int(getattr(region, "capacity", 0) or 0))
+
+    def __call__(self) -> bool:
+        now = self._clock()
+        retries = int(self._stats.get("retries", 0))
+        with self._lock:
+            if retries != self._retries:
+                self._retries = retries
+                self._refused_at = now
+            if now - self._refused_at < self._window_s:
+                return True
+        return self._capacity > 0 and int(self._stats.get("inflight_bytes", 0)) >= self._fill * self._capacity
 
 
 def merge_ranges(ranges: Sequence[Sequence[int]]) -> List[List[int]]:
@@ -286,8 +410,14 @@ class _Stats:
         self.hash_ms: List[float] = []
         self.copy_bytes = 0
         self.copy_s = 0.0
+        self.copy_calls = 0
         self.put_bytes = 0
         self.put_s = 0.0
+        self.put_calls = 0
+        #: Seconds the copy and put stages slept for the rate, and waited for a busy KV receive path.
+        self.pace_s = 0.0
+        self.yield_s = 0.0
+        self.yields = 0
 
     def count(self, key: str, n: int = 1) -> None:
         self.counts[key] = self.counts.get(key, 0) + n
@@ -342,13 +472,16 @@ class GenRelay:
         link_factory: () -> EvictorLink-like (`next_seq`, `request`, `send`, `close`), one per thread.
         copier: (dsts, srcs, sizes) -> handle with `synchronize()`; device to pinned host, in order.
         scope_seed: request -> hash-chain seed of its reuse scope, or None when its pages have no key.
+        busy: () -> whether this rank's KV receive path is under pressure (`ReceivePressure`); the relay's copy and
+            put stages wait while it is (bounded by `settings.yield_max_s`). None: never busy.
     """
 
     def __init__(self, *, addressing, fa_groups: Sequence[int], prefixes: Dict[int, str], store, ring,
                  link_factory: Callable[[], object], copier: Callable, scope_seed: Callable[[object], Optional[bytes]],
                  tokens_per_block: int, settings: RelaySettings, rank: int = 0,
                  thread_init: Optional[Callable[[], None]] = None, clock: Callable[[], float] = time.monotonic,
-                 start: bool = True, on_close: Optional[Callable[[], None]] = None):
+                 start: bool = True, on_close: Optional[Callable[[], None]] = None,
+                 busy: Optional[Callable[[], bool]] = None, sleep: Callable[[float], None] = time.sleep):
         import numpy as np
 
         self._np = np
@@ -396,7 +529,14 @@ class GenRelay:
         self._ready: Deque[RelayJob] = deque()
         self._jobs: "queue.Queue[Optional[RelayJob]]" = queue.Queue()
         self._puts: "queue.Queue[Optional[Tuple[RelayJob, object, int, bytes]]]" = queue.Queue()
-        self._chunk_blocks = max(1, min(int(ring.capacity) // 4, 1 << 30) // self._block_bytes)
+        settings.check()
+        # A copy chunk is at most a quarter of the ring (four chunks in flight with the put threads) and at most
+        # copy_chunk_bytes (one copy call never holds the copy engine and the rails for long).
+        self._chunk_blocks = max(1, min(int(ring.capacity) // 4, settings.copy_chunk_bytes) // self._block_bytes)
+        self._busy = busy
+        self._sleep = sleep
+        self._copy_pacer = Pacer(settings.copy_rate_bytes_per_s, settings.burst_bytes, clock=clock, sleep=sleep)
+        self._put_pacer = Pacer(settings.rate_bytes_per_s, settings.burst_bytes, clock=clock, sleep=sleep)
         self._disabled: Optional[str] = None
         self._stats = _Stats()
         self._stats_lock = threading.Lock()
@@ -465,6 +605,42 @@ class GenRelay:
     def _count(self, key: str, n: int = 1) -> None:
         with self._stats_lock:
             self._stats.count(key, n)
+
+    def _is_busy(self) -> bool:
+        busy = self._busy
+        if busy is None:
+            return False
+        try:
+            return bool(busy())
+        except Exception as exc:  # noqa: BLE001 - a broken probe means no yielding, never a dead relay
+            self._busy = None
+            logger.warning(f"gen relay rank {self._rank}: receive-pressure probe failed, not yielding from now on: "
+                           f"{type(exc).__name__}: {exc}")
+            return False
+
+    def _make_way(self, pacer: "Pacer", nbytes: int, deadline: Optional[float] = None) -> bool:
+        """Before a copy chunk or a put batch: wait while this rank's KV receive path is busy (at most yield_max_s,
+        never past `deadline`), then take `nbytes` from the stage's rate. False when the bytes cannot go before
+        `deadline` (nothing reserved): a copy never runs past the hold bound."""
+        yielded = None
+        limit = self._settings.yield_max_s
+        if self._busy is not None and limit > 0:
+            started = self._clock()
+            stop = started + limit if deadline is None else min(started + limit, deadline)
+            polls = int(limit / YIELD_POLL_S) + 1  # bound even when the clock does not move
+            while polls > 0 and not self._stop and self._clock() < stop and self._is_busy():
+                self._sleep(YIELD_POLL_S)
+                polls -= 1
+                yielded = started
+        if yielded is not None:
+            yielded = max(0.0, self._clock() - yielded)
+        paced = None if deadline is not None and self._clock() >= deadline else pacer.wait(nbytes, deadline)
+        with self._stats_lock:
+            self._stats.pace_s += paced or 0.0
+            if yielded is not None:
+                self._stats.yields += 1
+                self._stats.yield_s += yielded
+        return paced is not None
 
     def take(self, request, kv_cache_manager) -> bool:
         """Hold a finished generation request's pages for the relay. False: free them as usual (and, for a request
@@ -611,9 +787,12 @@ class GenRelay:
             f"{max(s.poll_us, default=0):.0f} max ({len(s.poll_us)} iterations); hold p50 {_q(s.hold_ms, .5):.1f} p99 "
             f"{_q(s.hold_ms, .99):.1f} max {max(s.hold_ms, default=0):.1f} ms; ask p50 {_q(s.ask_ms, .5):.1f} p99 "
             f"{_q(s.ask_ms, .99):.1f} ms; hash p50 {_q(s.hash_ms, .5):.1f} ms; copy "
-            f"{s.copy_bytes / (1 << 30):.2f} GiB at {s.copy_bytes / max(1e-9, s.copy_s) / 1e9:.1f} GB/s; put "
+            f"{s.copy_bytes / (1 << 30):.2f} GiB at {s.copy_bytes / max(1e-9, s.copy_s) / 1e9:.1f} GB/s "
+            f"({s.copy_calls} calls); put "
             f"{s.put_bytes / (1 << 30):.2f} GiB ({s.put_bytes / elapsed / (1 << 30):.2f} GiB/s, "
-            f"{s.put_bytes / max(1e-9, s.put_s) / 1e9:.1f} GB/s per call); held now {len(self._held)}; ring peak "
+            f"{s.put_bytes / max(1e-9, s.put_s) / 1e9:.1f} GB/s per call, {s.put_calls} calls); paced "
+            f"{s.pace_s:.2f} s, yielded to KV transfers {s.yield_s:.2f} s ({s.yields} waits); held now "
+            f"{len(self._held)}; ring peak "
             f"{self._ring.take_peak() / (1 << 30):.2f} of {self._ring.capacity / (1 << 30):.2f} GiB"
             + (f"; DISABLED: {self._disabled}" if self._disabled else "")
         )
@@ -818,23 +997,25 @@ class GenRelay:
         np = self._np
         blocks = np.concatenate([np.arange(lo, hi, dtype=np.int64) for lo, hi in good])
         width = HASH_DIGEST_BYTES
-        # Where each good block's hash sits in the reply blob.
-        starts, position = {}, 0
-        for lo, hi in job.ranges:
-            starts[lo] = (position, hi)
-            position += hi - lo
-        hash_index = np.empty(blocks.shape[0], dtype=np.int64)
-        cursor = 0
-        for lo, hi in good:
-            for range_lo, (range_pos, range_hi) in starts.items():
-                if range_lo <= lo and hi <= range_hi:
-                    hash_index[cursor:cursor + hi - lo] = range_pos + np.arange(lo - range_lo, hi - range_lo)
-                    break
-            cursor += hi - lo
+        # Where each good block's hash sits in the reply blob (the hashes of job.ranges, in their order); every good
+        # range lies inside one named range.
+        range_lo = np.asarray([lo for lo, _ in job.ranges], dtype=np.int64)
+        range_pos = np.cumsum([0] + [hi - lo for lo, hi in job.ranges])[:-1].astype(np.int64)
+        order = np.argsort(range_lo, kind="stable")
+        range_lo, range_pos = range_lo[order], range_pos[order]
+        owner = np.searchsorted(range_lo, blocks, side="right") - 1
+        hash_index = range_pos[owner] + (blocks - range_lo[owner])
         hash_table = np.frombuffer(job.hashes, dtype=np.uint8).reshape(-1, width)
         for first in range(0, blocks.shape[0], self._chunk_blocks):
             chunk = blocks[first:first + self._chunk_blocks]
             size = int(chunk.shape[0]) * self._block_bytes
+            if not self._make_way(self._copy_pacer, size, job.deadline):
+                # The copy rate cannot fit this chunk before the hold bound: the rest is not relayed.
+                rest = blocks[first:]
+                with job.lock:
+                    job.failed = merge_ranges(job.failed + _runs(rest))
+                self._count("paced_out_blocks", int(rest.shape[0]))
+                break
             offset = self._ring.take(size)
             while offset is None and self._clock() < job.deadline and not self._stop:
                 time.sleep(0.002)
@@ -863,6 +1044,7 @@ class GenRelay:
             with self._stats_lock:
                 self._stats.copy_s += time.perf_counter() - copy_started
                 self._stats.copy_bytes += size
+                self._stats.copy_calls += 1
             chunk_hashes = hash_table[hash_index[first:first + chunk.shape[0]]].tobytes()
             with job.lock:
                 job.chunks_out += 1
@@ -944,11 +1126,15 @@ class GenRelay:
                      + self._group_offset[None, :]).ravel().tolist()
         sizes = np.broadcast_to(page_sizes[None, :], (count, groups)).ravel().tolist()
         failed_pages: List[int] = []
-        started = time.perf_counter()
+        put_s = 0.0
         put_bytes = 0
+        calls = 0
         batch = self._settings.put_batch
         for first in range(0, len(keys), batch):
             batch_keys = keys[first:first + batch]
+            self._make_way(self._put_pacer, sum(sizes[first:first + batch]))
+            started = time.perf_counter()
+            calls += 1
             results = self._store.batch_put_from_multi_buffers(
                 batch_keys, [[a] for a in addresses[first:first + batch]], [[z] for z in sizes[first:first + batch]])
             bad = [i for i, rc in enumerate(results) if not isinstance(rc, int) or rc < 0]
@@ -958,11 +1144,13 @@ class GenRelay:
                 # A key a context rank wrote back meanwhile (a recompute) is refused as existing: that is a landing.
                 again = self._store.batch_is_exist([batch_keys[i] for i in bad])
                 bad = [i for i, status in zip(bad, again) if status != 1]
+            put_s += time.perf_counter() - started
             failed_pages.extend(first + i for i in bad)
             put_bytes += sum(sizes[first:first + batch]) - sum(sizes[first + i] for i in bad)
         with self._stats_lock:
-            self._stats.put_s += time.perf_counter() - started
+            self._stats.put_s += put_s
             self._stats.put_bytes += put_bytes
+            self._stats.put_calls += calls
         if not failed_pages:
             return []
         return _runs(chunk[sorted({page // groups for page in failed_pages})])
@@ -1097,18 +1285,24 @@ def create_for_executor(executor) -> Optional[GenRelay]:
         ring.close()
         store.close()
 
+    busy = ReceivePressure.of_executor(executor) if settings.yield_max_s > 0 else None
     relay = GenRelay(
         addressing=addressing, fa_groups=fa_groups, prefixes=prefixes, store=store, ring=ring,
         link_factory=lambda: EvictorLink(address), copier=_CudaCopier(device_index), scope_seed=_scope_seed,
         tokens_per_block=addressing.tokens_per_block, settings=settings, rank=rank, thread_init=thread_init,
-        on_close=release_resources,
+        on_close=release_resources, busy=busy,
     )
     logger.warning(
         f"gen relay rank {rank}: on: evictor {address}, floor {settings.floor_tokens} tokens "
         f"({settings.floor_tokens // addressing.tokens_per_block} blocks), groups {fa_groups} "
         f"({sum(addressing.bytes_per_page(g) for g in fa_groups)} B/block), ring "
         f"{settings.ring_bytes / (1 << 30):.1f} GiB, "
-        f"ask timeout {settings.ask_timeout_s * 1e3:.0f} ms, hold max {settings.hold_max_s * 1e3:.0f} ms, keys "
+        f"ask timeout {settings.ask_timeout_s * 1e3:.0f} ms, hold max {settings.hold_max_s * 1e3:.0f} ms, put rate "
+        f"{settings.rate_bytes_per_s / (1 << 30):.2f} GiB/s (copy {settings.copy_rate_bytes_per_s / (1 << 30):.2f}, "
+        f"0 = unpaced), burst {settings.burst_bytes >> 20} MiB, copy chunk {settings.copy_chunk_bytes >> 20} MiB, put "
+        f"batch {settings.put_batch} pages, yield to KV transfers "
+        + (f"up to {settings.yield_max_s * 1e3:.0f} ms" if busy is not None else "off (no JIT receive region)")
+        + ", keys "
         f"{prefixes[fa_groups[0]]}/..."
     )
     return relay

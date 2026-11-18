@@ -840,7 +840,7 @@ class Gen:
     """A generation rank holding requests' prompt KV, with a GenRelay on fakes."""
 
     def __init__(self, store, evictor, lock, *, ring_bytes=4096, answer=True, prefixes=None, hold_max_s=2.0,
-                 ask_timeout_s=0.5):
+                 ask_timeout_s=0.5, busy=None, sleep=time.sleep, **settings):
         self.addressing = FakeAddressing(256)
         self.kv = SimpleNamespace(kv_cache_map={})
         self.next_page = 0
@@ -851,14 +851,15 @@ class Gen:
             self.links.append(link)
             return link
 
+        settings.setdefault("put_batch", 3)
         settings = gen_relay.RelaySettings(floor_tokens=FLOOR_TOKENS, ring_bytes=ring_bytes,
-                                           ask_timeout_s=ask_timeout_s, hold_max_s=hold_max_s, put_batch=3,
-                                           put_threads=2)
+                                           ask_timeout_s=ask_timeout_s, hold_max_s=hold_max_s, put_threads=2,
+                                           **settings)
         self.ring = HostSnapshotRing(capacity=ring_bytes, store=store, label="test gen relay")
         self.relay = gen_relay.GenRelay(
             addressing=self.addressing, fa_groups=[FA], prefixes=prefixes or {FA: NS[FA]}, store=store,
             ring=self.ring, link_factory=link_factory, copier=host_copier, scope_seed=lambda request: SEED,
-            tokens_per_block=TPB, settings=settings, rank=0)
+            tokens_per_block=TPB, settings=settings, rank=0, busy=busy, sleep=sleep)
 
     def admit(self, request_id, tokens, *, content_tokens=None):
         """The request's prompt KV arrives (pages in reverse order, to catch an ordinal/slot mix-up)."""
@@ -1338,3 +1339,250 @@ def test_a_held_request_gets_no_second_response_and_its_tokens_are_untouched(poo
     PyExecutor._gen_relay_release(executor)
     assert terminated == [request]  # once
     assert list(request.get_tokens(0)) == before and all(type(t) is int for t in before)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# pacing, and yielding to the context -> generation KV transfers (K4R c920: an unpaced relay -- 1 GiB copies, 256-page
+# puts at 35-45 GB/s per call -- went with transfer p99 of 10-150 s and 3.2 M refused receive grants)
+
+
+def test_pacer_keeps_the_long_run_rate_after_one_burst():
+    clock = Clock()
+    pacer = gen_relay.Pacer(100.0, 200, clock=clock, sleep=lambda s: None)
+    # An idle stage sends its burst at once (up to burst + one call ahead of the rate) ...
+    assert [pacer.reserve(100, clock.now) for _ in range(3)] == [0.0, 0.0, 0.0]
+    # ... then waits for the rate.
+    assert pacer.reserve(100, clock.now) == pytest.approx(1.0)
+    assert pacer.reserve(100, clock.now) == pytest.approx(2.0)
+    # A deadline the wait would overrun refuses the bytes and reserves nothing.
+    assert pacer.reserve(100, clock.now, deadline=clock.now + 2.5) is None
+    assert pacer.reserve(100, clock.now, deadline=clock.now + 3.0) == pytest.approx(3.0)
+    # Over any span, what went is at most burst + one call + rate * span.
+    clock.now += 100.0
+    start, t, sent = clock.now, clock.now, 0
+    for _ in range(200):
+        t += pacer.reserve(37, t)
+        sent += 37
+        assert sent <= 200 + 37 + 100.0 * (t - start) + 1e-6
+    assert sent / (t - start) == pytest.approx(100.0, rel=0.1)
+    # Rate 0 never waits; wait() sleeps what reserve() says.
+    assert gen_relay.Pacer(0.0, 1).reserve(1 << 40, 0.0) == 0.0
+    slept = []
+    paced = gen_relay.Pacer(10.0, 10, clock=lambda: 0.0, sleep=slept.append)
+    assert [paced.wait(10), paced.wait(10), paced.wait(10)] == [0.0, 0.0, pytest.approx(1.0)]
+    assert slept == [pytest.approx(1.0)]
+
+
+def test_receive_pressure_reads_the_bounce_grant_counters():
+    clock = Clock()
+    stats = {"grants": 3, "retries": 5, "inflight_bytes": 0}
+    busy = gen_relay.ReceivePressure(stats, 1000, window_s=0.2, fill=0.5, clock=clock)
+    assert not busy()  # refusals from before the probe existed do not count
+    stats["retries"] += 1  # a grant refused: the receive region had no room
+    assert busy()
+    clock.now += 0.1
+    assert busy()
+    clock.now += 0.15
+    assert not busy()
+    stats["inflight_bytes"] = 500  # half the region granted and not yet scattered
+    assert busy()
+    stats["inflight_bytes"] = 499
+    assert not busy()
+
+    def executor(bounce):
+        worker = SimpleNamespace(_bounce=bounce)
+        return SimpleNamespace(kv_cache_transceiver=SimpleNamespace(_transfer_worker=worker))
+
+    probe = gen_relay.ReceivePressure.of_executor(
+        executor(SimpleNamespace(_jit_stats=stats, _recv_alloc=SimpleNamespace(capacity=1000))))
+    assert probe is not None and probe._capacity == 1000 and probe() is False
+    stats["inflight_bytes"] = 600
+    assert probe() is False  # the default fill trigger is 3/4 of the region
+    stats["inflight_bytes"] = 750
+    assert probe() is True
+    assert gen_relay.ReceivePressure.of_executor(executor(SimpleNamespace(_jit_stats=stats, _recv_alloc=None))) is None
+    assert gen_relay.ReceivePressure.of_executor(executor(None)) is None
+    assert gen_relay.ReceivePressure.of_executor(SimpleNamespace(kv_cache_transceiver=None)) is None
+
+
+def test_relay_settings_read_the_pacing_knobs(monkeypatch):
+    defaults = gen_relay.RelaySettings()
+    assert defaults.put_batch == 64 and defaults.rate_bytes_per_s == 4 << 30
+    assert defaults.copy_rate_bytes_per_s == 0 and defaults.copy_chunk_bytes == 256 << 20
+    assert defaults.burst_bytes == 256 << 20 and defaults.yield_max_s == pytest.approx(0.05)
+    monkeypatch.setenv(gen_relay.RATE_GIBPS_ENV, "2")
+    monkeypatch.setenv(gen_relay.COPY_RATE_GIBPS_ENV, "8")
+    monkeypatch.setenv(gen_relay.BURST_MIB_ENV, "64")
+    monkeypatch.setenv(gen_relay.COPY_CHUNK_MIB_ENV, "128")
+    monkeypatch.setenv(gen_relay.YIELD_MS_ENV, "20")
+    settings = gen_relay.RelaySettings.from_env()
+    assert settings.rate_bytes_per_s == 2 << 30 and settings.copy_rate_bytes_per_s == 8 << 30
+    assert settings.burst_bytes == 64 << 20 and settings.copy_chunk_bytes == 128 << 20
+    assert settings.yield_max_s == pytest.approx(0.02)
+    monkeypatch.setenv(gen_relay.YIELD_MS_ENV, "0")
+    assert gen_relay.RelaySettings.from_env().yield_max_s == 0  # 0 turns yielding off
+    for env, bad in ((gen_relay.RATE_GIBPS_ENV, "-1"), (gen_relay.BURST_MIB_ENV, "0"),
+                     (gen_relay.COPY_CHUNK_MIB_ENV, "0"), (gen_relay.YIELD_MS_ENV, "-5")):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError):
+            gen_relay.RelaySettings.from_env()
+        monkeypatch.delenv(env)
+
+
+def refuse(evictor, store, key):
+    """The store refuses to remove `key` (a lookup reads it): the lease names two ranges around it."""
+
+    def remove(keys):
+        return [eviction.OBJECT_HAS_LEASE if k == key else store.batch_remove([k])[0] for k in keys]
+
+    evictor._remove = remove
+
+
+@closes_relays
+def test_small_copy_chunks_and_put_batches_land_every_named_block_byte_for_byte(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock, copy_chunk_bytes=3 * FA_BYTES, put_batch=2)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=61)
+    real = evictor._remove
+    refuse(evictor, store, fa_key(hashes[6]))
+    with lock:
+        sweep(evictor)
+    evictor._remove = real
+    assert evictor.leases.live[61].removed == [[2, 6], [7, 12]]
+    store.puts.clear()
+    gen.finish(gen.admit(61, tokens))
+    gen.wait_landed(evictor, lock, 61)
+    # Chunks of 3 blocks straddle the two named ranges; every block lands under its own hash.
+    assert sorted(store.puts) == sorted(fa_key(hashes[b]) for b in range(2, 12) if b != 6)
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    stats = gen.relay._stats
+    assert stats.copy_calls == 3 and stats.put_calls == 6  # 9 blocks: 3 chunks of 3, each put as 2 + 1
+    assert evictor.leases.stats["landed_ok_blocks"] == 9
+
+
+@closes_relays
+def test_puts_follow_the_rate(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    slept = []
+    # 256 B/s, burst 64 B; 10 pages of 64 B put in batches of 3, 3, 3, 1.
+    gen = Gen(store, evictor, lock, sleep=slept.append, rate_bytes_per_s=256.0, burst_bytes=64)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=63)
+    with lock:
+        sweep(evictor)
+    gen.finish(gen.admit(63, tokens))
+    gen.wait_landed(evictor, lock, 63)
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    # The fake sleep does not sleep: the waits add up to what the rate asks (0 + 0.5 + 1.25 + 2.0 s, the clock
+    # moving a little between batches).
+    assert len(slept) == 3 and sum(slept) == pytest.approx(3.75, abs=0.05)
+    assert gen.relay._stats.pace_s == pytest.approx(sum(slept))
+    gen.relay._report(time.monotonic())  # the 30-s line formats the new fields
+
+
+@closes_relays
+def test_the_relay_waits_while_the_kv_receive_path_is_busy(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    probe = {"busy": True, "polls": 0}
+
+    def busy():
+        probe["polls"] += 1
+        return probe["busy"]
+
+    gen = Gen(store, evictor, lock, busy=busy, yield_max_s=5.0)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=64)
+    with lock:
+        sweep(evictor)
+    store.puts.clear()
+    request = gen.admit(64, tokens)
+    assert gen.relay.take(request, gen.kv)
+    time.sleep(0.2)
+    # KV transfers are arriving: the relay copies and puts nothing meanwhile.
+    assert store.puts == [] and gen.relay._stats.copy_bytes == 0 and probe["polls"] > 10
+    probe["busy"] = False
+    deadline = time.monotonic() + 5
+    while not gen.relay.release_ready():
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    gen.wait_landed(evictor, lock, 64)
+    assert sorted(store.puts) == sorted(fa_key(hashes[b]) for b in range(2, 12))
+    assert gen.relay._stats.yields >= 1 and gen.relay._stats.yield_s >= 0.15
+
+
+@closes_relays
+def test_a_busy_receive_path_delays_each_step_at_most_the_bound(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock, busy=lambda: True, yield_max_s=0.02)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=65)
+    with lock:
+        sweep(evictor)
+    started = time.monotonic()
+    taken, released_at = gen.finish(gen.admit(65, tokens))
+    gen.wait_landed(evictor, lock, 65)
+    # One copy chunk and four put batches, each after one bounded wait: everything lands, well within the hold.
+    assert taken and released_at - started < 1.0
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    assert gen.relay._stats.yields == 5 and evictor.leases.stats["landed_ok_blocks"] == 10
+
+
+@closes_relays
+def test_a_copy_never_waits_past_the_hold_bound(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock, busy=lambda: True, yield_max_s=5.0, hold_max_s=0.1)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=66)
+    with lock:
+        sweep(evictor)
+    store.puts.clear()
+    started = time.monotonic()
+    taken, released_at = gen.finish(gen.admit(66, tokens))
+    gen.wait_landed(evictor, lock, 66)
+    # The receive path stayed busy through the hold bound: the pages went back on time, nothing was relayed, and the
+    # evictor learned the end has holes.
+    assert taken and released_at - started < 1.0
+    assert store.puts == [] and gen.relay._stats.counts["paced_out_blocks"] == 10
+    assert evictor.leases.stats["landed_failed_blocks"] == 10 and not evictor.index.units[hashes[11]].clean
+
+
+@closes_relays
+def test_a_copy_rate_that_cannot_fit_the_hold_bound_relays_what_fits(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    # Chunks of 2 blocks (128 B) at 640 B/s with a 1-byte burst: a chunk every 0.2 s; the hold bound is 0.5 s.
+    gen = Gen(store, evictor, lock, copy_chunk_bytes=2 * FA_BYTES, copy_rate_bytes_per_s=640.0, burst_bytes=1,
+              hold_max_s=0.5)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=67)
+    with lock:
+        sweep(evictor)
+    store.puts.clear()
+    started = time.monotonic()
+    taken, released_at = gen.finish(gen.admit(67, tokens))
+    gen.wait_landed(evictor, lock, 67)
+    assert taken and released_at - started < 1.5
+    out = gen.relay._stats.counts["paced_out_blocks"]
+    assert 0 < out < 10 and len(store.puts) == 10 - out
+    assert evictor.leases.stats["landed_failed_blocks"] == out and not evictor.index.units[hashes[11]].clean
+
+
+def test_a_failing_probe_turns_yielding_off(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+
+    def broken():
+        raise RuntimeError("no bounce stats")
+
+    gen = Gen(store, evictor, lock, busy=broken)
+    try:
+        assert gen.relay._make_way(gen.relay._put_pacer, 64) is True
+        assert gen.relay._busy is None
+    finally:
+        assert gen.relay.close(timeout_s=5.0)
+
