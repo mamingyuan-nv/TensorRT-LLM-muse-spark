@@ -1460,8 +1460,18 @@ class PyExecutor:
                 if l1_peer_enabled():
                     # TRTLLM_KV_L1_PEER: export this rank's KV pools to the
                     # other ranks of the worker and map theirs (collective).
-                    from .connectors.l1_peer.service import \
-                        maybe_create_l1_peer_service
+                    # TRTLLM_KV_L1_GLOBAL: also serve and load cross-worker
+                    # prefixes named by the frontend's hints (one more
+                    # collective: the side-channel endpoints).
+                    from .connectors.l1_peer.global_settings import \
+                        l1_global_enabled
+                    if l1_global_enabled():
+                        from .connectors.l1_peer.global_service import \
+                            maybe_create_l1_global_service as \
+                            maybe_create_l1_peer_service
+                    else:
+                        from .connectors.l1_peer.service import \
+                            maybe_create_l1_peer_service
                     self._l1_peer = maybe_create_l1_peer_service(
                         kv_cache_manager=self.kv_cache_manager,
                         layout=layout,

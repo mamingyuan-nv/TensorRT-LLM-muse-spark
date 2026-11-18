@@ -834,11 +834,13 @@ def maybe_create_l1_peer_service(
     world_size: int,
     mpi_disabled: bool,
     rank: Optional[int] = None,
+    service_cls: type = L1PeerService,
 ) -> Optional[L1PeerService]:
     """The executor's entry point, right after the connector registered `layout`. None unless TRTLLM_KV_L1_PEER=1.
 
     Every precondition is configuration, so every rank decides the same way before the collectives in `create`.
     On success the router scores with the worker-wide match and the connector worker gets the service.
+    `service_cls`: the class `create` builds (`global_service.L1GlobalService` under TRTLLM_KV_L1_GLOBAL=1).
     """
     if not l1_peer_enabled():
         return None
@@ -884,7 +886,7 @@ def maybe_create_l1_peer_service(
         holders = HolderFactory.from_manager(kv_cache_manager)
     except Exception as exc:  # noqa: BLE001 - this rank's vote, inside the collective
         prep_error = exc
-    service = L1PeerService.create(
+    service = service_cls.create(
         layout=layout,
         pools=pools,
         holders=holders,
