@@ -38,11 +38,23 @@ and the parent's chain hash. Only chains rooted in the default reuse scope are t
 multimodal digests): a root-level block is accepted only if KVCM's key for its tokens under the default scope is the
 wire hash the event carries. Anything else is *untracked*: never pre-saved, counted when it leaves.
 
-Resolution: a tracked block is pre-savable only once *resolved*: its page per full-attention group found by a radix
-match while the request that committed it still holds it (the match is pruned to the last sliding-window endpoint whose
-window is on the device, which the running request's own window always is), and a byte *reference* of that page taken
-then. A committed full page never changes and never moves while its block stays in the tree, so the slot stays right
-until the block's removal event; a block removed and stored again (even within one drain) is resolved afresh.
+Resolution: a tracked block is pre-savable only once *resolved*: its page per full-attention group, and a byte
+*reference* of that page taken then. The page comes from the scheduler's page table of the request that holds the block
+(`hold(..., pages=)`: a request's pages are the tree's, 0 release mismatches over 32.9M resolutions of job 1976357),
+noted before the block's stored event and taken by it, or, for a block no hold gave a page, from a radix match while
+its committer holds it (l1_exclusive.py). A committed full page never changes and never moves while its block stays in
+the tree, so the slot stays right until the block's removal event; a block removed and stored again (even within one
+drain) is resolved afresh.
+
+Store copies: a hold also says which of its blocks the store held when the request looked them up (`stored=`, the
+lookup's full-attention hit) and which of those an asynchronous load promoted (`promoted=`, whose store copy the
+evictor removes first). The first count as in the store (trusted like a pre-saved copy, never pre-saved); the second
+are not pre-saved either and are rescued last: their store copy most likely still exists (80 % of the re-saves of
+job 1976357 found it), but it may not.
+
+Rescue: when blocks leave, `rescue` (the pre-saver's) is offered the resolved ones the store does not hold, before
+their removal is counted: it copies what it can before anything reuses their pages (l1_exclusive.py), so a block
+leaves without a copy only if the copy did not fit.
 
 Bounded: a block is a node only while the tree holds its full-attention page, so nodes <= the full-attention pool's
 slots; a cap (twice that by default) guards against a lost removal event.
@@ -61,8 +73,17 @@ __all__ = ["L1Mirror", "MirrorNode", "DEFAULT_SEED", "wire_hash"]
 DEFAULT_SEED = ReuseScope().seed()
 
 #: Why a block left the cache without a copy in the store: its page was never resolved (or its resolution was undone),
-#: the byte guard refused its copy, or the pre-save never reached it.
-LOSS_REASONS = ("unresolved", "guard", "never_tried")
+#: the byte guard refused its copy, the pre-save never reached it and no rescue was attempted, or the rescue at its
+#: eviction did not fit (ring or time).
+LOSS_REASONS = ("unresolved", "guard", "never_tried", "rescue_short")
+
+#: What a block's store copy is known to be (`MirrorNode.store_copy`): none known; held by the store (its lookup found
+#: it there, trusted like a pre-saved copy); or promoted by an asynchronous load (the evictor removes it first).
+NO_COPY, IN_STORE, PROMOTED = 0, 1, 2
+
+#: Pages and store copies noted for blocks not stored yet (a hold comes before the stored event of the blocks its pass
+#: computes or its load fills), oldest first.
+EXPECTED_CAP = 1 << 18
 
 #: Released blocks not stored yet (a request's last chunk is often committed, and the request finished, before the
 #: next drain shows the chunk): how many are remembered, and for how long, so the block knows when it was released.
@@ -99,6 +120,7 @@ class MirrorNode:
         "released_at",
         "epoch",
         "child_count",
+        "store_copy",
     )
 
     def __init__(self, wire: int):
@@ -127,6 +149,8 @@ class MirrorNode:
         self.epoch = 0
         #: Tracked blocks whose `parent` this node is (a node some block still points at is never reused).
         self.child_count = 0
+        #: NO_COPY, IN_STORE or PROMOTED: what the scheduler said about the store's copy of this block.
+        self.store_copy = NO_COPY
 
     @property
     def resolved(self) -> bool:
@@ -190,6 +214,14 @@ class L1Mirror:
         self.tips: "OrderedDict[int, MirrorNode]" = OrderedDict()
         #: Chain hash -> release time of blocks a request released before they were stored, oldest first.
         self.released_early: "OrderedDict[bytes, float]" = OrderedDict()
+        #: Chain hash -> (pages or None, store copy) a hold noted before the block was stored, oldest first.
+        self.expected: "OrderedDict[bytes, Tuple[Optional[Tuple[int, ...]], int]]" = OrderedDict()
+        #: Blocks given their pages since the pre-saver last took them (it captures their references), with the epoch
+        #: they had then.
+        self.resolved_now: List[Tuple[MirrorNode, int]] = []
+        #: The pre-saver's rescue: called with the leaving blocks it could still copy (resolved, not in the store,
+        #: blocks promoted from it last) before their removal is counted; returns the wires it copied.
+        self.rescue: Optional[Callable[[List[MirrorNode]], Iterable[int]]] = None
         #: Running requests' holds: chain hash -> holders, and per request the chain and how far it holds.
         self.holds: Dict[bytes, int] = {}
         self.requests: Dict[int, _Hold] = {}
@@ -198,6 +230,8 @@ class L1Mirror:
         self.removed_total = 0
         #: Removed blocks of a drain applied in parts, until its last part (a re-store in a later part keeps them).
         self._carry: Dict[int, MirrorNode] = {}
+        #: Removed blocks offered to the rescue, until they are counted: wire -> whether it copied them.
+        self._offered: Dict[int, bool] = {}
         #: Nodes of blocks that left, to reuse, oldest first, and the iteration each left in (two queues: no tuple per
         #: block for the garbage collector to track).
         self._spare: Deque[MirrorNode] = deque()
@@ -209,6 +243,9 @@ class L1Mirror:
                 "stored_untracked",
                 "removed",
                 "removed_presaved",
+                "removed_rescued",
+                "removed_in_store",
+                "removed_promoted",
                 "removed_untracked",
                 "removed_unknown",
                 "removed_held",
@@ -220,6 +257,10 @@ class L1Mirror:
                 "holds_expired",
                 "trust_expired",
                 "resolved",
+                "resolved_from_pages",
+                "page_mismatch",
+                "marked_in_store",
+                "marked_promoted",
                 "resolve_unreachable",
                 "resolve_partial",
                 "resolve_unheld",
@@ -259,10 +300,12 @@ class L1Mirror:
         sequence, kvCache.cpp; or evicts and recommits it within one iteration) keeps its node and its history, is not
         counted as having left, and is resolved again: its page may be another one now. A drain may be applied in
         consecutive parts: every part but its last passes `final=False`, and the blocks removed so far wait for the
-        last part, exactly as within one call.
+        last part to be counted, exactly as within one call. They are offered to the rescue in the part that removes
+        them, though: their pages may be reused right after this drain point, long before the drain's last part.
         """
         removed = self._carry
         self._iteration = iteration
+        fresh: List[MirrorNode] = []
         for event in events:
             token_ids = getattr(event, "token_ids", None)
             if token_ids is None:
@@ -274,14 +317,15 @@ class L1Mirror:
                         continue
                     self._unlink(node)
                     removed[node.wire] = node
+                    fresh.append(node)
             else:
                 self._store_run(event, token_ids, iteration, removed)
+        if fresh:
+            self._offer(fresh)
         if not final:
             return
         self._carry = {}
-        for node in removed.values():
-            self._account_removal(node)
-            self._retire(node, iteration)
+        self._leave(list(removed.values()), iteration)
         while len(self.nodes) > self.cap:
             victim = next(iter(self.cold_saved.values()), None) or next(
                 iter(self.lru.values()), None
@@ -292,6 +336,58 @@ class L1Mirror:
             self._unlink(victim)
             self._retire(victim, iteration)
             self.counts["overflow"] += 1
+
+    def remove_now(self, wires: Iterable[int], iteration: int) -> None:
+        """Apply removals of known blocks ahead of stored events that wait (the pre-saver's bounded apply): a removal
+        is cheap and says which pages are about to be reused, a stored run is what costs. The caller keeps back a
+        removal whose block a waiting stored event names (a re-attach must stay in order)."""
+        self._iteration = iteration
+        leaving = []
+        for wire in wires:
+            node = self.nodes.pop(int(wire), None)
+            if node is None:
+                continue
+            self.removed_total += 1
+            self._unlink(node)
+            leaving.append(node)
+        if leaving:
+            self._leave(leaving, iteration)
+
+    def rescuable(self, node: MirrorNode, now: Optional[float] = None) -> bool:
+        """Whether a leaving block could still be copied: resolved, trusted, and not in the store."""
+        return (
+            node.conn is not None
+            and node.slots is not None
+            and node.ref is not None
+            and node.last_skip != "guard"
+            and not self.in_store(node, now)
+        )
+
+    def _offer(self, nodes: List[MirrorNode]) -> None:
+        """Offer blocks that just left the tree to the rescue (blocks promoted from the store last). A rescued block
+        counts as saved from then on (it may come back in the same drain: a re-attach)."""
+        if self.rescue is None:
+            return
+        now = self._clock()
+        offered = [n for n in nodes if self.rescuable(n, now) and n.wire not in self._offered]
+        if not offered:
+            return
+        offered.sort(key=lambda n: n.store_copy == PROMOTED)
+        rescued = set(self.rescue(offered))
+        for node in offered:
+            self._offered[node.wire] = node.wire in rescued
+            if node.wire in rescued:
+                node.saved_at = now
+                node.store_copy = NO_COPY
+
+    def _leave(self, nodes: List[MirrorNode], iteration: int) -> None:
+        """Blocks that left the tree: offered to the rescue unless they were when removed, then counted."""
+        self._offer(nodes)
+        offered = self._offered
+        for node in nodes:
+            outcome = offered.pop(node.wire, None)
+            self._account_removal(node, outcome is True, outcome is not None)
+            self._retire(node, iteration)
 
     def _retire(self, node: MirrorNode, iteration: int) -> None:
         """A node whose block left: kept for reuse unless a block still names it as its parent."""
@@ -309,6 +405,7 @@ class L1Mirror:
                 node.epoch += 1
                 node.saved_at = None
                 node.parent = None
+                node.store_copy = NO_COPY
                 return node
         return MirrorNode(wire)
 
@@ -338,6 +435,7 @@ class L1Mirror:
             if node is not None:
                 self.counts["restored"] += 1
                 self.removed_total -= 1
+                self._offered.pop(wire, None)
             else:
                 node = self._new_node(wire)
             conn = None
@@ -381,6 +479,9 @@ class L1Mirror:
                     self.lru[wire] = node
                 if parent is not None:
                     self.tips.pop(parent.wire, None)
+                expected = self.expected.pop(conn, None) if self.expected else None
+                if expected is not None:
+                    self._take_expected(node, expected[0], expected[1])
             parent = node
         if parent is not None and self.pending.get(parent.wire) is parent:
             self.tips[parent.wire] = parent
@@ -411,21 +512,34 @@ class L1Mirror:
                 self.tips[above.wire] = above
                 self.tips.move_to_end(above.wire, last=False)
 
-    def _account_removal(self, node: MirrorNode) -> None:
+    def _account_removal(
+        self, node: MirrorNode, rescued: bool = False, offered: bool = False
+    ) -> None:
         self.counts["removed"] += 1
         if node.conn is None:
             self.counts["removed_untracked"] += 1
             return
         if self.holds.get(node.conn, 0) > 0:
             self.counts["removed_held"] += 1
+        if rescued:
+            self.counts["removed_rescued"] += 1
+            return
         if node.saved_at is not None:
-            self.counts["removed_presaved"] += 1
+            self.counts[
+                "removed_in_store" if node.store_copy == IN_STORE else "removed_presaved"
+            ] += 1
+            return
+        if node.store_copy == PROMOTED:
+            # Its store copy most likely still exists (it was loaded from it): not counted as lost.
+            self.counts["removed_promoted"] += 1
             return
         self.counts["lost"] += 1
         if node.last_skip == "guard":
             reason = "guard"
         elif not node.resolved:
             reason = "unresolved"
+        elif offered:
+            reason = "rescue_short"
         else:
             reason = "never_tried"
         self.counts[f"lost_{reason}"] += 1
@@ -492,14 +606,33 @@ class L1Mirror:
 
     # ---- holds (scheduler) ----
 
-    def hold(self, request_id: int, hashes: Sequence[bytes], upto: int) -> None:
-        """Request `request_id` holds blocks [0, upto) of its chain `hashes` (a growing list, kept by reference)."""
+    def hold(
+        self,
+        request_id: int,
+        hashes: Sequence[bytes],
+        upto: int,
+        pages: Optional[Sequence[Optional[Sequence[int]]]] = None,
+        stored: Optional[Tuple[int, int]] = None,
+        promoted: Optional[Tuple[int, int]] = None,
+        bad: int = -1,
+    ) -> None:
+        """Request `request_id` holds blocks [0, upto) of its chain `hashes` (a growing list, kept by reference).
+
+        Args:
+            pages: Per full-attention group (in the pre-saver's group order), the request's page index by block
+                ordinal (the scheduler's page table): the newly held blocks are resolved with it.
+            stored: Blocks [from, end) the request's lookup found in the store.
+            promoted: Blocks [from, end) an asynchronous load brought from the store and promoted (their store copy is
+                the evictor's first choice).
+            bad: The page index that means "no page".
+        """
         entry = self.requests.get(request_id)
         if entry is None:
             entry = self.requests[request_id] = _Hold(hashes, self._clock())
         entry.hashes = hashes
         upto = min(int(upto), len(hashes))
-        for block in range(entry.upto, upto):
+        first = entry.upto
+        for block in range(first, upto):
             conn = hashes[block]
             count = self.holds.get(conn, 0)
             self.holds[conn] = count + 1
@@ -509,6 +642,72 @@ class L1Mirror:
                     self.lru.pop(node.wire, None)
                     self.cold_saved.pop(node.wire, None)
         entry.upto = max(entry.upto, upto)
+        if upto > first and (pages is not None or stored or promoted):
+            self._note(hashes, first, upto, pages, stored, promoted, bad)
+
+    def _note(self, hashes, first, upto, pages, stored, promoted, bad) -> None:
+        """Pages and store copies of blocks [first, upto) of a hold: on their nodes, or kept until they are stored."""
+        rows = None if pages is None else list(pages)
+        expected = self.expected
+        for block in range(first, upto):
+            slots = None
+            if rows is not None:
+                found = []
+                for row in rows:
+                    page = row[block] if row is not None and block < len(row) else bad
+                    if page == bad or page < 0:
+                        found = None
+                        break
+                    found.append(int(page))
+                slots = None if found is None else tuple(found)
+            if promoted is not None and promoted[0] <= block < promoted[1]:
+                copy = PROMOTED
+            elif stored is not None and stored[0] <= block < stored[1]:
+                copy = IN_STORE
+            else:
+                copy = NO_COPY
+            if slots is None and copy == NO_COPY:
+                continue
+            conn = hashes[block]
+            node = self.by_conn.get(conn)
+            if node is not None:
+                self._take_expected(node, slots, copy)
+                continue
+            prior = expected.get(conn)
+            if prior is not None:
+                if prior[0] is not None and slots is not None and prior[0] != slots:
+                    # Two requests, two pages for one block (one of them private): the radix match decides.
+                    self.counts["page_mismatch"] += 1
+                    slots = None
+                elif slots is None:
+                    slots = prior[0]
+                copy = max(copy, prior[1])
+                expected.move_to_end(conn)
+            expected[conn] = (slots, copy)
+        while len(expected) > EXPECTED_CAP:
+            expected.popitem(last=False)
+
+    def _take_expected(self, node: MirrorNode, slots: Optional[Tuple[int, ...]], copy: int) -> None:
+        """A block's page from a request's page table, and what the store holds of it."""
+        if slots is not None:
+            if node.slots is None:
+                if node.last_skip != "guard":
+                    node.slots = slots
+                    node.ref = None
+                    self.counts["resolved"] += 1
+                    self.counts["resolved_from_pages"] += 1
+                    self.pending[node.wire] = node
+                    self.resolved_now.append((node, node.epoch))
+            elif node.slots != slots:
+                # The tree's page stays (resolved first); the request's is most likely a private copy.
+                self.counts["page_mismatch"] += 1
+        if copy != NO_COPY and node.store_copy == NO_COPY and node.saved_at is None:
+            node.store_copy = copy
+            if copy == IN_STORE:
+                node.saved_at = self._clock()
+                self.counts["marked_in_store"] += 1
+            else:
+                self.counts["marked_promoted"] += 1
 
     def release(
         self,
@@ -587,7 +786,8 @@ class L1Mirror:
         `budget_bytes` of them.
 
         The window counts `cold_saved` first (all of it is colder than `lru`), then `lru` from its cold end; a block
-        not resolved, or whose copy the store already holds, takes its place in the window but is not picked.
+        not resolved, whose copy the store already holds, or (with a rescue) promoted by a load, takes its place in
+        the window but is not picked.
         """
         window = int(window_bytes) // self.block_bytes
         budget = int(budget_bytes) // self.block_bytes
@@ -596,11 +796,18 @@ class L1Mirror:
         if rank >= window or budget <= 0:
             return picked
         now = self._clock()
+        # A promoted block is rescued when it leaves (its store copy most likely survives until then).
+        skip_promoted = self.rescue is not None
         for node in self.lru.values():
             if rank >= window or len(picked) >= budget:
                 break
             rank += 1
-            if node.slots is None or node.ref is None or self.in_store(node, now):
+            if (
+                node.slots is None
+                or node.ref is None
+                or (skip_promoted and node.store_copy == PROMOTED)
+                or self.in_store(node, now)
+            ):
                 continue
             picked.append(node)
         return picked
@@ -611,6 +818,7 @@ class L1Mirror:
         for node in nodes:
             node.saved_at = now
             node.last_skip = None
+            node.store_copy = NO_COPY  # the store's copy is the one just made
             if self.lru.pop(node.wire, None) is not None:
                 self.cold_saved[node.wire] = node
             self.counts["presaved"] += 1

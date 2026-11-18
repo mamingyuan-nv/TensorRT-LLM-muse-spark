@@ -1041,8 +1041,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         if self._config.role.saves:
             from .l1_exclusive import L1Presaver
+            from .l1_slots import L1SlotPresaver, slots_engine_selected
 
-            self.l1_presaver = L1Presaver.create(self)
+            # TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE=2: the slot engine (l1_slots.py); =1: the first one.
+            engine = L1SlotPresaver if slots_engine_selected() else L1Presaver
+            self.l1_presaver = engine.create(self)
             self.l1_presave = self.l1_presaver.presave if self.l1_presaver is not None else None
 
         if lend_hbm_enabled():
@@ -1544,7 +1547,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         Synchronous loads land before the forward pass. An asynchronous prefix
         load's request is parked outside the batch, so its pages go to the
         loader thread and are reported through `get_finished_prefix_loads`.
+
+        L1-exclusive first rescues what this iteration's allocations evicted,
+        before any load or the forward can write those pages.
         """
+        presaver = self.l1_presaver
+        if presaver is not None:
+            presaver.after_schedule(stream)
         self._poll_l1_peer()
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         if metadata is None:

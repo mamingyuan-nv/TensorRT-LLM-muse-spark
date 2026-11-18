@@ -330,6 +330,7 @@ class _RequestState:
         "resume_tokens",
         "found",
         "fa_stored",
+        "promoted",
         "fa_end_exact",
         "local_stored_end",
         "skipped",
@@ -389,6 +390,9 @@ class _RequestState:
         #: the end of the stored leading run of the local prefix below `from`, once probed at the first listing (None:
         #: not probed); full-attention pages left out of the saves so far.
         self.fa_stored: Optional[Tuple[int, int]] = None
+        #: L1-exclusive: the blocks [first, end) of an asynchronous load whose store copy the evictor was told to demote
+        #: (None: no such load). The rest of `fa_stored` counts as in the store for the pre-saver.
+        self.promoted: Optional[Tuple[int, int]] = None
         self.fa_end_exact = False
         self.local_stored_end: Optional[int] = None
         self.skipped = 0
@@ -1410,7 +1414,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         l1x = self._l1x()
         if l1x is not None and load.is_async and end > first and l1x.covers(state.chain):
             # L1-exclusive: once the load lands, the end it read lives in this rank's KV cache (evictor demotion).
-            l1x.note_promotion(load.request_id, state.chain.hashes[end - 1], end - first)
+            if l1x.note_promotion(load.request_id, state.chain.hashes[end - 1], end - first):
+                state.promoted = (first, end)
         return PrefixLoadTransfers(load.reservation_id, load.is_async, transfers)
 
     def _peer_load_transfers(
@@ -1542,11 +1547,23 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if l1x is not None and l1x.covers(state.chain):
             # L1-exclusive (l1_exclusive.py): the full-attention pages stay in this rank's KV cache, which holds
             # blocks [0, limit) for the request; the worker's pre-saver writes them to the store when they are cold.
-            l1x.hold(request_data.request_id, state.chain.hashes, limit)
+            # With the request's page table (its pages are the tree's: the blocks resolve at store time, no lookup)
+            # and what its lookup found in the store (never pre-saved; a promoted load's blocks rescued last).
+            l1x.hold(
+                request_data.request_id,
+                state.chain.hashes,
+                limit,
+                pages=state.pages,
+                stored=state.fa_stored,
+                promoted=state.promoted,
+                first_tokens=state.tokens[: self._tokens_per_block],
+            )
+        if l1x is not None and l1x.covers(state.chain) and not getattr(l1x, "write_through", False):
             stored = []
             first = limit
         else:
-            # A re-save lists stored pages on purpose (it refreshes them), so the dedupe stays out of that pass.
+            # A re-save lists stored pages on purpose (it refreshes them), so the dedupe stays out of that pass. (The slot
+            # engine's write-through mode keeps this path: only promoted copies are exclusive.)
             stored = self._stored_ranges(state, first, limit) if self._save_dedupe and not resaving else []
         start = first
         for lo, hi in (*stored, (limit, limit)):

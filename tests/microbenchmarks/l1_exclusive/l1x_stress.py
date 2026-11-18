@@ -36,6 +36,20 @@ evicted at a high rate:
            still holds; the scheduler's holds and releases go to the pre-saver as the connector's scheduler sends
            them, and caches close a few iterations after their last chunk (the transfer to the generation server)
 
+`--workload replay` replays the eviction pattern of a production context rank instead (job 1976357, 32 ranks of DEP4,
+73.5 GiB KV pool per rank): requests arrive at the measured rate (0.205 per second per rank) with (prefix loaded from
+the store, tokens computed) drawn from the measured requests (prod_1976357_requests.json: 38 % load nothing, loads p50
+71k p99 399k tokens, computes p50 6k p99 446k tokens), at most 6 prefills started and 8192 tokens per iteration of
+~0.7 s. A load claims its whole prefix in one allocation (tens of thousands of 1 MiB pages: the eviction bursts) and
+fills it in that iteration, as the asynchronous loader does; its blocks are registered in the store beforehand (they
+came from it). Holds carry the page table and the store's copies when the pre-saver takes them. A donor's pins (the
+cross-worker L1: a transient cache over a finished request's prompt, held and closed, which the pre-saver never hears
+of) come at the measured 2.7 per minute. The production knobs are the defaults (ring 4 GiB, window 4-16 GiB, 2 GiB
+per iteration, 4096 blocks taken in per iteration, the locked resolver). Loss is measured from the outside: every
+block a prefill computed that is no longer in L1 must be in the store (`stress.replay_loss`), whatever the pre-saver's
+own counters say -- the same check for any version of the package (`--src`), so a run of the code before the fix and
+one after compare directly.
+
 The fake store checks every object it is handed against the pattern its key names, byte for byte, on the save thread
 before keeping its key. `--inject stale:N` gives N resolved blocks another block's page, `--inject scribble:N`
 overwrites N cold blocks' pages on the GPU behind the pre-saver's back; the byte guard must drop them.
@@ -63,7 +77,9 @@ import ctypes
 import faulthandler
 import gc
 import importlib.util
+import inspect
 import json
+import math
 import os
 import random
 import re
@@ -86,15 +102,34 @@ def parse_args():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--device", type=int, default=0)
-    ap.add_argument("--seconds", type=float, default=300.0, help="workload duration")
     ap.add_argument(
-        "--quota-gib", type=float, default=6.0, help="KVCM GPU quota (small: high eviction rate)"
+        "--engine",
+        choices=("1", "2"),
+        default="1",
+        help="TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE: 1 the first engine (mirror), 2 the slot engine (l1_slots.py)",
+    )
+    ap.add_argument(
+        "--workload",
+        choices=("mixed", "replay"),
+        default="mixed",
+        help="mixed: the synthetic multi-turn workload; replay: a production context rank's requests and evictions "
+        "(production sizes and knobs unless given)",
+    )
+    ap.add_argument(
+        "--seconds", type=float, default=None, help="workload duration (300; replay 900)"
+    )
+    ap.add_argument(
+        "--quota-gib",
+        type=float,
+        default=None,
+        help="KVCM GPU quota (6: small, high eviction rate; replay 73.5: the production pool)",
     )
     ap.add_argument(
         "--pool-ratio",
-        default="0.3,0.7",
+        default=None,
         help="initial_pool_ratio per pool group (SWA, full attention): enough sliding-window pages for "
-        "--concurrency requests' chunks (window + chunk each), so requests end instead of failing a resize",
+        "--concurrency requests' chunks (window + chunk each), so requests end instead of failing a resize "
+        "(0.3,0.7; replay 0.2,0.8 as in production)",
     )
     ap.add_argument("--num-layers", type=int, default=62)
     ap.add_argument(
@@ -125,27 +160,129 @@ def parse_args():
         help="system prompt some conversations share",
     )
     ap.add_argument(
-        "--forward-ms", type=float, default=150.0, help="GPU time per iteration (a sleep kernel)"
+        "--forward-ms",
+        type=float,
+        default=None,
+        help="GPU time per iteration (a sleep kernel, calibrated; 150, replay 650: with the host's part, the 0.72 s "
+        "per iteration (1.39 iterations/s) measured)",
     )
     ap.add_argument(
         "--close-delay", type=int, default=3, help="iterations a finished request keeps its cache"
     )
-    ap.add_argument("--ring-gib", type=float, default=2.0, help="copy-on-save ring")
+    ap.add_argument("--ring-gib", type=float, default=None, help="copy-on-save ring (2; replay 4)")
     ap.add_argument(
-        "--presave-gib", type=float, default=0.25, help="window floor (small pool: small window)"
+        "--presave-gib",
+        type=float,
+        default=None,
+        help="window floor (0.25: small pool, small window; replay 4)",
     )
-    ap.add_argument("--presave-max-gib", type=float, default=1.0, help="window ceiling")
+    ap.add_argument(
+        "--presave-max-gib", type=float, default=None, help="window ceiling (1; replay 16)"
+    )
     ap.add_argument("--lead-s", type=float, default=4.0, help="window: seconds of evictions")
     ap.add_argument("--mib-per-iter", type=float, default=2048.0)
     ap.add_argument("--save-threads", type=int, default=2)
+    ap.add_argument(
+        "--apply-blocks",
+        type=int,
+        default=4096,
+        help="TRTLLM_MOONCAKE_STORE_L1_APPLY_BLOCKS_PER_ITER",
+    )
+    ap.add_argument(
+        "--rescue",
+        type=int,
+        default=1,
+        help="TRTLLM_MOONCAKE_STORE_L1_RESCUE (0: no rescue at eviction; ignored by versions without it)",
+    )
+    ap.add_argument(
+        "--rescue-wait-ms",
+        type=float,
+        default=None,
+        help="TRTLLM_MOONCAKE_STORE_L1_RESCUE_WAIT_MS (default: the package's)",
+    )
+    # ---- replay ----
+    ap.add_argument(
+        "--requests-file",
+        default=str(Path(__file__).resolve().parent / "prod_1976357_requests.json"),
+        help="replay: production requests, (tokens loaded from the store, tokens computed) each",
+    )
+    ap.add_argument(
+        "--arrival-per-s", type=float, default=0.205, help="replay: requests per second (Poisson)"
+    )
+    ap.add_argument(
+        "--size-scale", type=float, default=1.0, help="replay: scales every request's tokens"
+    )
+    ap.add_argument(
+        "--computed-scale",
+        type=float,
+        default=1.0,
+        help="replay: scales the tokens computed only (later turns: the measurement window evicted 2.1 GiB/s per "
+        "rank, mostly loaded blocks: 86 %% of the re-saves found their object present)",
+    )
+    ap.add_argument(
+        "--token-budget", type=int, default=8192, help="replay: tokens computed per iteration"
+    )
+    ap.add_argument(
+        "--max-started", type=int, default=6, help="replay: prefills in flight (started) at most"
+    )
+    ap.add_argument(
+        "--pins-per-min",
+        type=float,
+        default=2.7,
+        help="replay: transient holds the pre-saver never hears of (a cross-worker donor's pins)",
+    )
+    ap.add_argument(
+        "--write-through",
+        type=int,
+        default=1,
+        help="TRTLLM_MOONCAKE_STORE_L1_WRITE_THROUGH (slot engine): computed blocks written through (the replay "
+        "registers them in the store as the scheduler's saves would), only promoted copies exclusive",
+    )
+    ap.add_argument(
+        "--drop-promoted-frac",
+        type=float,
+        default=0.3,
+        help="replay, slot engine: the pool evictor's demotion, emulated -- this share of every load's blocks loses "
+        "its store copy a few iterations after the load, and the engine is told (demotion feedback); each such "
+        "block must be back in the store once it left L1",
+    )
+    ap.add_argument(
+        "--lockstep-world",
+        type=int,
+        default=1,
+        help="replay: ranks in attention-DP lockstep (one process each; a gloo all-reduce before every forward)",
+    )
+    ap.add_argument(
+        "--lockstep-rank", type=int, default=0, help="replay: this process's lockstep rank"
+    )
+    ap.add_argument(
+        "--lockstep-addr",
+        default="127.0.0.1:29571",
+        help="replay: the lockstep group's rendezvous host:port",
+    )
+    ap.add_argument(
+        "--demote",
+        type=int,
+        default=1,
+        help="replay: a load's blocks are promoted (their store copy demoted) as with the evictor on",
+    )
     ap.add_argument(
         "--inject", default="", help="stale:N or scribble:N (the byte guard must drop them)"
     )
     ap.add_argument("--inject-after-s", type=float, default=30.0)
     ap.add_argument(
-        "--max-f", type=float, default=0.10, help="loss f allowed (blocks leaving L1 unsaved)"
+        "--max-f",
+        type=float,
+        default=None,
+        help="loss f allowed (blocks leaving L1 unsaved; 0.10, replay 0.05 measured from the store)",
     )
     ap.add_argument("--max-hook-p90-ms", type=float, default=50.0)
+    ap.add_argument(
+        "--max-hook-mean-ms",
+        type=float,
+        default=5.0,
+        help="replay: the hook's and the after-schedule drain's mean per iteration, together",
+    )
     ap.add_argument(
         "--gc-gen0",
         type=int,
@@ -177,7 +314,21 @@ def parse_args():
         "--src", default=str(Path(__file__).resolve().parents[3]), help="repository root"
     )
     ap.add_argument("--out", default="")
-    return ap.parse_args()
+    a = ap.parse_args()
+    replay = a.workload == "replay"
+    for name, mixed, production in (
+        ("seconds", 300.0, 900.0),
+        ("quota_gib", 6.0, 73.5),
+        ("pool_ratio", "0.3,0.7", "0.2,0.8"),
+        ("forward_ms", 150.0, 650.0),
+        ("ring_gib", 2.0, 4.0),
+        ("presave_gib", 0.25, 4.0),
+        ("presave_max_gib", 1.0, 16.0),
+        ("max_f", 0.10, 0.05),
+    ):
+        if getattr(a, name) is None:
+            setattr(a, name, production if replay else mixed)
+    return a
 
 
 class Checks:
@@ -315,6 +466,18 @@ class VerifyingStore:
         pass
 
 
+def calibrate_sleep(torch, stream, cycles=200_000_000):
+    """Cycles per millisecond of `torch.cuda._sleep` on this GPU (its clock is not the 1.5 GHz once assumed)."""
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(1000)
+        start.record(stream)
+        torch.cuda._sleep(cycles)
+        end.record(stream)
+    end.synchronize()
+    return cycles / max(1e-3, start.elapsed_time(end))
+
+
 def write_config(directory, ring_gib):
     path = Path(directory) / "mooncake.json"
     path.write_text(
@@ -332,6 +495,571 @@ def write_config(directory, ring_gib):
         )
     )
     return path
+
+
+def replay(a, checks, summary, env):
+    """The production replay (`--workload replay`): one context rank's requests, allocations and evictions.
+
+    Each iteration, as the executor runs one: the pre-saver's hook; the "forward" (a GPU sleep) of the iteration;
+    admissions (a load allocates its whole prefix: the burst) and this iteration's prefill chunks (8192 tokens, the
+    shortest remaining first), each allocated; the holds the scheduler sends (with the page table and the store's
+    copies where the package takes them); the worker's `start_load_kv` (where the fixed package rescues what the
+    allocations evicted); then the writes of the loaded and computed pages on the execution stream and their commits;
+    ends (release now, close a few iterations later) and the donor pins nobody tells the pre-saver about.
+    """
+    import numpy as np
+
+    torch, kv, mgr = env.torch, env.kv, env.mgr
+    worker, presaver, store = env.worker, env.presaver, env.store
+    execution, current = env.execution, env.current
+    tpb = a.tokens_per_block
+    groups = len(env.layout.groups)
+    fa = tuple(presaver.fa_groups)
+    namespaces = {g: worker._namespaces[g] for g in fa}
+    fa_slots = (
+        presaver.num_slots
+        if hasattr(presaver, "num_slots")
+        else min(presaver._num_slots[g] for g in fa)
+    )
+    takes_first_tokens = "first_tokens" in inspect.signature(presaver.hold).parameters
+    # A request must fit next to a few others (production: 1M tokens at most, a 1.9M-token pool).
+    cap_tokens = max(4 * tpb, min(1 << 20, int(0.45 * fa_slots * tpb)))
+    sample = json.loads(Path(a.requests_file).read_text())["sample_pool_computed_tokens"]
+    rng = random.Random(a.seed + a.device)
+    nprng = np.random.default_rng(a.seed + a.device)
+    takes_pages = "pages" in inspect.signature(presaver.hold).parameters
+    cycles_per_ms = calibrate_sleep(torch, execution)
+
+    def tokens_of(count):
+        out = array("i")
+        if count > 0:
+            out.frombytes(nprng.integers(1, 1 << 30, size=count, dtype=np.int32).tobytes())
+        return out
+
+    def bases(conns, group, regions):
+        return [[pattern_base(conn, group, region) for conn in conns] for region in range(regions)]
+
+    computed = set()  # chain hashes of blocks a prefill computed (only this rank ever held them)
+    stats = {
+        "requests": 0,
+        "loads": 0,
+        "loaded_blocks": 0,
+        "aborted": 0,
+        "finished": 0,
+        "chunks": 0,
+        "pins": 0,
+        "queue_max": 0,
+    }
+    allocated_per_iter = []  # full-attention blocks allocated per iteration (the eviction bursts)
+    hook_ms, after_ms = [], []
+    hook_gc_ms, after_gc_ms = [], []  # garbage collections inside them (each stops every thread)
+    queue, active, closing = deque(), [], deque()
+    recent_prompts = deque(maxlen=64)
+    next_rid = [1]
+    started = time.monotonic()
+    next_arrival = started + rng.expovariate(a.arrival_per_s)
+    pin_rate = a.pins_per_min / 60.0
+    next_pin = started + (rng.expovariate(pin_rate) if pin_rate > 0 else math.inf)
+    iteration = 0
+    previous = None
+
+    def admit(spec):
+        pool_tokens, computed_tokens = spec
+        prefix_blocks = min(pool_tokens, cap_tokens) // tpb
+        tail = max(1, min(computed_tokens, cap_tokens - prefix_blocks * tpb))
+        tokens = tokens_of(prefix_blocks * tpb + tail)
+        rid = next_rid[0]
+        next_rid[0] += 1
+        began = time.perf_counter()
+        cache = mgr.create_kv_cache(
+            kv.ReuseScope(), tokens[:-1], expected_prompt_length=len(tokens)
+        )
+        resumed = cache.resume(execution.cuda_stream)
+        clock["kvcm_admit"] += time.perf_counter() - began
+        if not resumed:
+            cache.close()
+            return None
+        began = time.perf_counter()
+        chain = env.keys.BlockHashChain(tpb)
+        chain.extend(tokens)
+        clock["hash"] += time.perf_counter() - began
+        req = SimpleNamespace(
+            rid=rid,
+            tokens=tokens,
+            cache=cache,
+            chain=chain,
+            prefix=prefix_blocks,
+            position=int(cache.num_committed_tokens),
+            committed=int(cache.num_committed_tokens),
+            load=None,
+            held=0,
+        )
+        if prefix_blocks and req.position < prefix_blocks * tpb:
+            # The asynchronous load: the whole prefix is allocated now (the burst), filled in this iteration. Its end
+            # is the history length, as the executor resizes for a connector prefix: sliding-window layers then take
+            # pages for the window before it only, not one per block (which no pool has for a long prefix).
+            began = time.perf_counter()
+            fits = cache.resize(prefix_blocks * tpb, prefix_blocks * tpb)
+            clock["kvcm_admit"] += time.perf_counter() - began
+            if not fits:
+                cache.close()
+                return None
+            began = time.perf_counter()
+            with store.lock:
+                for block in range(prefix_blocks):
+                    for g in fa:
+                        store.keys.add(namespaces[g].key(chain.hashes[block]))
+            clock["register"] += time.perf_counter() - began
+            req.load = (req.position // tpb, prefix_blocks)
+            stats["loads"] += 1
+            stats["loaded_blocks"] += prefix_blocks - req.position // tpb
+        stats["requests"] += 1
+        return req
+
+    def page_table(req):
+        return {
+            g: list(req.cache.get_aggregated_page_indices(g, valid_only=False))
+            for g in range(groups)
+        }
+
+    def hold(req, upto):
+        if takes_pages:
+            stored = (0, req.prefix) if req.prefix else None
+            extra = {"first_tokens": req.tokens[:tpb]} if takes_first_tokens else {}
+            began = time.perf_counter()
+            table = page_table(req)
+            held = time.perf_counter()
+            clock["page_tables"] += held - began
+            presaver.hold(
+                req.rid,
+                req.chain.hashes,
+                upto,
+                pages=table,
+                stored=stored,
+                promoted=stored if a.demote else None,
+                **extra,
+            )
+            clock["hold"] += time.perf_counter() - held
+        else:
+            began = time.perf_counter()
+            presaver.hold(req.rid, req.chain.hashes, upto)
+            clock["hold"] += time.perf_counter() - began
+        req.held = max(req.held, upto)
+
+    def write_blocks(req, first_block, last_block):
+        """The writes that fill blocks [first, last) of every group (the load's copy or the forward's KV)."""
+        for group in range(groups):
+            indices = list(req.cache.get_aggregated_page_indices(group, valid_only=False))
+            pages, conns = [], []
+            for block in range(first_block, min(last_block, len(indices))):
+                if indices[block] >= 0:
+                    pages.append(indices[block])
+                    conns.append(req.chain.hashes[block])
+            if pages:
+                env.write_pages(
+                    group, pages, bases(conns, group, len(env.layout.groups[group].regions))
+                )
+
+    def finish(req, aborted=False):
+        pages = None if aborted else [list(row) for row in page_table(req).values()]
+        presaver.release(req.rid, pages)
+        closing.append((iteration + a.close_delay, req.cache))
+        recent_prompts.append(req.tokens)
+
+    lockstep = None
+    if a.lockstep_world > 1:
+        # Attention-DP lockstep: every rank's forward starts when the slowest rank's host reached it (the MoE
+        # all-to-all), modelled by a gloo all-reduce of (host ms, still busy) right before the forward is enqueued.
+        import torch.distributed as dist
+
+        dist.init_process_group(
+            "gloo",
+            init_method=f"tcp://{a.lockstep_addr}",
+            world_size=a.lockstep_world,
+            rank=a.lockstep_rank,
+        )
+        lockstep = dist
+    write_through = bool(getattr(presaver, "write_through", False))
+    dropped = set()  # chain hashes whose store copies the emulated evictor removed
+    drops = deque()  # (iteration due, chain hashes of a load's blocks)
+    feedback = None
+    if hasattr(presaver, "_apply_feedback") and a.drop_promoted_frac > 0:
+
+        class _Feedback:  # the evictor's FEEDBACK messages, delivered in process
+            address = "replay"
+
+            def __init__(self):
+                self.blobs = deque()
+
+            def take(self):
+                out = b"".join(self.blobs)
+                self.blobs.clear()
+                return out
+
+            def close(self):
+                pass
+
+        feedback = presaver._feedback = _Feedback()
+    lock_wait_ms, lock_max_host_ms, own_host_ms = [], [], []
+    # Host ms per iteration by part: the engine's calls (hook, holds, after-schedule drain) and the replay's own work
+    # (prompt hashing, KVCM allocations of admissions and chunks, page tables, the store registration of loads).
+    parts = {
+        name: []
+        for name in (
+            "engine",
+            "hash",
+            "kvcm_admit",
+            "kvcm_chunks",
+            "page_tables",
+            "register",
+            "other",
+        )
+    }
+    lock_max_engine_ms, lock_max_harness_ms = [], []
+    clock = {"hash": 0.0, "kvcm_admit": 0.0, "register": 0.0, "page_tables": 0.0, "hold": 0.0}
+    more = True
+    while more:
+        iteration += 1
+        if previous is not None:
+            previous.synchronize()  # the host runs at most one iteration ahead of the GPU
+        host_began = time.perf_counter()
+        gc_before = env.gc_state["ms"]
+        t0 = time.perf_counter()
+        worker.l1_presave(env.kvm, current, execution)
+        hook_ms.append(1e3 * (time.perf_counter() - t0))
+        hook_gc_ms.append(env.gc_state["ms"] - gc_before)
+        if lockstep is None:
+            with torch.cuda.stream(execution):
+                torch.cuda._sleep(int(a.forward_ms * cycles_per_ms))
+        now = time.monotonic()
+        while now - started < a.seconds and next_arrival <= now:
+            queue.append(rng.choice(sample))
+            next_arrival += rng.expovariate(a.arrival_per_s)
+        stats["queue_max"] = max(stats["queue_max"], len(queue))
+        # ---- scheduling: admissions (loads allocate their prefix) and this iteration's chunks ----
+        loads = []
+        allocated = 0
+        while queue and len(active) < a.max_started:
+            pool_tokens, computed_tokens = queue[0]
+            req = admit(
+                (
+                    int(pool_tokens * a.size_scale),
+                    int(computed_tokens * a.size_scale * a.computed_scale),
+                )
+            )
+            if req is None:
+                stats["aborted"] += 1
+                queue.popleft()
+                continue
+            queue.popleft()
+            active.append(req)
+            if req.load is not None:
+                loads.append(req)
+                allocated += req.load[1] - req.load[0]
+        budget = a.token_budget
+        chunks = []
+        chunks_began = time.perf_counter()
+        for req in sorted(active, key=lambda r: len(r.tokens) - r.position):
+            if budget <= 0:
+                break
+            if req.load is not None and req in loads:
+                continue  # its load lands this iteration; it computes from the next one
+            end = min(len(req.tokens), req.position + budget)
+            if end <= req.position:
+                continue
+            if not req.cache.resize(end, req.position):
+                stats["aborted"] += 1
+                active.remove(req)
+                finish(req, aborted=True)
+                continue
+            allocated += end // tpb - req.position // tpb
+            budget -= end - req.position
+            chunks.append((req, end))
+        kvcm_chunks = time.perf_counter() - chunks_began
+        allocated_per_iter.append(allocated)
+        # ---- the holds (the scheduler's metadata), then the drain right after the allocations ----
+        for req, end in chunks:
+            hold(req, end // tpb)
+        gc_before = env.gc_state["ms"]
+        t1 = time.perf_counter()
+        worker.start_load_kv(current)
+        after_ms.append(1e3 * (time.perf_counter() - t1))
+        after_gc_ms.append(env.gc_state["ms"] - gc_before)
+        elapsed = time.monotonic() - started
+        busy = (elapsed < a.seconds or active or queue) and elapsed < a.seconds + 600
+        own = 1e3 * (time.perf_counter() - host_began)
+        engine = hook_ms[-1] + after_ms[-1] + 1e3 * clock["hold"]
+        known = {
+            "engine": engine,
+            "hash": 1e3 * clock["hash"],
+            "kvcm_admit": 1e3 * clock["kvcm_admit"],
+            "kvcm_chunks": 1e3 * kvcm_chunks,
+            "page_tables": 1e3 * clock["page_tables"],
+            "register": 1e3 * clock["register"],
+        }
+        for name, value in known.items():
+            parts[name].append(value)
+        parts["other"].append(max(0.0, own - sum(known.values())))
+        for name in clock:
+            clock[name] = 0.0
+        if lockstep is not None:
+            flags = torch.tensor(
+                [own, 1.0 if busy else 0.0, engine, own - engine], dtype=torch.float64
+            )
+            t2 = time.perf_counter()
+            lockstep.all_reduce(flags, op=lockstep.ReduceOp.MAX)
+            lock_wait_ms.append(1e3 * (time.perf_counter() - t2))
+            own_host_ms.append(own)
+            lock_max_host_ms.append(float(flags[0]))
+            lock_max_engine_ms.append(float(flags[2]))
+            lock_max_harness_ms.append(float(flags[3]))
+            more = bool(flags[1] > 0)
+            with torch.cuda.stream(execution):
+                torch.cuda._sleep(int(a.forward_ms * cycles_per_ms))
+        else:
+            more = busy
+        # ---- the loads' copies and the forward's writes, committed as enqueued ----
+        with torch.cuda.stream(execution):
+            for req in loads:
+                first, last = req.load
+                write_blocks(req, first, last)
+                req.cache.commit(req.tokens[req.committed : last * tpb])
+                req.committed = req.position = last * tpb
+                req.load = None
+                if feedback is not None:
+                    drops.append((iteration + 3, req.chain.hashes[first:last]))
+            for req, end in chunks:
+                write_blocks(req, req.position // tpb, end // tpb)
+                req.cache.commit(req.tokens[req.committed : end])
+                fresh = req.chain.hashes[req.position // tpb : end // tpb]
+                computed.update(fresh)
+                if write_through:
+                    with store.lock:  # what the scheduler's write-through saves put
+                        for conn in fresh:
+                            for g in fa:
+                                store.keys.add(namespaces[g].key(conn))
+                req.committed = req.position = end
+                stats["chunks"] += 1
+        # ---- the emulated evictor: some promoted copies lose their store copy; the holder is told ----
+        while drops and drops[0][0] <= iteration:
+            _, hashes = drops.popleft()
+            chosen = [h for h in hashes if rng.random() < a.drop_promoted_frac]
+            with store.lock:
+                for conn in chosen:
+                    for g in fa:
+                        store.keys.discard(namespaces[g].key(conn))
+            dropped.update(chosen)
+            feedback.blobs.append(b"".join(chosen))
+        still = []
+        for req in active:
+            if req.position >= len(req.tokens):
+                stats["finished"] += 1
+                finish(req)
+            else:
+                still.append(req)
+        active = still
+        # ---- what the pre-saver never hears of: a donor's pin over a finished request's prompt ----
+        while next_pin <= time.monotonic():
+            next_pin += rng.expovariate(pin_rate)
+            if recent_prompts:
+                pinned = mgr.create_kv_cache(kv.ReuseScope(), rng.choice(recent_prompts)[:-1])
+                pinned.close()
+                stats["pins"] += 1
+        while closing and closing[0][0] <= iteration:
+            closing.popleft()[1].close()
+        previous = torch.cuda.Event()
+        previous.record(execution)
+    elapsed = time.monotonic() - started
+    while closing:
+        closing.popleft()[1].close()
+    for _ in range(3):
+        worker.l1_presave(env.kvm, current, execution)
+        worker.start_load_kv(current)
+    torch.cuda.synchronize()
+    deadline = time.monotonic() + 300
+    while worker._save_queue.qsize() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    time.sleep(2.0)
+    line = presaver.report()
+    print(f"report gpu={a.device}: {line}", flush=True)
+
+    # ---- loss, measured from the outside: a computed block not in L1 any more must be in the store ----
+    # The slot engine keeps no mirror: its tables say which blocks are still in L1.
+    resident = getattr(presaver, "resident_keys", None)
+    in_l1 = resident() if resident is not None else set(presaver.mirror.by_conn)
+    with store.lock:
+        held_keys = set(store.keys)
+    # Blocks only this rank held when they left: computed ones (unless written through) and promoted ones whose store
+    # copy the emulated evictor removed.
+    left = [conn for conn in computed | dropped if conn not in in_l1]
+    lost = [conn for conn in left if not all(namespaces[g].key(conn) in held_keys for g in fa)]
+    f_true = len(lost) / max(1, len(left))
+    stats["dropped_promoted"] = len(dropped)
+    stats["dropped_lost"] = sum(1 for conn in lost if conn in dropped)
+    engine_counts = getattr(presaver, "counts", None)
+    counts = dict(engine_counts if engine_counts is not None else presaver.mirror.counts)
+    if engine_counts is not None:  # the slot engine
+        guard = {"checked": counts["guard_checked"], "dropped": counts["guard_dropped"]}
+        counts.setdefault("removed_rescued", counts["rescued"])
+    else:
+        guard = dict(presaver._stats.guard)
+    leaving = counts["lost"] + counts.get("removed_presaved", 0) + counts.get("removed_rescued", 0)
+    bursts = sorted(allocated_per_iter)
+
+    def q(values, p):
+        return values[int(p * (len(values) - 1))] if values else 0
+
+    hook = sorted(hook_ms)
+    after = sorted(after_ms)
+    hook_net = sorted(t - g for t, g in zip(hook_ms, hook_gc_ms))
+    after_net = sorted(t - g for t, g in zip(after_ms, after_gc_ms))
+    block_gib = presaver.block_bytes / GIB
+    summary.update(
+        {
+            "elapsed_s": elapsed,
+            "iterations": iteration,
+            "iterations_per_s": iteration / max(elapsed, 1e-9),
+            "workload": stats,
+            "package_takes_page_tables": takes_pages,
+            "counts": counts,
+            "guard": guard,
+            "store": {
+                "ok": store.ok,
+                "bad": store.bad,
+                "bytes": store.bytes,
+                "bad_examples": store.bad_examples,
+            },
+            "computed_blocks": len(computed),
+            "computed_left_l1": len(left),
+            "computed_lost": len(lost),
+            "f_true": f_true,
+            "f_reported": counts["lost"] / max(1, leaving),
+            "eviction_gib_s": counts["removed"] * block_gib / max(elapsed, 1e-9),
+            "allocated_blocks_per_iter": {
+                "p50": q(bursts, 0.5),
+                "p90": q(bursts, 0.9),
+                "p99": q(bursts, 0.99),
+                "max": bursts[-1] if bursts else 0,
+            },
+            "hook_ms": {
+                "mean": sum(hook) / max(1, len(hook)),
+                "p90": q(hook, 0.9),
+                "p99": q(hook, 0.99),
+                "max": hook[-1] if hook else 0,
+                "max_net_of_gc": hook_net[-1] if hook_net else 0,
+            },
+            "after_schedule_ms": {
+                "mean": sum(after) / max(1, len(after)),
+                "p90": q(after, 0.9),
+                "p99": q(after, 0.99),
+                "max": after[-1] if after else 0,
+                "max_net_of_gc": after_net[-1] if after_net else 0,
+            },
+            "gc": {"ms": round(env.gc_state["ms"], 1), "collections": env.gc_state["count"]},
+            "lockstep": None
+            if lockstep is None
+            else {
+                "world": a.lockstep_world,
+                "rank": a.lockstep_rank,
+                "own_host_ms": {
+                    "p50": q(sorted(own_host_ms), 0.5),
+                    "p99": q(sorted(own_host_ms), 0.99),
+                    "max": max(own_host_ms, default=0),
+                },
+                "slowest_rank_host_ms": {
+                    "p50": q(sorted(lock_max_host_ms), 0.5),
+                    "p99": q(sorted(lock_max_host_ms), 0.99),
+                    "max": max(lock_max_host_ms, default=0),
+                },
+                "wait_ms": {
+                    "mean": sum(lock_wait_ms) / max(1, len(lock_wait_ms)),
+                    "p99": q(sorted(lock_wait_ms), 0.99),
+                    "max": max(lock_wait_ms, default=0),
+                },
+                # What the slowest rank spent per iteration in the engine and in the replay's own work: the lockstep
+                # cost the engine can cause is at most the first (minus this rank's own engine time).
+                "slowest_engine_ms_mean": sum(lock_max_engine_ms) / max(1, len(lock_max_engine_ms)),
+                "slowest_harness_ms_mean": sum(lock_max_harness_ms)
+                / max(1, len(lock_max_harness_ms)),
+                "own_engine_ms_mean": sum(parts["engine"]) / max(1, len(parts["engine"])),
+            },
+            "host_parts_ms": {
+                name: {
+                    "mean": sum(values) / max(1, len(values)),
+                    "p99": q(sorted(values), 0.99),
+                    "max": max(values, default=0),
+                }
+                for name, values in parts.items()
+            },
+            "report": line,
+        }
+    )
+    print(json.dumps({k: v for k, v in summary.items() if k != "args"}, default=str), flush=True)
+    checks.ok(
+        store.bad == 0,
+        "stress.bytes",
+        f"{store.ok} objects verified, {store.bad} wrong: {store.bad_examples[:3]}",
+    )
+    checks.ok(
+        counts["removed"] > 0 and stats["loads"] > 0,
+        "stress.evictions",
+        f"{counts['removed']} blocks left L1 ({summary['eviction_gib_s']:.2f} GiB/s), {stats['loads']} loads of "
+        f"{stats['loaded_blocks']} blocks, allocated per iteration {summary['allocated_blocks_per_iter']}",
+    )
+    checks.ok(
+        guard["dropped"] == 0,
+        "stress.guard_quiet",
+        f"guard checked {guard['checked']} dropped {guard['dropped']} "
+        "(any drop: a stale mapping or an unordered writer)",
+    )
+    checks.ok(
+        f_true <= a.max_f,
+        "stress.replay_loss",
+        f"f {100 * f_true:.2f} % measured from the store: {len(lost)} of {len(left)} computed blocks that left L1 are "
+        f"not in it (the pre-saver counts f {100 * summary['f_reported']:.2f} %: never tried "
+        f"{counts.get('lost_never_tried', 0)}, unresolved {counts.get('lost_unresolved', 0)}, guard "
+        f"{counts.get('lost_guard', 0)}, rescue short {counts.get('lost_rescue_short', 0)}; rescued "
+        f"{counts.get('removed_rescued', 0)}; not placed {counts.get('stored_unplaced', 0)})",
+    )
+    checks.ok(
+        q(hook, 0.9) <= a.max_hook_p90_ms,
+        "stress.hook_time",
+        f"hook ms mean {summary['hook_ms']['mean']:.2f} p90 {q(hook, 0.9):.2f} max {summary['hook_ms']['max']:.2f}; "
+        f"after-schedule drain ms {summary['after_schedule_ms']}; iterations/s {summary['iterations_per_s']:.2f}",
+    )
+    mean = summary["hook_ms"]["mean"] + summary["after_schedule_ms"]["mean"]
+    checks.ok(
+        mean <= a.max_hook_mean_ms,
+        "stress.hook_mean",
+        f"hook + after-schedule drain {mean:.2f} ms per iteration on average (limit {a.max_hook_mean_ms:g})",
+    )
+    tail = max(summary["hook_ms"]["max_net_of_gc"], summary["after_schedule_ms"]["max_net_of_gc"])
+    checks.ok(
+        tail <= a.max_hook_ms,
+        "stress.hook_max",
+        f"slowest hook or after-schedule drain {tail:.1f} ms net of garbage collections (hook "
+        f"{summary['hook_ms']['max_net_of_gc']:.1f}, drain {summary['after_schedule_ms']['max_net_of_gc']:.1f}; "
+        f"collections {summary['gc']})",
+    )
+    if lockstep is not None:
+        ls = summary["lockstep"]
+        checks.ok(
+            True,
+            "stress.lockstep",
+            f"rank {a.lockstep_rank} of {a.lockstep_world}: own host ms p50 {ls['own_host_ms']['p50']:.1f} p99 "
+            f"{ls['own_host_ms']['p99']:.1f} max {ls['own_host_ms']['max']:.1f}; slowest rank's p50 "
+            f"{ls['slowest_rank_host_ms']['p50']:.1f} p99 {ls['slowest_rank_host_ms']['p99']:.1f} max "
+            f"{ls['slowest_rank_host_ms']['max']:.1f}; waited for the others {ls['wait_ms']['mean']:.1f} ms per "
+            f"iteration on average, max {ls['wait_ms']['max']:.1f}; the slowest rank's engine "
+            f"{ls['slowest_engine_ms_mean']:.1f} ms and replay work {ls['slowest_harness_ms_mean']:.1f} ms per "
+            f"iteration on average (own engine {ls['own_engine_ms_mean']:.1f}); host parts "
+            f"{ {k: round(v['mean'], 1) for k, v in summary['host_parts_ms'].items()} }",
+        )
+        lockstep.destroy_process_group()
+    for req in active:
+        req.cache.close()
+    worker.shutdown()
+    mgr.shutdown()
 
 
 def main():
@@ -358,6 +1086,9 @@ def main():
 
 
 def run(a, checks, summary):
+    # As the deployments do (the recipes set it): kernels loaded at start, not at a first launch that waits for the
+    # device. The engine warms its own kernels as well (l1_slots.SlotOps.warm).
+    os.environ.setdefault("CUDA_MODULE_LOADING", "EAGER")
     import torch
 
     torch.cuda.set_device(a.device)
@@ -368,7 +1099,7 @@ def run(a, checks, summary):
     os.environ.update(
         {
             "MOONCAKE_CONFIG_PATH": str(write_config(workdir, a.ring_gib)),
-            "TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE": "1",
+            "TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE": a.engine,
             "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE": "1",
             "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_GIB": str(a.ring_gib),
             "TRTLLM_MOONCAKE_STORE_SAVE_THREADS": str(a.save_threads),
@@ -378,8 +1109,13 @@ def run(a, checks, summary):
             "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_LEAD_S": str(a.lead_s),
             "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MIB_PER_ITER": str(a.mib_per_iter),
             "TRTLLM_MOONCAKE_STORE_L1_RESOLVE": a.resolver,
+            "TRTLLM_MOONCAKE_STORE_L1_APPLY_BLOCKS_PER_ITER": str(a.apply_blocks),
+            "TRTLLM_MOONCAKE_STORE_L1_RESCUE": str(a.rescue),
+            "TRTLLM_MOONCAKE_STORE_L1_WRITE_THROUGH": str(a.write_through),
         }
     )
+    if a.rescue_wait_ms is not None:
+        os.environ["TRTLLM_MOONCAKE_STORE_L1_RESCUE_WAIT_MS"] = str(a.rescue_wait_ms)
     source = graft_mooncake_store(a.src)
     from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import build_kv_cache_layout_v2
     from tensorrt_llm.runtime import kv_cache_manager_v2 as kv
@@ -466,13 +1202,21 @@ def run(a, checks, summary):
                 region.size // 8,
             )
 
-    def write_pages(group, pages, bases_per_region):
-        """One kernel per region: page p of `pages` gets base + word index (on the current torch stream)."""
-        index = torch.tensor(pages, dtype=torch.int64, device="cuda")
-        for region in range(len(layout.groups[group].regions)):
-            view, n = pools[(group, region)]
-            base = torch.tensor(bases_per_region[region], dtype=torch.int64, device="cuda")
-            view[index] = base[:, None] + words[None, :n]
+    def write_pages(group, pages, bases_per_region, batch=256):
+        """A kernel per region and batch of pages: page p of `pages` gets base + word index.
+
+        On the current torch stream; batched, so a load of tens of thousands of pages needs no temporary of its size.
+        """
+        for start in range(0, len(pages), batch):
+            index = torch.tensor(pages[start : start + batch], dtype=torch.int64, device="cuda")
+            for region in range(len(layout.groups[group].regions)):
+                view, n = pools[(group, region)]
+                base = torch.tensor(
+                    bases_per_region[region][start : start + batch],
+                    dtype=torch.int64,
+                    device="cuda",
+                )
+                view[index] = base[:, None] + words[None, :n]
 
     # ---- garbage collections (any thread's: each stops every thread) ----
     gc_state = {
@@ -600,6 +1344,32 @@ def run(a, checks, summary):
 
     gc.callbacks.append(on_gc)
 
+    if a.workload == "replay":
+        try:
+            replay(
+                a,
+                checks,
+                summary,
+                SimpleNamespace(
+                    torch=torch,
+                    kv=kv,
+                    keys=keys,
+                    mgr=mgr,
+                    worker=worker,
+                    presaver=presaver,
+                    store=store,
+                    layout=layout,
+                    kvm=kvm,
+                    execution=execution,
+                    current=current,
+                    write_pages=write_pages,
+                    gc_state=gc_state,
+                ),
+            )
+        finally:
+            gc.callbacks.remove(on_gc)
+        return
+
     def tokens_of(count):
         """Random token ids in an int32 array (no Python object per token; KVCM takes it as is)."""
         return array("i", (rng.randrange(1, 1 << 30) for _ in range(count)))
@@ -656,10 +1426,13 @@ def run(a, checks, summary):
             rid=rid, tokens=tokens, cache=cache, chain=chain, position=position, committed=position
         )
 
-    def run_chunk(req):
+    def allocate_chunk(req):
         end = min(len(req.tokens), req.position + a.chunk_tokens)
         if not req.cache.resize(end):
-            return False
+            return None
+        return end
+
+    def run_chunk(req, end):
         first_block, last_block = req.position // tpb, end // tpb
         with torch.cuda.stream(execution):
             for group in range(groups):
@@ -681,7 +1454,6 @@ def run(a, checks, summary):
         req.position = end
         presaver.hold(req.rid, req.chain.hashes, end // tpb)
         stats["chunks"] += 1
-        return True
 
     def finish(req, aborted=False):
         pages = [
@@ -710,7 +1482,7 @@ def run(a, checks, summary):
     started = time.monotonic()
     iteration = 0
     previous = None
-    cycles_per_ms = 1.5e6
+    cycles_per_ms = calibrate_sleep(torch, execution)
     default_thresholds = gc.get_threshold()
     if a.gc_gen0 > 0:
         gc.set_threshold(a.gc_gen0)
@@ -763,12 +1535,20 @@ def run(a, checks, summary):
             if req is None:
                 break
             active.append(req)
-        still = []
+        # The executor's order: every allocation of the iteration, the worker's start_load_kv (where a pre-saver that
+        # rescues copies what they evicted), then the forward's writes, each chunk committed as it is enqueued.
+        planned, still = [], []
         for req in active:
-            if not run_chunk(req):
+            end = allocate_chunk(req)
+            if end is None:
                 stats["aborted"] += 1
                 finish(req, aborted=True)
-            elif req.position >= len(req.tokens):
+            else:
+                planned.append((req, end))
+        worker.start_load_kv(current)
+        for req, end in planned:
+            run_chunk(req, end)
+            if req.position >= len(req.tokens):
                 stats["finished"] += 1
                 finish(req)
             else:
@@ -871,9 +1651,10 @@ def run(a, checks, summary):
     )
     if inject_kind:
         checks.ok(
-            guard["dropped"] > 0,
+            0 < guard["dropped"] <= sum(injected.values()),
             "stress.guard_catches",
-            f"injected {injected}, guard checked {guard['checked']} dropped {guard['dropped']}",
+            f"injected {injected}, guard checked {guard['checked']} dropped {guard['dropped']} (more drops than "
+            "injections: an unordered copy besides them)",
         )
     else:
         checks.ok(

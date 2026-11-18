@@ -109,11 +109,15 @@ __all__ = [
     "commit_block",
     "demote_message",
     "endpoint_message",
+    "feedback_message",
+    "undemote_message",
 ]
 
 #: Message tag; bumped with any change to the message layout.
 MAGIC = b"mooncake-store-evict/2"
-#: Demotion message tag (L1-exclusive): frames [tag, JSON header {uid, blocks, rank}, b""].
+#: Demotion message tag (L1-exclusive): frames [tag, JSON header {uid, blocks, rank[, reply, class, residual_s]}, b""].
+#: `reply`: where the holding rank takes feedback (FEEDBACK_MAGIC); `class`: what holds the other copy ("ctx_l1": a
+#: context rank's KV cache); `residual_s`: that copy's expected remaining life. Older evictors ignore the extra fields.
 DEMOTE_MAGIC = b"mooncake-store-demote/1"
 #: Gen relay (gen_relay.py) request/reply tag on the --relay-bind ROUTER socket: frames [b"", tag, JSON header(, blob)].
 RELAY_MAGIC = b"mooncake-store-relay/1"
@@ -125,6 +129,18 @@ LEASE_RETRY_S = 2.0
 #: recipes) that the context rank's own lookup and save probes put on the request's blocks must have lapsed, or every
 #: removal is refused (functional job 1982223). Set equal to the master's lease TTL.
 DEFAULT_LEASE_MIN_AGE_S = 10.0
+#: The holding rank evicted blocks it was told were demoted without writing them back: their store copies must stay.
+#: Frames [tag, JSON header {rank, n}, the blocks' 16-byte chain hashes concatenated].
+UNDEMOTE_MAGIC = b"mooncake-store-undemote/1"
+#: Evictor -> holding rank, once per pass and reply address: the demoted blocks whose store copies it removed (the rank
+#: then writes them back when it evicts them). Frames [tag, JSON header {n}, 16-byte chain hashes concatenated].
+FEEDBACK_MAGIC = b"mooncake-store-demoted/1"
+#: The one queue of store copies another copy backs ("a copy lives elsewhere"), shared with the gen relay's leases:
+#: classes in removal order, and within a class the copy whose other copy is expected to live longest goes first.
+ELSEWHERE_CLASSES = ("gen_lease", "ctx_l1", "gen_kept")
+#: Seconds a block an UNDEMOTE named is kept from demotion removal, and how many are remembered.
+KEEP_S = 600.0
+KEEP_CAP = 1 << 20
 #: Demoted ends queued at once, at most (oldest dropped first).
 DEMOTE_QUEUE_CAP = 65536
 #: Mooncake ErrorCode values (mooncake-store/include/types.h) a remove can answer with.
@@ -209,10 +225,29 @@ def endpoint_message(
     return [MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(hashes[:end_block])]
 
 
-def demote_message(*, end_hash: bytes, blocks: int, rank: int) -> List[bytes]:
-    """The frames of one demotion: the end's uid (the chain hash of its last block) and the blocks the load brought."""
+def demote_message(*, end_hash: bytes, blocks: int, rank: int, reply: Optional[str] = None,
+                   kind: Optional[str] = None, residual_s: Optional[float] = None) -> List[bytes]:
+    """The frames of one demotion: the end's uid (the chain hash of its last block) and the blocks the load brought;
+    optionally where to send feedback, the class of the other copy and its expected remaining life."""
     header = {"uid": bytes(end_hash).hex(), "blocks": int(blocks), "rank": int(rank)}
+    if reply is not None:
+        header["reply"] = str(reply)
+    if kind is not None:
+        header["class"] = str(kind)
+    if residual_s is not None:
+        header["residual_s"] = round(float(residual_s), 3)
     return [DEMOTE_MAGIC, json.dumps(header, separators=(",", ":")).encode(), b""]
+
+
+def undemote_message(*, rank: int, hashes: bytes) -> List[bytes]:
+    """One UNDEMOTE: a batch of 16-byte chain hashes the holding rank evicted without writing back."""
+    header = {"rank": int(rank), "n": len(hashes) // 16}
+    return [UNDEMOTE_MAGIC, json.dumps(header, separators=(",", ":")).encode(), bytes(hashes)]
+
+
+def feedback_message(hashes: bytes) -> List[bytes]:
+    """One FEEDBACK: a batch of 16-byte chain hashes whose demoted store copies the evictor removed."""
+    return [FEEDBACK_MAGIC, json.dumps({"n": len(hashes) // 16}).encode(), bytes(hashes)]
 
 
 @dataclass
@@ -899,8 +934,9 @@ class EndpointPublisher:
         self.address = address
         self.sent = 0
         self.dropped = 0
-        #: Demotions sent (L1-exclusive; dropped ones count in `dropped`).
+        #: Demotions sent and blocks undemoted (L1-exclusive; dropped messages count in `dropped`).
         self.demoted = 0
+        self.undemoted = 0
         #: Seconds spent inside publish calls (a bound on the GIL time the evictor costs a save thread).
         self.busy_s = 0.0
         self.max_call_s = 0.0
@@ -966,17 +1002,30 @@ class EndpointPublisher:
                     + (f", demotions sent {self.demoted}" if self.demoted else "")
                 )
 
-    def demote(self, end_hash: bytes, blocks: int) -> None:
+    def demote(self, end_hash: bytes, blocks: int, reply: Optional[str] = None,
+               residual_s: Optional[float] = None) -> None:
         """L1-exclusive: an asynchronous load brought every full-attention block of the stored end `end_hash` names
         into this rank's KV cache. Called on a loader thread; never blocks (a message the socket cannot queue is
         dropped and counted)."""
-        frames = demote_message(end_hash=end_hash, blocks=blocks, rank=self._worker._rank)
+        frames = demote_message(end_hash=end_hash, blocks=blocks, rank=self._worker._rank, reply=reply,
+                                kind="ctx_l1" if reply is not None else None, residual_s=residual_s)
+        if self._send(frames):
+            self.demoted += 1
+
+    def undemote(self, hashes: bytes) -> None:
+        """L1-exclusive: blocks this rank evicted without writing them back (their demoted store copies must stay).
+        One message for a whole batch of 16-byte chain hashes."""
+        if hashes and self._send(undemote_message(rank=self._worker._rank, hashes=hashes)):
+            self.undemoted += len(hashes) // 16
+
+    def _send(self, frames: List[bytes]) -> bool:
         with self._lock:
             try:
                 self._socket.send_multipart(frames, flags=self._noblock)
-                self.demoted += 1
+                return True
             except self._again:
                 self.dropped += 1
+                return False
 
     def close(self) -> None:
         with self._lock:
@@ -1044,11 +1093,19 @@ class PoolEvictor:
             "removed_bytes": 0, "leased_keys": 0, "gone_keys": 0, "garbage_removed": 0, "garbage_given_up": 0,
             "passes": 0, "errors": 0,
             "demote_received": 0, "demote_unknown": 0, "demote_queued": 0, "demoted_units": 0, "demoted_keys": 0,
-            "demoted_bytes": 0, "demote_leased": 0, "demote_gone": 0, "skipped_leased": 0,
+            "demoted_bytes": 0, "demote_leased": 0, "demote_gone": 0, "skipped_leased": 0, "undemoted": 0,
+            "kept_skipped": 0, "feedback_blocks": 0,
         }
         self.engaged = False
         #: Demoted ends (L1-exclusive), oldest first: their exclusive full-attention blocks go first under pressure.
-        self.demoted: Dict[bytes, None] = {}
+        #: Demoted ends: uid -> (feedback address or None, expiry of the other copy). Removed longest-lived first.
+        self.demoted: Dict[bytes, Tuple[Optional[str], float]] = {}
+        self._demote_heap: List[Tuple[float, int, bytes]] = []
+        self._demote_seq = 0
+        #: Chain hashes of blocks a holding rank evicted without writing back (UNDEMOTE): never removed by demotion.
+        self.kept: "OrderedDict[bytes, float]" = OrderedDict()
+        #: Per feedback address, the chain hashes this pass removed by demotion (`take_feedback`).
+        self.feedback: Dict[str, List[bytes]] = {}
         self.demote_engaged = False
         #: Gen relay leases (LeaseBook): empty unless context ranks send leases with their endpoints.
         self.leases = LeaseBook(self.index, ttl_s=lease_ttl_s, relay_ttl_s=relay_ttl_s,
@@ -1103,7 +1160,11 @@ class PoolEvictor:
             return
         if len(self.demoted) >= DEMOTE_QUEUE_CAP:
             self.demoted.pop(next(iter(self.demoted)))
-        self.demoted[uid] = None
+        expiry = self._clock() + max(0.0, float(header.get("residual_s") or 0.0))
+        reply = header.get("reply")
+        self.demoted[uid] = (str(reply) if reply else None, expiry)
+        self._demote_seq += 1
+        heapq.heappush(self._demote_heap, (-expiry, -self._demote_seq, uid))
         self.stats["demote_queued"] += 1
         if not self.demote_engaged:
             self.demote_engaged = True
@@ -1112,25 +1173,68 @@ class PoolEvictor:
                 f"{unit.end}, rank {header.get('rank')}); its unshared full-attention blocks go first under pressure"
             )
 
+    def undemote(self, header: dict, blob: bytes) -> None:
+        """A holding rank evicted these blocks without writing them back: their store copies are the only ones."""
+        now = self._clock()
+        kept = self.kept
+        for start in range(0, len(blob) - len(blob) % 16, 16):
+            block = blob[start:start + 16]
+            kept[block] = now + KEEP_S
+            kept.move_to_end(block)
+            self.stats["undemoted"] += 1
+        while kept and (len(kept) > KEEP_CAP or next(iter(kept.values())) < now):
+            kept.popitem(last=False)
+
+    def take_feedback(self) -> Dict[str, bytes]:
+        """Per feedback address, the chain hashes removed by demotion since the last call (one FEEDBACK frame each)."""
+        out = {reply: b"".join(hashes) for reply, hashes in self.feedback.items() if hashes}
+        self.feedback = {}
+        return out
+
+    def _next_demoted(self) -> Optional[Tuple[bytes, Optional[str]]]:
+        """The demoted end whose other copy is expected to live longest (the newest among equals)."""
+        while self._demote_heap:
+            _, _, uid = heapq.heappop(self._demote_heap)
+            entry = self.demoted.pop(uid, None)
+            if entry is not None:
+                return uid, entry[0]
+        self.demoted.clear()
+        return None
+
     def _evict_demoted(self, need: int) -> int:
-        """Remove demoted ends' unshared full-attention blocks, oldest demotion first, until `need` bytes are freed.
+        """Remove demoted ends' unshared full-attention blocks, the end whose other copy is expected to live longest
+        first (ELSEWHERE_CLASSES), until `need` bytes are freed; blocks a holding rank asked to keep (UNDEMOTE) stay.
+        The removed blocks' chain hashes go back to the holding rank as feedback: it writes them back when it evicts
+        them.
 
         No commit page and no garbage retry: a key a load still leases stays (the end is in use), and a block a rank
         pre-saves again later is the store's copy of a cold block, which a retry must not take.
         """
         freed = 0
+        kept = self.kept
         while self.demoted and freed < need:
-            uid = next(iter(self.demoted))
-            del self.demoted[uid]
+            picked = self._next_demoted()
+            if picked is None:
+                break
+            uid, reply = picked
             unit = self.index.units.get(uid)
             if unit is None:
                 continue
             plan = self.index.fa_removal(unit)
-            for key, rc in zip(plan.rest_keys, self._remove_keys(plan.rest_keys)):
+            keys = []
+            for key in plan.rest_keys:
+                if kept and bytes.fromhex(key.rsplit("/", 1)[-1]) in kept:
+                    self.stats["kept_skipped"] += 1
+                else:
+                    keys.append(key)
+            for key, rc in zip(keys, self._remove_keys(keys)):
                 if rc == 0:
                     freed += plan.key_bytes[key]
                     self.stats["demoted_keys"] += 1
                     self.stats["demoted_bytes"] += plan.key_bytes[key]
+                    if reply is not None:
+                        self.feedback.setdefault(reply, []).append(bytes.fromhex(key.rsplit("/", 1)[-1]))
+                        self.stats["feedback_blocks"] += 1
                 elif rc in IN_USE:
                     self.stats["demote_leased"] += 1
                 else:
@@ -1391,6 +1495,8 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
     if router is not None:
         poller.register(router, zmq.POLLIN)
         evictor.between = answer_relays
+    #: Feedback sockets, one per holding rank's address (a DEMOTE's "reply").
+    replies: Dict[str, object] = {}
     next_pass = time.monotonic() + interval
     next_report = time.monotonic() + STATS_PERIOD_S
     next_index = time.monotonic() + INDEX_PERIOD_S
@@ -1404,11 +1510,14 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                         frames = pull.recv_multipart(flags=zmq.NOBLOCK)
                     except zmq.Again:
                         break
-                    if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC):
+                    if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC, UNDEMOTE_MAGIC):
                         evictor.stats["malformed"] += 1
                         continue
                     if frames[0] == DEMOTE_MAGIC:
                         evictor.demote(json.loads(frames[1]))
+                        continue
+                    if frames[0] == UNDEMOTE_MAGIC:
+                        evictor.undemote(json.loads(frames[1]), frames[2])
                         continue
                     evictor.receive(json.loads(frames[1]), frames[2])
             if router is not None and router in ready:
@@ -1421,6 +1530,17 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                 except Exception as exc:  # noqa: BLE001 - the master's watermark is the backstop meanwhile
                     evictor.stats["errors"] += 1
                     logger.warning(f"mooncake-store evictor: pass failed: {type(exc).__name__}: {exc}")
+                for reply, hashes in evictor.take_feedback().items():
+                    sender = replies.get(reply)
+                    if sender is None:
+                        sender = replies[reply] = context.socket(zmq.PUSH)
+                        sender.setsockopt(zmq.SNDHWM, PUBLISH_HWM)
+                        sender.setsockopt(zmq.LINGER, 0)
+                        sender.connect(reply)
+                    try:
+                        sender.send_multipart(feedback_message(hashes), flags=zmq.NOBLOCK)
+                    except zmq.Again:
+                        evictor.stats["errors"] += 1
             if now >= next_report and fill is not None:
                 next_report = now + STATS_PERIOD_S
                 try:
@@ -1433,6 +1553,8 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                     pass
     finally:
         evictor.between = None
+        for sender in replies.values():
+            sender.close(linger=0)
         pull.close(linger=0)
         if router is not None:
             router.close(linger=0)
