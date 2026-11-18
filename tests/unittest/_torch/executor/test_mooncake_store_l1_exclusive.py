@@ -15,10 +15,13 @@
 """Unit tests for L1/L2 exclusivity of full-attention KV (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE).
 
 What matters: the mirror keeps KVCM's full-attention eviction order (release deepest first, holds out, reuse touches
-the shared prefix); the pre-save copies the coldest blocks' exact bytes under the keys write-through would have used,
-skips any slot the tree cannot vouch for, throttles, and orders its copy after the blocks' producing iteration while
-fencing both executor streams; losses are counted; the evictor demotes only full-attention blocks of ends a load
-fully promoted; and with the switch off nothing changes.
+the shared prefix); blocks are resolved (pages and a byte reference) at store time, while their committer holds them,
+and only resolved blocks are pre-saved; the pre-save copies the coldest blocks' exact bytes under the keys
+write-through would have used, orders its copy after the blocks' producing iteration while fencing both executor
+streams, and the byte guard drops any block whose copied or post-copy bytes differ from its reference instead of
+publishing it; the window follows the eviction rate; per-iteration bytes and lookups are bounded; losses are counted
+by reason; the evictor demotes only full-attention blocks of ends a load fully promoted; and with the switch off
+nothing changes.
 
 Runs without a GPU, KVCM or Mooncake: CUDA is stubbed explicitly (`torch.cuda.is_available` is patched to False and
 the pre-saver's CUDA work is a fake that copies host memory), the store is an in-process fake that keeps the bytes it
@@ -80,6 +83,9 @@ SLOTS = 16
 ENVS = (
     l1_exclusive.L1_EXCLUSIVE_ENV,
     l1_exclusive.PRESAVE_GIB_ENV,
+    l1_exclusive.PRESAVE_MAX_GIB_ENV,
+    l1_exclusive.PRESAVE_LEAD_S_ENV,
+    l1_exclusive.RING_RESERVE_ENV,
     l1_exclusive.PRESAVE_MIB_PER_ITER_ENV,
     l1_exclusive.PRESAVE_MATCHES_ENV,
     l1_exclusive.TRUST_S_ENV,
@@ -149,6 +155,14 @@ def make_mirror(clock=None, trust_s=100.0, cap=1000):
 # ---- the mirror ----
 
 
+def resolve(mirror, nodes=None, ref=b"r"):
+    """Resolve blocks directly (what the pre-saver does with a match and a captured reference)."""
+    for slot, node in enumerate(nodes if nodes is not None else list(mirror.nodes.values())):
+        if node.conn is not None:
+            mirror.set_slots(node, (slot,))
+            mirror.set_ref(node, ref)
+
+
 def test_mirror_tracks_default_scope_chains_under_the_connectors_hashes():
     mirror = make_mirror()
     tokens = prompt(100, 4)
@@ -158,9 +172,10 @@ def test_mirror_tracks_default_scope_chains_under_the_connectors_hashes():
     assert [n.conn for n in nodes] == list(chain(tokens))
     assert [n.depth for n in nodes] == [0, 1, 2, 3]
     assert mirror.tracked == 4 and mirror.untracked == 0
-    # Path tokens are the prompt, as int32.
+    # All four wait for resolution, newest first; the path to a block is the prompt up to it, as int32.
+    assert mirror.next_pending() is nodes[3] and len(mirror.pending) == 4
     path_tokens = array("i")
-    path_tokens.frombytes(b"".join(n.tokens for n in mirror.path(nodes[1])))
+    path_tokens.frombytes(b"".join(n.tokens for n in mirror.path(nodes[3])))
     assert path_tokens.tolist() == tokens
 
 
@@ -190,10 +205,10 @@ def test_mirror_leaves_other_scopes_untracked(event):
     mirror = make_mirror()
     mirror.apply([event], 1)
     assert mirror.tracked == 0 and mirror.untracked == len(event.block_hashes)
-    assert not mirror.lru and mirror.select(1 << 30, 1 << 30, 2) == []
+    assert not mirror.lru and not mirror.pending and mirror.select(1 << 30, 1 << 30) == []
     mirror.apply([SimpleNamespace(block_hashes=list(event.block_hashes))], 2)
     assert mirror.counts["removed_untracked"] == len(event.block_hashes)
-    assert mirror.counts["lost"] == 0
+    assert mirror.counts["lost"] == 0 and mirror.last_removed == len(event.block_hashes)
 
 
 def test_mirror_release_orders_deepest_first_and_reuse_touches_the_shared_prefix():
@@ -204,10 +219,12 @@ def test_mirror_release_orders_deepest_first_and_reuse_touches_the_shared_prefix
     mirror.apply([stored(a)], 1)
     # Stored while held: not evictable.
     assert mirror.held == 4 and not mirror.lru
-    mirror.release(1, [[10, 11, 12, 13]])
+    resolve(mirror)
+    mirror.release(1, [[0, 1, 2, 9]])
     # KVCM drops the last block first: it is the least recent, block 0 the most.
     assert [n.depth for n in mirror.lru.values()] == [3, 2, 1, 0]
-    assert mirror.nodes[wires(a)[2]].expected == (12,)
+    # The request ended on another page than the tree's for block 3 (a private copy): counted, nothing more.
+    assert mirror.counts["release_mismatch"] == 1 and mirror.nodes[wires(a)[3]].slots == (3,)
     # B reuses blocks 0-1 (they leave the cold order while held) and adds two of its own.
     mirror.hold(2, chain(b), 4)
     assert [n.depth for n in mirror.lru.values()] == [3, 2]
@@ -233,43 +250,67 @@ def test_mirror_holds_are_counted_per_request():
     assert len(mirror.lru) == 2 and not mirror.holds
 
 
-def test_mirror_selects_the_cold_window_within_the_budget_and_backs_off():
+def test_mirror_selects_resolved_blocks_of_the_cold_window_within_the_budget():
     mirror = make_mirror()
     tokens = prompt(100, 6)
     mirror.apply([stored(tokens)], 1)
+    nodes = [mirror.nodes[w] for w in wires(tokens)]
+    # Nothing is pre-savable before it is resolved (pages and reference both).
+    assert mirror.select(6 * PAGE, 6 * PAGE) == []
+    resolve(mirror, nodes[:5])
+    mirror.set_slots(nodes[5], (5,))
     # Cold order: depth 0 (stored first) .. depth 5.
-    assert [n.depth for n in mirror.select(3 * PAGE, 2 * PAGE, 2)] == [0, 1]
-    picked = mirror.select(3 * PAGE, 10 * PAGE, 2)
+    assert [n.depth for n in mirror.select(3 * PAGE, 2 * PAGE)] == [0, 1]
+    picked = mirror.select(3 * PAGE, 10 * PAGE)
     assert [n.depth for n in picked] == [0, 1, 2]
     mirror.mark_saved(picked[:2])
     # Saved blocks stay in the window: one slot of it is left.
-    assert [n.depth for n in mirror.select(3 * PAGE, 10 * PAGE, 3)] == [2]
-    mirror.mark_skipped(picked[2], "unreachable", 3)
-    assert picked[2].retry_at == 3 + 8
-    assert mirror.select(3 * PAGE, 10 * PAGE, 4) == []
-    assert [n.depth for n in mirror.select(3 * PAGE, 10 * PAGE, 11)] == [2]
-    assert mirror.select(2 * PAGE, 10 * PAGE, 11) == []
+    assert [n.depth for n in mirror.select(3 * PAGE, 10 * PAGE)] == [2]
+    assert mirror.select(2 * PAGE, 10 * PAGE) == []
+    # Block 5 has its page but no reference yet: it takes its place in the window, nothing more.
+    assert [n.depth for n in mirror.select(10 * PAGE, 10 * PAGE)] == [2, 3, 4]
 
 
-def test_mirror_counts_losses_and_ignores_a_detach_and_reattach():
+def test_mirror_resolution_gives_up_and_contradictions_undo_it():
     mirror = make_mirror()
-    tokens = prompt(100, 4)
+    tokens = prompt(100, 2)
+    mirror.apply([stored(tokens)], 1)
+    first, second = (mirror.nodes[w] for w in wires(tokens))
+    mirror.resolve_failed(second, "unreachable")
+    assert second.wire in mirror.pending
+    mirror.resolve_failed(second, "unreachable")
+    assert second.wire not in mirror.pending and mirror.counts["resolve_unreachable"] == 2
+    assert mirror.set_slots(first, (3,)) and mirror.set_slots(first, (3,))
+    assert not mirror.set_slots(first, (4,))
+    assert first.slots is None and mirror.counts["resolve_conflict"] == 1
+
+
+def test_mirror_counts_losses_by_reason_and_resolves_a_reattached_block_again():
+    mirror = make_mirror()
+    tokens = prompt(100, 5)
     mirror.apply([stored(tokens)], 1)
     nodes = [mirror.nodes[w] for w in wires(tokens)]
+    resolve(mirror, nodes[:4])
     mirror.mark_saved(nodes[:1])
-    mirror.mark_skipped(nodes[1], "stale", 1)
-    # A rebase detaches a chain and attaches it again in one call: not a removal.
-    mirror.apply([removed(tokens, [3, 2]), stored(tokens, first=2)], 2)
+    mirror.mark_saved(nodes[1:2])
+    mirror.guard_dropped(nodes[1].wire)
+    assert nodes[1].saved_at is None and not nodes[1].resolved and nodes[1].wire in mirror.lru
+    # A rebase detaches a chain and attaches it again in one call: not a removal, but its pages are resolved afresh.
+    mirror.apply([removed(tokens, [3, 2]), stored(tokens, first=2, last=4)], 2)
     assert mirror.counts["removed"] == 0 and mirror.counts["restored"] == 2
-    assert mirror.nodes[wires(tokens)[3]] is nodes[3]
+    assert mirror.nodes[wires(tokens)[3]] is nodes[3] and not nodes[3].resolved
+    assert nodes[3].wire in mirror.pending and mirror.last_removed == 0
+    resolve(mirror, nodes[2:3])
     # Leaves first, as the sink reports a subtree.
-    mirror.apply([removed(tokens, [3, 2, 1, 0])], 3)
+    mirror.apply([removed(tokens, [4, 3, 2, 1, 0])], 3)
     counts = mirror.counts
-    assert counts["removed"] == 4
+    assert counts["removed"] == 5 and mirror.last_removed == 5
     assert counts["removed_presaved"] == 1
-    assert counts["lost"] == 3
-    assert counts["lost_stale"] == 1 and counts["lost_never_tried"] == 2
-    assert not mirror.nodes and not mirror.lru and not mirror.by_conn
+    assert counts["lost"] == 4
+    assert counts["lost_guard"] == 1  # block 1
+    assert counts["lost_unresolved"] == 2  # blocks 3 (re-attached) and 4 (never resolved)
+    assert counts["lost_never_tried"] == 1  # block 2
+    assert not mirror.nodes and not mirror.lru and not mirror.by_conn and not mirror.pending
 
 
 def test_mirror_saves_again_once_the_store_copy_is_too_old_to_trust():
@@ -278,16 +319,17 @@ def test_mirror_saves_again_once_the_store_copy_is_too_old_to_trust():
     tokens = prompt(100, 1)
     mirror.apply([stored(tokens)], 1)
     node = mirror.nodes[wires(tokens)[0]]
+    resolve(mirror, [node])
     mirror.mark_saved([node])
     mirror.hold(1, chain(tokens), 1)
     now[0] = 5.0
     mirror.release(1)
-    assert mirror.in_store(node) and mirror.select(PAGE, PAGE, 2) == []
+    assert mirror.in_store(node) and mirror.select(PAGE, PAGE) == []
     now[0] = 30.0
     mirror.hold(2, chain(tokens), 1)
     mirror.release(2)
     assert node.saved_at is None and mirror.counts["trust_expired"] == 1
-    assert mirror.select(PAGE, PAGE, 3) == [node]
+    assert mirror.select(PAGE, PAGE) == [node]
 
 
 def test_mirror_is_bounded():
@@ -299,6 +341,11 @@ def test_mirror_is_bounded():
 def test_wire_hash_is_the_sinks_signed_big_endian_prefix():
     assert wire_hash(bytes([0x80] + [0] * 31)) == -(1 << 63)
     assert wire_hash(bytes([0, 0, 0, 0, 0, 0, 1, 2] + [9] * 24)) == 0x0102
+
+
+def test_sample_plan_covers_start_middle_and_end_of_each_region():
+    plan = l1_exclusive.sample_plan([4096, 64, 16])
+    assert plan == [(0, 0, 32), (0, 2048, 32), (0, 4064, 32), (1, 0, 32), (1, 32, 32), (2, 0, 16)]
 
 
 # ---- the worker side ----
@@ -346,8 +393,15 @@ class DeviceMemory:
             self.buffer[index] = (index * 7 + index // PAGE) % 251
         self.base = ctypes.addressof(self.buffer)
 
+    def address(self, slot, group=0):
+        return self.base + (group * SLOTS + slot) * PAGE
+
     def page(self, slot, group=0):
-        return ctypes.string_at(self.base + (group * SLOTS + slot) * PAGE, PAGE)
+        return ctypes.string_at(self.address(slot, group), PAGE)
+
+    def scribble(self, slot, group=0):
+        """Another writer takes the page over."""
+        ctypes.memset(self.address(slot, group), 0xEE, PAGE)
 
     def layout(self):
         groups = tuple(
@@ -377,24 +431,49 @@ class FakeEvent:
     def synchronize(self):
         pass
 
+    def query(self):
+        return True
+
 
 class FakeOps:
-    """The pre-saver's CUDA work on host memory: marks are numbered per iteration, copies are memmoves."""
+    """The pre-saver's CUDA work on host memory: marks are numbered per iteration, copies are memmoves (in order;
+    `between(i)` runs after copy i of a pre-save, as a writer racing the copy would)."""
 
     def __init__(self):
         self.marks = []
         self.copies = []
+        self.samples = []
+        self.buffers = []
+        self.between = None
 
     def mark(self, streams):
         event = FakeEvent(f"iteration {len(self.marks) + 1}")
         self.marks.append((event, list(streams)))
         return event
 
-    def copy(self, dsts, srcs, lens, *, after, fence, before_fn=None, after_fn=None):
+    def host_buffer(self, nbytes):
+        buffer = (ctypes.c_uint8 * nbytes)()
+        self.buffers.append(buffer)
+        return ctypes.addressof(buffer), buffer
+
+    def sample(self, dsts, srcs, lens, *, after, fence):
         for dst, src, size in zip(dsts, srcs, lens):
             ctypes.memmove(dst, src, size)
+        self.samples.append(SimpleNamespace(srcs=list(srcs), after=after, fence=list(fence)))
+        return FakeEvent("samples")
+
+    def copy(self, dsts, srcs, lens, *, after, fence, before_fn=None, after_fn=None):
+        for index, (dst, src, size) in enumerate(zip(dsts, srcs, lens)):
+            ctypes.memmove(dst, src, size)
+            if self.between is not None:
+                self.between(index)
         self.copies.append(
-            SimpleNamespace(srcs=list(srcs), lens=list(lens), after=after, fence=list(fence))
+            SimpleNamespace(
+                srcs=[s for s, n in zip(srcs, lens) if n == PAGE],
+                pages=sum(1 for n in lens if n == PAGE),
+                after=after,
+                fence=list(fence),
+            )
         )
         return FakeEvent("copy")
 
@@ -499,16 +578,24 @@ def fake_store(monkeypatch, store_config):
 
 @pytest.fixture
 def l1_env(monkeypatch):
-    """L1-exclusive on with copy-on-save, sized in pages of the fake layout."""
+    """L1-exclusive on with copy-on-save, sized in pages of the fake layout (a fixed window)."""
     monkeypatch.setenv(l1_exclusive.L1_EXCLUSIVE_ENV, "1")
     monkeypatch.setenv(worker_module.COPY_ON_SAVE_ENV, "1")
-    set_sizes(monkeypatch, ring_pages=64, window_pages=16, iter_pages=16)
+    set_sizes(monkeypatch, ring_pages=64, window_pages=16, iter_pages=32)
 
 
-def set_sizes(monkeypatch, *, ring_pages, window_pages, iter_pages):
-    monkeypatch.setenv(worker_module.COPY_ON_SAVE_GIB_ENV, repr(ring_pages * PAGE / (1 << 30)))
-    monkeypatch.setenv(l1_exclusive.PRESAVE_GIB_ENV, repr(window_pages * PAGE / (1 << 30)))
-    monkeypatch.setenv(l1_exclusive.PRESAVE_MIB_PER_ITER_ENV, repr(iter_pages * PAGE / (1 << 20)))
+def set_sizes(
+    monkeypatch, *, ring_pages, window_pages, iter_pages, max_window_pages=None, reserve=0.5
+):
+    """Ring, window floor and ceiling (equal unless given) and per-iteration bytes, in pages of the fake layout."""
+    gib, mib = float(1 << 30), float(1 << 20)
+    monkeypatch.setenv(worker_module.COPY_ON_SAVE_GIB_ENV, repr(ring_pages * PAGE / gib))
+    monkeypatch.setenv(l1_exclusive.PRESAVE_GIB_ENV, repr(window_pages * PAGE / gib))
+    monkeypatch.setenv(
+        l1_exclusive.PRESAVE_MAX_GIB_ENV, repr((max_window_pages or window_pages) * PAGE / gib)
+    )
+    monkeypatch.setenv(l1_exclusive.PRESAVE_MIB_PER_ITER_ENV, repr(iter_pages * PAGE / mib))
+    monkeypatch.setenv(l1_exclusive.RING_RESERVE_ENV, repr(reserve))
 
 
 @contextlib.contextmanager
@@ -534,8 +621,9 @@ def engage(worker, matcher, ops=None, sink=None):
     return presaver, kvm
 
 
-def iterate(worker, kvm):
-    worker.l1_presave(kvm, "current", "execution")
+def iterate(worker, kvm, times=1):
+    for _ in range(times):
+        worker.l1_presave(kvm, "current", "execution")
 
 
 def wait_for(predicate, timeout=10.0):
@@ -546,13 +634,15 @@ def wait_for(predicate, timeout=10.0):
         time.sleep(0.01)
 
 
-def cold_chain(presaver, kvm, worker, sink, matcher, tokens, slots, request_id=7):
-    """A request held, computed and released its chain; the tree has it at `slots`."""
+def commit(presaver, kvm, worker, sink, matcher, tokens, slots, request_id=7, release=True):
+    """A request holds and commits its chain at `slots` (resolved and referenced in the next two iterations), then
+    ends."""
     presaver.hold(request_id, chain(tokens), len(slots))
-    sink.push(stored(tokens))
-    iterate(worker, kvm)
-    presaver.release(request_id, [list(slots)])
     matcher.add(tokens, slots)
+    sink.push(stored(tokens))
+    iterate(worker, kvm, 2)
+    if release:
+        presaver.release(request_id, [list(slots)])
 
 
 def test_presave_copies_the_coldest_blocks_bytes_under_their_store_keys(fake_store, l1_env):
@@ -562,112 +652,185 @@ def test_presave_copies_the_coldest_blocks_bytes_under_their_store_keys(fake_sto
         presaver, kvm = engage(worker, matcher, ops, sink)
         assert sink.targets == [0]
         tokens = prompt(1000, 4)
-        cold_chain(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7, 9])
-        assert ops.copies == []  # stored while held: nothing was cold
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7, 9])
+        # Resolved at store time (iteration 2), with one lookup for the whole chain, while the request held it ...
+        assert matcher.calls == [(4, 0)]
+        assert all(n.resolved for n in presaver.mirror.by_conn.values())
+        # ... and its reference samples were copied after that iteration's marker, fencing both streams.
+        (sample,) = ops.samples
+        assert sample.after is ops.marks[1][0] and sample.fence == ["current", "execution"]
+        assert ops.copies == []  # held until the request ended: nothing was cold
         iterate(worker, kvm)
         wait_for(lambda: len(fake_store.objects) == 4)
         namespace = worker._namespaces[0]
         for block, slot in enumerate([3, 5, 7, 9]):
             assert fake_store.objects[namespace.key(chain(tokens)[block])] == device.page(slot)
         (copy,) = ops.copies
-        # Ordered after the iteration whose start saw the blocks stored (the second), not the current one ...
-        assert copy.after is ops.marks[1][0]
-        # ... and both executor streams wait for it.
-        assert copy.fence == ["current", "execution"]
-        assert ops.marks[-1][1] == ["current", "execution"]
-        # One lookup for the chain, at its leaf.
+        # Coldest first; no lookup at pre-save time; ordered after the iteration that saw the blocks stored (the
+        # second), not the current one, and both executor streams wait for it.
+        assert copy.srcs == [device.address(s) for s in (9, 7, 5, 3)]
         assert matcher.calls == [(4, 0)]
+        assert copy.after is ops.marks[1][0]
+        assert copy.fence == ["current", "execution"]
         assert all(node.saved_at is not None for node in presaver.mirror.by_conn.values())
         wait_for(lambda: presaver._stats.puts["written"] == 4)
+        assert presaver._stats.guard == {"checked": 4, "dropped": 0}
         # The next iteration has nothing left to save in the window.
         iterate(worker, kvm)
         assert len(ops.copies) == 1
 
 
-def test_presave_skips_slots_the_tree_cannot_vouch_for(fake_store, l1_env):
+def test_byte_guard_drops_a_block_whose_page_changed_before_the_copy(fake_store, l1_env):
     device = DeviceMemory()
     with make_worker(fake_store, device) as worker:
-        sink, matcher = FakeSink(), FakeMatcher()
-        presaver, kvm = engage(worker, matcher, sink=sink)
-        tokens = prompt(1000, 4)
-        cold_chain(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7, 9])
-        # The tree names another page for block 1 than the request ended on (stale), holds block 2 as a partial
-        # page, and has no block 3 (unreachable: the chain's sliding-window end is gone).
-        matcher.tree.clear()
-        matcher.add(tokens[: 2 * TPB], [3, 6])
-        matcher.add(tokens[: 3 * TPB], [None, None, 7], tokens_in_block=TPB - 1)
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        tokens = prompt(1000, 3)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7])
+        # Another writer took block 1's page over (a stale mapping, or a write the copy is not ordered after).
+        device.scribble(5)
         iterate(worker, kvm)
-        wait_for(lambda: len(fake_store.objects) == 1)
-        hashes = chain(tokens)
-        namespace = worker._namespaces[0]
-        assert fake_store.objects == {namespace.key(hashes[0]): device.page(3)}
-        counts = presaver.mirror.counts
-        assert (counts["skip_stale"], counts["skip_partial"], counts["skip_unreachable"]) == (
-            1,
-            1,
-            1,
-        )
-        skipped = [presaver.mirror.nodes[w] for w in wires(tokens)[1:]]
-        assert all(node.saved_at is None and node.retry_at > presaver.iteration for node in skipped)
-        # They leave the cache unsaved: counted as lost, by why.
-        sink.push(removed(tokens, [3, 2, 1, 0]))
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+        namespace, hashes = worker._namespaces[0], chain(tokens)
+        assert set(fake_store.objects) == {namespace.key(hashes[0]), namespace.key(hashes[2])}
+        assert presaver._stats.guard == {"checked": 3, "dropped": 1}
+        # The next iteration takes it back: not in the store, its page no longer trusted, lost if it leaves.
         iterate(worker, kvm)
-        assert counts["lost"] == 3 and counts["removed_presaved"] == 1
-        assert (counts["lost_stale"], counts["lost_partial"], counts["lost_unreachable"]) == (
-            1,
-            1,
-            1,
+        node = presaver.mirror.nodes[wires(tokens)[1]]
+        assert node.saved_at is None and not node.resolved and node.last_skip == "guard"
+        sink.push(removed(tokens, [2, 1, 0]))
+        iterate(worker, kvm)
+        assert (
+            presaver.mirror.counts["lost_guard"] == 1
+            and presaver.mirror.counts["removed_presaved"] == 2
         )
-        line = presaver.report()
-        assert "lost 3" in line and "f 75.00 %" in line
+        assert "guard 1" in presaver.report()
 
 
-def test_presave_throttles_per_iteration_and_leaves_the_ring_to_window_saves(
-    fake_store, l1_env, monkeypatch
-):
-    set_sizes(monkeypatch, ring_pages=8, window_pages=16, iter_pages=2)
+def test_byte_guard_drops_a_block_whose_page_changed_during_the_copy(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        tokens = prompt(1000, 2)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5])
+        # The first page copied (block 1, the coldest) is right in the ring, but its slot is overwritten before the
+        # copy ends: the device samples taken after the copy show it.
+        ops.between = lambda index: device.scribble(5) if index == 0 else None
+        iterate(worker, kvm)
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+        assert list(fake_store.objects) == [worker._namespaces[0].key(chain(tokens)[0])]
+        assert presaver._stats.guard["dropped"] == 1
+
+
+def test_resolution_misses_and_conflicts_are_never_presaved(fake_store, l1_env):
     device = DeviceMemory()
     with make_worker(fake_store, device) as worker:
         sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
         presaver, kvm = engage(worker, matcher, ops, sink)
         tokens = prompt(1000, 4)
-        cold_chain(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7, 9])
+        presaver.hold(1, chain(tokens), 4)
+        # The tree vouches for blocks 0 and 1 only (block 2 holds a partial page, block 3 is not reached).
+        matcher.add(tokens[: 2 * TPB], [3, 5])
+        matcher.add(tokens[: 3 * TPB], [None, None, 7], tokens_in_block=TPB - 1)
+        sink.push(stored(tokens))
+        iterate(worker, kvm, 3)
+        counts = presaver.mirror.counts
+        # Tried twice (two iterations), then given up.
+        assert (counts["resolve_unreachable"], counts["resolve_partial"]) == (2, 2)
+        assert len(presaver.mirror.pending) == 0
+        # Another chain through block 0 that the tree places elsewhere contradicts it: block 0 is undone.
+        other = tokens[:TPB] + prompt(5000, 1)
+        matcher.add(other, [4, 11])
+        presaver.hold(2, chain(other), 2)
+        sink.push(stored(other, first=1))
+        iterate(worker, kvm, 2)
+        assert counts["resolve_conflict"] == 1
+        presaver.release(1)
+        presaver.release(2)
         iterate(worker, kvm)
-        assert [len(copy.lens) for copy in ops.copies] == [2]
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+        hashes = worker._namespaces[0]
+        assert set(fake_store.objects) == {
+            hashes.key(chain(tokens)[1]),
+            hashes.key(chain(other)[1]),
+        }
+        sink.push(removed(tokens, [3, 2, 1, 0]))
+        iterate(worker, kvm)
+        assert counts["lost_unresolved"] == 3 and counts["removed_presaved"] == 1
+
+
+def test_presave_throttles_per_iteration_and_leaves_the_ring_to_window_saves(
+    fake_store, l1_env, monkeypatch
+):
+    device = DeviceMemory()
+    ref = 2 * 32  # the guard's samples of a 64 B page
+    set_sizes(monkeypatch, ring_pages=16, window_pages=16, iter_pages=2 * (PAGE + ref) // PAGE)
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        assert presaver.ref_len == ref
+        tokens = prompt(1000, 4)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7, 9])
+        iterate(worker, kvm)
+        assert [copy.pages for copy in ops.copies] == [2]
         # Deepest (coldest) first.
-        assert ops.copies[0].srcs == [device.base + 9 * PAGE, device.base + 7 * PAGE]
+        assert ops.copies[0].srcs == [device.address(9), device.address(7)]
         # (Reported after its ring range went back.)
         wait_for(lambda: presaver._stats.puts["items"] == 1)
-        # Half the ring stays free for the passes' own saves: with 5 of 8 pages taken, nothing is copied.
+        # Half the ring stays free for the passes' own saves: with 11 of 16 pages taken, nothing is copied.
         ring = worker._snapshot_ring
-        held = ring.take(5 * PAGE)
+        held = ring.take(11 * PAGE)
         iterate(worker, kvm)
         assert len(ops.copies) == 1 and presaver._stats.ring_short == 1
         ring.give_back(held)
         iterate(worker, kvm)
-        assert [len(copy.lens) for copy in ops.copies] == [2, 2]
+        assert [copy.pages for copy in ops.copies] == [2, 2]
         wait_for(lambda: len(fake_store.objects) == 4)
 
 
-def test_presave_bounds_slot_lookups_per_iteration(fake_store, l1_env, monkeypatch):
+def test_window_follows_the_eviction_rate(fake_store, l1_env, monkeypatch):
+    set_sizes(monkeypatch, ring_pages=64, window_pages=2, iter_pages=32, max_window_pages=12)
+    monkeypatch.setenv(l1_exclusive.PRESAVE_LEAD_S_ENV, "2")
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink = FakeSink()
+        presaver, kvm = engage(worker, FakeMatcher(), sink=sink)
+        now = [100.0]
+        presaver._clock = lambda: now[0]
+        assert presaver.window_bytes == 2 * PAGE
+
+        def evict(blocks_per_second, seconds):
+            for _ in range(seconds):
+                now[0] += 1.0
+                sink.push(SimpleNamespace(block_hashes=list(range(blocks_per_second))))
+                iterate(worker, kvm)
+
+        evict(3, 8)  # 3 blocks/s x 2 s lead = 6 pages
+        assert 5 * PAGE <= presaver.window_bytes <= 6 * PAGE
+        evict(20, 3)  # 40 pages wanted, 12 at most
+        assert presaver.window_bytes == 12 * PAGE
+        evict(0, 60)  # the floor again once evictions stop
+        assert presaver.window_bytes == 2 * PAGE
+
+
+def test_resolution_bounds_slot_lookups_per_iteration(fake_store, l1_env, monkeypatch):
     monkeypatch.setenv(l1_exclusive.PRESAVE_MATCHES_ENV, "1")
     device = DeviceMemory()
     with make_worker(fake_store, device) as worker:
         sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
         presaver, kvm = engage(worker, matcher, ops, sink)
         a, b = prompt(1000, 2), prompt(2000, 2)
-        presaver.hold(1, chain(a), 2)
-        presaver.hold(2, chain(b), 2)
-        sink.push(stored(a), stored(b))
-        iterate(worker, kvm)
-        presaver.release(1, [[1, 2]])
-        presaver.release(2, [[3, 4]])
         matcher.add(a, [1, 2])
         matcher.add(b, [3, 4])
+        sink.push(stored(a), stored(b))
         iterate(worker, kvm)
-        assert len(matcher.calls) == 1 and [len(copy.lens) for copy in ops.copies] == [2]
+        # Newest first: chain b in this iteration, chain a in the next.
+        assert matcher.calls == [(2, 0)] and len(presaver.mirror.pending) == 4
         iterate(worker, kvm)
-        assert len(matcher.calls) == 2 and [len(copy.lens) for copy in ops.copies] == [2, 2]
+        assert len(matcher.calls) == 2
+        iterate(worker, kvm)
+        assert len(presaver.mirror.pending) == 0
+        assert all(node.resolved for node in presaver.mirror.by_conn.values())
 
 
 def test_presave_waits_for_the_oldest_retained_iteration_of_old_blocks(fake_store, l1_env):
@@ -676,13 +839,9 @@ def test_presave_waits_for_the_oldest_retained_iteration_of_old_blocks(fake_stor
         sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
         presaver, kvm = engage(worker, matcher, ops, sink)
         tokens = prompt(1000, 1)
-        presaver.hold(1, chain(tokens), 1)
-        sink.push(stored(tokens))
-        iterate(worker, kvm)  # iteration 2 sees the block stored
-        for _ in range(l1_exclusive.READY_EVENTS + 3):
-            iterate(worker, kvm)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [4], request_id=1, release=False)
+        iterate(worker, kvm, l1_exclusive.READY_EVENTS + 3)
         presaver.release(1, [[4]])
-        matcher.add(tokens, [4])
         iterate(worker, kvm)
         (copy,) = ops.copies
         assert copy.after is ops.marks[-l1_exclusive.READY_EVENTS][0]
