@@ -2124,12 +2124,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     ) -> None:
         """End one save queue item's bookkeeping (save thread): its requests' outstanding saves, and the pool
         evictor's endpoint descriptors, published once their request's last save is done, flagged unclean if any of
-        its items did not store every page it carried (a failed batch, a failed put, a copy-on-save ring drop)."""
+        its items did not store every page it carried (a failed batch, a failed put, a copy-on-save ring drop). A fork
+        snapshot's endpoint (`RequestTransfers.branch`, fork_snapshot.py), whose pages are all in its own entry, is
+        published as soon as that entry's item is done (a ring cut drops it with the entry's other fields)."""
         publish = []
         with self._save_lock:
             if not landed or written + present < sum(len(entry.pages) for entry in transfers):
                 self._endpoint_unclean.update(entry.request_id for entry in transfers)
             for entry in transfers:
+                branch = getattr(entry, "branch", None)
+                if branch is not None:
+                    publish.append((branch, entry.request_id not in self._endpoint_unclean))
                 remaining = self._outstanding_saves.get(entry.request_id, 0) - 1
                 if remaining <= 0:
                     self._outstanding_saves.pop(entry.request_id, None)
