@@ -36,7 +36,7 @@ S=$REPO/tests/microbenchmarks/gen_relay/relay_stress.py
 srun $COMMON --nodelist="$CTX_NODE" bash -c '
 set -uo pipefail
 out=$0; F=$1; S=$2; repo=$3; seg=$4; ttl=$5
-IP=$(hostname -I | awk "{print \$1}")
+IP=$(hostname -I 2>/dev/null | awk "{print \$1}"); [ -n "$IP" ] || IP=$(python3 -c "import socket; print(socket.gethostbyname(socket.gethostname()))")
 export MC_GID_INDEX=3 MC_ENABLE_DEST_DEVICE_AFFINITY=1 GLOG_logtostderr=1 PYTHONUNBUFFERED=1 TLLM_LOG_LEVEL=INFO
 mooncake_master --port=8700 --enable_http_metadata_server=true --http_metadata_server_port=8701 --rpc_thread_num=16 \
   --enable_metric_reporting=true --metrics_port=8702 --default_kv_lease_ttl=10000 \

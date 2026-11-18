@@ -44,7 +44,7 @@ SECONDS_RUN=${STRESS_SECONDS:-3000}; STEADY=${STRESS_STEADY_S:-900}; NP=${STRESS
 SEG=${STRESS_SEGMENT_GIB:-96}; DONOR=${STRESS_DONOR_GIB:-256}; HIGH=${STRESS_HIGH:-0.97}; LOW=${STRESS_LOW:-0.965}
 INTERVAL=${STRESS_INTERVAL:-0.25}; BUDGET=${STRESS_BUDGET_GIBPS:-0}; TARGET=${STRESS_TARGET_GIBPS:-7.3}
 S=$repo/tests/microbenchmarks/gen_relay/relay_stress.py
-IP=$(hostname -I | awk "{print \$1}")
+IP=$(hostname -I 2>/dev/null | awk "{print \$1}"); [ -n "$IP" ] || IP=$(python3 -c "import socket; print(socket.gethostbyname(socket.gethostname()))")
 export MC_GID_INDEX=3 MC_ENABLE_DEST_DEVICE_AFFINITY=1 GLOG_logtostderr=1 PYTHONUNBUFFERED=1 TLLM_LOG_LEVEL=INFO
 RAILS=rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
 cat /proc/meminfo | head -3 > $out/node_meminfo.txt
