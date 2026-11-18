@@ -154,3 +154,53 @@ def test_scan_throughput(gib):
     ms = start.elapsed_time(end)
     print(f"non-finite scan: {gib} GiB in {n} regions: {ms:.3f} ms on device ({gib / (ms / 1000):.0f} GiB/s)")
     assert counts.tolist() == [0, 0]
+
+
+def _bf16_with_7f_bytes(n):
+    """Finite BF16 values whose low (mantissa) byte is 0x7F / 0xFF: e4m3 NaN bytes if read with the wrong type."""
+    bits = torch.tensor([0x3F7F, 0x3FFF, 0xBF7F - 0x10000, 0x40FF] * (n // 4), dtype=torch.int16)
+    values = bits.view(torch.bfloat16)
+    assert bool(torch.isfinite(values.float()).all())
+    return values
+
+
+@cuda
+def test_bf16_drafter_region_is_not_read_as_fp8():
+    """C8 1995183: the DFlash drafter's BF16 layers share the sliding-window pages with the FP8 target layers; scanning
+    them with the FP8 mask refused every window page. Per-region element sizes count 0 there."""
+    bf = _bf16_with_7f_bytes(1024).cuda()
+    fp8 = torch.zeros(512, dtype=torch.uint8, device="cuda")
+    fp8[5] = 0x7F
+    counts = torch.zeros(2, dtype=torch.int64, device="cuda")
+    per = torch.zeros(2, dtype=torch.int32, device="cuda")
+    W.scan_nonfinite([(fp8.data_ptr(), 512, 1), (bf.data_ptr(), bf.numel() * 2, 2)], counts, 1, None, per)
+    torch.cuda.synchronize()
+    assert counts.tolist() == [1, 1] and per.tolist() == [1, 0]
+    wrong = torch.zeros(2, dtype=torch.int64, device="cuda")
+    W.scan_nonfinite([(bf.data_ptr(), bf.numel() * 2, 1)], wrong, 1, None)  # the C8 mistake, for the record
+    torch.cuda.synchronize()
+    assert wrong[0].item() > 0
+
+
+@cuda
+def test_region_of_unknown_type_is_skipped():
+    buf = torch.full((256,), 0xFF, dtype=torch.uint8, device="cuda")
+    counts = torch.zeros(2, dtype=torch.int64, device="cuda")
+    per = torch.zeros(1, dtype=torch.int32, device="cuda")
+    W.scan_nonfinite([(buf.data_ptr(), 256, 0)], counts, 1, None, per)
+    torch.cuda.synchronize()
+    assert counts.tolist() == [0, 0] and per.tolist() == [0]
+
+
+def test_region_dtype_from_layer_dtypes():
+    from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import KvCacheBufferRef, _region_dtype
+    from tensorrt_llm.bindings import DataType
+
+    manager = types.SimpleNamespace(get_layer_dtype=lambda layer: DataType.FP8 if layer < 62 else DataType.BF16)
+    target = [KvCacheBufferRef(layer, role) for layer in (0, 2) for role in ("key", "value")]
+    drafter = [KvCacheBufferRef(layer, role) for layer in (62, 63) for role in ("key", "value")]
+    assert _region_dtype(manager, target) == torch.float8_e4m3fn
+    assert _region_dtype(manager, drafter) == torch.bfloat16
+    assert _region_dtype(manager, target + drafter) is None  # mixed: never guessed
+    assert _region_dtype(manager, [KvCacheBufferRef(0, "key_block_scale")]) is None
+    assert _region_dtype(types.SimpleNamespace(), target) is None

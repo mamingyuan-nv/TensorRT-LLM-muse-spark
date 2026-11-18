@@ -251,28 +251,37 @@ def nonfinite_scan_enabled() -> bool:
 
 
 def _nonfinite_kernel():
-    """Count non-finite KV elements in a list of raw device regions (address, bytes): counts[0] += elements,
-    counts[1] += regions holding any. Built once, lazily (Triton is imported only when a scan runs)."""
+    """Count non-finite KV elements in a list of raw device regions (address, bytes, element size): counts[0] +=
+    elements, counts[1] += regions holding any, per[r] = region r's own count. An element size of 1 reads e4m3 (NaN:
+    S.1111.111), 2 reads BF16 / FP16 (exponent all ones), anything else is skipped -- never a guessed mask: a BF16
+    region read as e4m3 flags every mantissa byte that happens to be 0x7F / 0xFF (C8 1995183: the DFlash drafter's BF16
+    layers share the sliding-window pages with the FP8 target layers). Built once, lazily."""
     if not _NONFINITE_KERNEL:
         import triton
         import triton.language as tl
 
         @triton.jit
-        def kernel(addr_ptr, size_ptr, counts_ptr, per_ptr, MASK: tl.constexpr, WIDE: tl.constexpr,
-                   PER: tl.constexpr, BLOCK: tl.constexpr):
+        def kernel(addr_ptr, size_ptr, elem_ptr, counts_ptr, per_ptr, PER: tl.constexpr, BLOCK: tl.constexpr):
             r = tl.program_id(0)
-            if WIDE:
-                base = tl.load(addr_ptr + r).to(tl.pointer_type(tl.int16))
-                n = tl.load(size_ptr + r) // 2
-            else:
-                base = tl.load(addr_ptr + r).to(tl.pointer_type(tl.uint8))
-                n = tl.load(size_ptr + r)
+            addr = tl.load(addr_ptr + r)
+            nbytes = tl.load(size_ptr + r)
+            elem = tl.load(elem_ptr + r)
             hits = tl.zeros([BLOCK], dtype=tl.int32)
-            for start in range(0, n, BLOCK):
-                offs = start + tl.arange(0, BLOCK)
-                m = offs < n
-                x = tl.load(base + offs, mask=m, other=0)
-                hits += (((x & MASK) == MASK) & m).to(tl.int32)
+            if elem == 2:
+                base16 = addr.to(tl.pointer_type(tl.int16))
+                n16 = nbytes // 2
+                for start in range(0, n16, BLOCK):
+                    offs = start + tl.arange(0, BLOCK)
+                    m = offs < n16
+                    x = tl.load(base16 + offs, mask=m, other=0)
+                    hits += (((x & 0x7F80) == 0x7F80) & m).to(tl.int32)
+            elif elem == 1:
+                base8 = addr.to(tl.pointer_type(tl.uint8))
+                for start in range(0, nbytes, BLOCK):
+                    offs = start + tl.arange(0, BLOCK)
+                    m = offs < nbytes
+                    x = tl.load(base8 + offs, mask=m, other=0)
+                    hits += (((x & 0x7F) == 0x7F) & m).to(tl.int32)
             total = tl.sum(hits, axis=0).to(tl.int64)
             tl.atomic_add(counts_ptr, total, mask=total > 0)
             tl.atomic_add(counts_ptr + 1, (total > 0).to(tl.int64), mask=total > 0)
@@ -284,26 +293,30 @@ def _nonfinite_kernel():
 
 
 def scan_nonfinite(
-    regions: Sequence[Tuple[int, int]],
+    regions: Sequence[Tuple[int, ...]],
     counts: torch.Tensor,
     element_size: int,
     stream: Optional[torch.cuda.Stream],
     per_region: Optional[torch.Tensor] = None,
 ) -> None:
-    """Add to ``counts`` (device int64 [2]) the non-finite elements of the device ``regions`` ((address, bytes) pairs)
-    and the number of regions holding any, on ``stream`` (the current stream when None); with ``per_region`` (device
-    int32 [len(regions)]) also each region's own count. No host sync."""
-    if not regions or element_size not in _NONFINITE_BITS:
+    """Add to ``counts`` (device int64 [2]) the non-finite elements of the device ``regions`` and the number of regions
+    holding any, on ``stream`` (the current stream when None); with ``per_region`` (device int32 [len(regions)]) also
+    each region's own count. A region is ``(address, bytes)`` read with ``element_size``, or ``(address, bytes,
+    element size)``; element sizes other than 1 and 2 are skipped (counted 0). No host sync."""
+    if not regions:
+        return
+    rows = [(r[0], r[1], r[2] if len(r) > 2 else element_size) for r in regions]
+    rows = [(a, z, e if e in _NONFINITE_BITS else 0) for a, z, e in rows]
+    if not any(e for _, _, e in rows):
         return
     with torch.cuda.stream(stream) if stream is not None else _nullcontext():
-        table = torch.tensor(regions, dtype=torch.int64).to(counts.device, non_blocking=True)
-        _nonfinite_kernel()[(len(regions),)](
+        table = torch.tensor(rows, dtype=torch.int64).to(counts.device, non_blocking=True)
+        _nonfinite_kernel()[(len(rows),)](
             table[:, 0].contiguous(),
             table[:, 1].contiguous(),
+            table[:, 2].to(torch.int32).contiguous(),
             counts,
             per_region if per_region is not None else counts,
-            MASK=_NONFINITE_BITS[element_size],
-            WIDE=element_size == 2,
             PER=per_region is not None,
             BLOCK=4096,
         )
@@ -821,6 +834,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: pages, and the non-finite elements those held (guarded by _scan_lock; logged by _maybe_report_scans).
         self._nonfinite_scan = nonfinite_scan_enabled()
         self._kv_element_size = 0
+        self._region_elements: Dict[int, List[int]] = {}
         self._scan_lock = threading.Lock()
         self._scan_totals = {"saves": 0, "saves_bad": 0, "save_pages_bad": 0, "save_bytes": 0, "forks": 0,
                              "forks_refused": 0, "loads": 0, "loads_bad": 0, "load_pages_bad": 0, "load_bytes": 0}
@@ -1047,6 +1061,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         self._addressing = addressing
         self._kv_element_size = torch.tensor([], dtype=layout.dtype).element_size()
+        #: Per layer group, the element size of each region in `PageAddressing.buffers` order (0: unknown or mixed
+        #: element types -- that region is not scanned).
+        self._region_elements = {
+            group.layer_group_id: [
+                torch.tensor([], dtype=region.dtype).element_size() if getattr(region, "dtype", None) else 0
+                for region in group.regions
+            ]
+            for group in layout.groups
+        }
+        if self._nonfinite_scan and not any(e for sizes in self._region_elements.values() for e in sizes):
+            logger.warning(
+                f"mooncake-store rank {self._rank} non-finite scan: the layout reports no region element types, so "
+                "nothing is scanned"
+            )
         for layer_group_id in addressing.layer_group_ids:
             bytes_per_page = addressing.bytes_per_page(layer_group_id)
             self._namespaces[layer_group_id] = self._namespace(
@@ -2266,11 +2294,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         fork_indices.extend(range(index, index + take))
                         fork_owners.append((entry.request_id, getattr(entry.branch, "end_block", None)))
                     index += take
+                page_groups = [page.layer_group_id for entry in trimmed for page in entry.pages][:kept]
                 scan_pages, regions = [], []
                 for i in range(kept):
-                    for a, z in zip(addresses[i], sizes[i]):
+                    elements = self._region_elements.get(page_groups[i], ())
+                    for j, (a, z) in enumerate(zip(addresses[i], sizes[i])):
                         scan_pages.append(i)
-                        regions.append((int(a), int(z)))
+                        regions.append((int(a), int(z), elements[j] if j < len(elements) else 0))
                 device = torch.device("cuda", self._device_index)
                 counts = torch.zeros(2, dtype=torch.int64, device=device)
                 per = torch.zeros(len(regions), dtype=torch.int32, device=device)
@@ -2757,11 +2787,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 or self._device_index is None or not torch.cuda.is_available()):
             return 0
         keys, addresses, sizes, _ = self._resolve(transfers)
+        page_groups = [page.layer_group_id for entry in transfers for page in entry.pages]
         scan_pages, regions = [], []
         for i, (page_addresses, page_sizes) in enumerate(zip(addresses, sizes)):
-            for a, z in zip(page_addresses, page_sizes):
+            elements = self._region_elements.get(page_groups[i], ())
+            for j, (a, z) in enumerate(zip(page_addresses, page_sizes)):
                 scan_pages.append(i)
-                regions.append((int(a), int(z)))
+                regions.append((int(a), int(z), elements[j] if j < len(elements) else 0))
         if not regions:
             return 0
         device = torch.device("cuda", self._device_index)
