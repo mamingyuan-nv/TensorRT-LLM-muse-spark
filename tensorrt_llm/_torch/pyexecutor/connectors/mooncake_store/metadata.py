@@ -76,6 +76,9 @@ class EndpointRef:
     #: The end whose superseded window the endpoint GC queued with this save (0: none), so the evictor drops it from its
     #: index (the end the request resumed from).
     gc_end: int = 0
+    #: A fork snapshot (fork_snapshot.py): the window at a point inside the request's prompt, not at its end. The
+    #: evictor does not demote it as a small unit.
+    fork: bool = False
 
 
 @dataclass
@@ -96,6 +99,9 @@ class RequestTransfers:
     end_hash: bytes = b""
     #: On the same pass: full-attention pages the save dedupe left out over all the request's passes (stored already).
     skipped: int = 0
+    #: A fork snapshot's endpoint (fork_snapshot.py), set only on the entry that carries the snapshot's pages and only
+    #: with the pool evictor configured; published once this entry's save item is done.
+    branch: Optional[EndpointRef] = None
 
 
 @dataclass

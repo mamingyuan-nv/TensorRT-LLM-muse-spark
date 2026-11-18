@@ -1459,26 +1459,28 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """The prompt's last whole block (exclusive), as `_append_window_pages` stores it."""
         return min(len(state.tokens) // self._tokens_per_block, len(state.chain.hashes))
 
-    def _unit_from(self, layer_group_id: int, end_block: int) -> int:
+    def _unit_from(self, layer_group_id: int, end_block: int, tail_blocks: Optional[int] = None) -> int:
         """First non-sink block of `end_block`'s endpoint unit in a sliding-window group.
 
         The windows of every resume point p in [end - T, end] (T the tail, 0 when off): [stale_from(end - T), end).
+        `tail_blocks` overrides T (a fork snapshot stores no tail).
         """
         worker = self._require_worker()
-        lowest = max(0, end_block - self._tail_blocks)
+        lowest = max(0, end_block - (self._tail_blocks if tail_blocks is None else tail_blocks))
         _, stale_from = worker.stale_blocks(layer_group_id, lowest * self._tokens_per_block)
         return max(int(stale_from), int(worker.sink_blocks(layer_group_id)))
 
-    def endpoint_unit_blocks(self, end_block: int) -> Dict[int, List[int]]:
+    def endpoint_unit_blocks(self, end_block: int, tail_blocks: Optional[int] = None) -> Dict[int, List[int]]:
         """Per sliding-window group, the blocks a prompt end at `end_block` stores: its sinks, its window and (with
         WINDOW_REWIND_TAIL_ENV) the windows of the resume points up to T blocks below it. The one definition of the
         endpoint unit: what the last passes save, what the endpoint GC removes when a later end supersedes it, and
-        what the pool evictor keeps or evicts together."""
+        what the pool evictor keeps or evicts together. `tail_blocks` overrides T (0: a fork snapshot's unit)."""
         worker = self._require_worker()
         units: Dict[int, List[int]] = {}
         for layer_group_id in self._windowed_groups():
             sinks = min(int(worker.sink_blocks(layer_group_id)), end_block)
-            units[layer_group_id] = [*range(sinks), *range(self._unit_from(layer_group_id, end_block), end_block)]
+            unit_from = self._unit_from(layer_group_id, end_block, tail_blocks)
+            units[layer_group_id] = [*range(sinks), *range(unit_from, end_block)]
         return units
 
     def _append_tail_pages(
@@ -1688,6 +1690,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         transfers: RequestTransfers,
         windowed: Tuple[int, ...],
         ordinals: Optional[List[int]] = None,
+        end_block: Optional[int] = None,
     ) -> None:
         """Add the window pages a later turn resumes from: the ones this prompt ends with.
 
@@ -1697,11 +1700,17 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         further back (the rewind margin) may already hold another request's KV.
         A lookup therefore resumes exactly at a stored prompt end, or through
         the fallback at an earlier one.
+
+        `end_block` lists the window at that block instead of the prompt's end
+        (a fork snapshot, fork_snapshot.py): the very blocks a prompt ending
+        there would list, from the pass whose chunk holds that end.
         """
         worker = self._require_worker()
         tokens_per_block = self._tokens_per_block
         chunk_start = int(state.request.context_current_position)
         prompt_end = min(len(state.tokens) // tokens_per_block, len(state.chain.hashes))
+        if end_block is not None:
+            prompt_end = min(int(end_block), prompt_end)
         earliest_resume = prompt_end * tokens_per_block
         for layer_group_id in windowed:
             indices = state.pages.get(layer_group_id, [])
