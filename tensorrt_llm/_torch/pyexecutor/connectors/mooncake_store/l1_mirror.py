@@ -169,9 +169,11 @@ class L1Mirror:
         #: Running requests' holds: chain hash -> holders, and per request the chain and how far it holds.
         self.holds: Dict[bytes, int] = {}
         self.requests: Dict[int, _Hold] = {}
-        #: Blocks (tracked or not, known or not) the last `apply` saw leave: the eviction rate's input.
-        self.last_removed = 0
-        self._restored_in_drain = 0
+        #: Blocks (tracked or not, known or not) seen leaving, net of re-stores within a drain: the eviction rate's
+        #: input (cumulative).
+        self.removed_total = 0
+        #: Removed blocks of a drain applied in parts, until its last part (a re-store in a later part keeps them).
+        self._carry: Dict[int, MirrorNode] = {}
         self.counts: Dict[str, int] = dict.fromkeys(
             (
                 "stored",
@@ -191,6 +193,7 @@ class L1Mirror:
                 "resolved",
                 "resolve_unreachable",
                 "resolve_partial",
+                "resolve_unheld",
                 "resolve_conflict",
                 "release_mismatch",
                 "guard_dropped",
@@ -219,21 +222,21 @@ class L1Mirror:
 
     # ---- KV events ----
 
-    def apply(self, events: Iterable, iteration: int) -> None:
+    def apply(self, events: Iterable, iteration: int, final: bool = True) -> None:
         """Apply one drain of the event sink, in order (stored data carries `token_ids`; removed data does not).
 
         A block removed and stored again in the same drain (KVCM detaches and re-attaches a chain when it rebases a
         sequence, kvCache.cpp; or evicts and recommits it within one iteration) keeps its node and its history, is not
-        counted as having left, and is resolved again: its page may be another one now.
+        counted as having left, and is resolved again: its page may be another one now. A drain may be applied in
+        consecutive parts: every part but its last passes `final=False`, and the blocks removed so far wait for the
+        last part, exactly as within one call.
         """
-        removed: Dict[int, MirrorNode] = {}
-        gone = 0
-        self._restored_in_drain = 0
+        removed = self._carry
         for event in events:
             token_ids = getattr(event, "token_ids", None)
             if token_ids is None:
                 for wire in event.block_hashes:
-                    gone += 1
+                    self.removed_total += 1
                     node = self.nodes.pop(int(wire), None)
                     if node is None:
                         self.counts["removed_unknown"] += 1
@@ -242,6 +245,9 @@ class L1Mirror:
                     removed[node.wire] = node
             else:
                 self._store_run(event, token_ids, iteration, removed)
+        if not final:
+            return
+        self._carry = {}
         for node in removed.values():
             self._account_removal(node)
         while len(self.nodes) > self.cap:
@@ -253,7 +259,6 @@ class L1Mirror:
             del self.nodes[victim.wire]
             self._unlink(victim)
             self.counts["overflow"] += 1
-        self.last_removed = max(0, gone - self._restored_in_drain)
 
     def _store_run(self, event, token_ids, iteration: int, removed: Dict[int, MirrorNode]) -> None:
         tpb = self.tokens_per_block
@@ -280,7 +285,7 @@ class L1Mirror:
             node = removed.pop(wire, None)
             if node is not None:
                 self.counts["restored"] += 1
-                self._restored_in_drain += 1
+                self.removed_total -= 1
             else:
                 node = MirrorNode(wire)
             conn = None
@@ -361,6 +366,10 @@ class L1Mirror:
         self.counts[f"lost_{reason}"] += 1
 
     # ---- resolution (pre-saver, executor thread) ----
+
+    def is_held(self, node: MirrorNode) -> bool:
+        """Whether a running request holds the block (as the scheduler reported it)."""
+        return node.conn is not None and self.holds.get(node.conn, 0) > 0
 
     def next_pending(self) -> Optional[MirrorNode]:
         """The most recently stored block still to resolve (its committer most likely still holds it)."""

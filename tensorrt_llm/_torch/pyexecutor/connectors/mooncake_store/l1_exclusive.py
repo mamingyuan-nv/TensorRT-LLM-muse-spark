@@ -69,6 +69,7 @@ from array import array
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from itertools import islice
+from types import SimpleNamespace
 from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -114,6 +115,20 @@ TRUST_S_ENV = "TRTLLM_MOONCAKE_STORE_L1_TRUST_S"
 DEFAULT_TRUST_S = 240.0
 #: 0 turns off the evictor demotion of promoted ends (default on with L1-exclusive and the pool evictor).
 DEMOTE_ENV = "TRTLLM_MOONCAKE_STORE_L1_DEMOTE"
+#: Blocks of KV events (stored or removed) the mirror takes in per iteration at most (0: no limit). A long prefix loaded
+#: or evicted at once puts tens of thousands of blocks in one drain (one iteration of job 1971869 spent ~0.5 s of
+#: executor time on one); the rest waits for the next iterations, and nothing is pre-saved until the mirror caught up.
+APPLY_BLOCKS_ENV = "TRTLLM_MOONCAKE_STORE_L1_APPLY_BLOCKS_PER_ITER"
+DEFAULT_APPLY_BLOCKS = 8192
+#: Iterations a backlog is worked off in (when nothing more arrives): while one lasts, the per-iteration bound is at
+#: least its largest size / this, so a sustained stream of more blocks than the bound neither starves the pre-save
+#: for long nor ends in one huge apply.
+CATCH_UP_ITERS = 8
+#: How blocks' pages are found at store time: "cache" (default) a transient suspended KV cache created on the blocks'
+#: path and closed right away, under the KV cache manager's API lock (safe beside the cross-worker pin thread of
+#: TRTLLM_KV_L1_GLOBAL, which creates and closes caches off the executor thread); "introspection" the unlocked
+#: `_introspection.reuse_match_pages` (only where the executor thread is the KV cache manager's only caller).
+RESOLVE_ENV = "TRTLLM_MOONCAKE_STORE_L1_RESOLVE"
 
 #: Eviction-rate estimators (seconds): the window follows the larger, so it grows within a second of a burst and
 #: shrinks over tens of seconds.
@@ -158,6 +173,8 @@ class L1Settings:
     ring_reserve: float
     trust_s: float
     demote: bool
+    apply_blocks: int = DEFAULT_APPLY_BLOCKS
+    resolver: str = "cache"
 
     @staticmethod
     def from_env() -> "L1Settings":
@@ -179,7 +196,45 @@ class L1Settings:
             ),
             trust_s=float(os.environ.get(TRUST_S_ENV, DEFAULT_TRUST_S)),
             demote=os.environ.get(DEMOTE_ENV, "1") != "0",
+            apply_blocks=max(0, int(os.environ.get(APPLY_BLOCKS_ENV, DEFAULT_APPLY_BLOCKS))),
+            resolver="introspection"
+            if os.environ.get(RESOLVE_ENV, "cache").strip().lower() == "introspection"
+            else "cache",
         )
+
+
+def _split_event(event, blocks: int, tokens_per_block: int):
+    """(the first `blocks` blocks of a KV event, the rest), or (None, None) when it cannot be split.
+
+    A removed run splits anywhere (the mirror applies its blocks one by one). A stored run splits at a block boundary
+    when its tokens are whole blocks: the rest names the head's last block as its parent, exactly what the mirror
+    links an unsplit run's next block to. A stored run with a partial block (which the mirror does not track) is not
+    split. Only the attributes the mirror reads are carried over.
+    """
+    hashes = list(event.block_hashes)
+    token_ids = getattr(event, "token_ids", None)
+    if token_ids is None:
+        return SimpleNamespace(block_hashes=hashes[:blocks]), SimpleNamespace(
+            block_hashes=hashes[blocks:]
+        )
+    tokens = list(token_ids)
+    if not 0 < blocks < len(hashes) or len(tokens) != len(hashes) * tokens_per_block:
+        return None, None
+    lora_id = getattr(event, "lora_id", None)
+    cut = blocks * tokens_per_block
+    head = SimpleNamespace(
+        block_hashes=hashes[:blocks],
+        token_ids=tokens[:cut],
+        parent_block_hash=getattr(event, "parent_block_hash", None),
+        lora_id=lora_id,
+    )
+    tail = SimpleNamespace(
+        block_hashes=hashes[blocks:],
+        token_ids=tokens[cut:],
+        parent_block_hash=hashes[blocks - 1],
+        lora_id=lora_id,
+    )
+    return head, tail
 
 
 # ---- native pieces (stood in for by fakes in unit tests) ----
@@ -271,8 +326,48 @@ class CudaOps:
         return total, count
 
 
+class KvCacheMatcher:
+    """The pages of a path from a transient suspended KV cache: created on the path's tokens (it matches the radix
+    tree and holds the matched pages, allocating nothing), read, and closed at once -- every call under the KV cache
+    manager's API lock. The holds share the holder of a page someone already holds (`Page::hold`, page.cpp), so for
+    blocks their committing request still holds the close changes no eviction order; the pre-saver resolves only
+    such blocks with it (`requires_hold`)."""
+
+    requires_hold = True
+
+    def __init__(self, impl, tokens_per_block: int):
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope
+
+        self._impl = impl
+        self._scope = ReuseScope(lora_id=None, salt=None)
+        self._tokens_per_block = int(tokens_per_block)
+
+    def match_groups(self, tokens: bytes, groups: Sequence[int]):
+        """Per group, (tokens of the whole blocks matched, [(page, tokens_per_block) or None per block])."""
+        cache = self._impl.create_kv_cache(self._scope, np.frombuffer(tokens, dtype="<i4"))
+        try:
+            blocks = int(cache.num_committed_tokens) // self._tokens_per_block
+            out = []
+            for group in groups:
+                indices = list(cache.get_aggregated_page_indices(int(group), valid_only=False))[
+                    :blocks
+                ]
+                out.append(
+                    (
+                        len(indices) * self._tokens_per_block,
+                        [None if p < 0 else (int(p), self._tokens_per_block) for p in indices],
+                    )
+                )
+            return out
+        finally:
+            cache.close()
+
+
 class NativeMatcher:
-    """`_introspection.reuse_match_pages` in the default reuse scope, zero-copy where the bindings allow it."""
+    """`_introspection.reuse_match_pages` in the default reuse scope, zero-copy where the bindings allow it. Takes no
+    lock: only where the executor thread is the KV cache manager's only caller (TRTLLM_MOONCAKE_STORE_L1_RESOLVE)."""
+
+    requires_hold = False
 
     def __init__(self, impl):
         from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope, _introspection
@@ -393,6 +488,8 @@ class _Stats:
         self.ring_full = 0
         self.refs_short = 0
         self.window_bytes_max = 0
+        self.behind = 0
+        self.behind_blocks = 0
 
     def phase(self, name: str, seconds: float) -> None:
         entry = self.phase_ms[name]
@@ -414,7 +511,7 @@ class L1Presaver:
         settings: L1Settings,
         *,
         ops=None,
-        matcher_factory: Callable = NativeMatcher,
+        matcher_factory: Optional[Callable] = None,
         root_wire: Optional[Callable[[Sequence[int]], Optional[int]]] = None,
         clock: Callable[[], float] = time.monotonic,
     ):
@@ -462,8 +559,22 @@ class L1Presaver:
             clock=clock,
         )
         self._ops = ops
+        if matcher_factory is None:
+            tpb = self.tokens_per_block
+            matcher_factory = (
+                NativeMatcher
+                if settings.resolver == "introspection"
+                else (lambda impl: KvCacheMatcher(impl, tpb))
+            )
         self._matcher_factory = matcher_factory
         self._matcher = None
+        #: What the mirror has not taken in yet (APPLY_BLOCKS_ENV), oldest first: ("event", event, blocks), ("end",
+        #: None, 0) after each drain, ("call", (function, args), 0) for a hold or release that came while events waited.
+        self._backlog: Deque[Tuple[str, object, int]] = deque()
+        self._backlog_blocks = 0
+        #: Blocks per iteration the current backlog is worked off at (0: no backlog); never lowered while it lasts.
+        self._catch_up_rate = 0
+        self._removed_seen = 0
         self._sink = None
         self._samples: Optional[_SampleBuffer] = None
         self._sample_keepalive = None
@@ -544,7 +655,8 @@ class L1Presaver:
             f"in the default reuse scope; pre-save window {s.lead_s:g} s of evictions within "
             f"[{s.window_min_bytes / gib:.1f}, {s.window_max_bytes / gib:.1f}] GiB, at most "
             f"{s.iter_bytes / (1 << 20):.0f} MiB per iteration leaving {100 * s.ring_reserve:.0f} % of the ring, "
-            f"{s.max_matches} slot lookups per iteration (at store time), store copies trusted {s.trust_s:.0f} s, "
+            f"{s.max_matches} slot lookups per iteration (at store time, {s.resolver}), at most {s.apply_blocks} "
+            f"blocks of KV events taken in per iteration, store copies trusted {s.trust_s:.0f} s, "
             f"evictor demotion {'on' if s.demote else 'off'}"
         )
         return True
@@ -558,6 +670,9 @@ class L1Presaver:
         self._worker.l1_presaver = None
         self._worker.l1_presave = None
         sink, self._sink = self._sink, None
+        self._backlog.clear()
+        self._backlog_blocks = 0
+        self._catch_up_rate = 0
         if sink is not None:
             # Nothing drains it any more: aim it at no life cycle (no new block is published) and empty it.
             sink.set_target_life_cycle(NO_LIFE_CYCLE)
@@ -569,8 +684,16 @@ class L1Presaver:
         """Whether a request with this hash chain keeps its full-attention pages in L1 (no write-through)."""
         return self.engaged and getattr(chain, "seed", None) == DEFAULT_SEED
 
+    def _mirror_call(self, function, *args) -> None:
+        """Call a mirror update now, or after the KV events still waiting, in the order the two came in."""
+        if self._backlog:
+            self._backlog.append(("call", (function, args), 0))
+        else:
+            function(*args)
+
     def hold(self, request_id: int, hashes: Sequence[bytes], upto: int) -> None:
-        self.mirror.hold(request_id, hashes, upto)
+        # `hashes` only grows (the request's chain); blocks [0, upto) are fixed now.
+        self._mirror_call(self.mirror.hold, request_id, hashes, upto)
 
     def release(
         self, request_id: int, pages_by_layer_group: Optional[Sequence[Sequence[int]]] = None
@@ -581,7 +704,10 @@ class L1Presaver:
                 pages_by_layer_group[g] if g < len(pages_by_layer_group) else None
                 for g in self.fa_groups
             ]
-        self.mirror.release(request_id, slots)
+            if self._backlog:
+                # Read after the waiting events: a copy, in case the caller reuses its lists.
+                slots = [None if row is None else list(row) for row in slots]
+        self._mirror_call(self.mirror.release, request_id, slots)
 
     def note_promotion(self, request_id: int, end_hash: bytes, blocks: int) -> None:
         """An asynchronous load will bring `blocks` full-attention blocks ending at `end_hash` into this L1."""
@@ -726,7 +852,8 @@ class L1Presaver:
         self._ready[iteration] = self._ops.mark(fence)
         while len(self._ready) > READY_EVENTS:
             self._ready.popitem(last=False)
-        self.mirror.apply(self._sink.drain_iteration_events(), iteration)
+        # A block applied late is ordered after the later iteration's event: conservative.
+        self._take_in(iteration)
         self._update_rate()
         while self._guard_dropped:
             self.mirror.guard_dropped(self._guard_dropped.popleft())
@@ -736,6 +863,12 @@ class L1Presaver:
         self._resolve(iteration, fence)
         t2 = time.perf_counter()
         stats.phase("resolve", t2 - t1)
+        if self._backlog:
+            # The mirror is behind KVCM: a block it shows may already have left the cache, so nothing is picked until
+            # it caught up (resolution goes on: the tree answers it, for blocks a request is known to hold).
+            stats.behind += 1
+            stats.behind_blocks = max(stats.behind_blocks, self._backlog_blocks)
+            return
         ring = self._worker._snapshot_ring
         budget = min(
             self._settings.iter_bytes,
@@ -754,14 +887,69 @@ class L1Presaver:
             self._queue_copy(picked, fence)
         stats.phase("queue", time.perf_counter() - t3)
 
+    def _take_in(self, iteration: int) -> None:
+        """Apply this iteration's share of what waits for the mirror: the backlog, then the new drain, in order.
+
+        At most `apply_blocks` blocks of events (more while a large backlog lasts: it is worked off in at most
+        `CATCH_UP_ITERS` iterations once nothing more arrives; all of it once it outgrew the mirror's cap). Each drain
+        is applied as its own `L1Mirror.apply`, in parts when the bound cuts it (`final=False` until its end); a run
+        the bound cuts is split at a block boundary (`_split_event`), or taken whole when it cannot be. Holds and
+        releases that came while events waited run between the drains they came between.
+        """
+        backlog = self._backlog
+        drained = self._sink.drain_iteration_events()
+        if drained or backlog:
+            for event in drained:
+                blocks = len(event.block_hashes)
+                backlog.append(("event", event, blocks))
+                self._backlog_blocks += blocks
+            backlog.append(("end", None, 0))
+        limit = self._settings.apply_blocks
+        if limit <= 0 or self._backlog_blocks > self.mirror.cap:
+            budget = self._backlog_blocks
+        else:
+            self._catch_up_rate = budget = max(
+                self._catch_up_rate, limit, -(-self._backlog_blocks // CATCH_UP_ITERS)
+            )
+        part: List = []
+        while backlog:
+            kind, item, blocks = backlog[0]
+            if kind == "end":
+                backlog.popleft()
+                self.mirror.apply(part, iteration, final=True)
+                part = []
+            elif kind == "call":
+                backlog.popleft()
+                item[0](*item[1])
+            else:
+                if blocks > budget:
+                    if budget <= 0:
+                        break
+                    head, tail = _split_event(item, budget, self.tokens_per_block)
+                    if head is not None:
+                        backlog[0] = ("event", tail, blocks - budget)
+                        part.append(head)
+                        self._backlog_blocks -= budget
+                        break
+                backlog.popleft()
+                part.append(item)
+                self._backlog_blocks -= blocks
+                budget -= blocks
+        if part:
+            self.mirror.apply(part, iteration, final=False)
+        if not backlog:
+            self._catch_up_rate = 0
+
     def _update_rate(self) -> None:
         """Follow the eviction rate: full-attention bytes leaving L1 per second, a fast and a slow estimate."""
         now = self._clock()
+        removed = self.mirror.removed_total - self._removed_seen
+        self._removed_seen = self.mirror.removed_total
         last, self._last_step = self._last_step, now
         if last is None:
             return
         dt = max(1e-3, now - last)
-        instant = self.mirror.last_removed * self.block_bytes / dt
+        instant = max(0, removed) * self.block_bytes / dt
         self.rate_fast += (1.0 - math.exp(-dt / RATE_FAST_TAU_S)) * (instant - self.rate_fast)
         self.rate_slow += (1.0 - math.exp(-dt / RATE_SLOW_TAU_S)) * (instant - self.rate_slow)
         s = self._settings
@@ -806,18 +994,29 @@ class L1Presaver:
         matches = 0
         resolved: List[MirrorNode] = []
         room = 0 if self._samples is None else self._samples.capacity // max(1, self.ref_len)
+        requires_hold = bool(getattr(self._matcher, "requires_hold", False))
         candidates = list(islice(reversed(mirror.pending.values()), RESOLVE_CANDIDATES))
         for candidate in candidates:
             if matches + groups > self._settings.max_matches or len(resolved) >= room:
                 break
             if mirror.pending.get(candidate.wire) is not candidate or candidate.slots is not None:
                 continue
+            if requires_hold and not mirror.is_held(candidate):
+                # The transient cache's close would re-push pages nobody else holds at the most-recent end. Give up
+                # unless the scheduler's hold may still wait in the backlog.
+                if not self._backlog:
+                    mirror.resolve_failed(candidate, "unheld", give_up_after=1)
+                continue
             walk = self._path_tokens(candidate)
             if walk is None:
                 mirror.resolve_failed(candidate, "unreachable", give_up_after=1)
                 continue
             tokens, tail = walk
-            results = [self._matcher(tokens, group) for group in self.fa_groups]
+            match_groups = getattr(self._matcher, "match_groups", None)
+            if match_groups is not None:
+                results = match_groups(tokens, self.fa_groups)
+            else:
+                results = [self._matcher(tokens, group) for group in self.fa_groups]
             matches += groups
             # From the newest block up: the blocks to resolve are the path's tail; the first block resolved before
             # is checked against this match too (a different page undoes it), and the walk ends there.
@@ -1078,8 +1277,11 @@ class L1Presaver:
             f"{d['removed_untracked']}, unknown {d['removed_unknown']}; mirror {mirror.tracked} blocks "
             f"({mirror.tracked * block_gib:.1f} GiB: cold saved {len(mirror.cold_saved)}, lru {len(mirror.lru)}, held "
             f"{mirror.held}, unresolved {len(mirror.pending)}), untracked {mirror.untracked}; resolved {d['resolved']} "
-            f"(unreachable {d['resolve_unreachable']}, partial {d['resolve_partial']}, conflict "
+            f"(unreachable {d['resolve_unreachable']}, partial {d['resolve_partial']}, unheld "
+            f"{d['resolve_unheld']}, conflict "
             f"{d['resolve_conflict']}, release mismatch {d['release_mismatch']}) in {stats.matches} slot lookups; "
+            f"mirror behind {stats.behind} iters (at most {stats.behind_blocks} blocks), refs pending "
+            f"{len(self._sample_batches)} batches; "
             f"ring short {stats.ring_short} iters, ring full {stats.ring_full}, refs short {stats.refs_short}, ring "
             f"free {ring.largest() / gib:.2f} of {ring.capacity / gib:.2f} GiB; host {host_part} over {stats.iters} "
             f"iters (per phase mean/max ms: {phases}); copy {copy_ms:.1f} GPU ms over {copies}; events stored "

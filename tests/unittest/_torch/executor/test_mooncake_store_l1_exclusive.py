@@ -86,6 +86,8 @@ ENVS = (
     l1_exclusive.PRESAVE_MAX_GIB_ENV,
     l1_exclusive.PRESAVE_LEAD_S_ENV,
     l1_exclusive.RING_RESERVE_ENV,
+    l1_exclusive.APPLY_BLOCKS_ENV,
+    l1_exclusive.RESOLVE_ENV,
     l1_exclusive.PRESAVE_MIB_PER_ITER_ENV,
     l1_exclusive.PRESAVE_MATCHES_ENV,
     l1_exclusive.TRUST_S_ENV,
@@ -208,7 +210,7 @@ def test_mirror_leaves_other_scopes_untracked(event):
     assert not mirror.lru and not mirror.pending and mirror.select(1 << 30, 1 << 30) == []
     mirror.apply([SimpleNamespace(block_hashes=list(event.block_hashes))], 2)
     assert mirror.counts["removed_untracked"] == len(event.block_hashes)
-    assert mirror.counts["lost"] == 0 and mirror.last_removed == len(event.block_hashes)
+    assert mirror.counts["lost"] == 0 and mirror.removed_total == len(event.block_hashes)
 
 
 def test_mirror_release_orders_deepest_first_and_reuse_touches_the_shared_prefix():
@@ -299,12 +301,12 @@ def test_mirror_counts_losses_by_reason_and_resolves_a_reattached_block_again():
     mirror.apply([removed(tokens, [3, 2]), stored(tokens, first=2, last=4)], 2)
     assert mirror.counts["removed"] == 0 and mirror.counts["restored"] == 2
     assert mirror.nodes[wires(tokens)[3]] is nodes[3] and not nodes[3].resolved
-    assert nodes[3].wire in mirror.pending and mirror.last_removed == 0
+    assert nodes[3].wire in mirror.pending and mirror.removed_total == 0
     resolve(mirror, nodes[2:3])
     # Leaves first, as the sink reports a subtree.
     mirror.apply([removed(tokens, [4, 3, 2, 1, 0])], 3)
     counts = mirror.counts
-    assert counts["removed"] == 5 and mirror.last_removed == 5
+    assert counts["removed"] == 5 and mirror.removed_total == 5
     assert counts["removed_presaved"] == 1
     assert counts["lost"] == 4
     assert counts["lost_guard"] == 1  # block 1
@@ -845,6 +847,155 @@ def test_presave_waits_for_the_oldest_retained_iteration_of_old_blocks(fake_stor
         iterate(worker, kvm)
         (copy,) = ops.copies
         assert copy.after is ops.marks[-l1_exclusive.READY_EVENTS][0]
+
+
+def test_bounded_apply_takes_a_burst_in_over_iterations_and_picks_nothing_meanwhile(
+    fake_store, l1_env, monkeypatch
+):
+    monkeypatch.setenv(l1_exclusive.APPLY_BLOCKS_ENV, "2")
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        old = prompt(1000, 1)
+        commit(presaver, kvm, worker, sink, matcher, old, [1], request_id=1)
+        tokens = prompt(2000, 6)
+        matcher.add(tokens, [2, 3, 4, 5, 6, 7])
+        sink.push(stored(tokens))
+        presaver.hold(2, chain(tokens), 6)  # comes while the burst waits: applied after it
+        iterate(worker, kvm)
+        # Two blocks of the run taken in (split at a block boundary), the rest waits; nothing is picked meanwhile.
+        assert len(presaver.mirror.nodes) == 1 + 2 and presaver._stats.behind == 1
+        assert ops.copies == []
+        iterate(worker, kvm, 2)
+        assert len(presaver.mirror.nodes) == 1 + 6 and not presaver._backlog
+        # The hold was applied after the burst, in order: the burst's blocks are held, the old block is cold.
+        assert presaver.mirror.held == 6
+        new = [presaver.mirror.nodes[w] for w in wires(tokens)]
+        assert [n.conn for n in new] == list(chain(tokens)) and [n.depth for n in new] == list(
+            range(6)
+        )
+        iterate(worker, kvm)
+        assert len(ops.copies) == 1 and ops.copies[0].srcs == [device.address(1)]
+
+
+def test_a_drain_cut_between_a_removal_and_its_restore_keeps_the_node(
+    fake_store, l1_env, monkeypatch
+):
+    monkeypatch.setenv(l1_exclusive.APPLY_BLOCKS_ENV, "1")
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink, matcher = FakeSink(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        tokens = prompt(1000, 2)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5], request_id=1)
+        iterate(worker, kvm, 2)
+        node = presaver.mirror.nodes[wires(tokens)[1]]
+        # One drain: block 1 detached and attached again (a rebase), cut by the bound into two parts.
+        sink.push(removed(tokens, [1]), stored(tokens, first=1))
+        iterate(worker, kvm, 3)
+        assert presaver.mirror.nodes[wires(tokens)[1]] is node
+        counts = presaver.mirror.counts
+        assert (
+            counts["removed"] == 0
+            and counts["restored"] == 1
+            and presaver.mirror.removed_total == 0
+        )
+
+
+class HoldingMatcher(FakeMatcher):
+    """The locked resolver's shape: one call per path for every group, and only for blocks a request holds."""
+
+    requires_hold = True
+
+    def match_groups(self, tokens, groups):
+        return [self(tokens, group) for group in groups]
+
+
+def test_locked_resolution_takes_only_blocks_a_request_holds(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, matcher = FakeSink(), HoldingMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        held, loose = prompt(1000, 2), prompt(2000, 2)
+        matcher.add(held, [1, 2])
+        matcher.add(loose, [3, 4])
+        presaver.hold(1, chain(held), 2)
+        sink.push(stored(held), stored(loose))
+        iterate(worker, kvm, 2)
+        mirror = presaver.mirror
+        assert all(mirror.nodes[w].resolved for w in wires(held))
+        assert not any(mirror.nodes[w].resolved for w in wires(loose))
+        assert mirror.counts["resolve_unheld"] == 2 and not mirror.pending
+
+
+class FakeCache:
+    def __init__(self, matched, pages, log):
+        self.num_committed_tokens = matched
+        self._pages = pages
+        self._log = log
+
+    def get_aggregated_page_indices(self, group, valid_only=False):
+        self._log.append(("pages", group))
+        return list(self._pages[group])
+
+    def close(self):
+        self._log.append(("close",))
+
+
+def test_kv_cache_matcher_reads_a_transient_cache_and_always_closes_it():
+    log = []
+    tpb = TPB
+
+    class Impl:
+        def create_kv_cache(self, scope, tokens):
+            log.append(("create", list(tokens)))
+            if list(tokens)[0] == 13:
+                raise RuntimeError("no")
+            return FakeCache(2 * tpb + 1, {0: [7, -1, 9, 11], 1: [4, 5, 6, 8]}, log)
+
+    matcher = l1_exclusive.KvCacheMatcher(Impl(), tpb)
+    tokens = array("i", prompt(1, 3)).tobytes()
+    out = matcher.match_groups(tokens, (0, 1))
+    # Whole blocks matched only (2 of 3), a page per block or None.
+    assert out == [(2 * tpb, [(7, tpb), None]), (2 * tpb, [(4, tpb), (5, tpb)])]
+    assert log[0] == ("create", prompt(1, 3)) and log[-1] == ("close",)
+    with pytest.raises(RuntimeError):
+        matcher.match_groups(array("i", [13] * tpb).tobytes(), (0,))
+    assert matcher.requires_hold and not l1_exclusive.NativeMatcher.requires_hold
+
+
+class SlowEvent(FakeEvent):
+    def __init__(self, name):
+        super().__init__(name)
+        self.done = False
+
+    def query(self):
+        return self.done
+
+
+def test_a_block_is_picked_only_once_its_producing_writes_are_known_done(fake_store, l1_env):
+    """cf8970e340's rule holds by construction: the reference's copy waits for the storing iteration's marker, and a
+    block becomes selectable only when that copy completed, so a pre-save never waits behind the in-flight forward."""
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        events = []
+
+        def slow_sample(dsts, srcs, lens, *, after, fence):
+            for dst, src, size in zip(dsts, srcs, lens):
+                ctypes.memmove(dst, src, size)
+            events.append(SlowEvent("samples"))
+            return events[-1]
+
+        ops.sample = slow_sample
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        tokens = prompt(1000, 2)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5], request_id=1)
+        iterate(worker, kvm, 3)
+        assert ops.copies == [] and len(presaver._sample_batches) == 1
+        events[0].done = True
+        iterate(worker, kvm)
+        assert len(ops.copies) == 1
 
 
 def test_presave_turns_itself_off_without_a_private_sink(fake_store, l1_env):
