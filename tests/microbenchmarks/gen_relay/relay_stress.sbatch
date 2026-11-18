@@ -93,7 +93,7 @@ rc=0
 for p in "${pids[@]}"; do wait $p || rc=1; done
 sleep 35  # the evictor last 30-s line
 kill $MON $EVICTOR ${DONOR_PID:-} 2>/dev/null; sleep 2; kill $MASTER 2>/dev/null
-python3 $S --role summary --out $out --steady-after-s $STEADY --high $HIGH --target-relay-gibps $TARGET || rc=1
+python3 $S --role summary --out $out --steady-after-s $STEADY --high $HIGH --low $LOW --target-relay-gibps $TARGET || rc=1
 exit $rc
 ' "$REPO" "$OUT" "$S1" 2>&1 | tee "$OUT/stress.log"
 rc=${PIPESTATUS[0]}

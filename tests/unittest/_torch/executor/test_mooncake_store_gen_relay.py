@@ -738,6 +738,25 @@ def test_refused_sweeps_back_off():
     assert delays == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
 
 
+def test_the_report_names_the_largest_end_lru_evicted():
+    """Stress 1987532: LRU frees whole ends, so a pass can leave the fill up to one end below --low; the 30-s line names
+    the largest end evicted (this period and in the run) so a fill dip can be told from a drift."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    ctx.prefill(prompt(0, 4))
+    clock.now += 1
+    ctx.prefill(prompt(1000, 12))
+    assert "largest end evicted" not in evictor.report(950, 1000)  # nothing evicted yet
+    evictor.run_pass()  # need 150 B: the older, smaller end goes
+    small = evictor.stats["max_unit_bytes"]
+    assert evictor.stats["units_evicted"] == 1 and small >= 4 * FA_BYTES
+    assert evictor.period_max_unit_bytes == small
+    assert "largest end evicted 0.00 GiB this period, 0.00 GiB in the run" in evictor.report(950, 1000)
+    assert evictor.period_max_unit_bytes == 0  # the report starts a new period
+    evictor.run_pass()  # the larger end goes next
+    assert evictor.stats["units_evicted"] == 2 and evictor.stats["max_unit_bytes"] >= 12 * FA_BYTES > small
+    assert evictor.period_max_unit_bytes == evictor.stats["max_unit_bytes"]
+
+
 def test_describe_reports_live_leases_without_touching_them():
     store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0, ttl_s=0.0)
     ctx.prefill(prompt(0, 8), lease_id=7)

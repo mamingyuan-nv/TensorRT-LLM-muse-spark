@@ -1135,7 +1135,12 @@ class PoolEvictor:
             "passes": 0, "errors": 0,
             "demote_received": 0, "demote_unknown": 0, "demote_queued": 0, "demoted_units": 0, "demoted_keys": 0,
             "demoted_bytes": 0, "demote_leased": 0, "demote_gone": 0, "skipped_leased": 0,
+            "max_unit_bytes": 0,
         }
+        #: The largest end LRU evicted since the last report: one eviction frees a whole end (its window commit makes
+        #: the rest unreachable), so the fill can end up to one end below --low (stress 1987532: a 23 GiB end, 3.7 % of
+        #: a 0.62 TiB pool, took the fill from 0.946 to 0.911; in a 6.6 TiB pool it is 0.3 %).
+        self.period_max_unit_bytes = 0
         self.engaged = False
         #: Demoted ends (L1-exclusive), oldest first: their exclusive full-attention blocks go first under pressure.
         self.demoted: Dict[bytes, None] = {}
@@ -1261,6 +1266,8 @@ class PoolEvictor:
         freed, plan = done
         self.stats["units_evicted"] += 1
         self.stats["removed_bytes"] += freed
+        self.stats["max_unit_bytes"] = max(self.stats["max_unit_bytes"], freed)
+        self.period_max_unit_bytes = max(self.period_max_unit_bytes, freed)
         if not self.engaged:
             self.engaged = True
             _note(
@@ -1399,7 +1406,16 @@ class PoolEvictor:
             )
             + (f"; {self.leases.report()}, LRU skipped {s['skipped_leased']} leased ends"
                if self.leases.stats["granted"] or self.leases.stats["release_unknown"] else "")
+            + self._largest_end_report()
         )
+
+    def _largest_end_report(self) -> str:
+        """The largest end LRU evicted in this period and in the run (resets the period)."""
+        period, self.period_max_unit_bytes = self.period_max_unit_bytes, 0
+        if not self.stats["units_evicted"]:
+            return ""
+        return (f"; largest end evicted {period / (1 << 30):.2f} GiB this period, "
+                f"{self.stats['max_unit_bytes'] / (1 << 30):.2f} GiB in the run")
 
 
 def _bind(socket, bind: str) -> int:
