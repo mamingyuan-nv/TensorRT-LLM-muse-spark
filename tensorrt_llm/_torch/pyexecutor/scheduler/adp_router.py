@@ -98,6 +98,172 @@ def unplaced_requests(new_requests: List, placement: Dict[int, List]) -> List:
     return [item for item in new_requests if id(item) not in placed]
 
 
+# Fit-aware late binding on the generation server (TLLM_ADP_GEN_FIT_BIND=1, default off; read identically on every rank,
+# set it on the generation server only, with TLLM_ADP_ROUTE_BY_HELD_KV=1). Today a new generation request is bound to a
+# rank at once by the held-KV key and, when that rank's KV pool cannot admit it yet (the gen-init headroom gate), it
+# waits there while another rank may have room (11-17 D1 1975495: of the rank-steps with >= 3 bound requests waiting,
+# 66 % had another rank below 0.80 KV utilization). With the knob, every rank reports in the rank-state allgather how
+# many KV pages a new request may still take on it (its free pages minus the gate's growth reserve for every request
+# holding or waiting for KV there), and a request is bound only to a rank where it fits now -- the held-KV key decides
+# among those; a request that fits nowhere stays at the front of the shared waiting queue (arrival order). A request
+# left unbound for TLLM_ADP_GEN_FIT_BIND_MAX_ROUNDS placement rounds (default 200, ~10 s of decode steps) reserves the
+# rank with the most room: no other request is bound there until it fits and is bound, so the largest requests cannot
+# starve behind a stream of smaller ones. A safety net, not a tuning knob: in the trace replay of D1's gen stream
+# (analysis_gen_perf/tools/gen_place_sim.py) at 8 % above D1's rate, gen-wait p90 is 0.90 s without it, 1.50 s at 200
+# rounds and 2.55 s at 40, and binding a starving request at once to the roomiest rank was worse still. Placement
+# only: which rank decodes a request and when it is bound; no token or numeric changes.
+GEN_FIT_BIND_ENV = "TLLM_ADP_GEN_FIT_BIND"
+GEN_FIT_BIND_MAX_ROUNDS_ENV = "TLLM_ADP_GEN_FIT_BIND_MAX_ROUNDS"
+GEN_FIT_BIND_DEFAULT_MAX_ROUNDS = 200
+
+
+def gen_fit_bind() -> bool:
+    """Whether fit-aware late binding on the generation server is requested (TLLM_ADP_GEN_FIT_BIND=1)."""
+    raw = (os.environ.get(GEN_FIT_BIND_ENV, "0") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{GEN_FIT_BIND_ENV} must be 0 or 1, got {raw!r}")
+    return raw == "1"
+
+
+def gen_fit_bind_max_rounds() -> int:
+    """Placement rounds a request may stay unbound under fit-aware late binding (0: never forced)."""
+    raw = (os.environ.get(GEN_FIT_BIND_MAX_ROUNDS_ENV, "") or "").strip()
+    if not raw:
+        return GEN_FIT_BIND_DEFAULT_MAX_ROUNDS
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{GEN_FIT_BIND_MAX_ROUNDS_ENV} must be a non-negative integer, got {raw!r}") from exc
+    if value < 0:
+        raise ValueError(f"{GEN_FIT_BIND_MAX_ROUNDS_ENV} must be a non-negative integer, got {raw!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class GenFitCost:
+    """What one new generation request costs in a rank's full-attention pages under the gen-init headroom gate (the
+    same on every rank: model and scheduler configuration only).
+
+    A request of ``P`` prompt tokens needs ``ceil((P + extra_tokens) / tokens_per_block) + 1`` pages per full-attention
+    life cycle (the gate's ``prompt_pages``; ``extra_tokens`` = the draft tokens + the manager's extra allocation
+    tokens) and, once admitted, reserves ``growth_pages`` more per life cycle for its growth (``growth_pages``). The
+    rank-state room (``RankState.kv_room_pages``) already excludes the new request's own growth reserve, so a request
+    fits when its prompt pages are at most the room, and binding it takes its prompt pages plus one growth reserve (the
+    next request's own reserve) from the room. Sliding-window pools are counted in requests
+    (``RankState.kv_room_slots``).
+    """
+
+    tokens_per_block: int
+    extra_tokens: int
+    growth_pages: int
+
+    def prompt_pages(self, num_tokens: int) -> int:
+        tpb = max(int(self.tokens_per_block), 1)
+        return -(-(int(num_tokens) + int(self.extra_tokens)) // tpb) + 1
+
+    def bind_pages(self, num_tokens: int) -> int:
+        return self.prompt_pages(num_tokens) + int(self.growth_pages)
+
+
+def gen_fit_room_of_gate(gate, growth_tokens: int) -> Tuple[int, int]:
+    """``(kv_room_pages, kv_room_slots)`` of one rank from its gen-init headroom gate (``scheduler_v2._GenInitHeadroom``
+    after the requests holding KV and those bound and waiting were committed): the full-attention pages per life cycle
+    a new request's prompt may still take after its own growth reserve (the least over the pool groups that hold a
+    full-attention life cycle; -1 without such a group), and how many more requests every sliding-window-only pool
+    group can take (-1 without one). A negative value from the arithmetic means nothing fits (reported as 0)."""
+    big = 1 << 40
+    pages = None
+    slots = None
+    for pg, free in gate.free.items():
+        windows = gate.windows[pg]
+        avail = int(free) - int(gate.reserve[pg])
+        full = sum(1 for w in windows if w is None)
+        if full:
+            # Pages of the group's sliding life cycles (if any) at their saturated span, then per full life cycle.
+            sliding_pages = sum(-(-min(big, int(w) + gate.tpb) // gate.tpb) + 1 for w in windows if w is not None)
+            room = (avail - gate.growth_pages(pg, growth_tokens) - sliding_pages) // full
+            pages = room if pages is None else min(pages, room)
+        else:
+            per_request = gate.prompt_pages(pg, big) + gate.growth_pages(pg, growth_tokens)
+            room = avail // max(per_request, 1)
+            slots = room if slots is None else min(slots, room)
+    return (-1 if pages is None else max(int(pages), 0), -1 if slots is None else max(int(slots), 0))
+
+
+@dataclass
+class GenFitRound:
+    """One placement round's view of fit-aware late binding: every rank's KV room (from the rank-state allgather,
+    consumed as requests are bound this round), the per-request page cost, and how many rounds each unbound request
+    (by queue item id) has already waited. Every rank builds the same object from the same allgathered states."""
+
+    cost: GenFitCost
+    room_pages: List[int]
+    room_slots: List[int]
+    rounds: Dict[int, int]
+    max_rounds: int
+
+    def fits(self, rank: int, num_tokens: int) -> bool:
+        """Whether a request of ``num_tokens`` prompt tokens can be admitted on ``rank`` now (unknown room: yes)."""
+        pages, slots = self.room_pages[rank], self.room_slots[rank]
+        if pages >= 0 and self.cost.prompt_pages(num_tokens) > pages:
+            return False
+        return slots < 0 or slots >= 1
+
+    def take(self, rank: int, num_tokens: int) -> None:
+        """Account a request bound to ``rank`` this round: its prompt pages and one growth reserve, and one slot. A
+        known room stays known (at least 0): only the payload's -1 means unknown."""
+        if self.room_pages[rank] >= 0:
+            self.room_pages[rank] = max(self.room_pages[rank] - self.cost.bind_pages(num_tokens), 0)
+        if self.room_slots[rank] >= 0:
+            self.room_slots[rank] = max(self.room_slots[rank] - 1, 0)
+
+    def reserve(
+        self, ordered: List, counts: List[int], cap: int, room_left: Optional[List[int]]
+    ) -> Tuple[Set[int], Set[int]]:
+        """``(reserved ranks, starving item ids)`` of this round: every request unbound for ``max_rounds`` rounds or
+        more (oldest first) that fits on no rank below ``cap`` now reserves the not yet reserved rank with the most room
+        (then the fewest requests, then the lowest rank). A reserved rank takes no other request this round."""
+        reserved: Set[int] = set()
+        starving: Set[int] = set()
+        if self.max_rounds <= 0:
+            return reserved, starving
+        waiting = [(self.rounds.get(_item_id(item), 0), _item_id(item), num_tokens)
+                   for num_tokens, _, item in ordered if self.rounds.get(_item_id(item), 0) >= self.max_rounds]
+        for _, key, num_tokens in sorted(waiting, key=lambda w: (-w[0], w[1])):
+            starving.add(key)
+            open_ranks = [r for r, count in enumerate(counts)
+                          if count < cap and (room_left is None or room_left[r] > 0)]
+            if any(self.fits(r, num_tokens) for r in open_ranks):
+                continue
+            best = None
+            for rank in open_ranks:
+                if rank in reserved:
+                    continue
+                candidate = (-self.room_pages[rank], counts[rank], rank)
+                if best is None or candidate < best:
+                    best = candidate
+            if best is not None:
+                reserved.add(best[2])
+        return reserved, starving
+
+    def note_round(self, new_requests: List, placement: Dict[int, List]) -> None:
+        """After the round: a bound request forgets its count, an unbound one waited one more round."""
+        placed = {id(item) for items in placement.values() for item in items}
+        if len(self.rounds) > 100_000:
+            self.rounds.clear()  # ids of requests cancelled while waiting never come back; bound the table
+        for item in new_requests:
+            key = _item_id(item)
+            if id(item) in placed:
+                self.rounds.pop(key, None)
+            else:
+                self.rounds[key] = self.rounds.get(key, 0) + 1
+
+
+def _item_id(req_item) -> int:
+    """The queue item's request id (the same on every rank)."""
+    return int(getattr(req_item, "id", 0))
+
+
 #: TLLM_ADP_PLACEMENT_LOG=<N>: rank 0 logs its first N held-KV placement rounds (diagnostic; 0 = off).
 _PLACEMENT_LOG = [int(os.environ.get("TLLM_ADP_PLACEMENT_LOG", "0") or "0")]
 
@@ -192,6 +358,11 @@ class RankState:
     iter_stats: RankIterStatsPayload = field(default_factory=RankIterStatsPayload)
     # Unstarted context requests (is_unstarted_context); exchanged only under TLLM_ADP_CTX_LATE_BIND.
     num_unstarted_ctx: int = 0
+    # Fit-aware late binding (TLLM_ADP_GEN_FIT_BIND): full-attention pages a new request may still take on this rank,
+    # and new requests its sliding-window pools may still take (``gen_fit_room_of_gate``); -1 = unknown (no filter).
+    # Exchanged only under the knob.
+    kv_room_pages: int = -1
+    kv_room_slots: int = -1
 
     def copy_iter_stats_from(self, iter_stats_payload: RankIterStatsPayload | None) -> None:
         if iter_stats_payload is None:
@@ -201,12 +372,14 @@ class RankState:
     def serialize(self) -> list[int]:
         """Serialize to a flat list for allgather transport."""
         late = [self.num_unstarted_ctx] if ctx_late_bind_slots() else []
+        fit = [self.kv_room_pages, self.kv_room_slots] if gen_fit_bind() else []
         return [
             self.rank,
             self.num_active_requests,
             self.num_active_tokens,
             self.num_retiring_requests,
             *late,
+            *fit,
             *self.iter_stats.serialize(),
         ]
 
@@ -222,6 +395,15 @@ class RankState:
             if len(values) <= rank_state_prefix_field_count:
                 raise ValueError("RankState payload is missing num_unstarted_ctx (TLLM_ADP_CTX_LATE_BIND is set)")
             num_unstarted_ctx = values.pop(rank_state_prefix_field_count)
+        kv_room_pages = kv_room_slots = -1
+        if gen_fit_bind():
+            # Every rank reads the same knob: the two room fields follow the prefix (and the unstarted count).
+            if len(values) <= rank_state_prefix_field_count + 1:
+                raise ValueError(
+                    "RankState payload is missing kv_room_pages / kv_room_slots (TLLM_ADP_GEN_FIT_BIND is set)"
+                )
+            kv_room_pages = values.pop(rank_state_prefix_field_count)
+            kv_room_slots = values.pop(rank_state_prefix_field_count)
         max_field_count = rank_state_prefix_field_count + len(fields(RankIterStatsPayload))
         if len(values) < 1:
             raise ValueError("RankState payload is missing required field rank")
@@ -244,6 +426,8 @@ class RankState:
             num_retiring_requests=rank_values[3],
             iter_stats=RankIterStatsPayload.deserialize(values[rank_state_prefix_field_count:]),
             num_unstarted_ctx=num_unstarted_ctx,
+            kv_room_pages=kv_room_pages,
+            kv_room_slots=kv_room_slots,
         )
 
 
@@ -265,10 +449,18 @@ class ADPRouter(ABC):
     """
 
     needs_prefix_matches: bool = False
+    #: Fit-aware late binding (TLLM_ADP_GEN_FIT_BIND), installed by the executor on a generation server: the rank's
+    #: ``(kv_room_pages, kv_room_slots)`` from its active requests, and the per-request page cost. None: off.
+    kv_room_fn = None
+    gen_fit: Optional[GenFitCost] = None
+    gen_fit_max_rounds: int = 0
 
     def __init__(self, dist: Distributed, has_seq_slot_headroom: bool = False):
         self.dist = dist
         self.exclude_retiring_requests = has_seq_slot_headroom
+        # Fit-aware late binding: placement rounds each unbound request (by queue item id) has stayed unbound. Every
+        # rank sees the same rounds, queue and rank states, so every rank keeps the same counts.
+        self._gen_fit_rounds: Dict[int, int] = {}
 
     @classmethod
     def create(
@@ -373,6 +565,10 @@ class ADPRouter(ABC):
             num_retiring_requests = 0
         local_state = self.create_rank_state(active_requests_for_overlap, new_requests or [])
         local_state.num_retiring_requests = num_retiring_requests
+        room_fn = getattr(self, "kv_room_fn", None)
+        if room_fn is not None and gen_fit_bind():
+            # Fit-aware late binding: this rank's KV room (every request on it counts, retiring ones still hold pages).
+            local_state.kv_room_pages, local_state.kv_room_slots = room_fn(active_requests)
         if ctx_late_bind_slots():
             local_state.num_unstarted_ctx = sum(
                 1 for req in active_requests_for_overlap if is_unstarted_context(req)
@@ -586,6 +782,15 @@ class DefaultADPRouter(ADPRouter):
         )
 
         if self._knobs.held_kv and not self._knobs.by_remaining and not self.dist.has_cp_helix:
+            fit = None
+            if self.gen_fit is not None and gen_fit_bind():
+                fit = GenFitRound(
+                    cost=self.gen_fit,
+                    room_pages=[s.kv_room_pages for s in all_rank_states],
+                    room_slots=[s.kv_room_slots for s in all_rank_states],
+                    rounds=self._gen_fit_rounds,
+                    max_rounds=self.gen_fit_max_rounds,
+                )
             placed = self._place_by_held_kv(
                 remaining_unscheduled,
                 all_ranks_new_requests,
@@ -594,7 +799,10 @@ class DefaultADPRouter(ADPRouter):
                 max_num_active_requests,
                 expected_num_active_requests,
                 room_left,
+                fit=fit,
             )
+            if fit is not None:
+                fit.note_round(remaining_unscheduled, placed[0])
             self._log_placement_round(new_requests, remaining_unscheduled, all_rank_states, all_ranks_num_active_requests,
                                       all_ranks_num_active_tokens, placed[0])
             return placed
@@ -632,6 +840,7 @@ class DefaultADPRouter(ADPRouter):
         max_num_active_requests: int,
         expected_num_active_requests: int,
         room_left: Optional[List[int]] = None,
+        fit: Optional["GenFitRound"] = None,
     ) -> Tuple[Dict[int, List], int]:
         """Held-KV placement (TLLM_ADP_ROUTE_BY_HELD_KV) of the requests without an explicit rank: balance the binding one
         of a rank's two resources, its KV and its request slots.
@@ -645,6 +854,13 @@ class DefaultADPRouter(ADPRouter):
         requests and the ranks' current state are used; the context-server per-round count cap
         (TLLM_ADP_NEW_REQ_CAP_PER_RANK) does not apply here. Returns the placement and the expected per-rank count: at least
         every rank's count after it (the padding invariant).
+
+        ``fit`` (TLLM_ADP_GEN_FIT_BIND): a rank is a candidate for a request only where the request fits now
+        (``GenFitRound.fits``: its prompt pages within the rank's KV room and a sliding-window slot left; a rank whose
+        room is unknown always fits), and binding takes the request's pages and a slot from that rank's room. A request
+        that fits on no rank is left unplaced (the caller puts it back in the waiting queue). A request unbound for
+        ``max_rounds`` rounds that fits nowhere reserves the rank with the most room (``GenFitRound.reserve``): no other
+        request is bound there until it fits there (or elsewhere) and is bound.
         """
         counts = list(all_ranks_num_active_requests)
         held = list(all_ranks_num_active_tokens)
@@ -657,16 +873,24 @@ class DefaultADPRouter(ADPRouter):
         cap = max(int(max_num_active_requests), 1)
         mean_kv = (sum(held) + sum(entry[0] for entry in ordered)) / max(sum(counts) + len(ordered), 1)
         full_kv = cap * max(mean_kv, 1.0)
+        reserved, starving = fit.reserve(ordered, counts, cap, room_left) if fit is not None else (set(), set())
         for num_tokens, _, req_item in ordered:
             best = None
+            open_ranks = False
+            may_use_reserved = _item_id(req_item) in starving
             for rank, count in enumerate(counts):
                 if count >= cap or (room_left is not None and room_left[rank] <= 0):
+                    continue
+                open_ranks = True
+                if fit is not None and (not fit.fits(rank, num_tokens) or (rank in reserved and not may_use_reserved)):
                     continue
                 key = (max((held[rank] + num_tokens) / full_kv, (count + 1) / cap), held[rank], count, rank)
                 if best is None or key < best:
                     best = key
+            if best is None and fit is not None and open_ranks:
+                continue  # fits nowhere yet (or only on a reserved rank): stays unbound, back to the waiting queue
             if best is None:
-                if room_left is not None:
+                if room_left is not None or fit is not None:
                     break  # late binding: no rank has room; the caller puts the rest back in the waiting queue
                 raise RuntimeError(
                     f"held-KV placement: no rank below max_num_active_requests ({max_num_active_requests}) for "
@@ -678,6 +902,8 @@ class DefaultADPRouter(ADPRouter):
             held[rank] += num_tokens
             if room_left is not None:
                 room_left[rank] -= 1
+            if fit is not None:
+                fit.take(rank, num_tokens)
         return all_ranks_new_requests, max(expected_num_active_requests, max(counts))
 
     def _balance_requests_across_ranks(

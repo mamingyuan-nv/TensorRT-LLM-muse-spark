@@ -126,10 +126,13 @@ from .scheduler import (RequestScheduler, ScheduledRequests,
                         SerializableSchedulerOutput, WaitingQueue,
                         create_waiting_queue)
 from .scheduler.scheduler_v2 import note_page_release
-from .scheduler.adp_router import (CTX_LATE_BIND_ENV, ADPRouter,
-                                   ConversationAwareADPRouter,
-                                   DefaultADPRouter, count_retiring_requests,
-                                   ctx_late_bind_slots, late_bind_room,
+from .scheduler.adp_router import (CTX_LATE_BIND_ENV, GEN_FIT_BIND_ENV,
+                                   ADPRouter, ConversationAwareADPRouter,
+                                   DefaultADPRouter, GenFitCost,
+                                   count_retiring_requests,
+                                   ctx_late_bind_slots, gen_fit_bind,
+                                   gen_fit_bind_max_rounds,
+                                   gen_fit_room_of_gate, late_bind_room,
                                    unplaced_requests)
 
 if TYPE_CHECKING:
@@ -935,6 +938,7 @@ class PyExecutor:
             async_transfer_manager=self.async_transfer_manager,
         )
         self._init_ctx_late_bind()
+        self._init_gen_fit_bind()
 
         self.previous_batch: Optional[BatchState] = None
         # F3: consecutive forward-vetoed iterations, and the streak after which
@@ -6952,6 +6956,131 @@ class PyExecutor:
                 f"while it holds fewer than {self._ctx_late_bind} unstarted "
                 f"context requests ({type(self.adp_router).__name__})")
 
+    def _init_gen_fit_bind(self) -> None:
+        """Fit-aware late binding on the generation server (TLLM_ADP_GEN_FIT_BIND=1, attention DP, default off).
+
+        Installs on the held-KV router (TLLM_ADP_ROUTE_BY_HELD_KV=1) the
+        rank's KV room (``_gen_fit_room``: pages a new request may still take
+        under the gen-init headroom gate) and the per-request page cost; the
+        router then binds a request only to a rank where it fits now, the rest
+        waiting at the front of the shared queue (adp_router, GEN_FIT_BIND_ENV).
+        Every rank reads the same knob and configuration, so every rank makes
+        the same decision; when one precondition is missing the knob is off on
+        every rank (rank 0 says why) and placement is unchanged.
+        """
+        self._gen_fit_active = False
+        self._gen_fit_requeued = 0
+        self._gen_fit_rounds_held = 0
+        self._gen_fit_first_hold_logged = False
+        if not gen_fit_bind():
+            return
+        router = getattr(self, "adp_router", None)
+        why = None
+        if not self.enable_attention_dp:
+            why = "attention DP is off"
+        elif type(router) is not DefaultADPRouter or not getattr(
+                getattr(router, "_knobs", None), "held_kv", False):
+            why = "it needs the default router with TLLM_ADP_ROUTE_BY_HELD_KV=1"
+        elif getattr(self, "_ctx_late_bind", 0):
+            why = f"{CTX_LATE_BIND_ENV} (context late binding) is on"
+        elif getattr(self.dist, "has_cp_helix", False):
+            why = "helix context parallelism is on"
+        cost = None if why else self._gen_fit_cost()
+        if why is None and cost is None:
+            why = ("the scheduler has no gen-init headroom gate (KV cache "
+                   "manager v2 with TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS > 0)")
+        if why is not None:
+            if self.dist.rank == 0:
+                logger.warning(f"{GEN_FIT_BIND_ENV}=1 is set but {why}; "
+                               "fit-aware late binding is off")
+            return
+        router.gen_fit = cost
+        router.gen_fit_max_rounds = gen_fit_bind_max_rounds()
+        router.kv_room_fn = self._gen_fit_room
+        self._gen_fit_active = True
+        if self.dist.rank == 0:
+            logger.info(
+                f"{GEN_FIT_BIND_ENV}=1: fit-aware late binding on the "
+                "generation server: a new request is bound only to a rank "
+                "whose KV pool can admit it now (held-KV key among those); "
+                "the rest wait at the front of the shared queue; one unbound "
+                f"for {router.gen_fit_max_rounds} rounds reserves the roomiest "
+                f"rank until it is bound; page cost {cost}")
+
+    def _gen_fit_cost(self) -> Optional[GenFitCost]:
+        """The per-request page cost of fit-aware late binding, from the KV
+        cache manager and the scheduler's gen-init growth reserve (None when
+        the scheduler has no such gate)."""
+        reserve = int(getattr(self.scheduler, "_gen_growth_reserve_tokens", 0)
+                      or 0)
+        if reserve <= 0 or not hasattr(self.scheduler, "_gen_init_headroom"):
+            return None
+        mgr = self.kv_cache_manager
+        tpb = int(getattr(mgr, "tokens_per_block", 0) or 0)
+        if tpb <= 0:
+            return None
+        draft = max(int(getattr(self, "max_draft_len", 0) or 0), 0)
+        extra = int(
+            getattr(mgr, "_kv_alloc_extra_tokens",
+                    getattr(mgr, "num_extra_kv_tokens", 0)) or 0)
+        # The gate's growth reserve of one full-attention life cycle:
+        # ceil((min(remaining, reserve) + draft) / tpb) + 1 pages, at most.
+        growth_pages = -(-(reserve + draft) // tpb) + 1
+        return GenFitCost(tokens_per_block=tpb,
+                          extra_tokens=draft + extra,
+                          growth_pages=growth_pages)
+
+    def _gen_fit_room(self, active_requests) -> Tuple[int, int]:
+        """This rank's ``(kv_room_pages, kv_room_slots)`` for fit-aware late
+        binding: the scheduler's gen-init headroom gate over the requests
+        holding KV here, with every request bound here and still waiting for
+        admission committed as if admitted, then ``gen_fit_room_of_gate``.
+        ``(-1, -1)`` (unknown: no filter on this rank) when the gate is not
+        available this pass."""
+        build = getattr(self.scheduler, "_gen_init_headroom", None)
+        if build is None:
+            return -1, -1
+        try:
+            gate = build(active_requests)
+        except Exception as err:  # a placement hint, never a new failure
+            if not getattr(self, "_gen_fit_room_error_logged", False):
+                self._gen_fit_room_error_logged = True
+                logger.warning(f"{GEN_FIT_BIND_ENV}: KV room unavailable "
+                               f"({err!r}); this rank is not filtered")
+            return -1, -1
+        if gate is None:
+            return -1, -1
+        mgr = self.kv_cache_manager
+        extra = int(
+            getattr(mgr, "_kv_alloc_extra_tokens",
+                    getattr(mgr, "num_extra_kv_tokens", 0)) or 0)
+        for req in active_requests:
+            if req.state == LlmRequestState.DISAGG_GENERATION_INIT:
+                draft = get_draft_token_length(req)
+                gate.commit(req, req.prompt_len + draft + extra, draft)
+        draft = max(int(getattr(self, "max_draft_len", 0) or 0), 0)
+        return gen_fit_room_of_gate(gate, gate.cap + draft)
+
+    def _note_gen_fit(self, num_unplaced: int, room: List[int]) -> None:
+        """Fit-aware late binding engagement: first hold (INFO), then a
+        summary every 2,000 rounds that held requests back."""
+        if num_unplaced <= 0:
+            return
+        self._gen_fit_rounds_held += 1
+        self._gen_fit_requeued += num_unplaced
+        if self.dist.rank != 0:
+            return
+        if not self._gen_fit_first_hold_logged:
+            self._gen_fit_first_hold_logged = True
+            logger.info(f"{GEN_FIT_BIND_ENV}: first hold: {num_unplaced} "
+                        "request(s) fit on no rank yet and wait unbound; "
+                        f"KV room (pages) per rank {room}")
+        elif self._gen_fit_rounds_held % 2000 == 0:
+            logger.info(f"{GEN_FIT_BIND_ENV}: {self._gen_fit_rounds_held} "
+                        "rounds held requests back; requests put back "
+                        f"{self._gen_fit_requeued}; KV room (pages) per rank "
+                        f"now {room}")
+
     def _note_late_bind(self, room: List[int], num_waiting: int,
                         num_popped: int, num_requeued: int) -> None:
         """Late-binding engagement: first hold (INFO), then a summary every 2,000 fetch rounds that held work."""
@@ -7097,6 +7226,18 @@ class PyExecutor:
                     self.adp_router.route_requests(
                         all_rank_states, new_requests,
                         self.max_num_active_requests)
+                if getattr(self, "_gen_fit_active", False):
+                    # Fit-aware late binding: a request that fits on no rank
+                    # yet goes back to the front of the shared queue, in
+                    # order (every rank does the same).
+                    unplaced = unplaced_requests(new_requests,
+                                                 all_ranks_new_requests)
+                    if unplaced:
+                        waiting_queue.prepend_requests(unplaced)
+                        self.num_fetch_requests -= len(unplaced)
+                    self._note_gen_fit(
+                        len(unplaced),
+                        [s.kv_room_pages for s in all_rank_states])
             else:
                 all_ranks_new_requests, self.expected_num_active_requests = \
                     self.adp_router.route_requests(
