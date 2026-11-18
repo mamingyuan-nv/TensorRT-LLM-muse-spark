@@ -87,6 +87,29 @@ LEND_ALIGN_BYTES = 2 << 20
 #: Seconds between two samples of free device memory for the watch line.
 WATCH_SAMPLE_S = 1.0
 
+#: DIAGNOSTIC (C8i 2004889: objects on 4 of 32 lent-HBM segments came back as foreign bytes). MiB of guard band kept
+#: at each end of the lent buffer and NOT mounted (0 or unset: off). The bands are filled with GUARD_BYTE at the lend
+#: and checked on the executor thread every GUARD_CHECK_S: nothing of the store ever writes there, so any change is a
+#: foreign writer (this process or another), logged with band, byte count, first offset and the first bytes there,
+#: then the band is refilled and the watch goes on.
+LEND_HBM_GUARD_MIB_ENV = "TRTLLM_MOONCAKE_STORE_LEND_HBM_GUARD_MIB"
+GUARD_BYTE = 0xA5
+GUARD_CHECK_S = 5.0
+
+
+def _guard_bytes() -> int:
+    mib = _env_number(LEND_HBM_GUARD_MIB_ENV, 0.0)
+    return int(mib * (1 << 20)) // LEND_ALIGN_BYTES * LEND_ALIGN_BYTES
+
+
+def _device_view(ptr: int, size: int):
+    """A uint8 torch view of device memory [ptr, ptr+size) of the current device."""
+    import torch
+
+    from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+
+    return convert_to_torch_tensor(TensorWrapper(int(ptr), torch.uint8, shape=(int(size),), strides=(1,)))
+
 _GIB = 1 << 30
 
 
@@ -463,6 +486,11 @@ class HbmLender:
         now = time.monotonic()
         self._next_sample = now
         self._next_report = now + self._watch_s
+        #: LEND_HBM_GUARD_MIB_ENV: bytes of guard band at each end (0: none), the mounted range, and the watch state.
+        self._guard = 0
+        self.mounted_range = (buffer.ptr, buffer.size)
+        self._next_guard_check = now + GUARD_CHECK_S
+        self.guard_hits = 0
 
     @property
     def lent_bytes(self) -> int:
@@ -507,8 +535,18 @@ class HbmLender:
 
         started = time.monotonic()
         buffer = allocator.allocate(size, device)
+        guard = _guard_bytes()
+        if guard and buffer.size <= 4 * guard:
+            guard = 0
+        mounted = (buffer.ptr + guard, buffer.size - 2 * guard)
         try:
-            handle = mount(store, buffer.ptr, buffer.size, device)
+            if guard:
+                for start in (buffer.ptr, buffer.ptr + buffer.size - guard):
+                    _device_view(start, guard).fill_(GUARD_BYTE)
+                import torch
+
+                torch.cuda.synchronize(device)
+            handle = mount(store, mounted[0], mounted[1], device)
         except BaseException:
             cls._release_after_failed_mount(buffer, rank)
             raise
@@ -529,10 +567,15 @@ class HbmLender:
             f"(device {device}, {buffer.allocator} @ {buffer.ptr:#x}, mounted in {elapsed:.1f} s; "
             f"{settings.describe()}). Before: {before.describe()}. After: {after_text}. "
             "Measured after warmup and CUDA graph capture, at layout registration."
+            + (f" Guard bands of {guard >> 20} MiB at both ends ({LEND_HBM_GUARD_MIB_ENV}); mounted "
+               f"{mounted[0]:#x}+{mounted[1]:#x}." if guard else "")
         )
-        return cls(
+        lender = cls(
             rank=rank, buffer=buffer, handle=handle, unmount=unmount, settings=settings, after=after
         )
+        lender._guard = guard
+        lender.mounted_range = mounted
+        return lender
 
     @staticmethod
     def _release_after_failed_mount(buffer: DeviceBuffer, rank: int) -> None:
@@ -581,14 +624,44 @@ class HbmLender:
             f"mooncake-store rank {self._rank}: unmounted and freed {_gib(self._buffer.size)} GiB of lent HBM"
         )
 
+    def _check_guards(self) -> None:
+        """LEND_HBM_GUARD_MIB_ENV: report and refill a guard band that something wrote."""
+        try:
+            import torch
+
+            high = self._buffer.ptr + self._buffer.size - self._guard
+            for name, start in (("low", self._buffer.ptr), ("high", high)):
+                view = _device_view(start, self._guard)
+                changed = view != GUARD_BYTE
+                count = int(changed.sum().item())
+                if not count:
+                    continue
+                self.guard_hits += 1
+                first = int(torch.nonzero(changed)[0].item())
+                last = int(torch.nonzero(changed)[-1].item())
+                sample = bytes(view[first:first + 64].cpu().numpy().tobytes()).hex()
+                logger.warning(
+                    f"MOONCAKE LENT-HBM GUARD HIT on rank {self._rank} (device {self._buffer.device_index}): "
+                    f"{count} bytes of the {name} guard band [{start:#x}, +{self._guard:#x}) changed, offsets "
+                    f"{first}..{last} (address {start + first:#x}); first bytes {sample}. Nothing of the store "
+                    "writes there: a foreign writer reaches the lent buffer. Band refilled."
+                )
+                view.fill_(GUARD_BYTE)
+        except Exception as exc:  # noqa: BLE001 - diagnostics only
+            self._guard = 0
+            logger.warning(f"mooncake-store rank {self._rank}: lent-HBM guard watch off: {type(exc).__name__}: {exc}")
+
     def maybe_report(self, now: Optional[float] = None) -> None:
         """Sample free device memory (at most once per WATCH_SAMPLE_S) and log the watch line every watch_s.
 
         Called on the executor thread, between steps. Never raises: a failing sample turns the watch off.
         """
+        now = time.monotonic() if now is None else now
+        if self._guard and now >= self._next_guard_check and not self._unmounted:
+            self._next_guard_check = now + GUARD_CHECK_S
+            self._check_guards()
         if self._watch_s <= 0:
             return
-        now = time.monotonic() if now is None else now
         if now < self._next_sample:
             return
         self._next_sample = now + WATCH_SAMPLE_S

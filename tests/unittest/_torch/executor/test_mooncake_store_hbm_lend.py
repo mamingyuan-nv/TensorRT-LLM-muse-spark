@@ -64,6 +64,7 @@ LEND_ENVS = (
     hbm_lend.LEND_HBM_MIN_GIB_ENV,
     hbm_lend.LEND_HBM_ALLOCATOR_ENV,
     hbm_lend.LEND_HBM_WATCH_S_ENV,
+    hbm_lend.LEND_HBM_GUARD_MIB_ENV,
 )
 
 
@@ -736,3 +737,45 @@ def test_the_default_allocator_refuses_another_device(fake_driver):
     with pytest.raises(RuntimeError, match="device 0"):
         hbm_lend.make_allocator("cudamalloc").allocate(64 * MIB, DEVICE)
     assert ("free", fake_driver.base) in fake_driver.calls
+
+
+# ---- guard bands (diagnostic) ----
+
+
+def test_guard_bands_are_not_mounted(store_config, fake_store, device, mount_api, monkeypatch):
+    monkeypatch.setenv(hbm_lend.LEND_HBM_ENV, "1")
+    monkeypatch.setenv(hbm_lend.LEND_HBM_GUARD_MIB_ENV, "64")
+    filled = []
+    monkeypatch.setattr(
+        hbm_lend, "_device_view",
+        lambda ptr, size: SimpleNamespace(fill_=lambda value: filled.append((ptr, size, value))),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    with make_worker(fake_store) as worker:
+        lender = worker._hbm_lender
+        (_store, ptr, size, _device) = mount_api.mounts[0]
+        guard = 64 << 20
+        assert (ptr, size) == lender.mounted_range == (lender._buffer.ptr + guard, lender._buffer.size - 2 * guard)
+        assert filled == [
+            (lender._buffer.ptr, guard, hbm_lend.GUARD_BYTE),
+            (lender._buffer.ptr + lender._buffer.size - guard, guard, hbm_lend.GUARD_BYTE),
+        ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_write_into_a_guard_band_is_reported_and_refilled(logged_warnings):
+    guard = 2 << 20
+    memory = torch.full((16 << 20,), hbm_lend.GUARD_BYTE, dtype=torch.uint8, device="cuda")
+    buffer = hbm_lend.DeviceBuffer(memory.data_ptr(), memory.numel(), torch.cuda.current_device(), "test",
+                                   lambda: None)
+    settings = hbm_lend.LendSettings(reserve_bytes=0, cap_bytes=0, min_bytes=0, allocator="cudamalloc", watch_s=0.0)
+    after = DeviceMemory(free=0, total=0, torch_allocated=0, torch_reserved=0, torch_peak_reserved=0)
+    lender = hbm_lend.HbmLender(rank=0, buffer=buffer, handle=None, unmount=lambda h: None, settings=settings,
+                                after=after)
+    lender._guard = guard
+    lender._check_guards()
+    assert lender.guard_hits == 0
+    memory[-guard + 100:-guard + 108] = 0x7F  # a foreign write into the high band
+    lender._check_guards()
+    assert lender.guard_hits == 1 and bool((memory[-guard:] == hbm_lend.GUARD_BYTE).all())
+    assert any("GUARD HIT" in line and "8 bytes of the high guard band" in line for line in logged_warnings)

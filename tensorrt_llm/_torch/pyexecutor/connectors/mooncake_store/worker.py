@@ -68,6 +68,7 @@ from .hbm_lend import HbmLender, lend_hbm_enabled
 from .keys import KeyNamespace
 from .ledger import record_segment
 from .metadata import MooncakeStoreMetadata, PrefixLoadTransfers, RequestTransfers
+from .put_verify import PutVerifier, put_verify_every
 from .staging import (
     _DEVICE_TO_HOST,
     MAX_STAGING_BUFFER_BYTES,
@@ -79,8 +80,8 @@ from .staging import (
     unstage_batch_after_get,
 )
 from .staging import _memcpy_async, _memcpy_batch
-from .store_health import LoadBreaker, StoreSelfTest, selftest_enabled
 from .staging import sync_stream as _sync_stream
+from .store_health import LoadBreaker, StoreSelfTest, replica_places, selftest_enabled
 from .validation import (
     DROP_PAGE_CACHE_ENV,
     drop_checkpoint_page_cache,
@@ -965,6 +966,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             else None
         )
         self._selftest: Optional[StoreSelfTest] = None
+        #: DIAGNOSTIC (put_verify.py, TRTLLM_MOONCAKE_STORE_PUT_VERIFY): read-after-write of sampled puts; created at
+        #: the end of `register_kv_cache_layout`, after the HBM lend.
+        self._put_verifier: Optional[PutVerifier] = None
 
         self._save_queue: "Queue[Optional[Tuple[torch.cuda.Event, List[RequestTransfers]]]]" = (
             Queue()
@@ -1360,6 +1364,29 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._lend_hbm()
         if self._config.role.loads and selftest_enabled():
             self._run_selftest(addressing)
+        if self._config.role.saves and self._copy_on_save and put_verify_every() > 0:
+            lender = self._hbm_lender
+            mounted = getattr(lender, "mounted_range", None) if lender is not None else None
+            device_index = self._device_index
+
+            def device_reader(address: int, size: int) -> bytes:
+                if device_index is not None:
+                    torch.cuda.set_device(device_index)
+                return _device_bytes(address, size).numpy().tobytes()
+
+            try:
+                hostname = self._store.get_hostname() if hasattr(self._store, "get_hostname") else None
+            except Exception:  # noqa: BLE001
+                hostname = None
+            self._put_verifier = PutVerifier(
+                self._store,
+                self._rank,
+                put_verify_every(),
+                max(addressing.bytes_per_page(g) for g in addressing.layer_group_ids) + self._trailer_bytes,
+                lend_range=(int(mounted[0]), int(mounted[1])) if mounted is not None else None,
+                device_reader=device_reader,
+                hostname=hostname,
+            )
 
     def _run_selftest(self, addressing: PageAddressing) -> None:
         """SELFTEST_ENV (store_health.py): after this rank's segments are mounted, write patterned objects of this
@@ -3191,6 +3218,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     while len(self._bad_keys) > 65536:
                         self._bad_keys.popitem(last=False)
             tombstones = self._put_tombstones(bad_keys)
+            placement = self._describe_placement(bad_keys)
             detail = "; ".join(
                 f"key {keys[i]} lg{page_groups[i] if i < len(page_groups) else -1} checksum mismatch in regions "
                 f"{mismatched[i]} (region bytes {[int(z) for z in sizes[i]]})"
@@ -3203,12 +3231,30 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"{sorted({entry.request_id for entry in transfers})} brought {len(mismatched)} pages whose checksum "
                 f"did not match their trailer and {elements} non-finite KV elements, in {len(bad_keys)} of {len(keys)} "
                 f"pages; {removed} of those keys removed from the store, {tombstones} tombstoned for every rank"
+                + (f"; {placement}" if placement else "")
                 + (f"; {detail}" if detail else "")
                 + ("; " + self._describe_nonfinite_pages(keys, addresses, sizes, page_groups,
                                                          [p for p in bad_pages if p not in mismatched])
                    if elements else "")
             )
         return elements + len(mismatched)
+
+    def _describe_placement(self, bad_keys: Sequence[str], limit: int = 6) -> str:
+        """Where the bad objects live (rare path): replica endpoint counts over all of `bad_keys`, and endpoint@address
+        of the first few. The endpoint is the owning process's transfer-engine endpoint; lenders log theirs with
+        TRTLLM_MOONCAKE_STORE_PUT_VERIFY."""
+        try:
+            places = replica_places(self._store, list(bad_keys))
+        except Exception:  # noqa: BLE001 - diagnostics only
+            return ""
+        if not places:
+            return "replicas: unknown"
+        counts = {}
+        for endpoint, _ in places.values():
+            counts[endpoint] = counts.get(endpoint, 0) + 1
+        first = [f"{key.rsplit('/', 1)[-1][:12]}@{places[key][0]}+{places[key][1]:#x}" for key in bad_keys
+                 if key in places][:limit]
+        return f"replicas by endpoint {dict(sorted(counts.items(), key=lambda kv: -kv[1]))}; first {first}"
 
     def _describe_mismatches(self, keys, sizes, trailers, got, mismatched, limit: int = 4) -> str:
         """Why pages mismatched (rare path, host only): how many computed sums are all zero (the old buffer race), how
@@ -3465,6 +3511,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._drop_tombstones([
                     keys[pending[j]] for j, result in enumerate(results) if isinstance(result, int) and result >= 0
                 ])
+            if self._put_verifier is not None:
+                done = [pending[j] for j, result in enumerate(results) if isinstance(result, int) and result >= 0]
+                try:
+                    self._put_verifier.after_put(
+                        [keys[i] for i in done],
+                        [snapshot.addresses[i] for i in done],
+                        [snapshot.sizes[i] for i in done],
+                    )
+                except Exception as exc:  # noqa: BLE001 - diagnostics must not fail a save
+                    logger.warning(f"mooncake-store rank {self._rank} put-verify failed: {type(exc).__name__}: {exc}")
             if failed:
                 logger.warning(
                     f"mooncake-store rank {self._rank} failed to save {len(failed)} of {len(pending)} pages"

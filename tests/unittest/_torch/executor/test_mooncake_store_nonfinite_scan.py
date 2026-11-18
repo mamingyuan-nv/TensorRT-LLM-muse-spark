@@ -281,6 +281,7 @@ def _load_stub(pages, trailers_ok=True):
     stub._put_tombstones = lambda keys: 0
     stub._describe_nonfinite_pages = types.MethodType(W.MooncakeStoreConnectorWorker._describe_nonfinite_pages, stub)
     stub._describe_mismatches = types.MethodType(W.MooncakeStoreConnectorWorker._describe_mismatches, stub)
+    stub._describe_placement = lambda keys: ""
     transfers = [types.SimpleNamespace(request_id=9, pages=[types.SimpleNamespace(layer_group_id=0)] * len(pages))]
     return stub, transfers, removed
 
