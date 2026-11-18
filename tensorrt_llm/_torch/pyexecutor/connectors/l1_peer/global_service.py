@@ -35,13 +35,16 @@ Threads (all daemons, all stopped and joined by `shutdown`):
 * `kv-l1-global-ready` (donor): waits, in order, for the blocking-sync event recorded behind each hold on the KV
   cache stream, then sends READY;
 * `kv-l1-global-import` (target): fetches a donor's FABRIC export and maps its pools on first use (lazily: mapping
-  31 peers' 75 GiB pools would take 26-41 s), cached for the process lifetime;
+  31 peers' 75 GiB pools would take 26-41 s), and unmaps a donor that went away (GONE), was replaced (another
+  incarnation), keeps failing (cooldown) or idles -- a mapping keeps the donor's memory allocated;
 * `kv-l1-global-load` (target): copies a claimed load once READY arrived, synchronizes, releases.
 
-Nothing here blocks the executor except a reservation's bounded wait for a grant still in flight
-(TRTLLM_KV_L1_GLOBAL_OFFER_WAIT_MS, only for hints worth TRTLLM_KV_L1_GLOBAL_WAIT_MIN_TOKENS); a donor that is slow,
-declines, dies or vanishes fails the route (the store's offer stands) or the load (the request restarts with the
-store offered again, `MooncakeStoreConnectorWorker.reoffer_after_failed_load`).
+Nothing here blocks the executor except a reservation's bounded wait for a grant still in flight (once per route,
+TRTLLM_KV_L1_GLOBAL_OFFER_WAIT_MS per routing round, only for hints worth TRTLLM_KV_L1_GLOBAL_WAIT_MIN_TOKENS) and,
+on a donor, the scheduling gate (`hold_scheduling_gate`: held from the capacity plan through prepare_resources; the
+executor waits at most for one hold in progress). A donor that is slow, declines, dies or vanishes fails the route
+(the store's offer stands) or the load (the request restarts with the store offered again,
+`MooncakeStoreConnectorWorker.reoffer_after_failed_load`).
 """
 
 import ipaddress
