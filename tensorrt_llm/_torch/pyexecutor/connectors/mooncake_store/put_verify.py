@@ -117,6 +117,7 @@ class PutVerifier:
         clock: Callable[[], float] = time.monotonic,
         device_reader: Optional[Callable[[int, int], bytes]] = None,
         hostname: Optional[str] = None,
+        consistent: Optional[Callable[[str, bytes], Optional[bool]]] = None,
     ):
         self._store = store
         self._rank = rank
@@ -133,6 +134,11 @@ class PutVerifier:
         self._lend = lend_range
         self._device_reader = device_reader
         self._hostname = hostname
+        #: Whether an object's bytes match its own key-bound trailer (None: cannot tell). Mooncake reports a put of a
+        #: key that already exists as success, and a key can be removed and put again by another rank: both leave a
+        #: self-consistent object of another writer (numerically a different computation of the same block) that is
+        #: not corruption (C8q 2007057).
+        self._consistent = consistent
         self._lock = threading.Lock()
         self._batches = 0
         self._slot = (int(max_object_bytes) + 63) // 64 * 64
@@ -288,6 +294,15 @@ class PutVerifier:
             if got is None:
                 self.totals["gone_at_put"] += 1
                 continue
+            if got != src and self._consistent is not None and self._consistent(key, got):
+                self.totals["other_writer_at_put"] += 1
+                count, first = _first_difference(src, got)
+                logger.info(
+                    f"mooncake-store rank {self._rank} put-verify: {key} on {endpoint}@{address:#x} holds another "
+                    f"writer's self-consistent version ({count} bytes differ from ours, first at {first}): the key "
+                    "already existed when this put ran, not corruption"
+                )
+                continue
             if got != src:
                 ring_note = ""
                 if pre is not None:
@@ -373,6 +388,9 @@ class PutVerifier:
                 if not right and rest and len(self._rechecks) < RECHECK_CAPACITY:
                     self._rechecks.append((put_at + rest[0], key, size, digest, endpoint, address, put_at, rest[1:],
                                            wrong_digest))
+                continue
+            if _digest(got) != digest and self._consistent is not None and self._consistent(key, got):
+                self.totals["replaced_later"] += 1  # removed and put again by another writer: not corruption
                 continue
             if _digest(got) != digest:
                 self.totals["bad_later"] += 1

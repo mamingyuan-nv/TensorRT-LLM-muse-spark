@@ -212,3 +212,20 @@ def test_wrong_read_back_that_stays_wrong_is_rechecked_later(monkeypatch):
     clock.t += 31
     v.after_put([], [], [], None)
     assert v.totals["bad_at_put"] == 1 and v.totals["still_wrong"] == 1
+
+
+def test_another_writers_self_consistent_version_is_not_corruption(monkeypatch):
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    pool, clock = Pool(), Clock()
+    consistent = lambda key, data: data[:4] == b"OKOK"  # noqa: E731 - stands for the key-bound trailer check
+    v = P.PutVerifier(pool, 0, every=1, max_object_bytes=4096, objects=1, delays=[30], clock=clock,
+                      consistent=consistent)
+    data, addrs = _pages(1, seed=9)
+    pool.objects["a"] = bytearray(b"OKOK" + bytes(4092))  # the key already existed: Mooncake reports our put as OK
+    token = v.before_put(["a"], addrs, [4096])
+    v.after_put(["a"], addrs, [4096], token)
+    assert v.totals["other_writer_at_put"] == 1 and v.totals["bad_at_put"] == 0
+    pool.objects["a"] = bytearray(b"XXXX" + bytes(4092))  # not self-consistent: real corruption
+    token = v.before_put(["a"], addrs, [4096])
+    v.after_put(["a"], addrs, [4096], token)
+    assert v.totals["bad_at_put"] == 1

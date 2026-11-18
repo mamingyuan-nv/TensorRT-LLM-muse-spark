@@ -400,6 +400,21 @@ def test_mismatch_diagnosis_names_permutations_and_zero_sums():
     assert "page 0 (k0) holds page 1's bytes (k1)" in text and "page 1 (k1) holds page 0's bytes (k0)" in text
 
 
+def test_object_consistency_on_host_bytes():
+    page = _page(70)
+    raw = page.numpy().tobytes() + W.pack_trailer(_trailer(page, "x/lg0/t32b12312/k"), 2)
+    stub = types.SimpleNamespace(
+        _checksum=True, _trailer_bytes=24, _trailer_regions=2,
+        _addressing=types.SimpleNamespace(layer_group_ids=(0,), buffers=lambda g, i: ([0, 8192], [8192, 4096])),
+    )
+    check = W.MooncakeStoreConnectorWorker._object_consistent
+    assert check(stub, "x/lg0/t32b12312/k", raw) is True
+    assert check(stub, "x/lg0/t32b12312/other", raw) is False  # bound to another key
+    assert check(stub, "x/lg0/t32b12312/k", raw[:100] + b"\x01" + raw[101:]) is False
+    assert check(stub, "x/lg0/t32b12312/k", raw[:-24] + bytes(24)) is False  # no valid trailer
+    assert check(stub, "x/lg7/t32b12312/k", raw) is None
+
+
 def test_key_term_depends_on_key_region_and_size():
     base = W.key_term("k", 0, 4096)
     assert base != W.key_term("k2", 0, 4096) and base != W.key_term("k", 1, 4096) and base != W.key_term("k", 0, 8192)

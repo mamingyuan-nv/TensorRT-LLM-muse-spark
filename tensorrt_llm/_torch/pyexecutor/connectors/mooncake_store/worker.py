@@ -1379,10 +1379,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             except Exception:  # noqa: BLE001
                 hostname = None
             self._put_verifier = PutVerifier(
-                self._store,
-                self._rank,
-                put_verify_every(),
-                max(addressing.bytes_per_page(g) for g in addressing.layer_group_ids) + self._trailer_bytes,
+                consistent=self._object_consistent,
+                store=self._store,
+                rank=self._rank,
+                every=put_verify_every(),
+                max_object_bytes=max(addressing.bytes_per_page(g) for g in addressing.layer_group_ids)
+                + self._trailer_bytes,
                 lend_range=(int(mounted[0]), int(mounted[1])) if mounted is not None else None,
                 device_reader=device_reader,
                 hostname=hostname,
@@ -1411,6 +1413,31 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             logger.warning(
                 f"mooncake-store rank {self._rank}: store self-test did not run: {type(exc).__name__}: {exc}"
             )
+
+    def _object_consistent(self, key: str, data: bytes) -> Optional[bool]:
+        """Whether an object's bytes (page payload + trailer, as stored) match its key-bound trailer: the load
+        verification on host bytes (put_verify.py). None when the checksum is off or the key names no known group."""
+        import re
+
+        match = re.search(r"/lg(\d+)/", key)
+        if not self._checksum or match is None or self._addressing is None:
+            return None
+        group = int(match.group(1))
+        if group not in self._addressing.layer_group_ids:
+            return None
+        sizes = [int(z) for z in self._addressing.buffers(group, 0)[1]]
+        payload = sum(sizes)
+        if len(data) < payload + self._trailer_bytes:
+            return False
+        expected = unpack_trailer(data[payload:payload + self._trailer_bytes], self._trailer_regions)
+        if expected is None:
+            return False
+        sums, offset = [], 0
+        for size in sizes:
+            region = torch.frombuffer(bytearray(data[offset:offset + size]), dtype=torch.uint8)
+            sums.append(region_checksum_reference(region, offset // 8))
+            offset += size
+        return bind_sums(key, sums, sizes) == list(expected[: len(sizes)])
 
     def store_loads_disabled(self) -> bool:
         """Whether the load circuit breaker (store_health.py) turned store loads off for this job. Called from the
