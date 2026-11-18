@@ -47,6 +47,12 @@ inside it are taken out (a full collection walks every live object of the proces
 the workload keeps its tokens in arrays, which hold no objects, so what remains is the pre-saver's own work), with the
 collections reported. A JSON summary per process goes to --out.
 
+Python's garbage collector runs as in the executor: PyExecutor's loop sets the young generation's threshold to
+`garbage_collection_gen0_threshold` (20000, --gc-gen0). The first full collections take a census (tracked objects by
+type and by package, the mirror's and the pre-saver's sizes; outside the hook, after it), and every few
+collections of the middle generation record what they promote to the old one by type: what drives the full
+collections (an object promoted counts towards the next one) and what each one walks.
+
 Requests end as the executor ends them: the last chunk is committed and the request released (the scheduler's
 `request_finished`) before the next iteration's hook drains the chunk's KV events; the cache closes --close-delay
 iterations later (the transfer to the generation server).
@@ -141,6 +147,25 @@ def parse_args():
     )
     ap.add_argument("--max-hook-p90-ms", type=float, default=50.0)
     ap.add_argument(
+        "--gc-gen0",
+        type=int,
+        default=20000,
+        help="young-generation GC threshold during the loop (PyExecutor's garbage_collection_gen0_threshold); 0: "
+        "Python's default",
+    )
+    ap.add_argument(
+        "--resolver",
+        default="cache",
+        help="TRTLLM_MOONCAKE_STORE_L1_RESOLVE (cache: the locked resolver the deployment with every feature uses)",
+    )
+    ap.add_argument("--gc-census", type=int, default=2, help="full collections that take a census")
+    ap.add_argument(
+        "--gc-promotion-every",
+        type=int,
+        default=3,
+        help="every Nth middle-generation collection records what it promotes (0: never)",
+    )
+    ap.add_argument(
         "--max-hook-ms",
         type=float,
         default=50.0,
@@ -213,6 +238,9 @@ class VerifyingStore:
         self.bytes = 0
         self.lock = threading.Lock()
         self._aranges = {}
+        #: Per save thread scratch arrays (the check runs in numpy, which drops the GIL for the big loops: a
+        #: deployment's save threads hand pages to the store's native client, they do not hold the GIL for each byte).
+        self._scratch = threading.local()
 
     def register_buffer(self, address, size):
         return 0
@@ -234,18 +262,28 @@ class VerifyingStore:
         regions = self.region_sizes.get(group)
         if regions is None:
             return f"no region sizes for group {group}"
-        data = b"".join(ctypes.string_at(int(a), int(n)) for a, n in zip(addresses, sizes))
-        if len(data) != sum(regions):
-            return f"{len(data)} bytes, page has {sum(regions)}"
+        if sum(int(n) for n in sizes) != sum(regions):
+            return f"{sum(int(n) for n in sizes)} bytes, page has {sum(regions)}"
+        # The page's bytes as the store reads them (its buffers in order), viewed in place, region by region.
+        views = [
+            np.frombuffer((ctypes.c_char * int(n)).from_address(int(a)), dtype=np.uint8)
+            for a, n in zip(addresses, sizes)
+        ]
+        data = views[0] if len(views) == 1 else np.concatenate(views)
+        scratch = self._scratch
         offset = 0
         for region, size in enumerate(regions):
-            words = np.frombuffer(data, dtype=np.int64, count=size // 8, offset=offset)
+            words = data[offset : offset + size].view(np.int64)
             arange = self._aranges.get(size)
             if arange is None:
                 arange = self._aranges[size] = np.arange(size // 8, dtype=np.int64)
+            diff = getattr(scratch, "diff", None)
+            if diff is None or diff.size != size // 8:
+                diff = scratch.diff = np.empty(size // 8, dtype=np.int64)
             expected = pattern_base(conn, group, region)
-            wrong = np.nonzero(words - arange != expected)[0]
-            if wrong.size:
+            np.subtract(words, arange, out=diff)
+            if diff.min() != expected or diff.max() != expected:
+                wrong = np.nonzero(diff != expected)[0]
                 first = int(wrong[0])
                 return (
                     f"group {group} region {region}: {wrong.size} of {size // 8} words wrong, first at {first}: "
@@ -339,6 +377,7 @@ def run(a, checks, summary):
             "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MAX_GIB": str(a.presave_max_gib),
             "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_LEAD_S": str(a.lead_s),
             "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MIB_PER_ITER": str(a.mib_per_iter),
+            "TRTLLM_MOONCAKE_STORE_L1_RESOLVE": a.resolver,
         }
     )
     source = graft_mooncake_store(a.src)
@@ -436,17 +475,128 @@ def run(a, checks, summary):
             view[index] = base[:, None] + words[None, :n]
 
     # ---- garbage collections (any thread's: each stops every thread) ----
-    gc_state = {"start": None, "ms": 0.0, "pauses": []}
+    gc_state = {
+        "start": None,
+        "ms": 0.0,
+        "pauses": [],
+        "count": [0, 0, 0],
+        "full_ms": 0.0,
+        "census_due": 0,
+        "census": [],
+        "middle": 0,
+        "young": None,
+        "promoted": {},
+        "promoted_by_package": {},
+        "promotion_samples": 0,
+        "sample_ms": 0.0,
+        "sample_now": 0.0,
+    }
+
+    def type_name(kind):
+        return f"{kind.__module__}.{kind.__qualname__}"
+
+    def package_of(kind):
+        module = kind.__module__ or "?"
+        if module.startswith(PKG):
+            return "mooncake_store (" + module.rsplit(".", 1)[-1] + ")"
+        return module.split(".")[0]
 
     def on_gc(phase, info):
+        generation = info.get("generation")
         if phase == "start":
             gc_state["start"] = time.perf_counter()
-        elif gc_state["start"] is not None:
-            ms = 1e3 * (time.perf_counter() - gc_state["start"])
-            gc_state["start"] = None
-            gc_state["ms"] += ms
-            if ms >= 5.0:
-                gc_state["pauses"].append((round(ms, 1), info.get("generation")))
+            gc_state["sample_now"] = 0.0
+            if generation == 1 and a.gc_promotion_every > 0:
+                gc_state["middle"] += 1
+                if gc_state["middle"] % a.gc_promotion_every == 0:
+                    # The young objects (by id) a middle-generation collection is about to promote if they live.
+                    began = time.perf_counter()
+                    gc_state["young"] = {
+                        id(o): type(o) for g in (0, 1) for o in gc.get_objects(generation=g)
+                    }
+                    gc_state["sample_now"] += 1e3 * (time.perf_counter() - began)
+            return
+        if gc_state["start"] is None:
+            return
+        if generation == 1 and gc_state["young"] is not None:
+            began = time.perf_counter()
+            young, gc_state["young"] = gc_state["young"], None
+            promoted, by_package = gc_state["promoted"], gc_state["promoted_by_package"]
+            for o in gc.get_objects(generation=2):
+                kind = young.get(id(o))
+                if kind is not None and type(o) is kind:
+                    name = type_name(kind)
+                    promoted[name] = promoted.get(name, 0) + 1
+                    package = package_of(kind)
+                    by_package[package] = by_package.get(package, 0) + 1
+            gc_state["promotion_samples"] += 1
+            gc_state["sample_now"] += 1e3 * (time.perf_counter() - began)
+        # The collection itself, without the sampling done in it (counted apart, also taken out of the hook's time).
+        gc_state["sample_ms"] += gc_state["sample_now"]
+        ms = 1e3 * (time.perf_counter() - gc_state["start"]) - gc_state["sample_now"]
+        gc_state["start"] = None
+        gc_state["ms"] += ms
+        if generation is not None:
+            gc_state["count"][generation] += 1
+        if generation == 2:
+            gc_state["full_ms"] += ms
+            if len(gc_state["census"]) + gc_state["census_due"] < a.gc_census:
+                gc_state["census_due"] += 1
+        if ms >= 5.0:
+            gc_state["pauses"].append((round(ms, 1), generation))
+
+    def take_census(when):
+        """Tracked objects by type and by package, generation sizes, and the pre-saver's structures."""
+        began = time.perf_counter()
+        objects = gc.get_objects()
+        by_type, by_package = {}, {}
+        for o in objects:
+            kind = type(o)
+            name = type_name(kind)
+            by_type[name] = by_type.get(name, 0) + 1
+            package = package_of(kind)
+            by_package[package] = by_package.get(package, 0) + 1
+        mirror = presaver.mirror
+        census = {
+            "when_s": round(when, 1),
+            "tracked": len(objects),
+            "generations": [len(gc.get_objects(generation=g)) for g in range(3)],
+            "frozen": gc.get_freeze_count(),
+            "by_package": sorted(by_package.items(), key=lambda kv: -kv[1])[:15],
+            "by_type": sorted(by_type.items(), key=lambda kv: -kv[1])[:30],
+            "mirror": {
+                name: len(getattr(mirror, name))
+                for name in (
+                    "nodes",
+                    "by_conn",
+                    "lru",
+                    "cold_saved",
+                    "pending",
+                    "tips",
+                    "released_early",
+                    "holds",
+                    "requests",
+                    "_spare",
+                )
+                if hasattr(mirror, name)
+            },
+            "presaver": {
+                "paths": len(presaver._paths),
+                "sample_batches": len(presaver._sample_batches),
+                "capture_wait": len(getattr(presaver, "_capture_wait", ())),
+                "save_queue": worker._save_queue.qsize(),
+            },
+            "harness": {
+                "conversations": len(conversations),
+                "active": len(active),
+                "closing": len(closing),
+            },
+            "ms": 0.0,
+        }
+        del objects
+        census["ms"] = round(1e3 * (time.perf_counter() - began), 1)
+        gc_state["census"].append(census)
+        print(f"gc census gpu={a.device}: {json.dumps(census)}", flush=True)
 
     gc.callbacks.append(on_gc)
 
@@ -561,15 +711,45 @@ def run(a, checks, summary):
     iteration = 0
     previous = None
     cycles_per_ms = 1.5e6
+    default_thresholds = gc.get_threshold()
+    if a.gc_gen0 > 0:
+        gc.set_threshold(a.gc_gen0)
+    stats_of = presaver._stats
+    slow_hooks = []  # (net ms, total ms, collections ms, per-phase ms, lookups, save queue)
     while time.monotonic() - started < a.seconds or active:
         iteration += 1
         if previous is not None:
             previous.synchronize()  # the host runs at most one iteration ahead of the GPU
-        gc_before = gc_state["ms"]
+        gc_before = gc_state["ms"] + gc_state["sample_ms"]
+        since = stats_of.since
+        phases_before = {name: entry[0] for name, entry in stats_of.phase_ms.items()}
+        lookups_before = stats_of.matches
         t0 = time.perf_counter()
         worker.l1_presave(kvm, current, execution)
-        hook_ms.append(1e3 * (time.perf_counter() - t0))
-        hook_gc_ms.append(gc_state["ms"] - gc_before)
+        total = 1e3 * (time.perf_counter() - t0)
+        collected = gc_state["ms"] + gc_state["sample_ms"] - gc_before
+        hook_ms.append(total)
+        hook_gc_ms.append(collected)
+        if stats_of.since == since:  # the 30 s line did not reset the phase sums inside this hook
+            slow_hooks.append(
+                (
+                    round(total - collected, 1),
+                    round(total, 1),
+                    round(collected, 1),
+                    {
+                        name: round(entry[0] - phases_before.get(name, 0.0), 1)
+                        for name, entry in stats_of.phase_ms.items()
+                    },
+                    stats_of.matches - lookups_before,
+                    worker._save_queue.qsize(),
+                )
+            )
+            if len(slow_hooks) > 64:
+                slow_hooks.sort(key=lambda h: -h[0])
+                del slow_hooks[8:]
+        if gc_state["census_due"]:
+            gc_state["census_due"] -= 1
+            take_census(time.monotonic() - started)
         if (
             inject_kind
             and not any(injected.values())
@@ -600,6 +780,7 @@ def run(a, checks, summary):
         previous = torch.cuda.Event()
         previous.record(execution)
     elapsed = time.monotonic() - started
+    gc.set_threshold(*default_thresholds)
     while closing:
         closing.popleft()[1].close()
     for _ in range(3):
@@ -622,6 +803,7 @@ def run(a, checks, summary):
     net = [total - collected for total, collected in zip(hook_ms, hook_gc_ms)]
     slowest = sorted(zip(hook_ms, hook_gc_ms), reverse=True)[:5]
     gc.callbacks.remove(on_gc)
+    slow_hooks.sort(key=lambda h: -h[0])
     summary.update(
         {
             "elapsed_s": elapsed,
@@ -644,12 +826,26 @@ def run(a, checks, summary):
                 "max": hook[-1] if hook else 0.0,
                 "max_net_of_gc": max(net) if net else 0.0,
                 "slowest_with_gc_ms": [(round(t, 1), round(g, 1)) for t, g in slowest],
+                "slowest_net": slow_hooks[:5],
             },
             "gc": {
                 "ms": round(gc_state["ms"], 1),
                 "pauses_over_5ms": len(gc_state["pauses"]),
                 "largest": sorted(gc_state["pauses"], reverse=True)[:5],
                 "in_hooks_ms": round(sum(hook_gc_ms), 1),
+                "collections": gc_state["count"],
+                "full_ms": round(gc_state["full_ms"], 1),
+                "thresholds": [a.gc_gen0 or default_thresholds[0], *default_thresholds[1:]],
+                "census": gc_state["census"],
+                "promotion_samples": gc_state["promotion_samples"],
+                "promoted_by_package": sorted(
+                    gc_state["promoted_by_package"].items(), key=lambda kv: -kv[1]
+                )[:15],
+                "promoted_by_type": sorted(gc_state["promoted"].items(), key=lambda kv: -kv[1])[
+                    :30
+                ],
+                "sampling_ms": round(gc_state["sample_ms"], 1),
+                "switch_interval_ms": 1e3 * sys.getswitchinterval(),
             },
             "injected": injected,
             "report": line,
@@ -701,8 +897,10 @@ def run(a, checks, summary):
     checks.ok(
         summary["hook_ms"]["max_net_of_gc"] <= a.max_hook_ms,
         "stress.hook_max",
-        f"max {summary['hook_ms']['max_net_of_gc']:.2f} ms net of garbage collections; slowest hooks "
-        f"(ms, of which collections) {summary['hook_ms']['slowest_with_gc_ms']}; collections {summary['gc']}",
+        f"max {summary['hook_ms']['max_net_of_gc']:.2f} ms net of garbage collections; slowest net (net, total, "
+        f"collections, per phase, lookups, save queue) {summary['hook_ms']['slowest_net'][:3]}; slowest (ms, of "
+        f"which collections) {summary['hook_ms']['slowest_with_gc_ms']}; collections "
+        f"{ {k: summary['gc'][k] for k in ('ms', 'collections', 'full_ms', 'largest', 'thresholds')} }",
     )
     for req in active:
         req.cache.close()
