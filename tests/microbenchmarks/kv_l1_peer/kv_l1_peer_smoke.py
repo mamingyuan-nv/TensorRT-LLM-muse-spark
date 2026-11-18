@@ -29,8 +29,9 @@ request whose prefix only rank t+1 holds:
   route    every rank probes the round with `probe_reuse` (the router's probe) and allgathers the matches; the routes
            `on_routed` derives must name donor t+1 and the whole prompt
   pin      the donor pins with a transient suspended cache (`create_kv_cache`) and grants after its stream event
-  copy     the target allocates its own pages, zero-fills them, and `load` copies from the donor's mapping (batched
-           cudaMemcpyBatchAsync), then the same again one cudaMemcpy per copy; both checked byte for byte on the GPU
+  copy     the target allocates its own pages, zero-fills them, and `submit`s the load as the connector does: the
+           service's own loader thread copies from the donor's mapping (batched cudaMemcpyBatchAsync), then the same
+           again one cudaMemcpy per copy; both checked byte for byte on the GPU
   release  the donor's pin closes once the target released it
   decline  a donor at its pin cap declines; the target sees it before reserving
   window   a load trimmed below the donor's sliding window fails with donor_page_missing and releases the pin
@@ -409,20 +410,25 @@ def run(a, torch, comm, rank, world, dev, checks):
                 peer_load = L.protocol.PeerLoad(request_id, donor_of, 0, load_end, pages)
                 if copier is not None:
                     service._copier = copier
-                loader_stream = torch.cuda.Stream()
+                done = threading.Event()
+                started = time.perf_counter()
 
-                def loader():
-                    # A new thread starts on device 0; the connector's loader threads set theirs too.
-                    torch.cuda.set_device(dev)
-                    started = time.perf_counter()
-                    try:
-                        result["bytes"] = service.load(peer_load, ready, loader_stream)
-                    except Exception as exc:  # noqa: BLE001
-                        result["error"] = exc
+                def finished_load(error):
+                    # On the service's own loader thread, as the connector's callback runs.
                     result["s"] = time.perf_counter() - started
+                    if error is None:
+                        result["bytes"] = sum(
+                            region.size
+                            for g, entries in pages.items()
+                            for _ in entries
+                            for region in layout.groups[g].regions
+                        )
+                    else:
+                        result["error"] = error
+                    done.set()
 
-                state["thread"] = threading.Thread(target=loader)
-                state["thread"].start()
+                service.submit(peer_load, ready, finished_load)
+                state["thread"] = done
             else:
                 service.forget(request_id)
         except Exception as exc:  # noqa: BLE001
@@ -430,14 +436,12 @@ def run(a, torch, comm, rank, world, dev, checks):
         thread = state["thread"]
         finished = drive(
             lambda: (
-                (thread is None or not thread.is_alive())
+                (thread is None or thread.is_set())
                 and not service.pins.pins
                 and not service._outbox
             ),
             a.timeout_s,
         )
-        if thread is not None:
-            thread.join(timeout=5)
         comm.Barrier()
         checks.ok(
             finished,
