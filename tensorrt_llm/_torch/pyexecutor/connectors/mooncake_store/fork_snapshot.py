@@ -80,9 +80,11 @@ __all__ = [
 
 #: Set to 1 to store the window at a request's fork point (this module). Default off.
 FORK_SNAPSHOT_ENV = "TRTLLM_MOONCAKE_STORE_FORK_SNAPSHOT"
-#: Shallowest fork point that takes a snapshot, in tokens.
+#: Shallowest fork point that takes a snapshot, in tokens. 16384 by default: a snapshot costs its window's pool bytes
+#: for as long as it is retained whatever its depth, while a hit saves at most P tokens. In run 1972120 (8192)
+#: snapshots at 8-16 k saved 8.5 k tokens each against ~13 k of pool cost; every deeper bucket 20-90 k (net positive).
 FORK_SNAPSHOT_MIN_TOKENS_ENV = "TRTLLM_MOONCAKE_STORE_FORK_SNAPSHOT_MIN_TOKENS"
-DEFAULT_FORK_SNAPSHOT_MIN_TOKENS = 8192
+DEFAULT_FORK_SNAPSHOT_MIN_TOKENS = 16384
 #: Fewest tokens between where the request resumed and its fork point (what a later fork at P recomputes without the
 #: snapshot when it resumes where this request did, e.g. a rewound hit); at least one.
 FORK_SNAPSHOT_MIN_GAIN_ENV = "TRTLLM_MOONCAKE_STORE_FORK_SNAPSHOT_MIN_GAIN_TOKENS"
