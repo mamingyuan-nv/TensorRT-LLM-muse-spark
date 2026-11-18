@@ -754,6 +754,30 @@ def test_the_service_times_its_routing_rounds_and_polls(small_chunks):
     assert a.service.stats._phases["on_routed"][0] == 1
 
 
+def test_holder_factory_lists_the_pins_pages_with_the_passed_window_masked():
+    stale_calls = []
+
+    def stale_range(group, history):
+        stale_calls.append((group, history))
+        return (0, 0) if group == 0 else (0, history // TPB - 2)  # group 1: a window of 2 blocks
+
+    factory = service_module.HolderFactory(
+        impl=None,
+        derive_salt=lambda salt: None,
+        stream=None,
+        stale_range=stale_range,
+        num_groups=2,
+        tokens_per_block=TPB,
+    )
+    holder = FakeHolder(5 * TPB, [[10, 11, 12, 13, 14, 15], [20, 21, 22, 23]])
+    pages = factory.pages(holder, 5)
+    assert pages == [
+        [10, 11, 12, 13, 14],
+        [BAD_PAGE_INDEX, BAD_PAGE_INDEX, BAD_PAGE_INDEX, 23, BAD_PAGE_INDEX],
+    ]
+    assert stale_calls == [(0, 5 * TPB), (1, 5 * TPB)]
+
+
 def test_maybe_create_hands_the_router_the_reach_and_the_phase_timer(monkeypatch):
     monkeypatch.setenv(settings_module.L1_PEER_ENV, "1")
     attached = []
@@ -1390,9 +1414,11 @@ def test_a_release_that_fails_to_send_stays_queued(small_chunks):
 
     b.channel.send = flaky
     b.service.forget(5)
+    polls = b.service.stats._phases.get("poll", [0])[0]
     with pytest.raises(RuntimeError, match="MPI_ERR_OTHER"):
         b.service.poll()
     assert len(b.service._outbox) == 1
+    assert b.service.stats._phases["poll"][0] == polls + 1  # a poll that raised is still timed
     pump(worker)
     assert a.service.pins.pins == {} and a.holders.holders[0].closed
 

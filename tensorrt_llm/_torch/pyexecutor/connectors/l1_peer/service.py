@@ -366,11 +366,12 @@ class L1PeerService:
         if self._closing:
             return
         started = time.perf_counter()
+        placed = 0
         try:
+            placed = sum(len(queued) for queued in placement.values())
             self._on_routed(placement, match_len)
         except Exception as exc:  # noqa: BLE001
             self._warn("routing round", exc)
-        placed = sum(len(queued) for queued in placement.values())
         if placed:
             self.stats.add_phase("on_routed", time.perf_counter() - started, placed)
 
