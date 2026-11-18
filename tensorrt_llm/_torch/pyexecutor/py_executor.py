@@ -4548,6 +4548,19 @@ class PyExecutor:
         (TRTLLM_SCHED_BIND_PREFETCH)."""
         return kv_connector_manager is not None and getattr(scheduler, "_bind_prefetch", False) is True
 
+    def _kv_connector_l1_presave(self) -> None:
+        """Mooncake store L1-exclusive pre-save (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE,
+        connectors/mooncake_store/l1_exclusive.py), at the top of an iteration,
+        before scheduling allocates pages: copies the coldest full-attention
+        blocks the store does not hold into the copy-on-save ring, and orders
+        both streams after the copy. Off: the worker has no `l1_presave`."""
+        if not self._kv_connector_moves_kv:
+            return
+        presave = getattr(self.kv_connector_manager.worker, "l1_presave", None)
+        if presave is not None:
+            presave(self.kv_cache_manager, torch.cuda.current_stream(),
+                    self.execution_stream)
+
     def _dispatch_parked_prefix_loads(self) -> None:
         """Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, default off): a load the scheduler accepted
         and parked is handed to the connector's worker at that pass's batch start. When that start did
@@ -5000,6 +5013,7 @@ class PyExecutor:
                     self._maybe_rebalance_kv_pools()
 
                 self.disagg.handle_errors_synced()
+                self._kv_connector_l1_presave()
                 self._dispatch_parked_prefix_loads()
 
                 scheduled_batch, iter_stats = self._prepare_and_schedule_batch()
@@ -5903,6 +5917,7 @@ class PyExecutor:
                     self._maybe_rebalance_kv_pools()
 
                 self.disagg.handle_errors_synced()
+                self._kv_connector_l1_presave()
                 self._dispatch_parked_prefix_loads()
 
                 # Need to wait for the copy of previous iteration before
