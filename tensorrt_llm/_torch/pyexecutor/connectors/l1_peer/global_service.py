@@ -474,6 +474,10 @@ class L1GlobalService(L1PeerService):
             return "own_worker"
         if not _routable(item):
             return "not_routable"
+        if type(item.request).__name__ == "LightExecutorRequest":
+            # Under the light broadcast only the placed rank gets the prompt, after routing (the KV-cache-aware
+            # router phase A needs turns it off; this keeps a misconfiguration from reading a missing prompt).
+            return "no_prompt"
         if self._hint_end(item, hint) - local < max(
             self._gsettings.min_tokens, self.tokens_per_block
         ):

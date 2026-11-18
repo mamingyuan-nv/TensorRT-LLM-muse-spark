@@ -691,13 +691,21 @@ def test_skip_reasons_never_send_a_pin(small_chunks):  # noqa: F811
         assert totals.get("skip_importing", 0) == 0, (
             "an import starts only for a hint that would be used"
         )
+        light = hinted(7, tokens, world2.endpoint(1))
+        light_cls = type("LightExecutorRequest", (), {})
+        light_request = light_cls()
+        light_request.__dict__.update(vars(light.request))
+        del light_request.input_token_ids
+        light.request = light_request
+        service.on_routed({0: [light]}, zero)
+        assert totals["skip_no_prompt"] == 1 and totals["hints"] == 5
         service._gsettings = gfast(max_inflight=0)
         service.on_routed({0: [hinted(5, tokens, world2.endpoint(1))]}, zero)
         assert totals["skip_inflight_cap"] == 1
         # A request placed on another rank of the worker is that rank's business.
         service._gsettings = gfast()
         service.on_routed({1: [hinted(6, tokens, world2.endpoint(1))]}, zero)
-        assert totals["hints"] == 5
+        assert totals["hints"] == 6
 
 
 def test_reach_scores_the_hinted_prefix_alike_on_every_rank(small_chunks):  # noqa: F811

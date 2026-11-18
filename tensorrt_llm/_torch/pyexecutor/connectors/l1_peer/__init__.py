@@ -46,6 +46,12 @@ Enabling it on a context server (DEP, Mooncake store connector, KVCacheManagerV2
 
 The KV-cache-aware router costs a radix-tree probe of every new request on every rank and a 2-int/request allgather
 per fetch, and turns off TLLM_ADP_LIGHT_BROADCAST (every rank needs every prompt to probe it). Knobs: see `settings`.
+
+Cross-worker reads (phase B, `global_*` modules): with TRTLLM_KV_L1_GLOBAL=1 as well, a rank also loads a prefix that
+a rank of ANOTHER context worker holds, named by the disaggregated frontend's hint (context router type
+``load_balancing_kv_l1``, which keeps load-balancing placement), over a ZMQ side channel for pins and NVLink for the
+copies; donors' pools are mapped lazily on first use. Unset: exactly the intra-worker behaviour above. Knobs: see
+`global_settings`.
 """
 
 from .settings import L1_PEER_ENV, PeerSettings, l1_peer_enabled
