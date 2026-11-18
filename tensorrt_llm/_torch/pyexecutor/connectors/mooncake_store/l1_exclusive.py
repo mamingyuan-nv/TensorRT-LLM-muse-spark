@@ -125,6 +125,8 @@ SAMPLE_BYTES = 32
 SAMPLE_BUFFER_BYTES = 16 << 20
 #: Pending blocks looked at per iteration for a path to resolve (each match resolves a whole path).
 RESOLVE_CANDIDATES = 64
+#: Matched paths whose tokens are kept for the next chunk of the same prompt (at most ~0.5 MiB each at 135k tokens).
+PATH_CACHE = 32
 #: Iteration-start events kept for ordering a copy after a block's producing writes (older blocks use the oldest).
 READY_EVENTS = 16
 #: The request id pre-save queue items carry (no request waits on them).
@@ -467,6 +469,8 @@ class L1Presaver:
         self._sample_keepalive = None
         #: References being captured, oldest first: (done event, buffer offset, nodes).
         self._sample_batches: Deque[Tuple[object, int, List[MirrorNode]]] = deque()
+        #: Paths matched lately: leaf wire -> (leaf, tokens root..leaf), most recent last.
+        self._paths: "OrderedDict[int, Tuple[MirrorNode, bytes]]" = OrderedDict()
         self.engaged = False
         self.iteration = 0
         self._ready: "OrderedDict[int, object]" = OrderedDict()
@@ -808,18 +812,17 @@ class L1Presaver:
                 break
             if mirror.pending.get(candidate.wire) is not candidate or candidate.slots is not None:
                 continue
-            path = mirror.path(candidate)
-            if not path:
+            walk = self._path_tokens(candidate)
+            if walk is None:
                 mirror.resolve_failed(candidate, "unreachable", give_up_after=1)
                 continue
-            tokens = b"".join(n.tokens for n in path)
+            tokens, tail = walk
             results = [self._matcher(tokens, group) for group in self.fa_groups]
             matches += groups
             # From the newest block up: the blocks to resolve are the path's tail; the first block resolved before
             # is checked against this match too (a different page undoes it), and the walk ends there.
-            for depth in range(len(path) - 1, -1, -1):
-                node = path[depth]
-                verdict, slots = self._page_of(depth, results)
+            for node in tail:
+                verdict, slots = self._page_of(node.depth, results)
                 if node.slots is not None:
                     if verdict is None:
                         mirror.set_slots(node, slots)
@@ -833,6 +836,41 @@ class L1Presaver:
         self._stats.matches += matches
         if resolved:
             self._capture(resolved, iteration, fence)
+
+    def _path_tokens(self, node: MirrorNode) -> Optional[Tuple[bytes, List[MirrorNode]]]:
+        """The tokens of the path root..`node`, and the nodes from `node` up to the first one whose path is cached
+        (inclusive, newest first); None when the chain above is not whole.
+
+        A prompt is committed chunk by chunk, each chunk's run hanging off the previous one's last block, so the
+        previous path is reused instead of walking a long chain from its root every chunk.
+        """
+        tail: List[MirrorNode] = []
+        prefix = b""
+        cursor: Optional[MirrorNode] = node
+        while cursor is not None:
+            cached = self._paths.get(cursor.wire)
+            if cached is not None and cached[0] is cursor:
+                prefix = cached[1]
+                tail.append(cursor)
+                break
+            tail.append(cursor)
+            cursor = cursor.parent
+        base = len(prefix) // (4 * self.tokens_per_block)
+        top = tail[-1]
+        uncached = tail[:-1] if prefix else tail
+        if not prefix and top.depth != 0:
+            return None
+        if prefix and top.depth != base - 1:
+            return None
+        for below, above in zip(tail, tail[1:]):
+            if below.conn is None or below.depth != above.depth + 1:
+                return None
+        tokens = prefix + b"".join(n.tokens for n in reversed(uncached))
+        self._paths[node.wire] = (node, tokens)
+        self._paths.move_to_end(node.wire)
+        while len(self._paths) > PATH_CACHE:
+            self._paths.popitem(last=False)
+        return tokens, tail
 
     def _sample_sources(self, node: MirrorNode) -> List[Tuple[int, int]]:
         """(device address, length) of every sample of the block's pages, in reference order."""
@@ -916,9 +954,9 @@ class L1Presaver:
                 spans = []
                 for group, slot in zip(self.fa_groups, node.slots):
                     slot_addresses.append(position)
-                    for base, stride, size in self._geometry[group]:
+                    for region_base, stride, size in self._geometry[group]:
                         dsts.append(position)
-                        srcs.append(base + stride * slot)
+                        srcs.append(region_base + stride * slot)
                         lens.append(size)
                         position += size
                     totals.append(self._page_bytes[group])
@@ -955,9 +993,10 @@ class L1Presaver:
                 if meta
                 else []
             )
-            device = [
-                self._addressing.buffers(page.layer_group_id, page.page_index) for page in pages
-            ]
+            device = {
+                i: self._addressing.buffers(pages[i].layer_group_id, pages[i].page_index)
+                for i in picked
+            }
 
             def before_fn():
                 for i in picked:
