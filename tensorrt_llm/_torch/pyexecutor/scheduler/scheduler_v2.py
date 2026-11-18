@@ -895,6 +895,8 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Registered by PyExecutor; see set_async_transfer_manager.
         self._async_transfer_manager = None
+        # Registered by PyExecutor under the gen relay; see set_page_holder.
+        self._page_holder = None
 
         # Opt-out escape hatch for the blocked-pending-context fast path (see
         # _pending_ctx_certainly_blocked). On by default: the skip is decision-
@@ -996,6 +998,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                     else ""
                 )
             )
+
+    def set_page_holder(self, holds_pages) -> None:
+        """Register `holds_pages() -> bool`: whether finished requests' pages are held for a bounded time and will
+        come back without any scheduling (the gen relay's copy, connectors/mooncake_store/gen_relay.py), so a pass
+        that cannot allocate meanwhile is not a deadlock."""
+        self._page_holder = holds_pages
 
     def set_async_transfer_manager(self, mgr) -> None:
         """Register the AsyncTransferManager the deadlock detector consults.
@@ -3972,7 +3980,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ) or (
             self._async_transfer_manager is not None
             and self._async_transfer_manager.has_any_inflight_requests()
-        )
+        ) or (self._page_holder is not None and self._page_holder())
         if transfer_holding:
             if self._stalled_schedules:
                 logger.debug(
