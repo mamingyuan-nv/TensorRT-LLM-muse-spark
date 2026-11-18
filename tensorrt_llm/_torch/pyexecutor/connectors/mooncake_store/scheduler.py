@@ -1083,6 +1083,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
         probes = self._probes.pop(request.request_id, 0)
+        l1x = self._l1x()
+        if l1x is not None:
+            l1x.release(request.request_id)
         if state is not None and self._ledger:
             self._log_ledger(state, probes)
         if self._copy_on_save:
@@ -1143,6 +1146,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state = self._requests.get(request.request_id)
             if state is not None:
                 self._observe_pages(state, cache_block_ids_by_layer_group)
+        l1x = self._l1x()
+        if l1x is not None:
+            # Its blocks go back to the cold order, with the pages it ends on as the expected ones.
+            l1x.release(request.request_id, cache_block_ids_by_layer_group)
         return self.request_finished(request, [])
 
     def request_reset(self, request: LlmRequest) -> None:
@@ -1153,6 +1160,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """
         state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
+        l1x = self._l1x()
+        if l1x is not None:
+            l1x.release(request.request_id)
 
     def _maybe_report_lookups(self) -> None:
         """Once per LOOKUP_REPORT_INTERVAL_S: the lookup cache's counters and the claim lookup's part timers."""
@@ -1233,6 +1243,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             self._worker = resolve_local_worker()
         return self._worker
 
+    def _l1x(self):
+        """The worker's L1-exclusive pre-saver once engaged (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE), else None."""
+        presaver = getattr(self._worker, "l1_presaver", None)
+        return presaver if presaver is not None and presaver.engaged else None
+
     def _windowed_groups(self) -> Tuple[int, ...]:
         """Sliding-window layer groups of the registered layout."""
         return tuple(getattr(self._require_worker(), "windowed_group_ids", ()))
@@ -1284,6 +1299,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 )
         # The store already has what it supplies, so none of it is written back.
         state.saved_upto = max(state.saved_upto, end)
+        l1x = self._l1x()
+        if l1x is not None and load.is_async and end > first and l1x.covers(state.chain):
+            # L1-exclusive: once the load lands, the end it read lives in this rank's KV cache (evictor demotion).
+            l1x.note_promotion(load.request_id, state.chain.hashes[end - 1], end - first)
         return PrefixLoadTransfers(load.reservation_id, load.is_async, transfers)
 
     def _state_for(
@@ -1373,8 +1392,16 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 first = 0
                 state.resaved = True
                 resaving = True
-        # A re-save lists stored pages on purpose (it refreshes them), so the dedupe stays out of that pass.
-        stored = self._stored_ranges(state, first, limit) if self._save_dedupe and not resaving else []
+        l1x = self._l1x()
+        if l1x is not None and l1x.covers(state.chain):
+            # L1-exclusive (l1_exclusive.py): the full-attention pages stay in this rank's KV cache, which holds
+            # blocks [0, limit) for the request; the worker's pre-saver writes them to the store when they are cold.
+            l1x.hold(request_data.request_id, state.chain.hashes, limit)
+            stored = []
+            first = limit
+        else:
+            # A re-save lists stored pages on purpose (it refreshes them), so the dedupe stays out of that pass.
+            stored = self._stored_ranges(state, first, limit) if self._save_dedupe and not resaving else []
         start = first
         for lo, hi in (*stored, (limit, limit)):
             for block in range(start, lo):

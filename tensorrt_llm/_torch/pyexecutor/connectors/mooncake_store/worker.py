@@ -50,7 +50,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from queue import Queue
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -242,6 +242,8 @@ class _Snapshot:
     #: Timing events around the copies (the copy-on-save stats line reports their elapsed time).
     started: Optional[torch.cuda.Event] = None
     finished: Optional[torch.cuda.Event] = None
+    #: L1-exclusive pre-save (l1_exclusive.py): called on the save thread with (landed, written, present, bytes).
+    on_put: Optional[Callable[[bool, int, int, int], None]] = None
 
 
 class _SnapshotStats:
@@ -823,6 +825,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: HBM this rank lent to the pool (TRTLLM_MOONCAKE_STORE_LEND_HBM, see hbm_lend.py): mounted at the end of
         #: `register_kv_cache_layout`, unmounted and freed by `shutdown`. None unless lending.
         self._hbm_lender: Optional[HbmLender] = None
+        #: L1-exclusive pre-saver (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE, l1_exclusive.py), set by
+        #: `register_kv_cache_layout`; `l1_presave` is the executor's per-iteration hook. None unless on.
+        self.l1_presaver = None
+        self.l1_presave = None
 
         global _LOCAL_WORKER
         _LOCAL_WORKER = self
@@ -1020,6 +1026,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 else ""
             )
         )
+
+        if self._config.role.saves:
+            from .l1_exclusive import L1Presaver
+
+            self.l1_presaver = L1Presaver.create(self)
+            self.l1_presave = self.l1_presaver.presave if self.l1_presaver is not None else None
 
         if lend_hbm_enabled():
             self._lend_hbm()
@@ -1597,6 +1609,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 loaded_bytes = self._load_pages([transfers], staging, handle, split)
             except Exception as exc:
                 self._release([transfers], "load")
+                self._l1_load_ended(transfers, False)
                 # Thread boundary: the executor thread raises it on its next
                 # call, rather than leaving the request parked forever.
                 logger.error(
@@ -1612,6 +1625,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         self._load_error = exc
                 continue
             self._release([transfers], "load")
+            self._l1_load_ended(transfers, True)
             with self._load_lock:
                 self._finished_prefix_loads.append(reservation_id)
             if split is not None:
@@ -1627,6 +1641,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} loader {index}: {report}, "
                     f"{self._load_queue.qsize()} queued"
                 )
+
+    def _l1_load_ended(self, transfers: RequestTransfers, landed: bool) -> None:
+        """L1-exclusive: tell the pre-saver an asynchronous load ended (loader thread; evictor demotion)."""
+        presaver = self.l1_presaver
+        if presaver is not None:
+            presaver.on_load_landed(transfers, landed)
 
     def _load_pages(
         self,
@@ -2223,6 +2243,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     if landed and snapshot.started is not None:
                         self._snapshot_stats.gpu_ms.append(snapshot.started.elapsed_time(snapshot.finished))
                     self._snapshot_ring.give_back(snapshot.offset)
+                    if snapshot.on_put is not None:
+                        snapshot.on_put(landed, written, present, written_bytes)
                 self._retire_save_item(transfers, landed, written, present)
                 if snapshot is None:
                     # (Copy-on-save released its claims when the copy was ordered.)
