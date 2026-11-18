@@ -227,6 +227,43 @@ def test_missing_objects_are_counted_not_failures():
     test._release()
 
 
+class SlowPool(FakePool):
+    """Every put and get costs `stall` seconds of `clock` (each returns, late); `refuse` makes every put raise after
+    its stall, as a transfer that timed out does."""
+
+    def __init__(self, clock, stall, refuse=False, segments=SEGMENTS):
+        super().__init__(segments)
+        self.clock, self.stall, self.refuse = clock, stall, refuse
+
+    def batch_put_from_multi_buffers(self, *args, **kwargs):
+        self.clock.t += self.stall
+        if self.refuse:
+            raise RuntimeError("transfer timed out")
+        return super().batch_put_from_multi_buffers(*args, **kwargs)
+
+    def batch_get_into_multi_buffers(self, *args, **kwargs):
+        self.clock.t += self.stall
+        return super().batch_get_into_multi_buffers(*args, **kwargs)
+
+
+@pytest.mark.parametrize("refuse", [False, True], ids=["slow", "slow_and_refused"])
+@pytest.mark.parametrize("segments", [[], SEGMENTS], ids=["unhinted", "hinted"])
+def test_selftest_synchronous_part_keeps_to_its_budget(refuse, segments):
+    """SYNC_BUDGET_S bounds the synchronous part (writes, own read-back, manifest), which runs on the executor thread
+    inside layout registration: a pool whose calls crawl must cost bring-up at most the budget plus the one call that
+    began inside it, not a call per target and per manifest slot (16 unhinted targets + 64 slots of refused puts)."""
+    clock = Clock()
+    stall = 3.0
+    pool = SlowPool(clock, stall, refuse=refuse)
+    test = H.StoreSelfTest(pool, rank=0, object_sizes=SIZES, breaker=None, window_s=0.0, segments=list(segments),
+                           node="nodeA", clock=clock)
+    began = clock.t
+    test.run()
+    assert clock.t - began <= H.SYNC_BUDGET_S + stall
+    test.stop()
+    assert not test.failures  # slow is not corrupt: whatever was not read back counts as missing
+
+
 def test_segment_parsers_and_labels():
     detail = json.dumps({"total_segments": 1, "segments": [
         {"segment_name": "10.0.0.1:12300", "te_endpoint": "10.0.0.1:12300", "base_address": "0x7f0000000000",

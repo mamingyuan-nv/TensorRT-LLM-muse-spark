@@ -490,11 +490,17 @@ class StoreSelfTest:
     # -- public --
 
     def run(self) -> None:
-        """Synchronous part (bounded by SYNC_BUDGET_S), then the cross-read thread."""
+        """Synchronous part (bounded by SYNC_BUDGET_S), then the cross-read thread.
+
+        The bound is checked before every store call, not only between placement rounds: this runs on the executor
+        thread inside layout registration, so a pool whose calls crawl would otherwise hold bring-up for a call per
+        target and per manifest slot. Past it, the remaining puts are skipped and the remaining own objects count as
+        missing; at most the one call that began inside the budget overruns it."""
         started = self._clock()
+        deadline = started + SYNC_BUDGET_S
         self._write_own(started)
-        self._read([o for o in self._own], own=True)
-        self._publish_manifest()
+        self._read([o for o in self._own], own=True, deadline=deadline)
+        self._publish_manifest(deadline)
         logger.warning(
             self._row("own read-back", self.writer) + f"; segments from {self._segment_source or 'nowhere (unhinted)'}"
         )
@@ -520,6 +526,8 @@ class StoreSelfTest:
         while targets and attempt <= EXTRA_ROUNDS and self._clock() - started < SYNC_BUDGET_S:
             written: List[str] = []
             for index, name in enumerate(targets):
+                if self._clock() - started >= SYNC_BUDGET_S:
+                    break
                 keys = [f"{SELFTEST_PREFIX}/obj/{self.writer}/{attempt}/{index}/{size}" for size in self._sizes]
                 addresses, offset = [], 0
                 for key, size in zip(keys, self._sizes):
@@ -542,7 +550,11 @@ class StoreSelfTest:
             attempt += 1
         self.uncovered = sorted({s.label for s in self._segments if s.label not in {o.label for o in self._own}})
 
-    def _publish_manifest(self) -> None:
+    def _publish_manifest(self, deadline: Optional[float] = None) -> None:
+        if deadline is not None and self._clock() >= deadline:
+            logger.warning(f"mooncake-store rank {self._rank} self-test: budget spent before the manifest; other ranks "
+                           "will not read ours")
+            return
         manifest = {
             "writer": self.writer, "node": self.node, "rank": self._rank, "segment": self.segment_name,
             "hbm": self._hbm, "objects": [[o.key, o.size, o.label] for o in self._own],
@@ -560,6 +572,8 @@ class StoreSelfTest:
         except Exception:  # noqa: BLE001
             present = [0] * len(keys)
         for i in [i for i, p in enumerate(present) if p != 1][:64]:
+            if deadline is not None and self._clock() >= deadline:
+                break
             try:
                 result = _put(self._store, [keys[i]], [self._base + self._write_bytes], [MANIFEST_BYTES])[0]
             except Exception:  # noqa: BLE001
@@ -619,7 +633,8 @@ class StoreSelfTest:
         except Exception:  # noqa: BLE001 - half-written or foreign: try again next poll
             return None
 
-    def _read(self, objects: List[_Object], own: bool) -> None:
+    def _read(self, objects: List[_Object], own: bool, deadline: Optional[float] = None) -> None:
+        """Read `objects` back and check them; with `deadline`, batches not begun by then count as missing."""
         fits = [o for o in objects if 0 < (o.size + 63) // 64 * 64 <= self._read_bytes]
         for o in objects:
             if o not in fits:  # larger than this reader's buffer (another layout): not read
@@ -630,6 +645,10 @@ class StoreSelfTest:
         per_batch = max(1, self._read_bytes // slot)
         for start in range(0, len(fits), per_batch):
             batch = fits[start:start + per_batch]
+            if deadline is not None and self._clock() >= deadline:
+                for o in fits[start:]:
+                    self.matrix.setdefault((o.writer, o.label), [0, 0, 0])[2] += 1
+                return
             offsets = [self._write_bytes + j * slot for j in range(len(batch))]
             span = self._view[self._write_bytes:self._write_bytes + len(batch) * slot]
             span[:] = 0xA5
