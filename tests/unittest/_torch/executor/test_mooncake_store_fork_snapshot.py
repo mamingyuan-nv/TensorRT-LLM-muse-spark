@@ -896,3 +896,8 @@ def test_snapshot_settings_from_the_environment(fork_env):
         0,
         False,
     )
+
+
+def test_snapshot_default_depth_is_16k_tokens(fork_env):
+    fork_env.delenv(FORK_SNAPSHOT_MIN_TOKENS_ENV)
+    assert make_scheduler(FakeWindowWorker())._fork.min_tokens == 16384
