@@ -46,6 +46,10 @@ for the KV this connector stores:
   +150 GiB of pool.
 * Every remove is `batch_remove(keys, force=False)`. There is no force path:
   a leased (read in flight) or incomplete (put in flight) key is never removed.
+* Demotion (L1-exclusive, l1_exclusive.py): a rank whose asynchronous load brought every full-attention block of a
+  stored prompt end into its KV cache sends that end's uid; when the pool needs room, the full-attention blocks no
+  other retained end shares go first, before any unit is evicted. Window pages are never demoted, and a demoted end
+  stays indexed (its blocks come back when that rank pre-saves them).
 
 Removing a key never changes what a request computes. The master evicts keys
 all the time, and every resume is probed and loaded byte for byte or restarted.
@@ -84,10 +88,21 @@ def _note(message: str) -> None:
     logger.warning(message)
 
 
-__all__ = ["EndpointPublisher", "PoolEvictor", "UnitIndex", "endpoint_message", "commit_block"]
+__all__ = [
+    "EndpointPublisher",
+    "PoolEvictor",
+    "UnitIndex",
+    "commit_block",
+    "demote_message",
+    "endpoint_message",
+]
 
 #: Message tag; bumped with any change to the message layout.
 MAGIC = b"mooncake-store-evict/2"
+#: Demotion message tag (L1-exclusive): frames [tag, JSON header {uid, blocks, rank}, b""].
+DEMOTE_MAGIC = b"mooncake-store-demote/1"
+#: Demoted ends queued at once, at most (oldest dropped first).
+DEMOTE_QUEUE_CAP = 65536
 #: Mooncake ErrorCode values (mooncake-store/include/types.h) a remove can answer with.
 REPLICA_IS_NOT_READY = -703
 OBJECT_NOT_FOUND = -704
@@ -159,6 +174,12 @@ def endpoint_message(
         "rank": int(rank),
     }
     return [MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(hashes[:end_block])]
+
+
+def demote_message(*, end_hash: bytes, blocks: int, rank: int) -> List[bytes]:
+    """The frames of one demotion: the end's uid (the chain hash of its last block) and the blocks the load brought."""
+    header = {"uid": bytes(end_hash).hex(), "blocks": int(blocks), "rank": int(rank)}
+    return [DEMOTE_MAGIC, json.dumps(header, separators=(",", ":")).encode(), b""]
 
 
 @dataclass
@@ -370,8 +391,12 @@ class UnitIndex:
             k = self.key(g, unit.hash_at(b))
             rest.append(k)
             key_bytes[k] = self.bytes_per_page[g]
-        # Full-attention blocks: the suffix of the path no other retained end shares (references only fall along a
-        # path, since every end that holds block i holds all blocks before it).
+        self._fa_suffix(unit, rest, key_bytes)
+        return Removal(unit, commit_keys, rest, key_bytes)
+
+    def _fa_suffix(self, unit: EndpointUnit, rest: List[str], key_bytes: Dict[str, int]) -> None:
+        """Full-attention blocks: the suffix of the path no other retained end shares (references only fall along a
+        path, since every end that holds block i holds all blocks before it)."""
         block = unit.end - 1
         while block >= 0 and self.block_refs.get(unit.hash_at(block), 0) <= 1:
             for g in self.global_groups:
@@ -379,7 +404,13 @@ class UnitIndex:
                 rest.append(k)
                 key_bytes[k] = self.bytes_per_page[g]
             block -= 1
-        return Removal(unit, commit_keys, rest, key_bytes)
+
+    def fa_removal(self, unit: EndpointUnit) -> Removal:
+        """Demotion: only the full-attention blocks no other retained end shares; no window page, no commit."""
+        rest: List[str] = []
+        key_bytes: Dict[str, int] = {}
+        self._fa_suffix(unit, rest, key_bytes)
+        return Removal(unit, [], rest, key_bytes)
 
     def evicted(self, unit: EndpointUnit) -> None:
         self._forget(unit)
@@ -414,6 +445,8 @@ class EndpointPublisher:
         self.address = address
         self.sent = 0
         self.dropped = 0
+        #: Demotions sent (L1-exclusive; dropped ones count in `dropped`).
+        self.demoted = 0
         #: Seconds spent inside publish calls (a bound on the GIL time the evictor costs a save thread).
         self.busy_s = 0.0
         self.max_call_s = 0.0
@@ -474,7 +507,20 @@ class EndpointPublisher:
                 _note(
                     f"mooncake-store rank {worker._rank} evictor publisher: sent {self.sent}, dropped {self.dropped}, "
                     f"{self.busy_s * 1e3:.1f} ms in publish calls (max {self.max_call_s * 1e3:.2f} ms)"
+                    + (f", demotions sent {self.demoted}" if self.demoted else "")
                 )
+
+    def demote(self, end_hash: bytes, blocks: int) -> None:
+        """L1-exclusive: an asynchronous load brought every full-attention block of the stored end `end_hash` names
+        into this rank's KV cache. Called on a loader thread; never blocks (a message the socket cannot queue is
+        dropped and counted)."""
+        frames = demote_message(end_hash=end_hash, blocks=blocks, rank=self._worker._rank)
+        with self._lock:
+            try:
+                self._socket.send_multipart(frames, flags=self._noblock)
+                self.demoted += 1
+            except self._again:
+                self.dropped += 1
 
     def close(self) -> None:
         with self._lock:
@@ -537,8 +583,13 @@ class PoolEvictor:
             "received": 0, "malformed": 0, "units_evicted": 0, "refused_in_use": 0, "removed_keys": 0,
             "removed_bytes": 0, "leased_keys": 0, "gone_keys": 0, "garbage_removed": 0, "garbage_given_up": 0,
             "passes": 0, "errors": 0,
+            "demote_received": 0, "demote_unknown": 0, "demote_queued": 0, "demoted_units": 0, "demoted_keys": 0,
+            "demoted_bytes": 0, "demote_leased": 0, "demote_gone": 0,
         }
         self.engaged = False
+        #: Demoted ends (L1-exclusive), oldest first: their exclusive full-attention blocks go first under pressure.
+        self.demoted: Dict[bytes, None] = {}
+        self.demote_engaged = False
 
     def receive(self, header: dict, path: bytes) -> None:
         self.stats["received"] += 1
@@ -561,6 +612,58 @@ class PoolEvictor:
             # A save stored (or found) these keys again for a retained end: they are no longer garbage.
             for key in self.index.keys_of(unit) & self.garbage.keys():
                 self.garbage.pop(key, None)
+
+    def demote(self, header: dict) -> None:
+        """Queue the end a demotion names (a retained, clean unit at least `blocks` deep); anything else is ignored."""
+        self.stats["demote_received"] += 1
+        try:
+            uid = bytes.fromhex(header["uid"])
+            blocks = int(header.get("blocks", 0))
+        except (KeyError, ValueError, TypeError):
+            self.stats["malformed"] += 1
+            return
+        unit = self.index.units.get(uid)
+        if unit is None or not unit.clean or unit.end < blocks:
+            self.stats["demote_unknown"] += 1
+            return
+        if uid in self.demoted:
+            return
+        if len(self.demoted) >= DEMOTE_QUEUE_CAP:
+            self.demoted.pop(next(iter(self.demoted)))
+        self.demoted[uid] = None
+        self.stats["demote_queued"] += 1
+        if not self.demote_engaged:
+            self.demote_engaged = True
+            _note(
+                f"mooncake-store evictor demotion engaged: first end promoted into a rank's KV cache (end block "
+                f"{unit.end}, rank {header.get('rank')}); its unshared full-attention blocks go first under pressure"
+            )
+
+    def _evict_demoted(self, need: int) -> int:
+        """Remove demoted ends' unshared full-attention blocks, oldest demotion first, until `need` bytes are freed.
+
+        No commit page and no garbage retry: a key a load still leases stays (the end is in use), and a block a rank
+        pre-saves again later is the store's copy of a cold block, which a retry must not take.
+        """
+        freed = 0
+        while self.demoted and freed < need:
+            uid = next(iter(self.demoted))
+            del self.demoted[uid]
+            unit = self.index.units.get(uid)
+            if unit is None:
+                continue
+            plan = self.index.fa_removal(unit)
+            for key, rc in zip(plan.rest_keys, self._remove_keys(plan.rest_keys)):
+                if rc == 0:
+                    freed += plan.key_bytes[key]
+                    self.stats["demoted_keys"] += 1
+                    self.stats["demoted_bytes"] += plan.key_bytes[key]
+                elif rc in IN_USE:
+                    self.stats["demote_leased"] += 1
+                else:
+                    self.stats["demote_gone"] += 1
+            self.stats["demoted_units"] += 1
+        return freed
 
     def _remove_keys(self, keys: List[str]) -> List[int]:
         if not keys:
@@ -634,7 +737,7 @@ class PoolEvictor:
         if capacity <= 0 or allocated <= self.high * capacity:
             return 0
         need = allocated - self.low * capacity
-        freed, in_use = 0, []
+        freed, in_use = self._evict_demoted(need), []
         for _ in range(self.max_units_per_pass):
             if freed >= need:
                 break
@@ -680,6 +783,13 @@ class PoolEvictor:
                 f"{self.index.small_added} small ends indexed, {self.index.small_retained} retained"
                 if self.index.demote_small_tokens else ""
             )
+            + (
+                f"; L1 demotions received {s['demote_received']} (unknown {s['demote_unknown']}, queued "
+                f"{s['demote_queued']}, pending {len(self.demoted)}): {s['demoted_units']} ends, "
+                f"{s['demoted_bytes'] / (1 << 30):.1f} GiB ({s['demoted_keys']} keys) removed, leased "
+                f"{s['demote_leased']}, gone {s['demote_gone']}"
+                if s["demote_received"] else ""
+            )
         )
 
 
@@ -724,8 +834,11 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                         frames = pull.recv_multipart(flags=zmq.NOBLOCK)
                     except zmq.Again:
                         break
-                    if len(frames) != 3 or frames[0] != MAGIC:
+                    if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC):
                         evictor.stats["malformed"] += 1
+                        continue
+                    if frames[0] == DEMOTE_MAGIC:
+                        evictor.demote(json.loads(frames[1]))
                         continue
                     evictor.receive(json.loads(frames[1]), frames[2])
             now = time.monotonic()
