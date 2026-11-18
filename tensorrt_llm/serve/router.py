@@ -516,6 +516,15 @@ class Router(ABC):
                               req_id: Optional[int] = None) -> tuple[str, dict]:
         """Select server by request and return some intermediate information"""
 
+    async def note_ctx_placement(self, key: int, server: str,
+                                 rank: Optional[int]) -> None:
+        """A context response from ``server`` names its attention-DP ``rank``.
+
+        ``key`` is the id the request was routed with. Only routers that keep a
+        cross-worker prefix index (``KvL1HintLoadBalancingRouter``) use it.
+        """
+        del key, server, rank
+
     @abstractmethod
     async def finish_request(self,
                              request: OpenAIRequest,
@@ -1121,6 +1130,106 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             num_tokens = self._coord_request_tokens.pop(req_id, 0)
             if server is not None and server in self._server_state:
                 await self._server_state[server].decrement_load_by(num_tokens)
+
+
+class KvL1HintLoadBalancingRouter(LoadBalancingRouter):
+    """Load-balancing placement plus a cross-worker donor hint per request.
+
+    Router type ``load_balancing_kv_l1`` (context router only; the context
+    workers run TRTLLM_KV_L1_GLOBAL=1). Placement is exactly
+    ``LoadBalancingRouter``'s; for each placed request the router also names
+    the rank of another context worker that holds the longest cached prefix
+    (``kv_l1_index.KvL1Hinter``), returned in the route info as
+    ``kv_l1_hint``. The disaggregated service attaches it to the context
+    request and reports the rank its response names
+    (``note_ctx_placement``), which feeds the index.
+
+    Router ``args`` (besides ``LoadBalancingRouter``'s): kv_l1_capacity_tokens
+    (cached prefix tokens assumed per context rank, default 1.5M),
+    kv_l1_min_tokens (minimum gain over the chosen worker's own prefix,
+    default 2048), kv_l1_tokens_per_block (32), kv_l1_block_bytes (128),
+    kv_l1_bytes_per_token (4.0), kv_l1_pending (65536), kv_l1_report_s (30).
+    """
+
+    def __init__(self,
+                 server_role: ServerRole,
+                 servers: List[str] = None,
+                 metadata_server_cfg: MetadataServerConfig = None,
+                 metadata_server: JsonDictionary = None,
+                 kv_l1_capacity_tokens: int = 1_500_000,
+                 kv_l1_min_tokens: int = 2048,
+                 kv_l1_tokens_per_block: int = 32,
+                 kv_l1_block_bytes: int = 128,
+                 kv_l1_bytes_per_token: float = 4.0,
+                 kv_l1_pending: int = 65536,
+                 kv_l1_report_s: float = 30.0,
+                 **kwargs):
+        super().__init__(server_role, servers, metadata_server_cfg,
+                         metadata_server, **kwargs)
+        from tensorrt_llm.serve.kv_l1_index import KvL1Hinter
+        self._kv_l1 = KvL1Hinter(capacity_tokens=kv_l1_capacity_tokens,
+                                 min_tokens=kv_l1_min_tokens,
+                                 tokens_per_block=kv_l1_tokens_per_block,
+                                 block_bytes=kv_l1_block_bytes,
+                                 bytes_per_token=kv_l1_bytes_per_token,
+                                 pending=kv_l1_pending,
+                                 report_s=kv_l1_report_s)
+        logger.info(f"KvL1HintLoadBalancingRouter[{server_role}]: "
+                    f"{self._kv_l1.describe()}")
+
+    async def _prepare_server(self, server: str):
+        await super()._prepare_server(server)
+        endpoints = self._server_info.get(server, {}).get("kv_l1_endpoints")
+        self._kv_l1.set_endpoints(server, endpoints)
+        if not endpoints and server in self._prepared_ready_servers:
+            logger.info(f"KvL1HintLoadBalancingRouter: {server} publishes no "
+                        "kv_l1_endpoints; it is never a donor")
+
+    def _on_servers_updated(self, old_servers, new_servers):
+        super()._on_servers_updated(old_servers, new_servers)
+        for server in set(old_servers) - set(new_servers):
+            self._kv_l1.drop_worker(server)
+
+    def routing_key(self, request: OpenAIRequest) -> dict:
+        key = super().routing_key(request)
+        key["kv_l1"] = self._kv_l1.to_key(self._kv_l1.blocks(request))
+        return key
+
+    def _with_hint(self, info: dict, key: int, server: str, blocks) -> dict:
+        try:
+            hint = self._kv_l1.hint(key, server, blocks)
+        except Exception as e:  # noqa: BLE001 - a hint is only an optimization
+            logger.warning(f"KvL1HintLoadBalancingRouter: no hint: {e}")
+            hint = None
+        return info if hint is None else {**info, "kv_l1_hint": hint}
+
+    async def get_next_server(self,
+                              request: OpenAIRequest,
+                              exclude_server: Optional[str] = None,
+                              req_id: Optional[int] = None) -> tuple[str, dict]:
+        server, info = await super().get_next_server(request, exclude_server,
+                                                     req_id)
+        try:
+            # Hashing a long prompt is CPU work: keep it off the event loop.
+            blocks = await asyncio.to_thread(self._kv_l1.blocks, request)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"KvL1HintLoadBalancingRouter: no hint: {e}")
+            return server, info
+        key = id(request) if req_id is None else req_id
+        return server, self._with_hint(info, key, server, blocks)
+
+    async def get_next_server_by_key(self,
+                                     routing_key,
+                                     exclude_server=None,
+                                     req_id=None):
+        server, info, req_id = await super().get_next_server_by_key(
+            routing_key, exclude_server=exclude_server, req_id=req_id)
+        blocks = self._kv_l1.from_key((routing_key or {}).get("kv_l1"))
+        return server, self._with_hint(info, req_id, server, blocks), req_id
+
+    async def note_ctx_placement(self, key: int, server: str,
+                                 rank: Optional[int]) -> None:
+        self._kv_l1.note(key, server, rank)
 
 
 class KvCacheAwareRouter(BlockHashMixin, LoadBalancingMixin, Router):
@@ -2023,6 +2132,11 @@ class CoordinatorDelegatingRouter(Router):
             maxsize=COORDINATOR_FINISH_QUEUE_SIZE)
         self._finish_workers: set[asyncio.Task] = set()
         self._dropped_finishes = 0
+        # Context ranks reported to the coordinator's KV L1 index
+        # (note_ctx_placement), and how many were dropped.
+        self._kv_l1_note_tasks: set[asyncio.Task] = set()
+        self._kv_l1_notes_in_flight = 0
+        self._kv_l1_notes_dropped = 0
         # Coordinator HTTP-client API latency (includes network round-trip to the
         # coordinator + its in-process handler). Compare against the owner-side
         # [coord_api] to isolate the fleet /select|/finish HTTP overhead.
@@ -2175,6 +2289,48 @@ class CoordinatorDelegatingRouter(Router):
         del session
         self._enqueue_finish(self._request_id(request, req_id), success)
 
+    async def note_ctx_placement(self, key: int, server: str,
+                                 rank: Optional[int]) -> None:
+        """Forward a context response's rank to the coordinator's index.
+
+        Fire-and-forget (``/kv_l1_note``), only for a router that keeps one;
+        at most COORDINATOR_FINISH_WORKERS notes are in flight, more are
+        dropped (the index misses a placement, nothing else).
+        """
+        if not getattr(self._local, "kv_l1_hints", False) or key is None:
+            return
+        if self._kv_l1_notes_in_flight >= COORDINATOR_FINISH_WORKERS:
+            self._kv_l1_notes_dropped += 1
+            return
+        self._kv_l1_notes_in_flight += 1
+        task = asyncio.create_task(
+            self._post_kv_l1_note({
+                "role": self._role,
+                "req_id": key,
+                "server": server,
+                "rank": rank
+            }))
+        self._kv_l1_note_tasks.add(task)
+        task.add_done_callback(self._kv_l1_note_tasks.discard)
+
+    async def _post_kv_l1_note(self, payload: dict) -> None:
+        try:
+            async with self.session.post(
+                    f"{self._coordinator_url}/kv_l1_note",
+                    data=msgpack.packb(payload, use_bin_type=True),
+                    headers=_MSGPACK_HEADERS,
+                    timeout=min(self._request_timeout_s,
+                                COORDINATOR_FINISH_TIMEOUT_S)) as resp:
+                await resp.read()
+        except Exception as e:  # noqa: BLE001 - the index misses one placement
+            self._kv_l1_notes_dropped += 1
+            if self._kv_l1_notes_dropped in (1, 10, 100, 1000):
+                logger.warning(
+                    f"CoordinatorDelegatingRouter kv_l1_note failed: {e} "
+                    f"({self._kv_l1_notes_dropped} dropped)")
+        finally:
+            self._kv_l1_notes_in_flight -= 1
+
     def _enqueue_finish(self, req_id: int, success: bool) -> None:
         self._ensure_finish_workers()
         try:
@@ -2272,6 +2428,9 @@ class CoordinatorDelegatingRouter(Router):
                 task.cancel()
             await asyncio.gather(*self._finish_workers, return_exceptions=True)
             self._finish_workers.clear()
+        for task in list(self._kv_l1_note_tasks):
+            task.cancel()
+        await asyncio.gather(*self._kv_l1_note_tasks, return_exceptions=True)
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -2292,6 +2451,7 @@ def create_router(
         router_type (str): Type of router to create. Supported values:
             - "round_robin": Creates a RoundRobinRouter (default)
             - "load_balancing": Creates a LoadBalancingRouter, which balances requests or tokens across instances
+            - "load_balancing_kv_l1": LoadBalancingRouter placement plus cross-worker KV L1 donor hints (context)
             - "kv_cache_aware": Creates a KvCacheAwareRouter, which balances requests across instances additionally based on KV cache hits
         servers: List of server URLs
 
@@ -2304,6 +2464,7 @@ def create_router(
     router_map = {
         "round_robin": RoundRobinRouter,
         "load_balancing": LoadBalancingRouter,
+        "load_balancing_kv_l1": KvL1HintLoadBalancingRouter,
         "kv_cache_aware": KvCacheAwareRouter,
         "conversation": ConversationRouter,
     }

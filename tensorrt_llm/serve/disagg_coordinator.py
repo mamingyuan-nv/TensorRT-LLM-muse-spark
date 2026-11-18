@@ -281,7 +281,9 @@ class DisaggCoordinatorService(DisaggCoordinator):
 
     @staticmethod
     def _compact_route_info(info: dict) -> dict:
-        compact = {key: info[key] for key in ("match_length", "num_tokens") if key in info}
+        compact = {
+            key: info[key] for key in ("match_length", "num_tokens", "kv_l1_hint") if key in info
+        }
         disaggregated_params = info.get("server_info", {}).get("disaggregated_params")
         if disaggregated_params is not None:
             compact["server_info"] = {"disaggregated_params": disaggregated_params}
@@ -300,6 +302,11 @@ class DisaggCoordinatorService(DisaggCoordinator):
                 reservation.cancel()
             await self._router_for_role(normalized_role).finish_request_by_id(req_id, success)
         self._api_lat(f"finish[{role}]").record(time.monotonic() - _t0)
+
+    async def note_ctx_placement(self, role: str, req_id, server, rank) -> None:
+        """A fleet worker's context response named its attention-DP rank (cross-worker KV L1 index)."""
+        router = self._router_for_role(self._normalize_role(role))
+        await router.note_ctx_placement(req_id, server, rank)
 
     async def renew(self, role: str, req_id) -> None:
         """Extend an active reservation while a worker retries its backend request."""
