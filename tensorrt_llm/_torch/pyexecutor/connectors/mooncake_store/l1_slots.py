@@ -170,21 +170,24 @@ class SlotOps:
         self._keep: Deque[Tuple[torch.cuda.Event, list]] = deque()
 
     def warm(self) -> None:
-        """Launch every kernel the engine uses once, at engagement: a first launch may load its module and allocate,
-        which can wait for the device -- a forward, if it happens at a rescue."""
-        indices = self._indices(
-            np.zeros((1, len(self._views)), dtype=np.int64), self._streams["copy"]
-        )
-        with torch.cuda.stream(self._streams["copy"]):
-            for g, idx in enumerate(indices):
-                for view, size in zip(self._views[g], self._sizes[g]):
-                    if view.shape[1] == size == self._block_bytes:
-                        torch.index_select(view, 0, idx, out=self._staging[:1])
-                    else:
-                        torch.index_select(
-                            view, 0, idx, out=self._rows[: view.shape[1]].view(1, view.shape[1])
-                        )
-            self._samples(indices).contiguous()
+        """Launch every kernel the engine uses once, at engagement, with one slot and with a full staging chunk: a
+        first launch loads its kernel (lazily, unless CUDA_MODULE_LOADING=EAGER), which waits for the device -- a
+        forward, if it happens at a rescue (replay 1984154: one 648 ms after-schedule drain, at the first rescue;
+        PyTorch selects a different index_select kernel above 16 indices, and the warm-up had used one)."""
+        for count in (1, self._staging_blocks):
+            indices = self._indices(
+                np.zeros((count, len(self._views)), dtype=np.int64), self._streams["copy"]
+            )
+            with torch.cuda.stream(self._streams["copy"]):
+                for g, idx in enumerate(indices):
+                    for view, size in zip(self._views[g], self._sizes[g]):
+                        if view.shape[1] == size == self._block_bytes:
+                            torch.index_select(view, 0, idx, out=self._staging[:count])
+                        else:
+                            rows = self._rows[: count * view.shape[1]].view(count, view.shape[1])
+                            torch.index_select(view, 0, idx, out=rows)
+                            self._staging[:count, :size].copy_(rows[:, :size])
+                self._samples(indices).contiguous()
         torch.cuda.synchronize()
 
     def mark(self, streams) -> torch.cuda.Event:
@@ -336,9 +339,11 @@ class _Feedback:
         self._context.term()
 
 
-def _as_pairs(keys: np.ndarray) -> np.ndarray:
-    """16-byte rows as one structured value each (two little-endian uint64), comparable with np.isin."""
-    return np.ascontiguousarray(keys).view(np.dtype([("a", "<u8"), ("b", "<u8")])).ravel()
+def _fingerprint(keys: np.ndarray) -> np.ndarray:
+    """A 64-bit fingerprint per 16-byte key hash row (np.isin over these is ~10x faster than over the rows; a collision
+    -- 2^-64 per pair -- only makes a promoted block be written back once more)."""
+    words = np.ascontiguousarray(keys).view("<u8").reshape(-1, 2)
+    return words[:, 0] ^ (words[:, 1] * np.uint64(0x9E3779B97F4A7C15))
 
 
 class _Req:
@@ -425,6 +430,8 @@ class L1SlotPresaver:
         self.slot_wire = np.zeros(n, dtype=np.int64)
         self.slot_live = np.zeros(n, dtype=bool)
         self.slot_key = np.zeros((n, 16), dtype=np.uint8)
+        #: A 64-bit fingerprint of each slot's key hash (feedback matching: one isin over uint64, not 16-byte rows).
+        self.slot_fp = np.zeros(n, dtype=np.uint64)
         self.slot_depth = np.zeros(n, dtype=np.int64)
         self.slot_groups = np.zeros((n, groups), dtype=np.int64)
         self.slot_state = np.zeros(n, dtype=np.uint8)
@@ -435,7 +442,9 @@ class L1SlotPresaver:
         self._w2s: Dict[int, int] = {}
         #: Stored runs waiting for the hold that places them: (wires, parent wire, ready iteration, since iteration).
         self._waiting: Deque[Tuple[List[int], Optional[int], int, int]] = deque()
-        self._waiting_wires: set = set()
+        self._waiting_blocks = 0
+        #: A hold changed since the waiting runs were last retried (only then can one be placed, or by age).
+        self._retry_due = False
         # ---- the scheduler's holds ----
         self._reqs: Dict[int, _Req] = {}
         self._holder: "OrderedDict[bytes, int]" = OrderedDict()
@@ -600,6 +609,7 @@ class L1SlotPresaver:
         if upto > req.upto:
             self._holder.update(zip(hashes[req.upto : upto], repeat(request_id)))
             req.upto = upto
+            self._retry_due = True
             while len(self._holder) > HOLDER_CAP:
                 self._holder.popitem(last=False)
 
@@ -684,7 +694,7 @@ class L1SlotPresaver:
         candidates = np.flatnonzero(self.slot_live & (self.slot_state == PROMOTED))
         if not candidates.size:
             return
-        hit = candidates[np.isin(_as_pairs(self.slot_key[candidates]), _as_pairs(removed))]
+        hit = candidates[np.isin(self.slot_fp[candidates], _fingerprint(removed))]
         self.slot_state[hit] = UNIQUE
         self.counts["feedback_unique"] += hit.size
 
@@ -781,7 +791,9 @@ class L1SlotPresaver:
                 if not hasattr(e, "parent_block_hash")
                 for w in e.block_hashes
             }
-            self._retry_waiting(gone)
+            # Only a hold can make a waiting run placeable; removals and age drop runs (age checked every 8th time).
+            if self._retry_due or gone or self.iteration % 8 == 0:
+                self._retry_waiting(gone)
         evicted: List[int] = []
         for event in events:
             if hasattr(event, "parent_block_hash"):
@@ -804,25 +816,27 @@ class L1SlotPresaver:
 
     def _wait(self, run) -> None:
         self._waiting.append(run)
-        self._waiting_wires.update(run[0])
+        self._waiting_blocks += len(run[0])
         self.counts["stored_waiting"] += len(run[0])
 
     def _retry_waiting(self, gone: set) -> None:
         """Place the runs that waited for their request's hold, oldest first (a parent before its children); drop
         runs a removal named meanwhile, and runs that waited longer than WAIT_ITERS."""
         waiting, self._waiting = self._waiting, deque()
-        self._waiting_wires = set()
+        self._retry_due = False
         for run in waiting:
             wires, parent, ready, since = run
             if (gone and not gone.isdisjoint(wires)) or self.iteration - since > WAIT_ITERS:
                 self.counts["stored_unplaced"] += len(wires)
+                self._waiting_blocks -= len(wires)
                 continue
             placed = self._place(wires, parent, ready)
             if placed is None:
                 self._waiting.append(run)
-                self._waiting_wires.update(wires)
-            elif placed:
-                self.counts["stored_placed_late"] += len(wires)
+            else:
+                self._waiting_blocks -= len(wires)
+                if placed:
+                    self.counts["stored_placed_late"] += len(wires)
 
     def _place(
         self, wires: List[int], parent: Optional[int], ready_iteration: int
@@ -867,9 +881,10 @@ class L1SlotPresaver:
         wire_array = np.asarray(wires, dtype=np.int64)
         self.slot_wire[slots] = wire_array
         self.slot_live[slots] = True
-        self.slot_key[slots] = np.frombuffer(
+        keys = self.slot_key[slots] = np.frombuffer(
             b"".join(req.hashes[depth : depth + n]), dtype=np.uint8
         ).reshape(n, 16)
+        self.slot_fp[slots] = _fingerprint(keys)
         self.slot_depth[slots] = np.arange(depth, depth + n)
         self.slot_groups[slots] = groups
         state = np.full(n, IN_STORE if self.write_through else UNIQUE, dtype=np.uint8)
@@ -1146,7 +1161,7 @@ class L1SlotPresaver:
             f"{d['lost_unresolved']}, "
             f"ring short {d['lost_rescue_short']}), unknown {d['removed_unknown']}; stored {d['stored']} (not placed "
             f"{d['stored_unplaced']}, placed after waiting {d['stored_placed_late']}, waiting now "
-            f"{len(self._waiting_wires)}, untracked {d['stored_untracked']}), references {d['refs']}; guard checked "
+            f"{self._waiting_blocks}, untracked {d['stored_untracked']}), references {d['refs']}; guard checked "
             f"{d['guard_checked']} dropped {d['guard_dropped']}; puts written {d['put_written']} present "
             f"{d['put_present']} failed {d['put_failed']}; live slots {int(self.slot_live.sum())} of {self.num_slots}; "
             f"waited {self._waited_ms:.0f} ms; host {host_part} over {len(host)} iters (per phase mean/max ms: "

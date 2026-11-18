@@ -1086,6 +1086,9 @@ def main():
 
 
 def run(a, checks, summary):
+    # As the deployments do (the recipes set it): kernels loaded at start, not at a first launch that waits for the
+    # device. The engine warms its own kernels as well (l1_slots.SlotOps.warm).
+    os.environ.setdefault("CUDA_MODULE_LOADING", "EAGER")
     import torch
 
     torch.cuda.set_device(a.device)

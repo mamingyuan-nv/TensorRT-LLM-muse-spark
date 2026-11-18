@@ -259,7 +259,7 @@ def test_unplaced_runs_and_unresolved_blocks_are_counted_never_copied(fake_store
         iterate(worker, kvm)
         assert presaver.counts["stored_waiting"] == 4 and not presaver._w2s
         # ... at most WAIT_ITERS iterations, then they are counted as never placed.
-        for _ in range(l1_slots.WAIT_ITERS + 1):
+        for _ in range(l1_slots.WAIT_ITERS + 9):  # the age is looked at every 8th iteration
             iterate(worker, kvm)
             sink.push(SimpleNamespace(block_hashes=[]))  # a drain point with something in it
         iterate(worker, kvm)
