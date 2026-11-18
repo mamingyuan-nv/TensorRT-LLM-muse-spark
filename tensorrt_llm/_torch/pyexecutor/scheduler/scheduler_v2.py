@@ -28,6 +28,7 @@ from ..llm_request import (
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
+from . import lockstep_token_balance
 from .scheduler import (
     RequestList,
     RequestScheduler,
@@ -94,6 +95,7 @@ class BudgetTracker:
         max_num_requests: int,
         peft_cache_manager=None,
         max_ctx_cost: Optional[float] = None,
+        free_cost_below_depth: Optional[int] = None,
     ):
         self.max_num_tokens = max_num_tokens
         self.max_num_requests = max_num_requests
@@ -103,6 +105,9 @@ class BudgetTracker:
         # token budgeting. See KVCacheV2Scheduler.__init__.
         self.max_ctx_cost = max_ctx_cost
         self.ctx_cost = 0.0
+        # Lockstep token balance (lockstep_token_balance): chunks starting
+        # shallower than this depth are not charged to the cost budget.
+        self.free_cost_below_depth = free_cost_below_depth
 
         # PEFT accounting
         self._peft_cache_manager = peft_cache_manager
@@ -1062,11 +1067,19 @@ class KVCacheV2Scheduler(RequestScheduler):
         # M of this pass when the estimates were exchanged (lockstep counter), else None; one pass only.
         step_max = self._pass_step_max_cost
         self._pass_step_max_cost = None
+        # Lockstep token balance of this pass (set_pass_cost_budget), else None; one pass only. A context server
+        # carries no generation tokens, so the target caps the pass's token budget; never below one chunk unit, so a
+        # step whose largest rank has less work than that still lets every rank finish its short chunks.
+        token_plan = self._pass_token_plan
+        self._pass_token_plan = None
         budget = BudgetTracker(
-            self.max_num_tokens,
+            self.max_num_tokens
+            if token_plan is None or self.max_num_tokens is None
+            else min(self.max_num_tokens, max(token_plan.token_target, self.chunk_unit_size)),
             self.max_num_requests,
             self.peft_cache_manager,
             max_ctx_cost=self._ctx_cost_budget if pass_cost is None else pass_cost,
+            free_cost_below_depth=None if token_plan is None else token_plan.grow_depth,
         )
 
         # Use indexed iteration (while + req_it_end) so that MAX_UTIL
@@ -1314,6 +1327,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             ):
                 reasons[rid] = self._ctx_budget_short_reason(budget)
                 continue
+            if self._started_chunk_priced_out(req, budget):
+                # Lockstep token balance: the free depth-0 chunk keeps the pass open for shallow fill, but a started
+                # deep chunk the spent cost budget cannot pay is not prepared (same pure arithmetic as above).
+                reasons[rid] = "cost_budget"
+                continue
             if req.py_request_id in preempted_ids:
                 continue
             # F1c: a first chunk that already holds its cache allocation (its connector prefix came back from an async
@@ -1477,7 +1495,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # still the chunk start (it advances after the forward),
                     # i.e. the same value the cost cap priced this chunk at.
                     budget.commit_ctx_cost(
-                        self._ctx_chunk_cost(req.context_current_position, tokens)
+                        self._priced_chunk_cost(budget, req.context_current_position, tokens)
                     )
                 # Register the block only once the request has cleared its
                 # budget and is committed. Registering earlier, inside the check
@@ -1509,11 +1527,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._record_context_admission(scheduled_ctx, has_generation, deferred_by_interval)
         if self._shortest_prefill_first is not None:
             self._shortest_prefill_first.record_admitted(scheduled_ctx)
+        if token_plan is not None:
+            self._record_token_balance(token_plan, budget.num_tokens)
         if step_max is not None:
-            # Lockstep stop-reason counter (always on when the estimates were exchanged; decision-neutral).
+            # Lockstep stop-reason counter (always on when the estimates were exchanged; decision-neutral). Under the
+            # token balance the step max is the token target, so the rank's fill is counted in tokens too.
             self._record_lockstep_fill(
                 step_max,
-                budget.ctx_cost,
+                budget.ctx_cost if token_plan is None else float(budget.num_tokens),
                 ctx_candidates,
                 scheduled_ctx,
                 reasons,
@@ -1718,7 +1739,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         reserve = min(
             self._started_ctx_reserve, sum(r.context_remaining_length for r in continuing)
         )
-        reserve_cost = self._started_reserve_cost(continuing, reserve)
+        reserve_cost = self._started_reserve_cost(continuing, reserve, budget)
         room = remaining - reserve
         one_chunk = []
         multi = []
@@ -2192,6 +2213,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_cost_hol_floor = 0
         self._started_ctx_reserve_cost = 0.0
         self._cost_chunking_stats: Counter = Counter()
+        # Lockstep token balance (TLLM_ADP_CTX_TOKEN_BALANCE; lockstep_token_balance): None = off, else the growth
+        # depth override (0 = derived from the rank count each pass). The pass plan is one pass only.
+        self._token_balance_depth: Optional[int] = None
+        self._pass_token_plan: Optional[lockstep_token_balance.PassPlan] = None
+        self._token_balance_stats: Counter = Counter()
+        token_balance = lockstep_token_balance.enabled_from_env()
+        if token_balance and not self._cost_chunking_enabled:
+            logger.warning(
+                f"KVCacheV2Scheduler: {lockstep_token_balance.ENV}=1 ignored: it needs equal-cost context chunking "
+                "(TLLM_V2_CTX_COST_KV_OFFSET / _KV_DEPTH_THRESHOLD) and TLLM_V2_CTX_COST_DYNAMIC=1"
+            )
         if requested and not self._cost_chunking_enabled:
             logger.warning(
                 "KVCacheV2Scheduler: equal-cost context chunking requested "
@@ -2214,13 +2246,28 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Dynamic budget (ctx-efficiency 8.2b; default off): the executor sets each pass's budget from every
         # rank's fill estimate (estimate_pass_ctx_fill / set_pass_cost_budget).
         self._ctx_cost_dynamic = os.environ.get("TLLM_V2_CTX_COST_DYNAMIC", "0") == "1"
+        if token_balance:
+            # It rides the dynamic budget's per-pass exchange of fill estimates.
+            if self._ctx_cost_dynamic:
+                self._token_balance_depth = lockstep_token_balance.depth_override_from_env()
+            else:
+                logger.warning(
+                    f"KVCacheV2Scheduler: {lockstep_token_balance.ENV}=1 ignored: it needs "
+                    "TLLM_V2_CTX_COST_DYNAMIC=1 (the per-pass fill-estimate exchange)"
+                )
         logger.info(
             f"KVCacheV2Scheduler: equal-cost context chunking ON, "
             f"kv_cost_offset={kv_cost_offset}, kv_depth_threshold={kv_depth_threshold}, "
             f"per_chunk_depth_tokens={per_chunk_depth_tokens}, "
             f"hol_floor_tokens={self._ctx_cost_hol_floor}, "
             f"cost_budget={self._ctx_cost_budget:.4e} token*kv, "
-            f"started_reserve_cost={self._started_ctx_reserve_cost:.4e}"
+            f"started_reserve_cost={self._started_ctx_reserve_cost:.4e}, "
+            "lockstep token balance "
+            + (
+                "off"
+                if self._token_balance_depth is None
+                else f"on (growth depth override {self._token_balance_depth}, 0 = derived)"
+            )
         )
 
     def _ctx_chunk_cost(self, depth: int, tokens: int) -> float:
@@ -2230,6 +2277,17 @@ class KVCacheV2Scheduler(RequestScheduler):
             + self._ctx_per_chunk_depth_tokens * depth
         )
 
+    @staticmethod
+    def _cost_free(budget: BudgetTracker, depth: int) -> bool:
+        """Whether a chunk starting at *depth* is free in this pass's cost ledger (lockstep token balance)."""
+        free_below = budget.free_cost_below_depth
+        return free_below is not None and depth < free_below
+
+    def _priced_chunk_cost(self, budget: BudgetTracker, depth: int, tokens: int) -> float:
+        """A chunk's charge to this pass's cost ledger: its equal-cost price, or 0 for a chunk the lockstep token
+        balance lets grow (it is bounded by the pass's token target instead)."""
+        return 0.0 if self._cost_free(budget, depth) else self._ctx_chunk_cost(depth, tokens)
+
     def _has_ctx_cost_budget(self, budget: BudgetTracker) -> bool:
         """Whether a context chunk can still be priced into this pass's cost budget.
 
@@ -2238,10 +2296,29 @@ class KVCacheV2Scheduler(RequestScheduler):
         cheapest chunk the token rule would still try (chunk_unit_size tokens,
         or one token under FORCE_CHUNK) at depth 0 must fit.
         """
-        if budget.ctx_cost == 0.0:
+        if budget.ctx_cost == 0.0 or self._cost_free(budget, 0):
             return True
         unit = 1 if self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK else self.chunk_unit_size
         return budget.remaining_ctx_cost >= self._ctx_chunk_cost(0, max(1, unit))
+
+    def _started_chunk_priced_out(self, req: LlmRequest, budget: BudgetTracker) -> bool:
+        """Under the lockstep token balance: whether *req*, a started context at least as deep as the growth depth,
+        cannot get one chunk unit (or its last few tokens) from the cost budget left after this pass's first
+        charged chunk (``_cap_chunk_by_cost`` would give it 0). False otherwise: a pass without the balance is
+        unchanged."""
+        if (
+            budget.free_cost_below_depth is None
+            or budget.ctx_cost == 0.0
+            or req.state_value != self._context_init_state_value
+            or req.is_first_context_chunk
+        ):
+            return False
+        depth = req.context_current_position
+        if self._cost_free(budget, depth):
+            return False
+        unit = 1 if self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK else self.chunk_unit_size
+        least = max(1, min(unit, req.context_remaining_length))
+        return budget.remaining_ctx_cost < self._ctx_chunk_cost(depth, least)
 
     def _cap_chunk_by_cost(self, req: LlmRequest, budget: BudgetTracker, chunk_size: int) -> int:
         """Cap *chunk_size* by the remaining cost budget (GLM's rule, plus counters).
@@ -2250,11 +2327,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         advanced it past the reused prefix and the chunks before.
         """
         depth = req.context_current_position
+        stats = self._cost_chunking_stats
+        if self._cost_free(budget, depth):
+            # Lockstep token balance: a chunk shallower than the growth depth is bounded by the pass's token target.
+            stats["free"] += 1
+            return chunk_size
         cost_rate = self._kv_cost_offset + depth
         # The per-chunk depth term is paid before any token of this chunk.
         remaining_cost = budget.remaining_ctx_cost - self._ctx_per_chunk_depth_tokens * depth
         affordable = int(remaining_cost // cost_rate) if remaining_cost > 0 else 0
-        stats = self._cost_chunking_stats
         if affordable < self._ctx_cost_hol_floor and budget.ctx_cost == 0.0:
             # Head-of-line floor: a bounded budget overshoot beats starving a
             # deep request forever.
@@ -2278,6 +2359,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self._cost_chunking_enabled:
             return True
         depth = max(req.prompt_len - need, 0)
+        if self._cost_free(budget, depth):
+            return True
         if self._ctx_chunk_cost(depth, need) <= budget.remaining_ctx_cost - reserve_cost:
             return True
         # The cap lets the first context chunk of a pass run up to the floor.
@@ -2287,7 +2370,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             and need <= self._ctx_cost_hol_floor
         )
 
-    def _started_reserve_cost(self, continuing: RequestList, reserve_tokens: int) -> float:
+    def _started_reserve_cost(
+        self, continuing: RequestList, reserve_tokens: int, budget: BudgetTracker
+    ) -> float:
         """Cost of the started contexts' reserved tokens at their depths, at most s x B."""
         if not self._cost_chunking_enabled or reserve_tokens <= 0:
             return 0.0
@@ -2299,7 +2384,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             take = min(left, r.context_remaining_length)
             if take <= 0:
                 continue
-            cost += self._ctx_chunk_cost(r.context_current_position, take)
+            cost += self._priced_chunk_cost(budget, r.context_current_position, take)
             left -= take
         return min(cost, self._started_ctx_reserve_cost)
 
@@ -2322,7 +2407,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"deferred), {stats['floored']} "
                 f"head-of-line floors, {stats['cost_bound']} passes at the cost budget, "
                 f"cost used mean {stats['used_sum_milli'] / 1000 / ctx_passes:.3f} / "
-                f"peak {stats['peak_milli'] / 1000:.3f} of the budget"
+                f"peak {stats['peak_milli'] / 1000:.3f} of the budget, "
+                f"{stats['free']} chunks uncharged by the lockstep token balance"
             )
             stats.clear()
 
@@ -2610,7 +2696,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         return self._ctx_cost_dynamic
 
     def estimate_pass_ctx_fill(self, active_requests: RequestList) -> tuple:
-        """This rank's estimate for the coming pass: ``(cost in FILL_COST_UNIT, class)``.
+        """This rank's estimate for the coming pass: ``(cost in FILL_COST_UNIT, class)``, and with the lockstep token
+        balance on (``TLLM_ADP_CTX_TOKEN_BALANCE``) a third field, the context tokens the walk reaches.
 
         Walks the rank's context work -- started contexts first (they continue), then first chunks (in the
         shortest-prefill-first order when that policy is on, else arrival order) -- taking each request's
@@ -2635,10 +2722,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             waiting = {req.py_request_id for req in fresh}
             for request_id in [rid for rid in self._started_bound_uncached if rid not in waiting]:
                 del self._started_bound_uncached[request_id]
-        return self._raw_pass_ctx_fill(started, fresh, budget_cost, tokens_left)
+        estimate = self._raw_pass_ctx_fill(started, fresh, budget_cost, tokens_left)
+        return estimate if self._token_balance_depth is not None else estimate[:2]
 
-    def _raw_pass_ctx_fill(self, started, fresh, budget_cost: float, tokens_left: int) -> tuple[int, int]:
+    def _raw_pass_ctx_fill(self, started, fresh, budget_cost: float, tokens_left: int) -> tuple[int, int, int]:
+        """``(cost in FILL_COST_UNIT, class, tokens)``; the tokens include the part of the chunk that crosses the cost
+        budget that ``_cap_chunk_by_cost`` would still give (head-of-line floor, chunk-unit rounding)."""
         cost = 0.0
+        tokens = 0
         for req in started + fresh:
             if req.is_first_context_chunk:
                 remaining = self._uncached_prompt_tokens(req)
@@ -2651,12 +2742,24 @@ class KVCacheV2Scheduler(RequestScheduler):
                 continue
             chunk = self._ctx_chunk_cost(depth, take)
             if cost + chunk >= budget_cost:
-                return int(budget_cost // self.FILL_COST_UNIT), self.FILL_COST_LIMITED
+                tokens += self._affordable_tokens(depth, take, budget_cost - cost, first=cost == 0.0)
+                return int(budget_cost // self.FILL_COST_UNIT), self.FILL_COST_LIMITED, tokens
             cost += chunk
+            tokens += take
             tokens_left -= take
             if tokens_left <= 0:
-                return int(cost // self.FILL_COST_UNIT), self.FILL_TOKEN_LIMITED
-        return int(cost // self.FILL_COST_UNIT), self.FILL_QUEUE_LIMITED
+                return int(cost // self.FILL_COST_UNIT), self.FILL_TOKEN_LIMITED, tokens
+        return int(cost // self.FILL_COST_UNIT), self.FILL_QUEUE_LIMITED, tokens
+
+    def _affordable_tokens(self, depth: int, take: int, cost_left: float, first: bool) -> int:
+        """Tokens of a *take*-token chunk at *depth* that *cost_left* buys, as ``_cap_chunk_by_cost`` caps it."""
+        remaining_cost = cost_left - self._ctx_per_chunk_depth_tokens * depth
+        affordable = int(remaining_cost // (self._kv_cost_offset + depth)) if remaining_cost > 0 else 0
+        if first and affordable < self._ctx_cost_hol_floor:
+            affordable = self._ctx_cost_hol_floor
+        if affordable >= take:
+            return take
+        return affordable // self.chunk_unit_size * self.chunk_unit_size
 
     def set_pass_cost_budget(self, gathered: list) -> Optional[float]:
         """Set the coming pass's cost budget from every rank's ``estimate_pass_ctx_fill`` (same list on every rank).
@@ -2664,7 +2767,18 @@ class KVCacheV2Scheduler(RequestScheduler):
         B* = the largest estimate of a token-limited rank -- the cost the ranks that stop at max_num_tokens reach
         this step -- when some rank is cost-limited and B* is below the static budget; else the static budget.
         The head-of-line floor is unchanged (``_cap_chunk_by_cost``). Returns the budget set (None: static).
+
+        With the lockstep token balance on, the pass runs ``lockstep_token_balance.plan_pass`` instead (static budget
+        for the chunks it does not let grow, no B*); rows it refuses fall back to the rule above on every rank.
         """
+        if self._token_balance_depth is not None:
+            plan = lockstep_token_balance.plan_pass(gathered, self._token_balance_depth)
+            if plan is not None:
+                self._pass_cost_budget = None
+                self._pass_token_plan = plan
+                # The lockstep counter compares the rank's scheduled tokens with the token target.
+                self._pass_step_max_cost = float(plan.token_target)
+                return None
         entries = [(int(e[0]), int(e[1])) for e in gathered]
         full = [c for c, cls in entries if cls == self.FILL_TOKEN_LIMITED and c > 0]
         capped = any(cls == self.FILL_COST_LIMITED for _, cls in entries)
@@ -2759,6 +2873,23 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if r.state_value != ctx_state and has_pending_load(r) is True:
                     return "parked_load"
         return None
+
+    def _record_token_balance(self, plan: "lockstep_token_balance.PassPlan", own_tokens: int) -> None:
+        """Count one lockstep-token-balance pass (decision-neutral); log every _COST_CHUNKING_LOG_PASSES passes."""
+        stats = self._token_balance_stats
+        stats["passes"] += 1
+        stats["target_sum"] += plan.token_target
+        stats["own_sum"] += own_tokens
+        stats["at_target"] += int(own_tokens >= plan.token_target)
+        if stats["passes"] >= self._COST_CHUNKING_LOG_PASSES:
+            passes = stats["passes"]
+            logger.info(
+                f"[V2Scheduler] lockstep token balance: over {passes} passes, token target mean "
+                f"{stats['target_sum'] / passes:.0f}, own tokens mean {stats['own_sum'] / passes:.0f} "
+                f"({stats['own_sum'] / max(1, stats['target_sum']):.3f} of the target), {stats['at_target']} passes "
+                f"at the target, growth depth {plan.grow_depth}"
+            )
+            stats.clear()
 
     def _record_lockstep_fill(
         self,
