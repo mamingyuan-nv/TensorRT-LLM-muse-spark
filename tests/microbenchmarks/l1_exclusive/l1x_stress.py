@@ -570,14 +570,19 @@ def replay(a, checks, summary, env):
         tokens = tokens_of(prefix_blocks * tpb + tail)
         rid = next_rid[0]
         next_rid[0] += 1
+        began = time.perf_counter()
         cache = mgr.create_kv_cache(
             kv.ReuseScope(), tokens[:-1], expected_prompt_length=len(tokens)
         )
-        if not cache.resume(execution.cuda_stream):
+        resumed = cache.resume(execution.cuda_stream)
+        clock["kvcm_admit"] += time.perf_counter() - began
+        if not resumed:
             cache.close()
             return None
+        began = time.perf_counter()
         chain = env.keys.BlockHashChain(tpb)
         chain.extend(tokens)
+        clock["hash"] += time.perf_counter() - began
         req = SimpleNamespace(
             rid=rid,
             tokens=tokens,
@@ -593,13 +598,18 @@ def replay(a, checks, summary, env):
             # The asynchronous load: the whole prefix is allocated now (the burst), filled in this iteration. Its end
             # is the history length, as the executor resizes for a connector prefix: sliding-window layers then take
             # pages for the window before it only, not one per block (which no pool has for a long prefix).
-            if not cache.resize(prefix_blocks * tpb, prefix_blocks * tpb):
+            began = time.perf_counter()
+            fits = cache.resize(prefix_blocks * tpb, prefix_blocks * tpb)
+            clock["kvcm_admit"] += time.perf_counter() - began
+            if not fits:
                 cache.close()
                 return None
+            began = time.perf_counter()
             with store.lock:
                 for block in range(prefix_blocks):
                     for g in fa:
                         store.keys.add(namespaces[g].key(chain.hashes[block]))
+            clock["register"] += time.perf_counter() - began
             req.load = (req.position // tpb, prefix_blocks)
             stats["loads"] += 1
             stats["loaded_blocks"] += prefix_blocks - req.position // tpb
@@ -616,17 +626,24 @@ def replay(a, checks, summary, env):
         if takes_pages:
             stored = (0, req.prefix) if req.prefix else None
             extra = {"first_tokens": req.tokens[:tpb]} if takes_first_tokens else {}
+            began = time.perf_counter()
+            table = page_table(req)
+            held = time.perf_counter()
+            clock["page_tables"] += held - began
             presaver.hold(
                 req.rid,
                 req.chain.hashes,
                 upto,
-                pages=page_table(req),
+                pages=table,
                 stored=stored,
                 promoted=stored if a.demote else None,
                 **extra,
             )
+            clock["hold"] += time.perf_counter() - held
         else:
+            began = time.perf_counter()
             presaver.hold(req.rid, req.chain.hashes, upto)
+            clock["hold"] += time.perf_counter() - began
         req.held = max(req.held, upto)
 
     def write_blocks(req, first_block, last_block):
@@ -684,6 +701,22 @@ def replay(a, checks, summary, env):
 
         feedback = presaver._feedback = _Feedback()
     lock_wait_ms, lock_max_host_ms, own_host_ms = [], [], []
+    # Host ms per iteration by part: the engine's calls (hook, holds, after-schedule drain) and the replay's own work
+    # (prompt hashing, KVCM allocations of admissions and chunks, page tables, the store registration of loads).
+    parts = {
+        name: []
+        for name in (
+            "engine",
+            "hash",
+            "kvcm_admit",
+            "kvcm_chunks",
+            "page_tables",
+            "register",
+            "other",
+        )
+    }
+    lock_max_engine_ms, lock_max_harness_ms = [], []
+    clock = {"hash": 0.0, "kvcm_admit": 0.0, "register": 0.0, "page_tables": 0.0, "hold": 0.0}
     more = True
     while more:
         iteration += 1
@@ -725,6 +758,7 @@ def replay(a, checks, summary, env):
                 allocated += req.load[1] - req.load[0]
         budget = a.token_budget
         chunks = []
+        chunks_began = time.perf_counter()
         for req in sorted(active, key=lambda r: len(r.tokens) - r.position):
             if budget <= 0:
                 break
@@ -741,6 +775,7 @@ def replay(a, checks, summary, env):
             allocated += end // tpb - req.position // tpb
             budget -= end - req.position
             chunks.append((req, end))
+        kvcm_chunks = time.perf_counter() - chunks_began
         allocated_per_iter.append(allocated)
         # ---- the holds (the scheduler's metadata), then the drain right after the allocations ----
         for req, end in chunks:
@@ -752,14 +787,32 @@ def replay(a, checks, summary, env):
         after_gc_ms.append(env.gc_state["ms"] - gc_before)
         elapsed = time.monotonic() - started
         busy = (elapsed < a.seconds or active or queue) and elapsed < a.seconds + 600
+        own = 1e3 * (time.perf_counter() - host_began)
+        engine = hook_ms[-1] + after_ms[-1] + 1e3 * clock["hold"]
+        known = {
+            "engine": engine,
+            "hash": 1e3 * clock["hash"],
+            "kvcm_admit": 1e3 * clock["kvcm_admit"],
+            "kvcm_chunks": 1e3 * kvcm_chunks,
+            "page_tables": 1e3 * clock["page_tables"],
+            "register": 1e3 * clock["register"],
+        }
+        for name, value in known.items():
+            parts[name].append(value)
+        parts["other"].append(max(0.0, own - sum(known.values())))
+        for name in clock:
+            clock[name] = 0.0
         if lockstep is not None:
-            own = 1e3 * (time.perf_counter() - host_began)
-            flags = torch.tensor([own, 1.0 if busy else 0.0], dtype=torch.float64)
+            flags = torch.tensor(
+                [own, 1.0 if busy else 0.0, engine, own - engine], dtype=torch.float64
+            )
             t2 = time.perf_counter()
             lockstep.all_reduce(flags, op=lockstep.ReduceOp.MAX)
             lock_wait_ms.append(1e3 * (time.perf_counter() - t2))
             own_host_ms.append(own)
             lock_max_host_ms.append(float(flags[0]))
+            lock_max_engine_ms.append(float(flags[2]))
+            lock_max_harness_ms.append(float(flags[3]))
             more = bool(flags[1] > 0)
             with torch.cuda.stream(execution):
                 torch.cuda._sleep(int(a.forward_ms * cycles_per_ms))
@@ -923,6 +976,20 @@ def replay(a, checks, summary, env):
                     "p99": q(sorted(lock_wait_ms), 0.99),
                     "max": max(lock_wait_ms, default=0),
                 },
+                # What the slowest rank spent per iteration in the engine and in the replay's own work: the lockstep
+                # cost the engine can cause is at most the first (minus this rank's own engine time).
+                "slowest_engine_ms_mean": sum(lock_max_engine_ms) / max(1, len(lock_max_engine_ms)),
+                "slowest_harness_ms_mean": sum(lock_max_harness_ms)
+                / max(1, len(lock_max_harness_ms)),
+                "own_engine_ms_mean": sum(parts["engine"]) / max(1, len(parts["engine"])),
+            },
+            "host_parts_ms": {
+                name: {
+                    "mean": sum(values) / max(1, len(values)),
+                    "p99": q(sorted(values), 0.99),
+                    "max": max(values, default=0),
+                }
+                for name, values in parts.items()
             },
             "report": line,
         }
@@ -983,7 +1050,10 @@ def replay(a, checks, summary, env):
             f"{ls['own_host_ms']['p99']:.1f} max {ls['own_host_ms']['max']:.1f}; slowest rank's p50 "
             f"{ls['slowest_rank_host_ms']['p50']:.1f} p99 {ls['slowest_rank_host_ms']['p99']:.1f} max "
             f"{ls['slowest_rank_host_ms']['max']:.1f}; waited for the others {ls['wait_ms']['mean']:.1f} ms per "
-            f"iteration on average, max {ls['wait_ms']['max']:.1f}",
+            f"iteration on average, max {ls['wait_ms']['max']:.1f}; the slowest rank's engine "
+            f"{ls['slowest_engine_ms_mean']:.1f} ms and replay work {ls['slowest_harness_ms_mean']:.1f} ms per "
+            f"iteration on average (own engine {ls['own_engine_ms_mean']:.1f}); host parts "
+            f"{ {k: round(v['mean'], 1) for k, v in summary['host_parts_ms'].items()} }",
         )
         lockstep.destroy_process_group()
     for req in active:
