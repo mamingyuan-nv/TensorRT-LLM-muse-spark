@@ -111,3 +111,46 @@ def test_scan_reports_per_region_counts():
     W.scan_nonfinite([(buf[i].data_ptr(), 512) for i in range(4)], counts, 1, None, per)
     torch.cuda.synchronize()
     assert per.tolist() == [0, 1, 0, 2] and counts.tolist() == [3, 2]
+
+
+def test_bad_key_is_removed_and_rewritten_by_the_next_save():
+    from collections import OrderedDict
+
+    removed = []
+    stub = _worker_stub()
+    stub._bad_keys = OrderedDict([("k1", None), ("k9", None)])
+    stub._store = types.SimpleNamespace(remove=lambda key: removed.append(key) or 0)
+    out = W.MooncakeStoreConnectorWorker._rewrite_bad_keys(stub, ["k0", "k1", "k2"], [1, 1, 0])
+    assert out == [1, 0, 0] and removed == ["k1"]
+    assert list(stub._bad_keys) == ["k9"] and stub._scan_totals["rewritten"] == 1
+
+
+def test_bad_key_kept_while_the_pool_refuses_its_removal():
+    from collections import OrderedDict
+
+    stub = _worker_stub()
+    stub._bad_keys = OrderedDict([("k1", None)])
+    stub._store = types.SimpleNamespace(remove=lambda key: -706)  # OBJECT_HAS_LEASE
+    out = W.MooncakeStoreConnectorWorker._rewrite_bad_keys(stub, ["k1"], [1])
+    assert out == [1] and "k1" in stub._bad_keys
+
+
+@cuda
+@pytest.mark.parametrize("gib", [0.25, 1.3])
+def test_scan_throughput(gib):
+    """Microbenchmark (prints): one scan over `gib` GiB of 64 KiB page regions, the size of a long restore."""
+    region = 64 << 10
+    n = int(gib * (1 << 30)) // region
+    buf = torch.zeros(n, region, dtype=torch.uint8, device="cuda")
+    regions = [(buf[i].data_ptr(), region) for i in range(n)]
+    counts = torch.zeros(2, dtype=torch.int64, device="cuda")
+    W.scan_nonfinite(regions, counts, 1, None)  # build + warm
+    torch.cuda.synchronize()
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    W.scan_nonfinite(regions, counts, 1, None)
+    end.record()
+    end.synchronize()
+    ms = start.elapsed_time(end)
+    print(f"non-finite scan: {gib} GiB in {n} regions: {ms:.3f} ms on device ({gib / (ms / 1000):.0f} GiB/s)")
+    assert counts.tolist() == [0, 0]

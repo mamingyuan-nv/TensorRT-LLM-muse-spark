@@ -46,7 +46,7 @@ import os
 import threading
 import time
 import traceback
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from queue import Queue
@@ -826,6 +826,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                              "forks_refused": 0, "loads": 0, "loads_bad": 0, "load_pages_bad": 0, "load_bytes": 0}
         self._scan_reported: Tuple[int, ...] = ()
         self._scan_report_at = time.monotonic()
+        #: Keys a load found non-finite whose removal the pool refused (leased) or that may come back: the next save
+        #: of the same key on this rank removes and rewrites it with its scanned bytes instead of the dedupe keeping
+        #: the poisoned object (bounded; oldest forgotten first).
+        self._bad_keys: "OrderedDict[str, None]" = OrderedDict()
         self._snapshot_stats = _SnapshotStats()
         #: Pool ledger: per request whose pages the ring cut, [window pages dropped from its prompt-end pass, its other
         #: pages dropped from that pass, window pages dropped from earlier passes (rewind tail), full-attention pages
@@ -2784,6 +2788,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     removed += int(isinstance(result, int) and result >= 0)
                 except Exception:  # noqa: BLE001 - best effort; the load fails either way
                     pass
+                with self._scan_lock:
+                    self._bad_keys[key] = None
+                    self._bad_keys.move_to_end(key)
+                    while len(self._bad_keys) > 65536:
+                        self._bad_keys.popitem(last=False)
             logger.warning(
                 f"mooncake-store rank {self._rank} non-finite scan: the load of request(s) "
                 f"{sorted({entry.request_id for entry in transfers})} brought {elements} non-finite KV elements in "
@@ -2813,6 +2822,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"elements; failed and recomputed when asynchronous)"
         )
 
+    def _rewrite_bad_keys(self, batch_keys: List[str], present: List[int]) -> List[int]:
+        """Save thread, copy-on-save: a key this rank's loads found non-finite and the pool still holds is removed now,
+        so the scanned bytes of this pass replace it (the dedupe would otherwise keep the poisoned object for good).
+        Returns `present` with those keys marked absent when their removal went through."""
+        with self._scan_lock:
+            stale = [i for i, key in enumerate(batch_keys) if present[i] == 1 and key in self._bad_keys]
+        for i in stale:
+            try:
+                result = self._store.remove(batch_keys[i])
+            except Exception:  # noqa: BLE001 - leave it present; a later save retries
+                continue
+            if isinstance(result, int) and result >= 0:
+                present[i] = 0
+                with self._scan_lock:
+                    self._bad_keys.pop(batch_keys[i], None)
+                    self._scan_totals["rewritten"] = self._scan_totals.get("rewritten", 0) + 1
+        return present
+
     def _put_snapshot(self, snapshot: _Snapshot) -> Tuple[int, int, int]:
         """`_put` for copy-on-save: write the pass's host copies the pool does not hold yet.
 
@@ -2834,6 +2861,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         for start in range(0, len(keys), self._batch_size):
             batch = list(range(start, min(start + self._batch_size, len(keys))))
             present = self._store.batch_is_exist([keys[i] for i in batch])
+            if self._bad_keys:
+                present = self._rewrite_bad_keys([keys[i] for i in batch], list(present))
             pending = [i for i, status in zip(batch, present) if status != 1]
             present_count += len(batch) - len(pending)
             if meta is not None:
