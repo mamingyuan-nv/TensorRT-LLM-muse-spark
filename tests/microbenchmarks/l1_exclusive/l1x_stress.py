@@ -42,12 +42,20 @@ overwrites N cold blocks' pages on the GPU behind the pre-saver's back; the byte
 
 Checks (PASS|FAIL lines, then OVERALL): no object with wrong bytes; no guard drop without an injection (any drop means
 a stale mapping or an unordered writer), and some with one; pre-save volume; loss f within --max-f; the hook's host
-time. A JSON summary per process goes to --out.
+time: p90 within --max-hook-p90-ms and every iteration within --max-hook-ms once Python's garbage collections that ran
+inside it are taken out (a full collection walks every live object of the process, tens of milliseconds per million;
+the workload keeps its tokens in arrays, which hold no objects, so what remains is the pre-saver's own work), with the
+collections reported. A JSON summary per process goes to --out.
+
+Requests end as the executor ends them: the last chunk is committed and the request released (the scheduler's
+`request_finished`) before the next iteration's hook drains the chunk's KV events; the cache closes --close-delay
+iterations later (the transfer to the generation server).
 """
 
 import argparse
 import ctypes
 import faulthandler
+import gc
 import importlib.util
 import json
 import os
@@ -58,6 +66,7 @@ import tempfile
 import threading
 import time
 import traceback
+from array import array
 from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,8 +86,9 @@ def parse_args():
     )
     ap.add_argument(
         "--pool-ratio",
-        default="0.2,0.8",
-        help="initial_pool_ratio per pool group (SWA, full attention; the E11 context servers' split)",
+        default="0.3,0.7",
+        help="initial_pool_ratio per pool group (SWA, full attention): enough sliding-window pages for "
+        "--concurrency requests' chunks (window + chunk each), so requests end instead of failing a resize",
     )
     ap.add_argument("--num-layers", type=int, default=62)
     ap.add_argument(
@@ -130,6 +140,12 @@ def parse_args():
         "--max-f", type=float, default=0.10, help="loss f allowed (blocks leaving L1 unsaved)"
     )
     ap.add_argument("--max-hook-p90-ms", type=float, default=50.0)
+    ap.add_argument(
+        "--max-hook-ms",
+        type=float,
+        default=50.0,
+        help="every iteration's hook, net of garbage collections that ran inside it",
+    )
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--watchdog-s", type=float, default=1800.0)
     ap.add_argument(
@@ -419,13 +435,41 @@ def run(a, checks, summary):
             base = torch.tensor(bases_per_region[region], dtype=torch.int64, device="cuda")
             view[index] = base[:, None] + words[None, :n]
 
+    # ---- garbage collections (any thread's: each stops every thread) ----
+    gc_state = {"start": None, "ms": 0.0, "pauses": []}
+
+    def on_gc(phase, info):
+        if phase == "start":
+            gc_state["start"] = time.perf_counter()
+        elif gc_state["start"] is not None:
+            ms = 1e3 * (time.perf_counter() - gc_state["start"])
+            gc_state["start"] = None
+            gc_state["ms"] += ms
+            if ms >= 5.0:
+                gc_state["pauses"].append((round(ms, 1), info.get("generation")))
+
+    gc.callbacks.append(on_gc)
+
+    def tokens_of(count):
+        """Random token ids in an int32 array (no Python object per token; KVCM takes it as is)."""
+        return array("i", (rng.randrange(1, 1 << 30) for _ in range(count)))
+
     # ---- the workload ----
-    shared = [rng.randrange(1, 1 << 30) for _ in range(a.shared_prefix_blocks * tpb)]
+    shared = tokens_of(a.shared_prefix_blocks * tpb)
     conversations = []
     active = []
     closing = deque()
     hook_ms = []
-    stats = {"requests": 0, "aborted": 0, "chunks": 0, "turns": 0, "closed": 0}
+    hook_gc_ms = []
+    stats = {
+        "requests": 0,
+        "aborted": 0,
+        "not_admitted": 0,
+        "finished": 0,
+        "chunks": 0,
+        "turns": 0,
+        "closed": 0,
+    }
     next_id = [1]
     injected = {"stale": 0, "scribble": 0}
     inject_kind, _, inject_n = a.inject.partition(":")
@@ -433,26 +477,18 @@ def run(a, checks, summary):
 
     def new_request():
         if not conversations or rng.random() < a.new_conversation_p:
-            head = list(shared) if rng.random() < 0.5 else []
-            body = [
-                rng.randrange(1, 1 << 30)
-                for _ in range(rng.randint(1, a.max_prompt_chunks) * a.chunk_tokens)
-            ]
-            tokens = head + body
+            head = shared if rng.random() < 0.5 else array("i")
+            tokens = head + tokens_of(rng.randint(1, a.max_prompt_chunks) * a.chunk_tokens)
             conversations.append(tokens)
             conv = len(conversations) - 1
         else:
             conv = rng.randrange(len(conversations))
-            more = [
-                rng.randrange(1, 1 << 30)
-                for _ in range(rng.randint(1, a.max_turn_chunks) * a.chunk_tokens)
-            ]
-            tokens = conversations[conv] + more
+            tokens = conversations[conv] + tokens_of(
+                rng.randint(1, a.max_turn_chunks) * a.chunk_tokens
+            )
             conversations[conv] = tokens
             stats["turns"] += 1
-        tokens = tokens + [
-            rng.randrange(1, 1 << 30) for _ in range(rng.randrange(1, tpb))
-        ]  # a partial tail
+        tokens = tokens + tokens_of(rng.randrange(1, tpb))  # a partial tail
         rid = next_id[0]
         next_id[0] += 1
         cache = mgr.create_kv_cache(
@@ -460,7 +496,7 @@ def run(a, checks, summary):
         )
         if not cache.resume(execution.cuda_stream):
             cache.close()
-            stats["aborted"] += 1
+            stats["not_admitted"] += 1
             return None
         chain = keys.BlockHashChain(tpb)
         chain.extend(tokens)
@@ -529,9 +565,11 @@ def run(a, checks, summary):
         iteration += 1
         if previous is not None:
             previous.synchronize()  # the host runs at most one iteration ahead of the GPU
+        gc_before = gc_state["ms"]
         t0 = time.perf_counter()
         worker.l1_presave(kvm, current, execution)
         hook_ms.append(1e3 * (time.perf_counter() - t0))
+        hook_gc_ms.append(gc_state["ms"] - gc_before)
         if (
             inject_kind
             and not any(injected.values())
@@ -551,6 +589,7 @@ def run(a, checks, summary):
                 stats["aborted"] += 1
                 finish(req, aborted=True)
             elif req.position >= len(req.tokens):
+                stats["finished"] += 1
                 finish(req)
             else:
                 still.append(req)
@@ -580,6 +619,9 @@ def run(a, checks, summary):
     f = counts["lost"] / max(1, leaving)
     hook = sorted(hook_ms)
     p90 = hook[int(0.9 * (len(hook) - 1))] if hook else 0.0
+    net = [total - collected for total, collected in zip(hook_ms, hook_gc_ms)]
+    slowest = sorted(zip(hook_ms, hook_gc_ms), reverse=True)[:5]
+    gc.callbacks.remove(on_gc)
     summary.update(
         {
             "elapsed_s": elapsed,
@@ -600,6 +642,14 @@ def run(a, checks, summary):
                 "mean": sum(hook) / max(1, len(hook)),
                 "p90": p90,
                 "max": hook[-1] if hook else 0.0,
+                "max_net_of_gc": max(net) if net else 0.0,
+                "slowest_with_gc_ms": [(round(t, 1), round(g, 1)) for t, g in slowest],
+            },
+            "gc": {
+                "ms": round(gc_state["ms"], 1),
+                "pauses_over_5ms": len(gc_state["pauses"]),
+                "largest": sorted(gc_state["pauses"], reverse=True)[:5],
+                "in_hooks_ms": round(sum(hook_gc_ms), 1),
             },
             "injected": injected,
             "report": line,
@@ -647,6 +697,12 @@ def run(a, checks, summary):
         "stress.hook_time",
         f"hook ms mean {summary['hook_ms']['mean']:.2f} "
         f"p90 {p90:.2f} max {summary['hook_ms']['max']:.2f}",
+    )
+    checks.ok(
+        summary["hook_ms"]["max_net_of_gc"] <= a.max_hook_ms,
+        "stress.hook_max",
+        f"max {summary['hook_ms']['max_net_of_gc']:.2f} ms net of garbage collections; slowest hooks "
+        f"(ms, of which collections) {summary['hook_ms']['slowest_with_gc_ms']}; collections {summary['gc']}",
     )
     for req in active:
         req.cache.close()
