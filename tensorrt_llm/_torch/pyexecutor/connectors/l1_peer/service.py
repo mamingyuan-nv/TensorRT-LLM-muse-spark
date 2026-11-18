@@ -424,7 +424,10 @@ class L1PeerService:
             dest, message = self._outbox.popleft()
             channel.send(dest, message)
         for source, message in channel.receive():
-            self._handle(source, message, now)
+            try:
+                self._handle(source, message, now)
+            except Exception as exc:  # noqa: BLE001 - one bad message must not drop the others (a lost RELEASE leaks)
+                self._warn(f"handling {str(message)[:40]} from rank {source}", exc)
         for pin in self.pins.ready_grants():
             channel.send(pin.target, pin.grant)
             pin.grant = None
