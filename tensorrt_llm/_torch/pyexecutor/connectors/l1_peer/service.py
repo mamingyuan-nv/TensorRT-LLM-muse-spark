@@ -146,8 +146,7 @@ class HolderFactory:
         """The holder's page index per block of [0, end_block) per layer group, blocks out of the window masked."""
         history = end_block * self.tokens_per_block
         raw = [
-            list(holder.get_aggregated_page_indices(g, valid_only=False))
-            for g in range(self.num_groups)
+            holder.get_aggregated_page_indices(g, valid_only=False) for g in range(self.num_groups)
         ]
         stale = [
             tuple(int(x) for x in self._stale_range(g, history)) for g in range(self.num_groups)
@@ -435,7 +434,7 @@ class L1PeerService:
                 return self._decline(route, "short_pin")
             pages = self._holders.pages(holder, end // tpb)
             nbytes = sum(
-                sum(1 for p in row if p != BAD_PAGE_INDEX) * self._bytes_per_page.get(g, 0)
+                (len(row) - row.count(BAD_PAGE_INDEX)) * self._bytes_per_page.get(g, 0)
                 for g, row in enumerate(pages)
             )
             if not self.pins.fits(nbytes):

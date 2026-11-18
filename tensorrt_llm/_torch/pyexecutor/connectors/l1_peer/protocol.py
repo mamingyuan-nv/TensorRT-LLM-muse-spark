@@ -72,7 +72,7 @@ class PeerLoadError(RuntimeError):
 
 def encode_pages(pages_by_group: Sequence[Sequence[int]]) -> Tuple[bytes, ...]:
     """Page indices per layer group as int32 bytes: a grant of 100k tokens is ~25 KB rather than a pickled list."""
-    return tuple(array("i", [int(p) for p in pages]).tobytes() for pages in pages_by_group)
+    return tuple(array("i", pages).tobytes() for pages in pages_by_group)
 
 
 def decode_pages(blobs: Sequence[bytes]) -> List[array]:
@@ -93,13 +93,17 @@ def mask_pages(
     A pin holds only the window at its end, so a page outside it is never offered, whatever the cache still reports.
     """
     out = []
+    bad = array("i", [BAD_PAGE_INDEX])
     for group, pages in enumerate(pages_by_group):
         lo, hi = stale[group] if group < len(stale) else (0, 0)
-        row = [int(p) for p in list(pages)[:end_block]]
-        row += [BAD_PAGE_INDEX] * (end_block - len(row))
-        for block in range(max(0, lo), min(hi, end_block)):
-            row[block] = BAD_PAGE_INDEX
-        out.append(row)
+        # Whole-row operations in C (the donor's executor thread pins long prompts: thousands of blocks per group).
+        row = array("i", list(pages)[:end_block])
+        if len(row) < end_block:
+            row.extend(bad * (end_block - len(row)))
+        lo, hi = max(0, lo), min(hi, end_block)
+        if lo < hi:
+            row[lo:hi] = bad * (hi - lo)
+        out.append(row.tolist())
     return out
 
 

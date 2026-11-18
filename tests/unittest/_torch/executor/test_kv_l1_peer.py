@@ -594,6 +594,23 @@ def test_mask_pages_hides_what_the_window_passed_and_pads_to_the_end():
     assert [list(row) for row in decode_pages(encode_pages(masked))] == masked
 
 
+def test_mask_pages_matches_the_per_block_rule_on_long_rows():
+    """The whole-row masking gives what masking block by block gives, for every window position."""
+    rows = [list(range(100, 160)), list(range(7, 50))]  # the second shorter than the end: padded
+    for end_block in (0, 1, 30, 60):
+        for stale in ([(0, 0), (0, max(0, end_block - 3))], [(-2, 5), (10, 99)], [(5, 2), (0, 0)]):
+            expected = []
+            for group, pages in enumerate(rows):
+                row = [int(p) for p in pages[:end_block]]
+                row += [BAD_PAGE_INDEX] * (end_block - len(row))
+                for block in range(max(0, stale[group][0]), min(stale[group][1], end_block)):
+                    row[block] = BAD_PAGE_INDEX
+                expected.append(row)
+            masked = mask_pages(rows, end_block, stale)
+            assert masked == expected and all(type(p) is int for row in masked for p in row)
+            assert [list(row) for row in decode_pages(encode_pages(masked))] == expected
+
+
 def test_bad_page_index_is_the_runtimes():
     runtime = pytest.importorskip("tensorrt_llm.runtime.kv_cache_manager_v2")
     assert runtime.BAD_PAGE_INDEX == BAD_PAGE_INDEX
