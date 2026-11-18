@@ -103,6 +103,12 @@ def parse_args():
     )
     ap.add_argument("--device", type=int, default=0)
     ap.add_argument(
+        "--engine",
+        choices=("1", "2"),
+        default="1",
+        help="TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE: 1 the first engine (mirror), 2 the slot engine (l1_slots.py)",
+    )
+    ap.add_argument(
         "--workload",
         choices=("mixed", "replay"),
         default="mixed",
@@ -242,6 +248,12 @@ def parse_args():
         help="loss f allowed (blocks leaving L1 unsaved; 0.10, replay 0.05 measured from the store)",
     )
     ap.add_argument("--max-hook-p90-ms", type=float, default=50.0)
+    ap.add_argument(
+        "--max-hook-mean-ms",
+        type=float,
+        default=5.0,
+        help="replay: the hook's and the after-schedule drain's mean per iteration, together",
+    )
     ap.add_argument(
         "--gc-gen0",
         type=int,
@@ -475,7 +487,12 @@ def replay(a, checks, summary, env):
     groups = len(env.layout.groups)
     fa = tuple(presaver.fa_groups)
     namespaces = {g: worker._namespaces[g] for g in fa}
-    fa_slots = min(presaver._num_slots[g] for g in fa)
+    fa_slots = (
+        presaver.num_slots
+        if hasattr(presaver, "num_slots")
+        else min(presaver._num_slots[g] for g in fa)
+    )
+    takes_first_tokens = "first_tokens" in inspect.signature(presaver.hold).parameters
     # A request must fit next to a few others (production: 1M tokens at most, a 1.9M-token pool).
     cap_tokens = max(4 * tpb, min(1 << 20, int(0.45 * fa_slots * tpb)))
     sample = json.loads(Path(a.requests_file).read_text())["sample_pool_computed_tokens"]
@@ -569,6 +586,7 @@ def replay(a, checks, summary, env):
     def hold(req, upto):
         if takes_pages:
             stored = (0, req.prefix) if req.prefix else None
+            extra = {"first_tokens": req.tokens[:tpb]} if takes_first_tokens else {}
             presaver.hold(
                 req.rid,
                 req.chain.hashes,
@@ -576,6 +594,7 @@ def replay(a, checks, summary, env):
                 pages=page_table(req),
                 stored=stored,
                 promoted=stored if a.demote else None,
+                **extra,
             )
         else:
             presaver.hold(req.rid, req.chain.hashes, upto)
@@ -714,15 +733,22 @@ def replay(a, checks, summary, env):
     print(f"report gpu={a.device}: {line}", flush=True)
 
     # ---- loss, measured from the outside: a computed block not in L1 any more must be in the store ----
-    in_l1 = set(presaver.mirror.by_conn)
+    # The slot engine keeps no mirror: its tables say which blocks are still in L1.
+    resident = getattr(presaver, "resident_keys", None)
+    in_l1 = resident() if resident is not None else set(presaver.mirror.by_conn)
     with store.lock:
         held_keys = set(store.keys)
     left = [conn for conn in computed if conn not in in_l1]
     lost = [conn for conn in left if not all(namespaces[g].key(conn) in held_keys for g in fa)]
     f_true = len(lost) / max(1, len(left))
-    counts = dict(presaver.mirror.counts)
-    guard = dict(presaver._stats.guard)
-    leaving = counts["lost"] + counts["removed_presaved"] + counts.get("removed_rescued", 0)
+    engine_counts = getattr(presaver, "counts", None)
+    counts = dict(engine_counts if engine_counts is not None else presaver.mirror.counts)
+    if engine_counts is not None:  # the slot engine
+        guard = {"checked": counts["guard_checked"], "dropped": counts["guard_dropped"]}
+        counts.setdefault("removed_rescued", counts["rescued"])
+    else:
+        guard = dict(presaver._stats.guard)
+    leaving = counts["lost"] + counts.get("removed_presaved", 0) + counts.get("removed_rescued", 0)
     bursts = sorted(allocated_per_iter)
 
     def q(values, p):
@@ -801,14 +827,21 @@ def replay(a, checks, summary, env):
         "stress.replay_loss",
         f"f {100 * f_true:.2f} % measured from the store: {len(lost)} of {len(left)} computed blocks that left L1 are "
         f"not in it (the pre-saver counts f {100 * summary['f_reported']:.2f} %: never tried "
-        f"{counts['lost_never_tried']}, unresolved {counts['lost_unresolved']}, guard {counts['lost_guard']}, rescue "
-        f"short {counts.get('lost_rescue_short', 0)}; rescued {counts.get('removed_rescued', 0)})",
+        f"{counts.get('lost_never_tried', 0)}, unresolved {counts.get('lost_unresolved', 0)}, guard "
+        f"{counts.get('lost_guard', 0)}, rescue short {counts.get('lost_rescue_short', 0)}; rescued "
+        f"{counts.get('removed_rescued', 0)}; not placed {counts.get('stored_unplaced', 0)})",
     )
     checks.ok(
         q(hook, 0.9) <= a.max_hook_p90_ms,
         "stress.hook_time",
         f"hook ms mean {summary['hook_ms']['mean']:.2f} p90 {q(hook, 0.9):.2f} max {summary['hook_ms']['max']:.2f}; "
         f"after-schedule drain ms {summary['after_schedule_ms']}; iterations/s {summary['iterations_per_s']:.2f}",
+    )
+    mean = summary["hook_ms"]["mean"] + summary["after_schedule_ms"]["mean"]
+    checks.ok(
+        mean <= a.max_hook_mean_ms,
+        "stress.hook_mean",
+        f"hook + after-schedule drain {mean:.2f} ms per iteration on average (limit {a.max_hook_mean_ms:g})",
     )
     tail = max(summary["hook_ms"]["max_net_of_gc"], summary["after_schedule_ms"]["max_net_of_gc"])
     checks.ok(
@@ -858,7 +891,7 @@ def run(a, checks, summary):
     os.environ.update(
         {
             "MOONCAKE_CONFIG_PATH": str(write_config(workdir, a.ring_gib)),
-            "TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE": "1",
+            "TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE": a.engine,
             "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE": "1",
             "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_GIB": str(a.ring_gib),
             "TRTLLM_MOONCAKE_STORE_SAVE_THREADS": str(a.save_threads),
