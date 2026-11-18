@@ -337,7 +337,7 @@ class ZmqChannel:
             dealer.close(linger=_CLOSE_LINGER_MS)
         self._dealers.clear()
         self._by_socket.clear()
-        self._router.close(linger=0)
+        self._router.close(linger=_CLOSE_LINGER_MS)  # the last GONEs and DECLINEs
         with self._wake_lock:
             fds, self._wake_r, self._wake_w = (self._wake_r, self._wake_w), -1, -1
         for fd in fds:

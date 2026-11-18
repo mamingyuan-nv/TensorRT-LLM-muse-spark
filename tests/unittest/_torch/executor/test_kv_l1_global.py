@@ -516,6 +516,8 @@ def test_routes_state_machine_grant_ready_claim_load_release():
     )
     assert routes.forget(5) is None and routes.get(5) is route
     assert routes.release(5, loader=True) == "tcp://d:1" and routes.release(5) is None
+    routes.expire(1e9, 1.0, 10.0)
+    assert len(routes) == 0, "a route forgotten during its load is dropped once released"
     assert woken
 
 
@@ -925,9 +927,32 @@ def test_a_donor_shutting_down_tells_its_importers_to_unmap(small_chunks):  # no
         donor.service.shutdown(loaders_stopped=True)
         assert wait_until(lambda: world.endpoint(1) not in target.service._remote._fabric.peers)
         assert target.service.gstats.totals["invalidated_gone"] == 1
+        tokens = list(range(1970, 1970 + 6 * TPB)) + [1]
+        target.service.on_routed({0: [hinted(62, tokens, world.endpoint(1))]}, zero)
+        assert target.service.gstats.totals["skip_cooldown"] == 1, (
+            "a donor that went away is not re-imported"
+        )
     finally:
         target.service.shutdown(loaders_stopped=True)
         world.net.close()
+
+
+def test_an_idle_mapping_is_unmapped_and_mapped_again_on_the_next_hint(small_chunks):  # noqa: F811
+    with world_of(2) as world2:
+        target, donor = world2.workers
+        mapped(world2, 0, 1)
+        target.service._remote._settings = gfast(idle_unmap_s=0.05)
+        target.service._remote._peers[world2.endpoint(1)].used -= 1.0
+        with target.service._remote._cond:
+            target.service._remote._cond.notify_all()
+        assert wait_until(lambda: world2.endpoint(1) not in target.service._remote._fabric.peers)
+        assert target.service.gstats.totals["invalidated_idle"] == 1
+        tokens = list(range(1980, 1980 + 6 * TPB)) + [1]
+        target.service._remote._settings = gfast()
+        target.service.on_routed({0: [hinted(63, tokens, world2.endpoint(1))]}, zero)
+        assert target.service.gstats.totals["skip_importing"] == 2
+        assert wait_until(lambda: target.service._remote.ready(world2.endpoint(1)))
+        target.service.forget(63)
 
 
 def test_pins_wait_for_the_executors_scheduling_and_warm_up(small_chunks):  # noqa: F811
@@ -937,20 +962,31 @@ def test_pins_wait_for_the_executors_scheduling_and_warm_up(small_chunks):  # no
         cache_sequence(donor, tokens[:-1])
         mapped(world2, 0, 1)
         donor.service._gsettings = gfast(grant_timeout_s=0.4)
-        with (
-            donor.service.scheduling_gate()
-        ):  # the donor's executor schedules for longer than the pin may wait
-            target.service.on_routed({0: [hinted(57, tokens, world2.endpoint(1))]}, zero)
-            assert target.service.global_routes.wait_reply(57, 2.0)
+        # The donor's executor schedules for longer than the pin may wait: declined busy (not a timeout, so the
+        # target does not count it against the donor).
+        donor.service.hold_scheduling_gate(True)
+        target.service.on_routed({0: [hinted(57, tokens, world2.endpoint(1))]}, zero)
+        assert target.service.global_routes.wait_reply(57, 2.0)
         assert target.service.gstats.totals["declined_busy"] == 1
         target.service.forget(57)
-        with donor.service.scheduling_gate():
-            target.service.on_routed({0: [hinted(58, tokens, world2.endpoint(1))]}, zero)
-            time.sleep(0.02)
-        assert target.service.offer(58, 0) is not None, (
-            "a short scheduling pass only delays the pin"
-        )
+        # A short scheduling pass only delays the pin; its release wakes the pin thread.
+        target.service.on_routed({0: [hinted(58, tokens, world2.endpoint(1))]}, zero)
+        time.sleep(0.05)
+        assert target.service.global_routes.pending(58) is not None
+        donor.service.hold_scheduling_gate(False)
+        assert target.service.global_routes.wait_reply(58, 2.0)
+        assert target.service.offer(58, 0) is not None
+        # Meanwhile a RELEASE never waits behind a PIN held up by the gate.
+        donor.service.hold_scheduling_gate(True)
+        target.service.on_routed({0: [hinted(61, tokens, world2.endpoint(1))]}, zero)
         target.service.forget(58)
+        assert wait_until(lambda: not donor.service._donor.pins, timeout=0.15), (
+            "released while 61 waits"
+        )
+        donor.service.hold_scheduling_gate(False)
+        assert target.service.global_routes.wait_reply(61, 2.0)
+        target.service.forget(61)
+        assert target.service._remote._peers[world2.endpoint(1)].failures == 0
 
         def capturing():
             raise StreamCapturing("capturing")

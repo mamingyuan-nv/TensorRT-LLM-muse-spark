@@ -66,7 +66,9 @@ __all__ = [
     "parse_request",
 ]
 
-PROTOCOL_VERSION = 1
+#: 2: GRANT carries the donor's incarnation, GONE exists. Peers of another version refuse each other's exports, so
+#: a target never maps (or loads from) a donor it could misread.
+PROTOCOL_VERSION = 2
 
 # Target -> donor.
 PIN = "P"  # [PIN, pin_id, tokens int32 bytes, lora_task_id | None, cache_salt | None, local_end]
@@ -499,7 +501,9 @@ class GlobalRoutes:
             for request_id, route in list(self._routes.items()):
                 age = now - route.sent_at
                 if not route.live:
-                    if age >= ttl_s and not route.loading:
+                    # Released means no copy is running (a load's release waits for its copy); a declined route
+                    # never loads.
+                    if age >= ttl_s and (route.released or not route.loading):
                         del self._routes[request_id]
                     continue
                 if not route.replied and age >= grant_timeout_s:

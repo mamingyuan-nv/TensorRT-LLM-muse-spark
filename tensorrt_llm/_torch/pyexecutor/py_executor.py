@@ -3400,8 +3400,8 @@ class PyExecutor:
 
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
-                    with self._l1_scheduling_gate():
-                        self.resource_manager.prepare_resources(scheduled_batch)
+                    self.resource_manager.prepare_resources(scheduled_batch)
+                    self._l1_scheduling_gate(False)
 
                     # The generation requests that do not have batch_idx
                     # need to be in front of the batch due to the assumptions
@@ -4413,18 +4413,19 @@ class PyExecutor:
         any_rank_terminal_no_fit = any(status[1] for status in all_rank_status)
         return all_ranks_fetched and any_rank_terminal_no_fit
 
-    def _l1_scheduling_gate(self):
-        """TRTLLM_KV_L1_GLOBAL: no cross-worker pin is taken while this rank
-        schedules and prepares resources (it would take pages the scheduler
-        planned with); a no-op otherwise."""
-        gate = getattr(getattr(self, "_l1_peer", None), "scheduling_gate", None)
-        return gate() if gate is not None else nullcontext()
+    def _l1_scheduling_gate(self, hold: bool) -> None:
+        """TRTLLM_KV_L1_GLOBAL: no cross-worker pin is taken from the capacity
+        scheduler's plan through prepare_resources (it would take pages the
+        scheduler planned with); a no-op otherwise. Never held across the
+        request fetch, so an idle or waiting rank never blocks pins."""
+        gate = getattr(getattr(self, "_l1_peer", None), "hold_scheduling_gate",
+                       None)
+        if gate is not None:
+            gate(hold)
 
     def _prepare_and_schedule_batch(self):
-        with self._l1_scheduling_gate():
-            return self._prepare_and_schedule_batch_impl()
-
-    def _prepare_and_schedule_batch_impl(self):
+        # Released here too, for an iteration that skipped prepare_resources.
+        self._l1_scheduling_gate(False)
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
@@ -4513,6 +4514,7 @@ class PyExecutor:
                     request.py_draft_tokens = [0] * self.max_total_draft_tokens
                 request.draft_tokens = [0] * self.max_total_draft_tokens
 
+        self._l1_scheduling_gate(True)
         scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
         )
 
@@ -5106,8 +5108,8 @@ class PyExecutor:
 
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
-                    with self._l1_scheduling_gate():
-                        self.resource_manager.prepare_resources(scheduled_batch)
+                    self.resource_manager.prepare_resources(scheduled_batch)
+                    self._l1_scheduling_gate(False)
 
                 if self._kv_connector_moves_kv:
                     self.kv_connector_manager.handle_metadata()
@@ -6023,8 +6025,8 @@ class PyExecutor:
 
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
-                    with self._l1_scheduling_gate():
-                        self.resource_manager.prepare_resources(scheduled_batch)
+                    self.resource_manager.prepare_resources(scheduled_batch)
+                    self._l1_scheduling_gate(False)
 
                 if self._kv_connector_moves_kv:
                     self.kv_connector_manager.handle_metadata()

@@ -57,8 +57,10 @@ OFFER_WAIT_ENV = "TRTLLM_KV_L1_GLOBAL_OFFER_WAIT_MS"
 WAIT_MIN_TOKENS_ENV = "TRTLLM_KV_L1_GLOBAL_WAIT_MIN_TOKENS"
 #: Pin requests a target keeps in flight at most (further hints are skipped until replies come back).
 MAX_INFLIGHT_ENV = "TRTLLM_KV_L1_GLOBAL_MAX_INFLIGHT"
-#: Seconds to fetch and map a donor's pools (first use of that donor) before giving up.
+#: Seconds to wait for a donor's export (first use of that donor) before giving up; mapping it is not counted.
 IMPORT_TIMEOUT_ENV = "TRTLLM_KV_L1_GLOBAL_IMPORT_TIMEOUT_S"
+#: Seconds a donor's mapping may go unused before it is unmapped (it keeps the donor's memory allocated); 0: never.
+IDLE_UNMAP_ENV = "TRTLLM_KV_L1_GLOBAL_IDLE_UNMAP_S"
 #: A donor that timed out FAILURES times in a row (or failed to import) is skipped for COOLDOWN seconds.
 COOLDOWN_ENV = "TRTLLM_KV_L1_GLOBAL_COOLDOWN_S"
 FAILURES_ENV = "TRTLLM_KV_L1_GLOBAL_FAILURES"
@@ -124,7 +126,8 @@ class GlobalSettings:
     offer_wait_s: float = 0.020
     wait_min_tokens: int = 4096
     max_inflight: int = 32
-    import_timeout_s: float = 30.0
+    import_timeout_s: float = 10.0
+    idle_unmap_s: float = 600.0
     cooldown_s: float = 30.0
     failures: int = 3
     score: bool = True
@@ -147,7 +150,8 @@ class GlobalSettings:
             offer_wait_s=_number(OFFER_WAIT_ENV, 20.0) / 1e3,
             wait_min_tokens=int(_number(WAIT_MIN_TOKENS_ENV, 4096)),
             max_inflight=int(_number(MAX_INFLIGHT_ENV, 32)),
-            import_timeout_s=_number(IMPORT_TIMEOUT_ENV, 30.0),
+            import_timeout_s=_number(IMPORT_TIMEOUT_ENV, 10.0),
+            idle_unmap_s=_number(IDLE_UNMAP_ENV, 600.0),
             cooldown_s=_number(COOLDOWN_ENV, 30.0),
             failures=max(1, int(_number(FAILURES_ENV, 3))),
             score=os.environ.get(SCORE_ENV, "1") != "0",

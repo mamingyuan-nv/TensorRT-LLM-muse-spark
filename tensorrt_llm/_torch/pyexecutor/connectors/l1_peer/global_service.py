@@ -44,7 +44,6 @@ declines, dies or vanishes fails the route (the store's offer stands) or the loa
 store offered again, `MooncakeStoreConnectorWorker.reoffer_after_failed_load`).
 """
 
-import contextlib
 import ipaddress
 import secrets
 import threading
@@ -97,7 +96,16 @@ def _set_device(device: Optional[int]) -> None:
 class _Remote:
     """One donor endpoint's mapping state."""
 
-    __slots__ = ("state", "failures", "cooldown_until", "export", "incarnation", "refs", "unmap")
+    __slots__ = (
+        "state",
+        "failures",
+        "cooldown_until",
+        "export",
+        "incarnation",
+        "refs",
+        "unmap",
+        "used",
+    )
 
     def __init__(self):
         self.state = "new"  # new | importing | ready | failed | stale
@@ -108,8 +116,10 @@ class _Remote:
         self.incarnation = 0
         #: Loads reading through the mapping right now; it is unmapped only at zero.
         self.refs = 0
-        #: Unmap the mapping once no load reads it (the donor went away, was replaced, or keeps failing).
+        #: Unmap the mapping once no load reads it (the donor went away, was replaced, keeps failing, or idles).
         self.unmap = False
+        #: When a load last read through the mapping (or it was made).
+        self.used = 0.0
 
 
 class RemoteMaps:
@@ -188,6 +198,7 @@ class RemoteMaps:
             if peer is None or peer.state != "ready" or peer.incarnation != incarnation:
                 return False
             peer.refs += 1
+            peer.used = self._clock()
             return True
 
     def release(self, endpoint: str) -> None:
@@ -207,7 +218,8 @@ class RemoteMaps:
 
     def invalidate(self, endpoint: str, why: str, incarnation: Optional[int] = None) -> bool:
         """Stop using a donor's mapping (it went away, or `incarnation` says a new process answers there) and unmap
-        it once no load reads it. Returns whether a mapping was given up."""
+        it once no load reads it. A donor that went away is also cooled down (no import of a dead endpoint).
+        Returns whether a mapping was given up."""
         with self._cond:
             peer = self._peers.get(endpoint)
             if peer is None or peer.state != "ready":
@@ -215,6 +227,8 @@ class RemoteMaps:
             if incarnation is not None and incarnation == peer.incarnation:
                 return False
             peer.state, peer.unmap = "stale", True
+            if incarnation is None:
+                peer.cooldown_until = self._clock() + self._settings.cooldown_s
             self._stats.add(f"invalidated_{why}")
             self._wake_importer()
         self._on_given_up(endpoint)
@@ -275,12 +289,21 @@ class RemoteMaps:
                 self._import(endpoint)
 
     def _unmappable(self) -> List[str]:
-        """Under the lock: mappings marked for unmapping that no load reads any more."""
-        return [
-            ep
-            for ep, p in self._peers.items()
-            if p.unmap and p.refs <= 0 and ep in self._fabric.peers
-        ]
+        """Under the lock: mappings marked for unmapping (or idle too long) that no load reads any more."""
+        idle = self._settings.idle_unmap_s
+        now = self._clock()
+        out = []
+        for ep, p in self._peers.items():
+            if p.refs > 0 or ep not in self._fabric.peers:
+                continue
+            if not p.unmap and idle > 0 and p.state == "ready" and now - p.used > idle:
+                # Unused for long (the frontend stopped naming it, or a GONE was lost): it holds the donor's
+                # memory; the next hint maps it again.
+                p.state, p.unmap = "stale", True
+                self._stats.add("invalidated_idle")
+            if p.unmap:
+                out.append(ep)
+        return out
 
     def _unmap(self, endpoint: str) -> None:
         with self._cond:
@@ -309,14 +332,17 @@ class RemoteMaps:
                 raise RuntimeError("a load still reads the previous mapping of this endpoint")
             self._ask(endpoint)
             deadline = self._clock() + self._settings.import_timeout_s
-            with self._cond:
-                peer = self._peers[endpoint]
-                while peer.export is None and not self._stop:
+            while True:
+                with self._cond:
+                    peer = self._peers[endpoint]
                     left = deadline - self._clock()
-                    if left <= 0:
+                    if peer.export is not None or self._stop or left <= 0:
+                        export = peer.export
                         break
-                    self._cond.wait(min(left, 1.0))
-                export = peer.export
+                    self._cond.wait(min(left, 0.5))
+                    unmap = [ep for ep in self._unmappable() if ep != endpoint]
+                for stale in unmap:  # an unanswered EXPORT never holds up unmapping the others
+                    self._unmap(stale)
             if export is None:
                 error = "no export in time" if not self._stop else "shutdown"
             else:
@@ -337,6 +363,7 @@ class RemoteMaps:
                 peer.cooldown_until = self._clock() + self._settings.cooldown_s
             else:
                 peer.state, peer.incarnation, peer.failures = "ready", incarnation, 0
+                peer.used = self._clock()
         if error:
             self._stats.add("import_failures")
             logger.warning(
@@ -414,9 +441,11 @@ class L1GlobalService(L1PeerService):
         self._tls = threading.local()
         #: Random per process start: a donor restarted on the same endpoint is told apart from its predecessor.
         self.incarnation = secrets.randbits(62) | 1
-        #: Held by the executor thread from scheduling through resource preparation (`scheduling_gate`); the pin
-        #: thread holds pages only outside it, so the capacity the scheduler planned is still there when it allocates.
-        self._pin_gate = threading.RLock()
+        #: Held by the executor thread from the capacity scheduler's plan through resource preparation
+        #: (`hold_scheduling_gate`); the pin thread holds pages only outside it, so the capacity the scheduler
+        #: planned is still there when it allocates. A plain lock: shutdown may release it from another thread.
+        self._pin_gate = threading.Lock()
+        self._gate_held = False
         #: Set by the first routing round: no pin is served during warm-up (its allocations, its graph captures).
         self._serving = False
         #: What is left of this iteration's bounded offer wait (reset at every routing round).
@@ -513,7 +542,9 @@ class L1GlobalService(L1PeerService):
         self.global_on = True
         logger.info(
             f"kv-l1-global rank {self.rank}/{self.world} on: side channel {channel.endpoint}; worker endpoints "
-            f"{self.endpoints}; {settings.describe()}"
+            f"{self.endpoints}; hints honoured for endpoints in "
+            f"{'any network' if self._allowed is None else [str(n) for n in self._allowed]} "
+            f"(TRTLLM_KV_L1_GLOBAL_ALLOW); {settings.describe()}"
         )
         return True
 
@@ -699,7 +730,11 @@ class L1GlobalService(L1PeerService):
             if route is not None and route.endpoint == endpoint:
                 self.global_routes.on_decline(pin_id, "send_failed")
                 self.gstats.add("declined_send_failed")
-        self._remote.note_failure(endpoint, self._clock())
+        if pin_id is not None or (isinstance(message, list) and message and message[0] == EXPORT):
+            self._remote.note_failure(endpoint, self._clock())
+        else:
+            # A RELEASE the donor's full queue refused: its lease frees the pin.
+            self.gstats.add("release_send_failed")
 
     # ---- the target's connector (executor thread) ----
 
@@ -1007,25 +1042,55 @@ class L1GlobalService(L1PeerService):
             self._thread_init()
         except Exception as exc:  # noqa: BLE001 - pins then fail and are declined
             self._gwarn("starting the pin thread", exc)
+        #: PINs waiting for the executor's scheduling gate: (deadline, identity, message), in arrival order.
+        deferred: List[tuple] = []
         while True:
             with self._donor_cond:
                 if not self._donor_queue and not self._donor_stop:
-                    expiries = [pin.expires for pin in self._donor.pins.values()]
-                    wait_s = (min(expiries) - self._clock()) if expiries else 1.0
-                    self._donor_cond.wait(timeout=min(1.0, max(0.005, wait_s)))
+                    deadlines = [pin.expires for pin in self._donor.pins.values()]
+                    deadlines += [entry[0] for entry in deferred]
+                    wait_s = (min(deadlines) - self._clock()) if deadlines else 1.0
+                    if deferred:
+                        wait_s = min(wait_s, 0.01)  # the gate's release also notifies
+                    self._donor_cond.wait(timeout=min(1.0, max(0.001, wait_s)))
                 stop = self._donor_stop
                 items = list(self._donor_queue)
                 self._donor_queue.clear()
+            now = self._clock()
+            budget = max(0.05, self._gsettings.grant_timeout_s / 2)
             for identity, message in items:
+                if message[0] == PIN:
+                    self.gstats.add("pin_requests")
+                    try:
+                        tokens = decode_tokens(message[2])  # once, outside the gate
+                    except Exception as exc:  # noqa: BLE001
+                        self._gwarn("decoding a PIN", exc)
+                        self._decline_global(identity, message[1], "pin_error")
+                        continue
+                    deferred.append((now + budget, identity, message, tokens))
+                    continue
                 try:
-                    self._donor_handle(identity, message)
+                    self._donor_handle(identity, message)  # RELEASE / EXPORT: never behind a PIN
                 except Exception as exc:  # noqa: BLE001 - one bad message must not drop the others
                     self._gwarn(f"handling {message[0]!r}", exc)
+            still = []
+            for entry in deferred:
+                deadline, identity, message, tokens = entry
+                try:
+                    if stop or not self._donor_pin(identity, message, tokens, deadline <= now):
+                        continue
+                except Exception as exc:  # noqa: BLE001
+                    self._gwarn("handling a PIN", exc)
+                    continue
+                still.append(entry)
+            deferred = still
             for pin in self._donor.expired(self._clock()):
                 # The target vanished or overran: it never copies this late (its copy window ends first).
                 self.gstats.add("lease_expired")
                 self._close(pin.holder)
             if stop:
+                for _, identity, message, _ in deferred:
+                    self._decline_global(identity, message[1], "shutdown")
                 for pin in self._donor.take_all():
                     self._close(pin.holder)
                 return
@@ -1036,9 +1101,7 @@ class L1GlobalService(L1PeerService):
 
     def _donor_handle(self, identity: bytes, message: list) -> None:
         kind = message[0]
-        if kind == PIN:
-            self._donor_pin(identity, message)
-        elif kind == RELEASE:
+        if kind == RELEASE:
             pin = self._donor.release((identity, int(message[1])))
             self.gstats.add("releases_in")
             if pin is not None:
@@ -1053,50 +1116,55 @@ class L1GlobalService(L1PeerService):
                     identity, [EXPORTED, PROTOCOL_VERSION, None, f"version {message[1]}"]
                 )
 
-    def _donor_pin(self, identity: bytes, message: list) -> None:
-        _, pin_id, blob, lora, salt, local_end = message
+    def _donor_pin(self, identity: bytes, message: list, tokens: List[int], last_try: bool) -> bool:
+        """Pin, grant or decline one PIN. Returns True when it must wait for the scheduling gate (try again)."""
+        _, pin_id, _blob, lora, salt, local_end = message
         key = (identity, int(pin_id))
-        self.gstats.add("pin_requests")
         if self._closing or self._donor_stop:
-            return self._decline_global(identity, pin_id, "shutdown")
+            self._decline_global(identity, pin_id, "shutdown")
+            return False
         if not self._serving:
-            return self._decline_global(identity, pin_id, "warming")
+            self._decline_global(identity, pin_id, "warming")
+            return False
         if key in self._donor.pins:
-            return None  # a duplicate: the first pin and its grant stand
+            return False  # a duplicate: the first pin and its grant stand
         if self._donor.full():
-            return self._decline_global(identity, pin_id, "pin_cap")
+            self._decline_global(identity, pin_id, "pin_cap")
+            return False
+        if not self._pin_gate.acquire(blocking=False):
+            if not last_try:
+                return True
+            # The executor scheduled for longer than the target can wait: it falls back at once.
+            self._decline_global(identity, pin_id, "busy")
+            return False
         tpb = self.tokens_per_block
         started = time.perf_counter()
         holder = None
         try:
-            tokens = decode_tokens(blob)
-            # Outside the executor's scheduling -> resource preparation (`scheduling_gate`), so a hold never takes
-            # pages the scheduler planned with. A long wait means a busy donor: the target falls back at once.
-            if not self._pin_gate.acquire(timeout=max(0.05, self._gsettings.grant_timeout_s / 4)):
-                return self._decline_global(identity, pin_id, "busy")
             try:
                 holder = self._holders.create(tokens, lora, salt)
-                end = min(len(tokens) // tpb * tpb, int(holder.num_committed_tokens) // tpb * tpb)
-                pages = (
-                    self._holders.pages(holder, end // tpb) if end - int(local_end) >= tpb else None
-                )
             finally:
-                self._pin_gate.release()
-            if pages is None:
+                self._pin_gate.release()  # the hold is taken: the page lists need no gate
+            end = min(len(tokens) // tpb * tpb, int(holder.num_committed_tokens) // tpb * tpb)
+            if end - int(local_end) < tpb:
                 self._close(holder)
-                return self._decline_global(identity, pin_id, "stale" if end < tpb else "short")
+                self._decline_global(identity, pin_id, "stale" if end < tpb else "short")
+                return False
+            pages = self._holders.pages(holder, end // tpb)
             nbytes = sum(
                 sum(1 for p in row if p != BAD_PAGE_INDEX) * self._bytes_per_page.get(g, 0)
                 for g, row in enumerate(pages)
             )
             if not self._donor.fits(nbytes):
                 self._close(holder)
-                return self._decline_global(identity, pin_id, "pin_cap")
+                self._decline_global(identity, pin_id, "pin_cap")
+                return False
             try:
                 event = self._event_factory()
             except StreamCapturing:
                 self._close(holder)
-                return self._decline_global(identity, pin_id, "busy")
+                self._decline_global(identity, pin_id, "busy")
+                return False
             now = self._clock()
             lease = self._gsettings.lease_s
             self._donor.add(GlobalPin(key, end, nbytes, holder, now, now + lease))
@@ -1116,6 +1184,7 @@ class L1GlobalService(L1PeerService):
             self._decline_global(identity, pin_id, "pin_error")
         finally:
             self.gstats.sample("hold_ms", 1e3 * (time.perf_counter() - started))
+        return False
 
     def _ready_main(self) -> None:
         """READY for each grant once its event completed, in grant order (one stream: events complete in order)."""
@@ -1144,22 +1213,26 @@ class L1GlobalService(L1PeerService):
 
     # ---- the executor's scheduling (executor thread) ----
 
-    @contextlib.contextmanager
-    def scheduling_gate(self):
-        """Hold off new cross-worker pins while the executor schedules and prepares resources (`py_executor`).
+    def hold_scheduling_gate(self, hold: bool) -> None:
+        """Hold (True) or release (False) the gate the pin thread needs for a hold; idempotent, executor thread.
 
-        A pin turns evictable pages into held ones; taken between the scheduler's capacity plan and the allocation
-        it planned, it could make an allocation the scheduler counted on fail. The pin thread waits (bounded, then
-        declines "busy"); the executor waits at most for one hold in progress (a radix match, ~ms).
+        `py_executor` holds it from the capacity scheduler's plan through `prepare_resources`: a pin turns evictable
+        pages into held ones, and taken between the plan and the allocations it planned it could make one fail.
+        Never held across the request fetch or an idle wait. The pin thread never blocks on it: a PIN waits in its
+        queue (RELEASEs and EXPORTs go on) and is declined "busy" when the gate stays held too long; the executor
+        waits at most for one hold in progress (a radix match, ~ms).
         """
-        gate = self._pin_gate if self.global_on else None
-        if gate is not None:
-            gate.acquire()
-        try:
-            yield
-        finally:
-            if gate is not None:
-                gate.release()
+        if hold:
+            if not self._gate_held and self.global_on:
+                self._pin_gate.acquire()
+                self._gate_held = True
+        elif self._gate_held:
+            self._gate_held = False
+            self._pin_gate.release()
+            cond = getattr(self, "_donor_cond", None)
+            if cond is not None:
+                with cond:
+                    cond.notify()
 
     # ---- shutdown ----
 
@@ -1195,9 +1268,14 @@ class L1GlobalService(L1PeerService):
             self._gloader.join(timeout=30.0)
             loader_stopped = not self._gloader.is_alive()
         importer_stopped = self._remote.stop()
-        for request_id, endpoint in self.global_routes.live_endpoints().items():
-            self.global_routes.release(request_id)
-            self._gchannel.send(endpoint, [RELEASE, int(request_id)])
+        if self._gate_held:  # the executor stopped between its plan and prepare_resources
+            self._gate_held = False
+            self._pin_gate.release()
+        for request_id in self.global_routes.live_endpoints():
+            # A route whose copy may still run (the loader did not stop) is left to the donor's lease.
+            endpoint = self.global_routes.release(request_id)
+            if endpoint is not None:
+                self._gchannel.send(endpoint, [RELEASE, int(request_id)])
         with self._donor_cond:
             self._donor_stop = True
             self._donor_cond.notify_all()
@@ -1234,8 +1312,10 @@ def _blocking_event_factory(stream) -> Callable[[], object]:
 
         with torch.cuda.stream(stream):
             if torch.cuda.is_current_stream_capturing():
-                # Recorded from this thread into the executor's capture it would corrupt the graph and complete
-                # early; such a pin is declined instead (captures run in warm-up, before any pin is served).
+                # Best effort only (it sees a capture of the KV cache stream itself, and checks before it
+                # records). What keeps pins out of graph captures is that no pin is served before the first
+                # routing round, after warm-up's captures: this assumes no capture during serving, as the
+                # connectors' loader threads (side-stream copies, stream synchronizes) already do.
                 raise StreamCapturing("the KV cache stream is capturing a CUDA graph")
         event = torch.cuda.Event(blocking=True)
         event.record(stream)
