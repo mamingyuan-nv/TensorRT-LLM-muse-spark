@@ -2324,7 +2324,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if (
             event_sink is None
             and not self.is_draft
-            and os.environ.get("TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE", "0") == "1"
+            and os.environ.get("TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE", "0") in ("1", "2")
         ):
             from tensorrt_llm.runtime.kv_cache_manager_v2 import StreamingEventSink
 

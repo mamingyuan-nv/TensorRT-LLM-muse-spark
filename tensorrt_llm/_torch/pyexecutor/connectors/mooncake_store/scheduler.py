@@ -1543,6 +1543,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 pages=state.pages,
                 stored=state.fa_stored,
                 promoted=state.promoted,
+                first_tokens=state.tokens[: self._tokens_per_block],
             )
             stored = []
             first = limit

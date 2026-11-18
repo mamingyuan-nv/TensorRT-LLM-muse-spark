@@ -1659,7 +1659,7 @@ class FakePresaver:
     def covers(self, hashes):
         return hashes.seed == DEFAULT_SEED
 
-    def hold(self, request_id, hashes, upto, pages=None, stored=None, promoted=None):
+    def hold(self, request_id, hashes, upto, pages=None, stored=None, promoted=None, first_tokens=None):
         self.holds.append((request_id, list(hashes[:upto])))
         self.hold_details.append(
             (

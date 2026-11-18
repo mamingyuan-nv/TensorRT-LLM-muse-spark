@@ -881,6 +881,7 @@ class L1Presaver:
         pages=None,
         stored: Optional[Tuple[int, int]] = None,
         promoted: Optional[Tuple[int, int]] = None,
+        first_tokens=None,
     ) -> None:
         """A running request holds blocks [0, upto) of its chain (`hashes` only grows; blocks [0, upto) are fixed).
 
@@ -890,6 +891,7 @@ class L1Presaver:
                 it (only appended to by the caller, so kept by reference while KV events wait).
             stored: Blocks [from, end) the request's lookup found in the store.
             promoted: Blocks [from, end) of an asynchronous load whose store copy the evictor demotes.
+            first_tokens: The first block's tokens (the slot engine's; this one reads the KV events' tokens).
         """
         rows = None
         if pages is not None:
