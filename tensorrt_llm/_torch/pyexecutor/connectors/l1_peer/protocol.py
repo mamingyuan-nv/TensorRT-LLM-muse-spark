@@ -543,6 +543,9 @@ class PeerStats:
         self._copy_ms: List[float] = []
         self._pin_s = 0.0
         self._pins_timed = 0
+        self._pin_max_s = 0.0
+        #: Executor-thread host time per phase: name -> [calls, items, total seconds, max seconds].
+        self._phases: Dict[str, List[float]] = {}
 
     def add(self, key: str, value: int = 1) -> None:
         with self._lock:
@@ -562,6 +565,18 @@ class PeerStats:
         with self._lock:
             self._pin_s += seconds
             self._pins_timed += 1
+            self._pin_max_s = max(self._pin_max_s, seconds)
+
+    def add_phase(self, name: str, seconds: float, items: int = 1) -> None:
+        """Host time of one call of an executor-thread phase (`PHASES`), covering `items` (e.g. requests probed)."""
+        with self._lock:
+            entry = self._phases.get(name)
+            if entry is None:
+                entry = self._phases[name] = [0, 0, 0.0, 0.0]
+            entry[0] += 1
+            entry[1] += int(items)
+            entry[2] += seconds
+            entry[3] = max(entry[3], seconds)
 
     def due(self, now: float, interval_s: float) -> bool:
         return interval_s > 0 and now - self._since >= interval_s
@@ -572,10 +587,13 @@ class PeerStats:
             c = dict(self.counts)
             latency, copy = self._latency_ms, self._copy_ms
             pin_ms = 1e3 * self._pin_s / max(1, self._pins_timed)
+            pin_max_ms = 1e3 * self._pin_max_s
+            phases = self._phases
             elapsed = now - self._since
             self.counts = {}
             self._latency_ms, self._copy_ms = [], []
-            self._pin_s, self._pins_timed = 0.0, 0
+            self._pin_s, self._pins_timed, self._pin_max_s = 0.0, 0, 0.0
+            self._phases = {}
             self._since = now
         g = c.get
         fails = (
@@ -598,9 +616,35 @@ class PeerStats:
             f"{_percentile(copy, 0.99):.2f} ms), failed [{fails}], grants received {g('grants_in', 0)}, declines "
             f"received {g('declines_in', 0)}, timeouts {g('fail_timeout', 0)}; as donor: routes {g('routes_out', 0)}, "
             f"grants {g('grants_out', 0)}, declines [{declined_sent}], releases {g('releases_in', 0)}, pin host "
-            f"{pin_ms:.2f} ms each; pins outstanding {pins} ({pinned_bytes / gib:.2f} GiB, peak {peak_bytes / gib:.2f} "
-            f"GiB); routes held {routes}"
+            f"{pin_ms:.2f} ms each (max {pin_max_ms:.2f}); pins outstanding {pins} ({pinned_bytes / gib:.2f} GiB, peak "
+            f"{peak_bytes / gib:.2f} GiB); routes held {routes}; executor host {_phase_summary(phases)}"
         )
+
+
+#: Executor-thread phases `PeerStats.add_phase` times, in report order: the routing round of a fetch with new
+#: requests (prefix probes, their allgather, placement and `on_routed`), its parts, and every message poll.
+PHASES = (
+    ("round", "routing round"),
+    ("probe", "probes"),
+    ("allgather", "match allgather"),
+    ("on_routed", "on_routed"),
+    ("poll", "polls"),
+)
+
+
+def _phase_summary(phases: Mapping[str, Sequence[float]]) -> str:
+    """'<phase> <mean> ms mean, max <max> over <calls>' per timed phase (ms per call; probes also per request)."""
+    parts = []
+    for name, label in PHASES:
+        entry = phases.get(name)
+        if not entry or not entry[0]:
+            continue
+        calls, items, total, peak = entry
+        part = f"{label} {1e3 * total / calls:.2f} ms mean, max {1e3 * peak:.2f} over {int(calls)}"
+        if name == "probe":
+            part += f" ({int(items)} requests, {1e3 * total / max(1, items):.2f} ms each)"
+        parts.append(part)
+    return "; ".join(parts) or "n/a"
 
 
 def summarize_reasons(reasons: Iterable[str]) -> str:

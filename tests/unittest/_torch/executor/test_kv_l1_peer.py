@@ -697,6 +697,72 @@ def test_stats_line_names_the_counters():
     assert stats.totals["load_tokens"] == 5120
 
 
+def test_stats_line_reports_the_executor_host_time_per_phase():
+    stats = PeerStats(now=0.0)
+    assert "executor host n/a" in stats.report(1.0, 0, 0, 0, 0)
+    stats.add_pin_time(0.002)
+    stats.add_pin_time(0.006)
+    stats.add_phase("round", 0.004, 2)
+    stats.add_phase("round", 0.010, 1)
+    stats.add_phase("probe", 0.003, 3)
+    stats.add_phase("allgather", 0.0005)
+    stats.add_phase("poll", 0.0001)
+    line = stats.report(31.0, 0, 0, 0, 0)
+    for part in (
+        "pin host 4.00 ms each (max 6.00)",
+        "executor host routing round 7.00 ms mean, max 10.00 over 2",
+        "probes 3.00 ms mean, max 3.00 over 1 (3 requests, 1.00 ms each)",
+        "match allgather 0.50 ms mean, max 0.50 over 1",
+        "polls 0.10 ms mean, max 0.10 over 1",
+    ):
+        assert part in line, (part, line)
+    assert "on_routed" not in line  # no round with requests: not reported
+    line = stats.report(62.0, 0, 0, 0, 0)  # a new interval
+    assert "executor host n/a" in line and "(max 0.00)" in line
+
+
+def test_the_service_times_its_routing_rounds_and_polls(small_chunks):
+    worker = make_worker_ranks(2)
+    a, b = worker.ranks
+    tokens = list(range(10 * TPB + 1))
+    cache_sequence(a, tokens[:-1])
+    route_one(worker, 42, tokens, [40, 0], target=1)
+    pump(worker, 1)
+    for r in worker.ranks:
+        phases = r.service.stats._phases
+        assert phases["on_routed"][:2] == [1, 1]  # one round, one placed request
+        assert phases["poll"][0] >= 2  # the round's own poll and the pump's
+    # A round that placed nothing is not a routing round.
+    a.service.on_routed({0: [], 1: []}, matches_from({}))
+    assert a.service.stats._phases["on_routed"][0] == 1
+
+
+def test_maybe_create_hands_the_router_the_reach_and_the_phase_timer(monkeypatch):
+    monkeypatch.setenv(settings_module.L1_PEER_ENV, "1")
+    attached = []
+    worker = SimpleNamespace(
+        attach_l1_peer=attached.append, l1_peer_unsupported_reason=lambda: None
+    )
+    manager = SimpleNamespace(worker=worker, capacity_only=False, prefix_reservations_enabled=True)
+    router = SimpleNamespace(needs_prefix_matches=True, peer_l1_scoring=False, peer_l1_reach=None)
+    service = SimpleNamespace(stats=PeerStats(now=0.0), reach=lambda item, best, own: own)
+    monkeypatch.setattr(
+        service_module.L1PeerService, "create", classmethod(lambda cls, **kwargs: service)
+    )
+    created = service_module.maybe_create_l1_peer_service(
+        kv_cache_manager=None,
+        layout=None,
+        connector_manager=manager,
+        adp_router=router,
+        enable_attention_dp=True,
+        world_size=4,
+        mpi_disabled=False,
+    )
+    assert created is service and attached == [service]
+    assert router.peer_l1_scoring and router.peer_l1_reach is service.reach
+    assert router.peer_l1_timer == service.stats.add_phase
+
+
 # ---- fabric ----
 
 

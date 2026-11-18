@@ -366,10 +366,14 @@ class L1PeerService:
         """
         if self._closing:
             return
+        started = time.perf_counter()
         try:
             self._on_routed(placement, match_len)
         except Exception as exc:  # noqa: BLE001
             self._warn("routing round", exc)
+        placed = sum(len(queued) for queued in placement.values())
+        if placed:
+            self.stats.add_phase("on_routed", time.perf_counter() - started, placed)
 
     def _warn(self, what: str, exc: BaseException) -> None:
         self.stats.add("errors")
@@ -482,7 +486,13 @@ class L1PeerService:
         """
         if self._closed:
             return
-        now = self._clock() if now is None else now
+        started = time.perf_counter()
+        try:
+            self._poll(self._clock() if now is None else now, close)
+        finally:
+            self.stats.add_phase("poll", time.perf_counter() - started)
+
+    def _poll(self, now: float, close: bool) -> None:
         channel = self._channel
         while self._outbox:
             dest, message = self._outbox[0]
@@ -901,6 +911,8 @@ def maybe_create_l1_peer_service(
     if service is None:
         return None
     adp_router.peer_l1_reach = service.reach
+    # The router times its prefix probes and their allgather into this rank's 30 s line.
+    adp_router.peer_l1_timer = service.stats.add_phase
     adp_router.peer_l1_scoring = True
     attach(service)
     return service

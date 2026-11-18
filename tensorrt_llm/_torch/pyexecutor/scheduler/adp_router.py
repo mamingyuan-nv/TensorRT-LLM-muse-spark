@@ -37,6 +37,7 @@ import heapq
 import math
 import os
 import random
+import time
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
 from dataclasses import MISSING, astuple, dataclass, field, fields, replace
@@ -897,6 +898,8 @@ class KVCacheAwareADPRouter(ADPRouter):
         #: With it: reach(request item, worker-wide match, rank's own match) -> the match to score the rank with,
         #: the worker-wide one only when a peer load would be routed for it (`L1PeerService.reach`); None: always.
         self.peer_l1_reach = None
+        #: With it: timer(phase, seconds, items) of the prefix probes and their allgather (`PeerStats.add_phase`).
+        self.peer_l1_timer = None
 
     def create_rank_state(
         self,
@@ -943,6 +946,8 @@ class KVCacheAwareADPRouter(ADPRouter):
         Populates self._all_ranks_prefix_matches for use by route_requests.
         Must be called after new_requests are available and before route_requests.
         """
+        timer = self.peer_l1_timer
+        started = time.perf_counter() if timer is not None else 0.0
         local_matches: list[int] = []
         for index, req_item in enumerate(new_requests):
             req = req_item.request
@@ -963,7 +968,11 @@ class KVCacheAwareADPRouter(ADPRouter):
             )
             local_matches.extend([req_item.id, match_len])
 
+        probed = time.perf_counter() if timer is not None else 0.0
         all_data = self.dist.tp_allgather(local_matches)
+        if timer is not None:
+            timer("probe", probed - started, len(new_requests))
+            timer("allgather", time.perf_counter() - probed)
 
         self._all_ranks_prefix_matches = []
         for rank_data in all_data:

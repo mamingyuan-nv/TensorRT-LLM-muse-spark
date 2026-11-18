@@ -96,6 +96,23 @@ def route(router, loads, items, max_active=8):
     return {item.id: rank for rank, placed in placement.items() for item in placed}
 
 
+def test_router_times_its_probes_and_their_allgather_only_for_the_shared_l1():
+    dist = MagicMock()
+    dist.mapping.dp_size = 2
+    dist.tp_allgather.side_effect = lambda local: [local, [local[0], 0]]
+    kv_cache_manager = MagicMock()
+    kv_cache_manager.probe_prefix_match_length.return_value = 8
+    router = KVCacheAwareADPRouter(dist=dist, kv_cache_manager=kv_cache_manager)
+    items = [router_item(1, 12), router_item(2, 12)]
+    router.gather_prefix_matches(items)  # no timer: nothing recorded, nothing raised
+    timed = []
+    router.peer_l1_timer = lambda name, seconds, items=1: timed.append((name, items, seconds))
+    router.gather_prefix_matches(items)
+    assert [(name, n) for name, n, _ in timed] == [("probe", 2), ("allgather", 1)]
+    assert all(seconds >= 0 for _, _, seconds in timed)
+    assert router._match_len(0, 1) == 8 and router._match_len(1, 1) == 0
+
+
 def test_router_off_keeps_cache_affinity():
     # Rank 0 holds 80 of 100 tokens and carries a little load: affinity wins without the shared L1.
     router = make_router([{1: 80}, {}], peer_l1=False)

@@ -7085,6 +7085,9 @@ class PyExecutor:
 
         # 6. Schedule requests across ranks (DP only)
         if self.enable_attention_dp:
+            # Intra-worker shared L1 (TRTLLM_KV_L1_PEER): its 30 s line reports this round's host time.
+            l1_peer = getattr(self, "_l1_peer", None)
+            round_started = time.perf_counter() if l1_peer is not None else 0.0
             # Symmetric skip — after _pop_from_waiting_queue all ranks see identical new_requests.
             if self.adp_router.needs_prefix_matches and new_requests:
                 self.adp_router.gather_prefix_matches(new_requests)
@@ -7108,12 +7111,16 @@ class PyExecutor:
                     self.num_fetch_requests -= len(unplaced)
                 self._note_late_bind(late_room, num_waiting,
                                      len(new_requests), len(unplaced))
-            l1_peer = getattr(self, "_l1_peer", None)
             if l1_peer is not None:
                 # Right after the (identical) placement and before anything
                 # allocates: donors pin, targets expect their routes.
                 l1_peer.on_routed(all_ranks_new_requests,
                                   self.adp_router._match_len)
+                if new_requests:
+                    l1_peer.stats.add_phase(
+                        "round",
+                        time.perf_counter() - round_started,
+                        len(new_requests))
             if self._adp_light_broadcast:
                 # The full requests reach the ranks they are placed on.
                 self.request_broadcaster.deliver_placed_requests(
