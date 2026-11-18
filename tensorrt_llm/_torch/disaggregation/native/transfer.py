@@ -23,6 +23,7 @@ import struct
 import threading
 import time
 import weakref
+from collections import OrderedDict, deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -639,6 +640,33 @@ _JIT_REPLY_TIMEOUT_S = 0.1
 _JIT_RETRY_SLEEP_S = 0.002
 
 
+@dataclass
+class _ParkedFlow:
+    """A KV flow whose grant ask was answered RETRY, parked on its worker thread until it is granted
+    or its wait budget runs out. Everything later of the same (request, peer) waits behind it."""
+
+    write_meta: "WriteMeta"
+    session: object
+    task: object
+    timer: object
+    parked_at: float
+    deadline: float
+    next_try: float
+    asks: int = 1
+
+
+def _flow_key(item) -> Optional[tuple]:
+    """The (unique_rid, peer_rank) stream a worker queue item belongs to, or None if it carries no
+    key. Items of one stream are routed to one worker and must stay in order there."""
+    if isinstance(item, tuple):
+        return item[2] if len(item) > 2 else None
+    unique_rid = getattr(item, "unique_rid", None)
+    peer_rank = getattr(item, "peer_rank", None)
+    if unique_rid is None or peer_rank is None:
+        return None
+    return (unique_rid, peer_rank)
+
+
 def _make_kv_result_msg(
     instance_rank, unique_rid, slice_id, is_last_slice, agent_result, transfer_size=0, tail=None
 ):
@@ -993,10 +1021,12 @@ class Sender(SenderBase):
         # Just-in-time bounce grant: how long one flow keeps asking while the receiver's region is
         # full (TRTLLM_KV_BOUNCE_JIT_WAIT_MS), and the nonce that pairs each request with its reply.
         self._bounce_jit_wait_s = 0.0
+        self._jit_park = False
         if getattr(bounce, "enabled", False):
-            from .bounce.config import bounce_jit_wait_ms_from_env
+            from .bounce.config import bounce_jit_park_from_env, bounce_jit_wait_ms_from_env
 
             self._bounce_jit_wait_s = bounce_jit_wait_ms_from_env() / 1000.0
+            self._jit_park = bounce_jit_park_from_env()
         self._jit_nonce = itertools.count(1)
         # Guards concurrent add() from the listener thread.
         self._loaded_remote_agents: set[str] = set()
@@ -1014,6 +1044,12 @@ class Sender(SenderBase):
         self._pending_settlements: list[dict[tuple[SendTaskBase, int], _PendingSettlement]] = [
             {} for _ in range(self._num_threads)
         ]
+        # Per worker (owned by its thread): flows parked on a grant RETRY, in park order, keyed by
+        # their (unique_rid, peer_rank) stream, and the later items of a parked stream, in order.
+        self._parked: List["OrderedDict[tuple, _ParkedFlow]"] = [
+            OrderedDict() for _ in range(self._num_threads)
+        ]
+        self._held: List[Dict[tuple, deque]] = [{} for _ in range(self._num_threads)]
         self._worker_threads: List[threading.Thread] = [
             threading.Thread(target=self._process_task_queue, args=(i,), daemon=True)
             for i in range(self._num_threads)
@@ -1192,64 +1228,163 @@ class Sender(SenderBase):
             dealers[endpoint] = ZMQMessenger(mode="DEALER", endpoint=endpoint)
         return dealers[endpoint]
 
-    def _request_bounce_grant(self, write_meta: WriteMeta) -> bool:
-        """Ask the receiver for this writer's bounce slot (TRTLLM_KV_BOUNCE_JIT). On GRANT, set the
-        write's bounce base and capacity and return True. RETRY (region full) is asked again until
-        the wait budget runs out; NO, a missing reply or the budget leave no base, so the flow takes
-        the per-fragment path. The request goes on the per-thread DEALER that later carries this
-        flow's result, so the receiver always sees the request before the result."""
+    def _note_jit(self, event: str, value: float = 0.0) -> None:
+        """Count a sender-side grant event in the bounce transport's periodic [kv-bounce] line."""
+        note = getattr(getattr(self, "_bounce", None), "note_jit_send", None)
+        if note is not None:
+            try:
+                note(event, value)
+            except Exception as e:  # counters must never fail a transfer
+                logger.warning_once(
+                    f"[kv-bounce] jit: counter update failed: {e}", key="kv-jit-note"
+                )
+
+    def _ask_bounce_grant_once(self, write_meta: WriteMeta) -> str:
+        """Ask the receiver once for this writer's bounce slot (TRTLLM_KV_BOUNCE_JIT) and wait one
+        reply timeout. "grant" sets the write's bounce base and capacity; "retry" means the region
+        is full right now; "no", "timeout" and "error" leave no base (the flow goes per-fragment).
+        The request goes on the per-thread DEALER that later carries this flow's result, so the
+        receiver always sees the request before the result."""
         from .bounce.core import JitVerdict
 
         nbytes = int(write_meta.sizes.sum())
         nonce_source = getattr(self, "_jit_nonce", None)
         if nonce_source is None:
             nonce_source = self._jit_nonce = itertools.count(1)
-        deadline = time.monotonic() + getattr(self, "_bounce_jit_wait_s", 0.0)
         try:
             dealer = self._get_or_connect_thread_dealer(write_meta.peer_endpoint)
-            while True:
-                nonce = next(nonce_source)
-                dealer.send(
-                    [
-                        MessageType.BOUNCE_GRANT_REQUEST,
-                        _GRANT_REQ.pack(
-                            int(self._instance_rank),
-                            int(write_meta.unique_rid),
-                            int(write_meta.receiver_slice_id),
-                            nbytes,
-                            nonce,
-                        ),
-                    ]
-                )
-                reply = self._await_bounce_grant(dealer, nonce)
-                if reply is None:
-                    logger.warning_once(
-                        "[kv-bounce] jit: no grant reply within "
-                        f"{_JIT_REPLY_TIMEOUT_S}s; this flow takes the per-fragment path",
-                        key="kv-bounce-jit-reply-timeout",
-                    )
-                    return False
-                verdict, base, capacity = reply
-                if verdict == JitVerdict.GRANT:
-                    write_meta.bounce_dst_base = base
-                    write_meta.bounce_dst_capacity = capacity
-                    return True
-                if verdict != JitVerdict.RETRY:
-                    return False
-                if time.monotonic() + _JIT_RETRY_SLEEP_S >= deadline:
-                    logger.warning_once(
-                        "[kv-bounce] jit: receive region stayed full for the grant wait budget "
-                        "(TRTLLM_KV_BOUNCE_JIT_WAIT_MS); this flow takes the per-fragment path",
-                        key="kv-bounce-jit-wait-exhausted",
-                    )
-                    return False
-                time.sleep(_JIT_RETRY_SLEEP_S)
+            nonce = next(nonce_source)
+            dealer.send(
+                [
+                    MessageType.BOUNCE_GRANT_REQUEST,
+                    _GRANT_REQ.pack(
+                        int(self._instance_rank),
+                        int(write_meta.unique_rid),
+                        int(write_meta.receiver_slice_id),
+                        nbytes,
+                        nonce,
+                    ),
+                ]
+            )
+            self._note_jit("ask")
+            reply = self._await_bounce_grant(dealer, nonce)
         except (zmq.ZMQError, struct.error, ValueError) as e:
             logger.warning(
                 f"[kv-bounce] jit: grant request failed for {write_meta.unique_rid} "
                 f"slice={write_meta.slice_id}: {e}; using the per-fragment path"
             )
-            return False
+            return "error"
+        if reply is None:
+            logger.warning_once(
+                "[kv-bounce] jit: no grant reply within "
+                f"{_JIT_REPLY_TIMEOUT_S}s; this flow takes the per-fragment path",
+                key="kv-bounce-jit-reply-timeout",
+            )
+            return "timeout"
+        verdict, base, capacity = reply
+        if verdict == JitVerdict.GRANT:
+            write_meta.bounce_dst_base = base
+            write_meta.bounce_dst_capacity = capacity
+            return "grant"
+        return "retry" if verdict == JitVerdict.RETRY else "no"
+
+    def _jit_fallback(self, outcome: str) -> None:
+        """Count a flow that takes the per-fragment path after asking (outcome: "budget" = RETRY
+        until the wait budget ran out, "no", "timeout", "error", "shutdown")."""
+        if outcome == "budget":
+            logger.warning_once(
+                "[kv-bounce] jit: receive region stayed full for the grant wait budget "
+                "(TRTLLM_KV_BOUNCE_JIT_WAIT_MS); this flow takes the per-fragment path",
+                key="kv-bounce-jit-wait-exhausted",
+            )
+        self._note_jit(f"fallback_{outcome}")
+
+    def _request_bounce_grant(self, write_meta: WriteMeta) -> bool:
+        """Ask for this writer's bounce slot, blocking this thread: RETRY is asked again every
+        2 ms until the wait budget runs out. True on GRANT; otherwise the flow takes the
+        per-fragment path. The worker loop parks instead (TRTLLM_KV_BOUNCE_JIT_PARK, default on);
+        this loop is the parking-off path."""
+        deadline = time.monotonic() + getattr(self, "_bounce_jit_wait_s", 0.0)
+        while True:
+            outcome = self._ask_bounce_grant_once(write_meta)
+            if outcome == "grant":
+                return True
+            if outcome != "retry":
+                self._jit_fallback(outcome)
+                return False
+            if time.monotonic() + _JIT_RETRY_SLEEP_S >= deadline:
+                self._jit_fallback("budget")
+                return False
+            time.sleep(_JIT_RETRY_SLEEP_S)
+
+    # ---- parking (a RETRY gives the worker thread back) ----
+
+    def _park_flow(self, thread_idx: int, flow: _ParkedFlow) -> None:
+        self._parked[thread_idx][(flow.write_meta.unique_rid, flow.write_meta.peer_rank)] = flow
+        self._note_jit("park")
+
+    def _unpark_flow(self, thread_idx: int, key: tuple, outcome: str, now: float) -> None:
+        """Take a parked flow out (granted, or going per-fragment), finish its delivery, then run
+        what waited behind it on its stream."""
+        flow = self._parked[thread_idx].pop(key)
+        self._note_jit("unpark", now - flow.parked_at)
+        if outcome != "grant":
+            self._jit_fallback(outcome)
+        try:
+            self._finish_kv_delivery(flow.write_meta, flow.session, flow.task, flow.timer)
+        except Exception as e:
+            logger.error(
+                f"_process_task_queue[{thread_idx}]: unhandled exception for "
+                f"unique_rid={flow.write_meta.unique_rid}: {e}"
+            )
+            flow.write_meta.task.fail(e)
+        self._release_stream(thread_idx, key)
+
+    def _serve_parked(self, thread_idx: int) -> Optional[float]:
+        """Ask again for every parked flow whose retry is due, oldest park first. Returns the
+        seconds until the next parked flow is due, or None if none is parked."""
+        parked = self._parked[thread_idx]
+        if not parked:
+            return None
+        for key in list(parked):
+            flow = parked.get(key)
+            if flow is None or flow.next_try > time.monotonic():
+                continue
+            outcome = self._ask_bounce_grant_once(flow.write_meta)
+            flow.asks += 1
+            now = time.monotonic()
+            if outcome == "retry":
+                if now + _JIT_RETRY_SLEEP_S < flow.deadline:
+                    flow.next_try = now + _JIT_RETRY_SLEEP_S
+                    continue
+                outcome = "budget"
+            self._unpark_flow(thread_idx, key, outcome, now)
+        if not parked:
+            return None
+        return max(0.0, min(f.next_try for f in parked.values()) - time.monotonic())
+
+    def _drain_parked(self, thread_idx: int) -> None:
+        """Shutdown: every parked flow goes per-fragment now, then what waited behind it."""
+        parked = self._parked[thread_idx]
+        while parked:
+            self._unpark_flow(thread_idx, next(iter(parked)), "shutdown", time.monotonic())
+
+    def _release_stream(self, thread_idx: int, key: tuple) -> None:
+        """Run the items that waited behind a stream's parked flow, in order, until one parks."""
+        held = self._held[thread_idx]
+        waiting = held.get(key)
+        while waiting and key not in self._parked[thread_idx]:
+            self._run_item(thread_idx, waiting.popleft())
+        if waiting is not None and not waiting:
+            held.pop(key, None)
+
+    def _dispatch_item(self, thread_idx: int, item) -> None:
+        """Run a queue item, or hold it behind its stream's parked flow (order within a stream)."""
+        key = _flow_key(item)
+        if key is not None and (key in self._parked[thread_idx] or key in self._held[thread_idx]):
+            self._held[thread_idx].setdefault(key, deque()).append(item)
+            return
+        self._run_item(thread_idx, item)
 
     @staticmethod
     def _await_bounce_grant(dealer, nonce: int) -> Optional[tuple[int, int, int]]:
@@ -1333,8 +1468,13 @@ class Sender(SenderBase):
         CUASSERT(cudart.cudaSetDevice(device_id))
 
         task_queue = self._send_task_queues[thread_idx]
+        if len(getattr(self, "_parked", ())) <= thread_idx:  # a Sender built without __init__
+            count = max(getattr(self, "_num_threads", 1), thread_idx + 1)
+            self._parked = [OrderedDict() for _ in range(count)]
+            self._held = [{} for _ in range(count)]
         try:
             while True:
+                timeout = None
                 if self._pending_settlements[thread_idx]:
                     self._poll_in_doubt_transfers(thread_idx)
                     if any(
@@ -1345,42 +1485,20 @@ class Sender(SenderBase):
                         # chunk. It must never overtake the earlier IN_DOUBT.
                         time.sleep(0.01)
                         continue
-                    try:
-                        write_meta = task_queue.get(timeout=0.01)
-                    except queue.Empty:
-                        continue
-                else:
-                    write_meta = task_queue.get()
-                if write_meta is None:
-                    break
-                if isinstance(write_meta, _SessionQuiescence):
-                    if not self._send_session_quiesced(write_meta):
-                        task_queue.put(write_meta)
-                        time.sleep(0.01)
-                    continue
-                if isinstance(write_meta, tuple):
-                    endpoint, message = write_meta
-                    try:
-                        self._get_or_connect_thread_dealer(endpoint).send(message)
-                    except Exception as e:
-                        logger.warning(f"failed to send transfer rejection: {e}")
-                    continue
+                    timeout = 0.01
+                # Parked flows whose retry is due are asked again first; the queue is read only
+                # until the next one is due.
+                due_in = self._serve_parked(thread_idx)
+                if due_in is not None:
+                    timeout = due_in if timeout is None else min(timeout, due_in)
                 try:
-                    if write_meta.meta_type == WriteMetaType.AUX:
-                        logger.debug(
-                            "_process_task_queue[%d]: delivering aux task to agent: %s",
-                            thread_idx,
-                            write_meta,
-                        )
-                        self._deliver_aux_to_agent(write_meta)
-                    else:
-                        self._deliver_kv_to_agent(write_meta)
-                except Exception as e:
-                    logger.error(
-                        f"_process_task_queue[{thread_idx}]: unhandled exception for "
-                        f"unique_rid={write_meta.unique_rid}: {e}"
-                    )
-                    write_meta.task.fail(e)
+                    item = task_queue.get() if timeout is None else task_queue.get(timeout=timeout)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    self._drain_parked(thread_idx)
+                    break
+                self._dispatch_item(thread_idx, item)
         finally:
             # Clean up this thread's DEALER sockets. threading.local storage
             # is only accessible from the owning thread, so shutdown must
@@ -1396,6 +1514,37 @@ class Sender(SenderBase):
                             f"for endpoint {endpoint}: {e}"
                         )
                 dealers.clear()
+
+    def _run_item(self, thread_idx: int, write_meta) -> None:
+        """Handle one worker queue item (a flow may park on a grant RETRY instead of finishing)."""
+        if isinstance(write_meta, _SessionQuiescence):
+            if not self._send_session_quiesced(write_meta):
+                self._send_task_queues[thread_idx].put(write_meta)
+                time.sleep(0.01)
+            return
+        if isinstance(write_meta, tuple):
+            endpoint, message = write_meta[0], write_meta[1]
+            try:
+                self._get_or_connect_thread_dealer(endpoint).send(message)
+            except Exception as e:
+                logger.warning(f"failed to send transfer rejection: {e}")
+            return
+        try:
+            if write_meta.meta_type == WriteMetaType.AUX:
+                logger.debug(
+                    "_process_task_queue[%d]: delivering aux task to agent: %s",
+                    thread_idx,
+                    write_meta,
+                )
+                self._deliver_aux_to_agent(write_meta)
+            else:
+                self._deliver_kv_to_agent(write_meta, thread_idx=thread_idx)
+        except Exception as e:
+            logger.error(
+                f"_process_task_queue[{thread_idx}]: unhandled exception for "
+                f"unique_rid={write_meta.unique_rid}: {e}"
+            )
+            write_meta.task.fail(e)
 
     def _retain_in_doubt_transfer(
         self,
@@ -1500,7 +1649,7 @@ class Sender(SenderBase):
         )
 
     @nvtx_range("_deliver_kv_to_agent")
-    def _deliver_kv_to_agent(self, write_meta: WriteMeta):
+    def _deliver_kv_to_agent(self, write_meta: WriteMeta, thread_idx: Optional[int] = None):
         assert write_meta.src_ptrs.size == write_meta.dst_ptrs.size == write_meta.sizes.size, (
             f"WriteMeta ptr/size mismatch for unique_rid={write_meta.unique_rid}"
         )
@@ -1557,17 +1706,48 @@ class Sender(SenderBase):
             )
             return
 
-        from .bounce import build_send_request, encode_result_tail
-
         # Just-in-time grant: ask the receiver for this writer's slot before any send-slot reserve
         # or gather, so a waiting writer holds nothing. Without a grant the flow goes per-fragment.
+        # On a worker with parking on, a RETRY parks the flow (it holds nothing) and the thread
+        # serves other flows; the worker asks again and finishes it (_serve_parked).
         if (
             write_meta.bounce_jit
             and write_meta.src_ptrs.size > 0
             and getattr(self._bounce, "can_send", False)
         ):
-            self._request_bounce_grant(write_meta)
+            if thread_idx is not None and getattr(self, "_jit_park", False):
+                started = time.monotonic()
+                outcome = self._ask_bounce_grant_once(write_meta)
+                deadline = started + getattr(self, "_bounce_jit_wait_s", 0.0)
+                if outcome == "retry":
+                    now = time.monotonic()
+                    if now + _JIT_RETRY_SLEEP_S < deadline:
+                        self._park_flow(
+                            thread_idx,
+                            _ParkedFlow(
+                                write_meta,
+                                session,
+                                task,
+                                timer,
+                                started,
+                                deadline,
+                                now + _JIT_RETRY_SLEEP_S,
+                            ),
+                        )
+                        return
+                    outcome = "budget"
+                if outcome != "grant":
+                    self._jit_fallback(outcome)
+            else:
+                self._request_bounce_grant(write_meta)
+        self._finish_kv_delivery(write_meta, session, task, timer)
 
+    def _finish_kv_delivery(self, write_meta: WriteMeta, session, task, timer) -> None:
+        """Build, submit and report one KV flow whose grant ask is settled (granted, or going
+        per-fragment)."""
+        from .bounce import build_send_request, encode_result_tail
+
+        owned = self._enforce_physical_ownership
         agent_result = AgentResult.SUCCESS
         send_slot_id = None
         submitted_and_completed = False
@@ -2386,9 +2566,10 @@ class Sender(SenderBase):
         if defer_to_worker or self._enforce_physical_ownership:
             # Listener-side rejection must share the worker's ordered stream;
             # it cannot overtake an ambiguous write's pending IN_DOUBT report.
-            thread_idx = hash((info.unique_rid, info.instance_rank)) % self._num_threads
+            key = (info.unique_rid, info.instance_rank)
+            thread_idx = hash(key) % self._num_threads
             for message in messages:
-                self._send_task_queues[thread_idx].put((endpoint, message))
+                self._send_task_queues[thread_idx].put((endpoint, message, key))
             return
         dealer = self._get_or_connect_dealer(endpoint)
         for message in messages:
