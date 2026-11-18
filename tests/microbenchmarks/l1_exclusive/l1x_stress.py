@@ -232,6 +232,21 @@ def parse_args():
         help="replay: transient holds the pre-saver never hears of (a cross-worker donor's pins)",
     )
     ap.add_argument(
+        "--write-through",
+        type=int,
+        default=1,
+        help="TRTLLM_MOONCAKE_STORE_L1_WRITE_THROUGH (slot engine): computed blocks written through (the replay "
+        "registers them in the store as the scheduler's saves would), only promoted copies exclusive",
+    )
+    ap.add_argument(
+        "--drop-promoted-frac",
+        type=float,
+        default=0.3,
+        help="replay, slot engine: the pool evictor's demotion, emulated -- this share of every load's blocks loses "
+        "its store copy a few iterations after the load, and the engine is told (demotion feedback); each such "
+        "block must be back in the store once it left L1",
+    )
+    ap.add_argument(
         "--lockstep-world",
         type=int,
         default=1,
@@ -647,6 +662,27 @@ def replay(a, checks, summary, env):
             rank=a.lockstep_rank,
         )
         lockstep = dist
+    write_through = bool(getattr(presaver, "write_through", False))
+    dropped = set()  # chain hashes whose store copies the emulated evictor removed
+    drops = deque()  # (iteration due, chain hashes of a load's blocks)
+    feedback = None
+    if hasattr(presaver, "_apply_feedback") and a.drop_promoted_frac > 0:
+
+        class _Feedback:  # the evictor's FEEDBACK messages, delivered in process
+            address = "replay"
+
+            def __init__(self):
+                self.blobs = deque()
+
+            def take(self):
+                out = b"".join(self.blobs)
+                self.blobs.clear()
+                return out
+
+            def close(self):
+                pass
+
+        feedback = presaver._feedback = _Feedback()
     lock_wait_ms, lock_max_host_ms, own_host_ms = [], [], []
     more = True
     while more:
@@ -737,12 +773,30 @@ def replay(a, checks, summary, env):
                 req.cache.commit(req.tokens[req.committed : last * tpb])
                 req.committed = req.position = last * tpb
                 req.load = None
+                if feedback is not None:
+                    drops.append((iteration + 3, req.chain.hashes[first:last]))
             for req, end in chunks:
                 write_blocks(req, req.position // tpb, end // tpb)
                 req.cache.commit(req.tokens[req.committed : end])
-                computed.update(req.chain.hashes[req.position // tpb : end // tpb])
+                fresh = req.chain.hashes[req.position // tpb : end // tpb]
+                computed.update(fresh)
+                if write_through:
+                    with store.lock:  # what the scheduler's write-through saves put
+                        for conn in fresh:
+                            for g in fa:
+                                store.keys.add(namespaces[g].key(conn))
                 req.committed = req.position = end
                 stats["chunks"] += 1
+        # ---- the emulated evictor: some promoted copies lose their store copy; the holder is told ----
+        while drops and drops[0][0] <= iteration:
+            _, hashes = drops.popleft()
+            chosen = [h for h in hashes if rng.random() < a.drop_promoted_frac]
+            with store.lock:
+                for conn in chosen:
+                    for g in fa:
+                        store.keys.discard(namespaces[g].key(conn))
+            dropped.update(chosen)
+            feedback.blobs.append(b"".join(chosen))
         still = []
         for req in active:
             if req.position >= len(req.tokens):
@@ -782,9 +836,13 @@ def replay(a, checks, summary, env):
     in_l1 = resident() if resident is not None else set(presaver.mirror.by_conn)
     with store.lock:
         held_keys = set(store.keys)
-    left = [conn for conn in computed if conn not in in_l1]
+    # Blocks only this rank held when they left: computed ones (unless written through) and promoted ones whose store
+    # copy the emulated evictor removed.
+    left = [conn for conn in computed | dropped if conn not in in_l1]
     lost = [conn for conn in left if not all(namespaces[g].key(conn) in held_keys for g in fa)]
     f_true = len(lost) / max(1, len(left))
+    stats["dropped_promoted"] = len(dropped)
+    stats["dropped_lost"] = sum(1 for conn in lost if conn in dropped)
     engine_counts = getattr(presaver, "counts", None)
     counts = dict(engine_counts if engine_counts is not None else presaver.mirror.counts)
     if engine_counts is not None:  # the slot engine
@@ -980,6 +1038,7 @@ def run(a, checks, summary):
             "TRTLLM_MOONCAKE_STORE_L1_RESOLVE": a.resolver,
             "TRTLLM_MOONCAKE_STORE_L1_APPLY_BLOCKS_PER_ITER": str(a.apply_blocks),
             "TRTLLM_MOONCAKE_STORE_L1_RESCUE": str(a.rescue),
+            "TRTLLM_MOONCAKE_STORE_L1_WRITE_THROUGH": str(a.write_through),
         }
     )
     if a.rescue_wait_ms is not None:

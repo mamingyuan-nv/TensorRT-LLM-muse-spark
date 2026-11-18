@@ -11,10 +11,11 @@
 #
 # The slot engine (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE=2, l1_slots.py) on the production replay of l1x_stress.py, one
 # process per GPU, the checkout's package grafted onto the image:
-#   GPU 0  warm-up replay (job 1976357's requests at 0.205/s), slot engine, demotion on (loads promote)
-#   GPU 1  steady-state replay (2.4x the requests, a third computed), slot engine, demotion on
-#   GPU 2  steady-state replay, the first engine with the burst fixes (=1): the host-cost reference
-#   GPU 3  steady-state replay, slot engine, demotion off (loaded blocks count as in the store: no write-back)
+#   GPU 0  warm-up replay (job 1976357's requests at 0.205/s), slot engine: computed blocks written through, loads
+#          promoted, 30 % of their store copies removed by the emulated evictor (feedback) and written back on eviction
+#   GPU 1  steady-state replay (2.4x the requests, a third computed), slot engine, as GPU 0
+#   GPU 2  steady-state replay, slot engine with computed blocks exclusive too (--write-through 0)
+#   GPU 3  steady-state replay, the first engine with the burst fixes (=1): the host-cost reference
 # Targets (stress.* checks): loss <= 5 % (2 % is the goal), guard quiet, hook + after-schedule mean <= 5 ms, slowest
 # <= 50 ms net of garbage collections. Then the unit tests of both engines inside the image (CPU, package grafted).
 #
@@ -46,14 +47,14 @@ srun --mpi=none --nodes=1 --ntasks=1 --cpu-bind=none --container-image="$IMG" --
     p0=$!
     run 1 slots_steady "steady-state replay, slot engine" --workload replay --engine 2 $steady $args &
     p1=$!
-    run 2 mirror_steady "steady-state replay, first engine" --workload replay --engine 1 $steady $args &
+    run 2 slots_steady_exclusive "steady-state replay, slot engine, computed blocks exclusive" --workload replay \
+      --engine 2 --write-through 0 $steady $args &
     p2=$!
-    run 3 slots_steady_nodemote "steady-state replay, slot engine, demotion off" --workload replay --engine 2 \
-      --demote 0 $steady $args &
+    run 3 mirror_steady "steady-state replay, first engine" --workload replay --engine 1 $steady $args &
     p3=$!
     rc=0
     for p in $p0 $p1 $p2 $p3; do wait $p || rc=1; done
-    for name in slots_warm slots_steady mirror_steady slots_steady_nodemote; do
+    for name in slots_warm slots_steady slots_steady_exclusive mirror_steady; do
       echo "===== $(head -1 "$out/$name.log")"
       grep -E "^(PASS|FAIL|report|OVERALL)" "$out/$name.log" || tail -30 "$out/$name.log"
     done
