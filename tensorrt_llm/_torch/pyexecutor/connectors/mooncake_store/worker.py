@@ -253,11 +253,31 @@ NONFINITE_SCAN_ENV = "TRTLLM_MOONCAKE_STORE_NONFINITE_SCAN"
 #: copy-on-save, with the gen relay, with L1-exclusive. With it on, keys carry the trailer in their byte count, so objects
 #: with and without a trailer never meet.
 CHECKSUM_ENV = "TRTLLM_MOONCAKE_STORE_CHECKSUM"
-_TRAILER_MAGIC = 0x314B4353434B4D4D  # b"MMKCSCK1"
+_TRAILER_MAGIC = 0x324B4353434B4D4D  # b"MMKCSCK2": region sums bound to the object key (key_term)
 _GOLDEN = 0x9E3779B97F4A7C15
 _MIX1 = 0xBF58476D1CE4E5B9
 _MIX2 = 0x94D049BB133111EB
 _U64 = (1 << 64) - 1
+
+
+#: Set to 0 to turn off the job-wide bad-key tombstones (default 1, with the non-finite scan or the checksum on). A
+#: rank whose load finds a page non-finite or checksum-mismatched puts a small tombstone object "<key>#bad" in the pool
+#: next to removing the key; every rank's save dedupe then checks the tombstones of the keys it would skip as already
+#: stored, removes such a key and writes its own (scanned, checksummed) bytes, then drops the tombstone. A removal the
+#: pool refuses (the key is leased) leaves the key and its tombstone for the next save of that key on any rank.
+#: Clean runs pay nothing: the first tombstone of the job also writes TOMBSTONE_MARKER, which each saving rank polls
+#: once per TOMBSTONE_POLL_S, and only after it has seen the marker does its dedupe check tombstones (one existence
+#: probe per save batch of already-stored keys). A tombstone the pool evicts only loses the shortcut: every load still
+#: verifies.
+TOMBSTONE_ENV = "TRTLLM_MOONCAKE_STORE_TOMBSTONES"
+TOMBSTONE_SUFFIX = "#bad"
+TOMBSTONE_MARKER = "__trtllm_mooncake_store_tombstones__"
+TOMBSTONE_POLL_S = 5.0
+_TOMBSTONE_BYTES = 8
+
+
+def tombstones_requested() -> bool:
+    return os.environ.get(TOMBSTONE_ENV, "1").strip() != "0"
 
 
 def checksum_requested() -> bool:
@@ -279,6 +299,19 @@ def region_checksum_reference(data: torch.Tensor, word_offset: int) -> int:
         x *= np.uint64(_MIX2)
         x ^= x >> np.uint64(31)
         return int(x.sum(dtype=np.uint64)) & _U64
+
+
+def key_term(key: str, region: int, size: int) -> int:
+    """The part of a region's trailer sum that binds it to its object: a 64-bit hash of (key, region index, region
+    bytes). The stored sum is (content sum + key_term) mod 2^64, so a whole foreign object that arrives with its own,
+    internally valid trailer still fails verification under this key."""
+    digest = hashlib.blake2b(f"{key}\x00{int(region)}\x00{int(size)}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little")
+
+
+def bind_sums(key: str, sums: Sequence[int], sizes: Sequence[int]) -> List[int]:
+    """Content sums of one page's regions -> the key-bound values its trailer holds."""
+    return [(int(v) + key_term(key, j, int(z))) & _U64 for j, (v, z) in enumerate(zip(sums, sizes))]
 
 
 def pack_trailer(sums: Sequence[int], regions: int) -> bytes:
@@ -467,6 +500,7 @@ class _Snapshot:
     #: region) sums the save thread writes into those trailers before the put; None with the checksum off.
     payload: Tuple[int, ...] = ()
     checksums: Optional[torch.Tensor] = None
+    region_sizes: Tuple[Tuple[int, ...], ...] = ()
 
 
 class _SnapshotStats:
@@ -944,6 +978,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._nonfinite_scan = nonfinite_scan_enabled()
         self._kv_element_size = 0
         self._region_elements: Dict[int, List[int]] = {}
+        #: TOMBSTONE_ENV: a registered pinned 8-byte source for tombstone puts (allocated with the first one).
+        self._tombstones = tombstones_requested()
+        self._tombstone_buffer: Optional[torch.Tensor] = None
+        self._tombstone_lock = threading.Lock()
+        #: Whether this rank has seen TOMBSTONE_MARKER (latched), and when it may poll for it next.
+        self._tombstones_seen = False
+        self._tombstone_poll_at = 0.0
         #: CHECKSUM_ENV, decided at layout registration: regions per trailer (the most any group has) and its bytes.
         self._checksum = False
         self._trailer_regions = 0
@@ -958,6 +999,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: of the same key on this rank removes and rewrites it with its scanned bytes instead of the dedupe keeping
         #: the poisoned object (bounded; oldest forgotten first).
         self._bad_keys: "OrderedDict[str, None]" = OrderedDict()
+        #: Keys whose tombstone this rank found and whose object it removed for a rewrite (save thread).
+        self._rewritten_tombstones: set = set()
         self._snapshot_stats = _SnapshotStats()
         #: Pool ledger: per request whose pages the ring cut, [window pages dropped from its prompt-end pass, its other
         #: pages dropped from that pass, window pages dropped from earlier passes (rewind tail), full-attention pages
@@ -1401,11 +1444,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         )
 
     def _write_trailers(self, snapshot: _Snapshot) -> None:
-        """Save thread, after the copy event: write each page's trailer right after its payload in the ring."""
+        """Save thread, after the copy event: write each page's key-bound trailer right after its payload in the ring
+        (before any filtering, so `keys`, `addresses`, `payload` and `region_sizes` are still aligned)."""
         sums = snapshot.checksums.tolist()
         regions = self._trailer_regions
-        for i, (address, payload) in enumerate(zip(snapshot.addresses, snapshot.payload)):
-            raw = pack_trailer(sums[i * regions:(i + 1) * regions], regions)
+        for i, (key, address, payload) in enumerate(zip(snapshot.keys, snapshot.addresses, snapshot.payload)):
+            region_sizes = snapshot.region_sizes[i]
+            bound = bind_sums(key, sums[i * regions:i * regions + len(region_sizes)], region_sizes)
+            raw = pack_trailer(bound, regions)
             ctypes.memmove(int(address) + int(payload), raw, len(raw))
 
     def _checksum_regions(self, page_groups, addresses, sizes, count: int):
@@ -2478,6 +2524,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 offset, keys[:kept], slot_addresses, [t + trailer for t in totals[:kept]], meta[:kept] if meta else None
             )
             snapshot.payload = tuple(totals[:kept])
+            snapshot.region_sizes = tuple(tuple(int(z) for z in sizes[i]) for i in range(kept))
             if (self._nonfinite_scan or self._checksum) and self._device_index is not None:
                 fork_indices, fork_owners, page_requests, index = [], [], [], 0
                 for entry in trimmed:
@@ -2917,6 +2964,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             meta = self._dg2_meta(transfers) if self._dg2 is not None else None
             snapshot = _Snapshot(offset, keys, [], [t + trailer for t in totals], meta)
             snapshot.payload = tuple(totals)
+            snapshot.region_sizes = tuple(tuple(int(z) for z in page_sizes) for page_sizes in sizes)
             picked = [i for i in range(len(keys)) if self._dg2_selected(meta[i][1], keys[i])] if meta else []
             position = 0
             if self._checksum and self._device_index is not None:
@@ -3045,7 +3093,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     else:
                         unverified += 1
                     continue
-                wrong = [j for j in range(n_regions) if got[i * regions_per + j] != expected[j]]
+                bound = bind_sums(keys[i], got[i * regions_per:i * regions_per + n_regions], sizes[i])
+                wrong = [j for j in range(n_regions) if bound[j] != expected[j]]
                 if wrong:
                     mismatched[i] = wrong
             bad.update(mismatched)
@@ -3077,6 +3126,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._bad_keys.move_to_end(key)
                     while len(self._bad_keys) > 65536:
                         self._bad_keys.popitem(last=False)
+            tombstones = self._put_tombstones(bad_keys)
             detail = "; ".join(
                 f"key {keys[i]} lg{page_groups[i] if i < len(page_groups) else -1} checksum mismatch in regions "
                 f"{mismatched[i]} (region bytes {[int(z) for z in sizes[i]]})"
@@ -3086,7 +3136,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"mooncake-store rank {self._rank} load verification: the load of request(s) "
                 f"{sorted({entry.request_id for entry in transfers})} brought {len(mismatched)} pages whose checksum "
                 f"did not match their trailer and {elements} non-finite KV elements, in {len(bad_keys)} of {len(keys)} "
-                f"pages; {removed} of those keys removed from the store"
+                f"pages; {removed} of those keys removed from the store, {tombstones} tombstoned for every rank"
                 + (f"; {detail}" if detail else "")
                 + ("; " + self._describe_nonfinite_pages(keys, addresses, sizes, page_groups,
                                                          [p for p in bad_pages if p not in mismatched])
@@ -3151,13 +3201,75 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"{totals['ck_unverified']} unverified"
         )
 
-    def _rewrite_bad_keys(self, batch_keys: List[str], present: List[int]) -> List[int]:
-        """Save thread, copy-on-save: a key this rank's loads found non-finite and the pool still holds is removed now,
-        so the scanned bytes of this pass replace it (the dedupe would otherwise keep the poisoned object for good).
-        Returns `present` with those keys marked absent when their removal went through."""
+    def _put_tombstones(self, keys: Sequence[str]) -> int:
+        """Mark `keys` bad for every rank of the job: one small "<key>#bad" object each (best effort). Returns the
+        tombstones written."""
+        if not self._tombstones or not keys:
+            return 0
+        try:
+            with self._tombstone_lock:
+                if self._tombstone_buffer is None:
+                    buffer = torch.ones(_TOMBSTONE_BYTES, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
+                    if self._store.register_buffer(int(buffer.data_ptr()), _TOMBSTONE_BYTES) != 0:
+                        raise RuntimeError("register_buffer refused the tombstone source")
+                    self._tombstone_buffer = buffer
+                address = int(self._tombstone_buffer.data_ptr())
+            # The marker rides along (refused as already present after the first time, or rewritten if evicted).
+            results = self._store.batch_put_from_multi_buffers(
+                [key + TOMBSTONE_SUFFIX for key in keys] + [TOMBSTONE_MARKER],
+                [[address] for _ in range(len(keys) + 1)],
+                [[_TOMBSTONE_BYTES] for _ in range(len(keys) + 1)],
+            )
+        except Exception as exc:  # noqa: BLE001 - the local bad-key set still covers this rank
+            logger.warning(f"mooncake-store rank {self._rank}: tombstone put failed: {type(exc).__name__}: {exc}")
+            return 0
+        self._tombstones_seen = True
+        written = sum(1 for result in list(results)[: len(keys)] if isinstance(result, int) and result >= 0)
         with self._scan_lock:
-            stale = [i for i, key in enumerate(batch_keys) if present[i] == 1 and key in self._bad_keys]
-        for i in stale:
+            self._scan_totals["tombstones"] = self._scan_totals.get("tombstones", 0) + written
+        return written
+
+    def _tombstones_live(self) -> bool:
+        """Save thread: whether any rank of the job has written a tombstone yet (TOMBSTONE_MARKER; latched once seen,
+        polled at most once per TOMBSTONE_POLL_S until then)."""
+        if not self._tombstones:
+            return False
+        if self._tombstones_seen:
+            return True
+        now = time.monotonic()
+        if now < self._tombstone_poll_at:
+            return False
+        self._tombstone_poll_at = now + TOMBSTONE_POLL_S
+        try:
+            self._tombstones_seen = list(self._store.batch_is_exist([TOMBSTONE_MARKER]))[0] == 1
+        except Exception:  # noqa: BLE001 - poll again next time
+            pass
+        if self._tombstones_seen:
+            logger.warning(
+                f"mooncake-store rank {self._rank}: another rank tombstoned a bad store key; this rank's save dedupe "
+                "now checks tombstones before keeping a stored key"
+            )
+        return self._tombstones_seen
+
+    def _rewrite_bad_keys(self, batch_keys: List[str], present: List[int]) -> List[int]:
+        """Save thread, copy-on-save: a key the pool still holds that a load found bad -- on this rank (the local
+        set) or on any rank (its tombstone) -- is removed now, so the scanned bytes of this pass replace it (the dedupe
+        would otherwise keep the bad object for good). Returns `present` with those keys marked absent when their
+        removal went through; the tombstones of keys rewritten this way are dropped after the put
+        (`_drop_tombstones`)."""
+        held = [i for i, status in enumerate(present) if status == 1]
+        if not held:
+            return present
+        with self._scan_lock:
+            stale = {i for i in held if batch_keys[i] in self._bad_keys}
+        tombstoned = set()
+        if self._tombstones and self._tombstones_seen:
+            try:
+                marks = self._store.batch_is_exist([batch_keys[i] + TOMBSTONE_SUFFIX for i in held])
+                tombstoned = {i for i, mark in zip(held, marks) if mark == 1}
+            except Exception:  # noqa: BLE001 - without the check, the local set still applies
+                tombstoned = set()
+        for i in sorted(stale | tombstoned):
             try:
                 result = self._store.remove(batch_keys[i])
             except Exception:  # noqa: BLE001 - leave it present; a later save retries
@@ -3167,7 +3279,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 with self._scan_lock:
                     self._bad_keys.pop(batch_keys[i], None)
                     self._scan_totals["rewritten"] = self._scan_totals.get("rewritten", 0) + 1
+                    if i in tombstoned:
+                        self._rewritten_tombstones.add(batch_keys[i])
         return present
+
+    def _drop_tombstones(self, written_keys: Sequence[str]) -> None:
+        """After a put landed: the tombstones of keys this rank just rewrote are no longer needed (best effort)."""
+        with self._scan_lock:
+            done = [key for key in written_keys if key in self._rewritten_tombstones]
+            self._rewritten_tombstones.difference_update(done)
+        for key in done:
+            try:
+                self._store.remove(key + TOMBSTONE_SUFFIX)
+            except Exception:  # noqa: BLE001 - a stale tombstone only costs one more rewrite
+                pass
 
     def _put_snapshot(self, snapshot: _Snapshot) -> Tuple[int, int, int]:
         """`_put` for copy-on-save: write the pass's host copies the pool does not hold yet.
@@ -3190,7 +3315,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         for start in range(0, len(keys), self._batch_size):
             batch = list(range(start, min(start + self._batch_size, len(keys))))
             present = self._store.batch_is_exist([keys[i] for i in batch])
-            if self._bad_keys:
+            if self._bad_keys or self._tombstones_live():
                 present = self._rewrite_bad_keys([keys[i] for i in batch], list(present))
             pending = [i for i, status in zip(batch, present) if status != 1]
             present_count += len(batch) - len(pending)
@@ -3235,6 +3360,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 for j, result in enumerate(results)
                 if isinstance(result, int) and result >= 0
             )
+            if self._rewritten_tombstones:
+                self._drop_tombstones([
+                    keys[pending[j]] for j, result in enumerate(results) if isinstance(result, int) and result >= 0
+                ])
             if failed:
                 logger.warning(
                     f"mooncake-store rank {self._rank} failed to save {len(failed)} of {len(pending)} pages"

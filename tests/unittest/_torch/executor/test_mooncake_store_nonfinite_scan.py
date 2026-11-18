@@ -118,6 +118,7 @@ def test_bad_key_is_removed_and_rewritten_by_the_next_save():
 
     removed = []
     stub = _worker_stub()
+    stub._tombstones, stub._rewritten_tombstones = False, set()
     stub._bad_keys = OrderedDict([("k1", None), ("k9", None)])
     stub._store = types.SimpleNamespace(remove=lambda key: removed.append(key) or 0)
     out = W.MooncakeStoreConnectorWorker._rewrite_bad_keys(stub, ["k0", "k1", "k2"], [1, 1, 0])
@@ -129,6 +130,7 @@ def test_bad_key_kept_while_the_pool_refuses_its_removal():
     from collections import OrderedDict
 
     stub = _worker_stub()
+    stub._tombstones, stub._rewritten_tombstones = False, set()
     stub._bad_keys = OrderedDict([("k1", None)])
     stub._store = types.SimpleNamespace(remove=lambda key: -706)  # OBJECT_HAS_LEASE
     out = W.MooncakeStoreConnectorWorker._rewrite_bad_keys(stub, ["k1"], [1])
@@ -271,20 +273,27 @@ def _load_stub(pages, trailers_ok=True):
         _region_elements={0: [1, 2]}, _device_index=torch.cuda.current_device(), _scan_lock=threading.Lock(),
         _scan_totals={"loads": 0, "loads_bad": 0, "load_bytes": 0, "load_pages_bad": 0, "ck_pages": 0,
                       "ck_mismatch_pages": 0, "ck_mismatch_loads": 0, "ck_unverified": 0},
-        _bad_keys=OrderedDict(), _store=types.SimpleNamespace(remove=lambda key: removed.append(key) or 0),
+        _bad_keys=OrderedDict(), _tombstones=False,
+        _store=types.SimpleNamespace(remove=lambda key: removed.append(key) or 0),
         _resolve=lambda transfers: (keys, addresses, sizes, len(keys)),
     )
     stub._checksum_regions = types.MethodType(W.MooncakeStoreConnectorWorker._checksum_regions, stub)
+    stub._put_tombstones = lambda keys: 0
     stub._describe_nonfinite_pages = types.MethodType(W.MooncakeStoreConnectorWorker._describe_nonfinite_pages, stub)
     transfers = [types.SimpleNamespace(request_id=9, pages=[types.SimpleNamespace(layer_group_id=0)] * len(pages))]
     return stub, transfers, removed
+
+
+def _trailer(page, key):
+    """What the save writes for `page` stored under `key`: its region sums bound to the key."""
+    return tuple(W.bind_sums(key, _ref_sums(page), [8192, 4096]))
 
 
 @cuda
 @pytest.mark.parametrize("corrupt", [None, "foreign_swap", "bf16_region_over_fp8", "stale_finite_rows"])
 def test_load_verification_fails_wrong_bytes(corrupt):
     good = [_page(10), _page(11)]
-    trailers = [tuple(_ref_sums(p)) for p in good]  # what the save wrote
+    trailers = [_trailer(p, f"k{i}") for i, p in enumerate(good)]  # what the save wrote
     loaded = [p.clone() for p in good]
     if corrupt == "foreign_swap":
         loaded[1] = good[0].clone()
@@ -329,3 +338,109 @@ def test_scan_and_checksum_throughput(gib):
     end.synchronize()
     ms = start.elapsed_time(end)
     print(f"scan + checksum: {gib} GiB in {n} regions: {ms:.3f} ms on device ({gib / (ms / 1000):.0f} GiB/s)")
+
+
+@cuda
+def test_whole_foreign_object_with_its_own_trailer_fails():
+    """The C8g / N7G worry: the pool hands back another key's object, trailer included. Its trailer is internally
+    consistent with its bytes, but it is bound to the other key."""
+    good = [_page(30), _page(31)]
+    loaded = [good[0].cuda(), good[0].clone().cuda()]  # key k1 got k0's object ...
+    trailers = [_trailer(good[0], "k0"), _trailer(good[0], "k0")]  # ... and k0's trailer
+    stub, transfers, removed = _load_stub(loaded)
+    assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None, trailers=trailers) == 1
+    assert removed == ["k1"]
+
+
+def test_key_term_depends_on_key_region_and_size():
+    base = W.key_term("k", 0, 4096)
+    assert base != W.key_term("k2", 0, 4096) and base != W.key_term("k", 1, 4096) and base != W.key_term("k", 0, 8192)
+    assert W.bind_sums("k", [5], [4096]) == [(5 + base) & ((1 << 64) - 1)]
+
+
+class _FakePool:
+    """Objects by key; remove refuses keys in `leased`."""
+
+    def __init__(self, keys, leased=()):
+        self.objects = set(keys)
+        self.leased = set(leased)
+        self.registered = []
+
+    def batch_is_exist(self, keys):
+        return [1 if key in self.objects else 0 for key in keys]
+
+    def remove(self, key):
+        if key in self.leased:
+            return -706
+        if key not in self.objects:
+            return -704
+        self.objects.discard(key)
+        return 0
+
+    def register_buffer(self, address, size):
+        self.registered.append((address, size))
+        return 0
+
+    def batch_put_from_multi_buffers(self, keys, addresses, sizes):
+        self.objects.update(keys)
+        return [0] * len(keys)
+
+
+def _tombstone_stub(pool):
+    from collections import OrderedDict
+
+    stub = _worker_stub()
+    stub._tombstones, stub._rewritten_tombstones, stub._bad_keys = True, set(), OrderedDict()
+    stub._store, stub._tombstone_buffer, stub._tombstone_lock = pool, None, threading.Lock()
+    stub._tombstones_seen, stub._tombstone_poll_at = True, 0.0
+    return stub
+
+
+def test_tombstone_from_another_rank_forces_a_rewrite():
+    pool = _FakePool({"k0", "k1", "k2", "k1#bad"})
+    stub = _tombstone_stub(pool)  # this rank never loaded k1 itself
+    present = W.MooncakeStoreConnectorWorker._rewrite_bad_keys(stub, ["k0", "k1", "k2"], [1, 1, 1])
+    assert present == [1, 0, 1] and "k1" not in pool.objects and stub._rewritten_tombstones == {"k1"}
+    W.MooncakeStoreConnectorWorker._drop_tombstones(stub, ["k1"])
+    assert "k1#bad" not in pool.objects and stub._rewritten_tombstones == set()
+
+
+def test_tombstoned_key_still_leased_is_kept_for_a_later_save():
+    pool = _FakePool({"k1", "k1#bad"}, leased={"k1"})
+    stub = _tombstone_stub(pool)
+    assert W.MooncakeStoreConnectorWorker._rewrite_bad_keys(stub, ["k1"], [1]) == [1]
+    assert "k1#bad" in pool.objects and stub._rewritten_tombstones == set()
+
+
+def test_load_hit_writes_tombstones_for_every_rank():
+    pool = _FakePool(set())
+    stub = _tombstone_stub(pool)
+    assert W.MooncakeStoreConnectorWorker._put_tombstones(stub, ["k3", "k4"]) == 2
+    assert {"k3#bad", "k4#bad", W.TOMBSTONE_MARKER} <= pool.objects and len(pool.registered) == 1
+    assert stub._scan_totals["tombstones"] == 2
+
+
+def test_dedupe_checks_tombstones_only_after_some_rank_wrote_one():
+    pool = _FakePool({"k1"})
+    other = _tombstone_stub(pool)
+    other._tombstones_seen = False
+    other._rank = 1
+    assert W.MooncakeStoreConnectorWorker._tombstones_live(other) is False  # clean run: one poll, then quiet
+    assert other._tombstone_poll_at > 0
+    loader = _tombstone_stub(pool)
+    loader._tombstones_seen = False
+    W.MooncakeStoreConnectorWorker._put_tombstones(loader, ["k1"])  # the loader's hit, on another rank
+    assert loader._tombstones_seen and W.TOMBSTONE_MARKER in pool.objects
+    assert W.MooncakeStoreConnectorWorker._tombstones_live(other) is False  # not before its next poll
+    other._tombstone_poll_at = 0.0
+    assert W.MooncakeStoreConnectorWorker._tombstones_live(other) is True
+    assert W.MooncakeStoreConnectorWorker._rewrite_bad_keys(other, ["k1"], [1]) == [0]
+
+
+def test_tombstones_off_never_probe():
+    pool = _FakePool({"k1", "k1#bad", W.TOMBSTONE_MARKER})
+    stub = _tombstone_stub(pool)
+    stub._tombstones = False
+    pool.batch_is_exist = None  # any probe would raise
+    assert W.MooncakeStoreConnectorWorker._tombstones_live(stub) is False
+    assert W.MooncakeStoreConnectorWorker._rewrite_bad_keys(stub, ["k1"], [1]) == [1]
