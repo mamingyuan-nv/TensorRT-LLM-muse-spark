@@ -204,3 +204,128 @@ def test_region_dtype_from_layer_dtypes():
     assert _region_dtype(manager, target + drafter) is None  # mixed: never guessed
     assert _region_dtype(manager, [KvCacheBufferRef(0, "key_block_scale")]) is None
     assert _region_dtype(types.SimpleNamespace(), target) is None
+
+
+# ---- CHECKSUM_ENV: end-to-end page checksum ---------------------------------------------------------------------------
+
+
+def test_trailer_roundtrip_and_bad_magic():
+    raw = W.pack_trailer([1, (1 << 64) - 1], 2)
+    assert len(raw) == 24 and W.unpack_trailer(raw, 2) == (1, (1 << 64) - 1)
+    assert W.unpack_trailer(b"\0" * 24, 2) is None
+    assert W.pack_trailer([7], 2)[16:] == b"\0" * 8  # a one-region page pads the second slot
+
+
+def _page(seed, nbytes=3 * 4096, split=8192):
+    """Random but finite page bytes: an FP8 region [0, split) and a BF16 region [split, nbytes)."""
+    g = torch.Generator().manual_seed(seed)
+    page = torch.randint(0, 256, (nbytes,), dtype=torch.uint8, generator=g)
+    fp8 = page[:split]
+    fp8[(fp8 & 0x7F) == 0x7F] = 0x11
+    bf16 = page[split:].view(torch.int16)
+    bf16[(bf16 & 0x7F80) == 0x7F80] = 0x3F80
+    return page
+
+
+def _ref_sums(page, split=8192):
+    return [W.region_checksum_reference(page[:split], 0), W.region_checksum_reference(page[split:], split // 8)]
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    ["foreign_swap", "bf16_region_over_fp8", "stale_finite_rows"],
+)
+def test_reference_checksum_catches_wrong_but_finite_bytes(corrupt):
+    good, other = _page(1), _page(2)
+    bad = good.clone()
+    if corrupt == "foreign_swap":
+        bad[:] = other  # another page's bytes under this key
+    elif corrupt == "bf16_region_over_fp8":
+        bad[:4096] = good[8192:]  # the page's BF16 region landing on the head of its FP8 region (C8g pattern)
+    else:
+        bad[2048:2112] = other[2048:2112]  # one stale 64-byte row, all of it finite
+    assert _ref_sums(bad) != _ref_sums(good)
+
+
+@cuda
+def test_device_checksum_matches_reference():
+    page = _page(3).cuda()
+    regions = [(page.data_ptr(), 8192, 1, 0, 0), (page.data_ptr() + 8192, 4096, 2, 1, 1024)]
+    counts = torch.zeros(2, dtype=torch.int64, device="cuda")
+    sums = torch.zeros(2, dtype=torch.int64, device="cuda")
+    W.scan_nonfinite(regions, counts, 1, None, sums=sums, scan=False)
+    torch.cuda.synchronize()
+    assert [v & ((1 << 64) - 1) for v in sums.tolist()] == _ref_sums(page.cpu())
+
+
+def _load_stub(pages, trailers_ok=True):
+    """A worker stub whose `_resolve` names device `pages` (two regions each, lg0) for `_scan_load`."""
+    from collections import OrderedDict
+
+    removed = []
+    keys = [f"k{i}" for i in range(len(pages))]
+    addresses = [[p.data_ptr(), p.data_ptr() + 8192] for p in pages]
+    sizes = [[8192, 4096] for _ in pages]
+    stub = types.SimpleNamespace(
+        _rank=0, _checksum=True, _nonfinite_scan=True, _kv_element_size=1, _trailer_regions=2,
+        _region_elements={0: [1, 2]}, _device_index=torch.cuda.current_device(), _scan_lock=threading.Lock(),
+        _scan_totals={"loads": 0, "loads_bad": 0, "load_bytes": 0, "load_pages_bad": 0, "ck_pages": 0,
+                      "ck_mismatch_pages": 0, "ck_mismatch_loads": 0, "ck_unverified": 0},
+        _bad_keys=OrderedDict(), _store=types.SimpleNamespace(remove=lambda key: removed.append(key) or 0),
+        _resolve=lambda transfers: (keys, addresses, sizes, len(keys)),
+    )
+    stub._checksum_regions = types.MethodType(W.MooncakeStoreConnectorWorker._checksum_regions, stub)
+    stub._describe_nonfinite_pages = types.MethodType(W.MooncakeStoreConnectorWorker._describe_nonfinite_pages, stub)
+    transfers = [types.SimpleNamespace(request_id=9, pages=[types.SimpleNamespace(layer_group_id=0)] * len(pages))]
+    return stub, transfers, removed
+
+
+@cuda
+@pytest.mark.parametrize("corrupt", [None, "foreign_swap", "bf16_region_over_fp8", "stale_finite_rows"])
+def test_load_verification_fails_wrong_bytes(corrupt):
+    good = [_page(10), _page(11)]
+    trailers = [tuple(_ref_sums(p)) for p in good]  # what the save wrote
+    loaded = [p.clone() for p in good]
+    if corrupt == "foreign_swap":
+        loaded[1] = good[0].clone()
+    elif corrupt == "bf16_region_over_fp8":
+        loaded[1][:4096] = good[1][8192:]
+    elif corrupt == "stale_finite_rows":
+        loaded[1][2048:2112] = _page(12)[2048:2112]
+    loaded = [p.cuda() for p in loaded]
+    stub, transfers, removed = _load_stub(loaded)
+    bad = W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None, trailers=list(trailers))
+    if corrupt is None:
+        assert bad == 0 and removed == [] and stub._scan_totals["ck_pages"] == 2
+    else:
+        assert bad >= 1 and "k1" in removed and "k0" not in removed
+        assert stub._scan_totals["ck_mismatch_pages"] == 1 and "k1" in stub._bad_keys
+
+
+@cuda
+def test_load_without_a_valid_trailer_fails():
+    loaded = [_page(20).cuda()]
+    stub, transfers, removed = _load_stub(loaded)
+    assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None, trailers=[None]) == 1
+    assert removed == ["k0"]
+
+
+@cuda
+@pytest.mark.parametrize("gib", [0.25, 1.3])
+def test_scan_and_checksum_throughput(gib):
+    """Microbenchmark (prints): the fused non-finite scan + checksum over `gib` GiB of 64 KiB FP8 regions."""
+    region = 64 << 10
+    n = int(gib * (1 << 30)) // region
+    buf = torch.zeros(n, region, dtype=torch.uint8, device="cuda")
+    regions = [(buf[i].data_ptr(), region, 1, i, 0) for i in range(n)]
+    counts = torch.zeros(2, dtype=torch.int64, device="cuda")
+    sums = torch.zeros(n, dtype=torch.int64, device="cuda")
+    W.scan_nonfinite(regions, counts, 1, None, sums=sums)
+    torch.cuda.synchronize()
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    W.scan_nonfinite(regions, counts, 1, None, sums=sums)
+    end.record()
+    end.synchronize()
+    ms = start.elapsed_time(end)
+    print(f"scan + checksum: {gib} GiB in {n} regions: {ms:.3f} ms on device ({gib / (ms / 1000):.0f} GiB/s)")

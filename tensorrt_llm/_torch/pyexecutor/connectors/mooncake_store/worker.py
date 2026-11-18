@@ -241,6 +241,61 @@ def copy_on_save_enabled() -> bool:
 #: WARNING lines per hit name the requests; an INFO line a minute gives the totals. Cost: one device read of the saved /
 #: loaded bytes (no host sync on saves; one stream sync per load, on the loader thread for asynchronous loads).
 NONFINITE_SCAN_ENV = "TRTLLM_MOONCAKE_STORE_NONFINITE_SCAN"
+#: Set to 0 to turn off the end-to-end page checksum (default 1). Copy-on-save puts append a trailer to every page
+#: object -- 8 bytes of magic, then one 64-bit sum per region of the page -- computed on the device over the bytes the
+#: copy reads (fused into the non-finite scan's pass); every load recomputes the sums over the device pages it filled
+#: and compares them with the trailer it fetched. A mismatch is handled like a non-finite hit (the keys are removed, an
+#: asynchronous load fails and the request recomputes) and logged with key, layer group and region. Catches what the
+#: NaN scan cannot: finite but foreign or stale bytes (C8g 2000075: two stored ends whose resumers computed NaN from
+#: finite restored pages). The sum is sum_i fmix(word_i ^ (i * golden)) over the page's 64-bit words in order, i the
+#: word's index in the page: position-dependent, so swapped, shifted or foreign bytes change it. Off automatically (one
+#: WARNING) where not every put and get of the job goes through the copy-on-save ring and the host staging slots: without
+#: copy-on-save, with the gen relay, with L1-exclusive. With it on, keys carry the trailer in their byte count, so objects
+#: with and without a trailer never meet.
+CHECKSUM_ENV = "TRTLLM_MOONCAKE_STORE_CHECKSUM"
+_TRAILER_MAGIC = 0x314B4353434B4D4D  # b"MMKCSCK1"
+_GOLDEN = 0x9E3779B97F4A7C15
+_MIX1 = 0xBF58476D1CE4E5B9
+_MIX2 = 0x94D049BB133111EB
+_U64 = (1 << 64) - 1
+
+
+def checksum_requested() -> bool:
+    return os.environ.get(CHECKSUM_ENV, "1").strip() != "0"
+
+
+def region_checksum_reference(data: torch.Tensor, word_offset: int) -> int:
+    """CPU twin of the device sum for one region: ``data`` its bytes (uint8, length a multiple of 8), ``word_offset``
+    the index of its first 64-bit word in the page."""
+    import numpy as np
+
+    words = np.frombuffer(data.contiguous().cpu().numpy().tobytes(), dtype="<u8")
+    with np.errstate(over="ignore"):
+        idx = np.arange(words.size, dtype=np.uint64) + np.uint64(word_offset)
+        x = words ^ (idx * np.uint64(_GOLDEN))
+        x ^= x >> np.uint64(31)
+        x *= np.uint64(_MIX1)
+        x ^= x >> np.uint64(27)
+        x *= np.uint64(_MIX2)
+        x ^= x >> np.uint64(31)
+        return int(x.sum(dtype=np.uint64)) & _U64
+
+
+def pack_trailer(sums: Sequence[int], regions: int) -> bytes:
+    import struct
+
+    values = [int(v) & _U64 for v in sums][:regions] + [0] * max(0, regions - len(sums))
+    return struct.pack(f"<{1 + regions}Q", _TRAILER_MAGIC, *values)
+
+
+def unpack_trailer(raw: bytes, regions: int) -> Optional[Tuple[int, ...]]:
+    """The region sums of a trailer, or None when its magic is wrong (not a trailer written by this format)."""
+    import struct
+
+    values = struct.unpack(f"<{1 + regions}Q", raw[: 8 * (1 + regions)])
+    return tuple(values[1:]) if values[0] == _TRAILER_MAGIC else None
+
+
 #: Bits that are all set exactly in a non-finite value, per KV element size.
 _NONFINITE_BITS = {1: 0x7F, 2: 0x7F80}
 _NONFINITE_KERNEL: list = []
@@ -251,42 +306,66 @@ def nonfinite_scan_enabled() -> bool:
 
 
 def _nonfinite_kernel():
-    """Count non-finite KV elements in a list of raw device regions (address, bytes, element size): counts[0] +=
-    elements, counts[1] += regions holding any, per[r] = region r's own count. An element size of 1 reads e4m3 (NaN:
-    S.1111.111), 2 reads BF16 / FP16 (exponent all ones), anything else is skipped -- never a guessed mask: a BF16
-    region read as e4m3 flags every mantissa byte that happens to be 0x7F / 0xFF (C8 1995183: the DFlash drafter's BF16
-    layers share the sliding-window pages with the FP8 target layers). Built once, lazily."""
+    """One pass per raw device region (address, bytes, element size, sum slot, first word index):
+    * SCAN: count non-finite KV elements -- counts[0] += elements, counts[1] += regions holding any, per[r] = region r's
+      own count. Element size 1 reads e4m3 (NaN: S.1111.111), 2 reads BF16 / FP16 (exponent all ones), anything else is
+      skipped -- never a guessed mask: a BF16 region read as e4m3 flags every mantissa byte that happens to be 0x7F /
+      0xFF (C8 1995183).
+    * SUM: sums[slot] += sum_i fmix64(word_i ^ (word index * golden)) over the region's 64-bit words (wrapping), the
+      word index counted from the page's first byte (``region_checksum_reference``).
+    Built once, lazily."""
     if not _NONFINITE_KERNEL:
         import triton
         import triton.language as tl
 
         @triton.jit
-        def kernel(addr_ptr, size_ptr, elem_ptr, counts_ptr, per_ptr, PER: tl.constexpr, BLOCK: tl.constexpr):
+        def kernel(addr_ptr, size_ptr, elem_ptr, slot_ptr, woff_ptr, counts_ptr, per_ptr, sums_ptr,
+                   PER: tl.constexpr, SCAN: tl.constexpr, SUM: tl.constexpr, BLOCK: tl.constexpr,
+                   WBLOCK: tl.constexpr):
             r = tl.program_id(0)
             addr = tl.load(addr_ptr + r)
             nbytes = tl.load(size_ptr + r)
-            elem = tl.load(elem_ptr + r)
-            hits = tl.zeros([BLOCK], dtype=tl.int32)
-            if elem == 2:
-                base16 = addr.to(tl.pointer_type(tl.int16))
-                n16 = nbytes // 2
-                for start in range(0, n16, BLOCK):
-                    offs = start + tl.arange(0, BLOCK)
-                    m = offs < n16
-                    x = tl.load(base16 + offs, mask=m, other=0)
-                    hits += (((x & 0x7F80) == 0x7F80) & m).to(tl.int32)
-            elif elem == 1:
-                base8 = addr.to(tl.pointer_type(tl.uint8))
-                for start in range(0, nbytes, BLOCK):
-                    offs = start + tl.arange(0, BLOCK)
-                    m = offs < nbytes
-                    x = tl.load(base8 + offs, mask=m, other=0)
-                    hits += (((x & 0x7F) == 0x7F) & m).to(tl.int32)
-            total = tl.sum(hits, axis=0).to(tl.int64)
-            tl.atomic_add(counts_ptr, total, mask=total > 0)
-            tl.atomic_add(counts_ptr + 1, (total > 0).to(tl.int64), mask=total > 0)
-            if PER:
-                tl.store(per_ptr + r, total.to(tl.int32))
+            if SCAN:
+                elem = tl.load(elem_ptr + r)
+                hits = tl.zeros([BLOCK], dtype=tl.int32)
+                if elem == 2:
+                    base16 = addr.to(tl.pointer_type(tl.int16))
+                    n16 = nbytes // 2
+                    for start in range(0, n16, BLOCK):
+                        offs = start + tl.arange(0, BLOCK)
+                        m = offs < n16
+                        x = tl.load(base16 + offs, mask=m, other=0)
+                        hits += (((x & 0x7F80) == 0x7F80) & m).to(tl.int32)
+                elif elem == 1:
+                    base8 = addr.to(tl.pointer_type(tl.uint8))
+                    for start in range(0, nbytes, BLOCK):
+                        offs = start + tl.arange(0, BLOCK)
+                        m = offs < nbytes
+                        x = tl.load(base8 + offs, mask=m, other=0)
+                        hits += (((x & 0x7F) == 0x7F) & m).to(tl.int32)
+                total = tl.sum(hits, axis=0).to(tl.int64)
+                tl.atomic_add(counts_ptr, total, mask=total > 0)
+                tl.atomic_add(counts_ptr + 1, (total > 0).to(tl.int64), mask=total > 0)
+                if PER:
+                    tl.store(per_ptr + r, total.to(tl.int32))
+            if SUM:
+                base64 = addr.to(tl.pointer_type(tl.uint64))
+                nwords = nbytes // 8
+                woff = tl.load(woff_ptr + r).to(tl.uint64)
+                acc = tl.zeros([WBLOCK], dtype=tl.uint64)
+                for start in range(0, nwords, WBLOCK):
+                    offs = start + tl.arange(0, WBLOCK)
+                    m = offs < nwords
+                    w = tl.load(base64 + offs, mask=m, other=0)
+                    x = w ^ ((woff + offs.to(tl.uint64)) * 0x9E3779B97F4A7C15)
+                    x = x ^ (x >> 31)
+                    x = x * 0xBF58476D1CE4E5B9
+                    x = x ^ (x >> 27)
+                    x = x * 0x94D049BB133111EB
+                    x = x ^ (x >> 31)
+                    acc += tl.where(m, x, tl.zeros_like(x))
+                partial = tl.sum(acc, axis=0)
+                tl.atomic_add(sums_ptr + tl.load(slot_ptr + r), partial.to(tl.int64, bitcast=True))
 
         _NONFINITE_KERNEL.append(kernel)
     return _NONFINITE_KERNEL[0]
@@ -298,16 +377,28 @@ def scan_nonfinite(
     element_size: int,
     stream: Optional[torch.cuda.Stream],
     per_region: Optional[torch.Tensor] = None,
+    sums: Optional[torch.Tensor] = None,
+    scan: bool = True,
 ) -> None:
-    """Add to ``counts`` (device int64 [2]) the non-finite elements of the device ``regions`` and the number of regions
-    holding any, on ``stream`` (the current stream when None); with ``per_region`` (device int32 [len(regions)]) also
-    each region's own count. A region is ``(address, bytes)`` read with ``element_size``, or ``(address, bytes,
-    element size)``; element sizes other than 1 and 2 are skipped (counted 0). No host sync."""
+    """One device pass over ``regions`` on ``stream`` (the current stream when None), no host sync.
+
+    A region is ``(address, bytes)`` read with ``element_size``, ``(address, bytes, element size)``, or ``(address,
+    bytes, element size, sum slot, first word index)``. With ``scan``: add to ``counts`` (device int64 [2]) the
+    non-finite elements and the regions holding any, and with ``per_region`` (device int32 [len(regions)]) each
+    region's own count; element sizes other than 1 and 2 are not scanned. With ``sums`` (device int64): add each
+    region's checksum into ``sums[slot]`` (5-tuples only)."""
     if not regions:
         return
-    rows = [(r[0], r[1], r[2] if len(r) > 2 else element_size) for r in regions]
-    rows = [(a, z, e if e in _NONFINITE_BITS else 0) for a, z, e in rows]
-    if not any(e for _, _, e in rows):
+    rows = []
+    for r in regions:
+        element = r[2] if len(r) > 2 else element_size
+        rows.append((
+            int(r[0]), int(r[1]), element if element in _NONFINITE_BITS else 0,
+            int(r[3]) if len(r) > 4 else 0, int(r[4]) if len(r) > 4 else 0,
+        ))
+    do_scan = bool(scan) and any(e for _, _, e, _, _ in rows)
+    do_sum = sums is not None
+    if not do_scan and not do_sum:
         return
     with torch.cuda.stream(stream) if stream is not None else _nullcontext():
         table = torch.tensor(rows, dtype=torch.int64).to(counts.device, non_blocking=True)
@@ -315,10 +406,16 @@ def scan_nonfinite(
             table[:, 0].contiguous(),
             table[:, 1].contiguous(),
             table[:, 2].to(torch.int32).contiguous(),
+            table[:, 3].contiguous(),
+            table[:, 4].contiguous(),
             counts,
             per_region if per_region is not None else counts,
-            PER=per_region is not None,
+            sums if sums is not None else counts,
+            PER=per_region is not None and do_scan,
+            SCAN=do_scan,
+            SUM=do_sum,
             BLOCK=4096,
+            WBLOCK=1024,
         )
 
 
@@ -366,6 +463,10 @@ class _Snapshot:
     page_requests: Tuple[int, ...] = ()
     fork_indices: Tuple[int, ...] = ()
     fork_owners: Tuple[Tuple[int, Optional[int]], ...] = ()
+    #: CHECKSUM_ENV: each page's payload bytes (its trailer follows them in the ring) and the pinned per-(page,
+    #: region) sums the save thread writes into those trailers before the put; None with the checksum off.
+    payload: Tuple[int, ...] = ()
+    checksums: Optional[torch.Tensor] = None
 
 
 class _SnapshotStats:
@@ -843,9 +944,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._nonfinite_scan = nonfinite_scan_enabled()
         self._kv_element_size = 0
         self._region_elements: Dict[int, List[int]] = {}
+        #: CHECKSUM_ENV, decided at layout registration: regions per trailer (the most any group has) and its bytes.
+        self._checksum = False
+        self._trailer_regions = 0
+        self._trailer_bytes = 0
         self._scan_lock = threading.Lock()
         self._scan_totals = {"saves": 0, "saves_bad": 0, "save_pages_bad": 0, "save_bytes": 0, "forks": 0,
-                             "forks_refused": 0, "loads": 0, "loads_bad": 0, "load_pages_bad": 0, "load_bytes": 0}
+                             "forks_refused": 0, "loads": 0, "loads_bad": 0, "load_pages_bad": 0, "load_bytes": 0,
+                             "ck_pages": 0, "ck_mismatch_pages": 0, "ck_mismatch_loads": 0, "ck_unverified": 0}
         self._scan_reported: Tuple[int, ...] = ()
         self._scan_report_at = time.monotonic()
         #: Keys a load found non-finite whose removal the pool refused (leased) or that may come back: the next save
@@ -1063,6 +1169,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # executor thread; the save thread would otherwise see device 0.
         if torch.cuda.is_available():
             self._device_index = torch.cuda.current_device()
+        self._decide_checksum(layout)
         # Host staging is the only transfer path, which is why
         # stage_through_host is forced True upstream rather than read here.
         self._open_staging(addressing)
@@ -1084,7 +1191,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "nothing is scanned"
             )
         for layer_group_id in addressing.layer_group_ids:
-            bytes_per_page = addressing.bytes_per_page(layer_group_id)
+            # With the checksum the object is the page plus its trailer: keys say so, so objects with and without a
+            # trailer never share a key.
+            bytes_per_page = addressing.bytes_per_page(layer_group_id) + self._trailer_bytes
             self._namespaces[layer_group_id] = self._namespace(
                 self._shard_rank, layer_group_id, bytes_per_page
             )
@@ -1257,6 +1366,60 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"mooncake-store rank {self._rank}: not lending HBM to the pool: {type(exc).__name__}: {exc}"
             )
 
+    def _decide_checksum(self, layout: KvCacheLayout) -> None:
+        """CHECKSUM_ENV: on only where every put of this process goes through the copy-on-save ring and every get
+        through the host staging slots, the two places the trailer is written and read."""
+        self._checksum = False
+        self._trailer_regions = self._trailer_bytes = 0
+        if not checksum_requested():
+            return
+        why = None
+        if not copy_on_save_enabled():
+            # Job-wide: a load-only process must agree with the savers on whether objects carry a trailer, and every
+            # saver writes it only through the copy-on-save ring.
+            why = f"copy-on-save ({COPY_ON_SAVE_ENV}) is off"
+        else:
+            try:
+                from .gen_relay import gen_relay_enabled
+                from .l1_exclusive import l1_exclusive_enabled
+
+                if gen_relay_enabled():
+                    why = "the gen relay puts pages without the trailer"
+                elif l1_exclusive_enabled():
+                    why = "the L1-exclusive engine moves pages outside the ring"
+            except Exception as exc:  # noqa: BLE001 - unknown wiring: stay off rather than mismatch object sizes
+                why = f"cannot check the relay / L1-exclusive switches ({type(exc).__name__})"
+        if why is not None:
+            logger.warning(f"mooncake-store rank {self._rank}: {CHECKSUM_ENV} ignored: {why}")
+            return
+        self._trailer_regions = max(1, max(len(group.regions) for group in layout.groups))
+        self._trailer_bytes = 8 * (1 + self._trailer_regions)
+        self._checksum = True
+        logger.info(
+            f"mooncake-store rank {self._rank}: page checksum on ({CHECKSUM_ENV}=1): a {self._trailer_bytes} B trailer "
+            f"per page object, verified at every load"
+        )
+
+    def _write_trailers(self, snapshot: _Snapshot) -> None:
+        """Save thread, after the copy event: write each page's trailer right after its payload in the ring."""
+        sums = snapshot.checksums.tolist()
+        regions = self._trailer_regions
+        for i, (address, payload) in enumerate(zip(snapshot.addresses, snapshot.payload)):
+            raw = pack_trailer(sums[i * regions:(i + 1) * regions], regions)
+            ctypes.memmove(int(address) + int(payload), raw, len(raw))
+
+    def _checksum_regions(self, page_groups, addresses, sizes, count: int):
+        """5-tuple scan rows over `count` pages: (address, bytes, element size, page * regions + j, first word)."""
+        regions = []
+        for i in range(count):
+            elements = self._region_elements.get(page_groups[i], ())
+            word = 0
+            for j, (a, z) in enumerate(zip(addresses[i], sizes[i])):
+                regions.append((int(a), int(z), elements[j] if j < len(elements) else 0,
+                                i * max(self._trailer_regions, 1) + j, word))
+                word += int(z) // 8
+        return regions
+
     def _open_staging(self, addressing: PageAddressing) -> None:
         """Allocate and register the pinned slots pages will pass through.
 
@@ -1266,7 +1429,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         max_bytes_per_page = max(
             addressing.bytes_per_page(layer_group_id)
             for layer_group_id in addressing.layer_group_ids
-        )
+        ) + self._trailer_bytes
         slot_bytes, num_slots = plan_slot_geometry(
             max_bytes_per_page,
             self._config.transfer_batch_size,
@@ -1719,8 +1882,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if now:
             staging = self._load_staging
             self._claim(now, "syncload")
-            self._load_pages(now, staging, _stream_handle(stream) if staging is not None else 0)
-            self._scan_load(now, stream)
+            trailers: list = []
+            self._load_pages(now, staging, _stream_handle(stream) if staging is not None else 0, trailers=trailers)
+            self._scan_load(now, stream, trailers=trailers if self._checksum else None)
             self._release(now, "syncload")
         if finished:
             with self._load_lock:
@@ -1833,11 +1997,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if split is not None:
                     er = torch.cuda.Event(enable_timing=True)
                     er.record(stream)
-                loaded_bytes = self._load_pages([transfers], staging, handle, split)
-                bad = self._scan_load([transfers], stream)
+                trailers: list = []
+                loaded_bytes = self._load_pages([transfers], staging, handle, split, trailers=trailers)
+                bad = self._scan_load([transfers], stream, trailers=trailers if self._checksum else None)
                 if bad:
                     raise RuntimeError(
-                        f"the loaded sliding-window pages hold {bad} non-finite KV elements (NONFINITE_SCAN_ENV)"
+                        f"the loaded pages failed verification ({bad} non-finite elements + checksum-mismatched "
+                        f"pages; {NONFINITE_SCAN_ENV} / {CHECKSUM_ENV})"
                     )
             except Exception as exc:
                 self._release([transfers], "load")
@@ -1911,6 +2077,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         staging: Optional[HostStagingPool],
         handle: int,
         split: Optional[dict] = None,
+        trailers: Optional[list] = None,
     ) -> int:
         """Fetch pages batch by batch and land them on the device before returning.
 
@@ -1937,10 +2104,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             ),
         ):
             batch_keys, batch_addresses, batch_sizes = batch
+            trailer = self._trailer_bytes
             if staging is None:
+                if trailer:
+                    raise RuntimeError(
+                        f"{CHECKSUM_ENV}: a load without host staging cannot receive the page trailers"
+                    )
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
-                target_addresses, target_sizes = describe_batch_for_get(staging, batch_sizes)
+                # With the checksum each object is the page plus its trailer; the trailer stays in the slot.
+                target_addresses, target_sizes = describe_batch_for_get(
+                    staging, [list(z) + [trailer] for z in batch_sizes] if trailer else batch_sizes
+                )
             t_get = time.monotonic()
             results = list(
                 self._store.batch_get_into_multi_buffers(
@@ -1990,8 +2165,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 # What the pool returned, before it touches the device.
                 self._dg2_host(
                     "LG",
-                    [(batch_keys[i], target_addresses[i][0], target_sizes[i][0], meta[start + i]) for i in picked],
+                    # payload only (the trailer excluded), comparable with SS / LD / LE
+                    [(batch_keys[i], target_addresses[i][0], sum(batch_sizes[i]), meta[start + i]) for i in picked],
                 )
+            if trailers is not None and trailer and staging is not None:
+                # The trailers sit right after each page's payload in its slot; read them before the next batch
+                # reuses the slots (host memory the get just filled).
+                for i, page_sizes in enumerate(batch_sizes):
+                    raw = ctypes.string_at(int(target_addresses[i][0]) + sum(page_sizes), trailer)
+                    trailers.append(unpack_trailer(raw, self._trailer_regions))
             if staging is not None:
                 # Only reached once every page in the batch landed, so no slot
                 # holding a failed read is copied over a device page.
@@ -2208,13 +2390,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         keys, addresses, sizes, _ = self._resolve(saves)
         meta = self._dg2_meta(saves) if self._dg2 is not None else None
         totals = [sum(page_sizes) for page_sizes in sizes]
+        trailer = self._trailer_bytes
         ring = self._snapshot_ring
         room = ring.largest()
         kept = need = 0
         for total in totals:
-            if need + total > room:
+            if need + total + trailer > room:
                 break
-            need += total
+            need += total + trailer
             kept += 1
         dropped = len(keys) - kept
         dropped_bytes = sum(totals[kept:])
@@ -2286,12 +2469,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     srcs.append(int(address))
                     lens.append(int(size))
                     position += int(size)
+                position += trailer
             if self._snapshot_stream is None:
                 self._snapshot_stream = torch.cuda.Stream()
             copy_stream = self._snapshot_stream
             copy_stream.wait_stream(stream)
-            snapshot = _Snapshot(offset, keys[:kept], slot_addresses, totals[:kept], meta[:kept] if meta else None)
-            if self._nonfinite_scan and self._kv_element_size and self._device_index is not None:
+            snapshot = _Snapshot(
+                offset, keys[:kept], slot_addresses, [t + trailer for t in totals[:kept]], meta[:kept] if meta else None
+            )
+            snapshot.payload = tuple(totals[:kept])
+            if (self._nonfinite_scan or self._checksum) and self._device_index is not None:
                 fork_indices, fork_owners, page_requests, index = [], [], [], 0
                 for entry in trimmed:
                     take = min(len(entry.pages), kept - index)
@@ -2303,22 +2490,30 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         fork_owners.append((entry.request_id, getattr(entry.branch, "end_block", None)))
                     index += take
                 page_groups = [page.layer_group_id for entry in trimmed for page in entry.pages][:kept]
-                scan_pages, regions = [], []
-                for i in range(kept):
-                    elements = self._region_elements.get(page_groups[i], ())
-                    for j, (a, z) in enumerate(zip(addresses[i], sizes[i])):
-                        scan_pages.append(i)
-                        regions.append((int(a), int(z), elements[j] if j < len(elements) else 0))
+                regions = self._checksum_regions(page_groups, addresses, sizes, kept)
+                scan_pages = [i for i in range(kept) for _ in sizes[i]]
                 device = torch.device("cuda", self._device_index)
                 counts = torch.zeros(2, dtype=torch.int64, device=device)
                 per = torch.zeros(len(regions), dtype=torch.int32, device=device)
+                sums = (
+                    torch.zeros(kept * self._trailer_regions, dtype=torch.int64, device=device)
+                    if self._checksum
+                    else None
+                )
                 # Same stream as the copy, after the pass: exactly the bytes the copy is about to read.
-                scan_nonfinite(regions, counts, self._kv_element_size, copy_stream, per)
-                host = torch.zeros(len(regions), dtype=torch.int32, pin_memory=True)
-                with torch.cuda.stream(copy_stream):
-                    host.copy_(per, non_blocking=True)
-                snapshot.scan_pages = tuple(scan_pages)
-                snapshot.scan_counts = host
+                scan_nonfinite(regions, counts, self._kv_element_size, copy_stream, per, sums=sums,
+                               scan=self._nonfinite_scan)
+                if self._nonfinite_scan:
+                    host = torch.zeros(len(regions), dtype=torch.int32, pin_memory=True)
+                    with torch.cuda.stream(copy_stream):
+                        host.copy_(per, non_blocking=True)
+                    snapshot.scan_pages = tuple(scan_pages)
+                    snapshot.scan_counts = host
+                if sums is not None:
+                    host_sums = torch.zeros(sums.numel(), dtype=torch.int64, pin_memory=True)
+                    with torch.cuda.stream(copy_stream):
+                        host_sums.copy_(sums, non_blocking=True)
+                    snapshot.checksums = host_sums
                 snapshot.page_requests = tuple(page_requests)
                 snapshot.fork_indices = tuple(fork_indices)
                 snapshot.fork_owners = tuple(fork_owners)
@@ -2521,6 +2716,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             try:
                 event.synchronize()
                 if snapshot is not None:
+                    if snapshot.checksums is not None:
+                        self._write_trailers(snapshot)
                     if snapshot.verify is not None:
                         snapshot = snapshot.verify(snapshot)
                     if snapshot.scan_counts is not None:
@@ -2708,7 +2905,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def _put_through_ring(self, transfers, keys, addresses, sizes) -> Tuple[int, int, int]:
         """`_put` under copy-on-save: copy the pages into the ring now, wait for the copy, and put those bytes."""
         totals = [sum(page_sizes) for page_sizes in sizes]
-        offset = self._snapshot_ring.take(sum(totals))
+        trailer = self._trailer_bytes
+        offset = self._snapshot_ring.take(sum(totals) + trailer * len(totals))
         if offset is None:
             raise RuntimeError(f"copy-on-save ring has no {sum(totals)} B free for a direct put")
         try:
@@ -2717,9 +2915,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             stream.wait_stream(torch.cuda.current_stream())
             handle = _stream_handle(stream)
             meta = self._dg2_meta(transfers) if self._dg2 is not None else None
-            snapshot = _Snapshot(offset, keys, [], totals, meta)
+            snapshot = _Snapshot(offset, keys, [], [t + trailer for t in totals], meta)
+            snapshot.payload = tuple(totals)
             picked = [i for i in range(len(keys)) if self._dg2_selected(meta[i][1], keys[i])] if meta else []
             position = 0
+            if self._checksum and self._device_index is not None:
+                groups = [page.layer_group_id for entry in transfers for page in entry.pages]
+                sums = torch.zeros(len(keys) * self._trailer_regions, dtype=torch.int64,
+                                   device=torch.device("cuda", self._device_index))
+                scan_nonfinite(self._checksum_regions(groups, addresses, sizes, len(keys)), sums, 0, stream,
+                               sums=sums, scan=False)
+                snapshot.checksums = torch.zeros(sums.numel(), dtype=torch.int64, pin_memory=True)
+                with torch.cuda.stream(stream):
+                    snapshot.checksums.copy_(sums, non_blocking=True)
             with torch.cuda.stream(stream):
                 for i in picked:
                     snapshot.before[i] = self._device_copy(addresses[i], sizes[i])
@@ -2728,9 +2936,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     for address, size in zip(page_addresses, page_sizes):
                         _memcpy_async(base + position, int(address), int(size), _DEVICE_TO_HOST, handle)
                         position += int(size)
+                    position += trailer
                 for i in picked:
                     snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
             stream.synchronize()
+            if snapshot.checksums is not None:
+                self._write_trailers(snapshot)
             return self._put_snapshot(snapshot)
         finally:
             self._snapshot_ring.give_back(offset)
@@ -2784,44 +2995,76 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             scan_counts=None,
             page_requests=tuple(snapshot.page_requests[i] for i in keep if i < len(snapshot.page_requests)),
             fork_indices=tuple(moved[i] for i in snapshot.fork_indices if i in moved),
+            payload=tuple(snapshot.payload[i] for i in keep if i < len(snapshot.payload)),
+            checksums=None,  # the trailers are already in the ring
         )
 
-    def _scan_load(self, transfers: Sequence[RequestTransfers], stream: Optional[torch.cuda.Stream]) -> int:
+    def _scan_load(
+        self,
+        transfers: Sequence[RequestTransfers],
+        stream: Optional[torch.cuda.Stream],
+        trailers: Optional[list] = None,
+    ) -> int:
         """After a load landed (its stream synchronized): count the non-finite elements of every loaded page
-        (full-attention and sliding-window). On any hit, remove those pages' keys from the store (best effort; a page
-        holding NaN is never valid KV, and the save dedupe would otherwise keep it) and log the request. Synchronizes
-        `stream` once more; returns the count (0 with the scan off)."""
-        if (not self._nonfinite_scan or not self._kv_element_size
+        (full-attention and sliding-window), and with the checksum recompute each page's region sums and compare them
+        with the trailers the load fetched (`trailers`, in key order; None entries: no valid trailer). On any hit,
+        remove those pages' keys from the store (best effort; the save dedupe would otherwise keep a bad object) and
+        log the request, keys and regions. Synchronizes `stream` once more; returns the number of non-finite elements
+        plus mismatched pages (0: clean)."""
+        verify = bool(self._checksum and trailers is not None)
+        if (not (self._nonfinite_scan or verify)
                 or self._device_index is None or not torch.cuda.is_available()):
             return 0
         keys, addresses, sizes, _ = self._resolve(transfers)
-        page_groups = [page.layer_group_id for entry in transfers for page in entry.pages]
-        scan_pages, regions = [], []
-        for i, (page_addresses, page_sizes) in enumerate(zip(addresses, sizes)):
-            elements = self._region_elements.get(page_groups[i], ())
-            for j, (a, z) in enumerate(zip(page_addresses, page_sizes)):
-                scan_pages.append(i)
-                regions.append((int(a), int(z), elements[j] if j < len(elements) else 0))
-        if not regions:
+        if not keys:
             return 0
+        page_groups = [page.layer_group_id for entry in transfers for page in entry.pages]
+        regions = self._checksum_regions(page_groups, addresses, sizes, len(keys))
+        scan_pages = [i for i in range(len(keys)) for _ in sizes[i]]
         device = torch.device("cuda", self._device_index)
         counts = torch.zeros(2, dtype=torch.int64, device=device)
         per = torch.zeros(len(regions), dtype=torch.int32, device=device)
-        scan_nonfinite(regions, counts, self._kv_element_size, stream, per)
+        sums = torch.zeros(len(keys) * self._trailer_regions, dtype=torch.int64, device=device) if verify else None
+        scan_nonfinite(regions, counts, self._kv_element_size, stream, per, sums=sums, scan=self._nonfinite_scan)
         (stream or torch.cuda.current_stream()).synchronize()
-        elements = int(counts[0].item())
-        bad_keys: List[str] = []
-        bad_pages: List[int] = []
+        elements = int(counts[0].item()) if self._nonfinite_scan else 0
+        bad = set()
         if elements:
-            bad_pages = sorted({page for page, count in zip(scan_pages, per.tolist()) if count})
-            bad_keys = [keys[i] for i in bad_pages]
+            bad.update(page for page, count in zip(scan_pages, per.tolist()) if count)
+        mismatched: Dict[int, List[int]] = {}
+        unverified = 0
+        if verify:
+            got = [v & _U64 for v in sums.tolist()]
+            regions_per = self._trailer_regions
+            for i in range(len(keys)):
+                expected = trailers[i] if i < len(trailers) else None
+                n_regions = len(sizes[i])
+                if expected is None:
+                    if i < len(trailers):
+                        mismatched[i] = list(range(n_regions))  # a fetched object without a valid trailer
+                    else:
+                        unverified += 1
+                    continue
+                wrong = [j for j in range(n_regions) if got[i * regions_per + j] != expected[j]]
+                if wrong:
+                    mismatched[i] = wrong
+            bad.update(mismatched)
+        bad_pages = sorted(bad)
+        bad_keys = [keys[i] for i in bad_pages]
         with self._scan_lock:
-            self._scan_totals["loads"] += 1
+            totals = self._scan_totals
+            totals["loads"] += 1
             if elements:
-                self._scan_totals["loads_bad"] += 1
-                self._scan_totals["load_bytes"] += elements
-                self._scan_totals["load_pages_bad"] += len(bad_keys)
-        if elements:
+                totals["loads_bad"] += 1
+                totals["load_bytes"] += elements
+                totals["load_pages_bad"] += len({p for p in bad_pages if p not in mismatched})
+            if verify:
+                totals["ck_pages"] += len(keys) - unverified
+                totals["ck_unverified"] += unverified
+                if mismatched:
+                    totals["ck_mismatch_pages"] += len(mismatched)
+                    totals["ck_mismatch_loads"] += 1
+        if bad_keys:
             removed = 0
             for key in bad_keys:
                 try:
@@ -2834,13 +3077,22 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._bad_keys.move_to_end(key)
                     while len(self._bad_keys) > 65536:
                         self._bad_keys.popitem(last=False)
-            logger.warning(
-                f"mooncake-store rank {self._rank} non-finite scan: the load of request(s) "
-                f"{sorted({entry.request_id for entry in transfers})} brought {elements} non-finite KV elements in "
-                f"{len(bad_keys)} of {len(keys)} pages; {removed} of those keys removed from the store; "
-                + self._describe_nonfinite_pages(keys, addresses, sizes, page_groups, bad_pages)
+            detail = "; ".join(
+                f"key {keys[i]} lg{page_groups[i] if i < len(page_groups) else -1} checksum mismatch in regions "
+                f"{mismatched[i]} (region bytes {[int(z) for z in sizes[i]]})"
+                for i in sorted(mismatched)[:4]
             )
-        return elements
+            logger.warning(
+                f"mooncake-store rank {self._rank} load verification: the load of request(s) "
+                f"{sorted({entry.request_id for entry in transfers})} brought {len(mismatched)} pages whose checksum "
+                f"did not match their trailer and {elements} non-finite KV elements, in {len(bad_keys)} of {len(keys)} "
+                f"pages; {removed} of those keys removed from the store"
+                + (f"; {detail}" if detail else "")
+                + ("; " + self._describe_nonfinite_pages(keys, addresses, sizes, page_groups,
+                                                         [p for p in bad_pages if p not in mismatched])
+                   if elements else "")
+            )
+        return elements + len(mismatched)
 
     def _describe_nonfinite_pages(self, keys, addresses, sizes, page_groups, bad_pages, limit: int = 4) -> str:
         """Where the non-finite elements sit in the first `limit` bad pages (rare path; one device-to-host copy per
@@ -2894,7 +3146,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"with non-finite pages ({totals['save_pages_bad']} pages, {totals['save_bytes']} elements, not stored); "
             f"fork snapshots {totals['forks']}, {totals['forks_refused']} refused; loads {totals['loads']}, "
             f"{totals['loads_bad']} with non-finite pages ({totals['load_pages_bad']} pages, {totals['load_bytes']} "
-            f"elements; failed and recomputed when asynchronous)"
+            f"elements; failed and recomputed when asynchronous); checksum: {totals['ck_pages']} pages verified, "
+            f"{totals['ck_mismatch_pages']} mismatched in {totals['ck_mismatch_loads']} loads, "
+            f"{totals['ck_unverified']} unverified"
         )
 
     def _rewrite_bad_keys(self, batch_keys: List[str], present: List[int]) -> List[int]:
@@ -2947,7 +3201,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 continue
             picked = [i for i in pending if i in snapshot.before]
             if picked:
-                self._dg2_host("SS", [(keys[i], snapshot.addresses[i], snapshot.sizes[i], meta[i]) for i in picked])
+                # Payload only (not the checksum trailer), so SS compares with S0 / SD / LG / LD / LE byte for byte.
+                self._dg2_host("SS", [
+                    (keys[i], snapshot.addresses[i],
+                     snapshot.payload[i] if i < len(snapshot.payload) else snapshot.sizes[i], meta[i])
+                    for i in picked
+                ])
                 self._dg2_copy("SD", [(keys[i], snapshot.after[i], meta[i]) for i in picked])
             results = self._store.batch_put_from_multi_buffers(
                 [keys[i] for i in pending],
