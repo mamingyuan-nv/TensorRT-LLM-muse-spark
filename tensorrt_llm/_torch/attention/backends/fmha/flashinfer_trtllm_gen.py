@@ -155,6 +155,19 @@ _DFLASH_ZERO_V_TAIL = os.environ.get("TRTLLM_DFLASH_ZERO_V_TAIL", "0") == "1"
 #: copy, captured with the graph); a daemon thread reads that memory (no CUDA call) every S seconds and logs a WARNING
 #: line when the totals changed.
 _GEN_V_TAIL_AUDIT_S = float(os.environ.get("TRTLLM_GEN_V_TAIL_AUDIT", "0") or 0)
+#: ``TRTLLM_FP8_GEN_SCRUB_WINDOW_START`` (default: on whenever ``TRTLLM_FP8_GEN_ZERO_V_TAIL=1``; ``0`` / ``1`` force it):
+#: the sliding-window twin of the tail zeroing. The trtllm-gen FP8 decode kernel loads the whole page that holds the
+#: step's first in-window key and multiplies its masked rows -- the rows BEFORE the window start -- into the output
+#: (P = 0 x NaN = NaN; analysis_gen_nan job 1993005: one NaN byte in those rows makes the row non-finite, while pages
+#: wholly before that page are never read). Before the decode FMHA of a sliding-window layer, replace every NON-FINITE
+#: V byte in those leading rows by 0 and leave every finite byte as it is: the rows hold real, older tokens of the
+#: sequence (which a reused / relayed copy of the page may still read in-window), so only values that are invalid
+#: anyway are touched, and outputs are bitwise unchanged whenever those rows are finite. With the audit on it also
+#: counts the non-finite bytes it leaves in the IN-WINDOW rows of that page (real attention over garbage: an accuracy
+#: alarm, not something a scrub can repair).
+_FP8_GEN_SCRUB_WS = (
+    os.environ.get("TRTLLM_FP8_GEN_SCRUB_WINDOW_START", "1" if _FP8_GEN_ZERO_V_TAIL else "0").strip() == "1"
+)
 _GEN_V_TAIL_AUDIT: dict = {}
 _GEN_V_TAIL_AUDIT_THREAD: list = []
 #: Bits that are all set exactly in a non-finite value, per element size (e4m3fn NaN: S.1111.111; BF16 Inf/NaN).
@@ -206,7 +219,7 @@ def _zero_v_tail_kernel():
     return kernel
 
 
-def _gen_v_tail_audit_slot(site: str, key, device: torch.device):
+def _gen_v_tail_audit_slot(site: str, key, device: torch.device, size: int = 2):
     """The audit counters of ``site`` (``None`` while off) and whether ``key`` (a layer) mirrors them to the host."""
     if _GEN_V_TAIL_AUDIT_S <= 0:
         return None, False
@@ -215,8 +228,8 @@ def _gen_v_tail_audit_slot(site: str, key, device: torch.device):
         if torch.cuda.is_current_stream_capturing():
             return None, False  # allocate on an eager call (the warm-up runs before any capture)
         slot = {
-            "counts": torch.zeros(2, dtype=torch.int64, device=device),
-            "host": torch.zeros(2, dtype=torch.int64, pin_memory=True),
+            "counts": torch.zeros(size, dtype=torch.int64, device=device),
+            "host": torch.zeros(size, dtype=torch.int64, pin_memory=True),
             "key": key,
         }
         _GEN_V_TAIL_AUDIT[site] = slot
@@ -238,9 +251,15 @@ def _gen_v_tail_audit_loop() -> None:
         time.sleep(_GEN_V_TAIL_AUDIT_S)
         for site, slot in list(_GEN_V_TAIL_AUDIT.items()):
             values = tuple(slot["host"].tolist())  # pinned host memory written by a captured async copy
-            if values != seen.get(site, (0, 0)):
+            if values != seen.get(site, (0,) * len(values)):
                 seen[site] = values
-                if site == "page0":
+                if site == "target_ws":
+                    logger.warning(
+                        f"Gen window-start audit: {values[1]} (sequence, KV head) window-start pages held non-finite V "
+                        f"bytes in their masked leading rows ({values[0]} bytes scrubbed to 0); {values[3]} held "
+                        f"non-finite V bytes in their IN-WINDOW rows ({values[2]} bytes, left as they are)"
+                    )
+                elif site == "page0":
                     logger.warning(
                         f"Gen page-0 audit: {values[1]} (sliding-window decode step, KV head) reads of KV page index 0 "
                         f"-- where evicted window entries are parked -- held non-finite bytes ({values[0]} bytes)"
@@ -361,6 +380,153 @@ def _zero_v_tails_reference(
     rows.masked_fill_(stale[:, None, :, None], 0)
     keep = stale.any(dim=1)  # a page two sequences point at (graph padding) is written by the stale ones only
     v_pages.index_copy_(0, pages[keep], rows[keep])
+
+
+@lru_cache(maxsize=None)
+def _scrub_ws_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        pool,
+        table,
+        lens,
+        cu,
+        counts,
+        table_stride,
+        page_stride,
+        head_stride,
+        q_const,
+        window,
+        PAGE: tl.constexpr,
+        ROW: tl.constexpr,
+        BLOCK: tl.constexpr,
+        USE_CU: tl.constexpr,
+        AUDIT: tl.constexpr,
+        MASK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        h = tl.program_id(1)
+        n = tl.load(lens + b).to(tl.int64)
+        if USE_CU:
+            q = (tl.load(cu + b + 1) - tl.load(cu + b)).to(tl.int64)
+        else:
+            q = n * 0 + q_const
+        # first in-window key of the step's first query (position n - q, window_left = window - 1)
+        ws = n - q + 1 - window
+        ok = (ws > 0) & (q > 0)
+        wsb = tl.maximum(ws, 0) // PAGE
+        lead = ws - wsb * PAGE
+        page = tl.load(table + b * table_stride + wsb, mask=ok, other=-1).to(tl.int64)
+        ok = ok & (page >= 0)
+        base = pool + tl.maximum(page, 0) * page_stride + h * head_stride
+        lead_n = tl.where(ok, lead * ROW, 0)
+        all_n = tl.where(ok, PAGE * ROW, 0)
+        if AUDIT:
+            span = all_n
+        else:
+            span = lead_n
+        fixed = tl.zeros([BLOCK], dtype=tl.int32)
+        inwin = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, PAGE * ROW, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < span
+            x = tl.load(base + offs, mask=m, other=0)
+            nonfinite = ((x & MASK) == MASK) & m
+            fix = nonfinite & (offs < lead_n)
+            tl.store(base + offs, tl.zeros([BLOCK], dtype=pool.dtype.element_ty), mask=fix)
+            fixed += fix.to(tl.int32)
+            if AUDIT:
+                inwin += (nonfinite & (offs >= lead_n)).to(tl.int32)
+        if AUDIT:
+            f = tl.sum(fixed, axis=0).to(tl.int64)
+            w = tl.sum(inwin, axis=0).to(tl.int64)
+            tl.atomic_add(counts, f, mask=f > 0)
+            tl.atomic_add(counts + 1, (f > 0).to(tl.int64), mask=f > 0)
+            tl.atomic_add(counts + 2, w, mask=w > 0)
+            tl.atomic_add(counts + 3, (w > 0).to(tl.int64), mask=w > 0)
+
+    return kernel
+
+
+def scrub_window_start(
+    v_pages: torch.Tensor,
+    v_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+    window: int,
+    q_len: Optional[int] = None,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    site: Optional[str] = "target_ws",
+    key=None,
+) -> None:
+    """(``site=None``: no audit; the K pages go through the same call with the K page table.)
+
+    Replace the non-finite V bytes of the rows BEFORE the window start in the page holding each sequence's first
+    in-window key (``kv_lens[b] - q_b + 1 - window``, ``q_b`` = ``q_len`` or ``cu_seqlens[b + 1] - cu_seqlens[b]``) by
+    0. Finite bytes are never written. ``v_pages`` ``[pages, kv_heads, tokens_per_block, head_dim]`` (rows of a head
+    contiguous), ``v_table`` ``[batch, max_pages]`` (V page ids, unit last stride). Sequences shorter than the window
+    write nothing.
+    """
+    if batch_size <= 0 or window <= 0:
+        return
+    if q_len is None and cu_seqlens is None:
+        raise ValueError("window-start scrub needs q_len or cu_seqlens")
+    heads, page, dim = v_pages.shape[1:]
+    if page != tokens_per_block:
+        raise ValueError(f"window-start scrub: page {page} != tokens_per_block {tokens_per_block}")
+    if v_pages.stride(-1) != 1 or v_pages.stride(-2) != dim or v_table.stride(-1) != 1:
+        raise ValueError("window-start scrub needs contiguous rows and a unit-stride page table")
+    elt = v_pages.element_size()
+    if not v_pages.is_cuda or elt not in _NONFINITE_MASK:
+        _scrub_window_start_reference(v_pages, v_table, kv_lens, batch_size, tokens_per_block, window, q_len,
+                                      cu_seqlens)
+        return
+    words = v_pages.view(torch.uint8 if elt == 1 else torch.int16)
+    slot, report = (None, False) if site is None else _gen_v_tail_audit_slot(site, key, v_pages.device, size=4)
+    _scrub_ws_kernel()[(batch_size, heads)](
+        words,
+        v_table,
+        kv_lens,
+        cu_seqlens if cu_seqlens is not None else kv_lens,
+        slot["counts"] if slot is not None else kv_lens,
+        v_table.stride(0),
+        words.stride(0),
+        words.stride(1),
+        int(q_len) if q_len is not None else 0,
+        int(window),
+        PAGE=page,
+        ROW=dim,
+        BLOCK=min(triton_next_pow2(page * dim), 4096),
+        USE_CU=cu_seqlens is not None,
+        AUDIT=slot is not None,
+        MASK=_NONFINITE_MASK[elt],
+    )
+    if report:
+        slot["host"].copy_(slot["counts"], non_blocking=True)
+
+
+def _scrub_window_start_reference(v_pages, v_table, kv_lens, batch_size, tokens_per_block, window, q_len,
+                                  cu_seqlens) -> None:
+    """Torch twin of :func:`scrub_window_start` (CPU, unit tests)."""
+    if v_pages.element_size() == 1:
+        bits, mask = v_pages.view(torch.uint8), 0x7F
+    else:
+        bits, mask = v_pages.view(torch.int16), 0x7F80
+    for b in range(batch_size):
+        n = int(kv_lens[b])
+        q = int(q_len) if q_len is not None else int(cu_seqlens[b + 1]) - int(cu_seqlens[b])
+        ws = n - q + 1 - window
+        if ws <= 0 or q <= 0:
+            continue
+        wsb, lead = ws // tokens_per_block, ws % tokens_per_block
+        page = int(v_table[b, wsb])
+        if lead == 0 or page < 0:
+            continue
+        rows = bits[page, :, :lead, :]
+        rows.masked_fill_((rows & mask) == mask, 0)
 
 
 def _install_flashinfer_mla_decode_tuning_config_cache() -> None:
@@ -1610,6 +1776,22 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
                 key=attn.local_layer_idx,
             )
         if window_left >= 0 and not params.is_cross and not has_fp4_kv:
+            if _FP8_GEN_SCRUB_WS and kv_pool is not None and kv_pool.element_size() == 1:
+                # V (audited) and K pages: masked rows' scores are selected away, but a NaN K byte there costs
+                # nothing to clear and keeps the guarantee independent of how the kernel masks.
+                for kv_idx, site in ((1, "target_ws"), (0, None)):
+                    scrub_window_start(
+                        kv_pool,
+                        block_tables[:batch_beam, kv_idx, :],
+                        params.sequence_lengths,
+                        batch_beam,
+                        params.tokens_per_block,
+                        window_left + 1,
+                        q_len=q_len_per_req,
+                        cu_seqlens=cu_seqlens if is_multi_token_gen else None,
+                        site=site,
+                        key=attn.local_layer_idx,
+                    )
             audit_page0(kv_pool, attn.local_layer_idx)
         if has_fp4_kv or fp8_context_fmha:
             q_processed = (
