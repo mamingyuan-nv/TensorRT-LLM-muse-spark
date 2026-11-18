@@ -159,10 +159,16 @@ def make_pool(fill_bytes=None, **kwargs):
         return sum(len(v) for v in store.data.values()), 1000
 
     kwargs.setdefault("lease_min_age_s", 0.0)  # the master read lease is modelled only where a test says so
+    kwargs.setdefault("relay_liveness_s", 0.0)  # relay liveness is modelled only where a test says so
     evictor = eviction.PoolEvictor(lambda keys: store.batch_remove(keys, False), fill, high=0.9, low=0.8,
                                    clock=clock, **kwargs)
     lock = threading.RLock()
     return store, evictor, Ctx(store, evictor, lock), lock, clock, state
+
+
+def sweep(evictor):
+    """Every live lease swept as far as it goes: a pass whose need covers all leased bytes (the real LeaseBook path)."""
+    return evictor.leases.evict(1 << 62, evictor._clock(), evictor._remove)
 
 
 def release(evictor, lease_id, blocks):
@@ -267,42 +273,58 @@ def test_leased_blocks_go_first_oldest_lease_first_and_nothing_below_the_waterma
     b = ctx.prefill(prompt(100, 8), lease_id=2)
     # Below the high watermark (0.9): nothing goes, leases or not.
     assert evictor.run_pass() == 0
-    state["fill"] = 950  # need 150 B = 3 FA pages of 64 B -> lease 1's six unique blocks (384 B) go, in one sweep
-    freed = evictor.run_pass()
-    assert freed == 6 * FA_BYTES
-    assert evictor.leases.live[1].removed == [[2, 8]]
+    state["fill"] = 950  # need 150 B = 3 FA pages of 64 B
+    assert evictor.run_pass() == 3 * FA_BYTES
+    # Only what the pass needs, tail first: blocks [5, 8) of the oldest lease; [2, 5) stay in the pool, leased.
+    assert evictor.leases.live[1].removed == [[5, 8]] and not evictor.leases.live[1].swept
     assert not evictor.leases.live[2].removed
-    for block in range(2, 8):
-        assert fa_key(a[block]) not in store.data
-    for block in range(2):
-        assert fa_key(a[block]) in store.data  # below the floor
+    assert all(fa_key(a[block]) in store.data for block in range(5))
     assert all(fa_key(h) in store.data for h in b + old_unit)
     assert evictor.stats["units_evicted"] == 0
-    # The next pass continues with the next lease, before any LRU unit.
-    freed = evictor.run_pass()
-    assert evictor.leases.live[2].removed == [[2, 8]]
+    # The next pass continues below the removed tail of the same lease, then the next lease, before any LRU unit.
+    evictor.run_pass()
+    assert evictor.leases.live[1].removed == [[2, 8]] and not evictor.leases.live[2].removed
+    evictor.run_pass()  # lease 1 has nothing left above its floor: lease 2's tail
+    assert evictor.leases.live[1].swept and evictor.leases.live[2].removed == [[5, 8]]
+    assert all(fa_key(a[block]) in store.data for block in range(2))  # below the floor
     assert all(fa_key(h) in store.data for h in old_unit)
 
 
+def test_a_lease_sweep_stops_at_the_need_and_does_not_overshoot_the_low_watermark():
+    """Stress 1984133: removing a whole session-unique suffix per lease left the fill 4 % under the low mark
+    (0.903 with low 0.94): capacity evicted for nothing. A pass frees at least its need, by less than one block."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=None)
+    for lease_id in (1, 2):
+        ctx.prefill(prompt(100 * lease_id, 40), lease_id=lease_id)  # 38 leasable blocks each
+    used = sum(len(v) for v in store.data.values())
+    evictor._fill = lambda: (sum(len(v) for v in store.data.values()), int(used / 0.95))  # fill 0.95
+    capacity = int(used / 0.95)
+    need = used - int(0.8 * capacity)
+    freed = evictor.run_pass()
+    assert need <= freed < need + FA_BYTES
+    left = sum(len(v) for v in store.data.values())
+    assert 0.8 * capacity - FA_BYTES < left <= 0.8 * capacity
+    assert not evictor.leases.live[1].swept or not evictor.leases.live[2].removed
+
+
 def test_lease_budget_bounds_the_removal_rate():
-    # 200 B/s with a 2-s burst (400 B); one lease sweep removes 6 blocks = 384 B; each pass needs 150 B.
-    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, lease_budget_gibps=200 / (1 << 30))
+    # 200 B/s with a 2-s burst (400 B); each lease has 384 B leasable; each pass needs 4200 B (more than all leases),
+    # so the budget, not the need, decides.
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=5000, lease_budget_gibps=200 / (1 << 30))
     for lease_id in (1, 2, 3):
         ctx.prefill(prompt(100 * lease_id, 8), lease_id=lease_id)
     live = evictor.leases.live
-    evictor.run_pass()  # bucket 400 -> lease 1 swept, 16 left
-    assert live[1].removed and not live[2].removed
+    evictor.run_pass()  # bucket 400 -> lease 1 (384, 16 left) -> lease 2 overdraws once (-368)
+    assert live[1].removed and live[2].removed and not live[3].removed
+    assert evictor.leases.stats["budget_stops"] == 1
     clock.now += 0.1
-    evictor.run_pass()  # bucket 36 > 0 -> lease 2 swept, -348 left (a sweep may overdraw once)
-    assert live[2].removed and not live[3].removed
-    clock.now += 0.1
-    evictor.run_pass()  # bucket -328: no lease sweep this pass (the LRU order covers the need)
-    assert not live[3].removed and evictor.leases.stats["budget_stops"] == 1
-    clock.now += 2
-    evictor.run_pass()  # bucket +72 -> lease 3 swept
+    evictor.run_pass()  # bucket -348: no lease sweep
+    assert not live[3].removed and evictor.leases.stats["budget_stops"] == 2
+    clock.now += 2.5
+    evictor.run_pass()  # bucket +152 -> lease 3
     assert live[3].removed
     # Over the whole run: at most burst + rate x time + one sweep of overdraft.
-    assert evictor.leases.stats["removed_bytes"] <= 400 + 200 * 2.2 + 384
+    assert evictor.leases.stats["removed_bytes"] <= 400 + 200 * 2.6 + 384
 
 
 def test_a_refused_block_stays_and_is_retried_later():
@@ -315,7 +337,7 @@ def test_a_refused_block_stays_and_is_retried_later():
         return [eviction.OBJECT_HAS_LEASE if key == in_use else store.batch_remove([key])[0] for key in keys]
 
     evictor._remove = remove
-    evictor.run_pass()
+    sweep(evictor)
     lease = evictor.leases.live[1]
     # A lookup reads block 7: it stays (and is not counted as gone), the rest of the suffix goes.
     assert lease.removed == [[2, 7]]
@@ -328,7 +350,7 @@ def test_a_refused_block_stays_and_is_retried_later():
     assert lease.removed == [[2, 7]]  # no pressure, and the retry time is not reached anyway
     clock.now += eviction.LEASE_RETRY_S
     state["fill"] = 950
-    evictor.run_pass()
+    sweep(evictor)
     assert lease.removed == [[2, 8]] and lease.swept and in_use not in store.data
 
 
@@ -339,7 +361,7 @@ def test_a_refused_block_stays_and_is_retried_later():
 def test_release_names_exactly_what_went_and_a_landing_reages_the_end():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     header, hashes = release(evictor, 1, 8)
     assert header["status"] == "relay" and header["ranges"] == [[2, 8]]
     assert hashes == b"".join(a[2:8])
@@ -369,7 +391,7 @@ def test_release_without_removals_says_none_and_the_lease_stops_being_evictable(
 def test_a_generation_rank_holding_fewer_blocks_cannot_restore_the_rest():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     header, _ = release(evictor, 1, 5)
     assert header["ranges"] == [[2, 5]]
     assert not evictor.index.units[a[7]].clean  # blocks 5-7 are not coming back
@@ -384,8 +406,8 @@ def test_relay_that_never_lands_and_lease_never_released_mark_the_end_first():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, lease_ttl_s=100, relay_ttl_s=10)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
     b = ctx.prefill(prompt(100, 8), lease_id=2)
-    evictor.run_pass()
-    evictor.run_pass()
+    sweep(evictor)
+    sweep(evictor)
     assert release(evictor, 1, 8)[0]["status"] == "relay"
     # Relay timeout: released, never landed.
     clock.now += 11
@@ -404,8 +426,8 @@ def test_landing_with_failed_blocks_and_a_drop_mark_the_end():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
     b = ctx.prefill(prompt(100, 8), lease_id=2)
-    evictor.run_pass()
-    evictor.run_pass()
+    sweep(evictor)
+    sweep(evictor)
     release(evictor, 1, 8)
     eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [[3, 4]], 0))
     assert not evictor.index.units[a[7]].clean and evictor.leases.stats["landed_failed_blocks"] == 1
@@ -418,7 +440,7 @@ def test_ctx_hit_during_a_lease_shares_the_blocks_and_the_relay_still_restores_w
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a_tokens = prompt(0, 8)
     a = ctx.prefill(a_tokens, lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     assert fa_key(a[5]) not in store.data
     # Another session reads A's prefix while A decodes: the lookup misses at block 2, it recomputes and writes back.
     b = ctx.prefill(a_tokens[:6 * TPB] + prompt(700, 3), lease_id=None)
@@ -435,7 +457,7 @@ def test_a_leased_end_retired_by_a_later_turn_still_gets_its_blocks_back():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a_tokens = prompt(0, 8)
     a = ctx.prefill(a_tokens, lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     # The same conversation's next turn (overlapping the decode) resumed at A's end; the endpoint GC retires A.
     hashes = chain(a_tokens + prompt(900, 2))
     frames = eviction.endpoint_message(
@@ -494,7 +516,8 @@ def leasing_pool(min_age_s, ttl_s=10.0, lease_ttl_s=1800.0):
     store = LeasingStore(clock, ttl_s)
     state = {"fill": 950}
     evictor = eviction.PoolEvictor(lambda keys: store.batch_remove(keys, False), lambda: (state["fill"], 1000),
-                                   high=0.9, low=0.8, clock=clock, lease_min_age_s=min_age_s, lease_ttl_s=lease_ttl_s)
+                                   high=0.9, low=0.8, clock=clock, lease_min_age_s=min_age_s, lease_ttl_s=lease_ttl_s,
+                                   relay_liveness_s=0.0)
     lock = threading.RLock()
     return store, evictor, Ctx(store, evictor, lock), lock, clock, state
 
@@ -517,9 +540,10 @@ def test_probing_a_leased_prompt_keeps_its_blocks_under_the_master_read_lease():
     assert all(fa_key(h) in store.data for h in a[2:])
     # The pressure went to the LRU order instead (the oldest unleased conversations).
     assert fa_key(older[0][-1]) not in store.data and fa_key(older[-1][-1]) in store.data
-    # Probing stops: once the read lease lapsed, the next retry removes the leasable blocks, never the floor.
-    clock.now += 10.5
-    evictor.run_pass()
+    # Probing stops: once the read lease lapsed (and the refusal backoff ran out), the next sweep removes the
+    # leasable blocks, never the floor.
+    clock.now = max(clock.now + 10.5, lease.retry_at + 0.01)
+    sweep(evictor)
     assert lease.removed == [[2, 8]]
     assert all(fa_key(h) in store.data for h in a[:2])
 
@@ -542,20 +566,20 @@ def test_a_lease_is_not_swept_before_the_master_read_lease_of_its_own_save_lapse
     assert not [k for k in removes if k.startswith(NS[FA])] and evictor.leases.stats["refused_keys"] == 0
     assert evictor.leases.stats["too_young"] >= 1
     clock.now += 5.5
-    evictor.run_pass()
+    sweep(evictor)
     assert evictor.leases.live[1].removed == [[2, 8]] and evictor.leases.stats["refused_keys"] == 0
 
 
-def test_a_release_after_the_lease_expired_is_unknown_and_nothing_is_relayed():
+def test_a_release_after_the_lease_expired_is_answered_expired_and_nothing_is_relayed():
     """Job 1982223, failure 2: the leases (--lease-ttl-s 120) expired during the 600-s pressure phase, before the
-    generation rank finished the requests: every release answered "unknown" and nothing was relayed. Real
-    PoolEvictor and a real GenRelay talking to it."""
+    generation rank finished the requests: every release answered "unknown" (now "expired") and nothing was
+    relayed. Real PoolEvictor and a real GenRelay talking to it."""
     store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0, ttl_s=0.0, lease_ttl_s=120.0)
     gen = Gen(store, evictor, lock)
     try:
         tokens = prompt(0, 12)
         hashes = ctx.prefill(tokens, lease_id=41)
-        evictor.run_pass()
+        sweep(evictor)
         assert evictor.leases.live[41].removed == [[2, 12]]
         clock.now += 121
         state["fill"] = 100
@@ -565,13 +589,13 @@ def test_a_release_after_the_lease_expired_is_unknown_and_nothing_is_relayed():
         store.puts.clear()
         taken, _ = gen.finish(gen.admit(41, tokens))
         assert taken and store.puts == []
-        assert gen.relay._stats.counts.get("release_unknown") == 1
-        assert evictor.leases.stats["release_unknown"] == 1
+        assert gen.relay._stats.counts.get("release_expired") == 1
+        assert evictor.leases.stats["release_expired"] == 1
         # The harness now checks the lease is still live before it finishes the requests (describe).
         reply = eviction.handle_relay_frames(
             evictor, [b"h", b"", eviction.RELAY_MAGIC, json.dumps({"op": "describe", "ids": [41, 99]}).encode()])
         described = json.loads(reply[3])
-        assert described["leases"] == {"41": {"state": "released"}, "99": {"state": "unknown"}}
+        assert described["leases"] == {"41": {"state": "expired"}, "99": {"state": "unknown"}}
     finally:
         assert gen.relay.close(timeout_s=5.0)
 
@@ -584,7 +608,7 @@ def test_the_lru_order_never_evicts_an_end_whose_lease_is_live_or_relaying():
     a = ctx.prefill(prompt(0, 8), lease_id=1)  # the oldest end, leased
     clock.now += 1
     b = ctx.prefill(prompt(100, 8))
-    evictor.run_pass()  # the lease sweep covers the need
+    sweep(evictor)  # the lease sweep covers the need
     assert evictor.leases.live[1].removed == [[2, 8]]
     evictor.run_pass()  # nothing leasable left: the LRU order skips A and takes B
     assert a[7] in evictor.index.units and b[7] not in evictor.index.units
@@ -598,10 +622,145 @@ def test_the_lru_order_never_evicts_an_end_whose_lease_is_live_or_relaying():
     assert a[7] not in evictor.index.units
 
 
+def test_no_lease_is_granted_without_a_live_relay():
+    """Review: leases were granted (and swept first) even when no generation relay could ever release them (relay
+    off, misconfigured, disabled, restarted): the newest conversations would lose their blocks. Grants now need a
+    relay that said alive within --relay-liveness-s."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, relay_liveness_s=30.0)
+
+    def say(op, rank=0):
+        eviction.handle_relay_frames(evictor, [b"gen", b"", eviction.RELAY_MAGIC,
+                                               json.dumps({"op": op, "rank": rank}).encode()])
+
+    a = ctx.prefill(prompt(0, 8), lease_id=1)
+    assert 1 not in evictor.leases.live and evictor.leases.stats["no_relay"] == 1
+    evictor.run_pass()  # an ordinary end: nothing leased goes first
+    assert evictor.leases.stats["removed_keys"] == 0
+    say("alive")
+    ctx.prefill(prompt(100, 8), lease_id=2)
+    assert 2 in evictor.leases.live
+    clock.now += 31  # silent for longer than the window
+    ctx.prefill(prompt(200, 8), lease_id=3)
+    assert 3 not in evictor.leases.live
+    say("alive", rank=5)
+    say("bye", rank=5)  # a relay that disabled itself or shut down
+    ctx.prefill(prompt(300, 8), lease_id=4)
+    assert 4 not in evictor.leases.live and evictor.leases.stats["no_relay"] == 3
+
+
+def test_a_gen_relay_says_alive_while_it_works_and_bye_when_it_stops():
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, relay_liveness_s=30.0)
+    gen = Gen(store, evictor, lock)
+    try:
+        deadline = time.monotonic() + 2
+        while not evictor.leases.relay_alive(clock.now) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert evictor.leases.relay_alive(clock.now) == 1
+    finally:
+        assert gen.relay.close(timeout_s=5.0)
+    assert evictor.leases.relay_alive(clock.now) == 0
+
+
+def test_a_later_turn_retiring_the_leased_end_carries_the_lease():
+    """Review: when the next turn's endpoint GC retired a leased end, the lease pointed at nothing: the later end was
+    neither protected from LRU nor marked when the relay failed. The lease is now rebound to the later end."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a_tokens = prompt(0, 8)
+    a = ctx.prefill(a_tokens, lease_id=1)
+    sweep(evictor)
+    assert evictor.leases.live[1].removed == [[2, 8]]
+    hashes = chain(a_tokens + prompt(900, 2))
+    frames = eviction.endpoint_message(
+        end_block=10, resume_block=8, hashes=hashes, unit_blocks={WIN: [9]}, commit={WIN: 9}, namespaces=NS,
+        bytes_per_page={WIN: WIN_BYTES, FA: FA_BYTES}, window_groups=(WIN,), tokens_per_block=TPB, clean=True,
+        gc_end=8, rank=0)
+    evictor.receive(json.loads(frames[1]), frames[2])
+    later = evictor.index.units[hashes[9]]
+    assert a[7] not in evictor.index.units and evictor.leases.live[1].uid == later.uid
+    assert evictor.leases.holds(later.uid) and evictor.leases.stats["rebound"] == 1
+    # Still only its own blocks: [floor, 8), not the later turn's.
+    assert evictor.leases.removable(evictor.leases.live[1]) == []
+    evictor.run_pass()  # LRU skips the later end while the lease lives
+    assert hashes[9] in evictor.index.units
+    header, _ = release(evictor, 1, 8)
+    assert header["status"] == "relay" and header["ranges"] == [[2, 8]] and header["floor"] == 2
+    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [[2, 8]], 0))
+    assert not later.clean  # the failure marks the end that holds the path now
+
+
+def test_a_release_whose_path_no_end_holds_relays_nothing():
+    """Review (orphaned re-puts): put back blocks that no retained end indexes would never be removed again."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a = ctx.prefill(prompt(0, 8), lease_id=1)
+    sweep(evictor)
+    evictor.index._forget(evictor.index.units[a[7]])  # any way an end could leave the index under a lease
+    header, _ = release(evictor, 1, 8)
+    assert header["status"] == "none" and evictor.leases.stats["release_orphan"] == 1
+    assert not evictor.leases.holds(a[7])
+
+
+def test_a_fork_snapshot_on_the_path_protects_its_blocks():
+    """Review: a fork snapshot is the branch point other sessions resume at, not this conversation's earlier turn."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    tokens = prompt(0, 6) + prompt(700, 4)
+    hashes = chain(tokens)
+    frames = eviction.endpoint_message(
+        end_block=6, resume_block=0, hashes=hashes, unit_blocks={WIN: [5]}, commit={WIN: 5}, namespaces=NS,
+        bytes_per_page={WIN: WIN_BYTES, FA: FA_BYTES}, window_groups=(WIN,), tokens_per_block=TPB, clean=True,
+        gc_end=0, rank=0, fork=True)
+    evictor.receive(json.loads(frames[1]), frames[2])
+    ctx.prefill(tokens, lease_id=1)
+    assert evictor.leases.removable(evictor.leases.live[1]) == [9, 8, 7, 6]
+
+
+def test_a_failed_lease_marks_the_ancestor_ends_whose_blocks_went():
+    """Review: blocks an earlier end of the same conversation relies on may go with the lease; when they do not come
+    back, that end has holes too and goes first."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    earlier = ctx.prefill(prompt(0, 6))
+    hashes = ctx.prefill(prompt(0, 6) + prompt(700, 4), lease_id=1)
+    sweep(evictor)
+    assert evictor.leases.live[1].removed == [[2, 10]]
+    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.drop_frames(1, 0))
+    assert not evictor.index.units[hashes[9]].clean and not evictor.index.units[earlier[5]].clean
+
+
+def test_refused_sweeps_back_off():
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a = ctx.prefill(prompt(0, 8), lease_id=1)
+    evictor._remove = lambda keys: [eviction.OBJECT_HAS_LEASE] * len(keys)
+    delays = []
+    for _ in range(6):
+        lease = evictor.leases.live[1]
+        clock.now = max(clock.now, lease.retry_at) + 0.01
+        evictor.leases.evict(1, clock.now, evictor._remove)
+        delays.append(round(lease.retry_at - clock.now, 2))
+    assert delays == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+
+def test_the_report_names_the_largest_end_lru_evicted():
+    """Stress 1987532: LRU frees whole ends, so a pass can leave the fill up to one end below --low; the 30-s line names
+    the largest end evicted (this period and in the run) so a fill dip can be told from a drift."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    ctx.prefill(prompt(0, 4))
+    clock.now += 1
+    ctx.prefill(prompt(1000, 12))
+    assert "largest end evicted" not in evictor.report(950, 1000)  # nothing evicted yet
+    evictor.run_pass()  # need 150 B: the older, smaller end goes
+    small = evictor.stats["max_unit_bytes"]
+    assert evictor.stats["units_evicted"] == 1 and small >= 4 * FA_BYTES
+    assert evictor.period_max_unit_bytes == small
+    assert "largest end evicted 0.00 GiB this period, 0.00 GiB in the run" in evictor.report(950, 1000)
+    assert evictor.period_max_unit_bytes == 0  # the report starts a new period
+    evictor.run_pass()  # the larger end goes next
+    assert evictor.stats["units_evicted"] == 2 and evictor.stats["max_unit_bytes"] >= 12 * FA_BYTES > small
+    assert evictor.period_max_unit_bytes == evictor.stats["max_unit_bytes"]
+
+
 def test_describe_reports_live_leases_without_touching_them():
     store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0, ttl_s=0.0)
     ctx.prefill(prompt(0, 8), lease_id=7)
-    evictor.run_pass()
+    sweep(evictor)
     reply = eviction.handle_relay_frames(
         evictor, [b"h", b"", eviction.RELAY_MAGIC, json.dumps({"op": "describe", "ids": [7]}).encode()])
     lease = json.loads(reply[3])["leases"]["7"]
@@ -700,7 +859,7 @@ class Gen:
     """A generation rank holding requests' prompt KV, with a GenRelay on fakes."""
 
     def __init__(self, store, evictor, lock, *, ring_bytes=4096, answer=True, prefixes=None, hold_max_s=2.0,
-                 ask_timeout_s=0.5):
+                 ask_timeout_s=0.5, busy=None, sleep=time.sleep, **settings):
         self.addressing = FakeAddressing(256)
         self.kv = SimpleNamespace(kv_cache_map={})
         self.next_page = 0
@@ -711,14 +870,15 @@ class Gen:
             self.links.append(link)
             return link
 
+        settings.setdefault("put_batch", 3)
         settings = gen_relay.RelaySettings(floor_tokens=FLOOR_TOKENS, ring_bytes=ring_bytes,
-                                           ask_timeout_s=ask_timeout_s, hold_max_s=hold_max_s, put_batch=3,
-                                           put_threads=2)
+                                           ask_timeout_s=ask_timeout_s, hold_max_s=hold_max_s, put_threads=2,
+                                           **settings)
         self.ring = HostSnapshotRing(capacity=ring_bytes, store=store, label="test gen relay")
         self.relay = gen_relay.GenRelay(
             addressing=self.addressing, fa_groups=[FA], prefixes=prefixes or {FA: NS[FA]}, store=store,
             ring=self.ring, link_factory=link_factory, copier=host_copier, scope_seed=lambda request: SEED,
-            tokens_per_block=TPB, settings=settings, rank=0)
+            tokens_per_block=TPB, settings=settings, rank=0, busy=busy, sleep=sleep)
 
     def admit(self, request_id, tokens, *, content_tokens=None):
         """The request's prompt KV arrives (pages in reverse order, to catch an ordinal/slot mix-up)."""
@@ -791,7 +951,7 @@ def test_relay_puts_back_exactly_the_evicted_blocks_byte_for_byte(pool):
     hashes = ctx.prefill(tokens, lease_id=11)
     request = gen.admit(11, tokens)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     assert evictor.leases.live[11].removed == [[2, 12]]
     removed = list(range(2, 12))
     store.puts.clear()
@@ -827,7 +987,7 @@ def test_a_lease_naming_another_prompt_puts_nothing_and_marks_the_end(pool):
     ctx_tokens = prompt(0, 12)
     hashes = ctx.prefill(ctx_tokens, lease_id=13)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     # The generation rank's request 13 is a different prompt (an id mix-up): its chain does not match.
     other = prompt(50000, 12)
     store.puts.clear()
@@ -846,7 +1006,7 @@ def test_ask_timeout_lets_the_pages_go_and_drops_the_lease(pool):
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=14)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     started = time.monotonic()
     taken, released_at = gen.finish(gen.admit(14, tokens))
     assert taken and released_at - started < 1.0
@@ -866,7 +1026,7 @@ def test_a_namespace_mismatch_disables_the_relay_without_a_put(pool):
     tokens = prompt(0, 12)
     ctx.prefill(tokens, lease_id=15)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     store.puts.clear()
     gen.finish(gen.admit(15, tokens))
     assert store.puts == [] and gen.relay._disabled
@@ -886,7 +1046,7 @@ def test_a_full_ring_past_the_hold_bound_drops_the_rest_and_frees_the_pages(pool
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=17)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     started = time.monotonic()
     taken, released_at = gen.finish(gen.admit(17, tokens))
     assert taken and released_at - started < 1.0
@@ -904,7 +1064,7 @@ def test_put_failures_are_reported_and_existing_keys_count_as_landed(pool):
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=18)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     store.put_fail.add(fa_key(hashes[4]))
     store.put_bytes(fa_key(hashes[6]), page_bytes(hashes[6]))  # a context rank wrote it back meanwhile
     gen.finish(gen.admit(18, tokens))
@@ -933,7 +1093,7 @@ def test_a_copy_error_midway_reports_the_uncopied_blocks_and_frees_the_pages(poo
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=21)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     taken, _ = gen.finish(gen.admit(21, tokens))
     assert taken
     gen.wait_landed(evictor, lock, 21)
@@ -944,6 +1104,41 @@ def test_a_copy_error_midway_reports_the_uncopied_blocks_and_frees_the_pages(poo
     assert evictor.leases.stats["landed_failed_blocks"] == 6
     assert not evictor.index.units[hashes[11]].clean
     assert gen.ring._out == deque() or all(item[2] for item in gen.ring._out)
+
+
+@closes_relays
+def test_a_floor_lower_on_the_context_side_still_relays_every_named_block(pool):
+    """Review: the two roles' floors are set independently; the generation rank now captures pages from block 0 and
+    relays whatever the evictor names (and warns once about the mismatch)."""
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock)  # floor 8 tokens = 2 blocks
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=51, floor=1)
+    with lock:
+        sweep(evictor)
+    assert evictor.leases.live[51].removed == [[1, 12]]
+    gen.finish(gen.admit(51, tokens))
+    gen.wait_landed(evictor, lock, 51)
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    assert evictor.leases.stats["landed_ok_blocks"] == 11 and gen.relay._floor_warned
+
+
+@closes_relays
+def test_a_dead_relay_thread_disables_the_relay(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock)
+    gens.append(gen)
+    gen.relay._puts.put(None)  # one put thread exits as if it had died
+    deadline = time.monotonic() + 3
+    while gen.relay._disabled is None and time.monotonic() < deadline:
+        gen.relay._threads_checked = -1e9
+        gen.relay.release_ready()
+        time.sleep(0.01)
+    assert gen.relay._disabled and "died" in gen.relay._disabled
+    tokens = prompt(0, 12)
+    ctx.prefill(tokens, lease_id=52)
+    assert gen.relay.take(gen.admit(52, tokens), gen.kv) is False
 
 
 @closes_relays
@@ -1127,3 +1322,286 @@ def test_close_stops_and_joins_every_thread_and_releases_what_the_relay_owns(poo
     assert evictor.leases.stats["dropped"] == 3
     # Idempotent.
     assert gen.relay.close() and released == [True]
+
+
+@closes_relays
+def test_a_held_request_gets_no_second_response_and_its_tokens_are_untouched(pool):
+    """K4R c880 (job 1983969) aborted on 'StreamInput must be either an integer or a list of integers' at the gen's
+    detokenizer. That error is raised for an int token id outside u32 (negative, or >= 2**32) -- not for numpy ints
+    or lists. The relay creates no response and never writes a token: a finished request it holds left
+    active_requests before take(), the release path only frees it, and get_tokens() is read. An OSL=1 warm-up
+    request that finishes at its first gen step (decoding_iter 1) goes through the same path."""
+    py_executor = pytest.importorskip("tensorrt_llm._torch.pyexecutor.py_executor")
+    PyExecutor = py_executor.PyExecutor
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    ctx.prefill(tokens, lease_id=61)
+    request = gen.admit(61, tokens)
+    request.py_decoding_iter = 1  # OSL=1: finished at its first gen step
+    request.py_from_adp_pad_reserve = False
+    before = list(request.get_tokens(0))
+    responses, terminated = [], []
+    executor = SimpleNamespace(_gen_relay=gen.relay, kv_cache_manager=gen.kv, kv_connector_manager=None,
+                               _disagg_pp_termination_handler=None, _is_kv_manager_v2=True)
+    executor._enqueue_responses = responses.append
+    executor._do_terminate_request = terminated.append
+    executor._terminate_request = lambda r: PyExecutor._terminate_request(executor, r)
+    PyExecutor._terminate_request(executor, request)  # held
+    assert terminated == [] and gen.relay.held() == 1
+    deadline = time.monotonic() + 5
+    while not terminated and time.monotonic() < deadline:
+        PyExecutor._gen_relay_release(executor)
+        time.sleep(0.005)
+    assert terminated == [request] and responses == []
+    PyExecutor._gen_relay_release(executor)
+    assert terminated == [request]  # once
+    assert list(request.get_tokens(0)) == before and all(type(t) is int for t in before)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# pacing, and yielding to the context -> generation KV transfers (K4R c920: an unpaced relay -- 1 GiB copies, 256-page
+# puts at 35-45 GB/s per call -- went with transfer p99 of 10-150 s and 3.2 M refused receive grants)
+
+
+def test_pacer_keeps_the_long_run_rate_after_one_burst():
+    clock = Clock()
+    pacer = gen_relay.Pacer(100.0, 200, clock=clock, sleep=lambda s: None)
+    # An idle stage sends its burst at once (up to burst + one call ahead of the rate) ...
+    assert [pacer.reserve(100, clock.now) for _ in range(3)] == [0.0, 0.0, 0.0]
+    # ... then waits for the rate.
+    assert pacer.reserve(100, clock.now) == pytest.approx(1.0)
+    assert pacer.reserve(100, clock.now) == pytest.approx(2.0)
+    # A deadline the wait would overrun refuses the bytes and reserves nothing.
+    assert pacer.reserve(100, clock.now, deadline=clock.now + 2.5) is None
+    assert pacer.reserve(100, clock.now, deadline=clock.now + 3.0) == pytest.approx(3.0)
+    # Over any span, what went is at most burst + one call + rate * span.
+    clock.now += 100.0
+    start, t, sent = clock.now, clock.now, 0
+    for _ in range(200):
+        t += pacer.reserve(37, t)
+        sent += 37
+        assert sent <= 200 + 37 + 100.0 * (t - start) + 1e-6
+    assert sent / (t - start) == pytest.approx(100.0, rel=0.1)
+    # Rate 0 never waits; wait() sleeps what reserve() says.
+    assert gen_relay.Pacer(0.0, 1).reserve(1 << 40, 0.0) == 0.0
+    slept = []
+    paced = gen_relay.Pacer(10.0, 10, clock=lambda: 0.0, sleep=slept.append)
+    assert [paced.wait(10), paced.wait(10), paced.wait(10)] == [0.0, 0.0, pytest.approx(1.0)]
+    assert slept == [pytest.approx(1.0)]
+
+
+def test_receive_pressure_reads_the_bounce_grant_counters():
+    clock = Clock()
+    stats = {"grants": 3, "retries": 5, "inflight_bytes": 0}
+    busy = gen_relay.ReceivePressure(stats, 1000, window_s=0.2, fill=0.5, clock=clock)
+    assert not busy()  # refusals from before the probe existed do not count
+    stats["retries"] += 1  # a grant refused: the receive region had no room
+    assert busy()
+    clock.now += 0.1
+    assert busy()
+    clock.now += 0.15
+    assert not busy()
+    stats["inflight_bytes"] = 500  # half the region granted and not yet scattered
+    assert busy()
+    stats["inflight_bytes"] = 499
+    assert not busy()
+
+    def executor(bounce):
+        worker = SimpleNamespace(_bounce=bounce)
+        return SimpleNamespace(kv_cache_transceiver=SimpleNamespace(_transfer_worker=worker))
+
+    probe = gen_relay.ReceivePressure.of_executor(
+        executor(SimpleNamespace(_jit_stats=stats, _recv_alloc=SimpleNamespace(capacity=1000))))
+    assert probe is not None and probe._capacity == 1000 and probe() is False
+    stats["inflight_bytes"] = 600
+    assert probe() is False  # the default fill trigger is 3/4 of the region
+    stats["inflight_bytes"] = 750
+    assert probe() is True
+    assert gen_relay.ReceivePressure.of_executor(executor(SimpleNamespace(_jit_stats=stats, _recv_alloc=None))) is None
+    assert gen_relay.ReceivePressure.of_executor(executor(None)) is None
+    assert gen_relay.ReceivePressure.of_executor(SimpleNamespace(kv_cache_transceiver=None)) is None
+
+
+def test_relay_settings_read_the_pacing_knobs(monkeypatch):
+    defaults = gen_relay.RelaySettings()
+    assert defaults.put_batch == 64 and defaults.rate_bytes_per_s == 4 << 30
+    assert defaults.copy_rate_bytes_per_s == 0 and defaults.copy_chunk_bytes == 256 << 20
+    assert defaults.burst_bytes == 256 << 20 and defaults.yield_max_s == pytest.approx(0.05)
+    monkeypatch.setenv(gen_relay.RATE_GIBPS_ENV, "2")
+    monkeypatch.setenv(gen_relay.COPY_RATE_GIBPS_ENV, "8")
+    monkeypatch.setenv(gen_relay.BURST_MIB_ENV, "64")
+    monkeypatch.setenv(gen_relay.COPY_CHUNK_MIB_ENV, "128")
+    monkeypatch.setenv(gen_relay.YIELD_MS_ENV, "20")
+    settings = gen_relay.RelaySettings.from_env()
+    assert settings.rate_bytes_per_s == 2 << 30 and settings.copy_rate_bytes_per_s == 8 << 30
+    assert settings.burst_bytes == 64 << 20 and settings.copy_chunk_bytes == 128 << 20
+    assert settings.yield_max_s == pytest.approx(0.02)
+    monkeypatch.setenv(gen_relay.YIELD_MS_ENV, "0")
+    assert gen_relay.RelaySettings.from_env().yield_max_s == 0  # 0 turns yielding off
+    for env, bad in ((gen_relay.RATE_GIBPS_ENV, "-1"), (gen_relay.BURST_MIB_ENV, "0"),
+                     (gen_relay.COPY_CHUNK_MIB_ENV, "0"), (gen_relay.YIELD_MS_ENV, "-5")):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError):
+            gen_relay.RelaySettings.from_env()
+        monkeypatch.delenv(env)
+
+
+def refuse(evictor, store, key):
+    """The store refuses to remove `key` (a lookup reads it): the lease names two ranges around it."""
+
+    def remove(keys):
+        return [eviction.OBJECT_HAS_LEASE if k == key else store.batch_remove([k])[0] for k in keys]
+
+    evictor._remove = remove
+
+
+@closes_relays
+def test_small_copy_chunks_and_put_batches_land_every_named_block_byte_for_byte(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock, copy_chunk_bytes=3 * FA_BYTES, put_batch=2)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=61)
+    real = evictor._remove
+    refuse(evictor, store, fa_key(hashes[6]))
+    with lock:
+        sweep(evictor)
+    evictor._remove = real
+    assert evictor.leases.live[61].removed == [[2, 6], [7, 12]]
+    store.puts.clear()
+    gen.finish(gen.admit(61, tokens))
+    gen.wait_landed(evictor, lock, 61)
+    # Chunks of 3 blocks straddle the two named ranges; every block lands under its own hash.
+    assert sorted(store.puts) == sorted(fa_key(hashes[b]) for b in range(2, 12) if b != 6)
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    stats = gen.relay._stats
+    assert stats.copy_calls == 3 and stats.put_calls == 6  # 9 blocks: 3 chunks of 3, each put as 2 + 1
+    assert evictor.leases.stats["landed_ok_blocks"] == 9
+
+
+@closes_relays
+def test_puts_follow_the_rate(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    slept = []
+    # 256 B/s, burst 64 B; 10 pages of 64 B put in batches of 3, 3, 3, 1.
+    gen = Gen(store, evictor, lock, sleep=slept.append, rate_bytes_per_s=256.0, burst_bytes=64)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=63)
+    with lock:
+        sweep(evictor)
+    gen.finish(gen.admit(63, tokens))
+    gen.wait_landed(evictor, lock, 63)
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    # The fake sleep does not sleep: the waits add up to what the rate asks (0 + 0.5 + 1.25 + 2.0 s, the clock
+    # moving a little between batches).
+    assert len(slept) == 3 and sum(slept) == pytest.approx(3.75, abs=0.05)
+    assert gen.relay._stats.pace_s == pytest.approx(sum(slept))
+    gen.relay._report(time.monotonic())  # the 30-s line formats the new fields
+
+
+@closes_relays
+def test_the_relay_waits_while_the_kv_receive_path_is_busy(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    probe = {"busy": True, "polls": 0}
+
+    def busy():
+        probe["polls"] += 1
+        return probe["busy"]
+
+    gen = Gen(store, evictor, lock, busy=busy, yield_max_s=5.0)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=64)
+    with lock:
+        sweep(evictor)
+    store.puts.clear()
+    request = gen.admit(64, tokens)
+    assert gen.relay.take(request, gen.kv)
+    time.sleep(0.2)
+    # KV transfers are arriving: the relay copies and puts nothing meanwhile.
+    assert store.puts == [] and gen.relay._stats.copy_bytes == 0 and probe["polls"] > 10
+    probe["busy"] = False
+    deadline = time.monotonic() + 5
+    while not gen.relay.release_ready():
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    gen.wait_landed(evictor, lock, 64)
+    assert sorted(store.puts) == sorted(fa_key(hashes[b]) for b in range(2, 12))
+    assert gen.relay._stats.yields >= 1 and gen.relay._stats.yield_s >= 0.15
+
+
+@closes_relays
+def test_a_busy_receive_path_delays_each_step_at_most_the_bound(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock, busy=lambda: True, yield_max_s=0.02)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=65)
+    with lock:
+        sweep(evictor)
+    started = time.monotonic()
+    taken, released_at = gen.finish(gen.admit(65, tokens))
+    gen.wait_landed(evictor, lock, 65)
+    # One copy chunk and four put batches, each after one bounded wait: everything lands, well within the hold.
+    assert taken and released_at - started < 1.0
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    assert gen.relay._stats.yields == 5 and evictor.leases.stats["landed_ok_blocks"] == 10
+
+
+@closes_relays
+def test_a_copy_never_waits_past_the_hold_bound(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock, busy=lambda: True, yield_max_s=5.0, hold_max_s=0.1)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=66)
+    with lock:
+        sweep(evictor)
+    store.puts.clear()
+    started = time.monotonic()
+    taken, released_at = gen.finish(gen.admit(66, tokens))
+    gen.wait_landed(evictor, lock, 66)
+    # The receive path stayed busy through the hold bound: the pages went back on time, nothing was relayed, and the
+    # evictor learned the end has holes.
+    assert taken and released_at - started < 1.0
+    assert store.puts == [] and gen.relay._stats.counts["paced_out_blocks"] == 10
+    assert evictor.leases.stats["landed_failed_blocks"] == 10 and not evictor.index.units[hashes[11]].clean
+
+
+@closes_relays
+def test_a_copy_rate_that_cannot_fit_the_hold_bound_relays_what_fits(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    # Chunks of 2 blocks (128 B) at 640 B/s with a 1-byte burst: a chunk every 0.2 s; the hold bound is 0.5 s.
+    gen = Gen(store, evictor, lock, copy_chunk_bytes=2 * FA_BYTES, copy_rate_bytes_per_s=640.0, burst_bytes=1,
+              hold_max_s=0.5)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=67)
+    with lock:
+        sweep(evictor)
+    store.puts.clear()
+    started = time.monotonic()
+    taken, released_at = gen.finish(gen.admit(67, tokens))
+    gen.wait_landed(evictor, lock, 67)
+    assert taken and released_at - started < 1.5
+    out = gen.relay._stats.counts["paced_out_blocks"]
+    assert 0 < out < 10 and len(store.puts) == 10 - out
+    assert evictor.leases.stats["landed_failed_blocks"] == out and not evictor.index.units[hashes[11]].clean
+
+
+def test_a_failing_probe_turns_yielding_off(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+
+    def broken():
+        raise RuntimeError("no bounce stats")
+
+    gen = Gen(store, evictor, lock, busy=broken)
+    try:
+        assert gen.relay._make_way(gen.relay._put_pacer, 64) is True
+        assert gen.relay._busy is None
+    finally:
+        assert gen.relay.close(timeout_s=5.0)
+

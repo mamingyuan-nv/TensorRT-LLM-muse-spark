@@ -240,6 +240,17 @@ def run_ctx(args):
 
     (out / "ctx_ready").write_text(host)
     wait_file(out / "gen_ready")
+    # Leases are granted only while a generation relay says alive: wait for the generation rank's first heartbeat.
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        seq = link.next_seq()
+        reply = link.request([b"", m.gen_relay.RELAY_MAGIC,
+                              json.dumps({"op": "describe", "ids": [], "seq": seq}).encode()], seq, 10.0)
+        if reply is not None and reply[0].get("relays_alive", 0) >= 1:
+            break
+        time.sleep(0.5)
+    res.gate("the generation relay is alive at the evictor", reply is not None and reply[0].get("relays_alive", 0) >= 1,
+             f"{reply[0] if reply else 'no answer'}")
     # Older conversations first, so that plain LRU, once every lease is swept, takes them and not a leased end.
     for i in range(args.old_fillers):
         store_prompt(chain(m, tokens_of(f"old{i}", FILLER_BLOCKS)))

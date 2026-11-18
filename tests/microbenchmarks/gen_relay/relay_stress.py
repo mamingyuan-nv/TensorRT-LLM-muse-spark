@@ -47,9 +47,11 @@ Roles (one process each, all in the container, this checkout's mooncake_store pa
             into SUMMARY.txt with PASS / FAIL gates
 
 Gates (summary): 0 put failures; 0 master self-evictions; 0 wrong bytes on read-back; relay landed failure rate
-< 0.1 %; fill at the high watermark for the measurement window (the evictor engaged) without drifting below it as
-fragmentation would force; relay and context put latency p99 under --p99-ms; the achieved relay rate within 20 % of
-the target (else the run did not test what it was meant to; the line says so).
+< 0.1 %; over the measurement window, while the pool has the workload's capacity (not after the clients unmount),
+the fill's mean within the evictor's band and no drift between the halves (as fragmentation would force), and no dip
+deeper than one evicted end below --low (LRU frees whole ends: the evictor's line names the largest); relay and
+context put latency p99 under --p99-ms; the achieved relay rate within 20 % of the target (else the run did not test
+what it was meant to; the line says so).
 """
 
 import argparse
@@ -443,6 +445,17 @@ class Client:
             self.stop.wait(left)
         return self.stop.is_set() or time.monotonic() >= deadline
 
+    def heartbeat_loop(self):
+        """Say alive like a generation relay (the evictor grants leases only while one is)."""
+        link = self.gen_relay.EvictorLink(self.relay_address)
+        try:
+            while not self.stop.is_set():
+                link.send(self.gen_relay.alive_frames(self.args.proc))
+                self.stop.wait(self.gen_relay.HEARTBEAT_S)
+            link.send(self.gen_relay.alive_frames(self.args.proc, alive=False))
+        finally:
+            link.close()
+
     def gc_loop(self):
         while not self.stop.is_set():
             now = time.monotonic()
@@ -490,6 +503,8 @@ def run_client(args):
     deadline = started + args.seconds
     lanes = [Lane(i, random.Random(args.seed * 7919 + args.proc * 1009 + i)) for i in range(args.lanes)]
     threading.Thread(target=client.gc_loop, daemon=True).start()
+    threading.Thread(target=client.heartbeat_loop, daemon=True).start()
+    time.sleep(1.0)  # the first "alive" is in before the first lease
     pool = ThreadPoolExecutor(max_workers=args.lanes)
     for i, lane in enumerate(lanes):
         # Stagger the lanes over the first think time so the arrivals are not one burst.
@@ -581,6 +596,52 @@ def run_monitor(args):
         pass
 
 
+def fill_gates(header, rows, *, steady_after_s, high, low, max_end_bytes=None):
+    """The fill gates over the monitor's samples: [(name, passed, detail)], plus an INFO line.
+
+    Steady samples: after `steady_after_s` and only while the pool has the workload's capacity (the clients' segments
+    mounted; stress 1987532's minimum 0.9017 was a sample after they unmounted, capacity 0.62 -> 0.25 TiB). LRU frees
+    whole ends (an end's window commit makes the rest unreachable), so a pass can leave the fill up to one end below
+    --low: the dips are judged against the largest end the evictor evicted (its 30-s line), the drift by the mean and
+    the halves' medians.
+    """
+    col = {name: i for i, name in enumerate(header)}
+    t0 = float(rows[0][0]) if rows else 0.0
+    cap_col = col.get("master_total_capacity_bytes")
+    samples = [(float(r[0]) - t0, float(r[1]), float(r[cap_col]) if cap_col is not None else 0.0) for r in rows]
+    workload_cap = max((c for _, _, c in samples), default=0.0)
+    steady, excluded = [], 0
+    for t, fill, cap in samples:
+        if t < steady_after_s:
+            continue
+        if cap_col is not None and cap != workload_cap:
+            if steady:
+                excluded += 1  # after the workload (teardown) or a segment lost: not the evictor's doing
+            continue
+        steady.append(fill)
+    if not steady:
+        return [("fill held in the band (no drift)", False, "no monitor samples in the steady window")], ""
+    mean = sum(steady) / len(steady)
+    half = len(steady) // 2
+    first, second = sorted(steady[:half] or steady), sorted(steady[half:])
+    med1, med2 = first[len(first) // 2], second[len(second) // 2]
+    lo, hi = min(steady), max(steady)
+    gates = [("fill held in the band on average, no drift",
+              low - 0.005 <= mean <= high + 0.005 and med2 >= med1 - 0.005 and hi <= 0.995,
+              f"mean {mean:.4f} (band {low}-{high}), median first half {med1:.4f} second half {med2:.4f}, "
+              f"max {hi:.4f}")]
+    end_frac = (max_end_bytes or 0) / workload_cap if workload_cap else 0.0
+    floor = low - end_frac - 0.01
+    gates.append(("fill dips within one evicted end below --low", lo >= floor,
+                  f"min {lo:.4f} >= {floor:.4f} = low {low} - largest evicted end "
+                  + (f"{max_end_bytes / GIB:.1f} GiB ({end_frac:.4f})" if max_end_bytes is not None else "unknown (0)")
+                  + " - 0.01"))
+    info = (f"fill: {len(steady)} steady samples at {workload_cap / (1 << 40):.3f} TiB, {excluded} later samples at "
+            f"another capacity excluded; below low {100 * sum(f < low for f in steady) / len(steady):.1f} %, below "
+            f"low - 0.01 {100 * sum(f < low - 0.01 for f in steady) / len(steady):.1f} %, min {lo:.4f}")
+    return gates, info
+
+
 def run_summary(args):
     out = Path(args.out)
     finals = [json.load(open(p)) for p in sorted(out.glob("client*.final.json"))]
@@ -621,13 +682,11 @@ def run_summary(args):
             steady_relay["relay"] += sum(r["gib_per_s"]["relay"] for r in rows) / len(rows)
             steady_relay["ctx"] += sum(r["gib_per_s"]["ctx"] for r in rows) / len(rows)
             steady_relay["win"] += sum(r["gib_per_s"]["win"] for r in rows) / len(rows)
-    fills = []
+    monitor_header, monitor_rows = [], []
     monitor = out / "monitor.tsv"
     if monitor.exists():
         rows = [line.rstrip("\n").split("\t") for line in open(monitor)]
-        header, rows = rows[0], rows[1:]
-        t0 = float(rows[0][0]) if rows else 0
-        fills = [(float(r[0]) - t0, float(r[1])) for r in rows]
+        monitor_header, monitor_rows = rows[0], rows[1:]
     master_log = out / "master.log"
     put_fail = evict_trig = 0
     first_fail = ""
@@ -640,11 +699,15 @@ def run_summary(args):
             if "EVICT-TRIGGER" in line:
                 evict_trig += 1
     evictor_line = ""
+    max_end = None
     evictor_log = out / "evictor.log"
     if evictor_log.exists():
         for line in open(evictor_log, errors="replace"):
             if "leases live" in line:
                 evictor_line = line.strip()
+            found = re.search(r"largest end evicted [\d.]+ GiB this period, ([\d.]+) GiB in the run", line)
+            if found:
+                max_end = float(found.group(1)) * GIB
     completions = counts.get("completions", 0)
     lines.append(f"clients {len(finals)}, lanes {sum(f['lanes'] for f in finals)}, {elapsed:.0f} s, distributions "
                  f"{finals[0]['source'] if finals else '-'}")
@@ -670,14 +733,15 @@ def run_summary(args):
     gate("relay landing failures", relay_blocks == 0 or relay_failed / relay_blocks < 1e-3,
          f"{relay_failed} of {relay_blocks} blocks")
     gate("lanes without errors", counts.get("lane_errors", 0) == 0, f"{counts.get('lane_errors', 0)} lane errors")
-    steady = [f for t, f in fills if t >= args.steady_after_s]
-    if steady:
-        lo, hi = min(steady), max(steady)
-        tail = steady[len(steady) // 2:]
-        gate("fill held at the watermark (no drift below it)", min(tail) >= args.high - 0.02 and hi <= 0.995,
-             f"steady fill min {lo:.4f} max {hi:.4f}, second half min {min(tail):.4f} (high {args.high})")
-    else:
-        gate("fill held at the watermark (no drift below it)", False, "no monitor samples in the steady window")
+    low = args.low if args.low is not None else args.high - 0.01
+    if args.max_end_gib is not None:
+        max_end = args.max_end_gib * GIB
+    fill_results, fill_info = fill_gates(monitor_header, monitor_rows, steady_after_s=args.steady_after_s,
+                                         high=args.high, low=low, max_end_bytes=max_end)
+    for name, passed, detail in fill_results:
+        gate(name, passed, detail)
+    if fill_info:
+        lines.append(f"INFO {fill_info}")
     for key in ("put_relay", "put_ctx", "put_win", "release_rtt", "probe"):
         values = lat.get(key, [])
         if values:
@@ -723,6 +787,9 @@ def main():
     ap.add_argument("--verify-every", type=int, default=20, help="read back 16 pages on one turn in this many")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--high", type=float, default=0.97)
+    ap.add_argument("--low", type=float, default=None, help="the evictor's --low (default: --high - 0.01)")
+    ap.add_argument("--max-end-gib", type=float, default=None,
+                    help="largest end LRU evicted, for runs whose evictor did not log it (default: from evictor.log)")
     ap.add_argument("--p99-ms", type=float, default=2000.0)
     ap.add_argument("--target-relay-gibps", type=float, default=7.3,
                     help="per-node share of the production relay rate (S1: 87.7 GiB/s / 12 nodes)")
