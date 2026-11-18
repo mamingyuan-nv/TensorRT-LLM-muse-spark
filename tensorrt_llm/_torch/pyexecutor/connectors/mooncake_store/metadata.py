@@ -105,6 +105,9 @@ class RequestTransfers:
     #: A fork snapshot's endpoint (fork_snapshot.py), set only on the entry that carries the snapshot's pages and only
     #: with the pool evictor configured; published once this entry's save item is done.
     branch: Optional[EndpointRef] = None
+    #: True on the entry that carries a fork snapshot's pages (fork_snapshot.py), whether or not the pool evictor is
+    #: configured: the worker scans those pages for non-finite bytes before it stores them (NONFINITE_SCAN_ENV).
+    fork: bool = False
 
 
 @dataclass

@@ -234,7 +234,7 @@ class ForkSnapshots:
         # chunk start <= P < chunk end: every token below P is computed once this pass runs, and the pass holds every
         # window page at P, since it holds the window from its chunk start on and stale_from(start) <= stale_from(P).
         scheduler = self._scheduler
-        transfers = RequestTransfers(request.request_id)
+        transfers = RequestTransfers(request.request_id, fork=True)
         ordinals: List[int] = []
         scheduler._append_window_pages(
             state, transfers, scheduler._windowed_groups(), ordinals, end_block=point
