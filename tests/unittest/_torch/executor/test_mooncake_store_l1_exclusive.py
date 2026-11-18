@@ -90,6 +90,7 @@ ENVS = (
     l1_exclusive.RESOLVE_ENV,
     l1_exclusive.PRESAVE_MIB_PER_ITER_ENV,
     l1_exclusive.PRESAVE_MATCHES_ENV,
+    l1_exclusive.RESOLVE_MS_ENV,
     l1_exclusive.TRUST_S_ENV,
     l1_exclusive.DEMOTE_ENV,
     worker_module.COPY_ON_SAVE_ENV,
@@ -332,6 +333,36 @@ def test_mirror_saves_again_once_the_store_copy_is_too_old_to_trust():
     mirror.release(2)
     assert node.saved_at is None and mirror.counts["trust_expired"] == 1
     assert mirror.select(PAGE, PAGE) == [node]
+
+
+def test_mirror_keeps_one_tip_per_stored_run_and_hands_it_up_when_it_leaves():
+    mirror = make_mirror()
+    a, b = prompt(100, 6), prompt(200, 2)
+    # Chunk 1 of `a`, then `b`, then chunk 2 of `a` hanging off chunk 1's end: that end stops being a tip.
+    mirror.apply([stored(a, 0, 3), stored(b), stored(a, 3, 6)], 1)
+    wa, wb = wires(a), wires(b)
+    assert list(mirror.tips) == [wb[-1], wa[-1]]
+    # The tip leaves the cache: its parent, still pending, takes over (at the old end).
+    mirror.apply([removed(a, [5])], 2)
+    assert list(mirror.tips) == [wa[4], wb[-1]]
+    # A tip that is no longer pending is dropped lazily by the resolver; a new run on it takes its place again.
+    mirror.apply([stored(a, 5, 6)], 3)
+    assert list(mirror.tips) == [wb[-1], wa[5]]
+
+
+def test_mirror_remembers_when_a_request_released_a_block():
+    now = [10.0]
+    mirror = make_mirror(clock=lambda: now[0])
+    tokens = prompt(100, 2)
+    mirror.apply([stored(tokens)], 1)
+    mirror.hold(1, chain(tokens), 2)
+    node = mirror.nodes[wires(tokens)[-1]]
+    assert mirror.is_held(node) and not mirror.released_within(node, 2.0)
+    now[0] = 11.0
+    mirror.release(1)
+    assert not mirror.is_held(node) and mirror.released_within(node, 2.0)
+    now[0] = 13.5
+    assert not mirror.released_within(node, 2.0)
 
 
 def test_mirror_is_bounded():
@@ -826,13 +857,108 @@ def test_resolution_bounds_slot_lookups_per_iteration(fake_store, l1_env, monkey
         matcher.add(b, [3, 4])
         sink.push(stored(a), stored(b))
         iterate(worker, kvm)
-        # Newest first: chain b in this iteration, chain a in the next.
+        # One chain in this iteration (nobody holds either: the oldest stored first), the other in the next.
         assert matcher.calls == [(2, 0)] and len(presaver.mirror.pending) == 4
         iterate(worker, kvm)
         assert len(matcher.calls) == 2
         iterate(worker, kvm)
         assert len(presaver.mirror.pending) == 0
         assert all(node.resolved for node in presaver.mirror.by_conn.values())
+
+
+def test_every_run_stored_in_an_iteration_is_resolved_in_the_next(fake_store, l1_env, monkeypatch):
+    # Job 1973733: only the newest RESOLVE_CANDIDATES pending blocks were looked at, all of one long chunk, so a
+    # second or third chunk committed in the same iteration waited until its request had moved on or closed, and its
+    # window (and the match) was gone. Resolution now works run end by run end.
+    monkeypatch.setattr(l1_exclusive, "RESOLVE_CANDIDATES", 2)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, matcher = FakeSink(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        prompts = [prompt(1000 * (i + 1), 3) for i in range(3)]
+        for i, tokens in enumerate(prompts):
+            presaver.hold(i + 1, chain(tokens), 3)
+            matcher.add(tokens, [3 * i, 3 * i + 1, 3 * i + 2])
+        # Chunked: the first prompt's two chunks come in the same drain, the second hanging off the first.
+        sink.push(
+            stored(prompts[0], 0, 2),
+            stored(prompts[1]),
+            stored(prompts[2]),
+            stored(prompts[0], 2, 3),
+        )
+        iterate(worker, kvm)
+        # One lookup per prompt (the first prompt's whole path in one), the held ones newest first.
+        assert matcher.calls == [(3, 0), (3, 0), (3, 0)]
+        iterate(worker, kvm)
+        mirror = presaver.mirror
+        assert not mirror.pending and not mirror.tips
+        assert all(node.resolved for node in mirror.by_conn.values())
+
+
+def test_released_run_ends_go_first_and_held_ones_newest_first(fake_store, l1_env, monkeypatch):
+    monkeypatch.setenv(l1_exclusive.PRESAVE_MATCHES_ENV, "1")
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, matcher = FakeSink(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        # Sizes tell the lookups apart: 1, 2, 3 and 4 blocks.
+        old_held, released_late, released_early, new_held = (
+            prompt(1000 * (i + 1), i + 1) for i in range(4)
+        )
+        first = 0
+        for rid, tokens in enumerate((old_held, released_late, released_early, new_held), start=1):
+            presaver.hold(rid, chain(tokens), len(tokens) // TPB)
+            matcher.add(tokens, list(range(first, first + len(tokens) // TPB)))
+            first += len(tokens) // TPB
+        sink.push(stored(old_held), stored(released_late), stored(released_early), stored(new_held))
+        presaver.release(3)
+        presaver.release(2)
+        for _ in range(4):
+            iterate(worker, kvm)
+        # One lookup in the first iteration, then the budget doubles while run ends wait.
+        assert [blocks for blocks, _ in matcher.calls] == [3, 2, 4, 1]
+        assert not presaver.mirror.tips
+
+
+def test_resolution_time_budget_still_makes_progress(fake_store, l1_env, monkeypatch):
+    monkeypatch.setenv(l1_exclusive.RESOLVE_MS_ENV, "0")
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, matcher = FakeSink(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        prompts = [prompt(1000 * (i + 1), 2) for i in range(3)]
+        for i, tokens in enumerate(prompts):
+            matcher.add(tokens, [2 * i, 2 * i + 1])
+        sink.push(*(stored(tokens) for tokens in prompts))
+        iterate(worker, kvm)
+        assert len(matcher.calls) == 1  # no time left after the first lookup, which always runs
+        iterate(worker, kvm, 2)
+        assert len(matcher.calls) == 3
+        assert presaver._stats.tips_left == 2 and presaver._stats.tips_left_iters == 2
+
+
+def test_locked_resolution_takes_a_run_its_request_just_released(fake_store, l1_env, monkeypatch):
+    # The last chunk of a prompt: committed and released (the request finished) before the next iteration's hook.
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, matcher = FakeSink(), HoldingMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        recent, stale = prompt(1000, 2), prompt(2000, 2)
+        matcher.add(recent, [1, 2])
+        matcher.add(stale, [3, 4])
+        presaver.hold(1, chain(recent), 2)
+        presaver.hold(2, chain(stale), 2)
+        sink.push(stored(recent), stored(stale))
+        # Released before the drain that shows the blocks stored: the mirror remembers when.
+        presaver.release(1)
+        presaver.release(2)
+        mirror = presaver.mirror
+        for conn in chain(stale):
+            mirror.released_early[conn] -= l1_exclusive.RELEASE_GRACE_S + 1.0
+        iterate(worker, kvm, 2)
+        assert all(mirror.nodes[w].resolved for w in wires(recent))
+        assert not any(mirror.nodes[w].resolved for w in wires(stale))
+        assert mirror.counts["resolve_unheld"] == 2 and not mirror.pending
 
 
 def test_presave_waits_for_the_oldest_retained_iteration_of_old_blocks(fake_store, l1_env):

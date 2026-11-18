@@ -26,13 +26,17 @@ Pieces:
   cache salt, LoRA or multimodal digests); sliding-window prompt-end window saves are unchanged.
 * `l1_mirror.L1Mirror`: KVCM's FA eviction order, from a private native event sink (kv_cache_manager_v2.py attaches
   one when this is on and no KV cache events are configured) and the scheduler's holds and releases.
-* Resolution, at store time: each iteration the blocks stored since the last one get their pages from
-  `_introspection.reuse_match_pages` on the path to the newest of them, while the request that committed them still
-  holds them (the match is pruned to the last sliding-window endpoint whose window is on the device; the running
-  request's window always is, the window of a chain that went cold often is not). No hold: holding would re-push the
-  pages at the most-recent end on release (page.cpp ~251). The match is read-only and runs on the executor thread,
-  which makes every KVCM call. A small byte *reference* of each resolved page (a few 32-byte samples per region) is
-  copied to pinned host memory then, ordered after the commit's producing writes.
+* Resolution, at store time: each iteration, the blocks stored since the last one get their pages from a match on the
+  path to the end of their run (a prefill chunk: one match per chunk resolves all of it), while the request that
+  committed them still holds them (the match is pruned to the last sliding-window endpoint whose window is on the
+  device; the running request's window always is, the window of a chain that went cold often is not). Run ends its
+  request already released go first, then the held ones; the per-iteration budget (matches and host time) grows while
+  run ends wait. The match is a transient suspended KV cache on the path, created and closed at once under the KV
+  cache manager's API lock (KvCacheMatcher; TRTLLM_MOONCAKE_STORE_L1_RESOLVE=introspection uses the unlocked
+  `_introspection.reuse_match_pages` instead), only for blocks a request holds or released at most RELEASE_GRACE_S
+  ago: holding a page nobody holds would re-push it at the most-recent end on release (page.cpp). A small byte
+  *reference* of each resolved page (a few 32-byte samples per region) is copied to pinned host memory then, ordered
+  after the commit's producing writes.
 * Pre-save, each iteration: the coldest resolved blocks of the cold window are copied from their recorded pages, no
   match needed. The window follows the measured eviction rate: it holds the next TRTLLM_MOONCAKE_STORE_L1_PRESAVE_LEAD_S
   seconds of evictions, between _PRESAVE_GIB and _PRESAVE_MAX_GIB; an iteration copies at most _MIB_PER_ITER and
@@ -103,9 +107,14 @@ DEFAULT_PRESAVE_MAX_GIB = 16.0
 #: MiB one iteration copies at most (1 GiB copies in ~7 ms at the ~150 GB/s measured, overlapping the previous forward).
 PRESAVE_MIB_PER_ITER_ENV = "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MIB_PER_ITER"
 DEFAULT_PRESAVE_MIB_PER_ITER = 2048.0
-#: Slot lookups (one per full-attention group and resolved path) per iteration at most.
+#: Slot lookups (one per full-attention group and resolved path: a whole chunk each) per iteration at most, and the
+#: host milliseconds they may take; both scale up to RESOLVE_RAMP times while run ends wait from one iteration to the
+#: next (at least one lookup per iteration).
 PRESAVE_MATCHES_ENV = "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MATCHES_PER_ITER"
-DEFAULT_PRESAVE_MATCHES = 16
+DEFAULT_PRESAVE_MATCHES = 32
+RESOLVE_MS_ENV = "TRTLLM_MOONCAKE_STORE_L1_RESOLVE_MS"
+DEFAULT_RESOLVE_MS = 8.0
+RESOLVE_RAMP = 2
 #: Share of the copy-on-save ring the pre-save leaves free for the passes' own (window) saves.
 RING_RESERVE_ENV = "TRTLLM_MOONCAKE_STORE_L1_RING_RESERVE"
 DEFAULT_RING_RESERVE = 0.25
@@ -118,8 +127,10 @@ DEMOTE_ENV = "TRTLLM_MOONCAKE_STORE_L1_DEMOTE"
 #: Blocks of KV events (stored or removed) the mirror takes in per iteration at most (0: no limit). A long prefix loaded
 #: or evicted at once puts tens of thousands of blocks in one drain (one iteration of job 1971869 spent ~0.5 s of
 #: executor time on one); the rest waits for the next iterations, and nothing is pre-saved until the mirror caught up.
+#: A block costs ~2-5 us of host time to take in, so 4096 keep this phase within ~20 ms (a context rank's iteration
+#: stores ~512 blocks per 16k tokens, plus what loads and evictions add).
 APPLY_BLOCKS_ENV = "TRTLLM_MOONCAKE_STORE_L1_APPLY_BLOCKS_PER_ITER"
-DEFAULT_APPLY_BLOCKS = 8192
+DEFAULT_APPLY_BLOCKS = 4096
 #: Iterations a backlog is worked off in (when nothing more arrives): while one lasts, the per-iteration bound is at
 #: least its largest size / this, so a sustained stream of more blocks than the bound neither starves the pre-save
 #: for long nor ends in one huge apply.
@@ -138,8 +149,13 @@ RATE_SLOW_TAU_S = 10.0
 SAMPLE_BYTES = 32
 #: Pinned host bytes for the references being captured (a few iterations' worth; ~180k pages at 96 B).
 SAMPLE_BUFFER_BYTES = 16 << 20
-#: Pending blocks looked at per iteration for a path to resolve (each match resolves a whole path).
+#: Pending blocks no run end covers looked at per iteration, once every run end had its turn (retries, chains whose
+#: end left the cache).
 RESOLVE_CANDIDATES = 64
+#: Seconds after its request released a block during which the locked resolver still matches its path: the request's
+#: KV cache most likely still holds the pages (the transfer to the generation server), and where it does not, the
+#: transient cache's close puts them back where the release put them, give or take what was released since.
+RELEASE_GRACE_S = 2.0
 #: Matched paths whose tokens are kept for the next chunk of the same prompt (at most ~0.5 MiB each at 135k tokens).
 PATH_CACHE = 32
 #: Iteration-start events kept for ordering a copy after a block's producing writes (older blocks use the oldest).
@@ -175,6 +191,7 @@ class L1Settings:
     demote: bool
     apply_blocks: int = DEFAULT_APPLY_BLOCKS
     resolver: str = "cache"
+    resolve_ms: float = DEFAULT_RESOLVE_MS
 
     @staticmethod
     def from_env() -> "L1Settings":
@@ -200,6 +217,7 @@ class L1Settings:
             resolver="introspection"
             if os.environ.get(RESOLVE_ENV, "cache").strip().lower() == "introspection"
             else "cache",
+            resolve_ms=max(0.0, float(os.environ.get(RESOLVE_MS_ENV, DEFAULT_RESOLVE_MS))),
         )
 
 
@@ -490,6 +508,9 @@ class _Stats:
         self.window_bytes_max = 0
         self.behind = 0
         self.behind_blocks = 0
+        #: Run ends left for a later iteration (most at once), and iterations that left some.
+        self.tips_left = 0
+        self.tips_left_iters = 0
 
     def phase(self, name: str, seconds: float) -> None:
         entry = self.phase_ms[name]
@@ -575,6 +596,8 @@ class L1Presaver:
         #: Blocks per iteration the current backlog is worked off at (0: no backlog); never lowered while it lasts.
         self._catch_up_rate = 0
         self._removed_seen = 0
+        #: Consecutive iterations that left run ends unresolved (scales the resolution budget, RESOLVE_RAMP).
+        self._resolve_carry = 0
         self._sink = None
         self._samples: Optional[_SampleBuffer] = None
         self._sample_keepalive = None
@@ -655,7 +678,8 @@ class L1Presaver:
             f"in the default reuse scope; pre-save window {s.lead_s:g} s of evictions within "
             f"[{s.window_min_bytes / gib:.1f}, {s.window_max_bytes / gib:.1f}] GiB, at most "
             f"{s.iter_bytes / (1 << 20):.0f} MiB per iteration leaving {100 * s.ring_reserve:.0f} % of the ring, "
-            f"{s.max_matches} slot lookups per iteration (at store time, {s.resolver}), at most {s.apply_blocks} "
+            f"{s.max_matches} slot lookups and {s.resolve_ms:g} ms per iteration (x{RESOLVE_RAMP} while run ends "
+            f"wait; at store time, a chunk per lookup, {s.resolver}), at most {s.apply_blocks} "
             f"blocks of KV events taken in per iteration, store copies trusted {s.trust_s:.0f} s, "
             f"evictor demotion {'on' if s.demote else 'off'}"
         )
@@ -988,53 +1012,109 @@ class L1Presaver:
         return None, tuple(found)
 
     def _resolve(self, iteration: int, fence: Sequence) -> None:
-        """Find the pages of blocks stored lately (newest first, a path per match) and capture their references."""
+        """Resolve the blocks stored lately, a whole chunk per match: a tip (the newest pending block of a stored run,
+        `L1Mirror.tips`) is matched on its path, which gives the pages of every pending block above it as well.
+
+        Order: tips their request released first, the earliest released first -- they are the next to go cold, and
+        once the request's KV cache closes, their sliding window (and with it the match) can go too -- then the held
+        ones, newest first: a held tip can wait, its request keeps the window, and the request's next chunk becomes
+        the tip that covers it. Budget: `max_matches` matches and `resolve_ms` of host time per iteration, both
+        scaled up to RESOLVE_RAMP times while tips are left over from one iteration to the next; at least one match
+        per iteration. Once every tip had its turn, pending blocks no tip covers (a retry, a chain whose tip left the
+        cache) are matched as their own tips with what is left.
+        """
         mirror = self.mirror
+        s = self._settings
+        began = time.perf_counter()
+        ramp = min(RESOLVE_RAMP, 1 + self._resolve_carry)
+        deadline = began + ramp * s.resolve_ms * 1e-3
+        max_matches = ramp * s.max_matches
         groups = len(self.fa_groups)
-        matches = 0
-        resolved: List[MirrorNode] = []
         room = 0 if self._samples is None else self._samples.capacity // max(1, self.ref_len)
-        requires_hold = bool(getattr(self._matcher, "requires_hold", False))
-        candidates = list(islice(reversed(mirror.pending.values()), RESOLVE_CANDIDATES))
-        for candidate in candidates:
-            if matches + groups > self._settings.max_matches or len(resolved) >= room:
+        now = self._clock()
+        released: List[MirrorNode] = []
+        held: List[MirrorNode] = []
+        for tip in list(mirror.tips.values()):
+            if mirror.pending.get(tip.wire) is not tip:
+                del mirror.tips[tip.wire]
+            elif tip.slots is None:
+                (held if mirror.is_held(tip) else released).append(tip)
+        released.sort(key=lambda n: -math.inf if n.released_at is None else n.released_at)
+        held.reverse()
+        work = released + held
+        matches = 0
+        left = 0
+        resolved: List[MirrorNode] = []
+        tried = set()
+        for index, tip in enumerate(work):
+            if len(resolved) >= room or (
+                matches and (matches + groups > max_matches or time.perf_counter() >= deadline)
+            ):
+                left = len(work) - index
                 break
-            if mirror.pending.get(candidate.wire) is not candidate or candidate.slots is not None:
-                continue
-            if requires_hold and not mirror.is_held(candidate):
-                # The transient cache's close would re-push pages nobody else holds at the most-recent end. Give up
-                # unless the scheduler's hold may still wait in the backlog.
-                if not self._backlog:
-                    mirror.resolve_failed(candidate, "unheld", give_up_after=1)
-                continue
-            walk = self._path_tokens(candidate)
-            if walk is None:
-                mirror.resolve_failed(candidate, "unreachable", give_up_after=1)
-                continue
-            tokens, tail = walk
-            match_groups = getattr(self._matcher, "match_groups", None)
-            if match_groups is not None:
-                results = match_groups(tokens, self.fa_groups)
-            else:
-                results = [self._matcher(tokens, group) for group in self.fa_groups]
-            matches += groups
-            # From the newest block up: the blocks to resolve are the path's tail; the first block resolved before
-            # is checked against this match too (a different page undoes it), and the walk ends there.
-            for node in tail:
-                verdict, slots = self._page_of(node.depth, results)
-                if node.slots is not None:
-                    if verdict is None:
-                        mirror.set_slots(node, slots)
+            matches += self._resolve_path(tip, now, resolved, tried)
+        else:
+            for candidate in list(islice(reversed(mirror.pending.values()), RESOLVE_CANDIDATES)):
+                if (
+                    len(resolved) >= room
+                    or matches + groups > max_matches
+                    or time.perf_counter() >= deadline
+                ):
                     break
-                if node.wire not in mirror.pending:
-                    continue
-                if verdict is not None:
-                    mirror.resolve_failed(node, verdict)
-                elif mirror.set_slots(node, slots):
-                    resolved.append(node)
-        self._stats.matches += matches
+                if candidate.wire not in tried:
+                    matches += self._resolve_path(candidate, now, resolved, tried)
+        self._resolve_carry = self._resolve_carry + 1 if left else 0
+        stats = self._stats
+        stats.matches += matches
+        if left:
+            stats.tips_left_iters += 1
+            stats.tips_left = max(stats.tips_left, left)
         if resolved:
             self._capture(resolved, iteration, fence)
+
+    def _resolve_path(
+        self, candidate: MirrorNode, now: float, resolved: List[MirrorNode], tried: set
+    ) -> int:
+        """Match the path to `candidate` and resolve the pending blocks of its tail; the matches it took."""
+        mirror = self.mirror
+        if mirror.pending.get(candidate.wire) is not candidate or candidate.slots is not None:
+            return 0
+        if (
+            getattr(self._matcher, "requires_hold", False)
+            and not mirror.is_held(candidate)
+            and not mirror.released_within(candidate, RELEASE_GRACE_S, now)
+        ):
+            # The transient cache's close would re-push pages nobody holds any more at the most-recent end. Give up
+            # unless the scheduler's hold may still wait in the backlog.
+            if not self._backlog:
+                mirror.resolve_failed(candidate, "unheld", give_up_after=1)
+            return 0
+        walk = self._path_tokens(candidate)
+        if walk is None:
+            mirror.resolve_failed(candidate, "unreachable", give_up_after=1)
+            return 0
+        tokens, tail = walk
+        match_groups = getattr(self._matcher, "match_groups", None)
+        if match_groups is not None:
+            results = match_groups(tokens, self.fa_groups)
+        else:
+            results = [self._matcher(tokens, group) for group in self.fa_groups]
+        # From the newest block up: the blocks to resolve are the path's tail; the first block resolved before is
+        # checked against this match too (a different page undoes it), and the walk ends there.
+        for node in tail:
+            tried.add(node.wire)
+            verdict, slots = self._page_of(node.depth, results)
+            if node.slots is not None:
+                if verdict is None:
+                    mirror.set_slots(node, slots)
+                break
+            if node.wire not in mirror.pending:
+                continue
+            if verdict is not None:
+                mirror.resolve_failed(node, verdict)
+            elif mirror.set_slots(node, slots):
+                resolved.append(node)
+        return len(self.fa_groups)
 
     def _path_tokens(self, node: MirrorNode) -> Optional[Tuple[bytes, List[MirrorNode]]]:
         """The tokens of the path root..`node`, and the nodes from `node` up to the first one whose path is cached
@@ -1279,7 +1359,9 @@ class L1Presaver:
             f"{mirror.held}, unresolved {len(mirror.pending)}), untracked {mirror.untracked}; resolved {d['resolved']} "
             f"(unreachable {d['resolve_unreachable']}, partial {d['resolve_partial']}, unheld "
             f"{d['resolve_unheld']}, conflict "
-            f"{d['resolve_conflict']}, release mismatch {d['release_mismatch']}) in {stats.matches} slot lookups; "
+            f"{d['resolve_conflict']}, release mismatch {d['release_mismatch']}) in {stats.matches} slot lookups, "
+            f"{len(mirror.tips)} run ends waiting (left over in {stats.tips_left_iters} iters, at most "
+            f"{stats.tips_left}); "
             f"mirror behind {stats.behind} iters (at most {stats.behind_blocks} blocks), refs pending "
             f"{len(self._sample_batches)} batches; "
             f"ring short {stats.ring_short} iters, ring full {stats.ring_full}, refs short {stats.refs_short}, ring "

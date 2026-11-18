@@ -64,6 +64,11 @@ DEFAULT_SEED = ReuseScope().seed()
 #: the byte guard refused its copy, or the pre-save never reached it.
 LOSS_REASONS = ("unresolved", "guard", "never_tried")
 
+#: Released blocks not stored yet (a request's last chunk is often committed, and the request finished, before the
+#: next drain shows the chunk): how many are remembered, and for how long, so the block knows when it was released.
+RELEASED_EARLY_CAP = 1 << 16
+RELEASED_EARLY_S = 30.0
+
 
 def wire_hash(block_key: bytes) -> int:
     """The streaming event sink's 64-bit block hash: the key's first 8 bytes, big endian, two's complement."""
@@ -86,6 +91,7 @@ class MirrorNode:
         "ready_iter",
         "resolve_tries",
         "last_skip",
+        "released_at",
     )
 
     def __init__(self, wire: int):
@@ -109,6 +115,8 @@ class MirrorNode:
         self.resolve_tries = 0
         #: Why it would be lost now (a LOSS_REASONS entry), None while nothing failed.
         self.last_skip: Optional[str] = None
+        #: Monotonic time a request last released it (None: never released in this stay in the tree).
+        self.released_at: Optional[float] = None
 
     @property
     def resolved(self) -> bool:
@@ -166,6 +174,12 @@ class L1Mirror:
         self.cold_saved: "OrderedDict[int, MirrorNode]" = OrderedDict()
         self.lru: "OrderedDict[int, MirrorNode]" = OrderedDict()
         self.pending: "OrderedDict[int, MirrorNode]" = OrderedDict()
+        #: Pending blocks that end a stored run (a prefill chunk), oldest stored first: one match on the path to a tip
+        #: resolves every pending block above it, so resolution works tip by tip. A run hanging off a tip takes its
+        #: place (the new tip's path covers the old one's).
+        self.tips: "OrderedDict[int, MirrorNode]" = OrderedDict()
+        #: Chain hash -> release time of blocks a request released before they were stored, oldest first.
+        self.released_early: "OrderedDict[bytes, float]" = OrderedDict()
         #: Running requests' holds: chain hash -> holders, and per request the chain and how far it holds.
         self.holds: Dict[bytes, int] = {}
         self.requests: Dict[int, _Hold] = {}
@@ -320,6 +334,7 @@ class L1Mirror:
             node.ref = None
             node.resolve_tries = 0
             node.last_skip = None
+            node.released_at = None if conn is None else self.released_early.pop(conn, None)
             self.nodes[wire] = node
             if parent is not None:
                 if parent.children is None:
@@ -333,13 +348,28 @@ class L1Mirror:
                 self.pending[wire] = node
                 if self.holds.get(conn, 0) == 0:
                     self.lru[wire] = node
+                if parent is not None:
+                    self.tips.pop(parent.wire, None)
             parent = node
+        if parent is not None and self.pending.get(parent.wire) is parent:
+            self.tips[parent.wire] = parent
+            self.tips.move_to_end(parent.wire)
 
     def _unlink(self, node: MirrorNode) -> None:
-        """Take `node` out of every index (its children keep their parent link, for their paths)."""
+        """Take `node` out of every index (its children keep their parent link, for their paths). A tip that leaves
+        hands the role to its parent while that is still pending (oldest first: resolved after the fresh tips)."""
         self.lru.pop(node.wire, None)
         self.cold_saved.pop(node.wire, None)
         self.pending.pop(node.wire, None)
+        if self.tips.pop(node.wire, None) is not None:
+            above = node.parent
+            if (
+                above is not None
+                and self.pending.get(above.wire) is above
+                and above.wire not in self.tips
+            ):
+                self.tips[above.wire] = above
+                self.tips.move_to_end(above.wire, last=False)
         if node.conn is not None and self.by_conn.get(node.conn) is node:
             del self.by_conn[node.conn]
         parent = node.parent
@@ -370,6 +400,14 @@ class L1Mirror:
     def is_held(self, node: MirrorNode) -> bool:
         """Whether a running request holds the block (as the scheduler reported it)."""
         return node.conn is not None and self.holds.get(node.conn, 0) > 0
+
+    def released_within(
+        self, node: MirrorNode, seconds: float, now: Optional[float] = None
+    ) -> bool:
+        """Whether a request released the block at most `seconds` ago (its KV cache most likely still open)."""
+        if node.released_at is None:
+            return False
+        return (self._clock() if now is None else now) - node.released_at <= seconds
 
     def next_pending(self) -> Optional[MirrorNode]:
         """The most recently stored block still to resolve (its committer most likely still holds it)."""
@@ -464,6 +502,9 @@ class L1Mirror:
             self.holds.pop(conn, None)
             node = self.by_conn.get(conn)
             if node is None:
+                # Not stored yet as far as the mirror knows (its commit waits in the next drain).
+                self.released_early[conn] = now
+                self.released_early.move_to_end(conn)
                 continue
             if slots is not None and node.slots is not None:
                 reported = [
@@ -473,8 +514,14 @@ class L1Mirror:
                 if bad not in reported and tuple(int(p) for p in reported) != node.slots:
                     self.counts["release_mismatch"] += 1
             self._touch(node, now)
+        early = self.released_early
+        while early and (
+            len(early) > RELEASED_EARLY_CAP or now - next(iter(early.values())) > RELEASED_EARLY_S
+        ):
+            early.popitem(last=False)
 
     def _touch(self, node: MirrorNode, now: float) -> None:
+        node.released_at = now
         self.cold_saved.pop(node.wire, None)
         self.lru.pop(node.wire, None)
         if node.saved_at is not None and now - node.saved_at > self.trust_s:
