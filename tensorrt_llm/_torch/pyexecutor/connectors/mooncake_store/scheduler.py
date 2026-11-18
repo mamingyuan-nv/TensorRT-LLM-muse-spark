@@ -45,6 +45,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ..kv_cache_connector import KvCacheConnectorScheduler, PrefixLoad, RequestData, SchedulerOutput
 from .config import MooncakeStoreConnectorConfig
+from .fork_snapshot import ForkSnapshots
 from .keys import BlockHashChain, ReuseScope
 from .metadata import (
     EndpointRef,
@@ -156,6 +157,7 @@ def _save_progress(state: "_RequestState") -> tuple:
         state.resaved,
         state.emitted_saves,
         state.skipped,
+        state.fork,
     )
 
 
@@ -167,6 +169,7 @@ def _restore_save_progress(state: "_RequestState", progress: tuple) -> None:
         state.resaved,
         state.emitted_saves,
         state.skipped,
+        state.fork,
     ) = progress
 
 #: The one entry type `_int_list` copies as is: `int(i)` returns `i` itself for an exact int.
@@ -298,6 +301,7 @@ class _RequestState:
 
     __slots__ = (
         "chain",
+        "fork",
         "tokens",
         "pages",
         "saved_upto",
@@ -327,6 +331,9 @@ class _RequestState:
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
         self.chain = chain
+        #: Fork snapshot (fork_snapshot.py, TRTLLM_MOONCAKE_STORE_FORK_SNAPSHOT): the plan for this request, decided at
+        #: its first scheduled chunk (None until then). Immutable, so the save progress can carry it.
+        self.fork = None
         #: The request itself, read for where this iteration's chunk starts and
         #: whether it finishes the prompt.
         self.request = request
@@ -509,6 +516,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                     f"point within {self._tail_blocks} blocks ({self._tail_blocks * self._tokens_per_block} tokens) "
                     f"below it (lookup rewind {self._window_rewind_tokens} tokens)"
                 )
+        #: Fork snapshots (fork_snapshot.py, FORK_SNAPSHOT_ENV): the window at a request's fork point; None when off.
+        self._fork = ForkSnapshots.from_env(self)
         self._rebase_detect = os.environ.get(REBASE_DETECT_ENV, "0") == "1"
         #: REBASE_DETECT_ENV totals: saves whose page moved after they were addressed, page indices that changed
         #: between observations, observations made.
@@ -953,6 +962,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._last_reservations = frozenset(load.reservation_id for load in scheduler_output.prefix_loads)
         undo: List[Tuple[_RequestState, tuple]] = []
         pending_before = list(self._pending_removals)
+        #: Fork snapshot entries (fork_snapshot.py), listed after every request's own saves.
+        fork_saves: List[RequestTransfers] = []
         # Confirmed reservations, each listed once; an asynchronous one's
         # request is parked outside the batch until its pages are reported.
         for load in scheduler_output.prefix_loads:
@@ -1013,6 +1024,14 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                             (page.layer_group_id, block, page.page_index)
                             for page, block in zip(saves.pages, ordinals)
                         ]
+                if self._fork is not None:
+                    snapshot = self._fork.list_for(state, saves)
+                    if snapshot is not None:
+                        state.emitted_saves = True
+                        fork_saves.append(snapshot)
+        if fork_saves:
+            # Last in the pass: a copy-on-save ring too full for the whole pass cuts the snapshots first.
+            metadata.saves.extend(fork_saves)
         if self._pending_removals:
             metadata.window_removals, self._pending_removals = self._pending_removals, []
         listed = undo or metadata.window_removals
