@@ -362,6 +362,9 @@ class LoadBalancingMixin:
 
 class Router(ABC):
 
+    # Whether note_ctx_placement feeds a cross-worker KV L1 index.
+    kv_l1_hints = False
+
     def __init__(
             self,
             server_role: ServerRole,
@@ -1150,6 +1153,10 @@ class KvL1HintLoadBalancingRouter(LoadBalancingRouter):
     default 2048), kv_l1_tokens_per_block (32), kv_l1_block_bytes (128),
     kv_l1_bytes_per_token (4.0), kv_l1_pending (65536), kv_l1_report_s (30).
     """
+
+    # Read by CoordinatorDelegatingRouter: this router's index wants the
+    # context ranks the fleet's responses report (/kv_l1_note).
+    kv_l1_hints = True
 
     def __init__(self,
                  server_role: ServerRole,

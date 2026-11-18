@@ -20,10 +20,12 @@ sender -- the protocol's timeouts decide, never a blocking send.
 
 One process, one channel, one I/O thread, which owns every socket (ZMQ sockets are not thread-safe):
 
-* a ROUTER bound on every interface serves this rank as a donor: each request goes to `on_request(identity, msg)`;
-  replies go back to that identity;
-* one DEALER per donor endpoint this rank asks (connected on first use), with this rank's endpoint as its routing
-  id, so a reconnect keeps it; replies go to `on_reply(endpoint, msg)`.
+* a ROUTER bound on the advertised address serves this rank as a donor: each request goes to
+  `on_request(identity, msg)`; replies go back to that identity (a reconnecting target with the same routing id takes
+  its identity over; heartbeats detect dead TCP peers);
+* one DEALER per donor endpoint this rank asks (connected on first use, closed by `drop` when the donor is given
+  up), with this rank's endpoint as its routing id, so a reconnect keeps it; replies go to `on_reply(endpoint, msg)`.
+  Its send queue is short: a donor that does not read gets refused sends, not gigabytes of queued prompts.
 
 Other threads hand messages over with `send` / `reply` (a queue and a wake-up pipe the poller watches); they never
 block. A message the socket refuses (high-water mark reached) goes to `on_send_failure(endpoint, msg)`. Payloads are
@@ -46,7 +48,12 @@ __all__ = ["ZmqChannel", "advertised_host"]
 
 #: Port range for a channel bound without a configured port.
 PORT_MIN, PORT_MAX = 40000, 60000
-_HWM = 4096
+_ROUTER_HWM = 4096
+#: Messages queued per donor at most (PINs of long prompts are MBs).
+_DEALER_HWM = 64
+_HEARTBEAT_MS, _HEARTBEAT_TIMEOUT_MS = 2000, 6000
+#: Milliseconds a closing socket may still flush (the last RELEASEs; the donors' leases cover a loss).
+_CLOSE_LINGER_MS = 200
 
 
 def _interface_ipv4(name: str) -> Optional[str]:
@@ -109,20 +116,25 @@ class ZmqChannel:
         self._router = self._ctx.socket(zmq.ROUTER)
         self._router.setsockopt(zmq.LINGER, 0)
         self._router.setsockopt(zmq.ROUTER_MANDATORY, 1)
-        self._router.setsockopt(zmq.SNDHWM, _HWM)
-        self._router.setsockopt(zmq.RCVHWM, _HWM)
+        self._router.setsockopt(zmq.ROUTER_HANDOVER, 1)
+        self._router.setsockopt(zmq.SNDHWM, _ROUTER_HWM)
+        self._router.setsockopt(zmq.RCVHWM, _ROUTER_HWM)
+        self._heartbeats(self._router)
+        host_part = f"[{host}]" if ":" in host else host
         try:
-            if port:
-                self._router.bind(f"tcp://*:{int(port)}")
-                bound = int(port)
-            else:
-                bound = self._router.bind_to_random_port(
-                    "tcp://*", min_port=PORT_MIN, max_port=PORT_MAX, max_tries=200
+            if ":" in host:
+                self._router.setsockopt(zmq.IPV6, 1)
+            try:
+                # Only the advertised address: the side channel serves pins and FABRIC exports.
+                bound = self._bind(f"tcp://{host_part}", port)
+            except zmq.ZMQError as exc:
+                logger.warning(
+                    f"kv-l1-global: cannot bind the side channel to {host} ({exc}); binding every interface"
                 )
+                bound = self._bind("tcp://*", port)
         except Exception:
             self._router.close(linger=0)
             raise
-        host_part = f"[{host}]" if ":" in host else host
         self.endpoint = f"tcp://{host_part}:{bound}"
         self.identity = self.endpoint.encode()
         self._dealers: Dict[str, object] = {}
@@ -135,7 +147,23 @@ class ZmqChannel:
         self._running = True
         self._name = name
         self._thread: Optional[threading.Thread] = None
-        self.sent = self.received = self.send_failures = self.bad_messages = 0
+        self.sent = self.received = self.send_failures = self.bad_messages = self.errors = 0
+
+    def _bind(self, address: str, port: int) -> int:
+        if port:
+            self._router.bind(f"{address}:{int(port)}")
+            return int(port)
+        return self._router.bind_to_random_port(
+            address, min_port=PORT_MIN, max_port=PORT_MAX, max_tries=200
+        )
+
+    def _heartbeats(self, sock) -> None:
+        zmq = self._zmq
+        try:
+            sock.setsockopt(zmq.HEARTBEAT_IVL, _HEARTBEAT_MS)
+            sock.setsockopt(zmq.HEARTBEAT_TIMEOUT, _HEARTBEAT_TIMEOUT_MS)
+        except (AttributeError, zmq.ZMQError):
+            pass  # libzmq < 4.2: no heartbeats; the protocol's timeouts still decide
 
     def start(self) -> None:
         if self._thread is None:
@@ -153,6 +181,11 @@ class ZmqChannel:
     def reply(self, identity: bytes, message: list) -> None:
         """Queue a message back to a target that asked this rank."""
         self._outbox.append((False, identity, message))
+        self._wake()
+
+    def drop(self, endpoint: str) -> None:
+        """Close the DEALER to a donor that was given up (what it still has queued is discarded)."""
+        self._outbox.append((None, endpoint, None))
         self._wake()
 
     def _wake(self) -> None:
@@ -185,8 +218,9 @@ class ZmqChannel:
             dealer = self._ctx.socket(zmq.DEALER)
             dealer.setsockopt(zmq.LINGER, 0)
             dealer.setsockopt(zmq.ROUTING_ID, self.identity)
-            dealer.setsockopt(zmq.SNDHWM, _HWM)
-            dealer.setsockopt(zmq.RCVHWM, _HWM)
+            dealer.setsockopt(zmq.SNDHWM, _DEALER_HWM)
+            dealer.setsockopt(zmq.RCVHWM, _ROUTER_HWM)
+            self._heartbeats(dealer)
             dealer.connect(endpoint)
             self._dealers[endpoint] = dealer
             self._by_socket[dealer] = endpoint
@@ -197,6 +231,13 @@ class ZmqChannel:
         zmq = self._zmq
         while self._outbox:
             to_donor, dest, message = self._outbox.popleft()
+            if to_donor is None:
+                dealer = self._dealers.pop(dest, None)
+                if dealer is not None:
+                    self._by_socket.pop(dealer, None)
+                    self._poller.unregister(dealer)
+                    dealer.close(linger=_CLOSE_LINGER_MS)
+                continue
             try:
                 if callable(message):
                     message = message()
@@ -235,6 +276,10 @@ class ZmqChannel:
                 frames = sock.recv_multipart(zmq.NOBLOCK)
             except zmq.Again:
                 return
+            except zmq.ZMQError as exc:
+                self.bad_messages += 1
+                logger.warning(f"kv-l1-global: receiving failed: {exc}")
+                return
             self.received += 1
             try:
                 message = self._unpack(frames[-1])
@@ -266,25 +311,30 @@ class ZmqChannel:
                     continue
                 logger.error(f"kv-l1-global: the side channel's poller failed: {exc}")
                 break
-            if self._wake_r in events:
-                try:
-                    while os.read(self._wake_r, 4096):
+            try:
+                if self._wake_r in events:
+                    try:
+                        while os.read(self._wake_r, 4096):
+                            pass
+                    except BlockingIOError:
                         pass
-                except BlockingIOError:
-                    pass
-            self._flush()
-            if events.get(self._router):
-                self._drain(self._router, True)
-            for sock, endpoint in list(self._by_socket.items()):
-                if events.get(sock):
-                    self._drain(sock, False)
+                self._flush()
+                if events.get(self._router):
+                    self._drain(self._router, True)
+                for sock in list(self._by_socket):
+                    if events.get(sock):
+                        self._drain(sock, False)
+            except Exception as exc:  # noqa: BLE001 - the I/O thread outlives any one bad step
+                self.errors += 1
+                if self.errors <= 10 or self.errors % 1000 == 0:
+                    logger.error(f"kv-l1-global: side channel step failed ({self.errors}): {exc}")
             if not self._running:
                 self._flush()
                 break
 
     def _close_sockets(self) -> None:
         for dealer in self._dealers.values():
-            dealer.close(linger=0)
+            dealer.close(linger=_CLOSE_LINGER_MS)
         self._dealers.clear()
         self._by_socket.clear()
         self._router.close(linger=0)

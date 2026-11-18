@@ -18,13 +18,15 @@ Pure Python. Every variable must be set identically on every rank of a context s
 the ranks enter the start-up allgather of their side-channel endpoints.
 """
 
+import ipaddress
 import math
 import os
 from dataclasses import dataclass
+from typing import List, Optional
 
 from .settings import l1_peer_enabled
 
-__all__ = ["GLOBAL_ENV", "GlobalSettings", "l1_global_enabled"]
+__all__ = ["GLOBAL_ENV", "GlobalSettings", "allowed_networks", "l1_global_enabled"]
 
 #: Set to 1 (with TRTLLM_KV_L1_PEER=1) to let a context rank also load a cached prefix from a rank of ANOTHER context
 #: worker, named by the frontend's donor hint, over NVLink. Anything else, or unset, is off: phase A exactly.
@@ -45,7 +47,8 @@ GRANT_TIMEOUT_ENV = "TRTLLM_KV_L1_GLOBAL_GRANT_TIMEOUT_S"
 #: Seconds a claimed load waits after the grant for the donor's READY (its stream retired the pages' writes).
 READY_TIMEOUT_ENV = "TRTLLM_KV_L1_GLOBAL_READY_TIMEOUT_S"
 #: Seconds a donor keeps a pin for another worker at most; it closes it on its own afterwards. The target starts no
-#: copy later than LEASE - LEASE_MARGIN after it asked for the pin.
+#: copy later than LEASE - LEASE_MARGIN after it asked for the pin (checked after its own pages are free, right
+#: before the copies are issued; the margin covers the copy itself).
 LEASE_ENV = "TRTLLM_KV_L1_GLOBAL_LEASE_S"
 LEASE_MARGIN_ENV = "TRTLLM_KV_L1_GLOBAL_LEASE_MARGIN_S"
 #: Milliseconds the target's reservation may wait for a grant still in flight (0: never wait), only for a hint that
@@ -59,6 +62,9 @@ IMPORT_TIMEOUT_ENV = "TRTLLM_KV_L1_GLOBAL_IMPORT_TIMEOUT_S"
 #: A donor that timed out FAILURES times in a row (or failed to import) is skipped for COOLDOWN seconds.
 COOLDOWN_ENV = "TRTLLM_KV_L1_GLOBAL_COOLDOWN_S"
 FAILURES_ENV = "TRTLLM_KV_L1_GLOBAL_FAILURES"
+#: Networks a hint's endpoint may be in, as comma-separated CIDRs ("*": any address, host names included). Unset: the
+#: /16 of this rank's advertised address. A hint names an endpoint this rank connects to and sends the prompt to.
+ALLOW_ENV = "TRTLLM_KV_L1_GLOBAL_ALLOW"
 #: 1 (default): the attention-DP router scores ranks with the hinted prefix as reachable (it is, from every rank);
 #: 0: hints do not change routing.
 SCORE_ENV = "TRTLLM_KV_L1_GLOBAL_SCORE"
@@ -66,6 +72,22 @@ SCORE_ENV = "TRTLLM_KV_L1_GLOBAL_SCORE"
 REPORT_ENV = "TRTLLM_KV_L1_GLOBAL_REPORT_S"
 
 _GIB = 1 << 30
+
+
+def allowed_networks(allow: str, own_address: str) -> Optional[List["ipaddress.IPv4Network"]]:
+    """The networks hint endpoints may be in (`ALLOW_ENV`); None: any. Default: the /16 of `own_address`."""
+    if allow == "*":
+        return None
+    if not allow:
+        return [ipaddress.ip_network(f"{own_address}/16", strict=False)]
+    try:
+        return [
+            ipaddress.ip_network(part.strip(), strict=False)
+            for part in allow.split(",")
+            if part.strip()
+        ]
+    except ValueError as exc:
+        raise ValueError(f"{ALLOW_ENV}={allow!r}: {exc}") from None
 
 
 def l1_global_enabled() -> bool:
@@ -97,8 +119,8 @@ class GlobalSettings:
     min_tokens: int = 1024
     grant_timeout_s: float = 2.0
     ready_timeout_s: float = 10.0
-    lease_s: float = 30.0
-    lease_margin_s: float = 5.0
+    lease_s: float = 60.0
+    lease_margin_s: float = 15.0
     offer_wait_s: float = 0.020
     wait_min_tokens: int = 4096
     max_inflight: int = 32
@@ -107,6 +129,7 @@ class GlobalSettings:
     failures: int = 3
     score: bool = True
     report_s: float = 30.0
+    allow: str = ""
 
     @classmethod
     def from_env(cls) -> "GlobalSettings":
@@ -119,8 +142,8 @@ class GlobalSettings:
             min_tokens=int(_number(MIN_TOKENS_ENV, 1024)),
             grant_timeout_s=_number(GRANT_TIMEOUT_ENV, 2.0),
             ready_timeout_s=_number(READY_TIMEOUT_ENV, 10.0),
-            lease_s=_number(LEASE_ENV, 30.0),
-            lease_margin_s=_number(LEASE_MARGIN_ENV, 5.0),
+            lease_s=_number(LEASE_ENV, 60.0),
+            lease_margin_s=_number(LEASE_MARGIN_ENV, 15.0),
             offer_wait_s=_number(OFFER_WAIT_ENV, 20.0) / 1e3,
             wait_min_tokens=int(_number(WAIT_MIN_TOKENS_ENV, 4096)),
             max_inflight=int(_number(MAX_INFLIGHT_ENV, 32)),
@@ -129,6 +152,7 @@ class GlobalSettings:
             failures=max(1, int(_number(FAILURES_ENV, 3))),
             score=os.environ.get(SCORE_ENV, "1") != "0",
             report_s=_number(REPORT_ENV, 30.0),
+            allow=os.environ.get(ALLOW_ENV, "").strip(),
         )
         if settings.port > 65535:
             raise ValueError(f"{PORT_ENV}={settings.port} is not a TCP port")
@@ -136,6 +160,7 @@ class GlobalSettings:
             raise ValueError(
                 f"{LEASE_ENV}={settings.lease_s:g} must exceed {LEASE_MARGIN_ENV}={settings.lease_margin_s:g}"
             )
+        allowed_networks(settings.allow, "127.0.0.1")  # malformed: raises here, on every rank alike
         return settings
 
     @property

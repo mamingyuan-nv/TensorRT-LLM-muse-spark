@@ -19,11 +19,15 @@ placed) and a donor rank D of another context worker (named by the frontend's hi
 
 * T, right after routing: PIN(pin, tokens, scope, local end) to D's side channel (`GlobalRoutes.expect`);
 * D, on its pin thread: holds the longest cached match of the tokens in a transient suspended KV cache, and replies
-  GRANT(pin, end, pages per layer group, lease) at once -- or DECLINE(pin, reason) -- then READY(pin) once an event
-  recorded on its KV cache stream behind the hold completed (the writes that produced the pages are done);
+  GRANT(pin, end, pages per layer group, lease, incarnation) at once -- or DECLINE(pin, reason) -- then READY(pin)
+  once an event recorded on its KV cache stream behind the hold completed (the writes that produced the pages are
+  done). The incarnation (random per process start, also in EXPORTED) tells T whether its mapping of D's pools is
+  the process that granted: a donor restarted on the same endpoint is re-mapped, never read through a stale map;
 * T's reservation takes the grant's exact end (waiting a bounded time for a grant still in flight); its loader copies
   only after READY, synchronizes, and sends RELEASE(pin); D closes the pin then -- or, if T vanished, when the lease
-  ran out. T never starts a copy later than `copy_window_s` after its PIN, which ends before the lease does.
+  ran out. T never starts a copy later than `copy_window_s` after its PIN, which ends before the lease does. A donor
+shutting down sends GONE to every target that mapped it, so they unmap its pools (their mappings would otherwise keep
+its HBM allocated).
 
 Messages are plain lists (msgpack on the wire); every one is checked on receipt (`parse_*`), nothing is unpickled.
 """
@@ -42,6 +46,7 @@ __all__ = [
     "DECLINE_REASONS",
     "EXPORT",
     "EXPORTED",
+    "GONE",
     "GRANT",
     "PIN",
     "PROTOCOL_VERSION",
@@ -68,13 +73,26 @@ PIN = "P"  # [PIN, pin_id, tokens int32 bytes, lora_task_id | None, cache_salt |
 RELEASE = "R"  # [RELEASE, pin_id]
 EXPORT = "E"  # [EXPORT, version]
 # Donor -> target.
-GRANT = "G"  # [GRANT, pin_id, end, [pages int32 bytes per layer group], lease_s]
+GRANT = "G"  # [GRANT, pin_id, end, [pages int32 bytes per layer group], lease_s, incarnation]
 DECLINE = "D"  # [DECLINE, pin_id, reason]
 READY = "Y"  # [READY, pin_id]
-EXPORTED = "X"  # [EXPORTED, version, payload | None, error]
+EXPORTED = "X"  # [EXPORTED, version, payload | None, error]; payload["incarnation"]
+GONE = "Z"  # [GONE, incarnation] -- the donor is shutting down: unmap its pools
 
 #: Why a donor declines (anything else a peer sends is counted as "other").
-DECLINE_REASONS = frozenset({"pin_cap", "stale", "short", "pin_error", "shutdown", "send_failed"})
+DECLINE_REASONS = frozenset(
+    {
+        "pin_cap",
+        "stale",
+        "short",
+        "pin_error",
+        "shutdown",
+        "send_failed",
+        "busy",
+        "warming",
+        "remapped",
+    }
+)
 
 #: tcp://<host or IPv4 or [IPv6]>:<port>; the only endpoints a hint may name.
 _ENDPOINT = re.compile(r"^tcp://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+):(\d{1,5})$")
@@ -129,13 +147,15 @@ def hint_of(item) -> Optional[Hint]:
 
 
 def encode_tokens(tokens: Sequence[int]) -> bytes:
-    return array("i", tokens).tobytes()
+    import numpy as np
+
+    return np.asarray(tokens, dtype=np.int32).tobytes()
 
 
 def decode_tokens(blob: bytes) -> List[int]:
-    tokens = array("i")
-    tokens.frombytes(blob)
-    return tokens.tolist()
+    import numpy as np
+
+    return np.frombuffer(blob, dtype=np.int32).tolist()
 
 
 # ---- message checks ----
@@ -178,8 +198,8 @@ def parse_reply(message) -> Optional[list]:
     if not isinstance(message, (list, tuple)) or not message:
         return None
     kind = message[0]
-    if kind == GRANT and len(message) == 5:
-        _, pin_id, end, blobs, lease = message
+    if kind == GRANT and len(message) == 6:
+        _, pin_id, end, blobs, lease, incarnation = message
         if (
             _int(pin_id)
             and _int(end)
@@ -189,12 +209,13 @@ def parse_reply(message) -> Optional[list]:
             and isinstance(lease, (int, float))
             and not isinstance(lease, bool)
             and lease > 0
+            and _int(incarnation)
         ):
-            return [GRANT, pin_id, end, decode_pages(blobs), float(lease)]
+            return [GRANT, pin_id, end, decode_pages(blobs), float(lease), incarnation]
     elif kind == DECLINE and len(message) == 3 and _int(message[1]) and isinstance(message[2], str):
         reason = message[2] if message[2] in DECLINE_REASONS else "other"
         return [DECLINE, message[1], reason]
-    elif kind == READY and len(message) == 2 and _int(message[1]):
+    elif kind in (READY, GONE) and len(message) == 2 and _int(message[1]):
         return list(message)
     elif kind == EXPORTED and len(message) == 4 and _int(message[1]):
         _, _version, payload, error = message
@@ -225,6 +246,8 @@ class GlobalRoute:
     pages: Optional[List[array]] = None
     granted_at: float = 0.0
     lease_s: float = 0.0
+    #: The donor process's incarnation the grant came from (its pages are read through the mapping of that one).
+    incarnation: int = 0
     ready: bool = False
     ready_at: float = 0.0
     declined: Optional[str] = None
@@ -232,6 +255,10 @@ class GlobalRoute:
     claimed: bool = False
     loading: bool = False
     released: bool = False
+    #: A reservation already waited for this route's grant once (it never waits twice).
+    waited: bool = False
+    #: Given up while its load was copying: the loader sends the RELEASE once the copy synchronized.
+    release_requested: bool = False
     #: Why a waiter was woken without READY (shutdown).
     woken: Optional[str] = None
 
@@ -290,19 +317,23 @@ class GlobalRoutes:
     # ---- replies (I/O thread) ----
 
     def on_grant(
-        self, pin_id: int, end: int, pages: List[array], lease_s: float, now: float
+        self,
+        pin_id: int,
+        end: int,
+        pages: List[array],
+        lease_s: float,
+        now: float,
+        incarnation: int = 0,
     ) -> bool:
         """Record a grant. False when nobody wants it any more: the caller releases the pin right back."""
         with self._cond:
             route = self._routes.get(int(pin_id))
             if route is None or not route.live or route.granted:
                 return False
-            route.end, route.pages, route.lease_s, route.granted_at = (
-                int(end),
-                pages,
-                float(lease_s),
-                now,
-            )
+            route.end, route.lease_s, route.granted_at = int(end), float(lease_s), now
+            route.incarnation = int(incarnation)
+            # Last: `granted` reads it, and readers outside the lock must see the other fields first.
+            route.pages = pages
             self._cond.notify_all()
         self._notify()
         return True
@@ -434,11 +465,15 @@ class GlobalRoutes:
 
     # ---- giving routes up ----
 
-    def release(self, request_id: int) -> Optional[str]:
-        """Give the route up (idempotent). Returns the endpoint to send RELEASE to, or None (nothing pinned)."""
+    def release(self, request_id: int, loader: bool = False) -> Optional[str]:
+        """Give the route up (idempotent). Returns the endpoint to send RELEASE to, or None (nothing pinned, or a
+        copy is still reading the donor's pages: then the loader releases it, `loader=True`, once it synchronized)."""
         with self._cond:
             route = self._routes.get(int(request_id))
             if route is None or route.released:
+                return None
+            if route.loading and not loader:
+                route.release_requested = True
                 return None
             route.released = True
             self._cond.notify_all()
@@ -449,7 +484,9 @@ class GlobalRoutes:
     def forget(self, request_id: int) -> Optional[str]:
         endpoint = self.release(request_id)
         with self._cond:
-            self._routes.pop(int(request_id), None)
+            route = self._routes.get(int(request_id))
+            if route is not None and route.released:
+                self._routes.pop(int(request_id), None)
         return endpoint
 
     def expire(

@@ -144,6 +144,8 @@ class GlobalL1Index:
         self._endpoints: Dict[str, List[str]] = {}
         self._worker_mask: Dict[str, int] = {}
         self.evicted = 0
+        #: Rotates the pick among equally deep holders, so one copy of a hot prefix is not every target's donor.
+        self._turn = 0
 
     # ---- workers ----
 
@@ -233,8 +235,12 @@ class GlobalL1Index:
                     other_depth, best = depth, others
         if not best:
             return None, 0, own_depth
-        hid = (best & -best).bit_length() - 1
-        return self._keys[hid], other_depth, own_depth
+        holders = [hid for hid in range(best.bit_length()) if best >> hid & 1]
+        self._turn += 1
+        return self._keys[holders[self._turn % len(holders)]], other_depth, own_depth
+
+    def has_endpoints(self, worker: str) -> bool:
+        return worker in self._endpoints
 
     def endpoint(self, worker: str, rank: int) -> Optional[str]:
         endpoints = self._endpoints.get(worker)
@@ -349,6 +355,10 @@ class KvL1Hinter:
         self._pending.move_to_end(key)
         while len(self._pending) > self._pending_max:
             self._pending.popitem(last=False)
+        if not self.index.has_endpoints(server):
+            # It never asked for hints (feature off, or a version without the field): it would reject one.
+            stats.add("skip_target_off")
+            return None
         holder, depth, own = self.index.match(blocks.hashes, server)
         if holder is None:
             stats.add("skip_no_donor")

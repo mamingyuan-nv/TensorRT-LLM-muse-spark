@@ -44,6 +44,9 @@ declines, dies or vanishes fails the route (the store's offer stands) or the loa
 store offered again, `MooncakeStoreConnectorWorker.reoffer_after_failed_load`).
 """
 
+import contextlib
+import ipaddress
+import secrets
 import threading
 import time
 from collections import deque
@@ -56,6 +59,7 @@ from .global_protocol import (
     DECLINE,
     EXPORT,
     EXPORTED,
+    GONE,
     GRANT,
     PIN,
     PROTOCOL_VERSION,
@@ -70,13 +74,17 @@ from .global_protocol import (
     encode_tokens,
     hint_of,
 )
-from .global_settings import GlobalSettings, l1_global_enabled
+from .global_settings import GlobalSettings, allowed_networks, l1_global_enabled
 from .protocol import BAD_PAGE_INDEX, PeerLoad, PeerLoadError, encode_pages
-from .service import L1PeerService, _routable, maybe_create_l1_peer_service
+from .service import L1PeerService, _prompt_length, _routable, maybe_create_l1_peer_service
 
-__all__ = ["L1GlobalService", "RemoteMaps", "maybe_create_l1_global_service"]
+__all__ = ["L1GlobalService", "RemoteMaps", "StreamCapturing", "maybe_create_l1_global_service"]
 
 _GIB = 1 << 30
+
+
+class StreamCapturing(RuntimeError):
+    """The KV cache stream is being captured into a CUDA graph: no event may be recorded on it from another thread."""
 
 
 def _set_device(device: Optional[int]) -> None:
@@ -89,21 +97,30 @@ def _set_device(device: Optional[int]) -> None:
 class _Remote:
     """One donor endpoint's mapping state."""
 
-    __slots__ = ("state", "failures", "cooldown_until", "export")
+    __slots__ = ("state", "failures", "cooldown_until", "export", "incarnation", "refs", "unmap")
 
     def __init__(self):
-        self.state = "new"  # new | importing | ready | failed
+        self.state = "new"  # new | importing | ready | failed | stale
         self.failures = 0
         self.cooldown_until = 0.0
         self.export: Optional[tuple] = None  # (version, payload, error) once EXPORTED arrived
+        #: The donor process the current mapping belongs to (from its EXPORTED).
+        self.incarnation = 0
+        #: Loads reading through the mapping right now; it is unmapped only at zero.
+        self.refs = 0
+        #: Unmap the mapping once no load reads it (the donor went away, was replaced, or keeps failing).
+        self.unmap = False
 
 
 class RemoteMaps:
-    """Other workers' pools, mapped lazily (on a donor's first hint) by an importer thread and kept until shutdown.
+    """Other workers' pools, mapped lazily (on a donor's first hint) by an importer thread.
 
-    The mapping is phase A's `PeerFabric.import_peer` on a fabric of its own, keyed by the donor's endpoint; a load
-    plans its copies only on a fully mapped donor. A donor that fails to export or map, or times out `failures` times
-    in a row, is skipped for `cooldown_s`.
+    The mapping is phase A's `PeerFabric.import_peer` on a fabric of its own, keyed by the donor's endpoint, tagged
+    with the donor process's incarnation; a load reads through it only while it is ready, of the incarnation that
+    granted, and counted (`acquire` / `release`). A donor that fails to export or map, or times out `failures` times
+    in a row, is skipped for `cooldown_s` and unmapped; so is one that said GONE or turned out to be a new process
+    (`invalidate`) -- the next hint after the cooldown maps it again. Mappings keep the donor's physical memory
+    allocated, so none outlives its use: the importer thread unmaps as soon as the last load let go.
     """
 
     def __init__(
@@ -115,6 +132,7 @@ class RemoteMaps:
         stats: GlobalStats,
         clock: Callable[[], float] = time.monotonic,
         thread_init: Callable[[], None] = lambda: None,
+        on_given_up: Callable[[str], None] = lambda endpoint: None,
     ):
         self._fabric = fabric
         self._ask = ask_export
@@ -122,11 +140,21 @@ class RemoteMaps:
         self._stats = stats
         self._clock = clock
         self._thread_init = thread_init
+        self._on_given_up = on_given_up
         self._cond = threading.Condition()
         self._peers: Dict[str, _Remote] = {}
         self._queue: deque = deque()
         self._thread: Optional[threading.Thread] = None
         self._stop = False
+
+    def _wake_importer(self) -> None:
+        """Under the lock: make sure the importer runs (imports and unmaps)."""
+        if self._thread is None and not self._stop:
+            self._thread = threading.Thread(
+                target=self._main, name="kv-l1-global-import", daemon=True
+            )
+            self._thread.start()
+        self._cond.notify_all()
 
     def usable(self, endpoint: str, now: float) -> str:
         """The donor's state: ready, cooldown, or importing (the first sight of a donor starts its import)."""
@@ -139,18 +167,36 @@ class RemoteMaps:
             if peer.state != "importing" and not self._stop:
                 peer.state, peer.export = "importing", None
                 self._queue.append(endpoint)
-                if self._thread is None:
-                    self._thread = threading.Thread(
-                        target=self._main, name="kv-l1-global-import", daemon=True
-                    )
-                    self._thread.start()
-                self._cond.notify_all()
+                self._wake_importer()
             return "importing"
 
     def ready(self, endpoint: str) -> bool:
         with self._cond:
             peer = self._peers.get(endpoint)
             return peer is not None and peer.state == "ready"
+
+    def incarnation(self, endpoint: str) -> Optional[int]:
+        """The incarnation of the donor process a ready mapping belongs to, else None."""
+        with self._cond:
+            peer = self._peers.get(endpoint)
+            return peer.incarnation if peer is not None and peer.state == "ready" else None
+
+    def acquire(self, endpoint: str, incarnation: int) -> bool:
+        """Count a load that reads through the mapping; False when it is not (or no longer) that donor's."""
+        with self._cond:
+            peer = self._peers.get(endpoint)
+            if peer is None or peer.state != "ready" or peer.incarnation != incarnation:
+                return False
+            peer.refs += 1
+            return True
+
+    def release(self, endpoint: str) -> None:
+        with self._cond:
+            peer = self._peers.get(endpoint)
+            if peer is not None:
+                peer.refs -= 1
+                if peer.refs <= 0 and peer.unmap:
+                    self._wake_importer()
 
     def on_exported(self, endpoint: str, version: int, payload, error: str) -> None:
         with self._cond:
@@ -159,7 +205,23 @@ class RemoteMaps:
                 peer.export = (version, payload, error)
                 self._cond.notify_all()
 
+    def invalidate(self, endpoint: str, why: str, incarnation: Optional[int] = None) -> bool:
+        """Stop using a donor's mapping (it went away, or `incarnation` says a new process answers there) and unmap
+        it once no load reads it. Returns whether a mapping was given up."""
+        with self._cond:
+            peer = self._peers.get(endpoint)
+            if peer is None or peer.state != "ready":
+                return False
+            if incarnation is not None and incarnation == peer.incarnation:
+                return False
+            peer.state, peer.unmap = "stale", True
+            self._stats.add(f"invalidated_{why}")
+            self._wake_importer()
+        self._on_given_up(endpoint)
+        return True
+
     def note_failure(self, endpoint: str, now: float) -> None:
+        given_up = False
         with self._cond:
             peer = self._peers.setdefault(endpoint, _Remote())
             peer.failures += 1
@@ -167,6 +229,12 @@ class RemoteMaps:
                 peer.failures = 0
                 peer.cooldown_until = now + self._settings.cooldown_s
                 self._stats.add("cooldowns")
+                if peer.state == "ready":
+                    peer.state, peer.unmap = "stale", True
+                    self._wake_importer()
+                given_up = True
+        if given_up:
+            self._on_given_up(endpoint)
 
     def note_success(self, endpoint: str) -> None:
         with self._cond:
@@ -175,8 +243,7 @@ class RemoteMaps:
                 peer.failures = 0
 
     def plan(self, endpoint: str, pages, donor_pages):
-        if not self.ready(endpoint):
-            raise PeerLoadError("no_mapping", f"{endpoint} is not mapped")
+        """Copies through the mapping; the caller holds a reference (`acquire`), so it cannot be unmapped meanwhile."""
         return self._fabric.plan(endpoint, pages, donor_pages)
 
     def describe(self) -> str:
@@ -195,17 +262,51 @@ class RemoteMaps:
             logger.warning(f"kv-l1-global: the importer thread could not start: {exc}")
         while True:
             with self._cond:
-                while not self._queue and not self._stop:
+                while not self._stop and not self._queue and not self._unmappable():
                     self._cond.wait(1.0)
                 if self._stop:
                     return
-                endpoint = self._queue.popleft()
-            self._import(endpoint)
+                unmap = self._unmappable()
+                endpoint = None if unmap else self._queue.popleft()
+            if unmap:
+                for stale in unmap:
+                    self._unmap(stale)
+            else:
+                self._import(endpoint)
+
+    def _unmappable(self) -> List[str]:
+        """Under the lock: mappings marked for unmapping that no load reads any more."""
+        return [
+            ep
+            for ep, p in self._peers.items()
+            if p.unmap and p.refs <= 0 and ep in self._fabric.peers
+        ]
+
+    def _unmap(self, endpoint: str) -> None:
+        with self._cond:
+            peer = self._peers[endpoint]
+            if peer.refs > 0 or not peer.unmap:
+                return
+            peer.unmap = False
+            mapping = self._fabric.peers.pop(endpoint, None)
+        if mapping is not None:
+            for error in self._fabric._unmap(mapping):
+                logger.warning(f"kv-l1-global: unmapping {endpoint}: {error}")
+            self._stats.add("unmaps")
 
     def _import(self, endpoint: str) -> None:
         started = time.perf_counter()
         error = ""
+        incarnation = 0
         try:
+            # An old mapping of this endpoint (a replaced or departed process) goes first -- now, or once the last
+            # load reading it lets go (this import then fails and is retried after the cooldown).
+            with self._cond:
+                if endpoint in self._fabric.peers:
+                    self._peers[endpoint].unmap = True
+            self._unmap(endpoint)
+            if endpoint in self._fabric.peers:
+                raise RuntimeError("a load still reads the previous mapping of this endpoint")
             self._ask(endpoint)
             deadline = self._clock() + self._settings.import_timeout_s
             with self._cond:
@@ -223,6 +324,7 @@ class RemoteMaps:
                 if version != PROTOCOL_VERSION or payload is None:
                     error = f"donor refused (version {version}, {why or 'no payload'})"
                 else:
+                    incarnation = int(payload.get("incarnation", 0))
                     self._fabric.import_peer(endpoint, payload)
         except Exception as exc:  # noqa: BLE001 - this donor is skipped for a while
             error = f"{type(exc).__name__}: {exc}"
@@ -234,12 +336,13 @@ class RemoteMaps:
                 peer.state = "failed"
                 peer.cooldown_until = self._clock() + self._settings.cooldown_s
             else:
-                peer.state = "ready"
+                peer.state, peer.incarnation, peer.failures = "ready", incarnation, 0
         if error:
             self._stats.add("import_failures")
             logger.warning(
                 f"kv-l1-global: mapping {endpoint}'s KV pools failed after {took:.2f}s: {error}"
             )
+            self._on_given_up(endpoint)
         else:
             self._stats.add("imports")
             self._stats.sample("import_s", took)
@@ -279,7 +382,8 @@ class _LazyPin:
 
     def __call__(self) -> list:
         tokens = self._request.input_token_ids
-        # Phase A's rule: the last prompt token is never in a block; a speculative claim cap cuts further.
+        # Phase A's rule: the last prompt token is never in a block; a speculative claim cap cuts further. The
+        # conversion runs in C (numpy): a 100k-token prompt holds the GIL ~1 ms, not tens.
         cut = self._limit if self._limit is not None else len(tokens) - 1
         salt = self._salt if isinstance(self._salt, str) else None
         lora = self._lora if isinstance(self._lora, int) else None
@@ -308,6 +412,15 @@ class L1GlobalService(L1PeerService):
         self.global_routes = GlobalRoutes(listener=self._wake_global_loader)
         self.gstats = GlobalStats(self._clock())
         self._tls = threading.local()
+        #: Random per process start: a donor restarted on the same endpoint is told apart from its predecessor.
+        self.incarnation = secrets.randbits(62) | 1
+        #: Held by the executor thread from scheduling through resource preparation (`scheduling_gate`); the pin
+        #: thread holds pages only outside it, so the capacity the scheduler planned is still there when it allocates.
+        self._pin_gate = threading.RLock()
+        #: Set by the first routing round: no pin is served during warm-up (its allocations, its graph captures).
+        self._serving = False
+        #: What is left of this iteration's bounded offer wait (reset at every routing round).
+        self._wait_budget_s = 0.0
 
     # ---- start-up (collective over the worker's ranks) ----
 
@@ -332,14 +445,16 @@ class L1GlobalService(L1PeerService):
         channel = None
         endpoint = None
         try:
+            host = host_resolver(settings.host)
+            self._allowed = allowed_networks(settings.allow, host)
             channel = channel_factory(
-                host=host_resolver(settings.host),
+                host=host,
                 port=settings.port + self.rank if settings.port else 0,
                 on_request=self._on_request,
                 on_reply=self._on_reply,
                 on_send_failure=self._on_send_failure,
             )
-            self._export = self._fabric.export()
+            self._export = dict(self._fabric.export(), incarnation=self.incarnation)
             self._remote = RemoteMaps(
                 fabric=remote_fabric_factory(),
                 ask_export=lambda ep: self._gchannel.send(ep, [EXPORT, PROTOCOL_VERSION]),
@@ -347,6 +462,7 @@ class L1GlobalService(L1PeerService):
                 stats=self.gstats,
                 clock=self._clock,
                 thread_init=self._thread_init,
+                on_given_up=lambda ep: self._gchannel.drop(ep),
             )
             endpoint = channel.endpoint
         except Exception as exc:  # noqa: BLE001 - this rank's vote
@@ -372,6 +488,8 @@ class L1GlobalService(L1PeerService):
         self.endpoints = list(endpoints)
         self._own_endpoints = frozenset(self.endpoints)
         self._donor = DonorTable(settings.max_pin_bytes, settings.max_pins)
+        #: Targets that mapped this rank's pools (EXPORT); told GONE at shutdown so they unmap them.
+        self._exporters: set = set()
         self._donor_cond = threading.Condition()
         self._donor_queue: deque = deque()
         self._donor_stop = False
@@ -412,7 +530,8 @@ class L1GlobalService(L1PeerService):
     def _hint_end(self, item, hint) -> int:
         """The hinted prefix as this request may claim it: whole blocks, at most the claim limit."""
         tpb = self.tokens_per_block
-        end = int(hint.tokens)
+        # A text-based estimate can exceed the prompt; the last prompt token is never in a block.
+        end = min(int(hint.tokens), _prompt_length(item.request) - 1)
         limit = self._claim_limit(item)
         if limit is not None:
             end = min(end, limit)
@@ -439,6 +558,8 @@ class L1GlobalService(L1PeerService):
         super().on_routed(placement, match_len)
         if not self.global_on or self._closing:
             return
+        self._serving = True
+        self._wait_budget_s = self._gsettings.offer_wait_s
         try:
             self._route_global(placement.get(self.rank, ()), match_len)
         except Exception as exc:  # noqa: BLE001 - costs hits, never the step
@@ -469,9 +590,21 @@ class L1GlobalService(L1PeerService):
             self._gchannel.send(hint.endpoint, self._pin_message(item, request_id, local))
             self.gstats.add("pins_sent")
 
+    def _allowed_endpoint(self, endpoint: str) -> bool:
+        if self._allowed is None:
+            return True
+        host = endpoint[len("tcp://") :].rsplit(":", 1)[0].strip("[]")
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return False  # a host name: only with TRTLLM_KV_L1_GLOBAL_ALLOW=*
+        return any(address in network for network in self._allowed)
+
     def _skip_reason(self, item, hint, local: int, now: float) -> str:
         if hint.endpoint in self._own_endpoints:
             return "own_worker"
+        if not self._allowed_endpoint(hint.endpoint):
+            return "not_allowed"
         if not _routable(item):
             return "not_routable"
         if type(item.request).__name__ == "LightExecutorRequest":
@@ -506,16 +639,25 @@ class L1GlobalService(L1PeerService):
         kind = message[0]
         now = self._clock()
         if kind == GRANT:
-            _, pin_id, end, pages, lease_s = message
+            _, pin_id, end, pages, lease_s, incarnation = message
             self.gstats.add("grants_in")
             route = self.global_routes.get(pin_id)
             if route is not None and route.endpoint == endpoint:
                 self.gstats.sample("pin_rtt_ms", 1e3 * (now - route.sent_at))
             self._remote.note_success(endpoint)
+            if self._remote.incarnation(endpoint) != incarnation:
+                # Another process than the one mapped answers there (a restart): never read its pages through
+                # the old mapping. Hand the pin back, fail the route, map the new process on a later hint.
+                self._gchannel.send(endpoint, [RELEASE, pin_id])
+                if route is not None and route.endpoint == endpoint:
+                    if self.global_routes.on_decline(pin_id, "remapped"):
+                        self.gstats.add("declined_remapped")
+                self._remote.invalidate(endpoint, "remapped", incarnation)
+                return
             if (
                 route is None
                 or route.endpoint != endpoint
-                or not self.global_routes.on_grant(pin_id, end, pages, lease_s, now)
+                or not self.global_routes.on_grant(pin_id, end, pages, lease_s, now, incarnation)
             ):
                 # Nobody here wants it any more (given up, expired, request gone): hand the pin straight back.
                 self._gchannel.send(endpoint, [RELEASE, pin_id])
@@ -541,6 +683,9 @@ class L1GlobalService(L1PeerService):
         elif kind == EXPORTED:
             _, version, payload, error = message
             self._remote.on_exported(endpoint, version, payload, error)
+        elif kind == GONE:
+            # The donor shuts down: unmap its pools (they keep its HBM allocated) once no load reads them.
+            self._remote.invalidate(endpoint, "gone")
 
     def _on_send_failure(self, endpoint: str, message) -> None:
         if isinstance(message, _LazyPin):
@@ -582,11 +727,21 @@ class L1GlobalService(L1PeerService):
         other = max(local_end, peer[1] if peer is not None else 0)
         if not route.replied:
             settings = self._gsettings
-            if settings.offer_wait_s > 0 and route.hint_tokens - other >= settings.wait_min_tokens:
+            budget = min(settings.offer_wait_s, self._wait_budget_s)
+            if (
+                budget > 0
+                and not route.waited
+                and route.hint_tokens - other >= settings.wait_min_tokens
+            ):
+                # Once per route, and at most offer_wait_s per routing round across all routes: a slow donor costs
+                # the lockstep one bounded wait, not one per pending pin per attempt.
+                route.waited = True
                 started = time.perf_counter()
-                self.global_routes.wait_reply(request_id, settings.offer_wait_s)
+                self.global_routes.wait_reply(request_id, budget)
+                waited = time.perf_counter() - started
+                self._wait_budget_s = max(0.0, self._wait_budget_s - waited)
                 self.gstats.add("offer_waits")
-                self.gstats.sample("offer_wait_ms", 1e3 * (time.perf_counter() - started))
+                self.gstats.sample("offer_wait_ms", 1e3 * waited)
             if not route.replied:
                 # Too late for this attempt; a later one (the request not admitted now) may still take the grant.
                 self.gstats.add("offer_late")
@@ -639,8 +794,8 @@ class L1GlobalService(L1PeerService):
                 self._gchannel.send(endpoint, [RELEASE, int(request_id)])
         super().forget(request_id)
 
-    def _release_global(self, request_id: int, reason: Optional[str]) -> None:
-        endpoint = self.global_routes.release(request_id)
+    def _release_global(self, request_id: int, reason: Optional[str], loader: bool = False) -> None:
+        endpoint = self.global_routes.release(request_id, loader=loader)
         if endpoint is not None:
             self._gchannel.send(endpoint, [RELEASE, int(request_id)])
             if reason:
@@ -767,6 +922,7 @@ class L1GlobalService(L1PeerService):
         handle = int(getattr(stream, "cuda_stream", stream))
         issued = False
         endpoint = None
+        acquired = False
         try:
             route = self.global_routes.start_load(request_id)
             endpoint = route.endpoint
@@ -778,6 +934,13 @@ class L1GlobalService(L1PeerService):
                 raise PeerLoadError(
                     "short_grant", f"granted up to {route.end}, the load needs {peer_load.end}"
                 )
+            if ready is not None:
+                # This rank's pages' previous owner first, on this thread: the lease check below then runs right
+                # before the copies start, not before an unbounded wait on the stream.
+                synchronize = getattr(ready, "synchronize", None)
+                if synchronize is not None:
+                    synchronize()
+                stream.wait_event(ready)
             window = min(
                 self._gsettings.copy_window_s, route.lease_s - self._gsettings.lease_margin_s
             )
@@ -785,9 +948,10 @@ class L1GlobalService(L1PeerService):
                 raise PeerLoadError(
                     "lease", f"the donor's lease ({route.lease_s:g}s) is too close to its end"
                 )
+            acquired = self._remote.acquire(endpoint, route.incarnation)
+            if not acquired:
+                raise PeerLoadError("remapped", f"{endpoint} is no longer the mapped donor process")
             dsts, srcs, sizes = self._remote.plan(endpoint, peer_load.pages, route.pages)
-            if ready is not None:
-                stream.wait_event(ready)
             copy_started = self._clock()
             issued = True
             path = self._copier.copy(dsts, srcs, sizes, handle)
@@ -826,7 +990,9 @@ class L1GlobalService(L1PeerService):
                     self._copier.synchronize(handle)
                 except Exception:  # noqa: BLE001 - a broken context does not copy any more either
                     pass
-            self._release_global(request_id, None)
+            if acquired:
+                self._remote.release(endpoint)
+            self._release_global(request_id, None, loader=True)
 
     # ---- the donor (pin thread and ready thread) ----
 
@@ -879,6 +1045,7 @@ class L1GlobalService(L1PeerService):
                 self._close(pin.holder)
         elif kind == EXPORT:
             self.gstats.add("exports")
+            self._exporters.add(identity)
             if int(message[1]) == PROTOCOL_VERSION:
                 self._gchannel.reply(identity, [EXPORTED, PROTOCOL_VERSION, self._export, ""])
             else:
@@ -892,6 +1059,8 @@ class L1GlobalService(L1PeerService):
         self.gstats.add("pin_requests")
         if self._closing or self._donor_stop:
             return self._decline_global(identity, pin_id, "shutdown")
+        if not self._serving:
+            return self._decline_global(identity, pin_id, "warming")
         if key in self._donor.pins:
             return None  # a duplicate: the first pin and its grant stand
         if self._donor.full():
@@ -901,12 +1070,21 @@ class L1GlobalService(L1PeerService):
         holder = None
         try:
             tokens = decode_tokens(blob)
-            holder = self._holders.create(tokens, lora, salt)
-            end = min(len(tokens) // tpb * tpb, int(holder.num_committed_tokens) // tpb * tpb)
-            if end - int(local_end) < tpb:
+            # Outside the executor's scheduling -> resource preparation (`scheduling_gate`), so a hold never takes
+            # pages the scheduler planned with. A long wait means a busy donor: the target falls back at once.
+            if not self._pin_gate.acquire(timeout=max(0.05, self._gsettings.grant_timeout_s / 4)):
+                return self._decline_global(identity, pin_id, "busy")
+            try:
+                holder = self._holders.create(tokens, lora, salt)
+                end = min(len(tokens) // tpb * tpb, int(holder.num_committed_tokens) // tpb * tpb)
+                pages = (
+                    self._holders.pages(holder, end // tpb) if end - int(local_end) >= tpb else None
+                )
+            finally:
+                self._pin_gate.release()
+            if pages is None:
                 self._close(holder)
                 return self._decline_global(identity, pin_id, "stale" if end < tpb else "short")
-            pages = self._holders.pages(holder, end // tpb)
             nbytes = sum(
                 sum(1 for p in row if p != BAD_PAGE_INDEX) * self._bytes_per_page.get(g, 0)
                 for g, row in enumerate(pages)
@@ -914,13 +1092,18 @@ class L1GlobalService(L1PeerService):
             if not self._donor.fits(nbytes):
                 self._close(holder)
                 return self._decline_global(identity, pin_id, "pin_cap")
-            event = self._event_factory()
+            try:
+                event = self._event_factory()
+            except StreamCapturing:
+                self._close(holder)
+                return self._decline_global(identity, pin_id, "busy")
             now = self._clock()
             lease = self._gsettings.lease_s
             self._donor.add(GlobalPin(key, end, nbytes, holder, now, now + lease))
             holder = None
             self._gchannel.reply(
-                identity, [GRANT, int(pin_id), end, list(encode_pages(pages)), lease]
+                identity,
+                [GRANT, int(pin_id), end, list(encode_pages(pages)), lease, self.incarnation],
             )
             self.gstats.add("grants_out")
             with self._ready_cond:
@@ -958,6 +1141,25 @@ class L1GlobalService(L1PeerService):
                 self.gstats.add("ready_out")
             except Exception as exc:  # noqa: BLE001 - the target times out and falls back
                 self._gwarn("waiting for a pin's event", exc)
+
+    # ---- the executor's scheduling (executor thread) ----
+
+    @contextlib.contextmanager
+    def scheduling_gate(self):
+        """Hold off new cross-worker pins while the executor schedules and prepares resources (`py_executor`).
+
+        A pin turns evictable pages into held ones; taken between the scheduler's capacity plan and the allocation
+        it planned, it could make an allocation the scheduler counted on fail. The pin thread waits (bounded, then
+        declines "busy"); the executor waits at most for one hold in progress (a radix match, ~ms).
+        """
+        gate = self._pin_gate if self.global_on else None
+        if gate is not None:
+            gate.acquire()
+        try:
+            yield
+        finally:
+            if gate is not None:
+                gate.release()
 
     # ---- shutdown ----
 
@@ -1008,6 +1210,9 @@ class L1GlobalService(L1PeerService):
             self._ready_stop = True
             self._ready_cond.notify_all()
         self._ready_thread.join(timeout=5.0)
+        for identity in self._exporters:
+            # They map this rank's pools; told, they unmap them (a mapping keeps the memory allocated).
+            self._gchannel.reply(identity, [GONE, self.incarnation])
         self._gchannel.close(timeout_s=5.0)
         if loader_stopped and importer_stopped:
             for error in self._remote.unmap_all():
@@ -1022,9 +1227,16 @@ class L1GlobalService(L1PeerService):
 
 
 def _blocking_event_factory(stream) -> Callable[[], object]:
+    """Events on the KV cache stream for READY: blocking-sync (no spinning thread), never into a graph capture."""
+
     def make():
         import torch
 
+        with torch.cuda.stream(stream):
+            if torch.cuda.is_current_stream_capturing():
+                # Recorded from this thread into the executor's capture it would corrupt the graph and complete
+                # early; such a pin is declined instead (captures run in warm-up, before any pin is served).
+                raise StreamCapturing("the KV cache stream is capturing a CUDA graph")
         event = torch.cuda.Event(blocking=True)
         event.record(stream)
         return event

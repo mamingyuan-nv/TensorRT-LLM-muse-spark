@@ -159,6 +159,22 @@ def test_hint_names_the_donor_after_its_placement_is_noted():
     )
 
 
+def test_no_hint_for_a_worker_that_does_not_publish_endpoints_and_donors_rotate():
+    hinter = make_hinter()
+    blocks = hinter.blocks(chat("a" * 3000))
+    hinter.hint(1, "w1", blocks)
+    hinter.note(1, "w1", 0)
+    hinter.hint(2, "w0", blocks)
+    hinter.note(2, "w0", 2)
+    assert hinter.hint(3, "w9", blocks) is None, (
+        "w9 never asked for hints: an older worker would reject one"
+    )
+    assert hinter.stats.counts["skip_target_off"] == 1
+    hinter.set_endpoints("w2", EP)
+    donors = {hinter.hint(i, "w2", blocks)["r"] for i in range(4, 8)}
+    assert donors == {0, 2}, "equally deep holders take turns"
+
+
 def test_hint_thresholds_and_pending_bounds():
     hinter = make_hinter(min_tokens=10_000, pending=2)
     blocks = hinter.blocks(chat("a" * 4000))
@@ -216,6 +232,29 @@ def test_router_places_by_load_and_adds_the_hint():
         await r.finish_request_by_id(12)
 
     asyncio.run(run())
+
+
+def test_fleet_workers_report_the_rank_to_the_coordinator_only_for_a_hinting_router():
+    router = _serving_stack()
+    from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
+    posted = []
+
+    async def run(local):
+        delegating = router.CoordinatorDelegatingRouter("http://coordinator:1", local, "context")
+
+        async def capture(payload):
+            posted.append(payload)
+            delegating._kv_l1_notes_in_flight -= 1
+
+        delegating._post_kv_l1_note = capture
+        await delegating.note_ctx_placement(41, "w0", 3)
+        await asyncio.gather(*delegating._kv_l1_note_tasks)
+
+    asyncio.run(run(router.KvL1HintLoadBalancingRouter(ServerRole.CONTEXT, ["w0"])))
+    assert posted == [{"role": "context", "req_id": 41, "server": "w0", "rank": 3}]
+    asyncio.run(run(router.LoadBalancingRouter(ServerRole.CONTEXT, ["w0"])))
+    assert len(posted) == 1, "a plain load-balancing router keeps no index: nothing to report"
 
 
 def test_coordinator_keeps_the_hint_in_the_compact_route_info():

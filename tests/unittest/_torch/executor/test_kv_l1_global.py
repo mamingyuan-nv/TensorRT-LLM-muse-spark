@@ -22,6 +22,7 @@ copy plan. The node network is an in-process fake with one delivery thread and m
 """
 
 import contextlib
+import ipaddress
 import threading
 import time
 from collections import deque
@@ -49,6 +50,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.fabric import PeerFabric
 from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.global_protocol import (
     DECLINE,
     EXPORT,
+    GONE,
     GRANT,
     PIN,
     READY,
@@ -65,7 +67,10 @@ from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.global_protocol import (
     parse_reply,
     parse_request,
 )
-from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.global_service import L1GlobalService
+from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.global_service import (
+    L1GlobalService,
+    StreamCapturing,
+)
 from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.global_settings import GlobalSettings
 from tensorrt_llm._torch.pyexecutor.connectors.l1_peer.protocol import (
     PeerLoad,
@@ -102,6 +107,9 @@ class FakeGlobalChannel:
     def reply(self, identity, message):
         self.net.post(self, False, identity, message)
 
+    def drop(self, endpoint):
+        self.net.drops.append((self.endpoint, endpoint))
+
     def close(self, timeout_s=5.0):
         self.net.flush()
         self.closed = True
@@ -118,6 +126,9 @@ class FakeNet:
         self.held = set()  # endpoints whose replies are held back
         self.held_items = []
         self.dropped = []
+        self.drops = []
+        #: Exceptions a delivery raised (a handler bug); every World checks it is empty when it closes.
+        self.errors = []
         self.next_port = 41000
         self.stop = False
         self.busy = False
@@ -170,6 +181,8 @@ class FakeNet:
                 self.busy = True
             try:
                 self._deliver(src, to_donor, dest, message)
+            except Exception as exc:  # noqa: BLE001 - recorded, and checked when the world closes
+                self.errors.append(repr(exc))
             finally:
                 with self.cond:
                     self.busy = False
@@ -276,9 +289,9 @@ class World:
                 self.start(r, gsettings or gfast())
             self.workers.append(r)
 
-    def start(self, r, gsettings, channel_factory=None):
+    def start(self, r, gsettings, channel_factory=None, host="10.0.0.1"):
         memory = self.memory
-        return r.service.start_global(
+        started = r.service.start_global(
             gsettings,
             channel_factory=channel_factory or self.net.factory,
             remote_fabric_factory=lambda: PeerFabric(
@@ -288,9 +301,14 @@ class World:
                 r.pools,
             ),
             event_factory=r.events.make,
-            host_resolver=lambda host: "10.0.0.1",
+            host_resolver=lambda _: host,
             thread_init=lambda: None,
         )
+        if started:
+            r.service.on_routed(
+                {}, zero
+            )  # the first routing round: warm-up is over, pins are served
+        return started
 
     def endpoint(self, w):
         return self.workers[w].service.endpoints[0]
@@ -299,6 +317,7 @@ class World:
         for r in self.workers:
             r.service.shutdown(loaders_stopped=True)
         self.net.close()
+        assert not self.net.errors, f"a message handler raised: {self.net.errors}"
 
 
 @contextlib.contextmanager
@@ -383,7 +402,14 @@ def test_settings_defaults_switch_and_validation(monkeypatch):
     assert gs.l1_global_enabled()
     settings = GlobalSettings.from_env()
     assert settings == GlobalSettings()
-    assert settings.copy_window_s == 25.0 and "pin cap 4.00 GiB" in settings.describe()
+    assert settings.copy_window_s == 45.0 and "pin cap 4.00 GiB" in settings.describe()
+    assert gs.allowed_networks("", "10.1.2.3") == [ipaddress.ip_network("10.1.0.0/16")]
+    assert gs.allowed_networks("*", "10.1.2.3") is None
+    assert len(gs.allowed_networks("10.0.0.0/8, 192.168.1.0/24", "x")) == 2
+    monkeypatch.setenv(gs.ALLOW_ENV, "10.0.0.0/33")
+    with pytest.raises(ValueError, match=gs.ALLOW_ENV):
+        GlobalSettings.from_env()
+    monkeypatch.delenv(gs.ALLOW_ENV)
     monkeypatch.setenv(gs.OFFER_WAIT_ENV, "7")
     assert GlobalSettings.from_env().offer_wait_s == pytest.approx(0.007)
     monkeypatch.setenv(gs.LEASE_ENV, "4")
@@ -441,19 +467,23 @@ def test_messages_round_trip_and_malformed_ones_are_refused():
         [RELEASE, 1.5],
     ):
         assert parse_request(bad) is None, bad
-    grant = [GRANT, 7, 64, list(encode_pages([[1, 2, -1], [4]])), 30.0]
+    grant = [GRANT, 7, 64, list(encode_pages([[1, 2, -1], [4]])), 30.0, 12345]
     parsed = parse_reply(msgpack.unpackb(msgpack.packb(grant, use_bin_type=True), raw=False))
     assert parsed[0] == GRANT and [list(p) for p in parsed[3]] == [[1, 2, -1], [4]]
+    assert parsed[5] == 12345
+    assert parse_reply([GONE, 12345]) == [GONE, 12345]
     assert parse_reply([DECLINE, 7, "pin_cap"]) == [DECLINE, 7, "pin_cap"]
     assert parse_reply([DECLINE, 7, "x" * 300]) == [DECLINE, 7, "other"], (
         "no peer-chosen stats keys"
     )
     assert parse_reply([READY, 7]) == [READY, 7]
     for bad in (
-        [GRANT, 7, 0, [], 1.0],
-        [GRANT, 7, 4, [b"abc"], 1.0],
-        [GRANT, 7, 4, [], 0],
+        [GRANT, 7, 0, [], 1.0, 1],
+        [GRANT, 7, 4, [b"abc"], 1.0, 1],
+        [GRANT, 7, 4, [], 0, 1],
+        [GRANT, 7, 4, [], 1.0],  # no incarnation: an older donor
         [DECLINE, 7, 3],
+        [GONE, "x"],
     ):
         assert parse_reply(bad) is None, bad
 
@@ -481,7 +511,11 @@ def test_routes_state_machine_grant_ready_claim_load_release():
     assert routes.on_ready(5, now=0.2) and routes.loadable(5)
     assert routes.start_load(5) is route and routes.wait_ready(5, 0) is route
     assert not routes.unclaim(5), "a load in progress keeps its claim"
-    assert routes.release(5) == "tcp://d:1" and routes.release(5) is None
+    assert routes.release(5) is None and route.release_requested, (
+        "no RELEASE while a copy may be reading"
+    )
+    assert routes.forget(5) is None and routes.get(5) is route
+    assert routes.release(5, loader=True) == "tcp://d:1" and routes.release(5) is None
     assert woken
 
 
@@ -599,13 +633,42 @@ def test_offer_waits_a_bounded_time_for_a_grant_in_flight(small_chunks):  # noqa
         mapped(world2, 0, 1)
         world2.net.held.add(world2.endpoint(1))
         target.service.on_routed({0: [hinted(5, tokens, world2.endpoint(1))]}, zero)
-        threading.Timer(0.1, world2.net.release_held).start()
+        target.service._gsettings = gfast(offer_wait_s=5.0)
+        target.service._wait_budget_s = 5.0
+        timer = threading.Timer(0.05, world2.net.release_held)
+        timer.start()
         started = time.monotonic()
         offer = target.service.offer(5, 0)
+        timer.join()
         assert offer is not None and offer[1] == 6 * TPB
-        assert 0.05 < time.monotonic() - started < 0.5
+        assert time.monotonic() - started < 4.0, "returned on the grant, not at the end of the wait"
         assert target.service.gstats.totals["offer_waits"] == 1
         target.service.forget(5)
+
+
+def test_offer_waits_once_per_route_and_within_one_budget_per_round(small_chunks):  # noqa: F811
+    with world_of(2) as world2:
+        target, donor = world2.workers
+        tokens = list(range(850, 850 + 6 * TPB)) + [1]
+        cache_sequence(donor, tokens[:-1])
+        mapped(world2, 0, 1)
+        target.service._gsettings = gfast(offer_wait_s=0.1)
+        world2.net.held.add(world2.endpoint(1))
+        target.service.on_routed(
+            {0: [hinted(5, tokens, world2.endpoint(1)), hinted(6, tokens, world2.endpoint(1))]},
+            zero,
+        )
+        started = time.monotonic()
+        assert target.service.offer(5, 0) is None  # waited the round's whole budget
+        assert target.service.offer(6, 0) is None  # nothing left of it
+        assert target.service.offer(5, 0) is None  # never twice for one route
+        assert time.monotonic() - started < 0.5
+        assert target.service.gstats.totals["offer_waits"] == 1
+        assert target.service.gstats.totals["offer_late"] == 3
+        world2.net.release_held()
+        target.service.forget(5)
+        target.service.forget(6)
+        assert wait_until(lambda: not donor.service._donor.pins)
 
 
 def test_a_late_grant_is_kept_for_a_later_attempt_and_released_when_unused(small_chunks):  # noqa: F811
@@ -691,6 +754,9 @@ def test_skip_reasons_never_send_a_pin(small_chunks):  # noqa: F811
         assert totals.get("skip_importing", 0) == 0, (
             "an import starts only for a hint that would be used"
         )
+        outside = hinted(8, tokens, "tcp://192.168.7.7:41001")
+        service.on_routed({0: [outside]}, zero)
+        assert totals["skip_not_allowed"] == 1 and totals["hints"] == 5
         light = hinted(7, tokens, world2.endpoint(1))
         light_cls = type("LightExecutorRequest", (), {})
         light_request = light_cls()
@@ -698,14 +764,15 @@ def test_skip_reasons_never_send_a_pin(small_chunks):  # noqa: F811
         del light_request.input_token_ids
         light.request = light_request
         service.on_routed({0: [light]}, zero)
-        assert totals["skip_no_prompt"] == 1 and totals["hints"] == 5
+        assert totals["skip_no_prompt"] == 1 and totals["hints"] == 6
         service._gsettings = gfast(max_inflight=0)
         service.on_routed({0: [hinted(5, tokens, world2.endpoint(1))]}, zero)
         assert totals["skip_inflight_cap"] == 1
+        assert totals["hints"] == 7
         # A request placed on another rank of the worker is that rank's business.
         service._gsettings = gfast()
         service.on_routed({1: [hinted(6, tokens, world2.endpoint(1))]}, zero)
-        assert totals["hints"] == 6
+        assert totals["hints"] == 7
 
 
 def test_reach_scores_the_hinted_prefix_alike_on_every_rank(small_chunks):  # noqa: F811
@@ -721,6 +788,10 @@ def test_reach_scores_the_hinted_prefix_alike_on_every_rank(small_chunks):  # no
             "own worker: no cross-worker reach"
         )
         assert service.reach(item(3, tokens), 0, 0) == 0
+        long_hint = hinted(4, tokens, world2.endpoint(1), hint_tokens=100 * TPB)
+        assert service.reach(long_hint, 0, 0) == 10 * TPB, (
+            "never beyond the prompt (a text estimate can be)"
+        )
         service._gsettings = gfast(score=False)
         assert service.reach(it, 0, 0) == 0
 
@@ -812,7 +883,88 @@ def test_a_dead_donor_times_out_and_is_cooled_down(small_chunks):  # noqa: F811
         assert target.service.gstats.totals["skip_cooldown"] == 1, (
             "two failures in a row: skipped for a while"
         )
+        assert wait_until(lambda: world2.endpoint(1) not in target.service._remote._fabric.peers), (
+            "a donor given up is unmapped (its mapping would keep its memory allocated)"
+        )
+        assert target.service.gstats.totals["unmaps"] == 1
         donor.service._gchannel.closed = False
+
+
+def test_a_restarted_donor_is_never_read_through_the_old_mapping(small_chunks):  # noqa: F811
+    with world_of(2) as world2:
+        target, donor = world2.workers
+        tokens = list(range(1950, 1950 + 6 * TPB)) + [1]
+        donor_pages = cache_sequence(donor, tokens[:-1])
+        mapped(world2, 0, 1)
+        donor.service.incarnation += 2  # a new process answers on the same endpoint
+        target.service.on_routed({0: [hinted(54, tokens, world2.endpoint(1))]}, zero)
+        assert target.service.offer(54, 0) is None
+        assert target.service.gstats.totals["declined_remapped"] == 1
+        assert wait_until(lambda: not donor.service._donor.pins), "the pin is handed straight back"
+        assert wait_until(lambda: target.service.gstats.totals.get("unmaps") == 1)
+        # The next hint maps the new process (its EXPORT carries the new incarnation) and loads from it.
+        donor.service._export["incarnation"] = donor.service.incarnation
+        target.service.on_routed({0: [hinted(55, tokens, world2.endpoint(1))]}, zero)
+        assert target.service.gstats.totals["skip_importing"] == 2
+        assert wait_until(lambda: target.service._remote.ready(world2.endpoint(1)))
+        target.service.forget(55)
+        target.service.on_routed({0: [hinted(56, tokens, world2.endpoint(1))]}, zero)
+        offer = target.service.offer(56, 0)
+        assert offer is not None and target.service.claim(56)
+        pages = target_pages(target, 0, offer[1])
+        assert load(target.service, 56, offer[1], pages) is None
+        assert_byte_exact(world2, target, donor, PeerLoad(56, -1, 0, offer[1], pages), donor_pages)
+
+
+def test_a_donor_shutting_down_tells_its_importers_to_unmap(small_chunks):  # noqa: F811
+    world = World(2)
+    try:
+        target, donor = world.workers
+        mapped(world, 0, 1)
+        assert world.endpoint(1) in target.service._remote._fabric.peers
+        donor.service.shutdown(loaders_stopped=True)
+        assert wait_until(lambda: world.endpoint(1) not in target.service._remote._fabric.peers)
+        assert target.service.gstats.totals["invalidated_gone"] == 1
+    finally:
+        target.service.shutdown(loaders_stopped=True)
+        world.net.close()
+
+
+def test_pins_wait_for_the_executors_scheduling_and_warm_up(small_chunks):  # noqa: F811
+    with world_of(2) as world2:
+        target, donor = world2.workers
+        tokens = list(range(1960, 1960 + 6 * TPB)) + [1]
+        cache_sequence(donor, tokens[:-1])
+        mapped(world2, 0, 1)
+        donor.service._gsettings = gfast(grant_timeout_s=0.4)
+        with (
+            donor.service.scheduling_gate()
+        ):  # the donor's executor schedules for longer than the pin may wait
+            target.service.on_routed({0: [hinted(57, tokens, world2.endpoint(1))]}, zero)
+            assert target.service.global_routes.wait_reply(57, 2.0)
+        assert target.service.gstats.totals["declined_busy"] == 1
+        target.service.forget(57)
+        with donor.service.scheduling_gate():
+            target.service.on_routed({0: [hinted(58, tokens, world2.endpoint(1))]}, zero)
+            time.sleep(0.02)
+        assert target.service.offer(58, 0) is not None, (
+            "a short scheduling pass only delays the pin"
+        )
+        target.service.forget(58)
+
+        def capturing():
+            raise StreamCapturing("capturing")
+
+        donor.service._event_factory = capturing
+        target.service.on_routed({0: [hinted(59, tokens, world2.endpoint(1))]}, zero)
+        assert target.service.offer(59, 0) is None
+        assert target.service.gstats.totals["declined_busy"] == 2
+        donor.service._event_factory = donor.events.make
+        donor.service._serving = False  # before its first routing round (warm-up)
+        target.service.on_routed({0: [hinted(60, tokens, world2.endpoint(1))]}, zero)
+        assert target.service.offer(60, 0) is None
+        assert target.service.gstats.totals["declined_warming"] == 1
+        assert wait_until(lambda: not donor.service._donor.pins)
 
 
 def test_a_donor_that_does_not_export_is_cooled_down(small_chunks):  # noqa: F811
@@ -942,7 +1094,7 @@ def test_start_global_is_all_or_nothing_across_the_workers_ranks(small_chunks): 
     net.close()
 
 
-def test_switch_off_builds_phase_a_exactly(monkeypatch):
+def test_the_global_entry_builds_the_global_class_through_phase_as_start(monkeypatch):
     from tensorrt_llm._torch.pyexecutor.connectors.l1_peer import service as service_module
 
     monkeypatch.setenv("TRTLLM_KV_L1_PEER", "1")
@@ -1032,12 +1184,8 @@ def test_end_to_end_over_the_real_zmq_channel(small_chunks):  # noqa: F811
     world = World(2, start=False)
     try:
         for r in world.workers:
-            assert world.start(r, gfast(), channel_factory=ZmqChannel)
-        assert world.workers[0].service.endpoints[0].startswith("tcp://10.0.0.1:")
-        # Bound on every interface, advertised as 10.0.0.1 (the resolver's answer): reach them on loopback here.
-        for r in world.workers:
-            r.service.endpoints = [r.service._gchannel.endpoint.replace("10.0.0.1", "127.0.0.1")]
-            r.service._own_endpoints = frozenset(r.service.endpoints)
+            assert world.start(r, gfast(), channel_factory=ZmqChannel, host="127.0.0.1")
+        assert world.workers[0].service.endpoints[0].startswith("tcp://127.0.0.1:")
         target, donor = world.workers
         tokens = list(range(3100, 3100 + 8 * TPB)) + [7]
         donor_pages = cache_sequence(donor, tokens[:-1])
