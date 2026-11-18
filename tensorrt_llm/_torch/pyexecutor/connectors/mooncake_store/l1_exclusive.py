@@ -91,7 +91,6 @@ from array import array
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from itertools import islice
-from types import SimpleNamespace
 from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -270,38 +269,82 @@ class L1Settings:
         )
 
 
-def _split_event(event, blocks: int, tokens_per_block: int):
-    """(the first `blocks` blocks of a KV event, the rest), or (None, None) when it cannot be split.
+class _Run:
+    """A drained KV event, read once. The native event (nanobind `def_ro` of a std::vector) builds a new Python list
+    at every attribute access -- 640k ints for the tokens of a 20k-block load -- so it is read exactly once, here,
+    and the backlog hands the mirror parts of it (`take`) without copying what is left.
 
     A removed run splits anywhere (the mirror applies its blocks one by one). A stored run splits at a block boundary
-    when its tokens are whole blocks: the rest names the head's last block as its parent, exactly what the mirror
-    links an unsplit run's next block to. A stored run with a partial block (which the mirror does not track) is not
-    split. Only the attributes the mirror reads are carried over.
+    when its tokens are whole blocks: the rest names the last block taken as its parent, exactly what the mirror links
+    an unsplit run's next block to. A stored run with a partial block (which the mirror does not track) is not split.
     """
-    hashes = list(event.block_hashes)
-    token_ids = getattr(event, "token_ids", None)
-    if token_ids is None:
-        return SimpleNamespace(block_hashes=hashes[:blocks]), SimpleNamespace(
-            block_hashes=hashes[blocks:]
+
+    __slots__ = ("block_hashes", "token_ids", "parent_block_hash", "lora_id", "start")
+
+    def __init__(self, block_hashes, token_ids=None, parent_block_hash=None, lora_id=None):
+        self.block_hashes = block_hashes
+        self.token_ids = token_ids
+        self.parent_block_hash = parent_block_hash
+        self.lora_id = lora_id
+        #: Blocks of this run the mirror has taken already.
+        self.start = 0
+
+    @classmethod
+    def read(cls, event) -> "_Run":
+        tokens = getattr(event, "token_ids", None)
+        if tokens is None:
+            return cls([int(h) for h in event.block_hashes])
+        return cls(
+            [int(h) for h in event.block_hashes],
+            list(tokens),
+            getattr(event, "parent_block_hash", None),
+            getattr(event, "lora_id", None),
         )
-    tokens = list(token_ids)
-    if not 0 < blocks < len(hashes) or len(tokens) != len(hashes) * tokens_per_block:
-        return None, None
-    lora_id = getattr(event, "lora_id", None)
-    cut = blocks * tokens_per_block
-    head = SimpleNamespace(
-        block_hashes=hashes[:blocks],
-        token_ids=tokens[:cut],
-        parent_block_hash=getattr(event, "parent_block_hash", None),
-        lora_id=lora_id,
-    )
-    tail = SimpleNamespace(
-        block_hashes=hashes[blocks:],
-        token_ids=tokens[cut:],
-        parent_block_hash=hashes[blocks - 1],
-        lora_id=lora_id,
-    )
-    return head, tail
+
+    @property
+    def stored(self) -> bool:
+        return self.token_ids is not None
+
+    def left(self) -> int:
+        return len(self.block_hashes) - self.start
+
+    def waiting_wires(self):
+        return islice(self.block_hashes, self.start, None)
+
+    def splittable(self, tokens_per_block: int) -> bool:
+        return (
+            self.token_ids is None
+            or len(self.token_ids) == len(self.block_hashes) * tokens_per_block
+        )
+
+    def take(self, blocks: int, tokens_per_block: int) -> "_Run":
+        """The next `blocks` blocks (all that is left if fewer, or if the run cannot be split), as a run of their
+        own; this run keeps the rest."""
+        begin = self.start
+        if blocks >= self.left() or not self.splittable(tokens_per_block):
+            end = len(self.block_hashes)
+        else:
+            end = begin + blocks
+        if begin == 0 and end == len(self.block_hashes):
+            head = _Run(self.block_hashes, self.token_ids, self.parent_block_hash, self.lora_id)
+        else:
+            head = _Run(
+                self.block_hashes[begin:end],
+                None
+                if self.token_ids is None
+                else self.token_ids[begin * tokens_per_block : end * tokens_per_block],
+                self.parent_block_hash
+                if begin == 0 or self.token_ids is None
+                else self.block_hashes[begin - 1],
+                self.lora_id,
+            )
+        self.start = end
+        return head
+
+    def keep_only(self, wires: List[int]) -> None:
+        """A removed run's waiting blocks become `wires` (the others were applied ahead)."""
+        self.block_hashes = wires
+        self.start = 0
 
 
 # ---- native pieces (stood in for by fakes in unit tests) ----
@@ -1117,7 +1160,7 @@ class L1Presaver:
         `CATCH_UP_ITERS` iterations once nothing more arrives; all of it once it outgrew the mirror's cap), and no
         more than `apply_ms` of host time once a part went in (parts of APPLY_PART blocks). Each drain is applied
         as its own `L1Mirror.apply`, in parts when a bound cuts it (`final=False` until its end); a run a bound cuts
-        is split at a block boundary (`_split_event`), or taken whole when it cannot be. Holds and releases that
+        is split at a block boundary (`_Run.take`), or taken whole when it cannot be. Holds and releases that
         came while events waited run between the drains they came between. Removals of known blocks left waiting
         go ahead (`_remove_ahead`); with `apply` False that is all that is applied (the after-schedule drain).
         """
@@ -1127,8 +1170,9 @@ class L1Presaver:
         drained = self._sink.drain_iteration_events()
         if drained or backlog:
             for event in drained:
-                blocks = len(event.block_hashes)
-                backlog.append(("event", event, blocks))
+                run = _Run.read(event)
+                blocks = run.left()
+                backlog.append(("event", run, blocks))
                 self._backlog_blocks += blocks
             backlog.append(("end", None, 0))
         if not apply:
@@ -1161,19 +1205,13 @@ class L1Presaver:
             else:
                 if budget <= 0 or (progressed and time.perf_counter() >= deadline):
                     break
-                take = min(blocks, budget, APPLY_PART)
-                head = None
-                if take < blocks:
-                    head, tail = _split_event(item, take, self.tokens_per_block)
-                if head is not None:
-                    backlog[0] = ("event", tail, blocks - take)
-                    part.append(head)
+                head = item.take(min(blocks, budget, APPLY_PART), self.tokens_per_block)
+                take = len(head.block_hashes)  # all of it for a stored run with a partial block
+                part.append(head)
+                if item.left():
+                    backlog[0] = ("event", item, item.left())
                 else:
-                    take = (
-                        blocks  # whole (or a stored run with a partial block, which is not split)
-                    )
                     backlog.popleft()
-                    part.append(item)
                 self._backlog_blocks -= take
                 budget -= take
                 in_part += take
@@ -1198,8 +1236,8 @@ class L1Presaver:
         for index, (kind, item, blocks) in enumerate(backlog):
             if kind != "event" or not blocks:
                 continue
-            if getattr(item, "token_ids", None) is not None:
-                stores.update(int(wire) for wire in item.block_hashes)
+            if item.stored:
+                stores.update(item.waiting_wires())
             else:
                 removals.append(index)
         nodes = self.mirror.nodes
@@ -1207,14 +1245,14 @@ class L1Presaver:
         for index in removals:
             _, item, blocks = backlog[index]
             keep = []
-            for wire in item.block_hashes:
-                wire = int(wire)
+            for wire in item.waiting_wires():
                 if wire in nodes and wire not in stores:
                     ahead.append(wire)
                 else:
                     keep.append(wire)
             if len(keep) != blocks:
-                backlog[index] = ("event", SimpleNamespace(block_hashes=keep), len(keep))
+                item.keep_only(keep)
+                backlog[index] = ("event", item, len(keep))
                 self._backlog_blocks -= blocks - len(keep)
         if ahead:
             self.mirror.remove_now(ahead, iteration)
