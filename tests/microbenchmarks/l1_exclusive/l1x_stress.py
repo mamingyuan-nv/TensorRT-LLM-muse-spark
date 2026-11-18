@@ -495,7 +495,6 @@ def replay(a, checks, summary, env):
     next_pin = started + (rng.expovariate(pin_rate) if pin_rate > 0 else math.inf)
     iteration = 0
     previous = None
-    stats_of = presaver._stats
 
     def admit(spec):
         pool_tokens, computed_tokens = spec
@@ -737,7 +736,6 @@ def replay(a, checks, summary, env):
                 "p90": q(after, 0.9),
                 "max": after[-1] if after else 0,
             },
-            "rescue_wait_ms": getattr(stats_of, "rescue_wait_ms", 0.0),
             "gc": {"ms": round(env.gc_state["ms"], 1), "collections": env.gc_state["count"]},
             "report": line,
         }
