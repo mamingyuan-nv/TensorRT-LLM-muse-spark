@@ -322,6 +322,14 @@ def scan_nonfinite(
         )
 
 
+def _device_bytes(address: int, size: int) -> torch.Tensor:
+    """A host copy of `size` device bytes at `address` (diagnostics only)."""
+    from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+
+    view = convert_to_torch_tensor(TensorWrapper(int(address), torch.uint8, shape=(int(size),), strides=(1,)))
+    return view.cpu()
+
+
 class _nullcontext:
     def __enter__(self):
         return self
@@ -2803,6 +2811,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         (stream or torch.cuda.current_stream()).synchronize()
         elements = int(counts[0].item())
         bad_keys: List[str] = []
+        bad_pages: List[int] = []
         if elements:
             bad_pages = sorted({page for page, count in zip(scan_pages, per.tolist()) if count})
             bad_keys = [keys[i] for i in bad_pages]
@@ -2828,9 +2837,43 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             logger.warning(
                 f"mooncake-store rank {self._rank} non-finite scan: the load of request(s) "
                 f"{sorted({entry.request_id for entry in transfers})} brought {elements} non-finite KV elements in "
-                f"{len(bad_keys)} of {len(keys)} pages; {removed} of those keys removed from the store"
+                f"{len(bad_keys)} of {len(keys)} pages; {removed} of those keys removed from the store; "
+                + self._describe_nonfinite_pages(keys, addresses, sizes, page_groups, bad_pages)
             )
         return elements
+
+    def _describe_nonfinite_pages(self, keys, addresses, sizes, page_groups, bad_pages, limit: int = 4) -> str:
+        """Where the non-finite elements sit in the first `limit` bad pages (rare path; one device-to-host copy per
+        region): key, layer group, and per region its element size, count, first / last byte offset and the 4 KiB
+        chunks hit -- a fixed offset or size points at a specific writer."""
+        parts = []
+        for page in bad_pages[:limit]:
+            group = page_groups[page] if page < len(page_groups) else -1
+            elements = self._region_elements.get(group, ())
+            regions = []
+            for j, (address, size) in enumerate(zip(addresses[page], sizes[page])):
+                element = elements[j] if j < len(elements) else 0
+                if element not in _NONFINITE_BITS:
+                    regions.append(f"r{j}:skipped")
+                    continue
+                try:
+                    host = _device_bytes(int(address), int(size))
+                except Exception as exc:  # noqa: BLE001 - a diagnostic must not fail the load path
+                    regions.append(f"r{j}:unread({type(exc).__name__})")
+                    continue
+                words = host.view(torch.int16 if element == 2 else torch.uint8).to(torch.int32)
+                mask = (words & _NONFINITE_BITS[element]) == _NONFINITE_BITS[element]
+                hits = torch.nonzero(mask).flatten() * element
+                if hits.numel() == 0:
+                    regions.append(f"r{j}(e{element}):0")
+                    continue
+                chunks = torch.unique(hits // 4096)
+                regions.append(
+                    f"r{j}(e{element},{int(size)}B):{hits.numel()} at [{int(hits[0])},{int(hits[-1])}] "
+                    f"in {chunks.numel()} 4KiB chunks [{int(chunks[0])}..{int(chunks[-1])}]"
+                )
+            parts.append(f"key {keys[page]} lg{group} {' '.join(regions)}")
+        return "; ".join(parts)
 
     def _maybe_report_scans(self) -> None:
         """Executor thread, at most once a minute: the scan totals when they changed."""
