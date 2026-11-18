@@ -126,6 +126,8 @@ def slots_env(monkeypatch):
     monkeypatch.delenv(l1_exclusive.RESCUE_WAIT_MS_ENV, raising=False)
     # Computed blocks exclusive too: the rescue mechanics on the blocks a request computes (write-through mode below).
     monkeypatch.setenv(l1_slots.WRITE_THROUGH_ENV, "0")
+    # The store self-test (default on) writes its own objects into the fake store; these tests count stored objects.
+    monkeypatch.setenv("TRTLLM_MOONCAKE_STORE_SELFTEST", "0")
     set_sizes(monkeypatch, ring_pages=64, window_pages=16, iter_pages=32)
 
 
