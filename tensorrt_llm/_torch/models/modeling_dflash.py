@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import math
+import os
 from dataclasses import replace
 from typing import Callable, Dict, Optional, Tuple
 
@@ -31,6 +32,10 @@ from ..speculative.dflash_attention import (
 from ..speculative.interface import SpeculativeDecodingMode
 from ..utils import maybe_compile
 from .modeling_utils import FUSED_MODULE_COMPONENTS, get_model_architecture, register_draft_model
+
+#: TRTLLM_DFLASH_ZERO_V_TAIL=1 (default off): zero the stale V rows past each sequence's KV length in its last
+#: page of the drafter's paged context cache before the TRTLLM-Gen block attention (flashinfer_trtllm_gen.zero_v_tails).
+_DFLASH_ZERO_V_TAIL = os.environ.get("TRTLLM_DFLASH_ZERO_V_TAIL", "0") == "1"
 
 
 def dspark_layer_window_size(
@@ -1892,6 +1897,21 @@ class DFlashForCausalLM(nn.Module):
                     kv_last_page_len=kv_last_page_len,
                     kv_layout="HND",
                 )
+                if _DFLASH_ZERO_V_TAIL:
+                    # TRTLLM_DFLASH_ZERO_V_TAIL=1: the block attention loads whole pages, so stale
+                    # non-finite V rows past seq_lens_after in the last page would turn the block's
+                    # rows into NaN (P = 0 times NaN). Zero them; rows below are untouched.
+                    from ..attention.backends.fmha.flashinfer_trtllm_gen import zero_v_tails
+
+                    zero_v_tails(
+                        layer_cache[:, 1],
+                        block_tables,
+                        seq_lens_after,
+                        B,
+                        page_size,
+                        site="dflash",
+                        key=layer_idx,
+                    )
                 out = torch.empty_like(Q_bshd)
                 q_flat = Q_bshd.reshape(-1, num_heads_per_rank, head_dim)
                 out_flat = out.reshape(-1, num_heads_per_rank, head_dim)

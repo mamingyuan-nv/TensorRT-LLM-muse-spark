@@ -137,6 +137,186 @@ def _audit_v_tails(rows: torch.Tensor, stale: torch.Tensor) -> None:
         )
 
 
+#: ``TRTLLM_FP8_GEN_ZERO_V_TAIL=1`` (default off): the generation-side twin of the context zeroing above. After the
+#: generation preprocess has appended the step's K/V (or ``prep_append_fold`` did) and before the decode FMHA (built-in
+#: trtllm-gen or the ``global_verify_split_kv`` stand-in) runs on an 8-bit KV cache, zero the V rows past each
+#: sequence's KV length in its last page. Covers every way a gen rank can hold stale bytes there: the tail of the last
+#: prompt page received from the context server, a page newly taken for decode (whatever its previous owner left), and
+#: rows of rejected drafts after a rollback. The last page holds the row this step wrote, so the sequence owns it; rows
+#: below the KV length are never written, so the output is bitwise unchanged whenever the stale rows were finite. One
+#: Triton launch per layer (CUDA-graph safe, no host sync).
+_FP8_GEN_ZERO_V_TAIL = os.environ.get("TRTLLM_FP8_GEN_ZERO_V_TAIL", "0") == "1"
+#: ``TRTLLM_DFLASH_ZERO_V_TAIL=1`` (default off): the same zeroing on the DFlash drafter's paged (BF16) context cache
+#: (``modeling_dflash``, TRTLLM drafter backend), before each drafter layer's block attention.
+_DFLASH_ZERO_V_TAIL = os.environ.get("TRTLLM_DFLASH_ZERO_V_TAIL", "0") == "1"
+#: ``TRTLLM_GEN_V_TAIL_AUDIT=<S>`` (diagnostic, default 0 = off; needs one of the two zeroings above): count, on the
+#: device inside the zeroing kernel, the non-finite elements it removes (e4m3 0x7F / 0xFF; BF16 / FP16 Inf or NaN) and
+#: the (sequence, KV head) tails that held any. One layer per site mirrors the totals into pinned host memory (an async
+#: copy, captured with the graph); a daemon thread reads that memory (no CUDA call) every S seconds and logs a WARNING
+#: line when the totals changed.
+_GEN_V_TAIL_AUDIT_S = float(os.environ.get("TRTLLM_GEN_V_TAIL_AUDIT", "0") or 0)
+_GEN_V_TAIL_AUDIT: dict = {}
+_GEN_V_TAIL_AUDIT_THREAD: list = []
+#: Bits that are all set exactly in a non-finite value, per element size (e4m3fn NaN: S.1111.111; BF16 Inf/NaN).
+_NONFINITE_MASK = {1: 0x7F, 2: 0x7F80}
+
+
+@lru_cache(maxsize=None)
+def _zero_v_tail_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        pool,
+        table,
+        lens,
+        counts,
+        table_stride,
+        page_stride,
+        head_stride,
+        PAGE: tl.constexpr,
+        ROW: tl.constexpr,
+        BLOCK: tl.constexpr,
+        AUDIT: tl.constexpr,
+        MASK: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        h = tl.program_id(1)
+        n = tl.load(lens + b).to(tl.int64)
+        rem = n % PAGE
+        valid = (n > 0) & (rem > 0)
+        last = tl.maximum(n - 1, 0) // PAGE
+        page = tl.load(table + b * table_stride + last, mask=valid, other=0).to(tl.int64)
+        base = pool + page * page_stride + h * head_stride + rem * ROW
+        count = tl.where(valid, (PAGE - rem) * ROW, 0)
+        hits = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, PAGE * ROW, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            m = offs < count
+            if AUDIT:
+                x = tl.load(base + offs, mask=m, other=0)
+                hits += (((x & MASK) == MASK) & m).to(tl.int32)
+            tl.store(base + offs, tl.zeros([BLOCK], dtype=pool.dtype.element_ty), mask=m)
+        if AUDIT:
+            total = tl.sum(hits, axis=0).to(tl.int64)
+            tl.atomic_add(counts, total)
+            tl.atomic_add(counts + 1, (total > 0).to(tl.int64))
+
+    return kernel
+
+
+def _gen_v_tail_audit_slot(site: str, key, device: torch.device):
+    """The audit counters of ``site`` (``None`` while off) and whether ``key`` (a layer) mirrors them to the host."""
+    if _GEN_V_TAIL_AUDIT_S <= 0:
+        return None, False
+    slot = _GEN_V_TAIL_AUDIT.get(site)
+    if slot is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None, False  # allocate on an eager call (the warm-up runs before any capture)
+        slot = {
+            "counts": torch.zeros(2, dtype=torch.int64, device=device),
+            "host": torch.zeros(2, dtype=torch.int64, pin_memory=True),
+            "key": key,
+        }
+        _GEN_V_TAIL_AUDIT[site] = slot
+        if not _GEN_V_TAIL_AUDIT_THREAD:
+            import threading
+
+            thread = threading.Thread(target=_gen_v_tail_audit_loop, name="gen-v-tail-audit", daemon=True)
+            _GEN_V_TAIL_AUDIT_THREAD.append(thread)
+            thread.start()
+    return slot, slot["key"] == key
+
+
+def _gen_v_tail_audit_loop() -> None:
+    import time
+
+    seen: dict = {}
+    logger.warning(f"Gen V-tail audit armed: totals logged every {_GEN_V_TAIL_AUDIT_S:g} s when they change")
+    while True:
+        time.sleep(_GEN_V_TAIL_AUDIT_S)
+        for site, slot in list(_GEN_V_TAIL_AUDIT.items()):
+            values = tuple(slot["host"].tolist())  # pinned host memory written by a captured async copy
+            if values != seen.get(site, (0, 0)):
+                seen[site] = values
+                logger.warning(
+                    f"Gen V-tail audit [{site}]: {values[1]} (sequence, KV head) last-page V tails held non-finite "
+                    f"values ({values[0]} elements zeroed)"
+                )
+
+
+def zero_v_tails(
+    v_pages: torch.Tensor,
+    v_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+    site: str = "gen",
+    key=None,
+) -> None:
+    """Zero the V rows at and past ``kv_lens[b]`` in sequence b's last page, nothing else.
+
+    ``v_pages`` is ``[pages, kv_heads, tokens_per_block, head_dim]`` (any page / head strides; rows of a head
+    contiguous), ``v_table`` ``[batch, max_pages]`` holds sequence b's V page ids (last stride 1), ``kv_lens`` the KV
+    lengths the attention will use (int32 / int64). Sequences whose length fills the page (or is 0) write nothing.
+    """
+    if batch_size <= 0:
+        return
+    heads, page, dim = v_pages.shape[1:]
+    if page != tokens_per_block:
+        raise ValueError(f"V-tail zeroing: page {page} != tokens_per_block {tokens_per_block}")
+    if v_pages.stride(-1) != 1 or v_pages.stride(-2) != dim or v_table.stride(-1) != 1:
+        raise ValueError("V-tail zeroing needs contiguous rows and a unit-stride page table")
+    elt = v_pages.element_size()
+    if not v_pages.is_cuda or elt not in _NONFINITE_MASK:
+        _zero_v_tails_reference(v_pages, v_table, kv_lens, batch_size, tokens_per_block)
+        return
+    words = v_pages.view(torch.uint8 if elt == 1 else torch.int16)
+    slot, report = _gen_v_tail_audit_slot(site, key, v_pages.device)
+    block = min(triton_next_pow2(page * dim), 4096)
+    _zero_v_tail_kernel()[(batch_size, heads)](
+        words,
+        v_table,
+        kv_lens,
+        slot["counts"] if slot is not None else kv_lens,
+        v_table.stride(0),
+        words.stride(0),
+        words.stride(1),
+        PAGE=page,
+        ROW=dim,
+        BLOCK=block,
+        AUDIT=slot is not None,
+        MASK=_NONFINITE_MASK[elt],
+    )
+    if report:
+        slot["host"].copy_(slot["counts"], non_blocking=True)
+
+
+def triton_next_pow2(n: int) -> int:
+    return 1 << max(int(n) - 1, 0).bit_length()
+
+
+def _zero_v_tails_reference(
+    v_pages: torch.Tensor,
+    v_table: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+) -> None:
+    """Torch twin of :func:`zero_v_tails` (CPU, unit tests)."""
+    lens = kv_lens[:batch_size].to(torch.int64)
+    rem = torch.remainder(lens, tokens_per_block)
+    last = torch.div(lens - 1, tokens_per_block, rounding_mode="floor").clamp_min(0)
+    pages = v_table[:batch_size].gather(1, last.unsqueeze(1)).squeeze(1).to(torch.int64)
+    slots = torch.arange(tokens_per_block, device=lens.device)
+    stale = (slots.unsqueeze(0) >= rem.unsqueeze(1)) & (rem.unsqueeze(1) > 0) & (lens.unsqueeze(1) > 0)
+    rows = v_pages.index_select(0, pages)
+    rows.masked_fill_(stale[:, None, :, None], 0)
+    keep = stale.any(dim=1)  # a page two sequences point at (graph padding) is written by the stale ones only
+    v_pages.index_copy_(0, pages[keep], rows[keep])
+
+
 def _install_flashinfer_mla_decode_tuning_config_cache() -> None:
     """Work around an autotuner cache pathology on flashinfer 0.6.15's MLA decode path.
 
@@ -1367,6 +1547,22 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         has_fp4_kv = QuantMode(attn.quant_mode).has_fp4_kv_cache()
         if has_fp4_kv and kv_scale_pool is None:
             raise RuntimeError("trtllm-gen FP4 KV cache requires KV scale pool.")
+        if (
+            _FP8_GEN_ZERO_V_TAIL
+            and not params.is_cross
+            and kv_pool is not None
+            and kv_pool.element_size() == 1
+            and not has_fp4_kv
+        ):
+            zero_v_tails(
+                kv_pool,
+                block_tables[:batch_beam, 1, :],
+                params.sequence_lengths,
+                batch_beam,
+                params.tokens_per_block,
+                site="target",
+                key=attn.local_layer_idx,
+            )
         if has_fp4_kv or fp8_context_fmha:
             q_processed = (
                 q_processed.view(torch.uint8)
