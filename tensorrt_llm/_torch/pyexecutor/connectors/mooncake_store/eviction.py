@@ -469,9 +469,33 @@ class UnitIndex:
 # leases (gen relay)
 
 
+def merge_ranges(ranges: Sequence[Sequence[int]]) -> List[List[int]]:
+    """Sorted, disjoint, merged [lo, hi) block ranges."""
+    out: List[List[int]] = []
+    for lo, hi in sorted((int(a), int(b)) for a, b in ranges if int(b) > int(a)):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return out
+
+
+def runs(blocks: Sequence[int]) -> List[List[int]]:
+    """[lo, hi) ranges of a set of block ordinals."""
+    return merge_ranges([(b, b + 1) for b in blocks])
+
+
+def range_blocks(ranges: Sequence[Sequence[int]]) -> int:
+    return sum(int(hi) - int(lo) for lo, hi in ranges)
+
+
 @dataclass
 class Lease:
-    """A context-only request's prompt end whose KV a generation rank holds while it decodes (gen relay)."""
+    """A context-only request's prompt end whose KV a generation rank holds while it decodes (gen relay).
+
+    Bookkeeping is per request: what went is a few [lo, hi) block ranges (a leased end loses one suffix, split only
+    where a lookup was reading a block), never an object per block.
+    """
 
     lease_id: int
     #: The leased unit (its end's uid) and its first leasable block; blocks [floor, end) may go while the lease lives.
@@ -480,20 +504,23 @@ class Lease:
     end: int
     granted: float
     rank: int = -1
-    #: Block ordinal -> chain hash of every block removed (or found gone) while the lease was live: what comes back.
-    removed: Dict[int, bytes] = field(default_factory=dict)
+    #: [lo, hi) ranges of blocks removed (or found gone) while the lease was live: what comes back.
+    removed: List[List[int]] = field(default_factory=list)
     #: No removal is tried before this time (a block was refused: a lookup is reading it).
     retry_at: float = 0.0
     #: Nothing more of it is removable (swept down to its floor or to a block another session holds).
     swept: bool = False
-    #: When the generation rank released it, and the blocks it was told to put back.
+    #: When the generation rank released it, and the ranges it was told to put back.
     released: float = 0.0
-    relay_blocks: List[int] = field(default_factory=list)
+    relay_ranges: List[List[int]] = field(default_factory=list)
+
+    def removed_blocks(self) -> int:
+        return range_blocks(self.removed)
 
 
 class LeaseBook:
     """Live and relaying leases over a `UnitIndex`: what may go first, what went, what comes back. Pure bookkeeping;
-    removals go through the callable `evict` is given.
+    removals go through the callable `evict` is given. Runs in the evictor process, never on an executor thread.
 
     Session-unique blocks of a leased unit U: walking down from U's last block to its floor, block b may go while no
     retained end other than U and U's ancestors (ends on U's own path: the same conversation's earlier turns) holds
@@ -524,6 +551,9 @@ class LeaseBook:
             "landed_failed_blocks": 0, "landed_unknown": 0, "dropped": 0, "expired": 0, "relay_expired": 0,
             "broken_units": 0,
         }
+        #: Seconds spent sweeping leases (walk + removal RPCs), in all and the longest single sweep.
+        self.sweep_s = 0.0
+        self.sweep_max_s = 0.0
 
     # ---- grant / release ----
 
@@ -548,7 +578,8 @@ class LeaseBook:
         return True
 
     def release(self, lease_id: int, gen_blocks: int, now: float) -> Tuple[dict, bytes]:
-        """The generation rank finished `lease_id` and holds `gen_blocks` prompt blocks: the blocks to put back.
+        """The generation rank finished `lease_id` and holds `gen_blocks` prompt blocks: the ranges to put back, and
+        their blocks' chain hashes (16 B each, in order).
 
         The lease stops being evictable here, so what the reply does not name stays in the pool.
         """
@@ -568,46 +599,48 @@ class LeaseBook:
             self._tombstone(lease_id)
             self.stats["release_none"] += 1
             return {"status": "none"}, b""
-        blocks = sorted(b for b in lease.removed if b < int(gen_blocks))
-        if len(blocks) < len(lease.removed):
+        limit = int(gen_blocks)
+        ranges = [[lo, min(hi, limit)] for lo, hi in lease.removed if lo < limit]
+        if range_blocks(ranges) < lease.removed_blocks():
             # The generation rank holds fewer prompt blocks than went: the rest cannot come back.
             self.stats["release_short"] += 1
             self._broken(unit)
-        if not blocks:
+        if not ranges:
             self._tombstone(lease_id)
             return {"status": "none"}, b""
-        lease.relay_blocks = blocks
+        lease.relay_ranges = ranges
         self.relaying[lease_id] = lease
+        blocks = range_blocks(ranges)
         self.stats["release_relay"] += 1
-        self.stats["relay_blocks"] += len(blocks)
-        page_bytes = sum(self.index.bytes_per_page[g] for g in self.index.global_groups)
-        self.stats["relay_bytes"] += len(blocks) * page_bytes
+        self.stats["relay_blocks"] += blocks
+        self.stats["relay_bytes"] += blocks * sum(self.index.bytes_per_page[g] for g in self.index.global_groups)
         header = {
             "status": "relay",
             "id": int(lease_id),
             "end": int(unit.end),
-            "blocks": blocks,
+            "ranges": ranges,
             "groups": [int(g) for g in self.index.global_groups],
             "ns": {str(g): self.index.namespaces[g] for g in self.index.global_groups},
             "bpp": {str(g): int(self.index.bytes_per_page[g]) for g in self.index.global_groups},
             "tpb": int(self.index.tokens_per_block),
         }
-        return header, b"".join(lease.removed[b] for b in blocks)
+        width = HASH_DIGEST_BYTES
+        return header, b"".join(unit.path[lo * width:hi * width] for lo, hi in ranges)
 
-    def landed(self, lease_id: int, failed: Sequence[int], now: float) -> None:
-        """The relay of `lease_id` is over; `failed` lists the blocks it could not put back."""
+    def landed(self, lease_id: int, failed: Sequence[Sequence[int]], now: float) -> None:
+        """The relay of `lease_id` is over; `failed` lists the [lo, hi) ranges it could not put back."""
         lease = self.relaying.pop(lease_id, None)
         if lease is None:
             self.stats["landed_unknown"] += 1
             return
         self._tombstone(lease_id)
-        failed = {int(b) for b in failed}
-        self.stats["landed_ok_blocks"] += len(lease.relay_blocks) - len(failed & set(lease.relay_blocks))
-        self.stats["landed_failed_blocks"] += len(failed)
+        failed_blocks = range_blocks(merge_ranges(failed))
+        self.stats["landed_ok_blocks"] += max(0, range_blocks(lease.relay_ranges) - failed_blocks)
+        self.stats["landed_failed_blocks"] += failed_blocks
         unit = self.index.units.get(lease.uid)
         if unit is None:
             return
-        if failed:
+        if failed_blocks:
             self._broken(unit)
         else:
             # Whole again, and as fresh as a save now: the conversation's next turn reads it within seconds.
@@ -665,6 +698,7 @@ class LeaseBook:
             if other is not None and other.end == block + 1:
                 ancestor_ends.append(block + 1)
         ancestor_ends.sort(reverse=True)
+        removed = lease.removed
         out: List[int] = []
         covering = k = 0
         block = unit.end - 1
@@ -674,7 +708,7 @@ class LeaseBook:
                 k += 1
             if index.block_refs.get(unit.hash_at(block), 0) - 1 - covering > 0:
                 break
-            if block not in lease.removed:
+            if not any(lo <= block < hi for lo, hi in removed):
                 out.append(block)
             block -= 1
         return out
@@ -706,32 +740,38 @@ class LeaseBook:
                 break
             if lease.swept or lease.retry_at > now:
                 continue
+            started = time.perf_counter()
             blocks = self.removable(lease)
             if not blocks:
                 lease.swept = True
                 continue
             unit = self.index.units[lease.uid]
-            keys: List[str] = []
-            owners: List[Tuple[int, int]] = []
-            for block in blocks:
-                block_hash = unit.hash_at(block)
-                for group in self.index.global_groups:
-                    keys.append(self.index.key(group, block_hash))
-                    owners.append((block, group))
+            groups = self.index.global_groups
+            keys = [self.index.key(group, unit.hash_at(block)) for block in blocks for group in groups]
+            answers = remove_keys(keys)
             refused = False
             got = 0
-            for (block, group), rc in zip(owners, remove_keys(keys)):
-                if rc == 0:
-                    got += self.index.bytes_per_page[group]
-                    self.stats["removed_keys"] += 1
-                    lease.removed[block] = unit.hash_at(block)
-                elif rc in IN_USE:
-                    refused = True
-                    self.stats["refused_keys"] += 1
-                else:
-                    # Already gone (the master's own eviction, a GC): the relay restores it all the same.
-                    self.stats["gone_keys"] += 1
-                    lease.removed[block] = unit.hash_at(block)
+            went: List[int] = []
+            width = len(groups)
+            for position, block in enumerate(blocks):
+                block_went = False
+                for offset, group in enumerate(groups):
+                    rc = answers[position * width + offset] if position * width + offset < len(answers) else None
+                    if rc == 0:
+                        got += self.index.bytes_per_page[group]
+                        self.stats["removed_keys"] += 1
+                        block_went = True
+                    elif rc in IN_USE or rc is None:
+                        refused = True
+                        self.stats["refused_keys"] += 1
+                    else:
+                        # Already gone (the master's own eviction, a GC): the relay restores it all the same.
+                        self.stats["gone_keys"] += 1
+                        block_went = True
+                if block_went:
+                    went.append(block)
+            if went:
+                lease.removed = merge_ranges(lease.removed + runs(went))
             freed += got
             self.stats["removed_bytes"] += got
             self.stats["lease_evictions"] += 1
@@ -741,6 +781,9 @@ class LeaseBook:
                 lease.retry_at = now + LEASE_RETRY_S
             else:
                 lease.swept = True
+            took = time.perf_counter() - started
+            self.sweep_s += took
+            self.sweep_max_s = max(self.sweep_max_s, took)
             if got and not self.engaged:
                 self.engaged = True
                 _note(
@@ -758,7 +801,7 @@ class LeaseBook:
             f"leases live {len(self.live)} relaying {len(self.relaying)}: granted {s['granted']} (late {s['late']}, "
             f"dup {s['dup']}), swept {s['lease_evictions']} ({s['removed_bytes'] / (1 << 30):.1f} GiB, "
             f"{s['removed_keys']} keys; refused {s['refused_keys']}, gone {s['gone_keys']}; budget stops "
-            f"{s['budget_stops']}); released "
+            f"{s['budget_stops']}; sweep time {self.sweep_s:.1f} s, max {self.sweep_max_s * 1e3:.0f} ms); released "
             f"relay {s['release_relay']} / none {s['release_none']} / unknown {s['release_unknown']} / short "
             f"{s['release_short']}; relay {s['relay_blocks']} blocks ({s['relay_bytes'] / (1 << 30):.1f} GiB), landed "
             f"ok {s['landed_ok_blocks']} failed {s['landed_failed_blocks']}; dropped {s['dropped']}, expired "
@@ -1144,7 +1187,7 @@ class PoolEvictor:
             if op == "release":
                 return self.leases.release(lease_id, int(header.get("blocks", 0)), now)
             if op == "landed":
-                self.leases.landed(lease_id, [int(b) for b in header.get("failed", ())], now)
+                self.leases.landed(lease_id, [(int(lo), int(hi)) for lo, hi in header.get("failed", ())], now)
                 return None
             if op == "drop":
                 self.leases.drop(lease_id, now)

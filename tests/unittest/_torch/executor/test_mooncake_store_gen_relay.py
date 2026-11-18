@@ -27,6 +27,7 @@ import time
 from collections import deque
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import eviction, gen_relay
@@ -190,23 +191,33 @@ def test_release_reply_round_trip_and_malformed_messages():
     store, evictor, ctx, lock, clock, state = make_pool()
     # Unknown lease: answered, not an error.
     header, hashes = release(evictor, 5, 10)
-    assert header["status"] == "unknown" and header["seq"] == 7 and hashes == []
+    assert header["status"] == "unknown" and header["seq"] == 7 and hashes == b""
     # Wrong tag or garbage: no reply, counted.
     assert eviction.handle_relay_frames(evictor, [b"gen", b"", b"other", b"{}"]) is None
     assert eviction.handle_relay_frames(evictor, [b"gen", b"", eviction.RELAY_MAGIC, b"not json"]) is None
     reply = eviction.handle_relay_frames(evictor, [b"gen", b"", eviction.RELAY_MAGIC, b'{"op": "release"}'])
     assert json.loads(reply[3])["status"] == "malformed"
     assert evictor.stats["malformed"] == 3
-    # A reply whose blob does not match its block list is refused by the generation side.
-    bad = [b"", gen_relay.RELAY_MAGIC, json.dumps({"status": "relay", "blocks": [1, 2]}).encode(), b"x" * 16]
+    # A reply whose blob does not match its ranges is refused by the generation side.
+    bad = [b"", gen_relay.RELAY_MAGIC, json.dumps({"status": "relay", "ranges": [[1, 3]]}).encode(), b"x" * 16]
     assert gen_relay.parse_reply(bad) is None
+    bad = [b"", gen_relay.RELAY_MAGIC, json.dumps({"status": "relay", "ranges": [[3, 1]]}).encode(), b""]
+    assert gen_relay.parse_reply(bad) is None
+
+
+def test_range_helpers():
+    assert gen_relay.merge_ranges([(5, 7), (1, 3), (3, 4), (6, 9), (10, 10)]) == [[1, 4], [5, 9]]
+    assert eviction.runs([7, 2, 3, 4, 9]) == [[2, 5], [7, 8], [9, 10]]
+    assert gen_relay._runs(np.array([2, 3, 4, 7, 9, 10])) == [[2, 5], [7, 8], [9, 11]]
+    assert gen_relay._subtract([[0, 10]], [[2, 4], [6, 7]]) == [[0, 2], [4, 6], [7, 10]]
+    assert gen_relay.range_blocks([[0, 10], [12, 13]]) == 11
 
 
 def test_chain_hashes_equal_the_connector_chain():
     tokens = prompt(7, 700)
-    assert gen_relay.chain_hashes(tokens, TPB, SEED, 700, yield_every=64) == chain(tokens)
-    assert gen_relay.chain_hashes(tokens, TPB, SEED, 10) == chain(tokens)[:10]
-    assert gen_relay.chain_hashes(tokens[:-1], TPB, SEED, 700) == chain(tokens)[:699]
+    assert gen_relay.chain_hashes(tokens, TPB, SEED, 700, yield_every=64) == b"".join(chain(tokens))
+    assert gen_relay.chain_hashes(tokens, TPB, SEED, 10) == b"".join(chain(tokens)[:10])
+    assert gen_relay.chain_hashes(tokens[:-1], TPB, SEED, 700) == b"".join(chain(tokens)[:699])
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -257,7 +268,7 @@ def test_leased_blocks_go_first_oldest_lease_first_and_nothing_below_the_waterma
     state["fill"] = 950  # need 150 B = 3 FA pages of 64 B -> lease 1's six unique blocks (384 B) go, in one sweep
     freed = evictor.run_pass()
     assert freed == 6 * FA_BYTES
-    assert sorted(evictor.leases.live[1].removed) == [2, 3, 4, 5, 6, 7]
+    assert evictor.leases.live[1].removed == [[2, 8]]
     assert not evictor.leases.live[2].removed
     for block in range(2, 8):
         assert fa_key(a[block]) not in store.data
@@ -267,7 +278,7 @@ def test_leased_blocks_go_first_oldest_lease_first_and_nothing_below_the_waterma
     assert evictor.stats["units_evicted"] == 0
     # The next pass continues with the next lease, before any LRU unit.
     freed = evictor.run_pass()
-    assert sorted(evictor.leases.live[2].removed) == [2, 3, 4, 5, 6, 7]
+    assert evictor.leases.live[2].removed == [[2, 8]]
     assert all(fa_key(h) in store.data for h in old_unit)
 
 
@@ -305,18 +316,18 @@ def test_a_refused_block_stays_and_is_retried_later():
     evictor.run_pass()
     lease = evictor.leases.live[1]
     # A lookup reads block 7: it stays (and is not counted as gone), the rest of the suffix goes.
-    assert 7 not in lease.removed and sorted(lease.removed) == [2, 3, 4, 5, 6]
+    assert lease.removed == [[2, 7]]
     assert in_use in store.data and evictor.leases.stats["refused_keys"] == 1 and lease.retry_at > clock.now
     assert not lease.swept
     evictor._remove = real
     state["fill"] = 850
     clock.now += 1
     evictor.run_pass()
-    assert 7 not in lease.removed  # no pressure, and the retry time is not reached anyway
+    assert lease.removed == [[2, 7]]  # no pressure, and the retry time is not reached anyway
     clock.now += eviction.LEASE_RETRY_S
     state["fill"] = 950
     evictor.run_pass()
-    assert 7 in lease.removed and lease.swept and in_use not in store.data
+    assert lease.removed == [[2, 8]] and lease.swept and in_use not in store.data
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -328,8 +339,8 @@ def test_release_names_exactly_what_went_and_a_landing_reages_the_end():
     a = ctx.prefill(prompt(0, 8), lease_id=1)
     evictor.run_pass()
     header, hashes = release(evictor, 1, 8)
-    assert header["status"] == "relay" and header["blocks"] == [2, 3, 4, 5, 6, 7]
-    assert hashes == a[2:8]
+    assert header["status"] == "relay" and header["ranges"] == [[2, 8]]
+    assert hashes == b"".join(a[2:8])
     assert header["ns"] == {str(FA): NS[FA]} and header["groups"] == [FA] and header["bpp"] == {str(FA): FA_BYTES}
     assert 1 in evictor.leases.relaying and 1 not in evictor.leases.live
     unit = evictor.index.units[a[7]]
@@ -358,7 +369,7 @@ def test_a_generation_rank_holding_fewer_blocks_cannot_restore_the_rest():
     a = ctx.prefill(prompt(0, 8), lease_id=1)
     evictor.run_pass()
     header, _ = release(evictor, 1, 5)
-    assert header["blocks"] == [2, 3, 4]
+    assert header["ranges"] == [[2, 5]]
     assert not evictor.index.units[a[7]].clean  # blocks 5-7 are not coming back
     assert evictor.leases.stats["release_short"] == 1
 
@@ -394,7 +405,7 @@ def test_landing_with_failed_blocks_and_a_drop_mark_the_end():
     evictor.run_pass()
     evictor.run_pass()
     release(evictor, 1, 8)
-    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [3], 0))
+    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [[3, 4]], 0))
     assert not evictor.index.units[a[7]].clean and evictor.leases.stats["landed_failed_blocks"] == 1
     eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.drop_frames(2, 0))
     assert not evictor.index.units[b[7]].clean and evictor.leases.stats["dropped"] == 1
@@ -415,7 +426,7 @@ def test_ctx_hit_during_a_lease_shares_the_blocks_and_the_relay_still_restores_w
     assert evictor.leases.removable(lease) == []
     header, hashes = release(evictor, 1, 8)
     # What went is still named (the generation rank puts it; a key already there counts as landed).
-    assert header["blocks"] == [2, 3, 4, 5, 6, 7]
+    assert header["ranges"] == [[2, 8]]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -434,9 +445,9 @@ class FakeAddressing:
         assert group == FA
         return FA_BYTES
 
-    def buffers(self, group, page):
-        assert 0 <= page < self.num_slots
-        return [ctypes.addressof(self.k) + 32 * page, ctypes.addressof(self.v) + 32 * page], [32, 32]
+    def regions(self, group):
+        assert group == FA
+        return [(ctypes.addressof(self.k), 32, 32), (ctypes.addressof(self.v), 32, 32)]
 
     def write(self, page, value: bytes):
         ctypes.memmove(ctypes.addressof(self.k) + 32 * page, value[:32], 32)
@@ -485,11 +496,13 @@ class InProcessLink:
 
 
 class FakeKVCache:
-    def __init__(self, pages):
-        self.pages = pages
+    """KVCM v2's `_KVCache`: `get_base_page_indices` is a zero-copy int32 numpy view in production."""
 
-    def get_aggregated_page_indices(self, group, valid_only=False):
-        return iter(self.pages[group])
+    def __init__(self, pages):
+        self.pages = {g: np.asarray(p, dtype=np.int32) for g, p in pages.items()}
+
+    def get_base_page_indices(self, group, beam_id=0):
+        return self.pages[group]
 
 
 def gen_request(request_id, tokens, **overrides):
@@ -581,8 +594,8 @@ def test_relay_puts_back_exactly_the_evicted_blocks_byte_for_byte(pool):
     request = gen.admit(11, tokens)
     with lock:
         evictor.run_pass()
-    removed = sorted(evictor.leases.live[11].removed)
-    assert removed == list(range(2, 12))
+    assert evictor.leases.live[11].removed == [[2, 12]]
+    removed = list(range(2, 12))
     store.puts.clear()
     taken, _ = gen.finish(request)
     assert taken
@@ -811,3 +824,66 @@ def test_executor_hooks_hold_and_release(monkeypatch):
     relay.ready = [request]
     PyExecutor._gen_relay_release(executor)
     assert terminated == [request]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# executor-thread cost (nothing per block on the executor thread)
+
+
+def test_take_and_poll_cost_do_not_grow_with_the_prompt(pool):
+    """`take` of the largest prompt the trace has (29 GiB = ~29.7k blocks) and the per-iteration poll stay far below
+    the decode-step budget (target < 1 ms mean, < 10 ms max per step): one numpy slice per group, no per-block loop."""
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock)
+    gens.append(gen)
+    jobs = gen.relay._jobs
+    gen.relay._jobs = SimpleNamespace(put=lambda job: None)  # measure the executor side alone
+    timings = {}
+    for blocks in (100, 4096, 29696):
+        kv = SimpleNamespace(kv_cache_map={})
+        best = float("inf")
+        for trial in range(20):
+            request_id = 100000 * blocks + trial
+            kv.kv_cache_map[request_id] = FakeKVCache({FA: np.arange(blocks, dtype=np.int32)})
+            request = SimpleNamespace(
+                py_request_id=request_id, is_generation_only_request=True, py_prompt_len=blocks * TPB,
+                py_decoding_iter=3, py_kv_transfer_timed_out=False, is_disagg_generation_transmission_in_progress=False,
+                is_attention_dp_dummy=False, is_dummy_request=False)
+            started = time.perf_counter()
+            assert gen.relay.take(request, kv)
+            best = min(best, time.perf_counter() - started)
+        timings[blocks] = best * 1e6
+    polls = []
+    for _ in range(200):
+        started = time.perf_counter()
+        gen.relay.release_ready()
+        polls.append((time.perf_counter() - started) * 1e6)
+    gen.relay._jobs = jobs
+    print(f"take us by prompt blocks {timings}; poll us p50 {sorted(polls)[100]:.1f} max {max(polls):.1f}")
+    assert timings[29696] < 1000.0
+    # Flat in the prompt length (a per-block loop would make the 29.7k-block take ~300x the 100-block one).
+    assert timings[29696] < 20 * timings[100] + 200.0
+    assert sorted(polls)[100] < 100.0
+
+
+def test_context_lease_rule():
+    scheduler_module = pytest.importorskip("tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler")
+    Scheduler = getattr(scheduler_module, "MooncakeStoreConnectorScheduler", None)
+    if Scheduler is None:
+        pytest.skip("needs the full package")
+    fake = SimpleNamespace(_gen_relay=True, _lease_floor=512, _lease_l1x_logged=False, _l1x=lambda: None)
+    state = SimpleNamespace(request=SimpleNamespace(is_context_only_request=True, py_request_id=77), chain=None)
+    assert Scheduler._lease_for(fake, state, 77, 600) == (77, 512)
+    assert Scheduler._lease_for(fake, state, 77, 512) is None  # nothing above the floor
+    state.request.is_context_only_request = False
+    assert Scheduler._lease_for(fake, state, 77, 600) is None  # aggregated serving: no generation server holds it
+    state.request.is_context_only_request = True
+    covered = SimpleNamespace(covers=lambda chain: True)
+    fake._l1x = lambda: covered
+    assert Scheduler._lease_for(fake, state, 77, 600) is None  # L1-exclusive: its blocks are not in the pool
+    fake._gen_relay = False
+    fake._l1x = lambda: None
+    started = time.perf_counter()
+    for _ in range(1000):
+        Scheduler._lease_for(fake, state, 77, 600)
+    assert (time.perf_counter() - started) / 1000 < 50e-6  # per request finishing its prompt on the ctx executor

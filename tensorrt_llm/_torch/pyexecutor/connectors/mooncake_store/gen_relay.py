@@ -38,13 +38,15 @@ by the request until the copy has completed. Any doubt (hash or namespace mismat
 answer that does not come in time, a full ring past the hold bound) drops the relay: the blocks stay out of the pool
 and the evictor orders the end first (a recompute later, never a wrong page).
 
-Executor cost: `take` (once per finishing request: eligibility, the full-attention page list of [floor, end), a
-queue put) and `release_ready` (once per iteration: a deque check). Both are timed and reported every 30 s, with
-the hold time, the ask round trip, the copy and put rates.
+Executor cost, with nothing per block on the executor thread: `take` (once per finishing request: eligibility, one
+numpy slice of the KV cache's zero-copy base page index view per full-attention group, a queue put) and
+`release_ready` (once per iteration: a deque check). Both are timed and reported every 30 s, with the hold time, the
+ask round trip, the copy and put rates. Block sets travel and are kept as [lo, hi) ranges (per request); the copy
+plan is one numpy table per chunk and one cudaMemcpyBatchAsync; the per-page work the store API needs (key strings)
+and the hash check (GIL handed off every 256 blocks) run on the relay and put threads.
 """
 
 import dataclasses
-import itertools
 import json
 import os
 import queue
@@ -136,7 +138,23 @@ class RelaySettings:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# protocol (generation rank <-> evictor), frames of a DEALER socket: [b"", RELAY_MAGIC, JSON header]
+# protocol (generation rank <-> evictor), frames of a DEALER socket: [b"", RELAY_MAGIC, JSON header(, blob)]
+# Block sets travel as [lo, hi) ranges (a leased end loses one suffix): per request, never per block.
+
+
+def merge_ranges(ranges: Sequence[Sequence[int]]) -> List[List[int]]:
+    """Sorted, disjoint, merged [lo, hi) block ranges."""
+    out: List[List[int]] = []
+    for lo, hi in sorted((int(a), int(b)) for a, b in ranges if int(b) > int(a)):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return out
+
+
+def range_blocks(ranges: Sequence[Sequence[int]]) -> int:
+    return sum(int(hi) - int(lo) for lo, hi in ranges)
 
 
 def release_frames(lease_id: int, gen_blocks: int, rank: int, seq: int) -> List[bytes]:
@@ -144,8 +162,8 @@ def release_frames(lease_id: int, gen_blocks: int, rank: int, seq: int) -> List[
     return [b"", RELAY_MAGIC, json.dumps(header, separators=(",", ":")).encode()]
 
 
-def landed_frames(lease_id: int, failed: Sequence[int], rank: int) -> List[bytes]:
-    header = {"op": "landed", "id": int(lease_id), "failed": [int(b) for b in failed], "rank": int(rank)}
+def landed_frames(lease_id: int, failed: Sequence[Sequence[int]], rank: int) -> List[bytes]:
+    header = {"op": "landed", "id": int(lease_id), "failed": merge_ranges(failed), "rank": int(rank)}
     return [b"", RELAY_MAGIC, json.dumps(header, separators=(",", ":")).encode()]
 
 
@@ -154,21 +172,26 @@ def drop_frames(lease_id: int, rank: int) -> List[bytes]:
     return [b"", RELAY_MAGIC, json.dumps(header, separators=(",", ":")).encode()]
 
 
-def parse_reply(frames: Sequence[bytes]) -> Optional[Tuple[dict, List[bytes]]]:
-    """(header, the named blocks' chain hashes) of a release reply [b"", RELAY_MAGIC, header, blob], or None."""
+def parse_reply(frames: Sequence[bytes]) -> Optional[Tuple[dict, bytes]]:
+    """(header, the named blocks' chain hashes, 16 B each in range order) of a release reply, or None."""
     if len(frames) < 3 or frames[0] != b"" or frames[1] != RELAY_MAGIC:
         return None
     try:
         header = json.loads(frames[2])
     except ValueError:
         return None
-    blob = frames[3] if len(frames) > 3 else b""
-    if len(blob) % HASH_DIGEST_BYTES:
-        return None
-    hashes = [bytes(blob[i:i + HASH_DIGEST_BYTES]) for i in range(0, len(blob), HASH_DIGEST_BYTES)]
-    if header.get("status") == "relay" and len(hashes) != len(header.get("blocks", ())):
-        return None
-    return header, hashes
+    blob = bytes(frames[3]) if len(frames) > 3 else b""
+    if header.get("status") == "relay":
+        try:
+            ranges = [[int(lo), int(hi)] for lo, hi in header["ranges"]]
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not ranges or any(hi <= lo or lo < 0 for lo, hi in ranges):
+            return None
+        if len(blob) != HASH_DIGEST_BYTES * range_blocks(ranges):
+            return None
+        header["ranges"] = ranges
+    return header, blob
 
 
 class EvictorLink:
@@ -191,7 +214,7 @@ class EvictorLink:
         self._seq += 1
         return self._seq
 
-    def request(self, frames: List[bytes], seq: int, timeout_s: float) -> Optional[Tuple[dict, List[bytes]]]:
+    def request(self, frames: List[bytes], seq: int, timeout_s: float) -> Optional[Tuple[dict, bytes]]:
         """Send and wait for the reply carrying `seq` (stale replies of timed-out requests are skipped)."""
         self._socket.send_multipart(frames)
         deadline = time.monotonic() + timeout_s
@@ -223,17 +246,18 @@ class RelayJob:
     #: Full prompt blocks the request holds, and the first block whose pages were captured ([floor, prompt_blocks)).
     prompt_blocks: int
     floor: int
-    #: Full-attention layer group -> page slot of each block in [floor, prompt_blocks).
-    pages: Dict[int, List[int]]
+    #: Full-attention layer group -> int64 array: page slot of each block of [floor, prompt_blocks).
+    pages: Dict[int, "object"]
     taken: float
     deadline: float
     state: str = "queued"
-    blocks: List[int] = field(default_factory=list)
-    #: Chain hash of every block that passed the check (what its key names).
-    hashes: Dict[int, bytes] = field(default_factory=dict)
-    failed: List[int] = field(default_factory=list)
-    #: Blocks handed to the put threads (a failure after that is theirs to report).
-    queued: Set[int] = field(default_factory=set)
+    #: The ranges the evictor named, and their chain hashes (16 B per block, in range order).
+    ranges: List[List[int]] = field(default_factory=list)
+    hashes: bytes = b""
+    #: Ranges that will not land (refused, not copied, failed puts).
+    failed: List[List[int]] = field(default_factory=list)
+    #: Ranges handed to the put threads (a failure after that is theirs to report).
+    queued: List[List[int]] = field(default_factory=list)
     chunks_out: int = 0
     copied: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -270,10 +294,11 @@ def _q(values: List[float], p: float) -> float:
 
 
 def chain_hashes(tokens: Sequence[int], tokens_per_block: int, seed: bytes, blocks: int,
-                 yield_every: int = HASH_SLICE_BLOCKS) -> List[bytes]:
-    """`BlockHashChain(tokens_per_block, scope).extend(tokens).hashes[:blocks]`, computed slice by slice with a GIL
-    hand-off between slices, so a long prompt never holds the executor thread off for long."""
-    out: List[bytes] = []
+                 yield_every: int = HASH_SLICE_BLOCKS) -> bytes:
+    """The chain hashes of `BlockHashChain(tokens_per_block, scope).extend(tokens)` for the first `blocks` blocks,
+    concatenated (16 B each), computed slice by slice with a GIL hand-off between slices: a side thread's work that
+    never holds the executor thread off for more than one slice (~0.3 ms)."""
+    out = bytearray()
     parent = seed
     step = 8 * tokens_per_block
     blocks = min(int(blocks), len(tokens) // tokens_per_block)
@@ -283,13 +308,23 @@ def chain_hashes(tokens: Sequence[int], tokens_per_block: int, seed: bytes, bloc
                              *tokens[first * tokens_per_block:last * tokens_per_block])
         for offset in range(0, len(packed), step):
             parent = _digest(parent, packed[offset:offset + step])
-            out.append(parent)
+            out += parent
         time.sleep(0)
-    return out
+    return bytes(out)
+
+
+def _group_regions(addressing, group: int) -> List[Tuple[int, int, int]]:
+    """(base, stride, size) of each region of a layer group's page, in page order."""
+    regions = getattr(addressing, "regions", None)
+    if callable(regions):
+        return [(int(b), int(t), int(z)) for b, t, z in regions(group)]
+    return [(int(r.base), int(r.stride), int(r.size)) for r in addressing.layout.group(group).regions]
 
 
 class GenRelay:
-    """See the module doc. Executor-thread API: `take`, `release_ready`, `close`; the rest runs on its threads.
+    """See the module doc. Executor-thread API: `take`, `release_ready`, `holds_pages`, `close`; the rest runs on
+    its own threads. Nothing on the executor thread is per block: the page slots of a request are one numpy slice of
+    the KV cache's zero-copy base page index view.
 
     Args:
         addressing: `PageAddressing` of this rank's KV cache layout (page slot -> device byte ranges).
@@ -307,6 +342,9 @@ class GenRelay:
                  tokens_per_block: int, settings: RelaySettings, rank: int = 0,
                  thread_init: Optional[Callable[[], None]] = None, clock: Callable[[], float] = time.monotonic,
                  start: bool = True):
+        import numpy as np
+
+        self._np = np
         self._addressing = addressing
         self._fa_groups = tuple(int(g) for g in fa_groups)
         if not self._fa_groups:
@@ -314,6 +352,25 @@ class GenRelay:
         self._prefixes = {int(g): p for g, p in prefixes.items()}
         self._bytes = {g: int(addressing.bytes_per_page(g)) for g in self._fa_groups}
         self._block_bytes = sum(self._bytes.values())
+        # Copy plan per block, block-major: for every region of every group, (base, stride, size, offset in block).
+        bases, strides, sizes, offsets = [], [], [], []
+        position = 0
+        for group in self._fa_groups:
+            for base, stride, size in _group_regions(addressing, group):
+                bases.append(base)
+                strides.append(stride)
+                sizes.append(size)
+                offsets.append(position)
+                position += size
+            if position != sum(self._bytes[g] for g in self._fa_groups if g <= group):
+                raise ValueError(f"gen relay: regions of group {group} do not add up to its page size")
+        self._region_group = np.repeat(np.arange(len(self._fa_groups)),
+                                       [len(_group_regions(addressing, g)) for g in self._fa_groups])
+        self._region_base = np.asarray(bases, dtype=np.int64)
+        self._region_stride = np.asarray(strides, dtype=np.int64)
+        self._region_size = np.asarray(sizes, dtype=np.int64)
+        self._region_offset = np.asarray(offsets, dtype=np.int64)
+        self._group_offset = np.cumsum([0] + [self._bytes[g] for g in self._fa_groups])[:-1].astype(np.int64)
         self._store = store
         self._ring = ring
         self._link_factory = link_factory
@@ -331,7 +388,7 @@ class GenRelay:
         # Relay thread -> executor thread.
         self._ready: Deque[RelayJob] = deque()
         self._jobs: "queue.Queue[Optional[RelayJob]]" = queue.Queue()
-        self._puts: "queue.Queue[Optional[Tuple[RelayJob, List[int], int]]]" = queue.Queue()
+        self._puts: "queue.Queue[Optional[Tuple[RelayJob, object, int, bytes]]]" = queue.Queue()
         self._chunk_blocks = max(1, min(int(ring.capacity) // 4, 1 << 30) // self._block_bytes)
         self._disabled: Optional[str] = None
         self._stats = _Stats()
@@ -414,21 +471,21 @@ class GenRelay:
         self._count("taken")
         return True
 
-    def _fa_pages(self, kv_cache_manager, request, prompt_blocks: int) -> Optional[Dict[int, List[int]]]:
-        """Page slot per block of [floor, prompt_blocks) in each full-attention group, or None if one is missing."""
+    def _fa_pages(self, kv_cache_manager, request, prompt_blocks: int):
+        """Page slots of blocks [floor, prompt_blocks) per full-attention group (int64 arrays), or None if one is
+        missing. One vectorized slice of the KV cache's zero-copy base page index view per group."""
+        np = self._np
         kv_cache_map = getattr(kv_cache_manager, "kv_cache_map", None)
         kv_cache = kv_cache_map.get(request.py_request_id) if kv_cache_map is not None else None
-        by_group = None
         if kv_cache is None:
-            by_group = kv_cache_manager.get_page_indices_by_layer_group(request)
-        out: Dict[int, List[int]] = {}
+            return None
+        out = {}
         for group in self._fa_groups:
-            if kv_cache is not None:
-                indices = kv_cache.get_aggregated_page_indices(group, valid_only=False)
-            else:
-                indices = by_group[group] if group < len(by_group) else []
-            pages = list(itertools.islice(indices, self._floor, prompt_blocks))
-            if len(pages) != prompt_blocks - self._floor or min(pages) < 0:
+            view = np.asarray(kv_cache.get_base_page_indices(group))
+            if view.shape[0] < prompt_blocks:
+                return None
+            pages = view[self._floor:prompt_blocks].astype(np.int64)  # a copy: the view dies with the cache
+            if pages.min() < 0:
                 return None
             out[group] = pages
         return out
@@ -451,7 +508,7 @@ class GenRelay:
             with self._stats_lock:
                 self._stats.hold_ms.append((self._clock() - job.taken) * 1e3)
         now = self._clock()
-        if now - self._last_watch >= 0.1:
+        if self._held and now - self._last_watch >= 0.1:
             self._last_watch = now
             self._watch(now)
         with self._stats_lock:
@@ -510,24 +567,24 @@ class GenRelay:
                 job = self._jobs.get()
                 if job is None:
                     return
-                try:
-                    if job.state == "drop":
+                if job.state == "drop":
+                    try:
                         link.send(drop_frames(job.lease_id, self._rank))
-                        continue
+                    except Exception:  # noqa: BLE001
+                        self._count("errors")
+                    continue
+                try:
                     self._relay(job, link)
                 except Exception as exc:  # noqa: BLE001 - a relay must never take the server down
                     self._count("errors")
                     logger.warning(f"gen relay rank {self._rank}: lease {job.lease_id} failed: "
                                    f"{type(exc).__name__}: {exc}")
-                    if job.state == "drop":
-                        continue
-                    with job.lock:
-                        job.failed.extend(b for b in job.blocks if b not in job.queued)
+                    self._fail_unqueued(job)
                     if self._finish_copy(job, give_up=True):
                         # Nothing is with the put threads: nobody else will report this lease. A lease the evictor
                         # already moved to relaying gets its landing (with the failures), any other one a drop.
                         try:
-                            if job.blocks:
+                            if job.ranges:
                                 self._send_landed(job, link)
                             else:
                                 link.send(drop_frames(job.lease_id, self._rank))
@@ -535,6 +592,11 @@ class GenRelay:
                             pass
         finally:
             link.close()
+
+    def _fail_unqueued(self, job: RelayJob) -> None:
+        """Every named block not handed to the put threads counts as failed (exception path)."""
+        with job.lock:
+            job.failed = merge_ranges(job.failed + _subtract(job.ranges, job.queued))
 
     def _let_go(self, job: RelayJob, state: str) -> None:
         """Hand the pages back (nothing copied, nothing in flight)."""
@@ -544,17 +606,22 @@ class GenRelay:
             job.state = state
             self._ready.append(job)
 
+    def _transition(self, job: RelayJob, state: str) -> bool:
+        with job.lock:
+            if job.state == "abandoned":
+                return False
+            job.state = state
+            return True
+
     def _relay(self, job: RelayJob, link) -> None:
         if self._clock() > job.deadline:
             self._count("late_start")
             self._let_go(job, "late")
             link.send(drop_frames(job.lease_id, self._rank))
             return
-        with job.lock:
-            if job.state == "abandoned":
-                link.send(drop_frames(job.lease_id, self._rank))
-                return
-            job.state = "asking"
+        if not self._transition(job, "asking"):
+            link.send(drop_frames(job.lease_id, self._rank))
+            return
         seq = link.next_seq()
         asked = time.perf_counter()
         reply = link.request(release_frames(job.lease_id, job.prompt_blocks, self._rank, seq), seq,
@@ -567,7 +634,7 @@ class GenRelay:
             # The evictor may have closed the lease after all: it then marks the end, rather than wait for a landing.
             link.send(drop_frames(job.lease_id, self._rank))
             return
-        header, hashes = reply
+        header, blob = reply
         status = header.get("status")
         if status != "relay":
             self._count(f"release_{status}")
@@ -580,37 +647,26 @@ class GenRelay:
             self._let_go(job, "format")
             link.send(drop_frames(job.lease_id, self._rank))
             return
-        blocks = [int(b) for b in header["blocks"]]
-        with job.lock:
-            if job.state == "abandoned":
-                link.send(drop_frames(job.lease_id, self._rank))
-                return
-            job.state = "hashing"
+        job.ranges = header["ranges"]
+        job.hashes = blob
+        if not self._transition(job, "hashing"):
+            link.send(drop_frames(job.lease_id, self._rank))
+            return
         hashed = time.perf_counter()
-        own = self._own_hashes(job, max(blocks) + 1)
+        good, bad = self._verify(job)
         with self._stats_lock:
             self._stats.hash_ms.append((time.perf_counter() - hashed) * 1e3)
-        good, bad = [], []
-        for block, block_hash in zip(blocks, hashes):
-            if job.floor <= block < job.prompt_blocks and block < len(own) and own[block] == block_hash:
-                good.append(block)
-                job.hashes[block] = own[block]
-            else:
-                bad.append(block)
         if bad:
             # A mismatch means the evictor's lease names another prompt than this request's: put nothing of it.
-            self._count("hash_mismatch_blocks", len(bad))
-        job.blocks = blocks
+            self._count("hash_mismatch_blocks", range_blocks(bad))
         job.failed = list(bad)
         if not good:
             self._let_go(job, "nothing_to_copy")
             self._send_landed(job, link)
             return
-        with job.lock:
-            if job.state == "abandoned":
-                link.send(drop_frames(job.lease_id, self._rank))
-                return
-            job.state = "copying"
+        if not self._transition(job, "copying"):
+            link.send(drop_frames(job.lease_id, self._rank))
+            return
         if self._copy_and_queue(job, good):
             self._send_landed(job, link)
 
@@ -629,46 +685,86 @@ class GenRelay:
                 return f"bytes per page of group {group} differ"
         return None
 
-    def _own_hashes(self, job: RelayJob, blocks: int) -> List[bytes]:
+    def _verify(self, job: RelayJob) -> Tuple[List[List[int]], List[List[int]]]:
+        """Split the named ranges into (good, bad): good blocks lie in [floor, prompt_blocks) and their hash equals
+        this rank's own chain hash of the request's tokens. Compared range by range (block by block only inside a
+        range that differs, which is an id mix-up, never the normal case)."""
+        ranges = job.ranges
+        top = max(hi for _, hi in ranges)
         seed = self._scope_seed(job.request)
-        if seed is None:
-            return []
-        tokens = job.request.get_tokens(0)
-        return chain_hashes(tokens, self._tpb, seed, min(blocks, job.prompt_blocks))
+        own = b""
+        if seed is not None:
+            own = chain_hashes(job.request.get_tokens(0), self._tpb, seed, min(top, job.prompt_blocks))
+        width = HASH_DIGEST_BYTES
+        known = len(own) // width
+        good: List[List[int]] = []
+        bad: List[List[int]] = []
+        offset = 0
+        for lo, hi in ranges:
+            theirs = job.hashes[offset * width:(offset + hi - lo) * width]
+            offset += hi - lo
+            inside_lo, inside_hi = max(lo, job.floor), min(hi, job.prompt_blocks, known)
+            if inside_lo > lo:
+                bad.append([lo, inside_lo])
+            if inside_hi < hi:
+                bad.append([max(inside_hi, inside_lo), hi])
+            if inside_hi <= inside_lo:
+                continue
+            mine = own[inside_lo * width:inside_hi * width]
+            part = theirs[(inside_lo - lo) * width:(inside_hi - lo) * width]
+            if mine == part:
+                good.append([inside_lo, inside_hi])
+                continue
+            for block in range(inside_lo, inside_hi):
+                i = block - inside_lo
+                (good if mine[i * width:(i + 1) * width] == part[i * width:(i + 1) * width] else bad).append(
+                    [block, block + 1])
+        return merge_ranges(good), merge_ranges(bad)
 
-    def _copy_and_queue(self, job: RelayJob, blocks: List[int]) -> bool:
-        """Copy `blocks` chunk by chunk into the ring and queue each for the put threads, then let the pages go.
-        True when nothing reached the put threads (the caller reports the landing)."""
-        chunks = [blocks[i:i + self._chunk_blocks] for i in range(0, len(blocks), self._chunk_blocks)]
-        for index, chunk in enumerate(chunks):
-            size = len(chunk) * self._block_bytes
+    def _copy_and_queue(self, job: RelayJob, good: List[List[int]]) -> bool:
+        """Copy the good ranges chunk by chunk into the ring and queue each chunk for the put threads, then let the
+        pages go. True when nothing reached the put threads (the caller reports the landing)."""
+        np = self._np
+        blocks = np.concatenate([np.arange(lo, hi, dtype=np.int64) for lo, hi in good])
+        width = HASH_DIGEST_BYTES
+        # Where each good block's hash sits in the reply blob.
+        starts, position = {}, 0
+        for lo, hi in job.ranges:
+            starts[lo] = (position, hi)
+            position += hi - lo
+        hash_index = np.empty(blocks.shape[0], dtype=np.int64)
+        cursor = 0
+        for lo, hi in good:
+            for range_lo, (range_pos, range_hi) in starts.items():
+                if range_lo <= lo and hi <= range_hi:
+                    hash_index[cursor:cursor + hi - lo] = range_pos + np.arange(lo - range_lo, hi - range_lo)
+                    break
+            cursor += hi - lo
+        hash_table = np.frombuffer(job.hashes, dtype=np.uint8).reshape(-1, width)
+        for first in range(0, blocks.shape[0], self._chunk_blocks):
+            chunk = blocks[first:first + self._chunk_blocks]
+            size = int(chunk.shape[0]) * self._block_bytes
             offset = self._ring.take(size)
             while offset is None and self._clock() < job.deadline and not self._stop:
                 time.sleep(0.002)
                 offset = self._ring.take(size)
             if offset is None:
                 # Past the hold bound with no room: what is not copied stays out of the pool.
-                rest = [b for c in chunks[index:] for b in c]
+                rest = blocks[first:]
                 with job.lock:
-                    job.failed.extend(rest)
-                self._count("ring_full_blocks", len(rest))
+                    job.failed = merge_ranges(job.failed + _runs(rest))
+                self._count("ring_full_blocks", int(rest.shape[0]))
                 break
             base = self._ring.address(offset)
-            dsts: List[int] = []
-            srcs: List[int] = []
-            sizes: List[int] = []
-            position = base
-            for block in chunk:
-                for group in self._fa_groups:
-                    addresses, lengths = self._addressing.buffers(group, job.pages[group][block - job.floor])
-                    for address, length in zip(addresses, lengths):
-                        dsts.append(position)
-                        srcs.append(int(address))
-                        sizes.append(int(length))
-                        position += int(length)
+            # Block-major, groups in order, regions in order: one (blocks x regions) table, no per-block loop.
+            slots = np.stack([job.pages[g][chunk - job.floor] for g in self._fa_groups])  # (groups, blocks)
+            src = self._region_base[None, :] + self._region_stride[None, :] * slots[self._region_group].T
+            dst = (base + np.arange(chunk.shape[0], dtype=np.int64)[:, None] * self._block_bytes
+                   + self._region_offset[None, :])
+            sizes = np.broadcast_to(self._region_size[None, :], src.shape)
             copy_started = time.perf_counter()
             try:
-                self._copier(dsts, srcs, sizes).synchronize()
+                self._copier(dst.ravel().tolist(), src.ravel().tolist(), sizes.ravel().tolist()).synchronize()
             except BaseException:
                 # The copier completed or abandoned its stream before raising; the range holds nothing to put.
                 self._ring.give_back(offset)
@@ -676,10 +772,11 @@ class GenRelay:
             with self._stats_lock:
                 self._stats.copy_s += time.perf_counter() - copy_started
                 self._stats.copy_bytes += size
+            chunk_hashes = hash_table[hash_index[first:first + chunk.shape[0]]].tobytes()
             with job.lock:
                 job.chunks_out += 1
-                job.queued.update(chunk)
-            self._puts.put((job, chunk, offset))
+                job.queued = merge_ranges(job.queued + _runs(chunk))
+            self._puts.put((job, chunk, offset, chunk_hashes))
         return self._finish_copy(job)
 
     def _finish_copy(self, job: RelayJob, give_up: bool = False) -> bool:
@@ -705,19 +802,19 @@ class GenRelay:
                 item = self._puts.get()
                 if item is None:
                     return
-                job, chunk, offset = item
-                failed: List[int] = []
+                job, chunk, offset, chunk_hashes = item
+                failed: List[List[int]] = []
                 try:
-                    failed = self._put_chunk(job, chunk, offset)
+                    failed = self._put_chunk(chunk, offset, chunk_hashes)
                 except Exception as exc:  # noqa: BLE001
-                    failed = list(chunk)
+                    failed = _runs(chunk)
                     self._count("put_errors")
                     logger.warning(f"gen relay rank {self._rank}: put of lease {job.lease_id} failed: "
                                    f"{type(exc).__name__}: {exc}")
                 finally:
                     self._ring.give_back(offset)
                 with job.lock:
-                    job.failed.extend(failed)
+                    job.failed = merge_ranges(job.failed + failed)
                     job.chunks_out -= 1
                     done = job.copied and job.chunks_out == 0
                 if done:
@@ -726,28 +823,32 @@ class GenRelay:
             link.close()
 
     def _send_landed(self, job: RelayJob, link) -> None:
-        link.send(landed_frames(job.lease_id, sorted(set(job.failed)), self._rank))
+        failed = merge_ranges(job.failed)
+        link.send(landed_frames(job.lease_id, failed, self._rank))
         self._count("landed")
-        self._count("relayed_blocks", len(job.blocks) - len(set(job.failed)))
-        if job.failed:
-            self._count("failed_blocks", len(set(job.failed)))
+        self._count("relayed_blocks", max(0, range_blocks(job.ranges) - range_blocks(failed)))
+        if failed:
+            self._count("failed_blocks", range_blocks(failed))
 
-    def _put_chunk(self, job: RelayJob, chunk: List[int], offset: int) -> List[int]:
-        """Put one copied chunk (block-major, groups in order); the blocks that did not land."""
+    def _put_chunk(self, chunk, offset: int, chunk_hashes: bytes) -> List[List[int]]:
+        """Put one copied chunk (block-major, groups in order); the ranges that did not land. Side thread: the key
+        strings and buffer lists the store API takes are per page by its contract."""
+        np = self._np
+        hexes = chunk_hashes.hex()
+        width = 2 * HASH_DIGEST_BYTES
+        count = int(chunk.shape[0])
+        groups = len(self._fa_groups)
         keys: List[str] = []
-        addresses: List[int] = []
-        sizes: List[int] = []
-        owners: List[int] = []
-        position = self._ring.address(offset)
-        for block in chunk:
-            block_hash = job.hashes[block]
+        for i in range(count):
+            digest = hexes[i * width:(i + 1) * width]
             for group in self._fa_groups:
-                keys.append(f"{self._prefixes[group]}/{block_hash.hex()}")
-                addresses.append(position)
-                sizes.append(self._bytes[group])
-                owners.append(block)
-                position += self._bytes[group]
-        failed: Set[int] = set()
+                keys.append(f"{self._prefixes[group]}/{digest}")
+        base = self._ring.address(offset)
+        page_sizes = np.asarray([self._bytes[g] for g in self._fa_groups], dtype=np.int64)
+        addresses = (base + np.arange(count, dtype=np.int64)[:, None] * self._block_bytes
+                     + self._group_offset[None, :]).ravel().tolist()
+        sizes = np.broadcast_to(page_sizes[None, :], (count, groups)).ravel().tolist()
+        failed_pages: List[int] = []
         started = time.perf_counter()
         put_bytes = 0
         batch = self._settings.put_batch
@@ -762,13 +863,44 @@ class GenRelay:
                 # A key a context rank wrote back meanwhile (a recompute) is refused as existing: that is a landing.
                 again = self._store.batch_is_exist([batch_keys[i] for i in bad])
                 bad = [i for i, status in zip(bad, again) if status != 1]
-            for i in bad:
-                failed.add(owners[first + i])
+            failed_pages.extend(first + i for i in bad)
             put_bytes += sum(sizes[first:first + batch]) - sum(sizes[first + i] for i in bad)
         with self._stats_lock:
             self._stats.put_s += time.perf_counter() - started
             self._stats.put_bytes += put_bytes
-        return sorted(failed)
+        if not failed_pages:
+            return []
+        return _runs(chunk[sorted({page // groups for page in failed_pages})])
+
+
+def _runs(blocks) -> List[List[int]]:
+    """[lo, hi) ranges of an ascending int array of block ordinals (vectorized)."""
+    import numpy as np
+
+    blocks = np.asarray(blocks, dtype=np.int64)
+    if blocks.shape[0] == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(blocks) != 1) + 1
+    starts = np.concatenate([[0], breaks])
+    ends = np.concatenate([breaks, [blocks.shape[0]]])
+    return [[int(blocks[a]), int(blocks[b - 1]) + 1] for a, b in zip(starts, ends)]
+
+
+def _subtract(ranges: Sequence[Sequence[int]], minus: Sequence[Sequence[int]]) -> List[List[int]]:
+    """`ranges` without the blocks of `minus`."""
+    out: List[List[int]] = []
+    minus = merge_ranges(minus)
+    for lo, hi in merge_ranges(ranges):
+        cursor = lo
+        for mlo, mhi in minus:
+            if mhi <= cursor or mlo >= hi:
+                continue
+            if mlo > cursor:
+                out.append([cursor, mlo])
+            cursor = max(cursor, mhi)
+        if cursor < hi:
+            out.append([cursor, hi])
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------
