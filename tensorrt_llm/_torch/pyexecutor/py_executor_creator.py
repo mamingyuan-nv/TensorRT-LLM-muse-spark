@@ -41,6 +41,7 @@ from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
                            should_use_separate_draft_kv_cache)
 from ..virtual_memory import scope as virtual_memory_scope
+from . import compile_worker_release
 from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
                     compute_max_num_sequences, create_py_executor_instance,
                     instantiate_sampler, is_disagg_enabled, is_mla,
@@ -1360,6 +1361,10 @@ def _create_py_executor(
                 dwdp_manager=dwdp_manager,
                 max_num_sequences=max_num_seq_slots,
             )
+
+    # Warmup (torch.compile, CUDA graph capture) ran in PyExecutor.__init__; its compile-worker pools are idle from
+    # here on and hold ~3 GiB of host memory per rank (TRTLLM_RELEASE_COMPILE_WORKERS=1, off by default).
+    compile_worker_release.release_compile_workers(rank=mapping.rank)
 
     _adjust_torch_mem_fraction()
 
