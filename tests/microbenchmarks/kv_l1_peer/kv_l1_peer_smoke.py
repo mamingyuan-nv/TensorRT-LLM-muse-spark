@@ -357,7 +357,11 @@ def run(a, torch, comm, rank, world, dev, checks):
         pages = page_indices(cache)
         out = {}
         for g, group in enumerate(layout.groups):
-            entries = [(b, p) for b, p in enumerate(pages[g][: end // tpb]) if p >= 0]
+            # As KVCacheManagerV2.get_page_indices_by_layer_group reports them: blocks the window passed are masked.
+            lo, hi = stale(g, end)
+            entries = [
+                (b, p) for b, p in enumerate(pages[g][: end // tpb]) if p >= 0 and not lo <= b < hi
+            ]
             out[g] = entries
             for _b, p in entries:
                 for region in group.regions:
