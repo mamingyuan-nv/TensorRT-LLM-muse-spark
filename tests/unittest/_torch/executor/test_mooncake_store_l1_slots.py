@@ -252,10 +252,16 @@ def test_unplaced_runs_and_unresolved_blocks_are_counted_never_copied(fake_store
         sink = FakeSink()
         presaver, kvm, ops = engage(worker, sink)
         tokens, orphan = prompt(1000, 2), prompt(2000, 3)
-        # No hold: nothing to place it with. A run off an unknown parent: neither.
+        # No hold: nothing to place it with yet. A run off an unknown parent: neither. Both wait for a hold ...
         sink.push(stored(tokens), stored(orphan, first=1))
         iterate(worker, kvm)
-        assert presaver.counts["stored_unplaced"] == 4 and not presaver._w2s
+        assert presaver.counts["stored_waiting"] == 4 and not presaver._w2s
+        # ... at most WAIT_ITERS iterations, then they are counted as never placed.
+        for _ in range(l1_slots.WAIT_ITERS + 1):
+            iterate(worker, kvm)
+            sink.push(SimpleNamespace(block_hashes=[]))  # a drain point with something in it
+        iterate(worker, kvm)
+        assert presaver.counts["stored_unplaced"] == 4 and not presaver._waiting
         # Placed but evicted before its reference was gathered: lost, counted.
         other = prompt(3000, 2)
         presaver.hold(9, chain(other), 2, pages={0: [4, 6]}, first_tokens=other[:TPB])
@@ -269,6 +275,39 @@ def test_unplaced_runs_and_unresolved_blocks_are_counted_never_copied(fake_store
         assert (
             counts["lost_unresolved"] == 2 and counts["removed_unknown"] == 2 and ops.copies == []
         )
+
+
+def test_a_loads_run_committed_before_its_requests_hold_is_placed_when_the_hold_comes(
+    fake_store, slots_env
+):
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink = FakeSink()
+        presaver, kvm, ops = engage(worker, sink)
+        loaded, mine = prompt(1000, 3), prompt(1000, 3) + prompt(9000, 1)
+        # The load lands and is committed; the request's first pass (its hold) comes in the next iteration.
+        sink.push(stored(loaded))
+        iterate(worker, kvm)
+        assert presaver.counts["stored_waiting"] == 3 and not presaver._w2s
+        presaver.hold(
+            4, chain(mine), 4, pages={0: [7, 8, 9, 10]}, first_tokens=mine[:TPB], promoted=(0, 3)
+        )
+        worker.start_load_kv("load stream")  # the after-schedule drain retries it
+        assert [presaver._w2s.get(w) for w in wires(loaded)] == [7, 8, 9]
+        assert presaver.counts["stored_placed_late"] == 3 and not presaver._waiting
+        assert presaver.slot_state[[7, 8, 9]].tolist() == [l1_slots.PROMOTED] * 3
+
+
+def test_a_waiting_run_whose_blocks_were_removed_is_dropped(fake_store, slots_env):
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink = FakeSink()
+        presaver, kvm, ops = engage(worker, sink)
+        tokens = prompt(1000, 2)
+        sink.push(stored(tokens))
+        iterate(worker, kvm)
+        sink.push(removed(tokens, [1, 0]))
+        presaver.hold(4, chain(tokens), 2, pages={0: [7, 8]}, first_tokens=tokens[:TPB])
+        iterate(worker, kvm)
+        assert not presaver._w2s and presaver.counts["stored_unplaced"] == 2
 
 
 def test_the_guard_drops_a_block_whose_page_changed_after_its_reference(fake_store, slots_env):

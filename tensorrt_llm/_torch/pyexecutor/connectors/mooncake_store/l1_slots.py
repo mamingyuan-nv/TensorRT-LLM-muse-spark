@@ -95,6 +95,8 @@ DEFAULT_WAIT_MS = 30.0
 STAGING_BLOCKS = 64
 #: References gathered per iteration at most (the rest wait, blocks only this rank holds first).
 CAPTURES_PER_ITER = 16384
+#: Iterations a stored run waits for the hold that places it (a load commits before its request's first pass).
+WAIT_ITERS = 64
 #: Bound of the key-hash -> request index and of the per-request bookkeeping (leak guards).
 HOLDER_CAP = 1 << 20
 HOLD_TTL_S = 3600.0
@@ -388,6 +390,9 @@ class L1SlotPresaver:
         self.slot_has_ref = np.zeros(n, dtype=bool)
         self.slot_capturing = np.zeros(n, dtype=bool)
         self._w2s: Dict[int, int] = {}
+        #: Stored runs waiting for the hold that places them: (wires, parent wire, ready iteration, since iteration).
+        self._waiting: Deque[Tuple[List[int], Optional[int], int, int]] = deque()
+        self._waiting_wires: set = set()
         # ---- the scheduler's holds ----
         self._reqs: Dict[int, _Req] = {}
         self._holder: Dict[bytes, int] = {}
@@ -416,6 +421,8 @@ class L1SlotPresaver:
             (
                 "stored",
                 "stored_unplaced",
+                "stored_waiting",
+                "stored_placed_late",
                 "stored_untracked",
                 "removed",
                 "removed_unknown",
@@ -701,8 +708,17 @@ class L1SlotPresaver:
     # ---- the feed ----
 
     def _drain(self, ready_iteration: int) -> None:
-        """Apply one drain of the sink, in order: removals rescue and clear their slots, stored runs are placed."""
+        """Apply one drain of the sink, in order: removals rescue and clear their slots, stored runs are placed (or
+        wait for the hold that places them: a load's run is committed before its request's first pass)."""
         events = self._sink.drain_iteration_events()
+        if self._waiting:
+            gone = {
+                int(w)
+                for e in events
+                if not hasattr(e, "parent_block_hash")
+                for w in e.block_hashes
+            }
+            self._retry_waiting(gone)
         evicted: List[int] = []
         for event in events:
             if hasattr(event, "parent_block_hash"):
@@ -710,57 +726,81 @@ class L1SlotPresaver:
                     # A run stored after removals of the same drain may reuse their slots: rescue those first.
                     self._evict(evicted)
                     evicted = []
-                self._place(event, ready_iteration)
+                wires = list(event.block_hashes)
+                self.counts["stored"] += len(wires)
+                if getattr(event, "lora_id", None) is not None:
+                    self.counts["stored_untracked"] += len(wires)
+                    continue
+                run = (wires, event.parent_block_hash, ready_iteration, self.iteration)
+                if self._place(*run[:3]) is None:
+                    self._wait(run)
             else:
                 evicted.extend(event.block_hashes)
         if evicted:
             self._evict(evicted)
 
-    def _place(self, event, ready_iteration: int) -> None:
-        """A stored run: by its parent (or the root), the request whose chain and page table it is a part of."""
-        wires = list(event.block_hashes)
+    def _wait(self, run) -> None:
+        self._waiting.append(run)
+        self._waiting_wires.update(run[0])
+        self.counts["stored_waiting"] += len(run[0])
+
+    def _retry_waiting(self, gone: set) -> None:
+        """Place the runs that waited for their request's hold, oldest first (a parent before its children); drop
+        runs a removal named meanwhile, and runs that waited longer than WAIT_ITERS."""
+        waiting, self._waiting = self._waiting, deque()
+        self._waiting_wires = set()
+        for run in waiting:
+            wires, parent, ready, since = run
+            if (gone and not gone.isdisjoint(wires)) or self.iteration - since > WAIT_ITERS:
+                self.counts["stored_unplaced"] += len(wires)
+                continue
+            placed = self._place(wires, parent, ready)
+            if placed is None:
+                self._waiting.append(run)
+                self._waiting_wires.update(wires)
+            elif placed:
+                self.counts["stored_placed_late"] += len(wires)
+
+    def _place(
+        self, wires: List[int], parent: Optional[int], ready_iteration: int
+    ) -> Optional[bool]:
+        """A stored run: by its parent (or the root), the request whose chain and page table it is a part of. True
+        when placed, False when it never will be (counted), None when its request's hold has not come yet."""
         n = len(wires)
-        self.counts["stored"] += n
-        if getattr(event, "lora_id", None) is not None:
-            self.counts["stored_untracked"] += n
-            return
-        parent = event.parent_block_hash
         if parent is None:
             request_id = self._roots.get(int(wires[0]))
             depth = 0
         else:
             slot = self._w2s.get(int(parent), -1)
             if slot < 0:
-                self.counts["stored_unplaced"] += n
-                return
+                return None  # its parent's run may be waiting too
             depth = int(self.slot_depth[slot]) + 1
             request_id = self._holder.get(self.slot_key[slot].tobytes())
         req = self._reqs.get(request_id) if request_id is not None else None
         if req is None or depth + n > req.upto or not req.rows or any(r is None for r in req.rows):
-            self.counts["stored_unplaced"] += n
-            return
+            return None
         if (
             parent is not None
             and req.hashes[depth - 1] != self.slot_key[self._w2s[int(parent)]].tobytes()
         ):
             self.counts["stored_unplaced"] += n
-            return
+            return False
         try:
             groups = np.stack(
                 [np.asarray(row[depth : depth + n], dtype=np.int64) for row in req.rows], axis=1
             )
         except ValueError:
             self.counts["stored_unplaced"] += n
-            return
+            return False
         slots = groups[:, 0]
         if groups.shape[0] != n or (slots < 0).any() or (slots >= self.num_slots).any():
             self.counts["stored_unplaced"] += n
-            return
+            return False
         live = self.slot_live[slots]
         if live.any():
             # Slots another live block names: a page table that is not the tree's (a private copy). Not placed.
             self.counts["stored_unplaced"] += n
-            return
+            return False
         wire_array = np.asarray(wires, dtype=np.int64)
         self.slot_wire[slots] = wire_array
         self.slot_live[slots] = True
@@ -780,6 +820,7 @@ class L1SlotPresaver:
         self.slot_has_ref[slots] = False
         self.slot_capturing[slots] = False
         self._w2s.update(zip(wire_array.tolist(), slots.tolist()))
+        return True
 
     def _evict(self, wires: List[int]) -> None:
         """Removed blocks: rescue the ones that need it, then free their slots."""
@@ -1039,7 +1080,8 @@ class L1SlotPresaver:
             f"lost {d['lost']} (f {100.0 * d['lost'] / max(1, unique_left):.2f} %: no reference "
             f"{d['lost_unresolved']}, "
             f"ring short {d['lost_rescue_short']}), unknown {d['removed_unknown']}; stored {d['stored']} (not placed "
-            f"{d['stored_unplaced']}, untracked {d['stored_untracked']}), references {d['refs']}; guard checked "
+            f"{d['stored_unplaced']}, placed after waiting {d['stored_placed_late']}, waiting now "
+            f"{len(self._waiting_wires)}, untracked {d['stored_untracked']}), references {d['refs']}; guard checked "
             f"{d['guard_checked']} dropped {d['guard_dropped']}; puts written {d['put_written']} present "
             f"{d['put_present']} failed {d['put_failed']}; live slots {int(self.slot_live.sum())} of {self.num_slots}; "
             f"waited {self._waited_ms:.0f} ms; host {host_part} over {len(host)} iters (per phase mean/max ms: "
