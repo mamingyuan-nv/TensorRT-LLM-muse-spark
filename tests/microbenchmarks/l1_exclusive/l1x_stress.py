@@ -232,6 +232,20 @@ def parse_args():
         help="replay: transient holds the pre-saver never hears of (a cross-worker donor's pins)",
     )
     ap.add_argument(
+        "--lockstep-world",
+        type=int,
+        default=1,
+        help="replay: ranks in attention-DP lockstep (one process each; a gloo all-reduce before every forward)",
+    )
+    ap.add_argument(
+        "--lockstep-rank", type=int, default=0, help="replay: this process's lockstep rank"
+    )
+    ap.add_argument(
+        "--lockstep-addr",
+        default="127.0.0.1:29571",
+        help="replay: the lockstep group's rendezvous host:port",
+    )
+    ap.add_argument(
         "--demote",
         type=int,
         default=1,
@@ -620,19 +634,34 @@ def replay(a, checks, summary, env):
         closing.append((iteration + a.close_delay, req.cache))
         recent_prompts.append(req.tokens)
 
-    while time.monotonic() - started < a.seconds or active or queue:
-        if time.monotonic() - started > a.seconds + 600:
-            break  # the drain of what is left must end too
+    lockstep = None
+    if a.lockstep_world > 1:
+        # Attention-DP lockstep: every rank's forward starts when the slowest rank's host reached it (the MoE
+        # all-to-all), modelled by a gloo all-reduce of (host ms, still busy) right before the forward is enqueued.
+        import torch.distributed as dist
+
+        dist.init_process_group(
+            "gloo",
+            init_method=f"tcp://{a.lockstep_addr}",
+            world_size=a.lockstep_world,
+            rank=a.lockstep_rank,
+        )
+        lockstep = dist
+    lock_wait_ms, lock_max_host_ms, own_host_ms = [], [], []
+    more = True
+    while more:
         iteration += 1
         if previous is not None:
             previous.synchronize()  # the host runs at most one iteration ahead of the GPU
+        host_began = time.perf_counter()
         gc_before = env.gc_state["ms"]
         t0 = time.perf_counter()
         worker.l1_presave(env.kvm, current, execution)
         hook_ms.append(1e3 * (time.perf_counter() - t0))
         hook_gc_ms.append(env.gc_state["ms"] - gc_before)
-        with torch.cuda.stream(execution):
-            torch.cuda._sleep(int(a.forward_ms * cycles_per_ms))
+        if lockstep is None:
+            with torch.cuda.stream(execution):
+                torch.cuda._sleep(int(a.forward_ms * cycles_per_ms))
         now = time.monotonic()
         while now - started < a.seconds and next_arrival <= now:
             queue.append(rng.choice(sample))
@@ -685,6 +714,21 @@ def replay(a, checks, summary, env):
         worker.start_load_kv(current)
         after_ms.append(1e3 * (time.perf_counter() - t1))
         after_gc_ms.append(env.gc_state["ms"] - gc_before)
+        elapsed = time.monotonic() - started
+        busy = (elapsed < a.seconds or active or queue) and elapsed < a.seconds + 600
+        if lockstep is not None:
+            own = 1e3 * (time.perf_counter() - host_began)
+            flags = torch.tensor([own, 1.0 if busy else 0.0], dtype=torch.float64)
+            t2 = time.perf_counter()
+            lockstep.all_reduce(flags, op=lockstep.ReduceOp.MAX)
+            lock_wait_ms.append(1e3 * (time.perf_counter() - t2))
+            own_host_ms.append(own)
+            lock_max_host_ms.append(float(flags[0]))
+            more = bool(flags[1] > 0)
+            with torch.cuda.stream(execution):
+                torch.cuda._sleep(int(a.forward_ms * cycles_per_ms))
+        else:
+            more = busy
         # ---- the loads' copies and the forward's writes, committed as enqueued ----
         with torch.cuda.stream(execution):
             for req in loads:
@@ -801,6 +845,27 @@ def replay(a, checks, summary, env):
                 "max_net_of_gc": after_net[-1] if after_net else 0,
             },
             "gc": {"ms": round(env.gc_state["ms"], 1), "collections": env.gc_state["count"]},
+            "lockstep": None
+            if lockstep is None
+            else {
+                "world": a.lockstep_world,
+                "rank": a.lockstep_rank,
+                "own_host_ms": {
+                    "p50": q(sorted(own_host_ms), 0.5),
+                    "p99": q(sorted(own_host_ms), 0.99),
+                    "max": max(own_host_ms, default=0),
+                },
+                "slowest_rank_host_ms": {
+                    "p50": q(sorted(lock_max_host_ms), 0.5),
+                    "p99": q(sorted(lock_max_host_ms), 0.99),
+                    "max": max(lock_max_host_ms, default=0),
+                },
+                "wait_ms": {
+                    "mean": sum(lock_wait_ms) / max(1, len(lock_wait_ms)),
+                    "p99": q(sorted(lock_wait_ms), 0.99),
+                    "max": max(lock_wait_ms, default=0),
+                },
+            },
             "report": line,
         }
     )
@@ -851,6 +916,18 @@ def replay(a, checks, summary, env):
         f"{summary['hook_ms']['max_net_of_gc']:.1f}, drain {summary['after_schedule_ms']['max_net_of_gc']:.1f}; "
         f"collections {summary['gc']})",
     )
+    if lockstep is not None:
+        ls = summary["lockstep"]
+        checks.ok(
+            True,
+            "stress.lockstep",
+            f"rank {a.lockstep_rank} of {a.lockstep_world}: own host ms p50 {ls['own_host_ms']['p50']:.1f} p99 "
+            f"{ls['own_host_ms']['p99']:.1f} max {ls['own_host_ms']['max']:.1f}; slowest rank's p50 "
+            f"{ls['slowest_rank_host_ms']['p50']:.1f} p99 {ls['slowest_rank_host_ms']['p99']:.1f} max "
+            f"{ls['slowest_rank_host_ms']['max']:.1f}; waited for the others {ls['wait_ms']['mean']:.1f} ms per "
+            f"iteration on average, max {ls['wait_ms']['max']:.1f}",
+        )
+        lockstep.destroy_process_group()
     for req in active:
         req.cache.close()
     worker.shutdown()

@@ -31,7 +31,7 @@ LOG_LEVEL=${L1X_LOG_LEVEL:-info}
 mkdir -p "$OUT"
 echo "job ${SLURM_JOB_ID:-} node ${SLURM_JOB_NODELIST:-$(hostname)} image $IMG repo $REPO out $OUT"
 
-srun --mpi=none --ntasks=1 --cpu-bind=none --container-image="$IMG" --no-container-mount-home \
+srun --mpi=none --nodes=1 --ntasks=1 --cpu-bind=none --container-image="$IMG" --no-container-mount-home \
   --container-mounts="$REPO:$REPO,$OUT:$OUT" \
   bash -c 'repo=$0; out=$1; args=$2; steady=$3; log_level=$4
     export PYTHONDONTWRITEBYTECODE=1
