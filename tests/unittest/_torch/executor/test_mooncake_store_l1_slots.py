@@ -124,6 +124,8 @@ def slots_env(monkeypatch):
     monkeypatch.setenv(l1_exclusive.L1_EXCLUSIVE_ENV, l1_slots.SLOTS_ENGINE)
     monkeypatch.setenv(base.worker_module.COPY_ON_SAVE_ENV, "1")
     monkeypatch.delenv(l1_exclusive.RESCUE_WAIT_MS_ENV, raising=False)
+    # Computed blocks exclusive too: the rescue mechanics on the blocks a request computes (write-through mode below).
+    monkeypatch.setenv(l1_slots.WRITE_THROUGH_ENV, "0")
     set_sizes(monkeypatch, ring_pages=64, window_pages=16, iter_pages=32)
 
 
@@ -527,3 +529,66 @@ def test_a_landed_promotion_is_demoted_with_this_ranks_feedback_address(fake_sto
         presaver.on_load_landed(base.RequestTransfers(5, pages), True)
         ((end_hash, blocks, reply, residual),) = publisher.demotes
         assert (end_hash, blocks, reply) == (hashes[1], 2) + ("tcp://me:1",) and residual > 0
+
+
+# ---- write-through mode (the default) and request lifetimes ----
+
+
+def test_write_through_mode_keeps_computed_blocks_in_the_store_and_writes_back_only_dropped_copies(
+    fake_store, slots_env, monkeypatch
+):
+    monkeypatch.setenv(l1_slots.WRITE_THROUGH_ENV, "1")
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink = FakeSink()
+        presaver, kvm, ops = engage(worker, sink)
+        assert presaver.write_through
+        presaver._feedback = SimpleNamespace(
+            address="tcp://me:1", take=lambda: b"", close=lambda: None
+        )
+        computed, loaded = prompt(1000, 2), prompt(5000, 3)
+        commit(presaver, kvm, worker, sink, computed, [1, 2], request_id=1)
+        commit(
+            presaver,
+            kvm,
+            worker,
+            sink,
+            loaded,
+            [3, 4, 5],
+            request_id=2,
+            stored=(0, 3),
+            promoted=(0, 3),
+        )
+        assert presaver.slot_state[[1, 2]].tolist() == [l1_slots.IN_STORE] * 2
+        assert presaver.slot_state[[3, 4, 5]].tolist() == [l1_slots.PROMOTED] * 3
+        # The evictor removed the store copy of the loaded run's middle block only.
+        middle = chain(loaded)[1]
+        presaver._feedback.take = lambda: middle
+        iterate(worker, kvm)
+        presaver._feedback.take = lambda: b""
+        sink.push(removed(computed, [1, 0]), removed(loaded, [2, 1, 0]))
+        worker.start_load_kv("load stream")
+        assert [copy.slots for copy in ops.copies] == [[4]]
+        counts = presaver.counts
+        assert (
+            counts["rescued"] == 1
+            and counts["removed_in_store"] == 2
+            and counts["removed_promoted"] == 2
+        )
+
+
+def test_a_requests_last_run_is_placed_after_the_request_ended(fake_store, slots_env):
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink = FakeSink()
+        presaver, kvm, ops = engage(worker, sink)
+        tokens = prompt(1000, 3)
+        presaver.hold(7, chain(tokens), 3, pages={0: [1, 2, 3]}, first_tokens=tokens[:TPB])
+        # The last chunk is committed and the request released before the next drain point stores it.
+        sink.push(stored(tokens))
+        presaver.release(7)
+        iterate(worker, kvm)
+        assert [presaver._w2s.get(w) for w in wires(tokens)] == [1, 2, 3]
+        assert presaver.counts["stored_waiting"] == 0
+        # Forgotten WAIT_ITERS iterations later, with its entries of the key-hash index.
+        for _ in range(l1_slots.WAIT_ITERS + 2):
+            iterate(worker, kvm)
+        assert 7 not in presaver._reqs and not presaver._holder

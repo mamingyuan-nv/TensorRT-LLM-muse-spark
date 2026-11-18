@@ -62,7 +62,7 @@ import os
 import threading
 import time
 import traceback
-from collections import deque
+from collections import OrderedDict, deque
 from itertools import repeat
 from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
@@ -89,6 +89,11 @@ __all__ = ["L1SlotPresaver", "SLOTS_ENGINE", "slots_engine_selected"]
 
 #: TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE value that selects this engine.
 SLOTS_ENGINE = "2"
+#: 1 (default): blocks a prefill computes are written through as without exclusivity -- they are ~5 % of what enters
+#: a context KV cache (jobs 1967332, 1975495: 95 % is prefetched from the store) but all of the bursty write-back --
+#: and only promoted copies (prefetched, their store copy demoted) are exclusive: written back when evicted only once
+#: the evictor says it removed their store copy (demotion feedback). 0: computed blocks are exclusive too.
+WRITE_THROUGH_ENV = "TRTLLM_MOONCAKE_STORE_L1_WRITE_THROUGH"
 #: Milliseconds per iteration the executor thread may wait for ring room to rescue blocks only this rank holds.
 DEFAULT_WAIT_MS = 30.0
 #: Blocks per staging chunk of a rescue copy (device memory: this many blocks' bytes, 64 MiB at 1 MiB per block).
@@ -136,6 +141,9 @@ class SlotOps:
             "marker": torch.cuda.Stream(),
             "copy": torch.cuda.Stream(),
             "sample": torch.cuda.Stream(),
+            # Only the slot index copies run here: nothing queued ahead of them, so a copy from pageable memory
+            # (which first syncs its stream) never waits for a forward.
+            "index": torch.cuda.Stream(),
         }
         self._views = [
             [
@@ -156,7 +164,28 @@ class SlotOps:
         self._staging = torch.empty(
             (self._staging_blocks, self._block_bytes), dtype=torch.uint8, device="cuda"
         )
+        #: Rows of one region of a chunk, for regions whose stride is not their size (else straight into staging).
+        widest = max(view.shape[1] for group in self._views for view in group)
+        self._rows = torch.empty(self._staging_blocks * widest, dtype=torch.uint8, device="cuda")
         self._keep: Deque[Tuple[torch.cuda.Event, list]] = deque()
+
+    def warm(self) -> None:
+        """Launch every kernel the engine uses once, at engagement: a first launch may load its module and allocate,
+        which can wait for the device -- a forward, if it happens at a rescue."""
+        indices = self._indices(
+            np.zeros((1, len(self._views)), dtype=np.int64), self._streams["copy"]
+        )
+        with torch.cuda.stream(self._streams["copy"]):
+            for g, idx in enumerate(indices):
+                for view, size in zip(self._views[g], self._sizes[g]):
+                    if view.shape[1] == size == self._block_bytes:
+                        torch.index_select(view, 0, idx, out=self._staging[:1])
+                    else:
+                        torch.index_select(
+                            view, 0, idx, out=self._rows[: view.shape[1]].view(1, view.shape[1])
+                        )
+            self._samples(indices).contiguous()
+        torch.cuda.synchronize()
 
     def mark(self, streams) -> torch.cuda.Event:
         marker = self._streams["marker"]
@@ -171,15 +200,21 @@ class SlotOps:
         return int(buffer.data_ptr()), buffer
 
     def _indices(self, slots: np.ndarray, stream) -> List[torch.Tensor]:
-        """The slot columns on the device, copied from pinned memory: a copy from pageable memory would make the host
-        wait for the stream (and the marker it waits on, the previous forward)."""
-        with torch.cuda.stream(stream):
-            return [
-                torch.from_numpy(np.ascontiguousarray(slots[:, g], dtype=np.int64))
-                .pin_memory()
-                .to("cuda", non_blocking=True)
+        """The slot columns on the device. Copied from pageable memory on a stream of their own (it first syncs that
+        stream, which holds nothing else), then `stream` waits for them: no pinned allocation per call (cudaHostAlloc
+        waits for the device: replay 1983546's 650 ms after-schedule drains) and no wait behind a forward."""
+        index_stream = self._streams["index"]
+        with torch.cuda.stream(index_stream):
+            out = [
+                torch.from_numpy(np.ascontiguousarray(slots[:, g], dtype=np.int64)).to("cuda")
                 for g in range(slots.shape[1])
             ]
+        ready = torch.cuda.Event()
+        ready.record(index_stream)
+        stream.wait_event(ready)
+        for tensor in out:
+            tensor.record_stream(stream)
+        return out
 
     def _samples(self, indices: List[torch.Tensor]) -> torch.Tensor:
         parts = []
@@ -228,8 +263,12 @@ class SlotOps:
                 for g, idx in enumerate(indices):
                     part = idx[start : start + count]
                     for view, size in zip(self._views[g], self._sizes[g]):
-                        rows = torch.index_select(view, 0, part)
-                        staging[:count, offset : offset + size].copy_(rows[:, :size])
+                        if view.shape[1] == size == self._block_bytes:
+                            torch.index_select(view, 0, part, out=staging[:count])
+                        else:
+                            rows = self._rows[: count * view.shape[1]].view(count, view.shape[1])
+                            torch.index_select(view, 0, part, out=rows)
+                            staging[:count, offset : offset + size].copy_(rows[:, :size])
                         offset += size
                 _memcpy_async(
                     int(ring_address) + start * self._block_bytes,
@@ -303,9 +342,11 @@ def _as_pairs(keys: np.ndarray) -> np.ndarray:
 
 
 class _Req:
-    __slots__ = ("hashes", "rows", "upto", "stored", "promoted", "since")
+    __slots__ = ("hashes", "rows", "upto", "stored", "promoted", "since", "released")
 
     def __init__(self, now: float):
+        #: Iteration the scheduler released it (None: running); kept WAIT_ITERS more for its last runs.
+        self.released: Optional[int] = None
         self.hashes: Sequence[bytes] = ()
         self.rows: List[Optional[Sequence[int]]] = []
         self.upto = 0
@@ -377,6 +418,8 @@ class L1SlotPresaver:
         self._root_wire = root_wire
         self._wait_s = max(0.0, float(os.environ.get(RESCUE_WAIT_MS_ENV, DEFAULT_WAIT_MS))) * 1e-3
         self._demote = os.environ.get(DEMOTE_ENV, "1") != "0"
+        #: Computed blocks written through (WRITE_THROUGH_ENV): the scheduler reads this.
+        self.write_through = os.environ.get(WRITE_THROUGH_ENV, "1") != "0"
         n, groups = self.num_slots, len(self.fa_groups)
         # ---- the tables (executor thread) ----
         self.slot_wire = np.zeros(n, dtype=np.int64)
@@ -395,7 +438,9 @@ class L1SlotPresaver:
         self._waiting_wires: set = set()
         # ---- the scheduler's holds ----
         self._reqs: Dict[int, _Req] = {}
-        self._holder: Dict[bytes, int] = {}
+        self._holder: "OrderedDict[bytes, int]" = OrderedDict()
+        #: Released requests, in release order: (iteration, request id), purged after WAIT_ITERS.
+        self._released: Deque[Tuple[int, int]] = deque()
         self._roots: Dict[int, int] = {}
         # ---- the iteration ----
         self.engaged = False
@@ -492,6 +537,7 @@ class L1SlotPresaver:
             self._ops = SlotOps(
                 self._regions, self._columns, self.num_slots, self.block_bytes, STAGING_BLOCKS
             )
+            self._ops.warm()
         if self._root_wire is None:
             self._root_wire = native_root_wire(self.tokens_per_block)
         capacity = 2 * CAPTURES_PER_ITER * max(1, self.ref_len)
@@ -501,10 +547,10 @@ class L1SlotPresaver:
         self._sink = sink
         self.engaged = True
         logger.warning(
-            f"mooncake-store rank {self._rank}: L1-exclusive (slot engine) engaged: write-through of full-attention "
-            f"pages off for the default reuse scope; every evicted block the store does not hold is rescued at the "
-            f"next drain point (waiting up to {1e3 * self._wait_s:.0f} ms per iteration for ring room), demotion "
-            f"{'on' if self._demote else 'off'}"
+            f"mooncake-store rank {self._rank}: L1-exclusive (slot engine) engaged: computed full-attention pages "
+            f"{'written through (only promoted copies are exclusive)' if self.write_through else 'kept here only'}; "
+            f"every evicted block the store does not hold is rescued at the next drain point (waiting up to "
+            f"{1e3 * self._wait_s:.0f} ms per iteration for ring room), demotion {'on' if self._demote else 'off'}"
         )
         return True
 
@@ -554,12 +600,28 @@ class L1SlotPresaver:
         if upto > req.upto:
             self._holder.update(zip(hashes[req.upto : upto], repeat(request_id)))
             req.upto = upto
-            if len(self._holder) > HOLDER_CAP:
-                for key in list(self._holder)[: len(self._holder) - HOLDER_CAP]:
-                    del self._holder[key]
+            while len(self._holder) > HOLDER_CAP:
+                self._holder.popitem(last=False)
 
     def release(self, request_id, pages_by_layer_group=None) -> None:
-        self._reqs.pop(request_id, None)
+        """The request ended. Its last chunk's run is stored at the next drain point, so it stays known (for placing)
+        WAIT_ITERS more iterations."""
+        req = self._reqs.get(request_id)
+        if req is not None and req.released is None:
+            req.released = self.iteration
+            self._released.append((self.iteration, request_id))
+
+    def _purge(self) -> None:
+        """Forget requests released more than WAIT_ITERS ago, and their entries of the key-hash index."""
+        holder = self._holder
+        while self._released and self.iteration - self._released[0][0] > WAIT_ITERS:
+            _, request_id = self._released.popleft()
+            req = self._reqs.pop(request_id, None)
+            if req is None:
+                continue
+            for key in req.hashes[: req.upto]:
+                if holder.get(key) == request_id:
+                    del holder[key]
 
     def note_promotion(self, request_id: int, end_hash: bytes, blocks: int) -> bool:
         if not self._demote or getattr(self._worker, "endpoint_publisher", None) is None:
@@ -656,6 +718,7 @@ class L1SlotPresaver:
             for old in [k for k in self._ready if k < self.iteration - 16]:
                 del self._ready[old]
             self._apply_feedback()
+            self._purge()
             self._drain(self.iteration)
             self._update_rate()
             t = time.perf_counter()
@@ -809,7 +872,7 @@ class L1SlotPresaver:
         ).reshape(n, 16)
         self.slot_depth[slots] = np.arange(depth, depth + n)
         self.slot_groups[slots] = groups
-        state = np.full(n, UNIQUE, dtype=np.uint8)
+        state = np.full(n, IN_STORE if self.write_through else UNIQUE, dtype=np.uint8)
         positions = np.arange(depth, depth + n)
         if req.stored is not None:
             state[(positions >= req.stored[0]) & (positions < req.stored[1])] = IN_STORE
@@ -844,7 +907,9 @@ class L1SlotPresaver:
         self.counts["lost"] += int(((state == UNIQUE) & ~has_ref).sum())
         t = time.perf_counter()
         copied_unique = self._rescue(unique, wait=True)
-        copied_promoted = self._rescue(promoted, wait=False)
+        # A promoted block's store copy is there unless the evictor said otherwise (feedback made it unique); without a
+        # feedback channel it may be gone unannounced, so it is copied if the ring has room.
+        copied_promoted = 0 if self._feedback is not None else self._rescue(promoted, wait=False)
         uncopied = np.concatenate(
             [promoted[copied_promoted:], slots[(state == PROMOTED) & ~has_ref]]
         )

@@ -1545,10 +1545,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 promoted=state.promoted,
                 first_tokens=state.tokens[: self._tokens_per_block],
             )
+        if l1x is not None and l1x.covers(state.chain) and not getattr(l1x, "write_through", False):
             stored = []
             first = limit
         else:
-            # A re-save lists stored pages on purpose (it refreshes them), so the dedupe stays out of that pass.
+            # A re-save lists stored pages on purpose (it refreshes them), so the dedupe stays out of that pass. (The slot
+            # engine's write-through mode keeps this path: only promoted copies are exclusive.)
             stored = self._stored_ranges(state, first, limit) if self._save_dedupe and not resaving else []
         start = first
         for lo, hi in (*stored, (limit, limit)):
