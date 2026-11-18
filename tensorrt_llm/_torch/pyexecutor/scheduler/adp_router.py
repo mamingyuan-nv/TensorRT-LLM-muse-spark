@@ -106,14 +106,15 @@ def unplaced_requests(new_requests: List, placement: Dict[int, List]) -> List:
 # many KV pages a new request may still take on it (its free pages minus the gate's growth reserve for every request
 # holding or waiting for KV there), and a request is bound only to a rank where it fits now -- the held-KV key decides
 # among those; a request that fits nowhere stays at the front of the shared waiting queue (arrival order). A request
-# left unbound for TLLM_ADP_GEN_FIT_BIND_MAX_ROUNDS placement rounds (default 40, ~2 s of decode steps) reserves the
+# left unbound for TLLM_ADP_GEN_FIT_BIND_MAX_ROUNDS placement rounds (default 200, ~10 s of decode steps) reserves the
 # rank with the most room: no other request is bound there until it fits and is bound, so the largest requests cannot
-# starve behind a stream of smaller ones (binding it at once to a full rank instead was worse in the trace replay:
-# analysis_gen_perf/tools/gen_place_sim.py). Placement only: which rank decodes a request and when it is bound; no
-# token or numeric changes.
+# starve behind a stream of smaller ones. A safety net, not a tuning knob: in the trace replay of D1's gen stream
+# (analysis_gen_perf/tools/gen_place_sim.py) at 8 % above D1's rate, gen-wait p90 is 0.90 s without it, 1.50 s at 200
+# rounds and 2.55 s at 40, and binding a starving request at once to the roomiest rank was worse still. Placement
+# only: which rank decodes a request and when it is bound; no token or numeric changes.
 GEN_FIT_BIND_ENV = "TLLM_ADP_GEN_FIT_BIND"
 GEN_FIT_BIND_MAX_ROUNDS_ENV = "TLLM_ADP_GEN_FIT_BIND_MAX_ROUNDS"
-GEN_FIT_BIND_DEFAULT_MAX_ROUNDS = 40
+GEN_FIT_BIND_DEFAULT_MAX_ROUNDS = 200
 
 
 def gen_fit_bind() -> bool:

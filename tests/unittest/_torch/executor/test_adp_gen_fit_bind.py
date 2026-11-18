@@ -65,7 +65,7 @@ def _env(monkeypatch):
 
 
 def test_knob_parsing(monkeypatch):
-    assert not gen_fit_bind() and gen_fit_bind_max_rounds() == 40
+    assert not gen_fit_bind() and gen_fit_bind_max_rounds() == 200
     monkeypatch.setenv(GEN_FIT_BIND_ENV, "1")
     monkeypatch.setenv(GEN_FIT_BIND_MAX_ROUNDS_ENV, "0")
     assert gen_fit_bind() and gen_fit_bind_max_rounds() == 0
@@ -369,7 +369,7 @@ def test_init_installs_cost_and_room(monkeypatch):
     sched = SimpleNamespace(_gen_growth_reserve_tokens=GROWTH, _gen_init_headroom=lambda reqs: gate)
     ex = _init_executor(sched)
     ex._init_gen_fit_bind()
-    assert ex._gen_fit_active and ex.adp_router.gen_fit == COST and ex.adp_router.gen_fit_max_rounds == 40
+    assert ex._gen_fit_active and ex.adp_router.gen_fit == COST and ex.adp_router.gen_fit_max_rounds == 200
     assert any(GEN_FIT_BIND_ENV in m and "fit-aware" in m for m in infos)
     # A request bound here and still waiting for admission is committed before the room is read.
     waiting = SimpleNamespace(state=LlmRequestState.DISAGG_GENERATION_INIT, prompt_len=200_000, py_max_new_tokens=4096,
