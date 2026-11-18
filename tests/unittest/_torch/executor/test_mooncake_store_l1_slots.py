@@ -26,6 +26,7 @@ for the engine's GPU work.
 """
 
 import ctypes
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,7 +56,11 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheLayout,
     KvCacheRegion,
 )
-from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import l1_exclusive, l1_slots
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import (
+    eviction,
+    l1_exclusive,
+    l1_slots,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -361,3 +366,125 @@ def test_host_cost_of_a_burst_is_a_few_dict_operations_per_block(fake_store, slo
                 f"{1e6 * evicted / big:.2f} us ({big} blocks)"
             )
         assert presaver.counts["stored_unplaced"] == 0 and presaver.counts["lost_unresolved"] == big
+
+
+# ---- demotion feedback (eviction.py and the slot engine) ----
+
+
+def test_evictor_removes_the_longest_lived_demoted_copy_first_and_tells_its_holder():
+    a = chain(prompt(1000, 4))
+    b = chain(prompt(5000, 4))
+    evictor, removed_keys = base.make_evictor((950, 1000))
+    base.receive(evictor, base.unit_frames(a, 4, [3]))
+    base.receive(evictor, base.unit_frames(b, 4, [3]))
+    evictor.demote(
+        {"uid": a[3].hex(), "blocks": 4, "rank": 0, "reply": "tcp://a:1", "residual_s": 10}
+    )
+    evictor.demote(
+        {"uid": b[3].hex(), "blocks": 4, "rank": 1, "reply": "tcp://b:1", "residual_s": 100}
+    )
+    evictor.run_pass()  # needs 150 B: b's other copy lives longest, its blocks go
+    assert removed_keys[:4] == [f"ns/lg0/{h.hex()}" for h in reversed(b)]
+    feedback = evictor.take_feedback()
+    assert set(feedback) == {"tcp://b:1"}
+    assert [feedback["tcp://b:1"][i : i + 16] for i in range(0, 64, 16)] == list(reversed(b))
+    assert evictor.take_feedback() == {} and evictor.stats["feedback_blocks"] == 4
+
+
+def test_evictor_keeps_blocks_their_holder_evicted_without_writing_back():
+    a = chain(prompt(1000, 4))
+    evictor, removed_keys = base.make_evictor((950, 1000))
+    base.receive(evictor, base.unit_frames(a, 4, [3]))
+    evictor.demote({"uid": a[3].hex(), "blocks": 4, "rank": 0, "reply": "tcp://a:1"})
+    frames = eviction.undemote_message(rank=0, hashes=a[3] + a[2])
+    evictor.undemote(json.loads(frames[1]), frames[2])
+    evictor.run_pass()
+    assert f"ns/lg0/{a[3].hex()}" not in removed_keys and f"ns/lg0/{a[2].hex()}" not in removed_keys
+    assert f"ns/lg0/{a[1].hex()}" in removed_keys
+    assert evictor.stats["kept_skipped"] == 2 and evictor.stats["undemoted"] == 2
+
+
+def test_publisher_demotes_with_a_reply_and_undemotes_in_one_message():
+    publisher = base.make_publisher()
+    publisher.undemoted = 0
+    publisher.demote(b"\x01" * 16, 5, reply="tcp://h:9", residual_s=12.5)
+    publisher.undemote(b"\x02" * 32)
+    demote, undemote = publisher._socket.sent
+    assert json.loads(demote[1]) == {
+        "uid": "01" * 16,
+        "blocks": 5,
+        "rank": 3,
+        "reply": "tcp://h:9",
+        "class": "ctx_l1",
+        "residual_s": 12.5,
+    }
+    assert undemote[0] == eviction.UNDEMOTE_MAGIC and undemote[2] == b"\x02" * 32
+    assert publisher.demoted == 1 and publisher.undemoted == 2
+
+
+class FakePublisher:
+    def __init__(self):
+        self.demotes = []
+        self.undemotes = []
+
+    def demote(self, end_hash, blocks, reply=None, residual_s=None):
+        self.demotes.append((end_hash, blocks, reply, residual_s))
+
+    def undemote(self, hashes):
+        self.undemotes.append(hashes)
+
+    def close(self):
+        pass
+
+
+def test_feedback_makes_promoted_blocks_unique_and_unwritten_ones_are_undemoted(
+    fake_store, slots_env
+):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink = FakeSink()
+        presaver, kvm, ops = engage(worker, sink)
+        publisher = worker.endpoint_publisher = FakePublisher()
+        presaver._feedback = SimpleNamespace(
+            address="tcp://me:1", take=lambda: b"", close=lambda: None
+        )
+        tokens = prompt(1000, 4)
+        hashes = chain(tokens)
+        commit(presaver, kvm, worker, sink, tokens, [3, 5, 7, 9], stored=(0, 4), promoted=(0, 4))
+        assert presaver.slot_state[[3, 5, 7, 9]].tolist() == [l1_slots.PROMOTED] * 4
+        # The evictor removed the store copies of blocks 0 and 1: they are only here now.
+        blob = hashes[0] + hashes[1]
+        presaver._feedback.take = lambda: blob
+        iterate(worker, kvm)
+        presaver._feedback.take = lambda: b""
+        assert (
+            presaver.slot_state[[3, 5, 7, 9]].tolist()
+            == [l1_slots.UNIQUE] * 2 + [l1_slots.PROMOTED] * 2
+        )
+        assert presaver.counts["feedback_unique"] == 2
+        ring = worker._snapshot_ring
+        per_block = presaver.block_bytes + presaver.ref_len
+        busy = ring.take(ring.largest() - 2 * per_block)  # room for the two unique ones only
+        sink.push(removed(tokens, [3, 2, 1, 0]))
+        worker.start_load_kv("load stream")
+        assert sorted(c for copy in ops.copies for c in copy.slots) == [3, 5]
+        # The two promoted blocks left without a copy: one UNDEMOTE keeps their store copies.
+        assert publisher.undemotes == [hashes[3] + hashes[2]]
+        ring.give_back(busy)
+        wait_for(lambda: len(fake_store.objects) == 2)
+
+
+def test_a_landed_promotion_is_demoted_with_this_ranks_feedback_address(fake_store, slots_env):
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        presaver, kvm, ops = engage(worker, FakeSink())
+        publisher = worker.endpoint_publisher = FakePublisher()
+        presaver._feedback = SimpleNamespace(
+            address="tcp://me:1", take=lambda: b"", close=lambda: None
+        )
+        tokens = prompt(1000, 2)
+        hashes = chain(tokens)
+        assert presaver.note_promotion(5, hashes[1], 2)
+        pages = [base.PageTransfer(h, 0, slot) for h, slot in zip(hashes, (3, 4))]
+        presaver.on_load_landed(base.RequestTransfers(5, pages), True)
+        ((end_hash, blocks, reply, residual),) = publisher.demotes
+        assert (end_hash, blocks, reply) == (hashes[1], 2) + ("tcp://me:1",) and residual > 0

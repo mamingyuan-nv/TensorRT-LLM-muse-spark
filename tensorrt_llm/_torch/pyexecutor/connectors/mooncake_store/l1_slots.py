@@ -43,6 +43,13 @@ a radix lookup and four copy descriptors per block. Here:
 * What does not fit the ring is lost, except that a block only this rank holds waits for ring room up to
   TRTLLM_MOONCAKE_STORE_L1_RESCUE_WAIT_MS per iteration (default 30 ms here).
 
+Demotion feedback (with the pool evictor and TRTLLM_MOONCAKE_STORE_L1_DEMOTE on): a load's promoted blocks are
+demoted in the evictor with this rank's feedback address and their expected remaining life here (the evictor removes
+the store copies whose other copy will live longest first, eviction.ELSEWHERE_CLASSES). The evictor sends back, once
+per pass and in one message, the chain hashes of the demoted copies it removed; those slots become blocks only this
+rank holds (written back when evicted, waiting for ring room). Promoted blocks evicted without a copy are sent back
+to the evictor in one UNDEMOTE message per drain, so their store copies stay.
+
 Safety as in the first engine: a slot is copied only while the drain that reports its block's removal is the first
 point after the eviction (before any writer of the new owner is enqueued), and the guard compares the copied bytes
 and the device bytes after the copy with the reference taken after the block's producing writes; a wrong slot or an
@@ -50,6 +57,7 @@ unordered writer costs the block, never publishes other bytes.
 """
 
 import ctypes
+import math
 import os
 import threading
 import time
@@ -239,6 +247,59 @@ class SlotOps:
         self._streams["copy"].synchronize()
 
 
+class _Feedback:
+    """The evictor's FEEDBACK messages, received on a thread of their own (a PULL socket on a random port), handed to
+    the executor thread as raw blobs of 16-byte chain hashes."""
+
+    def __init__(self):
+        import zmq
+
+        from .config import local_address
+
+        self._zmq = zmq
+        self._context = zmq.Context()
+        self._socket = self._context.socket(zmq.PULL)
+        self._socket.setsockopt(zmq.LINGER, 0)
+        port = self._socket.bind_to_random_port("tcp://*")
+        self.address = f"tcp://{local_address()}:{port}"
+        self.blobs: Deque[bytes] = deque()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="l1x-feedback", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        from .eviction import FEEDBACK_MAGIC
+
+        poller = self._zmq.Poller()
+        poller.register(self._socket, self._zmq.POLLIN)
+        while not self._stop.is_set():
+            if not poller.poll(200):
+                continue
+            try:
+                frames = self._socket.recv_multipart(flags=self._zmq.NOBLOCK)
+            except self._zmq.Again:
+                continue
+            if len(frames) == 3 and frames[0] == FEEDBACK_MAGIC:
+                self.blobs.append(bytes(frames[2]))
+
+    def take(self) -> bytes:
+        parts = []
+        while self.blobs:
+            parts.append(self.blobs.popleft())
+        return b"".join(parts)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._socket.close(linger=0)
+        self._context.term()
+
+
+def _as_pairs(keys: np.ndarray) -> np.ndarray:
+    """16-byte rows as one structured value each (two little-endian uint64), comparable with np.isin."""
+    return np.ascontiguousarray(keys).view(np.dtype([("a", "<u8"), ("b", "<u8")])).ravel()
+
+
 class _Req:
     __slots__ = ("hashes", "rows", "upto", "stored", "promoted", "since")
 
@@ -344,6 +405,13 @@ class L1SlotPresaver:
         self._errors = 0
         self._lock = threading.Lock()
         self._promotions: Dict[int, Tuple[bytes, int]] = {}
+        #: Demotion feedback (`_Feedback`), started when demotion is engaged; eviction rate (blocks/s, smoothed) for the
+        #: expected remaining life of a promoted block here.
+        self._feedback: Optional[_Feedback] = None
+        self._feedback_failed = False
+        self._rate = 0.0
+        self._rate_at: Optional[float] = None
+        self._rate_removed = 0
         self.counts: Dict[str, int] = dict.fromkeys(
             (
                 "stored",
@@ -364,6 +432,9 @@ class L1SlotPresaver:
                 "put_present",
                 "put_failed",
                 "demotes",
+                "feedback_blocks",
+                "feedback_unique",
+                "undemoted",
             ),
             0,
         )
@@ -439,6 +510,9 @@ class L1SlotPresaver:
         if sink is not None:
             sink.set_target_life_cycle(1 << 30)
             sink.drain_iteration_events()
+        feedback, self._feedback = self._feedback, None
+        if feedback is not None:
+            feedback.close()
 
     # ---- scheduler side (executor thread) ----
 
@@ -502,13 +576,57 @@ class L1SlotPresaver:
         demote = getattr(getattr(self._worker, "endpoint_publisher", None), "demote", None)
         if demote is None:
             return
+        reply = self._feedback_address()
         try:
-            demote(end_hash, blocks)
+            if reply is None:
+                demote(end_hash, blocks)
+            else:
+                demote(end_hash, blocks, reply=reply, residual_s=self.residual_s())
         except Exception as exc:  # noqa: BLE001 - the evictor is advisory
             logger.warning(f"mooncake-store: demote publish failed: {type(exc).__name__}: {exc}")
             return
         with self._lock:
             self.counts["demotes"] += 1
+
+    def _feedback_address(self) -> Optional[str]:
+        """This rank's feedback address (the receiver starts on first use; None if it cannot)."""
+        if self._feedback is None and not self._feedback_failed:
+            with self._lock:
+                if self._feedback is None and not self._feedback_failed:
+                    try:
+                        self._feedback = _Feedback()
+                    except Exception as exc:  # noqa: BLE001 - demotion works without feedback (rescue if room)
+                        self._feedback_failed = True
+                        logger.warning(f"mooncake-store L1-exclusive: no demotion feedback: {exc}")
+        return None if self._feedback is None else self._feedback.address
+
+    def residual_s(self) -> float:
+        """Expected remaining life here of a block that just arrived: the slots over the eviction rate."""
+        return float(min(3600.0, self.num_slots / max(1e-3, self._rate)))
+
+    def _apply_feedback(self) -> None:
+        """Demoted copies the evictor removed: their live promoted slots now hold the only copy (written back when
+        evicted). One numpy match per batch of messages."""
+        blob = self._feedback.take() if self._feedback is not None else b""
+        if not blob:
+            return
+        removed = np.frombuffer(blob[: len(blob) - len(blob) % 16], dtype=np.uint8).reshape(-1, 16)
+        self.counts["feedback_blocks"] += removed.shape[0]
+        candidates = np.flatnonzero(self.slot_live & (self.slot_state == PROMOTED))
+        if not candidates.size:
+            return
+        hit = candidates[np.isin(_as_pairs(self.slot_key[candidates]), _as_pairs(removed))]
+        self.slot_state[hit] = UNIQUE
+        self.counts["feedback_unique"] += hit.size
+
+    def _update_rate(self) -> None:
+        now = self._clock()
+        removed = self.counts["removed"]
+        if self._rate_at is not None and now > self._rate_at:
+            instant = (removed - self._rate_removed) / (now - self._rate_at)
+            weight = 1.0 - math.exp(-(now - self._rate_at) / 10.0)
+            self._rate += weight * (instant - self._rate)
+        self._rate_at, self._rate_removed = now, removed
 
     # ---- the executor hooks ----
 
@@ -530,7 +648,9 @@ class L1SlotPresaver:
             self._ready[self.iteration] = self._ops.mark(self._fence)
             for old in [k for k in self._ready if k < self.iteration - 16]:
                 del self._ready[old]
+            self._apply_feedback()
             self._drain(self.iteration)
+            self._update_rate()
             t = time.perf_counter()
             self._harvest()
             self._capture()
@@ -684,6 +804,15 @@ class L1SlotPresaver:
         t = time.perf_counter()
         copied_unique = self._rescue(unique, wait=True)
         copied_promoted = self._rescue(promoted, wait=False)
+        uncopied = np.concatenate(
+            [promoted[copied_promoted:], slots[(state == PROMOTED) & ~has_ref]]
+        )
+        if uncopied.size:
+            # Gone from here without a copy: their store copies are the only ones now (one message per drain).
+            undemote = getattr(getattr(self._worker, "endpoint_publisher", None), "undemote", None)
+            if undemote is not None:
+                undemote(self.slot_key[uncopied].tobytes())
+                self.counts["undemoted"] += uncopied.size
         self._add_phase("rescue", time.perf_counter() - t)
         short_unique = unique.size - copied_unique
         self.counts["lost_rescue_short"] += short_unique
@@ -914,7 +1043,9 @@ class L1SlotPresaver:
             f"{d['guard_checked']} dropped {d['guard_dropped']}; puts written {d['put_written']} present "
             f"{d['put_present']} failed {d['put_failed']}; live slots {int(self.slot_live.sum())} of {self.num_slots}; "
             f"waited {self._waited_ms:.0f} ms; host {host_part} over {len(host)} iters (per phase mean/max ms: "
-            f"{phases}); demotes {d['demotes']}"
+            f"{phases}); demotes {d['demotes']} (expected life here {self.residual_s():.0f} s), feedback "
+            f"{d['feedback_blocks']} blocks removed from the store ({d['feedback_unique']} still here), undemoted "
+            f"{d['undemoted']}"
         )
         self._since = now
         self._host_ms = []
