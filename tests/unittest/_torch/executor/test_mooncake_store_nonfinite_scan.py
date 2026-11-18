@@ -50,11 +50,13 @@ def _worker_stub():
     return types.SimpleNamespace(
         _rank=0,
         _scan_lock=threading.Lock(),
-        _scan_totals={"forks": 0, "forks_refused": 0, "fork_bytes": 0, "loads": 0, "loads_bad": 0, "load_bytes": 0},
+        _scan_totals={"saves": 0, "saves_bad": 0, "save_pages_bad": 0, "save_bytes": 0, "forks": 0,
+                      "forks_refused": 0, "loads": 0, "loads_bad": 0, "load_pages_bad": 0, "load_bytes": 0},
     )
 
 
-def _snapshot(fork_counts):
+def _snapshot(per_region):
+    """Pages own0, own1 (request 3) and fork0, fork1 (request 7's fork entry), two regions (layers) per page."""
     return W._Snapshot(
         offset=0,
         keys=["own0", "own1", "fork0", "fork1"],
@@ -63,29 +65,49 @@ def _snapshot(fork_counts):
         meta=None,
         before={1: "b1", 3: "b3"},
         after={1: "a1", 3: "a3"},
+        scan_pages=(0, 0, 1, 1, 2, 2, 3, 3),
+        scan_counts=torch.tensor(per_region, dtype=torch.int32),
+        page_requests=(3, 3, 7, 7),
         fork_indices=(2, 3),
-        fork_scan=torch.tensor(fork_counts, dtype=torch.int64),
         fork_owners=((7, 1297),),
     )
 
 
-def test_clean_fork_snapshot_is_kept():
+def test_clean_pass_is_stored_whole():
     stub = _worker_stub()
-    snap = _snapshot([0, 0])
-    out = W.MooncakeStoreConnectorWorker._refuse_bad_fork(stub, snap)
-    assert out is snap
-    assert stub._scan_totals["forks"] == 1 and stub._scan_totals["forks_refused"] == 0
+    out = W.MooncakeStoreConnectorWorker._refuse_nonfinite(stub, _snapshot([0] * 8))
+    assert out.keys == ["own0", "own1", "fork0", "fork1"] and out.scan_counts is None
+    assert stub._scan_totals["saves"] == 1 and stub._scan_totals["saves_bad"] == 0
 
 
-def test_fork_snapshot_with_nonfinite_bytes_is_refused_whole():
+def test_nonfinite_own_page_is_dropped_alone():
     stub = _worker_stub()
-    out = W.MooncakeStoreConnectorWorker._refuse_bad_fork(stub, _snapshot([5, 2]))
-    assert out.keys == ["own0", "own1"] and out.addresses == [100, 200] and out.sizes == [10, 10]
-    assert out.before == {1: "b1"} and out.after == {1: "a1"}
-    assert out.fork_scan is None and out.fork_indices == ()
-    assert stub._scan_totals["forks_refused"] == 1 and stub._scan_totals["fork_bytes"] == 5
+    out = W.MooncakeStoreConnectorWorker._refuse_nonfinite(stub, _snapshot([0, 0, 0, 4, 0, 0, 0, 0]))
+    assert out.keys == ["own0", "fork0", "fork1"] and out.addresses == [100, 300, 400]
+    assert out.before == {2: "b3"} and out.after == {2: "a3"}
+    assert out.fork_indices == (1, 2) and out.page_requests == (3, 7, 7)
+    assert stub._scan_totals["save_pages_bad"] == 1 and stub._scan_totals["forks_refused"] == 0
+
+
+def test_fork_snapshot_with_a_nonfinite_page_is_refused_whole():
+    stub = _worker_stub()
+    out = W.MooncakeStoreConnectorWorker._refuse_nonfinite(stub, _snapshot([0, 0, 0, 0, 0, 0, 5, 0]))
+    assert out.keys == ["own0", "own1"] and out.fork_indices == ()
+    assert stub._scan_totals["forks_refused"] == 1 and stub._scan_totals["save_bytes"] == 5
 
 
 def test_fork_entries_are_marked():
     assert RequestTransfers(1).fork is False
     assert RequestTransfers(1, fork=True).fork is True
+
+
+@cuda
+def test_scan_reports_per_region_counts():
+    buf = torch.zeros(4, 512, dtype=torch.uint8, device="cuda")
+    buf[1, 3] = 0x7F
+    buf[3, :2] = 0xFF
+    counts = torch.zeros(2, dtype=torch.int64, device="cuda")
+    per = torch.zeros(4, dtype=torch.int32, device="cuda")
+    W.scan_nonfinite([(buf[i].data_ptr(), 512) for i in range(4)], counts, 1, None, per)
+    torch.cuda.synchronize()
+    assert per.tolist() == [0, 1, 0, 2] and counts.tolist() == [3, 2]

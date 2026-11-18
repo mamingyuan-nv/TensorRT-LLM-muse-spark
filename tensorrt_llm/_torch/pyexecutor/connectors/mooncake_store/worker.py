@@ -229,16 +229,17 @@ def copy_on_save_enabled() -> bool:
 
 
 #: Set to 0 to turn off the non-finite KV scans (default 1). The bytes of a stored or restored page are KV values, so an
-#: e4m3 NaN byte (0x7F / 0xFF; BF16 / FP16 Inf or NaN) in one is never valid data: it is a page nothing wrote, or one a
-#: corrupted forward wrote. Counted on the device:
-#:   * fork snapshots (fork_snapshot.py): the snapshot's device pages right before its copy-on-save copy (same stream,
-#:     after the pass's forward). The save thread refuses the whole fork entry (stores none of its pages, so no lookup
-#:     resumes from it) when any byte is non-finite, and logs it with the request and end block.
-#:   * prefix loads: the sliding-window pages of every load right after they landed. An asynchronous load with any
-#:     non-finite byte fails (TRTLLM_MOONCAKE_STORE_RESTART_FAILED_LOADS: the request recomputes instead of attending
-#:     over garbage); a synchronous one is counted and logged.
-#: Totals ("mooncake-store rank R non-finite scan: ...") are logged once per minute when they change. Cost: one read of
-#: the scanned pages (a 64-page window over the sliding-window layers: ~0.2 GB) per fork snapshot and per load.
+#: e4m3 NaN byte (0x7F / 0xFF; BF16 / FP16 Inf or NaN) in one is never valid data. A stored NaN page poisons every
+#: request that restores it, whose own saves then carry it on to the next turn (N7G 1993468: ~6000 requests in 15 min
+#: from one seed, 99 % of them store restores), and the save dedupe keeps a stored key forever. Counted on the device:
+#:   * saves (copy-on-save): every page of the pass, on the copy stream right before its copy (the bytes the copy
+#:     reads). The save thread stores none of the pages that held a non-finite byte, and refuses a fork snapshot
+#:     (fork_snapshot.py) whole if any of its pages did.
+#:   * prefix loads: every loaded page (full-attention and sliding-window) right after it landed. The keys of pages
+#:     with a non-finite byte are removed from the store; an asynchronous load with any fails
+#:     (TRTLLM_MOONCAKE_STORE_RESTART_FAILED_LOADS: the request recomputes), a synchronous one is logged.
+#: WARNING lines per hit name the requests; an INFO line a minute gives the totals. Cost: one device read of the saved /
+#: loaded bytes (no host sync on saves; one stream sync per load, on the loader thread for asynchronous loads).
 NONFINITE_SCAN_ENV = "TRTLLM_MOONCAKE_STORE_NONFINITE_SCAN"
 #: Bits that are all set exactly in a non-finite value, per KV element size.
 _NONFINITE_BITS = {1: 0x7F, 2: 0x7F80}
@@ -257,7 +258,8 @@ def _nonfinite_kernel():
         import triton.language as tl
 
         @triton.jit
-        def kernel(addr_ptr, size_ptr, counts_ptr, MASK: tl.constexpr, WIDE: tl.constexpr, BLOCK: tl.constexpr):
+        def kernel(addr_ptr, size_ptr, counts_ptr, per_ptr, MASK: tl.constexpr, WIDE: tl.constexpr,
+                   PER: tl.constexpr, BLOCK: tl.constexpr):
             r = tl.program_id(0)
             if WIDE:
                 base = tl.load(addr_ptr + r).to(tl.pointer_type(tl.int16))
@@ -274,16 +276,23 @@ def _nonfinite_kernel():
             total = tl.sum(hits, axis=0).to(tl.int64)
             tl.atomic_add(counts_ptr, total, mask=total > 0)
             tl.atomic_add(counts_ptr + 1, (total > 0).to(tl.int64), mask=total > 0)
+            if PER:
+                tl.store(per_ptr + r, total.to(tl.int32))
 
         _NONFINITE_KERNEL.append(kernel)
     return _NONFINITE_KERNEL[0]
 
 
 def scan_nonfinite(
-    regions: Sequence[Tuple[int, int]], counts: torch.Tensor, element_size: int, stream: Optional[torch.cuda.Stream]
+    regions: Sequence[Tuple[int, int]],
+    counts: torch.Tensor,
+    element_size: int,
+    stream: Optional[torch.cuda.Stream],
+    per_region: Optional[torch.Tensor] = None,
 ) -> None:
     """Add to ``counts`` (device int64 [2]) the non-finite elements of the device ``regions`` ((address, bytes) pairs)
-    and the number of regions holding any, on ``stream`` (the current stream when None). No host sync."""
+    and the number of regions holding any, on ``stream`` (the current stream when None); with ``per_region`` (device
+    int32 [len(regions)]) also each region's own count. No host sync."""
     if not regions or element_size not in _NONFINITE_BITS:
         return
     with torch.cuda.stream(stream) if stream is not None else _nullcontext():
@@ -292,8 +301,10 @@ def scan_nonfinite(
             table[:, 0].contiguous(),
             table[:, 1].contiguous(),
             counts,
+            per_region if per_region is not None else counts,
             MASK=_NONFINITE_BITS[element_size],
             WIDE=element_size == 2,
+            PER=per_region is not None,
             BLOCK=4096,
         )
 
@@ -326,10 +337,13 @@ class _Snapshot:
     #: L1-exclusive byte guard: called on the save thread once the copy completed, before the put; returns the
     #: snapshot to put (the same, or one without the pages it refused).
     verify: Optional[Callable[["_Snapshot"], "_Snapshot"]] = None
-    #: NONFINITE_SCAN_ENV: indices (into keys) of fork-snapshot pages, the pinned [elements, pages] count of non-finite
-    #: bytes found in them right before the copy, and (request, end block) per fork entry for the log line.
+    #: NONFINITE_SCAN_ENV: per scanned region the index (into keys) of its page, and the pinned per-region count of
+    #: non-finite elements found right before the copy (None: not scanned); the request of each page; the indices of
+    #: fork-snapshot pages and (request, end block) per fork entry.
+    scan_pages: Tuple[int, ...] = ()
+    scan_counts: Optional[torch.Tensor] = None
+    page_requests: Tuple[int, ...] = ()
     fork_indices: Tuple[int, ...] = ()
-    fork_scan: Optional[torch.Tensor] = None
     fork_owners: Tuple[Tuple[int, Optional[int]], ...] = ()
 
 
@@ -808,8 +822,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._nonfinite_scan = nonfinite_scan_enabled()
         self._kv_element_size = 0
         self._scan_lock = threading.Lock()
-        self._scan_totals = {"forks": 0, "forks_refused": 0, "fork_bytes": 0, "loads": 0, "loads_bad": 0,
-                             "load_bytes": 0}
+        self._scan_totals = {"saves": 0, "saves_bad": 0, "save_pages_bad": 0, "save_bytes": 0, "forks": 0,
+                             "forks_refused": 0, "loads": 0, "loads_bad": 0, "load_pages_bad": 0, "load_bytes": 0}
         self._scan_reported: Tuple[int, ...] = ()
         self._scan_report_at = time.monotonic()
         self._snapshot_stats = _SnapshotStats()
@@ -2238,25 +2252,34 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             copy_stream.wait_stream(stream)
             snapshot = _Snapshot(offset, keys[:kept], slot_addresses, totals[:kept], meta[:kept] if meta else None)
             if self._nonfinite_scan and self._kv_element_size and self._device_index is not None:
-                fork_indices, fork_owners, index = [], [], 0
+                fork_indices, fork_owners, page_requests, index = [], [], [], 0
                 for entry in trimmed:
-                    if getattr(entry, "fork", False) and entry.pages:
-                        fork_indices.extend(range(index, min(index + len(entry.pages), kept)))
+                    take = min(len(entry.pages), kept - index)
+                    if take <= 0:
+                        break
+                    page_requests.extend([entry.request_id] * take)
+                    if getattr(entry, "fork", False):
+                        fork_indices.extend(range(index, index + take))
                         fork_owners.append((entry.request_id, getattr(entry.branch, "end_block", None)))
-                    index += len(entry.pages)
-                if fork_indices:
-                    counts = torch.zeros(2, dtype=torch.int64, device=torch.device("cuda", self._device_index))
-                    regions = [
-                        (int(a), int(z)) for i in fork_indices for a, z in zip(addresses[i], sizes[i])
-                    ]
-                    # Same stream as the copy, after the pass: the bytes the copy is about to read.
-                    scan_nonfinite(regions, counts, self._kv_element_size, copy_stream)
-                    host = torch.zeros(2, dtype=torch.int64, pin_memory=True)
-                    with torch.cuda.stream(copy_stream):
-                        host.copy_(counts, non_blocking=True)
-                    snapshot.fork_indices = tuple(fork_indices)
-                    snapshot.fork_scan = host
-                    snapshot.fork_owners = tuple(fork_owners)
+                    index += take
+                scan_pages, regions = [], []
+                for i in range(kept):
+                    for a, z in zip(addresses[i], sizes[i]):
+                        scan_pages.append(i)
+                        regions.append((int(a), int(z)))
+                device = torch.device("cuda", self._device_index)
+                counts = torch.zeros(2, dtype=torch.int64, device=device)
+                per = torch.zeros(len(regions), dtype=torch.int32, device=device)
+                # Same stream as the copy, after the pass: exactly the bytes the copy is about to read.
+                scan_nonfinite(regions, counts, self._kv_element_size, copy_stream, per)
+                host = torch.zeros(len(regions), dtype=torch.int32, pin_memory=True)
+                with torch.cuda.stream(copy_stream):
+                    host.copy_(per, non_blocking=True)
+                snapshot.scan_pages = tuple(scan_pages)
+                snapshot.scan_counts = host
+                snapshot.page_requests = tuple(page_requests)
+                snapshot.fork_indices = tuple(fork_indices)
+                snapshot.fork_owners = tuple(fork_owners)
             picked = (
                 [i for i in range(kept) if self._dg2_selected(meta[i][1], keys[i])] if meta is not None else []
             )
@@ -2458,8 +2481,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if snapshot is not None:
                     if snapshot.verify is not None:
                         snapshot = snapshot.verify(snapshot)
-                    if snapshot.fork_scan is not None:
-                        snapshot = self._refuse_bad_fork(snapshot)
+                    if snapshot.scan_counts is not None:
+                        snapshot = self._refuse_nonfinite(snapshot)
                     written, present, written_bytes = self._put_snapshot(snapshot)
                 else:
                     written, present, written_bytes = self._put(transfers, staging, handle)
@@ -2670,24 +2693,41 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         finally:
             self._snapshot_ring.give_back(offset)
 
-    def _refuse_bad_fork(self, snapshot: _Snapshot) -> _Snapshot:
-        """Save thread, after the copy completed: drop every fork-snapshot page of a pass whose fork pages held any
-        non-finite byte (the counts were copied to pinned memory on the copy stream, before the event it waited on)."""
-        elements, pages = (int(v) for v in snapshot.fork_scan.tolist())
+    def _refuse_nonfinite(self, snapshot: _Snapshot) -> _Snapshot:
+        """Save thread, after the copy completed: never store a page that held a non-finite KV byte right before its
+        copy (the per-region counts reached pinned memory on the copy stream, before the event waited on), and refuse
+        a fork snapshot whole if any of its pages did. A stored NaN page poisons every later request that restores it,
+        and that request's own saves then carry it on (N7G 1993468); the save dedupe would keep it forever."""
+        per = snapshot.scan_counts.tolist()
+        bad: Dict[int, int] = {}
+        for page, count in zip(snapshot.scan_pages, per):
+            if count:
+                bad[page] = bad.get(page, 0) + int(count)
+        fork = set(snapshot.fork_indices)
+        refuse_fork = bool(fork) and any(page in fork for page in bad)
         with self._scan_lock:
-            self._scan_totals["forks"] += len(snapshot.fork_owners)
-            if elements:
-                self._scan_totals["forks_refused"] += len(snapshot.fork_owners)
-                self._scan_totals["fork_bytes"] += elements
-        if not elements:
-            return snapshot
+            totals = self._scan_totals
+            totals["saves"] += 1
+            totals["forks"] += len(snapshot.fork_owners)
+            if bad:
+                totals["saves_bad"] += 1
+                totals["save_pages_bad"] += len(bad)
+                totals["save_bytes"] += sum(bad.values())
+            if refuse_fork:
+                totals["forks_refused"] += len(snapshot.fork_owners)
+        if not bad:
+            return replace(snapshot, scan_counts=None)
+        drop = set(bad) | (fork if refuse_fork else set())
+        requests = sorted({snapshot.page_requests[i] for i in bad if i < len(snapshot.page_requests)})
         logger.warning(
-            f"mooncake-store rank {self._rank} non-finite scan: fork snapshot of "
-            f"{', '.join(f'request {rid} end_block {end}' for rid, end in snapshot.fork_owners)} refused: "
-            f"{elements} non-finite KV elements in {pages} page regions of its {len(snapshot.fork_indices)} pages "
-            f"(none of its pages is stored, so no lookup resumes from it)"
+            f"mooncake-store rank {self._rank} non-finite scan: {len(bad)} of {len(snapshot.keys)} pages of this "
+            f"pass held {sum(bad.values())} non-finite KV elements (requests {requests}); they are not stored"
+            + (
+                f", nor the fork snapshot of {', '.join(f'request {r} end_block {e}' for r, e in snapshot.fork_owners)}"
+                if refuse_fork
+                else ""
+            )
         )
-        drop = set(snapshot.fork_indices)
         keep = [i for i in range(len(snapshot.keys)) if i not in drop]
         moved = {old: new for new, old in enumerate(keep)}
         return replace(
@@ -2698,39 +2738,56 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             meta=[snapshot.meta[i] for i in keep] if snapshot.meta else snapshot.meta,
             before={moved[i]: t for i, t in snapshot.before.items() if i in moved},
             after={moved[i]: t for i, t in snapshot.after.items() if i in moved},
-            fork_indices=(),
-            fork_scan=None,
+            scan_pages=(),
+            scan_counts=None,
+            page_requests=tuple(snapshot.page_requests[i] for i in keep if i < len(snapshot.page_requests)),
+            fork_indices=tuple(moved[i] for i in snapshot.fork_indices if i in moved),
         )
 
     def _scan_load(self, transfers: Sequence[RequestTransfers], stream: Optional[torch.cuda.Stream]) -> int:
-        """After a load landed (its stream synchronized): count the non-finite elements of its sliding-window pages.
-        Synchronizes `stream` once more; returns the count (0 with the scan off or no window page)."""
-        if (not self._nonfinite_scan or not self._kv_element_size or not self._life_cycles
+        """After a load landed (its stream synchronized): count the non-finite elements of every loaded page
+        (full-attention and sliding-window). On any hit, remove those pages' keys from the store (best effort; a page
+        holding NaN is never valid KV, and the save dedupe would otherwise keep it) and log the request. Synchronizes
+        `stream` once more; returns the count (0 with the scan off)."""
+        if (not self._nonfinite_scan or not self._kv_element_size
                 or self._device_index is None or not torch.cuda.is_available()):
             return 0
-        regions = []
-        for entry in transfers:
-            for page in entry.pages:
-                if page.layer_group_id not in self._life_cycles:
-                    continue
-                page_addresses, page_sizes = self._addressing.buffers(page.layer_group_id, page.page_index)
-                regions.extend((int(a), int(z)) for a, z in zip(page_addresses, page_sizes))
+        keys, addresses, sizes, _ = self._resolve(transfers)
+        scan_pages, regions = [], []
+        for i, (page_addresses, page_sizes) in enumerate(zip(addresses, sizes)):
+            for a, z in zip(page_addresses, page_sizes):
+                scan_pages.append(i)
+                regions.append((int(a), int(z)))
         if not regions:
             return 0
-        counts = torch.zeros(2, dtype=torch.int64, device=torch.device("cuda", self._device_index))
-        scan_nonfinite(regions, counts, self._kv_element_size, stream)
+        device = torch.device("cuda", self._device_index)
+        counts = torch.zeros(2, dtype=torch.int64, device=device)
+        per = torch.zeros(len(regions), dtype=torch.int32, device=device)
+        scan_nonfinite(regions, counts, self._kv_element_size, stream, per)
         (stream or torch.cuda.current_stream()).synchronize()
         elements = int(counts[0].item())
+        bad_keys: List[str] = []
+        if elements:
+            bad_pages = sorted({page for page, count in zip(scan_pages, per.tolist()) if count})
+            bad_keys = [keys[i] for i in bad_pages]
         with self._scan_lock:
             self._scan_totals["loads"] += 1
             if elements:
                 self._scan_totals["loads_bad"] += 1
                 self._scan_totals["load_bytes"] += elements
+                self._scan_totals["load_pages_bad"] += len(bad_keys)
         if elements:
+            removed = 0
+            for key in bad_keys:
+                try:
+                    result = self._store.remove(key)
+                    removed += int(isinstance(result, int) and result >= 0)
+                except Exception:  # noqa: BLE001 - best effort; the load fails either way
+                    pass
             logger.warning(
-                f"mooncake-store rank {self._rank} non-finite scan: the sliding-window pages of the load of request(s) "
-                f"{sorted({entry.request_id for entry in transfers})} hold {elements} non-finite KV elements in "
-                f"{int(counts[1].item())} page regions"
+                f"mooncake-store rank {self._rank} non-finite scan: the load of request(s) "
+                f"{sorted({entry.request_id for entry in transfers})} brought {elements} non-finite KV elements in "
+                f"{len(bad_keys)} of {len(keys)} pages; {removed} of those keys removed from the store"
             )
         return elements
 
@@ -2749,9 +2806,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return
         self._scan_reported = values
         logger.info(
-            f"mooncake-store rank {self._rank} non-finite scan: {totals['forks']} fork snapshots scanned, "
-            f"{totals['forks_refused']} refused ({totals['fork_bytes']} non-finite elements); {totals['loads']} "
-            f"loads with window pages scanned, {totals['loads_bad']} with non-finite bytes ({totals['load_bytes']})"
+            f"mooncake-store rank {self._rank} non-finite scan: saves {totals['saves']} passes, {totals['saves_bad']} "
+            f"with non-finite pages ({totals['save_pages_bad']} pages, {totals['save_bytes']} elements, not stored); "
+            f"fork snapshots {totals['forks']}, {totals['forks_refused']} refused; loads {totals['loads']}, "
+            f"{totals['loads_bad']} with non-finite pages ({totals['load_pages_bad']} pages, {totals['load_bytes']} "
+            f"elements; failed and recomputed when asynchronous)"
         )
 
     def _put_snapshot(self, snapshot: _Snapshot) -> Tuple[int, int, int]:
