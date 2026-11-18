@@ -845,9 +845,10 @@ class LeaseBook:
 
     def evict(self, need: int, now: float, remove_keys: Callable[[List[str]], List[int]],
               between: Optional[Callable[[], None]] = None) -> int:
-        """Remove live leases' session-unique blocks, oldest lease first, until `need` bytes are freed (or the budget
-        runs out). Returns the bytes freed. `between` runs after each lease (the service answers releases there, so a
-        long pass does not delay them; a lease released meanwhile is skipped)."""
+        """Remove live leases' session-unique blocks, oldest lease first and each one tail first, until `need` bytes are
+        freed (or the budget runs out); a lease keeps what the need did not take. Returns the bytes freed.
+        `between` runs after each lease (the service answers releases there, so a long pass does not delay them; a
+        lease released meanwhile is skipped)."""
         if not self.live:
             return 0
         self._refill(now)
@@ -873,29 +874,39 @@ class LeaseBook:
                 continue
             unit = self.index.units[lease.uid]
             groups = self.index.global_groups
-            keys = [self.index.key(group, unit.hash_at(block)) for block in blocks for group in groups]
-            answers = remove_keys(keys)
+            width = len(groups)
+            block_bytes = sum(self.index.bytes_per_page[group] for group in groups)
+            # Tail first, and only as much as the pass still needs: the rest stays in the pool (and leased) for a later
+            # pass. Removing a whole session-unique suffix at once overshot the low watermark by up to a prompt
+            # (stress 1984133: fill 0.903 with low 0.94).
             refused = False
             got = 0
             went: List[int] = []
-            width = len(groups)
-            for position, block in enumerate(blocks):
-                block_went = False
-                for offset, group in enumerate(groups):
-                    rc = answers[position * width + offset] if position * width + offset < len(answers) else None
-                    if rc == 0:
-                        got += self.index.bytes_per_page[group]
-                        self.stats["removed_keys"] += 1
-                        block_went = True
-                    elif rc in IN_USE or rc is None:
-                        refused = True
-                        self.stats["refused_keys"] += 1
-                    else:
-                        # Already gone (the master's own eviction, a GC): the relay restores it all the same.
-                        self.stats["gone_keys"] += 1
-                        block_went = True
-                if block_went:
-                    went.append(block)
+            cursor = 0
+            while cursor < len(blocks) and freed + got < need:
+                take = max(1, int(-(-(need - freed - got) // max(1, block_bytes))))
+                chunk = blocks[cursor:cursor + take]
+                cursor += len(chunk)
+                keys = [self.index.key(group, unit.hash_at(block)) for block in chunk for group in groups]
+                answers = remove_keys(keys)
+                for position, block in enumerate(chunk):
+                    block_went = False
+                    for offset, group in enumerate(groups):
+                        index = position * width + offset
+                        rc = answers[index] if index < len(answers) else None
+                        if rc == 0:
+                            got += self.index.bytes_per_page[group]
+                            self.stats["removed_keys"] += 1
+                            block_went = True
+                        elif rc in IN_USE or rc is None:
+                            refused = True
+                            self.stats["refused_keys"] += 1
+                        else:
+                            # Already gone (the master's own eviction, a GC): the relay restores it all the same.
+                            self.stats["gone_keys"] += 1
+                            block_went = True
+                    if block_went:
+                        went.append(block)
             if went:
                 lease.removed = merge_ranges(lease.removed + runs(went))
             freed += got
@@ -906,16 +917,18 @@ class LeaseBook:
             if refused:
                 lease.refusals += 1
                 lease.retry_at = now + min(LEASE_RETRY_MAX_S, LEASE_RETRY_S * 2 ** (lease.refusals - 1))
-            else:
+            elif cursor >= len(blocks):
                 lease.swept = True
+            # else: what the need did not take stays leased; the next pass continues below the removed tail.
             took = time.perf_counter() - started
             self.sweep_s += took
             self.sweep_max_s = max(self.sweep_max_s, took)
             if got and not self.engaged:
                 self.engaged = True
                 _note(
-                    f"mooncake-store evictor lease eviction engaged: first leased end swept (lease {lease.lease_id}, "
-                    f"blocks [{min(blocks)}, {max(blocks) + 1}) of end {unit.end}, floor {lease.floor}, "
+                    f"mooncake-store evictor lease eviction engaged: first leased blocks removed (lease "
+                    f"{lease.lease_id}, blocks [{min(went or blocks)}, {max(went or blocks) + 1}) of end {unit.end}, "
+                    f"floor {lease.floor}, "
                     f"{got / (1 << 20):.1f} MiB); a generation rank holds them until its relay puts them back"
                 )
             if between is not None:

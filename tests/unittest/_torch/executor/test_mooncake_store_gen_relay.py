@@ -166,6 +166,11 @@ def make_pool(fill_bytes=None, **kwargs):
     return store, evictor, Ctx(store, evictor, lock), lock, clock, state
 
 
+def sweep(evictor):
+    """Every live lease swept as far as it goes: a pass whose need covers all leased bytes (the real LeaseBook path)."""
+    return evictor.leases.evict(1 << 62, evictor._clock(), evictor._remove)
+
+
 def release(evictor, lease_id, blocks):
     reply = eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.release_frames(lease_id, blocks, 0, 7))
     assert reply[0] == b"gen"
@@ -268,42 +273,58 @@ def test_leased_blocks_go_first_oldest_lease_first_and_nothing_below_the_waterma
     b = ctx.prefill(prompt(100, 8), lease_id=2)
     # Below the high watermark (0.9): nothing goes, leases or not.
     assert evictor.run_pass() == 0
-    state["fill"] = 950  # need 150 B = 3 FA pages of 64 B -> lease 1's six unique blocks (384 B) go, in one sweep
-    freed = evictor.run_pass()
-    assert freed == 6 * FA_BYTES
-    assert evictor.leases.live[1].removed == [[2, 8]]
+    state["fill"] = 950  # need 150 B = 3 FA pages of 64 B
+    assert evictor.run_pass() == 3 * FA_BYTES
+    # Only what the pass needs, tail first: blocks [5, 8) of the oldest lease; [2, 5) stay in the pool, leased.
+    assert evictor.leases.live[1].removed == [[5, 8]] and not evictor.leases.live[1].swept
     assert not evictor.leases.live[2].removed
-    for block in range(2, 8):
-        assert fa_key(a[block]) not in store.data
-    for block in range(2):
-        assert fa_key(a[block]) in store.data  # below the floor
+    assert all(fa_key(a[block]) in store.data for block in range(5))
     assert all(fa_key(h) in store.data for h in b + old_unit)
     assert evictor.stats["units_evicted"] == 0
-    # The next pass continues with the next lease, before any LRU unit.
-    freed = evictor.run_pass()
-    assert evictor.leases.live[2].removed == [[2, 8]]
+    # The next pass continues below the removed tail of the same lease, then the next lease, before any LRU unit.
+    evictor.run_pass()
+    assert evictor.leases.live[1].removed == [[2, 8]] and not evictor.leases.live[2].removed
+    evictor.run_pass()  # lease 1 has nothing left above its floor: lease 2's tail
+    assert evictor.leases.live[1].swept and evictor.leases.live[2].removed == [[5, 8]]
+    assert all(fa_key(a[block]) in store.data for block in range(2))  # below the floor
     assert all(fa_key(h) in store.data for h in old_unit)
 
 
+def test_a_lease_sweep_stops_at_the_need_and_does_not_overshoot_the_low_watermark():
+    """Stress 1984133: removing a whole session-unique suffix per lease left the fill 4 % under the low mark
+    (0.903 with low 0.94): capacity evicted for nothing. A pass frees at least its need, by less than one block."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=None)
+    for lease_id in (1, 2):
+        ctx.prefill(prompt(100 * lease_id, 40), lease_id=lease_id)  # 38 leasable blocks each
+    used = sum(len(v) for v in store.data.values())
+    evictor._fill = lambda: (sum(len(v) for v in store.data.values()), int(used / 0.95))  # fill 0.95
+    capacity = int(used / 0.95)
+    need = used - int(0.8 * capacity)
+    freed = evictor.run_pass()
+    assert need <= freed < need + FA_BYTES
+    left = sum(len(v) for v in store.data.values())
+    assert 0.8 * capacity - FA_BYTES < left <= 0.8 * capacity
+    assert not evictor.leases.live[1].swept or not evictor.leases.live[2].removed
+
+
 def test_lease_budget_bounds_the_removal_rate():
-    # 200 B/s with a 2-s burst (400 B); one lease sweep removes 6 blocks = 384 B; each pass needs 150 B.
-    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, lease_budget_gibps=200 / (1 << 30))
+    # 200 B/s with a 2-s burst (400 B); each lease has 384 B leasable; each pass needs 4200 B (more than all leases),
+    # so the budget, not the need, decides.
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=5000, lease_budget_gibps=200 / (1 << 30))
     for lease_id in (1, 2, 3):
         ctx.prefill(prompt(100 * lease_id, 8), lease_id=lease_id)
     live = evictor.leases.live
-    evictor.run_pass()  # bucket 400 -> lease 1 swept, 16 left
-    assert live[1].removed and not live[2].removed
+    evictor.run_pass()  # bucket 400 -> lease 1 (384, 16 left) -> lease 2 overdraws once (-368)
+    assert live[1].removed and live[2].removed and not live[3].removed
+    assert evictor.leases.stats["budget_stops"] == 1
     clock.now += 0.1
-    evictor.run_pass()  # bucket 36 > 0 -> lease 2 swept, -348 left (a sweep may overdraw once)
-    assert live[2].removed and not live[3].removed
-    clock.now += 0.1
-    evictor.run_pass()  # bucket -328: no lease sweep this pass (the LRU order covers the need)
-    assert not live[3].removed and evictor.leases.stats["budget_stops"] == 1
-    clock.now += 2
-    evictor.run_pass()  # bucket +72 -> lease 3 swept
+    evictor.run_pass()  # bucket -348: no lease sweep
+    assert not live[3].removed and evictor.leases.stats["budget_stops"] == 2
+    clock.now += 2.5
+    evictor.run_pass()  # bucket +152 -> lease 3
     assert live[3].removed
     # Over the whole run: at most burst + rate x time + one sweep of overdraft.
-    assert evictor.leases.stats["removed_bytes"] <= 400 + 200 * 2.2 + 384
+    assert evictor.leases.stats["removed_bytes"] <= 400 + 200 * 2.6 + 384
 
 
 def test_a_refused_block_stays_and_is_retried_later():
@@ -316,7 +337,7 @@ def test_a_refused_block_stays_and_is_retried_later():
         return [eviction.OBJECT_HAS_LEASE if key == in_use else store.batch_remove([key])[0] for key in keys]
 
     evictor._remove = remove
-    evictor.run_pass()
+    sweep(evictor)
     lease = evictor.leases.live[1]
     # A lookup reads block 7: it stays (and is not counted as gone), the rest of the suffix goes.
     assert lease.removed == [[2, 7]]
@@ -329,7 +350,7 @@ def test_a_refused_block_stays_and_is_retried_later():
     assert lease.removed == [[2, 7]]  # no pressure, and the retry time is not reached anyway
     clock.now += eviction.LEASE_RETRY_S
     state["fill"] = 950
-    evictor.run_pass()
+    sweep(evictor)
     assert lease.removed == [[2, 8]] and lease.swept and in_use not in store.data
 
 
@@ -340,7 +361,7 @@ def test_a_refused_block_stays_and_is_retried_later():
 def test_release_names_exactly_what_went_and_a_landing_reages_the_end():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     header, hashes = release(evictor, 1, 8)
     assert header["status"] == "relay" and header["ranges"] == [[2, 8]]
     assert hashes == b"".join(a[2:8])
@@ -370,7 +391,7 @@ def test_release_without_removals_says_none_and_the_lease_stops_being_evictable(
 def test_a_generation_rank_holding_fewer_blocks_cannot_restore_the_rest():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     header, _ = release(evictor, 1, 5)
     assert header["ranges"] == [[2, 5]]
     assert not evictor.index.units[a[7]].clean  # blocks 5-7 are not coming back
@@ -385,8 +406,8 @@ def test_relay_that_never_lands_and_lease_never_released_mark_the_end_first():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, lease_ttl_s=100, relay_ttl_s=10)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
     b = ctx.prefill(prompt(100, 8), lease_id=2)
-    evictor.run_pass()
-    evictor.run_pass()
+    sweep(evictor)
+    sweep(evictor)
     assert release(evictor, 1, 8)[0]["status"] == "relay"
     # Relay timeout: released, never landed.
     clock.now += 11
@@ -405,8 +426,8 @@ def test_landing_with_failed_blocks_and_a_drop_mark_the_end():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
     b = ctx.prefill(prompt(100, 8), lease_id=2)
-    evictor.run_pass()
-    evictor.run_pass()
+    sweep(evictor)
+    sweep(evictor)
     release(evictor, 1, 8)
     eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [[3, 4]], 0))
     assert not evictor.index.units[a[7]].clean and evictor.leases.stats["landed_failed_blocks"] == 1
@@ -419,7 +440,7 @@ def test_ctx_hit_during_a_lease_shares_the_blocks_and_the_relay_still_restores_w
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a_tokens = prompt(0, 8)
     a = ctx.prefill(a_tokens, lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     assert fa_key(a[5]) not in store.data
     # Another session reads A's prefix while A decodes: the lookup misses at block 2, it recomputes and writes back.
     b = ctx.prefill(a_tokens[:6 * TPB] + prompt(700, 3), lease_id=None)
@@ -436,7 +457,7 @@ def test_a_leased_end_retired_by_a_later_turn_still_gets_its_blocks_back():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a_tokens = prompt(0, 8)
     a = ctx.prefill(a_tokens, lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     # The same conversation's next turn (overlapping the decode) resumed at A's end; the endpoint GC retires A.
     hashes = chain(a_tokens + prompt(900, 2))
     frames = eviction.endpoint_message(
@@ -522,7 +543,7 @@ def test_probing_a_leased_prompt_keeps_its_blocks_under_the_master_read_lease():
     # Probing stops: once the read lease lapsed (and the refusal backoff ran out), the next sweep removes the
     # leasable blocks, never the floor.
     clock.now = max(clock.now + 10.5, lease.retry_at + 0.01)
-    evictor.run_pass()
+    sweep(evictor)
     assert lease.removed == [[2, 8]]
     assert all(fa_key(h) in store.data for h in a[:2])
 
@@ -545,7 +566,7 @@ def test_a_lease_is_not_swept_before_the_master_read_lease_of_its_own_save_lapse
     assert not [k for k in removes if k.startswith(NS[FA])] and evictor.leases.stats["refused_keys"] == 0
     assert evictor.leases.stats["too_young"] >= 1
     clock.now += 5.5
-    evictor.run_pass()
+    sweep(evictor)
     assert evictor.leases.live[1].removed == [[2, 8]] and evictor.leases.stats["refused_keys"] == 0
 
 
@@ -558,7 +579,7 @@ def test_a_release_after_the_lease_expired_is_answered_expired_and_nothing_is_re
     try:
         tokens = prompt(0, 12)
         hashes = ctx.prefill(tokens, lease_id=41)
-        evictor.run_pass()
+        sweep(evictor)
         assert evictor.leases.live[41].removed == [[2, 12]]
         clock.now += 121
         state["fill"] = 100
@@ -587,7 +608,7 @@ def test_the_lru_order_never_evicts_an_end_whose_lease_is_live_or_relaying():
     a = ctx.prefill(prompt(0, 8), lease_id=1)  # the oldest end, leased
     clock.now += 1
     b = ctx.prefill(prompt(100, 8))
-    evictor.run_pass()  # the lease sweep covers the need
+    sweep(evictor)  # the lease sweep covers the need
     assert evictor.leases.live[1].removed == [[2, 8]]
     evictor.run_pass()  # nothing leasable left: the LRU order skips A and takes B
     assert a[7] in evictor.index.units and b[7] not in evictor.index.units
@@ -646,7 +667,7 @@ def test_a_later_turn_retiring_the_leased_end_carries_the_lease():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a_tokens = prompt(0, 8)
     a = ctx.prefill(a_tokens, lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     assert evictor.leases.live[1].removed == [[2, 8]]
     hashes = chain(a_tokens + prompt(900, 2))
     frames = eviction.endpoint_message(
@@ -671,7 +692,7 @@ def test_a_release_whose_path_no_end_holds_relays_nothing():
     """Review (orphaned re-puts): put back blocks that no retained end indexes would never be removed again."""
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     a = ctx.prefill(prompt(0, 8), lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     evictor.index._forget(evictor.index.units[a[7]])  # any way an end could leave the index under a lease
     header, _ = release(evictor, 1, 8)
     assert header["status"] == "none" and evictor.leases.stats["release_orphan"] == 1
@@ -698,7 +719,7 @@ def test_a_failed_lease_marks_the_ancestor_ends_whose_blocks_went():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     earlier = ctx.prefill(prompt(0, 6))
     hashes = ctx.prefill(prompt(0, 6) + prompt(700, 4), lease_id=1)
-    evictor.run_pass()
+    sweep(evictor)
     assert evictor.leases.live[1].removed == [[2, 10]]
     eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.drop_frames(1, 0))
     assert not evictor.index.units[hashes[9]].clean and not evictor.index.units[earlier[5]].clean
@@ -720,7 +741,7 @@ def test_refused_sweeps_back_off():
 def test_describe_reports_live_leases_without_touching_them():
     store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0, ttl_s=0.0)
     ctx.prefill(prompt(0, 8), lease_id=7)
-    evictor.run_pass()
+    sweep(evictor)
     reply = eviction.handle_relay_frames(
         evictor, [b"h", b"", eviction.RELAY_MAGIC, json.dumps({"op": "describe", "ids": [7]}).encode()])
     lease = json.loads(reply[3])["leases"]["7"]
@@ -910,7 +931,7 @@ def test_relay_puts_back_exactly_the_evicted_blocks_byte_for_byte(pool):
     hashes = ctx.prefill(tokens, lease_id=11)
     request = gen.admit(11, tokens)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     assert evictor.leases.live[11].removed == [[2, 12]]
     removed = list(range(2, 12))
     store.puts.clear()
@@ -946,7 +967,7 @@ def test_a_lease_naming_another_prompt_puts_nothing_and_marks_the_end(pool):
     ctx_tokens = prompt(0, 12)
     hashes = ctx.prefill(ctx_tokens, lease_id=13)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     # The generation rank's request 13 is a different prompt (an id mix-up): its chain does not match.
     other = prompt(50000, 12)
     store.puts.clear()
@@ -965,7 +986,7 @@ def test_ask_timeout_lets_the_pages_go_and_drops_the_lease(pool):
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=14)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     started = time.monotonic()
     taken, released_at = gen.finish(gen.admit(14, tokens))
     assert taken and released_at - started < 1.0
@@ -985,7 +1006,7 @@ def test_a_namespace_mismatch_disables_the_relay_without_a_put(pool):
     tokens = prompt(0, 12)
     ctx.prefill(tokens, lease_id=15)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     store.puts.clear()
     gen.finish(gen.admit(15, tokens))
     assert store.puts == [] and gen.relay._disabled
@@ -1005,7 +1026,7 @@ def test_a_full_ring_past_the_hold_bound_drops_the_rest_and_frees_the_pages(pool
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=17)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     started = time.monotonic()
     taken, released_at = gen.finish(gen.admit(17, tokens))
     assert taken and released_at - started < 1.0
@@ -1023,7 +1044,7 @@ def test_put_failures_are_reported_and_existing_keys_count_as_landed(pool):
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=18)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     store.put_fail.add(fa_key(hashes[4]))
     store.put_bytes(fa_key(hashes[6]), page_bytes(hashes[6]))  # a context rank wrote it back meanwhile
     gen.finish(gen.admit(18, tokens))
@@ -1052,7 +1073,7 @@ def test_a_copy_error_midway_reports_the_uncopied_blocks_and_frees_the_pages(poo
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=21)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     taken, _ = gen.finish(gen.admit(21, tokens))
     assert taken
     gen.wait_landed(evictor, lock, 21)
@@ -1075,7 +1096,7 @@ def test_a_floor_lower_on_the_context_side_still_relays_every_named_block(pool):
     tokens = prompt(0, 12)
     hashes = ctx.prefill(tokens, lease_id=51, floor=1)
     with lock:
-        evictor.run_pass()
+        sweep(evictor)
     assert evictor.leases.live[51].removed == [[1, 12]]
     gen.finish(gen.admit(51, tokens))
     gen.wait_landed(evictor, lock, 51)
