@@ -240,10 +240,16 @@ def _gen_v_tail_audit_loop() -> None:
             values = tuple(slot["host"].tolist())  # pinned host memory written by a captured async copy
             if values != seen.get(site, (0, 0)):
                 seen[site] = values
-                logger.warning(
-                    f"Gen V-tail audit [{site}]: {values[1]} (sequence, KV head) last-page V tails held non-finite "
-                    f"values ({values[0]} elements zeroed)"
-                )
+                if site == "page0":
+                    logger.warning(
+                        f"Gen page-0 audit: {values[1]} (sliding-window decode step, KV head) reads of KV page index 0 "
+                        f"-- where evicted window entries are parked -- held non-finite bytes ({values[0]} bytes)"
+                    )
+                else:
+                    logger.warning(
+                        f"Gen V-tail audit [{site}]: {values[1]} (sequence, KV head) last-page V tails held non-finite "
+                        f"values ({values[0]} elements zeroed)"
+                    )
 
 
 def zero_v_tails(
@@ -295,6 +301,45 @@ def zero_v_tails(
 
 def triton_next_pow2(n: int) -> int:
     return 1 << max(int(n) - 1, 0).bit_length()
+
+
+@lru_cache(maxsize=None)
+def _page0_audit_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(pool, counts, head_stride, n_bytes, BLOCK: tl.constexpr):
+        # one program per KV head of page 0; a head's rows are contiguous
+        base = pool + tl.program_id(0).to(tl.int64) * head_stride
+        hits = tl.zeros([BLOCK], dtype=tl.int32)
+        for start in range(0, n_bytes, BLOCK):
+            offs = start + tl.arange(0, BLOCK)
+            x = tl.load(base + offs, mask=offs < n_bytes, other=0)
+            hits += ((x & 0x7F) == 0x7F).to(tl.int32)
+        total = tl.sum(hits, axis=0).to(tl.int64)
+        tl.atomic_add(counts, total, mask=total > 0)
+        tl.atomic_add(counts + 1, (total > 0).to(tl.int64), mask=total > 0)
+
+    return kernel
+
+
+def audit_page0(kv_pool: torch.Tensor, key) -> None:
+    """``TRTLLM_GEN_V_TAIL_AUDIT`` diagnostic (one layer per process: the first sliding-window layer that calls it):
+    count the e4m3 NaN bytes of KV page index 0 -- where ``copyBatchBlockOffsetsToDevice`` parks every evicted
+    (``BAD_PAGE_INDEX``) window entry, K and V alike -- right before the decode FMHA reads it. Non-zero means the
+    masked rows of every sliding-window step whose first KV tile spans evicted blocks hold NaN (P = 0 times NaN)."""
+    if _GEN_V_TAIL_AUDIT_S <= 0 or kv_pool is None or kv_pool.element_size() != 1 or not kv_pool.is_cuda:
+        return
+    slot, report = _gen_v_tail_audit_slot("page0", key, kv_pool.device)
+    if slot is None or not report:
+        return
+    if kv_pool.dim() != 4 or kv_pool.stride(-1) != 1 or kv_pool.stride(-2) != kv_pool.shape[-1]:
+        return
+    words = kv_pool.view(torch.uint8)
+    heads, rows, dim = kv_pool.shape[1:]
+    _page0_audit_kernel()[(heads,)](words, slot["counts"], words.stride(1), rows * dim, BLOCK=2048)
+    slot["host"].copy_(slot["counts"], non_blocking=True)
 
 
 def _zero_v_tails_reference(
@@ -1564,6 +1609,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
                 site="target",
                 key=attn.local_layer_idx,
             )
+        if window_left >= 0 and not params.is_cross and not has_fp4_kv:
+            audit_page0(kv_pool, attn.local_layer_idx)
         if has_fp4_kv or fp8_context_fmha:
             q_processed = (
                 q_processed.view(torch.uint8)

@@ -232,9 +232,9 @@ def _fill_kv_pages(buffer: torch.Tensor, pages: Sequence[int], value: float) -> 
     is the FlashInfer SWA path, which does not see an NVFP4 pool.)
 
     Unpacked FP8 (``float8_e4m3fn``/``float8_e5m2``) has no ``index_fill_`` CUDA
-    kernel and raises ``NotImplementedError`` -- the same gap
-    ``check_invalid_values_in_kv_cache`` already guards its ``isnan``/``isinf``
-    against. Rather than crash a run, the fill is skipped and the caller told so.
+    kernel, so it is filled through a same-size ``uint8`` view with the value's
+    own FP8 bit pattern (0 -> 0x00, NaN -> 0x7F). Any other dtype whose
+    ``index_fill_`` raises ``NotImplementedError`` is skipped and the caller told so.
 
     One ``index_fill_`` per layer rather than one per page: a 4k-token prompt
     is 128 pages on each of ~60 layers, and a fill per page there costs more in
@@ -244,7 +244,10 @@ def _fill_kv_pages(buffer: torch.Tensor, pages: Sequence[int], value: float) -> 
         return True
     index = torch.as_tensor(list(pages), dtype=torch.long, device=buffer.device)
     try:
-        if buffer.dtype.is_floating_point:
+        if buffer.dtype.is_floating_point and buffer.element_size() == 1:
+            bits = int(torch.tensor([value], dtype=torch.float32).to(buffer.dtype).view(torch.uint8)[0])
+            buffer.view(torch.uint8).index_fill_(0, index, bits)
+        elif buffer.dtype.is_floating_point:
             buffer.index_fill_(0, index, value)
         else:
             buffer.index_fill_(0, index, 0 if value == 0.0 else 0x7F)
@@ -2770,6 +2773,19 @@ class KVCacheManagerV2(BaseResourceManager):
             self.impl.clear_stats_excluded(_GUARD_PAGE_REQUEST_ID)
             self._guard_page_fill = ""
             return
+        # The TRTLLM attention path (copyBatchBlockOffsetsToDevice) parks every
+        # BAD_PAGE_INDEX entry -- K and V alike -- on page index 0, and the
+        # trtllm-gen FP8 kernels multiply the masked (P = 0) rows of a loaded
+        # page into the output, so one non-finite byte there turns every
+        # sliding-window row whose first KV tile spans evicted blocks into NaN.
+        # The guard protects that path only when it IS page 0 (the first slot
+        # a fresh pool hands out); say so when it is not.
+        not_zero = sorted({page for page in self._guard_page_by_layer.values() if page != 0})
+        if not_zero:
+            logger.warning(
+                f"KVCacheManagerV2: guard page landed on page(s) {not_zero[:4]}, not 0: the TRTLLM "
+                "attention path still parks evicted sliding-window entries on page 0 (a live page)"
+            )
         # Warning, not info: this is the only proof a run has that the switch
         # actually took. It stands down silently on several paths above, and a
         # run recorded as "guard page on" that was in fact unmitigated is worse
