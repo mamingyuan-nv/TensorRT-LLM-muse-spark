@@ -51,6 +51,18 @@ for the KV this connector stores:
   other retained end shares go first, before any unit is evicted. Window pages are never demoted, and a demoted end
   stays indexed (its blocks come back when that rank pre-saves them).
 
+* Leases (gen relay, gen_relay.py; off unless a context rank sends them): a context-only request handed to a
+  generation server leaves a copy of its prompt KV in that server's HBM for the whole decode. Its endpoint message
+  then carries "lease": {"id": the disaggregated request id, "from": the first leasable block}. While the lease is
+  live, the request's session-unique full-attention blocks [from, end) -- held by no retained end other than its own
+  and its ancestors on the same path -- are the FIRST bytes the evictor removes under pressure (oldest lease first:
+  decode times are heavy-tailed, so the oldest live lease has the longest expected remaining decode, the most
+  capacity-seconds per relayed byte), within an optional relay budget (--lease-budget-gibps). At completion the
+  generation rank asks which blocks went (`release`, a request/reply on --relay-bind), copies exactly those from its
+  pages and puts them back (`landed`). Nothing is removed below the watermark, so relay traffic follows eviction
+  pressure. A lease the generation side never releases (restart, error) expires after --lease-ttl-s; if blocks were
+  removed its unit is marked unclean (evicted first), since its chain has holes.
+
 Removing a key never changes what a request computes. The master evicts keys
 all the time, and every resume is probed and loaded byte for byte or restarted.
 
@@ -73,6 +85,7 @@ import os
 import threading
 import time
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -90,6 +103,7 @@ def _note(message: str) -> None:
 
 __all__ = [
     "EndpointPublisher",
+    "LeaseBook",
     "PoolEvictor",
     "UnitIndex",
     "commit_block",
@@ -101,6 +115,16 @@ __all__ = [
 MAGIC = b"mooncake-store-evict/2"
 #: Demotion message tag (L1-exclusive): frames [tag, JSON header {uid, blocks, rank}, b""].
 DEMOTE_MAGIC = b"mooncake-store-demote/1"
+#: Gen relay (gen_relay.py) request/reply tag on the --relay-bind ROUTER socket: frames [b"", tag, JSON header(, blob)].
+RELAY_MAGIC = b"mooncake-store-relay/1"
+#: Released lease ids remembered, so a grant that arrives after its release (a decode shorter than the save) is ignored.
+LEASE_TOMBSTONES = 65536
+#: Seconds a lease whose block removal was refused (a lookup is reading it) waits before the next removal attempt.
+LEASE_RETRY_S = 2.0
+#: Seconds after its grant before a lease is first swept: the master's read lease (--default_kv_lease_ttl, 10 s in the
+#: recipes) that the context rank's own lookup and save probes put on the request's blocks must have lapsed, or every
+#: removal is refused (functional job 1982223). Set equal to the master's lease TTL.
+DEFAULT_LEASE_MIN_AGE_S = 10.0
 #: Demoted ends queued at once, at most (oldest dropped first).
 DEMOTE_QUEUE_CAP = 65536
 #: Mooncake ErrorCode values (mooncake-store/include/types.h) a remove can answer with.
@@ -159,10 +183,13 @@ def endpoint_message(
     gc_end: int,
     rank: int,
     fork: bool = False,
+    lease: Optional[Tuple[int, int]] = None,
 ) -> List[bytes]:
     """The frames one saved prompt end travels as: tag, JSON header, the chain hashes of blocks [0, end_block).
 
-    `fork` marks a fork snapshot (fork_snapshot.py); the header carries it only then.
+    `fork` marks a fork snapshot (fork_snapshot.py); the header carries it only then. `lease` (gen relay): (the
+    disaggregated request id, the first leasable block) of a context-only request whose prompt a generation server
+    now holds; the header carries it only then.
     """
     header = {
         "end": int(end_block),
@@ -177,6 +204,7 @@ def endpoint_message(
         "gc_end": int(gc_end),
         "rank": int(rank),
         **({"fork": True} if fork else {}),
+        **({"lease": {"id": int(lease[0]), "from": int(lease[1])}} if lease is not None else {}),
     }
     return [MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(hashes[:end_block])]
 
@@ -442,7 +470,411 @@ class UnitIndex:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# leases (gen relay)
+
+
+def merge_ranges(ranges: Sequence[Sequence[int]]) -> List[List[int]]:
+    """Sorted, disjoint, merged [lo, hi) block ranges."""
+    out: List[List[int]] = []
+    for lo, hi in sorted((int(a), int(b)) for a, b in ranges if int(b) > int(a)):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return out
+
+
+def runs(blocks: Sequence[int]) -> List[List[int]]:
+    """[lo, hi) ranges of a set of block ordinals."""
+    return merge_ranges([(b, b + 1) for b in blocks])
+
+
+def range_blocks(ranges: Sequence[Sequence[int]]) -> int:
+    return sum(int(hi) - int(lo) for lo, hi in ranges)
+
+
+@dataclass
+class Lease:
+    """A context-only request's prompt end whose KV a generation rank holds while it decodes (gen relay).
+
+    Bookkeeping is per request: what went is a few [lo, hi) block ranges (a leased end loses one suffix, split only
+    where a lookup was reading a block), never an object per block.
+    """
+
+    lease_id: int
+    #: The leased unit (its end's uid) and its first leasable block; blocks [floor, end) may go while the lease lives.
+    uid: bytes
+    floor: int
+    end: int
+    granted: float
+    rank: int = -1
+    #: [lo, hi) ranges of blocks removed (or found gone) while the lease was live: what comes back.
+    removed: List[List[int]] = field(default_factory=list)
+    #: No removal is tried before this time (a block was refused: a lookup is reading it).
+    retry_at: float = 0.0
+    #: Nothing more of it is removable (swept down to its floor or to a block another session holds).
+    swept: bool = False
+    #: When the generation rank released it, and the ranges it was told to put back.
+    released: float = 0.0
+    relay_ranges: List[List[int]] = field(default_factory=list)
+    #: The unit's chain hashes (a reference, not a copy): what went is named even if the unit left the index meanwhile
+    #: (a later turn on the same path retired it: that turn's end holds the blocks now, and needs them back).
+    path: bytes = b""
+
+    def removed_blocks(self) -> int:
+        return range_blocks(self.removed)
+
+
+class LeaseBook:
+    """Live and relaying leases over a `UnitIndex`: what may go first, what went, what comes back. Pure bookkeeping;
+    removals go through the callable `evict` is given. Runs in the evictor process, never on an executor thread.
+
+    Session-unique blocks of a leased unit U: walking down from U's last block to its floor, block b may go while no
+    retained end other than U and U's ancestors (ends on U's own path: the same conversation's earlier turns) holds
+    it. Another end on b's path holds every block below b too, so the walk stops at the first such block.
+    """
+
+    def __init__(self, index: UnitIndex, *, ttl_s: float = 1800.0, relay_ttl_s: float = 60.0,
+                 budget_bytes_per_s: float = 0.0, burst_s: float = 2.0,
+                 min_age_s: float = DEFAULT_LEASE_MIN_AGE_S):
+        if ttl_s <= 0 or relay_ttl_s <= 0 or budget_bytes_per_s < 0 or burst_s <= 0 or min_age_s < 0:
+            raise ValueError(f"bad lease settings: ttl {ttl_s}, relay ttl {relay_ttl_s}, budget {budget_bytes_per_s}, "
+                             f"burst {burst_s}, min age {min_age_s}")
+        self.index = index
+        #: A lease is not swept before this many seconds after its grant (the master's read lease on its blocks).
+        self.min_age_s = float(min_age_s)
+        self.ttl_s = float(ttl_s)
+        self.relay_ttl_s = float(relay_ttl_s)
+        self.budget_bytes_per_s = float(budget_bytes_per_s)
+        self.burst_s = float(burst_s)
+        #: Grant order, oldest first.
+        self.live: "OrderedDict[int, Lease]" = OrderedDict()
+        self.relaying: Dict[int, Lease] = {}
+        self.tombstones: "OrderedDict[int, None]" = OrderedDict()
+        self._bucket = self.budget_bytes_per_s * self.burst_s
+        self._bucket_at: Optional[float] = None
+        self.engaged = False
+        self.stats = {
+            "granted": 0, "late": 0, "dup": 0, "lease_evictions": 0, "removed_keys": 0, "removed_bytes": 0,
+            "refused_keys": 0, "gone_keys": 0, "budget_stops": 0, "release_relay": 0, "release_none": 0,
+            "release_unknown": 0, "release_short": 0, "relay_blocks": 0, "relay_bytes": 0, "landed_ok_blocks": 0,
+            "landed_failed_blocks": 0, "landed_unknown": 0, "dropped": 0, "expired": 0, "relay_expired": 0,
+            "broken_units": 0, "too_young": 0,
+        }
+        #: Seconds spent sweeping leases (walk + removal RPCs), in all and the longest single sweep.
+        self.sweep_s = 0.0
+        self.sweep_max_s = 0.0
+        #: Live or relaying leases per unit uid: such an end is never evicted whole by the LRU order (a generation rank
+        #: holds or is putting back its blocks; its window and floor are what the conversation's next turn reads).
+        self._holds: Dict[bytes, int] = {}
+
+    def _hold(self, uid: bytes) -> None:
+        self._holds[uid] = self._holds.get(uid, 0) + 1
+
+    def _unhold(self, uid: bytes) -> None:
+        count = self._holds.get(uid, 0) - 1
+        if count > 0:
+            self._holds[uid] = count
+        else:
+            self._holds.pop(uid, None)
+
+    def holds(self, uid: bytes) -> bool:
+        """Whether a live or relaying lease covers the end `uid` (the LRU order skips it)."""
+        return uid in self._holds
+
+    # ---- grant / release ----
+
+    def _tombstone(self, lease_id: int) -> None:
+        self.tombstones[lease_id] = None
+        while len(self.tombstones) > LEASE_TOMBSTONES:
+            self.tombstones.popitem(last=False)
+
+    def grant(self, lease_id: int, floor: int, unit: EndpointUnit, rank: int, now: float) -> bool:
+        """Lease `unit`'s blocks [floor, end) to `lease_id` (once). False for a late, duplicate or empty lease."""
+        if lease_id in self.tombstones:
+            self.stats["late"] += 1
+            return False
+        if lease_id in self.live or lease_id in self.relaying:
+            self.stats["dup"] += 1
+            return False
+        floor = max(0, int(floor))
+        if floor >= unit.end:
+            return False
+        self.live[lease_id] = Lease(lease_id, unit.uid, floor, unit.end, now, int(rank), path=unit.path)
+        self._hold(unit.uid)
+        self.stats["granted"] += 1
+        return True
+
+    def release(self, lease_id: int, gen_blocks: int, now: float) -> Tuple[dict, bytes]:
+        """The generation rank finished `lease_id` and holds `gen_blocks` prompt blocks: the ranges to put back, and
+        their blocks' chain hashes (16 B each, in order).
+
+        The lease stops being evictable here, so what the reply does not name stays in the pool.
+        """
+        lease = self.live.pop(lease_id, None)
+        if lease is None:
+            if lease_id in self.relaying:
+                self.stats["dup"] += 1
+                return {"status": "dup"}, b""
+            # Released before its grant arrived (or never granted): remember it, so a late grant is ignored.
+            self._tombstone(lease_id)
+            self.stats["release_unknown"] += 1
+            return {"status": "unknown"}, b""
+        lease.released = now
+        unit = self.index.units.get(lease.uid)
+        if not lease.removed:
+            # Nothing went.
+            self._tombstone(lease_id)
+            self._unhold(lease.uid)
+            self.stats["release_none"] += 1
+            return {"status": "none"}, b""
+        limit = int(gen_blocks)
+        ranges = [[lo, min(hi, limit)] for lo, hi in lease.removed if lo < limit]
+        if range_blocks(ranges) < lease.removed_blocks():
+            # The generation rank holds fewer prompt blocks than went: the rest cannot come back.
+            self.stats["release_short"] += 1
+            if unit is not None:
+                self._broken(unit)
+        if not ranges:
+            self._tombstone(lease_id)
+            self._unhold(lease.uid)
+            return {"status": "none"}, b""
+        lease.relay_ranges = ranges
+        self.relaying[lease_id] = lease
+        blocks = range_blocks(ranges)
+        self.stats["release_relay"] += 1
+        self.stats["relay_blocks"] += blocks
+        self.stats["relay_bytes"] += blocks * sum(self.index.bytes_per_page[g] for g in self.index.global_groups)
+        header = {
+            "status": "relay",
+            "id": int(lease_id),
+            "end": int(lease.end),
+            "ranges": ranges,
+            "groups": [int(g) for g in self.index.global_groups],
+            "ns": {str(g): self.index.namespaces[g] for g in self.index.global_groups},
+            "bpp": {str(g): int(self.index.bytes_per_page[g]) for g in self.index.global_groups},
+            "tpb": int(self.index.tokens_per_block),
+        }
+        width = HASH_DIGEST_BYTES
+        return header, b"".join(lease.path[lo * width:hi * width] for lo, hi in ranges)
+
+    def landed(self, lease_id: int, failed: Sequence[Sequence[int]], now: float) -> None:
+        """The relay of `lease_id` is over; `failed` lists the [lo, hi) ranges it could not put back."""
+        lease = self.relaying.pop(lease_id, None)
+        if lease is None:
+            self.stats["landed_unknown"] += 1
+            return
+        self._tombstone(lease_id)
+        self._unhold(lease.uid)
+        failed_blocks = range_blocks(merge_ranges(failed))
+        self.stats["landed_ok_blocks"] += max(0, range_blocks(lease.relay_ranges) - failed_blocks)
+        self.stats["landed_failed_blocks"] += failed_blocks
+        unit = self.index.units.get(lease.uid)
+        if unit is None:
+            return
+        if failed_blocks:
+            self._broken(unit)
+        else:
+            # Whole again, and as fresh as a save now: the conversation's next turn reads it within seconds.
+            self.index._push(unit)
+
+    def describe(self, lease_ids: Sequence[int]) -> dict:
+        """Read-only state of the named leases (harnesses and operators; never a removal decision): live / relaying /
+        released (tombstoned) / unknown, removed blocks, age."""
+        out = {}
+        for lease_id in lease_ids:
+            lease = self.live.get(lease_id) or self.relaying.get(lease_id)
+            if lease is not None:
+                out[str(lease_id)] = {
+                    "state": "live" if lease_id in self.live else "relaying", "removed": lease.removed_blocks(),
+                    "leasable": lease.end - lease.floor, "swept": lease.swept, "granted": lease.granted,
+                }
+            else:
+                out[str(lease_id)] = {"state": "released" if lease_id in self.tombstones else "unknown"}
+        return out
+
+    def drop(self, lease_id: int, now: float) -> None:
+        """The generation rank will not relay `lease_id` (an error, a request it does not hold)."""
+        lease = self.live.pop(lease_id, None) or self.relaying.pop(lease_id, None)
+        self._tombstone(lease_id)
+        if lease is None:
+            return
+        self._unhold(lease.uid)
+        self.stats["dropped"] += 1
+        unit = self.index.units.get(lease.uid)
+        if unit is not None and lease.removed:
+            self._broken(unit)
+
+    def expire(self, now: float) -> None:
+        """Leases nobody released within the TTL (a generation restart): their removed blocks are not coming back."""
+        while self.live:
+            lease = next(iter(self.live.values()))
+            if now - lease.granted <= self.ttl_s:
+                break
+            self.live.pop(lease.lease_id)
+            self._tombstone(lease.lease_id)
+            self._unhold(lease.uid)
+            self.stats["expired"] += 1
+            unit = self.index.units.get(lease.uid)
+            if unit is not None and lease.removed:
+                self._broken(unit)
+        for lease_id in [i for i, lease in self.relaying.items() if now - lease.released > self.relay_ttl_s]:
+            lease = self.relaying.pop(lease_id)
+            self._tombstone(lease_id)
+            self._unhold(lease.uid)
+            self.stats["relay_expired"] += 1
+            unit = self.index.units.get(lease.uid)
+            if unit is not None:
+                self._broken(unit)
+
+    def _broken(self, unit: EndpointUnit) -> None:
+        """`unit`'s full-attention chain has holes nothing will fill: order it first (an unclean end goes first)."""
+        if unit.clean:
+            self.stats["broken_units"] += 1
+        unit.clean = False
+        self.index._push(unit)
+
+    # ---- eviction ----
+
+    def removable(self, lease: Lease) -> List[int]:
+        """Blocks of `lease` that may go now, highest first (see the class doc); empty if its unit left the index."""
+        index = self.index
+        unit = index.units.get(lease.uid)
+        if unit is None:
+            return []
+        ancestor_ends = []
+        for block in range(lease.floor, unit.end - 1):
+            other = index.units.get(unit.hash_at(block))
+            if other is not None and other.end == block + 1:
+                ancestor_ends.append(block + 1)
+        ancestor_ends.sort(reverse=True)
+        removed = lease.removed
+        out: List[int] = []
+        covering = k = 0
+        block = unit.end - 1
+        while block >= lease.floor:
+            while k < len(ancestor_ends) and ancestor_ends[k] > block:
+                covering += 1
+                k += 1
+            if index.block_refs.get(unit.hash_at(block), 0) - 1 - covering > 0:
+                break
+            if not any(lo <= block < hi for lo, hi in removed):
+                out.append(block)
+            block -= 1
+        return out
+
+    def _refill(self, now: float) -> None:
+        if not self.budget_bytes_per_s:
+            return
+        if self._bucket_at is not None:
+            self._bucket = min(self.budget_bytes_per_s * self.burst_s,
+                               self._bucket + (now - self._bucket_at) * self.budget_bytes_per_s)
+        self._bucket_at = now
+
+    def evict(self, need: int, now: float, remove_keys: Callable[[List[str]], List[int]],
+              between: Optional[Callable[[], None]] = None) -> int:
+        """Remove live leases' session-unique blocks, oldest lease first, until `need` bytes are freed (or the budget
+        runs out). Returns the bytes freed. `between` runs after each lease (the service answers releases there, so a
+        long pass does not delay them; a lease released meanwhile is skipped)."""
+        if not self.live:
+            return 0
+        self._refill(now)
+        freed = 0
+        for lease in list(self.live.values()):
+            if freed >= need:
+                break
+            if self.live.get(lease.lease_id) is not lease:
+                continue
+            if self.budget_bytes_per_s and self._bucket <= 0:
+                self.stats["budget_stops"] += 1
+                break
+            if now - lease.granted < self.min_age_s:
+                # Grant order: every later lease is younger still. Its blocks are under the master's read lease.
+                self.stats["too_young"] += 1
+                break
+            if lease.swept or lease.retry_at > now:
+                continue
+            started = time.perf_counter()
+            blocks = self.removable(lease)
+            if not blocks:
+                lease.swept = True
+                continue
+            unit = self.index.units[lease.uid]
+            groups = self.index.global_groups
+            keys = [self.index.key(group, unit.hash_at(block)) for block in blocks for group in groups]
+            answers = remove_keys(keys)
+            refused = False
+            got = 0
+            went: List[int] = []
+            width = len(groups)
+            for position, block in enumerate(blocks):
+                block_went = False
+                for offset, group in enumerate(groups):
+                    rc = answers[position * width + offset] if position * width + offset < len(answers) else None
+                    if rc == 0:
+                        got += self.index.bytes_per_page[group]
+                        self.stats["removed_keys"] += 1
+                        block_went = True
+                    elif rc in IN_USE or rc is None:
+                        refused = True
+                        self.stats["refused_keys"] += 1
+                    else:
+                        # Already gone (the master's own eviction, a GC): the relay restores it all the same.
+                        self.stats["gone_keys"] += 1
+                        block_went = True
+                if block_went:
+                    went.append(block)
+            if went:
+                lease.removed = merge_ranges(lease.removed + runs(went))
+            freed += got
+            self.stats["removed_bytes"] += got
+            self.stats["lease_evictions"] += 1
+            if self.budget_bytes_per_s:
+                self._bucket -= got
+            if refused:
+                lease.retry_at = now + LEASE_RETRY_S
+            else:
+                lease.swept = True
+            took = time.perf_counter() - started
+            self.sweep_s += took
+            self.sweep_max_s = max(self.sweep_max_s, took)
+            if got and not self.engaged:
+                self.engaged = True
+                _note(
+                    f"mooncake-store evictor lease eviction engaged: first leased end swept (lease {lease.lease_id}, "
+                    f"blocks [{min(blocks)}, {max(blocks) + 1}) of end {unit.end}, floor {lease.floor}, "
+                    f"{got / (1 << 20):.1f} MiB); a generation rank holds them until its relay puts them back"
+                )
+            if between is not None:
+                between()
+        return freed
+
+    def report(self) -> str:
+        s = self.stats
+        return (
+            f"leases live {len(self.live)} relaying {len(self.relaying)}: granted {s['granted']} (late {s['late']}, "
+            f"dup {s['dup']}), swept {s['lease_evictions']} ({s['removed_bytes'] / (1 << 30):.1f} GiB, "
+            f"{s['removed_keys']} keys; refused {s['refused_keys']}, gone {s['gone_keys']}; budget stops "
+            f"{s['budget_stops']}, too young {s['too_young']}; sweep time {self.sweep_s:.1f} s, max "
+            f"{self.sweep_max_s * 1e3:.0f} ms); released "
+            f"relay {s['release_relay']} / none {s['release_none']} / unknown {s['release_unknown']} / short "
+            f"{s['release_short']}; relay {s['relay_blocks']} blocks ({s['relay_bytes'] / (1 << 30):.1f} GiB), landed "
+            f"ok {s['landed_ok_blocks']} failed {s['landed_failed_blocks']}; dropped {s['dropped']}, expired "
+            f"{s['expired']}, relay expired {s['relay_expired']}, broken units {s['broken_units']}"
+        )
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # rank side
+
+
+def _endpoint_lease(endpoint, end: int) -> Optional[Tuple[int, int]]:
+    """The (lease id, first leasable block) an endpoint carries (gen relay); None without one or above the end."""
+    lease = getattr(endpoint, "lease", None)
+    if lease is None:
+        return None
+    lease_id, floor = int(lease[0]), int(lease[1])
+    return (lease_id, floor) if 0 <= floor < int(end) else None
 
 
 class EndpointPublisher:
@@ -514,6 +946,7 @@ class EndpointPublisher:
             gc_end=int(getattr(endpoint, "gc_end", 0)) if worker._endpoint_gc and clean else 0,
             rank=worker._rank,
             fork=bool(getattr(endpoint, "fork", False)),
+            lease=_endpoint_lease(endpoint, end) if clean else None,
         )
         with self._lock:
             try:
@@ -586,6 +1019,10 @@ class PoolEvictor:
         clock: Callable[[], float] = time.monotonic,
         demote_small_tokens: int = 0,
         demote_small_s: float = 300.0,
+        lease_ttl_s: float = 1800.0,
+        relay_ttl_s: float = 60.0,
+        lease_budget_gibps: float = 0.0,
+        lease_min_age_s: float = DEFAULT_LEASE_MIN_AGE_S,
     ):
         if not 0.0 < low < high <= 1.0:
             raise ValueError(f"need 0 < low < high <= 1, got low={low} high={high}")
@@ -607,12 +1044,17 @@ class PoolEvictor:
             "removed_bytes": 0, "leased_keys": 0, "gone_keys": 0, "garbage_removed": 0, "garbage_given_up": 0,
             "passes": 0, "errors": 0,
             "demote_received": 0, "demote_unknown": 0, "demote_queued": 0, "demoted_units": 0, "demoted_keys": 0,
-            "demoted_bytes": 0, "demote_leased": 0, "demote_gone": 0,
+            "demoted_bytes": 0, "demote_leased": 0, "demote_gone": 0, "skipped_leased": 0,
         }
         self.engaged = False
         #: Demoted ends (L1-exclusive), oldest first: their exclusive full-attention blocks go first under pressure.
         self.demoted: Dict[bytes, None] = {}
         self.demote_engaged = False
+        #: Gen relay leases (LeaseBook): empty unless context ranks send leases with their endpoints.
+        self.leases = LeaseBook(self.index, ttl_s=lease_ttl_s, relay_ttl_s=relay_ttl_s,
+                                budget_bytes_per_s=lease_budget_gibps * (1 << 30), min_age_s=lease_min_age_s)
+        #: Called between removals of a long pass (the service answers lease releases there); None: nothing.
+        self.between: Optional[Callable[[], None]] = None
 
     def receive(self, header: dict, path: bytes) -> None:
         self.stats["received"] += 1
@@ -635,6 +1077,14 @@ class PoolEvictor:
             # A save stored (or found) these keys again for a retained end: they are no longer garbage.
             for key in self.index.keys_of(unit) & self.garbage.keys():
                 self.garbage.pop(key, None)
+        lease = header.get("lease")
+        if lease is not None and bool(header.get("clean")):
+            try:
+                lease_id, floor = int(lease["id"]), int(lease["from"])
+            except (KeyError, TypeError, ValueError):
+                self.stats["malformed"] += 1
+                return
+            self.leases.grant(lease_id, floor, unit, int(header.get("rank", -1)), self._clock())
 
     def demote(self, header: dict) -> None:
         """Queue the end a demotion names (a retained, clean unit at least `blocks` deep); anything else is ignored."""
@@ -756,17 +1206,30 @@ class PoolEvictor:
         now = self._clock()
         self.stats["passes"] += 1
         self._retry_garbage(now)
+        self.leases.expire(now)
         allocated, capacity = self._fill()
         if capacity <= 0 or allocated <= self.high * capacity:
             return 0
         need = allocated - self.low * capacity
-        freed, in_use = self._evict_demoted(need), []
-        for _ in range(self.max_units_per_pass):
+        # Leased blocks first (a generation rank holds a copy and puts back what went), then demoted ends (a context
+        # rank's L1 holds a copy), then whole ends by LRU.
+        freed = self.leases.evict(need, now, self._remove_keys, self.between)
+        if freed < need:
+            freed += self._evict_demoted(need - freed)
+        in_use = []
+        for count in range(self.max_units_per_pass):
             if freed >= need:
                 break
+            if self.between is not None and count and count % 16 == 0:
+                self.between()
             unit = self.index.next_victim()
             if unit is None:
                 break
+            if self.leases.holds(unit.uid):
+                # A generation rank holds (or is putting back) its blocks: the conversation is in flight.
+                self.stats["skipped_leased"] += 1
+                in_use.append(unit)
+                continue
             got = self.evict_unit(unit, now)
             if got is None:
                 self.stats["refused_in_use"] += 1
@@ -775,6 +1238,28 @@ class PoolEvictor:
                 freed += got
         self.index.keep(in_use)
         return freed
+
+    def relay(self, header: dict, blob: bytes = b"") -> Optional[Tuple[dict, bytes]]:
+        """A generation rank's relay message (gen_relay.py): `release` gets a reply, `landed` and `drop` none."""
+        now = self._clock()
+        op = header.get("op")
+        try:
+            if op == "describe":
+                return {"status": "ok", "now": now, "leases": self.leases.describe([int(i) for i in header["ids"]]),
+                        "stats": dict(self.leases.stats)}, b""
+            lease_id = int(header["id"])
+            if op == "release":
+                return self.leases.release(lease_id, int(header.get("blocks", 0)), now)
+            if op == "landed":
+                self.leases.landed(lease_id, [(int(lo), int(hi)) for lo, hi in header.get("failed", ())], now)
+                return None
+            if op == "drop":
+                self.leases.drop(lease_id, now)
+                return None
+        except (KeyError, TypeError, ValueError):
+            pass
+        self.stats["malformed"] += 1
+        return ({"status": "malformed"}, b"") if op in ("release", "describe") else None
 
     def index_report(self, allocated: int, capacity: int) -> str:
         """The index accounting line (read-only; no eviction decision reads it): full-attention blocks and sliding-window
@@ -815,30 +1300,75 @@ class PoolEvictor:
                 f"{s['demote_leased']}, gone {s['demote_gone']}"
                 if s["demote_received"] else ""
             )
+            + (f"; {self.leases.report()}, LRU skipped {s['skipped_leased']} leased ends"
+               if self.leases.stats["granted"] or self.leases.stats["release_unknown"] else "")
         )
 
 
+def _bind(socket, bind: str) -> int:
+    base, _, port = bind.rpartition(":")
+    if int(port) == 0:
+        return socket.bind_to_random_port(base)
+    socket.bind(bind)
+    return int(port)
+
+
+def _write_address_file(address_file: str, port: int) -> None:
+    host = local_address()
+    tmp = f"{address_file}.tmp"
+    with open(tmp, "w") as handle:
+        handle.write(f"{host}:{port} {os.environ.get('SLURM_JOB_ID', '')}\n")
+    os.replace(tmp, address_file)
+
+
+def handle_relay_frames(evictor: PoolEvictor, frames: List[bytes]) -> Optional[List[bytes]]:
+    """One ROUTER message [identity, b"", RELAY_MAGIC, header(, blob)]: the reply frames, or None (no reply)."""
+    if len(frames) < 4 or frames[1] != b"" or frames[2] != RELAY_MAGIC:
+        evictor.stats["malformed"] += 1
+        return None
+    try:
+        header = json.loads(frames[3])
+    except ValueError:
+        evictor.stats["malformed"] += 1
+        return None
+    answer = evictor.relay(header, frames[4] if len(frames) > 4 else b"")
+    if answer is None:
+        return None
+    reply, blob = answer
+    reply["seq"] = header.get("seq")
+    return [frames[0], b"", RELAY_MAGIC, json.dumps(reply, separators=(",", ":")).encode(), blob]
+
+
 def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[threading.Event] = None,
-          address_file: Optional[str] = None, fill: Optional[Callable[[], Tuple[int, int]]] = None) -> None:
-    """Take endpoint messages and run an eviction pass every `interval` seconds until `stop` is set."""
+          address_file: Optional[str] = None, fill: Optional[Callable[[], Tuple[int, int]]] = None,
+          relay_bind: Optional[str] = None, relay_address_file: Optional[str] = None) -> None:
+    """Take endpoint messages and run an eviction pass every `interval` seconds until `stop` is set.
+
+    With `relay_bind` (gen relay), also answer generation ranks' lease releases on a ROUTER socket there, between
+    passes, so a reply always reflects every removal made so far.
+    """
     import zmq
 
     context = zmq.Context()
     pull = context.socket(zmq.PULL)
     pull.setsockopt(zmq.RCVHWM, 0)
     pull.setsockopt(zmq.LINGER, 0)
-    base, _, port = bind.rpartition(":")
-    if int(port) == 0:
-        port = pull.bind_to_random_port(base)
-    else:
-        pull.bind(bind)
-        port = int(port)
+    port = _bind(pull, bind)
     if address_file:
-        host = local_address()
-        tmp = f"{address_file}.tmp"
-        with open(tmp, "w") as handle:
-            handle.write(f"{host}:{port} {os.environ.get('SLURM_JOB_ID', '')}\n")
-        os.replace(tmp, address_file)
+        _write_address_file(address_file, port)
+    router = None
+    if relay_bind:
+        router = context.socket(zmq.ROUTER)
+        router.setsockopt(zmq.RCVHWM, 0)
+        router.setsockopt(zmq.SNDHWM, 0)
+        router.setsockopt(zmq.LINGER, 0)
+        relay_port = _bind(router, relay_bind)
+        if relay_address_file:
+            _write_address_file(relay_address_file, relay_port)
+        budget = evictor.leases.budget_bytes_per_s / (1 << 30)
+        _note(f"mooncake-store evictor: gen relay leases answered on port {relay_port} (TTL {evictor.leases.ttl_s:g} "
+              f"s, relay TTL {evictor.leases.relay_ttl_s:g} s, first sweep {evictor.leases.min_age_s:g} s after the "
+              f"grant, budget {f'{budget:g} GiB/s' if budget else 'unlimited'})")
     _note(
         f"mooncake-store evictor started: listening on port {port}, high {evictor.high}, low {evictor.low}, "
         f"pass every {interval:g}s, removes with force=False only"
@@ -847,13 +1377,28 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
     )
     poller = zmq.Poller()
     poller.register(pull, zmq.POLLIN)
+
+    def answer_relays() -> None:
+        while True:
+            try:
+                frames = router.recv_multipart(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                return
+            reply = handle_relay_frames(evictor, frames)
+            if reply is not None:
+                router.send_multipart(reply)
+
+    if router is not None:
+        poller.register(router, zmq.POLLIN)
+        evictor.between = answer_relays
     next_pass = time.monotonic() + interval
     next_report = time.monotonic() + STATS_PERIOD_S
     next_index = time.monotonic() + INDEX_PERIOD_S
     try:
         while stop is None or not stop.is_set():
             timeout_ms = max(0, int((next_pass - time.monotonic()) * 1e3))
-            if poller.poll(timeout_ms):
+            ready = dict(poller.poll(timeout_ms))
+            if pull in ready:
                 while True:
                     try:
                         frames = pull.recv_multipart(flags=zmq.NOBLOCK)
@@ -866,6 +1411,8 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                         evictor.demote(json.loads(frames[1]))
                         continue
                     evictor.receive(json.loads(frames[1]), frames[2])
+            if router is not None and router in ready:
+                answer_relays()
             now = time.monotonic()
             if now >= next_pass:
                 next_pass = now + interval
@@ -885,7 +1432,10 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                 except Exception:  # noqa: BLE001 - a report is diagnostics only
                     pass
     finally:
+        evictor.between = None
         pull.close(linger=0)
+        if router is not None:
+            router.close(linger=0)
         context.term()
 
 
@@ -904,6 +1454,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--demote-small-tokens", type=int, default=0,
                         help="order prompt ends shallower than this many tokens --demote-small-s older (0: off)")
     parser.add_argument("--demote-small-s", type=float, default=300.0)
+    parser.add_argument("--relay-bind", default="",
+                        help="gen relay: ZMQ ROUTER endpoint generation ranks release their leases on (e.g. "
+                             "tcp://0.0.0.0:0; empty: off, leases context ranks send are still honoured but expire)")
+    parser.add_argument("--relay-address-file",
+                        help="write '<host>:<port> <job>' of --relay-bind here "
+                             "(TRTLLM_MOONCAKE_STORE_GEN_RELAY_EVICTOR=file:<it>)")
+    parser.add_argument("--lease-ttl-s", type=float, default=1800.0,
+                        help="a lease nobody released after this long is dropped (its unit marked unclean if "
+                             "blocks went)")
+    parser.add_argument("--relay-ttl-s", type=float, default=60.0,
+                        help="a released lease whose relay did not land after this long counts as failed")
+    parser.add_argument("--lease-min-age-s", type=float, default=DEFAULT_LEASE_MIN_AGE_S,
+                        help="no lease is swept before this long after its grant: set it to the master's "
+                             "--default_kv_lease_ttl (s), the read lease the context rank's own lookup and save probes "
+                             "put on the request's blocks")
+    parser.add_argument("--lease-budget-gibps", type=float, default=0.0,
+                        help="at most this many GiB/s of leased blocks removed (= relay traffic); 0: no limit")
     parser.add_argument("--capacity-cap-gib", type=float, default=0.0,
                         help="treat the pool as at most this many GiB: --high / --low apply to min(the master's capacity, "
                              "this), so the pool a run uses does not depend on how much host memory its nodes could lend "
@@ -940,9 +1507,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         return allocated, capacity
 
     evictor = PoolEvictor(remove, fill, high=args.high, low=args.low, demote_small_tokens=args.demote_small_tokens,
-                          demote_small_s=args.demote_small_s)
+                          demote_small_s=args.demote_small_s, lease_ttl_s=args.lease_ttl_s,
+                          relay_ttl_s=args.relay_ttl_s, lease_budget_gibps=args.lease_budget_gibps,
+                          lease_min_age_s=args.lease_min_age_s)
     try:
-        serve(evictor, args.bind, interval=args.interval, address_file=args.address_file, fill=fill)
+        serve(evictor, args.bind, interval=args.interval, address_file=args.address_file, fill=fill,
+              relay_bind=args.relay_bind or None, relay_address_file=args.relay_address_file)
     finally:
         store.close()
 

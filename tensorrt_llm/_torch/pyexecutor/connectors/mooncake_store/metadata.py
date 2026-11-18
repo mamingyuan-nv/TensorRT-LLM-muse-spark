@@ -21,7 +21,7 @@ each worker prefixes its own rank namespace, so one broadcast serves all shards.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 __all__ = [
     "EndpointRef",
@@ -79,6 +79,9 @@ class EndpointRef:
     #: A fork snapshot (fork_snapshot.py): the window at a point inside the request's prompt, not at its end. The
     #: evictor does not demote it as a small unit.
     fork: bool = False
+    #: Gen relay (gen_relay.py): (disaggregated request id, first leasable block) of a context-only request whose prompt
+    #: KV a generation server holds while it decodes; None: no lease.
+    lease: Optional[Tuple[int, int]] = None
 
 
 @dataclass

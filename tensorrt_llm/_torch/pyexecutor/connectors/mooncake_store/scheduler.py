@@ -49,6 +49,7 @@ from ..l1_peer import l1_peer_enabled
 from ..l1_peer.protocol import PeerLoad
 from .config import MooncakeStoreConnectorConfig
 from .fork_snapshot import ForkSnapshots
+from .gen_relay import gen_relay_enabled, lease_floor_blocks
 from .keys import BlockHashChain, ReuseScope
 from .metadata import (
     EndpointRef,
@@ -443,6 +444,18 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._tail_blocks = 0
         self._tail_logged = False
         self._attach_endpoints = bool(os.environ.get(EVICTOR_ENV, ""))
+        #: Gen relay (gen_relay.py): a context-only request's endpoint carries a lease on its prompt blocks above the
+        #: floor, which a generation server holds while it decodes. Needs the pool evictor.
+        self._gen_relay = gen_relay_enabled() and self._attach_endpoints
+        self._lease_floor = lease_floor_blocks(self._tokens_per_block) if self._gen_relay else 0
+        self._lease_l1x_logged = False
+        if gen_relay_enabled() and not self._attach_endpoints:
+            logger.warning(f"mooncake-store gen relay: no leases without the pool evictor ({EVICTOR_ENV} unset)")
+        elif self._gen_relay:
+            logger.info(
+                f"mooncake-store gen relay: context-only requests lease their full-attention blocks from block "
+                f"{self._lease_floor} ({self._lease_floor * self._tokens_per_block} tokens) to the evictor"
+            )
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
         self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
         #: ENDPOINT_GC_EXACT_ENV: retire the resumed-from window only at a whole stored end; decision counts since the
@@ -1559,8 +1572,32 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 end = self._prompt_end(state)
                 transfers.endpoint = EndpointRef(
                     end, int(state.resume_block or 0), state.chain, self.endpoint_unit_blocks(end), gc_end,
+                    lease=self._lease_for(state, request_data.request_id, end),
                 )
         return transfers
+
+    def _lease_for(self, state: _RequestState, request_id: int, end: int) -> Optional[Tuple[int, int]]:
+        """Gen relay: (lease id, first leasable block) for a context-only request's prompt end, or None.
+
+        The lease id is the request id a generation server knows the request by (the disaggregated request id both
+        roles use). Under L1-exclusive the request's full-attention blocks are in this rank's KV cache, not the pool:
+        nothing of it is leased.
+        """
+        if not self._gen_relay or end <= self._lease_floor:
+            return None
+        request = state.request
+        if not getattr(request, "is_context_only_request", False):
+            return None
+        l1x = self._l1x()
+        if l1x is not None and l1x.covers(state.chain):
+            if not self._lease_l1x_logged:
+                self._lease_l1x_logged = True
+                logger.warning(
+                    "mooncake-store gen relay: L1-exclusive keeps this request's full-attention blocks out of the "
+                    "pool, so it is not leased (the two are alternatives; turn one off)"
+                )
+            return None
+        return int(getattr(request, "py_request_id", request_id)), int(self._lease_floor)
 
     def _stored_ranges(self, state: _RequestState, first: int, limit: int) -> List[Tuple[int, int]]:
         """Disjoint, ascending block ranges within [first, limit) whose full-attention pages are known to be stored

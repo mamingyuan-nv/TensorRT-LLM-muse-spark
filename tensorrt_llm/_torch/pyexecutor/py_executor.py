@@ -1295,6 +1295,16 @@ class PyExecutor:
         self._l1_peer = None
 
         self._maybe_init_kv_connector_manager()
+        # Gen relay (TRTLLM_MOONCAKE_STORE_GEN_RELAY=1, connectors/mooncake_store/gen_relay.py): on a generation
+        # server, a finished request's leased prompt blocks the pool evicted are copied back out of its pages before
+        # they are freed. None unless on (and only on a generation server).
+        self._gen_relay = None
+        if os.environ.get("TRTLLM_MOONCAKE_STORE_GEN_RELAY", "0") == "1":
+            from .connectors.mooncake_store.gen_relay import create_for_executor
+            self._gen_relay = create_for_executor(self)
+            if self._gen_relay is not None and hasattr(self.scheduler, "set_page_holder"):
+                # Pages the relay holds come back by themselves: not a scheduling deadlock.
+                self.scheduler.set_page_holder(self._gen_relay.holds_pages)
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
         # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
         # (_dispatch_parked_prefix_loads). Off by default.
@@ -2180,6 +2190,8 @@ class PyExecutor:
             self._pp_mpi_progress_stop.set()
             return
         self.worker_thread.join()
+        if getattr(self, "_gen_relay", None) is not None:
+            self._gen_relay.close()
         if self.kv_connector_manager is not None:
             self.kv_connector_manager.shutdown()
         if self.dist.pp_size > 1:
@@ -4656,7 +4668,16 @@ class PyExecutor:
             if req_id in cancelled:
                 self.kv_connector_manager.defer_load_termination(req)
 
+    def _gen_relay_release(self) -> None:
+        """Free the pages of requests the gen relay is done with (its copy completed, or it let them go)."""
+        relay = getattr(self, "_gen_relay", None)
+        if relay is None:
+            return
+        for request in relay.release_ready():
+            self._terminate_request(request)
+
     def _kv_connector_terminate_requests(self):
+        self._gen_relay_release()
         if self._kv_connector_moves_kv:
             self._defer_connector_load_cancellations()
             reqs_to_terminate = self.kv_connector_manager.get_finished()
@@ -9780,6 +9801,10 @@ class PyExecutor:
         if getattr(request, "py_from_adp_pad_reserve", False) is True:
             # F2: one use of the padding reserve ends; its KV cache is kept.
             PyExecutor._release_adp_pad_reserve_use(self, request)
+            return
+        relay = getattr(self, "_gen_relay", None)
+        if relay is not None and relay.take(request, self.kv_cache_manager):
+            # The gen relay holds its pages until it copied what the pool evicted; `_gen_relay_release` ends it.
             return
         connector = getattr(self, "kv_connector_manager", None)
         if connector is not None:
