@@ -365,6 +365,29 @@ def test_mirror_remembers_when_a_request_released_a_block():
     assert not mirror.released_within(node, 2.0)
 
 
+def test_mirror_reuses_nodes_of_blocks_that_left_once_no_block_points_at_them():
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.l1_mirror import (
+        RECYCLE_AFTER_ITERS,
+    )
+
+    mirror = make_mirror()
+    a, b, c = prompt(100, 3), prompt(200, 1), prompt(300, 1)
+    mirror.apply([stored(a)], 1)
+    first, _, last = (mirror.nodes[w] for w in wires(a))
+    mirror.mark_saved([last])
+    # The leaf leaves; so does the root while its child stays (it still names the root as its parent).
+    mirror.apply([removed(a, [2, 0])], 2)
+    assert first.child_count == 1 and last.child_count == 0
+    mirror.apply([stored(b)], 1 + RECYCLE_AFTER_ITERS)  # too early: a new node
+    assert mirror.nodes[wires(b)[0]] is not last
+    mirror.apply([stored(c)], 2 + RECYCLE_AFTER_ITERS)
+    reused = mirror.nodes[wires(c)[0]]
+    assert reused is last and reused.epoch == 1
+    assert reused.saved_at is None and reused.slots is None and reused.depth == 0
+    assert reused.conn is not None and reused.wire == wires(c)[0]
+    assert all(node is not first for node in mirror.nodes.values())
+
+
 def test_mirror_is_bounded():
     mirror = make_mirror(cap=3)
     mirror.apply([stored(prompt(100, 5))], 1)
@@ -1257,6 +1280,42 @@ def test_a_block_is_picked_only_once_its_producing_writes_are_known_done(fake_st
         events[0].done = True
         iterate(worker, kvm)
         assert len(ops.copies) == 1
+
+
+def test_a_reference_landing_after_its_node_was_reused_is_dropped(fake_store, l1_env, monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import l1_mirror
+
+    monkeypatch.setattr(l1_mirror, "RECYCLE_AFTER_ITERS", 1)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        events = []
+
+        def slow_sample(dsts, srcs, lens, *, after, fence):
+            events.append(SlowEvent("samples"))
+            return events[-1]
+
+        ops.sample = slow_sample
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        a, b = prompt(1000, 1), prompt(2000, 1)
+        matcher.add(a, [3])
+        matcher.add(b, [4])
+        sink.push(stored(a))
+        iterate(worker, kvm)  # resolved; its reference is still being copied
+        node = presaver.mirror.nodes[wires(a)[0]]
+        sink.push(removed(a, [0]))
+        iterate(worker, kvm, 2)
+        sink.push(stored(b))
+        iterate(
+            worker, kvm
+        )  # the node now stands for b (resolved too, its own reference on the way)
+        assert presaver.mirror.nodes[wires(b)[0]] is node and node.epoch == 1
+        events[0].done = True
+        iterate(worker, kvm)
+        assert node.ref is None  # a's reference was not taken for b
+        events[1].done = True
+        iterate(worker, kvm)
+        assert node.resolved and node.slots == (4,)
 
 
 def test_presave_turns_itself_off_without_a_private_sink(fake_store, l1_env):

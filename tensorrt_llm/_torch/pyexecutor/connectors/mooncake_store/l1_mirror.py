@@ -50,8 +50,8 @@ slots; a cap (twice that by default) guards against a lost removal event.
 
 import struct
 import time
-from collections import OrderedDict
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from collections import OrderedDict, deque
+from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .keys import ReuseScope, _digest
 
@@ -68,6 +68,12 @@ LOSS_REASONS = ("unresolved", "guard", "never_tried")
 #: next drain shows the chunk): how many are remembered, and for how long, so the block knows when it was released.
 RELEASED_EARLY_CAP = 1 << 16
 RELEASED_EARLY_S = 30.0
+
+#: Nodes of blocks that left are reused for blocks stored later (no new object per block: a per-block object that
+#: outlives two young collections counts towards the next full collection of the whole process, whose pause grows with
+#: everything the process holds), once this many iterations went by: the pre-saver's references to a node (references
+#: being captured, matched paths) carry its `epoch`, which a reuse bumps.
+RECYCLE_AFTER_ITERS = 8
 
 
 def wire_hash(block_key: bytes) -> int:
@@ -91,6 +97,8 @@ class MirrorNode:
         "resolve_tries",
         "last_skip",
         "released_at",
+        "epoch",
+        "child_count",
     )
 
     def __init__(self, wire: int):
@@ -115,6 +123,10 @@ class MirrorNode:
         self.last_skip: Optional[str] = None
         #: Monotonic time a request last released it (None: never released in this stay in the tree).
         self.released_at: Optional[float] = None
+        #: Bumped each time the node object is reused for another block (RECYCLE_AFTER_ITERS).
+        self.epoch = 0
+        #: Tracked blocks whose `parent` this node is (a node some block still points at is never reused).
+        self.child_count = 0
 
     @property
     def resolved(self) -> bool:
@@ -186,6 +198,11 @@ class L1Mirror:
         self.removed_total = 0
         #: Removed blocks of a drain applied in parts, until its last part (a re-store in a later part keeps them).
         self._carry: Dict[int, MirrorNode] = {}
+        #: Nodes of blocks that left, to reuse, oldest first, and the iteration each left in (two queues: no tuple per
+        #: block for the garbage collector to track).
+        self._spare: Deque[MirrorNode] = deque()
+        self._spare_since: Deque[int] = deque()
+        self._iteration = 0
         self.counts: Dict[str, int] = dict.fromkeys(
             (
                 "stored",
@@ -245,6 +262,7 @@ class L1Mirror:
         last part, exactly as within one call.
         """
         removed = self._carry
+        self._iteration = iteration
         for event in events:
             token_ids = getattr(event, "token_ids", None)
             if token_ids is None:
@@ -263,6 +281,7 @@ class L1Mirror:
         self._carry = {}
         for node in removed.values():
             self._account_removal(node)
+            self._retire(node, iteration)
         while len(self.nodes) > self.cap:
             victim = next(iter(self.cold_saved.values()), None) or next(
                 iter(self.lru.values()), None
@@ -271,7 +290,27 @@ class L1Mirror:
                 victim = next(iter(self.nodes.values()))
             del self.nodes[victim.wire]
             self._unlink(victim)
+            self._retire(victim, iteration)
             self.counts["overflow"] += 1
+
+    def _retire(self, node: MirrorNode, iteration: int) -> None:
+        """A node whose block left: kept for reuse unless a block still names it as its parent."""
+        if node.child_count == 0 and len(self._spare) < self.cap:
+            self._spare.append(node)
+            self._spare_since.append(iteration)
+
+    def _new_node(self, wire: int) -> MirrorNode:
+        spare = self._spare
+        if spare and self._iteration - self._spare_since[0] >= RECYCLE_AFTER_ITERS:
+            self._spare_since.popleft()
+            node = spare.popleft()
+            if node.child_count == 0:
+                node.wire = wire
+                node.epoch += 1
+                node.saved_at = None
+                node.parent = None
+                return node
+        return MirrorNode(wire)
 
     def _store_run(self, event, token_ids, iteration: int, removed: Dict[int, MirrorNode]) -> None:
         tpb = self.tokens_per_block
@@ -300,7 +339,7 @@ class L1Mirror:
                 self.counts["restored"] += 1
                 self.removed_total -= 1
             else:
-                node = MirrorNode(wire)
+                node = self._new_node(wire)
             conn = None
             if packed_q is not None:
                 block_q = packed_q[index * step_q : (index + 1) * step_q]
@@ -311,6 +350,8 @@ class L1Mirror:
                 elif parent is not None and parent.conn is not None:
                     conn = _digest(parent.conn, block_q)
             node.parent = parent
+            if parent is not None:
+                parent.child_count += 1
             node.depth = (
                 0
                 if parent_wire is None and index == 0
@@ -351,6 +392,8 @@ class L1Mirror:
         self.lru.pop(node.wire, None)
         self.cold_saved.pop(node.wire, None)
         self._drop_pending(node)
+        if node.parent is not None:
+            node.parent.child_count -= 1
         if node.conn is not None and self.by_conn.get(node.conn) is node:
             del self.by_conn[node.conn]
 

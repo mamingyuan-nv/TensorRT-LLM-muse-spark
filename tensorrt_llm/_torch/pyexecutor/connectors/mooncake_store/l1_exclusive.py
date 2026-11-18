@@ -627,9 +627,9 @@ class L1Presaver:
         self._samples: Optional[_SampleBuffer] = None
         self._sample_keepalive = None
         #: References being captured, oldest first: (done event, buffer offset, nodes).
-        self._sample_batches: Deque[Tuple[object, int, List[MirrorNode]]] = deque()
+        self._sample_batches: Deque[Tuple[object, int, List[MirrorNode], List[int]]] = deque()
         #: Paths matched lately: leaf wire -> (leaf, tokens root..leaf), most recent last.
-        self._paths: "OrderedDict[int, Tuple[MirrorNode, bytes]]" = OrderedDict()
+        self._paths: "OrderedDict[int, Tuple[MirrorNode, int, bytes]]" = OrderedDict()
         self.engaged = False
         self.iteration = 0
         self._ready: "OrderedDict[int, object]" = OrderedDict()
@@ -641,7 +641,7 @@ class L1Presaver:
         #: Blocks of pre-save puts that came back short (save threads append, the executor thread applies).
         self._put_failed: Deque[int] = deque()
         #: Resolved blocks whose reference found no room in the sample buffer yet (captured in a later iteration).
-        self._capture_wait: List[MirrorNode] = []
+        self._capture_wait: List[Tuple[MirrorNode, int]] = []
         self._guard_logged = 0
         self._stats = _Stats()
         self._reported_counts = dict(self.mirror.counts)
@@ -832,23 +832,26 @@ class L1Presaver:
     def _guard(
         self,
         snapshot: _Snapshot,
-        blocks: List[Tuple[int, bytes, List[int], int, List]],
+        blocks: List[Tuple[int, bytes, int, int, int, Tuple[int, ...]]],
         batch: "_PresaveBatch",
     ) -> _Snapshot:
         """The byte guard (save thread, after the copy completed, before the put): keep a block's pages only if the
         samples of what was copied and of the device page after the copy both equal its reference.
 
-        `blocks` holds per block (wire, reference, its page indices in the snapshot, the address of its post-copy
-        samples, and a description for the log).
+        `blocks` holds per block (wire, reference, its first page index in the snapshot -- one page per full-attention
+        group follows --, the address of its post-copy samples, its depth and pages for the log).
         """
+        groups = self.fa_groups
+        spans_of = [self._ring_spans[group] for group in groups]
         keep: List[int] = []
         dropped: List[Tuple[int, str]] = []
         kept_blocks: List[int] = []
-        for wire, ref, pages, post, what in blocks:
+        for wire, ref, first, post, depth, slots in blocks:
+            pages = range(first, first + len(groups))
             try:
                 got = b"".join(
                     ctypes.string_at(snapshot.addresses[page] + offset, length)
-                    for page, spans in zip(pages, what[1])
+                    for page, spans in zip(pages, spans_of)
                     for offset, length in spans
                 )
                 after = ctypes.string_at(post, len(ref))
@@ -859,12 +862,13 @@ class L1Presaver:
                 keep.extend(pages)
                 kept_blocks.append(wire)
                 continue
-            first = next((i for i, (a, b) in enumerate(zip(got, ref)) if a != b), None)
+            at = next((i for i, (a, b) in enumerate(zip(got, ref)) if a != b), None)
             moved = next((i for i, (a, b) in enumerate(zip(after, ref)) if a != b), None)
             dropped.append(
                 (
                     wire,
-                    f"{what[0]}: copied samples {'differ at byte ' + str(first) if first is not None else 'match'}, "
+                    f"block {wire:#x} depth {depth} slots {slots}: copied samples "
+                    f"{'differ at byte ' + str(at) if at is not None else 'match'}, "
                     f"device after the copy {'differs at byte ' + str(moved) if moved is not None else 'matches'}",
                 )
             )
@@ -1117,8 +1121,11 @@ class L1Presaver:
         # block is in the tree: a committed page never changes).
         resolved: List[MirrorNode] = [
             n
-            for n in self._capture_wait
-            if mirror.nodes.get(n.wire) is n and n.slots is not None and n.ref is None
+            for n, epoch in self._capture_wait
+            if n.epoch == epoch
+            and mirror.nodes.get(n.wire) is n
+            and n.slots is not None
+            and n.ref is None
         ]
         self._capture_wait = []
         tried = set()
@@ -1220,8 +1227,8 @@ class L1Presaver:
         cursor: Optional[MirrorNode] = node
         while cursor is not None:
             cached = self._paths.get(cursor.wire)
-            if cached is not None and cached[0] is cursor:
-                prefix = cached[1]
+            if cached is not None and cached[0] is cursor and cached[1] == cursor.epoch:
+                prefix = cached[2]
                 break
             walk.append(cursor)
             cursor = cursor.parent
@@ -1235,7 +1242,7 @@ class L1Presaver:
             if below.conn is None or below.depth != above.depth + 1:
                 return None
         tokens = prefix + b"".join(n.tokens for n in reversed(walk))
-        self._paths[node.wire] = (node, tokens)
+        self._paths[node.wire] = (node, node.epoch, tokens)
         self._paths.move_to_end(node.wire)
         while len(self._paths) > PATH_CACHE:
             self._paths.popitem(last=False)
@@ -1269,7 +1276,9 @@ class L1Presaver:
         if count < len(nodes) or offset is None:
             # No room for all (the buffer holds a few iterations' worth): the rest keep their pages and get their
             # references in a later iteration.
-            self._capture_wait.extend(nodes[count:] if offset is not None else nodes)
+            self._capture_wait.extend(
+                (n, n.epoch) for n in (nodes[count:] if offset is not None else nodes)
+            )
             self._stats.refs_short += 1
             if offset is None:
                 return
@@ -1287,20 +1296,21 @@ class L1Presaver:
                 position += length
         # This iteration's own marker: every write queued before the commit that stored them.
         done = self._ops.sample(dsts, srcs, lens, after=self._ready[iteration], fence=fence)
-        self._sample_batches.append((done, offset, nodes))
+        self._sample_batches.append((done, offset, nodes, [n.epoch for n in nodes]))
 
     def _harvest_samples(self) -> None:
         """Move completed references from pinned memory onto their blocks (oldest batches first)."""
         while self._sample_batches:
-            done, offset, nodes = self._sample_batches[0]
+            done, offset, nodes, epochs = self._sample_batches[0]
             if not done.query():
                 break
             self._sample_batches.popleft()
             base = self._samples.base + offset
-            for index, node in enumerate(nodes):
-                self.mirror.set_ref(
-                    node, ctypes.string_at(base + index * self.ref_len, self.ref_len)
-                )
+            for index, (node, epoch) in enumerate(zip(nodes, epochs)):
+                if node.epoch == epoch:  # not reused for another block meanwhile
+                    self.mirror.set_ref(
+                        node, ctypes.string_at(base + index * self.ref_len, self.ref_len)
+                    )
             self._samples.give_back_oldest()
 
     # ---- the copy ----
@@ -1325,14 +1335,17 @@ class L1Presaver:
             keys: List[str] = []
             slot_addresses: List[int] = []
             totals: List[int] = []
+            # Page records only for DIGEST2 (its alias claims and digests); the save path needs none. Everything else
+            # kept per block until the put is a tuple of plain values, which the garbage collector stops tracking:
+            # nothing per block outlives the iteration as a tracked object (see L1Mirror RECYCLE_AFTER_ITERS).
+            digest2 = worker._dg2 is not None
             pages: List[PageTransfer] = []
-            guard = []
+            guard: List[Tuple[int, bytes, int, int, int, Tuple[int, ...]]] = []
             position = base
             prefixes = {g: worker._namespaces[g].prefix + "/" for g in self.fa_groups}
             for index, node in enumerate(nodes):
                 digest = node.conn.hex()
                 first_page = len(slot_addresses)
-                spans = []
                 for group, slot in zip(self.fa_groups, node.slots):
                     slot_addresses.append(position)
                     for region_base, stride, size in self._geometry[group]:
@@ -1342,16 +1355,16 @@ class L1Presaver:
                         position += size
                     totals.append(self._page_bytes[group])
                     keys.append(prefixes[group] + digest)
-                    pages.append(PageTransfer(node.conn, group, slot))
-                    spans.append(self._ring_spans[group])
-                post = post_base + index * self.ref_len
+                    if digest2:
+                        pages.append(PageTransfer(node.conn, group, slot))
                 guard.append(
                     (
                         node.wire,
                         node.ref,
-                        list(range(first_page, first_page + len(self.fa_groups))),
-                        post,
-                        (f"block {node.wire:#x} depth {node.depth} slots {node.slots}", spans),
+                        first_page,
+                        post_base + index * self.ref_len,
+                        node.depth,
+                        node.slots,
                     )
                 )
             # The same samples again, from the device right after the copy (same stream, before the fence lifts).
@@ -1363,7 +1376,7 @@ class L1Presaver:
                     lens.append(length)
                     post_position += length
             transfers = RequestTransfers(PRESAVE_REQUEST_ID, pages)
-            meta = worker._dg2_meta([transfers]) if worker._dg2 is not None else None
+            meta = worker._dg2_meta([transfers]) if digest2 else None
             snapshot = _Snapshot(offset, keys, slot_addresses, totals, meta)
             batch = _PresaveBatch([node.wire for node in nodes])
             snapshot.on_put = lambda landed, written, present, nbytes: self._on_put(
