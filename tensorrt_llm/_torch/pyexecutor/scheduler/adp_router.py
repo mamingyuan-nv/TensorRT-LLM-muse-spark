@@ -889,6 +889,11 @@ class KVCacheAwareADPRouter(ADPRouter):
         # empty fetch cycles.
         self.account_for_in_transfer = account_for_in_transfer
         self.async_transfer_manager = async_transfer_manager
+        #: Intra-worker shared L1 (TRTLLM_KV_L1_PEER; set by the executor once every rank mapped the others' KV
+        #: pools): a prefix cached on any rank of the worker is reachable from every rank, so every rank is scored
+        #: with the worker-wide (max over ranks) match and the load term decides; among equal scores the rank with
+        #: the least to copy (the donor itself first) wins. False: the scoring above, unchanged.
+        self.peer_l1_scoring = False
 
     def create_rank_state(
         self,
@@ -1138,10 +1143,21 @@ class KVCacheAwareADPRouter(ADPRouter):
             # Per-rank prefix match lengths, reused by gate + scoring +
             # post-decision bookkeeping.
             match_lens = {r: self._match_len(r, req_id) for r in eligible_ranks}
+            # The match each rank is scored with: its own, or under the shared L1 the
+            # worker-wide one (any rank, eligible or not, can be the donor).
+            score_lens = match_lens
+            copy_tokens = None
+            if self.peer_l1_scoring:
+                worker_match = max(
+                    (self._match_len(r, req_id) for r in range(len(self._all_ranks_prefix_matches))),
+                    default=0,
+                )
+                score_lens = {r: max(worker_match, match_lens[r]) for r in eligible_ranks}
+                copy_tokens = {r: score_lens[r] - match_lens[r] for r in eligible_ranks}
 
             # Cache-affinity gate: below the threshold, zero out match_len
             # so routing is driven purely by load.
-            max_match_for_req = max(match_lens.values(), default=0)
+            max_match_for_req = max(score_lens.values(), default=0)
             cache_affinity_active = (
                 max_match_for_req / max(req_tokens, 1)
             ) > self.match_rate_threshold
@@ -1151,21 +1167,24 @@ class KVCacheAwareADPRouter(ADPRouter):
                 load_denom = max(total_load, req_work)
 
             def _score(rank):
-                match_len = match_lens[rank] if cache_affinity_active else 0
+                match_len = score_lens[rank] if cache_affinity_active else 0
                 if not cost_k:
                     return self._score_rank(req_tokens, match_len, all_ranks_num_active_tokens[rank], load_denom)
                 work = _ctx_work(max(req_tokens - match_len, 0), match_len, cost_k)
                 return work + self.load_balance_weight * all_ranks_num_active_tokens[rank] / load_denom * req_work
 
+            def _key(rank, score):
+                # Tie-break on active_tokens to spread traffic when scores
+                # collide; cache-affinity wins are unaffected (lower score). Under
+                # the shared L1, first on the tokens the rank would copy from a peer.
+                if copy_tokens is None:
+                    return (score, all_ranks_num_active_tokens[rank])
+                return (score, copy_tokens[rank], all_ranks_num_active_tokens[rank])
+
             scores = {}
             for rank in iter_ranks:
                 score = scores[rank] = _score(rank)
-                # Tie-break on active_tokens to spread traffic when scores
-                # collide; cache-affinity wins are unaffected (lower score).
-                if (score, all_ranks_num_active_tokens[rank]) < (
-                    best_score,
-                    all_ranks_num_active_tokens[best_rank],
-                ):
+                if _key(rank, score) < _key(best_rank, best_score):
                     best_score = score
                     best_rank = rank
 
@@ -1182,9 +1201,9 @@ class KVCacheAwareADPRouter(ADPRouter):
             round_new[best_rank] += 1
             round_claim[best_rank] += match_lens[best_rank]
 
-            effective_added = max(req_tokens - match_lens[best_rank], 0)
+            effective_added = max(req_tokens - score_lens[best_rank], 0)
             if cost_k:
-                effective_added = _ctx_work(effective_added, match_lens[best_rank], cost_k)
+                effective_added = _ctx_work(effective_added, score_lens[best_rank], cost_k)
             all_ranks_num_active_tokens[best_rank] += effective_added
 
             # Progressive eviction: rank leaves eligibility once it hits

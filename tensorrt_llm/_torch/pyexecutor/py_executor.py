@@ -1286,6 +1286,9 @@ class PyExecutor:
         self._sleep_wakeup_lock = threading.Lock()
 
         self.kv_connector_manager = kv_connector_manager
+        # Intra-worker shared L1 (TRTLLM_KV_L1_PEER, connectors/l1_peer):
+        # started by _maybe_init_kv_connector_manager on every rank or none.
+        self._l1_peer = None
 
         self._maybe_init_kv_connector_manager()
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
@@ -1453,6 +1456,20 @@ class PyExecutor:
                 self.kv_connector_manager.warn_flat_scheduler_under_swa(window)
                 self.kv_connector_manager.worker.register_kv_cache_layout(
                     layout)
+                from .connectors.l1_peer import l1_peer_enabled
+                if l1_peer_enabled():
+                    # TRTLLM_KV_L1_PEER: export this rank's KV pools to the
+                    # other ranks of the worker and map theirs (collective).
+                    from .connectors.l1_peer.service import \
+                        maybe_create_l1_peer_service
+                    self._l1_peer = maybe_create_l1_peer_service(
+                        kv_cache_manager=self.kv_cache_manager,
+                        layout=layout,
+                        connector_manager=self.kv_connector_manager,
+                        adp_router=self.adp_router,
+                        enable_attention_dp=self.enable_attention_dp,
+                        world_size=self.dist.world_size,
+                        mpi_disabled=self._disable_mpi)
             else:
                 kv_tensor = self.kv_cache_manager.get_unique_primary_pool()
                 self.kv_connector_manager.worker.register_kv_caches(kv_tensor)
@@ -7049,6 +7066,12 @@ class PyExecutor:
                     self.num_fetch_requests -= len(unplaced)
                 self._note_late_bind(late_room, num_waiting,
                                      len(new_requests), len(unplaced))
+            l1_peer = getattr(self, "_l1_peer", None)
+            if l1_peer is not None:
+                # Right after the (identical) placement and before anything
+                # allocates: donors pin, targets expect their routes.
+                l1_peer.on_routed(all_ranks_new_requests,
+                                  self.adp_router._match_len)
             if self._adp_light_broadcast:
                 # The full requests reach the ranks they are placed on.
                 self.request_broadcaster.deliver_placed_requests(
