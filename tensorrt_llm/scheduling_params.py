@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 AgentHierarchy = List[Tuple[str, int]]
 
@@ -17,9 +17,14 @@ class SchedulingParams:
             Used by the batch scheduler for hierarchy-aware scheduling.
         subagent_affinity_id (str): Parent-session routing key supplied by the
             chat-completions server for conversation-aware attention-DP affinity.
+        kv_l1_hint (dict): The disaggregated frontend's cross-worker donor hint
+            of a context-only request ({"ep", "t", "w", "r"}; TRTLLM_KV_L1_GLOBAL):
+            the side channel of the context rank of another worker that holds the
+            longest cached prefix, and its estimated tokens.
     """
 
     attention_dp_rank: Optional[int] = None
     attention_dp_relax: bool = True
     agent_hierarchy: Optional[AgentHierarchy] = None
     subagent_affinity_id: Optional[str] = None
+    kv_l1_hint: Optional[Dict[str, Any]] = None

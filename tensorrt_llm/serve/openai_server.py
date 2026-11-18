@@ -1017,7 +1017,21 @@ class OpenAIServer(_VideoRoutesMixin):
             subagent_affinity_id=validate_subagent_affinity(
                 getattr(self, "_internal_disagg_auth_key", None), request,
                 getattr(self, "server_role", None),
-                None if raw_request is None else raw_request.headers))
+                None if raw_request is None else raw_request.headers),
+            kv_l1_hint=self._kv_l1_hint(request))
+
+    @staticmethod
+    def _kv_l1_hint(request) -> Optional[dict]:
+        """The orchestrator's cross-worker donor hint of a context-only request.
+
+        TRTLLM_KV_L1_GLOBAL; None for any other request. The executor validates
+        it again.
+        """
+        params = getattr(request, "disaggregated_params", None)
+        if params is None or params.request_type != "context_only":
+            return None
+        hint = getattr(params, "kv_l1_hint", None)
+        return hint if isinstance(hint, dict) else None
 
     def _has_cache_transceiver_config(self) -> bool:
         cache_transceiver_config = getattr(
@@ -2989,6 +3003,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 else:
                     tokens_prompt = prompt
 
+                kv_l1_hint = self._kv_l1_hint(request)
                 promise = self.generator.generate_async(
                     inputs=tokens_prompt,
                     sampling_params=sampling_params,
@@ -2997,6 +3012,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     lora_request=request.lora_request,
                     disaggregated_params=disaggregated_params,
                     conversation_params=conversation_params,
+                    scheduling_params=None if kv_l1_hint is None else
+                    SchedulingParams(kv_l1_hint=kv_l1_hint),
                     trace_headers=trace_headers,
                     priority=request.priority if request.priority is not None
                     else DEFAULT_REQUEST_PRIORITY)
@@ -3557,7 +3574,14 @@ class OpenAIServer(_VideoRoutesMixin):
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
-        content = {"disaggregated_params": self.generator.disaggregated_params}
+        # A copy: the generator caches the dict it returns.
+        disaggregated_params = dict(self.generator.disaggregated_params or {})
+        # TRTLLM_KV_L1_GLOBAL: every attention-DP rank's side-channel endpoint,
+        # for the orchestrator's donor hints; not a disaggregated param.
+        kv_l1_endpoints = disaggregated_params.pop("kv_l1_endpoints", None)
+        content = {"disaggregated_params": disaggregated_params}
+        if kv_l1_endpoints:
+            content["kv_l1_endpoints"] = kv_l1_endpoints
         args = getattr(self.generator, "args", None)
         if args is not None:
             if args.max_batch_size is not None:
