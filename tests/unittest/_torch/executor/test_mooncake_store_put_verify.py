@@ -154,3 +154,61 @@ def test_local_view_of_an_own_lent_object():
     clock.t += 31
     v.after_put([], [], [])
     assert v.totals["bad_later"] == 1 and seen == [0x7000_0000]
+
+
+def test_every_object_with_objects_zero():
+    pool, clock = Pool(), Clock()
+    v = P.PutVerifier(pool, 0, every=1, max_object_bytes=4096, objects=0, delays=[], clock=clock)
+    keys = [f"k{i}" for i in range(11)]
+    data, addrs = _pages(11, seed=5)
+    _put(pool, keys, data)
+    v.after_put(keys, addrs, [4096] * 11)
+    assert v.totals["verified"] == 11 and v.totals["bad_at_put"] == 0
+
+
+def test_ring_changed_during_the_put_is_told_apart(monkeypatch):
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    pool, clock = Pool(), Clock()
+    v = P.PutVerifier(pool, 0, every=1, max_object_bytes=4096, objects=1, delays=[], clock=clock)
+    data, addrs = _pages(1, seed=6)
+    token = v.before_put(["a"], addrs, [4096])
+    data[0][70000 % 4096:] = 0  # the next snapshot lands in the slot before the transfer reads it
+    pool.batch_put_from_multi_buffers(["a"], [[addrs[0]]], [[4096]])
+    v.after_put(["a"], addrs, [4096], token)
+    assert v.totals["ring_changed_during_put"] == 1 and v.totals["bad_at_put"] == 1
+
+
+def test_wrong_read_back_that_lands_late_is_told_apart(monkeypatch):
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    pool, clock = Pool(), Clock()
+    v = P.PutVerifier(pool, 0, every=1, max_object_bytes=4096, objects=1, delays=[30], clock=clock)
+    data, addrs = _pages(1, seed=7)
+    _put(pool, ["a"], data)
+    pool.corrupt_reads.add("a")
+    reads = {"n": 0}
+    original = pool.batch_get_into_multi_buffers
+
+    def get(keys, addresses, sizes):
+        reads["n"] += 1
+        if reads["n"] > 1:
+            pool.corrupt_reads.discard("a")  # the late slices land
+        return original(keys, addresses, sizes)
+
+    pool.batch_get_into_multi_buffers = get
+    token = v.before_put(["a"], addrs, [4096])
+    v.after_put(["a"], addrs, [4096], token)
+    assert v.totals["bad_at_put"] == 1 and v.totals["late_landing"] == 1
+
+
+def test_wrong_read_back_that_stays_wrong_is_rechecked_later(monkeypatch):
+    monkeypatch.setattr(P.time, "sleep", lambda s: None)
+    pool, clock = Pool(), Clock()
+    v = P.PutVerifier(pool, 0, every=1, max_object_bytes=4096, objects=1, delays=[30, 180], clock=clock)
+    data, addrs = _pages(1, seed=8)
+    _put(pool, ["a"], data)
+    pool.corrupt_reads.add("a")
+    token = v.before_put(["a"], addrs, [4096])
+    v.after_put(["a"], addrs, [4096], token)
+    clock.t += 31
+    v.after_put([], [], [], None)
+    assert v.totals["bad_at_put"] == 1 and v.totals["still_wrong"] == 1

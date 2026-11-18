@@ -44,8 +44,16 @@ from tensorrt_llm.logger import logger
 
 #: Sample every Nth put batch on each save thread (0 or unset: off).
 PUT_VERIFY_ENV = "TRTLLM_MOONCAKE_STORE_PUT_VERIFY"
-#: Objects verified per sampled batch (default 4).
+#: Objects verified per sampled batch (default 4; 0: every object of the batch).
 PUT_VERIFY_OBJECTS_ENV = "TRTLLM_MOONCAKE_STORE_PUT_VERIFY_OBJECTS"
+#: Objects per read-back get (the registered buffer holds this many).
+READ_CHUNK = 8
+#: The transfer engine's slice (MC_SLICE_SIZE, default 64 KiB): wrong bytes are mapped per slice.
+SLICE_BYTES = int(os.environ.get("MC_SLICE_SIZE", "65536") or 65536)
+#: Seconds after a wrong read-back at which the object is read again synchronously (on the save thread), then
+#: asynchronously at PUT_VERIFY_RECHECK_ENV: does it become right (late landing), stay the same (stored wrong), or
+#: change again?
+FOLLOWUP_SYNC_S = (0.05, 0.5)
 #: Comma-separated recheck delays in seconds (default "30,180").
 PUT_VERIFY_RECHECK_ENV = "TRTLLM_MOONCAKE_STORE_PUT_VERIFY_RECHECK_S"
 RECHECK_CAPACITY = 2048
@@ -62,6 +70,24 @@ def put_verify_every() -> int:
 
 def _digest(raw: bytes) -> bytes:
     return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+def _wrong_slices(a: bytes, b: bytes) -> str:
+    """The SLICE_BYTES slices in which two equal-length byte strings differ, as ranges ("1-16", "0,3")."""
+    import numpy as np
+
+    n = min(len(a), len(b))
+    x = np.frombuffer(a, dtype=np.uint8)[:n]
+    y = np.frombuffer(b, dtype=np.uint8)[:n]
+    bad = sorted({int(i) // SLICE_BYTES for i in np.flatnonzero(x != y)})
+    out, start = [], None
+    for k, v in enumerate(bad):
+        if start is None:
+            start = v
+        if k + 1 == len(bad) or bad[k + 1] != v + 1:
+            out.append(f"{start}" if start == v else f"{start}-{v}")
+            start = None
+    return ",".join(out) + f" of {(n + SLICE_BYTES - 1) // SLICE_BYTES}"
 
 
 def _first_difference(a: bytes, b: bytes) -> Tuple[int, int]:
@@ -95,7 +121,10 @@ class PutVerifier:
         self._store = store
         self._rank = rank
         self._every = max(1, int(every))
-        self._objects = int(objects if objects is not None else os.environ.get(PUT_VERIFY_OBJECTS_ENV, "4") or 4)
+        raw_objects = objects if objects is not None else os.environ.get(PUT_VERIFY_OBJECTS_ENV, "4")
+        #: 0: every object of a sampled batch.
+        self._objects = int(raw_objects if raw_objects not in (None, "") else 4)
+        self._chunk = self._objects if 0 < self._objects <= READ_CHUNK else READ_CHUNK
         if delays is None:
             raw = os.environ.get(PUT_VERIFY_RECHECK_ENV, "30,180")
             delays = [float(x) for x in raw.split(",") if x.strip()]
@@ -124,7 +153,7 @@ class PutVerifier:
             return True
         import torch
 
-        size = self._slot * max(1, self._objects)
+        size = self._slot * self._chunk
         buffer = torch.empty(size, dtype=torch.uint8, pin_memory=torch.cuda.is_available())
         if self._store.register_buffer(int(buffer.data_ptr()), size) != 0:
             logger.warning(f"mooncake-store rank {self._rank} put-verify: register_buffer refused; off")
@@ -134,7 +163,12 @@ class PutVerifier:
         return True
 
     def _read(self, keys: Sequence[str], sizes: Sequence[int]) -> List[Optional[bytes]]:
-        """Get `keys` (at most `self._objects`) back into the registered buffer; None for a failed get."""
+        """Get `keys` back into the registered buffer, `self._chunk` at a time; None for a failed get."""
+        if len(keys) > self._chunk:
+            out: List[Optional[bytes]] = []
+            for start in range(0, len(keys), self._chunk):
+                out += self._read(keys[start:start + self._chunk], sizes[start:start + self._chunk])
+            return out
         addresses = [[self._base + j * self._slot] for j in range(len(keys))]
         try:
             results = list(self._store.batch_get_into_multi_buffers(list(keys), addresses, [[int(z)] for z in sizes]))
@@ -188,25 +222,63 @@ class PutVerifier:
 
     # -- save-thread hook --
 
-    def after_put(self, keys: Sequence[str], addresses: Sequence[int], sizes: Sequence[int]) -> None:
-        """`keys` were just put from host `addresses` (still holding the bytes). Samples, verifies and rechecks."""
+    def _pick(self, count: int) -> List[int]:
+        if self._objects <= 0:
+            return list(range(count))
+        step = max(1, count // self._objects)
+        return list(range(0, count, step))[: self._objects]
+
+    def before_put(self, keys: Sequence[str], addresses: Sequence[int], sizes: Sequence[int]) -> Optional[dict]:
+        """Right before a put batch: decide whether it is sampled and, if so, copy the bytes the put is handed (so the
+        check after the put can tell a ring slot that changed during the put from a wrong transfer)."""
         with self._lock:
+            self._token_mode = True
             self._batches += 1
-            sample = self._batches % self._every == 0
+            if self._batches % self._every or not keys:
+                return None
+            picked = self._pick(len(keys))
+            return {
+                "keys": [keys[i] for i in picked],
+                "pre": [ctypes.string_at(int(addresses[i]), int(sizes[i])) for i in picked],
+            }
+
+    def after_put(self, keys: Sequence[str], addresses: Sequence[int], sizes: Sequence[int],
+                  token: Optional[dict] = None) -> None:
+        """`keys` were just put from host `addresses` (still holding the bytes). Verifies the sampled ones (from
+        `before_put`'s token, or sampled here without one) and runs the due rechecks."""
+        with self._lock:
+            if token is None and not hasattr(self, "_token_mode"):
+                self._batches += 1
+                sample = self._batches % self._every == 0
+                picked = self._pick(len(keys)) if sample and keys else []
+                pre = None
+            else:
+                self._token_mode = True
+                index = {key: i for i, key in enumerate(keys)}
+                chosen = [(index[k], p) for k, p in zip(token["keys"], token["pre"]) if k in index] if token else []
+                picked = [i for i, _ in chosen]
+                pre = [p for _, p in chosen]
             if not self._ensure_buffer():
                 return
             if not self._probed:
                 self._learn_own_endpoint()
-            if sample and keys:
-                step = max(1, len(keys) // self._objects)
-                picked = list(range(0, len(keys), step))[: self._objects]
+            if picked:
                 self._verify_now([keys[i] for i in picked], [int(addresses[i]) for i in picked],
-                                 [int(sizes[i]) for i in picked])
+                                 [int(sizes[i]) for i in picked], pre)
             self._recheck_due()
             self._maybe_report()
 
-    def _verify_now(self, keys, addresses, sizes) -> None:
-        sent = [ctypes.string_at(a, z) for a, z in zip(addresses, sizes)]
+    def _verify_now(self, keys, addresses, sizes, pre=None) -> None:
+        ring_now = [ctypes.string_at(a, z) for a, z in zip(addresses, sizes)]
+        sent = pre if pre is not None else ring_now
+        for key, before, after in zip(keys, sent, ring_now):
+            if before != after:
+                count, first = _first_difference(before, after)
+                self.totals["ring_changed_during_put"] += 1
+                logger.warning(
+                    f"mooncake-store rank {self._rank} put-verify: the ring copy of {key} CHANGED while it was being "
+                    f"put: {count} bytes, first at {first}, slices {_wrong_slices(before, after)}"
+                )
         back = self._read(keys, sizes)
         places = self._places(keys)
         now = self._clock()
@@ -217,19 +289,59 @@ class PutVerifier:
                 self.totals["gone_at_put"] += 1
                 continue
             if got != src:
+                ring_note = ""
+                if pre is not None:
+                    current = ring_now[keys.index(key)]
+                    ring_note = ("; read-back == ring now (the ring changed during the put)" if got == current else
+                                 "; ring unchanged since before the put" if current == src else "")
                 count, first = _first_difference(src, got)
                 self.totals["bad_at_put"] += 1
                 self.bad_endpoints[endpoint] += 1
                 local = self._local_view(endpoint, address, size)
                 logger.warning(
                     f"mooncake-store rank {self._rank} put-verify: {key} on {endpoint}@{address:#x} read back WRONG "
-                    f"right after the put: {count} of {size} bytes differ, first at {first}"
+                    f"right after the put: {count} of {size} bytes differ, first at {first}, wrong "
+                    f"{SLICE_BYTES >> 10} KiB slices {_wrong_slices(src, got)}"
                     + (f"; local view {'== put' if local == src else '!= put'}" if local is not None else "")
+                    + ring_note
                 )
+                self._follow_up(key, size, src, got, endpoint, address, now)
                 continue
             if self._delays and len(self._rechecks) < RECHECK_CAPACITY:
                 self._rechecks.append((now + self._delays[0], key, size, _digest(src), endpoint, address, now,
                                        tuple(self._delays[1:])))
+
+    def _follow_up(self, key, size, src: bytes, wrong: bytes, endpoint, address, put_at) -> None:
+        """A wrong read-back: read the object again (FOLLOWUP_SYNC_S, on this thread, then at the recheck delays) and
+        say each time whether it became right, stayed as first read, or changed again."""
+        last = wrong
+        for delay in FOLLOWUP_SYNC_S:
+            time.sleep(delay)
+            (got,) = self._read([key], [size])
+            self._log_follow_up(key, size, src, wrong, last, got, endpoint, address, self._clock() - put_at)
+            if got is None or got == src:
+                return
+            last = got
+        if self._delays and len(self._rechecks) < RECHECK_CAPACITY:
+            self._rechecks.append((put_at + self._delays[0], key, size, _digest(src), endpoint, address, put_at,
+                                   tuple(self._delays[1:]), _digest(wrong)))
+
+    def _log_follow_up(self, key, size, src, wrong, last, got, endpoint, address, age) -> None:
+        if got is None:
+            verdict = "gone"
+        elif got == src:
+            verdict = "now RIGHT (the put's bytes landed late)"
+            self.totals["late_landing"] += 1
+        elif got == wrong:
+            verdict = "UNCHANGED since the first read (stored wrong)"
+        else:
+            count, first = _first_difference(src, got)
+            verdict = (f"CHANGED again: {count} bytes differ from the put, first at {first}, wrong slices "
+                       f"{_wrong_slices(src, got)}")
+        logger.warning(
+            f"mooncake-store rank {self._rank} put-verify follow-up: {key} on {endpoint}@{address:#x} {age:.2f} s "
+            f"after the put: {verdict}"
+        )
 
     def _recheck_due(self) -> None:
         now = self._clock()
@@ -239,11 +351,28 @@ class PutVerifier:
         if not due:
             return
         back = self._read([d[1] for d in due], [d[2] for d in due])
-        for (when, key, size, digest, endpoint, address, put_at, rest), got in zip(due, back):
+        for entry, got in zip(due, back):
+            when, key, size, digest, endpoint, address, put_at, rest = entry[:8]
+            wrong_digest = entry[8] if len(entry) > 8 else None
             age = now - put_at
             self.totals["rechecked"] += 1
             if got is None:
                 self.totals["gone_later"] += 1
+                continue
+            if wrong_digest is not None:
+                # Follow-up of a wrong read-back.
+                right = _digest(got) == digest
+                verdict = ("now RIGHT (landed late)" if right else
+                           "UNCHANGED since the first read (stored wrong)" if _digest(got) == wrong_digest else
+                           "CHANGED again")
+                self.totals["late_landing" if right else "still_wrong"] += 1
+                logger.warning(
+                    f"mooncake-store rank {self._rank} put-verify follow-up: {key} on {endpoint}@{address:#x} "
+                    f"{age:.0f} s after the put: {verdict}"
+                )
+                if not right and rest and len(self._rechecks) < RECHECK_CAPACITY:
+                    self._rechecks.append((put_at + rest[0], key, size, digest, endpoint, address, put_at, rest[1:],
+                                           wrong_digest))
                 continue
             if _digest(got) != digest:
                 self.totals["bad_later"] += 1

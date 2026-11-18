@@ -3480,6 +3480,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     for i in picked
                 ])
                 self._dg2_copy("SD", [(keys[i], snapshot.after[i], meta[i]) for i in picked])
+            verify_token = None
+            if self._put_verifier is not None:
+                try:
+                    verify_token = self._put_verifier.before_put(
+                        [keys[i] for i in pending],
+                        [snapshot.addresses[i] for i in pending],
+                        [snapshot.sizes[i] for i in pending],
+                    )
+                except Exception:  # noqa: BLE001 - diagnostics must not fail a save
+                    verify_token = None
             results = self._store.batch_put_from_multi_buffers(
                 [keys[i] for i in pending],
                 [[snapshot.addresses[i]] for i in pending],
@@ -3518,6 +3528,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         [keys[i] for i in done],
                         [snapshot.addresses[i] for i in done],
                         [snapshot.sizes[i] for i in done],
+                        verify_token,
                     )
                 except Exception as exc:  # noqa: BLE001 - diagnostics must not fail a save
                     logger.warning(f"mooncake-store rank {self._rank} put-verify failed: {type(exc).__name__}: {exc}")
