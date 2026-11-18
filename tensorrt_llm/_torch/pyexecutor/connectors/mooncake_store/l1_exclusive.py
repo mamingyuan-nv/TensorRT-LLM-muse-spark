@@ -135,10 +135,13 @@ DEFAULT_APPLY_BLOCKS = 4096
 #: least its largest size / this, so a sustained stream of more blocks than the bound neither starves the pre-save
 #: for long nor ends in one huge apply.
 CATCH_UP_ITERS = 8
-#: How blocks' pages are found at store time: "cache" (default) a transient suspended KV cache created on the blocks'
-#: path and closed right away, under the KV cache manager's API lock (safe beside the cross-worker pin thread of
-#: TRTLLM_KV_L1_GLOBAL, which creates and closes caches off the executor thread); "introspection" the unlocked
-#: `_introspection.reuse_match_pages` (only where the executor thread is the KV cache manager's only caller).
+#: How blocks' pages are found at store time: "cache" a transient suspended KV cache created on the blocks' path and
+#: closed right away, under the KV cache manager's API lock (safe beside the cross-worker pin thread of
+#: TRTLLM_KV_L1_GLOBAL, which creates and closes caches off the executor thread; three calls that drop the GIL and
+#: take the lock, and only for blocks a request holds or just released); "introspection" the unlocked
+#: `_introspection.reuse_match_pages` (one call per group, any block; only where the executor thread is the KV cache
+#: manager's only caller, as without TRTLLM_KV_L1_GLOBAL: the intra-worker L1's pins are made and closed on it).
+#: Unset: "cache" with TRTLLM_KV_L1_GLOBAL on, "introspection" otherwise.
 RESOLVE_ENV = "TRTLLM_MOONCAKE_STORE_L1_RESOLVE"
 
 #: Eviction-rate estimators (seconds): the window follows the larger, so it grows within a second of a burst and
@@ -214,9 +217,9 @@ class L1Settings:
             trust_s=float(os.environ.get(TRUST_S_ENV, DEFAULT_TRUST_S)),
             demote=os.environ.get(DEMOTE_ENV, "1") != "0",
             apply_blocks=max(0, int(os.environ.get(APPLY_BLOCKS_ENV, DEFAULT_APPLY_BLOCKS))),
-            resolver="introspection"
-            if os.environ.get(RESOLVE_ENV, "cache").strip().lower() == "introspection"
-            else "cache",
+            resolver={"introspection": "introspection", "cache": "cache"}.get(
+                os.environ.get(RESOLVE_ENV, "").strip().lower(), "auto"
+            ),
             resolve_ms=max(0.0, float(os.environ.get(RESOLVE_MS_ENV, DEFAULT_RESOLVE_MS))),
         )
 
@@ -527,6 +530,9 @@ class _Stats:
         #: Run ends left for a later iteration (most at once), and iterations that left some.
         self.tips_left = 0
         self.tips_left_iters = 0
+        #: The slowest slot lookup (host ms) and the longest path looked up (blocks).
+        self.lookup_ms_max = 0.0
+        self.lookup_blocks_max = 0
 
     def phase(self, name: str, seconds: float) -> None:
         entry = self.phase_ms[name]
@@ -608,9 +614,9 @@ class L1Presaver:
         if matcher_factory is None:
             tpb = self.tokens_per_block
             matcher_factory = (
-                NativeMatcher
-                if settings.resolver == "introspection"
-                else (lambda impl: KvCacheMatcher(impl, tpb))
+                (lambda impl: KvCacheMatcher(impl, tpb))
+                if settings.resolver == "cache"
+                else NativeMatcher
             )
         self._matcher_factory = matcher_factory
         self._matcher = None
@@ -674,10 +680,14 @@ class L1Presaver:
             )
             return None
         settings = L1Settings.from_env()
-        if settings.resolver == "introspection":
+        if settings.resolver != "cache":
             from ..l1_peer.global_settings import l1_global_enabled
 
-            if l1_global_enabled():
+            if settings.resolver == "auto":
+                settings = dataclasses.replace(
+                    settings, resolver="cache" if l1_global_enabled() else "introspection"
+                )
+            elif l1_global_enabled():
                 logger.warning(
                     f"mooncake-store rank {worker._rank}: {RESOLVE_ENV}=introspection ignored: the cross-worker "
                     "L1's pin thread creates and closes KV caches beside the executor thread, and the unlocked "
@@ -1193,10 +1203,16 @@ class L1Presaver:
             return 0
         tokens, tail = walk
         match_groups = getattr(self._matcher, "match_groups", None)
+        began = time.perf_counter()
         if match_groups is not None:
             results = match_groups(tokens, self.fa_groups)
         else:
             results = [self._matcher(tokens, group) for group in self.fa_groups]
+        stats = self._stats
+        stats.lookup_ms_max = max(stats.lookup_ms_max, 1e3 * (time.perf_counter() - began))
+        stats.lookup_blocks_max = max(
+            stats.lookup_blocks_max, len(tokens) // (4 * self.tokens_per_block)
+        )
         # From the newest block up: the blocks to resolve are the path's tail; the first block resolved before is
         # checked against this match too (a different page undoes it), and the walk ends there.
         for node in tail:
@@ -1483,7 +1499,8 @@ class L1Presaver:
             f"{d['resolve_unheld']}, conflict "
             f"{d['resolve_conflict']}, release mismatch {d['release_mismatch']}) in {stats.matches} slot lookups, "
             f"{len(mirror.tips)} run ends waiting (left over in {stats.tips_left_iters} iters, at most "
-            f"{stats.tips_left}); "
+            f"{stats.tips_left}), slowest lookup {stats.lookup_ms_max:.1f} ms (longest path "
+            f"{stats.lookup_blocks_max} blocks, {self._settings.resolver}); "
             f"mirror behind {stats.behind} iters (at most {stats.behind_blocks} blocks), refs pending "
             f"{len(self._sample_batches)} batches; "
             f"ring short {stats.ring_short} iters, ring full {stats.ring_full}, refs short {stats.refs_short}, ring "

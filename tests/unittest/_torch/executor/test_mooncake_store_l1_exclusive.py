@@ -1223,7 +1223,10 @@ def test_kv_cache_matcher_reads_a_transient_cache_and_always_closes_it():
     assert matcher.match_groups(tokens, (1,)) == [(2 * tpb, [(4, tpb), (5, tpb)])]
 
 
-def test_presaver_hands_the_managers_match_backoff_to_the_locked_resolver(fake_store, l1_env):
+def test_presaver_hands_the_managers_match_backoff_to_the_locked_resolver(
+    fake_store, l1_env, monkeypatch
+):
+    monkeypatch.setenv(l1_exclusive.RESOLVE_ENV, "cache")
     device = DeviceMemory()
     with make_worker(fake_store, device) as worker:
         presaver = worker.l1_presaver
@@ -1241,11 +1244,16 @@ def test_unlocked_resolution_is_refused_beside_the_cross_worker_pin_thread(
 ):
     from tensorrt_llm._torch.pyexecutor.connectors.l1_peer import global_settings
 
-    monkeypatch.setenv(l1_exclusive.RESOLVE_ENV, "introspection")
-    monkeypatch.setattr(global_settings, "l1_global_enabled", lambda: True)
     device = DeviceMemory()
+    # Unset: the unlocked lookup where the executor thread is the manager's only caller ...
     with make_worker(fake_store, device) as worker:
-        assert worker.l1_presaver._settings.resolver == "cache"
+        assert worker.l1_presaver._settings.resolver == "introspection"
+    # ... the locked one beside the cross-worker pin thread, asked for or not.
+    monkeypatch.setattr(global_settings, "l1_global_enabled", lambda: True)
+    for asked in ("", "introspection", "cache"):
+        monkeypatch.setenv(l1_exclusive.RESOLVE_ENV, asked)
+        with make_worker(fake_store, device) as worker:
+            assert worker.l1_presaver._settings.resolver == "cache"
 
 
 class SlowEvent(FakeEvent):
