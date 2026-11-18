@@ -73,6 +73,10 @@ class _GuardState:
     def __init__(self, device: torch.device, num_slots: int) -> None:
         self.counts = torch.zeros(NUM_COUNTERS, dtype=torch.int64, device=device)
         self.latch = torch.zeros(max(int(num_slots), 1), dtype=torch.int32, device=device)
+        #: 1 where the slot is held by a dummy request (attention-DP pad, CUDA-graph or warmup dummy) that runs with a
+        #: real seq slot: its rows count as padding, never as a request.
+        self.dummy = torch.zeros(self.latch.numel(), dtype=torch.int32, device=device)
+        self.dummy_slots: set = set()
         pin = prefer_pinned()
         self.host_counts = torch.zeros(NUM_COUNTERS, dtype=torch.int64, pin_memory=pin)
         self.host_latch = torch.zeros(self.latch.numel(), dtype=torch.int32, pin_memory=pin)
@@ -146,8 +150,15 @@ def note_slots(requests, slot_ids: Sequence[int], dummy_slot: int) -> None:
     if st is None or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
         return
     rearm = []
+    marks: dict = {}
     for request, slot in zip(requests, slot_ids):
         if slot is None or slot == dummy_slot or not (0 <= slot < st.latch.numel()):
+            continue
+        is_dummy = getattr(request, "is_dummy", False)
+        is_dummy = bool(is_dummy() if callable(is_dummy) else is_dummy)
+        if is_dummy != (slot in st.dummy_slots):
+            marks[slot] = int(is_dummy)
+        if is_dummy:
             continue
         rid = getattr(request, "py_request_id", None)
         prev = st.owner.get(slot)
@@ -165,6 +176,15 @@ def note_slots(requests, slot_ids: Sequence[int], dummy_slot: int) -> None:
         index = torch.tensor(rearm, dtype=torch.long, pin_memory=prefer_pinned())
         st.latch.index_fill_(0, index.to(st.latch.device, non_blocking=True), 0)
         st.host_latch[rearm] = 0
+    for value in (0, 1):
+        slots = [slot for slot, flag in marks.items() if flag == value]
+        if slots:
+            index = torch.tensor(slots, dtype=torch.long, pin_memory=prefer_pinned())
+            st.dummy.index_fill_(0, index.to(st.dummy.device, non_blocking=True), value)
+            if value:
+                st.dummy_slots.update(slots)
+            else:
+                st.dummy_slots.difference_update(slots)
 
 
 # ---- kernels ---------------------------------------------------------------------------------------------------------
@@ -199,8 +219,8 @@ def _rs_sanitize_kernel(probs_ptr, row_stride, vocab, draft_ptr, draft_stride, r
 
 @triton.jit
 def _rs_guard_kernel(acc_ptr, acc_stride, nacc_ptr, draft_ptr, draft_stride, row_bad_ptr, slot_ptr, counts_ptr,
-                     latch_ptr, dummy_slot, vocab, K: tl.constexpr, BLOCK: tl.constexpr, FORCED: tl.constexpr,
-                     COUNT: tl.constexpr):
+                     latch_ptr, dummy_flag_ptr, dummy_slot, vocab, K: tl.constexpr, BLOCK: tl.constexpr,
+                     FORCED: tl.constexpr, COUNT: tl.constexpr):
     """One program per generation request: replace emitted ids outside [0, vocab) by the position's draft token;
     count the request's sanitized rows (and latch its slot)."""
     g = tl.program_id(0)
@@ -220,9 +240,10 @@ def _rs_guard_kernel(acc_ptr, acc_stride, nacc_ptr, draft_ptr, draft_stride, row
         n_oor = tl.sum(oor.to(tl.int64), axis=0)
         bad = tl.sum(tl.load(row_bad_ptr + g * (K + 1) + j, mask=inrow, other=0).to(tl.int64), axis=0)
         slot = tl.load(slot_ptr + g).to(tl.int64)
-        pad = (dummy_slot >= 0) & (slot == dummy_slot)
+        held_by_dummy = tl.load(dummy_flag_ptr + slot, mask=slot != dummy_slot, other=0) != 0
+        pad = ((dummy_slot >= 0) & (slot == dummy_slot)) | held_by_dummy
         hit = bad > 0
-        real_hit = hit & (slot != dummy_slot)
+        real_hit = hit & (slot != dummy_slot) & (held_by_dummy == 0)
         pad_hit = hit & pad
         old = tl.load(latch_ptr + slot, mask=real_hit, other=1)
         tl.store(latch_ptr + slot, old * 0 + 1, mask=real_hit)
@@ -306,6 +327,7 @@ def guard_emitted_ids(accepted: torch.Tensor,
             slot_ids if count else num_accepted,
             st.counts if count else num_accepted,
             st.latch if count else num_accepted,
+            st.dummy if count else num_accepted,
             dummy, vocab,
             K=K, BLOCK=triton.next_power_of_2(rows_per_req), FORCED=bool(forced), COUNT=bool(count), num_warps=1)
     else:
@@ -355,7 +377,8 @@ def _guard_reference(accepted, num_accepted, draft, row_bad, slot_ids, st, dummy
     for b in range(g):
         slot = int(slot_ids[b])
         n_bad = int(bad[b])
-        real = dummy < 0 or slot != dummy
+        real = (dummy < 0 or slot != dummy) and not (
+            getattr(st, "dummy", None) is not None and slot != dummy and int(st.dummy[slot]) != 0)
         if n_bad and real:
             st.counts[ROWS] += n_bad
             st.counts[REQUEST_STEPS] += 1

@@ -235,3 +235,27 @@ def test_rs_nan_rows_emit_in_range_ids():
             # point masses on the drafts (p < 1): every draft accepted, the bonus on the last draft token
             assert int(n[b]) == K + 1
             assert acc[b, :K].tolist() == drafts[b].tolist()
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_dummy_request_in_a_real_slot_counts_as_padding(device, fresh_state):
+    """C8g: attention-DP pad / CUDA-graph dummies run with a real seq slot (py_request_id 0); their garbage rows are
+    padding, not a request hit."""
+    st = rs_guard.ensure_state(device, 9)
+    g = 2
+    drafts = _drafts(g, device)
+    slots = torch.tensor([3, 4], dtype=torch.long, device=device)
+    reqs = [types.SimpleNamespace(py_request_id=0, py_client_id=None, is_dummy=True),
+            types.SimpleNamespace(py_request_id=11, py_client_id=5, is_dummy=False)]
+    rs_guard.note_slots(reqs, slots.tolist(), 8)
+    probs = _probs(g, device)
+    probs[0, 0] = float("nan")
+    probs, row_bad = rs_guard.sanitize_target_probs(probs, drafts)
+    acc = torch.cat([drafts, drafts[:, -1:]], dim=1).contiguous()
+    rs_guard.guard_emitted_ids(acc, torch.full((g, ), K + 1, dtype=torch.int32, device=device), drafts, row_bad, slots,
+                               8, V)
+    if device == "cuda":
+        torch.cuda.synchronize()
+    c = [int(x) for x in st.counts.cpu()]
+    assert c[rs_guard.REQUESTS] == 0 and c[rs_guard.ROWS] == 0 and c[rs_guard.PAD_ROWS] == 1
+    assert 3 not in st.owner
