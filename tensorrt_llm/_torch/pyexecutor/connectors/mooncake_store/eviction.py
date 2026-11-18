@@ -158,8 +158,12 @@ def endpoint_message(
     clean: bool,
     gc_end: int,
     rank: int,
+    fork: bool = False,
 ) -> List[bytes]:
-    """The frames one saved prompt end travels as: tag, JSON header, the chain hashes of blocks [0, end_block)."""
+    """The frames one saved prompt end travels as: tag, JSON header, the chain hashes of blocks [0, end_block).
+
+    `fork` marks a fork snapshot (fork_snapshot.py); the header carries it only then.
+    """
     header = {
         "end": int(end_block),
         "resume": int(resume_block),
@@ -172,6 +176,7 @@ def endpoint_message(
         "clean": bool(clean),
         "gc_end": int(gc_end),
         "rank": int(rank),
+        **({"fork": True} if fork else {}),
     }
     return [MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(hashes[:end_block])]
 
@@ -195,6 +200,8 @@ class EndpointUnit:
     clean: bool
     priority: float = 0.0
     version: int = 0
+    #: A fork snapshot (the header's "fork"): the window at a point inside a prompt, never demoted as small.
+    fork: bool = False
 
     def hash_at(self, block: int) -> bytes:
         return self.path[block * HASH_DIGEST_BYTES : (block + 1) * HASH_DIGEST_BYTES]
@@ -227,6 +234,9 @@ class UnitIndex:
         #: Small units indexed so far, and retained now (decision-neutral counters; O(1) for the 30-s report).
         self.small_added = 0
         self.small_retained = 0
+        #: Fork snapshot units indexed so far, and retained now (decision-neutral counters, like the small ones).
+        self.fork_added = 0
+        self.fork_retained = 0
         #: Full-attention path blocks: chain hash -> retained units whose path holds it.
         self.block_refs: Dict[bytes, int] = {}
         #: Sliding-window pages: (layer group, chain hash) -> retained units holding it.
@@ -261,7 +271,8 @@ class UnitIndex:
         return full + sum(self.bytes_per_page[g] for g, _ in unit.pages)
 
     def is_small(self, unit: EndpointUnit) -> bool:
-        return bool(self.demote_small_tokens and self.tokens_per_block) and \
+        # A fork snapshot is a shared ancestor of the ends forking there, not the last turn of a short conversation.
+        return bool(self.demote_small_tokens and self.tokens_per_block) and not unit.fork and \
             unit.end * self.tokens_per_block < self.demote_small_tokens
 
     def _priority(self, unit: EndpointUnit) -> float:
@@ -297,8 +308,14 @@ class UnitIndex:
             pages=[(int(g), int(b)) for g, blocks in header["unit"].items() for b in blocks if 0 <= int(b) < end],
             commit=[(int(g), int(b)) for g, b in header["commit"].items() if 0 <= int(b) < end],
             clean=bool(header["clean"]),
+            fork=bool(header.get("fork", False)),
         )
         existing = self.units.get(unit.uid)
+        if existing is not None and existing.fork and not unit.fork:
+            # A prompt end where a fork snapshot is retained: the same window, plus the end's rewind tail. Index the
+            # end in its place, so its tail pages are the unit's too.
+            self._forget(existing)
+            existing = None
         if existing is not None:
             existing.clean = existing.clean or unit.clean
             self._push(existing)
@@ -313,6 +330,9 @@ class UnitIndex:
         if self.is_small(unit):
             self.small_added += 1
             self.small_retained += 1
+        if unit.fork:
+            self.fork_added += 1
+            self.fork_retained += 1
         # Ends on this path that are still retained were just used as its prefix: re-age them first, so that among a
         # conversation's ends of one time the older (shallower) one goes before the new one.
         for block in range(end - 1):
@@ -334,6 +354,8 @@ class UnitIndex:
             return
         if self.is_small(unit):
             self.small_retained -= 1
+        if unit.fork:
+            self.fork_retained -= 1
         for block in range(unit.end):
             h = unit.hash_at(block)
             refs = self.block_refs.get(h, 0) - 1
@@ -491,6 +513,7 @@ class EndpointPublisher:
             # stays in the pool and in the index (review 4).
             gc_end=int(getattr(endpoint, "gc_end", 0)) if worker._endpoint_gc and clean else 0,
             rank=worker._rank,
+            fork=bool(getattr(endpoint, "fork", False)),
         )
         with self._lock:
             try:
@@ -766,7 +789,9 @@ class PoolEvictor:
             f"mooncake-store evictor index: fa_blocks={fa_blocks} fa_keys={fa_blocks * len(index.global_groups)} "
             f"fa_bytes={fa_blocks * fa_page_bytes} window_pages={len(index.page_refs)} window_bytes={window_bytes} "
             f"units={len(index)} unclean_units={unclean} garbage_keys={len(self.garbage)} "
-            f"allocated={int(allocated)} capacity={int(capacity)} t={time.time():.3f}"
+            f"allocated={int(allocated)} capacity={int(capacity)}"
+            + (f" fork_units={index.fork_retained} fork_added={index.fork_added}" if index.fork_added else "")
+            + f" t={time.time():.3f}"
         )
 
     def report(self, allocated: int, capacity: int) -> str:
