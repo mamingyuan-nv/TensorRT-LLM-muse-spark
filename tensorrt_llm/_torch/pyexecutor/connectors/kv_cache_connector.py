@@ -857,6 +857,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: Requests restarted after a failed load: they recompute instead of
         #: being offered the same stored prefix again, until they retire.
         self._no_offer_request_ids: Set[int] = set()
+        #: Failed loads the worker says may be offered again (a load from another rank whose
+        #: failure says nothing about the store: `reoffer_after_failed_load`), and the
+        #: restarted requests they belong to, which keep the connector's offer.
+        self._reoffer_prefix_load_ids: Set[int] = set()
+        self._reoffer_request_ids: Set[int] = set()
         #: Requests whose prefix load failed, for the executor to restart.
         self._failed_load_requests: List[LlmRequest] = []
 
@@ -1522,6 +1527,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if req.request_id in self.finished_async_loading_requests:
             del self.finished_async_loading_requests[req.request_id]
         self._no_offer_request_ids.discard(req.request_id)
+        self._reoffer_request_ids.discard(req.request_id)
 
         if self.capacity_only:
             # Nothing is registered for a save to read.
@@ -1650,6 +1656,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 else set()
             )
             finished -= failed
+            reoffer = getattr(self.worker, "reoffer_after_failed_load", None)
+            if failed and reoffer is not None:
+                self._reoffer_prefix_load_ids.update(rid for rid in failed if reoffer(rid))
             self._local_finished_prefix_load_ids.update(finished | failed)
             self._local_failed_prefix_load_ids.update(failed)
             self._prefix_completion_tracker.report(finished | {-rid for rid in failed})
@@ -1726,13 +1735,19 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._local_finished_prefix_load_ids.remove(reservation_id)
             self._local_failed_prefix_load_ids.discard(reservation_id)
             self._prefix_completion_tracker.forget(reservation_id)
+            reoffer = reservation_id in self._reoffer_prefix_load_ids
+            self._reoffer_prefix_load_ids.discard(reservation_id)
             if failed and request.request_id not in self._deferred_load_terminations:
                 logger.warning(
                     f"KV connector: prefix load {reservation_id} of request {request.request_id} "
-                    f"[{load.start}, {load.end}) failed; the request restarts and recomputes"
+                    f"[{load.start}, {load.end}) failed; the request restarts and "
+                    + ("may be offered a prefix again" if reoffer else "recomputes")
                 )
                 request.state = LlmRequestState.CONTEXT_INIT
-                self._no_offer_request_ids.add(request.request_id)
+                if reoffer:
+                    self._reoffer_request_ids.add(request.request_id)
+                else:
+                    self._no_offer_request_ids.add(request.request_id)
                 self._failed_load_requests.append(request)
                 continue
             self._finish_load(request, is_async=load.is_async)
@@ -1743,7 +1758,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         return failed
 
     def mark_no_offer(self, request: LlmRequest) -> None:
-        """Keep a restarted request off the connector until it retires (survives a reset)."""
+        """Keep a restarted request off the connector until it retires (survives a reset).
+
+        A request whose failed load the worker marked re-offerable stays on the connector instead (once).
+        """
+        if request.request_id in self._reoffer_request_ids:
+            self._reoffer_request_ids.discard(request.request_id)
+            return
         self._no_offer_request_ids.add(request.request_id)
 
     def shutdown(self) -> None:

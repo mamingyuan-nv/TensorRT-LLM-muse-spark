@@ -44,6 +44,9 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 from ..kv_cache_connector import KvCacheConnectorScheduler, PrefixLoad, RequestData, SchedulerOutput
+from ..l1_peer import get_service as get_l1_peer_service
+from ..l1_peer import l1_peer_enabled
+from ..l1_peer.protocol import PeerLoad
 from .config import MooncakeStoreConnectorConfig
 from .keys import BlockHashChain, ReuseScope
 from .metadata import (
@@ -291,6 +294,9 @@ class _Reservation:
     #: Per sliding-window group, the first block from which the store held every
     #: page up to the promised end.
     window_present_from: Dict[int, int] = field(default_factory=dict)
+    #: TRTLLM_KV_L1_PEER: the route (`l1_peer.protocol.Route`) when the promise is served by another rank of this
+    #: worker over NVLink rather than by the store.
+    peer: Optional[object] = None
 
 
 class _RequestState:
@@ -323,6 +329,8 @@ class _RequestState:
         "local_stored_end",
         "skipped",
         "resume_window",
+        "peer_tokens",
+        "peer_donor",
     )
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
@@ -380,6 +388,10 @@ class _RequestState:
         #: block, its window_present_from) -- recorded with the offer the first chunk used (synchronous loads) or the
         #: confirmed prefix load (asynchronous); None: no store load.
         self.resume_window: Optional[Tuple[int, int, Dict[int, int]]] = None
+        #: TRTLLM_KV_L1_PEER (pool ledger): tokens a confirmed load takes from another rank of the worker, and that
+        #: rank (-1: none).
+        self.peer_tokens = 0
+        self.peer_donor = -1
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
@@ -415,6 +427,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             spec_config is not None and (getattr(spec_config, "max_draft_len", 0) or 0) > 0
         )
         self._async_loads = os.environ.get(SYNC_LOAD_ENV, "0") != "1"
+        #: TRTLLM_KV_L1_PEER: reservations may be served by another rank of the worker (its service, once started,
+        #: is looked up per call). Peer loads are asynchronous only: a synchronous one would wait for a grant on the
+        #: executor thread.
+        self._l1_peer_on = l1_peer_enabled() and self._async_loads
         self._window_first = os.environ.get(WINDOW_FIRST_ENV, "1") != "0"
         #: WINDOW_REWIND_TAIL_ENV: the tail length in blocks (0 = off); checked against copy-on-save below.
         self._tail_blocks = 0
@@ -599,8 +615,17 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         Returns:
             Tokens promised from `num_computed_tokens`, and whether they load
             asynchronously, with the request parked outside the batch meanwhile.
+
+        With TRTLLM_KV_L1_PEER the promise may instead be the prefix another
+        rank of this worker holds (the router's route for the request), loaded
+        from that rank's KV cache over NVLink: taken when it reaches at least
+        as far as the store's hit, otherwise given back.
         """
         found = self._lookup(request, num_computed_tokens)
+        if self._l1_peer_on:
+            peer = self._reserve_from_peer(request, num_computed_tokens, reservation_id, found)
+            if peer is not None:
+                return peer
         if found is None:
             return 0, False
         state, first_block, hit_blocks, window_present_from = found
@@ -609,6 +634,32 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state.reservations[reservation_id] = _Reservation(start, end, window_present_from)
         return end - start, self._async_loads
 
+    def _reserve_from_peer(
+        self, request: LlmRequest, num_computed_tokens: int, reservation_id: int, found
+    ) -> Optional[Tuple[int, bool]]:
+        """(tokens, True) when a peer route serves the reservation, else None (the store's answer stands)."""
+        service = get_l1_peer_service()
+        if service is None:
+            return None
+        offer = service.offer(request.request_id, int(num_computed_tokens))
+        if offer is None:
+            return None
+        route, end = offer
+        state = self._requests.get(request.request_id)
+        store_end = 0 if found is None else (found[1] + found[2]) * self._tokens_per_block
+        if state is None or not self._config.role.loads:
+            # No key names this request's pages (LoRA, unhashed media) or this role loads nothing: no saves either.
+            service.release_route(request.request_id, "released_unused")
+            return None
+        if end < store_end:
+            # The store resumes further: the route is of no use to this request any more.
+            service.release_route(request.request_id, "store_longer")
+            return None
+        if not service.claim(request.request_id):
+            return None
+        state.reservations[reservation_id] = _Reservation(int(num_computed_tokens), end, peer=route)
+        return end - int(num_computed_tokens), True
+
     def release_prefix_reservation(
         self, request: LlmRequest, reservation_id: int, start: int, end: int
     ) -> None:
@@ -616,7 +667,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
         The pool holds no pin for it, so there is nothing to hand back: the
         record only serves to check a confirmed load against the windows its
-        lookup verified.
+        lookup verified. A peer route released whole before its load started
+        waits for the request's next reservation (or its TTL).
         """
         state = self._requests.get(request.request_id)
         reservation = None if state is None else state.reservations.get(reservation_id)
@@ -624,6 +676,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             return
         if start <= reservation.start and end >= reservation.end:
             del state.reservations[reservation_id]
+            if reservation.peer is not None:
+                service = get_l1_peer_service()
+                if service is not None:
+                    service.unclaim(request.request_id)
         elif end >= reservation.end:
             reservation.end = min(reservation.end, start)
         elif start <= reservation.start:
@@ -882,7 +938,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # Offers start at a whole block (see `_lookup`), so estimate from the block start.
         first_block = int(num_computed_tokens) // tokens_per_block
         hit, _ = self._probe_from(request, scope, first_block)
-        return first_block * tokens_per_block + hit * tokens_per_block - int(num_computed_tokens)
+        estimate = first_block * tokens_per_block + hit * tokens_per_block - int(num_computed_tokens)
+        if self._l1_peer_on:
+            service = get_l1_peer_service()
+            if service is not None:
+                estimate = max(estimate, service.peek(request.request_id) - int(num_computed_tokens))
+        return estimate
 
     def update_state_after_alloc(self, request: LlmRequest, block_ids: List[int]):
         """No-op: page indices are read from the scheduler output instead.
@@ -1083,6 +1144,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state = self._requests.pop(request.request_id, None)
         self._lookup_cache.pop(request.request_id, None)
         probes = self._probes.pop(request.request_id, 0)
+        if self._l1_peer_on:
+            service = get_l1_peer_service()
+            if service is not None:
+                # A route this request never used holds a pin on its donor until released.
+                service.forget(request.request_id)
         if state is not None and self._ledger:
             self._log_ledger(state, probes)
         if self._copy_on_save:
@@ -1110,7 +1176,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         none (no probe: a partial-block local match, nothing beyond it, or a role that does not load). end_window:
         window pages stored / needed at fa_end_block, beyond the local match. probes: master probes this rank made for
         the request (its own lookups and, under the pool-aware router, its routing probe; a seeded answer is none).
-        skipped: full-attention pages the save dedupe left out (SAVE_DEDUPE_ENV).
+        skipped: full-attention pages the save dedupe left out (SAVE_DEDUPE_ENV). With TRTLLM_KV_L1_PEER, a request
+        whose prefix came from another rank of the worker has reason=peer, peer= its tokens from that rank and donor=
+        the rank (pool= then counts only what the store supplied: resume - local - peer); the store lookup's
+        fa_end_block / end_window are kept.
         """
         hashes = state.chain.hashes
         resume = -1 if state.resume_tokens is None else state.resume_tokens
@@ -1119,16 +1188,21 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         found = state.found
         reason = (found.outcome or "unknown") if found is not None else "none"
         known = found is not None and found.fa_end >= 0
+        peer_tokens = state.peer_tokens
+        if peer_tokens:
+            reason = "peer"
         logger.info(
             f"mooncake-store ledger req: rank={mpi_rank()} req={state.request.request_id} "
             f"root={hashes[min(3, len(hashes) - 1)].hex()[:12] if hashes else '-'} isl={state.prompt_len} "
-            f"local={state.local_tokens} resume={resume} pool={max(0, resume - state.local_tokens)} "
+            f"local={state.local_tokens} resume={resume} pool={max(0, resume - state.local_tokens - peer_tokens)} "
             f"computed={state.prompt_len - resume if resume >= 0 else -1} end_block={end_block} "
             f"end_hash={hashes[end_block - 1].hex()[:12] if 0 < end_block <= len(hashes) else '-'} "
             f"resume_hash={hashes[resume_block - 1].hex()[:12] if 0 < resume_block <= len(hashes) else '-'} "
             f"reason={reason} fa_end_block={found.fa_end if known else -1} "
             f"end_window={f'{found.end_window[0]}/{found.end_window[1]}' if known else '-'} probes={probes} "
-            f"skipped={state.skipped} t={time.time():.3f}"
+            f"skipped={state.skipped}"
+            + (f" peer={peer_tokens} donor={state.peer_donor}" if peer_tokens else "")
+            + f" t={time.time():.3f}"
         )
 
     def request_finished_by_layer_group(
@@ -1251,6 +1325,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 f"mooncake-store: prefix load {load.reservation_id} of request "
                 f"{load.request_id} has no reservation behind it"
             )
+        if reservation.peer is not None:
+            return self._peer_load_transfers(load, state, reservation)
         tokens_per_block = self._tokens_per_block
         first, end = load.start // tokens_per_block, load.end // tokens_per_block
         # ENDPOINT_GC_EXACT_ENV: the lookup behind this load (its first block bounds the stored run it reported).
@@ -1285,6 +1361,44 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # The store already has what it supplies, so none of it is written back.
         state.saved_upto = max(state.saved_upto, end)
         return PrefixLoadTransfers(load.reservation_id, load.is_async, transfers)
+
+    def _peer_load_transfers(
+        self, load: PrefixLoad, state: _RequestState, reservation: _Reservation
+    ) -> PrefixLoadTransfers:
+        """A confirmed peer reservation: the pages of this rank the load writes, by block, per layer group.
+
+        Which donor page backs each block is known only from the grant, so the loader pairs them. A block a window
+        group has no page for is not read here (the window passed it); a full-attention block without a page cannot
+        be filled, so the load is marked doomed and fails at once (the request restarts) instead of leaving it
+        unwritten.
+        """
+        tokens_per_block = self._tokens_per_block
+        first, end = load.start // tokens_per_block, load.end // tokens_per_block
+        windowed = set(self._windowed_groups())
+        route = reservation.peer
+        pages: Dict[int, List[Tuple[int, int]]] = {}
+        doomed = ""
+        for layer_group_id, indices in enumerate(load.block_ids_by_layer_group):
+            entries = []
+            for block in range(first, end):
+                page_index = indices[block] if block < len(indices) else BAD_PAGE_INDEX
+                if page_index == BAD_PAGE_INDEX:
+                    if layer_group_id not in windowed and not doomed:
+                        doomed = f"layer group {layer_group_id} has no page for block {block}"
+                    continue
+                entries.append((block, int(page_index)))
+            pages[layer_group_id] = entries
+        peer_load = PeerLoad(load.request_id, int(route.donor), int(load.start), int(load.end), pages)
+        if doomed:
+            peer_load.pages = {}
+            peer_load.doomed = doomed
+        # Like a store load: what another rank's cache supplies is not written back from here (it was written
+        # through where it was computed).
+        state.saved_upto = max(state.saved_upto, end)
+        state.resume_window = None
+        state.peer_tokens = int(load.end) - int(load.start)
+        state.peer_donor = int(route.donor)
+        return PrefixLoadTransfers(load.reservation_id, True, RequestTransfers(load.request_id), peer=peer_load)
 
     def _state_for(
         self, request: LlmRequest, tokens: List[int], scope: ReuseScope

@@ -110,6 +110,9 @@ class PrefixLoadTransfers:
     reservation_id: int
     is_async: bool
     transfers: RequestTransfers
+    #: A load from another rank of this worker over NVLink instead of the store (`l1_peer.protocol.PeerLoad`,
+    #: TRTLLM_KV_L1_PEER); `transfers` is then empty. None for every store load.
+    peer: Optional[object] = None
 
 
 @dataclass

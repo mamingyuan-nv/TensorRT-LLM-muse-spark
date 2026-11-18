@@ -61,6 +61,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
 
 from ..kv_cache_connector import KvCacheConnectorWorker
 from ..kv_cache_layout import KvCacheLayout
+from ..l1_peer.protocol import PeerLoad, PeerLoadError
 from .addressing import PageAddressing
 from .config import CONFIG_PATH_ENV, MooncakeStoreConnectorConfig, local_address, pool_config
 from .hbm_lend import HbmLender, lend_hbm_enabled
@@ -823,6 +824,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: HBM this rank lent to the pool (TRTLLM_MOONCAKE_STORE_LEND_HBM, see hbm_lend.py): mounted at the end of
         #: `register_kv_cache_layout`, unmounted and freed by `shutdown`. None unless lending.
         self._hbm_lender: Optional[HbmLender] = None
+        #: The intra-worker shared L1 (TRTLLM_KV_L1_PEER, see l1_peer): attached by the executor once every rank of
+        #: the worker mapped the others' KV pools; polled from this worker's hooks, its loads run on the loader
+        #: threads, and `shutdown` stops it once they have stopped. None while off.
+        self._l1_peer = None
+        #: Failed peer loads (reservation ids) until the manager asks `reoffer_after_failed_load` about them.
+        self._peer_failed: Set[int] = set()
+        self._peer_poll_failures = 0
+        self._peer_load_failures = 0
 
         global _LOCAL_WORKER
         _LOCAL_WORKER = self
@@ -1023,6 +1032,47 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         if lend_hbm_enabled():
             self._lend_hbm()
+
+    # ---- intra-worker shared L1 (TRTLLM_KV_L1_PEER) ----
+
+    def l1_peer_unsupported_reason(self) -> Optional[str]:
+        """Why this worker cannot load prefixes from another rank of its worker, or None. Configuration only."""
+        if self.capacity_only or not self._config.role.loads:
+            return "the mooncake-store role loads nothing"
+        if not self._attention_dp:
+            return "the mooncake-store connector is not running owner-local (attention DP)"
+        if self._num_load_threads == 0:
+            return f"reserved prefixes load synchronously ({SYNC_LOAD_ENV}=1); peer loads need the loader threads"
+        if self._addressing is None:
+            return "no KV cache layout is registered"
+        return None
+
+    def attach_l1_peer(self, service) -> None:
+        """The executor's handle on the shared L1 service, once it started on every rank."""
+        self._l1_peer = service
+
+    def reoffer_after_failed_load(self, reservation_id: int) -> bool:
+        """Whether a failed load was a peer load: its failure says nothing about the store, which is offered again."""
+        with self._load_lock:
+            if reservation_id in self._peer_failed:
+                self._peer_failed.discard(reservation_id)
+                return True
+        return False
+
+    def _poll_l1_peer(self) -> None:
+        """Move the shared L1's messages (executor thread); never raises into the forward."""
+        service = self._l1_peer
+        if service is None:
+            return
+        try:
+            service.poll()
+        except Exception as exc:  # noqa: BLE001 - a channel problem must not fail the step
+            self._peer_poll_failures += 1
+            if self._peer_poll_failures <= 10 or self._peer_poll_failures % 1000 == 0:
+                logger.warning(
+                    f"kv-l1-peer rank {self._rank}: poll failed ({self._peer_poll_failures} so far): "
+                    f"{type(exc).__name__}: {exc}"
+                )
 
     def _lend_hbm(self) -> None:
         """Lend the rank's spare HBM to the pool as a device segment (TRTLLM_MOONCAKE_STORE_LEND_HBM=1).
@@ -1480,6 +1530,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         load's request is parked outside the batch, so its pages go to the
         loader thread and are reported through `get_finished_prefix_loads`.
         """
+        self._poll_l1_peer()
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         if metadata is None:
             return
@@ -1488,7 +1539,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         now: List[RequestTransfers] = list(metadata.loads)
         finished: List[int] = []
         for prefix_load in getattr(metadata, "prefix_loads", ()):
-            if prefix_load.is_async:
+            if prefix_load.is_async or getattr(prefix_load, "peer", None) is not None:
                 self._queue_async_load(prefix_load, stream)
             else:
                 now.append(prefix_load.transfers)
@@ -1520,8 +1571,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         The pages were just allocated, and their previous owner's last forward
         may still be queued on the executor's stream, so the loader waits for
-        an event recorded there before it writes them.
+        an event recorded there before it writes them. A peer load
+        (TRTLLM_KV_L1_PEER) takes the same queue and the same event.
         """
+        peer = getattr(prefix_load, "peer", None)
+        if peer is not None:
+            ready = None
+            if torch.cuda.is_available():
+                ready = torch.cuda.Event()
+                ready.record(stream)
+            self._load_queue.put((prefix_load.reservation_id, peer, ready, time.monotonic()))
+            return
         if not prefix_load.transfers.pages:
             with self._load_lock:
                 self._finished_prefix_loads.append(prefix_load.reservation_id)
@@ -1578,6 +1638,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if item is None:
                 return
             reservation_id, transfers, ready, queued_at = item
+            if isinstance(transfers, PeerLoad):
+                self._drain_peer_load(reservation_id, transfers, ready, stream)
+                continue
             began = time.monotonic()
             split = {"stream": stream, "get_s": 0.0, "h2d": []} if want_split else None
             if split is not None:
@@ -1627,6 +1690,35 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank} loader {index}: {report}, "
                     f"{self._load_queue.qsize()} queued"
                 )
+
+    def _drain_peer_load(self, reservation_id: int, peer_load: PeerLoad, ready, stream) -> None:
+        """One peer load on this loader thread (TRTLLM_KV_L1_PEER).
+
+        Never fatal and never stuck: any failure -- the donor declined, no grant in time, a window page the donor
+        does not hold, a copy error, shutdown -- reports the reservation failed and re-offerable, so the runtime
+        drops the request's pages and restarts it with the store offered again (the route is released either way).
+        """
+        try:
+            service = self._l1_peer
+            if service is None:
+                raise PeerLoadError("off", "the shared L1 has stopped")
+            service.load(peer_load, ready, stream)
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            reason = exc.reason if isinstance(exc, PeerLoadError) else "copy_error"
+            with self._load_lock:
+                self._peer_failed.add(reservation_id)
+                self._failed_prefix_loads.append(reservation_id)
+                self._peer_load_failures += 1
+                count = self._peer_load_failures
+            if count <= 20 or count % 1000 == 0 or reason == "copy_error":
+                logger.warning(
+                    f"kv-l1-peer rank {self._rank}: peer load {reservation_id} of request {peer_load.request_id} "
+                    f"[{peer_load.start}, {peer_load.end}) from rank {peer_load.donor} failed ({reason}): "
+                    f"{type(exc).__name__}: {exc}; the request restarts with the store offered ({count} so far)"
+                )
+            return
+        with self._load_lock:
+            self._finished_prefix_loads.append(reservation_id)
 
     def _load_pages(
         self,
@@ -1876,6 +1968,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     def wait_for_save(self, stream: torch.cuda.Stream):
         """Hand this pass's saves to the background thread, gated on an event."""
+        self._poll_l1_peer()
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         held_removals = None
         saves = list(metadata.saves) if metadata is not None else []
@@ -2106,6 +2199,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if self._hbm_lender is not None:
             # Rate-limited free-memory sample for the HBM lend watch line, on the executor thread between steps.
             self._hbm_lender.maybe_report()
+        self._poll_l1_peer()
         with self._save_lock:
             self._closed_requests.update(finished_gen_req_ids)
             finished_saving = [
@@ -2665,7 +2759,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         return keys, addresses, sizes, pages
 
     def shutdown(self) -> None:
-        """Stop the save and load threads, then release what they used. Idempotent."""
+        """Stop the save and load threads, then release what they used. Idempotent.
+
+        With the shared L1 attached: its waiting loads are failed first (so the loader threads stop promptly), and
+        once the loader threads have stopped it closes this rank's pins, unmaps the peers' pools and waits (bounded)
+        for every peer to unmap this rank's -- before the KV cache manager, shut down after the connector, frees them.
+        """
+        peer = getattr(self, "_l1_peer", None)
+        if peer is not None:
+            peer.begin_shutdown()
         if self._gc_thread is not None:
             with self._gc_cond:
                 self._gc_stop = True
@@ -2692,9 +2794,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     "staging buffers are left in place rather than freed under a "
                     "transfer still reading them."
                 )
+                if peer is not None:
+                    self._l1_peer = None
+                    peer.shutdown(loaders_stopped=not any(t.is_alive() for t in self._load_threads))
                 return
         self._save_threads = []
         self._load_threads = []
+        if peer is not None:
+            # Every loader has stopped: no copy reads a peer's pool any more.
+            self._l1_peer = None
+            peer.shutdown(loaders_stopped=True)
         publisher, self.endpoint_publisher = self.endpoint_publisher, None
         if publisher is not None:
             # Its only callers, the save threads, are gone.
