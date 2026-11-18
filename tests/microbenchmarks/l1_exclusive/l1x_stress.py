@@ -157,7 +157,8 @@ def parse_args():
         "--forward-ms",
         type=float,
         default=None,
-        help="GPU time per iteration (a sleep kernel; 150, replay 600: 1.39 iterations/s were measured)",
+        help="GPU time per iteration (a sleep kernel, calibrated; 150, replay 650: with the host's part, the 0.72 s "
+        "per iteration (1.39 iterations/s) measured)",
     )
     ap.add_argument(
         "--close-delay", type=int, default=3, help="iterations a finished request keeps its cache"
@@ -204,6 +205,13 @@ def parse_args():
     )
     ap.add_argument(
         "--size-scale", type=float, default=1.0, help="replay: scales every request's tokens"
+    )
+    ap.add_argument(
+        "--computed-scale",
+        type=float,
+        default=1.0,
+        help="replay: scales the tokens computed only (later turns: the measurement window evicted 2.1 GiB/s per "
+        "rank, mostly loaded blocks: 86 %% of the re-saves found their object present)",
     )
     ap.add_argument(
         "--token-budget", type=int, default=8192, help="replay: tokens computed per iteration"
@@ -271,7 +279,7 @@ def parse_args():
         ("seconds", 300.0, 900.0),
         ("quota_gib", 6.0, 73.5),
         ("pool_ratio", "0.3,0.7", "0.2,0.8"),
-        ("forward_ms", 150.0, 600.0),
+        ("forward_ms", 150.0, 650.0),
         ("ring_gib", 2.0, 4.0),
         ("presave_gib", 0.25, 4.0),
         ("presave_max_gib", 1.0, 16.0),
@@ -417,6 +425,18 @@ class VerifyingStore:
         pass
 
 
+def calibrate_sleep(torch, stream, cycles=200_000_000):
+    """Cycles per millisecond of `torch.cuda._sleep` on this GPU (its clock is not the 1.5 GHz once assumed)."""
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(1000)
+        start.record(stream)
+        torch.cuda._sleep(cycles)
+        end.record(stream)
+    end.synchronize()
+    return cycles / max(1e-3, start.elapsed_time(end))
+
+
 def write_config(directory, ring_gib):
     path = Path(directory) / "mooncake.json"
     path.write_text(
@@ -462,7 +482,7 @@ def replay(a, checks, summary, env):
     rng = random.Random(a.seed + a.device)
     nprng = np.random.default_rng(a.seed + a.device)
     takes_pages = "pages" in inspect.signature(presaver.hold).parameters
-    cycles_per_ms = 1.5e6
+    cycles_per_ms = calibrate_sleep(torch, execution)
 
     def tokens_of(count):
         out = array("i")
@@ -486,6 +506,7 @@ def replay(a, checks, summary, env):
     }
     allocated_per_iter = []  # full-attention blocks allocated per iteration (the eviction bursts)
     hook_ms, after_ms = [], []
+    hook_gc_ms, after_gc_ms = [], []  # garbage collections inside them (each stops every thread)
     queue, active, closing = deque(), [], deque()
     recent_prompts = deque(maxlen=64)
     next_rid = [1]
@@ -523,8 +544,10 @@ def replay(a, checks, summary, env):
             held=0,
         )
         if prefix_blocks and req.position < prefix_blocks * tpb:
-            # The asynchronous load: the whole prefix is allocated now (the burst), filled in this iteration.
-            if not cache.resize(prefix_blocks * tpb):
+            # The asynchronous load: the whole prefix is allocated now (the burst), filled in this iteration. Its end
+            # is the history length, as the executor resizes for a connector prefix: sliding-window layers then take
+            # pages for the window before it only, not one per block (which no pool has for a long prefix).
+            if not cache.resize(prefix_blocks * tpb, prefix_blocks * tpb):
                 cache.close()
                 return None
             with store.lock:
@@ -584,9 +607,11 @@ def replay(a, checks, summary, env):
         iteration += 1
         if previous is not None:
             previous.synchronize()  # the host runs at most one iteration ahead of the GPU
+        gc_before = env.gc_state["ms"]
         t0 = time.perf_counter()
         worker.l1_presave(env.kvm, current, execution)
         hook_ms.append(1e3 * (time.perf_counter() - t0))
+        hook_gc_ms.append(env.gc_state["ms"] - gc_before)
         with torch.cuda.stream(execution):
             torch.cuda._sleep(int(a.forward_ms * cycles_per_ms))
         now = time.monotonic()
@@ -599,7 +624,12 @@ def replay(a, checks, summary, env):
         allocated = 0
         while queue and len(active) < a.max_started:
             pool_tokens, computed_tokens = queue[0]
-            req = admit((int(pool_tokens * a.size_scale), int(computed_tokens * a.size_scale)))
+            req = admit(
+                (
+                    int(pool_tokens * a.size_scale),
+                    int(computed_tokens * a.size_scale * a.computed_scale),
+                )
+            )
             if req is None:
                 stats["aborted"] += 1
                 queue.popleft()
@@ -619,7 +649,7 @@ def replay(a, checks, summary, env):
             end = min(len(req.tokens), req.position + budget)
             if end <= req.position:
                 continue
-            if not req.cache.resize(end):
+            if not req.cache.resize(end, req.position):
                 stats["aborted"] += 1
                 active.remove(req)
                 finish(req, aborted=True)
@@ -631,9 +661,11 @@ def replay(a, checks, summary, env):
         # ---- the holds (the scheduler's metadata), then the drain right after the allocations ----
         for req, end in chunks:
             hold(req, end // tpb)
+        gc_before = env.gc_state["ms"]
         t1 = time.perf_counter()
         worker.start_load_kv(current)
         after_ms.append(1e3 * (time.perf_counter() - t1))
+        after_gc_ms.append(env.gc_state["ms"] - gc_before)
         # ---- the loads' copies and the forward's writes, committed as enqueued ----
         with torch.cuda.stream(execution):
             for req in loads:
@@ -698,6 +730,8 @@ def replay(a, checks, summary, env):
 
     hook = sorted(hook_ms)
     after = sorted(after_ms)
+    hook_net = sorted(t - g for t, g in zip(hook_ms, hook_gc_ms))
+    after_net = sorted(t - g for t, g in zip(after_ms, after_gc_ms))
     block_gib = presaver.block_bytes / GIB
     summary.update(
         {
@@ -729,12 +763,16 @@ def replay(a, checks, summary, env):
             "hook_ms": {
                 "mean": sum(hook) / max(1, len(hook)),
                 "p90": q(hook, 0.9),
+                "p99": q(hook, 0.99),
                 "max": hook[-1] if hook else 0,
+                "max_net_of_gc": hook_net[-1] if hook_net else 0,
             },
             "after_schedule_ms": {
                 "mean": sum(after) / max(1, len(after)),
                 "p90": q(after, 0.9),
+                "p99": q(after, 0.99),
                 "max": after[-1] if after else 0,
+                "max_net_of_gc": after_net[-1] if after_net else 0,
             },
             "gc": {"ms": round(env.gc_state["ms"], 1), "collections": env.gc_state["count"]},
             "report": line,
@@ -771,6 +809,14 @@ def replay(a, checks, summary, env):
         "stress.hook_time",
         f"hook ms mean {summary['hook_ms']['mean']:.2f} p90 {q(hook, 0.9):.2f} max {summary['hook_ms']['max']:.2f}; "
         f"after-schedule drain ms {summary['after_schedule_ms']}; iterations/s {summary['iterations_per_s']:.2f}",
+    )
+    tail = max(summary["hook_ms"]["max_net_of_gc"], summary["after_schedule_ms"]["max_net_of_gc"])
+    checks.ok(
+        tail <= a.max_hook_ms,
+        "stress.hook_max",
+        f"slowest hook or after-schedule drain {tail:.1f} ms net of garbage collections (hook "
+        f"{summary['hook_ms']['max_net_of_gc']:.1f}, drain {summary['after_schedule_ms']['max_net_of_gc']:.1f}; "
+        f"collections {summary['gc']})",
     )
     for req in active:
         req.cache.close()
@@ -1138,10 +1184,13 @@ def run(a, checks, summary):
             rid=rid, tokens=tokens, cache=cache, chain=chain, position=position, committed=position
         )
 
-    def run_chunk(req):
+    def allocate_chunk(req):
         end = min(len(req.tokens), req.position + a.chunk_tokens)
         if not req.cache.resize(end):
-            return False
+            return None
+        return end
+
+    def run_chunk(req, end):
         first_block, last_block = req.position // tpb, end // tpb
         with torch.cuda.stream(execution):
             for group in range(groups):
@@ -1163,7 +1212,6 @@ def run(a, checks, summary):
         req.position = end
         presaver.hold(req.rid, req.chain.hashes, end // tpb)
         stats["chunks"] += 1
-        return True
 
     def finish(req, aborted=False):
         pages = [
@@ -1192,7 +1240,7 @@ def run(a, checks, summary):
     started = time.monotonic()
     iteration = 0
     previous = None
-    cycles_per_ms = 1.5e6
+    cycles_per_ms = calibrate_sleep(torch, execution)
     default_thresholds = gc.get_threshold()
     if a.gc_gen0 > 0:
         gc.set_threshold(a.gc_gen0)
@@ -1245,12 +1293,20 @@ def run(a, checks, summary):
             if req is None:
                 break
             active.append(req)
-        still = []
+        # The executor's order: every allocation of the iteration, the worker's start_load_kv (where a pre-saver that
+        # rescues copies what they evicted), then the forward's writes, each chunk committed as it is enqueued.
+        planned, still = [], []
         for req in active:
-            if not run_chunk(req):
+            end = allocate_chunk(req)
+            if end is None:
                 stats["aborted"] += 1
                 finish(req, aborted=True)
-            elif req.position >= len(req.tokens):
+            else:
+                planned.append((req, end))
+        worker.start_load_kv(current)
+        for req, end in planned:
+            run_chunk(req, end)
+            if req.position >= len(req.tokens):
                 stats["finished"] += 1
                 finish(req)
             else:
@@ -1353,9 +1409,10 @@ def run(a, checks, summary):
     )
     if inject_kind:
         checks.ok(
-            guard["dropped"] > 0,
+            0 < guard["dropped"] <= sum(injected.values()),
             "stress.guard_catches",
-            f"injected {injected}, guard checked {guard['checked']} dropped {guard['dropped']}",
+            f"injected {injected}, guard checked {guard['checked']} dropped {guard['dropped']} (more drops than "
+            "injections: an unordered copy besides them)",
         )
     else:
         checks.ok(
