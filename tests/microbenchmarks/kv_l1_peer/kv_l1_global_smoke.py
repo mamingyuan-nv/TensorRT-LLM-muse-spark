@@ -328,6 +328,8 @@ def run(a, torch, comm, rank, world, dev, checks):
         cooldown_s=600.0,
         failures=1,
         report_s=0.0,
+        # The two nodes need not share a /16 (the default); the dead-endpoint round names this host.
+        allow=os.environ.get("TRTLLM_KV_L1_GLOBAL_ALLOW", "*"),
     )
     holders = L.service.HolderFactory(mgr, lambda salt: None, stream, stale, groups, tpb, 0)
     t0 = time.perf_counter()
@@ -520,6 +522,8 @@ def run(a, torch, comm, rank, world, dev, checks):
             state["cache"].close()
         xbarrier(f"{name}.closed")
 
+    # Every rank has routed once (its donor side serves pins from then on) and mapped its donor.
+    xbarrier("import.done")
     load_round(1000, 0, "main")
     load_round(2000, 1, "bw")
 

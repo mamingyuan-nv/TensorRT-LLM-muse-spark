@@ -18,7 +18,7 @@
 # env: L1_REPO (this checkout on storage both nodes mount, required), L1_IMG (container image; default the
 #      rebase-b690 image of phase A, a041ed3522), L1G_NP (ranks per worker, default 2), L1G_ARGS (extra
 #      kv_l1_global_smoke.py arguments), L1_OUT (results dir), TRTLLM_KV_L1_GLOBAL_HOST (advertised address or
-#      interface; default eth0 when present).
+#      interface; default eth0 when present), TRTLLM_KV_L1_GLOBAL_ALLOW (hint endpoint networks; default * here).
 # The image needs no rebuild: the script grafts this checkout's l1_peer package in front of the installed one.
 # Result: $L1_OUT/smoke.log ends with OVERALL PASS / OVERALL FAIL; $L1_OUT/node<i>.log per node,
 #         $L1_OUT/results/worker<w>.json per worker.
