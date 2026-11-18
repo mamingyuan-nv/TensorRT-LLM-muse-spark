@@ -1281,3 +1281,39 @@ def test_close_stops_and_joins_every_thread_and_releases_what_the_relay_owns(poo
     assert evictor.leases.stats["dropped"] == 3
     # Idempotent.
     assert gen.relay.close() and released == [True]
+
+
+@closes_relays
+def test_a_held_request_gets_no_second_response_and_its_tokens_are_untouched(pool):
+    """K4R c880 (job 1983969) aborted on 'StreamInput must be either an integer or a list of integers' at the gen's
+    detokenizer. That error is raised for an int token id outside u32 (negative, or >= 2**32) -- not for numpy ints
+    or lists. The relay creates no response and never writes a token: a finished request it holds left
+    active_requests before take(), the release path only frees it, and get_tokens() is read. An OSL=1 warm-up
+    request that finishes at its first gen step (decoding_iter 1) goes through the same path."""
+    py_executor = pytest.importorskip("tensorrt_llm._torch.pyexecutor.py_executor")
+    PyExecutor = py_executor.PyExecutor
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock)
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    ctx.prefill(tokens, lease_id=61)
+    request = gen.admit(61, tokens)
+    request.py_decoding_iter = 1  # OSL=1: finished at its first gen step
+    request.py_from_adp_pad_reserve = False
+    before = list(request.get_tokens(0))
+    responses, terminated = [], []
+    executor = SimpleNamespace(_gen_relay=gen.relay, kv_cache_manager=gen.kv, kv_connector_manager=None,
+                               _disagg_pp_termination_handler=None, _is_kv_manager_v2=True)
+    executor._enqueue_responses = responses.append
+    executor._do_terminate_request = terminated.append
+    executor._terminate_request = lambda r: PyExecutor._terminate_request(executor, r)
+    PyExecutor._terminate_request(executor, request)  # held
+    assert terminated == [] and gen.relay.held() == 1
+    deadline = time.monotonic() + 5
+    while not terminated and time.monotonic() < deadline:
+        PyExecutor._gen_relay_release(executor)
+        time.sleep(0.005)
+    assert terminated == [request] and responses == []
+    PyExecutor._gen_relay_release(executor)
+    assert terminated == [request]  # once
+    assert list(request.get_tokens(0)) == before and all(type(t) is int for t in before)
