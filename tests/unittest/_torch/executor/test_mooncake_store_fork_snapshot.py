@@ -532,7 +532,8 @@ def test_snapshot_lists_what_a_prompt_ending_there_lists(fork_env, tail, sinks):
     "chunk, point, listing_pass",
     [
         (16, 10, 2),  # P = 40 tokens inside the third chunk [32, 48)
-        (16, 8, 1),  # P = 32 tokens: the second chunk [16, 32] ends exactly at P
+        # P = 32 tokens ends the second chunk [16, 32): the pass starting at P lists it, holding exactly its window.
+        (16, 8, 2),
         (12, 10, 3),  # chunks of three blocks: [36, 48) crosses P mid-chunk
         (64, 10, 0),  # one chunk [0, 64) computes P
     ],
@@ -553,9 +554,9 @@ def test_snapshot_is_listed_by_the_pass_whose_chunk_holds_the_fork_point(
     assert [page.page_index for page in snapshot.pages] == [
         prefill.page(WINDOW_GROUP, b) for b in range(window_from, point)
     ]
-    # The pass computes through P, and holds every window page at P from its chunk start on.
+    # Every token below P is computed before the pass ends, and it holds every window page at P from its chunk start.
     chunk_start = listing_pass * chunk
-    assert chunk_start <= point * TPB <= chunk_start + chunk
+    assert chunk_start <= point * TPB < chunk_start + chunk
     assert worker.stale_blocks(WINDOW_GROUP, chunk_start)[1] <= window_from
     assert scheduler._requests[1].fork.status == "listed"
 

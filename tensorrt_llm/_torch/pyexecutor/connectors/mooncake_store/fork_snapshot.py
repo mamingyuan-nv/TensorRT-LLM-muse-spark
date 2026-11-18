@@ -22,8 +22,10 @@ subagent forking from its siblings' shared system/tool prefix, a flat subagent f
 edited history -- finds no window there; the lookup then offers nothing (outcome window_miss) and the whole prompt is
 computed again. So does every later request forking at P.
 
-With this on, the first such request stores the window at P itself, in the pass that computes through P: the pass
-whose chunk holds P (chunk start <= P <= chunk end, in tokens; a chunk that crosses P mid-chunk is the one). It lists
+With this on, the first such request stores the window at P itself, in the first pass that runs after every token below
+P is computed and still holds the window at P: the pass whose chunk crosses P (chunk start <= P < chunk end, in
+tokens), which is the pass starting at P when P falls on a chunk boundary -- so a layer whose KV at a position also
+reads the token after it (a drafter's shifted input) has the page of block P - 1 complete as well. It lists
 the very pages a prompt ending at P lists at its last chunk -- `MooncakeStoreConnectorScheduler._append_window_pages`
 with `end_block=P`: per sliding-window group the sinks and [stale_from(P), P), keyed by the request's own hash chain,
 whose first P hashes are those of any prompt with the same first P blocks -- as one more save entry of that pass. A
@@ -223,12 +225,12 @@ class ForkSnapshots:
         if not getattr(request, "is_context_init_state", False) or chunk_size is None:
             return self._skip(state, "missed")
         chunk_start = int(request.context_current_position)
-        if point_tokens > chunk_start + int(chunk_size):
-            return None  # a later chunk computes P
+        if point_tokens >= chunk_start + int(chunk_size):
+            return None  # P is past this chunk, or at its end: a later pass (at the latest the one starting at P)
         if point_tokens < chunk_start:
             return self._skip(state, "missed")
-        # This pass computes the chunk that holds P (or starts at P): every window page at P is complete once it runs,
-        # and held in it, since a pass holds the window from its chunk start on and stale_from(start) <= stale_from(P).
+        # chunk start <= P < chunk end: every token below P is computed once this pass runs, and the pass holds every
+        # window page at P, since it holds the window from its chunk start on and stale_from(start) <= stale_from(P).
         scheduler = self._scheduler
         transfers = RequestTransfers(request.request_id)
         ordinals: List[int] = []

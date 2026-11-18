@@ -1722,7 +1722,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
         `end_block` lists the window at that block instead of the prompt's end
         (a fork snapshot, fork_snapshot.py): the very blocks a prompt ending
-        there would list, from the pass whose chunk holds that end.
+        there would list, from a pass that holds the window at that end.
         """
         worker = self._require_worker()
         tokens_per_block = self._tokens_per_block
