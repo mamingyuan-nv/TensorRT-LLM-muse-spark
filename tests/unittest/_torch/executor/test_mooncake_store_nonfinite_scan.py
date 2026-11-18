@@ -280,6 +280,7 @@ def _load_stub(pages, trailers_ok=True):
     stub._checksum_regions = types.MethodType(W.MooncakeStoreConnectorWorker._checksum_regions, stub)
     stub._put_tombstones = lambda keys: 0
     stub._describe_nonfinite_pages = types.MethodType(W.MooncakeStoreConnectorWorker._describe_nonfinite_pages, stub)
+    stub._describe_mismatches = types.MethodType(W.MooncakeStoreConnectorWorker._describe_mismatches, stub)
     transfers = [types.SimpleNamespace(request_id=9, pages=[types.SimpleNamespace(layer_group_id=0)] * len(pages))]
     return stub, transfers, removed
 
@@ -365,6 +366,36 @@ def test_every_verified_load_feeds_the_breaker(corrupt):
     stub._breaker = types.SimpleNamespace(note_load=lambda bad, what="": noted.append((bad, what)))
     W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None, trailers=trailers)
     assert [bad for bad, _ in noted] == [corrupt] and "request(s) [9]" in noted[0][1]
+
+
+@cuda
+def test_load_verification_is_ordered_on_the_loader_stream():
+    """C8h 2002015: the sums were zero-filled on the thread's default stream and summed on the loader's; with the
+    default stream busy the fill ran after the kernel, and every page of the load "mismatched"."""
+    good = [_page(60), _page(61)]
+    trailers = [_trailer(p, f"k{i}") for i, p in enumerate(good)]
+    stub, transfers, removed = _load_stub([p.cuda() for p in good])
+    loader = torch.cuda.Stream()
+    torch.cuda.synchronize()
+    torch.cuda._sleep(int(2e9))  # the default stream stays busy well past the kernel
+    assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, loader, trailers=trailers) == 0
+    assert removed == [] and stub._scan_totals["ck_mismatch_pages"] == 0
+    torch.cuda.synchronize()
+
+
+def test_mismatch_diagnosis_names_permutations_and_zero_sums():
+    keys = ["k0", "k1", "k2"]
+    sizes = [[8192, 4096]] * 3
+    pages = [_page(50 + i) for i in range(3)]
+    content = [_ref_sums(p) for p in pages]
+    trailers = [_trailer(p, k) for p, k in zip(pages, keys)]
+    got = list(content[1]) + list(content[0]) + [0, 0]  # pages 0 and 1 swapped; page 2 summed as zeros
+    stub = types.SimpleNamespace(_trailer_regions=2)
+    text = W.MooncakeStoreConnectorWorker._describe_mismatches(
+        stub, keys, sizes, trailers, got, {0: [0, 1], 1: [0, 1], 2: [0, 1]}
+    )
+    assert "1 of 3 with all-zero computed sums" in text and "2 holding another page of this load" in text
+    assert "page 0 (k0) holds page 1's bytes (k1)" in text and "page 1 (k1) holds page 0's bytes (k0)" in text
 
 
 def test_key_term_depends_on_key_region_and_size():

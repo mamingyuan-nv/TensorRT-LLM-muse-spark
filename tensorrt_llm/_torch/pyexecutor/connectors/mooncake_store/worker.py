@@ -2580,13 +2580,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 regions = self._checksum_regions(page_groups, addresses, sizes, kept)
                 scan_pages = [i for i in range(kept) for _ in sizes[i]]
                 device = torch.device("cuda", self._device_index)
-                counts = torch.zeros(2, dtype=torch.int64, device=device)
-                per = torch.zeros(len(regions), dtype=torch.int32, device=device)
-                sums = (
-                    torch.zeros(kept * self._trailer_regions, dtype=torch.int64, device=device)
-                    if self._checksum
-                    else None
-                )
+                # On the copy stream: zero-filled before the kernel there, and freed back to that stream's pool, so
+                # no allocation on the executor's stream reuses them while the kernel still writes them (they were
+                # on the executor's stream before: fills unordered with the kernel, and blocks free for the next step
+                # while the kernel ran).
+                with torch.cuda.stream(copy_stream):
+                    counts = torch.zeros(2, dtype=torch.int64, device=device)
+                    per = torch.zeros(len(regions), dtype=torch.int32, device=device)
+                    sums = (
+                        torch.zeros(kept * self._trailer_regions, dtype=torch.int64, device=device)
+                        if self._checksum
+                        else None
+                    )
                 # Same stream as the copy, after the pass: exactly the bytes the copy is about to read.
                 scan_nonfinite(regions, counts, self._kv_element_size, copy_stream, per, sums=sums,
                                scan=self._nonfinite_scan)
@@ -3009,8 +3014,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             position = 0
             if self._checksum and self._device_index is not None:
                 groups = [page.layer_group_id for entry in transfers for page in entry.pages]
-                sums = torch.zeros(len(keys) * self._trailer_regions, dtype=torch.int64,
-                                   device=torch.device("cuda", self._device_index))
+                with torch.cuda.stream(stream):  # zero-filled on the stream the kernel runs on
+                    sums = torch.zeros(len(keys) * self._trailer_regions, dtype=torch.int64,
+                                       device=torch.device("cuda", self._device_index))
                 scan_nonfinite(self._checksum_regions(groups, addresses, sizes, len(keys)), sums, 0, stream,
                                sums=sums, scan=False)
                 snapshot.checksums = torch.zeros(sums.numel(), dtype=torch.int64, pin_memory=True)
@@ -3110,19 +3116,29 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         regions = self._checksum_regions(page_groups, addresses, sizes, len(keys))
         scan_pages = [i for i in range(len(keys)) for _ in sizes[i]]
         device = torch.device("cuda", self._device_index)
-        counts = torch.zeros(2, dtype=torch.int64, device=device)
-        per = torch.zeros(len(regions), dtype=torch.int32, device=device)
-        sums = torch.zeros(len(keys) * self._trailer_regions, dtype=torch.int64, device=device) if verify else None
-        scan_nonfinite(regions, counts, self._kv_element_size, stream, per, sums=sums, scan=self._nonfinite_scan)
-        (stream or torch.cuda.current_stream()).synchronize()
-        elements = int(counts[0].item()) if self._nonfinite_scan else 0
+        # The zero-fills, the kernel and the reads all on `stream`. Allocated on the thread's current (default) stream,
+        # as before, the fills were unordered with the kernel on the loader's non-blocking stream: a fill that ran after
+        # the kernel zeroed its sums (every page of the load "mismatched", C8h 2002015) and counts (non-finite pages
+        # missed).
+        with torch.cuda.stream(stream) if stream is not None else _nullcontext():
+            counts = torch.zeros(2, dtype=torch.int64, device=device)
+            per = torch.zeros(len(regions), dtype=torch.int32, device=device)
+            sums = (
+                torch.zeros(len(keys) * self._trailer_regions, dtype=torch.int64, device=device) if verify else None
+            )
+            scan_nonfinite(regions, counts, self._kv_element_size, stream, per, sums=sums, scan=self._nonfinite_scan)
+            (stream or torch.cuda.current_stream()).synchronize()
+            elements = int(counts[0].item()) if self._nonfinite_scan else 0
+            per_host = per.tolist() if elements else []
+            sums_host = sums.tolist() if verify else []
         bad = set()
         if elements:
-            bad.update(page for page, count in zip(scan_pages, per.tolist()) if count)
+            bad.update(page for page, count in zip(scan_pages, per_host) if count)
         mismatched: Dict[int, List[int]] = {}
         unverified = 0
+        got: List[int] = []
         if verify:
-            got = [v & _U64 for v in sums.tolist()]
+            got = [v & _U64 for v in sums_host]
             regions_per = self._trailer_regions
             for i in range(len(keys)):
                 expected = trailers[i] if i < len(trailers) else None
@@ -3180,6 +3196,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"{mismatched[i]} (region bytes {[int(z) for z in sizes[i]]})"
                 for i in sorted(mismatched)[:4]
             )
+            if mismatched and got:
+                detail += "; " + self._describe_mismatches(keys, sizes, trailers, got, mismatched)
             logger.warning(
                 f"mooncake-store rank {self._rank} load verification: the load of request(s) "
                 f"{sorted({entry.request_id for entry in transfers})} brought {len(mismatched)} pages whose checksum "
@@ -3191,6 +3209,39 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                    if elements else "")
             )
         return elements + len(mismatched)
+
+    def _describe_mismatches(self, keys, sizes, trailers, got, mismatched, limit: int = 4) -> str:
+        """Why pages mismatched (rare path, host only): how many computed sums are all zero (the old buffer race), how
+        many carry a trailer at all, and whether a page holds exactly the bytes another page of this load was saved
+        with (a permutation: its content sums equal that page's trailer minus that key's binding)."""
+        per = self._trailer_regions
+        content = {}
+        for j, key in enumerate(keys):
+            expected = trailers[j] if j < len(trailers) else None
+            if expected is None:
+                continue
+            n = len(sizes[j])
+            content[tuple((int(v) - key_term(key, r, int(sizes[j][r]))) & _U64 for r, v in
+                          enumerate(expected[:n]))] = j
+        zero = no_trailer = 0
+        moved = []
+        for i in sorted(mismatched):
+            n = len(sizes[i])
+            mine = tuple(got[i * per:i * per + n])
+            zero += int(not any(mine))
+            no_trailer += int(i >= len(trailers) or trailers[i] is None)
+            j = content.get(mine)
+            if j is not None and j != i:
+                moved.append((i, j))
+        examples = ", ".join(f"page {i} ({keys[i]}) holds page {j}'s bytes ({keys[j]})" for i, j in moved[:limit])
+        first = sorted(mismatched)[0]
+        return (
+            f"mismatch diagnosis: {zero} of {len(mismatched)} with all-zero computed sums, {no_trailer} without a "
+            f"valid trailer, {len(moved)} holding another page of this load (permutation)"
+            f"{': ' + examples if examples else ''}"
+            f"; page {first}: computed {[hex(v) for v in got[first * per:first * per + len(sizes[first])]]} trailer "
+            f"{[hex(v) for v in trailers[first]] if first < len(trailers) and trailers[first] else None}"
+        )
 
     def _describe_nonfinite_pages(self, keys, addresses, sizes, page_groups, bad_pages, limit: int = 4) -> str:
         """Where the non-finite elements sit in the first `limit` bad pages (rare path; one device-to-host copy per
