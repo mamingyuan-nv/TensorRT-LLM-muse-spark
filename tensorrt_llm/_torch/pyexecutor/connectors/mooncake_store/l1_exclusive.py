@@ -331,6 +331,10 @@ class CudaOps:
         self._timings.append((started, finished))
         return done
 
+    def drain(self) -> None:
+        """Wait for every copy issued so far (a failed pre-save gives its ring range back only after them)."""
+        self._copy.synchronize()
+
     def take_copy_ms(self) -> Tuple[float, int]:
         """GPU milliseconds of the copies that have completed since the last call, and how many."""
         total, count, pending = 0.0, 0, []
@@ -353,18 +357,30 @@ class KvCacheMatcher:
 
     requires_hold = True
 
-    def __init__(self, impl, tokens_per_block: int):
+    def __init__(self, impl, tokens_per_block: int, backoff: int = 0):
         from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope
 
         self._impl = impl
         self._scope = ReuseScope(lora_id=None, salt=None)
         self._tokens_per_block = int(tokens_per_block)
+        #: The manager's reuse match backoff (tokens a match leaves for the drafter, `reuse_match_backoff`).
+        self.backoff = int(backoff)
 
     def match_groups(self, tokens: bytes, groups: Sequence[int]):
         """Per group, (tokens of the whole blocks matched, [(page, tokens_per_block) or None per block])."""
-        cache = self._impl.create_kv_cache(self._scope, np.frombuffer(tokens, dtype="<i4"))
+        view = np.frombuffer(tokens, dtype="<i4")
+        cache = self._impl.create_kv_cache(self._scope, view)
         try:
-            blocks = int(cache.num_committed_tokens) // self._tokens_per_block
+            matched = int(cache.num_committed_tokens)
+            blocks = matched // self._tokens_per_block
+            if (
+                self.backoff > 0
+                and matched % self._tokens_per_block
+                and len(view) - matched <= self.backoff
+            ):
+                # The match backoff cut the path's last block short; the cache holds that block's page all the
+                # same (the tree's committed page, held as is: the copy a partial reuse makes waits for resume).
+                blocks += 1
             out = []
             for group in groups:
                 indices = list(cache.get_aggregated_page_indices(int(group), valid_only=False))[
@@ -519,6 +535,15 @@ class _Stats:
         entry[1] = max(entry[1], ms)
 
 
+class _PresaveBatch:
+    """One pre-save put: its blocks, and those the byte guard let through (all of them until it ran)."""
+
+    __slots__ = ("kept",)
+
+    def __init__(self, wires: List[int]):
+        self.kept = wires
+
+
 # ---- the pre-saver ----
 
 
@@ -613,6 +638,10 @@ class L1Presaver:
         self._promotions: Dict[int, Tuple[bytes, int]] = {}
         #: Blocks the byte guard refused (save threads append, the executor thread applies).
         self._guard_dropped: Deque[int] = deque()
+        #: Blocks of pre-save puts that came back short (save threads append, the executor thread applies).
+        self._put_failed: Deque[int] = deque()
+        #: Resolved blocks whose reference found no room in the sample buffer yet (captured in a later iteration).
+        self._capture_wait: List[MirrorNode] = []
         self._guard_logged = 0
         self._stats = _Stats()
         self._reported_counts = dict(self.mirror.counts)
@@ -644,7 +673,18 @@ class L1Presaver:
                 "written through as before"
             )
             return None
-        presaver = cls(worker, L1Settings.from_env())
+        settings = L1Settings.from_env()
+        if settings.resolver == "introspection":
+            from ..l1_peer.global_settings import l1_global_enabled
+
+            if l1_global_enabled():
+                logger.warning(
+                    f"mooncake-store rank {worker._rank}: {RESOLVE_ENV}=introspection ignored: the cross-worker "
+                    "L1's pin thread creates and closes KV caches beside the executor thread, and the unlocked "
+                    "lookup would walk the radix tree under it; resolving with the locked transient cache"
+                )
+                settings = dataclasses.replace(settings, resolver="cache")
+        presaver = cls(worker, settings)
         logger.warning(
             f"mooncake-store rank {worker._rank}: L1-exclusive armed (engages at the first executor iteration): "
             f"full-attention groups {list(presaver.fa_groups)}, {presaver.block_bytes} B per block, byte guard "
@@ -670,6 +710,8 @@ class L1Presaver:
         sink.set_target_life_cycle(int(self.fa_groups[0]))
         self._sink = sink
         self._matcher = self._matcher_factory(impl)
+        if isinstance(self._matcher, KvCacheMatcher):
+            self._matcher.backoff = int(getattr(kv_cache_manager, "reuse_match_backoff", 0) or 0)
         self.engaged = True
         s = self._settings
         gib = float(1 << 30)
@@ -772,17 +814,26 @@ class L1Presaver:
     # ---- save side (save threads) ----
 
     def _on_put(
-        self, landed: bool, written: int, present: int, written_bytes: int, pages: int
+        self, batch: "_PresaveBatch", landed: bool, written: int, present: int, written_bytes: int
     ) -> None:
+        """A pre-save put's result (save thread). Which pages of a short put failed is not known: every block the
+        byte guard let through goes back to the cold end unsaved, and the executor thread pre-saves it again."""
+        pages = len(batch.kept) * len(self.fa_groups)
+        failed = max(0, pages - written - present) if landed else pages
         with self._lock:
             puts = self._stats.puts
             puts["items"] += 1
             puts["written"] += written
             puts["present"] += present
-            puts["failed"] += pages - written - present if landed else pages
+            puts["failed"] += failed
+            if failed:
+                self._put_failed.extend(batch.kept)
 
     def _guard(
-        self, snapshot: _Snapshot, blocks: List[Tuple[int, bytes, List[int], int, List]]
+        self,
+        snapshot: _Snapshot,
+        blocks: List[Tuple[int, bytes, List[int], int, List]],
+        batch: "_PresaveBatch",
     ) -> _Snapshot:
         """The byte guard (save thread, after the copy completed, before the put): keep a block's pages only if the
         samples of what was copied and of the device page after the copy both equal its reference.
@@ -792,6 +843,7 @@ class L1Presaver:
         """
         keep: List[int] = []
         dropped: List[Tuple[int, str]] = []
+        kept_blocks: List[int] = []
         for wire, ref, pages, post, what in blocks:
             try:
                 got = b"".join(
@@ -805,6 +857,7 @@ class L1Presaver:
                 continue
             if got == ref and after == ref:
                 keep.extend(pages)
+                kept_blocks.append(wire)
                 continue
             first = next((i for i, (a, b) in enumerate(zip(got, ref)) if a != b), None)
             moved = next((i for i, (a, b) in enumerate(zip(after, ref)) if a != b), None)
@@ -827,6 +880,7 @@ class L1Presaver:
                     f"mooncake-store rank {self._rank} L1-exclusive byte guard: dropped block {wire:#x} instead of "
                     f"publishing it ({detail}); {count} dropped so far"
                 )
+        batch.kept = kept_blocks
         if not dropped:
             return snapshot
         meta = snapshot.meta
@@ -847,8 +901,14 @@ class L1Presaver:
     def presave(self, kv_cache_manager, current_stream=None, execution_stream=None) -> None:
         """Once per executor iteration, before scheduling allocates: resolve, then pre-save (executor thread)."""
         began = time.perf_counter()
-        if not self.engaged and not self._bind(kv_cache_manager):
-            return
+        if not self.engaged:
+            try:
+                bound = self._bind(kv_cache_manager)
+            except Exception as exc:  # noqa: BLE001 - a pre-save is an optimisation; the forward must go on
+                self._disable(f"binding failed: {type(exc).__name__}: {exc}")
+                return
+            if not bound:
+                return
         try:
             self._step([s for s in (current_stream, execution_stream) if s is not None])
             self._errors = 0
@@ -865,8 +925,15 @@ class L1Presaver:
         stats.iters += 1
         stats.host_ms.append(1e3 * (time.perf_counter() - began))
         if time.monotonic() - stats.since >= LOAD_STATS_INTERVAL:
-            self.mirror.expire_holds(HOLD_TTL_S)
-            logger.info(f"mooncake-store rank {self._rank} L1-exclusive: {self.report()}")
+            try:
+                # Behind the KV events still waiting, like any release.
+                self._mirror_call(self.mirror.expire_holds, HOLD_TTL_S)
+                logger.info(f"mooncake-store rank {self._rank} L1-exclusive: {self.report()}")
+            except Exception as exc:  # noqa: BLE001 - the report must not stop the executor
+                stats.reset(time.monotonic())
+                logger.error(
+                    f"mooncake-store rank {self._rank} L1-exclusive report failed: {type(exc).__name__}: {exc}"
+                )
 
     def _step(self, fence: Sequence) -> None:
         stats = self._stats
@@ -881,6 +948,8 @@ class L1Presaver:
         self._update_rate()
         while self._guard_dropped:
             self.mirror.guard_dropped(self._guard_dropped.popleft())
+        while self._put_failed:
+            self.mirror.put_failed(self._put_failed.popleft())
         self._harvest_samples()
         t1 = time.perf_counter()
         stats.phase("apply", t1 - t0)
@@ -1044,33 +1113,45 @@ class L1Presaver:
         work = released + held
         matches = 0
         left = 0
-        resolved: List[MirrorNode] = []
+        # Blocks resolved earlier whose reference found no room then go first (still the block's page while the
+        # block is in the tree: a committed page never changes).
+        resolved: List[MirrorNode] = [
+            n
+            for n in self._capture_wait
+            if mirror.nodes.get(n.wire) is n and n.slots is not None and n.ref is None
+        ]
+        self._capture_wait = []
         tried = set()
-        for index, tip in enumerate(work):
-            if len(resolved) >= room or (
-                matches and (matches + groups > max_matches or time.perf_counter() >= deadline)
-            ):
-                left = len(work) - index
-                break
-            matches += self._resolve_path(tip, now, resolved, tried)
-        else:
-            for candidate in list(islice(reversed(mirror.pending.values()), RESOLVE_CANDIDATES)):
-                if (
-                    len(resolved) >= room
-                    or matches + groups > max_matches
-                    or time.perf_counter() >= deadline
+        try:
+            for index, tip in enumerate(work):
+                if len(resolved) >= room or (
+                    matches and (matches + groups > max_matches or time.perf_counter() >= deadline)
                 ):
+                    left = len(work) - index
                     break
-                if candidate.wire not in tried:
-                    matches += self._resolve_path(candidate, now, resolved, tried)
-        self._resolve_carry = self._resolve_carry + 1 if left else 0
-        stats = self._stats
-        stats.matches += matches
-        if left:
-            stats.tips_left_iters += 1
-            stats.tips_left = max(stats.tips_left, left)
-        if resolved:
-            self._capture(resolved, iteration, fence)
+                matches += self._resolve_path(tip, now, resolved, tried)
+            else:
+                for candidate in list(
+                    islice(reversed(mirror.pending.values()), RESOLVE_CANDIDATES)
+                ):
+                    if (
+                        len(resolved) >= room
+                        or matches + groups > max_matches
+                        or time.perf_counter() >= deadline
+                    ):
+                        break
+                    if candidate.wire not in tried:
+                        matches += self._resolve_path(candidate, now, resolved, tried)
+        finally:
+            # Whatever was resolved before a lookup raised still gets its reference.
+            self._resolve_carry = self._resolve_carry + 1 if left else 0
+            stats = self._stats
+            stats.matches += matches
+            if left:
+                stats.tips_left_iters += 1
+                stats.tips_left = max(stats.tips_left, left)
+            if resolved:
+                self._capture(resolved, iteration, fence)
 
     def _resolve_path(
         self, candidate: MirrorNode, now: float, resolved: List[MirrorNode], tried: set
@@ -1085,9 +1166,19 @@ class L1Presaver:
             and not mirror.released_within(candidate, RELEASE_GRACE_S, now)
         ):
             # The transient cache's close would re-push pages nobody holds any more at the most-recent end. Give up
-            # unless the scheduler's hold may still wait in the backlog.
+            # (with the unresolved blocks above it that nobody holds either) unless the scheduler's hold may still
+            # wait in the backlog.
             if not self._backlog:
-                mirror.resolve_failed(candidate, "unheld", give_up_after=1)
+                cursor: Optional[MirrorNode] = candidate
+                while (
+                    cursor is not None
+                    and mirror.pending.get(cursor.wire) is cursor
+                    and cursor.slots is None
+                    and not mirror.is_held(cursor)
+                    and not mirror.released_within(cursor, RELEASE_GRACE_S, now)
+                ):
+                    mirror.resolve_failed(cursor, "unheld", give_up_after=1)
+                    cursor = cursor.parent
             return 0
         walk = self._path_tokens(candidate)
         if walk is None:
@@ -1117,38 +1208,45 @@ class L1Presaver:
         return len(self.fa_groups)
 
     def _path_tokens(self, node: MirrorNode) -> Optional[Tuple[bytes, List[MirrorNode]]]:
-        """The tokens of the path root..`node`, and the nodes from `node` up to the first one whose path is cached
-        (inclusive, newest first); None when the chain above is not whole.
+        """The tokens of the path root..`node`, and its tail: `node` and the unresolved pending blocks above it, up to
+        and including the first block that is not (resolved before, or given up), newest first; None when the chain
+        above is not whole.
 
         A prompt is committed chunk by chunk, each chunk's run hanging off the previous one's last block, so the
-        previous path is reused instead of walking a long chain from its root every chunk.
+        tokens come from the nearest path matched lately (PATH_CACHE) instead of a walk from the root every chunk.
         """
-        tail: List[MirrorNode] = []
+        walk: List[MirrorNode] = []
         prefix = b""
         cursor: Optional[MirrorNode] = node
         while cursor is not None:
             cached = self._paths.get(cursor.wire)
             if cached is not None and cached[0] is cursor:
                 prefix = cached[1]
-                tail.append(cursor)
                 break
-            tail.append(cursor)
+            walk.append(cursor)
             cursor = cursor.parent
-        base = len(prefix) // (4 * self.tokens_per_block)
-        top = tail[-1]
-        uncached = tail[:-1] if prefix else tail
-        if not prefix and top.depth != 0:
+        if cursor is None:
+            if not walk or walk[-1].depth != 0:
+                return None
+        elif cursor.depth != len(prefix) // (4 * self.tokens_per_block) - 1:
             return None
-        if prefix and top.depth != base - 1:
-            return None
-        for below, above in zip(tail, tail[1:]):
+        chain = walk if cursor is None else [*walk, cursor]
+        for below, above in zip(chain, chain[1:]):
             if below.conn is None or below.depth != above.depth + 1:
                 return None
-        tokens = prefix + b"".join(n.tokens for n in reversed(uncached))
+        tokens = prefix + b"".join(n.tokens for n in reversed(walk))
         self._paths[node.wire] = (node, tokens)
         self._paths.move_to_end(node.wire)
         while len(self._paths) > PATH_CACHE:
             self._paths.popitem(last=False)
+        pending = self.mirror.pending
+        tail: List[MirrorNode] = []
+        cursor = node
+        while cursor is not None:
+            tail.append(cursor)
+            if cursor.slots is not None or pending.get(cursor.wire) is not cursor:
+                break
+            cursor = cursor.parent
         return tokens, tail
 
     def _sample_sources(self, node: MirrorNode) -> List[Tuple[int, int]]:
@@ -1163,14 +1261,19 @@ class L1Presaver:
 
     def _capture(self, nodes: List[MirrorNode], iteration: int, fence: Sequence) -> None:
         """Copy the reference samples of freshly resolved blocks to pinned memory, after their producing writes."""
-        size = len(nodes) * self.ref_len
-        offset = self._samples.take(size)
-        if offset is None:
-            # No room (the buffer holds a few iterations' worth): resolve them again later.
-            for node in nodes:
-                node.slots = None
+        count = len(nodes)
+        offset = self._samples.take(count * self.ref_len)
+        while offset is None and count > 1:
+            count //= 2
+            offset = self._samples.take(count * self.ref_len)
+        if count < len(nodes) or offset is None:
+            # No room for all (the buffer holds a few iterations' worth): the rest keep their pages and get their
+            # references in a later iteration.
+            self._capture_wait.extend(nodes[count:] if offset is not None else nodes)
             self._stats.refs_short += 1
-            return
+            if offset is None:
+                return
+            nodes = nodes[:count]
         base = self._samples.base + offset
         dsts: List[int] = []
         srcs: List[int] = []
@@ -1206,14 +1309,13 @@ class L1Presaver:
         """Copy `nodes`' pages into the ring, then their samples once more from the device, and queue the put (with
         the byte guard) on the save threads, as copy-on-save does."""
         worker = self._worker
-        page_count = len(nodes) * len(self.fa_groups)
         need = len(nodes) * (self.block_bytes + self.ref_len)
         ring = worker._snapshot_ring
         offset = ring.take(need)
         if offset is None:
             self._stats.ring_full += 1
             return
-        queued = False
+        queued = issued = False
         try:
             base = ring.address(offset)
             post_base = base + len(nodes) * self.block_bytes
@@ -1263,10 +1365,11 @@ class L1Presaver:
             transfers = RequestTransfers(PRESAVE_REQUEST_ID, pages)
             meta = worker._dg2_meta([transfers]) if worker._dg2 is not None else None
             snapshot = _Snapshot(offset, keys, slot_addresses, totals, meta)
+            batch = _PresaveBatch([node.wire for node in nodes])
             snapshot.on_put = lambda landed, written, present, nbytes: self._on_put(
-                landed, written, present, nbytes, page_count
+                batch, landed, written, present, nbytes
             )
-            snapshot.verify = lambda snap: self._guard(snap, guard)
+            snapshot.verify = lambda snap: self._guard(snap, guard, batch)
             picked = (
                 [i for i in range(len(keys)) if worker._dg2_selected(meta[i][1], keys[i])]
                 if meta
@@ -1288,6 +1391,7 @@ class L1Presaver:
             # Recorded for the alias diagnostic while the pages are read; released once the copy is ordered.
             worker._claim([transfers], "presave")
             try:
+                issued = True
                 done = self._ops.copy(
                     dsts,
                     srcs,
@@ -1303,6 +1407,11 @@ class L1Presaver:
             queued = True
         finally:
             if not queued:
+                if issued:
+                    # Some copies may be on the stream already: the range is free once they are done.
+                    drain = getattr(self._ops, "drain", None)
+                    if drain is not None:
+                        drain()
                 ring.give_back(offset)
         self.mirror.mark_saved(nodes)
         self._stats.queued_blocks += len(nodes)
@@ -1349,7 +1458,7 @@ class L1Presaver:
             f"now), window {self.window_bytes / gib:.1f} GiB (max {stats.window_bytes_max / gib:.1f}); presaved "
             f"{stats.queued_blocks} blocks ({stats.queued_bytes / gib:.2f} GiB, "
             f"{stats.queued_bytes / gib / elapsed:.3f} GiB/s) in {elapsed:.0f}s; puts written {p['written']} "
-            f"present {p['present']} failed {p['failed']}; byte "
+            f"present {p['present']} failed {p['failed']} ({d['put_failed']} blocks sent back); byte "
             f"guard checked {g['checked']} dropped {g['dropped']}; L1 removals {d['removed']}: presaved "
             f"{d['removed_presaved']}, lost {d['lost']} ({d['lost'] * block_gib:.2f} GiB, f "
             f"{100.0 * d['lost'] / max(1, leaving):.2f} %: never tried {d['lost_never_tried']}, unresolved "

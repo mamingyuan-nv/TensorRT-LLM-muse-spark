@@ -961,6 +961,105 @@ def test_locked_resolution_takes_a_run_its_request_just_released(fake_store, l1_
         assert mirror.counts["resolve_unheld"] == 2 and not mirror.pending
 
 
+def test_a_retried_run_end_resolves_the_blocks_above_it_too(fake_store, l1_env, monkeypatch):
+    # The first lookup finds none of the chunk (its tip stays pending for a retry); the retry matches the path cached
+    # by the first and must still resolve every pending block of the chunk, not the tip alone (with newer chunks
+    # stored meanwhile, no other lookup would reach them).
+    monkeypatch.setattr(l1_exclusive, "RESOLVE_CANDIDATES", 0)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, matcher = FakeSink(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        tokens = prompt(1000, 3)
+        presaver.hold(1, chain(tokens), 3)
+        sink.push(stored(tokens))
+        iterate(worker, kvm)
+        mirror = presaver.mirror
+        assert mirror.counts["resolve_unreachable"] == 3 and len(mirror.pending) == 3
+        matcher.add(tokens, [4, 5, 6])
+        iterate(worker, kvm, 2)
+        assert len(matcher.calls) == 2
+        assert all(mirror.nodes[w].resolved for w in wires(tokens)) and not mirror.pending
+
+
+def test_references_without_room_wait_for_a_later_iteration_with_their_pages(
+    fake_store, l1_env, monkeypatch
+):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, matcher = FakeSink(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        # Room for two references at a time; the batch of one iteration is never harvested before the next.
+        presaver._samples = l1_exclusive._SampleBuffer(presaver._samples.base, 2 * presaver.ref_len)
+        tokens = prompt(1000, 5)
+        presaver.hold(1, chain(tokens), 5)
+        matcher.add(tokens, [1, 2, 3, 4, 5])
+        sink.push(stored(tokens))
+        iterate(worker, kvm)
+        assert len(matcher.calls) == 1 and presaver._stats.refs_short == 1
+        assert len(presaver._capture_wait) == 3
+        iterate(worker, kvm, 4)
+        mirror = presaver.mirror
+        # One lookup in all: the waiting blocks kept their pages.
+        assert len(matcher.calls) == 1
+        assert all(mirror.nodes[w].resolved for w in wires(tokens)) and not mirror.pending
+        assert [mirror.nodes[w].slots for w in wires(tokens)] == [(1,), (2,), (3,), (4,), (5,)]
+
+
+def test_a_lookup_that_raises_keeps_what_the_pass_resolved_before_it(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink = FakeSink()
+
+        class Raising(FakeMatcher):
+            def __call__(self, tokens, life_cycle_id):
+                if len(self.calls) == 1:
+                    self.calls.append(("raised", life_cycle_id))
+                    raise RuntimeError("lookup failed")
+                return super().__call__(tokens, life_cycle_id)
+
+        matcher = Raising()
+        presaver, kvm = engage(worker, matcher, sink=sink)
+        a, b = prompt(1000, 2), prompt(2000, 2)
+        presaver.hold(1, chain(a), 2)
+        presaver.hold(2, chain(b), 2)
+        matcher.add(a, [1, 2])
+        matcher.add(b, [3, 4])
+        sink.push(stored(a), stored(b))
+        iterate(worker, kvm)  # b (newest held) resolves, a's lookup raises
+        assert presaver._errors == 1
+        iterate(worker, kvm, 2)
+        mirror = presaver.mirror
+        assert all(node.resolved for node in mirror.by_conn.values()) and not mirror.pending
+
+
+def test_a_short_put_sends_its_blocks_back_to_be_presaved_again(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        fail = {"left": 1}
+        put = fake_store.batch_put_from_multi_buffers
+
+        def flaky(keys, addresses, sizes, *args, **kwargs):
+            if fail["left"]:
+                fail["left"] -= 1
+                return [-1] * len(keys)
+            return put(keys, addresses, sizes, *args, **kwargs)
+
+        fake_store.batch_put_from_multi_buffers = flaky
+        tokens = prompt(1000, 2)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5])
+        iterate(worker, kvm)  # pre-saved; the put fails
+        wait_for(lambda: presaver._stats.puts["failed"] == 2)
+        mirror = presaver.mirror
+        iterate(worker, kvm)  # the failure comes back: unsaved, cold again, and pre-saved once more
+        assert mirror.counts["put_failed"] == 2
+        wait_for(lambda: len(fake_store.objects) == 2)
+        assert len(ops.copies) == 2
+        assert all(node.saved_at is not None for node in mirror.by_conn.values())
+
+
 def test_presave_waits_for_the_oldest_retained_iteration_of_old_blocks(fake_store, l1_env):
     device = DeviceMemory()
     with make_worker(fake_store, device) as worker:
@@ -1088,6 +1187,42 @@ def test_kv_cache_matcher_reads_a_transient_cache_and_always_closes_it():
     with pytest.raises(RuntimeError):
         matcher.match_groups(array("i", [13] * tpb).tobytes(), (0,))
     assert matcher.requires_hold and not l1_exclusive.NativeMatcher.requires_hold
+    # With the manager's reuse match backoff (a drafter's lookahead), the match stops short of the path's last block
+    # by at most that many tokens; the cache holds that block's page all the same.
+    matcher.backoff = (
+        tpb - 1
+    )  # the fake matched 2 blocks and 1 token of 3 blocks: tpb - 1 tokens short
+    out = matcher.match_groups(tokens, (0, 1))
+    assert out == [(3 * tpb, [(7, tpb), None, (9, tpb)]), (3 * tpb, [(4, tpb), (5, tpb), (6, tpb)])]
+    matcher.backoff = (
+        tpb - 2
+    )  # shorter than the backoff explains: the last block is not vouched for
+    assert matcher.match_groups(tokens, (1,)) == [(2 * tpb, [(4, tpb), (5, tpb)])]
+
+
+def test_presaver_hands_the_managers_match_backoff_to_the_locked_resolver(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        presaver = worker.l1_presaver
+        presaver._ops = FakeOps()
+        kvm = SimpleNamespace(
+            impl=object(), l1_exclusive_event_sink=FakeSink(), reuse_match_backoff=3
+        )
+        worker.l1_presave(kvm, "current", "execution")
+        assert isinstance(presaver._matcher, l1_exclusive.KvCacheMatcher)
+        assert presaver._matcher.backoff == 3
+
+
+def test_unlocked_resolution_is_refused_beside_the_cross_worker_pin_thread(
+    fake_store, l1_env, monkeypatch
+):
+    from tensorrt_llm._torch.pyexecutor.connectors.l1_peer import global_settings
+
+    monkeypatch.setenv(l1_exclusive.RESOLVE_ENV, "introspection")
+    monkeypatch.setattr(global_settings, "l1_global_enabled", lambda: True)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        assert worker.l1_presaver._settings.resolver == "cache"
 
 
 class SlowEvent(FakeEvent):

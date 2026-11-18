@@ -81,7 +81,6 @@ class MirrorNode:
     __slots__ = (
         "wire",
         "parent",
-        "children",
         "depth",
         "tokens",
         "conn",
@@ -97,7 +96,6 @@ class MirrorNode:
     def __init__(self, wire: int):
         self.wire = wire
         self.parent: Optional["MirrorNode"] = None
-        self.children: Optional[List["MirrorNode"]] = None
         #: Block ordinal (0 = first block of the prompt); -1 when the chain above is unknown.
         self.depth = -1
         #: The block's token ids, int32 little endian (concatenated along a path for the slot lookup).
@@ -211,6 +209,7 @@ class L1Mirror:
                 "resolve_conflict",
                 "release_mismatch",
                 "guard_dropped",
+                "put_failed",
             ),
             0,
         )
@@ -312,11 +311,6 @@ class L1Mirror:
                 elif parent is not None and parent.conn is not None:
                     conn = _digest(parent.conn, block_q)
             node.parent = parent
-            node.children = (
-                None
-                if node.children is None
-                else [c for c in node.children if c.wire in self.nodes]
-            )
             node.depth = (
                 0
                 if parent_wire is None and index == 0
@@ -336,10 +330,6 @@ class L1Mirror:
             node.last_skip = None
             node.released_at = None if conn is None else self.released_early.pop(conn, None)
             self.nodes[wire] = node
-            if parent is not None:
-                if parent.children is None:
-                    parent.children = []
-                parent.children.append(node)
             self.counts["stored"] += 1
             if conn is None:
                 self.counts["stored_untracked"] += 1
@@ -360,21 +350,23 @@ class L1Mirror:
         hands the role to its parent while that is still pending (oldest first: resolved after the fresh tips)."""
         self.lru.pop(node.wire, None)
         self.cold_saved.pop(node.wire, None)
+        self._drop_pending(node)
+        if node.conn is not None and self.by_conn.get(node.conn) is node:
+            del self.by_conn[node.conn]
+
+    def _drop_pending(self, node: MirrorNode) -> None:
+        """`node` is resolved no more: out of `pending`; a tip hands its role to its parent while that is pending."""
         self.pending.pop(node.wire, None)
         if self.tips.pop(node.wire, None) is not None:
             above = node.parent
             if (
                 above is not None
                 and self.pending.get(above.wire) is above
+                and above.slots is None
                 and above.wire not in self.tips
             ):
                 self.tips[above.wire] = above
                 self.tips.move_to_end(above.wire, last=False)
-        if node.conn is not None and self.by_conn.get(node.conn) is node:
-            del self.by_conn[node.conn]
-        parent = node.parent
-        if parent is not None and parent.children:
-            parent.children = [c for c in parent.children if c is not node]
 
     def _account_removal(self, node: MirrorNode) -> None:
         self.counts["removed"] += 1
@@ -430,7 +422,7 @@ class L1Mirror:
         if node.slots is not None and node.slots != tuple(slots):
             self.counts["resolve_conflict"] += 1
             self.unresolve(node, "unresolved")
-            self.pending.pop(node.wire, None)
+            self._drop_pending(node)
             return False
         if node.slots is None:
             node.slots = tuple(slots)
@@ -447,7 +439,7 @@ class L1Mirror:
         self.counts[f"resolve_{reason}"] += 1
         node.resolve_tries += 1
         if node.resolve_tries >= give_up_after:
-            self.pending.pop(node.wire, None)
+            self._drop_pending(node)
 
     def unresolve(self, node: MirrorNode, reason: str) -> None:
         """Forget the block's pages and reference (never pre-saved again in this stay in the tree)."""
@@ -579,6 +571,18 @@ class L1Mirror:
             if self.lru.pop(node.wire, None) is not None:
                 self.cold_saved[node.wire] = node
             self.counts["presaved"] += 1
+
+    def put_failed(self, wire: int) -> None:
+        """A put of block `wire` came back short (which of its batch's pages failed is not known): the store may
+        not hold it, so it goes back to the cold end unsaved and is pre-saved again (a held copy is "present")."""
+        self.counts["put_failed"] += 1
+        node = self.nodes.get(wire)
+        if node is None or node.saved_at is None:
+            return
+        node.saved_at = None
+        if self.cold_saved.pop(wire, None) is not None:
+            self.lru[wire] = node
+            self.lru.move_to_end(wire, last=False)
 
     def guard_dropped(self, wire: int) -> None:
         """The byte guard refused the copy of block `wire`: not in the store, and its pages are no longer trusted."""
