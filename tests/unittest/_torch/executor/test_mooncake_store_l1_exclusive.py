@@ -1,0 +1,1221 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for L1/L2 exclusivity of full-attention KV (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE).
+
+What matters: the mirror keeps KVCM's full-attention eviction order (release deepest first, holds out, reuse touches
+the shared prefix); blocks are resolved (pages and a byte reference) at store time, while their committer holds them,
+and only resolved blocks are pre-saved; the pre-save copies the coldest blocks' exact bytes under the keys
+write-through would have used, orders its copy after the blocks' producing iteration while fencing both executor
+streams, and the byte guard drops any block whose copied or post-copy bytes differ from its reference instead of
+publishing it; the window follows the eviction rate; per-iteration bytes and lookups are bounded; losses are counted
+by reason; the evictor demotes only full-attention blocks of ends a load fully promoted; and with the switch off
+nothing changes.
+
+Runs without a GPU, KVCM or Mooncake: CUDA is stubbed explicitly (`torch.cuda.is_available` is patched to False and
+the pre-saver's CUDA work is a fake that copies host memory), the store is an in-process fake that keeps the bytes it
+is handed, the "device" pages are a host buffer the layout points at, and KVCM's event sink and slot lookup are fakes
+driven by the test.
+"""
+
+import contextlib
+import ctypes
+import hashlib
+import json
+import struct
+import threading
+import time
+from array import array
+from pathlib import Path
+from types import MethodType, SimpleNamespace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+    PrefixLoad,
+    RequestData,
+    SchedulerOutput,
+)
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
+    KvCacheBufferRef,
+    KvCacheLayerGroupLayout,
+    KvCacheLayout,
+    KvCacheRegion,
+)
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import eviction, l1_exclusive
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as worker_module
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.keys import BlockHashChain, ReuseScope
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.l1_mirror import (
+    DEFAULT_SEED,
+    L1Mirror,
+    wire_hash,
+)
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.metadata import (
+    PageTransfer,
+    RequestTransfers,
+)
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import (
+    MooncakeStoreConnectorScheduler,
+)
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
+    MooncakeStoreConnectorWorker,
+    PrefixHit,
+)
+from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
+
+pytestmark = pytest.mark.cpu_only
+
+TPB = 4
+PAGE = 64
+SLOTS = 16
+ENVS = (
+    l1_exclusive.L1_EXCLUSIVE_ENV,
+    l1_exclusive.PRESAVE_GIB_ENV,
+    l1_exclusive.PRESAVE_MAX_GIB_ENV,
+    l1_exclusive.PRESAVE_LEAD_S_ENV,
+    l1_exclusive.RING_RESERVE_ENV,
+    l1_exclusive.PRESAVE_MIB_PER_ITER_ENV,
+    l1_exclusive.PRESAVE_MATCHES_ENV,
+    l1_exclusive.TRUST_S_ENV,
+    l1_exclusive.DEMOTE_ENV,
+    worker_module.COPY_ON_SAVE_ENV,
+    worker_module.COPY_ON_SAVE_GIB_ENV,
+    "TRTLLM_MOONCAKE_STORE_EVICTOR",
+)
+
+
+# ---- fake KVCM keys and events ----
+
+
+def kvcm_keys(tokens, salt=b""):
+    """Stand-in block keys: chained over the tokens like KVCM's, with a salt changing the root."""
+    keys, parent = [], b"root" + salt
+    for start in range(0, len(tokens) // TPB * TPB, TPB):
+        parent = hashlib.sha256(
+            parent + struct.pack(f"<{TPB}q", *tokens[start : start + TPB])
+        ).digest()
+        keys.append(parent)
+    return keys
+
+
+def wires(tokens, salt=b""):
+    return [wire_hash(key) for key in kvcm_keys(tokens, salt)]
+
+
+def fake_root_wire(tokens):
+    """What KVCM's key of a first block is in the default scope (the fake's unsalted root)."""
+    return wires(list(tokens))[0]
+
+
+def stored(tokens, first=0, last=None, salt=b"", lora_id=None):
+    """A stored run of blocks [first, last), as the native sink coalesces it."""
+    hashes = wires(tokens, salt)
+    last = len(hashes) if last is None else last
+    return SimpleNamespace(
+        block_hashes=hashes[first:last],
+        parent_block_hash=hashes[first - 1] if first else None,
+        token_ids=list(tokens[first * TPB : last * TPB]),
+        lora_id=lora_id,
+    )
+
+
+def removed(tokens, blocks):
+    hashes = wires(tokens)
+    return SimpleNamespace(block_hashes=[hashes[block] for block in blocks])
+
+
+def chain(tokens, scope=None):
+    hashes = BlockHashChain(TPB, scope=scope)
+    hashes.extend(tokens)
+    return hashes.hashes
+
+
+def prompt(start, blocks):
+    return list(range(start, start + blocks * TPB))
+
+
+def make_mirror(clock=None, trust_s=100.0, cap=1000):
+    return L1Mirror(
+        TPB, PAGE, root_wire=fake_root_wire, cap=cap, trust_s=trust_s, clock=clock or time.monotonic
+    )
+
+
+# ---- the mirror ----
+
+
+def resolve(mirror, nodes=None, ref=b"r"):
+    """Resolve blocks directly (what the pre-saver does with a match and a captured reference)."""
+    for slot, node in enumerate(nodes if nodes is not None else list(mirror.nodes.values())):
+        if node.conn is not None:
+            mirror.set_slots(node, (slot,))
+            mirror.set_ref(node, ref)
+
+
+def test_mirror_tracks_default_scope_chains_under_the_connectors_hashes():
+    mirror = make_mirror()
+    tokens = prompt(100, 4)
+    # Two coalesced runs, the second chained on the first's last block.
+    mirror.apply([stored(tokens, 0, 2), stored(tokens, 2, 4)], 1)
+    nodes = [mirror.nodes[w] for w in wires(tokens)]
+    assert [n.conn for n in nodes] == list(chain(tokens))
+    assert [n.depth for n in nodes] == [0, 1, 2, 3]
+    assert mirror.tracked == 4 and mirror.untracked == 0
+    # All four wait for resolution, newest first; the path to a block is the prompt up to it, as int32.
+    assert mirror.next_pending() is nodes[3] and len(mirror.pending) == 4
+    path_tokens = array("i")
+    path_tokens.frombytes(b"".join(n.tokens for n in mirror.path(nodes[3])))
+    assert path_tokens.tolist() == tokens
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        stored(
+            prompt(100, 2), salt=b"tenant-a"
+        ),  # a salted root: KVCM's key is not the default scope's
+        stored(prompt(100, 2), lora_id=3),
+        SimpleNamespace(
+            block_hashes=wires(prompt(100, 1)),
+            parent_block_hash=None,
+            token_ids=[b"digest"] * TPB,
+            lora_id=None,
+        ),
+        SimpleNamespace(  # a parent the mirror never saw
+            block_hashes=wires(prompt(100, 2))[1:],
+            parent_block_hash=wires(prompt(100, 2))[0],
+            token_ids=prompt(100, 2)[TPB:],
+            lora_id=None,
+        ),
+    ],
+    ids=["salted", "lora", "digest-tokens", "unknown-parent"],
+)
+def test_mirror_leaves_other_scopes_untracked(event):
+    mirror = make_mirror()
+    mirror.apply([event], 1)
+    assert mirror.tracked == 0 and mirror.untracked == len(event.block_hashes)
+    assert not mirror.lru and not mirror.pending and mirror.select(1 << 30, 1 << 30) == []
+    mirror.apply([SimpleNamespace(block_hashes=list(event.block_hashes))], 2)
+    assert mirror.counts["removed_untracked"] == len(event.block_hashes)
+    assert mirror.counts["lost"] == 0 and mirror.last_removed == len(event.block_hashes)
+
+
+def test_mirror_release_orders_deepest_first_and_reuse_touches_the_shared_prefix():
+    mirror = make_mirror()
+    a = prompt(100, 4)
+    b = a[: 2 * TPB] + prompt(500, 2)
+    mirror.hold(1, chain(a), 4)
+    mirror.apply([stored(a)], 1)
+    # Stored while held: not evictable.
+    assert mirror.held == 4 and not mirror.lru
+    resolve(mirror)
+    mirror.release(1, [[0, 1, 2, 9]])
+    # KVCM drops the last block first: it is the least recent, block 0 the most.
+    assert [n.depth for n in mirror.lru.values()] == [3, 2, 1, 0]
+    # The request ended on another page than the tree's for block 3 (a private copy): counted, nothing more.
+    assert mirror.counts["release_mismatch"] == 1 and mirror.nodes[wires(a)[3]].slots == (3,)
+    # B reuses blocks 0-1 (they leave the cold order while held) and adds two of its own.
+    mirror.hold(2, chain(b), 4)
+    assert [n.depth for n in mirror.lru.values()] == [3, 2]
+    mirror.apply([stored(b, first=2)], 2)
+    mirror.release(2)
+    order = [(n.depth, n.conn in chain(a)) for n in mirror.lru.values()]
+    assert order == [(3, True), (2, True), (3, False), (2, False), (1, True), (0, True)]
+
+
+def test_mirror_holds_are_counted_per_request():
+    mirror = make_mirror()
+    tokens = prompt(100, 2)
+    mirror.apply([stored(tokens)], 1)
+    mirror.hold(1, chain(tokens), 2)
+    mirror.hold(2, chain(tokens), 2)
+    mirror.release(1)
+    assert not mirror.lru
+    mirror.release(2)
+    assert len(mirror.lru) == 2
+    # Releasing an unknown request, or twice, changes nothing.
+    mirror.release(2)
+    mirror.release(99)
+    assert len(mirror.lru) == 2 and not mirror.holds
+
+
+def test_mirror_selects_resolved_blocks_of_the_cold_window_within_the_budget():
+    mirror = make_mirror()
+    tokens = prompt(100, 6)
+    mirror.apply([stored(tokens)], 1)
+    nodes = [mirror.nodes[w] for w in wires(tokens)]
+    # Nothing is pre-savable before it is resolved (pages and reference both).
+    assert mirror.select(6 * PAGE, 6 * PAGE) == []
+    resolve(mirror, nodes[:5])
+    mirror.set_slots(nodes[5], (5,))
+    # Cold order: depth 0 (stored first) .. depth 5.
+    assert [n.depth for n in mirror.select(3 * PAGE, 2 * PAGE)] == [0, 1]
+    picked = mirror.select(3 * PAGE, 10 * PAGE)
+    assert [n.depth for n in picked] == [0, 1, 2]
+    mirror.mark_saved(picked[:2])
+    # Saved blocks stay in the window: one slot of it is left.
+    assert [n.depth for n in mirror.select(3 * PAGE, 10 * PAGE)] == [2]
+    assert mirror.select(2 * PAGE, 10 * PAGE) == []
+    # Block 5 has its page but no reference yet: it takes its place in the window, nothing more.
+    assert [n.depth for n in mirror.select(10 * PAGE, 10 * PAGE)] == [2, 3, 4]
+
+
+def test_mirror_resolution_gives_up_and_contradictions_undo_it():
+    mirror = make_mirror()
+    tokens = prompt(100, 2)
+    mirror.apply([stored(tokens)], 1)
+    first, second = (mirror.nodes[w] for w in wires(tokens))
+    mirror.resolve_failed(second, "unreachable")
+    assert second.wire in mirror.pending
+    mirror.resolve_failed(second, "unreachable")
+    assert second.wire not in mirror.pending and mirror.counts["resolve_unreachable"] == 2
+    assert mirror.set_slots(first, (3,)) and mirror.set_slots(first, (3,))
+    assert not mirror.set_slots(first, (4,))
+    assert first.slots is None and mirror.counts["resolve_conflict"] == 1
+
+
+def test_mirror_counts_losses_by_reason_and_resolves_a_reattached_block_again():
+    mirror = make_mirror()
+    tokens = prompt(100, 5)
+    mirror.apply([stored(tokens)], 1)
+    nodes = [mirror.nodes[w] for w in wires(tokens)]
+    resolve(mirror, nodes[:4])
+    mirror.mark_saved(nodes[:1])
+    mirror.mark_saved(nodes[1:2])
+    mirror.guard_dropped(nodes[1].wire)
+    assert nodes[1].saved_at is None and not nodes[1].resolved and nodes[1].wire in mirror.lru
+    # A rebase detaches a chain and attaches it again in one call: not a removal, but its pages are resolved afresh.
+    mirror.apply([removed(tokens, [3, 2]), stored(tokens, first=2, last=4)], 2)
+    assert mirror.counts["removed"] == 0 and mirror.counts["restored"] == 2
+    assert mirror.nodes[wires(tokens)[3]] is nodes[3] and not nodes[3].resolved
+    assert nodes[3].wire in mirror.pending and mirror.last_removed == 0
+    resolve(mirror, nodes[2:3])
+    # Leaves first, as the sink reports a subtree.
+    mirror.apply([removed(tokens, [4, 3, 2, 1, 0])], 3)
+    counts = mirror.counts
+    assert counts["removed"] == 5 and mirror.last_removed == 5
+    assert counts["removed_presaved"] == 1
+    assert counts["lost"] == 4
+    assert counts["lost_guard"] == 1  # block 1
+    assert counts["lost_unresolved"] == 2  # blocks 3 (re-attached) and 4 (never resolved)
+    assert counts["lost_never_tried"] == 1  # block 2
+    assert not mirror.nodes and not mirror.lru and not mirror.by_conn and not mirror.pending
+
+
+def test_mirror_saves_again_once_the_store_copy_is_too_old_to_trust():
+    now = [0.0]
+    mirror = make_mirror(clock=lambda: now[0], trust_s=10.0)
+    tokens = prompt(100, 1)
+    mirror.apply([stored(tokens)], 1)
+    node = mirror.nodes[wires(tokens)[0]]
+    resolve(mirror, [node])
+    mirror.mark_saved([node])
+    mirror.hold(1, chain(tokens), 1)
+    now[0] = 5.0
+    mirror.release(1)
+    assert mirror.in_store(node) and mirror.select(PAGE, PAGE) == []
+    now[0] = 30.0
+    mirror.hold(2, chain(tokens), 1)
+    mirror.release(2)
+    assert node.saved_at is None and mirror.counts["trust_expired"] == 1
+    assert mirror.select(PAGE, PAGE) == [node]
+
+
+def test_mirror_is_bounded():
+    mirror = make_mirror(cap=3)
+    mirror.apply([stored(prompt(100, 5))], 1)
+    assert len(mirror.nodes) == 3 and mirror.counts["overflow"] == 2
+
+
+def test_wire_hash_is_the_sinks_signed_big_endian_prefix():
+    assert wire_hash(bytes([0x80] + [0] * 31)) == -(1 << 63)
+    assert wire_hash(bytes([0, 0, 0, 0, 0, 0, 1, 2] + [9] * 24)) == 0x0102
+
+
+def test_sample_plan_covers_start_middle_and_end_of_each_region():
+    plan = l1_exclusive.sample_plan([4096, 64, 16])
+    assert plan == [(0, 0, 32), (0, 2048, 32), (0, 4064, 32), (1, 0, 32), (1, 32, 32), (2, 0, 16)]
+
+
+# ---- the worker side ----
+
+
+class FakeStore:
+    """Keeps every value it is handed (copied out of the caller's buffers at put time)."""
+
+    def __init__(self):
+        self.objects = {}
+        self.put_calls = []
+        self.workers = []
+        self._lock = threading.Lock()
+
+    def register_buffer(self, address, size):
+        return 0
+
+    def batch_is_exist(self, keys):
+        with self._lock:
+            return [1 if key in self.objects else 0 for key in keys]
+
+    def batch_put_from_multi_buffers(self, keys, addresses, sizes, *_args, **_kwargs):
+        with self._lock:
+            for key, buffers, lengths in zip(keys, addresses, sizes):
+                self.objects[key] = b"".join(
+                    ctypes.string_at(int(a), int(n)) for a, n in zip(buffers, lengths)
+                )
+            self.put_calls.append(list(keys))
+        return [sum(lengths) for lengths in sizes]
+
+    def batch_get_into_multi_buffers(self, keys, addresses, sizes):
+        return [-1] * len(keys)
+
+    def close(self):
+        pass
+
+
+class DeviceMemory:
+    """Host memory standing in for the KV pool: page `slot` of group `g` holds a recognisable pattern."""
+
+    def __init__(self, groups=1):
+        self.groups = groups
+        self.buffer = (ctypes.c_uint8 * (PAGE * SLOTS * groups))()
+        for index in range(len(self.buffer)):
+            self.buffer[index] = (index * 7 + index // PAGE) % 251
+        self.base = ctypes.addressof(self.buffer)
+
+    def address(self, slot, group=0):
+        return self.base + (group * SLOTS + slot) * PAGE
+
+    def page(self, slot, group=0):
+        return ctypes.string_at(self.address(slot, group), PAGE)
+
+    def scribble(self, slot, group=0):
+        """Another writer takes the page over."""
+        ctypes.memset(self.address(slot, group), 0xEE, PAGE)
+
+    def layout(self):
+        groups = tuple(
+            KvCacheLayerGroupLayout(
+                layer_group_id=g,
+                layer_ids=(g,),
+                window_size=None,
+                regions=(
+                    KvCacheRegion(
+                        base=self.base + g * SLOTS * PAGE,
+                        size=PAGE,
+                        stride=PAGE,
+                        num_slots=SLOTS,
+                        buffers=(KvCacheBufferRef(layer_id=g, role="key"),),
+                    ),
+                ),
+            )
+            for g in range(self.groups)
+        )
+        return KvCacheLayout(tokens_per_block=TPB, groups=groups)
+
+
+class FakeEvent:
+    def __init__(self, name):
+        self.name = name
+
+    def synchronize(self):
+        pass
+
+    def query(self):
+        return True
+
+
+class FakeOps:
+    """The pre-saver's CUDA work on host memory: marks are numbered per iteration, copies are memmoves (in order;
+    `between(i)` runs after copy i of a pre-save, as a writer racing the copy would)."""
+
+    def __init__(self):
+        self.marks = []
+        self.copies = []
+        self.samples = []
+        self.buffers = []
+        self.between = None
+
+    def mark(self, streams):
+        event = FakeEvent(f"iteration {len(self.marks) + 1}")
+        self.marks.append((event, list(streams)))
+        return event
+
+    def host_buffer(self, nbytes):
+        buffer = (ctypes.c_uint8 * nbytes)()
+        self.buffers.append(buffer)
+        return ctypes.addressof(buffer), buffer
+
+    def sample(self, dsts, srcs, lens, *, after, fence):
+        for dst, src, size in zip(dsts, srcs, lens):
+            ctypes.memmove(dst, src, size)
+        self.samples.append(SimpleNamespace(srcs=list(srcs), after=after, fence=list(fence)))
+        return FakeEvent("samples")
+
+    def copy(self, dsts, srcs, lens, *, after, fence, before_fn=None, after_fn=None):
+        for index, (dst, src, size) in enumerate(zip(dsts, srcs, lens)):
+            ctypes.memmove(dst, src, size)
+            if self.between is not None:
+                self.between(index)
+        self.copies.append(
+            SimpleNamespace(
+                srcs=[s for s, n in zip(srcs, lens) if n == PAGE],
+                pages=sum(1 for n in lens if n == PAGE),
+                after=after,
+                fence=list(fence),
+            )
+        )
+        return FakeEvent("copy")
+
+    def take_copy_ms(self):
+        return 0.0, 0
+
+
+class FakeSink:
+    def __init__(self):
+        self.pending = []
+        self.targets = []
+        self.stats = SimpleNamespace(dropped_events=0)
+
+    def push(self, *events):
+        self.pending.extend(events)
+
+    def set_target_life_cycle(self, life_cycle_id):
+        self.targets.append(life_cycle_id)
+
+    def drain_iteration_events(self):
+        events, self.pending = self.pending, []
+        return events
+
+
+class FakeMatcher:
+    """`reuse_match_pages` over a set of committed chains: (slot, tokens in block) per matched block."""
+
+    def __init__(self):
+        self.tree = {}
+        self.calls = []
+
+    def add(self, tokens, slots, group=0, tokens_in_block=TPB):
+        for depth, slot in enumerate(slots):
+            if slot is not None:
+                self.tree[(group, tuple(tokens[: (depth + 1) * TPB]))] = (slot, tokens_in_block)
+
+    def __call__(self, tokens, life_cycle_id):
+        values = array("i")
+        values.frombytes(tokens)
+        values = values.tolist()
+        self.calls.append((len(values) // TPB, life_cycle_id))
+        pages = []
+        for depth in range(len(values) // TPB):
+            entry = self.tree.get((life_cycle_id, tuple(values[: (depth + 1) * TPB])))
+            if entry is None:
+                break
+            pages.append(entry)
+        return len(pages) * TPB, pages
+
+
+def make_llm_args():
+    return SimpleNamespace(
+        model="/models/test-model",
+        kv_cache_config=SimpleNamespace(tokens_per_block=TPB),
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        context_parallel_size=1,
+        sparse_attention_config=None,
+        enable_attention_dp=True,
+        kv_connector_config=SimpleNamespace(
+            connector="mooncake-store", mooncake_store=SimpleNamespace(run_dir=None)
+        ),
+    )
+
+
+@pytest.fixture
+def store_config(tmp_path, monkeypatch):
+    path = tmp_path / "mooncake.json"
+    path.write_text(
+        json.dumps(
+            {
+                "metadata_server": "http://127.0.0.1:8080/metadata",
+                "master_server_address": "127.0.0.1:50051",
+                "protocol": "tcp",
+                "device_name": "",
+                "global_segment_size": "1GiB",
+                "local_buffer_size": "256MiB",
+                "model_key": "test-model",
+            }
+        )
+    )
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(path))
+    for name in ENVS:
+        monkeypatch.delenv(name, raising=False)
+    return path
+
+
+@pytest.fixture
+def fake_store(monkeypatch, store_config):
+    store = FakeStore()
+    monkeypatch.setattr(worker_module, "_open_store", lambda _config: (store, "10.0.0.1"))
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda _config, **_kwargs: None)
+    # CUDA stubbed explicitly: no device, no streams, unpinned ring; the pre-saver's CUDA work is FakeOps.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(l1_exclusive, "native_root_wire", lambda _tpb: fake_root_wire)
+    yield store
+    for worker in store.workers:
+        worker.shutdown()
+    worker_module._LOCAL_WORKER = None
+    worker_module._LOCAL_WORKER_READY.clear()
+
+
+@pytest.fixture
+def l1_env(monkeypatch):
+    """L1-exclusive on with copy-on-save, sized in pages of the fake layout (a fixed window)."""
+    monkeypatch.setenv(l1_exclusive.L1_EXCLUSIVE_ENV, "1")
+    monkeypatch.setenv(worker_module.COPY_ON_SAVE_ENV, "1")
+    set_sizes(monkeypatch, ring_pages=64, window_pages=16, iter_pages=32)
+
+
+def set_sizes(
+    monkeypatch, *, ring_pages, window_pages, iter_pages, max_window_pages=None, reserve=0.5
+):
+    """Ring, window floor and ceiling (equal unless given) and per-iteration bytes, in pages of the fake layout."""
+    gib, mib = float(1 << 30), float(1 << 20)
+    monkeypatch.setenv(worker_module.COPY_ON_SAVE_GIB_ENV, repr(ring_pages * PAGE / gib))
+    monkeypatch.setenv(l1_exclusive.PRESAVE_GIB_ENV, repr(window_pages * PAGE / gib))
+    monkeypatch.setenv(
+        l1_exclusive.PRESAVE_MAX_GIB_ENV, repr((max_window_pages or window_pages) * PAGE / gib)
+    )
+    monkeypatch.setenv(l1_exclusive.PRESAVE_MIB_PER_ITER_ENV, repr(iter_pages * PAGE / mib))
+    monkeypatch.setenv(l1_exclusive.RING_RESERVE_ENV, repr(reserve))
+
+
+@contextlib.contextmanager
+def make_worker(fake_store, device):
+    worker = MooncakeStoreConnectorWorker(make_llm_args())
+    fake_store.workers.append(worker)
+    worker.register_kv_cache_layout(device.layout())
+    try:
+        yield worker
+    finally:
+        worker.shutdown()
+
+
+def engage(worker, matcher, ops=None, sink=None):
+    """Bind the worker's pre-saver to a fake KV cache manager (its first executor iteration)."""
+    presaver = worker.l1_presaver
+    assert presaver is not None and worker.l1_presave == presaver.presave
+    presaver._matcher_factory = lambda _impl: matcher
+    presaver._ops = ops or FakeOps()
+    kvm = SimpleNamespace(impl=object(), l1_exclusive_event_sink=sink or FakeSink())
+    worker.l1_presave(kvm, "current", "execution")
+    assert presaver.engaged
+    return presaver, kvm
+
+
+def iterate(worker, kvm, times=1):
+    for _ in range(times):
+        worker.l1_presave(kvm, "current", "execution")
+
+
+def wait_for(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for the save thread")
+        time.sleep(0.01)
+
+
+def commit(presaver, kvm, worker, sink, matcher, tokens, slots, request_id=7, release=True):
+    """A request holds and commits its chain at `slots` (resolved and referenced in the next two iterations), then
+    ends."""
+    presaver.hold(request_id, chain(tokens), len(slots))
+    matcher.add(tokens, slots)
+    sink.push(stored(tokens))
+    iterate(worker, kvm, 2)
+    if release:
+        presaver.release(request_id, [list(slots)])
+
+
+def test_presave_copies_the_coldest_blocks_bytes_under_their_store_keys(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        assert sink.targets == [0]
+        tokens = prompt(1000, 4)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7, 9])
+        # Resolved at store time (iteration 2), with one lookup for the whole chain, while the request held it ...
+        assert matcher.calls == [(4, 0)]
+        assert all(n.resolved for n in presaver.mirror.by_conn.values())
+        # ... and its reference samples were copied after that iteration's marker, fencing both streams.
+        (sample,) = ops.samples
+        assert sample.after is ops.marks[1][0] and sample.fence == ["current", "execution"]
+        assert ops.copies == []  # held until the request ended: nothing was cold
+        iterate(worker, kvm)
+        wait_for(lambda: len(fake_store.objects) == 4)
+        namespace = worker._namespaces[0]
+        for block, slot in enumerate([3, 5, 7, 9]):
+            assert fake_store.objects[namespace.key(chain(tokens)[block])] == device.page(slot)
+        (copy,) = ops.copies
+        # Coldest first; no lookup at pre-save time; ordered after the iteration that saw the blocks stored (the
+        # second), not the current one, and both executor streams wait for it.
+        assert copy.srcs == [device.address(s) for s in (9, 7, 5, 3)]
+        assert matcher.calls == [(4, 0)]
+        assert copy.after is ops.marks[1][0]
+        assert copy.fence == ["current", "execution"]
+        assert all(node.saved_at is not None for node in presaver.mirror.by_conn.values())
+        wait_for(lambda: presaver._stats.puts["written"] == 4)
+        assert presaver._stats.guard == {"checked": 4, "dropped": 0}
+        # The next iteration has nothing left to save in the window.
+        iterate(worker, kvm)
+        assert len(ops.copies) == 1
+
+
+def test_byte_guard_drops_a_block_whose_page_changed_before_the_copy(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        tokens = prompt(1000, 3)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7])
+        # Another writer took block 1's page over (a stale mapping, or a write the copy is not ordered after).
+        device.scribble(5)
+        iterate(worker, kvm)
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+        namespace, hashes = worker._namespaces[0], chain(tokens)
+        assert set(fake_store.objects) == {namespace.key(hashes[0]), namespace.key(hashes[2])}
+        assert presaver._stats.guard == {"checked": 3, "dropped": 1}
+        # The next iteration takes it back: not in the store, its page no longer trusted, lost if it leaves.
+        iterate(worker, kvm)
+        node = presaver.mirror.nodes[wires(tokens)[1]]
+        assert node.saved_at is None and not node.resolved and node.last_skip == "guard"
+        sink.push(removed(tokens, [2, 1, 0]))
+        iterate(worker, kvm)
+        assert (
+            presaver.mirror.counts["lost_guard"] == 1
+            and presaver.mirror.counts["removed_presaved"] == 2
+        )
+        assert "guard 1" in presaver.report()
+
+
+def test_byte_guard_drops_a_block_whose_page_changed_during_the_copy(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        tokens = prompt(1000, 2)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5])
+        # The first page copied (block 1, the coldest) is right in the ring, but its slot is overwritten before the
+        # copy ends: the device samples taken after the copy show it.
+        ops.between = lambda index: device.scribble(5) if index == 0 else None
+        iterate(worker, kvm)
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+        assert list(fake_store.objects) == [worker._namespaces[0].key(chain(tokens)[0])]
+        assert presaver._stats.guard["dropped"] == 1
+
+
+def test_resolution_misses_and_conflicts_are_never_presaved(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        tokens = prompt(1000, 4)
+        presaver.hold(1, chain(tokens), 4)
+        # The tree vouches for blocks 0 and 1 only (block 2 holds a partial page, block 3 is not reached).
+        matcher.add(tokens[: 2 * TPB], [3, 5])
+        matcher.add(tokens[: 3 * TPB], [None, None, 7], tokens_in_block=TPB - 1)
+        sink.push(stored(tokens))
+        iterate(worker, kvm, 3)
+        counts = presaver.mirror.counts
+        # Tried twice (two iterations), then given up.
+        assert (counts["resolve_unreachable"], counts["resolve_partial"]) == (2, 2)
+        assert len(presaver.mirror.pending) == 0
+        # Another chain through block 0 that the tree places elsewhere contradicts it: block 0 is undone.
+        other = tokens[:TPB] + prompt(5000, 1)
+        matcher.add(other, [4, 11])
+        presaver.hold(2, chain(other), 2)
+        sink.push(stored(other, first=1))
+        iterate(worker, kvm, 2)
+        assert counts["resolve_conflict"] == 1
+        presaver.release(1)
+        presaver.release(2)
+        iterate(worker, kvm)
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+        hashes = worker._namespaces[0]
+        assert set(fake_store.objects) == {
+            hashes.key(chain(tokens)[1]),
+            hashes.key(chain(other)[1]),
+        }
+        sink.push(removed(tokens, [3, 2, 1, 0]))
+        iterate(worker, kvm)
+        assert counts["lost_unresolved"] == 3 and counts["removed_presaved"] == 1
+
+
+def test_presave_throttles_per_iteration_and_leaves_the_ring_to_window_saves(
+    fake_store, l1_env, monkeypatch
+):
+    device = DeviceMemory()
+    ref = 2 * 32  # the guard's samples of a 64 B page
+    set_sizes(monkeypatch, ring_pages=16, window_pages=16, iter_pages=2 * (PAGE + ref) // PAGE)
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        assert presaver.ref_len == ref
+        tokens = prompt(1000, 4)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [3, 5, 7, 9])
+        iterate(worker, kvm)
+        assert [copy.pages for copy in ops.copies] == [2]
+        # Deepest (coldest) first.
+        assert ops.copies[0].srcs == [device.address(9), device.address(7)]
+        # (Reported after its ring range went back.)
+        wait_for(lambda: presaver._stats.puts["items"] == 1)
+        # Half the ring stays free for the passes' own saves: with 11 of 16 pages taken, nothing is copied.
+        ring = worker._snapshot_ring
+        held = ring.take(11 * PAGE)
+        iterate(worker, kvm)
+        assert len(ops.copies) == 1 and presaver._stats.ring_short == 1
+        ring.give_back(held)
+        iterate(worker, kvm)
+        assert [copy.pages for copy in ops.copies] == [2, 2]
+        wait_for(lambda: len(fake_store.objects) == 4)
+
+
+def test_window_follows_the_eviction_rate(fake_store, l1_env, monkeypatch):
+    set_sizes(monkeypatch, ring_pages=64, window_pages=2, iter_pages=32, max_window_pages=12)
+    monkeypatch.setenv(l1_exclusive.PRESAVE_LEAD_S_ENV, "2")
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        sink = FakeSink()
+        presaver, kvm = engage(worker, FakeMatcher(), sink=sink)
+        now = [100.0]
+        presaver._clock = lambda: now[0]
+        assert presaver.window_bytes == 2 * PAGE
+
+        def evict(blocks_per_second, seconds):
+            for _ in range(seconds):
+                now[0] += 1.0
+                sink.push(SimpleNamespace(block_hashes=list(range(blocks_per_second))))
+                iterate(worker, kvm)
+
+        evict(3, 8)  # 3 blocks/s x 2 s lead = 6 pages
+        assert 5 * PAGE <= presaver.window_bytes <= 6 * PAGE
+        evict(20, 3)  # 40 pages wanted, 12 at most
+        assert presaver.window_bytes == 12 * PAGE
+        evict(0, 60)  # the floor again once evictions stop
+        assert presaver.window_bytes == 2 * PAGE
+
+
+def test_resolution_bounds_slot_lookups_per_iteration(fake_store, l1_env, monkeypatch):
+    monkeypatch.setenv(l1_exclusive.PRESAVE_MATCHES_ENV, "1")
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        a, b = prompt(1000, 2), prompt(2000, 2)
+        matcher.add(a, [1, 2])
+        matcher.add(b, [3, 4])
+        sink.push(stored(a), stored(b))
+        iterate(worker, kvm)
+        # Newest first: chain b in this iteration, chain a in the next.
+        assert matcher.calls == [(2, 0)] and len(presaver.mirror.pending) == 4
+        iterate(worker, kvm)
+        assert len(matcher.calls) == 2
+        iterate(worker, kvm)
+        assert len(presaver.mirror.pending) == 0
+        assert all(node.resolved for node in presaver.mirror.by_conn.values())
+
+
+def test_presave_waits_for_the_oldest_retained_iteration_of_old_blocks(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        sink, ops, matcher = FakeSink(), FakeOps(), FakeMatcher()
+        presaver, kvm = engage(worker, matcher, ops, sink)
+        tokens = prompt(1000, 1)
+        commit(presaver, kvm, worker, sink, matcher, tokens, [4], request_id=1, release=False)
+        iterate(worker, kvm, l1_exclusive.READY_EVENTS + 3)
+        presaver.release(1, [[4]])
+        iterate(worker, kvm)
+        (copy,) = ops.copies
+        assert copy.after is ops.marks[-l1_exclusive.READY_EVENTS][0]
+
+
+def test_presave_turns_itself_off_without_a_private_sink(fake_store, l1_env):
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        presaver = worker.l1_presaver
+        presaver._ops = FakeOps()
+        worker.l1_presave(SimpleNamespace(impl=object(), l1_exclusive_event_sink=None), None, None)
+        assert not presaver.engaged
+        assert worker.l1_presaver is None and worker.l1_presave is None
+
+
+@pytest.mark.parametrize("copy_on_save", [None, "1"])
+def test_off_by_default_is_a_strict_no_op(fake_store, copy_on_save, monkeypatch):
+    """Switch unset: no pre-saver, no executor hook, the scheduler writes full-attention pages through."""
+    if copy_on_save:
+        monkeypatch.setenv(worker_module.COPY_ON_SAVE_ENV, copy_on_save)
+        set_sizes(monkeypatch, ring_pages=64, window_pages=16, iter_pages=16)
+    device = DeviceMemory()
+    with make_worker(fake_store, device) as worker:
+        assert worker.l1_presaver is None and worker.l1_presave is None
+        scheduler = MooncakeStoreConnectorScheduler(make_llm_args())
+        scheduler._worker = worker
+        tokens = prompt(1000, 3)
+        scheduler.get_num_new_matched_tokens(make_request(1, tokens), 0)
+        metadata = scheduler.build_connector_meta(
+            SchedulerOutput(new_requests=[request_data(1, tokens, [[4, 5, 6]])])
+        )
+        assert [page.page_index for page in metadata.saves[0].pages] == [4, 5, 6]
+
+
+def test_switch_without_copy_on_save_stays_write_through(fake_store, monkeypatch):
+    monkeypatch.setenv(l1_exclusive.L1_EXCLUSIVE_ENV, "1")
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        assert worker.l1_presaver is None and worker.l1_presave is None
+
+
+# ---- the scheduler side ----
+
+
+class FakePresaver:
+    engaged = True
+
+    def __init__(self):
+        self.holds = []
+        self.releases = []
+        self.promotions = []
+
+    def covers(self, hashes):
+        return hashes.seed == DEFAULT_SEED
+
+    def hold(self, request_id, hashes, upto):
+        self.holds.append((request_id, list(hashes[:upto])))
+
+    def release(self, request_id, pages=None):
+        self.releases.append((request_id, pages))
+
+    def note_promotion(self, request_id, end_hash, blocks):
+        self.promotions.append((request_id, end_hash, blocks))
+
+
+class FakeLeaderWorker:
+    """The lookup service, with one sliding-window group (window: the last block) when asked for."""
+
+    def __init__(self, presaver, windowed=(), hit_blocks=0):
+        self.l1_presaver = presaver
+        self.windowed_group_ids = tuple(windowed)
+        self.hit_blocks = hit_blocks
+
+    def count_prefix_hit(self, block_hashes):
+        return min(self.hit_blocks, len(block_hashes))
+
+    def find_prefix_hit(self, block_hashes, first_block, rewind_tokens=0, record_stats=True):
+        return PrefixHit(min(self.hit_blocks, len(block_hashes)), outcome="full")
+
+    def sink_blocks(self, layer_group_id):
+        return 0
+
+    def stale_blocks(self, layer_group_id, history_length):
+        return 0, max(0, history_length // TPB - 1)
+
+
+def make_request(request_id, tokens, cache_salt=None):
+    return SimpleNamespace(
+        request_id=request_id,
+        cache_salt=cache_salt,
+        lora_task_id=None,
+        multimodal_hashes=None,
+        multimodal_positions=None,
+        multimodal_lengths=None,
+        get_tokens=lambda _beam=0, _tokens=tuple(tokens): list(_tokens),
+        is_context_init_state=True,
+        is_last_context_chunk=True,
+        context_current_position=0,
+        context_chunk_size=len(tokens),
+    )
+
+
+def request_data(request_id, new_tokens, pages_by_group):
+    return RequestData(
+        request_id=request_id,
+        new_tokens=list(new_tokens),
+        new_block_ids=list(pages_by_group[0]),
+        computed_position=0,
+        num_scheduled_tokens=len(new_tokens),
+        new_block_ids_by_layer_group=[list(pages) for pages in pages_by_group],
+    )
+
+
+def make_scheduler(presaver, **kwargs):
+    scheduler = MooncakeStoreConnectorScheduler(make_llm_args())
+    scheduler._worker = FakeLeaderWorker(presaver, **kwargs)
+    return scheduler
+
+
+@pytest.mark.parametrize("presaver", [None, FakePresaver()], ids=["off", "on"])
+def test_scheduler_keeps_window_saves_and_drops_full_attention_write_through(
+    store_config, presaver
+):
+    scheduler = make_scheduler(presaver, windowed=(1,))
+    tokens = prompt(1000, 3)
+    scheduler.get_num_new_matched_tokens(make_request(1, tokens), 0)
+    pages = [[4, 5, 6], [BAD_PAGE_INDEX, BAD_PAGE_INDEX, 9]]
+    metadata = scheduler.build_connector_meta(
+        SchedulerOutput(new_requests=[request_data(1, tokens, pages)])
+    )
+    saved = [(page.layer_group_id, page.page_index) for page in metadata.saves[0].pages]
+    # The prompt-end window is saved either way.
+    assert (1, 9) in saved
+    if presaver is None:
+        assert sorted(saved) == [(0, 4), (0, 5), (0, 6), (1, 9)]
+    else:
+        assert saved == [(1, 9)]
+        assert presaver.holds == [(1, list(chain(tokens)))]
+        assert metadata.saves[0].end_block == 3
+
+
+def test_scheduler_writes_other_scopes_through(store_config):
+    presaver = FakePresaver()
+    scheduler = make_scheduler(presaver)
+    tokens = prompt(1000, 2)
+    scheduler.get_num_new_matched_tokens(make_request(1, tokens, cache_salt="tenant"), 0)
+    metadata = scheduler.build_connector_meta(
+        SchedulerOutput(new_requests=[request_data(1, tokens, [[4, 5]])])
+    )
+    assert [page.page_index for page in metadata.saves[0].pages] == [4, 5]
+    assert presaver.holds == []
+    assert chain(tokens, ReuseScope(cache_salt="tenant")) == metadata_hashes(metadata)
+
+
+def metadata_hashes(metadata):
+    return [page.block_hash for page in metadata.saves[0].pages]
+
+
+def test_scheduler_releases_with_the_final_pages(store_config):
+    presaver = FakePresaver()
+    scheduler = make_scheduler(presaver)
+    tokens = prompt(1000, 2)
+    request = make_request(1, tokens)
+    scheduler.get_num_new_matched_tokens(request, 0)
+    scheduler.build_connector_meta(
+        SchedulerOutput(new_requests=[request_data(1, tokens, [[4, 5]])])
+    )
+    scheduler.request_finished_by_layer_group(request, [[4, 5]])
+    assert presaver.releases[0] == (1, [[4, 5]])
+    scheduler.request_reset(make_request(2, tokens))
+    assert presaver.releases[-1] == (2, None)
+
+
+def test_scheduler_notes_promotions_of_asynchronous_loads(store_config):
+    presaver = FakePresaver()
+    scheduler = make_scheduler(presaver, hit_blocks=2)
+    tokens = prompt(1000, 4)
+    request = make_request(1, tokens)
+    for reservation, is_async in ((5, True), (6, False)):
+        promised, _ = scheduler.reserve_prefix(request, 0, reservation)
+        assert promised == 2 * TPB
+        load = PrefixLoad(
+            reservation_id=reservation,
+            request_id=1,
+            start=0,
+            end=2 * TPB,
+            is_async=is_async,
+            block_ids_by_layer_group=[[4, 5, 6, 7]],
+            tokens=tokens,
+            cache_salt=None,
+        )
+        scheduler.build_connector_meta(SchedulerOutput(prefix_loads=[load]))
+    assert presaver.promotions == [(1, chain(tokens)[1], 2)]
+
+
+# ---- demotion ----
+
+
+class FakeSocket:
+    def __init__(self):
+        self.sent = []
+
+    def send_multipart(self, frames, flags=0):
+        self.sent.append(list(frames))
+
+    def close(self, linger=0):
+        pass
+
+
+def make_publisher(rank=3):
+    publisher = object.__new__(eviction.EndpointPublisher)
+    publisher._worker = SimpleNamespace(_rank=rank)
+    publisher._lock = threading.Lock()
+    publisher._socket = FakeSocket()
+    publisher._context = SimpleNamespace(term=lambda: None)  # closed with the worker
+    publisher._again = RuntimeError
+    publisher._noblock = 0
+    publisher.dropped = 0
+    publisher.demoted = 0
+    return publisher
+
+
+def test_publisher_sends_a_demotion_frame():
+    publisher = make_publisher()
+    publisher.demote(b"\x01" * 16, 5)
+    (frames,) = publisher._socket.sent
+    assert frames[0] == eviction.DEMOTE_MAGIC and frames[2] == b""
+    assert json.loads(frames[1]) == {"uid": "01" * 16, "blocks": 5, "rank": 3}
+    assert publisher.demoted == 1
+
+
+def test_presaver_demotes_only_ends_whose_full_attention_blocks_all_landed(fake_store, l1_env):
+    device = DeviceMemory(groups=2)
+    with make_worker(fake_store, device) as worker:
+        presaver, _ = engage(worker, FakeMatcher())
+        publisher = make_publisher()
+        worker.endpoint_publisher = publisher
+        hashes = chain(prompt(1000, 4))
+
+        def load(request_id, groups, blocks):
+            return RequestTransfers(
+                request_id, [PageTransfer(hashes[b], g, b) for g in groups for b in blocks]
+            )
+
+        presaver.note_promotion(1, hashes[3], 2)
+        presaver.on_load_landed(load(1, (0, 1), (2, 3)), True)
+        presaver.note_promotion(2, hashes[3], 2)
+        presaver.on_load_landed(load(2, (0,), (2, 3)), True)  # one group missing
+        presaver.note_promotion(3, hashes[3], 2)
+        presaver.on_load_landed(load(3, (0, 1), (2, 3)), False)  # failed
+        presaver.on_load_landed(load(4, (0, 1), (2, 3)), True)  # never noted
+        assert [json.loads(frames[1])["uid"] for frames in publisher._socket.sent] == [
+            hashes[3].hex()
+        ]
+        assert presaver._stats.demotes == 1 and presaver._stats.demotes_partial == 1
+
+
+def test_presaver_notes_no_promotion_without_an_evictor_or_when_demotion_is_off(
+    fake_store, l1_env, monkeypatch
+):
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        presaver, _ = engage(worker, FakeMatcher())
+        presaver.note_promotion(1, b"\x00" * 16, 1)
+        assert presaver._promotions == {}
+    monkeypatch.setenv(l1_exclusive.DEMOTE_ENV, "0")
+    with make_worker(fake_store, DeviceMemory()) as worker:
+        presaver, _ = engage(worker, FakeMatcher())
+        worker.endpoint_publisher = make_publisher()
+        presaver.note_promotion(1, b"\x00" * 16, 1)
+        assert presaver._promotions == {}
+
+
+def unit_frames(hashes, end, window_blocks):
+    return eviction.endpoint_message(
+        end_block=end,
+        resume_block=0,
+        hashes=hashes,
+        unit_blocks={1: window_blocks},
+        commit={1: window_blocks[-1]},
+        namespaces={0: "ns/lg0", 1: "ns/lg1"},
+        bytes_per_page={0: 100, 1: 10},
+        window_groups=(1,),
+        tokens_per_block=TPB,
+        clean=True,
+        gc_end=0,
+        rank=0,
+    )
+
+
+def make_evictor(fill, answers=None):
+    removed_keys = []
+
+    def remove(keys):
+        removed_keys.extend(keys)
+        return [(answers or {}).get(key, 0) for key in keys]
+
+    evictor = eviction.PoolEvictor(remove, lambda: fill, high=0.9, low=0.8)
+    return evictor, removed_keys
+
+
+def receive(evictor, frames):
+    evictor.receive(json.loads(frames[1]), frames[2])
+
+
+def test_evictor_demotion_removes_only_unshared_full_attention_blocks_first():
+    shared = chain(prompt(1000, 2))
+    a = chain(prompt(1000, 2) + prompt(2000, 2))
+    b = chain(prompt(1000, 2) + prompt(3000, 2))
+    assert list(a[:2]) == list(shared) == list(b[:2])
+    # B is the older end: plain LRU would evict it first.
+    evictor, removed_keys = make_evictor((950, 1000))
+    receive(evictor, unit_frames(b, 4, [3]))
+    receive(evictor, unit_frames(a, 4, [3]))
+    evictor.demote({"uid": a[3].hex(), "blocks": 2, "rank": 0})
+    assert evictor.stats["demote_queued"] == 1
+    freed = evictor.run_pass()
+    # Need 150 B: A's two unshared full-attention blocks (200 B) cover it, no window page and nothing of B goes.
+    assert removed_keys == [f"ns/lg0/{a[3].hex()}", f"ns/lg0/{a[2].hex()}"]
+    assert freed == 200 and evictor.stats["units_evicted"] == 0
+    assert a[3] in evictor.index.units and b[3] in evictor.index.units
+    assert evictor.stats["demoted_units"] == 1 and evictor.stats["demoted_bytes"] == 200
+
+
+def test_evictor_demotion_is_conservative():
+    a = chain(prompt(1000, 4))
+    leased = f"ns/lg0/{a[3].hex()}"
+    evictor, removed_keys = make_evictor((850, 1000), {leased: eviction.OBJECT_HAS_LEASE})
+    receive(evictor, unit_frames(a, 4, [3]))
+    # Unknown ends, or ends shallower than what the load brought, are ignored.
+    evictor.demote({"uid": "ab" * 16, "blocks": 1})
+    evictor.demote({"uid": a[3].hex(), "blocks": 9})
+    assert evictor.stats["demote_unknown"] == 2 and not evictor.demoted
+    evictor.demote({"uid": a[3].hex(), "blocks": 4})
+    evictor.demote({"uid": a[3].hex(), "blocks": 4})
+    assert len(evictor.demoted) == 1
+    # Below the high watermark nothing is removed.
+    assert evictor.run_pass() == 0 and removed_keys == []
+    evictor._fill = lambda: (950, 1000)
+    evictor.run_pass()
+    # A leased block stays and is not retried as garbage (a pre-save may store it again).
+    assert leased in removed_keys and leased not in evictor.garbage
+    assert evictor.stats["demote_leased"] == 1
+    assert not any("/lg1/" in key for key in removed_keys[:4])
+
+
+# ---- the executor hook and the KV cache manager switch ----
+
+
+def test_executor_hook_runs_the_presave_with_both_streams(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_a, **_k: "current")
+    calls = []
+    worker = SimpleNamespace(l1_presave=lambda *args: calls.append(args))
+    executor = SimpleNamespace(
+        _kv_connector_moves_kv=True,
+        kv_connector_manager=SimpleNamespace(worker=worker),
+        kv_cache_manager="kvm",
+        execution_stream="execution",
+    )
+    hook = MethodType(PyExecutor._kv_connector_l1_presave, executor)
+    hook()
+    assert calls == [("kvm", "current", "execution")]
+    worker.l1_presave = None
+    hook()
+    executor.kv_connector_manager = SimpleNamespace(worker=SimpleNamespace())
+    hook()
+    executor._kv_connector_moves_kv = False
+    hook()
+    assert len(calls) == 1
+
+
+def test_kv_cache_manager_attaches_the_sink_under_the_same_switch():
+    import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as kvcm
+
+    source = Path(kvcm.__file__).read_text()
+    assert f'"{l1_exclusive.L1_EXCLUSIVE_ENV}"' in source
+    assert "self.l1_exclusive_event_sink" in source

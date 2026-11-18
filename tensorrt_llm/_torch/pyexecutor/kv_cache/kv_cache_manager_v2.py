@@ -2317,6 +2317,20 @@ class KVCacheManagerV2(BaseResourceManager):
             if isinstance(self.event_manager, StreamingKVCacheEventManager)
             else self.event_manager
         )
+        #: Mooncake store L1-exclusive pre-save (connectors/mooncake_store/l1_exclusive.py, its L1_EXCLUSIVE_ENV): a
+        #: private native sink of one full-attention life cycle's stored/removed blocks, drained by the connector
+        #: once per iteration. Only when nothing else consumes KV cache events: a manager takes one sink.
+        self.l1_exclusive_event_sink = None
+        if (
+            event_sink is None
+            and not self.is_draft
+            and os.environ.get("TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE", "0") == "1"
+        ):
+            from tensorrt_llm.runtime.kv_cache_manager_v2 import StreamingEventSink
+
+            event_sink = self.l1_exclusive_event_sink = StreamingEventSink(
+                max_entries=1 << 20, mm_token_id_offset=None
+            )
         if not has_host_cache_tier:
             candidate = KVCacheManagerPy(
                 config,

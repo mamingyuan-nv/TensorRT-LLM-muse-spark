@@ -1,0 +1,1091 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""L1/L2 exclusivity for full-attention KV on context ranks, Python only (TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE=1).
+
+With write-through, every full-attention (FA) block a prefill computes is put to the Mooncake store (L2) at once, and
+the store keeps it longer than the rank's KV cache (L1) does, so L1 holds a subset of L2 and adds no unique capacity.
+Here an eligible request's FA blocks stay in L1 only; each executor iteration, before anything allocates pages, the
+pre-saver copies the coldest FA blocks of L1 that L2 does not hold into the copy-on-save ring, and the save threads
+put them like any other save (same keys, ledger, DIGEST2). L1 and L2 then hold mostly different blocks: the overlap is
+the cold window plus blocks promoted back from L2.
+
+Pieces:
+* Write-through off: the scheduler leaves an eligible request's FA pages out of its saves (default reuse scope: no
+  cache salt, LoRA or multimodal digests); sliding-window prompt-end window saves are unchanged.
+* `l1_mirror.L1Mirror`: KVCM's FA eviction order, from a private native event sink (kv_cache_manager_v2.py attaches
+  one when this is on and no KV cache events are configured) and the scheduler's holds and releases.
+* Resolution, at store time: each iteration the blocks stored since the last one get their pages from
+  `_introspection.reuse_match_pages` on the path to the newest of them, while the request that committed them still
+  holds them (the match is pruned to the last sliding-window endpoint whose window is on the device; the running
+  request's window always is, the window of a chain that went cold often is not). No hold: holding would re-push the
+  pages at the most-recent end on release (page.cpp ~251). The match is read-only and runs on the executor thread,
+  which makes every KVCM call. A small byte *reference* of each resolved page (a few 32-byte samples per region) is
+  copied to pinned host memory then, ordered after the commit's producing writes.
+* Pre-save, each iteration: the coldest resolved blocks of the cold window are copied from their recorded pages, no
+  match needed. The window follows the measured eviction rate: it holds the next TRTLLM_MOONCAKE_STORE_L1_PRESAVE_LEAD_S
+  seconds of evictions, between _PRESAVE_GIB and _PRESAVE_MAX_GIB; an iteration copies at most _MIB_PER_ITER and
+  leaves _RING_RESERVE of the copy-on-save ring free.
+* Safety of the unheld read: a committed full page never changes and never moves while its block is in the tree (GPU
+  is the only tier while a connector is attached, and pool rebalancing is off), and its removal is reported by the
+  sink synchronously, before its slot can be reused; the drain happens at the top of the iteration, before anything
+  allocates, and the copy is enqueued right after it. The copy is ordered after the block's producing writes (an event
+  recorded at the start of the iteration that saw it stored) and both executor streams (the current stream, the
+  execution stream) wait for it, so every later writer of the slot -- the forward and allocation-side copies on the
+  execution stream, synchronous loads on the current stream, asynchronous and peer loads behind an event recorded on
+  the current stream later -- comes after it.
+* Byte guard: with every copied page the same samples are copied twice more, from the ring (what is put) and from the
+  device after the copy (still the block's page then); a save thread compares both with the reference before the put
+  and drops every page of a block that differs (counted, logged), so a stale mapping or an unordered writer can cost a
+  cache entry but never publish another block's bytes.
+* L2 dedup: after an asynchronous load lands every FA block of a stored prompt end in this rank's L1, the evictor is
+  told to remove that end's FA blocks no other retained end shares first when the pool needs room (never window pages;
+  eviction.py demotion).
+* Loss f: FA blocks that leave L1 without a copy are recomputed if asked for again; one INFO line per 30 s counts them
+  by reason with the eviction rate, the pre-save volume, the mirror and the per-iteration cost by phase.
+
+Needs copy-on-save (TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE=1) and attention DP (or one rank).
+"""
+
+import ctypes
+import dataclasses
+import math
+import os
+import threading
+import time
+import traceback
+from array import array
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+from itertools import islice
+from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+
+from tensorrt_llm.logger import logger
+
+from .l1_mirror import DEFAULT_SEED, L1Mirror, MirrorNode, wire_hash
+from .metadata import PageTransfer, RequestTransfers
+from .staging import _DEVICE_TO_HOST, _memcpy_async, _memcpy_batch
+from .worker import COPY_ON_SAVE_ENV, LOAD_STATS_INTERVAL, _Snapshot
+
+__all__ = [
+    "L1_EXCLUSIVE_ENV",
+    "L1Presaver",
+    "L1Settings",
+    "l1_exclusive_enabled",
+]
+
+#: Set to 1 for L1/L2 exclusivity of full-attention KV on context ranks (default off: write-through as before).
+#: kv_cache_manager_v2.py reads the same name to attach the private event sink.
+L1_EXCLUSIVE_ENV = "TRTLLM_MOONCAKE_STORE_L1_EXCLUSIVE"
+#: Seconds of evictions, at the measured rate, the pre-save window holds (the coldest blocks, copied to the store).
+PRESAVE_LEAD_S_ENV = "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_LEAD_S"
+DEFAULT_PRESAVE_LEAD_S = 4.0
+#: The window's floor and ceiling, GiB per rank (the ceiling bounds what L1 and L2 both hold).
+PRESAVE_GIB_ENV = "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_GIB"
+DEFAULT_PRESAVE_GIB = 4.0
+PRESAVE_MAX_GIB_ENV = "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MAX_GIB"
+DEFAULT_PRESAVE_MAX_GIB = 16.0
+#: MiB one iteration copies at most (1 GiB copies in ~7 ms at the ~150 GB/s measured, overlapping the previous forward).
+PRESAVE_MIB_PER_ITER_ENV = "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MIB_PER_ITER"
+DEFAULT_PRESAVE_MIB_PER_ITER = 2048.0
+#: Slot lookups (one per full-attention group and resolved path) per iteration at most.
+PRESAVE_MATCHES_ENV = "TRTLLM_MOONCAKE_STORE_L1_PRESAVE_MATCHES_PER_ITER"
+DEFAULT_PRESAVE_MATCHES = 16
+#: Share of the copy-on-save ring the pre-save leaves free for the passes' own (window) saves.
+RING_RESERVE_ENV = "TRTLLM_MOONCAKE_STORE_L1_RING_RESERVE"
+DEFAULT_RING_RESERVE = 0.25
+#: Seconds a pre-saved block counts as held by the store; one reused after that is saved again when it is cold again
+#: (the pool ages copies out: L2 lifetime was 246-275 s on the E11 replays).
+TRUST_S_ENV = "TRTLLM_MOONCAKE_STORE_L1_TRUST_S"
+DEFAULT_TRUST_S = 240.0
+#: 0 turns off the evictor demotion of promoted ends (default on with L1-exclusive and the pool evictor).
+DEMOTE_ENV = "TRTLLM_MOONCAKE_STORE_L1_DEMOTE"
+
+#: Eviction-rate estimators (seconds): the window follows the larger, so it grows within a second of a burst and
+#: shrinks over tens of seconds.
+RATE_FAST_TAU_S = 1.0
+RATE_SLOW_TAU_S = 10.0
+#: Byte guard: samples per page region (start, middle, end), each this long.
+SAMPLE_BYTES = 32
+#: Pinned host bytes for the references being captured (a few iterations' worth; ~180k pages at 96 B).
+SAMPLE_BUFFER_BYTES = 16 << 20
+#: Pending blocks looked at per iteration for a path to resolve (each match resolves a whole path).
+RESOLVE_CANDIDATES = 64
+#: Matched paths whose tokens are kept for the next chunk of the same prompt (at most ~0.5 MiB each at 135k tokens).
+PATH_CACHE = 32
+#: Iteration-start events kept for ordering a copy after a block's producing writes (older blocks use the oldest).
+READY_EVENTS = 16
+#: The request id pre-save queue items carry (no request waits on them).
+PRESAVE_REQUEST_ID = -1
+#: Consecutive pre-save failures after which it turns itself off (write-through stays off for requests already
+#: listed; new ones are written through again).
+MAX_ERRORS = 8
+#: Seconds after which a hold the scheduler never released is dropped (leak guard).
+HOLD_TTL_S = 3600.0
+#: Promotions noted at once, at most (a load that never lands is never popped).
+PROMOTIONS_CAP = 4096
+#: A life cycle id no layout has: the sink publishes nothing new once the pre-saver turned itself off.
+NO_LIFE_CYCLE = 1 << 30
+#: Guard mismatches logged with their details (then one line per 1000).
+GUARD_LOG_FIRST = 20
+
+
+def l1_exclusive_enabled() -> bool:
+    return os.environ.get(L1_EXCLUSIVE_ENV, "0") == "1"
+
+
+@dataclass(frozen=True)
+class L1Settings:
+    lead_s: float
+    window_min_bytes: int
+    window_max_bytes: int
+    iter_bytes: int
+    max_matches: int
+    ring_reserve: float
+    trust_s: float
+    demote: bool
+
+    @staticmethod
+    def from_env() -> "L1Settings":
+        gib, mib = float(1 << 30), float(1 << 20)
+        floor = int(float(os.environ.get(PRESAVE_GIB_ENV, DEFAULT_PRESAVE_GIB)) * gib)
+        return L1Settings(
+            lead_s=max(0.0, float(os.environ.get(PRESAVE_LEAD_S_ENV, DEFAULT_PRESAVE_LEAD_S))),
+            window_min_bytes=floor,
+            window_max_bytes=max(
+                floor,
+                int(float(os.environ.get(PRESAVE_MAX_GIB_ENV, DEFAULT_PRESAVE_MAX_GIB)) * gib),
+            ),
+            iter_bytes=int(
+                float(os.environ.get(PRESAVE_MIB_PER_ITER_ENV, DEFAULT_PRESAVE_MIB_PER_ITER)) * mib
+            ),
+            max_matches=max(1, int(os.environ.get(PRESAVE_MATCHES_ENV, DEFAULT_PRESAVE_MATCHES))),
+            ring_reserve=min(
+                0.9, max(0.0, float(os.environ.get(RING_RESERVE_ENV, DEFAULT_RING_RESERVE)))
+            ),
+            trust_s=float(os.environ.get(TRUST_S_ENV, DEFAULT_TRUST_S)),
+            demote=os.environ.get(DEMOTE_ENV, "1") != "0",
+        )
+
+
+# ---- native pieces (stood in for by fakes in unit tests) ----
+
+
+class CudaOps:
+    """The pre-saver's CUDA work: an ordering marker per iteration, the reference samples and the pre-save copy."""
+
+    def __init__(self):
+        self._marker = torch.cuda.Stream()
+        self._copy = torch.cuda.Stream()
+        self._sample = torch.cuda.Stream()
+        self._timings: List[Tuple[torch.cuda.Event, torch.cuda.Event]] = []
+
+    def mark(self, streams: Sequence[torch.cuda.Stream]) -> torch.cuda.Event:
+        """An event after everything queued so far on `streams` (recorded on a stream of our own: no new edges)."""
+        for stream in streams:
+            self._marker.wait_stream(stream)
+        event = torch.cuda.Event()
+        event.record(self._marker)
+        return event
+
+    def host_buffer(self, nbytes: int) -> Tuple[int, object]:
+        """Pinned host memory: (address, the object keeping it alive)."""
+        buffer = torch.empty(int(nbytes), dtype=torch.uint8, pin_memory=True)
+        return int(buffer.data_ptr()), buffer
+
+    @staticmethod
+    def _issue(dsts, srcs, lens, handle: int) -> None:
+        if not _memcpy_batch(dsts, srcs, lens, handle):
+            for dst, src, size in zip(dsts, srcs, lens):
+                _memcpy_async(dst, src, size, _DEVICE_TO_HOST, handle)
+
+    def sample(self, dsts, srcs, lens, *, after, fence) -> torch.cuda.Event:
+        """Small device-to-host copies after `after`, on a stream of their own; `fence` waits for them."""
+        stream = self._sample
+        if after is not None:
+            stream.wait_event(after)
+        with torch.cuda.stream(stream):
+            self._issue(dsts, srcs, lens, int(stream.cuda_stream))
+        done = torch.cuda.Event()
+        done.record(stream)
+        for other in fence:
+            other.wait_event(done)
+        return done
+
+    def copy(
+        self,
+        dsts: Sequence[int],
+        srcs: Sequence[int],
+        lens: Sequence[int],
+        *,
+        after,
+        fence: Sequence[torch.cuda.Stream],
+        before_fn: Optional[Callable[[], None]] = None,
+        after_fn: Optional[Callable[[], None]] = None,
+    ) -> torch.cuda.Event:
+        """Copy device ranges to host after `after`; every stream in `fence` waits for the copy."""
+        stream = self._copy
+        if after is not None:
+            stream.wait_event(after)
+        started = torch.cuda.Event(enable_timing=True)
+        finished = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.stream(stream):
+            if before_fn is not None:
+                before_fn()
+            started.record(stream)
+            self._issue(dsts, srcs, lens, int(stream.cuda_stream))
+            finished.record(stream)
+            if after_fn is not None:
+                after_fn()
+        done = torch.cuda.Event()
+        done.record(stream)
+        for other in fence:
+            other.wait_event(done)
+        self._timings.append((started, finished))
+        return done
+
+    def take_copy_ms(self) -> Tuple[float, int]:
+        """GPU milliseconds of the copies that have completed since the last call, and how many."""
+        total, count, pending = 0.0, 0, []
+        for started, finished in self._timings:
+            if finished.query():
+                total += started.elapsed_time(finished)
+                count += 1
+            else:
+                pending.append((started, finished))
+        self._timings = pending
+        return total, count
+
+
+class NativeMatcher:
+    """`_introspection.reuse_match_pages` in the default reuse scope, zero-copy where the bindings allow it."""
+
+    def __init__(self, impl):
+        from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope, _introspection
+
+        self._impl = impl
+        self._scope = ReuseScope(lora_id=None, salt=None)
+        self._introspection = _introspection
+        try:
+            # The wrapper copies the tokens into a list; the native call also takes an int32 array as is.
+            self._native = _introspection._cpp().reuse_match_pages
+        except Exception:  # noqa: BLE001 - fall back to the wrapper
+            self._native = None
+
+    def __call__(
+        self, tokens: bytes, life_cycle_id: int
+    ) -> Tuple[int, List[Optional[Tuple[int, Optional[int]]]]]:
+        if self._native is not None:
+            view = np.frombuffer(tokens, dtype="<i4")
+            num_tokens, raw = self._native(self._impl, self._scope, view, int(life_cycle_id), False)
+            return int(num_tokens), [
+                None if entry is None else (int(entry[0]), None if entry[1] < 0 else int(entry[1]))
+                for entry in raw
+            ]
+        values = array("i")
+        values.frombytes(tokens)
+        return self._introspection.reuse_match_pages(
+            self._impl, self._scope, values.tolist(), int(life_cycle_id)
+        )
+
+
+def native_root_wire(tokens_per_block: int) -> Callable[[Sequence[int]], Optional[int]]:
+    """KVCM's wire hash of a first block with these tokens in the default reuse scope (root-level check)."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import ReuseScope, sequence_to_blockchain_keys
+
+    scope = ReuseScope(lora_id=None, salt=None)
+
+    def root_wire(tokens: Sequence[int]) -> Optional[int]:
+        keys = sequence_to_blockchain_keys(tokens_per_block, scope, [int(t) for t in tokens])
+        next(keys, None)  # the root key labels no block
+        step = next(keys, None)
+        return None if step is None else wire_hash(step[1])
+
+    return root_wire
+
+
+def sample_plan(sizes: Sequence[int]) -> List[Tuple[int, int, int]]:
+    """(region, offset, length) of the byte guard's samples of one page: start, middle and end of each region."""
+    plan = []
+    for region, size in enumerate(sizes):
+        size = int(size)
+        if size <= SAMPLE_BYTES:
+            plan.append((region, 0, size))
+            continue
+        offsets = sorted({0, (size // 2) // SAMPLE_BYTES * SAMPLE_BYTES, size - SAMPLE_BYTES})
+        plan.extend((region, offset, SAMPLE_BYTES) for offset in offsets)
+    return plan
+
+
+class _SampleBuffer:
+    """Pinned host memory handed out as contiguous ranges in FIFO order (references being captured)."""
+
+    def __init__(self, base: int, capacity: int):
+        self.base = base
+        self.capacity = capacity
+        self._head = 0
+        self._out: Deque[Tuple[int, int]] = deque()
+
+    def take(self, size: int) -> Optional[int]:
+        if size <= 0 or size > self.capacity:
+            return None
+        tail = self._out[0][0] if self._out else None
+        if tail is None:
+            self._head = 0
+            start = 0
+        elif self._head > tail:
+            start = (
+                self._head if self._head + size <= self.capacity else (0 if size <= tail else None)
+            )
+        elif self._head < tail:
+            start = self._head if self._head + size <= tail else None
+        else:
+            start = None
+        if start is None:
+            return None
+        self._out.append((start, size))
+        self._head = start + size
+        return start
+
+    def give_back_oldest(self) -> None:
+        self._out.popleft()
+
+
+# ---- stats ----
+
+
+class _Stats:
+    """Per-interval totals of the executor thread (the mirror keeps its own cumulative counts). `puts` and `guard`
+    (cumulative) and the demote counts are written by save and loader threads under the pre-saver's lock."""
+
+    PHASES = ("apply", "resolve", "select", "queue")
+
+    def __init__(self):
+        self.reset(time.monotonic())
+        self.puts = {"written": 0, "present": 0, "failed": 0, "items": 0}
+        self.guard = {"checked": 0, "dropped": 0}
+        self.demotes = 0
+        self.demotes_partial = 0
+
+    def reset(self, now: float) -> None:
+        self.since = now
+        self.iters = 0
+        self.host_ms: List[float] = []
+        self.phase_ms = {phase: [0.0, 0.0] for phase in self.PHASES}  # sum, max
+        self.matches = 0
+        self.queued_blocks = 0
+        self.queued_bytes = 0
+        self.ring_short = 0
+        self.ring_full = 0
+        self.refs_short = 0
+        self.window_bytes_max = 0
+
+    def phase(self, name: str, seconds: float) -> None:
+        entry = self.phase_ms[name]
+        ms = 1e3 * seconds
+        entry[0] += ms
+        entry[1] = max(entry[1], ms)
+
+
+# ---- the pre-saver ----
+
+
+class L1Presaver:
+    """Owned by the worker; driven by the executor (`presave`), the scheduler (holds, releases, promotions), the save
+    threads (byte guard, put results) and the loader threads (`on_load_landed`)."""
+
+    def __init__(
+        self,
+        worker,
+        settings: L1Settings,
+        *,
+        ops=None,
+        matcher_factory: Callable = NativeMatcher,
+        root_wire: Optional[Callable[[Sequence[int]], Optional[int]]] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        addressing = worker._addressing
+        self._worker = worker
+        self._rank = worker._rank
+        self._settings = settings
+        self._clock = clock
+        self.fa_groups: Tuple[int, ...] = tuple(
+            g for g in addressing.layer_group_ids if g not in worker._life_cycles
+        )
+        if not self.fa_groups:
+            raise ValueError("L1-exclusive needs a full-attention layer group")
+        self._addressing = addressing
+        self._num_slots = {g: addressing.num_slots(g) for g in self.fa_groups}
+        self._page_bytes = {g: addressing.bytes_per_page(g) for g in self.fa_groups}
+        self.block_bytes = sum(self._page_bytes.values())
+        self.tokens_per_block = addressing.tokens_per_block
+        # The byte guard's samples per page, and where they sit in a page as the ring holds it (regions concatenated).
+        self._plans: Dict[int, List[Tuple[int, int, int]]] = {}
+        self._ring_spans: Dict[int, List[Tuple[int, int]]] = {}
+        #: Per group, (base, stride, size) of each region: a page's region r is at base + stride * slot.
+        self._geometry: Dict[int, List[Tuple[int, int, int]]] = {}
+        for group in self.fa_groups:
+            first, sizes = addressing.buffers(group, 0)
+            second = addressing.buffers(group, 1)[0] if addressing.num_slots(group) > 1 else first
+            self._geometry[group] = [
+                (int(a), int(b) - int(a), int(z)) for a, b, z in zip(first, second, sizes)
+            ]
+            plan = sample_plan(sizes)
+            starts = [sum(sizes[:region]) for region in range(len(sizes))]
+            self._plans[group] = plan
+            self._ring_spans[group] = [
+                (starts[region] + offset, length) for region, offset, length in plan
+            ]
+        self.ref_len = sum(length for g in self.fa_groups for _, _, length in self._plans[g])
+        self.mirror = L1Mirror(
+            self.tokens_per_block,
+            self.block_bytes,
+            root_wire=root_wire
+            if root_wire is not None
+            else native_root_wire(self.tokens_per_block),
+            cap=2 * max(self._num_slots.values()),
+            trust_s=settings.trust_s,
+            clock=clock,
+        )
+        self._ops = ops
+        self._matcher_factory = matcher_factory
+        self._matcher = None
+        self._sink = None
+        self._samples: Optional[_SampleBuffer] = None
+        self._sample_keepalive = None
+        #: References being captured, oldest first: (done event, buffer offset, nodes).
+        self._sample_batches: Deque[Tuple[object, int, List[MirrorNode]]] = deque()
+        #: Paths matched lately: leaf wire -> (leaf, tokens root..leaf), most recent last.
+        self._paths: "OrderedDict[int, Tuple[MirrorNode, bytes]]" = OrderedDict()
+        self.engaged = False
+        self.iteration = 0
+        self._ready: "OrderedDict[int, object]" = OrderedDict()
+        self._errors = 0
+        self._lock = threading.Lock()
+        self._promotions: Dict[int, Tuple[bytes, int]] = {}
+        #: Blocks the byte guard refused (save threads append, the executor thread applies).
+        self._guard_dropped: Deque[int] = deque()
+        self._guard_logged = 0
+        self._stats = _Stats()
+        self._reported_counts = dict(self.mirror.counts)
+        self._reported_puts = dict(self._stats.puts)
+        self._reported_guard = dict(self._stats.guard)
+        #: Eviction rate estimates, bytes/s (fast and slow), and the last iteration's start.
+        self.rate_fast = 0.0
+        self.rate_slow = 0.0
+        self._last_step: Optional[float] = None
+        self.window_bytes = settings.window_min_bytes
+
+    @classmethod
+    def create(cls, worker) -> Optional["L1Presaver"]:
+        """The pre-saver the environment asks for, or None (off, or not possible on this rank: logged)."""
+        if not l1_exclusive_enabled():
+            return None
+        why = None
+        if not worker._config.role.saves:
+            why = "this rank's role does not save"
+        elif not worker._copy_on_save or worker._snapshot_ring is None:
+            why = f"it copies into the copy-on-save ring, which is off ({COPY_ON_SAVE_ENV}=1 turns it on)"
+        elif not worker._attention_dp and worker._world_size > 1:
+            why = "it needs attention DP (each rank's own scheduler, requests and KV cache events)"
+        elif all(g in worker._life_cycles for g in worker._addressing.layer_group_ids):
+            why = "the layout has no full-attention layer group"
+        if why is not None:
+            logger.error(
+                f"mooncake-store rank {worker._rank}: {L1_EXCLUSIVE_ENV}=1 ignored: {why}; full-attention pages are "
+                "written through as before"
+            )
+            return None
+        presaver = cls(worker, L1Settings.from_env())
+        logger.warning(
+            f"mooncake-store rank {worker._rank}: L1-exclusive armed (engages at the first executor iteration): "
+            f"full-attention groups {list(presaver.fa_groups)}, {presaver.block_bytes} B per block, byte guard "
+            f"{presaver.ref_len} B per block"
+        )
+        return presaver
+
+    # ---- engagement ----
+
+    def _bind(self, kv_cache_manager) -> bool:
+        sink = getattr(kv_cache_manager, "l1_exclusive_event_sink", None)
+        impl = getattr(kv_cache_manager, "impl", None)
+        if sink is None or impl is None:
+            self._disable(
+                "the KV cache manager has no private event sink (KV cache events are configured for another "
+                f"consumer, {L1_EXCLUSIVE_ENV} was not set when it was built, or it is not KVCacheManagerV2)"
+            )
+            return False
+        if self._ops is None:
+            self._ops = CudaOps()
+        base, self._sample_keepalive = self._ops.host_buffer(SAMPLE_BUFFER_BYTES)
+        self._samples = _SampleBuffer(base, SAMPLE_BUFFER_BYTES)
+        sink.set_target_life_cycle(int(self.fa_groups[0]))
+        self._sink = sink
+        self._matcher = self._matcher_factory(impl)
+        self.engaged = True
+        s = self._settings
+        gib = float(1 << 30)
+        logger.warning(
+            f"mooncake-store rank {self._rank}: L1-exclusive engaged: full-attention write-through off for requests "
+            f"in the default reuse scope; pre-save window {s.lead_s:g} s of evictions within "
+            f"[{s.window_min_bytes / gib:.1f}, {s.window_max_bytes / gib:.1f}] GiB, at most "
+            f"{s.iter_bytes / (1 << 20):.0f} MiB per iteration leaving {100 * s.ring_reserve:.0f} % of the ring, "
+            f"{s.max_matches} slot lookups per iteration (at store time), store copies trusted {s.trust_s:.0f} s, "
+            f"evictor demotion {'on' if s.demote else 'off'}"
+        )
+        return True
+
+    def _disable(self, why: str) -> None:
+        logger.error(
+            f"mooncake-store rank {self._rank}: L1-exclusive off: {why}; full-attention pages are written through "
+            "as before"
+        )
+        self.engaged = False
+        self._worker.l1_presaver = None
+        self._worker.l1_presave = None
+        sink, self._sink = self._sink, None
+        if sink is not None:
+            # Nothing drains it any more: aim it at no life cycle (no new block is published) and empty it.
+            sink.set_target_life_cycle(NO_LIFE_CYCLE)
+            sink.drain_iteration_events()
+
+    # ---- scheduler side (executor thread) ----
+
+    def covers(self, chain) -> bool:
+        """Whether a request with this hash chain keeps its full-attention pages in L1 (no write-through)."""
+        return self.engaged and getattr(chain, "seed", None) == DEFAULT_SEED
+
+    def hold(self, request_id: int, hashes: Sequence[bytes], upto: int) -> None:
+        self.mirror.hold(request_id, hashes, upto)
+
+    def release(
+        self, request_id: int, pages_by_layer_group: Optional[Sequence[Sequence[int]]] = None
+    ) -> None:
+        slots = None
+        if pages_by_layer_group:
+            slots = [
+                pages_by_layer_group[g] if g < len(pages_by_layer_group) else None
+                for g in self.fa_groups
+            ]
+        self.mirror.release(request_id, slots)
+
+    def note_promotion(self, request_id: int, end_hash: bytes, blocks: int) -> None:
+        """An asynchronous load will bring `blocks` full-attention blocks ending at `end_hash` into this L1."""
+        if not self._settings.demote or getattr(self._worker, "endpoint_publisher", None) is None:
+            return
+        with self._lock:
+            if len(self._promotions) >= PROMOTIONS_CAP:
+                self._promotions.clear()
+            self._promotions[request_id] = (end_hash, int(blocks))
+
+    # ---- loader side (loader threads) ----
+
+    def on_load_landed(self, transfers: RequestTransfers, landed: bool) -> None:
+        """A noted load ended: if it landed every full-attention block of the end, have the evictor demote it."""
+        with self._lock:
+            promotion = self._promotions.pop(transfers.request_id, None)
+        if promotion is None or not landed:
+            return
+        end_hash, blocks = promotion
+        for group in self.fa_groups:
+            pages = [page for page in transfers.pages if page.layer_group_id == group]
+            if len(pages) != blocks or not pages or pages[-1].block_hash != end_hash:
+                with self._lock:
+                    self._stats.demotes_partial += 1
+                return
+        publisher = getattr(self._worker, "endpoint_publisher", None)
+        demote = getattr(publisher, "demote", None)
+        if demote is None:
+            return
+        try:
+            demote(end_hash, blocks)
+        except Exception as exc:  # noqa: BLE001 - the evictor is advisory; a load must not fail on it
+            logger.warning(f"mooncake-store: demote publish failed: {type(exc).__name__}: {exc}")
+            return
+        with self._lock:
+            self._stats.demotes += 1
+
+    # ---- save side (save threads) ----
+
+    def _on_put(
+        self, landed: bool, written: int, present: int, written_bytes: int, pages: int
+    ) -> None:
+        with self._lock:
+            puts = self._stats.puts
+            puts["items"] += 1
+            puts["written"] += written
+            puts["present"] += present
+            puts["failed"] += pages - written - present if landed else pages
+
+    def _guard(
+        self, snapshot: _Snapshot, blocks: List[Tuple[int, bytes, List[int], int, List]]
+    ) -> _Snapshot:
+        """The byte guard (save thread, after the copy completed, before the put): keep a block's pages only if the
+        samples of what was copied and of the device page after the copy both equal its reference.
+
+        `blocks` holds per block (wire, reference, its page indices in the snapshot, the address of its post-copy
+        samples, and a description for the log).
+        """
+        keep: List[int] = []
+        dropped: List[Tuple[int, str]] = []
+        for wire, ref, pages, post, what in blocks:
+            try:
+                got = b"".join(
+                    ctypes.string_at(snapshot.addresses[page] + offset, length)
+                    for page, spans in zip(pages, what[1])
+                    for offset, length in spans
+                )
+                after = ctypes.string_at(post, len(ref))
+            except Exception as exc:  # noqa: BLE001 - a guard that cannot look refuses
+                dropped.append((wire, f"guard error {type(exc).__name__}: {exc}"))
+                continue
+            if got == ref and after == ref:
+                keep.extend(pages)
+                continue
+            first = next((i for i, (a, b) in enumerate(zip(got, ref)) if a != b), None)
+            moved = next((i for i, (a, b) in enumerate(zip(after, ref)) if a != b), None)
+            dropped.append(
+                (
+                    wire,
+                    f"{what[0]}: copied samples {'differ at byte ' + str(first) if first is not None else 'match'}, "
+                    f"device after the copy {'differs at byte ' + str(moved) if moved is not None else 'matches'}",
+                )
+            )
+        with self._lock:
+            self._stats.guard["checked"] += len(blocks)
+            self._stats.guard["dropped"] += len(dropped)
+            self._guard_dropped.extend(wire for wire, _ in dropped)
+            logged, self._guard_logged = self._guard_logged, self._guard_logged + len(dropped)
+        for index, (wire, detail) in enumerate(dropped):
+            count = logged + index + 1
+            if count <= GUARD_LOG_FIRST or count % 1000 == 0:
+                logger.error(
+                    f"mooncake-store rank {self._rank} L1-exclusive byte guard: dropped block {wire:#x} instead of "
+                    f"publishing it ({detail}); {count} dropped so far"
+                )
+        if not dropped:
+            return snapshot
+        meta = snapshot.meta
+        moved = {old: new for new, old in enumerate(keep)}
+        return dataclasses.replace(
+            snapshot,
+            keys=[snapshot.keys[i] for i in keep],
+            addresses=[snapshot.addresses[i] for i in keep],
+            sizes=[snapshot.sizes[i] for i in keep],
+            meta=[meta[i] for i in keep] if meta else meta,
+            before={moved[i]: t for i, t in snapshot.before.items() if i in moved},
+            after={moved[i]: t for i, t in snapshot.after.items() if i in moved},
+            verify=None,
+        )
+
+    # ---- the executor hook ----
+
+    def presave(self, kv_cache_manager, current_stream=None, execution_stream=None) -> None:
+        """Once per executor iteration, before scheduling allocates: resolve, then pre-save (executor thread)."""
+        began = time.perf_counter()
+        if not self.engaged and not self._bind(kv_cache_manager):
+            return
+        try:
+            self._step([s for s in (current_stream, execution_stream) if s is not None])
+            self._errors = 0
+        except Exception as exc:  # noqa: BLE001 - a pre-save is an optimisation; the forward must go on
+            self._errors += 1
+            logger.error(
+                f"mooncake-store rank {self._rank} L1-exclusive pre-save failed ({self._errors} in a row): "
+                f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+            )
+            if self._errors >= MAX_ERRORS:
+                self._disable(f"{self._errors} pre-save failures in a row")
+                return
+        stats = self._stats
+        stats.iters += 1
+        stats.host_ms.append(1e3 * (time.perf_counter() - began))
+        if time.monotonic() - stats.since >= LOAD_STATS_INTERVAL:
+            self.mirror.expire_holds(HOLD_TTL_S)
+            logger.info(f"mooncake-store rank {self._rank} L1-exclusive: {self.report()}")
+
+    def _step(self, fence: Sequence) -> None:
+        stats = self._stats
+        t0 = time.perf_counter()
+        self.iteration += 1
+        iteration = self.iteration
+        self._ready[iteration] = self._ops.mark(fence)
+        while len(self._ready) > READY_EVENTS:
+            self._ready.popitem(last=False)
+        self.mirror.apply(self._sink.drain_iteration_events(), iteration)
+        self._update_rate()
+        while self._guard_dropped:
+            self.mirror.guard_dropped(self._guard_dropped.popleft())
+        self._harvest_samples()
+        t1 = time.perf_counter()
+        stats.phase("apply", t1 - t0)
+        self._resolve(iteration, fence)
+        t2 = time.perf_counter()
+        stats.phase("resolve", t2 - t1)
+        ring = self._worker._snapshot_ring
+        budget = min(
+            self._settings.iter_bytes,
+            ring.largest() - int(ring.capacity * self._settings.ring_reserve),
+        )
+        picked = []
+        if budget < self.block_bytes + self.ref_len:
+            stats.ring_short += 1
+        else:
+            # Each block also brings its post-copy samples into the ring.
+            budget = budget * self.block_bytes // (self.block_bytes + self.ref_len)
+            picked = self.mirror.select(self.window_bytes, budget)
+        t3 = time.perf_counter()
+        stats.phase("select", t3 - t2)
+        if picked:
+            self._queue_copy(picked, fence)
+        stats.phase("queue", time.perf_counter() - t3)
+
+    def _update_rate(self) -> None:
+        """Follow the eviction rate: full-attention bytes leaving L1 per second, a fast and a slow estimate."""
+        now = self._clock()
+        last, self._last_step = self._last_step, now
+        if last is None:
+            return
+        dt = max(1e-3, now - last)
+        instant = self.mirror.last_removed * self.block_bytes / dt
+        self.rate_fast += (1.0 - math.exp(-dt / RATE_FAST_TAU_S)) * (instant - self.rate_fast)
+        self.rate_slow += (1.0 - math.exp(-dt / RATE_SLOW_TAU_S)) * (instant - self.rate_slow)
+        s = self._settings
+        self.window_bytes = int(
+            min(
+                s.window_max_bytes,
+                max(s.window_min_bytes, max(self.rate_fast, self.rate_slow) * s.lead_s),
+            )
+        )
+        self._stats.window_bytes_max = max(self._stats.window_bytes_max, self.window_bytes)
+
+    def _ready_event(self, iteration: int):
+        """The first retained iteration-start event at or after `iteration` (the oldest one for an older block)."""
+        event = None
+        for at, candidate in self._ready.items():
+            event = candidate
+            if at >= iteration:
+                break
+        return event
+
+    # ---- resolution ----
+
+    def _page_of(self, depth: int, results) -> Tuple[Optional[str], Optional[Tuple[int, ...]]]:
+        """The block's page per full-attention group at `depth` of a match, or why the match cannot vouch for it."""
+        tpb = self.tokens_per_block
+        found = []
+        for group, (num_tokens, pages) in zip(self.fa_groups, results):
+            if num_tokens < (depth + 1) * tpb or depth >= len(pages) or pages[depth] is None:
+                return "unreachable", None
+            slot, tokens_in_block = pages[depth]
+            if tokens_in_block != tpb:
+                return "partial", None
+            if not 0 <= slot < self._num_slots[group]:
+                return "unreachable", None
+            found.append(int(slot))
+        return None, tuple(found)
+
+    def _resolve(self, iteration: int, fence: Sequence) -> None:
+        """Find the pages of blocks stored lately (newest first, a path per match) and capture their references."""
+        mirror = self.mirror
+        groups = len(self.fa_groups)
+        matches = 0
+        resolved: List[MirrorNode] = []
+        room = 0 if self._samples is None else self._samples.capacity // max(1, self.ref_len)
+        candidates = list(islice(reversed(mirror.pending.values()), RESOLVE_CANDIDATES))
+        for candidate in candidates:
+            if matches + groups > self._settings.max_matches or len(resolved) >= room:
+                break
+            if mirror.pending.get(candidate.wire) is not candidate or candidate.slots is not None:
+                continue
+            walk = self._path_tokens(candidate)
+            if walk is None:
+                mirror.resolve_failed(candidate, "unreachable", give_up_after=1)
+                continue
+            tokens, tail = walk
+            results = [self._matcher(tokens, group) for group in self.fa_groups]
+            matches += groups
+            # From the newest block up: the blocks to resolve are the path's tail; the first block resolved before
+            # is checked against this match too (a different page undoes it), and the walk ends there.
+            for node in tail:
+                verdict, slots = self._page_of(node.depth, results)
+                if node.slots is not None:
+                    if verdict is None:
+                        mirror.set_slots(node, slots)
+                    break
+                if node.wire not in mirror.pending:
+                    continue
+                if verdict is not None:
+                    mirror.resolve_failed(node, verdict)
+                elif mirror.set_slots(node, slots):
+                    resolved.append(node)
+        self._stats.matches += matches
+        if resolved:
+            self._capture(resolved, iteration, fence)
+
+    def _path_tokens(self, node: MirrorNode) -> Optional[Tuple[bytes, List[MirrorNode]]]:
+        """The tokens of the path root..`node`, and the nodes from `node` up to the first one whose path is cached
+        (inclusive, newest first); None when the chain above is not whole.
+
+        A prompt is committed chunk by chunk, each chunk's run hanging off the previous one's last block, so the
+        previous path is reused instead of walking a long chain from its root every chunk.
+        """
+        tail: List[MirrorNode] = []
+        prefix = b""
+        cursor: Optional[MirrorNode] = node
+        while cursor is not None:
+            cached = self._paths.get(cursor.wire)
+            if cached is not None and cached[0] is cursor:
+                prefix = cached[1]
+                tail.append(cursor)
+                break
+            tail.append(cursor)
+            cursor = cursor.parent
+        base = len(prefix) // (4 * self.tokens_per_block)
+        top = tail[-1]
+        uncached = tail[:-1] if prefix else tail
+        if not prefix and top.depth != 0:
+            return None
+        if prefix and top.depth != base - 1:
+            return None
+        for below, above in zip(tail, tail[1:]):
+            if below.conn is None or below.depth != above.depth + 1:
+                return None
+        tokens = prefix + b"".join(n.tokens for n in reversed(uncached))
+        self._paths[node.wire] = (node, tokens)
+        self._paths.move_to_end(node.wire)
+        while len(self._paths) > PATH_CACHE:
+            self._paths.popitem(last=False)
+        return tokens, tail
+
+    def _sample_sources(self, node: MirrorNode) -> List[Tuple[int, int]]:
+        """(device address, length) of every sample of the block's pages, in reference order."""
+        sources = []
+        for group, slot in zip(self.fa_groups, node.slots):
+            geometry = self._geometry[group]
+            for region, offset, length in self._plans[group]:
+                base, stride, _ = geometry[region]
+                sources.append((base + stride * slot + offset, length))
+        return sources
+
+    def _capture(self, nodes: List[MirrorNode], iteration: int, fence: Sequence) -> None:
+        """Copy the reference samples of freshly resolved blocks to pinned memory, after their producing writes."""
+        size = len(nodes) * self.ref_len
+        offset = self._samples.take(size)
+        if offset is None:
+            # No room (the buffer holds a few iterations' worth): resolve them again later.
+            for node in nodes:
+                node.slots = None
+            self._stats.refs_short += 1
+            return
+        base = self._samples.base + offset
+        dsts: List[int] = []
+        srcs: List[int] = []
+        lens: List[int] = []
+        position = base
+        for node in nodes:
+            for address, length in self._sample_sources(node):
+                dsts.append(position)
+                srcs.append(address)
+                lens.append(length)
+                position += length
+        # This iteration's own marker: every write queued before the commit that stored them.
+        done = self._ops.sample(dsts, srcs, lens, after=self._ready[iteration], fence=fence)
+        self._sample_batches.append((done, offset, nodes))
+
+    def _harvest_samples(self) -> None:
+        """Move completed references from pinned memory onto their blocks (oldest batches first)."""
+        while self._sample_batches:
+            done, offset, nodes = self._sample_batches[0]
+            if not done.query():
+                break
+            self._sample_batches.popleft()
+            base = self._samples.base + offset
+            for index, node in enumerate(nodes):
+                self.mirror.set_ref(
+                    node, ctypes.string_at(base + index * self.ref_len, self.ref_len)
+                )
+            self._samples.give_back_oldest()
+
+    # ---- the copy ----
+
+    def _queue_copy(self, nodes: List[MirrorNode], fence: Sequence) -> None:
+        """Copy `nodes`' pages into the ring, then their samples once more from the device, and queue the put (with
+        the byte guard) on the save threads, as copy-on-save does."""
+        worker = self._worker
+        page_count = len(nodes) * len(self.fa_groups)
+        need = len(nodes) * (self.block_bytes + self.ref_len)
+        ring = worker._snapshot_ring
+        offset = ring.take(need)
+        if offset is None:
+            self._stats.ring_full += 1
+            return
+        queued = False
+        try:
+            base = ring.address(offset)
+            post_base = base + len(nodes) * self.block_bytes
+            dsts: List[int] = []
+            srcs: List[int] = []
+            lens: List[int] = []
+            keys: List[str] = []
+            slot_addresses: List[int] = []
+            totals: List[int] = []
+            pages: List[PageTransfer] = []
+            guard = []
+            position = base
+            prefixes = {g: worker._namespaces[g].prefix + "/" for g in self.fa_groups}
+            for index, node in enumerate(nodes):
+                digest = node.conn.hex()
+                first_page = len(slot_addresses)
+                spans = []
+                for group, slot in zip(self.fa_groups, node.slots):
+                    slot_addresses.append(position)
+                    for region_base, stride, size in self._geometry[group]:
+                        dsts.append(position)
+                        srcs.append(region_base + stride * slot)
+                        lens.append(size)
+                        position += size
+                    totals.append(self._page_bytes[group])
+                    keys.append(prefixes[group] + digest)
+                    pages.append(PageTransfer(node.conn, group, slot))
+                    spans.append(self._ring_spans[group])
+                post = post_base + index * self.ref_len
+                guard.append(
+                    (
+                        node.wire,
+                        node.ref,
+                        list(range(first_page, first_page + len(self.fa_groups))),
+                        post,
+                        (f"block {node.wire:#x} depth {node.depth} slots {node.slots}", spans),
+                    )
+                )
+            # The same samples again, from the device right after the copy (same stream, before the fence lifts).
+            post_position = post_base
+            for node in nodes:
+                for address, length in self._sample_sources(node):
+                    dsts.append(post_position)
+                    srcs.append(address)
+                    lens.append(length)
+                    post_position += length
+            transfers = RequestTransfers(PRESAVE_REQUEST_ID, pages)
+            meta = worker._dg2_meta([transfers]) if worker._dg2 is not None else None
+            snapshot = _Snapshot(offset, keys, slot_addresses, totals, meta)
+            snapshot.on_put = lambda landed, written, present, nbytes: self._on_put(
+                landed, written, present, nbytes, page_count
+            )
+            snapshot.verify = lambda snap: self._guard(snap, guard)
+            picked = (
+                [i for i in range(len(keys)) if worker._dg2_selected(meta[i][1], keys[i])]
+                if meta
+                else []
+            )
+            device = {
+                i: self._addressing.buffers(pages[i].layer_group_id, pages[i].page_index)
+                for i in picked
+            }
+
+            def before_fn():
+                for i in picked:
+                    snapshot.before[i] = worker._device_copy(*device[i])
+
+            def after_fn():
+                for i in picked:
+                    snapshot.after[i] = worker._device_copy(*device[i])
+
+            # Recorded for the alias diagnostic while the pages are read; released once the copy is ordered.
+            worker._claim([transfers], "presave")
+            try:
+                done = self._ops.copy(
+                    dsts,
+                    srcs,
+                    lens,
+                    after=self._ready_event(max(node.ready_iter for node in nodes)),
+                    fence=fence,
+                    before_fn=before_fn if picked else None,
+                    after_fn=after_fn if picked else None,
+                )
+            finally:
+                worker._release([transfers], "presave")
+            worker._save_queue.put((done, [transfers], time.monotonic(), None, snapshot))
+            queued = True
+        finally:
+            if not queued:
+                ring.give_back(offset)
+        self.mirror.mark_saved(nodes)
+        self._stats.queued_blocks += len(nodes)
+        self._stats.queued_bytes += len(nodes) * self.block_bytes
+
+    # ---- report ----
+
+    def report(self) -> str:
+        """The interval's line (and start the next interval)."""
+        now = time.monotonic()
+        stats, mirror = self._stats, self.mirror
+        elapsed = max(1e-9, now - stats.since)
+        counts = dict(mirror.counts)
+        d = {key: value - self._reported_counts.get(key, 0) for key, value in counts.items()}
+        self._reported_counts = counts
+        with self._lock:
+            puts = dict(stats.puts)
+            guard = dict(stats.guard)
+            demotes, demotes_partial = stats.demotes, stats.demotes_partial
+            stats.demotes = stats.demotes_partial = 0
+        p = {key: value - self._reported_puts.get(key, 0) for key, value in puts.items()}
+        g = {key: value - self._reported_guard.get(key, 0) for key, value in guard.items()}
+        self._reported_puts, self._reported_guard = puts, guard
+        gib = float(1 << 30)
+        block_gib = self.block_bytes / gib
+        leaving = d["lost"] + d["removed_presaved"]
+        host = sorted(stats.host_ms)
+        host_part = (
+            f"{sum(host) / len(host):.2f} ms/iter mean, p90 {host[int(0.9 * (len(host) - 1))]:.2f}, max {host[-1]:.2f}"
+            if host
+            else "n/a"
+        )
+        iters = max(1, stats.iters)
+        phases = ", ".join(
+            f"{name} {total / iters:.2f}/{peak:.1f}"
+            for name, (total, peak) in stats.phase_ms.items()
+        )
+        copy_ms, copies = self._ops.take_copy_ms() if self._ops is not None else (0.0, 0)
+        sink_stats = getattr(self._sink, "stats", None)
+        dropped = getattr(sink_stats, "dropped_events", 0) if sink_stats is not None else 0
+        ring = self._worker._snapshot_ring
+        line = (
+            f"eviction {d['removed'] * block_gib / elapsed:.3f} GiB/s ({max(self.rate_fast, self.rate_slow) / gib:.3f} "
+            f"now), window {self.window_bytes / gib:.1f} GiB (max {stats.window_bytes_max / gib:.1f}); presaved "
+            f"{stats.queued_blocks} blocks ({stats.queued_bytes / gib:.2f} GiB, "
+            f"{stats.queued_bytes / gib / elapsed:.3f} GiB/s) in {elapsed:.0f}s; puts written {p['written']} "
+            f"present {p['present']} failed {p['failed']}; byte "
+            f"guard checked {g['checked']} dropped {g['dropped']}; L1 removals {d['removed']}: presaved "
+            f"{d['removed_presaved']}, lost {d['lost']} ({d['lost'] * block_gib:.2f} GiB, f "
+            f"{100.0 * d['lost'] / max(1, leaving):.2f} %: never tried {d['lost_never_tried']}, unresolved "
+            f"{d['lost_unresolved']}, guard {d['lost_guard']}), held {d['removed_held']}, untracked "
+            f"{d['removed_untracked']}, unknown {d['removed_unknown']}; mirror {mirror.tracked} blocks "
+            f"({mirror.tracked * block_gib:.1f} GiB: cold saved {len(mirror.cold_saved)}, lru {len(mirror.lru)}, held "
+            f"{mirror.held}, unresolved {len(mirror.pending)}), untracked {mirror.untracked}; resolved {d['resolved']} "
+            f"(unreachable {d['resolve_unreachable']}, partial {d['resolve_partial']}, conflict "
+            f"{d['resolve_conflict']}, release mismatch {d['release_mismatch']}) in {stats.matches} slot lookups; "
+            f"ring short {stats.ring_short} iters, ring full {stats.ring_full}, refs short {stats.refs_short}, ring "
+            f"free {ring.largest() / gib:.2f} of {ring.capacity / gib:.2f} GiB; host {host_part} over {stats.iters} "
+            f"iters (per phase mean/max ms: {phases}); copy {copy_ms:.1f} GPU ms over {copies}; events stored "
+            f"{d['stored']} (untracked {d['stored_untracked']}, restored {d['restored']}), sink dropped {dropped} "
+            f"(cumulative), overflow {d['overflow']}, holds expired {d['holds_expired']}, trust expired "
+            f"{d['trust_expired']}; demotes {demotes} (partial {demotes_partial})"
+        )
+        stats.reset(now)
+        return line
