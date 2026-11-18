@@ -421,8 +421,22 @@ def make_worker_ranks(n, settings=None, read_only=True):
             settings=settings,
             layout=r.layout,
             copier=r.copier,
+            stream_factory=lambda: 0x5,
         )
     return SimpleNamespace(memory=memory, bus=bus, ranks=ranks)
+
+
+def shutdown_all(worker):
+    """Every rank's shutdown at once, as the ranks of a worker do (each waits for the others' UNMAPPED)."""
+    threads = [
+        threading.Thread(target=r.service.shutdown, kwargs={"loaders_stopped": True})
+        for r in worker.ranks
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in threads)
 
 
 def cache_sequence(rank, tokens, rng_seed=0):
@@ -1178,6 +1192,194 @@ def test_maybe_create_refuses_without_the_kv_aware_router(monkeypatch):
     )
     assert created is None
     assert "enable_kv_cache_aware_routing" in warnings[0]
+
+
+def wait_until(worker, condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        pump(worker, 1)
+        time.sleep(0.002)
+    return condition()
+
+
+def test_the_loader_takes_the_load_whose_grant_arrived_first(small_chunks):
+    worker = make_worker_ranks(3)
+    a, b, c = worker.ranks
+    x, y = list(range(10 * TPB + 1)), list(range(1000, 1000 + 10 * TPB + 1))
+    donor_x = cache_sequence(a, x[:-1])
+    cache_sequence(c, y[:-1])
+    a.holders.event_done = False  # rank 0 is busy: its grant waits for its stream
+    placement = {0: [], 1: [item(1, x), item(2, y)], 2: []}
+    for r in worker.ranks:
+        r.service.on_routed(placement, matches_from({1: [40, 0, 0], 2: [0, 0, 40]}))
+    for rid in (1, 2):
+        b.service.claim(rid)
+    done = []
+    loads = {
+        1: PeerLoad(1, 0, 0, 40, target_pages(b, 0, 40, seed=11)),
+        2: PeerLoad(2, 2, 0, 40, target_pages(b, 0, 40, seed=12)),
+    }
+    for rid in (1, 2):  # the busy donor's load first
+        b.service.submit(loads[rid], None, lambda error, rid=rid: done.append((rid, error)))
+    assert wait_until(worker, lambda: len(done) == 1)
+    assert done == [(2, None)]  # not stuck behind the load still waiting for its grant
+    a.holders.events[-1].done = True
+    assert wait_until(worker, lambda: len(done) == 2)
+    assert done[1] == (1, None)
+    assert_byte_exact(worker, b, a, loads[1], donor_x)
+    assert wait_until(worker, lambda: not a.service.pins.pins and not c.service.pins.pins)
+    shutdown_all(worker)
+    assert b.service._loader is not None and not b.service._loader.is_alive()
+
+
+def test_the_loader_fails_a_late_grant_and_anything_submitted_after_shutdown(small_chunks):
+    worker = make_worker_ranks(2, settings=fast(grant_timeout_s=0.1))
+    a, b = worker.ranks
+    tokens = list(range(10 * TPB + 1))
+    cache_sequence(a, tokens[:-1])
+    a.holders.event_done = False
+    route_one(worker, 5, tokens, [40, 0], target=1)
+    b.service.claim(5)
+    done = []
+    b.service.submit(PeerLoad(5, 0, 0, 40, target_pages(b, 0, 40)), None, done.append)
+    assert wait_until(worker, lambda: done)
+    assert done[0].reason == "timeout"
+    assert wait_until(worker, lambda: not a.service.pins.pins)  # released, so the donor dropped it
+    shutdown_all(worker)
+    b.service.submit(PeerLoad(6, 0, 0, 40, {}), None, done.append)
+    assert done[1].reason == "shutdown"
+
+
+def test_shutdown_fails_pending_loads_before_unmapping(small_chunks):
+    worker = make_worker_ranks(2, settings=fast(grant_timeout_s=30))
+    a, b = worker.ranks
+    tokens = list(range(10 * TPB + 1))
+    cache_sequence(a, tokens[:-1])
+    a.holders.event_done = False
+    route_one(worker, 5, tokens, [40, 0], target=1)
+    b.service.claim(5)
+    done = []
+    b.service.submit(PeerLoad(5, 0, 0, 40, target_pages(b, 0, 40)), None, done.append)
+    time.sleep(0.05)
+    assert done == []
+    shutdown_all(worker)
+    assert len(done) == 1 and done[0].reason == "shutdown"
+    assert b.copier.calls == []
+
+
+def test_reach_scores_a_peer_prefix_only_where_a_route_would_serve_it(small_chunks):
+    worker = make_worker_ranks(2, settings=fast(min_tokens=16))
+    service = worker.ranks[0].service
+    tokens = list(range(64))
+    assert service.reach(item(1, tokens), 40, 0) == 40
+    assert service.reach(item(1, tokens), 40, 30) == 30  # 40 vs 28 whole: under the 16-token gain
+    assert service.reach(item(1, tokens), 40, 23) == 40  # 40 vs 20 whole
+    assert service.reach(item(1, tokens, lora_config=object()), 40, 8) == 8
+    assert service.reach(item(1, tokens, multimodal_input=object()), 40, 0) == 0
+
+
+def test_a_request_routed_twice_keeps_its_first_pin(small_chunks):
+    worker = make_worker_ranks(2)
+    a, b = worker.ranks
+    tokens = list(range(10 * TPB + 1))
+    cache_sequence(a, tokens[:-1])
+    a.holders.event_done = False
+    route_one(worker, 5, tokens, [40, 0], target=1)
+    route_one(worker, 5, tokens, [40, 0], target=1)
+    assert len(a.holders.holders) == 1 and len(a.service.pins.pins) == 1
+    assert DECLINE not in [m[2] for m in worker.bus.log]
+
+
+def test_a_release_that_fails_to_send_stays_queued(small_chunks):
+    worker = make_worker_ranks(2)
+    a, b = worker.ranks
+    tokens = list(range(10 * TPB + 1))
+    cache_sequence(a, tokens[:-1])
+    route_one(worker, 5, tokens, [40, 0], target=1)
+    pump(worker)
+    real_send = b.channel.send
+    failures = [RuntimeError("MPI_ERR_OTHER")]
+
+    def flaky(dest, message):
+        if failures:
+            raise failures.pop()
+        real_send(dest, message)
+
+    b.channel.send = flaky
+    b.service.forget(5)
+    with pytest.raises(RuntimeError, match="MPI_ERR_OTHER"):
+        b.service.poll()
+    assert len(b.service._outbox) == 1
+    pump(worker)
+    assert a.service.pins.pins == {} and a.holders.holders[0].closed
+
+
+def test_offering_or_claiming_a_route_does_not_extend_its_ttl():
+    requests = PeerRequests()
+    requests.expect(Route(1, 1, 0, 40, 0), now=0.0)
+    for t in (3.0, 6.0, 9.0):
+        assert requests.offer(1, 0, t)[1] == 40
+        requests.claim(1, t)
+        requests.unclaim(1, t)
+    assert requests.expire(10.5, ttl_s=10.0) == [(1, 0)]
+
+
+def test_requests_notify_when_a_route_resolves():
+    woken = []
+    requests = PeerRequests(listener=lambda: woken.append(1))
+    requests.expect(Route(1, 1, 0, 40, 0), now=0.0)
+    requests.expect(Route(2, 1, 0, 40, 0), now=0.0)
+    assert not requests.resolved(1) and requests.resolved(99)
+    requests.on_grant(1, 40, [])
+    requests.on_decline(2, "pin_cap")
+    assert requests.resolved(1) and requests.resolved(2) and len(woken) == 2
+
+
+def test_export_refuses_a_pool_base_inside_a_chunk(small_chunks):
+    memory = FakeMemory()
+    r = make_rank(0, memory, 16)
+    pool = r.pools[0]
+    shifted = PoolInfo(key=pool.key, base=pool.base + STEP, slot_bytes=256, num_slots=4)
+    layout = SimpleNamespace(
+        tokens_per_block=TPB,
+        groups=(
+            SimpleNamespace(
+                layer_group_id=0,
+                window_size=None,
+                bytes_per_page=256,
+                regions=(SimpleNamespace(base=shifted.base, size=256, stride=256),),
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="inside a chunk"):
+        PeerFabric(r.driver, 0, layout, [shifted]).export()
+
+
+def test_create_votes_off_when_the_channel_is_not_the_attention_dp_group(small_chunks):
+    memory = FakeMemory()
+    bus = FakeBus(2)
+    ranks = [make_rank(r, memory, 16) for r in range(2)]
+    results = [None] * 2
+
+    def start(r):
+        results[r.rank] = L1PeerService.create(
+            layout=r.layout,
+            pools=r.pools,
+            holders=FakeHolders(),
+            settings=fast(),
+            channel_factory=lambda: bus.endpoint(r.rank),
+            driver_factory=lambda: r.driver,
+            copier_factory=lambda batched: FakeCopier(memory),
+            expected_rank=1 - r.rank,  # tp ranks numbered the other way round
+            expected_size=2,
+        )
+
+    threads = [threading.Thread(target=start, args=(r,)) for r in ranks]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert results == [None, None]
 
 
 # ---- the MPI channel, over a fake communicator ----

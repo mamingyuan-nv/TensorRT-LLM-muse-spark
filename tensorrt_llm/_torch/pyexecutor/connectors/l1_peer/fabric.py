@@ -319,6 +319,13 @@ class PeerFabric:
                 raise RuntimeError(
                     f"pool {pool.key}: {mapped} B mapped from {pool.base:#x} < {pool.used_bytes} B of slots ({stop})"
                 )
+            try:
+                before = self._driver.handle_at(pool.base - WALK_STEP)
+            except Exception:  # noqa: BLE001 - nothing mapped below the pool: it starts a reservation
+                before = None
+            if before is not None and before == chunks[0][2]:
+                # The walk only sees from the base up; a chunk that started below it would map shifted on the peer.
+                raise RuntimeError(f"pool {pool.key}: its base {pool.base:#x} is inside a chunk")
             sizes = {c[1] for c in chunks}
             if any(c[0] != i * chunks[0][1] for i, c in enumerate(chunks)) or len(sizes) != 1:
                 raise RuntimeError(

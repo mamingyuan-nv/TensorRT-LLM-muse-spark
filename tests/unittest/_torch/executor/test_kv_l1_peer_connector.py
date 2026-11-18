@@ -20,9 +20,9 @@ what the protocol needs and that nothing changes with the switch off. No GPU: CU
 (also on a GPU host), the store is an in-process fake and staging buffers are stubs.
 """
 
+import contextlib
 import json
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -119,6 +119,16 @@ def test_router_with_the_shared_l1_charges_the_target_only_what_it_computes():
     router = make_router([{1: 80, 2: 80}, {}], peer_l1=True)
     placed = route(router, [0, 0], [router_item(1, 100), router_item(2, 100)])
     assert sorted(placed.values()) == [0, 1]  # spread by load, not stacked on the donor
+
+
+def test_router_keeps_affinity_for_a_request_no_route_would_serve():
+    # The service's reach (here: request 7 is not routable) scores such a request with each rank's own match.
+    router = make_router([{7: 80, 8: 80}, {}], peer_l1=True)
+    router.peer_l1_reach = lambda item, best, own: own if item.id == 7 else best
+    assert route(router, [50, 0], [router_item(7, 100)]) == {7: 0}  # stays with its cache
+    router = make_router([{7: 80, 8: 80}, {}], peer_l1=True)
+    router.peer_l1_reach = lambda item, best, own: own if item.id == 7 else best
+    assert route(router, [50, 0], [router_item(8, 100)]) == {8: 1}  # a routable one goes by load
 
 
 # ---- scheduler ----
@@ -380,22 +390,20 @@ class StubStagingPool:
 
 
 class WorkerService:
-    """What the worker calls on the service: load on a loader thread, poll and shutdown on the executor's."""
+    """What the worker calls on the service: submit (done is called at once here), poll, shutdown."""
 
     def __init__(self, events, fail=None):
         self.events = events
         self.fail = fail
         self.polls = 0
-        self.loaded = []
+        self.submitted = []
 
     def poll(self):
         self.polls += 1
 
-    def load(self, peer_load, ready, stream):
-        self.loaded.append((peer_load.request_id, ready))
-        if self.fail is not None:
-            raise self.fail
-        return 1024
+    def submit(self, peer_load, ready, done):
+        self.submitted.append((peer_load.request_id, ready))
+        done(self.fail)
 
     def begin_shutdown(self):
         self.events.append("begin_shutdown")
@@ -435,17 +443,22 @@ def worker_env(store_config, monkeypatch):
     # Explicitly no device, on any host: no events, streams or pinned memory.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     yield store
-    for worker in store.workers:
+    for worker in store.workers:  # backstop; each test shuts its workers down itself
         worker.shutdown()
     worker_module._LOCAL_WORKER = None
     worker_module._LOCAL_WORKER_READY.clear()
 
 
+@contextlib.contextmanager
 def make_worker(store, attention_dp=True):
+    """A registered worker, shut down before the test body ends (pytest-threadleak checks the call phase)."""
     worker = MooncakeStoreConnectorWorker(make_llm_args(attention_dp))
     store.workers.append(worker)
-    worker.register_kv_cache_layout(make_layout())
-    return worker
+    try:
+        worker.register_kv_cache_layout(make_layout())
+        yield worker
+    finally:
+        worker.shutdown()
 
 
 def dispatch_peer_load(worker, reservation_id=9, request_id=1):
@@ -459,83 +472,78 @@ def dispatch_peer_load(worker, reservation_id=9, request_id=1):
     worker.start_load_kv(None)
 
 
-def wait_for(fn, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = fn()
-        if value:
-            return value
-        time.sleep(0.01)
-    return fn()
-
-
 def test_worker_reasons_and_attach(worker_env, monkeypatch):
-    worker = make_worker(worker_env)
-    assert worker.l1_peer_unsupported_reason() is None
-    assert "owner-local" in make_worker(worker_env, attention_dp=False).l1_peer_unsupported_reason()
+    with make_worker(worker_env) as worker:
+        assert worker.l1_peer_unsupported_reason() is None
+    with make_worker(worker_env, attention_dp=False) as worker:
+        assert "owner-local" in worker.l1_peer_unsupported_reason()
     monkeypatch.setenv(worker_module.SYNC_LOAD_ENV, "1")
-    assert "synchronously" in make_worker(worker_env).l1_peer_unsupported_reason()
+    with make_worker(worker_env) as worker:
+        assert "synchronously" in worker.l1_peer_unsupported_reason()
 
 
-def test_worker_runs_a_peer_load_on_a_loader_thread_and_reports_it_finished(worker_env):
-    worker = make_worker(worker_env)
-    events = []
-    service = WorkerService(events)
-    worker.attach_l1_peer(service)
-    dispatch_peer_load(worker)
-    assert wait_for(lambda: worker.get_finished_prefix_loads()) == [9]
-    assert service.loaded == [(1, None)]
-    assert worker.get_failed_prefix_loads() == [] and not worker.reoffer_after_failed_load(9)
-    assert service.polls >= 1  # start_load_kv
-    worker.wait_for_save(None)
-    worker.get_finished([], [])
-    assert service.polls >= 3
+def test_worker_hands_a_peer_load_to_the_service_and_reports_it_finished(worker_env):
+    with make_worker(worker_env) as worker:
+        service = WorkerService([])
+        worker.attach_l1_peer(service)
+        dispatch_peer_load(worker)
+        assert service.submitted == [(1, None)]  # never on the store loader threads
+        assert worker.get_finished_prefix_loads() == [9]
+        assert worker.get_failed_prefix_loads() == [] and not worker.reoffer_after_failed_load(9)
+        assert service.polls >= 1  # start_load_kv
+        worker.wait_for_save(None)
+        worker.get_finished([], [])
+        assert service.polls >= 3
 
 
 @pytest.mark.parametrize(
     "fail", [PeerLoadError("declined", "pin_cap"), RuntimeError("cudaErrorIllegalAddress")]
 )
 def test_a_failed_peer_load_is_reported_restartable_and_reofferable(worker_env, fail):
-    worker = make_worker(worker_env)
-    worker.attach_l1_peer(WorkerService([], fail=fail))
-    dispatch_peer_load(worker)
-    assert wait_for(lambda: worker.get_failed_prefix_loads()) == [9]
-    assert worker.get_finished_prefix_loads() == []
-    assert worker.reoffer_after_failed_load(9) and not worker.reoffer_after_failed_load(9)
-    worker._raise_load_error()  # never fatal, whatever RESTART_FAILED_LOADS says
+    with make_worker(worker_env) as worker:
+        worker.attach_l1_peer(WorkerService([], fail=fail))
+        dispatch_peer_load(worker)
+        assert worker.get_failed_prefix_loads() == [9]
+        assert worker.get_finished_prefix_loads() == []
+        assert worker.reoffer_after_failed_load(9) and not worker.reoffer_after_failed_load(9)
+        worker._raise_load_error()  # never fatal, whatever RESTART_FAILED_LOADS says
 
 
 def test_a_peer_load_without_a_service_fails_instead_of_hanging(worker_env):
-    worker = make_worker(worker_env)
-    dispatch_peer_load(worker)
-    assert wait_for(lambda: worker.get_failed_prefix_loads()) == [9]
+    with make_worker(worker_env) as worker:
+        dispatch_peer_load(worker)
+        assert worker.get_failed_prefix_loads() == [9]
+        assert worker.reoffer_after_failed_load(9)
 
 
 def test_worker_shutdown_stops_the_service_around_its_loader_threads(worker_env, monkeypatch):
-    worker = make_worker(worker_env)
     events = []
-    service = WorkerService(events)
-    worker.attach_l1_peer(service)
-    joined = []
     real_join = threading.Thread.join
 
     def join(thread, timeout=None):
-        joined.append(thread.name)
         events.append(("join", thread.name))
         return real_join(thread, timeout)
 
-    monkeypatch.setattr(threading.Thread, "join", join)
-    worker.shutdown()
-    monkeypatch.setattr(threading.Thread, "join", real_join)
-    loader_joins = [
-        i for i, e in enumerate(events) if isinstance(e, tuple) and "-load-" in str(e[1])
-    ]
-    assert loader_joins, events
-    assert events.index("begin_shutdown") < loader_joins[0]  # waiting loads fail before the joins
-    assert events.index(("shutdown", True)) > loader_joins[-1]  # unmapping only once no loader runs
-    assert worker._l1_peer is None
-    worker.shutdown()  # idempotent: the service is stopped once
-    assert events.count(("shutdown", True)) == 1
+    with make_worker(worker_env) as worker:
+        service = WorkerService(events)
+        worker.attach_l1_peer(service)
+        monkeypatch.setattr(threading.Thread, "join", join)
+        worker.shutdown()
+        monkeypatch.setattr(threading.Thread, "join", real_join)
+        loader_joins = [
+            i for i, e in enumerate(events) if isinstance(e, tuple) and "-load-" in str(e[1])
+        ]
+        assert loader_joins, events
+        assert (
+            events.index("begin_shutdown") < loader_joins[0]
+        )  # waiting loads fail before the joins
+        assert (
+            events.index(("shutdown", True)) > loader_joins[-1]
+        )  # unmapping only once no loader runs
+        assert worker._l1_peer is None
+    assert (
+        events.count(("shutdown", True)) == 1
+    )  # the second shutdown (the context's) stops nothing again
 
 
 # ---- connector manager: a failed peer load restarts the request with the connector still offered ----

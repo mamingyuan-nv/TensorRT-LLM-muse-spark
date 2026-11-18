@@ -14,11 +14,11 @@
 # limitations under the License.
 """The per-rank service of the intra-worker shared L1: who pins, who copies, and in which order things end.
 
-Threads. Everything but `load` runs on the executor thread, the only thread that touches the KV cache manager and MPI:
-`on_routed` (right after the attention-DP router placed a round), `poll` (from the connector's hooks, several times
-per iteration), the reservation calls (`offer`, `claim`, `unclaim`, `release_route`, `forget`) and shutdown. `load`
-runs on a connector loader thread; it waits for its grant on an event, copies, and hands its release to the outbox
-the executor thread sends from.
+Threads. Everything but the loads runs on the executor thread, the only thread that touches the KV cache manager and
+MPI: `on_routed` (right after the attention-DP router placed a round), `poll` (from the connector's hooks, several
+times per iteration), the reservation calls (`offer`, `claim`, `unclaim`, `release_route`, `forget`), `submit` and
+shutdown. Submitted loads run on the service's own loader thread, which takes whichever load's grant (or decline)
+arrived first, copies, and hands its release to the outbox the executor thread sends from.
 
 Ordering (why no page is read after its reuse):
 1. the donor pins right after routing, before its executor allocates anything: the transient KV cache `create_kv_cache`
@@ -33,6 +33,7 @@ Ordering (why no page is read after its reuse):
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from tensorrt_llm.logger import logger
@@ -54,6 +55,7 @@ from .protocol import (
     decode_pages,
     encode_pages,
     mask_pages,
+    peer_end,
 )
 from .settings import PeerSettings, l1_peer_enabled
 
@@ -161,6 +163,14 @@ class HolderFactory:
         return event
 
 
+@dataclass
+class _PendingLoad:
+    peer_load: PeerLoad
+    ready: object
+    done: Callable[[Optional[BaseException]], None]
+    deadline: float
+
+
 class L1PeerService:
     """One rank's side of the shared L1: its pins (donor), its routes (target), its mappings and its channel."""
 
@@ -174,6 +184,8 @@ class L1PeerService:
         layout,
         copier,
         clock: Callable[[], float] = time.monotonic,
+        device: Optional[int] = None,
+        stream_factory: Optional[Callable[[], object]] = None,
     ):
         self._channel = channel
         self.rank = int(channel.rank)
@@ -186,7 +198,15 @@ class L1PeerService:
         self.tokens_per_block = int(layout.tokens_per_block)
         self._bytes_per_page = {int(g.layer_group_id): int(g.bytes_per_page) for g in layout.groups}
         self.pins = DonorPins(settings.max_pin_bytes)
-        self.requests = PeerRequests()
+        #: The loader's condition: notified when a route resolves, a load is submitted, or shutdown begins.
+        self._load_cond = threading.Condition()
+        self._pending: List[_PendingLoad] = []
+        self._loader: Optional[threading.Thread] = None
+        self._loader_stop = False
+        #: The CUDA device the loader thread binds (None: leave it), and how it makes its stream.
+        self._device = device
+        self._stream_factory = stream_factory
+        self.requests = PeerRequests(listener=self._wake_loader)
         self.stats = PeerStats(clock())
         #: (destination, message) queued by any thread, sent by the executor thread at the next poll.
         self._outbox: deque = deque()
@@ -213,11 +233,18 @@ class L1PeerService:
         driver_factory: Callable[[], object],
         copier_factory: Callable[[bool], object],
         device: Optional[int] = None,
+        prep_error: Optional[BaseException] = None,
+        expected_rank: Optional[int] = None,
+        expected_size: Optional[int] = None,
+        stream_factory: Optional[Callable[[], object]] = None,
     ) -> Optional["L1PeerService"]:
         """Export this rank's pools, map every peer's, and agree that every rank succeeded.
 
         Collective over the worker's ranks (a communicator duplicate and two allgathers), so every rank must call it,
-        and every rank leaves with the same answer: a service, or None (each failure logged where it happened).
+        and every rank leaves with the same answer: a service, or None (each failure logged where it happened). Every
+        local failure -- `prep_error` (the caller's preparation failed), a channel whose rank or size is not the
+        attention-DP group's (`expected_rank` / `expected_size`), the export, an import, the copy engine -- becomes
+        this rank's vote in the allgathers rather than an exception that would leave the other ranks waiting.
         """
         from .fabric import PeerFabric
 
@@ -225,6 +252,15 @@ class L1PeerService:
         fabric = None
         payload = None
         try:
+            if prep_error is not None:
+                raise prep_error
+            if (expected_rank is not None and channel.rank != expected_rank) or (
+                expected_size is not None and channel.size != expected_size
+            ):
+                raise RuntimeError(
+                    f"the private communicator is rank {channel.rank} of {channel.size}, the attention-DP group "
+                    f"rank {expected_rank} of {expected_size}"
+                )
             driver = driver_factory()
             if device is None:
                 device = driver.ctx_device()
@@ -234,21 +270,28 @@ class L1PeerService:
             payload["export_s"] = time.perf_counter() - started
         except Exception as exc:  # noqa: BLE001 - every rank must still reach the allgather below
             logger.error(
-                f"kv-l1-peer rank {channel.rank}: exporting the KV pools failed: {type(exc).__name__}: {exc}"
+                f"kv-l1-peer rank {channel.rank}: preparing or exporting the KV pools failed: "
+                f"{type(exc).__name__}: {exc}"
             )
             payload = None
         gathered = channel.allgather(payload)
         bad = [rank for rank, item in enumerate(gathered) if item is None]
         ok = not bad
+        copier = None
         if ok:
+            rank = -1
             try:
                 for rank, item in enumerate(gathered):
                     if rank != channel.rank:
                         fabric.import_peer(rank, item)
+                rank = -1
+                copier = copier_factory(settings.batched_copies)
             except Exception as exc:  # noqa: BLE001 - as above
+                what = (
+                    f"mapping rank {rank}'s KV pools" if rank >= 0 else "starting the copy engine"
+                )
                 logger.error(
-                    f"kv-l1-peer rank {channel.rank}: mapping rank {rank}'s KV pools failed: "
-                    f"{type(exc).__name__}: {exc}"
+                    f"kv-l1-peer rank {channel.rank}: {what} failed: {type(exc).__name__}: {exc}"
                 )
                 ok = False
         oks = channel.allgather(ok)
@@ -265,7 +308,6 @@ class L1PeerService:
                 )
                 logger.warning(f"kv-l1-peer: off on every rank ({failed}; see each rank's error)")
             return None
-        copier = copier_factory(settings.batched_copies)
         service = cls(
             channel=channel,
             fabric=fabric,
@@ -273,6 +315,8 @@ class L1PeerService:
             settings=settings,
             layout=layout,
             copier=copier,
+            device=fabric.device,
+            stream_factory=stream_factory,
         )
         _set_service(service)
         logger.info(
@@ -292,6 +336,24 @@ class L1PeerService:
             return 0
         prompt = _prompt_length(item.request)
         return max(0, (prompt - tail) // self.tokens_per_block * self.tokens_per_block)
+
+    def reach(self, item, best: int, own: int) -> int:
+        """The match the router scores a rank with: the peer's end if a route would be made for it, else `own`.
+
+        `KVCacheAwareADPRouter.peer_l1_reach`: the same rule as the routes (`protocol.peer_end`), so a request no
+        route serves -- a LoRA or multimodal request, a gain under the minimum, a claim cap -- keeps its cache
+        affinity instead of being scored as if any rank could load its prefix.
+        """
+        end = peer_end(
+            item,
+            int(best),
+            int(own),
+            self.tokens_per_block,
+            self.settings.min_tokens,
+            _routable,
+            self._claim_limit,
+        )
+        return max(int(own), end)
 
     def on_routed(
         self, placement: Dict[int, Sequence[object]], match_len: Callable[[int, int], int]
@@ -348,6 +410,8 @@ class L1PeerService:
 
     def _pin(self, route: Route, item, now: float) -> Optional[Pin]:
         """Pin the donor's match for `route`, or send its target a decline."""
+        if route.request_id in self.pins.pins:
+            return None  # routed twice: the first pin and its grant stand (a decline would strand that pin)
         if self.pins.released_early(route.request_id, now):
             return None
         request = item.request
@@ -421,8 +485,11 @@ class L1PeerService:
         now = self._clock() if now is None else now
         channel = self._channel
         while self._outbox:
-            dest, message = self._outbox.popleft()
-            channel.send(dest, message)
+            dest, message = self._outbox[0]
+            channel.send(
+                dest, message
+            )  # raises with the message still queued: a lost RELEASE leaks a pin
+            self._outbox.popleft()
         for source, message in channel.receive():
             try:
                 self._handle(source, message, now)
@@ -525,7 +592,92 @@ class L1PeerService:
             self._outbox.append((donor, (RELEASE, int(request_id))))
             self.stats.add("released_unused")
 
-    # ---- the target's loader (loader thread) ----
+    # ---- the target's loader (its own thread) ----
+
+    def _wake_loader(self) -> None:
+        with self._load_cond:
+            self._load_cond.notify_all()
+
+    def submit(
+        self, peer_load: PeerLoad, ready, done: Callable[[Optional[BaseException]], None]
+    ) -> None:
+        """Queue a confirmed peer load (any thread); `done(None)` or `done(error)` is called on the loader thread.
+
+        The service's own loader thread takes whichever pending load can go first -- its grant or decline arrived,
+        its deadline passed, or shutdown began -- so a load waiting for a busy donor holds up neither other peer
+        loads nor the connector's store loads (which have threads of their own).
+        """
+        with self._load_cond:
+            if self._loader_stop:
+                stopped = True
+            else:
+                stopped = False
+                self._pending.append(
+                    _PendingLoad(
+                        peer_load, ready, done, self._clock() + self.settings.grant_timeout_s
+                    )
+                )
+                if self._loader is None:
+                    self._loader = threading.Thread(
+                        target=self._loader_main, name=f"kv-l1-peer-load-{self.rank}", daemon=True
+                    )
+                    self._loader.start()
+                self._load_cond.notify_all()
+        if stopped:
+            done(PeerLoadError("shutdown", "the shared L1 has stopped"))
+
+    def _next_load(self) -> Optional[_PendingLoad]:
+        """The next pending load that can go (under `_load_cond`), waiting for one; None once stopped and empty."""
+        while True:
+            now = self._clock()
+            for pending in self._pending:
+                if (
+                    pending.peer_load.doomed
+                    or self._closing
+                    or now >= pending.deadline
+                    or self.requests.resolved(pending.peer_load.request_id)
+                ):
+                    self._pending.remove(pending)
+                    return pending
+            if self._loader_stop and not self._pending:
+                return None
+            wait_s = min((p.deadline for p in self._pending), default=now + 1.0) - now
+            self._load_cond.wait(timeout=min(1.0, max(0.001, wait_s)))
+
+    def _loader_main(self) -> None:
+        stream = None
+        try:
+            if self._device is not None:
+                import torch
+
+                torch.cuda.set_device(self._device)  # a new thread starts on device 0
+            stream = (
+                self._stream_factory() if self._stream_factory is not None else self._stream(None)
+            )
+        except Exception as exc:  # noqa: BLE001 - every load then fails (and restarts), nothing waits for good
+            self._warn("starting the peer loader", exc)
+            startup_error = exc
+        else:
+            startup_error = None
+        while True:
+            with self._load_cond:
+                pending = self._next_load()
+            if pending is None:
+                return
+            error: Optional[BaseException] = None
+            if startup_error is not None:
+                error = PeerLoadError("loader", str(startup_error))
+                self.release_route(pending.peer_load.request_id)
+            else:
+                try:
+                    # Resolved or late: the wait returns (or raises) at once.
+                    self.load(pending.peer_load, pending.ready, stream, timeout_s=0.0)
+                except BaseException as exc:  # noqa: BLE001 - reported to the connector, never raised here
+                    error = exc
+            try:
+                pending.done(error)
+            except Exception as exc:  # noqa: BLE001
+                self._warn("reporting a peer load", exc)
 
     def _stream(self, stream):
         if stream is not None:
@@ -537,7 +689,7 @@ class L1PeerService:
             cached = self._local.stream = torch.cuda.Stream()
         return cached
 
-    def load(self, peer_load: PeerLoad, ready, stream) -> int:
+    def load(self, peer_load: PeerLoad, ready, stream, timeout_s: Optional[float] = None) -> int:
         """Copy one confirmed peer load into this rank's pages; returns the bytes copied.
 
         Waits for the grant (bounded), orders the copies after `ready` (the pages' previous owner), synchronizes, and
@@ -553,7 +705,8 @@ class L1PeerService:
             if peer_load.doomed:
                 raise PeerLoadError("doomed", peer_load.doomed)
             end, donor_pages = self.requests.wait(
-                peer_load.request_id, self.settings.grant_timeout_s
+                peer_load.request_id,
+                self.settings.grant_timeout_s if timeout_s is None else timeout_s,
             )
             if end < peer_load.end:
                 raise PeerLoadError(
@@ -605,11 +758,12 @@ class L1PeerService:
         """Stop routing and wake every loader waiting for a grant (it fails at once)."""
         self._closing = True
         self.requests.wake_all("shutdown")
+        self._wake_loader()
 
     def shutdown(self, loaders_stopped: bool = True) -> None:
         """Close every pin, unmap every peer, and wait (bounded) until every peer has unmapped this rank's pools.
 
-        Runs after the executor thread joined and after the connector's loader threads stopped; before the KV cache
+        Runs after the executor thread joined (it stops this service's own loader first); before the KV cache
         manager frees its pools, which this rank's peers must no longer map by then. Idempotent; never raises.
         """
         if self._closed:
@@ -617,6 +771,15 @@ class L1PeerService:
         self.begin_shutdown()
         channel = self._channel
         try:
+            # The loader fails what is pending at once (closing) and stops; nothing may copy past the unmap.
+            with self._load_cond:
+                self._loader_stop = True
+                self._load_cond.notify_all()
+            loader = self._loader
+            if loader is not None:
+                loader.join(timeout=30.0)
+                if loader.is_alive():
+                    loaders_stopped = False
             for pin in self.pins.take_all():
                 self._close(pin.holder)
             holders, self._to_close = self._to_close, []
@@ -670,6 +833,7 @@ def maybe_create_l1_peer_service(
     enable_attention_dp: bool,
     world_size: int,
     mpi_disabled: bool,
+    rank: Optional[int] = None,
 ) -> Optional[L1PeerService]:
     """The executor's entry point, right after the connector registered `layout`. None unless TRTLLM_KV_L1_PEER=1.
 
@@ -711,18 +875,30 @@ def maybe_create_l1_peer_service(
     from .channel import MpiChannel
     from .fabric import CopyEngine, CuDriver, pools_from_kvcm
 
-    settings = PeerSettings.from_env()
+    settings = (
+        PeerSettings.from_env()
+    )  # the environment is every rank's: a malformed one fails them all alike
+    pools = holders = prep_error = None
+    try:
+        pools = pools_from_kvcm(kv_cache_manager.impl)
+        holders = HolderFactory.from_manager(kv_cache_manager)
+    except Exception as exc:  # noqa: BLE001 - this rank's vote, inside the collective
+        prep_error = exc
     service = L1PeerService.create(
         layout=layout,
-        pools=pools_from_kvcm(kv_cache_manager.impl),
-        holders=HolderFactory.from_manager(kv_cache_manager),
+        pools=pools,
+        holders=holders,
         settings=settings,
         channel_factory=MpiChannel.duplicate_world,
         driver_factory=CuDriver,
         copier_factory=CopyEngine,
+        prep_error=prep_error,
+        expected_rank=rank,
+        expected_size=world_size,
     )
     if service is None:
         return None
+    adp_router.peer_l1_reach = service.reach
     adp_router.peer_l1_scoring = True
     attach(service)
     return service

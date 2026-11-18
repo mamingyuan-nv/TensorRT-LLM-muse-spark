@@ -66,7 +66,12 @@ class MpiChannel:
         self.sent += 1
 
     def receive(self) -> List[Tuple[int, tuple]]:
-        """Every message that has fully arrived, as (source, message); never waits."""
+        """Every message that has fully arrived, as (source, message); never waits.
+
+        Order is per source only as long as each receive completes when matched: a large message still arriving is
+        returned at a later call, after smaller ones matched behind it. The protocol does not depend on it -- a
+        donor sends one GRANT or DECLINE per pin, and RELEASE and UNMAPPED are idempotent.
+        """
         self._sends = [request for request in self._sends if not request.test()[0]]
         out: List[Tuple[int, tuple]] = []
         pending = []

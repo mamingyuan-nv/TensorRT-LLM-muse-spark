@@ -118,6 +118,35 @@ class Route:
     target_match: int
 
 
+def peer_end(
+    item,
+    best: int,
+    own: int,
+    tokens_per_block: int,
+    min_tokens: int,
+    routable: Callable[[object], bool] = lambda item: True,
+    claim_limit: Callable[[object], Optional[int]] = lambda item: None,
+) -> int:
+    """The end a peer load would give a rank whose own match is `own`, given the worker's longest `best`; 0 if none.
+
+    The one rule both the router's scoring (`L1PeerService.reach`) and `compute_routes` apply, so a rank is scored
+    with a peer's prefix exactly when a route would be made for it: whole blocks, at most the claim limit, a gain of
+    at least max(min_tokens, one block) over the rank's own whole blocks, and a routable request.
+    """
+    tpb = max(1, int(tokens_per_block))
+    if own >= best or best - own <= max(int(min_tokens), tpb) - tpb:
+        return 0  # cheap and necessary (whole blocks gain at most best - own + tpb - 1): most stop here
+    if not routable(item):
+        return 0
+    end = best // tpb * tpb
+    limit = claim_limit(item)
+    if limit is not None:
+        end = min(end, max(0, int(limit)) // tpb * tpb)
+    if end - own // tpb * tpb < max(int(min_tokens), tpb):
+        return 0
+    return end
+
+
 def compute_routes(
     placement: Mapping[int, Sequence[object]],
     match_len: Callable[[int, int], int],
@@ -141,19 +170,11 @@ def compute_routes(
             matches = [int(match_len(rank, request_id) or 0) for rank in range(num_ranks)]
             best = max(matches) if matches else 0
             own = matches[target] if 0 <= target < len(matches) else 0
-            if own >= best or best - own <= max(int(min_tokens), tpb) - tpb:
-                continue  # cheap and necessary (whole blocks gain at most best - own + tpb - 1): most stop here
-            if not routable(item):
+            end = peer_end(item, best, own, tpb, min_tokens, routable, claim_limit)
+            if not end:
                 continue
             donor = min(rank for rank in range(num_ranks) if matches[rank] == best)
-            end = best // tpb * tpb
-            limit = claim_limit(item)
-            if limit is not None:
-                end = min(end, max(0, int(limit)) // tpb * tpb)
-            own_blocks = own // tpb * tpb
-            if end - own_blocks < max(int(min_tokens), tpb):
-                continue
-            routes.append(Route(request_id, int(target), donor, end, own_blocks))
+            routes.append(Route(request_id, int(target), donor, end, own // tpb * tpb))
     return routes
 
 
@@ -262,7 +283,8 @@ class DonorPins:
 @dataclass
 class _Expected:
     route: Route
-    touched: float
+    #: When the route was made; its TTL counts from here.
+    routed_at: float
     event: threading.Event = field(default_factory=threading.Event)
     #: (end tokens, pages per group) once granted.
     grant: Optional[Tuple[int, List[array]]] = None
@@ -297,13 +319,23 @@ class PeerRequests:
     """The routes a target expects, their grants or declines, and which of them its connector took.
 
     Written by the executor thread (routing, messages, reservations) and read by loader threads (`wait`, `release`),
-    so every method takes the lock; a waiter blocks on its route's event outside it.
+    so every method takes the lock; a waiter blocks on its route's event outside it. `listener` is called (outside
+    the lock) whenever a route resolves -- granted, declined, released or woken -- so a loader waiting on several
+    routes learns which one can go.
+
+    A route's TTL runs from routing: offering, claiming or unclaiming it does not extend it, so a request the
+    capacity scheduler keeps deferring cannot keep its donor's pages pinned for good.
     """
 
-    def __init__(self):
+    def __init__(self, listener: Optional[Callable[[], None]] = None):
         self._lock = threading.Lock()
         self._routes: Dict[int, _Expected] = {}
         self._closing: Optional[str] = None
+        self._listener = listener
+
+    def _notify(self) -> None:
+        if self._listener is not None:
+            self._listener()
 
     def __len__(self) -> int:
         with self._lock:
@@ -337,7 +369,8 @@ class PeerRequests:
                 return False
             entry.grant = (int(end), pages)
             entry.event.set()
-            return True
+        self._notify()
+        return True
 
     def on_decline(self, pin_id: int, reason: str) -> None:
         with self._lock:
@@ -346,6 +379,13 @@ class PeerRequests:
                 return
             entry.declined = str(reason)
             entry.event.set()
+        self._notify()
+
+    def resolved(self, request_id: int) -> bool:
+        """Whether a wait on the route would return at once (granted, declined, released, woken, or no route)."""
+        with self._lock:
+            entry = self._routes.get(int(request_id))
+            return entry is None or entry.event.is_set()
 
     def offer(
         self, request_id: int, local_end: int, now: float
@@ -366,7 +406,6 @@ class PeerRequests:
                 return entry.route, 0, "released"
             if entry.loading:
                 return entry.route, 0, "loading"
-            entry.touched = now
             end = entry.grant[0] if entry.grant is not None else entry.route.end
             if end <= local_end:
                 return entry.route, 0, "covered"
@@ -379,16 +418,15 @@ class PeerRequests:
             if entry is None or entry.released or entry.declined is not None:
                 return False
             entry.reserved = True
-            entry.touched = now
             return True
 
     def unclaim(self, request_id: int, now: float) -> None:
-        """The reservation was released before a load started: the route waits for another reservation (TTL)."""
+        """The reservation was released before a load started: the route waits for another reservation, within
+        what is left of its TTL (counted from routing)."""
         with self._lock:
             entry = self._routes.get(int(request_id))
             if entry is not None and not entry.loading:
                 entry.reserved = False
-                entry.touched = now
 
     def start_load(self, request_id: int) -> Route:
         with self._lock:
@@ -415,9 +453,7 @@ class PeerRequests:
                 raise PeerLoadError(entry.woken)
             if entry.released:
                 raise PeerLoadError("released")
-            raise PeerLoadError(
-                "timeout", f"no grant from rank {entry.route.donor} in {timeout_s:g}s"
-            )
+            raise PeerLoadError("timeout", f"no grant from rank {entry.route.donor} in time")
 
     def release(self, request_id: int) -> Optional[int]:
         """Give the route up (idempotent). Returns the donor to send RELEASE to, or None (nothing pinned for us)."""
@@ -427,7 +463,9 @@ class PeerRequests:
                 return None
             entry.released = True
             entry.event.set()
-            return None if entry.declined is not None else entry.route.donor
+            donor = None if entry.declined is not None else entry.route.donor
+        self._notify()
+        return donor
 
     def forget(self, request_id: int) -> Optional[int]:
         """The request is gone: release its route if still live and drop the entry. Returns the donor to notify."""
@@ -437,7 +475,7 @@ class PeerRequests:
         return donor
 
     def expire(self, now: float, ttl_s: float) -> List[Tuple[int, int]]:
-        """Release live routes no reservation holds that were last touched `ttl_s` ago: [(request id, donor)].
+        """Release live routes no reservation holds that were routed `ttl_s` ago: [(request id, donor)].
 
         Also drops released or declined entries that old, so a request that never reaches its owner's connector
         leaves nothing behind.
@@ -445,7 +483,7 @@ class PeerRequests:
         expired = []
         with self._lock:
             for request_id, entry in list(self._routes.items()):
-                if now - entry.touched < ttl_s:
+                if now - entry.routed_at < ttl_s:
                     continue
                 if entry.released or entry.declined is not None:
                     if not entry.loading or entry.released:
@@ -457,6 +495,8 @@ class PeerRequests:
                 entry.event.set()
                 expired.append((request_id, entry.route.donor))
                 del self._routes[request_id]
+        if expired:
+            self._notify()
         return expired
 
     def wake_all(self, reason: str) -> None:
@@ -467,6 +507,7 @@ class PeerRequests:
                 if entry.grant is None:
                     entry.woken = reason
                 entry.event.set()
+        self._notify()
 
     def live_donors(self) -> Dict[int, int]:
         """request id -> donor of every route not yet released or declined (for shutdown)."""

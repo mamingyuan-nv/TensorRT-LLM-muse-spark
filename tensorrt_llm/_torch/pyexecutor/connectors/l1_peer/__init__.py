@@ -22,11 +22,13 @@ Pieces:
 * `fabric`: every rank exports its pool chunks as FABRIC handles when the connector registers its layout and maps
   the other ranks' pools into reserved VA (start-up, collective, all-or-nothing);
 * the KV-cache-aware attention-DP router is the index: its per-request prefix-match allgather says which rank holds
-  the longest match; with this on it scores ranks by that worker-wide match (any rank can reach it), so load balance
-  decides, and ties go to the donor (`KVCacheAwareADPRouter.peer_l1_scoring`);
+  the longest match; with this on it scores ranks by that worker-wide match (any rank can reach it) wherever a route
+  would serve the request, so load balance decides, and ties go to the donor (`KVCacheAwareADPRouter.peer_l1_scoring`,
+  `peer_l1_reach`);
 * `service`: right after routing the donor pins the matched pages in a transient suspended KV cache and grants them
   (page indices per layer group) once its stream retired their writes; the target's Mooncake store connector offers
-  the range as an asynchronous prefix load, its loader copies from the donor's mapping and releases the pin;
+  the range as an asynchronous prefix load; the service's loader copies from the donor's mapping (whichever load's
+  grant arrived first) and releases the pin;
 * `channel`: grants, declines and releases are non-blocking point-to-point MPI on a private communicator.
 
 Failure is never fatal and never blocks the lockstep: a decline seen before the reservation falls back to the store

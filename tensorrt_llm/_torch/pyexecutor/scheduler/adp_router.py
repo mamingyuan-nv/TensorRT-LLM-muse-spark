@@ -894,6 +894,9 @@ class KVCacheAwareADPRouter(ADPRouter):
         #: with the worker-wide (max over ranks) match and the load term decides; among equal scores the rank with
         #: the least to copy (the donor itself first) wins. False: the scoring above, unchanged.
         self.peer_l1_scoring = False
+        #: With it: reach(request item, worker-wide match, rank's own match) -> the match to score the rank with,
+        #: the worker-wide one only when a peer load would be routed for it (`L1PeerService.reach`); None: always.
+        self.peer_l1_reach = None
 
     def create_rank_state(
         self,
@@ -1152,7 +1155,11 @@ class KVCacheAwareADPRouter(ADPRouter):
                     (self._match_len(r, req_id) for r in range(len(self._all_ranks_prefix_matches))),
                     default=0,
                 )
-                score_lens = {r: max(worker_match, match_lens[r]) for r in eligible_ranks}
+                reach = self.peer_l1_reach
+                score_lens = {
+                    r: max(match_lens[r], reach(req_item, worker_match, match_lens[r]) if reach else worker_match)
+                    for r in eligible_ranks
+                }
                 copy_tokens = {r: score_lens[r] - match_lens[r] for r in eligible_ranks}
 
             # Cache-affinity gate: below the threshold, zero out match_len

@@ -1469,7 +1469,8 @@ class PyExecutor:
                         adp_router=self.adp_router,
                         enable_attention_dp=self.enable_attention_dp,
                         world_size=self.dist.world_size,
-                        mpi_disabled=self._disable_mpi)
+                        mpi_disabled=self._disable_mpi,
+                        rank=self.dist.tp_rank)
             else:
                 kv_tensor = self.kv_cache_manager.get_unique_primary_pool()
                 self.kv_connector_manager.worker.register_kv_caches(kv_tensor)
