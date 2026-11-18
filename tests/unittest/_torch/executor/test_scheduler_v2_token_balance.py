@@ -69,6 +69,12 @@ def full_rank(tokens=MNT):
     return (int(K * tokens // UNIT), 1, tokens)
 
 
+def dep4(own):
+    """The rows of a 4-rank pass: this rank's estimate and three full ranks. The growth depth depends on the rank
+    count (2 ranks: ~1.4M, every case below grows), so cases that need a chunk beyond it gather 4 rows (~467k)."""
+    return [own, full_rank(), full_rank(), full_rank()]
+
+
 # ---------------------------------------------------------------------------
 # Configuration and the pure rule
 # ---------------------------------------------------------------------------
@@ -150,7 +156,7 @@ def test_estimate_classes_keep_their_cost_semantics(env):
 def test_a_chunk_below_the_growth_depth_grows_to_the_target(env):
     s = sched(env)
     req = deep_req(1, 300000)
-    s.set_pass_cost_budget([s.estimate_pass_ctx_fill([req]), full_rank(), full_rank(), full_rank()])
+    s.set_pass_cost_budget(dep4(s.estimate_pass_ctx_fill([req])))
     out = s.schedule_request([req], set())
     assert chunks(out) == [(1, MNT)]  # static: static_cap(300000) = 3776
 
@@ -158,7 +164,7 @@ def test_a_chunk_below_the_growth_depth_grows_to_the_target(env):
 def test_a_chunk_beyond_the_growth_depth_keeps_its_cap_and_the_rank_fills(env):
     deep, shallow = deep_req(1, 600000), make_ctx_request(2, 20000)
     s = sched(env)
-    s.set_pass_cost_budget([s.estimate_pass_ctx_fill([deep, shallow]), full_rank(), full_rank(), full_rank()])
+    s.set_pass_cost_budget(dep4(s.estimate_pass_ctx_fill([deep, shallow])))
     out = s.schedule_request([deep, shallow], set())
     assert chunks(out) == [(1, static_cap(600000)), (2, MNT - static_cap(600000))]
     # the equal-cost pass gives the shallow request only the cost the deep chunk leaves (none here)
@@ -175,7 +181,7 @@ def test_a_priced_out_started_chunk_is_not_prepared_while_shallow_work_fills(env
     calls = []
     s = make_scheduler(make_manager(calls=calls), max_num_tokens=MNT, chunk_unit=UNIT_TOKENS)
     queue = [deep_req(1, 600000), deep_req(2, 650000), make_ctx_request(3, 20000)]
-    s.set_pass_cost_budget([s.estimate_pass_ctx_fill(queue), full_rank()])
+    s.set_pass_cost_budget(dep4(s.estimate_pass_ctx_fill(queue)))
     out = s.schedule_request(queue, set())
     assert chunks(out) == [(1, static_cap(600000)), (3, MNT - static_cap(600000))]
     assert calls == [1, 3]
@@ -247,7 +253,7 @@ def test_nothing_free_and_the_target_at_max_num_tokens_is_a_static_pass(env):
 def test_the_counter_counts_tokens(env):
     s = sched(env)
     deep, waiting = deep_req(1, 600000), deep_req(2, 650000)
-    s.set_pass_cost_budget([s.estimate_pass_ctx_fill([deep, waiting]), full_rank()])
+    s.set_pass_cost_budget(dep4(s.estimate_pass_ctx_fill([deep, waiting])))
     s.schedule_request([deep, waiting], set())  # 2240 tokens of an 8192 target; the second deep chunk is priced out
     stats = s._lockstep_stats
     assert stats["ctx_passes"] == 1 and stats["below"] == 1 and stats["cost_budget"] == 1
