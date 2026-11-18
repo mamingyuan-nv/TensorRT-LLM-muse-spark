@@ -341,7 +341,7 @@ class GenRelay:
                  link_factory: Callable[[], object], copier: Callable, scope_seed: Callable[[object], Optional[bytes]],
                  tokens_per_block: int, settings: RelaySettings, rank: int = 0,
                  thread_init: Optional[Callable[[], None]] = None, clock: Callable[[], float] = time.monotonic,
-                 start: bool = True):
+                 start: bool = True, on_close: Optional[Callable[[], None]] = None):
         import numpy as np
 
         self._np = np
@@ -396,6 +396,9 @@ class GenRelay:
         self._last_watch = clock()
         self._threads: List[threading.Thread] = []
         self._stop = False
+        self._closed = False
+        #: Releases what the relay owns once its threads are gone (create_for_executor: the ring and the store client).
+        self._on_close = on_close
         if start:
             self.start()
 
@@ -410,13 +413,43 @@ class GenRelay:
             thread.start()
             self._threads.append(thread)
 
-    def close(self) -> None:
+    def close(self, timeout_s: float = 10.0) -> bool:
+        """Stop and join the relay's threads (executor shutdown; idempotent). Work still queued is not started: a
+        held request is let go with its lease dropped, a copied chunk is not put (reported as failed), so shutdown
+        waits at most for the call in flight (an ask is bounded by the ask timeout, a copy by its size, a put by the
+        store). Then the ring and the store client are released. True when every thread exited in time."""
+        if self._closed:
+            return not any(thread.is_alive() for thread in self._threads)
+        self._closed = True
         self._stop = True
+        deadline = time.monotonic() + timeout_s
+        # The relay thread first (it may still hand chunks to the put threads), then the put threads after it.
         self._jobs.put(None)
-        for _ in range(self._settings.put_threads):
+        relay_threads, put_threads = self._threads[:1], self._threads[1:]
+        for thread in relay_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        for _ in put_threads:
             self._puts.put(None)
-        for thread in self._threads:
-            thread.join(timeout=10.0)
+        for thread in put_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        alive = [thread.name for thread in self._threads if thread.is_alive()]
+        if alive:
+            logger.warning(f"gen relay rank {self._rank}: {alive} still running {timeout_s:g} s after close; the ring "
+                           "and the store client are left open")
+            return False
+        if self._on_close is not None:
+            try:
+                self._on_close()
+            except Exception as exc:  # noqa: BLE001 - shutdown goes on
+                logger.warning(f"gen relay rank {self._rank}: releasing the ring / store failed: "
+                               f"{type(exc).__name__}: {exc}")
+        return True
+
+    def __enter__(self) -> "GenRelay":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # ---- executor thread ----
 
@@ -572,6 +605,15 @@ class GenRelay:
                         link.send(drop_frames(job.lease_id, self._rank))
                     except Exception:  # noqa: BLE001
                         self._count("errors")
+                    continue
+                if self._stop:
+                    # Shutting down: let the pages go untouched; the evictor marks the lease's end at once.
+                    self._count("shutdown_dropped")
+                    self._let_go(job, "shutdown")
+                    try:
+                        link.send(drop_frames(job.lease_id, self._rank))
+                    except Exception:  # noqa: BLE001
+                        pass
                     continue
                 try:
                     self._relay(job, link)
@@ -805,7 +847,11 @@ class GenRelay:
                 job, chunk, offset, chunk_hashes = item
                 failed: List[List[int]] = []
                 try:
-                    failed = self._put_chunk(chunk, offset, chunk_hashes)
+                    if self._stop:
+                        failed = _runs(chunk)  # shutting down: not put, reported as failed
+                        self._count("shutdown_unput_blocks", int(chunk.shape[0]))
+                    else:
+                        failed = self._put_chunk(chunk, offset, chunk_hashes)
                 except Exception as exc:  # noqa: BLE001
                     failed = _runs(chunk)
                     self._count("put_errors")
@@ -998,10 +1044,15 @@ def create_for_executor(executor) -> Optional[GenRelay]:
         if device_index is not None:
             torch.cuda.set_device(device_index)
 
+    def release_resources() -> None:
+        ring.close()
+        store.close()
+
     relay = GenRelay(
         addressing=addressing, fa_groups=fa_groups, prefixes=prefixes, store=store, ring=ring,
         link_factory=lambda: EvictorLink(address), copier=_CudaCopier(device_index), scope_seed=_scope_seed,
         tokens_per_block=addressing.tokens_per_block, settings=settings, rank=rank, thread_init=thread_init,
+        on_close=release_resources,
     )
     logger.warning(
         f"gen relay rank {rank}: on: evictor {address}, floor {settings.floor_tokens} tokens "

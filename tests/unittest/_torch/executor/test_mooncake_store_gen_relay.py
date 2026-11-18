@@ -21,6 +21,7 @@ to the evictor calls a real `PoolEvictor` in process (through the same frame han
 """
 
 import ctypes
+import functools
 import json
 import threading
 import time
@@ -601,10 +602,28 @@ def pool():
     store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
     gens = []
     yield store, evictor, ctx, lock, clock, state, gens
-    for gen in gens:
-        gen.relay.close()
+    for gen in gens:  # a test that failed before its own close
+        gen.relay.close(timeout_s=5.0)
 
 
+def closes_relays(test):
+    """Every relay a test starts is stopped and joined inside the test itself (the thread-leak check runs before
+    fixture teardown), and must be: close() joins all of its threads."""
+
+    @functools.wraps(test)
+    def run(pool, *args, **kwargs):
+        try:
+            return test(pool, *args, **kwargs)
+        finally:
+            gens = pool[-1]
+            closed = [gen.relay.close(timeout_s=5.0) for gen in gens]
+            assert all(closed), "a relay thread outlived close()"
+            assert not [t for t in threading.enumerate() if t.name.startswith("gen-relay")]
+
+    return run
+
+
+@closes_relays
 def test_relay_puts_back_exactly_the_evicted_blocks_byte_for_byte(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     gen = Gen(store, evictor, lock)
@@ -627,6 +646,7 @@ def test_relay_puts_back_exactly_the_evicted_blocks_byte_for_byte(pool):
     assert evictor.leases.stats["landed_ok_blocks"] == 10 and evictor.index.units[hashes[11]].clean
 
 
+@closes_relays
 def test_nothing_evicted_means_no_copy_and_an_immediate_release(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     state["fill"] = 100
@@ -640,6 +660,7 @@ def test_nothing_evicted_means_no_copy_and_an_immediate_release(pool):
     assert gen.relay._stats.counts.get("release_none") == 1
 
 
+@closes_relays
 def test_a_lease_naming_another_prompt_puts_nothing_and_marks_the_end(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     gen = Gen(store, evictor, lock)
@@ -658,6 +679,7 @@ def test_a_lease_naming_another_prompt_puts_nothing_and_marks_the_end(pool):
     assert gen.relay._stats.counts["hash_mismatch_blocks"] == 10
 
 
+@closes_relays
 def test_ask_timeout_lets_the_pages_go_and_drops_the_lease(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     gen = Gen(store, evictor, lock, answer=False, ask_timeout_s=0.05)
@@ -677,6 +699,7 @@ def test_ask_timeout_lets_the_pages_go_and_drops_the_lease(pool):
     assert gen.relay._stats.counts["ask_timeout"] == 1
 
 
+@closes_relays
 def test_a_namespace_mismatch_disables_the_relay_without_a_put(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     gen = Gen(store, evictor, lock, prefixes={FA: "other/model/lg1"})
@@ -694,6 +717,7 @@ def test_a_namespace_mismatch_disables_the_relay_without_a_put(pool):
     assert gen.relay.take(gen.admit(16, tokens2), gen.kv) is False
 
 
+@closes_relays
 def test_a_full_ring_past_the_hold_bound_drops_the_rest_and_frees_the_pages(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     # The ring fits 4 blocks per chunk (256 B / 64 B / 4 -> chunks of 1 block); someone holds all of it.
@@ -713,6 +737,7 @@ def test_a_full_ring_past_the_hold_bound_drops_the_rest_and_frees_the_pages(pool
     gen.ring.give_back(blocker)
 
 
+@closes_relays
 def test_put_failures_are_reported_and_existing_keys_count_as_landed(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     gen = Gen(store, evictor, lock)
@@ -731,6 +756,7 @@ def test_put_failures_are_reported_and_existing_keys_count_as_landed(pool):
     assert store.data[fa_key(hashes[6])] == page_bytes(hashes[6])
 
 
+@closes_relays
 def test_a_copy_error_midway_reports_the_uncopied_blocks_and_frees_the_pages(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     # 1024-B ring -> chunks of 4 blocks: 10 removed blocks = 3 chunks; the second copy fails.
@@ -761,6 +787,7 @@ def test_a_copy_error_midway_reports_the_uncopied_blocks_and_frees_the_pages(poo
     assert gen.ring._out == deque() or all(item[2] for item in gen.ring._out)
 
 
+@closes_relays
 def test_take_declines_what_it_must_not_relay(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     gen = Gen(store, evictor, lock)
@@ -785,6 +812,7 @@ def test_take_declines_what_it_must_not_relay(pool):
     assert len(gen.relay._stats.take_us) == 5
 
 
+@closes_relays
 def test_abandoned_job_is_released_by_the_executor_watchdog(pool):
     store, evictor, ctx, lock, clock, state, gens = pool
     gen = Gen(store, evictor, lock, hold_max_s=0.05, ask_timeout_s=0.05)
@@ -808,8 +836,10 @@ def test_abandoned_job_is_released_by_the_executor_watchdog(pool):
     while not released and time.monotonic() < deadline:
         released = gen.relay.release_ready()
         time.sleep(0.01)
-    assert released == [request] and gen.relay._stats.counts["abandoned"] == 1
-    stall.set()
+    try:
+        assert released == [request] and gen.relay._stats.counts["abandoned"] == 1
+    finally:
+        stall.set()
 
 
 def test_executor_hooks_hold_and_release(monkeypatch):
@@ -850,6 +880,7 @@ def test_executor_hooks_hold_and_release(monkeypatch):
 # executor-thread cost (nothing per block on the executor thread)
 
 
+@closes_relays
 def test_take_and_poll_cost_do_not_grow_with_the_prompt(pool):
     """`take` of the largest prompt the trace has (29 GiB = ~29.7k blocks) and the per-iteration poll stay far below
     the decode-step budget (target < 1 ms mean, < 10 ms max per step): one numpy slice per group, no per-block loop."""
@@ -907,3 +938,33 @@ def test_context_lease_rule():
     for _ in range(1000):
         Scheduler._lease_for(fake, state, 77, 600)
     assert (time.perf_counter() - started) / 1000 < 50e-6  # per request finishing its prompt on the ctx executor
+
+
+@closes_relays
+def test_close_stops_and_joins_every_thread_and_releases_what_the_relay_owns(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    released = []
+    gen = Gen(store, evictor, lock, answer=False, ask_timeout_s=0.3)
+    gens.append(gen)
+    gen.relay._on_close = lambda: released.append(True)
+    assert len([t for t in threading.enumerate() if t.name.startswith("gen-relay")]) == 3
+    # One job mid-ask (the evictor never answers), two queued behind it: close waits for the ask only.
+    for lease_id in (31, 32, 33):
+        tokens = prompt(100 * lease_id, 12)
+        ctx.prefill(tokens, lease_id=lease_id)
+        assert gen.relay.take(gen.admit(lease_id, tokens), gen.kv)
+    time.sleep(0.05)
+    started = time.monotonic()
+    assert gen.relay.close(timeout_s=5.0)
+    assert time.monotonic() - started < 2.0
+    assert not [t for t in threading.enumerate() if t.name.startswith("gen-relay")]
+    assert released == [True]
+    # The queued requests were let go (their pages come back to the executor), their leases dropped.
+    assert sorted(r.py_request_id for r in gen.relay.release_ready()) == [31, 32, 33]
+    assert gen.relay._stats.counts.get("shutdown_dropped") == 2
+    deadline = time.monotonic() + 2
+    while evictor.leases.stats["dropped"] < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert evictor.leases.stats["dropped"] == 3
+    # Idempotent.
+    assert gen.relay.close() and released == [True]
