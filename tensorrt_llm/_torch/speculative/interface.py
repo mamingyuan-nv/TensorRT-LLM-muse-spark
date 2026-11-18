@@ -50,6 +50,7 @@ from ..pyexecutor.sampler import penalties as penalty_ops
 from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import greedy_search_sampling_batch
+from . import rs_guard
 
 
 @triton.jit
@@ -978,6 +979,10 @@ class SpecMetadata:
             self.batch_slot_ids = torch.empty((self.max_num_requests, ),
                                               dtype=torch.long,
                                               device='cuda')
+        # RS NaN guard counters + one latch per slot row (eager: never inside a capture).
+        if self.draft_probs is not None:
+            rs_guard.ensure_state(self.draft_probs.device,
+                                  self.draft_probs.shape[0])
         # full_draft_probs (d2t-expanded) is read only when draft and target
         # vocabularies differ; skip it otherwise. Zero-filled once.
         if (self.full_draft_probs is None and self.vocab_size > 0
@@ -1475,6 +1480,9 @@ class SpecMetadata:
         if (self.use_rejection_sampling
                 or self.enable_penalty) and self.batch_slot_ids is not None:
             self._upload_batch_slot_ids(per_request_slot_ids)
+            if self.use_rejection_sampling:
+                rs_guard.note_slots(requests, per_request_slot_ids,
+                                    self.dummy_slot_row)
 
         # Penalties are independent of the greedy/advanced split -- they rewrite the
         # logits before sampling, so an all-greedy batch is penalized too (its argmax
@@ -2775,6 +2783,14 @@ class SpecWorkerBase(nn.Module, ABC):
                 batch_size,
                 slot=spec_metadata.rng_accept_slot)
 
+            # RS NaN guard (rs_guard; TRTLLM_RS_NAN_GUARD=0 turns it off): a
+            # target row with a non-finite value or no mass sends flashinfer's
+            # chain_speculative_sampling to an uninitialized shared-memory id.
+            # Such rows become a point mass on the position's draft token; any
+            # other row is not written (finite inputs: bitwise unchanged).
+            target_probs, rs_row_bad = rs_guard.sanitize_target_probs(
+                target_probs, full_draft_tokens)
+
             gen_accepted, gen_num_accepted = rejection_sampling_one_model(
                 draft_probs=full_draft_probs,
                 draft_token_ids=full_draft_tokens,
@@ -2791,6 +2807,19 @@ class SpecWorkerBase(nn.Module, ABC):
                 # Slice bounds are Python ints (static at CUDA-graph capture time).
                 gen_accepted[:,
                              1:runtime_draft_len + 1].copy_(full_draft_tokens)
+
+            # Emitted ids outside [0, vocab) -> the position's draft token
+            # (only the uninitialized fallback emits them), and the counters.
+            rs_guard.guard_emitted_ids(
+                gen_accepted,
+                gen_num_accepted,
+                full_draft_tokens,
+                rs_row_bad,
+                spec_metadata.batch_slot_ids[num_contexts:batch_size]
+                if spec_metadata.batch_slot_ids is not None else None,
+                getattr(spec_metadata, "dummy_slot_row", 0),
+                vocab_size,
+                forced=self.force_num_accepted_tokens != 0.0)
 
             accepted_tokens[num_contexts:] = gen_accepted
             num_accepted_tokens[num_contexts:] = gen_num_accepted
