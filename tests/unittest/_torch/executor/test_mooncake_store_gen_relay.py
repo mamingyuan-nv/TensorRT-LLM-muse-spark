@@ -159,6 +159,7 @@ def make_pool(fill_bytes=None, **kwargs):
         return sum(len(v) for v in store.data.values()), 1000
 
     kwargs.setdefault("lease_min_age_s", 0.0)  # the master read lease is modelled only where a test says so
+    kwargs.setdefault("relay_liveness_s", 0.0)  # relay liveness is modelled only where a test says so
     evictor = eviction.PoolEvictor(lambda keys: store.batch_remove(keys, False), fill, high=0.9, low=0.8,
                                    clock=clock, **kwargs)
     lock = threading.RLock()
@@ -494,7 +495,8 @@ def leasing_pool(min_age_s, ttl_s=10.0, lease_ttl_s=1800.0):
     store = LeasingStore(clock, ttl_s)
     state = {"fill": 950}
     evictor = eviction.PoolEvictor(lambda keys: store.batch_remove(keys, False), lambda: (state["fill"], 1000),
-                                   high=0.9, low=0.8, clock=clock, lease_min_age_s=min_age_s, lease_ttl_s=lease_ttl_s)
+                                   high=0.9, low=0.8, clock=clock, lease_min_age_s=min_age_s, lease_ttl_s=lease_ttl_s,
+                                   relay_liveness_s=0.0)
     lock = threading.RLock()
     return store, evictor, Ctx(store, evictor, lock), lock, clock, state
 
@@ -517,8 +519,9 @@ def test_probing_a_leased_prompt_keeps_its_blocks_under_the_master_read_lease():
     assert all(fa_key(h) in store.data for h in a[2:])
     # The pressure went to the LRU order instead (the oldest unleased conversations).
     assert fa_key(older[0][-1]) not in store.data and fa_key(older[-1][-1]) in store.data
-    # Probing stops: once the read lease lapsed, the next retry removes the leasable blocks, never the floor.
-    clock.now += 10.5
+    # Probing stops: once the read lease lapsed (and the refusal backoff ran out), the next sweep removes the
+    # leasable blocks, never the floor.
+    clock.now = max(clock.now + 10.5, lease.retry_at + 0.01)
     evictor.run_pass()
     assert lease.removed == [[2, 8]]
     assert all(fa_key(h) in store.data for h in a[:2])
@@ -546,10 +549,10 @@ def test_a_lease_is_not_swept_before_the_master_read_lease_of_its_own_save_lapse
     assert evictor.leases.live[1].removed == [[2, 8]] and evictor.leases.stats["refused_keys"] == 0
 
 
-def test_a_release_after_the_lease_expired_is_unknown_and_nothing_is_relayed():
+def test_a_release_after_the_lease_expired_is_answered_expired_and_nothing_is_relayed():
     """Job 1982223, failure 2: the leases (--lease-ttl-s 120) expired during the 600-s pressure phase, before the
-    generation rank finished the requests: every release answered "unknown" and nothing was relayed. Real
-    PoolEvictor and a real GenRelay talking to it."""
+    generation rank finished the requests: every release answered "unknown" (now "expired") and nothing was
+    relayed. Real PoolEvictor and a real GenRelay talking to it."""
     store, evictor, ctx, lock, clock, state = leasing_pool(min_age_s=0.0, ttl_s=0.0, lease_ttl_s=120.0)
     gen = Gen(store, evictor, lock)
     try:
@@ -565,13 +568,13 @@ def test_a_release_after_the_lease_expired_is_unknown_and_nothing_is_relayed():
         store.puts.clear()
         taken, _ = gen.finish(gen.admit(41, tokens))
         assert taken and store.puts == []
-        assert gen.relay._stats.counts.get("release_unknown") == 1
-        assert evictor.leases.stats["release_unknown"] == 1
+        assert gen.relay._stats.counts.get("release_expired") == 1
+        assert evictor.leases.stats["release_expired"] == 1
         # The harness now checks the lease is still live before it finishes the requests (describe).
         reply = eviction.handle_relay_frames(
             evictor, [b"h", b"", eviction.RELAY_MAGIC, json.dumps({"op": "describe", "ids": [41, 99]}).encode()])
         described = json.loads(reply[3])
-        assert described["leases"] == {"41": {"state": "released"}, "99": {"state": "unknown"}}
+        assert described["leases"] == {"41": {"state": "expired"}, "99": {"state": "unknown"}}
     finally:
         assert gen.relay.close(timeout_s=5.0)
 
@@ -596,6 +599,122 @@ def test_the_lru_order_never_evicts_an_end_whose_lease_is_live_or_relaying():
     assert not evictor.leases.holds(a[7])
     evictor.run_pass()  # no lease holds it now (and it is unclean): it goes
     assert a[7] not in evictor.index.units
+
+
+def test_no_lease_is_granted_without_a_live_relay():
+    """Review: leases were granted (and swept first) even when no generation relay could ever release them (relay
+    off, misconfigured, disabled, restarted): the newest conversations would lose their blocks. Grants now need a
+    relay that said alive within --relay-liveness-s."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, relay_liveness_s=30.0)
+
+    def say(op, rank=0):
+        eviction.handle_relay_frames(evictor, [b"gen", b"", eviction.RELAY_MAGIC,
+                                               json.dumps({"op": op, "rank": rank}).encode()])
+
+    a = ctx.prefill(prompt(0, 8), lease_id=1)
+    assert 1 not in evictor.leases.live and evictor.leases.stats["no_relay"] == 1
+    evictor.run_pass()  # an ordinary end: nothing leased goes first
+    assert evictor.leases.stats["removed_keys"] == 0
+    say("alive")
+    ctx.prefill(prompt(100, 8), lease_id=2)
+    assert 2 in evictor.leases.live
+    clock.now += 31  # silent for longer than the window
+    ctx.prefill(prompt(200, 8), lease_id=3)
+    assert 3 not in evictor.leases.live
+    say("alive", rank=5)
+    say("bye", rank=5)  # a relay that disabled itself or shut down
+    ctx.prefill(prompt(300, 8), lease_id=4)
+    assert 4 not in evictor.leases.live and evictor.leases.stats["no_relay"] == 3
+
+
+def test_a_gen_relay_says_alive_while_it_works_and_bye_when_it_stops():
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950, relay_liveness_s=30.0)
+    gen = Gen(store, evictor, lock)
+    try:
+        deadline = time.monotonic() + 2
+        while not evictor.leases.relay_alive(clock.now) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert evictor.leases.relay_alive(clock.now) == 1
+    finally:
+        assert gen.relay.close(timeout_s=5.0)
+    assert evictor.leases.relay_alive(clock.now) == 0
+
+
+def test_a_later_turn_retiring_the_leased_end_carries_the_lease():
+    """Review: when the next turn's endpoint GC retired a leased end, the lease pointed at nothing: the later end was
+    neither protected from LRU nor marked when the relay failed. The lease is now rebound to the later end."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a_tokens = prompt(0, 8)
+    a = ctx.prefill(a_tokens, lease_id=1)
+    evictor.run_pass()
+    assert evictor.leases.live[1].removed == [[2, 8]]
+    hashes = chain(a_tokens + prompt(900, 2))
+    frames = eviction.endpoint_message(
+        end_block=10, resume_block=8, hashes=hashes, unit_blocks={WIN: [9]}, commit={WIN: 9}, namespaces=NS,
+        bytes_per_page={WIN: WIN_BYTES, FA: FA_BYTES}, window_groups=(WIN,), tokens_per_block=TPB, clean=True,
+        gc_end=8, rank=0)
+    evictor.receive(json.loads(frames[1]), frames[2])
+    later = evictor.index.units[hashes[9]]
+    assert a[7] not in evictor.index.units and evictor.leases.live[1].uid == later.uid
+    assert evictor.leases.holds(later.uid) and evictor.leases.stats["rebound"] == 1
+    # Still only its own blocks: [floor, 8), not the later turn's.
+    assert evictor.leases.removable(evictor.leases.live[1]) == []
+    evictor.run_pass()  # LRU skips the later end while the lease lives
+    assert hashes[9] in evictor.index.units
+    header, _ = release(evictor, 1, 8)
+    assert header["status"] == "relay" and header["ranges"] == [[2, 8]] and header["floor"] == 2
+    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.landed_frames(1, [[2, 8]], 0))
+    assert not later.clean  # the failure marks the end that holds the path now
+
+
+def test_a_release_whose_path_no_end_holds_relays_nothing():
+    """Review (orphaned re-puts): put back blocks that no retained end indexes would never be removed again."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a = ctx.prefill(prompt(0, 8), lease_id=1)
+    evictor.run_pass()
+    evictor.index._forget(evictor.index.units[a[7]])  # any way an end could leave the index under a lease
+    header, _ = release(evictor, 1, 8)
+    assert header["status"] == "none" and evictor.leases.stats["release_orphan"] == 1
+    assert not evictor.leases.holds(a[7])
+
+
+def test_a_fork_snapshot_on_the_path_protects_its_blocks():
+    """Review: a fork snapshot is the branch point other sessions resume at, not this conversation's earlier turn."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    tokens = prompt(0, 6) + prompt(700, 4)
+    hashes = chain(tokens)
+    frames = eviction.endpoint_message(
+        end_block=6, resume_block=0, hashes=hashes, unit_blocks={WIN: [5]}, commit={WIN: 5}, namespaces=NS,
+        bytes_per_page={WIN: WIN_BYTES, FA: FA_BYTES}, window_groups=(WIN,), tokens_per_block=TPB, clean=True,
+        gc_end=0, rank=0, fork=True)
+    evictor.receive(json.loads(frames[1]), frames[2])
+    ctx.prefill(tokens, lease_id=1)
+    assert evictor.leases.removable(evictor.leases.live[1]) == [9, 8, 7, 6]
+
+
+def test_a_failed_lease_marks_the_ancestor_ends_whose_blocks_went():
+    """Review: blocks an earlier end of the same conversation relies on may go with the lease; when they do not come
+    back, that end has holes too and goes first."""
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    earlier = ctx.prefill(prompt(0, 6))
+    hashes = ctx.prefill(prompt(0, 6) + prompt(700, 4), lease_id=1)
+    evictor.run_pass()
+    assert evictor.leases.live[1].removed == [[2, 10]]
+    eviction.handle_relay_frames(evictor, [b"gen"] + gen_relay.drop_frames(1, 0))
+    assert not evictor.index.units[hashes[9]].clean and not evictor.index.units[earlier[5]].clean
+
+
+def test_refused_sweeps_back_off():
+    store, evictor, ctx, lock, clock, state = make_pool(fill_bytes=950)
+    a = ctx.prefill(prompt(0, 8), lease_id=1)
+    evictor._remove = lambda keys: [eviction.OBJECT_HAS_LEASE] * len(keys)
+    delays = []
+    for _ in range(6):
+        lease = evictor.leases.live[1]
+        clock.now = max(clock.now, lease.retry_at) + 0.01
+        evictor.leases.evict(1, clock.now, evictor._remove)
+        delays.append(round(lease.retry_at - clock.now, 2))
+    assert delays == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
 
 
 def test_describe_reports_live_leases_without_touching_them():
@@ -944,6 +1063,41 @@ def test_a_copy_error_midway_reports_the_uncopied_blocks_and_frees_the_pages(poo
     assert evictor.leases.stats["landed_failed_blocks"] == 6
     assert not evictor.index.units[hashes[11]].clean
     assert gen.ring._out == deque() or all(item[2] for item in gen.ring._out)
+
+
+@closes_relays
+def test_a_floor_lower_on_the_context_side_still_relays_every_named_block(pool):
+    """Review: the two roles' floors are set independently; the generation rank now captures pages from block 0 and
+    relays whatever the evictor names (and warns once about the mismatch)."""
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock)  # floor 8 tokens = 2 blocks
+    gens.append(gen)
+    tokens = prompt(0, 12)
+    hashes = ctx.prefill(tokens, lease_id=51, floor=1)
+    with lock:
+        evictor.run_pass()
+    assert evictor.leases.live[51].removed == [[1, 12]]
+    gen.finish(gen.admit(51, tokens))
+    gen.wait_landed(evictor, lock, 51)
+    assert all(store.data[fa_key(h)] == page_bytes(h) for h in hashes)
+    assert evictor.leases.stats["landed_ok_blocks"] == 11 and gen.relay._floor_warned
+
+
+@closes_relays
+def test_a_dead_relay_thread_disables_the_relay(pool):
+    store, evictor, ctx, lock, clock, state, gens = pool
+    gen = Gen(store, evictor, lock)
+    gens.append(gen)
+    gen.relay._puts.put(None)  # one put thread exits as if it had died
+    deadline = time.monotonic() + 3
+    while gen.relay._disabled is None and time.monotonic() < deadline:
+        gen.relay._threads_checked = -1e9
+        gen.relay.release_ready()
+        time.sleep(0.01)
+    assert gen.relay._disabled and "died" in gen.relay._disabled
+    tokens = prompt(0, 12)
+    ctx.prefill(tokens, lease_id=52)
+    assert gen.relay.take(gen.admit(52, tokens), gen.kv) is False
 
 
 @closes_relays

@@ -90,6 +90,8 @@ PUT_BATCH_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_PUT_BATCH"
 DEFAULT_PUT_BATCH = 256
 PUT_THREADS_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY_PUT_THREADS"
 DEFAULT_PUT_THREADS = 2
+#: Seconds between two "alive" messages to the evictor (it grants leases only while a relay is alive).
+HEARTBEAT_S = 5.0
 #: Blocks hashed between two GIL hand-offs while the relay thread checks a request's chain.
 HASH_SLICE_BLOCKS = 256
 STATS_PERIOD_S = 30.0
@@ -164,6 +166,11 @@ def release_frames(lease_id: int, gen_blocks: int, rank: int, seq: int) -> List[
 
 def landed_frames(lease_id: int, failed: Sequence[Sequence[int]], rank: int) -> List[bytes]:
     header = {"op": "landed", "id": int(lease_id), "failed": merge_ranges(failed), "rank": int(rank)}
+    return [b"", RELAY_MAGIC, json.dumps(header, separators=(",", ":")).encode()]
+
+
+def alive_frames(rank: int, alive: bool = True) -> List[bytes]:
+    header = {"op": "alive" if alive else "bye", "rank": int(rank)}
     return [b"", RELAY_MAGIC, json.dumps(header, separators=(",", ":")).encode()]
 
 
@@ -397,6 +404,8 @@ class GenRelay:
         self._threads: List[threading.Thread] = []
         self._stop = False
         self._closed = False
+        self._floor_warned = False
+        self._threads_checked = clock()
         #: Releases what the relay owns once its threads are gone (create_for_executor: the ring and the store client).
         self._on_close = on_close
         if start:
@@ -498,15 +507,16 @@ class GenRelay:
             self._send_drop(request_id)
             return False
         now = self._clock()
-        job = RelayJob(request_id, request, prompt_blocks, self._floor, pages, now, now + self._settings.hold_max_s)
+        # Pages from block 0: the evictor's floor (the context ranks') may be lower than this rank's.
+        job = RelayJob(request_id, request, prompt_blocks, 0, pages, now, now + self._settings.hold_max_s)
         self._held[request_id] = job
         self._jobs.put(job)
         self._count("taken")
         return True
 
     def _fa_pages(self, kv_cache_manager, request, prompt_blocks: int):
-        """Page slots of blocks [floor, prompt_blocks) per full-attention group (int64 arrays), or None if one is
-        missing. One vectorized slice of the KV cache's zero-copy base page index view per group."""
+        """Page slots of blocks [0, prompt_blocks) per full-attention group (int64 arrays), or None if one is missing.
+        One vectorized slice of the KV cache's zero-copy base page index view per group."""
         np = self._np
         kv_cache_map = getattr(kv_cache_manager, "kv_cache_map", None)
         kv_cache = kv_cache_map.get(request.py_request_id) if kv_cache_map is not None else None
@@ -517,7 +527,7 @@ class GenRelay:
             view = np.asarray(kv_cache.get_base_page_indices(group))
             if view.shape[0] < prompt_blocks:
                 return None
-            pages = view[self._floor:prompt_blocks].astype(np.int64)  # a copy: the view dies with the cache
+            pages = view[:prompt_blocks].astype(np.int64)  # a copy: the view dies with the cache
             if pages.min() < 0:
                 return None
             out[group] = pages
@@ -544,6 +554,9 @@ class GenRelay:
         if self._held and now - self._last_watch >= 0.1:
             self._last_watch = now
             self._watch(now)
+        if now - self._threads_checked >= 1.0:
+            self._threads_checked = now
+            self._check_threads()
         with self._stats_lock:
             self._stats.poll_us.append((time.perf_counter() - started) * 1e6)
             due = now - self._stats.since >= STATS_PERIOD_S
@@ -562,6 +575,22 @@ class GenRelay:
                         job.state = "abandoned"
                         self._ready.append(job)
                         self._count("abandoned")
+
+    def _check_threads(self) -> None:
+        """A relay or put thread that died disables the relay: requests are freed at once from then on, and the
+        heartbeat stops, so the evictor grants no new leases."""
+        if self._closed or self._disabled is not None or not self._threads:
+            return
+        dead = [thread.name for thread in self._threads if not thread.is_alive()]
+        if dead:
+            self._disabled = f"thread(s) {dead} died"
+            logger.error(f"gen relay rank {self._rank} disabled: {self._disabled}")
+            # Jobs the relay thread will never reach: let their pages go (the watchdog would, after the hold bound).
+            for job in list(self._held.values()):
+                with job.lock:
+                    if job.state == "queued":
+                        job.state = "abandoned"
+                        self._ready.append(job)
 
     def held(self) -> int:
         return len(self._held)
@@ -595,10 +624,24 @@ class GenRelay:
         if self._thread_init is not None:
             self._thread_init()
         link = self._link_factory()
+        said_alive = None
         try:
             while True:
-                job = self._jobs.get()
+                now = time.monotonic()
+                if self._disabled is None and not self._stop:
+                    if said_alive is None or now - said_alive >= HEARTBEAT_S:
+                        link.send(alive_frames(self._rank))
+                        said_alive = now
+                elif said_alive is not None:
+                    link.send(alive_frames(self._rank, alive=False))  # no new leases for this relay
+                    said_alive = None
+                try:
+                    job = self._jobs.get(timeout=HEARTBEAT_S)
+                except queue.Empty:
+                    continue
                 if job is None:
+                    if said_alive is not None:
+                        link.send(alive_frames(self._rank, alive=False))
                     return
                 if job.state == "drop":
                     try:
@@ -691,6 +734,12 @@ class GenRelay:
             return
         job.ranges = header["ranges"]
         job.hashes = blob
+        floor = header.get("floor")
+        if floor is not None and int(floor) != self._floor and not self._floor_warned:
+            self._floor_warned = True
+            logger.warning(f"gen relay rank {self._rank}: the evictor's lease floor is block {floor}, this rank's "
+                           f"{self._floor} (TRTLLM_MOONCAKE_STORE_GEN_RELAY_FLOOR_TOKENS differs between the roles): "
+                           "prompts between the two are leased but not released here and expire")
         if not self._transition(job, "hashing"):
             link.send(drop_frames(job.lease_id, self._rank))
             return

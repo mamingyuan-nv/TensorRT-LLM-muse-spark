@@ -443,6 +443,17 @@ class Client:
             self.stop.wait(left)
         return self.stop.is_set() or time.monotonic() >= deadline
 
+    def heartbeat_loop(self):
+        """Say alive like a generation relay (the evictor grants leases only while one is)."""
+        link = self.gen_relay.EvictorLink(self.relay_address)
+        try:
+            while not self.stop.is_set():
+                link.send(self.gen_relay.alive_frames(self.args.proc))
+                self.stop.wait(self.gen_relay.HEARTBEAT_S)
+            link.send(self.gen_relay.alive_frames(self.args.proc, alive=False))
+        finally:
+            link.close()
+
     def gc_loop(self):
         while not self.stop.is_set():
             now = time.monotonic()
@@ -490,6 +501,8 @@ def run_client(args):
     deadline = started + args.seconds
     lanes = [Lane(i, random.Random(args.seed * 7919 + args.proc * 1009 + i)) for i in range(args.lanes)]
     threading.Thread(target=client.gc_loop, daemon=True).start()
+    threading.Thread(target=client.heartbeat_loop, daemon=True).start()
+    time.sleep(1.0)  # the first "alive" is in before the first lease
     pool = ThreadPoolExecutor(max_workers=args.lanes)
     for i, lane in enumerate(lanes):
         # Stagger the lanes over the first think time so the arrivals are not one burst.
