@@ -63,15 +63,21 @@ for the KV this connector stores:
   pressure. A lease the generation side never releases (restart, error) expires after --lease-ttl-s; if blocks were
   removed its unit is marked unclean (evicted first), since its chain has holes.
 
-* Checksum receipts (worker.RECEIPTS_ENV, on with the page checksum): every page a saving rank puts has an 8-byte
-  receipt "<page key>#c<fold>" whose name carries the page's checksum, hard-pinned by the saver when an evictor is
-  configured. The saver sends RECEIPT_MAGIC messages with (layer group, block hash, fold) of the pages it wrote; the
-  evictor keeps them per page (`PoolEvictor.receipts`) and removes a page's receipts right after a removal of the page
-  answered success or "not found" -- on every removal path (LRU units, garbage retries, demotions, leases) -- and never
-  while the page may still be stored (a refused, leased page keeps them). The window pages a save's endpoint GC retires
-  (the header's gc_end; the worker removes them itself) are swept --receipt-sweep-s later: removed if no retained end
-  holds them again, then their receipts. A receipt whose removal is refused (a load checked it within the lease) is
-  retried as garbage.
+* Checksum receipts (worker.RECEIPTS_ENV, used only with this evictor): every page a saving rank puts has an 8-byte
+  receipt "<page key>#c<fold>" whose name carries the page's checksum, hard-pinned by the saver. The saver sends
+  RECEIPT_MAGIC messages with (layer group, block hash, fold) of every receipt that landed, and whether its page was
+  stored; the evictor keeps them per page (`PoolEvictor.receipts`). A receipt's name is shared by every writer of the
+  same bytes under the same key, so the evictor never removes one while its page may be stored or about to be:
+    - a page becomes a candidate when it is known absent: a removal of it answered success or "not found" (every
+      removal path: LRU units, garbage retries, demotions, leases, the sweep of windows a save's endpoint GC retired
+      -- --receipt-sweep-s after the save), its saver said its put failed, or the slow scan of the table
+      (--receipt-scan-s per round) found it gone (the master evicted it, a load removed it);
+    - --receipt-grace-s (60 s) later the page is probed: present again -> it keeps its receipts; still absent -> the
+      receipts are removed, and the page is probed once more right after: if it reappeared in between (a saver put it
+      again with the same bytes, whose receipt put found the old name and did nothing), the receipts are put back
+      (hard-pinned). The saver also checks its receipts once after each page batch and puts back any that went
+      missing, which covers a page that lands after that last probe.
+  A receipt whose removal is refused (a load checked it within the lease) is tried again later, by the same rules.
 
 Removing a key never changes what a request computes. The master evicts keys
 all the time, and every resume is probed and loaded byte for byte or restarted.
@@ -149,7 +155,8 @@ UNDEMOTE_MAGIC = b"mooncake-store-undemote/1"
 #: then writes them back when it evicts them). Frames [tag, JSON header {n}, 16-byte chain hashes concatenated].
 FEEDBACK_MAGIC = b"mooncake-store-demoted/1"
 #: Checksum receipts a saving rank put (worker.RECEIPTS_ENV): frames [tag, JSON header {n, rank, ns: {group: key
-#: prefix}}, n records of RECEIPT_RECORD bytes: layer group (u8), 16-byte chain hash, fold (u64 little endian)].
+#: prefix}, stored: whether the pages were stored (false: their put failed)}, n records of RECEIPT_RECORD bytes: layer
+#: group (u8), 16-byte chain hash, fold (u64 little endian)].
 RECEIPT_MAGIC = b"mooncake-store-receipts/1"
 RECEIPT_RECORD = 1 + HASH_DIGEST_BYTES + 8
 #: Receipt separator in a key (worker.RECEIPT_SEPARATOR).
@@ -159,6 +166,17 @@ DEFAULT_RECEIPT_CAP = 1 << 24
 #: Seconds after a save retired a window (gc_end) before the evictor sweeps its pages' receipts: past the worker's
 #: endpoint-GC delay, so the worker has usually removed the pages by then.
 DEFAULT_RECEIPT_SWEEP_S = 120.0
+#: Seconds a page must stay absent before its receipts are removed (a save of the same page in flight lands well
+#: within it).
+DEFAULT_RECEIPT_GRACE_S = 60.0
+#: Seconds per round of the scan that probes every tracked page for one gone without the evictor knowing (0: off).
+DEFAULT_RECEIPT_SCAN_S = 3600.0
+#: Pages probed per pass at most, by the scan and by the receipt checks each, and per existence call.
+RECEIPT_SCAN_MAX = 8192
+RECEIPT_CHECKS_MAX = 16384
+RECEIPT_PROBE_CHUNK = 4096
+#: Seconds before a receipt whose removal was refused (leased: a load checked it) is tried again.
+RECEIPT_RETRY_S = 15.0
 #: The one queue of store copies another copy backs ("a copy lives elsewhere"), shared with the gen relay's leases:
 #: classes in removal order, and within a class the copy whose other copy is expected to live longest goes first.
 ELSEWHERE_CLASSES = ("gen_lease", "ctx_l1", "gen_kept")
@@ -186,7 +204,8 @@ STATS_PERIOD_S = 30.0
 #: The index accounting line (r17p 11-12, decision-neutral): what the evictor indexes vs what the master holds.
 INDEX_PERIOD_S = 60.0
 PUBLISH_HWM = 4096
-#: The evictor's Mooncake client transfer buffer (it never reads or writes a value).
+#: The evictor's Mooncake client transfer buffer (it reads no value; it writes only the 8-byte checksum receipts it puts
+#: back, rarely).
 EVICTOR_LOCAL_BUFFER = 16 << 20
 
 
@@ -280,9 +299,10 @@ def feedback_message(hashes: bytes) -> List[bytes]:
 
 
 def receipts_message(*, entries: Sequence[Tuple[int, bytes, int]], namespaces: Dict[int, str],
-                     rank: int) -> List[bytes]:
-    """One RECEIPTS message: the (layer group, chain hash, fold) of pages whose receipt this rank put, and the key
-    prefix of each group (a page key is "<prefix>/<hash hex>", its receipt "<page key>#c<fold as 16 hex digits>")."""
+                     rank: int, stored: bool = True) -> List[bytes]:
+    """One RECEIPTS message: the (layer group, chain hash, fold) of pages whose receipt this rank put, the key prefix of
+    each group (a page key is "<prefix>/<hash hex>", its receipt "<page key>#c<fold as 16 hex digits>"), and whether
+    those pages were stored (False: their put failed, the receipts are orphans unless another writer stores them)."""
     import struct
 
     records = []
@@ -291,6 +311,8 @@ def receipts_message(*, entries: Sequence[Tuple[int, bytes, int]], namespaces: D
             continue
         records.append(bytes((int(group),)) + bytes(block_hash) + struct.pack("<Q", int(fold) & ((1 << 64) - 1)))
     header = {"n": len(records), "rank": int(rank), "ns": {str(g): p for g, p in namespaces.items()}}
+    if not stored:
+        header["stored"] = False
     return [RECEIPT_MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(records)]
 
 
@@ -1175,14 +1197,14 @@ class EndpointPublisher:
         if hashes and self._send(undemote_message(rank=self._worker._rank, hashes=hashes)):
             self.undemoted += len(hashes) // 16
 
-    def receipts(self, entries: Sequence[Tuple[int, bytes, int]]) -> None:
-        """Checksum receipts (worker.RECEIPTS_ENV): (layer group, chain hash, fold) of the pages one put batch wrote.
-        Called on a save thread; never blocks (a message the socket cannot queue is dropped and counted: those
-        receipts then stay in the pool)."""
+    def receipts(self, entries: Sequence[Tuple[int, bytes, int]], stored: bool = True) -> None:
+        """Checksum receipts (worker.RECEIPTS_ENV): (layer group, chain hash, fold) of the receipts one put batch
+        landed, `stored` whether their pages were stored. Called on a save thread; never blocks (a message the socket
+        cannot queue is dropped and counted: those receipts then stay in the pool)."""
         if not entries:
             return
         worker = self._worker
-        frames = receipts_message(entries=entries, rank=worker._rank,
+        frames = receipts_message(entries=entries, rank=worker._rank, stored=stored,
                                   namespaces={g: ns.prefix for g, ns in worker._namespaces.items()})
         if self._send(frames):
             self.receipts_sent += len(entries)
@@ -1246,6 +1268,10 @@ class PoolEvictor:
         relay_liveness_s: float = DEFAULT_RELAY_LIVENESS_S,
         receipt_cap: int = DEFAULT_RECEIPT_CAP,
         receipt_sweep_s: float = DEFAULT_RECEIPT_SWEEP_S,
+        receipt_grace_s: float = DEFAULT_RECEIPT_GRACE_S,
+        receipt_scan_s: float = DEFAULT_RECEIPT_SCAN_S,
+        exist: Optional[Callable[[List[str]], List[int]]] = None,
+        put_receipt: Optional[Callable[[str, int], bool]] = None,
     ):
         if not 0.0 < low < high <= 1.0:
             raise ValueError(f"need 0 < low < high <= 1, got low={low} high={high}")
@@ -1292,29 +1318,46 @@ class PoolEvictor:
         #: Called between removals of a long pass (the service answers lease releases there); None: nothing.
         self.between: Optional[Callable[[], None]] = None
         #: Checksum receipts (RECEIPT_MAGIC): page (2-byte key-prefix id + chain hash) -> the fold, or a tuple of folds
-        #: when several writers put the page; insertion order is the age order the cap forgets by.
-        self.receipts: Dict[bytes, object] = {}
+        #: when several writers put the page; oldest announced or scanned first (the order the cap forgets by and the
+        #: scan walks).
+        self.receipts: "OrderedDict[bytes, object]" = OrderedDict()
         self.receipt_cap = max(1, int(receipt_cap))
         self.receipt_sweep_s = float(receipt_sweep_s)
+        self.receipt_grace_s = max(0.0, float(receipt_grace_s))
+        self.receipt_scan_s = max(0.0, float(receipt_scan_s))
+        #: `batch_is_exist` (1 / 0 / negative per key) and a pinned put of one receipt (name, fold) -> landed; without
+        #: `exist` no receipt is ever removed (nothing can tell the page is gone).
+        self._exist = exist
+        self._put_receipt = put_receipt
+        #: Pages known absent, pending removal of their receipts: page -> since when; checks due in a heap.
+        self.receipt_absent: Dict[bytes, float] = {}
+        self.receipt_due: List[Tuple[float, int, bytes]] = []
+        self._receipt_seq = 0
+        self._scan_at: Optional[float] = None
+        self._scan_carry = 0.0
         #: Key prefixes ("<namespace>/<model>/w<W>r<R>/lg<g>/t<T>b<B>"; a page key is "<prefix>/<hash hex>") by id.
         self.prefix_ids: Dict[str, int] = {}
         self.id_prefix: List[str] = []
         #: Window pages a save's endpoint GC retired: (due, receipt-table key), due-ordered.
         self.receipt_sweep: Deque[Tuple[float, bytes]] = deque()
-        self.receipt_stats = {"received": 0, "removed": 0, "gone": 0, "leased": 0, "forgotten": 0, "swept_pages": 0,
-                              "sweep_held": 0}
+        self.receipt_stats = {"received": 0, "unstored": 0, "absent": 0, "back": 0, "removed": 0, "gone": 0,
+                              "leased": 0, "reput": 0, "reput_failed": 0, "forgotten": 0, "swept_pages": 0,
+                              "sweep_held": 0, "scanned": 0, "orphans": 0, "probe_failed": 0}
 
     # ---- checksum receipts ----
 
     def receive_receipts(self, header: dict, blob: bytes) -> None:
-        """Remember the receipts one put batch of a saving rank wrote (RECEIPT_MAGIC)."""
+        """Remember the receipts one put batch of a saving rank landed (RECEIPT_MAGIC); those of pages whose put
+        failed are candidates for removal at once (removed after the grace if the page is still absent)."""
         try:
             ids = {int(group): self._prefix_id(str(prefix)) for group, prefix in header.get("ns", {}).items()}
             records = parse_receipts(blob)
+            stored = bool(header.get("stored", True))
         except (TypeError, ValueError, AttributeError):
             self.stats["malformed"] += 1
             return
         receipts = self.receipts
+        now = self._clock()
         for group, block_hash, fold in records:
             pid = ids.get(group)
             if pid is None:
@@ -1324,18 +1367,21 @@ class PoolEvictor:
             known = receipts.get(page)
             if known is None:
                 receipts[page] = fold
-            elif isinstance(known, tuple):
-                if fold not in known:
-                    receipts[page] = known + (fold,)
-            elif known != fold:
-                receipts[page] = (known, fold)
-            if self.garbage:
-                # A receipt refused earlier (leased) and queued for removal is live again under a new put.
-                for name in self._receipt_names_of(page, fold):
-                    self.garbage.pop(name, None)
+            else:
+                if isinstance(known, tuple):
+                    if fold not in known:
+                        receipts[page] = known + (fold,)
+                elif known != fold:
+                    receipts[page] = (known, fold)
+                receipts.move_to_end(page)
+            if not stored:
+                self._mark_absent(page, now)
         self.receipt_stats["received"] += len(records)
+        if not stored:
+            self.receipt_stats["unstored"] += len(records)
         while len(receipts) > self.receipt_cap:
-            receipts.pop(next(iter(receipts)))
+            page, _ = receipts.popitem(last=False)
+            self.receipt_absent.pop(page, None)
             self.receipt_stats["forgotten"] += 1
 
     def _prefix_id(self, prefix: str) -> int:
@@ -1368,45 +1414,185 @@ class PoolEvictor:
         group = next((g for g, p in self.index.namespaces.items() if p == prefix), None)
         return group is not None and self.index.held(group, bytes.fromhex(tail))
 
-    def _receipt_names_of(self, page: bytes, folds) -> List[str]:
-        key = self._page_key(page)
-        return [f"{key}{RECEIPT_SEPARATOR}{int(f):016x}" for f in (folds if isinstance(folds, tuple) else (folds,))]
+    @staticmethod
+    def _folds(folds) -> Tuple[int, ...]:
+        return folds if isinstance(folds, tuple) else (folds,)
+
+    def _receipt_name(self, page: bytes, fold: int) -> str:
+        return f"{self._page_key(page)}{RECEIPT_SEPARATOR}{int(fold):016x}"
+
+    def _mark_absent(self, page: bytes, now: float) -> None:
+        """`page` is known absent: its receipts are removed --receipt-grace-s from now if it still is."""
+        if page in self.receipt_absent or page not in self.receipts:
+            return
+        self.receipt_absent[page] = now
+        self._schedule(page, now + self.receipt_grace_s)
+        self.receipt_stats["absent"] += 1
+
+    def _schedule(self, page: bytes, due: float) -> None:
+        self._receipt_seq += 1
+        heapq.heappush(self.receipt_due, (due, self._receipt_seq, page))
 
     def _follow_receipts(self, keys: Sequence[str], answers: Sequence[int]) -> None:
-        """Right after a removal: the receipts of every page whose removal answered success or "not found" go too
-        (never those of a page that may still be stored). A receipt whose removal is refused is retried as garbage."""
+        """Right after a removal: every page it removed or found gone becomes a candidate (its receipts go after the
+        grace, if it is still absent then). Nothing is removed here: a saver may be putting the page again."""
         if not self.receipts:
             return
-        names = []
+        now = self._clock()
         for key, rc in zip(keys, answers):
             if rc != 0 and rc != OBJECT_NOT_FOUND:
                 continue
             page = self._page_of(key)
-            folds = self.receipts.pop(page, None) if page is not None else None
-            if folds is not None:
-                names.extend(f"{key}{RECEIPT_SEPARATOR}{int(f):016x}"
-                             for f in (folds if isinstance(folds, tuple) else (folds,)))
-        if not names:
-            return
+            if page is not None and page in self.receipts:
+                self._mark_absent(page, now)
+
+    def _probe_pages(self, pages: Sequence[bytes]) -> Optional[List[int]]:
+        """Existence of the pages (1 / 0 / negative), in RECEIPT_PROBE_CHUNK calls; None when a call failed."""
+        if self._exist is None:
+            return None
+        keys = [self._page_key(page) for page in pages]
+        out: List[int] = []
         try:
-            answers = [int(rc) for rc in self._remove(names)]
-        except Exception as exc:  # noqa: BLE001 - retried as garbage
+            for start in range(0, len(keys), RECEIPT_PROBE_CHUNK):
+                part = keys[start:start + RECEIPT_PROBE_CHUNK]
+                answer = [int(a) for a in self._exist(part)]
+                if len(answer) != len(part):
+                    raise ValueError(f"{len(answer)} answers for {len(part)} keys")
+                out.extend(answer)
+        except Exception as exc:  # noqa: BLE001 - tried again later
+            self.stats["errors"] += 1
+            self.receipt_stats["probe_failed"] += 1
+            logger.warning(f"mooncake-store evictor: receipt page probe failed: {type(exc).__name__}: {exc}")
+            return None
+        return out
+
+    def _receipt_checks(self, now: float) -> None:
+        """The candidates whose grace ran out: a page present again keeps its receipts; one still absent loses them,
+        then is probed once more, and if it reappeared meanwhile the removed receipts are put back."""
+        due: List[bytes] = []
+        seen: Set[bytes] = set()
+        heap = self.receipt_due
+        while heap and heap[0][0] <= now and len(due) < RECEIPT_CHECKS_MAX:
+            _, _, page = heapq.heappop(heap)
+            if page in self.receipt_absent and page in self.receipts and page not in seen:
+                seen.add(page)
+                due.append(page)
+        if not due:
+            return
+        answers = self._probe_pages(due)
+        if answers is None:
+            for page in due:
+                self._schedule(page, now + self.receipt_grace_s)
+            return
+        gone: List[bytes] = []
+        for page, answer in zip(due, answers):
+            if answer == 1:
+                del self.receipt_absent[page]
+                self.receipts.move_to_end(page)
+                self.receipt_stats["back"] += 1
+            elif answer == 0 and now - self.receipt_absent[page] >= self.receipt_grace_s:
+                gone.append(page)
+            else:
+                self._schedule(page, max(now, self.receipt_absent[page]) + self.receipt_grace_s)
+        if not gone:
+            return
+        names: List[str] = []
+        owners: List[Tuple[bytes, int]] = []
+        for page in gone:
+            for fold in self._folds(self.receipts[page]):
+                names.append(self._receipt_name(page, fold))
+                owners.append((page, fold))
+        try:
+            results = [int(rc) for rc in self._remove(names)]
+            if len(results) != len(names):
+                raise ValueError(f"{len(results)} answers for {len(names)} keys")
+        except Exception as exc:  # noqa: BLE001 - tried again later
             self.stats["errors"] += 1
             logger.warning(f"mooncake-store evictor: receipt batch_remove failed: {type(exc).__name__}: {exc}")
-            answers = [OBJECT_HAS_LEASE] * len(names)
-        now = self._clock()
-        for name, rc in zip(names, answers):
+            for page in gone:
+                self._schedule(page, now + RECEIPT_RETRY_S)
+            return
+        kept: Dict[bytes, List[int]] = {}
+        removed: Dict[bytes, List[int]] = {}
+        for (page, fold), rc in zip(owners, results):
             if rc == 0:
                 self.receipt_stats["removed"] += 1
+                removed.setdefault(page, []).append(fold)
             elif rc in IN_USE:
                 self.receipt_stats["leased"] += 1
-                self.garbage[name] = (now + GARBAGE_RETRY_S, 0)
+                kept.setdefault(page, []).append(fold)
             else:
                 self.receipt_stats["gone"] += 1
+        for page in gone:
+            if page in kept:
+                left = tuple(kept[page])
+                self.receipts[page] = left if len(left) > 1 else left[0]
+                self._schedule(page, now + RECEIPT_RETRY_S)
+            else:
+                del self.receipts[page]
+                del self.receipt_absent[page]
+        if removed:
+            self._put_back(list(removed), removed, now)
+
+    def _put_back(self, pages: List[bytes], folds: Dict[bytes, List[int]], now: float) -> None:
+        """Right after removing receipts: probe their pages again; any present (or that cannot be told) gets the
+        removed receipts back, pinned, and is tracked again."""
+        answers = self._probe_pages(pages)
+        for i, page in enumerate(pages):
+            if answers is not None and answers[i] == 0:
+                continue
+            landed = []
+            for fold in folds[page]:
+                ok = False
+                if self._put_receipt is not None:
+                    try:
+                        ok = bool(self._put_receipt(self._receipt_name(page, fold), fold))
+                    except Exception as exc:  # noqa: BLE001 - counted; the page then fails its loads unverifiable
+                        logger.warning(f"mooncake-store evictor: receipt put-back failed: {type(exc).__name__}: {exc}")
+                self.receipt_stats["reput" if ok else "reput_failed"] += 1
+                if ok:
+                    landed.append(fold)
+            if landed:
+                known = self.receipts.get(page)
+                merged = tuple(landed) if known is None else tuple(dict.fromkeys(self._folds(known) + tuple(landed)))
+                self.receipts[page] = merged if len(merged) > 1 else merged[0]
+                if answers is None:
+                    self._mark_absent(page, now)
+
+    def _scan_receipts(self, now: float) -> None:
+        """The slow scan: probe the pages tracked longest without news, a whole round per --receipt-scan-s; a page
+        found gone becomes a candidate (the master evicted it, a load removed it, its saver's message was lost)."""
+        if self._exist is None or self.receipt_scan_s <= 0 or not self.receipts:
+            self._scan_at = now
+            return
+        if self._scan_at is None:
+            self._scan_at = now
+            return
+        budget = self._scan_carry + len(self.receipts) * max(0.0, now - self._scan_at) / self.receipt_scan_s
+        self._scan_at = now
+        take = int(min(budget, RECEIPT_SCAN_MAX, len(self.receipts)))
+        self._scan_carry = min(budget - take, float(RECEIPT_SCAN_MAX))
+        if take <= 0:
+            return
+        pages = list(itertools.islice(self.receipts, take))
+        for page in pages:
+            self.receipts.move_to_end(page)
+        probe = [page for page in pages if page not in self.receipt_absent]
+        if not probe:
+            return
+        answers = self._probe_pages(probe)
+        if answers is None:
+            return
+        self.receipt_stats["scanned"] += len(probe)
+        for page, answer in zip(probe, answers):
+            if answer == 0:
+                self.receipt_stats["orphans"] += 1
+                self._mark_absent(page, now)
 
     def _sweep_receipts(self, now: float) -> None:
         """The window pages a save's endpoint GC retired, once due: a page no retained end holds again is removed (the
-        worker has usually done so: "not found"), then its receipts; a leased one is retried as garbage."""
+        worker has usually done so: "not found"), which makes it a candidate (`_follow_receipts`); a leased one is
+        retried as garbage."""
         sweep = self.receipt_sweep
         keys = []
         while sweep and sweep[0][0] <= now:
@@ -1640,6 +1826,9 @@ class PoolEvictor:
         self._retry_garbage(now)
         if self.receipt_sweep:
             self._sweep_receipts(now)
+        if self.receipt_due:
+            self._receipt_checks(now)
+        self._scan_receipts(now)
         self.leases.expire(now)
         allocated, capacity = self._fill()
         if capacity <= 0 or allocated <= self.high * capacity:
@@ -1748,9 +1937,12 @@ class PoolEvictor:
         r = self.receipt_stats
         if not r["received"]:
             return ""
-        return (f"; checksum receipts: announced {r['received']}, pages tracked {len(self.receipts)}, removed "
-                f"{r['removed']} (gone {r['gone']}, leased {r['leased']}), forgotten {r['forgotten']}, swept pages "
-                f"{r['swept_pages']} (held again {r['sweep_held']}, {len(self.receipt_sweep)} pending)")
+        return (f"; checksum receipts: announced {r['received']} ({r['unstored']} of unstored pages), pages tracked "
+                f"{len(self.receipts)}, absent pages {r['absent']} ({len(self.receipt_absent)} pending, back "
+                f"{r['back']}), removed {r['removed']} (gone {r['gone']}, leased {r['leased']}), put back {r['reput']} "
+                f"(failed {r['reput_failed']}), forgotten {r['forgotten']}, scanned {r['scanned']} (orphans "
+                f"{r['orphans']}, probe failures {r['probe_failed']}), swept pages {r['swept_pages']} (held again "
+                f"{r['sweep_held']}, {len(self.receipt_sweep)} pending)")
 
     def _largest_end_report(self) -> str:
         """The largest end LRU evicted in this period and in the run (resets the period)."""
@@ -1954,7 +2146,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                              "first; a forgotten receipt stays in the pool)")
     parser.add_argument("--receipt-sweep-s", type=float, default=DEFAULT_RECEIPT_SWEEP_S,
                         help="checksum receipts: seconds after a save retired a window (endpoint GC) before the "
-                             "evictor removes its pages' receipts (and the pages, if the worker has not)")
+                             "evictor removes its pages (if the worker has not), which makes them candidates")
+    parser.add_argument("--receipt-grace-s", type=float, default=DEFAULT_RECEIPT_GRACE_S,
+                        help="checksum receipts: seconds a page must stay absent before its receipts are removed")
+    parser.add_argument("--receipt-scan-s", type=float, default=DEFAULT_RECEIPT_SCAN_S,
+                        help="checksum receipts: seconds per round of the scan for pages gone without the evictor "
+                             "knowing (0: off)")
     parser.add_argument("--lease-budget-gibps", type=float, default=0.0,
                         help="at most this many GiB/s of leased blocks removed (= relay traffic); 0: no limit")
     parser.add_argument("--capacity-cap-gib", type=float, default=0.0,
@@ -1978,6 +2175,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     def remove(keys: List[str]) -> List[int]:
         return store.batch_remove(keys, False)
 
+    def exist(keys: List[str]) -> List[int]:
+        return list(store.batch_is_exist(keys))
+
+    from .store_health import replicate_config
+
+    receipt_pin = replicate_config(hard_pin=True)
+
+    def put_receipt(name: str, fold: int) -> bool:
+        """Put one checksum receipt back (8 bytes: the fold, informational), hard-pinned; True when it is there."""
+        import struct
+
+        value = struct.pack("<Q", int(fold) & ((1 << 64) - 1))
+        rc = store.put(name, value, receipt_pin) if receipt_pin is not None else store.put(name, value)
+        return rc == 0 or list(store.batch_is_exist([name]))[0] == 1
+
     cap_bytes = int(args.capacity_cap_gib * (1 << 30))
     cap_state = {"logged_gib": -1}
 
@@ -1996,7 +2208,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                           demote_small_s=args.demote_small_s, lease_ttl_s=args.lease_ttl_s,
                           relay_ttl_s=args.relay_ttl_s, lease_budget_gibps=args.lease_budget_gibps,
                           lease_min_age_s=args.lease_min_age_s, relay_liveness_s=args.relay_liveness_s,
-                          receipt_cap=args.receipt_cap, receipt_sweep_s=args.receipt_sweep_s)
+                          receipt_cap=args.receipt_cap, receipt_sweep_s=args.receipt_sweep_s,
+                          receipt_grace_s=args.receipt_grace_s, receipt_scan_s=args.receipt_scan_s, exist=exist,
+                          put_receipt=put_receipt)
     try:
         serve(evictor, args.bind, interval=args.interval, address_file=args.address_file, fill=fill,
               relay_bind=args.relay_bind or None, relay_address_file=args.relay_address_file)

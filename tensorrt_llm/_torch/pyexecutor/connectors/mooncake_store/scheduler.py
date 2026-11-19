@@ -622,11 +622,30 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         found = self._lookup(request, num_computed_tokens)
         if found is None:
             return 0, False
+        if self._sync_offers_refused():
+            # Checksum receipts (worker.RECEIPTS_ENV): a page may come without its receipt, and a synchronous load
+            # cannot fail its request softly. The lookup above still set up the request's saves.
+            return 0, False
         state, first_block, hit_blocks, window_present_from = found
         state.load_first_block = first_block
         state.load_blocks = hit_blocks
         state.window_present_from = window_present_from
         return hit_blocks * self._tokens_per_block, False
+
+    def _sync_offers_refused(self) -> bool:
+        """Whether this process's worker verifies loads with checksum receipts, which only asynchronous loads that
+        restart their request can honour: no synchronous offer is made then (logged once)."""
+        worker = self._worker
+        if worker is None or not getattr(worker, "_receipts", False):
+            return False
+        if not getattr(self, "_sync_refusal_logged", False):
+            self._sync_refusal_logged = True
+            logger.warning(
+                "mooncake-store: checksum receipts are on, so synchronous prefix offers (get_num_new_matched_tokens, "
+                "without prefix reservations) are refused: such a load could not fail its request when a page's "
+                "receipt is missing; reserved prefixes load asynchronously as usual"
+            )
+        return True
 
     def reserve_prefix(
         self, request: LlmRequest, num_computed_tokens: int, reservation_id: int

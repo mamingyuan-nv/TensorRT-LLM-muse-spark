@@ -278,6 +278,8 @@ def _load_stub(pages, trailers_ok=True):
         _resolve=lambda transfers: (keys, addresses, sizes, len(keys)),
     )
     stub._checksum_regions = types.MethodType(W.MooncakeStoreConnectorWorker._checksum_regions, stub)
+    for name in ("_judge_load", "_drop_failed_keys", "_cool_down"):
+        setattr(stub, name, types.MethodType(getattr(W.MooncakeStoreConnectorWorker, name), stub))
     stub._put_tombstones = lambda keys: 0
     stub._describe_nonfinite_pages = types.MethodType(W.MooncakeStoreConnectorWorker._describe_nonfinite_pages, stub)
     stub._describe_mismatches = types.MethodType(W.MooncakeStoreConnectorWorker._describe_mismatches, stub)
@@ -441,9 +443,11 @@ def _receipt_load_stub(pages, pool):
     """`_load_stub` with receipts on: the load checks "<key>#c<fold of the device sums>" in `pool`."""
     stub, transfers, _ = _load_stub(pages)
     stub._receipts, stub._store, stub._probe_chunk, stub._probe_pool = True, pool, 0, None
-    for name in ("_check_receipts", "_receipts_present", "_describe_receipt_misses"):
+    for name in ("_check_receipts", "_receipts_present", "_receipt_evidence"):
         setattr(stub, name, types.MethodType(getattr(W.MooncakeStoreConnectorWorker, name), stub))
     stub._scan_totals.update(rc_probe_failed=0)
+    stub.tombstoned = []
+    stub._put_tombstones = lambda keys: stub.tombstoned.extend(keys) or len(keys)
     return stub, transfers
 
 
@@ -466,7 +470,11 @@ def test_device_sums_fold_to_the_receipt_the_save_names():
 
 @cuda
 @pytest.mark.parametrize("corrupt", [None, "foreign_swap", "bf16_region_over_fp8", "stale_finite_rows"])
-def test_receipt_load_verification_fails_wrong_bytes(corrupt):
+@pytest.mark.parametrize("saved_here", [False, True])
+def test_receipt_load_verification_fails_wrong_bytes(corrupt, saved_here):
+    """Every wrong page fails its load. Corrupt (tombstoned, breaker-counted) only with evidence: the bytes carry
+    another page's receipt (foreign), or this rank saved the key and the receipt of what it saved is there (then the
+    regions that differ are named); otherwise unverifiable (removed, not tombstoned)."""
     good = [_page(90), _page(91)]
     pool = _ReceiptPool(_receipt(p, f"k{i}") for i, p in enumerate(good))  # what the saves wrote
     loaded = [p.clone() for p in good]
@@ -478,12 +486,42 @@ def test_receipt_load_verification_fails_wrong_bytes(corrupt):
         loaded[1][2048:2112] = _page(92)[2048:2112]
     loaded = [p.cuda() for p in loaded]
     stub, transfers = _receipt_load_stub(loaded, pool)
+    if saved_here:
+        from collections import OrderedDict
+
+        stub._saved_sums = OrderedDict((hash(f"k{i}"), tuple(_ref_sums(p))) for i, p in enumerate(good))
     bad = W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None)
     if corrupt is None:
         assert bad == 0 and pool.removed == [] and stub._scan_totals["ck_pages"] == 2
+        return
+    assert bad >= 1 and pool.removed == ["k1"] and "k1" in stub._bad_keys
+    if corrupt == "foreign_swap" or saved_here:
+        assert stub._scan_totals["ck_mismatch_pages"] == 1 and stub.tombstoned == ["k1"]
+    elif corrupt == "bf16_region_over_fp8":
+        # BF16 bytes read as FP8 hold NaN encodings: the non-finite scan proves the page bad on its own.
+        assert stub._scan_totals["load_pages_bad"] == 1 and stub.tombstoned == ["k1"]
+        assert stub._scan_totals.get("unverified_receipt", 0) == 0
     else:
-        assert bad >= 1 and pool.removed == ["k1"] and "k1" in stub._bad_keys
-        assert stub._scan_totals["ck_mismatch_pages"] == 1
+        assert stub._scan_totals["ck_mismatch_pages"] == 0 and stub.tombstoned == []
+        assert stub._scan_totals["unverified_receipt"] == 1
+
+
+@cuda
+def test_receipt_evidence_names_the_regions_that_differ():
+    """A stale row in the FP8 region (region 0) of a page this rank saved: corrupt, region 0 named."""
+    good = _page(88)
+    loaded = good.clone()
+    loaded[2048:2112] = _page(89)[2048:2112]
+    pool = _ReceiptPool([_receipt(good, "k0")])
+    stub, transfers = _receipt_load_stub([loaded.cuda()], pool)
+    from collections import OrderedDict
+
+    stub._saved_sums = OrderedDict([(hash("k0"), tuple(_ref_sums(good)))])
+    keys, _, sizes, _ = stub._resolve(transfers)
+    got = [v & ((1 << 64) - 1) for v in _ref_sums(loaded)]
+    folds, missing, _ = stub._check_receipts(keys, sizes, got)
+    corrupt, text = stub._receipt_evidence(keys, sizes, got, folds, missing)
+    assert corrupt == {0: [0]} and "regions [0]" in text
 
 
 @cuda
@@ -514,7 +552,8 @@ def test_receipt_missing_fails_and_an_unanswered_check_fails_unverified():
     loaded = [page.cuda()]  # kept alive: the stub holds only its address
     stub, transfers = _receipt_load_stub(loaded, _ReceiptPool())  # the receipt is gone
     assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None) == 1
-    assert stub._store.removed == ["k0"]
+    assert stub._store.removed == ["k0"] and stub.tombstoned == []  # unverifiable: removed, not tombstoned
+    assert stub._scan_totals["unverified_receipt"] == 1
     pool = _ReceiptPool([_receipt(page, "k0")])
     pool.fail = True
     stub, transfers = _receipt_load_stub(loaded, pool)
@@ -524,19 +563,22 @@ def test_receipt_missing_fails_and_an_unanswered_check_fails_unverified():
 
 
 @cuda
-@pytest.mark.parametrize("corrupt", [False, True])
-def test_every_receipt_verified_load_feeds_the_breaker(corrupt):
+@pytest.mark.parametrize("case", ["clean", "foreign", "receipt_lost"])
+def test_every_receipt_verified_load_feeds_the_breaker(case):
+    """Every load is noted; only a page proven wrong counts as bad (a missing receipt alone is not proof)."""
     good = [_page(98), _page(99)]
     pool = _ReceiptPool(_receipt(p, f"k{i}") for i, p in enumerate(good))
     loaded = [p.clone() for p in good]
-    if corrupt:
-        loaded[0][100] ^= 1
+    if case == "foreign":
+        loaded[0] = good[1].clone()
+    elif case == "receipt_lost":
+        pool.names.discard(_receipt(good[0], "k0"))
     loaded = [p.cuda() for p in loaded]
     stub, transfers = _receipt_load_stub(loaded, pool)
     noted = []
     stub._breaker = types.SimpleNamespace(note_load=lambda bad, what="": noted.append((bad, what)))
-    W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None)
-    assert [bad for bad, _ in noted] == [corrupt]
+    assert (W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None) > 0) == (case != "clean")
+    assert [bad for bad, _ in noted] == [case == "foreign"]
 
 
 @cuda
