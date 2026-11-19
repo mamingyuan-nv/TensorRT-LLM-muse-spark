@@ -376,7 +376,8 @@ def test_load_verification_is_ordered_on_the_loader_stream():
     default stream busy the fill ran after the kernel, and every page of the load "mismatched"."""
     good = [_page(60), _page(61)]
     trailers = [_trailer(p, f"k{i}") for i, p in enumerate(good)]
-    stub, transfers, removed = _load_stub([p.cuda() for p in good])
+    loaded = [p.cuda() for p in good]  # kept alive: the stub holds only their addresses
+    stub, transfers, removed = _load_stub(loaded)
     loader = torch.cuda.Stream()
     torch.cuda.synchronize()
     torch.cuda._sleep(int(2e9))  # the default stream stays busy well past the kernel
@@ -413,6 +414,142 @@ def test_object_consistency_on_host_bytes():
     assert check(stub, "x/lg0/t32b12312/k", raw[:100] + b"\x01" + raw[101:]) is False
     assert check(stub, "x/lg0/t32b12312/k", raw[:-24] + bytes(24)) is False  # no valid trailer
     assert check(stub, "x/lg7/t32b12312/k", raw) is None
+
+
+# ---- RECEIPTS_ENV: the checksum in a receipt's name, page objects exactly their payload ----------------------------
+
+
+class _ReceiptPool:
+    """Receipt names that exist; removals recorded; `fail` makes every existence call raise."""
+
+    def __init__(self, names=()):
+        self.names = set(names)
+        self.removed = []
+        self.fail = False
+
+    def batch_is_exist(self, keys):
+        if self.fail:
+            raise RuntimeError("master unreachable")
+        return [1 if key in self.names else 0 for key in keys]
+
+    def remove(self, key):
+        self.removed.append(key)
+        return 0
+
+
+def _receipt_load_stub(pages, pool):
+    """`_load_stub` with receipts on: the load checks "<key>#c<fold of the device sums>" in `pool`."""
+    stub, transfers, _ = _load_stub(pages)
+    stub._receipts, stub._store, stub._probe_chunk, stub._probe_pool = True, pool, 0, None
+    for name in ("_check_receipts", "_receipts_present", "_describe_receipt_misses"):
+        setattr(stub, name, types.MethodType(getattr(W.MooncakeStoreConnectorWorker, name), stub))
+    stub._scan_totals.update(rc_probe_failed=0)
+    return stub, transfers
+
+
+def _receipt(page, key):
+    """The receipt a save of `page` under `key` writes: its name carries the fold of the page's region sums."""
+    return W.receipt_key(key, W.fold_checksum(_ref_sums(page)))
+
+
+@cuda
+def test_device_sums_fold_to_the_receipt_the_save_names():
+    """Save and load fold the same device sums: the receipt a save writes is the one a load of those bytes asks for."""
+    page = _page(80).cuda()
+    regions = [(page.data_ptr(), 8192, 1, 0, 0), (page.data_ptr() + 8192, 4096, 2, 1, 1024)]
+    sums = torch.zeros(2, dtype=torch.int64, device="cuda")
+    W.scan_nonfinite(regions, torch.zeros(2, dtype=torch.int64, device="cuda"), 1, None, sums=sums, scan=False)
+    torch.cuda.synchronize()
+    got = [v & ((1 << 64) - 1) for v in sums.tolist()]
+    assert W.receipt_key("k", W.fold_checksum(got)) == _receipt(page.cpu(), "k")
+
+
+@cuda
+@pytest.mark.parametrize("corrupt", [None, "foreign_swap", "bf16_region_over_fp8", "stale_finite_rows"])
+def test_receipt_load_verification_fails_wrong_bytes(corrupt):
+    good = [_page(90), _page(91)]
+    pool = _ReceiptPool(_receipt(p, f"k{i}") for i, p in enumerate(good))  # what the saves wrote
+    loaded = [p.clone() for p in good]
+    if corrupt == "foreign_swap":
+        loaded[1] = good[0].clone()
+    elif corrupt == "bf16_region_over_fp8":
+        loaded[1][:4096] = good[1][8192:]
+    elif corrupt == "stale_finite_rows":
+        loaded[1][2048:2112] = _page(92)[2048:2112]
+    loaded = [p.cuda() for p in loaded]
+    stub, transfers = _receipt_load_stub(loaded, pool)
+    bad = W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None)
+    if corrupt is None:
+        assert bad == 0 and pool.removed == [] and stub._scan_totals["ck_pages"] == 2
+    else:
+        assert bad >= 1 and pool.removed == ["k1"] and "k1" in stub._bad_keys
+        assert stub._scan_totals["ck_mismatch_pages"] == 1
+
+
+@cuda
+def test_receipt_load_whole_foreign_object_fails():
+    """Another key's whole object (its own receipt exists, under its own key) does not verify under this key."""
+    good = [_page(93), _page(94)]
+    pool = _ReceiptPool([_receipt(good[0], "k0"), _receipt(good[1], "k1")])
+    loaded = [good[0].cuda(), good[0].clone().cuda()]  # kept alive: the stub holds only their addresses
+    stub, transfers = _receipt_load_stub(loaded, pool)
+    assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None) == 1 and pool.removed == ["k1"]
+
+
+@cuda
+def test_receipt_load_of_either_writers_bytes_passes():
+    """C8q: two ranks put k0 with different bytes; whichever the object holds has its writer's receipt."""
+    a, b = _page(95), _page(96)
+    pool = _ReceiptPool([_receipt(a, "k0"), _receipt(b, "k0")])
+    for held in (a, b):
+        loaded = [held.cuda()]  # kept alive: the stub holds only its address
+        stub, transfers = _receipt_load_stub(loaded, pool)
+        assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None) == 0
+    assert pool.removed == []
+
+
+@cuda
+def test_receipt_missing_fails_and_an_unanswered_check_fails_unverified():
+    page = _page(97)
+    loaded = [page.cuda()]  # kept alive: the stub holds only its address
+    stub, transfers = _receipt_load_stub(loaded, _ReceiptPool())  # the receipt is gone
+    assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None) == 1
+    assert stub._store.removed == ["k0"]
+    pool = _ReceiptPool([_receipt(page, "k0")])
+    pool.fail = True
+    stub, transfers = _receipt_load_stub(loaded, pool)
+    assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None) == 1  # the load fails ...
+    assert pool.removed == [] and stub._scan_totals["ck_unverified"] == 1  # ... and nothing is removed
+    assert stub._scan_totals["rc_probe_failed"] == 1
+
+
+@cuda
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_every_receipt_verified_load_feeds_the_breaker(corrupt):
+    good = [_page(98), _page(99)]
+    pool = _ReceiptPool(_receipt(p, f"k{i}") for i, p in enumerate(good))
+    loaded = [p.clone() for p in good]
+    if corrupt:
+        loaded[0][100] ^= 1
+    loaded = [p.cuda() for p in loaded]
+    stub, transfers = _receipt_load_stub(loaded, pool)
+    noted = []
+    stub._breaker = types.SimpleNamespace(note_load=lambda bad, what="": noted.append((bad, what)))
+    W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, None)
+    assert [bad for bad, _ in noted] == [corrupt]
+
+
+@cuda
+def test_receipt_load_verification_is_ordered_on_the_loader_stream():
+    good = [_page(100), _page(101)]
+    pool = _ReceiptPool(_receipt(p, f"k{i}") for i, p in enumerate(good))
+    loaded = [p.cuda() for p in good]  # kept alive: the stub holds only their addresses
+    stub, transfers = _receipt_load_stub(loaded, pool)
+    loader = torch.cuda.Stream()
+    torch.cuda.synchronize()
+    torch.cuda._sleep(int(2e9))  # the default stream stays busy well past the kernel
+    assert W.MooncakeStoreConnectorWorker._scan_load(stub, transfers, loader) == 0 and pool.removed == []
+    torch.cuda.synchronize()
 
 
 def test_key_term_depends_on_key_region_and_size():

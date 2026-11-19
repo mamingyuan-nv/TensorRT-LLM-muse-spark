@@ -243,23 +243,60 @@ def copy_on_save_enabled() -> bool:
 #: WARNING lines per hit name the requests; an INFO line a minute gives the totals. Cost: one device read of the saved /
 #: loaded bytes (no host sync on saves; one stream sync per load, on the loader thread for asynchronous loads).
 NONFINITE_SCAN_ENV = "TRTLLM_MOONCAKE_STORE_NONFINITE_SCAN"
-#: Set to 0 to turn off the end-to-end page checksum (default 1). Copy-on-save puts append a trailer to every page
-#: object -- 8 bytes of magic, then one 64-bit sum per region of the page -- computed on the device over the bytes the
-#: copy reads (fused into the non-finite scan's pass); every load recomputes the sums over the device pages it filled
-#: and compares them with the trailer it fetched. A mismatch is handled like a non-finite hit (the keys are removed, an
-#: asynchronous load fails and the request recomputes) and logged with key, layer group and region. Catches what the
-#: NaN scan cannot: finite but foreign or stale bytes (C8g 2000075: two stored ends whose resumers computed NaN from
-#: finite restored pages). The sum is sum_i fmix(word_i ^ (i * golden)) over the page's 64-bit words in order, i the
-#: word's index in the page: position-dependent, so swapped, shifted or foreign bytes change it. Off automatically (one
-#: WARNING) where not every put and get of the job goes through the copy-on-save ring and the host staging slots: without
-#: copy-on-save, with the gen relay, with L1-exclusive. With it on, keys carry the trailer in their byte count, so objects
-#: with and without a trailer never meet.
+#: Set to 0 to turn off the end-to-end page checksum (default 1). Copy-on-save puts compute one 64-bit sum per region
+#: of every page on the device over the bytes the copy reads (fused into the non-finite scan's pass) and store them
+#: with the page -- by default in a receipt whose name carries them (RECEIPTS_ENV), else in a trailer appended to the
+#: page object (8 bytes of magic, then the sums); every load recomputes the sums over the device pages it filled and
+#: checks them against the receipt / the trailer it fetched. A mismatch is handled like a non-finite hit (the keys are
+#: removed, an asynchronous load fails and the request recomputes) and logged with key, layer group and region. Catches
+#: what the NaN scan cannot: finite but foreign or stale bytes (C8g 2000075: two stored ends whose resumers computed NaN
+#: from finite restored pages). The sum is sum_i fmix(word_i ^ (i * golden)) over the page's 64-bit words in order, i
+#: the word's index in the page: position-dependent, so swapped, shifted or foreign bytes change it. Off automatically
+#: (one WARNING) where not every put and get of the job goes through the copy-on-save ring and the host staging slots:
+#: without copy-on-save, with the gen relay, with L1-exclusive. With the trailer, keys carry it in their byte count, so
+#: objects with and without a trailer never meet (with receipts, keys carry RECEIPT_KEY_MARK).
 CHECKSUM_ENV = "TRTLLM_MOONCAKE_STORE_CHECKSUM"
 _TRAILER_MAGIC = 0x324B4353434B4D4D  # b"MMKCSCK2": region sums bound to the object key (key_term)
 _GOLDEN = 0x9E3779B97F4A7C15
 _MIX1 = 0xBF58476D1CE4E5B9
 _MIX2 = 0x94D049BB133111EB
 _U64 = (1 << 64) - 1
+
+#: With the checksum on, set to 0 to put the sums in a trailer inside each page object (the 3883e2bf16 format) instead
+#: of in receipts (default 1). Why: the master's offset allocator rounds every allocation up to a size class with a
+#: 3-bit mantissa, so a 1 MiB + 24 B object takes 1.125 MiB and a 3.5 MiB + 24 B one 3.75 MiB; a pool of trailer
+#: objects is physically full at ~88.9 % of what the master reports (C8h 2002015, DG2 2002481, C8l 2006239: allocations
+#: failed from 87.4-88.5 %, the master evicted 5 TB by key-LRU; C8f 1996540 without the trailer held 94-95 %).
+#:
+#: A receipt is an 8-byte object whose NAME carries the checksum: "<page key>#c<16 hex digits>", the digits being
+#: `fold_checksum` of the page's region sums (the same device sums the trailer held). The page object is exactly its
+#: payload again. A save writes the receipts of the pages it puts first (their own put call, hard-pinned with
+#: RECEIPT_PIN_ENV), and puts only the pages whose receipt landed; a page whose put fails has its receipt removed.
+#: A load computes the sums over the device pages it filled, as before, folds them, and asks whether the receipt of
+#: exactly those bytes exists under exactly that key (one existence call per load, no RDMA). Missing = the page fails
+#: verification like a trailer mismatch did (key removed and tombstoned, an asynchronous load fails and its request
+#: recomputes); a failed existence call = unverified (the load fails, nothing is removed).
+#: What it catches, like the trailer: another key's object (its fold has no receipt under this key), a torn object,
+#: stale or foreign bytes (no receipt for their fold). What the trailer could not do: two ranks that put one key with
+#: different bytes each leave a receipt, and the object holds the bytes of the one whose put won -- which its own
+#: receipt names -- so there is no fixed-name sidecar whose writer could differ from the page's (C8q 2007057 measured
+#: such a second writer in ~1e-4 of puts, ~60 % of the bytes different). An older version of the same key also
+#: verifies, as it did with the trailer: it is that key's KV.
+#: Reclamation: receipts have no lifetime of their own. The saving rank sends the pool evictor (eviction.py) the
+#: (layer group, block hash, fold) of every page it wrote; the evictor removes a page's receipts right after it removed
+#: the page or found it gone, and sweeps the windows the worker's endpoint GC retires. Without an evictor the receipts
+#: are not pinned and the master's LRU takes them (a page whose receipt went first fails its next load and is
+#: rewritten). Keys carry RECEIPT_KEY_MARK, so objects of a job without receipts never meet these.
+RECEIPTS_ENV = "TRTLLM_MOONCAKE_STORE_CHECKSUM_RECEIPTS"
+RECEIPT_SEPARATOR = "#c"
+RECEIPT_BYTES = 8
+RECEIPT_KEY_MARK = "~R"
+#: Hard-pin receipts (the master never evicts them; only removes do): "auto" (default) pins when the pool evictor is
+#: configured (TRTLLM_MOONCAKE_STORE_EVICTOR), which removes them; "1" / "0" force it. Unpinned, a receipt the master's
+#: LRU evicts before its page (lookups lease pages, not receipts) makes that page fail its next load.
+RECEIPT_PIN_ENV = "TRTLLM_MOONCAKE_STORE_RECEIPT_PIN"
+#: scheduler.EVICTOR_ENV (not imported: the scheduler imports this module).
+_EVICTOR_ENV = "TRTLLM_MOONCAKE_STORE_EVICTOR"
 
 
 #: Set to 0 to turn off the job-wide bad-key tombstones (default 1, with the non-finite scan or the checksum on). A
@@ -284,6 +321,30 @@ def tombstones_requested() -> bool:
 
 def checksum_requested() -> bool:
     return os.environ.get(CHECKSUM_ENV, "1").strip() != "0"
+
+
+def receipts_requested() -> bool:
+    return os.environ.get(RECEIPTS_ENV, "1").strip() != "0"
+
+
+def fold_checksum(region_sums: Sequence[int]) -> int:
+    """One u64 per page from its per-region content sums: sum_r splitmix64(sum_r ^ r * golden) mod 2^64 (the same fold
+    as kv_directory.fold_checksum, so a directory value names the same receipt)."""
+    total = 0
+    for r, value in enumerate(region_sums):
+        x = (int(value) ^ (r * _GOLDEN)) & _U64
+        x ^= x >> 31
+        x = (x * _MIX1) & _U64
+        x ^= x >> 27
+        x = (x * _MIX2) & _U64
+        x ^= x >> 31
+        total = (total + x) & _U64
+    return total
+
+
+def receipt_key(page_key: str, fold: int) -> str:
+    """The receipt of the page bytes whose region sums fold to `fold`, stored under `page_key`."""
+    return f"{page_key}{RECEIPT_SEPARATOR}{int(fold) & _U64:016x}"
 
 
 def region_checksum_reference(data: torch.Tensor, word_offset: int) -> int:
@@ -498,11 +559,16 @@ class _Snapshot:
     page_requests: Tuple[int, ...] = ()
     fork_indices: Tuple[int, ...] = ()
     fork_owners: Tuple[Tuple[int, Optional[int]], ...] = ()
-    #: CHECKSUM_ENV: each page's payload bytes (its trailer follows them in the ring) and the pinned per-(page,
-    #: region) sums the save thread writes into those trailers before the put; None with the checksum off.
+    #: CHECKSUM_ENV: each page's payload bytes (its trailer, or its receipt's 8 source bytes, follows them in the ring)
+    #: and the pinned per-(page, region) sums the save thread writes into those trailers / receipts before the put; None
+    #: with the checksum off.
     payload: Tuple[int, ...] = ()
     checksums: Optional[torch.Tensor] = None
     region_sizes: Tuple[Tuple[int, ...], ...] = ()
+    #: RECEIPTS_ENV: each page's folded checksum (its receipt's name; set by `_write_receipts`) and its (layer group,
+    #: block hash), which the pool evictor needs to remove the receipt with the page.
+    folds: Tuple[int, ...] = ()
+    page_ids: Tuple[Tuple[int, bytes], ...] = ()
 
 
 class _SnapshotStats:
@@ -998,14 +1064,22 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         #: Whether this rank has seen TOMBSTONE_MARKER (latched), and when it may poll for it next.
         self._tombstones_seen = False
         self._tombstone_poll_at = 0.0
-        #: CHECKSUM_ENV, decided at layout registration: regions per trailer (the most any group has) and its bytes.
+        #: CHECKSUM_ENV, decided at layout registration: regions per page in the sums table (the most any group has),
+        #: the bytes of the in-object trailer (0 with receipts: page objects are exactly their payload), whether the
+        #: sums travel in receipts (RECEIPTS_ENV), the ring bytes reserved after each page (the trailer, or the
+        #: receipt's source), and the ReplicateConfig receipts are put with (None: the binding's default).
         self._checksum = False
         self._trailer_regions = 0
         self._trailer_bytes = 0
+        self._receipts = False
+        self._ring_tail = 0
+        self._receipt_config = None
+        self._receipt_pinned = False
         self._scan_lock = threading.Lock()
         self._scan_totals = {"saves": 0, "saves_bad": 0, "save_pages_bad": 0, "save_bytes": 0, "forks": 0,
                              "forks_refused": 0, "loads": 0, "loads_bad": 0, "load_pages_bad": 0, "load_bytes": 0,
-                             "ck_pages": 0, "ck_mismatch_pages": 0, "ck_mismatch_loads": 0, "ck_unverified": 0}
+                             "ck_pages": 0, "ck_mismatch_pages": 0, "ck_mismatch_loads": 0, "ck_unverified": 0,
+                             "rc_written": 0, "rc_put_failed": 0, "rc_retracted": 0, "rc_probe_failed": 0}
         self._scan_reported: Tuple[int, ...] = ()
         self._scan_report_at = time.monotonic()
         #: Keys a load found non-finite whose removal the pool refused (leased) or that may come back: the next save
@@ -1226,6 +1300,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if torch.cuda.is_available():
             self._device_index = torch.cuda.current_device()
         self._decide_checksum(layout)
+        if self._receipts:
+            # Page objects of a receipt job are byte-for-byte the size of a job without the checksum; the mark keeps
+            # either from finding the other's objects (a load that would find no receipt is a miss instead).
+            self._model_key = f"{self._model_key}{RECEIPT_KEY_MARK}"
         # Host staging is the only transfer path, which is why
         # stage_through_host is forced True upstream rather than read here.
         self._open_staging(addressing)
@@ -1247,8 +1325,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "nothing is scanned"
             )
         for layer_group_id in addressing.layer_group_ids:
-            # With the checksum the object is the page plus its trailer: keys say so, so objects with and without a
-            # trailer never share a key.
+            # With the trailer the object is the page plus its trailer: keys say so, so objects with and without a
+            # trailer never share a key (with receipts `_trailer_bytes` is 0 and RECEIPT_KEY_MARK tells them apart).
             bytes_per_page = addressing.bytes_per_page(layer_group_id) + self._trailer_bytes
             self._namespaces[layer_group_id] = self._namespace(
                 self._shard_rank, layer_group_id, bytes_per_page
@@ -1415,8 +1493,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
     def _object_consistent(self, key: str, data: bytes) -> Optional[bool]:
-        """Whether an object's bytes (page payload + trailer, as stored) match its key-bound trailer: the load
-        verification on host bytes (put_verify.py). None when the checksum is off or the key names no known group."""
+        """Whether an object's bytes (as stored: page payload, + trailer in the trailer format) pass the load
+        verification, computed on host bytes (put_verify.py): with receipts, whether the receipt of these bytes exists
+        under `key` (one existence call); with the trailer, whether they match their key-bound trailer. None when the
+        checksum is off, the key names no known group, or the existence call failed."""
         import re
 
         match = re.search(r"/lg(\d+)/", key)
@@ -1429,14 +1509,20 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         payload = sum(sizes)
         if len(data) < payload + self._trailer_bytes:
             return False
-        expected = unpack_trailer(data[payload:payload + self._trailer_bytes], self._trailer_regions)
-        if expected is None:
-            return False
         sums, offset = [], 0
         for size in sizes:
             region = torch.frombuffer(bytearray(data[offset:offset + size]), dtype=torch.uint8)
             sums.append(region_checksum_reference(region, offset // 8))
             offset += size
+        if getattr(self, "_receipts", False):
+            try:
+                found = list(self._store.batch_is_exist([receipt_key(key, fold_checksum(sums))]))
+            except Exception:  # noqa: BLE001 - cannot tell
+                return None
+            return None if not found or found[0] < 0 else found[0] == 1
+        expected = unpack_trailer(data[payload:payload + self._trailer_bytes], self._trailer_regions)
+        if expected is None:
+            return False
         return bind_sums(key, sums, sizes) == list(expected[: len(sizes)])
 
     def store_loads_disabled(self) -> bool:
@@ -1505,9 +1591,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     def _decide_checksum(self, layout: KvCacheLayout) -> None:
         """CHECKSUM_ENV: on only where every put of this process goes through the copy-on-save ring and every get
-        through the host staging slots, the two places the trailer is written and read."""
+        through the host staging slots, the two places the trailer (or the receipt's source) is written and the bytes
+        are summed. RECEIPTS_ENV picks receipts (default) or the in-object trailer."""
         self._checksum = False
-        self._trailer_regions = self._trailer_bytes = 0
+        self._receipts = False
+        self._trailer_regions = self._trailer_bytes = self._ring_tail = 0
+        self._receipt_config = None
+        self._receipt_pinned = False
         if not checksum_requested():
             return
         why = None
@@ -1530,12 +1620,52 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             logger.warning(f"mooncake-store rank {self._rank}: {CHECKSUM_ENV} ignored: {why}")
             return
         self._trailer_regions = max(1, max(len(group.regions) for group in layout.groups))
-        self._trailer_bytes = 8 * (1 + self._trailer_regions)
         self._checksum = True
+        if receipts_requested():
+            self._receipts = True
+            self._ring_tail = RECEIPT_BYTES
+            self._receipt_pinned = self._receipt_pin_wanted()
+            if self._receipt_pinned:
+                from .store_health import replicate_config
+
+                self._receipt_config = replicate_config(hard_pin=True)
+            logger.info(
+                f"mooncake-store rank {self._rank}: page checksum on ({CHECKSUM_ENV}=1) with receipts "
+                f"({RECEIPTS_ENV}=1): page objects are exactly their payload; each put page has an {RECEIPT_BYTES} B "
+                f"receipt '<key>{RECEIPT_SEPARATOR}<fold>' "
+                f"({'hard-pinned' if self._receipt_pinned else 'not pinned'}; {RECEIPT_PIN_ENV}), whose existence "
+                f"every load checks for the bytes it brought"
+            )
+            return
+        self._trailer_bytes = 8 * (1 + self._trailer_regions)
+        self._ring_tail = self._trailer_bytes
         logger.info(
-            f"mooncake-store rank {self._rank}: page checksum on ({CHECKSUM_ENV}=1): a {self._trailer_bytes} B trailer "
-            f"per page object, verified at every load"
+            f"mooncake-store rank {self._rank}: page checksum on ({CHECKSUM_ENV}=1, {RECEIPTS_ENV}=0): a "
+            f"{self._trailer_bytes} B trailer per page object, verified at every load"
         )
+
+    @staticmethod
+    def _receipt_pin_wanted() -> bool:
+        """RECEIPT_PIN_ENV: "auto" pins when the pool evictor (which removes receipts) is configured."""
+        value = os.environ.get(RECEIPT_PIN_ENV, "auto").strip().lower()
+        if value in ("", "auto"):
+            return bool(os.environ.get(_EVICTOR_ENV, "").strip())
+        return value not in ("0", "false", "no", "off")
+
+    def _write_receipts(self, snapshot: _Snapshot) -> None:
+        """Save thread, after the copy event (RECEIPTS_ENV): fold each page's region sums into its receipt name and
+        write the fold (the receipt's 8 bytes, informational) right after its payload in the ring, the put's source."""
+        import struct
+
+        sums = snapshot.checksums.tolist()
+        regions = self._trailer_regions
+        folds = []
+        for i, (address, payload) in enumerate(zip(snapshot.addresses, snapshot.payload)):
+            n = len(snapshot.region_sizes[i])
+            fold = fold_checksum([int(v) & _U64 for v in sums[i * regions:i * regions + n]])
+            folds.append(fold)
+            ctypes.memmove(int(address) + int(payload), struct.pack("<Q", fold), RECEIPT_BYTES)
+        snapshot.folds = tuple(folds)
 
     def _write_trailers(self, snapshot: _Snapshot) -> None:
         """Save thread, after the copy event: write each page's key-bound trailer right after its payload in the ring
@@ -2143,7 +2273,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if bad:
                     raise RuntimeError(
                         f"the loaded pages failed verification ({bad} non-finite elements + checksum-mismatched "
-                        f"pages; {NONFINITE_SCAN_ENV} / {CHECKSUM_ENV})"
+                        f"(no receipt) + unverified pages; {NONFINITE_SCAN_ENV} / {CHECKSUM_ENV})"
                     )
             except Exception as exc:
                 self._release([transfers], "load")
@@ -2530,7 +2660,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         keys, addresses, sizes, _ = self._resolve(saves)
         meta = self._dg2_meta(saves) if self._dg2 is not None else None
         totals = [sum(page_sizes) for page_sizes in sizes]
-        trailer = self._trailer_bytes
+        # Ring bytes after each page (the trailer, or the receipt's source) and how many of them belong to the object.
+        trailer = self._ring_tail
+        in_object = self._trailer_bytes
         ring = self._snapshot_ring
         room = ring.largest()
         kept = need = 0
@@ -2615,10 +2747,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             copy_stream = self._snapshot_stream
             copy_stream.wait_stream(stream)
             snapshot = _Snapshot(
-                offset, keys[:kept], slot_addresses, [t + trailer for t in totals[:kept]], meta[:kept] if meta else None
+                offset, keys[:kept], slot_addresses, [t + in_object for t in totals[:kept]],
+                meta[:kept] if meta else None,
             )
             snapshot.payload = tuple(totals[:kept])
             snapshot.region_sizes = tuple(tuple(int(z) for z in sizes[i]) for i in range(kept))
+            if self._receipts:
+                snapshot.page_ids = tuple(
+                    (page.layer_group_id, page.block_hash) for entry in trimmed for page in entry.pages
+                )[:kept]
             if (self._nonfinite_scan or self._checksum) and self._device_index is not None:
                 fork_indices, fork_owners, page_requests, index = [], [], [], 0
                 for entry in trimmed:
@@ -2863,7 +3000,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 event.synchronize()
                 if snapshot is not None:
                     if snapshot.checksums is not None:
-                        self._write_trailers(snapshot)
+                        if self._receipts:
+                            self._write_receipts(snapshot)
+                        else:
+                            self._write_trailers(snapshot)
                     if snapshot.verify is not None:
                         snapshot = snapshot.verify(snapshot)
                     if snapshot.scan_counts is not None:
@@ -3051,7 +3191,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def _put_through_ring(self, transfers, keys, addresses, sizes) -> Tuple[int, int, int]:
         """`_put` under copy-on-save: copy the pages into the ring now, wait for the copy, and put those bytes."""
         totals = [sum(page_sizes) for page_sizes in sizes]
-        trailer = self._trailer_bytes
+        trailer = self._ring_tail
         offset = self._snapshot_ring.take(sum(totals) + trailer * len(totals))
         if offset is None:
             raise RuntimeError(f"copy-on-save ring has no {sum(totals)} B free for a direct put")
@@ -3061,9 +3201,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             stream.wait_stream(torch.cuda.current_stream())
             handle = _stream_handle(stream)
             meta = self._dg2_meta(transfers) if self._dg2 is not None else None
-            snapshot = _Snapshot(offset, keys, [], [t + trailer for t in totals], meta)
+            snapshot = _Snapshot(offset, keys, [], [t + self._trailer_bytes for t in totals], meta)
             snapshot.payload = tuple(totals)
             snapshot.region_sizes = tuple(tuple(int(z) for z in page_sizes) for page_sizes in sizes)
+            if self._receipts:
+                snapshot.page_ids = tuple((page.layer_group_id, page.block_hash)
+                                          for entry in transfers for page in entry.pages)
+                snapshot.page_requests = tuple(entry.request_id for entry in transfers for _ in entry.pages)
             picked = [i for i in range(len(keys)) if self._dg2_selected(meta[i][1], keys[i])] if meta else []
             position = 0
             if self._checksum and self._device_index is not None:
@@ -3089,7 +3233,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
             stream.synchronize()
             if snapshot.checksums is not None:
-                self._write_trailers(snapshot)
+                if self._receipts:
+                    self._write_receipts(snapshot)
+                else:
+                    self._write_trailers(snapshot)
             return self._put_snapshot(snapshot)
         finally:
             self._snapshot_ring.give_back(offset)
@@ -3144,7 +3291,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             page_requests=tuple(snapshot.page_requests[i] for i in keep if i < len(snapshot.page_requests)),
             fork_indices=tuple(moved[i] for i in snapshot.fork_indices if i in moved),
             payload=tuple(snapshot.payload[i] for i in keep if i < len(snapshot.payload)),
-            checksums=None,  # the trailers are already in the ring
+            region_sizes=tuple(snapshot.region_sizes[i] for i in keep if i < len(snapshot.region_sizes)),
+            checksums=None,  # the trailers / receipt sources are already in the ring
+            folds=tuple(snapshot.folds[i] for i in keep if i < len(snapshot.folds)),
+            page_ids=tuple(snapshot.page_ids[i] for i in keep if i < len(snapshot.page_ids)),
         )
 
     def _scan_load(
@@ -3154,12 +3304,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         trailers: Optional[list] = None,
     ) -> int:
         """After a load landed (its stream synchronized): count the non-finite elements of every loaded page
-        (full-attention and sliding-window), and with the checksum recompute each page's region sums and compare them
-        with the trailers the load fetched (`trailers`, in key order; None entries: no valid trailer). On any hit,
-        remove those pages' keys from the store (best effort; the save dedupe would otherwise keep a bad object) and
-        log the request, keys and regions. Synchronizes `stream` once more; returns the number of non-finite elements
-        plus mismatched pages (0: clean)."""
-        verify = bool(self._checksum and trailers is not None)
+        (full-attention and sliding-window), and with the checksum recompute each page's region sums on the device and
+        check them: with receipts (RECEIPTS_ENV), fold them and ask the pool whether each page's receipt
+        "<key>#c<fold>" exists (one existence call); with the trailer, compare them with the trailers the load fetched
+        (`trailers`, in key order; None entries: no valid trailer). On any hit (non-finite, mismatch, no receipt),
+        remove those pages' keys from the store (best effort; the save dedupe would otherwise keep a bad object),
+        tombstone them and log the request, keys and regions. Synchronizes `stream` once more; returns the number of
+        non-finite elements plus failed pages (0: clean) -- with receipts also the pages the existence call could not
+        answer for (unverified: the load fails, nothing is removed)."""
+        verify_receipts = bool(self._checksum and getattr(self, "_receipts", False))
+        verify = verify_receipts or bool(self._checksum and trailers is not None)
         if (not (self._nonfinite_scan or verify)
                 or self._device_index is None or not torch.cuda.is_available()):
             return 0
@@ -3191,7 +3345,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         mismatched: Dict[int, List[int]] = {}
         unverified = 0
         got: List[int] = []
-        if verify:
+        folds: List[int] = []
+        if verify_receipts:
+            got = [v & _U64 for v in sums_host]
+            folds, mismatched, unverified = self._check_receipts(keys, sizes, got)
+            bad.update(mismatched)
+        elif verify:
             got = [v & _U64 for v in sums_host]
             regions_per = self._trailer_regions
             for i in range(len(keys)):
@@ -3231,6 +3390,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if mismatched:
                     totals["ck_mismatch_pages"] += len(mismatched)
                     totals["ck_mismatch_loads"] += 1
+                if verify_receipts and unverified:
+                    totals["rc_probe_failed"] += 1
+        if verify_receipts and unverified:
+            logger.warning(
+                f"mooncake-store rank {self._rank} load verification: the receipt check of {unverified} of {len(keys)} "
+                f"pages of request(s) {sorted({entry.request_id for entry in transfers})} did not answer; the load "
+                "fails unverified (nothing removed)"
+            )
         if bad_keys:
             removed = 0
             for key in bad_keys:
@@ -3246,25 +3413,105 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         self._bad_keys.popitem(last=False)
             tombstones = self._put_tombstones(bad_keys)
             placement = self._describe_placement(bad_keys)
-            detail = "; ".join(
-                f"key {keys[i]} lg{page_groups[i] if i < len(page_groups) else -1} checksum mismatch in regions "
-                f"{mismatched[i]} (region bytes {[int(z) for z in sizes[i]]})"
-                for i in sorted(mismatched)[:4]
-            )
-            if mismatched and got:
-                detail += "; " + self._describe_mismatches(keys, sizes, trailers, got, mismatched)
+            if verify_receipts:
+                detail = "; ".join(
+                    f"key {keys[i]} lg{page_groups[i] if i < len(page_groups) else -1} has no receipt for the bytes "
+                    f"it brought (fold {folds[i]:#018x}, region bytes {[int(z) for z in sizes[i]]})"
+                    for i in sorted(mismatched)[:4]
+                )
+                if mismatched:
+                    detail += "; " + self._describe_receipt_misses(keys, sizes, got, folds, mismatched)
+            else:
+                detail = "; ".join(
+                    f"key {keys[i]} lg{page_groups[i] if i < len(page_groups) else -1} checksum mismatch in regions "
+                    f"{mismatched[i]} (region bytes {[int(z) for z in sizes[i]]})"
+                    for i in sorted(mismatched)[:4]
+                )
+                if mismatched and got:
+                    detail += "; " + self._describe_mismatches(keys, sizes, trailers, got, mismatched)
             logger.warning(
                 f"mooncake-store rank {self._rank} load verification: the load of request(s) "
                 f"{sorted({entry.request_id for entry in transfers})} brought {len(mismatched)} pages whose checksum "
-                f"did not match their trailer and {elements} non-finite KV elements, in {len(bad_keys)} of {len(keys)} "
-                f"pages; {removed} of those keys removed from the store, {tombstones} tombstoned for every rank"
+                f"did not match their {'receipt' if verify_receipts else 'trailer'} and {elements} non-finite KV "
+                f"elements, in {len(bad_keys)} of {len(keys)} pages; {removed} of those keys removed from the store, "
+                f"{tombstones} tombstoned for every rank"
                 + (f"; {placement}" if placement else "")
                 + (f"; {detail}" if detail else "")
                 + ("; " + self._describe_nonfinite_pages(keys, addresses, sizes, page_groups,
                                                          [p for p in bad_pages if p not in mismatched])
                    if elements else "")
             )
-        return elements + len(mismatched)
+        return elements + len(mismatched) + (unverified if verify_receipts else 0)
+
+    def _check_receipts(self, keys, sizes, got) -> Tuple[List[int], Dict[int, List[int]], int]:
+        """RECEIPTS_ENV load verification, given the device sums `got` (u64, `_trailer_regions` per page): each page's
+        fold, the pages with no receipt for their bytes (page -> all its regions), and how many pages the existence
+        call could not answer for."""
+        per = self._trailer_regions
+        folds = [fold_checksum(got[i * per:i * per + len(sizes[i])]) for i in range(len(keys))]
+        found = self._receipts_present([receipt_key(key, fold) for key, fold in zip(keys, folds)])
+        missing: Dict[int, List[int]] = {}
+        if found is None:
+            return folds, missing, len(keys)
+        unverified = 0
+        for i, status in enumerate(found):
+            if status == 0:
+                missing[i] = list(range(len(sizes[i])))  # no receipt names these bytes under this key
+            elif status != 1:
+                unverified += 1
+        return folds, missing, unverified
+
+    def _receipts_present(self, names: Sequence[str]) -> Optional[List[int]]:
+        """`batch_is_exist` over receipt names, in PROBE_CHUNK_ENV chunks on the probe pool when there is one: 1 / 0 /
+        negative per name, or None when a call failed or answered the wrong number of names."""
+        names = list(names)
+        if not names:
+            return []
+        chunk = getattr(self, "_probe_chunk", 0) or 0
+        pool = getattr(self, "_probe_pool", None)
+        parts = [names] if chunk <= 0 or len(names) <= chunk else [
+            names[start:start + chunk] for start in range(0, len(names), chunk)
+        ]
+        try:
+            if len(parts) == 1 or pool is None:
+                answers = [list(self._store.batch_is_exist(part)) for part in parts]
+            else:
+                answers = [list(future.result()) for future in
+                           [pool.submit(self._store.batch_is_exist, part) for part in parts]]
+        except Exception as exc:  # noqa: BLE001 - the caller fails the load unverified
+            logger.warning(f"mooncake-store rank {self._rank} receipt check failed: {type(exc).__name__}: {exc}")
+            return None
+        found: List[int] = []
+        for part, answer in zip(parts, answers):
+            if len(answer) != len(part):
+                return None
+            found.extend(int(a) for a in answer)
+        return found
+
+    def _describe_receipt_misses(self, keys, sizes, got, folds, missing, limit: int = 4, probes: int = 512) -> str:
+        """Why pages had no receipt (rare path): how many computed sums are all zero (the old buffer race), and whether
+        a page holds exactly the bytes another page of this load was saved with -- its fold names a receipt under that
+        page's key (a permutation; at most `probes` extra existence checks)."""
+        per = self._trailer_regions
+        zero = sum(1 for i in missing if not any(got[i * per:i * per + len(sizes[i])]))
+        names, pairs = [], []
+        for i in sorted(missing):
+            for j in range(len(keys)):
+                if j != i and len(names) < probes:
+                    names.append(receipt_key(keys[j], folds[i]))
+                    pairs.append((i, j))
+        moved = []
+        if names:
+            found = self._receipts_present(names)
+            if found is not None:
+                moved = [pair for pair, status in zip(pairs, found) if status == 1]
+        examples = ", ".join(f"page {i} ({keys[i]}) holds page {j}'s bytes ({keys[j]})" for i, j in moved[:limit])
+        first = sorted(missing)[0]
+        return (
+            f"receipt diagnosis: {zero} of {len(missing)} with all-zero computed sums, {len(moved)} holding another "
+            f"page of this load (permutation, {len(names)} names checked){': ' + examples if examples else ''}"
+            f"; page {first}: computed {[hex(v) for v in got[first * per:first * per + len(sizes[first])]]}"
+        )
 
     def _describe_placement(self, bad_keys: Sequence[str], limit: int = 6) -> str:
         """Where the bad objects live (rare path): replica endpoint counts over all of `bad_keys`, and endpoint@address
@@ -3371,6 +3618,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"elements; failed and recomputed when asynchronous); checksum: {totals['ck_pages']} pages verified, "
             f"{totals['ck_mismatch_pages']} mismatched in {totals['ck_mismatch_loads']} loads, "
             f"{totals['ck_unverified']} unverified"
+            + (f" ({totals['rc_probe_failed']} receipt checks failed); receipts put {totals['rc_written']}, failed "
+               f"{totals['rc_put_failed']}, retracted {totals['rc_retracted']}"
+               if getattr(self, "_receipts", False) else "")
             + (f"; STORE LOADS DISABLED by the circuit breaker ({self._breaker.reason})"
                if self._breaker is not None and self._breaker.tripped else "")
         )
@@ -3468,6 +3718,65 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             except Exception:  # noqa: BLE001 - a stale tombstone only costs one more rewrite
                 pass
 
+    def _receipt_names(self, snapshot: _Snapshot, indices: Sequence[int]) -> List[str]:
+        return [receipt_key(snapshot.keys[i], snapshot.folds[i]) for i in indices]
+
+    def _put_receipts(self, snapshot: _Snapshot, pending: Sequence[int]) -> Tuple[List[int], List[int]]:
+        """Save thread (RECEIPTS_ENV): put the receipts of `pending` pages (their 8 bytes sit right after each payload
+        in the ring), hard-pinned when RECEIPT_PIN_ENV says so. Returns (pages whose receipt is in the pool -- written
+        now, or already there with the same name --, pages whose receipt put failed)."""
+        if not pending:
+            return [], []
+        names = self._receipt_names(snapshot, pending)
+        sources = [
+            [int(snapshot.addresses[i]) + int(snapshot.payload[i] if i < len(snapshot.payload) else snapshot.sizes[i])]
+            for i in pending
+        ]
+        sizes = [[RECEIPT_BYTES] for _ in pending]
+        try:
+            if self._receipt_config is not None:
+                results = list(self._store.batch_put_from_multi_buffers(names, sources, sizes, self._receipt_config))
+            else:
+                results = list(self._store.batch_put_from_multi_buffers(names, sources, sizes))
+        except Exception as exc:  # noqa: BLE001 - those pages are not saved; the save goes on
+            logger.warning(f"mooncake-store rank {self._rank} receipt put failed: {type(exc).__name__}: {exc}")
+            results = []
+        ok = [i for i, result in zip(pending, results) if isinstance(result, int) and result >= 0]
+        landed = set(ok)
+        refused = [i for i in pending if i not in landed]
+        with self._scan_lock:
+            self._scan_totals["rc_written"] += len(ok)
+            self._scan_totals["rc_put_failed"] += len(refused)
+        return ok, refused
+
+    def _retract_receipts(self, snapshot: _Snapshot, indices: Sequence[int]) -> None:
+        """Save thread: remove the receipts of pages whose put failed (best effort; a leftover receipt is harmless --
+        it names bytes no object holds -- and costs only its few bytes)."""
+        names = self._receipt_names(snapshot, indices)
+        if not names:
+            return
+        removed = 0
+        try:
+            remove_batch = getattr(self._store, "batch_remove", None)
+            results = list(remove_batch(names)) if remove_batch is not None else [self._store.remove(n) for n in names]
+            removed = sum(1 for result in results if isinstance(result, int) and result >= 0)
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        with self._scan_lock:
+            self._scan_totals["rc_retracted"] += removed
+
+    def _publish_receipts(self, snapshot: _Snapshot, indices: Sequence[int]) -> None:
+        """Save thread: tell the pool evictor which receipts this rank put, so it removes them with their pages
+        (eviction.EndpointPublisher.receipts; nothing without an evictor)."""
+        publisher = self.endpoint_publisher
+        send = getattr(publisher, "receipts", None) if publisher is not None else None
+        if send is None or not indices or len(snapshot.page_ids) != len(snapshot.keys):
+            return
+        try:
+            send([(snapshot.page_ids[i][0], snapshot.page_ids[i][1], snapshot.folds[i]) for i in indices])
+        except Exception as exc:  # noqa: BLE001 - the evictor is advisory; a save must not fail on it
+            logger.warning(f"mooncake-store: receipt publish failed: {type(exc).__name__}: {exc}")
+
     def _put_snapshot(self, snapshot: _Snapshot) -> Tuple[int, int, int]:
         """`_put` for copy-on-save: write the pass's host copies the pool does not hold yet.
 
@@ -3507,6 +3816,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     for i in picked
                 ])
                 self._dg2_copy("SD", [(keys[i], snapshot.after[i], meta[i]) for i in picked])
+            receipted = bool(getattr(self, "_receipts", False)) and len(snapshot.folds) == len(keys)
+            if receipted:
+                # Receipts first, in a call of their own: a page is put only once the receipt of its bytes is in the
+                # pool, so no reader can find the page without it (a page without one fails every load).
+                pending, refused = self._put_receipts(snapshot, pending)
+                if refused:
+                    logger.warning(
+                        f"mooncake-store rank {self._rank} failed to put the receipts of {len(refused)} pages; those "
+                        "pages are not saved"
+                    )
+                if not pending:
+                    continue
             verify_token = None
             if self._put_verifier is not None:
                 try:
@@ -3530,14 +3851,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     [results[at[i]] if at[i] < len(results) else "missing" for i in picked],
                 )
             failed = [j for j, result in enumerate(results) if not isinstance(result, int) or result < 0]
+            receipts_kept = [pending[j] for j, result in enumerate(results) if isinstance(result, int) and result >= 0]
             if failed and self._num_save_threads > 1:
                 # As in `_put`: a page two passes share, written by the other thread first, is present.
                 again = self._store.batch_is_exist([keys[pending[j]] for j in failed])
                 stored = {j for j, status in zip(failed, again) if status == 1}
                 present_count += len(stored)
+                receipts_kept += [pending[j] for j in sorted(stored)]  # ours stays; the evictor reclaims it
                 failed = [j for j in failed if j not in stored]
                 pending = [p for j, p in enumerate(pending) if j not in stored]
                 results = [r for j, r in enumerate(results) if j not in stored]
+            if receipted:
+                if failed:
+                    # Nothing of these pages is stored: their receipts would only be garbage.
+                    self._retract_receipts(snapshot, [pending[j] for j in failed])
+                self._publish_receipts(snapshot, receipts_kept)
             written += len(pending) - len(failed)
             written_bytes += sum(
                 snapshot.sizes[pending[j]]

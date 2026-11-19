@@ -63,6 +63,16 @@ for the KV this connector stores:
   pressure. A lease the generation side never releases (restart, error) expires after --lease-ttl-s; if blocks were
   removed its unit is marked unclean (evicted first), since its chain has holes.
 
+* Checksum receipts (worker.RECEIPTS_ENV, on with the page checksum): every page a saving rank puts has an 8-byte
+  receipt "<page key>#c<fold>" whose name carries the page's checksum, hard-pinned by the saver when an evictor is
+  configured. The saver sends RECEIPT_MAGIC messages with (layer group, block hash, fold) of the pages it wrote; the
+  evictor keeps them per page (`PoolEvictor.receipts`) and removes a page's receipts right after a removal of the page
+  answered success or "not found" -- on every removal path (LRU units, garbage retries, demotions, leases) -- and never
+  while the page may still be stored (a refused, leased page keeps them). The window pages a save's endpoint GC retires
+  (the header's gc_end; the worker removes them itself) are swept --receipt-sweep-s later: removed if no retained end
+  holds them again, then their receipts. A receipt whose removal is refused (a load checked it within the lease) is
+  retried as garbage.
+
 Removing a key never changes what a request computes. The master evicts keys
 all the time, and every resume is probed and loaded byte for byte or restarted.
 
@@ -86,9 +96,9 @@ import os
 import threading
 import time
 import urllib.request
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from tensorrt_llm.logger import logger
 
@@ -111,6 +121,8 @@ __all__ = [
     "demote_message",
     "endpoint_message",
     "feedback_message",
+    "parse_receipts",
+    "receipts_message",
     "undemote_message",
 ]
 
@@ -136,6 +148,17 @@ UNDEMOTE_MAGIC = b"mooncake-store-undemote/1"
 #: Evictor -> holding rank, once per pass and reply address: the demoted blocks whose store copies it removed (the rank
 #: then writes them back when it evicts them). Frames [tag, JSON header {n}, 16-byte chain hashes concatenated].
 FEEDBACK_MAGIC = b"mooncake-store-demoted/1"
+#: Checksum receipts a saving rank put (worker.RECEIPTS_ENV): frames [tag, JSON header {n, rank, ns: {group: key
+#: prefix}}, n records of RECEIPT_RECORD bytes: layer group (u8), 16-byte chain hash, fold (u64 little endian)].
+RECEIPT_MAGIC = b"mooncake-store-receipts/1"
+RECEIPT_RECORD = 1 + HASH_DIGEST_BYTES + 8
+#: Receipt separator in a key (worker.RECEIPT_SEPARATOR).
+RECEIPT_SEPARATOR = "#c"
+#: Pages whose receipts the evictor remembers at most (oldest forgotten first; a forgotten receipt stays in the pool).
+DEFAULT_RECEIPT_CAP = 1 << 24
+#: Seconds after a save retired a window (gc_end) before the evictor sweeps its pages' receipts: past the worker's
+#: endpoint-GC delay, so the worker has usually removed the pages by then.
+DEFAULT_RECEIPT_SWEEP_S = 120.0
 #: The one queue of store copies another copy backs ("a copy lives elsewhere"), shared with the gen relay's leases:
 #: classes in removal order, and within a class the copy whose other copy is expected to live longest goes first.
 ELSEWHERE_CLASSES = ("gen_lease", "ctx_l1", "gen_kept")
@@ -256,6 +279,33 @@ def feedback_message(hashes: bytes) -> List[bytes]:
     return [FEEDBACK_MAGIC, json.dumps({"n": len(hashes) // 16}).encode(), bytes(hashes)]
 
 
+def receipts_message(*, entries: Sequence[Tuple[int, bytes, int]], namespaces: Dict[int, str],
+                     rank: int) -> List[bytes]:
+    """One RECEIPTS message: the (layer group, chain hash, fold) of pages whose receipt this rank put, and the key
+    prefix of each group (a page key is "<prefix>/<hash hex>", its receipt "<page key>#c<fold as 16 hex digits>")."""
+    import struct
+
+    records = []
+    for group, block_hash, fold in entries:
+        if not 0 <= int(group) < 256 or len(block_hash) != HASH_DIGEST_BYTES:
+            continue
+        records.append(bytes((int(group),)) + bytes(block_hash) + struct.pack("<Q", int(fold) & ((1 << 64) - 1)))
+    header = {"n": len(records), "rank": int(rank), "ns": {str(g): p for g, p in namespaces.items()}}
+    return [RECEIPT_MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(records)]
+
+
+def parse_receipts(blob: bytes) -> List[Tuple[int, bytes, int]]:
+    """RECEIPTS records -> [(layer group, chain hash, fold)]."""
+    import struct
+
+    out = []
+    for start in range(0, len(blob) - len(blob) % RECEIPT_RECORD, RECEIPT_RECORD):
+        record = blob[start:start + RECEIPT_RECORD]
+        out.append((record[0], bytes(record[1:1 + HASH_DIGEST_BYTES]),
+                    struct.unpack("<Q", record[1 + HASH_DIGEST_BYTES:])[0]))
+    return out
+
+
 @dataclass
 class EndpointUnit:
     """One retained prompt end, as the evictor indexes it."""
@@ -320,6 +370,9 @@ class UnitIndex:
         self._version = 0
         #: Set by `add`: (uid of the end its save's endpoint GC retired, the saved end), else None.
         self.last_retired: Optional[Tuple[bytes, "EndpointUnit"]] = None
+        #: Set by `add`: the sliding-window pages (layer group, chain hash) the retired end alone held -- the pages the
+        #: worker's endpoint GC removes (checksum receipts are swept after them).
+        self.last_released: List[Tuple[int, bytes]] = []
 
     # ---- intake ----
 
@@ -363,6 +416,7 @@ class UnitIndex:
         """Index one saved prompt end (re-age it if already retained). Returns the unit, None if malformed."""
         self._layout(header)
         self.last_retired = None
+        self.last_released = []
         end = int(header["end"])
         if end <= 0 or len(path) < end * HASH_DIGEST_BYTES:
             return None
@@ -374,7 +428,7 @@ class UnitIndex:
         if 0 < gc_end < end:
             older = self.units.get(path[(gc_end - 1) * HASH_DIGEST_BYTES : gc_end * HASH_DIGEST_BYTES])
             if older is not None and older.end == gc_end:
-                self._forget(older)
+                self._forget(older, released=self.last_released)
                 retired = older.uid
         unit = EndpointUnit(
             end=end,
@@ -425,8 +479,9 @@ class UnitIndex:
         keys.update(self.key(g, unit.hash_at(b)) for g, b in unit.pages)
         return keys
 
-    def _forget(self, unit: EndpointUnit) -> None:
-        """Drop a unit from the index, releasing its references (removes nothing from the pool)."""
+    def _forget(self, unit: EndpointUnit, released: Optional[List[Tuple[int, bytes]]] = None) -> None:
+        """Drop a unit from the index, releasing its references (removes nothing from the pool). `released` collects
+        the sliding-window pages no retained unit holds any more."""
         if self.units.pop(unit.uid, None) is None:
             return
         if self.is_small(unit):
@@ -447,6 +502,14 @@ class UnitIndex:
                 self.page_refs[page] = refs
             else:
                 self.page_refs.pop(page, None)
+                if released is not None:
+                    released.append(page)
+
+    def held(self, group: int, block_hash: bytes) -> bool:
+        """Whether a retained unit holds this page (a full-attention block on its path, or a window page)."""
+        if group in self.window_groups:
+            return self.page_refs.get((group, block_hash), 0) > 0
+        return self.block_refs.get(block_hash, 0) > 0
 
     # ---- eviction ----
 
@@ -1026,6 +1089,9 @@ class EndpointPublisher:
         #: Demotions sent and blocks undemoted (L1-exclusive; dropped messages count in `dropped`).
         self.demoted = 0
         self.undemoted = 0
+        #: Checksum receipts announced, and those in dropped messages (also counted in `dropped`).
+        self.receipts_sent = 0
+        self.receipts_dropped = 0
         #: Seconds spent inside publish calls (a bound on the GIL time the evictor costs a save thread).
         self.busy_s = 0.0
         self.max_call_s = 0.0
@@ -1089,6 +1155,8 @@ class EndpointPublisher:
                     f"mooncake-store rank {worker._rank} evictor publisher: sent {self.sent}, dropped {self.dropped}, "
                     f"{self.busy_s * 1e3:.1f} ms in publish calls (max {self.max_call_s * 1e3:.2f} ms)"
                     + (f", demotions sent {self.demoted}" if self.demoted else "")
+                    + (f", receipts announced {self.receipts_sent} (dropped {self.receipts_dropped})"
+                       if self.receipts_sent or self.receipts_dropped else "")
                 )
 
     def demote(self, end_hash: bytes, blocks: int, reply: Optional[str] = None,
@@ -1106,6 +1174,20 @@ class EndpointPublisher:
         One message for a whole batch of 16-byte chain hashes."""
         if hashes and self._send(undemote_message(rank=self._worker._rank, hashes=hashes)):
             self.undemoted += len(hashes) // 16
+
+    def receipts(self, entries: Sequence[Tuple[int, bytes, int]]) -> None:
+        """Checksum receipts (worker.RECEIPTS_ENV): (layer group, chain hash, fold) of the pages one put batch wrote.
+        Called on a save thread; never blocks (a message the socket cannot queue is dropped and counted: those
+        receipts then stay in the pool)."""
+        if not entries:
+            return
+        worker = self._worker
+        frames = receipts_message(entries=entries, rank=worker._rank,
+                                  namespaces={g: ns.prefix for g, ns in worker._namespaces.items()})
+        if self._send(frames):
+            self.receipts_sent += len(entries)
+        else:
+            self.receipts_dropped += len(entries)
 
     def _send(self, frames: List[bytes]) -> bool:
         with self._lock:
@@ -1162,6 +1244,8 @@ class PoolEvictor:
         lease_budget_gibps: float = 0.0,
         lease_min_age_s: float = DEFAULT_LEASE_MIN_AGE_S,
         relay_liveness_s: float = DEFAULT_RELAY_LIVENESS_S,
+        receipt_cap: int = DEFAULT_RECEIPT_CAP,
+        receipt_sweep_s: float = DEFAULT_RECEIPT_SWEEP_S,
     ):
         if not 0.0 < low < high <= 1.0:
             raise ValueError(f"need 0 < low < high <= 1, got low={low} high={high}")
@@ -1207,6 +1291,139 @@ class PoolEvictor:
                                 liveness_s=relay_liveness_s)
         #: Called between removals of a long pass (the service answers lease releases there); None: nothing.
         self.between: Optional[Callable[[], None]] = None
+        #: Checksum receipts (RECEIPT_MAGIC): page (2-byte key-prefix id + chain hash) -> the fold, or a tuple of folds
+        #: when several writers put the page; insertion order is the age order the cap forgets by.
+        self.receipts: Dict[bytes, object] = {}
+        self.receipt_cap = max(1, int(receipt_cap))
+        self.receipt_sweep_s = float(receipt_sweep_s)
+        #: Key prefixes ("<namespace>/<model>/w<W>r<R>/lg<g>/t<T>b<B>"; a page key is "<prefix>/<hash hex>") by id.
+        self.prefix_ids: Dict[str, int] = {}
+        self.id_prefix: List[str] = []
+        #: Window pages a save's endpoint GC retired: (due, receipt-table key), due-ordered.
+        self.receipt_sweep: Deque[Tuple[float, bytes]] = deque()
+        self.receipt_stats = {"received": 0, "removed": 0, "gone": 0, "leased": 0, "forgotten": 0, "swept_pages": 0,
+                              "sweep_held": 0}
+
+    # ---- checksum receipts ----
+
+    def receive_receipts(self, header: dict, blob: bytes) -> None:
+        """Remember the receipts one put batch of a saving rank wrote (RECEIPT_MAGIC)."""
+        try:
+            ids = {int(group): self._prefix_id(str(prefix)) for group, prefix in header.get("ns", {}).items()}
+            records = parse_receipts(blob)
+        except (TypeError, ValueError, AttributeError):
+            self.stats["malformed"] += 1
+            return
+        receipts = self.receipts
+        for group, block_hash, fold in records:
+            pid = ids.get(group)
+            if pid is None:
+                self.stats["malformed"] += 1
+                continue
+            page = pid.to_bytes(2, "little") + block_hash
+            known = receipts.get(page)
+            if known is None:
+                receipts[page] = fold
+            elif isinstance(known, tuple):
+                if fold not in known:
+                    receipts[page] = known + (fold,)
+            elif known != fold:
+                receipts[page] = (known, fold)
+            if self.garbage:
+                # A receipt refused earlier (leased) and queued for removal is live again under a new put.
+                for name in self._receipt_names_of(page, fold):
+                    self.garbage.pop(name, None)
+        self.receipt_stats["received"] += len(records)
+        while len(receipts) > self.receipt_cap:
+            receipts.pop(next(iter(receipts)))
+            self.receipt_stats["forgotten"] += 1
+
+    def _prefix_id(self, prefix: str) -> int:
+        pid = self.prefix_ids.get(prefix)
+        if pid is None:
+            if len(self.id_prefix) >= 1 << 16:
+                raise ValueError("more than 65536 key prefixes")
+            pid = self.prefix_ids[prefix] = len(self.id_prefix)
+            self.id_prefix.append(prefix)
+        return pid
+
+    def _page_of(self, key: str) -> Optional[bytes]:
+        """The receipt-table key of a page key (None for anything else, receipts and tombstones included)."""
+        prefix, _, tail = key.rpartition("/")
+        pid = self.prefix_ids.get(prefix)
+        if pid is None or len(tail) != 2 * HASH_DIGEST_BYTES:
+            return None
+        try:
+            return pid.to_bytes(2, "little") + bytes.fromhex(tail)
+        except ValueError:
+            return None
+
+    def _page_key(self, page: bytes) -> str:
+        """The page key of a receipt-table key."""
+        return f"{self.id_prefix[int.from_bytes(page[:2], 'little')]}/{page[2:].hex()}"
+
+    def _held(self, key: str) -> bool:
+        """Whether a retained unit holds the page `key` names (False for a key outside the index's namespaces)."""
+        prefix, _, tail = key.rpartition("/")
+        group = next((g for g, p in self.index.namespaces.items() if p == prefix), None)
+        return group is not None and self.index.held(group, bytes.fromhex(tail))
+
+    def _receipt_names_of(self, page: bytes, folds) -> List[str]:
+        key = self._page_key(page)
+        return [f"{key}{RECEIPT_SEPARATOR}{int(f):016x}" for f in (folds if isinstance(folds, tuple) else (folds,))]
+
+    def _follow_receipts(self, keys: Sequence[str], answers: Sequence[int]) -> None:
+        """Right after a removal: the receipts of every page whose removal answered success or "not found" go too
+        (never those of a page that may still be stored). A receipt whose removal is refused is retried as garbage."""
+        if not self.receipts:
+            return
+        names = []
+        for key, rc in zip(keys, answers):
+            if rc != 0 and rc != OBJECT_NOT_FOUND:
+                continue
+            page = self._page_of(key)
+            folds = self.receipts.pop(page, None) if page is not None else None
+            if folds is not None:
+                names.extend(f"{key}{RECEIPT_SEPARATOR}{int(f):016x}"
+                             for f in (folds if isinstance(folds, tuple) else (folds,)))
+        if not names:
+            return
+        try:
+            answers = [int(rc) for rc in self._remove(names)]
+        except Exception as exc:  # noqa: BLE001 - retried as garbage
+            self.stats["errors"] += 1
+            logger.warning(f"mooncake-store evictor: receipt batch_remove failed: {type(exc).__name__}: {exc}")
+            answers = [OBJECT_HAS_LEASE] * len(names)
+        now = self._clock()
+        for name, rc in zip(names, answers):
+            if rc == 0:
+                self.receipt_stats["removed"] += 1
+            elif rc in IN_USE:
+                self.receipt_stats["leased"] += 1
+                self.garbage[name] = (now + GARBAGE_RETRY_S, 0)
+            else:
+                self.receipt_stats["gone"] += 1
+
+    def _sweep_receipts(self, now: float) -> None:
+        """The window pages a save's endpoint GC retired, once due: a page no retained end holds again is removed (the
+        worker has usually done so: "not found"), then its receipts; a leased one is retried as garbage."""
+        sweep = self.receipt_sweep
+        keys = []
+        while sweep and sweep[0][0] <= now:
+            _, page = sweep.popleft()
+            if page not in self.receipts:
+                continue
+            key = self._page_key(page)
+            if self._held(key):
+                self.receipt_stats["sweep_held"] += 1
+                continue
+            keys.append(key)
+        if not keys:
+            return
+        self.receipt_stats["swept_pages"] += len(keys)
+        for key, rc in zip(keys, self._remove_keys(keys)):
+            if rc in IN_USE:
+                self.garbage[key] = (now + GARBAGE_RETRY_S, 0)
 
     def receive(self, header: dict, path: bytes) -> None:
         self.stats["received"] += 1
@@ -1232,6 +1449,14 @@ class PoolEvictor:
         if self.index.last_retired is not None:
             self.leases.rebind(*self.index.last_retired)
             self.index.last_retired = None
+        if self.index.last_released and self.receipts:
+            # The worker's endpoint GC removes these window pages; their receipts are swept once it has.
+            due = self._clock() + self.receipt_sweep_s
+            for group, block_hash in self.index.last_released:
+                page = self._page_of(self.index.key(group, block_hash))
+                if page is not None and page in self.receipts:
+                    self.receipt_sweep.append((due, page))
+        self.index.last_released = []
         lease = header.get("lease")
         if lease is not None and bool(header.get("clean")):
             try:
@@ -1341,14 +1566,17 @@ class PoolEvictor:
         return freed
 
     def _remove_keys(self, keys: List[str]) -> List[int]:
+        """`batch_remove(keys)`; the checksum receipts of every page it removed (or found gone) go right after."""
         if not keys:
             return []
         try:
-            return [int(rc) for rc in self._remove(keys)]
+            answers = [int(rc) for rc in self._remove(keys)]
         except Exception as exc:  # noqa: BLE001 - a failed RPC removes nothing; the next pass retries
             self.stats["errors"] += 1
             logger.warning(f"mooncake-store evictor: batch_remove failed: {type(exc).__name__}: {exc}")
             return [OBJECT_HAS_LEASE] * len(keys)
+        self._follow_receipts(keys, answers)
+        return answers
 
     def _retry_garbage(self, now: float) -> None:
         due = [k for k, (at, _) in self.garbage.items() if at <= now]
@@ -1410,6 +1638,8 @@ class PoolEvictor:
         now = self._clock()
         self.stats["passes"] += 1
         self._retry_garbage(now)
+        if self.receipt_sweep:
+            self._sweep_receipts(now)
         self.leases.expire(now)
         allocated, capacity = self._fill()
         if capacity <= 0 or allocated <= self.high * capacity:
@@ -1483,6 +1713,7 @@ class PoolEvictor:
             f"units={len(index)} unclean_units={unclean} garbage_keys={len(self.garbage)} "
             f"allocated={int(allocated)} capacity={int(capacity)}"
             + (f" fork_units={index.fork_retained} fork_added={index.fork_added}" if index.fork_added else "")
+            + (f" receipt_pages={len(self.receipts)}" if self.receipt_stats["received"] else "")
             + f" t={time.time():.3f}"
         )
 
@@ -1509,8 +1740,17 @@ class PoolEvictor:
             )
             + (f"; {self.leases.report()}, LRU skipped {s['skipped_leased']} leased ends"
                if self.leases.stats["granted"] or self.leases.stats["release_unknown"] else "")
+            + self._receipt_report()
             + self._largest_end_report()
         )
+
+    def _receipt_report(self) -> str:
+        r = self.receipt_stats
+        if not r["received"]:
+            return ""
+        return (f"; checksum receipts: announced {r['received']}, pages tracked {len(self.receipts)}, removed "
+                f"{r['removed']} (gone {r['gone']}, leased {r['leased']}), forgotten {r['forgotten']}, swept pages "
+                f"{r['swept_pages']} (held again {r['sweep_held']}, {len(self.receipt_sweep)} pending)")
 
     def _largest_end_report(self) -> str:
         """The largest end LRU evicted in this period and in the run (resets the period)."""
@@ -1622,8 +1862,11 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                         frames = pull.recv_multipart(flags=zmq.NOBLOCK)
                     except zmq.Again:
                         break
-                    if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC, UNDEMOTE_MAGIC):
+                    if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC, UNDEMOTE_MAGIC, RECEIPT_MAGIC):
                         evictor.stats["malformed"] += 1
+                        continue
+                    if frames[0] == RECEIPT_MAGIC:
+                        evictor.receive_receipts(json.loads(frames[1]), frames[2])
                         continue
                     if frames[0] == DEMOTE_MAGIC:
                         evictor.demote(json.loads(frames[1]))
@@ -1706,6 +1949,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--relay-liveness-s", type=float, default=DEFAULT_RELAY_LIVENESS_S,
                         help="grant leases only while a generation relay said alive within this many seconds "
                              "(0: always)")
+    parser.add_argument("--receipt-cap", type=int, default=DEFAULT_RECEIPT_CAP,
+                        help="checksum receipts: pages whose receipts the evictor remembers at most (oldest forgotten "
+                             "first; a forgotten receipt stays in the pool)")
+    parser.add_argument("--receipt-sweep-s", type=float, default=DEFAULT_RECEIPT_SWEEP_S,
+                        help="checksum receipts: seconds after a save retired a window (endpoint GC) before the "
+                             "evictor removes its pages' receipts (and the pages, if the worker has not)")
     parser.add_argument("--lease-budget-gibps", type=float, default=0.0,
                         help="at most this many GiB/s of leased blocks removed (= relay traffic); 0: no limit")
     parser.add_argument("--capacity-cap-gib", type=float, default=0.0,
@@ -1746,7 +1995,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     evictor = PoolEvictor(remove, fill, high=args.high, low=args.low, demote_small_tokens=args.demote_small_tokens,
                           demote_small_s=args.demote_small_s, lease_ttl_s=args.lease_ttl_s,
                           relay_ttl_s=args.relay_ttl_s, lease_budget_gibps=args.lease_budget_gibps,
-                          lease_min_age_s=args.lease_min_age_s, relay_liveness_s=args.relay_liveness_s)
+                          lease_min_age_s=args.lease_min_age_s, relay_liveness_s=args.relay_liveness_s,
+                          receipt_cap=args.receipt_cap, receipt_sweep_s=args.receipt_sweep_s)
     try:
         serve(evictor, args.bind, interval=args.interval, address_file=args.address_file, fill=fill,
               relay_bind=args.relay_bind or None, relay_address_file=args.relay_address_file)
