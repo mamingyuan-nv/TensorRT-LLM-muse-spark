@@ -4094,7 +4094,29 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._dg2_copy("S0", [(keys[i], snapshot.before[i], meta[i]) for i in sorted(snapshot.before)])
         for start in range(0, len(keys), self._batch_size):
             batch = list(range(start, min(start + self._batch_size, len(keys))))
+            if self._bad_keys:
+                # Before this batch's existence probe: Mooncake's ExistKey grants a read lease, which would refuse
+                # the removal of a key a load failed (remove(force=False) -> OBJECT_HAS_LEASE).
+                with self._scan_lock:
+                    stale = [keys[i] for i in batch if keys[i] in self._bad_keys]
+                for key in stale:
+                    try:
+                        result = self._store.remove(key)
+                    except Exception:  # noqa: BLE001 - left for a later save
+                        continue
+                    if isinstance(result, int) and result >= 0:
+                        with self._scan_lock:
+                            self._bad_keys.pop(key, None)
+                            self._scan_totals["rewritten"] = self._scan_totals.get("rewritten", 0) + 1
             present = list(self._store.batch_is_exist([keys[i] for i in batch]))
+            if receipts and self._bad_keys:
+                # A failed load's key the pool still holds (others' leases refused its removal): the receipt of this
+                # rank's bytes, so a page holding them verifies again (idempotent; announced like any receipt).
+                with self._scan_lock:
+                    heal = [i for i, status in zip(batch, present) if status == 1 and keys[i] in self._bad_keys]
+                if heal:
+                    healed, _ = self._put_receipts(snapshot, heal)
+                    self._publish_receipts(snapshot, healed)
             if self._bad_keys or self._tombstones_live():
                 present = self._rewrite_bad_keys([keys[i] for i in batch], present)
             pending = [i for i, status in zip(batch, present) if status != 1]
@@ -4115,31 +4137,41 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     )
                 if not pending:
                     continue
-            # DIGEST2: only pages that are put now (after the receipt filter), each looked up in this put's results.
-            picked = [i for i in pending if i in snapshot.before]
-            if picked:
-                # Payload only (not the checksum trailer), so SS compares with S0 / SD / LG / LD / LE byte for byte.
-                self._dg2_host("SS", [
-                    (keys[i], snapshot.addresses[i],
-                     snapshot.payload[i] if i < len(snapshot.payload) else snapshot.sizes[i], meta[i])
-                    for i in picked
-                ])
-                self._dg2_copy("SD", [(keys[i], snapshot.after[i], meta[i]) for i in picked])
-            verify_token = None
-            if self._put_verifier is not None:
-                try:
-                    verify_token = self._put_verifier.before_put(
-                        [keys[i] for i in pending],
-                        [snapshot.addresses[i] for i in pending],
-                        [snapshot.sizes[i] for i in pending],
-                    )
-                except Exception:  # noqa: BLE001 - diagnostics must not fail a save
-                    verify_token = None
-            results = list(self._store.batch_put_from_multi_buffers(
-                [keys[i] for i in pending],
-                [[snapshot.addresses[i]] for i in pending],
-                [[snapshot.sizes[i]] for i in pending],
-            ))
+            try:
+                # DIGEST2: only pages that are put now (after the receipt filter), each looked up in this put's results.
+                picked = [i for i in pending if i in snapshot.before]
+                if picked:
+                    # Payload only (not the checksum trailer), so SS compares with S0 / SD / LG / LD / LE byte for byte.
+                    self._dg2_host("SS", [
+                        (keys[i], snapshot.addresses[i],
+                         snapshot.payload[i] if i < len(snapshot.payload) else snapshot.sizes[i], meta[i])
+                        for i in picked
+                    ])
+                    self._dg2_copy("SD", [(keys[i], snapshot.after[i], meta[i]) for i in picked])
+                verify_token = None
+                if self._put_verifier is not None:
+                    try:
+                        verify_token = self._put_verifier.before_put(
+                            [keys[i] for i in pending],
+                            [snapshot.addresses[i] for i in pending],
+                            [snapshot.sizes[i] for i in pending],
+                        )
+                    except Exception:  # noqa: BLE001 - diagnostics must not fail a save
+                        verify_token = None
+                results = list(self._store.batch_put_from_multi_buffers(
+                    [keys[i] for i in pending],
+                    [[snapshot.addresses[i]] for i in pending],
+                    [[snapshot.sizes[i]] for i in pending],
+                ))
+            except Exception:
+                if receipts:
+                    # The receipts of `pending` are already in the pool: announce them (page not stored) so the evictor
+                    # reclaims them instead of leaking pinned receipts (review r2 finding 3).
+                    try:
+                        self._publish_receipts(snapshot, pending, stored=False)
+                    except Exception:  # noqa: BLE001 - the original error matters more
+                        pass
+                raise
             # Every outcome by page index (not by position in `pending`, which the recheck below may shrink).
             outcome = {i: (results[j] if j < len(results) else "missing") for j, i in enumerate(pending)}
             if picked:
