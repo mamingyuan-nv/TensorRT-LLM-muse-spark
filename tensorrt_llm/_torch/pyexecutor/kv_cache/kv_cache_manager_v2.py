@@ -4689,7 +4689,13 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         if kv_cache.is_active:
             return True
-        if not kv_cache.resume(self._stream.cuda_stream):
+        if self._kvcm_timer is None:
+            resumed = kv_cache.resume(self._stream.cuda_stream)
+        else:
+            resumed = self._kvcm_timer.call(
+                "resume", kv_cache, kv_cache.resume, self._stream.cuda_stream
+            )
+        if not resumed:
             return False
         self._restore_page_index_bufs(req_id, kv_cache)
         return True
@@ -4919,9 +4925,11 @@ class KVCacheManagerV2(BaseResourceManager):
             else None
         )
         history = reservation.end if reservation is not None else None
-        success = (
-            kv_cache.resize(capacity, history) if history is not None else kv_cache.resize(capacity)
-        )
+        resize_args = (capacity, history) if history is not None else (capacity,)
+        if self._kvcm_timer is None:
+            success = kv_cache.resize(*resize_args)
+        else:
+            success = self._kvcm_timer.call("ctx_chunk", kv_cache, kv_cache.resize, *resize_args)
         if not success:
             logger.debug(
                 f"[KVCacheManagerV2] request {req.py_request_id} failed to resize KV cache "
@@ -5642,7 +5650,13 @@ class KVCacheManagerV2(BaseResourceManager):
             target += get_draft_token_length(req)
         pre_cap = kv_cache.capacity
         capacity = max(pre_cap, target)
-        if not kv_cache.resize(capacity, position):
+        if self._kvcm_timer is None:
+            covered = kv_cache.resize(capacity, position)
+        else:
+            covered = self._kvcm_timer.call(
+                "ctx_prefix", kv_cache, kv_cache.resize, capacity, position
+            )
+        if not covered:
             logger.debug(
                 "req %s: could not cover a connector prefix through %d (capacity %d -> %d)",
                 req.py_request_id,
@@ -6730,7 +6744,10 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             # TODO: On a disaggregated prefill server, pass is_end=True for
             # the last context chunk to improve performance.
-            kv_cache.commit(tokens)
+            if self._kvcm_timer is None:
+                kv_cache.commit(tokens)
+            else:
+                self._kvcm_timer.call("commit", kv_cache, kv_cache.commit, tokens)
         if request.context_remaining_length == 0:
             kv_cache.stop_committing()
 
@@ -7649,7 +7666,13 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _resize_context_history(self, req: LlmRequest, kv_cache, history_length: int) -> None:
         """Advance a context cache's history marker, or raise."""
-        if not kv_cache.resize(None, history_length):
+        if self._kvcm_timer is None:
+            advanced = kv_cache.resize(None, history_length)
+        else:
+            advanced = self._kvcm_timer.call(
+                "ctx_history", kv_cache, kv_cache.resize, None, history_length
+            )
+        if not advanced:
             raise ValueError(
                 "Failed to resize history length of KV cache for request "
                 f"{req.py_request_id} to {history_length} tokens at context update"
@@ -7830,14 +7853,24 @@ class KVCacheManagerV2(BaseResourceManager):
             priority_kwargs["custom_priority_callback"] = _swa_endpoint_priority(
                 expected_prompt_length, self.tokens_per_block, self._swa_endpoint_rewind, branch
             )
-        kv_cache = self.impl.create_kv_cache(
-            ReuseScope(lora_id=lora_task_id, salt=salt_int),
-            input_tokens,
+            if self._kvcm_timer is not None:
+                timed_cb = self._kvcm_timer.wrap_priority_callback(
+                    priority_kwargs["custom_priority_callback"]
+                )
+                priority_kwargs["custom_priority_callback"] = timed_cb
+        create_args = (ReuseScope(lora_id=lora_task_id, salt=salt_int), input_tokens)
+        create_kwargs = dict(
             id=request_id,
             enable_request_stats=enable_request_stats,
             expected_prompt_length=expected_prompt_length,
             **priority_kwargs,
         )
+        if self._kvcm_timer is None:
+            kv_cache = self.impl.create_kv_cache(*create_args, **create_kwargs)
+        else:
+            kv_cache = self._kvcm_timer.call(
+                "create", None, lambda: self.impl.create_kv_cache(*create_args, **create_kwargs)
+            )
         self.kv_cache_map[request_id] = kv_cache
         if enable_request_stats and not self.enable_stats:
             self._request_stats_enabled_ids.add(request_id)

@@ -146,3 +146,20 @@ def test_thread_ticks_include_this_thread():
     ticks = kct.thread_cpu_ticks()
     assert threading.get_native_id() in ticks
     assert kct.busiest_threads(ticks, ticks, threading.get_native_id()) == "none"
+
+
+def test_create_reads_blocks_from_the_result():
+    timer, _ = _timer()
+    timer.call("create", None, lambda: _FakeCache(12))
+    assert timer._samples["create"][0][2] == 12
+
+
+def test_priority_callback_is_counted_and_summarized():
+    timer, lines = _timer(slow_ms=1000.0, every=1)
+    cb = timer.wrap_priority_callback(lambda ordinal, life_cycle: 70 if ordinal < 2 else 0)
+    assert [cb(i, None) for i in range(5)] == [70, 70, 0, 0, 0]
+    timer.call("ctx_chunk", _FakeCache(3), lambda: True)
+    assert any(line.startswith("kvcm-call summary rank=3 prio_cb: n 5 ") for line in lines), lines
+    # Flushed: the next summary starts from zero.
+    timer.call("ctx_chunk", _FakeCache(3), lambda: True)
+    assert sum(line.count("prio_cb") for line in lines) == 1
