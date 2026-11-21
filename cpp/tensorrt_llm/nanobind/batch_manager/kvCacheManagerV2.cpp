@@ -334,11 +334,49 @@ static nb::object castLifeCycle(kv::LifeCycle const& lifeCycle)
     return std::visit([](auto const& concreteLifeCycle) { return nb::cast(concreteLifeCycle); }, lifeCycle);
 }
 
+//! The sliding-window endpoint page-priority rule of the PyTorch KV cache manager
+//! (`_swa_endpoint_priority` without a branch point), evaluated in C++. Passed as
+//! `custom_priority_callback`, it gives every new page the same priority as that Python callback
+//! without a GIL acquisition and a Python call per page.
+struct SwaEndpointPriority
+{
+    int promptLength;
+    int tokensPerBlock;
+    int rewindTokens;
+
+    [[nodiscard]] kv::Priority operator()(int ordinal, kv::LifeCycle const& lifeCycle) const
+    {
+        auto const* attn = std::get_if<kv::AttnLifeCycle>(&lifeCycle);
+        if (attn == nullptr || !attn->windowSize.has_value())
+        {
+            return kv::kPriorityDefault;
+        }
+        std::int64_t const firstProtectedToken
+            = std::max<std::int64_t>(0, std::int64_t{promptLength} - rewindTokens - *attn->windowSize);
+        std::int64_t const blockStart = std::int64_t{ordinal} * tokensPerBlock;
+        if (ordinal < attn->numSinkBlocks
+            || (blockStart < promptLength && blockStart + tokensPerBlock > firstProtectedToken))
+        {
+            return kSwaEndpointProtected;
+        }
+        return kv::kPriorityMin;
+    }
+
+    static constexpr kv::Priority kSwaEndpointProtected = 70;
+};
+
 static kv::KvCache::PriorityCb castPriorityCallback(kv::KvCacheManager const& manager, nb::object callback)
 {
     if (callback.is_none())
     {
         return {};
+    }
+    if (nb::isinstance<SwaEndpointPriority>(callback))
+    {
+        SwaEndpointPriority const rule = nb::cast<SwaEndpointPriority>(callback);
+        kv::LifeCycleRegistry const* lifeCycles = &manager.lifeCycles();
+        return [rule, lifeCycles](kv::BlockOrdinal ordinal, kv::LifeCycleId lifeCycleId)
+        { return rule(ordinal.value(), lifeCycles->getLifeCycle(lifeCycleId)); };
     }
     if (!PyCallable_Check(callback.ptr()))
     {
@@ -1416,6 +1454,35 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "get_stale_range", &kv::SsmLifeCycle::getStaleRange, nb::arg("history_length"), nb::arg("tokens_per_block"))
         .def("__eq__", &kv::SsmLifeCycle::operator==);
+
+    nb::class_<SwaEndpointPriority>(m, "SwaEndpointPriority",
+        "The sliding-window endpoint page-priority rule evaluated in C++: pass it as create_kv_cache's "
+        "custom_priority_callback (no Python call per new page). Calling it gives the priority of a page.")
+        .def(
+            "__init__",
+            [](SwaEndpointPriority* self, int promptLength, int tokensPerBlock, int rewindTokens)
+            {
+                if (tokensPerBlock <= 0 || rewindTokens < 0)
+                {
+                    throw std::invalid_argument("tokens_per_block must be positive and rewind_tokens non-negative");
+                }
+                new (self) SwaEndpointPriority{promptLength, tokensPerBlock, rewindTokens};
+            },
+            nb::arg("prompt_length"), nb::arg("tokens_per_block"), nb::arg("rewind_tokens"))
+        .def_ro("prompt_length", &SwaEndpointPriority::promptLength)
+        .def_ro("tokens_per_block", &SwaEndpointPriority::tokensPerBlock)
+        .def_ro("rewind_tokens", &SwaEndpointPriority::rewindTokens)
+        .def(
+            "__call__",
+            [](SwaEndpointPriority const& self, int ordinal, nb::handle lifeCycle)
+            {
+                if (nb::isinstance<kv::AttnLifeCycle>(lifeCycle))
+                {
+                    return self(ordinal, kv::LifeCycle{nb::cast<kv::AttnLifeCycle>(lifeCycle)});
+                }
+                return self(ordinal, kv::LifeCycle{kv::SsmLifeCycle{}});
+            },
+            nb::arg("ordinal"), nb::arg("life_cycle"));
 
     // ---- ReuseScope --------------------------------------------------------
     nb::class_<kv::ReuseScope>(m, "ReuseScope")

@@ -94,6 +94,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     PoolGroupPeakBlockStats,
     ReuseScope,
     SsmLayerConfig,
+    SwaEndpointPriority,
     SwaScratchReuseConfig,
     TokenIdExt,
     _cpp_introspection,
@@ -416,6 +417,10 @@ class _SwaBranchCell:
 
     def __init__(self) -> None:
         self.point: Optional[int] = None
+
+
+# isinstance() target for the C++ rule (an empty tuple matches nothing when the library predates it).
+_SwaEndpointPriorityType = SwaEndpointPriority if SwaEndpointPriority is not None else ()
 
 
 def _swa_endpoint_priority(
@@ -1879,6 +1884,19 @@ class KVCacheManagerV2(BaseResourceManager):
         block_reuse_config = kv_cache_config.block_reuse_config
         self.block_reuse_policy = BlockReusePolicy(block_reuse_config.policy)
         self._swa_endpoint_rewind = block_reuse_config.swa_endpoint_rewind_tokens
+        # TLLM_KV_CACHE_MANAGER_V2_NATIVE_SWA_PRIORITY=1 (default off): give new pages their SWA endpoint
+        # priority through the C++ rule instead of the Python callback (same priorities, no GIL hop and
+        # Python call per new page). Requests with a branch point keep the Python callback.
+        self._native_swa_priority = (
+            os.environ.get("TLLM_KV_CACHE_MANAGER_V2_NATIVE_SWA_PRIORITY", "") == "1"
+            and self._swa_endpoint_rewind > 0
+        )
+        if self._native_swa_priority and SwaEndpointPriority is None:
+            logger.warning(
+                "TLLM_KV_CACHE_MANAGER_V2_NATIVE_SWA_PRIORITY=1 needs a KV cache manager library with "
+                "SwaEndpointPriority; this one has none, so the Python callback stays"
+            )
+            self._native_swa_priority = False
         # Recompute tail for hidden-state drafters with block reuse: cap the
         # reuse claim of cache-hit context requests so at least this many
         # prompt tokens pass through the target forward (see
@@ -7850,10 +7868,17 @@ class KVCacheManagerV2(BaseResourceManager):
                 # Set by _record_branch_snapshot_point after the match, before any page exists.
                 branch = _SwaBranchCell()
                 self._swa_pending_branch = (request_id, branch)
-            priority_kwargs["custom_priority_callback"] = _swa_endpoint_priority(
-                expected_prompt_length, self.tokens_per_block, self._swa_endpoint_rewind, branch
-            )
-            if self._kvcm_timer is not None:
+            if self._native_swa_priority and branch is None:
+                priority_kwargs["custom_priority_callback"] = SwaEndpointPriority(
+                    expected_prompt_length, self.tokens_per_block, self._swa_endpoint_rewind
+                )
+            else:
+                priority_kwargs["custom_priority_callback"] = _swa_endpoint_priority(
+                    expected_prompt_length, self.tokens_per_block, self._swa_endpoint_rewind, branch
+                )
+            if self._kvcm_timer is not None and not isinstance(
+                priority_kwargs["custom_priority_callback"], _SwaEndpointPriorityType
+            ):
                 timed_cb = self._kvcm_timer.wrap_priority_callback(
                     priority_kwargs["custom_priority_callback"]
                 )

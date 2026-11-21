@@ -97,6 +97,19 @@ class AttnLifeCycle:
     def is_sparse(self) -> bool: ...
     def get_stale_range(self, history_length: int, tokens_per_block: int) -> HalfOpenRange: ...
 
+class SwaEndpointPriority:
+    """The sliding-window endpoint page-priority rule evaluated in C++ (pass as create_kv_cache's
+    custom_priority_callback: no Python call per new page). Calling it gives the priority of a page."""
+
+    def __init__(self, prompt_length: int, tokens_per_block: int, rewind_tokens: int) -> None: ...
+    @property
+    def prompt_length(self) -> int: ...
+    @property
+    def tokens_per_block(self) -> int: ...
+    @property
+    def rewind_tokens(self) -> int: ...
+    def __call__(self, ordinal: int, life_cycle: object) -> int: ...
+
 CacheLevel = NewType("CacheLevel", int)
 TokenId = NewType("TokenId", int)
 TokenIdExt = Union[TokenId, bytes]
@@ -759,7 +772,7 @@ class KVCacheManager:
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
         id: Any = None,
-        custom_priority_callback: Callable[[int, Any], Priority] = ...,
+        custom_priority_callback: Callable[[int, Any], Priority] | SwaEndpointPriority = ...,
         expected_prompt_length: int | None = None,
         text_only: bool | None = None,
         enable_request_stats: bool = False,
