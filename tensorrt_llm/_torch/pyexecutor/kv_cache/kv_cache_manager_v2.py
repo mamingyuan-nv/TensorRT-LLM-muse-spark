@@ -138,7 +138,7 @@ from ..resource_manager import (
     request_context,
 )
 from ..scheduler import ScheduledRequests
-from . import host_tier_memory
+from . import host_tier_memory, kvcm_call_timing
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
@@ -1756,6 +1756,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _shared_draft_block_width: int = 0
     # Attention-op tables shared by layer groups instead of one per layer, else None.
     _attention_op_pool_groups: Optional[List["_AttentionOpPoolGroup"]] = None
+    # TLLM_KVCM_CALL_TIMING diagnostic; on the class so instances built without __init__ time nothing.
+    _kvcm_timer: Optional["kvcm_call_timing.KvcmCallTimer"] = None
 
     @property
     def _kv_alloc_extra_tokens(self) -> int:
@@ -1995,6 +1997,8 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         self.sparse_metadata_batch: Batch | None = None
         logger.info(f"[KVCacheManager] execution_stream: {self._stream}")
+        # Diagnostic (TLLM_KVCM_CALL_TIMING): wall / thread-CPU time of the C++ calls in the critical window.
+        self._kvcm_timer = kvcm_call_timing.from_env(rank=getattr(mapping, "rank", None))
 
         # Materialize an exact per-local-layer vector for cache and attention consumers.
         self.max_attention_window_vec = _resolve_v2_max_attention_window_vec(
@@ -4546,7 +4550,11 @@ class KVCacheManagerV2(BaseResourceManager):
             self._set_helix_rank_fields(req)
         pre_capacity = kv_cache.capacity
         new_capacity = pre_capacity + 1 + draft_slots
-        if not kv_cache.resize(new_capacity):
+        if self._kvcm_timer is None:
+            grown = kv_cache.resize(new_capacity)
+        else:
+            grown = self._kvcm_timer.call("grow", kv_cache, kv_cache.resize, new_capacity)
+        if not grown:
             return False
         self._fill_fresh_kv_pages(req.py_request_id)
         self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
@@ -4976,7 +4984,12 @@ class KVCacheManagerV2(BaseResourceManager):
         capacity = max(kv_cache.capacity, target)
         pre_cap = kv_cache.capacity
 
-        success = kv_cache.resize(capacity, prompt_len)
+        if self._kvcm_timer is None:
+            success = kv_cache.resize(capacity, prompt_len)
+        else:
+            success = self._kvcm_timer.call(
+                "admit", kv_cache, kv_cache.resize, capacity, prompt_len
+            )
         if not success:
             if req.is_first_context_chunk:
                 kv_cache.suspend()
@@ -6846,7 +6859,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.index_mapper.remove_sequence(request.py_request_id)
             self._deferred_closes = (*self._deferred_closes, (request.py_request_id, kv_cache))
             return
-        kv_cache.close()
+        if self._kvcm_timer is None:
+            kv_cache.close()
+        else:
+            self._kvcm_timer.call("close", kv_cache, kv_cache.close)
         self.impl.clear_stats_excluded(request.py_request_id)
         if request.py_request_id in self._early_freed_index_requests:
             self._early_freed_index_requests.discard(request.py_request_id)
@@ -7687,7 +7703,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 if self.kv_compression_manages_history or self._has_cp_helix
                 else req.max_beam_num_tokens - 1
             )
-            success = kv_cache.resize(new_capacity, history_length)
+            if self._kvcm_timer is None:
+                success = kv_cache.resize(new_capacity, history_length)
+            else:
+                success = self._kvcm_timer.call(
+                    "rewind", kv_cache, kv_cache.resize, new_capacity, history_length
+                )
             if not success:
                 raise ValueError(
                     f"Failed to resize KV cache for request {req.py_request_id} "
