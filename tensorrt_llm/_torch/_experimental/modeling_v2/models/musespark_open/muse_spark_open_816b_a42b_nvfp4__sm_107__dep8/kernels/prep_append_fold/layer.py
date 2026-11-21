@@ -27,14 +27,22 @@ race in the built-in path too). Padding-page guard: on the first fold layer of e
 are compared on the device with the live rows' pages (live = below gen_pad_route's real-row word); polled every
 ``GUARD_POLL`` steps without a host sync, an overlap raises. The shadow diagnostics that established this live on
 s8gb300 (7667aa6 .. 08d1abd: ``MUSESPARK_OPEN_DEP8_PREP_APPEND_SHADOW[_GRAPH]``).
+
+``MUSESPARK_OPEN_DEP8_PREP_GUARD_FUSED=1`` (roofB; default off): the guard as one kernel (``_guard_pages_kernel``) instead
+of the ~20 torch launches of ``_guard_pages`` (C8u / GL1 traces: 25 kernels, ~54 us of the step's critical path on layer 0,
+one of them a 1,921-CTA int64 copy of the whole block-table slice). The same counters: steps checked + 1, overlaps + 1 when
+a padding row's K page (positions len - Q .. len - 1) equals a live row's.
 """
 
 from __future__ import annotations
 
 import importlib
+import os
 from typing import Any, Dict, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from tensorrt_llm.logger import logger
 
@@ -46,6 +54,41 @@ TEP_PACKAGE = (
 )
 #: Padding-page guard poll period (steps).
 GUARD_POLL = 100
+#: The guard as one kernel (roofB; default off): ``MUSESPARK_OPEN_DEP8_PREP_GUARD_FUSED=1``.
+GUARD_FUSED_ENV = "MUSESPARK_OPEN_DEP8_PREP_GUARD_FUSED"
+
+
+def guard_fused_enabled() -> bool:
+    return os.environ.get(GUARD_FUSED_ENV, "0").strip() == "1"
+
+
+@triton.jit
+def _guard_pages_kernel(lens_ptr, tables_ptr, t_s0, t_s2, rows_ptr, guard_ptr, seqs, q, page, maxcol,
+                        BLOCK: tl.constexpr):
+    """``_guard_pages`` in one program, at ``q <= page``: sequence ``i``'s rows write the K pages of positions
+    ``max(len_i - q + r, 0)``, r < q -- consecutive positions spanning fewer than ``page``, so the columns
+    ``min(pos // page, maxcol)`` are the two (possibly equal) columns of its first and last row, and the pages it
+    writes are exactly ``tables[i, 0, lo_i]`` and ``tables[i, 0, hi_i]``. An overlap (the torch guard's
+    ``same & ~live & live``) is then a padding sequence (``i >= min(real rows // q, seqs)``) sharing a page value with a
+    live one. ``guard[0] += 1``, ``guard[1] += overlap``."""
+    i = tl.arange(0, BLOCK)
+    valid = i < seqs
+    nlive = tl.minimum(tl.load(rows_ptr).to(tl.int64) // q, seqs)
+    ln = tl.load(lens_ptr + i, mask=valid, other=0).to(tl.int64)
+    col_lo = tl.minimum(tl.maximum(ln - q, 0) // page, maxcol)
+    col_hi = tl.minimum(tl.maximum(ln - 1, 0) // page, maxcol)
+    row = tables_ptr + i.to(tl.int64) * t_s0
+    lo = tl.load(row + col_lo * t_s2, mask=valid, other=0)
+    hi = tl.load(row + col_hi * t_s2, mask=valid, other=0)
+    pad = valid & (i >= nlive)
+    live = valid & (i < nlive)
+    eq = ((lo[:, None] == lo[None, :]) | (lo[:, None] == hi[None, :]) | (hi[:, None] == lo[None, :])
+          | (hi[:, None] == hi[None, :])) & pad[:, None] & live[None, :]
+    overlap = tl.max(tl.max(eq.to(tl.int32), axis=1), axis=0).to(tl.int64)
+    checked = tl.load(guard_ptr)
+    seen = tl.load(guard_ptr + 1)
+    tl.store(guard_ptr, checked + 1)
+    tl.store(guard_ptr + 1, seen + overlap)
 
 
 def _tep(name: str):
@@ -78,6 +121,8 @@ class PrepAppendFold:
         self._guard_host = None
         self._guard_event = None
         self._guard_off_logged = False
+        #: roofB: the guard as one kernel (``GUARD_FUSED_ENV``), read once here (fixed for every captured graph)
+        self.guard_fused = guard_fused_enabled()
 
     # ------------------------------------------------------------------ decisions
     def takes(self, attn_metadata) -> bool:
@@ -234,6 +279,12 @@ class PrepAppendFold:
             return
         q = max(1, rows // max(1, seqs))
         page = int(md.tokens_per_block)
+        if self.guard_fused and q <= page:
+            _guard_pages_kernel[(1,)](
+                md.kv_lens_cuda_runtime, tables, tables.stride(0), tables.stride(2), writer.rows, self.guard, seqs, q,
+                page, tables.shape[2] - 1, BLOCK=max(16, triton.next_power_of_2(seqs)), num_warps=4,
+            )
+            return
         lens = md.kv_lens_cuda_runtime[:seqs].to(torch.int64)
         idx = torch.arange(seqs, device=lens.device)
         live = idx < torch.clamp(writer.rows[0].to(torch.int64) // q, max=seqs)
@@ -353,5 +404,6 @@ def install(text_model: Any, min_seqs: int = 2) -> int:
         f"scales in the decode prep (TEP multi_request_prep_append) on steps of {min_seqs}..128 sequences; the built-in "
         f"generation preprocess launches nothing there (GEN LEVER, bitwise on served state); padding-page guard on "
         f"layer {shared.guard_layer if shared is not None else '-'}, polled every {GUARD_POLL} steps"
+        + (" (one fused kernel, MUSESPARK_OPEN_DEP8_PREP_GUARD_FUSED)" if shared is not None and shared.guard_fused else "")
     )
     return len(attentions)
