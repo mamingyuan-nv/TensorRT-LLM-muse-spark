@@ -466,6 +466,93 @@ def _combine_kernel(
     tl.store(out_ptr + row * out_stride + hh[:, None] * D + dd[None, :], res.to(tl.bfloat16))
 
 
+#: ``MUSESPARK_OPEN_DEP8_SPLITKV_COMBINE=rows`` (default unset: ``_combine_kernel``): the combine runs
+#: ``_combine_rows_kernel``, one program per (request, token) over all of the rank's query heads instead of one per
+#: (request, token, KV head) -- 224 programs instead of 3,584 at 28 requests x 8 rows x 16 KV heads (4.7 waves of a
+#: 95-register kernel on GB300), the slots merged in slot order (the same maximum, weights and scale; the sums in
+#: sequential order, which equals the stock tree for the one or two slots a request spans at deep contexts).
+COMBINE_ENV = "MUSESPARK_OPEN_DEP8_SPLITKV_COMBINE"
+
+
+def combine_variant() -> str:
+    import os
+
+    value = os.environ.get(COMBINE_ENV, "").strip().lower()
+    if value not in ("", "rows"):
+        raise ValueError(f"{COMBINE_ENV} must be unset or 'rows', got {value!r}")
+    return value
+
+
+@triton.jit(do_not_specialize=["num_requests", "num_work", "rows", "out_stride", "out_scale"])
+def _combine_rows_kernel(
+    part_o_ptr,
+    part_lse_ptr,
+    seq_lens_ptr,
+    out_ptr,
+    out_stride,
+    out_scale,
+    out_scale_ptr,
+    num_requests,
+    num_work,
+    rows,
+    HQ: tl.constexpr,
+    D: tl.constexpr,
+    SLOT_ROWS: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    P: tl.constexpr,
+    WINDOW: tl.constexpr,
+    MIN_P: tl.constexpr,
+    DEVICE_SCALE: tl.constexpr,
+    LAUNCH_WITH_PDL: tl.constexpr,
+):
+    """One program per (request, token): the request's slots (recomputed from ``seq_lens`` exactly as
+    ``_combine_kernel`` does), merged over every query head: the maximum log2-sum-exp, then the weights, the
+    denominator and the weighted O added slot by slot in slot order."""
+    b = tl.program_id(0)
+    tok = tl.program_id(1)
+    if LAUNCH_WITH_PDL:
+        tl.extra.cuda.gdc_wait()
+    ib = tl.arange(0, BLOCK_B)
+    okb = ib < num_requests
+    L = tl.load(seq_lens_ptr + ib, mask=okb, other=0)
+    if WINDOW > 0:
+        first = tl.maximum(L - rows - WINDOW + 1, 0) // P
+    else:
+        first = L * 0
+    n = tl.where(okb, (L + P - 1) // P - first, 0)
+    total = tl.sum(n, 0)
+    start = tl.sum(tl.where(ib < b, n, 0), 0)
+    end = start + tl.sum(tl.where(ib == b, n, 0), 0)
+    weff = tl.minimum(num_work, (total + MIN_P - 1) // MIN_P)
+    c_first = ((start + 1) * weff - 1) // total
+    c_last = (end * weff - 1) // total
+    n_slots = c_last - c_first + 1
+    s0 = (c_first + b).to(tl.int64)
+    hh = tl.arange(0, HQ)
+    dd = tl.arange(0, D)
+    R = tok * HQ + hh
+    m = tl.full([HQ], float("-inf"), tl.float32)
+    for k in range(0, n_slots):
+        m = tl.maximum(m, tl.load(part_lse_ptr + (s0 + k) * SLOT_ROWS + R))
+    m = tl.where(m == float("-inf"), 0.0, m)
+    den = tl.zeros([HQ], dtype=tl.float32)
+    acc = tl.zeros([HQ, D], dtype=tl.float32)
+    for k in range(0, n_slots):
+        slot = s0 + k
+        lse = tl.load(part_lse_ptr + slot * SLOT_ROWS + R)
+        w = tl.where(lse == float("-inf"), 0.0, tl.math.exp2(lse - m))
+        o = tl.load(part_o_ptr + ((slot * SLOT_ROWS + R) * D)[:, None] + dd[None, :]).to(tl.float32)
+        den += w
+        acc += o * w[:, None]
+    if DEVICE_SCALE:
+        scale = tl.load(out_scale_ptr)
+    else:
+        scale = out_scale
+    res = acc * (scale / den)[:, None]
+    row = b * rows + tok
+    tl.store(out_ptr + row * out_stride + hh[:, None] * D + dd[None, :], res.to(tl.bfloat16))
+
+
 class MultiRequestSplitKv(OpWrapper):
     """Causal (optionally sliding-window) decode attention of a batch of requests of ``M`` rows
     each over the FP8 paged cache; writes ``out`` and returns it.
@@ -643,6 +730,31 @@ class MultiRequestSplitKv(OpWrapper):
             bmm1_scale.data_ptr() if device_scale else part_lse.data_ptr(),
             cuda.CUstream(stream.cuda_stream),
         )
+        if combine_variant() == "rows":
+            _combine_rows_kernel[(requests, per)](
+                part_o,
+                part_lse,
+                seq_lens,
+                out2,
+                out2.stride(0),
+                1.0 if device_scale else float(bmm2_scale),
+                bmm2_scale if device_scale else part_lse,
+                requests,
+                num_work,
+                per,
+                HQ=hq,
+                D=HEAD_DIM,
+                SLOT_ROWS=MAX_ROWS * hq,
+                BLOCK_B=request_build(requests),
+                P=PAGE,
+                WINDOW=window,
+                MIN_P=MIN_PAGES,
+                DEVICE_SCALE=device_scale,
+                LAUNCH_WITH_PDL=enable_pdl,
+                num_warps=8,
+                launch_pdl=enable_pdl,
+            )
+            return out
         chunk, warps = next(s[1:] for s in COMBINE_SHAPES if requests <= s[0])
         _combine_kernel[(requests, per, kv_heads)](
             part_o,

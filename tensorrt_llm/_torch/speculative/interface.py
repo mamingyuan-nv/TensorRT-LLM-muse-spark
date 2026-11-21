@@ -51,6 +51,9 @@ from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import greedy_search_sampling_batch
 from . import rs_guard, rs_slot_chain
+from .rs_fused import chain as rs_chain_split
+from .rs_fused import path_sample as rs_path_sample
+from .rs_fused import probs as rs_fused_probs
 
 
 @triton.jit
@@ -987,6 +990,12 @@ class SpecMetadata:
                 # Build the in-place rejection kernel here (eager), never
                 # inside a CUDA-graph capture.
                 rs_slot_chain.prepare()
+                if rs_chain_split.enabled():
+                    rs_chain_split.prepare(self.draft_probs.device)
+            if rs_fused_probs.enabled():
+                rs_fused_probs.prepare(self.draft_probs.device)
+            if rs_path_sample.enabled():
+                rs_path_sample.prepare(self.draft_probs.device)
         # full_draft_probs (d2t-expanded) is read only when draft and target
         # vocabularies differ; skip it otherwise. Zero-filled once.
         if (self.full_draft_probs is None and self.vocab_size > 0
@@ -2446,11 +2455,38 @@ class SpecWorkerBase(nn.Module, ABC):
         Returns:
             ``logits`` with the padding requests' rows zeroed.
         """
+        is_padding = SpecWorkerBase._padding_row_mask(logits, spec_metadata,
+                                                      num_contexts, batch_size,
+                                                      rows_per_request,
+                                                      packed_verify)
+        if is_padding is None:
+            return logits
+        if inplace:
+            _zero_masked_rows_(logits, is_padding)
+            return logits
+        return logits.masked_fill(is_padding.unsqueeze(-1), 0.0)
+
+    def _stock_methods(self, *names: str) -> bool:
+        """Whether the named methods are SpecWorkerBase's own on this worker (neither overridden
+        nor patched): the fused rejection-sampling kernels (rs_fused) reproduce exactly those."""
+        for name in names:
+            got = getattr(self, name)
+            if getattr(got, "__func__", got) is not getattr(SpecWorkerBase, name):
+                return False
+        return True
+
+    @staticmethod
+    def _padding_row_mask(logits: torch.Tensor, spec_metadata,
+                          num_contexts: int, batch_size: int,
+                          rows_per_request: int,
+                          packed_verify: bool) -> Optional[torch.Tensor]:
+        """The ``[rows]`` bool mask of ``logits`` rows that ``_zero_padding_rows``
+        zeroes, or None where it is a no-op."""
         slot_ids = getattr(spec_metadata, "batch_slot_ids", None)
         dummy_slot_row = getattr(spec_metadata, "dummy_slot_row", 0)
         num_gens = batch_size - num_contexts
         if slot_ids is None or dummy_slot_row <= 0 or num_gens <= 0:
-            return logits
+            return None
         is_padding = slot_ids[num_contexts:batch_size] == dummy_slot_row
         if packed_verify and spec_metadata.is_ragged_verify:
             lens = spec_metadata.verify_lens
@@ -2462,13 +2498,10 @@ class SpecWorkerBase(nn.Module, ABC):
                                                  lens.to(torch.long),
                                                  output_size=logits.shape[0])
         elif logits.shape[0] != num_gens * rows_per_request:
-            return logits
+            return None
         elif rows_per_request > 1:
             is_padding = is_padding.repeat_interleave(rows_per_request)
-        if inplace:
-            _zero_masked_rows_(logits, is_padding)
-            return logits
-        return logits.masked_fill(is_padding.unsqueeze(-1), 0.0)
+        return is_padding
 
     def advanced_sample_draft(self,
                               logits: torch.Tensor,
@@ -2696,24 +2729,50 @@ class SpecWorkerBase(nn.Module, ABC):
             gen_end = num_contexts + num_gen_logits
 
             temperatures = spec_metadata.temperatures[gen_start:gen_end]
-            # Only the CUDA-graph padding requests' rows change, and no request
-            # reads those rows of the step's logits.
-            gen_logits = self._zero_padding_rows(gen_logits,
-                                                 spec_metadata,
-                                                 num_contexts,
-                                                 batch_size,
-                                                 runtime_draft_len + 1,
-                                                 packed_verify=True,
-                                                 inplace=True)
-            # The target distribution the acceptance test divides by. It must be
-            # filtered exactly as the draft probs were (see advanced_sample_draft),
-            # which is why both use the same backend selection on the same mode --
-            # a mismatch here corrupts acceptance silently rather than raising.
-            target_probs_flat = self._compute_probs_from_logits(
-                spec_metadata.advanced_sampling_mode, gen_logits, temperatures,
-                spec_metadata.top_ks[gen_start:gen_end],
-                spec_metadata.top_ps[gen_start:gen_end],
-                spec_metadata.min_ps[gen_start:gen_end])
+            # TRTLLM_RS_FUSED_PROBS=1: the padding rows' zeroing, the target
+            # distribution and the NaN guard's sanitizer in one launch, bit for
+            # bit the three below (rs_fused/probs.py); rs_row_bad is its flags.
+            fused_rows_bad = None
+            fused = (not is_ragged
+                     and spec_metadata.advanced_sampling_mode.is_fused
+                     and rs_fused_probs.usable(gen_logits)
+                     and runtime_draft_len >= 1
+                     and self._stock_methods("_zero_padding_rows",
+                                             "_compute_probs_from_logits"))
+            if fused:
+                full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+                pad_rows = self._padding_row_mask(gen_logits, spec_metadata,
+                                                  num_contexts, batch_size,
+                                                  runtime_draft_len + 1,
+                                                  packed_verify=True)
+                target_probs_flat, fused_rows_bad = rs_fused_probs.fused_probs(
+                    gen_logits, temperatures,
+                    spec_metadata.top_ks[gen_start:gen_end],
+                    spec_metadata.top_ps[gen_start:gen_end],
+                    spec_metadata.min_ps[gen_start:gen_end],
+                    pad_rows.contiguous() if pad_rows is not None else None,
+                    full_draft_tokens,
+                    sanitize=rs_guard.enabled())
+            else:
+                # Only the CUDA-graph padding requests' rows change, and no
+                # request reads those rows of the step's logits.
+                gen_logits = self._zero_padding_rows(gen_logits,
+                                                     spec_metadata,
+                                                     num_contexts,
+                                                     batch_size,
+                                                     runtime_draft_len + 1,
+                                                     packed_verify=True,
+                                                     inplace=True)
+                # The target distribution the acceptance test divides by. It
+                # must be filtered exactly as the draft probs were (see
+                # advanced_sample_draft), which is why both use the same backend
+                # selection on the same mode -- a mismatch here corrupts
+                # acceptance silently rather than raising.
+                target_probs_flat = self._compute_probs_from_logits(
+                    spec_metadata.advanced_sampling_mode, gen_logits,
+                    temperatures, spec_metadata.top_ks[gen_start:gen_end],
+                    spec_metadata.top_ps[gen_start:gen_end],
+                    spec_metadata.min_ps[gen_start:gen_end])
             if is_ragged:
                 from .ragged_helpers import (fill_padded_rows_onehot,
                                              scatter_ragged_to_padded)
@@ -2790,7 +2849,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 fill_padded_rows_onehot(full_draft_probs,
                                         verify_lens=draft_lens)
 
-            full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
+            if not fused:
+                full_draft_tokens = draft_tokens.to(torch.int32).contiguous()
 
             # One entry per gen request.
             seed, offset = self._rng_state_per_request(
@@ -2804,10 +2864,26 @@ class SpecWorkerBase(nn.Module, ABC):
             # chain_speculative_sampling to an uninitialized shared-memory id.
             # Such rows become a point mass on the position's draft token; any
             # other row is not written (finite inputs: bitwise unchanged).
-            target_probs, rs_row_bad = rs_guard.sanitize_target_probs(
-                target_probs, full_draft_tokens)
+            if fused:
+                rs_row_bad = fused_rows_bad
+            else:
+                target_probs, rs_row_bad = rs_guard.sanitize_target_probs(
+                    target_probs, full_draft_tokens)
 
-            if isinstance(full_draft_probs, rs_slot_chain.SlotRows):
+            if (isinstance(full_draft_probs, rs_slot_chain.SlotRows)
+                    and rs_chain_split.enabled()):
+                # TRTLLM_RS_CHAIN_SPLIT=<splits>: the slot chain with the
+                # vocabulary split over several CTAs per request (bit for bit).
+                gen_accepted, gen_num_accepted = (
+                    rs_chain_split.rejection_sampling_slots_split(
+                        full_draft_probs,
+                        full_draft_tokens,
+                        target_probs,
+                        deterministic=True,
+                        seed=seed,
+                        offset=offset,
+                    ))
+            elif isinstance(full_draft_probs, rs_slot_chain.SlotRows):
                 gen_accepted, gen_num_accepted = (
                     rs_slot_chain.rejection_sampling_slots(
                         full_draft_probs,
