@@ -36,6 +36,22 @@ def is_gen_only_no_context_benchmark() -> bool:
     return os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
 
 
+#: TRTLLM_DISAGG_BENCHMARK_GEN_ONLY_FENCE_POLL=1 (default off; read only in the gen_only_no_context benchmark): admit a
+#: generation request the way a served receive is admitted. A served receive takes the admission readiness fence and
+#: polls it before it publishes the destination (the deferred receive of the overlap loop), so admission never blocks
+#: the executor thread; the benchmark instead marked the request transmission-complete at once and so waited on that
+#: fence in the KV manager's prepare_resources -- a host block of up to one forward step per admitted request that no
+#: served run has (11-21 diag04, job 2069019: 99.7 % of the slow critical windows). With the switch, the request is
+#: transmission-complete once its fence has completed, checked where a served receive is published (the iteration's
+#: transfer poll and the overlap loop's post-wait publish). Benchmark fidelity only: no effect outside that mode.
+GEN_ONLY_FENCE_POLL_ENV = "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY_FENCE_POLL"
+
+
+def gen_only_polls_admission_fence() -> bool:
+    """Whether the gen-only benchmark completes an admitted receive on its polled fence (see the env above)."""
+    return is_gen_only_no_context_benchmark() and os.getenv(GEN_ONLY_FENCE_POLL_ENV) == "1"
+
+
 def uses_async_gen_transfer() -> bool:
     """Whether generation KV transfers can remain in flight across iterations."""
     return (
@@ -142,6 +158,9 @@ class DisaggTransferCoordinator:
         # has not completed is published by a later poll instead of blocking
         # the executor thread on that event.
         self._defer_unready_gen_receives = defer_unready_gen_receives
+        # Gen-only benchmark with TRTLLM_DISAGG_BENCHMARK_GEN_ONLY_FENCE_POLL=1: admitted receives wait on their
+        # polled fence as served deferred receives do, then complete without a transfer.
+        self._gen_only_fence_poll = defer_unready_gen_receives and gen_only_polls_admission_fence()
         # Prepared generation requests awaiting publication, in admission
         # order, each with the readiness event its cache admission recorded.
         self._unpublished_gen_receives: Dict[
@@ -246,6 +265,8 @@ class DisaggTransferCoordinator:
     def poll_gen_transfers(self) -> None:
         """Poll receive-side transfers and their timeouts; rank-synchronized."""
         if not uses_async_gen_transfer():
+            if self._gen_only_fence_poll and self._unpublished_gen_receives:
+                self._publish_ready_gen_receives()
             return
         if self._defer_unready_gen_receives:
             self._publish_ready_gen_receives()
@@ -366,15 +387,27 @@ class DisaggTransferCoordinator:
         start their KV receive in the configured transfer mode."""
         if not admitted:
             return
-        defer_unready = self._defer_unready_gen_receives and uses_async_gen_transfer()
+        defer_unready = self._defer_unready_gen_receives and (
+            uses_async_gen_transfer() or self._gen_only_fence_poll
+        )
         # Take the admission readiness events first, so preparing resources
         # does not block this thread on them; publication polls them instead.
         fences = self._take_receive_fences(admitted) if defer_unready else {}
         self._effects.prepare_gen_resources(admitted)
 
         # gen_only_no_context has no CTX worker, so mark each request as
-        # transmission-complete immediately.
+        # transmission-complete immediately (with the fence poll: once its
+        # admission fence has completed, as a served receive is published).
         if is_gen_only_no_context_benchmark():
+            if self._gen_only_fence_poll:
+                for req in admitted:
+                    self._unpublished_gen_receives[req.py_request_id] = (
+                        req,
+                        fences.get(req.py_request_id),
+                    )
+                    req.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+                self._publish_ready_gen_receives()
+                return
             for req in admitted:
                 req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
             return
@@ -448,11 +481,16 @@ class DisaggTransferCoordinator:
                 # Failed or finished before publication; nothing to start. The
                 # context peer was never addressed, so tell it (g13).
                 del self._unpublished_gen_receives[request_id]
-                self._abandon_unpublished_receive(req)
+                if not self._gen_only_fence_poll:  # the gen-only benchmark has no context peer
+                    self._abandon_unpublished_receive(req)
                 continue
             if ready is not None and not ready.query():
                 continue
             del self._unpublished_gen_receives[request_id]
+            if self._gen_only_fence_poll:
+                # Gen-only benchmark: no transfer; the receive is complete once its fence is.
+                req.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+                continue
             self._transceiver.request_and_receive_async(req)
             published.append(req)
         self._stamp_gen_transfer_start(published)
@@ -834,7 +872,7 @@ class DisaggTransferCoordinator:
         self._timed_out_ctx_cancelled_ids.discard(request_id)
         self._timed_out_gen_cancelled_ids.discard(request_id)
         unpublished = self._unpublished_gen_receives.pop(request_id, None)
-        if unpublished is not None:
+        if unpublished is not None and not self._gen_only_fence_poll:
             # Freed while its receive waited on the admission fence: never published, so the
             # context peer is told here (g13).
             self._abandon_unpublished_receive(unpublished[0])
