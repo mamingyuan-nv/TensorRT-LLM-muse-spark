@@ -51,6 +51,7 @@ prologue 36.9 us at the served 38 splits, 38.3 at 19, 40.5 at 12 -- and gives wr
 from __future__ import annotations
 
 import importlib
+import os
 from typing import Tuple
 
 import torch
@@ -227,6 +228,36 @@ def _router_tail_kernel(
 #: selection by 8 max-picks instead of two 256-key sorts. Both are bitwise the served chain (lab + test).
 HOIST = True
 PICK = True
+#: ``MUSESPARK_OPEN_DEP8_ROUTER_TAIL_CUDA=1`` (default off; read at import): the Torch-order tail of a call of
+#: ``CUDA_SPLITS`` K splits (129..256 rows on 152 SMs: the served ``[64, 64]`` sum tile) runs ``_router_tail/router_tail.cu``
+#: instead of ``_router_tail_kernel``: the served kernel's float operations one for one (its PTX's split-K tree,
+#: sigmoid, weight sum tree, division and BF16 cast), the top 8 by an exact threshold-and-rank selection instead of 8
+#: block-wide maxima. The same logits, ids and BF16 weights bit for bit (test + lab).
+CUDA_ENV = "MUSESPARK_OPEN_DEP8_ROUTER_TAIL_CUDA"
+CUDA = os.environ.get(CUDA_ENV, "0") == "1"
+CUDA_SPLITS = (33, 64)
+#: The device the CUDA tail's bits were checked on against the served kernel's (GB300, Triton 3.8); elsewhere the
+#: served kernel runs.
+CUDA_CAPABILITY = (10, 3)
+_CAPABILITY = {}
+
+
+def cuda_takes(torch_order: bool, split_count: int, device: torch.device) -> bool:
+    """Whether the CUDA tail reproduces this call: Torch order on the ``[64, 64]`` sum tile (33..64 splits) on a GB300."""
+    if not (torch_order and CUDA_SPLITS[0] <= split_count <= CUDA_SPLITS[1]):
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    capability = _CAPABILITY.get(index)
+    if capability is None:
+        capability = _CAPABILITY[index] = tuple(torch.cuda.get_device_capability(index))
+    return capability == CUDA_CAPABILITY
+
+
+def cuda_library():
+    """The CUDA tail's library, built and bound once per process (``_router_tail.library``)."""
+    from ._router_tail.library import library
+
+    return library()
 
 
 def tile(split_count: int) -> Tuple[int, int]:
@@ -281,6 +312,15 @@ class RouterTail(OpWrapper):
         selected = torch.empty((rows, TOP_K), device=partials.device, dtype=torch.int32)
         weights = torch.empty((rows, TOP_K), device=partials.device, dtype=torch.bfloat16)
         if rows == 0:
+            return selected, weights, logits
+        if CUDA and cuda_takes(torch_order, split_count, partials.device):
+            lib = cuda_library()
+            rc = lib.lib.dep8_router_tail_t64(
+                partials.data_ptr(), logits.data_ptr(), bias.data_ptr(), selected.data_ptr(), weights.data_ptr(),
+                scale, rows, split_count, eps, 1 if pdl else 0, torch.cuda.current_stream(partials.device).cuda_stream,
+            )
+            if rc:
+                raise RuntimeError(f"router_tail (CUDA): launch failed ({rc}): {lib.error()}")
             return selected, weights, logits
         p2, block = tile(split_count)
         _router_tail_kernel[(rows,)](

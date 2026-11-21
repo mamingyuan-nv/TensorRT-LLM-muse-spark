@@ -751,6 +751,13 @@ def install_router_tail(text_model: Any) -> int:
         count += 1
     if not count:
         raise ValueError(f"{_dispatch.TAG} dep8 gen lever router_tail: no flat MoE layer runs router_bf16x3")
+    if _tail.CUDA:
+        lib = _tail.cuda_library()
+        logger.info(
+            f"{_dispatch.TAG} dep8 gen lever router_tail: the Torch-order tail at {_tail.CUDA_SPLITS[0]}..{_tail.CUDA_SPLITS[1]} "
+            f"K splits runs the CUDA tail ({_tail.CUDA_ENV}=1; registers, local bytes, shared bytes, CTAs per SM, "
+            f"candidates: {lib.kernel_info()})"
+        )
     logger.info(
         f"{_dispatch.TAG} dep8 gen lever router_tail: {count} MoE layers run the router GEMM + one tail kernel "
         f"(split-K sum x scale, top-8, BF16 scales) above the small band up to {_tail.MAX_ROWS} rows "
