@@ -99,6 +99,8 @@ from .hang_detector import (HangDetector, all_ranks_crashed,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
+from . import host_phase_timer as _host_phase_timer
+from . import host_stall_sampler as _host_stall_sampler
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
@@ -1094,6 +1096,14 @@ class PyExecutor:
 
         self.hang_detector = HangDetector(timeout=hang_detection_timeout,
                                           on_detected=on_detected)
+        #: TLLM_HOST_PHASE_TIMING=<window> (diagnostic, default off): host phase timing of the overlap loop, the
+        #: critical window and the GPU step-start gap per iteration (host_phase_timer.py). None when off.
+        self._host_timer = _host_phase_timer.from_env(
+            rank=getattr(dist, "rank", 0), dist=dist)
+        if self._host_timer is not None:
+            #: TLLM_HOST_STALL_SAMPLE_MS=<ms> (diagnostic): executor-thread stack samples of slow critical windows.
+            self._host_timer.stall_sampler = _host_stall_sampler.from_env()
+            self._host_timer.format_stall = _host_stall_sampler.format_samples
         #: NATIVE_WATCHDOG_ENV (ROUND3, 1717185): seconds without an executor
         #: iteration after which faulthandler prints every thread's stack,
         #: including threads frozen inside a native call with the GIL held,
@@ -5977,6 +5987,11 @@ class PyExecutor:
                 profile_step()
                 if self.enable_iter_perf_stats:
                     iter_start_time = time.time()
+                ht = getattr(self, "_host_timer", None)
+                if ht is not None and self.is_warmup:
+                    ht = None
+                if ht is not None:
+                    ht.begin(self.iter_counter)
 
                 if self._resource_governor_enabled:
                     self._sync_and_process_resource_governor_queue()
@@ -5994,7 +6009,11 @@ class PyExecutor:
                 # This wait is also needed for legacy scheduler, but it can
                 # be pushed later, e.g. before DecoderRunner._prepare_inputs().
                 self._wait_for_model_engine_input_copy()
+                if ht is not None:
+                    ht.mark("head")
                 scheduled_batch, iter_stats = self._prepare_and_schedule_batch()
+                if ht is not None:
+                    ht.mark("schedule")
 
                 if scheduled_batch is None:
                     self._flush_pending_transfer_responses()
@@ -6037,6 +6056,8 @@ class PyExecutor:
 
                 can_queue, can_queue_this_rank = self._can_queue(
                     scheduled_batch)
+                if ht is not None:
+                    ht.mark("can_queue")
                 first_can_queue = can_queue
                 self._release_unused_connector_reservations(
                     scheduled_batch if can_queue else None)
@@ -6086,6 +6107,8 @@ class PyExecutor:
                 if not can_queue:
                     self._revert_gen_alloc(scheduled_batch)
                 self._finalize_adp_dummy_allocation(can_queue)
+                if ht is not None:
+                    ht.mark("resources")
 
                 if not can_queue and scheduled_batch.encoder_requests:
                     self._run_encoder_step(scheduled_batch.encoder_requests)
@@ -6165,11 +6188,21 @@ class PyExecutor:
                         self._submit_encoder_step(
                             scheduled_batch.encoder_requests)
 
+                    if ht is not None:
+                        ht.mark("pre_forward")
+                        ht.note_batch(
+                            getattr(r, "py_request_id", id(r))
+                            for r in scheduled_batch.generation_requests)
+                        if ht.gap_probe is not None:
+                            ht.gap_probe.record_start(self.iter_counter)
                     with self.perf_manager.record_perf_events(
                             gpu_forward_start, gpu_forward_end) as fwd_timing:
                         with self._step_scope(scheduled_batch):
                             batch_outputs = self._forward_step(
                                 scheduled_batch, previous_tensors_device)
+                    if ht is not None:
+                        ht.mark("forward")
+                        ht.note_launch()
 
                     if batch_outputs is None:
                         # _forward_step hit an exception; _handle_errors
@@ -6206,6 +6239,15 @@ class PyExecutor:
                     self.kv_cache_manager.flush_deferred_closes()
 
                 if self.previous_batch is not None and should_process_previous_batch:
+                    if ht is not None:
+                        # Wait here, on the event _update_requests waits on, to time the wait apart from the update.
+                        ht.mark("update")
+                        prev_event = getattr(self.previous_batch.sample_state,
+                                             "sampler_event", None)
+                        if prev_event is not None:
+                            prev_event.synchronize()
+                        ht.mark("wait")
+                        ht.note_wait_done()
                     self._update_requests(self.previous_batch.sample_state)
                     # Turning off speculative decoding when Acceptance Rate is low.
                     # In overlap scheduler path, it will do an extra iter with spec decode on.
@@ -6252,6 +6294,8 @@ class PyExecutor:
                     self._pause_recompute_paused_requests(scheduled_batch)
                 else:
                     self._pause_requests(scheduled_batch.paused_requests)
+                if ht is not None:
+                    ht.mark("mid")
 
                 if can_queue:
                     guided_decoder_failed_requests = None
@@ -6266,6 +6310,8 @@ class PyExecutor:
 
                             sample_state = self._sample_async(
                                 scheduled_batch, batch_outputs)
+                    if ht is not None and ht.gap_probe is not None:
+                        ht.gap_probe.record_end()
 
                     assert sample_state is not None, "Sampling failed"
 
@@ -6289,6 +6335,8 @@ class PyExecutor:
                             and scheduled_batch.context_requests):
                         self._update_v2_context_resources(scheduled_batch)
 
+                if ht is not None:
+                    ht.mark("sample")
                 if self.previous_batch is not None and should_process_previous_batch:
                     self._commit_kv_cache_stats(
                         self.previous_batch.scheduled_requests)
@@ -6301,6 +6349,8 @@ class PyExecutor:
                         self.previous_batch.scheduled_requests.all_requests())
                 else:
                     self._enqueue_responses([])
+                if ht is not None:
+                    ht.mark("process_prev")
 
                 # Drain buffers from the (per-rank-divergent)
                 # _process_previous_batch above; rank-symmetric companion to
@@ -6348,6 +6398,9 @@ class PyExecutor:
                 if not can_queue:
                     self.disagg.pace_idle()
 
+                if ht is not None:
+                    ht.mark("tail")
+                    ht.end()
                 self.iter_counter += 1
         if self._kv_defer_close_armed:
             self._kv_defer_close_armed = False
