@@ -91,6 +91,13 @@ _FP8_CTX_ZERO_V_TAIL = os.environ.get("TRTLLM_FP8_CTX_ZERO_V_TAIL", "0") == "1"
 #: calls). Tells whether stale non-finite bytes reach context pages in a real run, and how often.
 _FP8_CTX_V_TAIL_AUDIT_EVERY = int(os.environ.get("TRTLLM_FP8_CTX_V_TAIL_AUDIT", "0") or 0)
 _V_TAIL_AUDIT = {"calls": 0, "nan_bytes": None, "pages_hit": None}
+#: ``TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED=1`` (default off; needs ``TRTLLM_FP8_CTX_ZERO_V_TAIL=1``): the context zeroing
+#: above as ONE Triton launch per call (one program per request, ``_zero_context_v_tails_fused``) instead of ~13 small
+#: torch launches (~24 with the audit). It writes 0 to exactly the bytes the torch path changes (the rows past each
+#: request's KV length in its last V page, every KV head; the torch path also writes the page's other rows back with
+#: their own values) and adds the same audit totals. Why: the eager Muse Spark context forward is held back by the CUDA
+#: launch queue (about 1,024 pending launches, GL10 trace), and each sliding-window layer spent 26 of its 51 launches here.
+_FP8_CTX_ZERO_V_TAIL_FUSED = os.environ.get("TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED", "0") == "1"
 
 
 def _zero_context_v_tails(
@@ -119,22 +126,125 @@ def _zero_context_v_tails(
     pool.index_copy_(0, pages, rows)
 
 
-def _audit_v_tails(rows: torch.Tensor, stale: torch.Tensor) -> None:
-    """TRTLLM_FP8_CTX_V_TAIL_AUDIT: accumulate the e4m3 NaN bytes in the rows about to be zeroed (device side)."""
-    nan_bytes = ((rows & 0x7F) == 0x7F) & stale[:, None, :, None]
-    per_page = nan_bytes.flatten(1).sum(dim=1)
+def _ctx_v_tail_audit_counters(device: torch.device) -> dict:
     audit = _V_TAIL_AUDIT
     if audit["nan_bytes"] is None:
-        audit["nan_bytes"] = torch.zeros((), dtype=torch.int64, device=rows.device)
-        audit["pages_hit"] = torch.zeros((), dtype=torch.int64, device=rows.device)
-    audit["nan_bytes"] += per_page.sum()
-    audit["pages_hit"] += (per_page > 0).sum()
+        audit["nan_bytes"] = torch.zeros((), dtype=torch.int64, device=device)
+        audit["pages_hit"] = torch.zeros((), dtype=torch.int64, device=device)
+    return audit
+
+
+def _ctx_v_tail_audit_tick() -> None:
+    """One zeroing call counted; every N calls the totals are logged (one host sync)."""
+    audit = _V_TAIL_AUDIT
     audit["calls"] += 1
     if audit["calls"] % _FP8_CTX_V_TAIL_AUDIT_EVERY == 0:
         logger.warning(
             f"FP8 context V-tail audit: {audit['calls']} zeroing calls, {int(audit['pages_hit'].item())} last-page "
             f"V tails held e4m3 NaN bytes ({int(audit['nan_bytes'].item())} bytes zeroed)"
         )
+
+
+def _audit_v_tails(rows: torch.Tensor, stale: torch.Tensor) -> None:
+    """TRTLLM_FP8_CTX_V_TAIL_AUDIT: accumulate the e4m3 NaN bytes in the rows about to be zeroed (device side)."""
+    nan_bytes = ((rows & 0x7F) == 0x7F) & stale[:, None, :, None]
+    per_page = nan_bytes.flatten(1).sum(dim=1)
+    audit = _ctx_v_tail_audit_counters(rows.device)
+    audit["nan_bytes"] += per_page.sum()
+    audit["pages_hit"] += (per_page > 0).sum()
+    _ctx_v_tail_audit_tick()
+
+
+@lru_cache(maxsize=None)
+def _ctx_zero_v_tail_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def kernel(
+        pool,
+        table,
+        lens,
+        nan_bytes,
+        pages_hit,
+        table_stride,
+        page_stride,
+        head_stride,
+        HEADS: tl.constexpr,
+        PAGE: tl.constexpr,
+        ROW: tl.constexpr,
+        BLOCK: tl.constexpr,
+        AUDIT: tl.constexpr,
+    ):
+        # One request: the bytes of rows [n % PAGE, PAGE) of its last V page, every head (``_zero_context_v_tails``).
+        b = tl.program_id(0)
+        n = tl.load(lens + b).to(tl.int64)
+        rem = n % PAGE
+        valid = (n > 0) & (rem > 0)
+        last = tl.maximum(n - 1, 0) // PAGE
+        page = tl.load(table + b * table_stride + last, mask=valid, other=0).to(tl.int64)
+        count = tl.where(valid, (PAGE - rem) * ROW, 0)
+        hits = tl.zeros([BLOCK], dtype=tl.int32)
+        for h in range(HEADS):
+            base = pool + page * page_stride + h * head_stride + rem * ROW
+            for start in range(0, PAGE * ROW, BLOCK):
+                offs = start + tl.arange(0, BLOCK)
+                m = offs < count
+                if AUDIT:
+                    x = tl.load(base + offs, mask=m, other=0)
+                    hits += (((x & 0x7F) == 0x7F) & m).to(tl.int32)
+                tl.store(base + offs, tl.zeros([BLOCK], dtype=tl.uint8), mask=m)
+        if AUDIT:
+            total = tl.sum(hits, axis=0).to(tl.int64)
+            tl.atomic_add(nan_bytes, total, mask=total > 0)
+            tl.atomic_add(pages_hit, (total > 0).to(tl.int64), mask=total > 0)
+
+    return kernel
+
+
+def _zero_context_v_tails_fused(
+    kv_pool: torch.Tensor,
+    block_tables: torch.Tensor,
+    kv_lens: torch.Tensor,
+    batch_size: int,
+    tokens_per_block: int,
+) -> None:
+    """``_zero_context_v_tails`` in one launch (TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED). Falls back to it for a layout the
+    kernel does not address (rows of a head not contiguous, a non-unit-stride page table, a CPU tensor)."""
+    if batch_size <= 0:
+        return
+    heads, page, dim = kv_pool.shape[1:]
+    v_table = block_tables[:, 1, :]
+    if (not kv_pool.is_cuda or kv_pool.element_size() != 1 or page != tokens_per_block or kv_pool.stride(-1) != 1
+            or kv_pool.stride(-2) != dim or v_table.stride(-1) != 1):
+        logger.warning_once(
+            f"TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED: pool {tuple(kv_pool.shape)} strides {kv_pool.stride()} / page table "
+            f"strides {v_table.stride()} not addressable by the fused kernel; this call runs the torch path",
+            key="fp8_ctx_zero_v_tail_fused_fallback")
+        _zero_context_v_tails(kv_pool, block_tables, kv_lens, batch_size, tokens_per_block)
+        return
+    logger.info_once("TRTLLM_FP8_CTX_ZERO_V_TAIL_FUSED: context V-tail zeroing runs as one launch per call",
+                     key="fp8_ctx_zero_v_tail_fused_in_use")
+    pool = kv_pool.view(torch.uint8)
+    audit = _FP8_CTX_V_TAIL_AUDIT_EVERY > 0
+    counters = _ctx_v_tail_audit_counters(pool.device) if audit else None
+    _ctx_zero_v_tail_kernel()[(batch_size,)](
+        pool,
+        v_table,
+        kv_lens,
+        counters["nan_bytes"] if audit else kv_lens,
+        counters["pages_hit"] if audit else kv_lens,
+        v_table.stride(0),
+        pool.stride(0),
+        pool.stride(1),
+        HEADS=heads,
+        PAGE=page,
+        ROW=dim,
+        BLOCK=min(triton_next_pow2(page * dim), 4096),
+        AUDIT=audit,
+    )
+    if audit:
+        _ctx_v_tail_audit_tick()
 
 
 #: ``TRTLLM_FP8_GEN_ZERO_V_TAIL=1`` (default off): the generation-side twin of the context zeroing above. After the
@@ -1681,7 +1791,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             and kv_pool.element_size() == 1
             and not has_fp4_kv
         ):
-            _zero_context_v_tails(
+            (_zero_context_v_tails_fused if _FP8_CTX_ZERO_V_TAIL_FUSED else _zero_context_v_tails)(
                 kv_pool,
                 block_tables,
                 params.sequence_lengths,
