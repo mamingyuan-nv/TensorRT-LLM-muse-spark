@@ -100,6 +100,10 @@ def test_batch_prefix_only_and_cuda_graph_replay(monkeypatch):
 def test_audit_counts_the_nonfinite_values_it_removes(monkeypatch):
     monkeypatch.setattr(fg, "_GEN_V_TAIL_AUDIT_S", 3600.0)
     monkeypatch.setattr(fg, "_GEN_V_TAIL_AUDIT", {})
+    # The first audit slot starts the audit's daemon logging thread unless one is registered. pytest-threadleak checks
+    # for new threads right after the test call (before any teardown), and this test reads the counters directly, so
+    # register a placeholder: no thread starts here.
+    monkeypatch.setattr(fg, "_GEN_V_TAIL_AUDIT_THREAD", ["placeholder: no audit thread in this test"])
     lens = [6, 64, 33, 100]
     pool, tables = _target(lens, "cuda")
     u8 = pool.view(torch.uint8)
