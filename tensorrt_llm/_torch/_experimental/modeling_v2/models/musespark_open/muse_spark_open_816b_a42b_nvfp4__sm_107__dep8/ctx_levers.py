@@ -198,15 +198,62 @@ def _call_rows(inputs: Sequence[Any]) -> int:
 
 
 class Bf16ExpertTactics:
-    """The scoped tactic of one BF16-expert layer's FlashInfer MoE call (``bf16_expert_tactics``)."""
+    """The scoped tactic of one BF16-expert layer's FlashInfer MoE call (ctx lever ``bf16_expert_tactics``; the gen
+    lever ``bf16_expert_tactics_gen`` builds the same wrapper with its own table).
 
-    def __init__(self, leaf: Any, table: Sequence[Tuple[int, Tuple[int, int]]] = BF16_EXPERT_TACTICS):
+    ``check`` (gen16w6; 0 = off, the ctx lever's default): for the first ``check`` eager calls that run the table's
+    tactic, the call also runs the fallback (the autotuner's answer) on the same inputs and every routed (token, slot)
+    row of the two must be bitwise equal; a difference raises. One INFO line per checked call.
+
+    ``strict`` (default True, the ctx lever): a call the table names a tactic for, whose runner does not list that
+    tactic, raises. ``strict=False`` (the gen lever): such a call keeps the autotuner's answer -- the runner lists
+    tiles by the call's rows (a 16-row warm-up / profiling call only has tile 8), so outside the measured decode
+    regime the call is exactly the one without the lever. One INFO line per row count that falls back."""
+
+    def __init__(self, leaf: Any, table: Sequence[Tuple[int, Tuple[int, int]]] = BF16_EXPERT_TACTICS, check: int = 0,
+                 label: str = "bf16_expert_tactics", layer: Optional[int] = None, strict: bool = True):
         self.leaf = leaf
         self.table = tuple(table)
         self.run_moe = leaf.run_moe  # the leaf's own bound method
         self.checked: Dict[Tuple[int, Tuple[int, int]], bool] = {}
+        self.check_left = max(0, int(check))
+        self.check_count = 0
+        self.label = label
+        self.layer = layer
+        self.strict = bool(strict)
+        self.unlisted_rows: Dict[int, bool] = {}  # row counts whose runner did not list the tactic (strict=False)
+        self.applied = False  # whether the last call ran the table's tactic
 
     def __call__(self, ctx: Any, **kwargs: Any) -> Any:
+        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        if self.check_left > 0 and not capturing and self._named(ctx):
+            return self._call_checked(ctx, **kwargs)
+        return self._call(ctx, **kwargs)
+
+    def _named(self, ctx: Any) -> bool:
+        """Whether the table names a tactic for this call (rows = the call's 2-D BF16 hidden states)."""
+        x = getattr(ctx, "x", None)
+        rows = int(x.shape[0]) if isinstance(x, torch.Tensor) and x.dim() == 2 else -1
+        return rows >= 0 and bf16_tactic_for(rows, self.table) is not None
+
+    def _call_checked(self, ctx: Any, **kwargs: Any) -> Any:
+        ref = _clone_tree(self.run_moe(ctx, **kwargs))  # the fallback tactic on the same inputs
+        out = self._call(ctx, **kwargs)
+        if not self.applied:  # strict=False and the runner did not list the tactic: nothing to check
+            return out
+        same, routed = _same_routed_rows(out, ref)
+        self.check_left -= 1
+        self.check_count += 1
+        x = getattr(ctx, "x", None)
+        rows = int(x.shape[0]) if isinstance(x, torch.Tensor) else -1
+        msg = (f"{_dispatch.TAG} dep8 {self.label} check {self.check_count}: layer {self.layer}, {rows} rows, {routed} "
+               f"routed (token, slot) rows: {'bitwise the fallback tactic' if same else 'DIFFER from the fallback tactic'}")
+        logger.info(msg)
+        if not same:
+            raise RuntimeError(msg)
+        return out
+
+    def _call(self, ctx: Any, **kwargs: Any) -> Any:
         from flashinfer.autotuner import AutoTuner
 
         tuner = AutoTuner.get()
@@ -217,11 +264,12 @@ class Bf16ExpertTactics:
             if custom_op == BF16_MOE_OP:
                 rows = _call_rows(inputs)
                 tactic = bf16_tactic_for(rows, self.table)
-                if tactic is not None:
-                    self._check(runners[0], inputs, rows, tactic)
+                if tactic is not None and self._check(runners[0], inputs, rows, tactic):
+                    self.applied = True
                     return runners[0], list(tactic)
             return base(custom_op, runners, tuning_config, inputs, **kw)
 
+        self.applied = False
         tuner.choose_one = choose_one
         try:
             return self.run_moe(ctx, **kwargs)
@@ -231,22 +279,65 @@ class Bf16ExpertTactics:
             else:
                 tuner.choose_one = saved
 
-    def _check(self, runner: Any, inputs: Sequence[Any], rows: int, tactic: Tuple[int, int]) -> None:
+    def _check(self, runner: Any, inputs: Sequence[Any], rows: int, tactic: Tuple[int, int]) -> bool:
+        """Whether the runner lists ``tactic`` for this call (cached per (rows, tactic)). Not listed: raises when
+        ``strict``, else False (the caller keeps the autotuner's answer)."""
         key = (rows, tactic)
         if key in self.checked:
-            return
+            return self.checked[key]
         listed = {tuple(int(v) for v in t) for t in runner.get_valid_tactics(list(inputs), None)}
-        if tuple(tactic) not in listed:
-            raise RuntimeError(
-                f"{_dispatch.TAG} dep8 bf16_expert_tactics: the FlashInfer BF16 MoE runner does not list tactic "
-                f"{list(tactic)} for a {rows}-row call (it lists {sorted(listed)})"
-            )
-        self.checked[key] = True
+        ok = tuple(tactic) in listed
+        if not ok:
+            msg = (f"{_dispatch.TAG} dep8 {self.label}: the FlashInfer BF16 MoE runner does not list tactic "
+                   f"{list(tactic)} for a {rows}-row call (it lists {sorted(listed)})")
+            if self.strict:
+                raise RuntimeError(msg)
+            logger.info(msg + "; this call keeps the autotuner's answer")
+        self.checked[key] = ok
+        return ok
 
 
-def install_bf16_expert_tactics(text_model: Any, quant_config: Any) -> Tuple[int, ...]:
+def _clone_tree(value: Any) -> Any:
+    """A copy of a MoE call's result (a tensor, or the un-finalized list / tuple of tensors)."""
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, (list, tuple)):
+        return type(value)(_clone_tree(v) for v in value)
+    return value
+
+
+def _same_routed_rows(out: Any, ref: Any) -> Tuple[bool, int]:
+    """Whether two results of the same call are bitwise equal on every routed row, and how many routed rows.
+
+    A finalized result (one tensor) is compared whole. An un-finalized one (TRTLLM-Gen: ``[gemm2_output [padded, H],
+    expert weights [T, k], expanded_idx_to_permuted_idx [T, k]]``) is compared row by row through each result's own
+    map: the permuted layout pads every expert to the tactic's tile, so the same (token, slot) row can sit at another
+    permuted position under another tile. The routed (token, slot) set and the weights must be equal too."""
+    if isinstance(out, torch.Tensor) and isinstance(ref, torch.Tensor):
+        return bool(out.shape == ref.shape and torch.equal(out.view(torch.int16) if out.dtype == torch.bfloat16 else out,
+                                                           ref.view(torch.int16) if ref.dtype == torch.bfloat16 else ref)), \
+            int(out.shape[0])
+    if not (isinstance(out, (list, tuple)) and isinstance(ref, (list, tuple)) and len(out) == len(ref) == 3):
+        return False, 0
+    g_o, w_o, p_o = out
+    g_r, w_r, p_r = ref
+    valid_o, valid_r = p_o >= 0, p_r >= 0
+    if not torch.equal(valid_o, valid_r) or not torch.equal(w_o, w_r):
+        return False, int(valid_r.sum().item())
+    rows_o = g_o[p_o[valid_o].long()]
+    rows_r = g_r[p_r[valid_r].long()]
+    return bool(torch.equal(rows_o.view(torch.int16), rows_r.view(torch.int16))), int(valid_r.sum().item())
+
+
+def install_bf16_expert_tactics(text_model: Any, quant_config: Any,
+                                table: Sequence[Tuple[int, Tuple[int, int]]] = BF16_EXPERT_TACTICS,
+                                measured_ep: Sequence[int] = BF16_EXPERT_TACTICS_MEASURED_EP,
+                                label: str = "ctx lever bf16_expert_tactics", check: int = 0,
+                                strict: bool = True) -> Tuple[int, ...]:
     """``bf16_expert_tactics``: the BF16-expert layers' leaf ``run_moe`` runs inside ``Bf16ExpertTactics``. Returns
     the layer indices. Every layer is checked before any changes; the refusal is agreed over the TP group.
+    ``table`` / ``measured_ep`` / ``label`` / ``check`` / ``strict``: the gen lever ``bf16_expert_tactics_gen``
+    installs the same wrapper with its own measured table and ``strict=False`` (the defaults are the ctx lever's).
 
     Raises:
         ValueError: on a GPU ``BF16_EXPERT_TACTICS_MEASURED_ON`` does not list, at an EP size
@@ -272,8 +363,8 @@ def install_bf16_expert_tactics(text_model: Any, quant_config: Any) -> Tuple[int
                     f"not sm{capability[0]}{capability[1]}"
                 )
         ep_size = int(getattr(_mapping(text_model), "moe_ep_size", 8) or 8)
-        if ep_size not in BF16_EXPERT_TACTICS_MEASURED_EP:
-            measured = list(BF16_EXPERT_TACTICS_MEASURED_EP)
+        if ep_size not in tuple(measured_ep):
+            measured = list(measured_ep)
             refusals.append(f"the tactic table is measured at EP {measured}, not EP {ep_size}")
         if not layers:
             refusals.append("the model has no BF16-expert layer")
@@ -286,11 +377,12 @@ def install_bf16_expert_tactics(text_model: Any, quant_config: Any) -> Tuple[int
         except Exception as exc:  # pragma: no cover - image dependency
             refusals.append(f"flashinfer.autotuner is not importable ({exc})")
         if refusals:
-            raise ValueError(f"{_dispatch.TAG} dep8 ctx lever bf16_expert_tactics cannot serve: " + "; ".join(refusals))
-        for _, moe in layers:
+            raise ValueError(f"{_dispatch.TAG} dep8 {label} cannot serve: " + "; ".join(refusals))
+        for index, moe in layers:
             leaf = moe.experts.backend
             if not isinstance(leaf.__dict__.get("run_moe"), Bf16ExpertTactics):
-                leaf.run_moe = Bf16ExpertTactics(leaf)
+                leaf.run_moe = Bf16ExpertTactics(leaf, table, check=check, label=label.split()[-1], layer=index,
+                                                 strict=strict)
         return tuple(index for index, _ in layers)
 
     return _dispatch.agreed_install(_mapping(text_model), install)

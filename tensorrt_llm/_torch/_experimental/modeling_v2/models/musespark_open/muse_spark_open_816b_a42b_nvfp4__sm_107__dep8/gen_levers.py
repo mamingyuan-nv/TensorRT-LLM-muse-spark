@@ -132,6 +132,13 @@ live in ``levers``):
   ``MUSESPARK_OPEN_DEP8_CUTE_FC1_MIN_ROWS`` (rows below keep the served experts) and
   ``MUSESPARK_OPEN_DEP8_CUTE_FC1_CHECK=N`` (bitwise check of the first N eager rounds against the served experts;
   a mismatch raises). Kernels/buffers: ``kernels/a2a_stack/cute_fc1.py``, ``ops/moe/cute_fc1_prerouted.py``.
+* ``bf16_expert_tactics_gen`` (construct; gen16w6): the two BF16-expert layers (0 and 61, the built-in MoE call through
+  FlashInfer's TRTLLM-Gen BF16 MoE) run their decode call at the tactic ``GEN_BF16_EXPERT_TACTICS`` names instead of
+  the untuned fallback (the tile-64 ``bmm_Bfloat16_..._t128x64x128`` kernel), through the ctx lever's scoped
+  ``ctx_levers.Bf16ExpertTactics`` (only these two layers' own FlashInfer call sees it). The ctx lever's table starts at
+  16,384 dispatched rows and refuses EP16; this is the gen table, measured at the DEP16 decode call (3,328 received
+  rows, 16 local experts) on GB300. Optional ``MUSESPARK_OPEN_DEP8_GEN_BF16_TACTIC_CHECK=N``: the first N eager calls
+  also run the fallback and compare every routed (token, slot) row bit for bit (a difference raises).
 * ``drafter_conv_fused`` (``ops/spec/dflash2_block_conv``, the colleague's TEP entry copied): the DFlash 2
   drafter's block convolutions (4 per drafter layer, 20 per verify step) run as one Triton launch each
   instead of the image's torch chain of ~8 elementwise launches, bitwise (the op rounds where the chain
@@ -278,7 +285,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
                             "a2a_dispatch_tok", "a2a_dispatch_lean",
-                            "expert_tactic_rows", "cute_fc1",
+                            "expert_tactic_rows", "cute_fc1", "bf16_expert_tactics_gen",
                             "drafter_conv_fused",
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
                             "drafter_window_attention",
@@ -300,6 +307,20 @@ RING_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING"
 #: ``..._graph_replay_...[store]`` pass on GB300), a named ``store_fold`` is skipped with one WARNING and the folded
 #: step stores through the built-in statements (``verify_fold``'s written-out store, then b690's ``_commit_context``).
 STORE_FOLD_VALIDATED_ENV = "MUSESPARK_OPEN_DEP8_STORE_FOLD_B690_VALIDATED"
+#: ``bf16_expert_tactics_gen``: (fewest rows, (tile, config)) for the BF16-expert layers' decode call, as the ctx
+#: lever's table (``ctx_levers.bf16_tactic_for``). Measured at EP16 on one GB300 (gen16w6 bench, oci-jhb 2051357,
+#: gen_dep16_opt/03_microbench/bf16_tactic): the DEP16 decode call (3,328 received rows, 16 local experts) at every one
+#: of the 8 listed tactics is bitwise the untuned fallback ((64, 0), the served t128x64x128u2_s5 kernels) on six
+#: routing loads; (128, 0) per call: 1,664 local rows 341.1 -> 277.5 us, 2,340 401.8 -> 354.0, 3,000 484.8 -> 443.9,
+#: 4,040 544.1 -> 497.1, 5,140 621.4 -> 564.4, 720 (a cold rank) 212.5 -> 224.2 us. The lockstep pace is the hot rank.
+#: From 2,560 dispatched rows (16 ranks x 20 requests x 8 rows), near the measured decode call (3,328 rows = 26 requests
+#: per rank, where the runner lists tiles 64 and 128). The runner lists tiles by the call's rows -- a 16-row call (KV
+#: profiling, oci-jhb 2055859) lists only tile 8 -- so a smaller call (warm-up, profiling, a light step) keeps the
+#: autotuner's answer, and so does a larger call whose runner does not list (128, 0) (the gen wrapper is not strict).
+GEN_BF16_EXPERT_TACTICS: Tuple[Tuple[int, Tuple[int, int]], ...] = ((2560, (128, 0)),)
+#: The EP size ``GEN_BF16_EXPERT_TACTICS`` was measured at (16 local experts of 256).
+GEN_BF16_EXPERT_TACTICS_MEASURED_EP: Tuple[int, ...] = (16,)
+GEN_BF16_TACTIC_CHECK_ENV = "MUSESPARK_OPEN_DEP8_GEN_BF16_TACTIC_CHECK"
 
 
 def _items(value) -> Tuple[str, ...]:
@@ -466,6 +487,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     if "gen_pad_route" in names:
         install_gen_pad_route(text_model, model_config)
         installed.append("gen_pad_route")
+    if "bf16_expert_tactics_gen" in names:
+        install_bf16_expert_tactics_gen(text_model, model_config, environ)
+        installed.append("bf16_expert_tactics_gen")
     ring_note = _ring_note() if "global_verify_split_kv" in installed else ""
     logger.info(
         f"{_dispatch.TAG} dep8 gen levers ({ENV}): named {list(names)}; installed at construction {installed} "
@@ -474,6 +498,34 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
+
+
+def install_bf16_expert_tactics_gen(text_model: Any, model_config: Any, environ: Mapping[str, str] = os.environ) -> Tuple[int, ...]:
+    """``bf16_expert_tactics_gen``: the BF16-expert layers' FlashInfer MoE calls at ``GEN_BF16_EXPERT_TACTICS`` (the
+    ctx lever's scoped wrapper and installer with the gen table). Returns the layer indices; the refusal (another GPU,
+    another EP size, no BF16-expert layer, another leaf) is agreed over the TP group.
+
+    Raises:
+        ValueError: as ``ctx_levers.install_bf16_expert_tactics``; or a malformed check count.
+    """
+    from . import ctx_levers as _ctx
+
+    raw = (environ.get(GEN_BF16_TACTIC_CHECK_ENV) or "0").strip()
+    try:
+        check = int(raw)
+    except ValueError:
+        raise ValueError(f"{_dispatch.TAG} dep8 {GEN_BF16_TACTIC_CHECK_ENV}={raw!r}: not an integer") from None
+    indices = _ctx.install_bf16_expert_tactics(
+        text_model, getattr(model_config, "quant_config", None), table=GEN_BF16_EXPERT_TACTICS,
+        measured_ep=GEN_BF16_EXPERT_TACTICS_MEASURED_EP, label="gen lever bf16_expert_tactics_gen", check=check,
+        strict=False)
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever bf16_expert_tactics_gen: BF16-expert layers {list(indices)} name the FlashInfer "
+        f"BF16 MoE tactic {dict((low, list(t)) for low, t in GEN_BF16_EXPERT_TACTICS)} (from that many rows) instead of "
+        f"the untuned fallback (GEN LEVER, bitwise; a call whose runner does not list it keeps the fallback)"
+        + (f"; bitwise check of the first {check} eager calls per layer" if check > 0 else "")
+    )
+    return indices
 
 
 class RealRowsWriter:
