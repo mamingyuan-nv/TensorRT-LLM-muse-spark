@@ -249,6 +249,63 @@ def install_global_verify_split_kv(
     return indices
 
 
+def install_swa_tc_decode(
+    model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None, max_requests: Optional[int] = None
+) -> Any:
+    """``swa_tc_decode`` (a gen lever, ``gen_levers``: installed only when ``MUSESPARK_OPEN_DEP8_GEN_LEVERS`` names
+    it, never from ``CONSTRUCT_INSTALLERS``): the sliding-window layers' pure decode (DFlash verify) steps of
+    ``MIN_REQUESTS`` .. ``max_requests`` (default ``MAX_REQUESTS``) requests run the built-in attention with its
+    trtllm-gen decode FMHA call replaced by the tcgen05 kernel ``kernels/swa_tc_decode`` (``global_verify_split_kv``'s
+    stand-in, the layer's ``_d8_verify``).
+
+    Installed on the sliding-window layers only; every one is checked before any is adopted and the refusal is agreed
+    over the TP group. Compiles the kernel before any capture. Returns the sliding-window layers' indices.
+
+    Raises:
+        ValueError: if the model has no sliding-window layer, one cannot be served, the GPU is not GB300 (sm_103),
+            the decode FMHA call is not reachable, or ``max_requests`` is outside ``MIN_REQUESTS`` ..
+            ``MAX_REQUESTS_LIMIT``.
+    """
+    from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+    from .attention import Dep8Attention
+    from .kernels.global_verify_split_kv import attention as _verify
+    from .kernels.swa_tc_decode import attention as _swa
+
+    attentions = [a for a in _attentions(model) if a.is_sliding]
+    most = _swa.MAX_REQUESTS if max_requests is None else int(max_requests)
+    if not _swa.MIN_REQUESTS <= most <= _swa.MAX_REQUESTS_LIMIT:
+        raise ValueError(f"{_dispatch.TAG} dep8 swa_tc_decode: max_requests {most} outside "
+                         f"{_swa.MIN_REQUESTS}..{_swa.MAX_REQUESTS_LIMIT}")
+
+    def install():
+        if not attentions:
+            raise ValueError(f"{_dispatch.TAG} dep8 swa_tc_decode: the model has no sliding-window layer")
+        refusals = [why for why in (_verify.decode_reachable(), _swa.device_refusal()) if why is not None]
+        refusals += [
+            f"layer {a.layer_idx}: {why}"
+            for a in attentions
+            if (why := Dep8Attention.type_refusal(a) or _swa.layer_refusal(a)) is not None
+        ]
+        if refusals:
+            raise ValueError(f"{_dispatch.TAG} dep8 swa_tc_decode cannot serve " + "; ".join(refusals))
+        _swa.precompile_builds(bool(get_env_enable_pdl()))
+        for attention in attentions:
+            Dep8Attention.adopt(attention)
+            attention._d8_verify = _swa.LayerSwaDecode(max_requests=most)
+        _swa.CENSUS.arm_exit_line()
+        return tuple(a.layer_idx for a in attentions)
+
+    indices = _dispatch.agreed_install(_mapping(model), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 swa_tc_decode installed: the pure decode steps of {_swa.MIN_REQUESTS}..{most} "
+        f"requests of the {len(indices)} sliding-window layers {list(indices)} run the built-in attention with its "
+        "trtllm-gen decode FMHA replaced by SwaTcDecodeKernel (tcgen05, one CTA per request and KV-head pair, two per "
+        "SM; E4M3 P after a 2^8 scale-up; accuracy-gated)"
+    )
+    return indices
+
+
 def install_global_decode_dielocal(
     model: MuseSparkOpenModel, plan: "_dispatch.Plan", compute_capability=None
 ) -> Any:

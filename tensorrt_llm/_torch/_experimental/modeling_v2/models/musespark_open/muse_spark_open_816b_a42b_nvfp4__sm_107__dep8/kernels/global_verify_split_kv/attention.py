@@ -353,10 +353,14 @@ def intercepting(call: VerifyCall) -> Iterator[None]:
 
 
 class VerifyCensus:
-    """Host counts of the intercepted calls on this rank: launched, and fallbacks by reason."""
+    """Host counts of the intercepted calls on this rank: launched, and fallbacks by reason (``lever``'s lines,
+    ``layer`` names the layers it intercepts)."""
 
-    def __init__(self, every: int = CENSUS_EVERY) -> None:
+    def __init__(self, every: int = CENSUS_EVERY, lever: str = "global_verify_split_kv",
+                 layer: str = "a global layer") -> None:
         self.every = int(every)
+        self.lever = lever
+        self.layer = layer
         self._lock = threading.Lock()
         self.calls = 0
         self.launched = 0
@@ -376,9 +380,9 @@ class VerifyCensus:
             due = self.calls % self.every == 0
         if call.fallback is not None:
             logger.warning_once(
-                f"{TAG} dep8 global_verify_split_kv: a global layer's verify-step FMHA runs the built-in "
+                f"{TAG} dep8 {self.lever}: {self.layer}'s verify-step FMHA runs the built-in "
                 f"kernel ({call.fallback})",
-                key=f"musespark_open.dep8.global_verify_split_kv.fallback.{call.fallback}",
+                key=f"musespark_open.dep8.{self.lever}.fallback.{call.fallback}",
             )
         if due:
             self.write("every")
@@ -386,7 +390,7 @@ class VerifyCensus:
     def line(self, why: str) -> str:
         fb = ",".join(f"{k}:{v}" for k, v in sorted(self.fallbacks.items())) or "-"
         frac = self.launched / self.calls if self.calls else 0.0
-        return (f"{TAG} dep8 global_verify_split_kv engagement on this rank ({why}): calls={self.calls} "
+        return (f"{TAG} dep8 {self.lever} engagement on this rank ({why}): calls={self.calls} "
                 f"launched={self.launched} engaged_frac={frac:.4f} not_called={self.not_called} fallbacks={fb}")
 
     def write(self, why: str) -> None:

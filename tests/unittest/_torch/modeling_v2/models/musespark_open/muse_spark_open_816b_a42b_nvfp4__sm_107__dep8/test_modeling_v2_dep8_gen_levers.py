@@ -57,11 +57,13 @@ def test_the_gen_levers_are_no_fast_path_and_in_no_composition():
         for paths in modeling.TARGET_PATHS.values():
             assert name not in paths.served
     assert "global_verify_split_kv" not in {name for name, _ in layers.CONSTRUCT_INSTALLERS}
+    assert "swa_tc_decode" not in {name for name, _ in layers.CONSTRUCT_INSTALLERS}
 
 
 def test_construct_with_no_lever_installs_nothing(monkeypatch):
     calls = []
     monkeypatch.setattr(layers, "install_global_verify_split_kv", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(layers, "install_swa_tc_decode", lambda *a, **k: calls.append(a))
     assert gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, {}) == ()
     assert gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, {ENV: "a2a_verify_256"}) == ()
     assert calls == []
@@ -78,6 +80,60 @@ def test_construct_installs_k1a_on_dflash7_only(monkeypatch):
         with pytest.raises(ValueError, match="needs DFlash with 7 drafts"):
             gen_levers.construct_gen_levers(text, config, dispatch.NO_PATHS, env)
     assert len(calls) == 1
+
+
+def test_construct_installs_swa_tc_decode_on_dflash7_only(monkeypatch):
+    """swa_tc_decode: installed at construction after global_verify_split_kv, DFlash with 7 drafts only (its kernel
+    takes 8 query rows per request)."""
+    calls = []
+    monkeypatch.setattr(layers, "install_global_verify_split_kv", lambda model, plan, **kw: calls.append("global"))
+    monkeypatch.setattr(layers, "install_swa_tc_decode", lambda model, plan, **kw: calls.append((model, plan, kw)))
+    assert gen_levers.LEVERS.index("swa_tc_decode") == gen_levers.LEVERS.index("global_verify_split_kv") + 1
+    text = object()
+    env = {ENV: "swa_tc_decode,global_verify_split_kv"}
+    assert gen_levers.construct_gen_levers(text, _dflash_config(), dispatch.NO_PATHS, env) == (
+        "global_verify_split_kv", "swa_tc_decode")
+    assert calls == ["global", (text, dispatch.NO_PATHS, {})]
+    env = {ENV: "swa_tc_decode", gen_levers.SWA_TC_MAX_REQUESTS_ENV: "40"}
+    gen_levers.construct_gen_levers(text, _dflash_config(), dispatch.NO_PATHS, env)
+    assert calls[-1] == (text, dispatch.NO_PATHS, {"max_requests": 40})
+    for config in (SimpleNamespace(spec_config=None), _dflash_config(3)):
+        with pytest.raises(ValueError, match="swa_tc_decode needs DFlash with 7 drafts"):
+            gen_levers.construct_gen_levers(text, config, dispatch.NO_PATHS, {ENV: "swa_tc_decode"})
+    assert len(calls) == 3
+
+
+def test_swa_tc_params_default_parse_and_refuse():
+    key = gen_levers.SWA_TC_MAX_REQUESTS_ENV
+    on = {ENV: "swa_tc_decode"}
+    assert gen_levers.swa_tc_params({}) == gen_levers.swa_tc_params(on) == {"max_requests": None}
+    assert gen_levers.swa_tc_params({**on, key: " 36 "}) == {"max_requests": 36}
+    for bad, match in (("21", "22..40"), ("41", "22..40"), ("x", "not an integer")):
+        with pytest.raises(ValueError, match=match):
+            gen_levers.swa_tc_params({**on, key: bad})
+    with pytest.raises(ValueError, match="without the gen lever swa_tc_decode"):
+        gen_levers.swa_tc_params({ENV: "global_verify_split_kv", key: "36"})
+
+
+def test_install_swa_tc_decode_refuses_a_range_past_the_measured_batches():
+    for most in (21, 41):
+        with pytest.raises(ValueError, match=f"max_requests {most} outside 22..40"):
+            layers.install_swa_tc_decode(SimpleNamespace(layers=[]), dispatch.NO_PATHS, max_requests=most)
+
+
+def test_the_verify_census_lines_name_their_lever():
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.kernels.global_verify_split_kv import (  # noqa: E501
+        attention as verify,
+    )
+
+    assert verify.CENSUS.lever == "global_verify_split_kv" and verify.CENSUS.layer == "a global layer"
+    census = verify.VerifyCensus(every=2, lever="swa_tc_decode", layer="a sliding-window layer")
+    census.record(SimpleNamespace(launched=True, fallback=None))
+    census.record(SimpleNamespace(launched=False, fallback="another window"))
+    assert census.line("t") == (f"{dispatch.TAG} dep8 swa_tc_decode engagement on this rank (t): calls=2 launched=1 "
+                                "engaged_frac=0.5000 not_called=0 fallbacks=another window:1")
+    assert verify.VerifyCensus().line("t") == (f"{dispatch.TAG} dep8 global_verify_split_kv engagement on this rank "
+                                               "(t): calls=0 launched=0 engaged_frac=0.0000 not_called=0 fallbacks=-")
 
 
 def test_construct_installs_the_inplace_drafter_arena_on_dflash7_only(monkeypatch):

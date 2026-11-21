@@ -447,8 +447,8 @@ class Dep8Attention(MuseSparkOpenAttention):
     #: ``LayerContextFmha``; re-classed ``LayerContextFmhaFuse`` by ``context_fuse_fmha``); set on
     #: the global layers only.
     _d8_ctx_fmha: Any = None
-    #: ``global_verify_split_kv``: the layer's verify-step decode FMHA (``kernels.global_verify_split_kv``
-    #: ``LayerVerify``); set on the global layers of the DFlash composition only.
+    #: The layer's verify-step decode FMHA: ``global_verify_split_kv``'s ``LayerVerify`` on the global layers,
+    #: ``swa_tc_decode``'s ``LayerSwaDecode`` on the sliding-window layers (DFlash compositions only).
     _d8_verify: Any = None
     #: ctx lever ``ctx_head_split``: the rank's ``kernels.head_split.runtime.HeadSplitRuntime``; set on the global layers.
     _d8_head_split: Any = None
@@ -557,9 +557,9 @@ class Dep8Attention(MuseSparkOpenAttention):
                 return out, None
         kernel = context.choose(self, q, attn_metadata, output) if plain and context is not None else None
         # context_gen_fmha: the built-in method with the layer's FMHA manager armed for this one
-        # call when the route chose the generation kernel; global_verify_split_kv: else, on a pure
-        # decode (verify) step, the built-in method with its decode FMHA call intercepted; the
-        # built-in method unchanged otherwise.
+        # call when the route chose the generation kernel; global_verify_split_kv / swa_tc_decode:
+        # else, on a pure decode (verify) step, the built-in method with its decode FMHA call
+        # intercepted; the built-in method unchanged otherwise.
         verify = self._d8_verify if kernel is None else None
         if kernel is not None:
             scope = context.armed(self, kernel)

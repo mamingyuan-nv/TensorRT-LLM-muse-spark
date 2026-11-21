@@ -11,6 +11,7 @@ It is on only for a deployment whose environment names it::
     MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS=<int>  global_verify_split_kv's fewest sequences (2..; default 6)
     MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING=<int>          its one-term (E4M3 Q) ring depth in pages on sm107 (multiple of 4; 16);
                                                            sm103 keeps its table's 20 (the INFO line says so)
+    MUSESPARK_OPEN_DEP8_SWA_TC_MAX_REQUESTS=<int>          swa_tc_decode's most sequences (22..40; default 32)
 
 The levers (lossless in kind: no new low-precision format; the AgentX parity rule's lossy levers
 live in ``levers``):
@@ -24,6 +25,15 @@ live in ``levers``):
   call's K/V append and Q quantization run flashinfer's generation preprocess). DFlash
   (``dflash7``) deployments only: named elsewhere it raises. Installed at construction (its kernel
   builds compile before any capture), collectively over the TP group like a construct fast path.
+* ``swa_tc_decode`` (``kernels/swa_tc_decode``): on the 46 sliding-window layers' pure decode steps of
+  22..32 requests (``MUSESPARK_OPEN_DEP8_SWA_TC_MAX_REQUESTS`` raises the most to 40) under DFlash the built-in attention runs with its trtllm-gen decode FMHA call intercepted (the
+  stand-in of ``global_verify_split_kv``) and replaced by ``SwaTcDecodeKernel``, a tcgen05 kernel of one CTA per
+  (request, KV-head pair) over the request's 2,048-key window, two CTAs per SM (GB300 one-layer graph replays at
+  20k-key contexts: 22 requests 33.1 -> 30.5 us, 30 41.8 -> 31.5 us). Not bitwise the built-in FMHA: accuracy-gated
+  (error against an fp64 attention no worse than the trtllm-gen kernel's at every measured batch of the default range;
+  34..38 requests: 25 % faster, 0.007..0.056 % above it; GSM8K + natural acceptance length in a full run before a
+  scored run takes it). Steps outside the range run the built-in call unchanged. GB300 (sm_103) and DFlash (``dflash7``) only: named elsewhere it raises. Installed at construction (the
+  kernel compiles before any capture), collectively over the TP group.
 * ``a2a_verify_256`` (K2, tag ``v2s8df-k2``): the MoE rounds of 129..256 tokens per rank (DFlash
   verify steps of 17..32 requests x 8 rows) run the target's one-hop a2a protocols (``a2a_stack``
   20..256, ``a2a_decode``'s v2 1..256) instead of the stock dispatch + ``a2a_context_combine``.
@@ -296,7 +306,7 @@ from . import dispatch as _dispatch
 ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 
 #: Every gen lever, in install order.
-LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
+LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "swa_tc_decode", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
                             "a2a_dispatch_tok", "a2a_dispatch_lean",
                             "expert_tactic_rows", "cute_fc1", "cute_fc1_early_release", "bf16_expert_tactics_gen",
@@ -315,6 +325,9 @@ DFLASH_KEY = "dflash7"
 ARENA_RUNWAY = 256
 MIN_REQUESTS_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_MIN_REQUESTS"
 RING_ENV = "MUSESPARK_OPEN_DEP8_VERIFY_SPLITKV_RING"
+#: ``swa_tc_decode``'s most sequences per step: 22..40 (the measured batches; default 32).
+SWA_TC_MAX_REQUESTS_ENV = "MUSESPARK_OPEN_DEP8_SWA_TC_MAX_REQUESTS"
+SWA_TC_MAX_REQUESTS_RANGE = (22, 40)
 #: b690 port gate of ``store_fold``: its length kernel gained the b690 dummy-slot emptying (``ops/spec/store_fold``,
 #: ``dummy_slot``) and was not yet run on a GPU in this tree. Unless this is "1" (set it once
 #: ``test_store_fold_op_is_bitwise_its_reference`` and ``test_worker_fold_is_bitwise_the_builtin_eager[store]`` /
@@ -398,6 +411,23 @@ def verify_params(environ: Mapping[str, str] = os.environ) -> dict:
     return {"min_requests": min_requests, "ring": ring}
 
 
+def swa_tc_params(environ: Mapping[str, str] = os.environ) -> dict:
+    """``{"max_requests"}`` of ``swa_tc_decode`` (None = the kernel module's default, 32).
+
+    Raises:
+        ValueError: a malformed value, one outside ``SWA_TC_MAX_REQUESTS_RANGE``, or one set while ``swa_tc_decode``
+            is not named.
+    """
+    max_requests = _int_env(environ, SWA_TC_MAX_REQUESTS_ENV)
+    lo, hi = SWA_TC_MAX_REQUESTS_RANGE
+    if max_requests is not None and not lo <= max_requests <= hi:
+        raise ValueError(f"{_dispatch.TAG} dep8 {SWA_TC_MAX_REQUESTS_ENV}={max_requests}: {lo}..{hi} (the measured "
+                         "batches)")
+    if max_requests is not None and not enabled("swa_tc_decode", environ):
+        raise ValueError(f"{_dispatch.TAG} dep8 {SWA_TC_MAX_REQUESTS_ENV} set without the gen lever swa_tc_decode")
+    return {"max_requests": max_requests}
+
+
 def _ring_note() -> str:
     """For the INFO line on a device other than sm107: ``RING_ENV`` sets sm107's one-term ring only
     (``multi_request_split_kv.configure``), so name the depth this device's table gives. Empty on sm107 (and
@@ -424,6 +454,7 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
     """
     names = requested(environ)
     params = verify_params(environ)
+    swa = swa_tc_params(environ)
     row_overrides(environ)  # a malformed value or the value without its lever raises at construction
     if not names:
         return ()
@@ -454,6 +485,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
         kwargs = {} if params["min_requests"] is None else {"min_requests": params["min_requests"]}
         _layers.install_global_verify_split_kv(text_model, plan, **kwargs)
         installed.append("global_verify_split_kv")
+    if "swa_tc_decode" in names:
+        install_swa_tc_decode(text_model, model_config, plan, swa["max_requests"])
+        installed.append("swa_tc_decode")
     if "drafter_arena_inplace" in names:
         install_drafter_arena_inplace(model_config)
         installed.append("drafter_arena_inplace")
@@ -519,6 +553,27 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
         f"a2a round envelope {a2a_round_max(256, environ)} tokens per rank (GEN LEVER, not a fast path)"
     )
     return tuple(installed)
+
+
+def install_swa_tc_decode(text_model: Any, model_config: Any, plan: Any,
+                          max_requests: Optional[int] = None) -> Tuple[int, ...]:
+    """``swa_tc_decode``: the sliding-window layers' verify-step decode FMHA on ``SwaTcDecodeKernel``
+    (``layers.install_swa_tc_decode``; ``max_requests`` None = its default). Returns the layers' indices.
+
+    Raises:
+        ValueError: on a deployment that is not DFlash with 7 drafts (8 query rows per request), or refused by the
+            installer (agreed over the TP group).
+    """
+    spec = _dispatch.speculation_of(getattr(model_config, "spec_config", None))
+    if spec != DFLASH_KEY:
+        raise ValueError(
+            f"{_dispatch.TAG} dep8 gen lever swa_tc_decode needs DFlash with 7 drafts ({DFLASH_KEY}); "
+            f"this deployment's speculation is {spec!r}"
+        )
+    from . import layers as _layers
+
+    kwargs = {} if max_requests is None else {"max_requests": max_requests}
+    return _layers.install_swa_tc_decode(text_model, plan, **kwargs)
 
 
 def install_bf16_expert_tactics_gen(text_model: Any, model_config: Any, environ: Mapping[str, str] = os.environ) -> Tuple[int, ...]:
