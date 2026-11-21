@@ -132,6 +132,13 @@ live in ``levers``):
   ``MUSESPARK_OPEN_DEP8_CUTE_FC1_MIN_ROWS`` (rows below keep the served experts) and
   ``MUSESPARK_OPEN_DEP8_CUTE_FC1_CHECK=N`` (bitwise check of the first N eager rounds against the served experts;
   a mismatch raises). Kernels/buffers: ``kernels/a2a_stack/cute_fc1.py``, ``ops/moe/cute_fc1_prerouted.py``.
+* ``cute_fc1_early_release`` (load, with ``cute_fc1``): the CuTe FC1's SwiGLU epilogue frees the overlapping
+  accumulator (MMA N 256: two 256-column buffers 48 columns apart) right after loading the one 64-column subtile that
+  holds the overlapped columns, instead of after a whole subtile pair (after both pairs in phase 0), so the next
+  tile's MMA no longer waits on the epilogue (``BlockScaledContiguousGatherGroupedGemmKernel.early_acc_release``).
+  Only the release moves: every FC1 output byte and block scale is bitwise the default kernel's. One GB300, DEP16
+  decode call, cold weights: FC1+FC2 -6.3 us at 41 tiles (hot rank), -5.9 on the real hottest-rank routing, -1.4 at
+  16 tiles, -1.0 at 12 (never slower; gen_dep16_opt/03_microbench/roofline_gemm, README 4e).
 * ``bf16_expert_tactics_gen`` (construct; gen16w6): the two BF16-expert layers (0 and 61, the built-in MoE call through
   FlashInfer's TRTLLM-Gen BF16 MoE) run their decode call at the tactic ``GEN_BF16_EXPERT_TACTICS`` names instead of
   the untuned fallback (the tile-64 ``bmm_Bfloat16_..._t128x64x128`` kernel), through the ctx lever's scoped
@@ -292,7 +299,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
                             "a2a_dispatch_tok", "a2a_dispatch_lean",
-                            "expert_tactic_rows", "cute_fc1", "bf16_expert_tactics_gen",
+                            "expert_tactic_rows", "cute_fc1", "cute_fc1_early_release", "bf16_expert_tactics_gen",
                             "drafter_conv_fused",
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
                             "drafter_window_attention",
@@ -424,6 +431,9 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
                        tuple(n for n in names if n == "drafter_arena_inplace"))
     if "dense_lt_rows" in names and "dense_lt_algos" not in names:
         raise ValueError(f"{_dispatch.TAG} dep8 gen lever dense_lt_rows needs dense_lt_algos (it extends that table)")
+    if "cute_fc1_early_release" in names and "cute_fc1" not in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever cute_fc1_early_release needs cute_fc1 (it changes that "
+                         "lever's FC1 kernel)")
     if "drafter_topk_v2" in names and "drafter_logit_fold" not in names:
         raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2 needs drafter_logit_fold (it replaces that "
                          "fold's first launch)")
@@ -919,6 +929,25 @@ def install_expert_tactic_rows(shell: Any, environ: Mapping[str, str] = os.envir
     return count
 
 
+def install_cute_fc1_early_release() -> bool:
+    """``cute_fc1_early_release``: the CuTe FC1 kernel class frees its overlapping accumulator after the overlapped
+    subtile (``early_acc_release``); the FC1 runner's compiled kernels are dropped so the next call compiles with it.
+    Process-wide and bitwise (only when the accumulator is released moves). Returns whether this call set it.
+    """
+    from tensorrt_llm._torch.cute_dsl_kernels.blackwell.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (  # noqa: E501
+        BlockScaledContiguousGatherGroupedGemmKernel as _Kernel,
+    )
+    from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops as _ops
+
+    if _Kernel.early_acc_release:
+        return False
+    _Kernel.early_acc_release = True
+    _ops.Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner.kernel_cache.clear()
+    logger.info(f"{_dispatch.TAG} dep8 gen lever cute_fc1_early_release: the CuTe FC1 epilogue frees its overlapping "
+                "accumulator after the overlapped subtile (bitwise; the next tile's MMA starts sooner)")
+    return True
+
+
 def install_cute_fc1(shell: Any) -> bool:
     """``cute_fc1`` (gen16w5): every a2a_stack protocol's tile-128 rounds run FC1 on the CuTe DSL gather grouped GEMM
     and FC2 on TRTLLM-Gen (``kernels/a2a_stack/cute_fc1``). Load stage, after ``sm103_expert_stack`` (and
@@ -1389,6 +1418,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         done.append("expert_tactic_rows")
     if "cute_fc1" in names and install_cute_fc1(shell):
         done.append("cute_fc1")
+    if "cute_fc1_early_release" in names and install_cute_fc1_early_release():
+        done.append("cute_fc1_early_release")
     if "vocab_parallel_embed" in names:
         from . import mem_levers as _mem
 
