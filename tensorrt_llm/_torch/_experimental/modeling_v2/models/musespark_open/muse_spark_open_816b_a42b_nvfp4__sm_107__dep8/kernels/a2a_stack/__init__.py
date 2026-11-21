@@ -101,6 +101,9 @@ class StackProtocol:
         #: r25a (gen lever a2a_dispatch_lean): the token-grid dispatch's LEAN instantiation -- the same writes and
         #: values, the receive / histogram polls issued per group of sources (needs ``token_grid``).
         self.lean = False
+        #: gen16w5 (gen lever cute_fc1): this layer's ``cute_fc1.CuteFc1Call``; a round it takes runs the CuTe FC1
+        #: + TRTLLM-Gen FC2 on the same metadata. None: the served experts on every round.
+        self.cute_fc1 = None
         self.min_tokens = min_tokens(state.ep)
         self.max_tokens = transport.MAX_TOKENS
         #: The refusal of a round outside the stack's band (expected: not logged).
@@ -234,10 +237,14 @@ class StackProtocol:
         )
         meta = state.buffers
         metadata = (meta["e2p"], meta["p2t"], meta["cta_batch"], meta["cta_mnlim"], meta["num_nonexit"], meta["perm_size"])
-        gemm2 = prerouted_experts(
-            x_fp4, x_sf.reshape(-1), ids, scales, metadata, arguments, tile, config, meta,
-            max(sizes[1], sizes[2]), sizes[2],
-        )
+        cute = getattr(self, "cute_fc1", None)
+        if cute is not None and cute.takes(tile, rows):
+            gemm2 = cute.experts(x_fp4, x_sf, ids, scales, metadata, arguments, tile, config, meta, sizes)
+        else:
+            gemm2 = prerouted_experts(
+                x_fp4, x_sf.reshape(-1), ids, scales, metadata, arguments, tile, config, meta,
+                max(sizes[1], sizes[2]), sizes[2],
+            )
         finalize_push(
             gemm2, sizes[2], meta["e2p"], scales, moe.post_expert_norm_weight, moe.post_expert_norm_eps, None,
             state.lx, state.hy, comm.ep_rank, comm.ep_size, rmax, par, True, pdl=self.pdl,
@@ -352,7 +359,6 @@ def install(shell: Any, plan: Any) -> None:
     from ...moe import Dep8MoE
     from ...ops.comm._a2a import library as a2a_library
     from ...ops.moe._prerouted import library as moe_library
-    from ..flat_moe import expert_arguments
 
     text_model = shell.llm.model
     comms = moe_comms(text_model)
@@ -383,24 +389,7 @@ def install(shell: Any, plan: Any) -> None:
     # The persistent buffer set: every call shape of the stack's band at the tactic each bucket names.
     _, moe0, comm0 = layers[0]
     ep = comm0.ep_size
-    arguments = expert_arguments(moe0.experts.backend)
-    need = [0] * 10
-    configs = {}
-    for rmax in range(min_tokens(ep), transport.MAX_TOKENS + 1):
-        rows = ep * rmax
-        tile, config = tactic_of(moe0, rows)
-        if tile not in transport.TILES:
-            continue
-        ok, _default = moe_lib.valid(tile, int(arguments["act_type"]), rows, 8, 4096, int(arguments["intermediate_size"]),
-                                     int(arguments["local_num_experts"]), config)
-        if not ok:
-            raise ValueError(f"{TAG} dep8 a2a_stack cannot serve: the tactic [{tile}, {config}] of {rows} rows is not a "
-                             "valid config of the runner")
-        configs[rows] = (tile, config)
-        sizes = moe_lib.sizes(tile, int(arguments["act_type"]), rows, 8, 4096, int(arguments["intermediate_size"]),
-                              int(arguments["num_experts"]), int(arguments["local_expert_offset"]),
-                              int(arguments["local_num_experts"]), config)
-        need = [max(a, b) for a, b in zip(need, sizes)]
+    need, configs, _outside = band_tactics(moe0, ep, moe_lib)
 
     regions = {}
     for _, moe, comm in layers:
@@ -428,6 +417,40 @@ def install(shell: Any, plan: Any) -> None:
         f"combine; {len(regions)} region set(s) of {state.lx_bytes / 2**20:.2f} + {state.hy_bytes / 2**20:.2f} MiB and "
         f"{buffer_mib:.1f} MiB of expert buffers per rank; other rounds on a2a_v2 / the stock kernels"
     )
+
+
+def band_tactics(moe0: Any, ep: int, moe_lib: Any) -> Tuple[List[int], Dict[int, Tuple[int, int]], List[int]]:
+    """``(need, configs, outside)`` of the stack's band under ``moe0``'s CURRENT expert tactics (its table and any
+    ``expert_tactic_rows`` spans): the runner's ``sizes`` maxima over every round the stack takes (``_buffers``),
+    ``dispatched rows -> (tile, config)`` of those rounds, and the dispatched rows of the band whose tile is not a
+    stack tile (those rounds run the v2 protocol).
+
+    Raises:
+        ValueError: a tactic of the band that the runner does not list as valid at its rows.
+    """
+    from ..flat_moe import expert_arguments
+
+    arguments = expert_arguments(moe0.experts.backend)
+    need = [0] * 10
+    configs: Dict[int, Tuple[int, int]] = {}
+    outside: List[int] = []
+    for rmax in range(min_tokens(ep), transport.MAX_TOKENS + 1):
+        rows = ep * rmax
+        tile, config = tactic_of(moe0, rows)
+        if tile not in transport.TILES:
+            outside.append(rows)
+            continue
+        ok, _default = moe_lib.valid(tile, int(arguments["act_type"]), rows, 8, 4096, int(arguments["intermediate_size"]),
+                                     int(arguments["local_num_experts"]), config)
+        if not ok:
+            raise ValueError(f"{TAG} dep8 a2a_stack cannot serve: the tactic [{tile}, {config}] of {rows} rows is not a "
+                             "valid config of the runner")
+        configs[rows] = (tile, config)
+        sizes = moe_lib.sizes(tile, int(arguments["act_type"]), rows, 8, 4096, int(arguments["intermediate_size"]),
+                              int(arguments["num_experts"]), int(arguments["local_expert_offset"]),
+                              int(arguments["local_num_experts"]), config)
+        need = [max(a, b) for a, b in zip(need, sizes)]
+    return need, configs, outside
 
 
 def _buffers(ep: int, need: Sequence[int]) -> Dict[str, torch.Tensor]:

@@ -4149,8 +4149,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
             return self.__class__.tuning_config_cache[key]
 
-        def forward(self, inputs: List,
-                    tactic: Optional[tuple]) -> torch.Tensor:
+        def forward(self,
+                    inputs: List,
+                    tactic: Optional[tuple],
+                    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+                    ) -> torch.Tensor:
             """Forward pass.
 
             Input layout:
@@ -4164,6 +4167,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 7: permuted_idx_to_expanded_idx    - tensor
                 8: num_non_exiting_tiles           - tensor
                 9: global_sf                       - tensor
+
+            ``out``: optional caller buffers ``(c, c_sf)`` the kernel writes
+            instead of fresh ones (contiguous, at least ``m * n_out / 2`` and
+            ``m * n_out / sf_vec`` bytes; returned as views of that shape).
             """
             a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, \
                 tile_idx_to_mn_limit, permuted_idx_to_expanded_idx, \
@@ -4237,11 +4244,27 @@ if IS_CUTLASS_DSL_AVAILABLE:
             assert global_sf.dtype == torch.float32
             assert global_sf.numel() == 1
 
-            # Allocate output tensors
-            c = torch.empty(m, interm_size // 2, dtype=a.dtype, device=a.device)
-            c_sf = torch.empty(m * interm_size // self.scaling_vector_size,
-                               dtype=a_sf.dtype,
-                               device=a_sf.device)
+            # Allocate output tensors (or view the caller's)
+            if out is None:
+                c = torch.empty(m,
+                                interm_size // 2,
+                                dtype=a.dtype,
+                                device=a.device)
+                c_sf = torch.empty(m * interm_size //
+                                   self.scaling_vector_size,
+                                   dtype=a_sf.dtype,
+                                   device=a_sf.device)
+            else:
+                c_buf, c_sf_buf = out
+                c_bytes = m * interm_size // 2
+                sf_bytes = m * interm_size // self.scaling_vector_size
+                assert c_buf.is_contiguous() and c_sf_buf.is_contiguous()
+                assert c_buf.numel() * c_buf.element_size() >= c_bytes
+                assert c_sf_buf.numel() * c_sf_buf.element_size(
+                ) >= sf_bytes
+                c = c_buf.view(torch.uint8).reshape(-1)[:c_bytes].view(
+                    a.dtype).view(m, interm_size // 2)
+                c_sf = c_sf_buf.view(torch.uint8).reshape(-1)[:sf_bytes]
 
             # Create pointers.
             a_ptr = make_ptr(cutlass.Float4E2M1FN,

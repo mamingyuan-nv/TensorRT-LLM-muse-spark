@@ -123,6 +123,15 @@ live in ``levers``):
   agreed: each pair listed by the runner at every multiple of 8 in its span and its tile one the dispatch
   writes. Lossless only for a pair measured bitwise the bucket's tactic at those rows (the lab bench); the
   lever does not check bits.
+* ``cute_fc1`` (load, after ``sm103_expert_stack`` / ``expert_tactic_rows``; gen16w5): every a2a_stack round at tile 128
+  runs FC1 (gather + NVFP4 grouped GEMM + SwiGLU + NVFP4 requant) on the SM100-family CuTe DSL kernel (MMA (128, 256),
+  cluster (1, 1)) reading the dispatch's own CTA tables and ``p2t`` (runner top_k 1: ``p2t`` is the kernel's
+  permuted-to-row index), into the stack's ``gemm1_output`` buffers, and FC2 on TRTLLM-Gen's kernel of the same config
+  (prerouted glue ABI 2, ``run_gemm2``). Bitwise the served [128, 5] FC2 rows; on one B300 the CuTe FC1 is no slower
+  than TRTLLM-Gen's on a cold rank and 7-20 us faster on a hot one (the lockstep pace). Optional
+  ``MUSESPARK_OPEN_DEP8_CUTE_FC1_MIN_ROWS`` (rows below keep the served experts) and
+  ``MUSESPARK_OPEN_DEP8_CUTE_FC1_CHECK=N`` (bitwise check of the first N eager rounds against the served experts;
+  a mismatch raises). Kernels/buffers: ``kernels/a2a_stack/cute_fc1.py``, ``ops/moe/cute_fc1_prerouted.py``.
 * ``drafter_conv_fused`` (``ops/spec/dflash2_block_conv``, the colleague's TEP entry copied): the DFlash 2
   drafter's block convolutions (4 per drafter layer, 20 per verify step) run as one Triton launch each
   instead of the image's torch chain of ~8 elementwise launches, bitwise (the op rounds where the chain
@@ -269,7 +278,7 @@ ENV = "MUSESPARK_OPEN_DEP8_GEN_LEVERS"
 LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "a2a_bf16_rows", "drafter_arena_inplace", "prep_rows", "route_fused",
                             "router_pool_overlap_512", "router_fused_sum", "router_tail", "router_staged", "sm103_expert_stack",
                             "a2a_dispatch_tok", "a2a_dispatch_lean",
-                            "expert_tactic_rows",
+                            "expert_tactic_rows", "cute_fc1",
                             "drafter_conv_fused",
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
                             "drafter_window_attention",
@@ -840,6 +849,48 @@ def install_expert_tactic_rows(shell: Any, environ: Mapping[str, str] = os.envir
     return count
 
 
+def install_cute_fc1(shell: Any) -> bool:
+    """``cute_fc1`` (gen16w5): every a2a_stack protocol's tile-128 rounds run FC1 on the CuTe DSL gather grouped GEMM
+    and FC2 on TRTLLM-Gen (``kernels/a2a_stack/cute_fc1``). Load stage, after ``sm103_expert_stack`` (and
+    ``expert_tactic_rows``, whose buffers it grows on top of). Returns whether this call installed it (False: already
+    there). Collective over the TP group (refusal agreed).
+
+    Raises:
+        ValueError: no a2a_stack protocol, a layer refuses, or the device is not sm103.
+    """
+    from .comm import moe_comms
+    from .kernels.a2a_stack import StackProtocol
+    from .kernels.a2a_stack import cute_fc1 as _cute_fc1
+    from .moe import Dep8MoE
+
+    text_model = shell.llm.model
+    layers = []
+    for (index, comm), layer in zip(moe_comms(text_model), text_model.layers):
+        moe = getattr(layer, "feed_forward", None)
+        protos = [p for p in getattr(comm, "_d8_protocols", ()) if isinstance(p, StackProtocol)]
+        if isinstance(moe, Dep8MoE) and protos:
+            layers.append((index, moe, comm, protos[0]))
+    if layers and all(getattr(p, "cute_fc1", None) is not None for _, _, _, p in layers):
+        return False
+    ep = layers[0][2].ep_size if layers else 0
+    grown: list = []
+
+    def install():
+        grown.extend(_cute_fc1.install(layers, ep, logger.info))
+        return len(layers)
+
+    count = _dispatch.agreed_install(_weights_mapping(shell), install)
+    logger.info(
+        f"{_dispatch.TAG} dep8 gen lever cute_fc1: {count} a2a_stack layers run FC1 on the CuTe DSL gather grouped GEMM "
+        f"(tile 128, MMA (128, 256), cluster (1, 1), index = the dispatch's p2t) and FC2 on TRTLLM-Gen for rounds at "
+        f"tile 128 and >= {os.environ.get(_cute_fc1.MIN_ROWS_ENV, '0') or '0'} dispatched rows"
+        + (f"; buffers grown: {', '.join(grown)}" if grown else "; buffers already large enough")
+        + (f"; bitwise check of the first {os.environ.get(_cute_fc1.CHECK_ENV)} eager rounds"
+           if os.environ.get(_cute_fc1.CHECK_ENV, "0").strip() not in ("", "0") else "")
+    )
+    return True
+
+
 def install_sm103_expert_stack(shell: Any) -> bool:
     """``sm103_expert_stack``: ``expert_tactics`` + ``a2a_stack`` on the gen role of a GB300 deployment (module
     docstring). Returns whether the stack protocol was newly installed (False: already there). Collective over the
@@ -1266,6 +1317,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
         done.append("a2a_dispatch_lean")
     if "expert_tactic_rows" in names and install_expert_tactic_rows(shell, environ):
         done.append("expert_tactic_rows")
+    if "cute_fc1" in names and install_cute_fc1(shell):
+        done.append("cute_fc1")
     if "vocab_parallel_embed" in names:
         from . import mem_levers as _mem
 

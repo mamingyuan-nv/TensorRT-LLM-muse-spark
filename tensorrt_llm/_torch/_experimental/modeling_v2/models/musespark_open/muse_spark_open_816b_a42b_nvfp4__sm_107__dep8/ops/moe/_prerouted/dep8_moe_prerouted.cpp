@@ -16,6 +16,7 @@
 #include "tensorrt_llm/kernels/quantization.h"
 #include <cstdio>
 #include <exception>
+#include <vector>
 
 // tensorrt_llm/common/envUtils.h's declaration (that header is not among the copied ones; the function is exported by
 // libtensorrt_llm.so under this name).
@@ -39,6 +40,12 @@ struct Ctx
     tk::MoE::Runner* moe;
     tk::Routing::Runner* routing;
     int tile;
+    // ABI 2: FC2 alone (the second GEMM MoE::Runner::run launches) for a caller that ran FC1 itself, and the FC2
+    // config of each MoE config (MoE::Runner pairs every passing FC1 config with every passing FC2 config, FC1
+    // outer: MoE config c -> FC2 config gemm2Passing[c % gemm2Passing.size()]).
+    tk::Gemm2::Runner* gemm2;
+    std::vector<int64_t> gemm2Passing;
+    size_t gemm1PassingCount;
 };
 
 // One call's arguments (ctypes mirror in library.py). Pointers may be null where the op passes nullopt.
@@ -100,7 +107,7 @@ void fill(tk::MoE::MoERunnerArgs& args, int T, int K, int H, int I, int E, int l
 
 EXPORT int dep8_moe_prerouted_abi()
 {
-    return 1;
+    return 2;
 }
 
 EXPORT int dep8_moe_prerouted_run_args_size()
@@ -124,6 +131,13 @@ EXPORT void* dep8_moe_prerouted_create(int tile, int act_type)
             static_cast<tensorrt_llm::kernels::ActType>(act_type), false);
         c->routing = new tk::Routing::Runner(tile);
         c->tile = tile;
+        // The same FC2 runner MoE::Runner builds (runner.cu: MoE::Runner::Runner): E2m1 x E2m1 -> BF16, no DeepSeek
+        // FP8, the tile, not fine-grained.
+        c->gemm2 = new tk::Gemm2::Runner(btg::Dtype::E2m1, btg::Dtype::E2m1, btg::Dtype::Bfloat16, false, tile, false);
+        c->gemm2Passing = c->gemm2->getPassingConfigIndices();
+        tk::PermuteGemm1::Runner gemm1(btg::Dtype::E2m1, btg::Dtype::E2m1, false, tile,
+            static_cast<tensorrt_llm::kernels::ActType>(act_type), false);
+        c->gemm1PassingCount = gemm1.getPassingConfigIndices().size();
         return c;
     }
     catch (std::exception const& e)
@@ -236,6 +250,44 @@ EXPORT int dep8_moe_prerouted_run(void* ctx, RunArgs const* a, cudaStream_t stre
     catch (std::exception const& e)
     {
         fprintf(stderr, "dep8_moe_prerouted_run: %s\n", e.what());
+        return -1;
+    }
+}
+
+// ABI 2: the FC2 (gemm2) MoE::Runner::run launches for MoE config ``config``, alone, on FC1 output the caller wrote
+// into ``gemm1_output`` / ``gemm1_output_scale`` (TRTLLM-Gen's layouts: [rows, I/2] e2m1x2 and the 128x4-swizzled e4m3
+// block scales) -- the same kernel, arguments and workspace as the second launch of ``dep8_moe_prerouted_run``.
+EXPORT int dep8_moe_prerouted_gemm2_config(void* ctx, int64_t config)
+{
+    auto* c = static_cast<Ctx*>(ctx);
+    size_t const n2 = c->gemm2Passing.size();
+    if (config < 0 || n2 == 0 || static_cast<size_t>(config) >= n2 * c->gemm1PassingCount)
+        return -1;
+    return static_cast<int>(c->gemm2Passing[static_cast<size_t>(config) % n2]);
+}
+
+EXPORT int dep8_moe_prerouted_run_gemm2(void* ctx, RunArgs const* a, cudaStream_t stream)
+{
+    auto* c = static_cast<Ctx*>(ctx);
+    try
+    {
+        int const g2 = dep8_moe_prerouted_gemm2_config(ctx, a->config);
+        if (g2 < 0)
+        {
+            fprintf(stderr, "dep8_moe_prerouted_run_gemm2: MoE config %ld has no FC2 config\n", (long) a->config);
+            return -1;
+        }
+        c->gemm2->run(a->gemm1_output, a->gemm1_output_scale, a->gemm2_weights, a->gemm2_weights_scale,
+            static_cast<float*>(a->output2_scales_scalar), static_cast<float*>(a->gemm2_bias), a->gemm2_output, nullptr,
+            a->top_k, a->hidden_size, a->intermediate_size, a->local_num_experts, a->num_tokens,
+            static_cast<int32_t*>(a->num_non_exiting_ctas), static_cast<int32_t*>(a->permuted_idx_size),
+            static_cast<int32_t*>(a->cta_idx_xy_to_batch_idx), static_cast<int32_t*>(a->cta_idx_xy_to_mn_limit),
+            a->bmm2_workspace, a->device, stream, g2, a->hidden_size, a->intermediate_size);
+        return 0;
+    }
+    catch (std::exception const& e)
+    {
+        fprintf(stderr, "dep8_moe_prerouted_run_gemm2: %s\n", e.what());
         return -1;
     }
 }

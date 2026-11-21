@@ -28,7 +28,9 @@ from ... import _jit
 SOURCE_DIR = pathlib.Path(__file__).resolve().parent
 INCLUDE_DIR = SOURCE_DIR / "include"
 MANIFEST = "include/MANIFEST.sha256"
-ABI = 1
+#: ABI 2 (gen16w5): ``dep8_moe_prerouted_run_gemm2`` / ``dep8_moe_prerouted_gemm2_config`` (FC2 alone, for a caller
+#: that ran FC1 itself: gen lever ``cute_fc1``).
+ABI = 2
 
 #: The image build's preprocessor definitions for the TensorRT-LLM C++ sources the headers come from
 #: (``cpp/build`` of the image's source tree: its compile commands for ``thop/moe``).
@@ -104,6 +106,10 @@ def _bind(path: str) -> SimpleNamespace:
     lib.dep8_moe_prerouted_valid.argtypes = [c_vp] + [c_i] * 5 + [c_i64, ctypes.POINTER(c_i64)]
     lib.dep8_moe_prerouted_run.restype = c_i
     lib.dep8_moe_prerouted_run.argtypes = [c_vp, ctypes.POINTER(RunArgs), c_vp]
+    lib.dep8_moe_prerouted_run_gemm2.restype = c_i
+    lib.dep8_moe_prerouted_run_gemm2.argtypes = [c_vp, ctypes.POINTER(RunArgs), c_vp]
+    lib.dep8_moe_prerouted_gemm2_config.restype = c_i
+    lib.dep8_moe_prerouted_gemm2_config.argtypes = [c_vp, c_i64]
     lib.dep8_moe_prerouted_routing.restype = c_i
     lib.dep8_moe_prerouted_routing.argtypes = [c_vp] + [c_i] * 6 + [c_vp] * 11 + [c_vp]
     if lib.dep8_moe_prerouted_abi() != ABI:
@@ -143,8 +149,16 @@ def _bind(path: str) -> SimpleNamespace:
             raise RuntimeError(f"dep8 prerouted MoE: config query failed for {tokens} tokens")
         return rc == 1, int(default.value)
 
+    @functools.lru_cache(maxsize=None)
+    def gemm2_config(tile: int, act_type: int, config: int) -> int:
+        """The FC2 kernel config ``MoE::Runner::run`` launches for MoE config ``config`` (ABI 2)."""
+        g2 = lib.dep8_moe_prerouted_gemm2_config(runner(tile, act_type), int(config))
+        if g2 < 0:
+            raise RuntimeError(f"dep8 prerouted MoE: MoE config {config} of tile {tile} has no FC2 config")
+        return int(g2)
+
     return SimpleNamespace(path=path, lib=lib, ctypes=ctypes, RunArgs=RunArgs, runner=runner, sizes=sizes,
-                           valid=valid, fine_grained=lambda: bool(lib.dep8_moe_prerouted_fine_grained()))
+                           valid=valid, gemm2_config=gemm2_config, fine_grained=lambda: bool(lib.dep8_moe_prerouted_fine_grained()))
 
 
 _BOUND: dict = {}

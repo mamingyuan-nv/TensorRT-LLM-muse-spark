@@ -85,30 +85,8 @@ class PreroutedExperts(OpWrapper):
         from ._prerouted import library
 
         lib = library.library()
-        a = lib.RunArgs()
-        ptr = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
-        a.hidden_states, a.hidden_states_scale = hidden_states.data_ptr(), hidden_states_scale.data_ptr()
-        a.topk_weights, a.topk_ids = topk_weights.data_ptr(), topk_ids.data_ptr()
-        a.gemm1_weights, a.gemm1_weights_scale = ptr(arguments["gemm1_weights"]), ptr(arguments["gemm1_weights_scale"])
-        a.gemm2_weights, a.gemm2_weights_scale = ptr(arguments["gemm2_weights"]), ptr(arguments["gemm2_weights_scale"])
-        a.gemm1_bias, a.gemm1_alpha = ptr(arguments["gemm1_bias"]), ptr(arguments["gemm1_alpha"])
-        a.gemm1_beta, a.gemm1_clamp_limit = ptr(arguments["gemm1_beta"]), ptr(arguments["gemm1_clamp_limit"])
-        a.gemm2_bias = ptr(arguments["gemm2_bias"])
-        a.output1_scales_scalar = ptr(arguments["output1_scale_scalar"])
-        a.output1_scales_gate_scalar = ptr(arguments["output1_scale_gate_scalar"])
-        a.output2_scales_scalar = ptr(arguments["output2_scale_scalar"])
-        a.expanded_idx_to_permuted_idx, a.permuted_idx_to_token_idx = metadata[0].data_ptr(), metadata[1].data_ptr()
-        a.cta_idx_xy_to_batch_idx, a.cta_idx_xy_to_mn_limit = metadata[2].data_ptr(), metadata[3].data_ptr()
-        a.num_non_exiting_ctas, a.permuted_idx_size = metadata[4].data_ptr(), metadata[5].data_ptr()
-        a.gemm1_output, a.gemm1_output_scale = buffers["gemm1_output"].data_ptr(), buffers["gemm1_output_scale"].data_ptr()
-        a.gemm2_output = buffers["gemm2_output"].data_ptr()
-        a.bmm1_workspace, a.bmm2_workspace = buffers["bmm1_workspace"].data_ptr(), buffers["bmm2_workspace"].data_ptr()
-        a.config = int(config)
-        a.num_tokens, a.top_k = int(hidden_states.shape[0]), int(topk_ids.shape[-1])
-        a.hidden_size = int(hidden_states.shape[1]) * 2
-        a.intermediate_size, a.num_experts = int(arguments["intermediate_size"]), int(arguments["num_experts"])
-        a.local_expert_offset, a.local_num_experts = int(arguments["local_expert_offset"]), int(arguments["local_num_experts"])
-        a.total_max_padded_tokens, a.device = int(total_max_padded_tokens), torch.cuda.current_device()
+        a = _run_args(lib, hidden_states, hidden_states_scale, topk_ids, topk_weights, metadata, arguments, config,
+                      buffers, total_max_padded_tokens)
         ctx = lib.runner(int(tile), int(arguments["act_type"]))
         rc = lib.lib.dep8_moe_prerouted_run(ctx, lib.ctypes.byref(a), torch.cuda.current_stream().cuda_stream)
         if rc != 0:
@@ -188,6 +166,65 @@ class PreroutedExperts(OpWrapper):
         assert not lib.fine_grained(), (
             "TLLM_USE_FINE_GRAINED_SYNC is on: the op would run the fine-grained runner, this glue the tuned one"
         )
+
+
+def _run_args(lib, hidden_states, hidden_states_scale, topk_ids, topk_weights, metadata, arguments, config, buffers,
+              total_max_padded_tokens):
+    """The glue's ``RunArgs`` of one call (pointers and shape ints)."""
+    a = lib.RunArgs()
+    ptr = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
+    a.hidden_states, a.hidden_states_scale = hidden_states.data_ptr(), hidden_states_scale.data_ptr()
+    a.topk_weights, a.topk_ids = topk_weights.data_ptr(), topk_ids.data_ptr()
+    a.gemm1_weights, a.gemm1_weights_scale = ptr(arguments["gemm1_weights"]), ptr(arguments["gemm1_weights_scale"])
+    a.gemm2_weights, a.gemm2_weights_scale = ptr(arguments["gemm2_weights"]), ptr(arguments["gemm2_weights_scale"])
+    a.gemm1_bias, a.gemm1_alpha = ptr(arguments["gemm1_bias"]), ptr(arguments["gemm1_alpha"])
+    a.gemm1_beta, a.gemm1_clamp_limit = ptr(arguments["gemm1_beta"]), ptr(arguments["gemm1_clamp_limit"])
+    a.gemm2_bias = ptr(arguments["gemm2_bias"])
+    a.output1_scales_scalar = ptr(arguments["output1_scale_scalar"])
+    a.output1_scales_gate_scalar = ptr(arguments["output1_scale_gate_scalar"])
+    a.output2_scales_scalar = ptr(arguments["output2_scale_scalar"])
+    a.expanded_idx_to_permuted_idx, a.permuted_idx_to_token_idx = metadata[0].data_ptr(), metadata[1].data_ptr()
+    a.cta_idx_xy_to_batch_idx, a.cta_idx_xy_to_mn_limit = metadata[2].data_ptr(), metadata[3].data_ptr()
+    a.num_non_exiting_ctas, a.permuted_idx_size = metadata[4].data_ptr(), metadata[5].data_ptr()
+    a.gemm1_output, a.gemm1_output_scale = buffers["gemm1_output"].data_ptr(), buffers["gemm1_output_scale"].data_ptr()
+    a.gemm2_output = buffers["gemm2_output"].data_ptr()
+    a.bmm1_workspace, a.bmm2_workspace = buffers["bmm1_workspace"].data_ptr(), buffers["bmm2_workspace"].data_ptr()
+    a.config = int(config)
+    a.num_tokens, a.top_k = int(hidden_states.shape[0]), int(topk_ids.shape[-1])
+    a.hidden_size = int(hidden_states.shape[1]) * 2
+    a.intermediate_size, a.num_experts = int(arguments["intermediate_size"]), int(arguments["num_experts"])
+    a.local_expert_offset, a.local_num_experts = int(arguments["local_expert_offset"]), int(arguments["local_num_experts"])
+    a.total_max_padded_tokens, a.device = int(total_max_padded_tokens), torch.cuda.current_device()
+    return a
+
+
+def prerouted_gemm2(
+    hidden_states: torch.Tensor,
+    hidden_states_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    metadata: Sequence[torch.Tensor],
+    arguments: Dict[str, Any],
+    tile: int,
+    config: int,
+    buffers: Dict[str, torch.Tensor],
+    total_max_padded_tokens: int,
+    gemm2_rows: int,
+) -> torch.Tensor:
+    """FC2 alone (gen lever ``cute_fc1``): the TRTLLM-Gen FC2 kernel ``PreroutedExperts`` would launch for
+    ``(tile, config)``, on the FC1 output the caller already wrote into ``buffers["gemm1_output"]`` /
+    ``["gemm1_output_scale"]`` (TRTLLM-Gen's layouts). Same arguments as ``prerouted_experts`` (the glue's ABI 2
+    ``dep8_moe_prerouted_run_gemm2``); writes and returns ``gemm2_output`` like it."""
+    from ._prerouted import library
+
+    lib = library.library()
+    a = _run_args(lib, hidden_states, hidden_states_scale, topk_ids, topk_weights, metadata, arguments, config, buffers,
+                  total_max_padded_tokens)
+    ctx = lib.runner(int(tile), int(arguments["act_type"]))
+    rc = lib.lib.dep8_moe_prerouted_run_gemm2(ctx, lib.ctypes.byref(a), torch.cuda.current_stream().cuda_stream)
+    if rc != 0:
+        raise RuntimeError("prerouted_gemm2: Gemm2::Runner::run failed (see stderr)")
+    return buffers["gemm2_output"].view(torch.bfloat16)[: int(gemm2_rows) * a.hidden_size].view(int(gemm2_rows), -1)
 
 
 prerouted_experts = PreroutedExperts()
