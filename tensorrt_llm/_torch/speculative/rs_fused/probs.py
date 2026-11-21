@@ -70,7 +70,8 @@ def fused_probs(logits: torch.Tensor,
                 stats: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """``(probs [rows, vocab] fp32, row_bad [rows] int8 or None)``; ``logits`` rows flagged in ``pad_rows`` (bool
     [rows] or None) are zeroed in place first. ``draft_tokens`` int32 [rows / (K + 1), K] (unit last stride) is
-    needed when ``sanitize``. ``stats`` (int32 [2], diagnostic): += rows that took the top-k fast path, rows."""
+    needed when ``sanitize``. ``stats`` (int32 [3], diagnostic): += rows that took the top-k fast path, rows, fast-path rows
+    whose survivors came from the first sweep (the row read once)."""
     rows, vocab = int(logits.shape[0]), int(logits.shape[1])
     dev = logits.device
     for t, dt in ((temperatures, torch.float32), (top_ks, torch.int32), (top_ps, torch.float32),

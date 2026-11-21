@@ -134,9 +134,9 @@ def test_fused_probs_takes_the_fast_path_on_served_rows(mods):
     pad = torch.zeros(rows, dtype=torch.bool, device="cuda")
     pad[-(K + 1):] = True
     drafts = torch.randint(0, V, (29, K), dtype=torch.int32, device="cuda", generator=g)
-    stats = torch.zeros(2, dtype=torch.int32, device="cuda")
+    stats = torch.zeros(3, dtype=torch.int32, device="cuda")
     mods.rp.fused_probs(logits, t, k, p, mn, pad, drafts, sanitize=True, stats=stats)
-    assert stats.tolist() == [rows, rows]
+    assert stats.tolist()[:2] == [rows, rows]
 
 
 def _slot_case(g, batch, nslots=64):

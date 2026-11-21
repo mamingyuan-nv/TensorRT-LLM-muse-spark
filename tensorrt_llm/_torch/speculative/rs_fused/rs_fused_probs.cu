@@ -16,14 +16,17 @@
  *
  * The stock kernel reads the row five times on such a row (pass 1 softmax stats; the radix descent's pass-0
  * histogram and its gather; pass 4 kept mass; pass 5 output), each sweep bound by the SFU (one __expf per element)
- * at ~1.5 CTAs per SM. The fast path reads it twice:
+ * at ~1.5 CTAs per SM. The fast path reads it twice, and on most rows once:
  *
  *  1. pass 1, the stock statements (thread t combines exactly its elements, in forEachLogit's order; the loads
  *     are issued ahead, which changes no operand), and beside them each thread's 4 largest scaled logits: V, a
  *     16-bit-prefix floor of the k-th largest of those 4 x BLOCK distinct elements (two radix passes in shared
  *     memory), has at least k elements of the row at or above it.
  *  2. one sweep keeps the elements with s = l * (1/T) >= V - ln(16) - 0.05 (the survivors): w = __expf(s - max)
- *     appended to the shared candidate buffer and, in traversal order, to the thread's own list.
+ *     appended to the shared candidate buffer and, in traversal order, to the thread's own list. The sweep is
+ *     skipped when no thread's 4th largest reaches that bound: an element a thread did not keep is at most its 4th
+ *     largest, so every thread's survivors are then among its kept values (appended in column order, which is
+ *     its traversal order, with the same w): the same buffer contents and the same lists.
  *  Why the survivors are all the descent and passes 4 / 5 need: k elements have s >= V, so w >= w(V) up to
  *  __expf's rounding, and the descent's pass-0 bucket (top 8 bits of w: one bucket spans a factor 4) is at most
  *  one below w(V)'s; any element in that bucket or above has w >= w(V) / 16, i.e. s > V - ln(16) - 0.05 (the
@@ -44,6 +47,7 @@
  */
 #include "fusedSamplingKernelsCommon.cuh"
 
+#include <climits>
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -337,7 +341,7 @@ struct RsExtra
     int32_t const* draftTokens{nullptr};
     int64_t draftStride{0};
     int32_t numDrafts{0};
-    //! [2] diagnostic counters (rows that took the fast path, rows in all), or nullptr.
+    //! [3] diagnostic counters (rows that took the fast path, rows in all, fast-path rows read once), or nullptr.
     int32_t* stats{nullptr};
 };
 
@@ -394,6 +398,8 @@ __device__ void rsFusedProbsBody(FusedSamplingParams const& params, RsExtra cons
     list.overflow = false;
     // 0: the stock passes; 1: the survivor fast path; 2: a zeroed (padding) row under top-k alone.
     int path = 0;
+    // Path 1 with the survivors taken from sweep A's kept values (no second read of the row).
+    bool keptSurvivors = false;
 
     if (topKOnly && padRow && vecRows)
     {
@@ -404,31 +410,38 @@ __device__ void rsFusedProbsBody(FusedSamplingParams const& params, RsExtra cons
     }
     else if (topKOnly && rp.topK <= BLOCK * kTopPerThread && vecRows)
     {
-        // --- Sweep A (no SFU work): the max, each thread's 4 largest scaled logits, any non-finite one.
+        // --- Sweep A (no SFU work): the max, each thread's 4 largest scaled logits (and their columns), any
+        // non-finite one.
         float tmax = -FLT_MAX;
         bool nonFiniteIn = false;
         float top[kTopPerThread];
+        int topIdx[kTopPerThread];
 #pragma unroll
         for (int j = 0; j < kTopPerThread; ++j)
         {
             top[j] = __int_as_float(0xff800000);
+            topIdx[j] = -1;
         }
         forEachLogitU<kSweepLoads * 2>(rowLogits, vocabSize,
-            [&](int, float logit)
+            [&](int i, float logit)
             {
                 float v = __fmul_rn(logit, rp.tempInv);
                 nonFiniteIn = nonFiniteIn || !isfinite(v);
                 tmax = fmaxf(tmax, v);
                 if (v > top[kTopPerThread - 1])
                 {
+                    int vi = i;
 #pragma unroll
                     for (int j = 0; j < kTopPerThread; ++j)
                     {
                         if (v > top[j])
                         {
                             float const t = top[j];
+                            int const ti = topIdx[j];
                             top[j] = v;
+                            topIdx[j] = vi;
                             v = t;
+                            vi = ti;
                         }
                     }
                 }
@@ -459,23 +472,73 @@ __device__ void rsFusedProbsBody(FusedSamplingParams const& params, RsExtra cons
                 {
                     sCandCount = 0;
                 }
-                __syncthreads();
-                // --- Sweep B: the survivors (rare) get their w, in the buffer and in the thread's list.
-                forEachLogitU<kSweepLoads * 2>(rowLogits, vocabSize,
-                    [&](int i, float logit)
+                // A thread whose 4th largest is below sSkip kept every survivor it visited (every element it did not
+                // keep is at most its 4th largest). Only when some thread's 4th largest reaches sSkip can a survivor
+                // be missing from the kept values, and only then is the row read again.
+                keptSurvivors = __syncthreads_or(top[kTopPerThread - 1] >= sSkip) == 0;
+                if (keptSurvivors)
+                {
+                    // The survivors are a prefix of the thread's kept values (sorted by value); append them in
+                    // column order -- the sweep's traversal order -- with the sweep's w.
+                    int sIdx[kTopPerThread - 1];
+                    float sVal[kTopPerThread - 1];
+#pragma unroll
+                    for (int j = 0; j < kTopPerThread - 1; ++j)
                     {
-                        float const sv = __fmul_rn(logit, rp.tempInv);
-                        if (sv >= sSkip)
+                        bool const survivor = top[j] >= sSkip;
+                        sIdx[j] = survivor ? topIdx[j] : INT_MAX;
+                        sVal[j] = top[j];
+                    }
+                    auto order = [&](int a, int b)
+                    {
+                        if (sIdx[a] > sIdx[b])
                         {
-                            float const w = __expf(sv - maxScaled);
+                            int const ti = sIdx[a];
+                            float const tv = sVal[a];
+                            sIdx[a] = sIdx[b];
+                            sVal[a] = sVal[b];
+                            sIdx[b] = ti;
+                            sVal[b] = tv;
+                        }
+                    };
+                    static_assert(kTopPerThread - 1 == 3, "the column-order network below sorts three entries");
+                    order(0, 1);
+                    order(1, 2);
+                    order(0, 1);
+#pragma unroll
+                    for (int j = 0; j < kTopPerThread - 1; ++j)
+                    {
+                        if (sIdx[j] != INT_MAX)
+                        {
+                            float const w = __expf(sVal[j] - maxScaled);
                             int const slot = atomicAdd(&sCandCount, 1);
                             if (slot < kCandCap)
                             {
                                 sCand[slot] = w;
                             }
-                            listPush(list, i, w);
+                            listPush(list, sIdx[j], w);
                         }
-                    });
+                    }
+                }
+                else
+                {
+                    // --- Sweep B: the survivors (rare) get their w, in the buffer and in the thread's list.
+                    forEachLogitU<kSweepLoads * 2>(rowLogits, vocabSize,
+                        [&](int i, float logit)
+                        {
+                            float const sv = __fmul_rn(logit, rp.tempInv);
+                            if (sv >= sSkip)
+                            {
+                                float const w = __expf(sv - maxScaled);
+                                int const slot = atomicAdd(&sCandCount, 1);
+                                if (slot < kCandCap)
+                                {
+                                    sCand[slot] = w;
+                                }
+                                listPush(list, i, w);
+                            }
+                        });
+                }
                 __syncthreads();
                 bool const fits = sCandCount <= kCandCap;
                 if (__syncthreads_and(fits && !list.overflow) != 0)
@@ -619,6 +682,7 @@ __device__ void rsFusedProbsBody(FusedSamplingParams const& params, RsExtra cons
     {
         atomicAdd(&ex.stats[0], path != 0 ? 1 : 0);
         atomicAdd(&ex.stats[1], 1);
+        atomicAdd(&ex.stats[2], path == 1 && keptSurvivors ? 1 : 0);
     }
     bool fastOut = fast;
     if (!(keptMass > 0.0f))
