@@ -51,6 +51,7 @@ from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import greedy_search_sampling_batch
 from . import rs_guard, rs_slot_chain
+from .rs_fused import chain as rs_chain_split
 from .rs_fused import probs as rs_fused_probs
 
 
@@ -988,6 +989,8 @@ class SpecMetadata:
                 # Build the in-place rejection kernel here (eager), never
                 # inside a CUDA-graph capture.
                 rs_slot_chain.prepare()
+                if rs_chain_split.enabled():
+                    rs_chain_split.prepare(self.draft_probs.device)
             if rs_fused_probs.enabled():
                 rs_fused_probs.prepare(self.draft_probs.device)
         # full_draft_probs (d2t-expanded) is read only when draft and target
@@ -2864,7 +2867,20 @@ class SpecWorkerBase(nn.Module, ABC):
                 target_probs, rs_row_bad = rs_guard.sanitize_target_probs(
                     target_probs, full_draft_tokens)
 
-            if isinstance(full_draft_probs, rs_slot_chain.SlotRows):
+            if (isinstance(full_draft_probs, rs_slot_chain.SlotRows)
+                    and rs_chain_split.enabled()):
+                # TRTLLM_RS_CHAIN_SPLIT=<splits>: the slot chain with the
+                # vocabulary split over several CTAs per request (bit for bit).
+                gen_accepted, gen_num_accepted = (
+                    rs_chain_split.rejection_sampling_slots_split(
+                        full_draft_probs,
+                        full_draft_tokens,
+                        target_probs,
+                        deterministic=True,
+                        seed=seed,
+                        offset=offset,
+                    ))
+            elif isinstance(full_draft_probs, rs_slot_chain.SlotRows):
                 gen_accepted, gen_num_accepted = (
                     rs_slot_chain.rejection_sampling_slots(
                         full_draft_probs,

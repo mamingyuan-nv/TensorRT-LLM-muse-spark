@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""rs_fused (TRTLLM_RS_FUSED_PROBS): bit for bit the served rejection chain.
+"""rs_fused (TRTLLM_RS_FUSED_PROBS, TRTLLM_RS_CHAIN_SPLIT): bit for bit the served rejection chain.
 
 * fused_probs vs _zero_masked_rows_ + fused_compute_probs_from_logits + rs_guard.sanitize_target_probs: the logits
   after zeroing, every probability's bits, the row flags; over batch sizes on both stock block widths, logit shapes
   (softcapped, Gaussian, one dominant token, massive ties, constant rows, NaN / inf / -inf rows) and sampling
   parameters (the served top-k 64 and others the fast path declines);
-* under CUDA-graph replay with changing inputs (then the slot chain on its output);
-* the worker's rejection method with the switch on vs off: accepted tokens, counts and the logits it leaves.
+* the split chain vs rs_slot_chain.rejection_sampling_slots: ids and emitted counts, several split counts;
+* both under CUDA-graph replay with changing inputs;
+* the worker's rejection method with the switches on vs off: accepted tokens, counts and the logits it leaves.
 """
 
 import os
@@ -28,14 +29,17 @@ def mods():
     import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
     from tensorrt_llm._torch.speculative import interface as ig
     from tensorrt_llm._torch.speculative import rs_guard, rs_slot_chain
+    from tensorrt_llm._torch.speculative.rs_fused import chain as rc
     from tensorrt_llm._torch.speculative.rs_fused import probs as rp
 
-    old = {k: os.environ.get(k) for k in (rp.ENV, rs_slot_chain.ENV)}
+    old = {k: os.environ.get(k) for k in (rp.ENV, rc.ENV, rs_slot_chain.ENV)}
     os.environ[rp.ENV] = "1"
+    os.environ[rc.ENV] = "10"
     os.environ[rs_slot_chain.ENV] = "1"
     rp.prepare()
+    rc.prepare()
     rs_slot_chain.prepare()
-    yield types.SimpleNamespace(ig=ig, rs_guard=rs_guard, rs_slot_chain=rs_slot_chain, rp=rp)
+    yield types.SimpleNamespace(ig=ig, rs_guard=rs_guard, rs_slot_chain=rs_slot_chain, rc=rc, rp=rp)
     for k, v in old.items():
         if v is None:
             os.environ.pop(k, None)
@@ -146,6 +150,25 @@ def _slot_case(g, batch, nslots=64):
     return buf, slot_ids, drafts
 
 
+@pytest.mark.parametrize("batch", [5, 17, 29])
+@pytest.mark.parametrize("splits", [2, 5, 10, 16, 50])
+def test_chain_split_is_the_slot_chain(mods, batch, splits):
+    g = torch.Generator(device="cuda")
+    g.manual_seed(31 * batch + splits)
+    buf, slot_ids, drafts = _slot_case(g, batch)
+    rows = batch * (K + 1)
+    target, _ = mods.rp.fused_probs(_logits(rows, "softcap", g), *_params(rows, "served", g), None, drafts,
+                                    sanitize=True)
+    target = target.reshape(batch, K + 1, V)
+    view = mods.rs_slot_chain.SlotRows(buf, slot_ids, K)
+    for rep in range(3):
+        seed = torch.full((1,), 11 + rep, dtype=torch.int64, device="cuda")
+        offset = torch.full((1,), 5 * rep, dtype=torch.int64, device="cuda")
+        ref = mods.rs_slot_chain.rejection_sampling_slots(view, drafts, target, True, seed, offset)
+        new = mods.rc.rejection_sampling_slots_split(view, drafts, target, True, seed, offset, num_splits=splits)
+        assert torch.equal(ref[0], new[0]) and torch.equal(ref[1], new[1])
+
+
 def test_graph_replay(mods):
     g = torch.Generator(device="cuda")
     g.manual_seed(3)
@@ -162,8 +185,8 @@ def test_graph_replay(mods):
 
     def chain():
         pr, bad = mods.rp.fused_probs(work, t, k, p, mn, pad, drafts, sanitize=True)
-        ids, emit = mods.rs_slot_chain.rejection_sampling_slots(view, drafts, pr.reshape(batch, K + 1, V), True, seed,
-                                                                offset)
+        ids, emit = mods.rc.rejection_sampling_slots_split(view, drafts, pr.reshape(batch, K + 1, V), True, seed,
+                                                           offset, num_splits=10)
         return pr, bad, ids, emit
 
     chain()
@@ -216,6 +239,7 @@ def test_worker_rejection_path_switches_are_bitwise(mods, monkeypatch):
     out = {}
     for on in (False, True):
         monkeypatch.setenv(mods.rp.ENV, "1" if on else "0")
+        monkeypatch.setenv(mods.rc.ENV, "10" if on else "0")
         lg = logits.clone()
         view = mods.rs_slot_chain.SlotRows(buf, batch_slots, K)
         acc, nacc = _fake_worker(mods.ig)._sample_and_accept_draft_tokens_rejection(lg, drafts, view, 0, batch, meta)
