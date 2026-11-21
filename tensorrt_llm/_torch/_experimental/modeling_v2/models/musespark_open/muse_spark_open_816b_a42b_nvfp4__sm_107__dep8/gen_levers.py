@@ -216,6 +216,13 @@ live in ``levers``):
   drafter and vocab-head shapes, ``torch.matmul`` and ``F.linear``). Round 8: 16 picks -- also the pooler / QKV+gate at
   the rows of 27..31 requests per rank, the drafter gate_up and the vocab head (labs 1729494, 1729860; bitwise gate
   1729894). Process-wide (one TunableOp table): gen role only; another device refuses.
+* ``dense_lt_rows`` (construct, with ``dense_lt_algos``; ``kernels/dense_lt_algos.RESULTS_ROWS``; GB300 only): the same
+  lookup-only table plus 17 picks at decode row counts ``dense_lt_algos`` leaves to the heuristic (task 2 GEMM roofline,
+  OCI jhb 2060277: cold-operand TunableOp search over 8 x (16..32) rows and the head's 7 x (16..32), then a cold-weight
+  A B B A gate, kept only when bitwise the served output and >= 2 % / >= 1 us faster): at 184 rows (23 requests per rank)
+  qkv+gate 58.7 -> 53.9, pooler 19.0 -> 15.1, vocab head 576.6 -> 527.3 us per call (0.59 ms per step); o_proj and the
+  drafter's qkv at 128..160 rows, the head at the drafter's 147..189. Bitwise the served GEMMs (the picks run no split-K).
+  Refuses without ``dense_lt_algos`` (it extends that table).
 * ``gen_pad_route`` (construct; attention DP only): under attention DP every rank's decode CUDA graph runs the
   busiest rank's batch size, the engine pads the others with CUDA-graph dummy requests, and their rows (identical
   hidden states) all route to the same eight experts: with unequal per-rank counts (a KV-weighted placement, any served
@@ -290,7 +297,7 @@ LEVERS: Tuple[str, ...] = ("global_verify_split_kv", "a2a_verify_256", "a2a_bf16
                             "drafter_topk_fused", "drafter_logit_fold", "drafter_topk_v2", "drafter_ctx_hoist",
                             "drafter_window_attention",
                             "verify_fold", "path_walk_tail", "store_fold", "free_stale_attn_scales", "vocab_parallel_embed",
-                            "softcap_fused", "dense_lt_algos", "prep_append_fold",
+                            "softcap_fused", "dense_lt_algos", "dense_lt_rows", "prep_append_fold",
                             "free_replaced_drafter_head", "step_staging", "gen_pad_route")
 #: The one-hop a2a protocols' round envelope without ``a2a_verify_256`` (tokens per rank; the pre-K2 envelope).
 A2A_DEFAULT_MAX_TOKENS = 128
@@ -415,6 +422,8 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
         return ()
     aligned_mode_notes(getattr(model_config, "spec_config", None),
                        tuple(n for n in names if n == "drafter_arena_inplace"))
+    if "dense_lt_rows" in names and "dense_lt_algos" not in names:
+        raise ValueError(f"{_dispatch.TAG} dep8 gen lever dense_lt_rows needs dense_lt_algos (it extends that table)")
     if "drafter_topk_v2" in names and "drafter_logit_fold" not in names:
         raise ValueError(f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2 needs drafter_logit_fold (it replaces that "
                          "fold's first launch)")
@@ -479,8 +488,10 @@ def construct_gen_levers(text_model: Any, model_config: Any, plan: Any, environ:
         install_softcap_fused(model_config)
         installed.append("softcap_fused")
     if "dense_lt_algos" in names:
-        install_dense_lt_algos()
+        install_dense_lt_algos(rows="dense_lt_rows" in names)
         installed.append("dense_lt_algos")
+        if "dense_lt_rows" in names:
+            installed.append("dense_lt_rows")
     if "step_staging" in names:
         install_step_staging(text_model, model_config, environ)
         installed.append("step_staging")
@@ -1502,21 +1513,22 @@ def install_step_folds(shell: Any, names: Tuple[str, ...], stage: str = "post",
     return done
 
 
-def install_dense_lt_algos(tunable: Any = None, capability: Optional[Tuple[int, int]] = None) -> int:
+def install_dense_lt_algos(tunable: Any = None, capability: Optional[Tuple[int, int]] = None, rows: bool = False) -> int:
     """``dense_lt_algos``: TunableOp on, lookup only, with GB300's cuBLASLt picks for the decode dense projections
-    (``kernels/dense_lt_algos``). Rank-local; every rank of a GB300 gen loads the same table. Returns the entry count.
+    (``kernels/dense_lt_algos``); ``rows`` (``dense_lt_rows``) adds ``RESULTS_ROWS``. Rank-local; every rank of a GB300
+    gen loads the same table. Returns the entry count.
 
     Raises:
         ValueError: on another device, or when TunableOp refuses the table (``kernels.dense_lt_algos.install``).
     """
     from .kernels import dense_lt_algos as _lt
 
-    loaded = _lt.install(tunable=tunable, capability=capability)
+    loaded = _lt.install(tunable=tunable, capability=capability, rows=rows)
     logger.info(
-        f"{_dispatch.TAG} dep8 gen lever dense_lt_algos: TunableOp lookup-only (tuning off, nothing recorded or written) "
-        f"with {len(loaded)} GB300 cuBLASLt picks: "
+        f"{_dispatch.TAG} dep8 gen lever dense_lt_algos{' + dense_lt_rows' if rows else ''}: TunableOp lookup-only "
+        f"(tuning off, nothing recorded or written) with {len(loaded)} GB300 cuBLASLt picks: "
         + ", ".join(f"{params} -> {algo.split('_splitk')[0]}" for _, params, algo in loaded)
-        + " (GEN LEVER, bitwise the served GEMMs: lab OCI 1729061)"
+        + " (GEN LEVER, bitwise the served GEMMs: lab OCI 1729061" + (", jhb 2060277" if rows else "") + ")"
     )
     return len(loaded)
 

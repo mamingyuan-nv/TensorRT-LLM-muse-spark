@@ -29,6 +29,10 @@ in-file shape, its rows +- 8 and the off-file drafter / head shapes bitwise ON v
 The named algorithm accumulates each output in FP32 in the default's K order
 (no split-K), which is why its bits equal the default's.
 
+Gen lever ``dense_lt_rows`` loads ``RESULTS_ROWS`` on top (``install(rows=True)``): 17 more picks at the decode row
+counts this table leaves to the heuristic, found by a cold-operand search over every row count a verify step pads to
+and gated the same way (bitwise, >= 2 % and >= 1 us on cold weights); the measurement is at ``RESULTS_ROWS``.
+
 Scope: GB300 (sm103) only -- the picks and the validators are GB300's; another device refuses at install. Process-wide
 (TunableOp has one results table per process), so install it on the gen role only. CUDA-graph safe: the lookup is
 host-side at capture, a replay runs the captured kernel.
@@ -78,6 +82,40 @@ GemmTunableOp_BFloat16_TN,tn_202048_256_8192_ld_8192_8192_202048,Gemm_Cublaslt_i
 """
 
 
+#: Gen lever ``dense_lt_rows`` (task 2 GEMM roofline, on top of ``RESULTS``): picks at decode row counts the table
+#: above leaves to the heuristic. Search: TunableOp on GB300 (OCI jhb 2060277; PyTorch 2.14.0a0+b2c75dd062.nv26.09,
+#: cuBLASLt 130800), rotating buffer 1 GiB so every timed call reads cold operands, every site at 8 x (16..32) rows
+#: and the vocab head also at 7 x (16..32). Gate (same rule as above), run twice: a CUDA graph per arm over enough
+#: weight copies to exceed L2, A B B A rounds, the served call (``RESULTS`` loaded) against the pick, kept only when the
+#: pick is bitwise the served output on two inputs and faster by >= 2 % and >= 1 us; the second run (10 rounds) goes
+#: through ``install(rows=False)`` / ``install(rows=True)`` themselves. Second run, per call (served -> pick, us):
+#: qkv+gate 184 rows 58.7 -> 53.9, 128 rows 56.9 -> 50.0; pooler 184 rows 19.0 -> 15.1; o_proj / drafter o_proj (same
+#: [8192, 8192]) 128 / 136 / 144 / 160 rows 26.8 -> 24.0, 27.2 -> 24.7, 27.2 -> 24.8, 27.4 -> 25.8; drafter qkv
+#: [10240, 8192] 128 / 136 / 144 rows 33.2 -> 29.5, 35.5 -> 34.1, 35.4 -> 33.9; the 202,048-row head at the target's 184
+#: rows 576.6 -> 527.3, the drafter's 182 / 189 rows (7 x 26 / 27) 587.7 -> 534.6, 589.2 -> 535.1, and 147 / 152 / 154 /
+#: 160 rows 531.2 -> 515.7, 531.8 -> 515.5, 529.1 -> 512.2, 526.6 -> 511.0 (every pair's sample ranges disjoint). At
+#: 184 rows (23 requests per rank, the GL2b c880 operating point) a step saves qkv 62 x 4.8 + pooler 62 x 3.9 + head
+#: 49 us = 0.59 ms. Every other (site, rows) the search covered is the heuristic's own pick or misses the gate.
+RESULTS_ROWS = """GemmTunableOp_BFloat16_TN,tn_18432_184_8192_ld_8192_8192_18432,Gemm_Cublaslt_id_66_tile_32_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.056952
+GemmTunableOp_BFloat16_TN,tn_18432_128_8192_ld_8192_8192_18432,Gemm_Cublaslt_id_66_tile_20_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.0534405
+GemmTunableOp_BFloat16_TN,tn_4096_184_8192_ld_8192_8192_4096,Gemm_Cublaslt_id_66_tile_26_stages_35_splitk_1_red_0_swizzle_0_custom_3_inner_0_cluster_6,0.0203019
+GemmTunableOp_BFloat16_TN,tn_8192_128_8192_ld_8192_8192_8192,Gemm_Cublaslt_id_66_tile_164_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_5,0.0283344
+GemmTunableOp_BFloat16_TN,tn_8192_136_8192_ld_8192_8192_8192,Gemm_Cublaslt_id_66_tile_324_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.0290155
+GemmTunableOp_BFloat16_TN,tn_8192_144_8192_ld_8192_8192_8192,Gemm_Cublaslt_id_66_tile_324_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.0290437
+GemmTunableOp_BFloat16_TN,tn_8192_160_8192_ld_8192_8192_8192,Gemm_Cublaslt_id_66_tile_326_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_3,0.0298523
+GemmTunableOp_BFloat16_TN,tn_10240_128_8192_ld_8192_8192_10240,Gemm_Cublaslt_id_66_tile_183_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_6,0.0328928
+GemmTunableOp_BFloat16_TN,tn_10240_136_8192_ld_8192_8192_10240,Gemm_Cublaslt_id_66_tile_184_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_6,0.0376368
+GemmTunableOp_BFloat16_TN,tn_10240_144_8192_ld_8192_8192_10240,Gemm_Cublaslt_id_66_tile_184_stages_35_splitk_1_red_0_swizzle_0_custom_2_inner_0_cluster_6,0.0376283
+GemmTunableOp_BFloat16_TN,tn_202048_184_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_32_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5368453323841093
+GemmTunableOp_BFloat16_TN,tn_202048_182_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_32_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5338101327419282
+GemmTunableOp_BFloat16_TN,tn_202048_189_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_32_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5404933363199235
+GemmTunableOp_BFloat16_TN,tn_202048_147_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_29_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5114591956138612
+GemmTunableOp_BFloat16_TN,tn_202048_152_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_29_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5112458636363345
+GemmTunableOp_BFloat16_TN,tn_202048_154_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_29_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5104570706685385
+GemmTunableOp_BFloat16_TN,tn_202048_160_8192_ld_8192_8192_202048,Gemm_Cublaslt_id_66_tile_29_stages_35_splitk_1_red_0_swizzle_0_custom_1_inner_0_cluster_4,0.5136415918668115
+"""
+
+
 def entries(text: str = RESULTS) -> List[Tuple[str, str, str]]:
     """``(op signature, params signature, algorithm)`` of every result line of ``text`` (validators excluded)."""
     rows = []
@@ -88,8 +126,9 @@ def entries(text: str = RESULTS) -> List[Tuple[str, str, str]]:
     return rows
 
 
-def install(tunable: Any = None, capability: Tuple[int, int] = None) -> List[Tuple[str, str, str]]:
-    """Load ``RESULTS`` into TunableOp, lookup only. Returns the entries the results table now holds.
+def install(tunable: Any = None, capability: Tuple[int, int] = None, rows: bool = False) -> List[Tuple[str, str, str]]:
+    """Load ``RESULTS`` (and ``RESULTS_ROWS`` with ``rows``: gen lever ``dense_lt_rows``) into TunableOp, lookup
+    only. Returns the entries the results table now holds.
 
     Raises:
         ValueError: on a device other than ``CAPABILITY``, when TunableOp refuses the file (a validator mismatch:
@@ -113,14 +152,15 @@ def install(tunable: Any = None, capability: Tuple[int, int] = None) -> List[Tup
     fd, path = tempfile.mkstemp(prefix="dep8_dense_lt_algos_", suffix=".csv")
     try:
         with os.fdopen(fd, "w") as f:
-            f.write(RESULTS)
+            f.write(RESULTS + (RESULTS_ROWS if rows else ""))
         if not tunable.read_file(path):
             raise ValueError("dense_lt_algos: TunableOp refused the GB300 results file (validator mismatch: another "
                              "PyTorch / cuBLASLt build or device)")
     finally:
         os.unlink(path)
     loaded = {(str(r[0]), str(r[1])): str(r[2]) for r in tunable.get_results()}
-    missing = [e for e in entries() if loaded.get((e[0], e[1])) != e[2]]
+    want = entries() + (entries(RESULTS_ROWS) if rows else [])
+    missing = [e for e in want if loaded.get((e[0], e[1])) != e[2]]
     if missing:
         raise ValueError(f"dense_lt_algos: entries not loaded: {missing}")
-    return entries()
+    return want
