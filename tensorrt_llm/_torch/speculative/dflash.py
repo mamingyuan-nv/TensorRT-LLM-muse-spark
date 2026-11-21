@@ -41,6 +41,7 @@ from .dflash_attention import (
     validate_dflash_trtllm_gen_runtime,
 )
 from .interface import SpecMetadata, SpecWorkerBase
+from .rs_fused import draft_store as _rs_draft_store
 
 # Backends that keep the draft's private context K/V in a paged HND pool.
 # They share the pool layout, page table and paged append op
@@ -3483,10 +3484,14 @@ class DFlashWorker(SpecWorkerBase):
             draft_probs = spec_metadata.draft_probs
             slots = spec_metadata.batch_slot_ids[gen]
             num_steps = tokens.shape[1]
-            # A device-side zero: CUDA graph capture rejects copying a Python scalar.
-            draft_probs[slots, :num_steps, :full_vocab] = draft_probs.new_zeros(())
-            steps = torch.arange(num_steps, device=tokens.device)
-            draft_probs[slots[:, None, None], steps[:, None], candidate_ids] = proposal
+            if _rs_draft_store.usable(draft_probs, slots, candidate_ids, proposal, full_vocab):
+                # TRTLLM_DFLASH_PROPOSAL_STORE_FUSED=1: the two assignments below in one launch (same bytes).
+                _rs_draft_store.store_proposals(draft_probs, slots, candidate_ids, proposal, full_vocab)
+            else:
+                # A device-side zero: CUDA graph capture rejects copying a Python scalar.
+                draft_probs[slots, :num_steps, :full_vocab] = draft_probs.new_zeros(())
+                steps = torch.arange(num_steps, device=tokens.device)
+                draft_probs[slots[:, None, None], steps[:, None], candidate_ids] = proposal
             spec_metadata.draft_probs_last_dim = full_vocab
         # DFlash 2 drafters share the target vocabulary, so there is no d2t to apply.
         return tokens.to(torch.int32), full_vocab

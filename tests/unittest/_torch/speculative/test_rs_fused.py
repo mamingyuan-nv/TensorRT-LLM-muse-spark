@@ -248,3 +248,36 @@ def test_worker_rejection_path_switches_are_bitwise(mods, monkeypatch):
     assert torch.equal(out[False][0], out[True][0])
     assert torch.equal(out[False][1], out[True][1])
     assert torch.equal(out[False][2].view(torch.int32), out[True][2].view(torch.int32))
+
+
+def _stock_store(buf, slots, ids, prop, full_vocab):
+    steps = torch.arange(ids.shape[1], device=buf.device)
+    buf[slots, :ids.shape[1], :full_vocab] = buf.new_zeros(())
+    buf[slots[:, None, None], steps[:, None], ids] = prop
+
+
+@pytest.mark.parametrize("batch,topk", [(5, 16), (29, 16), (30, 8), (17, 64)])
+@pytest.mark.parametrize("padding", [False, True])
+def test_proposal_store_is_the_two_index_puts(monkeypatch, batch, topk, padding):
+    from tensorrt_llm._torch.speculative.rs_fused import draft_store
+
+    monkeypatch.setenv(draft_store.ENV, "1")
+    g = torch.Generator(device="cuda")
+    g.manual_seed(batch * 7 + topk + padding)
+    nslots, steps = 40, K
+    init = torch.randn(nslots, steps, V, device="cuda", generator=g)
+    slots = torch.randperm(nslots - 1, device="cuda", generator=g)[:batch].to(torch.int64)
+    if padding:  # two CUDA-graph padding requests share the dummy (last) slot
+        slots[-2:] = nslots - 1
+    ids = torch.stack([torch.randperm(V, device="cuda", generator=g)[:topk] for _ in range(batch * steps)])
+    ids = ids.view(batch, steps, topk)
+    prop = torch.rand(batch, steps, topk, device="cuda", generator=g)
+    ref, new = init.clone(), init.clone()
+    _stock_store(ref, slots, ids, prop, V)
+    assert draft_store.usable(new, slots, ids, prop, V)
+    draft_store.store_proposals(new, slots, ids, prop, V)
+    torch.cuda.synchronize()
+    real = torch.ones(nslots, dtype=torch.bool, device="cuda")
+    if padding:
+        real[nslots - 1] = False  # written by several padding requests in an unspecified order, by both paths
+    assert torch.equal(ref[real].view(torch.int32), new[real].view(torch.int32))
