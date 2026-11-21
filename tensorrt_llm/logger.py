@@ -12,10 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import collections
 import logging
 import os
 import re
 import sys
+import threading
+import time
 from collections.abc import Mapping
 from typing import Dict, Optional
 
@@ -152,6 +155,158 @@ def _parse_module_levels(env_value: str) -> Dict[str, int]:
     return result
 
 
+#: ``TLLM_LOG_ASYNC=1`` (default off): the TRT-LLM logger's records are written by one background thread, so a log
+#: call never waits on a slow stdout. Why: in oci-jhb GL1 (job 2050722) the Slurm stdout forwarding of two gen nodes
+#: fell minutes behind; once a rank's output buffer was full, writing its per-iteration log line blocked for seconds, and
+#: because attention-DP ranks meet in a host collective every step, all 16 gen ranks stopped with it (245 stalls over
+#: 1 s, 943 s of a 3,600 s window). With the switch on, such a rank keeps stepping and its lines arrive late instead.
+ASYNC_ENV_VARIABLE = "TLLM_LOG_ASYNC"
+#: Most queued text (in MiB of characters) before INFO-and-below records are dropped (counted, then reported).
+ASYNC_MAX_MB_ENV_VARIABLE = "TLLM_LOG_ASYNC_MAX_MB"
+DEFAULT_ASYNC_MAX_MB = 256
+_LOG_FORMAT = "[%(asctime)s] %(message)s"
+_LOG_DATEFMT = "%m/%d/%Y-%H:%M:%S"
+
+
+class _AsyncStreamHandler(logging.Handler):
+    """A stream handler whose writes happen on a background thread (``TLLM_LOG_ASYNC=1``).
+
+    ``emit`` formats the record on the calling thread -- so the time stamp is the call time, exactly as with
+    ``logging.StreamHandler`` -- and appends the text to a queue; one daemon thread writes the queued text to the
+    stream in arrival order, one ``write`` + ``flush`` per batch. A log call therefore never waits on the stream.
+
+    * While the stream is behind by more than ``max_chars`` queued characters, records below ERROR are dropped and
+      counted; the count is written as one warning line when the writer catches up. ERROR and above are never dropped,
+      and their call waits up to ``error_wait_s`` for the queue to drain, so a crash right after an error usually
+      still has its last lines on the stream.
+    * ``flush`` waits (bounded) until the queue is written; ``logging.shutdown`` at interpreter exit calls it, then
+      ``close``. Lines still queued when a process ends without running ``atexit`` (``os._exit``, a signal) are lost.
+    * A forked child gets its own empty queue and writer thread (lines the parent had queued stay the parent's).
+    """
+
+    terminator = "\n"
+
+    def __init__(self, stream, max_chars: int = DEFAULT_ASYNC_MAX_MB << 20, error_wait_s: float = 1.0,
+                 flush_timeout_s: float = 5.0):
+        super().__init__()
+        if max_chars <= 0:
+            raise ValueError(f"max_chars must be positive, got {max_chars}")
+        self.stream = stream
+        self.max_chars = int(max_chars)
+        self.error_wait_s = float(error_wait_s)
+        self.flush_timeout_s = float(flush_timeout_s)
+        self._closed = False
+        self._reset_queue()
+        self._start_writer()
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._after_fork_in_child)
+
+    def _reset_queue(self) -> None:
+        self._cond = threading.Condition()
+        self._lines = collections.deque()
+        self._queued_chars = 0  # queued plus being written
+        self._dropped = 0
+        self._busy = False
+
+    def _start_writer(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="tllm-log-writer", daemon=True)
+        self._thread.start()
+
+    def _after_fork_in_child(self) -> None:
+        self._reset_queue()
+        if not self._closed:
+            self._start_writer()
+
+    def _write_now(self, text: str) -> None:
+        try:
+            self.stream.write(text)
+            self.stream.flush()
+        except Exception:  # like logging.StreamHandler with raiseExceptions off: never raise from logging
+            pass
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            text = self.format(record) + self.terminator
+        except Exception:
+            self.handleError(record)
+            return
+        severe = record.levelno >= logging.ERROR
+        with self._cond:
+            if self._closed:
+                self._write_now(text)
+                return
+            if not severe and self._queued_chars + len(text) > self.max_chars:
+                self._dropped += 1
+                return
+            self._lines.append(text)
+            self._queued_chars += len(text)
+            self._cond.notify_all()
+        if severe and self.error_wait_s > 0:
+            self.flush(self.error_wait_s)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._lines and not self._closed:
+                    self._cond.wait()
+                if not self._lines:
+                    return
+                batch = list(self._lines)
+                self._lines.clear()
+                chars = sum(len(t) for t in batch)
+                dropped, self._dropped = self._dropped, 0
+                self._busy = True
+            if dropped:
+                batch.append(f"[TRT-LLM] [W] {ASYNC_ENV_VARIABLE}: dropped {dropped} log records below ERROR while the "
+                             f"output was more than {self.max_chars} queued characters behind\n")
+            try:
+                self._write_now("".join(batch))
+            finally:
+                with self._cond:
+                    self._queued_chars -= chars
+                    self._busy = False
+                    self._cond.notify_all()
+
+    def flush(self, timeout: Optional[float] = None) -> None:
+        """Wait until every queued line is written, at most ``timeout`` s (default ``flush_timeout_s``)."""
+        deadline = time.monotonic() + (self.flush_timeout_s if timeout is None else timeout)
+        with self._cond:
+            while self._lines or self._busy:
+                left = deadline - time.monotonic()
+                if left <= 0 or not self._thread.is_alive():
+                    return
+                self._cond.wait(left)
+
+    def close(self) -> None:
+        self.flush()
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        super().close()
+
+
+def _make_stdout_handler(environ=None, stream=None) -> logging.Handler:
+    """The TRT-LLM logger's handler: a plain ``logging.StreamHandler`` on stdout, or with ``TLLM_LOG_ASYNC=1`` an
+    ``_AsyncStreamHandler`` on it; both with the same formatter."""
+    environ = os.environ if environ is None else environ
+    stream = sys.stdout if stream is None else stream
+    if (environ.get(ASYNC_ENV_VARIABLE, "") or "").strip() == "1":
+        raw = (environ.get(ASYNC_MAX_MB_ENV_VARIABLE, "") or "").strip()
+        try:
+            max_mb = int(raw) if raw else DEFAULT_ASYNC_MAX_MB
+        except ValueError as exc:
+            raise ValueError(f"{ASYNC_MAX_MB_ENV_VARIABLE} must be a positive integer, got {raw!r}") from exc
+        if max_mb <= 0:
+            raise ValueError(f"{ASYNC_MAX_MB_ENV_VARIABLE} must be a positive integer, got {raw!r}")
+        handler: logging.Handler = _AsyncStreamHandler(stream, max_chars=max_mb << 20)
+    else:
+        handler = logging.StreamHandler(stream=stream)
+    handler.setFormatter(logging.Formatter(fmt=_LOG_FORMAT, datefmt=_LOG_DATEFMT))
+    return handler
+
+
 class Singleton(type):
     _instances = {}
 
@@ -187,11 +342,8 @@ class Logger(metaclass=Singleton):
         self._min_severity = min_severity
         self._logger = logging.getLogger(self.PREFIX)
         self._logger.propagate = False
-        handler = logging.StreamHandler(stream=sys.stdout)
-        handler.setFormatter(
-            logging.Formatter(fmt="[%(asctime)s] %(message)s", datefmt="%m/%d/%Y-%H:%M:%S")
-        )
-        self._logger.addHandler(handler)
+        # A plain stdout StreamHandler; TLLM_LOG_ASYNC=1 writes from a background thread (see _AsyncStreamHandler).
+        self._logger.addHandler(_make_stdout_handler())
 
         # Parse per-module log level overrides.
         self._module_levels: Dict[str, int] = {}
