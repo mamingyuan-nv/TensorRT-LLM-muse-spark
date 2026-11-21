@@ -1,0 +1,226 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""rs_fused (TRTLLM_RS_FUSED_PROBS): bit for bit the served rejection chain.
+
+* fused_probs vs _zero_masked_rows_ + fused_compute_probs_from_logits + rs_guard.sanitize_target_probs: the logits
+  after zeroing, every probability's bits, the row flags; over batch sizes on both stock block widths, logit shapes
+  (softcapped, Gaussian, one dominant token, massive ties, constant rows, NaN / inf / -inf rows) and sampling
+  parameters (the served top-k 64 and others the fast path declines);
+* under CUDA-graph replay with changing inputs (then the slot chain on its output);
+* the worker's rejection method with the switch on vs off: accepted tokens, counts and the logits it leaves.
+"""
+
+import os
+import types
+
+import pytest
+import torch
+
+V = 202048
+K = 7
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+                                reason="needs an SM100-family GPU")
+
+
+@pytest.fixture(scope="module")
+def mods():
+    import tensorrt_llm  # noqa: F401  (registers torch.ops.trtllm)
+    from tensorrt_llm._torch.speculative import interface as ig
+    from tensorrt_llm._torch.speculative import rs_guard, rs_slot_chain
+    from tensorrt_llm._torch.speculative.rs_fused import probs as rp
+
+    old = {k: os.environ.get(k) for k in (rp.ENV, rs_slot_chain.ENV)}
+    os.environ[rp.ENV] = "1"
+    os.environ[rs_slot_chain.ENV] = "1"
+    rp.prepare()
+    rs_slot_chain.prepare()
+    yield types.SimpleNamespace(ig=ig, rs_guard=rs_guard, rs_slot_chain=rs_slot_chain, rp=rp)
+    for k, v in old.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def _logits(rows, kind, g):
+    if kind == "softcap":
+        x = torch.randn(rows, V, device="cuda", generator=g) * 6
+        idx = torch.randint(0, V, (rows, 8), device="cuda", generator=g)
+        x.scatter_(1, idx, torch.rand(rows, 8, device="cuda", generator=g) * 40 + 10)
+        x = 30.0 * torch.tanh(x / 30.0)
+    elif kind == "gauss":
+        x = torch.randn(rows, V, device="cuda", generator=g) * 3
+    elif kind == "peaked":
+        x = torch.randn(rows, V, device="cuda", generator=g)
+        x[:, 17] = 60.0
+    elif kind == "ties":
+        x = torch.randint(-6, 6, (rows, V), device="cuda", generator=g).float()
+    elif kind == "flat":
+        x = torch.zeros(rows, V, device="cuda")
+    else:
+        raise ValueError(kind)
+    return x.float().contiguous()
+
+
+def _params(rows, kind, g):
+    t = torch.ones(rows, device="cuda")
+    k = torch.full((rows,), 64, dtype=torch.int32, device="cuda")
+    p = torch.ones(rows, device="cuda")
+    m = torch.zeros(rows, device="cuda")
+    if kind == "temp07":
+        t.fill_(0.7)
+    elif kind == "k1":
+        k.fill_(1)
+    elif kind == "k3000":
+        k.fill_(3000)
+    elif kind == "nok":
+        k.fill_(0)
+    elif kind == "minp":
+        m.fill_(0.1)
+    elif kind == "mixed":
+        k = torch.randint(0, 2, (rows,), device="cuda", generator=g).int() * 64
+        t = 0.5 + torch.rand(rows, device="cuda", generator=g)
+    return t, k.contiguous(), p, m
+
+
+def _stock(m, logits, t, k, p, mn, pad, drafts):
+    if pad is not None:
+        m.ig._zero_masked_rows_(logits, pad)
+    probs = torch.ops.trtllm.fused_compute_probs_from_logits(logits, t, k, p, mn)
+    target, bad = m.rs_guard.sanitize_target_probs(probs.reshape(drafts.shape[0], K + 1, V), drafts)
+    return target.reshape(-1, V), bad
+
+
+@pytest.mark.parametrize("batch", [5, 16, 17, 29])
+@pytest.mark.parametrize("logit_kind", ["softcap", "gauss", "peaked", "ties", "flat"])
+@pytest.mark.parametrize("param_kind", ["served", "temp07", "k1", "k3000", "nok", "minp", "mixed"])
+def test_fused_probs_is_the_served_chain(mods, batch, logit_kind, param_kind):
+    g = torch.Generator(device="cuda")
+    g.manual_seed(1000 * batch + len(logit_kind) * 31 + len(param_kind))
+    rows = batch * (K + 1)
+    logits = _logits(rows, logit_kind, g)
+    if logit_kind == "gauss":
+        logits[3, 100] = float("nan")
+        logits[5, :] = float("-inf")
+        logits[9, 7] = float("inf")
+    t, k, p, mn = _params(rows, param_kind, g)
+    pad = None
+    if batch >= 6:
+        req = torch.zeros(batch, dtype=torch.bool, device="cuda")
+        req[-1] = True
+        req[batch // 2] = True
+        pad = req.repeat_interleave(K + 1).contiguous()
+    drafts = torch.randint(0, V, (batch, K), dtype=torch.int32, device="cuda", generator=g)
+    l_ref, l_new = logits.clone(), logits.clone()
+    ref, ref_bad = _stock(mods, l_ref, t, k, p, mn, pad, drafts)
+    new, new_bad = mods.rp.fused_probs(l_new, t, k, p, mn, pad, drafts, sanitize=True)
+    torch.cuda.synchronize()
+    assert torch.equal(l_ref.view(torch.int32), l_new.view(torch.int32))
+    assert torch.equal(ref_bad, new_bad)
+    assert torch.equal(ref.view(torch.int32), new.view(torch.int32))
+
+
+def test_fused_probs_takes_the_fast_path_on_served_rows(mods):
+    g = torch.Generator(device="cuda")
+    g.manual_seed(7)
+    rows = 29 * (K + 1)
+    logits = _logits(rows, "softcap", g)
+    t, k, p, mn = _params(rows, "served", g)
+    pad = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    pad[-(K + 1):] = True
+    drafts = torch.randint(0, V, (29, K), dtype=torch.int32, device="cuda", generator=g)
+    stats = torch.zeros(2, dtype=torch.int32, device="cuda")
+    mods.rp.fused_probs(logits, t, k, p, mn, pad, drafts, sanitize=True, stats=stats)
+    assert stats.tolist() == [rows, rows]
+
+
+def _slot_case(g, batch, nslots=64):
+    buf = torch.zeros(nslots, K, V, device="cuda")
+    cand = torch.randint(0, V, (nslots, K, 16), device="cuda", generator=g)
+    w = torch.rand(nslots, K, 16, device="cuda", generator=g) + 1e-3
+    buf.scatter_(2, cand, w / w.sum(-1, keepdim=True))
+    slot_ids = torch.randperm(nslots, device="cuda", generator=g)[:batch].to(torch.int64).contiguous()
+    pick = torch.randint(0, 16, (batch, K), device="cuda", generator=g)
+    drafts = torch.gather(cand[slot_ids], 2, pick.unsqueeze(-1)).squeeze(-1).int().contiguous()
+    return buf, slot_ids, drafts
+
+
+def test_graph_replay(mods):
+    g = torch.Generator(device="cuda")
+    g.manual_seed(3)
+    batch = 29
+    rows = batch * (K + 1)
+    t, k, p, mn = _params(rows, "served", g)
+    pad = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    pad[-(K + 1):] = True
+    buf, slot_ids, drafts = _slot_case(g, batch)
+    work = _logits(rows, "softcap", g)
+    seed = torch.full((1,), 1, dtype=torch.int64, device="cuda")
+    offset = torch.full((1,), 2, dtype=torch.int64, device="cuda")
+    view = mods.rs_slot_chain.SlotRows(buf, slot_ids, K)
+
+    def chain():
+        pr, bad = mods.rp.fused_probs(work, t, k, p, mn, pad, drafts, sanitize=True)
+        ids, emit = mods.rs_slot_chain.rejection_sampling_slots(view, drafts, pr.reshape(batch, K + 1, V), True, seed,
+                                                                offset)
+        return pr, bad, ids, emit
+
+    chain()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = chain()
+    for rep in range(3):
+        work.copy_(_logits(rows, "softcap", g))
+        snap = work.clone()
+        seed.fill_(100 + rep)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_p, ref_bad = _stock(mods, snap, t, k, p, mn, pad, drafts)
+        ref_ids, ref_emit = mods.rs_slot_chain.rejection_sampling_slots(view, drafts, ref_p.reshape(batch, K + 1, V),
+                                                                        True, seed, offset)
+        assert torch.equal(ref_p.view(torch.int32), out[0].view(torch.int32))
+        assert torch.equal(ref_bad, out[1]) and torch.equal(ref_ids, out[2]) and torch.equal(ref_emit, out[3])
+        assert torch.equal(snap, work)
+
+
+def _fake_worker(ig):
+    w = types.SimpleNamespace(force_num_accepted_tokens=0.0, _d2t=None)
+    for name in ("_sample_and_accept_draft_tokens_rejection", "_rng_state_per_request", "_apply_force_accepted_tokens",
+                 "_stock_methods"):
+        setattr(w, name, types.MethodType(getattr(ig.SpecWorkerBase, name), w))
+    for name in ("_padding_row_mask", "_zero_padding_rows", "_compute_probs_from_logits"):
+        setattr(w, name, getattr(ig.SpecWorkerBase, name))
+    return w
+
+
+def test_worker_rejection_path_switches_are_bitwise(mods, monkeypatch):
+
+    g = torch.Generator(device="cuda")
+    g.manual_seed(77)
+    batch = 29
+    rows = batch * (K + 1)
+    buf, slot_ids_g, drafts = _slot_case(g, batch, nslots=40)
+    t, k, p, mn = _params(rows, "served", g)
+    dummy = 39
+    batch_slots = slot_ids_g.clone()
+    batch_slots[-1] = dummy  # one CUDA-graph padding request
+    mode = types.SimpleNamespace(is_fused=True)
+    meta = types.SimpleNamespace(
+        advanced_sampling_mode=mode, temperatures=t, top_ks=k, top_ps=p, min_ps=mn, batch_slot_ids=batch_slots,
+        dummy_slot_row=dummy, is_ragged_verify=False, total_verify_tokens=rows, verify_lens=None,
+        full_draft_probs=None, request_seeds=torch.full((batch,), 5, dtype=torch.int64, device="cuda"),
+        request_offsets=torch.arange(batch, dtype=torch.int64, device="cuda") * 3, rng_accept_slot=1)
+    logits = _logits(rows, "softcap", g)
+    out = {}
+    for on in (False, True):
+        monkeypatch.setenv(mods.rp.ENV, "1" if on else "0")
+        lg = logits.clone()
+        view = mods.rs_slot_chain.SlotRows(buf, batch_slots, K)
+        acc, nacc = _fake_worker(mods.ig)._sample_and_accept_draft_tokens_rejection(lg, drafts, view, 0, batch, meta)
+        torch.cuda.synchronize()
+        out[on] = (acc.clone(), nacc.clone(), lg)
+    assert torch.equal(out[False][0], out[True][0])
+    assert torch.equal(out[False][1], out[True][1])
+    assert torch.equal(out[False][2].view(torch.int32), out[True][2].view(torch.int32))
