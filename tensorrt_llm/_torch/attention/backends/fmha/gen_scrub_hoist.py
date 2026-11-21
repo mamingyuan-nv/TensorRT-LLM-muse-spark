@@ -26,6 +26,10 @@ address, its cache pool index, its cyclic window and its flags from a device des
 outside any capture). The window is decided on the device from the layer's cyclic window and the step's
 ``max_past_kv_length`` (``computeWindowLeft``). ``TRTLLM_GEN_V_TAIL_AUDIT`` keeps its counters: the same slots
 (``target``, ``target_ws``), the same per-(sequence, head) increments, mirrored to the host after the launch.
+``TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE=<K>`` (``flashinfer_trtllm_gen``; K >= 2): the slots are host-mapped (no mirroring
+copy) and a launch runs the audit's reads only on the layers with (layer + step) % K == 0 (``step``: this device's
+hoisted launches so far, ``rotation`` / ``rotation_step``), the unaudited code on the others: the same bytes written,
+every layer audited once every K steps.
 
 Engagement (host side, ``ScrubHoist.layer_call`` from ``run_generation``; never a device sync):
 
@@ -243,6 +247,32 @@ def _scrub_heads(pool, trow, n, q, window, h0, page_stride, head_stride, counts,
 
 
 @triton.jit
+def _tail_heads(pool, row, n, hh, t_kv_stride, page_stride, head_stride, counts_t, HEADS: tl.constexpr,
+                PAGE: tl.constexpr, ROW: tl.constexpr, CHUNK: tl.constexpr, AUDIT: tl.constexpr, MASK: tl.constexpr):
+    # flashinfer_trtllm_gen._zero_v_tail_kernel for a block of HEADS KV heads of the (sequence, layer)
+    rem = n % PAGE
+    valid = (n > 0) & (rem > 0)
+    last = tl.maximum(n - 1, 0) // PAGE
+    page = tl.load(row + t_kv_stride + last, mask=valid, other=0).to(tl.int64)
+    # the tail of each head: bytes [rem x ROW, PAGE x ROW) of its rows
+    start = tl.where(valid, rem * ROW, PAGE * ROW)
+    base = pool + page * page_stride + hh[:, None] * head_stride
+    hits = tl.zeros([HEADS], dtype=tl.int32)
+    for c in range(0, PAGE * ROW, CHUNK):
+        ww = c + tl.arange(0, CHUNK)
+        m = (ww >= start)[None, :] & (hh >= 0)[:, None]
+        if AUDIT:
+            x = tl.load(base + ww[None, :], mask=m, other=0)
+            hits += tl.sum((((x & MASK) == MASK) & m).to(tl.int32), axis=1)
+        tl.store(base + ww[None, :], tl.zeros([HEADS, CHUNK], dtype=tl.uint8), mask=m)
+    if AUDIT:
+        total = tl.sum(hits, axis=0).to(tl.int64)
+        heads_hit = tl.sum((hits > 0).to(tl.int64), axis=0)
+        tl.atomic_add(counts_t, total, mask=total > 0)
+        tl.atomic_add(counts_t + 1, heads_hit, mask=heads_hit > 0)
+
+
+@triton.jit
 def _hoist_heads_kernel(
     desc,
     table,
@@ -250,6 +280,7 @@ def _hoist_heads_kernel(
     cu,
     counts_t,
     counts_ws,
+    rot,
     t_pool_stride,
     t_seq_stride,
     t_kv_stride,
@@ -266,13 +297,19 @@ def _hoist_heads_kernel(
     AUDIT_WS: tl.constexpr,
     MASK: tl.constexpr,
     USE_CU: tl.constexpr,
+    SAMPLE: tl.constexpr,
 ):
     """``_hoist_kernel`` with one program per (sequence, block of HEADS KV heads, layer): the page lookups
     (descriptor, length, table) once per block instead of once per head, [HEADS, CHUNK] tiles over the page.
-    Same bytes, same audit totals."""
+    Same bytes, same audit totals. ``SAMPLE`` (>= 2, ``TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE``): the audited code only on the
+    layers with (layer + rot[0]) % SAMPLE == 0, the unaudited code on the others (the same bytes)."""
     b = tl.program_id(0)
     h0 = tl.program_id(1) * HEADS
     layer = tl.program_id(2).to(tl.int64)
+    full = layer >= 0
+    if SAMPLE > 0:
+        # rot[0] changes only between launches (rotation_step); L2 read: no stale L1 line of an earlier launch
+        full = ((layer + tl.load(rot, cache_modifier=".cg")) % SAMPLE) == 0
     addr = tl.multiple_of(tl.load(desc + layer * 4), 256)
     pidx = tl.load(desc + layer * 4 + 1)
     cyclic = tl.load(desc + layer * 4 + 2)
@@ -282,26 +319,16 @@ def _hoist_heads_kernel(
     row = table + pidx * t_pool_stride + (seq_offset + b).to(tl.int64) * t_seq_stride
     hh = h0 + tl.arange(0, HEADS)
     if (flags & 1) != 0:
-        rem = n % PAGE
-        valid = (n > 0) & (rem > 0)
-        last = tl.maximum(n - 1, 0) // PAGE
-        page = tl.load(row + t_kv_stride + last, mask=valid, other=0).to(tl.int64)
-        # the tail of each head: bytes [rem x ROW, PAGE x ROW) of its rows
-        start = tl.where(valid, rem * ROW, PAGE * ROW)
-        base = pool + page * page_stride + hh[:, None] * head_stride
-        hits = tl.zeros([HEADS], dtype=tl.int32)
-        for c in range(0, PAGE * ROW, CHUNK):
-            ww = c + tl.arange(0, CHUNK)
-            m = (ww >= start)[None, :] & (hh >= 0)[:, None]
-            if AUDIT_T:
-                x = tl.load(base + ww[None, :], mask=m, other=0)
-                hits += tl.sum((((x & MASK) == MASK) & m).to(tl.int32), axis=1)
-            tl.store(base + ww[None, :], tl.zeros([HEADS, CHUNK], dtype=tl.uint8), mask=m)
-        if AUDIT_T:
-            total = tl.sum(hits, axis=0).to(tl.int64)
-            heads_hit = tl.sum((hits > 0).to(tl.int64), axis=0)
-            tl.atomic_add(counts_t, total, mask=total > 0)
-            tl.atomic_add(counts_t + 1, heads_hit, mask=heads_hit > 0)
+        if SAMPLE > 0:
+            if full:
+                _tail_heads(pool, row, n, hh, t_kv_stride, page_stride, head_stride, counts_t, HEADS, PAGE, ROW,
+                            CHUNK, AUDIT_T, MASK)
+            else:
+                _tail_heads(pool, row, n, hh, t_kv_stride, page_stride, head_stride, counts_t, HEADS, PAGE, ROW,
+                            CHUNK, False, MASK)
+        else:
+            _tail_heads(pool, row, n, hh, t_kv_stride, page_stride, head_stride, counts_t, HEADS, PAGE, ROW, CHUNK,
+                        AUDIT_T, MASK)
     if (flags & 2) != 0:
         window_left = tl.where((cyclic > 0) & (cyclic < max_past), cyclic - 1, -1)
         if window_left >= 0:
@@ -309,10 +336,48 @@ def _hoist_heads_kernel(
                 q = (tl.load(cu + b + 1) - tl.load(cu + b)).to(tl.int64)
             else:
                 q = n * 0 + q_const
-            _scrub_heads(pool, row + t_kv_stride, n, q, window_left + 1, h0, page_stride, head_stride, counts_ws,
-                         HEADS, PAGE, ROW, CHUNK, AUDIT_WS, MASK)
+            if SAMPLE > 0:
+                if full:
+                    _scrub_heads(pool, row + t_kv_stride, n, q, window_left + 1, h0, page_stride, head_stride,
+                                 counts_ws, HEADS, PAGE, ROW, CHUNK, AUDIT_WS, MASK)
+                else:
+                    _scrub_heads(pool, row + t_kv_stride, n, q, window_left + 1, h0, page_stride, head_stride,
+                                 counts_ws, HEADS, PAGE, ROW, CHUNK, False, MASK)
+            else:
+                _scrub_heads(pool, row + t_kv_stride, n, q, window_left + 1, h0, page_stride, head_stride, counts_ws,
+                             HEADS, PAGE, ROW, CHUNK, AUDIT_WS, MASK)
             _scrub_heads(pool, row, n, q, window_left + 1, h0, page_stride, head_stride, counts_ws,
                          HEADS, PAGE, ROW, CHUNK, False, MASK)
+
+
+@triton.jit
+def _rotation_step_kernel(rot, mirror):
+    # one thread: the next launch's step, and its host-mapped mirror (the audit thread's step count)
+    s = tl.load(rot) + 1
+    tl.store(rot, s)
+    tl.store(mirror, s)
+
+
+#: ``TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE``: per device, (step counter [1] int64 on the device, its host-mapped mirror).
+_ROTATION: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def rotation(device: torch.device) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """The sampled audit's ``(step counter, host-mapped mirror)`` of ``device``: created on an eager call (None inside
+    a capture until then: that graph audits every layer)."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    state = _ROTATION.get(index)
+    if state is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        state = (torch.zeros(1, dtype=torch.int64, device=device), torch.zeros(1, dtype=torch.int64, pin_memory=True))
+        _ROTATION[index] = state
+    return state
+
+
+def rotation_step(state: Tuple[torch.Tensor, torch.Tensor]) -> None:
+    """Advance the step counter after a hoisted launch (one 1-thread kernel on the current stream)."""
+    _rotation_step_kernel[(1,)](state[0], state[1], num_warps=1)
 
 
 def _pow2(x: int) -> bool:
@@ -342,10 +407,14 @@ def launch(
     counts_t: Optional[torch.Tensor] = None,
     counts_ws: Optional[torch.Tensor] = None,
     cu_seqlens: Optional[torch.Tensor] = None,
+    sample: int = 0,
+    rot: Optional[torch.Tensor] = None,
 ) -> None:
     """The one launch over ``desc``'s layers (``[layers, 4]`` int64: pool address, pool index, cyclic window, flags)
     on 8-bit pools ``[blocks, heads, page, dim]`` (byte strides ``page_stride`` / ``head_stride``); ``block_offsets``
-    ``[pools, sequences, 2 (K, V), max pages]`` int32 (unit last stride), rows ``seq_offset .. + batch``."""
+    ``[pools, sequences, 2 (K, V), max pages]`` int32 (unit last stride), rows ``seq_offset .. + batch``. ``sample``
+    >= 2 with ``rot`` (``rotation``'s step counter) and the audit on: the audited code only on the layers with
+    (layer + step) % sample == 0 (the per-(sequence, head, layer) kernel shape audits every layer)."""
     if batch <= 0 or desc.shape[0] == 0:
         return
     if (q_len is None) == (cu_seqlens is None):
@@ -356,6 +425,7 @@ def launch(
 
     dummy = kv_lens
     audited = counts_t is not None or counts_ws is not None
+    sampled = audited and rot is not None and sample >= 2
     hb = min(_HOIST_HEADS_PER_PROGRAM or (2 if audited else 4), heads)
     if (_HOIST_PER_HEAD != 1 and not _DIAG_UNMASKED_TAIL_ATOMICS and _pow2(hb) and heads % hb == 0
             and _pow2(page * dim) and _pow2(_HOIST_CHUNK)):
@@ -366,6 +436,7 @@ def launch(
             cu_seqlens if cu_seqlens is not None else dummy,
             counts_t if counts_t is not None else dummy,
             counts_ws if counts_ws is not None else dummy,
+            rot if sampled else dummy,
             block_offsets.stride(0),
             block_offsets.stride(1),
             block_offsets.stride(2),
@@ -382,6 +453,7 @@ def launch(
             AUDIT_WS=counts_ws is not None,
             MASK=_NONFINITE_MASK[1],
             USE_CU=cu_seqlens is not None,
+            SAMPLE=int(sample) if sampled else 0,
             num_warps=_HOIST_WARPS,
         )
         return
@@ -548,7 +620,8 @@ class ScrubHoist:
 
     def layer_call(self, attn: Any, layer: LayerFacts, step: StepFacts, kv_pool: torch.Tensor, meta: Any,
                    kv_lens: torch.Tensor, window_left: int, audit: Tuple[Any, Any] = (None, None),
-                   cu_seqlens: Optional[torch.Tensor] = None) -> bool:
+                   cu_seqlens: Optional[torch.Tensor] = None, sample: int = 0,
+                   rot: Optional[torch.Tensor] = None) -> bool:
         """``run_generation``'s question for one layer call: True when this call's V-tail zeroing and window-start
         scrub are done (by the hoisted launch this step: the first layer launches it), False to run them per layer.
 
@@ -609,7 +682,7 @@ class ScrubHoist:
             counts_t, counts_ws = audit
             launch(desc, meta.kv_cache_block_offsets, kv_lens, step.batch, step.seq_offset, step.q_len,
                    step.max_past, heads, page, dim, kv_pool.stride(0), kv_pool.stride(1), counts_t, counts_ws,
-                   cu_seqlens if step.q_len is None else None)
+                   cu_seqlens if step.q_len is None else None, sample=sample, rot=rot)
             self.epoch = step
             self.pending = set(range(1, len(self.entries)))
             self.launches += 1

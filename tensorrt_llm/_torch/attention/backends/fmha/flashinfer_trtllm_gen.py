@@ -155,6 +155,15 @@ _DFLASH_ZERO_V_TAIL = os.environ.get("TRTLLM_DFLASH_ZERO_V_TAIL", "0") == "1"
 #: copy, captured with the graph); a daemon thread reads that memory (no CUDA call) every S seconds and logs a WARNING
 #: line when the totals changed.
 _GEN_V_TAIL_AUDIT_S = float(os.environ.get("TRTLLM_GEN_V_TAIL_AUDIT", "0") or 0)
+#: ``TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE=<K>`` (default 0: the audit above as it is; needs it): the cheap audit. Its counters
+#: live in host-mapped pinned memory -- the kernels add into it (only a program that found something adds), so a step
+#: makes no D2H copy and the thread reads the totals there as before. K >= 2 with ``TRTLLM_FP8_GEN_SCRUB_HOIST``: the
+#: hoisted launch runs the audit's reads (each V tail before its zeroing, each window-start V page whole) only on the
+#: layers with (layer + step) % K == 0, ``step`` the hoisted launches so far (a device counter that a one-thread kernel
+#: advances after each launch); the other layers of the step run the unaudited code. Every layer is audited once every K
+#: steps, the KV bytes written are the same, and over any K consecutive steps the totals of a corruption present
+#: through them are those of one fully audited step. Per-layer calls (no hoist) audit every layer.
+_GEN_V_TAIL_AUDIT_SAMPLE = max(int(os.environ.get("TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE", "0") or 0), 0)
 #: ``TRTLLM_FP8_GEN_SCRUB_WINDOW_START`` (default: on whenever ``TRTLLM_FP8_GEN_ZERO_V_TAIL=1``; ``0`` / ``1`` force it):
 #: the sliding-window twin of the tail zeroing. The trtllm-gen FP8 decode kernel loads the whole page that holds the
 #: step's first in-window key and multiplies its masked rows -- the rows BEFORE the window start -- into the output
@@ -197,6 +206,7 @@ def _zero_v_tail_kernel():
         BLOCK: tl.constexpr,
         AUDIT: tl.constexpr,
         MASK: tl.constexpr,
+        MASKED_ADDS: tl.constexpr = False,
     ):
         b = tl.program_id(0)
         h = tl.program_id(1)
@@ -217,8 +227,13 @@ def _zero_v_tail_kernel():
             tl.store(base + offs, tl.zeros([BLOCK], dtype=pool.dtype.element_ty), mask=m)
         if AUDIT:
             total = tl.sum(hits, axis=0).to(tl.int64)
-            tl.atomic_add(counts, total)
-            tl.atomic_add(counts + 1, (total > 0).to(tl.int64))
+            if MASKED_ADDS:
+                # host-mapped counters (TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE): only a program that found something adds
+                tl.atomic_add(counts, total, mask=total > 0)
+                tl.atomic_add(counts + 1, (total > 0).to(tl.int64), mask=total > 0)
+            else:
+                tl.atomic_add(counts, total)
+                tl.atomic_add(counts + 1, (total > 0).to(tl.int64))
 
     return kernel
 
@@ -231,11 +246,17 @@ def _gen_v_tail_audit_slot(site: str, key, device: torch.device, size: int = 2):
     if slot is None:
         if torch.cuda.is_current_stream_capturing():
             return None, False  # allocate on an eager call (the warm-up runs before any capture)
-        slot = {
-            "counts": torch.zeros(size, dtype=torch.int64, device=device),
-            "host": torch.zeros(size, dtype=torch.int64, pin_memory=True),
-            "key": key,
-        }
+        if _GEN_V_TAIL_AUDIT_SAMPLE > 0:
+            # host-mapped: the kernels add into the pinned memory the thread reads (no copy)
+            host = torch.zeros(size, dtype=torch.int64, pin_memory=True)
+            slot = {"counts": host, "host": host, "key": key, "mapped": True}
+        else:
+            slot = {
+                "counts": torch.zeros(size, dtype=torch.int64, device=device),
+                "host": torch.zeros(size, dtype=torch.int64, pin_memory=True),
+                "key": key,
+                "mapped": False,
+            }
         _GEN_V_TAIL_AUDIT[site] = slot
         if not _GEN_V_TAIL_AUDIT_THREAD:
             import threading
@@ -249,19 +270,30 @@ def _gen_v_tail_audit_slot(site: str, key, device: torch.device, size: int = 2):
 def _gen_v_tail_audit_loop() -> None:
     import time
 
+    from . import gen_scrub_hoist as gsh
+
     seen: dict = {}
-    logger.warning(f"Gen V-tail audit armed: totals logged every {_GEN_V_TAIL_AUDIT_S:g} s when they change")
+    sampled = _GEN_V_TAIL_AUDIT_SAMPLE >= 2
+    note = (f"; host-mapped counters, the hoisted launch audits each layer once every {_GEN_V_TAIL_AUDIT_SAMPLE} steps"
+            if sampled else "; host-mapped counters" if _GEN_V_TAIL_AUDIT_SAMPLE else "")
+    logger.warning(f"Gen V-tail audit armed: totals logged every {_GEN_V_TAIL_AUDIT_S:g} s when they change{note}")
     while True:
         time.sleep(_GEN_V_TAIL_AUDIT_S)
+        steps = sum(int(m.item()) for _, m in list(gsh._ROTATION.values())) if sampled else None
         for site, slot in list(_GEN_V_TAIL_AUDIT.items()):
-            values = tuple(slot["host"].tolist())  # pinned host memory written by a captured async copy
+            # pinned host memory: written by a captured async copy, or by the kernels themselves (host-mapped)
+            values = tuple(slot["host"].tolist())
             if values != seen.get(site, (0,) * len(values)):
                 seen[site] = values
+                tail = ""
+                if steps is not None and site in ("target", "target_ws"):
+                    tail = (f" [sampled: {steps} hoisted steps so far, each layer audited once every "
+                            f"{_GEN_V_TAIL_AUDIT_SAMPLE}]")
                 if site == "target_ws":
                     logger.warning(
                         f"Gen window-start audit: {values[1]} (sequence, KV head) window-start pages held non-finite V "
                         f"bytes in their masked leading rows ({values[0]} bytes scrubbed to 0); {values[3]} held "
-                        f"non-finite V bytes in their IN-WINDOW rows ({values[2]} bytes, left as they are)"
+                        f"non-finite V bytes in their IN-WINDOW rows ({values[2]} bytes, left as they are){tail}"
                     )
                 elif site == "page0":
                     logger.warning(
@@ -271,7 +303,7 @@ def _gen_v_tail_audit_loop() -> None:
                 else:
                     logger.warning(
                         f"Gen V-tail audit [{site}]: {values[1]} (sequence, KV head) last-page V tails held non-finite "
-                        f"values ({values[0]} elements zeroed)"
+                        f"values ({values[0]} elements zeroed){tail}"
                     )
 
 
@@ -317,8 +349,9 @@ def zero_v_tails(
         BLOCK=block,
         AUDIT=slot is not None,
         MASK=_NONFINITE_MASK[elt],
+        MASKED_ADDS=slot is not None and slot["mapped"],
     )
-    if report:
+    if report and not slot["mapped"]:
         slot["host"].copy_(slot["counts"], non_blocking=True)
 
 
@@ -364,12 +397,19 @@ def _scrub_hoist_call(params, attn, meta, kv_pool, window_left, q_len_per_req, i
     else:
         slots = [None, None]
     audit = tuple(slot["counts"] if slot is not None else None for slot in slots)
+    # TRTLLM_GEN_V_TAIL_AUDIT_SAMPLE >= 2: the rotating audit (its step counter, created on an eager call)
+    rotation = None
+    if _GEN_V_TAIL_AUDIT_SAMPLE >= 2 and any(slot is not None and slot["mapped"] for slot in slots):
+        rotation = gsh.rotation(kv_pool.device)
     launches = gsh.HOIST.launches
     done = gsh.HOIST.layer_call(attn, layer, step, kv_pool, meta, params.sequence_lengths, window_left, audit,
-                                multi_cu)
+                                multi_cu, sample=_GEN_V_TAIL_AUDIT_SAMPLE if rotation is not None else 0,
+                                rot=rotation[0] if rotation is not None else None)
     if gsh.HOIST.launches != launches:
+        if rotation is not None:
+            gsh.rotation_step(rotation)
         for slot in slots:
-            if slot is not None:
+            if slot is not None and not slot["mapped"]:
                 slot["host"].copy_(slot["counts"], non_blocking=True)
     return done
 
@@ -414,7 +454,8 @@ def audit_page0(kv_pool: torch.Tensor, key) -> None:
     words = kv_pool.view(torch.uint8)
     heads, rows, dim = kv_pool.shape[1:]
     _page0_audit_kernel()[(heads,)](words, slot["counts"], words.stride(1), rows * dim, BLOCK=2048)
-    slot["host"].copy_(slot["counts"], non_blocking=True)
+    if not slot["mapped"]:
+        slot["host"].copy_(slot["counts"], non_blocking=True)
 
 
 def _zero_v_tails_reference(
@@ -560,7 +601,7 @@ def scrub_window_start(
         AUDIT=slot is not None,
         MASK=_NONFINITE_MASK[elt],
     )
-    if report:
+    if report and not slot["mapped"]:
         slot["host"].copy_(slot["counts"], non_blocking=True)
 
 
