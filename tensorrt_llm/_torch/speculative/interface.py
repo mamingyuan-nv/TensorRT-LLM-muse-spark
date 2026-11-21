@@ -55,6 +55,15 @@ from .rs_fused import chain as rs_chain_split
 from .rs_fused import path_sample as rs_path_sample
 from .rs_fused import probs as rs_fused_probs
 
+#: TRTLLM_SPEC_PAD_ONEHOT_ASYNC=1 (default off): ``write_padding_onehot_draft_probs`` uploads the padding requests' slot
+#: ids pinned and non-blocking. The plain ``torch.tensor(list, device=cuda)`` is a pageable copy, which PyTorch follows
+#: with a synchronization of the current stream: the host waits for the forward step already queued there, inside the
+#: next step's input preparation, so the GPU then idles while the host finishes that preparation. It runs for every
+#: generation request that enters a step with no draft tokens (each first step of a gen-only benchmark request; the
+#: dynamic draft-length toggle). The rows are written with index_fill_ over basic-slice views (an advanced-index
+#: assignment with device ids synchronizes too). Same rows written with the same values in the same stream order.
+_PAD_ONEHOT_ASYNC = os.environ.get("TRTLLM_SPEC_PAD_ONEHOT_ASYNC", "0") == "1"
+
 
 @triton.jit
 def _zero_masked_rows_kernel(ptr, row_mask_ptr, n_cols, row_stride,
@@ -1191,6 +1200,19 @@ class SpecMetadata:
             return
         onehot_vocab = (self.draft_probs_last_dim if self.draft_probs_last_dim
                         > 0 else self.draft_probs_vocab_size)
+        if _PAD_ONEHOT_ASYNC:
+            # Pinned and stream-ordered, as the penalty slots above (a pageable
+            # upload waits for the queued forward step first), and index_fill_
+            # over basic-slice views, as write_context_onehot_draft_probs (an
+            # advanced-index assignment with device ids also synchronizes).
+            slots = torch.tensor(padding_slot_ids,
+                                 dtype=torch.long,
+                                 pin_memory=prefer_pinned()).to(
+                                     self.draft_probs.device, non_blocking=True)
+            self.draft_probs[:, :draft_len, :onehot_vocab].index_fill_(
+                0, slots, 0.0)
+            self.draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
+            return
         slots = torch.tensor(padding_slot_ids,
                              dtype=torch.long,
                              device=self.draft_probs.device)
