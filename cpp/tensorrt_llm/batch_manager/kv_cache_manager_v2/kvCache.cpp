@@ -22,6 +22,7 @@
 #include "kv_cache_manager_v2/exceptions.h"
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/storageManager.h"
+#include "kv_cache_manager_v2/utils/hotCheck.h"
 #include "kv_cache_manager_v2/utils/math.h"
 #include "kv_cache_manager_v2/utils/optionalGilRelease.h"
 
@@ -131,7 +132,7 @@ KvCache::~KvCache()
 
 CUstream KvCache::cudaStream() const
 {
-    TLLM_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "No CUDA stream attached");
+    KVCM2_HOT_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "No CUDA stream attached");
     return *mCudaStream;
 }
 
@@ -3055,8 +3056,14 @@ void KvCache::_resizePageIndexBuffers(BlockOrdinal newNumBlocks)
                 {
                     throw std::invalid_argument("User-provided base page indices is too short");
                 }
-                for (int i = newLen; i < ext.len; ++i)
-                    TLLM_CHECK_DEBUG(ext[i] == kBadPageIndex.value());
+                // The check covers the whole caller buffer (max_blocks_per_seq entries, 32K for a 1M-token
+                // context), not only the blocks this resize touched. Without gFastPages the loop runs, with an
+                // out-of-line debug-flag call per entry, even when checks are off; with it only in debug mode.
+                if (!gFastPages || TLLM_UNLIKELY(gDebug))
+                {
+                    for (int i = newLen; i < ext.len; ++i)
+                        TLLM_CHECK_DEBUG(ext[i] == kBadPageIndex.value());
+                }
             }
         }
     }
@@ -3073,14 +3080,14 @@ int KvCache::updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc,
             using T = std::decay_t<decltype(b)>;
             if constexpr (std::is_same_v<T, std::vector<int>>)
             {
-                TLLM_CHECK_DEBUG(b.size() > toSizeT(ord));
+                KVCM2_HOT_CHECK_DEBUG(b.size() > toSizeT(ord));
                 int old = b[toSizeT(ord)];
                 b[toSizeT(ord)] = value;
                 return old;
             }
             else
             {
-                TLLM_CHECK_DEBUG(ord < b.len);
+                KVCM2_HOT_CHECK_DEBUG(ord < b.len);
                 int old = b[ord.value()];
                 b[ord.value()] = value;
                 return old;
