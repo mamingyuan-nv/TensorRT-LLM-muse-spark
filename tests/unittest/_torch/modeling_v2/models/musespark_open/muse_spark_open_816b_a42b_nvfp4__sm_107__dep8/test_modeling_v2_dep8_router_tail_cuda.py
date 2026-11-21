@@ -14,6 +14,8 @@ import sys
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.moe import (  # noqa: E501
     router_tail as rt,
@@ -114,6 +116,69 @@ def test_cuda_tail_in_a_graph_behind_a_producer_with_pdl(monkeypatch):
         expected = _tail(monkeypatch, False, src * gain, 0.5, bias, 1e-20, True, False)
         torch.cuda.synchronize()
         _assert_same(expected, captured)
+
+
+@triton.jit
+def _late_writer_kernel(src, dst, gain, n, SLEEP_NS: tl.constexpr, BLOCK: tl.constexpr):
+    # A producer like the served router GEMM under PDL: its dependents may launch at once, the data lands later.
+    tl.extra.cuda.gdc_launch_dependents()
+    tl.inline_asm_elementwise("nanosleep.u32 $1;\n mov.u32 $0, $1;", "=r,r", [tl.full((1,), SLEEP_NS, tl.int32)],
+                              dtype=tl.int32, is_pure=False, pack=1)
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    g = tl.load(gain)
+    tl.store(dst + offsets, tl.load(src + offsets, mask=offsets < n) * g, mask=offsets < n)
+
+
+def test_cuda_tail_behind_a_producer_that_writes_after_letting_it_start(monkeypatch):
+    """The served order under PDL, in a CUDA graph: a tail reads the partials buffer (as the previous layer's tail read
+    memory the graph pool hands to this layer), then a producer lets its dependents launch at once and writes new
+    partials into that buffer only afterwards, then the tail behind it (PDL) -- already started, waiting in
+    griddepcontrol.wait -- must see the new partials: the served tail's bits on them, every replay."""
+    rows, splits = 232, 38
+    old, bias = _case("random", rows, splits, 21)
+    new, _ = _case("random", rows, splits, 22)
+    partials = torch.empty_like(old)
+    gain = torch.ones((), device="cuda")
+    n = partials.numel()
+    monkeypatch.setattr(rt, "CUDA", True)
+    out = []
+
+    def body():
+        partials.copy_(old)
+        rt.router_tail(partials, 0.5, bias, 1e-20, True, True)
+        _late_writer_kernel[(triton.cdiv(n, 4096),)](new, partials, gain, n, SLEEP_NS=20000, BLOCK=4096,
+                                                     num_warps=4, launch_pdl=True)
+        out.append(rt.router_tail(partials, 0.5, bias, 1e-20, True, True))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        body()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        body()
+    captured = out[-1]
+    for step in range(8):
+        gain.fill_(1.0 + step / 16)
+        graph.replay()
+        torch.cuda.synchronize()
+        expected = _tail(monkeypatch, False, new * gain, 0.5, bias, 1e-20, True, False)
+        torch.cuda.synchronize()
+        _assert_same(expected, captured)
+
+
+def test_partials_are_read_through_l2():
+    """The router GEMM writes the partials while the tail may already run (PDL: the tail starts before the GEMM ends and
+    waits in griddepcontrol.wait), and the graph pool reuses their memory layer after layer: they must not be read
+    through the read-only path (ld.global.nc), whose cached lines can predate the GEMM's writes. In the library's PTX
+    the 64 partial loads are ld.global.cg and the only ld.global.nc is the bias (a constant parameter). (oci-jhb
+    2069628 / 2070436: with every partial load ld.global.nc the served model's answers were garbage.)"""
+    import pathlib
+
+    data = pathlib.Path(rt.cuda_library().path).read_bytes()
+    assert data.count(b"ld.global.nc") == 1
+    assert data.count(b"ld.global.cg") == 64
 
 
 def test_band():

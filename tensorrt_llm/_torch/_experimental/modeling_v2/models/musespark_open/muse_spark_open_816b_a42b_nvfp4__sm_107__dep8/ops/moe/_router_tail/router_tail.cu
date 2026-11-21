@@ -22,7 +22,8 @@
 // served key id + (above ? 0 : 256) ranked ascending.
 //
 // One CTA of 256 threads per row (thread = expert). PDL: the bias (a constant parameter) is read before
-// griddepcontrol.wait, the partials after it; no early trigger (dependents launch at completion), as served.
+// griddepcontrol.wait, the partials after it and through L2 (__ldcg: the GEMM writes them while this grid may already
+// run); no early trigger (dependents launch at completion), as served.
 //
 // C ABI (bound with ctypes by library.py):
 //   dep8_router_tail_abi()          ABI version
@@ -88,8 +89,12 @@ __global__ void __launch_bounds__(kThreads) router_tail_t64_kernel(const float* 
   const size_t size = (size_t)rows * kExperts;
   const float* p = partials + (size_t)row * kExperts + e;
   float v[kTile];
+  // __ldcg: the partials are written by the router GEMM this kernel depends on through PDL, so they are read through
+  // L2 after griddepcontrol.wait. Through the read-only path (ld.global.nc, what const __restrict__ allows) a line
+  // cached before the GEMM's writes -- the graph pool reuses the partials' memory layer after layer -- may be returned
+  // stale; that path is only for data that does not change while the kernel runs. The same values, so the same bits.
 #pragma unroll
-  for (int s = 0; s < kTile; ++s) v[s] = s < splits ? p[(size_t)s * size] : 0.0f;
+  for (int s = 0; s < kTile; ++s) v[s] = s < splits ? __ldcg(p + (size_t)s * size) : 0.0f;
   float t[8];
 #pragma unroll
   for (int r = 0; r < 8; ++r) {
