@@ -14,90 +14,38 @@ generation_config, top_p 1) the probabilities skip two of the stock kernel's fiv
 read of the whole [rows, vocab] FP32 tensor is gone (~175 MB per step at 29 requests).
 
 Taken only where the stock op runs its single-CTA family (more than 32 rows, the op's own rule) on FP32 contiguous
-logits with the fused sampler mode; anything else keeps the three launches. Built at the first eager call with the
-library's own nvcc flags (``-O3``, no fast math: ``FAST_MATH`` is off in cpp/CMakeLists.txt) into a per-source,
-per-SM cache directory, never inside a CUDA-graph capture.
+logits with the fused sampler mode; anything else keeps the three launches. Built at the first eager call by
+``_jit`` (the library's own nvcc flags), never inside a CUDA-graph capture.
 """
 
 from __future__ import annotations
 
 import ctypes
-import fcntl
-import hashlib
 import os
-import subprocess
-import threading
-from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
 
+from . import _jit
+
 ENV = "TRTLLM_RS_FUSED_PROBS"
-CACHE_ENV = "TRTLLM_RS_FUSED_CACHE"
+CACHE_ENV = _jit.CACHE_ENV
 #: The stock op's multi-CTA family takes calls of at most this many rows (fusedSamplingKernelsInternal.h).
 SMALL_BATCH_SPLIT_MAX_ROWS = 32
-_HERE = Path(__file__).resolve().parent
-_SOURCES = ("rs_fused_probs.cu", "fusedSamplingKernelsCommon.cuh", "fusedSamplingKernels.h",
-            "fusedSamplingKernelsInternal.h")
-_LOCK = threading.Lock()
-_LIB = None
+_SOURCE = "rs_fused_probs.cu"
 
 
 def enabled() -> bool:
     return os.environ.get(ENV, "0").strip().lower() in ("1", "true", "yes", "on")
 
 
-#: nvcc flags of the build (part of the cache key): the library's -O3 Release flags, no fast math.
-_NVCC_FLAGS = ("-O3", "-DNDEBUG", "-lineinfo", "-std=c++17", "--expt-extended-lambda", "--expt-relaxed-constexpr")
-
-
-def _cache_dir(cc: Tuple[int, int]) -> Path:
-    h = hashlib.sha256(" ".join(_NVCC_FLAGS).encode())
-    for name in _SOURCES:
-        h.update((_HERE / name).read_bytes())
-    base = os.environ.get(CACHE_ENV) or os.path.join(os.path.expanduser("~"), ".cache", "tensorrt_llm", "rs_fused")
-    return Path(base) / f"{h.hexdigest()[:16]}-sm{cc[0]}{cc[1]}"
-
-
-def _nvcc() -> str:
-    for cand in (os.environ.get("CUDA_HOME", ""), "/usr/local/cuda"):
-        if cand and os.path.exists(os.path.join(cand, "bin", "nvcc")):
-            return os.path.join(cand, "bin", "nvcc")
-    return "nvcc"
-
-
-def _build(device: torch.device) -> ctypes.CDLL:
-    cc = torch.cuda.get_device_capability(device)
-    out_dir = _cache_dir(cc)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    lib = out_dir / "librs_fused_probs.so"
-    with open(out_dir / ".lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not lib.exists():
-            arch = f"{cc[0]}{cc[1]}a"
-            tmp = out_dir / f"librs_fused_probs.so.{os.getpid()}.tmp"
-            cmd = [_nvcc(), *_NVCC_FLAGS, f"-gencode=arch=compute_{arch},code=sm_{arch}", "-Xcompiler", "-fPIC", "-shared",
-                   "-o", str(tmp), str(_HERE / "rs_fused_probs.cu")]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError(f"rs_fused_probs: nvcc failed ({' '.join(cmd)}):\n{res.stderr[-4000:]}")
-            os.replace(tmp, lib)
-    so = ctypes.CDLL(str(lib))
-    so.rs_fused_probs_launch.restype = ctypes.c_int
-    so.rs_fused_probs_launch.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int32, ctypes.c_int32] + \
-        [ctypes.c_void_p] * 3 + [ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p]
-    return so
-
-
 def _lib(device: torch.device) -> ctypes.CDLL:
-    global _LIB
-    if _LIB is None:
-        with _LOCK:
-            if _LIB is None:
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("rs_fused_probs: first call inside a CUDA-graph capture (call prepare() first)")
-                _LIB = _build(device)
-    return _LIB
+    so = _jit.load(_SOURCE, device)
+    if not getattr(so, "_rs_bound", False):
+        _jit.bind(so, "rs_fused_probs_launch", [ctypes.c_void_p] * 6 + [ctypes.c_int32, ctypes.c_int32]
+                  + [ctypes.c_void_p] * 3 + [ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p])
+        so._rs_bound = True
+    return so
 
 
 def prepare(device=None) -> None:

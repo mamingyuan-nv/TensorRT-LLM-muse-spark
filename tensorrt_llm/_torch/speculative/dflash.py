@@ -40,8 +40,9 @@ from .dflash_attention import (
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
 )
-from .interface import SpecMetadata, SpecWorkerBase
+from .interface import _RNG_SLOT_SPAN, SpecMetadata, SpecWorkerBase
 from .rs_fused import draft_store as _rs_draft_store
+from .rs_fused import path_sample as _rs_path_sample
 
 # Backends that keep the draft's private context K/V in a paged HND pool.
 # They share the pool layout, page table and paged append op
@@ -3477,9 +3478,37 @@ class DFlashWorker(SpecWorkerBase):
                 offset=offset,
             )
 
-        tokens, proposal = draft_model.sample_candidate_path(
-            candidate_ids, unary_logits, block_hidden_states, anchor_tokens.long(), sample_step
+        mode = spec_metadata.advanced_sampling_mode
+        fusable = (
+            _rs_path_sample.enabled()
+            and mode is not None
+            and mode.is_fused
+            and self._stock_methods("_sample_from_logits_with_probs", "_rng_state_per_request")
+            and getattr(spec_metadata, "request_seeds", None) is not None
+            and getattr(spec_metadata, "request_offsets", None) is not None
         )
+        if fusable:
+            from ..models.modeling_dflash import DFlashForCausalLM
+            from ..models.modeling_dflash import dflash2_sample_candidate_paths as _dflash2_sample_candidate_paths
+
+            fusable = type(draft_model).sample_candidate_path is DFlashForCausalLM.sample_candidate_path
+        if fusable:
+            # TRTLLM_DFLASH_PATH_SAMPLE_FUSED=1: sample_candidate_path with the per-position loop of
+            # dflash2_sample_candidate_paths in one launch (rs_fused/path_sample.py; same tokens and proposal rows).
+            seeds_g = spec_metadata.request_seeds[gen]
+            offsets_g = spec_metadata.request_offsets[gen]
+            edge_scores = selector(candidate_ids, unary_logits, block_hidden_states, anchor_tokens.long())
+            if _rs_path_sample.usable(edge_scores, *sampling_params, seeds_g, offsets_g):
+                chosen, proposal = _rs_path_sample.sample_paths(
+                    edge_scores, *sampling_params, seeds_g, offsets_g, spec_metadata.rng_draft_slot(0), _RNG_SLOT_SPAN
+                )
+            else:
+                chosen, proposal = _dflash2_sample_candidate_paths(edge_scores, sample_step)
+            tokens = candidate_ids.gather(-1, chosen.unsqueeze(-1)).squeeze(-1)
+        else:
+            tokens, proposal = draft_model.sample_candidate_path(
+                candidate_ids, unary_logits, block_hidden_states, anchor_tokens.long(), sample_step
+            )
         if spec_metadata.draft_probs is not None:
             draft_probs = spec_metadata.draft_probs
             slots = spec_metadata.batch_slot_ids[gen]

@@ -52,6 +52,7 @@ from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import greedy_search_sampling_batch
 from . import rs_guard, rs_slot_chain
 from .rs_fused import chain as rs_chain_split
+from .rs_fused import path_sample as rs_path_sample
 from .rs_fused import probs as rs_fused_probs
 
 
@@ -993,6 +994,8 @@ class SpecMetadata:
                     rs_chain_split.prepare(self.draft_probs.device)
             if rs_fused_probs.enabled():
                 rs_fused_probs.prepare(self.draft_probs.device)
+            if rs_path_sample.enabled():
+                rs_path_sample.prepare(self.draft_probs.device)
         # full_draft_probs (d2t-expanded) is read only when draft and target
         # vocabularies differ; skip it otherwise. Zero-filled once.
         if (self.full_draft_probs is None and self.vocab_size > 0

@@ -281,3 +281,71 @@ def test_proposal_store_is_the_two_index_puts(monkeypatch, batch, topk, padding)
     if padding:
         real[nslots - 1] = False  # written by several padding requests in an unspecified order, by both paths
     assert torch.equal(ref[real].view(torch.int32), new[real].view(torch.int32))
+
+
+def _stock_paths(edge, t, k, p, mn, seeds, offsets, slot0, span):
+    from tensorrt_llm._torch.models.modeling_dflash import dflash2_sample_candidate_paths
+    from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused_sampling
+
+    def sample_step(step, scores):
+        scores = scores.nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
+        return fused_sampling.fused_sample_from_logits_with_probs(scores, t, k, p, mn, seed=seeds,
+                                                                  offset=offsets + (slot0 + step) * span)
+
+    return dflash2_sample_candidate_paths(edge, sample_step)
+
+
+@pytest.mark.parametrize("batch", [5, 29, 130])
+@pytest.mark.parametrize("param_kind", ["served", "temp07", "k8", "topp", "minp", "mixed"])
+def test_path_sample_is_the_per_position_loop(monkeypatch, batch, param_kind):
+    from tensorrt_llm._torch.speculative.rs_fused import path_sample
+
+    monkeypatch.setenv(path_sample.ENV, "1")
+    path_sample.prepare()
+    g = torch.Generator(device="cuda")
+    g.manual_seed(batch * 13 + len(param_kind))
+    topk = 16
+    edge = torch.randn(batch, K, topk, topk, device="cuda", generator=g) * 3
+    edge[0, 1, :, 3] = float("nan")
+    edge[1 % batch, 2, 0, :] = float("inf")
+    t = torch.ones(batch, device="cuda")
+    k = torch.full((batch,), 64, dtype=torch.int32, device="cuda")
+    p = torch.ones(batch, device="cuda")
+    mn = torch.zeros(batch, device="cuda")
+    if param_kind == "temp07":
+        t.fill_(0.7)
+    elif param_kind == "k8":
+        k.fill_(8)
+    elif param_kind == "topp":
+        p.fill_(0.9)
+    elif param_kind == "minp":
+        mn.fill_(0.05)
+    elif param_kind == "mixed":
+        t = 0.5 + torch.rand(batch, device="cuda", generator=g)
+        k = torch.randint(4, 32, (batch,), device="cuda", generator=g).int()
+    seeds = torch.randint(0, 2**40, (batch,), dtype=torch.int64, device="cuda", generator=g)
+    offsets = torch.randint(0, 2**30, (batch,), dtype=torch.int64, device="cuda", generator=g)
+    assert path_sample.usable(edge, t, k, p, mn, seeds, offsets)
+    ref_chosen, ref_prop = _stock_paths(edge, t, k, p, mn, seeds, offsets, 9, 32)
+    chosen, prop = path_sample.sample_paths(edge, t, k, p, mn, seeds, offsets, 9, 32)
+    torch.cuda.synchronize()
+    assert torch.equal(ref_chosen, chosen)
+    assert torch.equal(ref_prop.view(torch.int32), prop.view(torch.int32))
+
+
+def test_fused_paths_keep_patched_or_overridden_methods(monkeypatch):
+    """The fused kernels reproduce SpecWorkerBase's own methods: on a worker whose method is patched (tests) or
+    overridden, the fused probs / path sampling stand down and the worker's own method runs."""
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    worker = DFlashWorker.__new__(DFlashWorker)
+    names = ("_zero_padding_rows", "_compute_probs_from_logits", "_sample_from_logits_with_probs",
+             "_rng_state_per_request")
+    assert worker._stock_methods(*names)
+    worker._compute_probs_from_logits = lambda mode, scores, *params: scores.softmax(-1)
+    assert not worker._stock_methods("_compute_probs_from_logits")
+    assert worker._stock_methods("_zero_padding_rows")
+    monkeypatch.setattr(DFlashWorker, "_sample_from_logits_with_probs", staticmethod(lambda *a, **k: None))
+    assert not worker._stock_methods("_sample_from_logits_with_probs")
+    monkeypatch.setattr(DFlashWorker, "_rng_state_per_request", lambda self, *a, **k: (None, None))
+    assert not worker._stock_methods("_rng_state_per_request")
