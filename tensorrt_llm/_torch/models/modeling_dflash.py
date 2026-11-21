@@ -36,6 +36,9 @@ from .modeling_utils import FUSED_MODULE_COMPONENTS, get_model_architecture, reg
 #: TRTLLM_DFLASH_ZERO_V_TAIL=1 (default off): zero the stale V rows past each sequence's KV length in its last
 #: page of the drafter's paged context cache before the TRTLLM-Gen block attention (flashinfer_trtllm_gen.zero_v_tails).
 _DFLASH_ZERO_V_TAIL = os.environ.get("TRTLLM_DFLASH_ZERO_V_TAIL", "0") == "1"
+#: TRTLLM_DFLASH_FIXUP_FAST=1 (default off): block_upper_triangle_fixup's compiled graph without its dynamic-shape
+#: index arithmetic, bit for bit (dflash_fixup_fast.py).
+_DFLASH_FIXUP_FAST = os.environ.get("TRTLLM_DFLASH_FIXUP_FAST", "0") == "1"
 
 
 def dspark_layer_window_size(
@@ -1950,15 +1953,21 @@ class DFlashForCausalLM(nn.Module):
                     if fixup:
                         grouped = (B, block_size, num_kv_heads_per_rank, gqa_group_size)
                         offsets = self._dflash_block_offsets
-                        out = block_upper_triangle_fixup(
+                        fixup_args = (
                             out_flat.view(*grouped, head_dim),
                             lse.view(grouped),
                             Q_bshd.reshape(*grouped, head_dim),
                             k_noise_bshd,
                             v_noise_bshd,
-                            head_dim**-0.5,
-                            (offsets[None, :] > offsets[:, None]).tril(window_size[1]),
                         )
+                        later = (offsets[None, :] > offsets[:, None]).tril(window_size[1])
+                        fixup_fn = block_upper_triangle_fixup
+                        if _DFLASH_FIXUP_FAST:
+                            from . import dflash_fixup_fast
+
+                            if dflash_fixup_fast.usable(*fixup_args, later):
+                                fixup_fn = dflash_fixup_fast.fixup
+                        out = fixup_fn(*fixup_args, head_dim**-0.5, later)
                 else:
                     cum_seq_lens_q = torch.arange(
                         0,
