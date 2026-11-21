@@ -168,6 +168,10 @@ _GEN_V_TAIL_AUDIT_S = float(os.environ.get("TRTLLM_GEN_V_TAIL_AUDIT", "0") or 0)
 _FP8_GEN_SCRUB_WS = (
     os.environ.get("TRTLLM_FP8_GEN_SCRUB_WINDOW_START", "1" if _FP8_GEN_ZERO_V_TAIL else "0").strip() == "1"
 )
+#: ``TRTLLM_FP8_GEN_SCRUB_HOIST=1`` (default off; ``gen_scrub_hoist``): every layer's V-tail zeroing and window-start
+#: scrub of a decode step in ONE launch at the step's first layer (bitwise the per-layer launches: they only depend on
+#: the step's tables and lengths and never touch the rows the step appends); the other layers skip their calls.
+_FP8_GEN_SCRUB_HOIST = os.environ.get("TRTLLM_FP8_GEN_SCRUB_HOIST", "0").strip() == "1"
 _GEN_V_TAIL_AUDIT: dict = {}
 _GEN_V_TAIL_AUDIT_THREAD: list = []
 #: Bits that are all set exactly in a non-finite value, per element size (e4m3fn NaN: S.1111.111; BF16 Inf/NaN).
@@ -316,6 +320,58 @@ def zero_v_tails(
     )
     if report:
         slot["host"].copy_(slot["counts"], non_blocking=True)
+
+
+def _scrub_hoist_call(params, attn, meta, kv_pool, window_left, q_len_per_req, is_multi_token_gen, has_fp4_kv,
+                      dtype, batch_beam, attention_chunk_size, cu_seqlens=None) -> bool:
+    """``TRTLLM_FP8_GEN_SCRUB_HOIST``: whether this generation call's V-tail zeroing and window-start scrub are done
+    by the step's hoisted launch (``gen_scrub_hoist.ScrubHoist.layer_call``; the first layer launches it)."""
+    from . import gen_scrub_hoist as gsh
+
+    elt1 = kv_pool.element_size() == 1
+    zero = _FP8_GEN_ZERO_V_TAIL and elt1 and not has_fp4_kv
+    scrub = _FP8_GEN_SCRUB_WS and elt1 and not has_fp4_kv
+    layer = gsh.LayerFacts(
+        layer_idx=int(attn.local_layer_idx),
+        heads=int(attn.num_kv_heads),
+        dim=int(attn.head_dim),
+        page=int(params.tokens_per_block),
+        kv_factor=int(params.kv_factor),
+        total_num_blocks=int(params.total_num_blocks),
+        quant_mode=int(attn.quant_mode),
+        dtype=dtype,
+        cyclic=int(params.cyclic_attention_window_size),
+        chunk=int(attention_chunk_size or 0),
+        zero=bool(zero),
+        scrub=bool(scrub),
+    )
+    step = gsh.StepFacts(
+        lens_ptr=int(params.sequence_lengths.data_ptr()),
+        offsets_ptr=int(meta.kv_cache_block_offsets.data_ptr()),
+        batch=int(batch_beam),
+        seq_offset=int(params.seq_offset),
+        q_len=None if is_multi_token_gen or q_len_per_req is None else int(q_len_per_req),
+        max_past=int(params.max_past_kv_length),
+        cu_ptr=int(cu_seqlens.data_ptr()) if is_multi_token_gen and cu_seqlens is not None else None,
+    )
+    multi_cu = cu_seqlens if is_multi_token_gen else None
+    slots = []
+    if _GEN_V_TAIL_AUDIT_S > 0 and kv_pool.is_cuda:
+        # the per-layer calls' slots (allocated on an eager call; a capture finds them or audits nothing)
+        for site, size in (("target", 2), ("target_ws", 4)):
+            slot, _ = _gen_v_tail_audit_slot(site, layer.layer_idx, kv_pool.device, size=size)
+            slots.append(slot)
+    else:
+        slots = [None, None]
+    audit = tuple(slot["counts"] if slot is not None else None for slot in slots)
+    launches = gsh.HOIST.launches
+    done = gsh.HOIST.layer_call(attn, layer, step, kv_pool, meta, params.sequence_lengths, window_left, audit,
+                                multi_cu)
+    if gsh.HOIST.launches != launches:
+        for slot in slots:
+            if slot is not None:
+                slot["host"].copy_(slot["counts"], non_blocking=True)
+    return done
 
 
 def triton_next_pow2(n: int) -> int:
@@ -1759,8 +1815,15 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         has_fp4_kv = QuantMode(attn.quant_mode).has_fp4_kv_cache()
         if has_fp4_kv and kv_scale_pool is None:
             raise RuntimeError("trtllm-gen FP4 KV cache requires KV scale pool.")
+        hoisted = False
+        if _FP8_GEN_SCRUB_HOIST and not params.is_cross and kv_pool is not None:
+            hoisted = _scrub_hoist_call(
+                params, attn, meta, kv_pool, window_left, q_len_per_req, is_multi_token_gen, has_fp4_kv,
+                attention_input.dtype, batch_beam, attention_chunk_size, cu_seqlens,
+            )
         if (
             _FP8_GEN_ZERO_V_TAIL
+            and not hoisted
             and not params.is_cross
             and kv_pool is not None
             and kv_pool.element_size() == 1
@@ -1776,7 +1839,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
                 key=attn.local_layer_idx,
             )
         if window_left >= 0 and not params.is_cross and not has_fp4_kv:
-            if _FP8_GEN_SCRUB_WS and kv_pool is not None and kv_pool.element_size() == 1:
+            if _FP8_GEN_SCRUB_WS and not hoisted and kv_pool is not None and kv_pool.element_size() == 1:
                 # V (audited) and K pages: masked rows' scores are selected away, but a NaN K byte there costs
                 # nothing to clear and keeps the guarantee independent of how the kernel masks.
                 for kv_idx, site in ((1, "target_ws"), (0, None)):
