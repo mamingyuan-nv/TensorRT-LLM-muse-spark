@@ -141,7 +141,10 @@ live in ``levers``):
   inside a CUDA-graph capture: a capture before it declines, logged once, and records the built-in path); bit for
   bit ``torch.topk`` of the transformed logits (the transform is elementwise). The selector's block logits are a
   fresh FP32 buffer it fills itself. Installed through ``speculative/dflash.py`` ``set_draft_logit_fold``; steps the
-  fold does not take run the built-in transform. DFlash (``dflash7``) deployments only.
+  fold does not take run the built-in transform. DFlash (``dflash7``) deployments only. The table is also built at the
+  post-load walk (``prebuild_drafter_logit_fold``), before the warm-up and every capture: the served C8f gen trace ran
+  the built-in transform and the v1 top-k in every graph (the fold chosen, returning None: no table when the graphs
+  were captured); a declined call logs its reason once (INFO).
 * ``drafter_topk_v2`` (``ops/spec/vocab_topk_v2``; needs ``drafter_logit_fold``): that fold's first launch replaced by
   one that ranks the raw 16-bit radix keys of the BF16 logits two per word (no table load per logit), keeps the
   candidates at or above the tie group of a 16th-of-64-part-maxima threshold and keys only those through the table;
@@ -1067,12 +1070,68 @@ def install_drafter_logit_fold(model_config: Any, topk_v2: bool = False) -> None
     los = {}
     warned = []
     paths = set()
+    declines = set()
+
+    def declined(reason: str):
+        # One INFO line per distinct reason (host only): which condition kept the fold out (gen16opt item 3: the C8f
+        # trace ran the built-in transform + v1 top-k in every graph and no line said why).
+        if reason not in declines:
+            declines.add(reason)
+            logger.info(f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold declined a call: {reason}; the built-in "
+                        "transform and top-k run")
+        return None
+
+    def build(draft_model, device, multiplier, softcap, key) -> None:
+        """The transform table (and v2's ``lo``) of ``key``: eager only (never inside a capture)."""
+        try:
+            tables[key] = transform_table(draft_model.apply_draft_logit_transform, device)
+        except ValueError as exc:  # a transform that is not FP32-valued: never folded
+            tables[key] = None
+            logger.warning(f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold declined: {exc}")
+            return
+        logger.info(
+            f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold: transform table built for multiplier "
+            f"{multiplier!r} softcap {softcap!r} on {device} (eager)"
+        )
+        if topk_v2:
+            try:
+                lo = tie_lo(tables[key])
+            except ValueError as exc:  # the transform's tie groups are not R intervals: the fold stays
+                los[key] = None
+                logger.warning(f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2 declined: {exc}; the fold runs")
+            else:
+                assert lo.is_cuda and not lo.is_meta, "drafter_topk_v2: lo must be a materialized CUDA tensor"
+                los[key] = lo
+                logger.info(
+                    f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2: tie groups of the transform checked over "
+                    f"65,536 keys (eager); v2 first launch from {MIN_ROWS} rows"
+                )
+
+    def prebuild(draft_model, device) -> bool:
+        """Build ``draft_model``'s table now (the post-load walk, before the KV estimation, the warm-up and every
+        CUDA-graph capture), so that no capture can be the first call and record the built-in path. True when this
+        call built it."""
+        multiplier = getattr(draft_model, "logit_multiplier", 1.0)
+        softcap = getattr(draft_model, "logit_softcap", None)
+        if multiplier == 1.0 and softcap is None:
+            return False
+        device = torch.device(device)
+        key = (id(draft_model), multiplier, softcap, device)  # fold's key: logits.device is an indexed device
+        if key in tables or torch.cuda.is_current_stream_capturing():
+            return False
+        build(draft_model, device, multiplier, softcap, key)
+        return True
 
     def fold(logits, k, draft_model):
         multiplier = getattr(draft_model, "logit_multiplier", 1.0)
         softcap = getattr(draft_model, "logit_softcap", None)
         if multiplier == 1.0 and softcap is None:
             return None  # no transform: the built-in top-k ranks the BF16 logits themselves
+        entry = ("called", tuple(logits.shape), str(logits.dtype), bool(torch.cuda.is_current_stream_capturing()))
+        if entry not in declines:
+            declines.add(entry)
+            logger.info(f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold called: logits {entry[1]} {entry[2]}, "
+                        f"k {k}, capturing {entry[3]}")
         key = (id(draft_model), multiplier, softcap, logits.device)
         if key not in tables:
             if torch.cuda.is_current_stream_capturing():
@@ -1086,36 +1145,15 @@ def install_drafter_logit_fold(model_config: Any, topk_v2: bool = False) -> None
                         "transform table yet (built only on an eager step); this graph runs the built-in transform"
                     )
                 return None
-            try:
-                tables[key] = transform_table(draft_model.apply_draft_logit_transform, logits.device)
-            except ValueError as exc:  # a transform that is not FP32-valued: never folded
-                tables[key] = None
-                logger.warning(f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold declined: {exc}")
-            else:
-                logger.info(
-                    f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold: transform table built for multiplier "
-                    f"{multiplier!r} softcap {softcap!r} on {logits.device} (eager)"
-                )
-                if topk_v2:
-                    try:
-                        lo = tie_lo(tables[key])
-                    except ValueError as exc:  # the transform's tie groups are not R intervals: the fold stays
-                        los[key] = None
-                        logger.warning(f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2 declined: {exc}; the fold runs")
-                    else:
-                        assert lo.is_cuda and not lo.is_meta, "drafter_topk_v2: lo must be a materialized CUDA tensor"
-                        los[key] = lo
-                        logger.info(
-                            f"{_dispatch.TAG} dep8 gen lever drafter_topk_v2: tie groups of the transform checked over "
-                            f"65,536 keys (eager); v2 first launch from {MIN_ROWS} rows"
-                        )
+            build(draft_model, logits.device, multiplier, softcap, key)
         table = tables[key]
         if table is None:
-            return None
+            return declined("the drafter's transform is not FP32-valued (no table)")
         try:
             vocab_topk_fold.is_valid(logits, k, table)
-        except ValueError:
-            return None
+        except ValueError as exc:
+            return declined(f"{exc} (logits {tuple(logits.shape)} {logits.dtype}, contiguous "
+                            f"{logits.is_contiguous()}, k {k})")
         lo = los.get(key)
         if lo is not None:
             rows = logits.numel() // logits.shape[-1]
@@ -1130,11 +1168,42 @@ def install_drafter_logit_fold(model_config: Any, topk_v2: bool = False) -> None
                 return vocab_topk_fold_v2(logits, k, table, lo)
         return vocab_topk_fold(logits, k, table)
 
+    fold.prebuild = prebuild
+    global _LOGIT_FOLD
+    _LOGIT_FOLD = fold
     _dflash.set_draft_logit_fold(fold, source=f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold")
     logger.info(
         f"{_dispatch.TAG} dep8 gen lever drafter_logit_fold: the drafter's logit transform is folded into the "
         "full-vocabulary top-16 (vocab_topk_fold, GEN LEVER, bitwise torch.topk of the transformed logits)"
     )
+
+
+#: The installed ``drafter_logit_fold`` (its ``prebuild(draft_model, device)`` is called at the post-load walk).
+_LOGIT_FOLD = None
+
+
+def prebuild_drafter_logit_fold(shell: Any) -> bool:
+    """``drafter_logit_fold`` (post-load): build the loaded drafter's transform table (and ``drafter_topk_v2``'s tie
+    bounds) eagerly, before the KV-cache estimation, the warm-up and every CUDA-graph capture.
+
+    gen16opt item 3: in the served C8f gen trace (16 steps, every one a graph replay) the drafter's head output went
+    straight (BF16, no FP32 cast: ``_logit_fold_ready`` held, the drafter's processor is the stock
+    ``LogitsProcessor`` that ``SpecDecOneEngineForCausalLM`` hands it before ``MuseSparkOpenForCausalLM`` replaces the
+    target's) into ``_soft_cap_kernel`` [189 x 50] and the v1 ``_vocab_topk_chunk_kernel``: the fold was chosen and
+    returned None in every captured graph, i.e. no table existed when the graphs were captured (the in-capture
+    decline), whatever eager step was meant to build it first. Building it here removes that order dependence; the
+    fold itself (and its bits) is unchanged. Rank-local, idempotent. Returns True when this call built the table."""
+    fold = _LOGIT_FOLD
+    if fold is None:
+        return False
+    import torch
+
+    lm = getattr(shell, "llm", shell)
+    draft = getattr(lm, "draft_model", None)
+    if draft is None or not torch.cuda.is_available():
+        return False
+    device = torch.device("cuda", torch.cuda.current_device())
+    return bool(fold.prebuild(draft, device))
 
 
 def install_drafter_ctx_hoist(model_config: Any) -> None:
@@ -1202,6 +1271,8 @@ def load_gen_levers(shell: Any, environ: Mapping[str, str] = os.environ, stage: 
 
         if _mem.install_vocab_parallel_embed(shell) is not None:
             done.append("vocab_parallel_embed")
+    if "drafter_logit_fold" in names and stage == "post" and prebuild_drafter_logit_fold(shell):
+        done.append("drafter_logit_fold")
     if "free_replaced_drafter_head" in names:
         from . import mem_levers as _mem
 

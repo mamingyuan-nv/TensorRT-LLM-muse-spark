@@ -235,6 +235,67 @@ def test_drafter_topk_v2_rides_on_drafter_logit_fold(monkeypatch):
     assert calls[0][0](None, 16, SimpleNamespace(logit_multiplier=1.0, logit_softcap=None)) is None
 
 
+def test_drafter_logit_fold_prebuilds_its_table_at_post_load(monkeypatch):
+    """gen16opt item 3: the table is built eagerly at the post-load walk (before any capture), once; a call the fold
+    then declines says why (one INFO line per reason) and builds nothing again."""
+    import torch
+
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+    from tensorrt_llm._torch._experimental.modeling_v2.models.musespark_open.muse_spark_open_816b_a42b_nvfp4__sm_107__dep8.ops.spec import (  # noqa: E501
+        vocab_topk,
+    )
+
+    built = []
+    monkeypatch.setattr(vocab_topk, "transform_table",
+                        lambda transform, device: built.append(torch.device(device)) or torch.zeros(65536))
+    calls = []
+    monkeypatch.setattr(_dflash, "set_draft_logit_fold", lambda fn, source: calls.append(fn))
+    infos = []
+    monkeypatch.setattr(gen_levers.logger, "info", lambda text, *a, **k: infos.append(text))
+    gen_levers.construct_gen_levers(object(), _dflash_config(), dispatch.NO_PATHS, {ENV: "drafter_logit_fold"})
+    fold = calls[-1]
+    assert gen_levers._LOGIT_FOLD is fold
+    draft = SimpleNamespace(logit_multiplier=1.0, logit_softcap=20.0, apply_draft_logit_transform=lambda x: x)
+    assert fold.prebuild(draft, "cpu") is True and built == [torch.device("cpu")]
+    assert fold.prebuild(draft, "cpu") is False and len(built) == 1  # idempotent
+    assert fold.prebuild(SimpleNamespace(logit_multiplier=1.0, logit_softcap=None), "cpu") is False
+    # the fold finds the prebuilt table (no second build); CPU logits are declined with the reason logged once
+    logits = torch.zeros(2, 7, 64, dtype=torch.bfloat16)
+    assert fold(logits, 16, draft) is None and fold(logits, 16, draft) is None
+    assert len(built) == 1
+    assert sum("declined a call" in t and "contiguous CUDA BF16" in t for t in infos) == 1
+    # the post-load hook: no drafter -> nothing; the lever list reports the build once
+    shell = SimpleNamespace(llm=SimpleNamespace(draft_model=None))
+    assert gen_levers.prebuild_drafter_logit_fold(shell) is False
+
+
+def test_the_fold_model_survives_the_worker_module_setattr(monkeypatch):
+    """gen16opt item 3 root cause (lyris 3782900): DFlashWorker is an nn.Module; assigning the drafter (a Module) to
+    ``self._fold_draft_model`` filed it under ``_modules`` while the class attribute ``_fold_draft_model = None``
+    shadowed it, so the fold was never called. The worker now stores it with object.__setattr__."""
+    import torch
+    import torch.nn as nn
+
+    from tensorrt_llm._torch.speculative import dflash as _dflash
+
+    worker = _dflash.DFlashWorker.__new__(_dflash.DFlashWorker)
+    nn.Module.__init__(worker)
+    drafter = nn.Linear(2, 2)
+    nn.Module.__setattr__(worker, "_fold_draft_model", drafter)  # the old assignment: shadowed by the class None
+    assert worker._fold_draft_model is None
+    del worker._modules["_fold_draft_model"]
+    calls = []
+    monkeypatch.setattr(_dflash, "_DRAFT_LOGIT_FOLD",
+                        lambda logits, k, model: calls.append((tuple(logits.shape), k, model)) or (
+                            torch.zeros(*logits.shape[:-1], k), torch.zeros(*logits.shape[:-1], k, dtype=torch.long)))
+    object.__setattr__(worker, "_fold_draft_model", drafter)  # the fixed assignment
+    assert worker._fold_draft_model is drafter and "_fold_draft_model" not in worker._modules
+    logits = torch.zeros(2, 7, 64, dtype=torch.bfloat16)
+    ids, unary, block = worker._dflash2_global_top_k(logits, None, top_k=16, full_vocab=64)
+    assert calls == [((2, 7, 64), 16, drafter)] and block.dtype == torch.float32 and ids.shape == (2, 7, 16)
+    assert worker._fold_draft_model is None  # consumed: one fold per step
+
+
 def test_drafter_ctx_hoist_turns_the_hoist_on_on_dflash7_only(monkeypatch):
     from tensorrt_llm._torch.speculative import dflash as _dflash
 

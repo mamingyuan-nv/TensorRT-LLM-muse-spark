@@ -139,6 +139,18 @@ _DRAFT_LOGIT_FOLD: Optional[Callable[..., Optional[tuple]]] = None
 _DRAFT_LOGIT_FOLD_SOURCE = ""
 
 
+_LOGIT_FOLD_NOTES: set = set()
+
+
+def _note_logit_fold(site: str, **facts) -> None:
+    """One INFO line per distinct (site, facts) while a logit fold is installed: which step shapes take the fold and
+    which bypass it (host only, also under a CUDA-graph capture)."""
+    key = (site,) + tuple(sorted(facts.items()))
+    if key not in _LOGIT_FOLD_NOTES:
+        _LOGIT_FOLD_NOTES.add(key)
+        logger.info(f"DFlash drafter logit fold [{site}]: " + ", ".join(f"{k} {v}" for k, v in sorted(facts.items())))
+
+
 def set_draft_logit_fold(fn: Callable[..., Optional[tuple]], source: str) -> None:
     """Install the drafter's logit-transform fold for this process."""
     global _DRAFT_LOGIT_FOLD, _DRAFT_LOGIT_FOLD_SOURCE
@@ -3234,9 +3246,23 @@ class DFlashWorker(SpecWorkerBase):
                 # The drafter shares the target's lm_head but not its logits
                 # processor; apply the logit transform its config declares.
                 apply_logit_transform = getattr(draft_model, "apply_draft_logit_transform", None)
-                self._fold_draft_model = (
-                    draft_model if self._logit_fold_applies(draft_model, apply_logit_transform, gen_logits) else None
+                # object.__setattr__: the worker is an nn.Module, whose __setattr__ files a Module value (the drafter)
+                # under _modules, where the class attribute _fold_draft_model = None shadows it -- every read saw
+                # None and the fold never ran (lyris 3782900: "applies False" with ready True and BF16 logits).
+                object.__setattr__(
+                    self,
+                    "_fold_draft_model",
+                    draft_model if self._logit_fold_applies(draft_model, apply_logit_transform, gen_logits) else None,
                 )
+                if _DRAFT_LOGIT_FOLD is not None:
+                    _note_logit_fold(
+                        "choice",
+                        ready=self._logit_fold_ready(draft_model),
+                        applies=self._fold_draft_model is not None,
+                        dtype=str(gen_logits.dtype),
+                        rows=int(gen_logits.shape[0]),
+                        capturing=torch.cuda.is_current_stream_capturing(),
+                    )
                 if apply_logit_transform is not None and self._fold_draft_model is None:
                     gen_logits = apply_logit_transform(gen_logits)
 
@@ -3595,9 +3621,19 @@ class DFlashWorker(SpecWorkerBase):
         """
         shard = gen_logits.shape[-1]
         fold_model = getattr(self, "_fold_draft_model", None)
+        if _DRAFT_LOGIT_FOLD is not None:
+            _note_logit_fold(
+                "top_k",
+                fold_model=fold_model is not None,
+                shard=int(shard),
+                full_vocab=int(full_vocab),
+                top_k=int(top_k),
+                dtype=str(gen_logits.dtype),
+                capturing=torch.cuda.is_current_stream_capturing(),
+            )
         if fold_model is not None:
             # The fold was chosen for this step: gen_logits are the head's BF16 output, untransformed.
-            self._fold_draft_model = None
+            object.__setattr__(self, "_fold_draft_model", None)
             folded = _DRAFT_LOGIT_FOLD(gen_logits, top_k, fold_model) if shard == full_vocab else None
             if folded is not None:
                 unary_logits, candidate_ids = folded
