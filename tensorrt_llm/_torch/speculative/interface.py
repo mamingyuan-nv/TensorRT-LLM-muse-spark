@@ -50,7 +50,7 @@ from ..pyexecutor.sampler import penalties as penalty_ops
 from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import greedy_search_sampling_batch
-from . import rs_guard
+from . import rs_guard, rs_slot_chain
 
 
 @triton.jit
@@ -983,6 +983,10 @@ class SpecMetadata:
         if self.draft_probs is not None:
             rs_guard.ensure_state(self.draft_probs.device,
                                   self.draft_probs.shape[0])
+            if rs_slot_chain.enabled():
+                # Build the in-place rejection kernel here (eager), never
+                # inside a CUDA-graph capture.
+                rs_slot_chain.prepare()
         # full_draft_probs (d2t-expanded) is read only when draft and target
         # vocabularies differ; skip it otherwise. Zero-filled once.
         if (self.full_draft_probs is None and self.vocab_size > 0
@@ -2229,8 +2233,17 @@ class SpecWorkerBase(nn.Module, ABC):
                 # step indexed by py_seq_slot.
                 gen_slot_ids = spec_metadata.batch_slot_ids[
                     num_contexts:batch_size]
-                draft_probs = spec_metadata.draft_probs[
-                    gen_slot_ids, :draft_len, :stored_vocab]
+                if rs_slot_chain.usable(spec_metadata.draft_probs,
+                                        gen_slot_ids, draft_len,
+                                        stored_vocab, logits.shape[-1],
+                                        spec_metadata.is_ragged_verify):
+                    # TRTLLM_RS_SLOT_CHAIN=1: the rejection kernel reads the
+                    # slot rows in place (no gather; bitwise the stock path).
+                    draft_probs = rs_slot_chain.SlotRows(
+                        spec_metadata.draft_probs, gen_slot_ids, draft_len)
+                else:
+                    draft_probs = spec_metadata.draft_probs[
+                        gen_slot_ids, :draft_len, :stored_vocab]
                 accepted = self._sample_and_accept_draft_tokens_rejection(
                     logits, draft_tokens, draft_probs, num_contexts, batch_size,
                     spec_metadata)
@@ -2715,6 +2728,9 @@ class SpecWorkerBase(nn.Module, ABC):
                 target_probs = target_probs_flat.reshape(
                     num_gens, runtime_draft_len + 1, vocab_size)
 
+            if isinstance(draft_probs, rs_slot_chain.SlotRows) and (
+                    draft_probs.shape[-1] != vocab_size or is_ragged):
+                draft_probs = draft_probs.gather()
             draft_vocab_size = draft_probs.shape[-1]
             assert draft_probs.shape[0] == num_gens, (
                 f"draft_probs batch mismatch: {draft_probs.shape[0]} != "
@@ -2791,14 +2807,25 @@ class SpecWorkerBase(nn.Module, ABC):
             target_probs, rs_row_bad = rs_guard.sanitize_target_probs(
                 target_probs, full_draft_tokens)
 
-            gen_accepted, gen_num_accepted = rejection_sampling_one_model(
-                draft_probs=full_draft_probs,
-                draft_token_ids=full_draft_tokens,
-                target_probs=target_probs,
-                deterministic=True,
-                seed=seed,
-                offset=offset,
-            )
+            if isinstance(full_draft_probs, rs_slot_chain.SlotRows):
+                gen_accepted, gen_num_accepted = (
+                    rs_slot_chain.rejection_sampling_slots(
+                        full_draft_probs,
+                        full_draft_tokens,
+                        target_probs,
+                        deterministic=True,
+                        seed=seed,
+                        offset=offset,
+                    ))
+            else:
+                gen_accepted, gen_num_accepted = rejection_sampling_one_model(
+                    draft_probs=full_draft_probs,
+                    draft_token_ids=full_draft_tokens,
+                    target_probs=target_probs,
+                    deterministic=True,
+                    seed=seed,
+                    offset=offset,
+                )
 
             if self.force_num_accepted_tokens != 0.0:
                 # Fill gen_accepted positions 1..runtime_draft_len with all draft tokens
