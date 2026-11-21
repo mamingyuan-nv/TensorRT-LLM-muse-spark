@@ -105,10 +105,14 @@ class StallSampler:
             self._samples[stack] += 1
         return True
 
-    def close(self) -> None:
+    def close(self, timeout: float = 1.0) -> None:
+        """Stop the sampling thread and wait (at most ``timeout`` s) until it has exited."""
         with self._cond:
             self._stop = True
             self._cond.notify()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
 
     def _run(self) -> None:
         while True:
