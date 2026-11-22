@@ -44,9 +44,6 @@ for the KV this connector stores:
   ~300 s (77 % of those returns miss). Pool replay (pool_sim_r23p, 16 k / 300 s, served n1t): 81 % of the demoted
   ends are never used again, 11 % again within 60 s; U -868 (g3) / -396 (g2) tok/req alone, -297 / -247 on top of
   +150 GiB of pool.
-* Decode-end refresh (lru_rules.py; TRTLLM_MOONCAKE_STORE_DECODE_END_REFRESH on the context ranks and the frontend):
-  an endpoint carries its request id, and when that request's generation response has finished the frontend names
-  it (REFRESH_MAGIC); the end and the retained ends on its path are re-aged then, as by a save of the end.
 * Every remove is `batch_remove(keys, force=False)`. There is no force path:
   a leased (read in flight) or incomplete (put in flight) key is never removed.
 * Demotion (L1-exclusive, l1_exclusive.py): a rank whose asynchronous load brought every full-attention block of a
@@ -112,8 +109,8 @@ from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Se
 from tensorrt_llm.logger import logger
 
 from .config import _resolve_indirect_address, local_address
+from .eviction_ages import EvictionAges
 from .keys import HASH_DIGEST_BYTES
-from .lru_rules import REFRESH_MAGIC, DecodeEndRefresh, EvictionAges
 from .scheduler import EVICTOR_ENV
 
 def _note(message: str) -> None:
@@ -252,14 +249,12 @@ def endpoint_message(
     rank: int,
     fork: bool = False,
     lease: Optional[Tuple[int, int]] = None,
-    request_id: Optional[int] = None,
 ) -> List[bytes]:
     """The frames one saved prompt end travels as: tag, JSON header, the chain hashes of blocks [0, end_block).
 
     `fork` marks a fork snapshot (fork_snapshot.py); the header carries it only then. `lease` (gen relay): (the
     disaggregated request id, the first leasable block) of a context-only request whose prompt a generation server
-    now holds; the header carries it only then. `request_id` (decode-end refresh): the request whose end this is;
-    only then.
+    now holds; the header carries it only then.
     """
     header = {
         "end": int(end_block),
@@ -275,7 +270,6 @@ def endpoint_message(
         "rank": int(rank),
         **({"fork": True} if fork else {}),
         **({"lease": {"id": int(lease[0]), "from": int(lease[1])}} if lease is not None else {}),
-        **({"rid": int(request_id)} if request_id is not None else {}),
     }
     return [MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(hashes[:end_block])]
 
@@ -350,7 +344,8 @@ class EndpointUnit:
     version: int = 0
     #: A fork snapshot (the header's "fork"): the window at a point inside a prompt, never demoted as small.
     fork: bool = False
-    #: Its last use on the evictor's clock (a save, or a decode-end refresh): the LRU time `priority` derives from.
+    #: When it was last pushed into the LRU order (`UnitIndex._push`), on the evictor's clock: read only by the
+    #: eviction-age report (eviction_ages.py).
     stamp: float = 0.0
 
     def hash_at(self, block: int) -> bytes:
@@ -430,33 +425,19 @@ class UnitIndex:
         return bool(self.demote_small_tokens and self.tokens_per_block) and not unit.fork and \
             unit.end * self.tokens_per_block < self.demote_small_tokens
 
-    def _priority(self, unit: EndpointUnit, at: float) -> float:
+    def _priority(self, unit: EndpointUnit) -> float:
         if not unit.clean:
             return float("-inf")  # an end that did not store every page goes first
         if self.is_small(unit):
-            return at - self.demote_small_s
-        return at
+            return self._clock() - self.demote_small_s
+        return self._clock()
 
-    def _push(self, unit: EndpointUnit, at: Optional[float] = None) -> None:
-        """(Re-)order `unit` as last used at `at` (now)."""
-        at = self._clock() if at is None else at
+    def _push(self, unit: EndpointUnit) -> None:
         self._version += 1
         unit.version = self._version
-        unit.stamp = at
-        unit.priority = self._priority(unit, at)
+        unit.priority = self._priority(unit)
+        unit.stamp = self._clock()
         heapq.heappush(self._heap, (unit.priority, unit.version, unit.uid))
-
-    def refresh(self, unit: EndpointUnit, at: Optional[float] = None) -> None:
-        """Decode-end refresh (lru_rules.py): the request whose prompt end `unit` is finished its generation at `at`
-        (now), so its chain was in use until then. Re-ages the retained ends on its path and then the unit, as a save of
-        the end does, and never to an earlier time."""
-        at = self._clock() if at is None else at
-        for block in range(unit.end - 1):
-            ancestor = self.units.get(unit.hash_at(block))
-            if ancestor is not None and ancestor.end == block + 1 and ancestor.stamp < at:
-                self._push(ancestor, at)
-        if unit.stamp < at:
-            self._push(unit, at)
 
     def add(self, header: dict, path: bytes) -> Optional[EndpointUnit]:
         """Index one saved prompt end (re-age it if already retained). Returns the unit, None if malformed."""
@@ -1161,7 +1142,6 @@ class EndpointPublisher:
         hashes = endpoint.chain.hashes
         if end <= 0 or len(hashes) < end:
             return
-        rid = getattr(endpoint, "rid", None)
         tokens = worker._addressing.tokens_per_block
         commit = {}
         for group, blocks in endpoint.unit_blocks.items():
@@ -1185,7 +1165,6 @@ class EndpointPublisher:
             rank=worker._rank,
             fork=bool(getattr(endpoint, "fork", False)),
             lease=_endpoint_lease(endpoint, end) if clean else None,
-            request_id=rid,
         )
         with self._lock:
             try:
@@ -1369,9 +1348,7 @@ class PoolEvictor:
         self.receipt_stats = {"received": 0, "unstored": 0, "absent": 0, "back": 0, "removed": 0, "gone": 0,
                               "leased": 0, "reput": 0, "reput_failed": 0, "forgotten": 0, "swept_pages": 0,
                               "sweep_held": 0, "scanned": 0, "orphans": 0, "probe_failed": 0}
-        #: The LRU clock (lru_rules.py): request id -> end for the decode-end refresh, and the measured eviction age
-        #: (reported every 30 s; no decision reads it).
-        self.refresh = DecodeEndRefresh(self.index, clock=clock)
+        #: The measured LRU eviction age of ordinary ends (eviction_ages.py): reported every 30 s; no decision reads it.
         self.ages = EvictionAges()
 
     # ---- checksum receipts ----
@@ -1658,14 +1635,6 @@ class PoolEvictor:
                 f"mooncake-store evictor small-unit demotion engaged: first end under {self.index.demote_small_tokens} "
                 f"tokens indexed (end block {unit.end}), ordered {self.index.demote_small_s:g} s older"
             )
-        if "rid" in header:
-            # Its request is named (lru_rules.py): its generation's finish re-ages it.
-            try:
-                rid = int(header["rid"])
-            except (TypeError, ValueError):
-                self.stats["malformed"] += 1
-            else:
-                self.refresh.saved(rid, unit)
         if self.garbage:
             # A save stored (or found) these keys again for a retained end: they are no longer garbage.
             for key in self.index.keys_of(unit) & self.garbage.keys():
@@ -1689,16 +1658,6 @@ class PoolEvictor:
                 self.stats["malformed"] += 1
                 return
             self.leases.grant(lease_id, floor, unit, int(header.get("rank", -1)), self._clock())
-
-    def refresh_message(self, header: dict) -> None:
-        """A decode-end refresh from the frontend (REFRESH_MAGIC, lru_rules.py): requests whose generation finished."""
-        try:
-            ids = [int(request_id) for request_id in header["ids"]]
-        except (KeyError, TypeError, ValueError):
-            self.stats["malformed"] += 1
-            return
-        for request_id in ids:
-            self.refresh.finished(request_id)
 
     def demote(self, header: dict) -> None:
         """Queue the end a demotion names (a retained, clean unit at least `blocks` deep); anything else is ignored."""
@@ -1880,7 +1839,6 @@ class PoolEvictor:
             self._receipt_checks(now)
         self._scan_receipts(now)
         self.leases.expire(now)
-        self.refresh.expire(now)
         allocated, capacity = self._fill()
         if capacity <= 0 or allocated <= self.high * capacity:
             return 0
@@ -1982,20 +1940,8 @@ class PoolEvictor:
                if self.leases.stats["granted"] or self.leases.stats["release_unknown"] else "")
             + self._receipt_report()
             + self._largest_end_report()
-            + self._clock_report()
+            + self.ages.report()
         )
-
-    def _clock_report(self) -> str:
-        """The LRU clock (lru_rules.py): the measured eviction age and the decode-end refresh, when they have anything
-        to say."""
-        out = ""
-        ages = self.ages
-        if ages.median is not None:
-            out += f"; median LRU eviction age {ages.median:.0f} s (last {len(ages.ages)} ordinary ends evicted)"
-        refresh = self.refresh.stats
-        if refresh["saved"] or refresh["unknown"] or refresh["early"]:
-            out += f"; {self.refresh.report()}"
-        return out
 
     def _receipt_report(self) -> str:
         r = self.receipt_stats
@@ -2118,17 +2064,8 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                         frames = pull.recv_multipart(flags=zmq.NOBLOCK)
                     except zmq.Again:
                         break
-                    if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC, UNDEMOTE_MAGIC, RECEIPT_MAGIC,
-                                                             REFRESH_MAGIC):
+                    if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC, UNDEMOTE_MAGIC, RECEIPT_MAGIC):
                         evictor.stats["malformed"] += 1
-                        continue
-                    if frames[0] == REFRESH_MAGIC:
-                        try:
-                            header = json.loads(frames[1])
-                        except ValueError:
-                            evictor.stats["malformed"] += 1
-                            continue
-                        evictor.refresh_message(header)
                         continue
                     if frames[0] == RECEIPT_MAGIC:
                         evictor.receive_receipts(json.loads(frames[1]), frames[2])

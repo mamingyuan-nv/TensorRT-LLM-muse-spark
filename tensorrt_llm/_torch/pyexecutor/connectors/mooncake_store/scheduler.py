@@ -51,7 +51,6 @@ from .config import MooncakeStoreConnectorConfig
 from .fork_snapshot import ForkSnapshots
 from .gen_relay import gen_relay_enabled, lease_floor_blocks
 from .keys import BlockHashChain, ReuseScope
-from .lru_rules import DECODE_END_REFRESH_ENV
 from .metadata import (
     EndpointRef,
     MooncakeStoreMetadata,
@@ -461,9 +460,6 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 f"mooncake-store gen relay: context-only requests lease their full-attention blocks from block "
                 f"{self._lease_floor} ({self._lease_floor * self._tokens_per_block} tokens) to the evictor"
             )
-        #: Decode-end refresh (lru_rules.py): the frontend names a finished request to the pool evictor, so its
-        #: endpoint names the request too.
-        self._endpoint_rid = self._attach_endpoints and os.environ.get(DECODE_END_REFRESH_ENV, "0") == "1"
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
         self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
         #: ENDPOINT_GC_EXACT_ENV: retire the resumed-from window only at a whole stored end; decision counts since the
@@ -1624,14 +1620,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 transfers.endpoint = EndpointRef(
                     end, int(state.resume_block or 0), state.chain, self.endpoint_unit_blocks(end), gc_end,
                     lease=self._lease_for(state, request_data.request_id, end),
-                    rid=self._request_id(state, request_data.request_id) if self._endpoint_rid else None,
                 )
         return transfers
-
-    @staticmethod
-    def _request_id(state: _RequestState, request_id: int) -> int:
-        """The id both roles know the request by (its disaggregated request id when there is one)."""
-        return int(getattr(state.request, "py_request_id", request_id))
 
     def _lease_for(self, state: _RequestState, request_id: int, end: int) -> Optional[Tuple[int, int]]:
         """Gen relay: (lease id, first leasable block) for a context-only request's prompt end, or None.
