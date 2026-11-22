@@ -58,6 +58,7 @@ Tests stand in for `CuMemDriver` and for the Mooncake transfer engine.
 import abc
 import contextlib
 import ctypes
+import math
 import mmap
 import os
 import platform
@@ -72,6 +73,8 @@ __all__ = [
     "AnonArena",
     "ArenaError",
     "CuMemArena",
+    "CuMemDeviceArena",
+    "DEVICE_LOCATION_BASE",
     "CuMemDriver",
     "HostArena",
     "MooncakeArena",
@@ -81,9 +84,14 @@ __all__ = [
     "allow_readers",
     "clip_pieces",
     "create_arena",
+    "create_device_arena",
+    "device_location",
     "import_export",
+    "is_device_location",
+    "location_device",
     "node_cpus",
     "pair_pieces",
+    "plan_device_bytes",
 ]
 
 SEGMENT_BYTES = 16 << 30
@@ -425,13 +433,18 @@ class CuMemDriver:
         self._ck(cu.cuCtxSetCurrent(self._contexts[int(device)]), "cuCtxSetCurrent")
         self._device = int(device)
 
-    def _prop(self, numa: int, handle_types: int):
+    def _prop(self, numa: int, handle_types: int, device: Optional[int] = None):
+        """A PINNED allocation on host NUMA node `numa`, or with `device` on that GPU's memory."""
         cu = self.cu
         prop = cu.CUmemAllocationProp()
         prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
         location = cu.CUmemLocation()
-        location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
-        location.id = int(numa)
+        if device is None:
+            location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+            location.id = int(numa)
+        else:
+            location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+            location.id = int(device)
         prop.location = location
         try:
             prop.requestedHandleTypes = int(handle_types)
@@ -439,14 +452,20 @@ class CuMemDriver:
             prop.requestedHandleTypes = cu.CUmemAllocationHandleType(int(handle_types))
         return prop
 
-    def granularity(self, numa: int, handle_types: int) -> int:
+    def granularity(self, numa: int, handle_types: int, device: Optional[int] = None) -> int:
         flag = self.cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
-        return int(self._ck(self.cu.cuMemGetAllocationGranularity(self._prop(numa, handle_types), flag),
+        return int(self._ck(self.cu.cuMemGetAllocationGranularity(self._prop(numa, handle_types, device), flag),
                             "cuMemGetAllocationGranularity"))
 
-    def create(self, size: int, numa: int, handle_types: int) -> int:
-        return int(self._ck(self.cu.cuMemCreate(int(size), self._prop(numa, handle_types), 0),
-                            f"cuMemCreate(HOST_NUMA {numa}, handles {handle_types:#x})"))
+    def create(self, size: int, numa: int, handle_types: int, device: Optional[int] = None) -> int:
+        where = f"HOST_NUMA {numa}" if device is None else f"DEVICE {device}"
+        return int(self._ck(self.cu.cuMemCreate(int(size), self._prop(numa, handle_types, device), 0),
+                            f"cuMemCreate({where}, handles {handle_types:#x})"))
+
+    def mem_info(self) -> Tuple[int, int]:
+        """(free, total) bytes of the current context's device (cuMemGetInfo)."""
+        free, total = self._ck(self.cu.cuMemGetInfo(), "cuMemGetInfo")
+        return int(free), int(total)
 
     def reserve(self, size: int, align: int) -> int:
         return int(self._ck(self.cu.cuMemAddressReserve(int(size), int(align), 0, 0), "cuMemAddressReserve"))
@@ -753,6 +772,141 @@ class CuMemArena(HostArena):
         out.update(posix_fd=self.posix_fd, align=self.align, import_by=self.import_handle_kind or None,
                    context_device=self.context_device, forward={n: list(v) for n, v in self._forward.items()})
         return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# GPU memory (spare HBM of a rank) as an arena
+
+
+#: A device arena's grains carry location DEVICE_LOCATION_BASE + device in `Grains.numa`: the directory keys free lists
+#: by (machine, location) as it does host NUMA nodes, and no host NUMA id comes near it.
+DEVICE_LOCATION_BASE = 1 << 16
+DEVICE_ALIGN_BYTES = 2 << 20
+
+
+def device_location(device: int) -> int:
+    return DEVICE_LOCATION_BASE + int(device)
+
+
+def is_device_location(location: int) -> bool:
+    return int(location) >= DEVICE_LOCATION_BASE
+
+
+def location_device(location: int) -> int:
+    if not is_device_location(location):
+        raise ArenaError(f"location {location} is a host NUMA node, not a GPU")
+    return int(location) - DEVICE_LOCATION_BASE
+
+
+def plan_device_bytes(free_bytes: int, reserve_bytes: int, *, cap_bytes: int = 0, min_bytes: int = 1 << 30,
+                      align: int = DEVICE_ALIGN_BYTES) -> Tuple[int, str]:
+    """Bytes of a GPU's free memory to give its device arena, or 0 and why not: free - reserve, at most `cap_bytes`
+    (0: no cap), rounded down to `align` (a multiple of the grain); 0 under `min_bytes` (hbm_lend.plan_lend_bytes's
+    rule, the mainline lender's)."""
+    size = int(free_bytes) - int(reserve_bytes)
+    if cap_bytes > 0:
+        size = min(size, int(cap_bytes))
+    size = max(0, size) // int(align) * int(align)
+    if size <= 0 or size < int(min_bytes):
+        return 0, (f"{free_bytes / (1 << 30):.1f} GiB free leaves {max(0, size) / (1 << 30):.1f} GiB above the "
+                   f"{reserve_bytes / (1 << 30):.1f} GiB reserve, under the {min_bytes / (1 << 30):.1f} GiB minimum")
+    return size, ""
+
+
+class CuMemDeviceArena(CuMemArena):
+    """One GPU's spare memory as an arena of the pool (kind `cumem_device`): cuMemCreate(location DEVICE) with a FABRIC
+    handle (hbm_lend.py's `vmm_fabric` allocation), mapped for that GPU in its owner -- the engine rank whose device it
+    is, after its KV pool is sized and warmup has run, so no second CUDA context takes the GPU's memory. Its grains name
+    location `device_location(device)`; readers on any machine import the FABRIC handles (`import_export`, as for a
+    host arena) and copy with their copy engines over NVLink. No process has CPU access to it: the mover cannot sign or
+    check its grains, so the writer reads a landing back into its check area for the mover (as a load's read-back), and
+    `selftest` does not apply. One segment of all of it by default (no rounding loss); the export carries no POSIX
+    FDs."""
+
+    kind = "cumem_device"
+
+    def __init__(self, machine: str, segment_bytes: int, driver, *, owner: bool, cpu_access: bool,
+                 device_access: bool, devices: Sequence[int] = ()):
+        super().__init__(machine, segment_bytes, driver, owner=owner, cpu_access=cpu_access,
+                         device_access=device_access, devices=devices)
+        self.device = -1
+        self.location = -1
+        self.owner_name = ""
+
+    @classmethod
+    def create(cls, machine: str, device: int, nbytes: int, *, segment_bytes: Optional[int] = None, driver=None,
+               owner_name: str = "") -> "CuMemDeviceArena":
+        """`nbytes` of GPU `device`'s memory, rounded down to whole segments: `segment_bytes` (a multiple of the
+        grain and the allocation granularity), by default one segment of all of it."""
+        drv = driver if driver is not None else CuMemDriver()
+        drv.use(int(device))
+        gran = int(drv.granularity(0, HANDLE_FABRIC, device=int(device)))
+        unit = math.lcm(gran, GRAIN_BYTES)
+        seg = int(segment_bytes) if segment_bytes else int(nbytes) // unit * unit
+        if seg <= 0 or seg % unit:
+            raise ArenaError(f"device arena segments of {seg} B: a multiple of {unit} B (grain and granularity)")
+        count = int(nbytes) // seg
+        if count <= 0:
+            raise ArenaError(f"GPU {device}: {nbytes} B is less than one {seg} B segment")
+        arena = cls(machine, seg, drv, owner=True, cpu_access=False, device_access=True, devices=(int(device), ))
+        arena.device, arena.location, arena.owner_name = int(device), device_location(device), str(owner_name)
+        arena.align = max(gran, DEVICE_ALIGN_BYTES)
+        try:
+            va = drv.reserve(count * seg, arena.align)
+            arena._vas.append((va, count * seg))
+            rows = arena._exports.setdefault(arena.location, [])
+            for s in range(count):
+                handle = drv.create(seg, 0, HANDLE_FABRIC, device=int(device))
+                arena._handles.append(handle)
+                rows.append({"fabric": drv.export(handle, "fabric").hex(), "fd": None})
+                drv.map(va + s * seg, seg, handle)
+                arena._maps.append((va + s * seg, seg))
+            drv.set_access(va, count * seg, [int(device)], None)
+            arena._bases[arena.location] = [va + s * seg for s in range(count)]
+            arena._forward[arena.location] = [int(device)] * count
+        except BaseException:
+            arena.close()
+            raise
+        return arena
+
+    @classmethod
+    def import_export(cls, export: dict, *, handle: str = "fabric", device: Optional[int] = None,
+                      cpu_access: bool = False, driver=None, close_fds: bool = True) -> "CuMemDeviceArena":
+        """Map another rank's device arena by its FABRIC handles (any machine of the rack, this one included)."""
+        arena = super().import_export(export, handle="fabric", device=device, cpu_access=cpu_access, driver=driver,
+                                      close_fds=close_fds)
+        arena.device, arena.location = int(export["device"]), int(export["location"])
+        arena.owner_name = str(export.get("owner", ""))
+        return arena
+
+    def export(self) -> dict:
+        out = super().export()
+        out.update(device=self.device, location=self.location, owner=self.owner_name, posix_fd=False)
+        return out
+
+    def selftest(self, *args, **kwargs) -> dict:
+        raise ArenaError("a device arena has no CPU access: its bytes are checked through a read-back")
+
+    def describe(self) -> dict:
+        out = super().describe()
+        out.update(device=self.device, location=self.location, owner=self.owner_name)
+        return out
+
+
+def create_device_arena(machine: str, device: int, *, reserve_bytes: int, cap_bytes: int = 0,
+                        min_bytes: int = 1 << 30, segment_bytes: Optional[int] = None, owner_name: str = "",
+                        driver=None, free_bytes: Optional[int] = None) -> Tuple[Optional[CuMemDeviceArena], str]:
+    """(the arena, "") from GPU `device`'s free memory now (cuMemGetInfo in its context, or `free_bytes`) by
+    `plan_device_bytes`, or (None, why not). Called by the rank that owns the GPU once its KV pool is sized and
+    warmup has run (where hbm_lend.HbmLender lends)."""
+    drv = driver if driver is not None else CuMemDriver()
+    drv.use(int(device))
+    free = int(drv.mem_info()[0]) if free_bytes is None else int(free_bytes)
+    size, why = plan_device_bytes(free, reserve_bytes, cap_bytes=cap_bytes, min_bytes=min_bytes)
+    if not size:
+        return None, why
+    return CuMemDeviceArena.create(machine, device, size, segment_bytes=segment_bytes, driver=drv,
+                                   owner_name=owner_name), ""
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1094,6 +1248,9 @@ def import_export(export: dict, **options) -> HostArena:
     kind = export.get("kind")
     if kind == CuMemArena.kind:
         return CuMemArena.import_export(export, **options)
+    if kind == CuMemDeviceArena.kind:
+        options.pop("handle", None)  # FABRIC only
+        return CuMemDeviceArena.import_export(export, **options)
     if kind in (AnonArena.kind, MooncakeArena.kind):
         return ProcessArenaView(export)
     raise ArenaError(f"unknown arena export kind {kind!r}")
