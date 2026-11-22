@@ -38,6 +38,7 @@ from pydantic import BaseModel
 from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve.decode_end_refresh import DecodeEndRefresher
 from tensorrt_llm.serve.disagg_auth import (
     build_internal_disagg_auth_headers,
     build_subagent_affinity_headers,
@@ -206,6 +207,11 @@ class OpenAIHttpClient(OpenAIClient):
         self._disagg_id_generator = disagg_id_generator
         self._request_perf_metrics = request_perf_metrics
         self._internal_disagg_auth_key = internal_disagg_auth_key
+        #: TRTLLM_MOONCAKE_STORE_DECODE_END_REFRESH: a finished generation request re-ages the prompt end its
+        #: context server saved in the Mooncake store's pool evictor (decode_end_refresh.py); None: off.
+        self._decode_end = (
+            DecodeEndRefresher.from_env() if role == ServerRole.GENERATION else None
+        )
 
     def _get_request_headers(self, request: UCompletionRequest) -> dict[str, str]:
         headers = build_subagent_affinity_headers(
@@ -556,6 +562,8 @@ class OpenAIHttpClient(OpenAIClient):
         req_id: Optional[int] = None,
     ) -> None:
         self._metrics_collector.completed_requests.inc()
+        if success and self._decode_end is not None:
+            self._decode_end.finished(request)
         if req_id is None:
             await self._router.finish_request(request, self._session, success=success)
         else:

@@ -82,6 +82,9 @@ class EndpointRef:
     #: Gen relay (gen_relay.py): (disaggregated request id, first leasable block) of a context-only request whose prompt
     #: KV a generation server holds while it decodes; None: no lease.
     lease: Optional[Tuple[int, int]] = None
+    #: Decode-end refresh (lru_rules.py) and in-flight holds (inflight.py): the request whose end this is (its
+    #: disaggregated request id), named in the endpoint message; None: not named.
+    rid: Optional[int] = None
 
 
 @dataclass
