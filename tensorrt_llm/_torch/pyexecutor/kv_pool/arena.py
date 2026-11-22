@@ -82,6 +82,7 @@ __all__ = [
     "ProcessArenaView",
     "SEGMENT_BYTES",
     "SELFTEST_OFFSETS",
+    "allocate_slice",
     "allow_readers",
     "clip_pieces",
     "create_arena",
@@ -468,6 +469,26 @@ class CuMemDriver:
         free, total = self._ck(self.cu.cuMemGetInfo(), "cuMemGetInfo")
         return int(free), int(total)
 
+    def current_device(self) -> Optional[int]:
+        """The device of the calling thread's current context (an engine's GPU), None without a context."""
+        ctx = self._ck(self.cu.cuCtxGetCurrent(), "cuCtxGetCurrent")
+        if ctx is None or not int(ctx):
+            return None
+        return int(self._ck(self.cu.cuCtxGetDevice(), "cuCtxGetDevice"))
+
+    def host_numa(self, device: int) -> int:
+        """The host NUMA node of `device` (CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID), whatever CUDA_VISIBLE_DEVICES says."""
+        cu = self.cu
+        dev = self._ck(cu.cuDeviceGet(int(device)), "cuDeviceGet")
+        return int(self._ck(cu.cuDeviceGetAttribute(cu.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev),
+                            "cuDeviceGetAttribute(HOST_NUMA_ID)"))
+
+    def bus_id(self, device: int) -> str:
+        """The PCI bus id of `device` (cuDeviceGetPCIBusId), lower case: one name per GPU across processes."""
+        dev = self._ck(self.cu.cuDeviceGet(int(device)), "cuDeviceGet")
+        raw = self._ck(self.cu.cuDeviceGetPCIBusId(32, dev), "cuDeviceGetPCIBusId")
+        return (raw.decode() if isinstance(raw, bytes) else str(raw)).split("\x00")[0].strip().lower()
+
     def reserve(self, size: int, align: int) -> int:
         return int(self._ck(self.cu.cuMemAddressReserve(int(size), int(align), 0, 0), "cuMemAddressReserve"))
 
@@ -768,10 +789,47 @@ class CuMemArena(HostArena):
         if errors:
             raise ArenaError(f"closing the cuMem arena of {self.machine}: {errors}")
 
+    @classmethod
+    def assemble(cls, machine: str, slices: Sequence[Mapping], *, forward: Optional[Sequence[Optional[int]]] = None,
+                 driver=None, cpu_access: bool = True) -> "CuMemArena":
+        """One machine arena out of slices other processes allocated -- each engine its own, in its GPU's context, so
+        that GPU forwards it over NVLink (an allocation made without a context is forwarded by its NUMA node's first
+        GPU only: pool-infra 2127844). `slices`: their exports in order, every segment with a POSIX FD valid in this
+        process (received as SCM_RIGHTS; kept open and closed with the arena, which exports them again); `forward[i]`
+        (None: keep the export's): slice i's forwarding card in this machine's numbering. A NUMA node's segments are
+        its slices' in that order, in one VA range, mapped for this CPU (no CUDA context). The imports hold the memory:
+        a slice's owner may close its handles, or exit, and the arena stays whole."""
+        merged: Dict[str, List[dict]] = {}
+        seg = align = 0
+        for i, sl in enumerate(slices):
+            if sl.get("kind") != cls.kind:
+                raise ArenaError(f"slice {i}: not a cuMem arena export ({sl.get('kind')!r})")
+            if seg and int(sl["segment_bytes"]) != seg:
+                raise ArenaError(f"slice {i}: segments of {sl['segment_bytes']} B, the others {seg} B")
+            seg = int(sl["segment_bytes"])
+            align = max(align, int(sl.get("align") or seg))
+            for key, rows in sorted(sl["numa"].items(), key=lambda kv: int(kv[0])):
+                for row in rows:
+                    if row.get("fd") is None:
+                        raise ArenaError(f"slice {i}: a segment without a POSIX FD (the mover maps slices by FD)")
+                    card = row.get("forward", -1) if forward is None or forward[i] is None else forward[i]
+                    merged.setdefault(str(int(key)), []).append(dict(row, forward=int(card)))
+        if not merged:
+            raise ArenaError("no slices to assemble")
+        export = {"kind": cls.kind, "machine": machine, "segment_bytes": seg, "align": align, "numa": merged}
+        arena = cls.import_export(export, handle="posix_fd", cpu_access=cpu_access, driver=driver, close_fds=False)
+        arena.owner = True  # it exports the slices again, under its own name
+        arena.posix_fd = True
+        arena.slices = len(slices)
+        arena._exports = {int(k): [{"fabric": r["fabric"], "fd": int(r["fd"])} for r in rows]
+                          for k, rows in merged.items()}
+        return arena
+
     def describe(self) -> dict:
         out = super().describe()
         out.update(posix_fd=self.posix_fd, align=self.align, import_by=self.import_handle_kind or None,
-                   context_device=self.context_device, forward={n: list(v) for n, v in self._forward.items()})
+                   context_device=self.context_device, forward={n: list(v) for n, v in self._forward.items()},
+                   slices=getattr(self, "slices", 0))
         return out
 
 
@@ -1234,6 +1292,16 @@ class ProcessArenaView(HostArena):
 
 # ---------------------------------------------------------------------------------------------------------------
 # factories
+
+
+def allocate_slice(machine: str, numa: int, nbytes: int, *, device: int, segment_bytes: int,
+                   driver=None) -> CuMemArena:
+    """An engine's slice of its machine's arena (the mover's `slice` request): `nbytes` in whole segments on host NUMA
+    node `numa`, created in `device`'s context -- the engine's GPU, its forwarding card -- with FABRIC + POSIX FD
+    handles, exported to the mover, which assembles every engine's slice into the machine arena
+    (CuMemArena.assemble). Mapped for `device` only: the engine maps the whole arena from the mover's export."""
+    return CuMemArena.create(machine, {int(numa): int(nbytes)}, devices_by_numa={int(numa): [int(device)]},
+                             segment_bytes=int(segment_bytes), driver=driver, cpu_access=False, device_access=True)
 
 
 def create_arena(machine: str, numa_bytes: Mapping[int, int], *, kind: Optional[str] = None, **options) -> HostArena:

@@ -75,13 +75,17 @@ class FakeCuMemDriver:
 
     Fault switches: `refuse_posix_fd` (cuMemCreate refuses FABRIC + POSIX FD together), `wrap` = (base, modulus,
     span): a copy touching base + x for modulus <= x < span touches base + x % modulus instead (a registration that
-    wraps)."""
+    wraps), `fail_create` (cuMemCreate runs out of memory). GPUs: device d sits on host NUMA node `numa_of[d]`
+    (default d // 2, as on a GB300 node) with PCI bus id 0000:<0x10 + d>:00.0; `current` is the device of the
+    calling thread's current context (`use`)."""
 
     fabric: Dict[bytes, int] = {}
 
-    def __init__(self, gran: int = 1 << 20, refuse_posix_fd: bool = False):
+    def __init__(self, gran: int = 1 << 20, refuse_posix_fd: bool = False, numa_of: Optional[Dict[int, int]] = None):
         self.gran = gran
         self.refuse_posix_fd = refuse_posix_fd
+        self.numa_of = dict(numa_of or {})
+        self.fail_create = False
         self.free_bytes = 0  # mem_info's free device memory
         self.wrap: Optional[Tuple[int, int, int]] = None
         self.calls: List[tuple] = []
@@ -98,6 +102,15 @@ class FakeCuMemDriver:
         self.current = int(device)
         self.calls.append(("use", int(device)))
 
+    def current_device(self):
+        return self.current
+
+    def host_numa(self, device):
+        return int(self.numa_of.get(int(device), int(device) // 2))
+
+    def bus_id(self, device):
+        return f"0000:{0x10 + int(device):02x}:00.0"
+
     def granularity(self, numa, handle_types, device=None):
         self.calls.append(("granularity", numa, handle_types) + (() if device is None else (device, )))
         return self.gran
@@ -111,6 +124,8 @@ class FakeCuMemDriver:
             os.ftruncate(fd, size)
             return self._handle(fd, size, device_memory=device, types=handle_types, device=self.current)
         self.calls.append(("create", size, numa, handle_types, self.current))
+        if self.fail_create:
+            raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_OUT_OF_MEMORY")
         if self.refuse_posix_fd and handle_types & HANDLE_POSIX_FD:
             raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_NOT_SUPPORTED")
         fd = os.memfd_create("fake-cumem")

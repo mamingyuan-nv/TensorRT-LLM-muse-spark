@@ -491,3 +491,69 @@ def test_an_anonymous_arena_that_cannot_be_pre_faulted_is_refused_whole_never_sh
     monkeypatch.setattr(ka._libc, "madvise", madvise)
     with pytest.raises(ka.ArenaError, match="pre-faulting .* failed: Cannot allocate memory"):
         ka.AnonArena.create("m0", {0: 2 * SEG}, segment_bytes=SEG, lock=False)
+
+
+def close_fds(export):
+    for rows in export["numa"].values():
+        for r in rows:
+            if r.get("fd") is not None:
+                os.close(r["fd"])
+
+
+def test_engine_slices_assemble_into_one_arena_each_segment_forwarded_by_the_gpu_that_made_it():
+    """pool-infra 2127844: an allocation made without a CUDA context is forwarded over NVLink by its NUMA node's first
+    GPU only. So each engine makes its slice in its own GPU's context and the mover assembles them into one arena."""
+    drivers = {d: FakeCuMemDriver() for d in (0, 1, 2)}  # one per engine process
+    slices = {d: ka.allocate_slice("m0", d // 2, (2 if d < 2 else 3) * SEG, device=d, segment_bytes=SEG, driver=drv)
+              for d, drv in drivers.items()}
+    mover_drv = FakeCuMemDriver()
+    arena = None
+    try:
+        for d, drv in drivers.items():  # made in the engine's own GPU context, on that GPU's node
+            assert {(c[2], c[4]) for c in drv.calls if c[0] == "create"} == {(d // 2, d)}
+        arena = ka.CuMemArena.assemble("m0", [received(slices[d].export()) for d in (0, 1, 2)],
+                                       forward=[0, 1, None], driver=mover_drv)
+        assert arena.numa_nodes == (0, 1) and arena.segments(0) == 4 and arena.segments(1) == 3
+        assert arena.describe()["forward"] == {0: [0, 0, 1, 1], 1: [2, 2, 2]}  # None: the slice's own card
+        assert arena.owner and arena.cpu_access and arena.describe()["slices"] == 3
+        assert not [c for c in mover_drv.calls if c[0] in ("use", "create")]  # mapped without a CUDA context
+        # a byte written through the assembled arena is in engine 1's slice (node 0's segment 2 is its first)
+        ctypes.memmove(arena.address(Grains("m0", 0, 2, 1, 1)), b"\xab" * 7, 7)
+        assert ctypes.string_at(slices[1].address(Grains("m0", 0, 0, 1, 1)), 7) == b"\xab" * 7
+        assert arena.selftest(**dict(SMALL, offsets=(MIB, 2 * SEG, 3 * SEG)))["ok"]  # across the slices' seams
+        eng = ka.CuMemArena.import_export(received(arena.export()), cpu_access=True, driver=FakeCuMemDriver())
+        try:  # exported again: another engine maps every slice as one arena
+            assert ctypes.string_at(eng.address(Grains("m0", 0, 2, 1, 1)), 7) == b"\xab" * 7
+            assert eng.describe()["forward"] == {0: [0, 0, 1, 1], 1: [2, 2, 2]}
+        finally:
+            eng.close()
+        for sl in slices.values():  # the engines may go: the mover's imports hold the memory
+            sl.close()
+        assert ctypes.string_at(arena.address(Grains("m0", 0, 2, 1, 1)), 7) == b"\xab" * 7
+    finally:
+        if arena is not None:
+            arena.close()
+        for sl in slices.values():
+            sl.close()
+
+
+def test_slices_that_cannot_be_one_arena_are_refused():
+    drv = FakeCuMemDriver()
+    a = ka.allocate_slice("m0", 0, 2 * SEG, device=0, segment_bytes=SEG, driver=drv)
+    b = ka.allocate_slice("m0", 0, 4 * SEG, device=1, segment_bytes=2 * SEG, driver=drv)
+    exports = [received(a.export()), received(b.export()), received(a.export())]
+    try:
+        with pytest.raises(ka.ArenaError, match="segments of"):
+            ka.CuMemArena.assemble("m0", exports[:2], driver=FakeCuMemDriver())
+        fd = exports[2]["numa"]["0"][0]["fd"]
+        exports[2]["numa"]["0"][0]["fd"] = None
+        os.close(fd)
+        with pytest.raises(ka.ArenaError, match="POSIX FD"):
+            ka.CuMemArena.assemble("m0", exports[2:], driver=FakeCuMemDriver())
+        with pytest.raises(ka.ArenaError, match="no slices"):
+            ka.CuMemArena.assemble("m0", [], driver=FakeCuMemDriver())
+    finally:
+        for export in exports:
+            close_fds(export)
+        a.close()
+        b.close()

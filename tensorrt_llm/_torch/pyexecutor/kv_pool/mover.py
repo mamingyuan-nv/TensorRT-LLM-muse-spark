@@ -53,7 +53,9 @@ Attach, then plan (`serve`): the mover listens at once but sizes its arena only 
 attached -- each after its model, KV cache and warmup: `numa_plan` then sees the node's memory with the engines
 loaded, as mainline's donors do. Until then every attach is held and its engine blocks in MoverLink; a mover that
 cannot start (an engine missing after `attach_timeout_s`, no plan, an arena it cannot have whole, a failed selftest)
-refuses them all with the reason and exits 2.
+refuses them all with the reason and exits 2. With `engine_slices` (off by default) the engines make the arena: each
+its NUMA node's share in its own GPU's context, so that GPU forwards it over NVLink (a context-free allocation is
+forwarded by its node's first GPU only), passed by FD and assembled here (`where` / `slice` before the answer).
 
 Run by path, without importing tensorrt_llm (the package is loaded from this directory):
     python3 mover.py --config mover.json          serve (needs the directory client, or --no-directory)
@@ -118,6 +120,7 @@ __all__ = [
     "nonfinite",
     "pack_sigs",
     "plan_numa_bytes",
+    "plan_slices",
     "page_pass",
     "pad_areas",
     "parse_agent_desc",
@@ -978,6 +981,15 @@ def _export_frame(export: dict) -> Tuple[dict, List[int]]:
     return out, fds
 
 
+def _frame_export(export: dict, fds: Sequence[int]) -> dict:
+    """The inverse of _export_frame on the receiving side: every FD index replaced by the descriptor received."""
+    for rows in export.get("numa", {}).values():
+        for row in rows:
+            if isinstance(row, dict) and row.get("fd") is not None:
+                row["fd"] = int(fds[int(row["fd"])])
+    return export
+
+
 @dataclass(eq=False)
 class _Conn:
     sock: socket.socket
@@ -1112,6 +1124,63 @@ class MoverServer:
             self.on_directory(msg, payload)
         return len(attaches)
 
+    def ask(self, requests: Sequence[Tuple[int, Mapping]], answer: str, timeout_s: float) -> List[Tuple[dict, list]]:
+        """Send held engines one request each (`requests` [(index of a held attach, message)]), all first so they work
+        at once, then collect their answers (op `answer`) in that order: [(header, FDs received)]. An engine that
+        answers an `error`, leaves or is late raises, every FD received closed (the mover then refuses them all)."""
+        with self._held:
+            held = list(self._held_attaches)
+        received: List[int] = []
+        out: List[Tuple[dict, list]] = []
+        try:
+            for i, msg in requests:
+                send_frame(held[i][0], dict(msg))
+            deadline = time.monotonic() + float(timeout_s)
+            for i, msg in requests:
+                sock, attach = held[i]
+                sock.settimeout(max(0.001, deadline - time.monotonic()))
+                try:
+                    got = recv_frame(sock)
+                except socket.timeout:
+                    raise MoverError(f"rank {attach.get('rank')} did not answer {msg.get('op')} in {timeout_s:.0f} s"
+                                     ) from None
+                finally:
+                    sock.settimeout(None)
+                if got is None:
+                    raise MoverError(f"rank {attach.get('rank')} left before it answered {msg.get('op')}")
+                header, _, fds = got
+                received += fds
+                if header.get("op") != answer or header.get("error"):
+                    raise MoverError(f"rank {attach.get('rank')}: {header.get('error') or header}")
+                out.append((header, list(fds)))
+        except BaseException:
+            for fd in received:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
+        return out
+
+    def whereabouts(self, timeout_s: float = 60.0) -> List[dict]:
+        """Each held engine's GPU (`here`: device, host NUMA node, PCI bus id), in the order of the held attaches."""
+        with self._held:
+            n = len(self._held_attaches)
+        return [h for h, _ in self.ask([(i, {"op": "where"}) for i in range(n)], "here", timeout_s)]
+
+    def slices(self, requests: Sequence[Tuple[int, Mapping]], timeout_s: float = 600.0) -> List[dict]:
+        """Ask held engines for their slices of the arena (`engine_slices`): `requests` [(index of a held attach, its
+        request {machine, numa, segments, segment_bytes})]. Returns their exports in that order, every FD valid here
+        -- or raises (an engine that cannot make its slice: never a smaller arena)."""
+        got = self.ask([(i, dict(req, op="slice")) for i, req in requests], "slice", timeout_s)
+        exports = []
+        for header, fds in got:
+            if not header.get("export"):
+                for fd in (fd for _, f in got for fd in f):
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                raise MoverError(f"a slice answer without its export: {header}")
+            exports.append(_frame_export(header["export"], fds))
+        return exports
+
     def refuse_held(self, error: str) -> int:
         """The mover cannot start: every held engine is told why (its MoverLink raises). Returns how many."""
         with self._held:
@@ -1228,10 +1297,16 @@ class MoverLink:
     of its results. `post` only after the copies the task is about ran (remote.BatchCopier `then=`)."""
 
     def __init__(self, path: str, *, fingerprint: str, rank: int = -1, role: str = "",
-                 timeout_s: Optional[float] = None, connect_s: float = 120.0):
+                 timeout_s: Optional[float] = None, connect_s: float = 120.0, device: Optional[int] = None,
+                 driver=None):
         """Attach to this machine's mover. The mover sizes its arena only once the engines it expects attached
         (attach, then plan), so this blocks until its answer -- `timeout_s` None, the default -- or until it closes
-        the socket (it could not start: MoverError). A socket not there yet is retried for `connect_s` s."""
+        the socket (it could not start: MoverError). A socket not there yet is retried for `connect_s` s.
+
+        A mover that slices its arena per GPU (`engine_slices`) asks before it answers: `where` -- this engine's GPU,
+        `device` or by default the calling thread's current CUDA context's, with its host NUMA node and PCI bus id --
+        and `slice`, made here in that GPU's context so the GPU forwards it, passed to the mover by FD (`self.slice`
+        keeps it). No other mover asks, and nothing here touches the CUDA driver then. `driver`: a stand-in (tests)."""
         deadline = time.monotonic() + float(connect_s)
         while True:
             self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -1244,11 +1319,28 @@ class MoverLink:
                     raise
                 time.sleep(0.2)
         self._sock.settimeout(timeout_s)
+        self._driver = driver
+        self._device = device
+        self.slice: Optional[pool_arena.CuMemArena] = None
         send_frame(self._sock, {"op": "attach", "fingerprint": fingerprint, "rank": int(rank), "role": role,
                                 "pid": os.getpid()})
-        got = recv_frame(self._sock)
-        if got is None or got[0].get("op") != "attached":
-            raise MoverError(f"the mover refused this engine: {got[0] if got else 'closed'}")
+        try:
+            got = recv_frame(self._sock)
+            while got is not None and got[0].get("op") in ("where", "slice"):
+                if got[0]["op"] == "where":
+                    self._here()
+                else:
+                    self._make_slice(got[0])
+                got = recv_frame(self._sock)
+            if got is None or got[0].get("op") != "attached":
+                raise MoverError(f"the mover refused this engine: {got[0] if got else 'closed'}")
+        except BaseException:
+            if self.slice is not None:
+                with contextlib.suppress(Exception):
+                    self.slice.close()
+                self.slice = None
+            self._sock.close()
+            raise
         header, _, fds = got
         self._sock.settimeout(None)
         self.machine = header["machine"]
@@ -1264,6 +1356,36 @@ class MoverLink:
         self.unclaimed: List[Tuple[str, dict, bytes]] = []
         self._reader = threading.Thread(target=self._read_loop, name="kvpool-mover-link", daemon=True)
         self._reader.start()
+
+    def _here(self) -> None:
+        """The mover's `where`: this engine's GPU, its host NUMA node and PCI bus id (`here`), or why not."""
+        try:
+            if self._driver is None:
+                self._driver = pool_arena.CuMemDriver()
+            dev = self._driver.current_device() if self._device is None else int(self._device)
+            if dev is None:
+                raise MoverError("no CUDA context on the attaching thread: this engine names no GPU")
+            self._device = int(dev)
+            send_frame(self._sock, {"op": "here", "device": self._device, "numa": int(self._driver.host_numa(dev)),
+                                    "bus_id": str(self._driver.bus_id(dev))})
+        except Exception as exc:  # noqa: BLE001 - answered: the mover refuses every engine
+            send_frame(self._sock, {"op": "here", "error": f"{type(exc).__name__}: {exc}"})
+
+    def _make_slice(self, msg: Mapping) -> None:
+        """The mover's `slice` request: this engine's slice, made in its GPU's context and passed by FD; a slice it
+        cannot make is answered with the reason (the mover then refuses every engine: never a smaller arena)."""
+        try:
+            if self._device is None:
+                raise MoverError("a slice request before `where`: this engine names no GPU")
+            if self.slice is not None:
+                raise MoverError("a second slice request")
+            seg = int(msg["segment_bytes"])
+            self.slice = pool_arena.allocate_slice(str(msg["machine"]), int(msg["numa"]), int(msg["segments"]) * seg,
+                                                   device=self._device, segment_bytes=seg, driver=self._driver)
+            export, fds = _export_frame(self.slice.export())
+            send_frame(self._sock, {"op": "slice", "export": export}, fds=fds)
+        except Exception as exc:  # noqa: BLE001 - answered: the mover decides
+            send_frame(self._sock, {"op": "slice", "error": f"{type(exc).__name__}: {exc}"})
 
     def import_arena(self, **options) -> pool_arena.HostArena:
         """This machine's arena mapped here (cuMem: by POSIX FD; options as arena.import_export, e.g. device)."""
@@ -1307,6 +1429,9 @@ class MoverLink:
         self._sock.close()
         self._reader.join(timeout=5.0)
         self.ring.close()
+        if self.slice is not None:  # the mover's import keeps the memory: only this engine's handles go
+            self.slice.close()
+            self.slice = None
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1559,9 +1684,84 @@ def _log(machine: str, text: str) -> None:
     print(f"[kv-pool mover] {machine}: {text}", file=sys.stderr, flush=True)
 
 
-def _arena_from_config(cfg: Mapping, machine: str) -> Tuple[pool_arena.HostArena, Optional[dict]]:
+def plan_slices(numa_bytes: Mapping[int, int], here: Sequence[Mapping], segment_bytes: int
+                ) -> Tuple[List[Tuple[int, int, int, int]], Dict[int, int]]:
+    """Each NUMA node's share of the arena split over the engines on that node (`here`: the held engines' `where`
+    answers, in order), in whole segments, the first ones by card taking the remainder. Returns ([(index of the
+    engine, numa, segments, forwarding card)], {numa: bytes} of the nodes no engine is on: the mover makes those
+    itself). The cards number the engines' GPUs by PCI bus id across the machine (nvidia-smi's order), or by their
+    device index where bus ids are missing or repeat."""
+    bus = [h.get("bus_id") for h in here]
+    if all(bus) and len(set(bus)) == len(bus):
+        order = {b: k for k, b in enumerate(sorted(bus))}
+        cards = [order[b] for b in bus]
+    else:
+        cards = [int(h["device"]) for h in here]
+    on: Dict[int, List[int]] = {}
+    for i, h in enumerate(here):
+        on.setdefault(int(h["numa"]), []).append(i)
+    requests: List[Tuple[int, int, int, int]] = []
+    own: Dict[int, int] = {}
+    for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
+        count = nbytes // int(segment_bytes)
+        who = sorted(on.get(numa, ()), key=lambda i: cards[i])
+        if not who:
+            own[numa] = count * int(segment_bytes)
+            continue
+        for k, i in enumerate(who):
+            n = count // len(who) + (1 if k < count % len(who) else 0)
+            if n:
+                requests.append((i, numa, n, cards[i]))
+    return requests, own
+
+
+def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], options: Mapping,
+                     server: "MoverServer") -> pool_arena.CuMemArena:
+    """The arena as slices (`engine_slices`): every held engine names its GPU (`where`), makes its NUMA node's share
+    of the plan in that GPU's context (`slice`, plan_slices) and passes it here; this mover assembles them, so each
+    segment is forwarded over NVLink by the GPU of the engine that made it, and makes the nodes no engine is on
+    itself (forwarded by each node's first GPU only, said loudly). Any engine failing refuses them all."""
+    seg = int(options["segment_bytes"])
+    timeout_s = float(cfg.get("slice_timeout_s", 600.0))
+    here = server.whereabouts(timeout_s)
+    requests, own = plan_slices(numa_bytes, here, seg)
+    exports = server.slices([(i, {"machine": machine, "numa": n, "segments": c, "segment_bytes": seg})
+                             for i, n, c, _ in requests], timeout_s)
+    forward: List[Optional[int]] = [card for *_, card in requests]
+    mine = None
+    try:
+        if own:
+            _log(machine, f"WARNING: no engine on NUMA {sorted(own)}: the mover makes its "
+                 f"{sum(own.values()) / (1 << 30):.0f} GiB itself, forwarded by each node's first GPU only")
+            mine = pool_arena.CuMemArena.create(machine, own, devices_by_numa=options["devices_by_numa"],
+                                                segment_bytes=seg, device_access=bool(options.get("device_access")))
+            export = mine.export()
+            for rows in export["numa"].values():
+                for row in rows:
+                    row["fd"] = os.dup(int(row["fd"]))  # the assembled arena owns these; `mine` closes its own
+            exports.append(export)
+            forward.append(None)
+        _log(machine, "arena of slices: " + ", ".join(f"NUMA {n}: {c} segments by GPU card {card}"
+                                                      for _, n, c, card in requests)
+             + (f"; the mover's own: {sorted(own)}" if own else ""))
+        return pool_arena.CuMemArena.assemble(machine, exports, forward=forward)
+    except BaseException:
+        for export in exports:
+            for rows in export["numa"].values():
+                for row in rows:
+                    with contextlib.suppress(OSError, TypeError):
+                        os.close(int(row["fd"]))
+        raise
+    finally:
+        if mine is not None:  # the assembled arena's imports keep its memory
+            mine.close()
+
+
+def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer"] = None
+                       ) -> Tuple[pool_arena.HostArena, Optional[dict]]:
     """Size the arena -- by `numa_plan` from this node's memory now, or as `numa_bytes` says -- and make it whole:
-    a backend that cannot have every planned segment raises, it never makes a smaller arena."""
+    a backend that cannot have every planned segment raises, it never makes a smaller arena. With `engine_slices`
+    (off by default) and the server holding the engines, the engines make it, a slice each (_arena_of_slices)."""
     kind = cfg.get("arena")
     options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
     plan_report = None
@@ -1577,7 +1777,12 @@ def _arena_from_config(cfg: Mapping, machine: str) -> Tuple[pool_arena.HostArena
         options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
     elif kind == "mooncake":
         options.update(cfg.get("mooncake", {}))
-    arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
+    if cfg.get("engine_slices") and server is not None:
+        if (kind or "cumem") != "cumem":
+            raise MoverError(f"engine_slices needs a cumem arena, not {kind!r}")
+        arena = _arena_of_slices(cfg, machine, numa_bytes, options, server)
+    else:
+        arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
     seg = options["segment_bytes"]
     want = sum(int(b) // seg * seg for b in numa_bytes.values())
     if arena.nbytes() != want:
@@ -1641,7 +1846,7 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
             print(json.dumps({"mover": machine, "attach_timeout": waited}), flush=True)
             raise MoverError(f"attach timeout: {len(attached)} of {engines} engines attached in {timeout_s:.0f} s "
                              f"(ranks {waited['ranks']})")
-        arena, plan_report = _arena_from_config(cfg, machine)
+        arena, plan_report = _arena_from_config(cfg, machine, server)
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
                           "attach": waited, "plan": plan_report, "arena": arena.describe(), "selftest": report,
@@ -1688,8 +1893,8 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
     parser.add_argument("--config", help="JSON: machine, arena, numa_bytes or numa_plan, segment_bytes, "
-                        "devices_by_numa, layout, socket, engines, attach_timeout_s, threads, cpus, directory, "
-                        "machine_role, rank_areas, gen_source, mooncake")
+                        "devices_by_numa, layout, socket, engines, attach_timeout_s, engine_slices, "
+                        "slice_timeout_s, threads, cpus, directory, machine_role, rank_areas, gen_source, mooncake")
     parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit (no engines)")
     parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
     parser.add_argument("--bench", action="store_true", help="per-core throughput of the pass, then exit")
