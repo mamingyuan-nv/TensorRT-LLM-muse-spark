@@ -752,6 +752,7 @@ class _Req:
     released: Optional[np.ndarray] = None  # blocks whose pages were released while held (release_block_pages)
     release_queued: bool = False
     release_failed: bool = False
+    partial: bool = False  # some of its pages were released while held
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -833,6 +834,7 @@ class GenPool:
         self._use_hist = np.zeros(101, dtype=np.int64)
         self._wait_hist = np.zeros(257, dtype=np.int64)
         self._streak_held = False
+        self._streak_quiet = 0  # quiet steps of the current refused-admission streak while pages were held
         self._windows_log: Deque[list] = deque(maxlen=20)  # the last completed step windows (reported)
         self._release_q: Deque[_Req] = deque()  # held requests with blocks the pool no longer needs (under the lock)
         self._partial_ok = True  # until a cache without release_block_pages is seen
@@ -1052,6 +1054,7 @@ class GenPool:
         return out
 
     def _tick(self, now: float) -> None:
+        was_quiet = self._step_quiet  # the step that just ended
         dt = self.model.tick(now)
         if dt is not None and self._prev_window is not None:
             self._note_step(dt, *self._prev_window)
@@ -1081,6 +1084,9 @@ class GenPool:
             if self._held:
                 self._streak_held = True
                 self._count("admission_held_steps")  # a refused admission while ended requests held pages
+                if was_quiet:
+                    self._streak_quiet += 1
+                    self._count("admission_held_quiet_steps")  # ... in a quiet step: no copy could shorten it
             if self._deficit_streak > 1 and self._held:
                 n = self._count("deficit_over_1_step")
                 _warn(n, f"rank {self.gen[1]}: admission waited {self._deficit_streak} steps while "
@@ -1089,7 +1095,10 @@ class GenPool:
             if self._streak_held:
                 self._wait_hist[min(256, self._deficit_streak)] += 1
                 self._count("admission_waits")
-            self._deficit_streak, self._streak_held = 0, False
+                if self._streak_quiet:  # what the quiet windows cost while holding
+                    self._count("admission_waits_in_quiet")
+                    self._count("admission_waits_in_quiet_steps", self._streak_quiet)
+            self._deficit_streak, self._streak_held, self._streak_quiet = 0, False, 0
             if self._deficit_mode:
                 self._deficit_mode = False
                 with self._lock:
@@ -1253,6 +1262,9 @@ class GenPool:
                 self._count("partial_release_calls")
                 self._count("partial_release_pages", pages)
                 with self._lock:
+                    if not st.partial:
+                        st.partial = True
+                        self._count("partial_release_requests")
                     st.released[lo:hi] = True
                     if self._held.get(st.rid) is st:
                         st.held_now -= hi - lo
@@ -1423,10 +1435,14 @@ class GenPool:
                 if retry:  # refused: these pages stay, a new plan copies them again
                     st.blocks_state[lo:hi] = NEED
                     self._count("landed_retry")
+                    if st.partial:  # the gates' hard check: nothing refused once pages were released early
+                        self._count("landed_retry_partial")
                     replan = True
                 else:  # given up by the pool: not needed from this rank any more
                     st.blocks_state[lo:hi] = DONE
                     self._count("landed_given_up")
+                    if st.partial:
+                        self._count("landed_given_up_partial")
                 retired.append(t)
             for t in retired:
                 if t.state == "dead":

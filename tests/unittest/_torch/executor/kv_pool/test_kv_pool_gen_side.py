@@ -485,6 +485,16 @@ def test_quiet_windows_stop_every_rank_s_copies_by_the_wall_clock_and_their_medi
             assert quiet_n >= 4 and active_n >= 14
             assert quiet_median == pytest.approx(0.04 * scale) and active_median == pytest.approx(0.05 * scale)
         assert w.pools[r].counts["step_windows"] == 3
+    pool = w.pools[0]  # refused admissions on rank 0 while it still holds pages, from a quiet step on
+    while not is_quiet(w.t):
+        w.step(1, dt=0.05)
+    assert pool.holds_pages()
+    for _ in range(3):
+        pool.report_deficit(0, 9)
+        w.step(1, dt=0.05)
+    w.step(1, dt=0.05)  # no refusal: the wait ends
+    assert pool.counts["admission_waits"] == 1 and pool.counts["admission_waits_in_quiet"] == 1
+    assert pool.counts["admission_waits_in_quiet_steps"] == pool.counts["admission_held_quiet_steps"] >= 2
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -622,6 +632,7 @@ def test_a_held_request_releases_each_landed_range_and_keeps_only_its_tail_and_i
     assert held[0] == 12 and 4 in held and held[-1] == 0 and held == sorted(held, reverse=True)
     assert cache.closed and w.kvms[0].early == [] and landed_all(w, 52)
     assert w.pool.counts["partial_release_calls"] == 2 and w.pool.counts["partial_release_pages"] == 8
+    assert w.pool.counts["partial_release_requests"] == 1 and "landed_retry_partial" not in w.pool.counts
     w.pool.on_directory_message({"op": "landed", "rid": "52", "tasks": [[1, 0, 4, True, False]]})  # after its close
     w.step(2)
     assert len(cache.calls) == 2  # nothing after the close (the fake cache raises on one)
