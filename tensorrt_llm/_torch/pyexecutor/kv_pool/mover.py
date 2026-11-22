@@ -1566,6 +1566,30 @@ def _free_clean_file(rule, snap, settings) -> Tuple[float, object]:
     return sum(sk.free + credit * sk.clean_file for sk in snap.sockets), by_mem
 
 
+def _per_socket_lend(lend, settings) -> Tuple[Dict[str, float], str, float]:
+    """The per-socket plan (`per_socket`): each socket's own room (the rule's: free + credited clean file - high
+    watermark - margin) less its equal share of growth and floor, never clamped to the smallest socket -- the host
+    arena is not lock-step memory and needs no symmetry; the node's limit (MemAvailable - growth - floor, the basis's)
+    and cap still hold, the sockets scaled down alike when one binds; nothing below min_gib.
+    Returns ({socket: GiB}, binding, their total)."""
+    rooms = dict(lend.socket_room)
+    floor = settings.floor_gib + (settings.dirty_extra_gib if lend.dirty else 0.0)
+    reserve = (settings.growth_gib + floor) / max(1, len(rooms))
+    own = {name: max(0.0, room - reserve) for name, room in rooms.items()}
+    total = sum(own.values())
+    limits = [("socket", total), ("node", lend.node_limit)]
+    if settings.cap_gib is not None:
+        limits.append(("cap", settings.cap_gib))
+    binding, limit = min(limits, key=lambda kv: kv[1])
+    limit = max(0.0, limit)
+    if total > limit:
+        own = {name: gib * limit / total for name, gib in own.items()}
+        total = limit
+    if total < settings.min_gib:
+        return {name: 0.0 for name in own}, binding + "+below-min", 0.0
+    return own, binding, total
+
+
 def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=None) -> Tuple[Dict[int, int], dict]:
     """This machine's arena per NUMA node by the mainline donors' rule (host_lend_plan.plan_host_lend over the plan's
     PLAN_KEYS): the node lends min(MemAvailable - growth - floor, sockets x the smallest socket's room, cap), bound in
@@ -1576,6 +1600,9 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
     is made (cuMem pins its pages at cuMemCreate, an anonymous arena is pre-faulted, a Mooncake one registered), so
     the kernel reclaims that page cache at the start or the allocation fails whole: never later in the run, never a
     smaller arena. Both bases are planned and reported every time (`by_basis`), whichever is used.
+    `per_socket` (off until the coordinator decides; mainline is symmetric): each NUMA node's arena from its own
+    socket's room, not the smallest socket's (_per_socket_lend). Both are planned and reported every time
+    (`by_socket`: symmetric and per_socket, each with its numa_gib), whichever is used.
     `share` (default 1): the part of the rule's lend this arena takes -- a gate's reference arm, whose store services,
     sized by the same rule after the arena exists, take the rest. `engines_gib`: memory this machine's engines will
     still take (only when the mover plans before they started; attach, then plan needs none), taken off MemAvailable
@@ -1602,12 +1629,24 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
     free_clean, by_mem = _free_clean_file(rule, snap, settings)
     by_fcf = rule.plan_host_lend(_dc.replace(snap, mem_available=free_clean), settings)
     lend = by_fcf if basis == "free_clean_file" else by_mem
-    lend_gib = int(int(lend.lend_gib) * part)
+    seg = int(segment_bytes)
+    whole = lambda gib: int(gib * (1 << 30)) // seg * seg  # noqa: E731 - bytes in whole segments
     nodes = sorted(int(name[len("node"):]) for name in lend.socket_room) or [0]
-    share = (lend_gib << 30) // len(nodes) // int(segment_bytes) * int(segment_bytes)
-    numa_bytes = {n: share for n in nodes} if share > 0 else {}
-    report = {"basis": basis, "share": part, "rule_lend_gib": int(lend.lend_gib), "lend_gib": lend_gib,
-              "binding": lend.binding,
+    sym_gib = int(int(lend.lend_gib) * part)
+    sym = {n: (sym_gib << 30) // len(nodes) // seg * seg for n in nodes}
+    own, own_binding, own_total = _per_socket_lend(lend, settings)
+    mine = {int(name[len("node"):]): whole(gib * part) for name, gib in own.items()}
+    by_socket = {"symmetric": {"lend_gib": sym_gib, "binding": lend.binding,
+                               "numa_gib": {n: round(b / (1 << 30), 2) for n, b in sym.items()}},
+                 "per_socket": {"lend_gib": int(own_total * part + 1e-9), "binding": own_binding,
+                                "numa_gib": {n: round(b / (1 << 30), 2) for n, b in sorted(mine.items())}}}
+    per_socket = bool(plan.get("per_socket", False))
+    used = by_socket["per_socket" if per_socket else "symmetric"]
+    lend_gib = int(used["lend_gib"])
+    numa_bytes = {n: b for n, b in sorted((mine if per_socket else sym).items()) if b > 0}
+    report = {"basis": basis, "per_socket": per_socket, "share": part,
+              "rule_lend_gib": int(own_total + 1e-9) if per_socket else int(lend.lend_gib), "lend_gib": lend_gib,
+              "binding": used["binding"], "by_socket": by_socket,
               "node_limit_gib": round(lend.node_limit, 1), "socket_limit_gib": round(lend.socket_limit, 1),
               "dirty": bool(lend.dirty), "mem_available_gib": round(snap.mem_available, 1),
               "free_clean_file_gib": round(free_clean, 1), "engines_gib": engines,
@@ -1629,15 +1668,19 @@ def memory_now(plan: Mapping, *, snapshot=None, rule=None) -> dict:
 
 
 def _plan_text(r: Mapping) -> str:
-    """One line with both bases of a plan's report, the used one first."""
+    """One line with both bases and both socket rules of a plan's report, the used ones first."""
     by = r["by_basis"]
     other = PLAN_BASES[1] if r["basis"] == PLAN_BASES[0] else PLAN_BASES[0]
     numbers = {"memavailable": f"MemAvailable {r['mem_available_gib']}",
                "free_clean_file": f"free + clean file {r['free_clean_file_gib']}"}
     part = f", share {r['share']:g} -> {r['lend_gib']} GiB" if r["share"] != 1 else ""
+    used, unused = ("per_socket", "symmetric") if r.get("per_socket") else ("symmetric", "per_socket")
+    sockets = r.get("by_socket") or {}
+    rules = "; ".join(f"{name.replace('_', ' ')} {sockets[name]['numa_gib']} GiB ({sockets[name]['binding']})"
+                      + (" [used]" if name == used else "") for name in (used, unused) if name in sockets)
     return (f"plan by {numbers[r['basis']]} GiB -> lend {by[r['basis']]['lend_gib']} GiB ({by[r['basis']]['binding']})"
             f" [used]; by {numbers[other]} GiB -> lend {by[other]['lend_gib']} GiB ({by[other]['binding']}); "
-            f"socket limit {r['socket_limit_gib']} GiB{part}; arena {r['numa_gib']} GiB per NUMA node")
+            f"socket limit {r['socket_limit_gib']} GiB{part}; per NUMA node: {rules}")
 
 
 def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: Sequence[Sequence[int]], *,

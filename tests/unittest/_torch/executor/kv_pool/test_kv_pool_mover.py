@@ -747,6 +747,37 @@ def test_the_free_clean_file_basis_plans_from_free_and_clean_file_pages_and_both
                                   "free_clean_file": {"lend_gib": 272, "binding": "node", "node_limit_gib": 272.5}}
 
 
+def test_per_socket_sizes_each_numa_node_from_its_own_socket_and_both_rules_are_reported(tmp_path):
+    """HB1: mainline's NUMA-segmented mount sizes both sockets to the smaller one's room. A host arena is not lock-step
+    memory, so per_socket sizes each node from its own socket (off by default until the coordinator decides)."""
+    rule = km.host_lend_rule()
+    sockets = [(120, 0, 0, 0, 0, 0.0), (328, 0, 0, 0, 0, 0.0)]  # one socket far fuller than the other
+    snap = rule.read_snapshot(**fake_node_tree(tmp_path / "asym", available=600, sockets=sockets))
+    plan = {"growth_gib": 15, "floor_gib": 25, "cap_gib": 720}
+    seg = 4 << 30
+    # rooms 120 - 8 = 112 and 328 - 8 = 320: symmetric 2 x 112; per socket each less its (15 + 25) / 2 = 20
+    sym = {"lend_gib": 224, "binding": "socket", "numa_gib": {0: 112.0, 1: 112.0}}
+    own = {"lend_gib": 392, "binding": "socket", "numa_gib": {0: 92.0, 1: 300.0}}
+    numa, report = km.plan_numa_bytes(plan, seg, snapshot=snap, rule=rule)  # the default: mainline's symmetric mount
+    assert not report["per_socket"] and report["by_socket"] == {"symmetric": sym, "per_socket": own}
+    assert numa == {0: 112 << 30, 1: 112 << 30} and report["lend_gib"] == 224
+    numa, report = km.plan_numa_bytes(dict(plan, per_socket=True), seg, snapshot=snap, rule=rule)
+    assert report["per_socket"] and report["by_socket"] == {"symmetric": sym, "per_socket": own}
+    assert numa == {0: 92 << 30, 1: 300 << 30} and report["lend_gib"] == 392 and report["binding"] == "socket"
+    assert "per socket {0: 92.0, 1: 300.0} GiB (socket) [used]; symmetric {0: 112.0, 1: 112.0}" in km._plan_text(report)
+    # the node's limit still holds (MemAvailable 236 - 40 = 196): both sockets scaled down alike
+    tight = rule.read_snapshot(**fake_node_tree(tmp_path / "tight", available=236, sockets=sockets))
+    numa, report = km.plan_numa_bytes(dict(plan, per_socket=True), seg, snapshot=tight, rule=rule)
+    assert report["binding"] == "node" and report["lend_gib"] == 196 and numa == {0: 44 << 30, 1: 148 << 30}
+    assert report["by_socket"]["symmetric"] == {"lend_gib": 196, "binding": "node", "numa_gib": {0: 96.0, 1: 96.0}}
+    _, capped = km.plan_numa_bytes(dict(plan, per_socket=True, cap_gib=300), seg, snapshot=snap, rule=rule)
+    assert capped["binding"] == "cap" and capped["lend_gib"] == 300  # and the cap
+    _, half = km.plan_numa_bytes(dict(plan, per_socket=True, share=0.5), seg, snapshot=snap, rule=rule)
+    assert half["lend_gib"] == 196 and half["numa_gib"] == {0: 44.0, 1: 148.0}  # a reference arm's share of each
+    numa, none = km.plan_numa_bytes(dict(plan, per_socket=True, growth_gib=1000), seg, snapshot=snap, rule=rule)
+    assert numa == {} and none["binding"].endswith("+below-min")
+
+
 def test_the_mover_sizes_its_arena_by_the_plan_and_logs_both_bases_before_and_after(tmp_path, monkeypatch, capsys):
     real_rule, real_plan = km.host_lend_rule(), km.plan_numa_bytes
     tree = fake_node_tree(tmp_path / "proc", **NODE)
