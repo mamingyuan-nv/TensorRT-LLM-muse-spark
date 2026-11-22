@@ -271,12 +271,23 @@ class SourceLimits:
             raise ValueError(f"share {share}: this process's part of a source's budget, in (0, 1]")
         self.local_machine = str(local_machine)
         self.card_bps, self.machine_bps = float(card_bps) * share, float(machine_bps) * share
+        self._share = float(share)
+        self._rates: Dict[str, float] = {}  # machines with a budget of their own (`set_machine_bps`)
         self._burst_s = float(burst_s)
         self._clock = clock
         self._lock = threading.Lock()
         self._cards: Dict[Tuple[str, int], TokenBucket] = {}
         self._machines: Dict[str, TokenBucket] = {}
         self.stats = {"limited_bytes": 0, "local_bytes": 0, "waits": 0, "wait_s": 0.0}
+
+    def set_machine_bps(self, machine: str, bps: float) -> None:
+        """Copies to / from `machine`'s host memory at most `bps` (times this process's share) instead of the
+        default machine budget -- e.g. a context rank's cap on reads from generation machines (ctx_side.ReaderLimits).
+        Its bucket is made anew at that rate."""
+        rate = float(bps) * self._share
+        with self._lock:
+            self._rates[str(machine)] = rate
+            self._machines[str(machine)] = TokenBucket(rate, rate * self._burst_s)
 
     def reserve(self, source: Source, nbytes: int) -> float:
         """Book `nbytes` from / to `source`; the seconds to wait before issuing them."""
@@ -291,7 +302,8 @@ class SourceLimits:
                 c = self._cards[(machine, card)] = TokenBucket(self.card_bps, self.card_bps * self._burst_s)
             m = self._machines.get(machine)
             if m is None:
-                m = self._machines[machine] = TokenBucket(self.machine_bps, self.machine_bps * self._burst_s)
+                rate = self._rates.get(machine, self.machine_bps)
+                m = self._machines[machine] = TokenBucket(rate, rate * self._burst_s)
         now = self._clock()
         wait = max(c.reserve(nbytes, now), m.reserve(nbytes, now))
         with self._lock:

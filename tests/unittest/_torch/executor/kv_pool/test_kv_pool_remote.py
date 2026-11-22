@@ -202,6 +202,20 @@ def test_token_buckets_per_source_card_and_per_source_machine():
         kr.SourceLimits("m0", share=0)
 
 
+def test_a_machine_with_a_budget_of_its_own_is_paced_at_it():
+    """set_machine_bps: one machine's bucket at its own rate (times this process's share), made anew -- also one
+    made at the default before -- while the other machines keep the default."""
+    clock = FakeClock()
+    lim = kr.SourceLimits("m0", card_bps=1e12, machine_bps=10e9, share=0.5, burst_s=0.0, clock=clock)
+    assert lim.reserve(("m1", 0), 10**6) == 0  # m1's bucket made at the default
+    lim.set_machine_bps("m1", 2e9)
+    assert [lim.reserve(("m1", 1), 10**6) for _ in range(2)] == pytest.approx([0, 0.001])  # 1 GB/s: 2 x 0.5
+    assert [lim.reserve(("m2", 0), 10**6) for _ in range(2)] == pytest.approx([0, 0.0002])  # 5 GB/s: 10 x 0.5
+    lim.set_machine_bps("m3", 4e9)  # before its first copy
+    assert [lim.reserve(("m3", 1), 10**6) for _ in range(2)] == pytest.approx([0, 0.0005])
+    assert lim.reserve(("m0", 0), 10**9) == 0  # this machine: never limited
+
+
 def test_copies_of_a_remote_source_are_paced_batch_by_batch_and_local_ones_are_not():
     clock = FakeClock()
     st = StreamOrderedCopies()

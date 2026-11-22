@@ -93,7 +93,14 @@ def fake_cumem_export(machine: str, segments: int, role: str = "gen") -> dict:
     """Another machine's export as its mover sends it: a cuMem arena of `segments` segments (RemoteArenas imports it
     with the test's importer; the directory reads its shape), and the machine's role (ctx_side.ReaderLimits)."""
     return {"kind": "cumem", "machine": machine, "pid": 1, "segment_bytes": SEG, "grain_bytes": GRAIN_BYTES,
-            "numa": {"0": [{"seg": s} for s in range(segments)]}, "role": role}
+            "numa": {"0": [{"seg": s} for s in range(segments)]}, "machine_role": role}
+
+
+def mover_config(ring_grains: int = RING_GRAINS, check_grains: int = CHECK_GRAINS, slots: int = 1) -> dict:
+    """The part of a context machine's mover config hello_export reads: its role and its ranks' areas."""
+    mib = GRAIN_BYTES / (1 << 20)
+    return {"machine_role": "ctx", "rank_areas": {"slots": slots, "ring_mib": ring_grains * mib,
+                                                  "check_mib": check_grains * mib}}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -364,9 +371,7 @@ class World:
         self.load_stream = StreamOrderedCopies()
         self.save_stream = StreamOrderedCopies()
         self.streams = [self.load_stream, self.save_stream]
-        base = dict(self.m0.export(), role="ctx")
-        self.export = dict(base, **kc.carve_rank_areas(base, slots=1, ring_grains=ring_grains,
-                                                       check_grains=check_grains))
+        self.export = km.hello_export(self.m0, mover_config(ring_grains, check_grains))  # what its mover sends
         self.mover = Mover(self, self.m0, self.layout, self.streams, delay_s=mover_delay_s)
         self.gen_mover = Mover(self, self.m1, self.layout, self.streams)
         self.post({"op": "hello", "peer": self.mover.peer, "role": "mover", "machine": CTX_MACHINE,

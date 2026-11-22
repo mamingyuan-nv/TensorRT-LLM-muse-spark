@@ -84,7 +84,7 @@ from . import settings as pool_settings
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
                        split_pages, unpack_u64)
-from .remote import NotReady, SourceLimits, TokenBucket, plan_copies
+from .remote import NotReady, SourceLimits, plan_copies
 
 __all__ = [
     "BindAnswer",
@@ -503,24 +503,21 @@ def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
 class ReaderLimits(SourceLimits):
     """remote.SourceLimits for a context rank's loads: a generation machine's arena is read at most `gen_bps`
     (GEN_READ_BPS) times this process's share, any other machine's at the default machine budget. A machine is a
-    generation machine when its arena export says role "gen" (`note_exports`, fed with the hello reply's exports and
-    the directory's later pushes -- always before anything is read from that machine)."""
+    generation machine when its arena export says machine_role "gen" (`note_exports`, fed with the hello reply's
+    exports and the directory's later pushes -- always before anything is read from that machine)."""
 
-    def __init__(self, local_machine: str, *, gen_bps: float = GEN_READ_BPS, share: float = 1.0, **kw):
-        super().__init__(local_machine, share=share, **kw)
-        self.gen_bps = float(gen_bps) * float(share)
+    def __init__(self, local_machine: str, *, gen_bps: float = GEN_READ_BPS, **kw):
+        super().__init__(local_machine, **kw)
+        self.gen_bps = float(gen_bps)
         self.gen_machines: Set[str] = set()
 
     def note_exports(self, exports: Mapping[str, Mapping[str, Any]]) -> None:
-        """A generation machine's bucket is put in place at its rate (`reserve` makes only the buckets that are
-        missing, at the default), replacing one made before its role was known."""
-        with self._lock:
-            for machine, export in exports.items():
-                machine = str(machine)
-                if machine != self.local_machine and (export or {}).get("role") == "gen" and \
-                        machine not in self.gen_machines:
-                    self.gen_machines.add(machine)
-                    self._machines[machine] = TokenBucket(self.gen_bps, self.gen_bps * self._burst_s)
+        for machine, export in exports.items():
+            machine = str(machine)
+            if machine != self.local_machine and (export or {}).get("machine_role") == "gen" and \
+                    machine not in self.gen_machines:
+                self.gen_machines.add(machine)
+                self.set_machine_bps(machine, self.gen_bps)
 
 
 class GrainAllocator:

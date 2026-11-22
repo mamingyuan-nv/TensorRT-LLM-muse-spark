@@ -603,6 +603,18 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
         assert pool.ring.free_grains() == RING_GRAINS and sum(r[3] for r in w.check) == CHECK_GRAINS
         assert len(pool._check_rows) == 1
         assert pool.layout.window_groups == (WIN, ) and pool.layout.fa_groups == (FA, )
+        # its machine's mover said hello without carving the ranks' areas: the rank refuses to start
+        pool.close()
+        pool.arenas.close()
+        pool = None
+        carved, w.d.exports["m0"] = w.d.exports["m0"], dict(w.m0.export(), machine_role="ctx")
+        try:
+            with pytest.raises(ValueError, match="names no rank areas"):
+                kc.start_ctx_pool(kv_layout=layout, device_regions=w.device.regions, rank=3, device_index=None,
+                                  load_streams=[SimpleNamespace(cuda_stream=11)],
+                                  save_stream=SimpleNamespace(cuda_stream=13))
+        finally:
+            w.d.exports["m0"] = carved
     finally:
         if pool is not None:
             pool.close()

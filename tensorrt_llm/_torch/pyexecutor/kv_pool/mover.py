@@ -95,6 +95,7 @@ __all__ = [
     "TASK_KINDS",
     "TaskRing",
     "bench",
+    "hello_export",
     "layout_doc",
     "layout_from_doc",
     "nonfinite",
@@ -901,6 +902,34 @@ def _directory_link(address: str, machine: str, on_message: Callable[[dict, byte
     return send
 
 
+MACHINE_ROLES = ("ctx", "gen")
+
+
+def hello_export(arena: pool_arena.HostArena, cfg: Mapping) -> dict:
+    """The arena export this machine's mover sends the directory at hello (protocol.FIELDS["hello"]): the arena's
+    own export, its machine's role (`machine_role` ctx | gen from the config: a reader caps its reads from a
+    generation machine), and on a context machine the rank areas the mover carves for its ranks (`rank_areas`
+    {slots, ring_mib, check_mib} from the config: per slot -- a rank's device index -- a staging ring and a check
+    area at the top of a NUMA node's last segments, ctx_side.carve_rank_areas), listed in `reserved` so the
+    directory never hands them out."""
+    role = str(cfg.get("machine_role", "")).strip()
+    if role not in MACHINE_ROLES:
+        raise MoverError(f"machine_role {role!r} in the mover's config: one of {MACHINE_ROLES} (readers cap their "
+                         "reads from a generation machine)")
+    export = dict(arena.export(), machine_role=role)
+    areas = cfg.get("rank_areas")
+    if role == "ctx" and not areas:
+        raise MoverError("a context machine's mover needs rank_areas {slots, ring_mib, check_mib} in its config: "
+                         "each context rank's staging ring and check area")
+    if areas:
+        from .ctx_side import carve_rank_areas  # nothing of tensorrt_llm: the package's own modules only
+
+        grains = lambda mib: int(float(mib) * (1 << 20)) // GRAIN_BYTES  # noqa: E731
+        export.update(carve_rank_areas(export, slots=int(areas["slots"]), ring_grains=grains(areas["ring_mib"]),
+                                       check_grains=grains(areas["check_mib"])))
+    return export
+
+
 def _tensorrt_llm_imported() -> bool:
     """Whether anything in this process imported tensorrt_llm (the mover must not: no MPI, bindings or GPU state)."""
     return any(name.split(".")[0] == "tensorrt_llm" for name in sys.modules)
@@ -956,13 +985,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         server_box: List[MoverServer] = []
         directory = None
         if not args.no_directory:
+            export = hello_export(arena, cfg)
             directory = _directory_link(cfg["directory"], machine,
                                         lambda msg, payload: server_box[0].on_directory(msg, payload),
-                                        export=arena.export(), fingerprint=mover.fingerprint)
+                                        export=export, fingerprint=mover.fingerprint)
         server = MoverServer(mover, cfg["socket"], directory=directory)
         server_box.append(server)
-        print(json.dumps({"mover": machine, "serving": cfg["socket"], "tensorrt_llm": _tensorrt_llm_imported()}),
-              flush=True)
+        print(json.dumps({"mover": machine, "serving": cfg["socket"], "tensorrt_llm": _tensorrt_llm_imported(),
+                          "machine_role": cfg.get("machine_role"), "rank_areas": cfg.get("rank_areas")}), flush=True)
         try:
             while True:
                 time.sleep(60.0)

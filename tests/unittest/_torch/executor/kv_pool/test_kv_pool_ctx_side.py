@@ -44,7 +44,7 @@ from types import SimpleNamespace
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import (CHECK_GRAINS, FA, RING_GRAINS, WIN, World, chain, page_data, read_runs,  # noqa: E402
+from ctx_fakes import (CHECK_GRAINS, FA, RING_GRAINS, SEG, WIN, World, chain, page_data, read_runs,  # noqa: E402
                        request_transfers, snapshot_blocks, xxh3)
 from dataplane_fakes import FakeClock, load_kv_pool  # noqa: E402
 
@@ -455,7 +455,7 @@ def test_reads_from_a_generation_machine_are_capped_at_its_own_rate():
     limits = kc.ReaderLimits("m0", share=0.5, clock=clock)
     limits.reserve(("m1", 0), 1 << 20)
     assert limits._machines["m1"].rate == 60e9 * 0.5  # its role not known yet: the default
-    limits.note_exports({"m1": {"role": "gen"}, "m2": {"role": "ctx"}, "m0": {"role": "gen"}})
+    limits.note_exports({"m1": {"machine_role": "gen"}, "m2": {"machine_role": "ctx"}, "m0": {"machine_role": "gen"}})
     assert limits.gen_machines == {"m1"}  # this machine's own arena is never limited
     for source in (("m1", 0), ("m2", 0)):  # a first burst goes at once (GCRA): the next waits for it
         assert limits.reserve(source, 240_000_000) == 0.0
@@ -1114,12 +1114,41 @@ def test_the_rank_areas_are_carved_per_slot_reserved_at_the_directory_and_checke
     with pytest.raises(ValueError, match="not reserved"):
         kc.rank_areas(dict(full, reserved=carve["reserved"][1:]), 0)
     w = World()
-    try:  # the directory never hands out a grain of this rank's ring or check area
+    try:  # the real directory never hands out a grain of this rank's ring or check area, even with nothing else left
         arena = w.d.arenas[("m0", 0)]
         mine = {(seg, off + i) for runs in (w.ring, w.check) for _n, seg, off, count in runs for i in range(count)}
         assert len(mine) == RING_GRAINS + CHECK_GRAINS and arena.free == arena.total - len(mine)
+        handed = set()
+        while True:
+            got = w.d._alloc([(arena, 1.0)], 1, 1)
+            if got is None:
+                break
+            handed |= {(seg, off + i) for seg, off, count in got[1] for i in range(count)}
+        assert len(handed) == arena.total - len(mine) and not handed & mine
     finally:
         w.close()
+
+
+def test_the_movers_hello_export_names_its_machine_role_and_carves_its_ranks_areas():
+    from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka
+
+    m = ka.AnonArena.create("m7", {0: 2 * SEG, 1: 2 * SEG}, segment_bytes=SEG, lock=False)
+    try:
+        export = km.hello_export(m, {"machine_role": "ctx", "rank_areas": {"slots": 4, "ring_mib": 2,
+                                                                          "check_mib": 1.5}})
+        assert export["machine_role"] == "ctx" and export["numa"] == m.export()["numa"]
+        assert [kc.rank_areas(export, slot) for slot in range(4)] == [
+            ([[0, 1, 28, 4]], [[0, 1, 25, 3]]), ([[0, 1, 21, 4]], [[0, 1, 18, 3]]),
+            ([[1, 1, 28, 4]], [[1, 1, 25, 3]]), ([[1, 1, 21, 4]], [[1, 1, 18, 3]])]
+        assert len(export["reserved"]) == 8 and [kc.slot_numa(export, s, 4) for s in range(4)] == [0, 0, 1, 1]
+        gen = km.hello_export(m, {"machine_role": "gen"})
+        assert gen["machine_role"] == "gen" and "rank_areas" not in gen and "reserved" not in gen
+        with pytest.raises(km.MoverError, match="machine_role"):
+            km.hello_export(m, {})
+        with pytest.raises(km.MoverError, match="rank_areas"):
+            km.hello_export(m, {"machine_role": "ctx"})
+    finally:
+        m.close()
 
 
 def test_one_hello_with_the_layout_and_the_directorys_groups_must_be_the_layouts(world):

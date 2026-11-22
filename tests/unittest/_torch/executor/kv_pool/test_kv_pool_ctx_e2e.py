@@ -35,8 +35,8 @@ from types import SimpleNamespace
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import (FA, SB, SEG, WIN, Device, chain, fake_cumem_export, page_data, request_transfers,  # noqa: E402
-                       small_layout, snapshot_blocks, write_runs)
+from ctx_fakes import (FA, SB, SEG, WIN, Device, chain, fake_cumem_export, mover_config, page_data,  # noqa: E402
+                       request_transfers, small_layout, snapshot_blocks, write_runs)
 from dataplane_fakes import StreamOrderedCopies, load_kv_pool  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -103,8 +103,7 @@ class Stack:
         self.server_thread.start()
         self.m0 = ka.AnonArena.create("m0", {0: SEGMENTS * SEG}, segment_bytes=SEG, lock=False)
         self.m1 = ka.AnonArena.create("m1", {0: SEGMENTS * SEG}, segment_bytes=SEG, lock=False)
-        base = dict(self.m0.export(), role="ctx")
-        exports = {"m0": dict(base, **kc.carve_rank_areas(base, slots=1, ring_grains=16, check_grains=16)),
+        exports = {"m0": km.hello_export(self.m0, mover_config(ring_grains=16, check_grains=16)),
                    "m1": fake_cumem_export("m1", SEGMENTS, role="gen")}
         self.movers, self.servers = {}, {}
         for arena in (self.m0, self.m1):
@@ -247,6 +246,7 @@ def test_a_first_turn_lands_and_a_second_turn_loads_it_back_byte_for_byte(stack)
     movers = [f for f in s.recorder.ops("hello") if f["role"] == "mover"]
     assert {f["machine"] for f in movers} == {"m0", "m1"} and all(f["fingerprint"] == s.fp for f in movers)
     assert all(f["export"]["numa"] for f in movers) and s.d.counts.get("mover_without_arena", 0) == 0
+    assert {f["machine"]: f["export"]["machine_role"] for f in movers} == {"m0": "ctx", "m1": "gen"}
     assert "rank_areas" in s.directory.exports["m0"]
 
     # the first turn: a miss, its write target from a bind with hit 0, its saves signed, the hand-off, the landing
@@ -257,7 +257,8 @@ def test_a_first_turn_lands_and_a_second_turn_loads_it_back_byte_for_byte(stack)
     assert (bind["rid"], bind["hit"], bind["win_pages"], bind["mode"]) == ("1001", 0, 4, "unique")
     handoff, = s.recorder.ops("handoff")
     assert (handoff["gen"], handoff["blocks"], handoff["loaded"], handoff["max_new"]) == (["g", 0, "1001"], 12, 0, 64)
-    assert [f["meta"] for f in s.recorder.ops("sig")] == [{"first": 0}, {"first": 4}, {"first": 8}]
+    assert [f["meta"] for f in s.recorder.ops("sig")] == [{"first": 0}, {"first": 4}, {"first": 8}]  # landed: in
+    assert wait_for(lambda: s.recorder.ops("win_landed"))  # the mover's own connection
     win, = s.recorder.ops("win_landed")
     assert win["ok"] and win["pages"] == 4
 
@@ -278,8 +279,9 @@ def test_a_first_turn_lands_and_a_second_turn_loads_it_back_byte_for_byte(stack)
     assert s.limits.gen_machines == {"m1"} and s.limits._machines["m1"].rate == kc.GEN_READ_BPS
     assert s.limits.stats["limited_bytes"] == 12 * (64 << 10)
     assert wait_for(lambda: [f["grant"] for f in s.recorder.ops("load_done")] == list(st.grants))
-    verified = s.recorder.ops("verified")
-    assert verified and all(f["ok"] for f in verified) and sum(f["pages"] for f in verified) == 16
+    # the mover's answers reach the directory over its own connection: maybe a moment after the rank's verdict
+    assert wait_for(lambda: sum(f["pages"] for f in s.recorder.ops("verified")) == 16)
+    assert all(f["ok"] for f in s.recorder.ops("verified"))
     assert s.load_stream.violations == [] and s.save_stream.violations == []
 
     # its own new end: the hand-off with max_new, the landing of what it moved and what it computed
