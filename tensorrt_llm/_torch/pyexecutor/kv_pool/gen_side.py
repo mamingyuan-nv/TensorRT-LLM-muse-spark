@@ -716,13 +716,15 @@ class NixlGenSource:
     KV pool's spans registered as VRAM on a thread of its own (seconds for a large pool), and `describe(timeout_s)`,
     the hello's `gen_source` once the registration is done (None if it failed or did not finish in time: this rank's
     pages are then not readable, the pre-copy is unchanged). `binding`: tensorrt_llm's transfer-agent binding (or a
-    stand-in with its names)."""
+    stand-in with its names); `on_thread`: run first on the registering thread (the engine's CUDA device made current
+    there, as the probes did before registering GPU memory)."""
 
     kind = "nixl"
 
     def __init__(self, *, name: str, rank: int, world: int, spans: Sequence[Sequence[int]],
                  regions: Mapping[int, Sequence[Sequence[int]]], page_bytes: int, binding=None,
-                 net_devices: str = VF_RAILS, gid_index: str = "3", threads: bool = True):
+                 net_devices: str = VF_RAILS, gid_index: str = "3", threads: bool = True,
+                 on_thread: Optional[Callable[[], None]] = None):
         self.name, self.spans = str(name), [[int(x) for x in sp] for sp in spans]
         self.regions = {str(g): [[int(x) for x in r] for r in rs] for g, rs in regions.items()}
         self.page_bytes = int(page_bytes)
@@ -732,6 +734,7 @@ class NixlGenSource:
         self._done = threading.Event()
         self._desc: Optional[dict] = None
         self._agent = None
+        self._on_thread = on_thread
         try:
             self._b = binding or importlib.import_module("tensorrt_llm.tensorrt_llm_transfer_agent_binding")
             saved = {k: os.environ.get(k) for k in self.env}
@@ -762,6 +765,8 @@ class NixlGenSource:
 
     def _register(self) -> None:
         try:
+            if self._on_thread is not None:
+                self._on_thread()
             started = time.perf_counter()
             self._agent.register_memory(self._b.MemoryDescs(self._b.MemoryType.VRAM,
                                                             [tuple(sp) for sp in self.spans]))
@@ -2141,7 +2146,13 @@ def make_gen_source(s, kv_cache_manager, *, instance: str, rank: int, device: in
         return None
     if kind != "nixl":
         raise ValueError(f"{GEN_SOURCE_ENV}={kind!r}: nixl or none")
+    def current_device() -> None:
+        import torch
+
+        torch.cuda.set_device(device)
+
     return NixlGenSource(name=f"kvpool-gen-{instance}-{rank}", rank=rank, world=world,
                          spans=pool_spans(kv_cache_manager, device), regions=regions, page_bytes=page_bytes,
                          binding=binding, net_devices=os.environ.get(GEN_SOURCE_DEVICES_ENV, "").strip() or VF_RAILS,
-                         gid_index=os.environ.get(GEN_SOURCE_GID_ENV, "").strip() or "3")
+                         gid_index=os.environ.get(GEN_SOURCE_GID_ENV, "").strip() or "3",
+                         on_thread=current_device if binding is None else None)

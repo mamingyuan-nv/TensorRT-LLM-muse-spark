@@ -837,6 +837,12 @@ def test_the_nic_gen_source_registers_the_pool_with_its_own_agent_and_describes_
     d = src.describe(0)
     assert d["kind"] == "nixl" and d["desc"] == "01ab" and d["spans"] == spans and d["page_bytes"] == 4096
     assert d["regions"] == {"1": [[2 << 30, 1 << 20, 4096]]} and d["register_s"] >= 0
+    import threading
+
+    seen = []  # registered on a thread of its own, the engine's device made current there first
+    threaded = gs.NixlGenSource(name="kvpool-gen-g-3", rank=3, world=4, spans=spans, regions={}, page_bytes=4096,
+                                binding=FakeNixl(), on_thread=lambda: seen.append(threading.current_thread().name))
+    assert threaded.describe(10)["name"] == "kvpool-gen-g-3" and seen == ["kvpool-gen-g-3-register"]
     failing = gs.NixlGenSource(name="x", rank=0, world=4, spans=spans, regions={}, page_bytes=4096,
                                binding=FakeNixl(fail_register=True), threads=False)
     assert failing.describe(0) is None and "registration refused" in failing.error
