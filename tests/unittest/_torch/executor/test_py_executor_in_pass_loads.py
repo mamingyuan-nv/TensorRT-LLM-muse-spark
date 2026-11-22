@@ -191,3 +191,25 @@ def test_a_failed_load_whose_cancellation_waited_leaves_the_batch_and_does_not_r
     assert ex.freed == [] and cancelled.resets == [] and ex.kv_connector_manager.no_offer == []
     ex._send_kv_async(batch.all_requests())
     assert ex.sent == [2] and ex.saved == [2] and ex.kv_cache_manager.committed == []
+
+
+def test_a_forward_that_raised_hands_its_batch_and_the_dropped_previous_one_to_the_connector():
+    import inspect
+
+    dropped = []
+    ex = SimpleNamespace(
+        _in_pass_gate=object(),
+        kv_connector_manager=SimpleNamespace(drop_landings=lambda rs: dropped.extend(r.py_request_id for r in rs)),
+    )
+    batch, _ = one_pass(Request(1, ticket="t1"), Request(2))
+    previous, _ = one_pass(Request(3, ticket="t3"))
+    PyExecutor._drop_landings(ex, batch, SimpleNamespace(scheduled_requests=previous))
+    assert dropped == [1, 2, 3]
+    dropped.clear()
+    ex._in_pass_gate = None
+    PyExecutor._drop_landings(ex, batch, None)
+    assert dropped == []
+    # Both loops hand a batch whose forward raised to it (the overlap loop: with the previous batch it drops too).
+    assert "self._drop_landings(scheduled_batch, self.previous_batch)" in inspect.getsource(
+        PyExecutor._executor_loop_overlap)
+    assert "self._drop_landings(scheduled_batch, None)" in inspect.getsource(PyExecutor._executor_loop)

@@ -4777,6 +4777,17 @@ class PyExecutor:
                 ])
         return failed
 
+    def _drop_landings(self, scheduled_batch: ScheduledRequests,
+                       previous_batch) -> None:
+        """A forward raised: this batch, and the previous one the overlap loop drops with it, are never settled. Their
+        in-pass loads are retired once they have an outcome (``KvCacheConnectorManager.drop_landings``)."""
+        if self._in_pass_gate is None:
+            return
+        requests = list(scheduled_batch.context_requests)
+        if previous_batch is not None:
+            requests += previous_batch.scheduled_requests.context_requests
+        self.kv_connector_manager.drop_landings(requests)
+
     def _restart_failed_landings(self, failed: List[LlmRequest]) -> None:
         from .llm_request import rewind_context_after_cache_drop
         connector = self.kv_connector_manager
@@ -4881,6 +4892,10 @@ class PyExecutor:
             for req in self.kv_connector_manager.take_finished_load_terminations(
             ):
                 self._finish_connector_load_termination(req)
+            if self._in_pass_gate is not None:
+                restarts = self.kv_connector_manager.take_landing_restarts()
+                if restarts:
+                    self._restart_failed_landings(restarts)
 
     def _finish_connector_load_termination(self, request: LlmRequest) -> None:
         """Finish a cancelled load or reclaim a load whose error was reported."""
@@ -5433,6 +5448,8 @@ class PyExecutor:
                         # _handle_errors already failed the affected requests
                         # and enqueued their error responses. Skip this
                         # iteration's sampling and bookkeeping.
+                        if batch_outputs is None:
+                            self._drop_landings(scheduled_batch, None)
                         if batch_outputs is not None:
                             self._maybe_prefetch_next_iter_mm_encoders(
                                 scheduled_batch)
@@ -6407,6 +6424,9 @@ class PyExecutor:
                         can_queue = False
                         can_queue_this_rank = False
                         should_process_previous_batch = False
+                        # In-pass loads of this batch and the dropped previous one: never settled, retired once their
+                        # loads have an outcome (their passes release on their own).
+                        self._drop_landings(scheduled_batch, self.previous_batch)
                         prev = self.previous_batch
                         if prev is not None and prev.gpu_forward_events_from_perf_pool:
                             self.perf_manager.release_forward_timing_events(

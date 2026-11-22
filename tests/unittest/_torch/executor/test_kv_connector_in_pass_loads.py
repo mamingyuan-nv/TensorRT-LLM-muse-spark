@@ -385,3 +385,122 @@ def test_a_termination_that_waited_for_the_load_is_finished_by_the_settle(setup)
     # it leaves the batch like a failed request, and the termination path finishes it (no restart)
     assert t.manager.settle_landings([req]) == ([], [], [req])
     assert t.manager.take_finished_load_terminations() == [req]
+
+
+# ---- a forward that raised (the executor drops its batch: KvCacheConnectorManager.drop_landings) ----
+
+
+class NoDrop(connector.KvCacheConnectorManager):
+    """The guard taken out: the executor's drop of a batch whose forward raised does nothing."""
+
+    def drop_landings(self, requests):
+        pass
+
+
+class CloseAfterLoads(connector.KvCacheConnectorManager):
+    """The guard taken out: the pass closed only once its loads went out (after `start_load_kv`), as before."""
+
+    def issue_landing_tickets(self, scheduled_requests):
+        gate = self._landing_gate
+        gate.close_pass = lambda number: None
+        try:
+            super().issue_landing_tickets(scheduled_requests)
+        finally:
+            del gate.close_pass
+
+    def close_landing_pass(self):
+        if self._landing_issuing is not None:
+            self._landing_gate.close_pass(self._landing_issuing)
+        super().close_landing_pass()
+
+
+def build(monkeypatch, cls):
+    """The setup fixture's manager and gate, with the manager class `cls`."""
+    monkeypatch.setattr(connector, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(connector, "mpi_broadcast", lambda result, root: result)
+    monkeypatch.setattr(connector, "mpi_allgather", lambda result: [result])
+    monkeypatch.setattr(connector, "mpi_world_size", lambda: 1)
+    manager = cls(Worker(), Scheduler(), enable_attention_dp=True)
+    manager.configure_prefix_reservations(True)
+    ops, clock = Ops(), Clock()
+    gate = LG.LandingGate(
+        counter_address=0x1000,
+        release_stream=SimpleNamespace(cuda_stream=9),
+        event_factory=RawEvent,
+        ops=ops,
+        cap_per_pass=2,
+        watchdog_s=2.0,
+        clock=clock,
+    )
+    manager.set_landing_gate(gate)
+    return SimpleNamespace(manager=manager, gate=gate, ops=ops, clock=clock, worker=manager.worker)
+
+
+def a_later_pass_goes_on(t):
+    """Another request kept in its bind pass, its load landed: whether its pass is released."""
+    other = bound(t.manager, 8)
+    assert t.manager.keep_prefix_load_in_pass(other)
+    batch_start(t, batch_of(other))
+    t.manager._landing_waited = True
+    t.manager.end_landing_pass()
+    land(t, other)
+    return other.py_landing_ticket.pass_no in t.ops.writes
+
+
+def forward_raised(monkeypatch, cls):
+    """Pass N computes over request 7's load; its forward raises. The executor's error path: `_handle_errors` failed
+    every active request (7's termination waits for its load, which owns its pages) and the batch is dropped. The load
+    then ends (the watchdog: its copy never started). Returns whether 7 terminated cleanly and a later pass went on."""
+    t = build(monkeypatch, cls)
+    req = bound(t.manager, 7)
+    assert t.manager.keep_prefix_load_in_pass(req)
+    batch_start(t, batch_of(req))
+    req.state = LlmRequestState.GENERATION_COMPLETE  # failed by _handle_errors
+    assert t.manager.defer_load_termination(req)
+    t.manager.drop_landings([req])
+    t.clock.now = 5.0
+    t.gate.scan()
+    later = a_later_pass_goes_on(t)
+    t.manager.get_finished()  # the iteration tail
+    clean = t.manager.take_finished_load_terminations() == [req] and not t.manager.has_pending_load(req)
+    return clean and later
+
+
+def batch_start_raised(monkeypatch, cls):
+    """Pass N's tickets are issued, then its batch start raises (in `start_load_kv`): no load goes out, no forward
+    runs. (In the executor such a raise leaves the event loop, which is fatal: PyExecutor._event_loop_wrapper marks the
+    rank crashed and arms the crash-kill watchdog -- an abort, not a hang.) The gate is consistent all the same:
+    returns whether a later pass is still released (pass N's ticket times out; the passes release in order)."""
+    t = build(monkeypatch, cls)
+    req = bound(t.manager, 7)
+    assert t.manager.keep_prefix_load_in_pass(req)
+    batch = batch_of(req)
+    t.manager.build_scheduler_output(batch, CACHE)
+    t.manager.issue_landing_tickets(batch)
+    # ... start_load_kv raised: neither close_landing_pass nor the forward ran
+    t.clock.now = 5.0
+    t.gate.scan()
+    return a_later_pass_goes_on(t)
+
+
+def test_a_forward_that_raised_leaves_no_request_behind_and_the_test_sees_the_missing_drop(monkeypatch):
+    assert forward_raised(monkeypatch, connector.KvCacheConnectorManager)
+    assert not forward_raised(monkeypatch, NoDrop), "without the drop the request's termination still completed"
+
+
+def test_a_batch_start_that_raised_leaves_no_pass_open_and_the_test_sees_the_late_close(monkeypatch):
+    assert batch_start_raised(monkeypatch, connector.KvCacheConnectorManager)
+    assert not batch_start_raised(monkeypatch, CloseAfterLoads), "with the late close a later pass still went on"
+
+
+def test_a_dropped_request_still_alive_restarts_once_its_load_ended(setup):
+    t = setup
+    req = bound(t.manager, 7)
+    assert t.manager.keep_prefix_load_in_pass(req)
+    batch_start(t, batch_of(req))
+    t.manager.drop_landings([req])  # its batch dropped, but it was not failed
+    assert t.manager.take_landing_restarts() == []  # its load may still be writing its pages
+    t.gate.loader_failed(req.py_landing_ticket)
+    t.manager.get_finished()
+    assert t.manager.take_landing_restarts() == [req] and not t.manager.has_pending_load(req)
+    assert req.py_landing_ticket is None and t.worker.forgotten == [7]

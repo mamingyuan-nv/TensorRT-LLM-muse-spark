@@ -899,6 +899,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._landing_stats: Dict[str, int] = defaultdict(int)
         self._landing_stall_ms: List[float] = []
         self._in_pass_log_t: Optional[float] = None
+        #: In-pass loads of batches the executor dropped without processing them (their forward raised): retired once
+        #: they have an outcome (`_finish_dropped_landings`); the still-alive requests among them, to restart.
+        self._landing_dropped: Dict[int, Tuple[LlmRequest, object, int]] = {}
+        self._landing_restarts: List[LlmRequest] = []
 
     @staticmethod
     def validate_attention_dp(worker_cls: type, scheduler_cls: type) -> None:
@@ -1700,6 +1704,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         if self.prefix_reservations_enabled:
             self._collect_landed_prefix_loads("tail")
+        if self._landing_dropped:
+            self._finish_dropped_landings()
 
         # Return the requests that have finished saving.
         # The execution loop will call _terminate_request on these requests.
@@ -1931,36 +1937,42 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             )
         number = gate.begin_pass()
         tickets = {}
-        for req in kept:
-            reservation_id = next(
-                (
-                    rid
-                    for rid, load in self._prefix_loads.items()
-                    if load.request_id == req.request_id
-                    and load.is_async
-                    and rid not in self._dispatched_prefix_load_ids
-                ),
-                None,
-            )
-            ticket = gate.add_load(number, reservation_id) if reservation_id is not None else None
-            if ticket is None:
-                continue
-            req.py_landing_ticket = ticket
-            tickets[reservation_id] = ticket
-            self._landing_requests[req.request_id] = (req, ticket, number)
-            self._in_pass_request_ids.discard(req.request_id)
+        try:
+            for req in kept:
+                reservation_id = next(
+                    (
+                        rid
+                        for rid, load in self._prefix_loads.items()
+                        if load.request_id == req.request_id
+                        and load.is_async
+                        and rid not in self._dispatched_prefix_load_ids
+                    ),
+                    None,
+                )
+                ticket = gate.add_load(number, reservation_id) if reservation_id is not None else None
+                if ticket is None:
+                    continue
+                req.py_landing_ticket = ticket
+                tickets[reservation_id] = ticket
+                self._landing_requests[req.request_id] = (req, ticket, number)
+                self._in_pass_request_ids.discard(req.request_id)
+        finally:
+            # Closed now, before anything of the batch start or the forward can raise: a pass left open would hold
+            # back the release of every later pass (they release in order). It is released once its loads have an
+            # outcome -- landed, failed, or timed out by the watchdog (a ticket whose load never went out) -- whatever
+            # becomes of its forward.
+            gate.close_pass(number)
         self._landing_issuing = number
         self._landing_stats["passes"] += 1
         self._landing_stats["loads"] += len(tickets)
         self.worker.set_landing_tickets(tickets)
 
     def close_landing_pass(self) -> None:
-        """Batch start, after `start_load_kv`: no more loads for this pass. Its forward, enqueued next, waits for them
+        """Batch start, after `start_load_kv`: the pass's loads are out. Its forward, enqueued next, waits for them
         before its first decoder layer (eager) or before its graph launch (captured)."""
         number, self._landing_issuing = self._landing_issuing, None
         if number is None:
             return
-        self._landing_gate.close_pass(number)
         if self._landing_gate.has_loads(number):
             self._landing_open = number
             self._landing_waited = False
@@ -2015,6 +2027,47 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
             self.worker.forget_landing(request_id)
             self._landing_stats["vetoed"] += 1
+
+    def drop_landings(self, requests) -> None:
+        """The executor dropped the batches of `requests` without processing them (their forward raised, and
+        `_handle_errors` failed every active request): their passes are never settled. Each in-pass load among them is
+        retired once it has an outcome -- until then its pages are its load's (`_finish_dropped_landings`, also at every
+        iteration tail). Nothing of such a request is committed or handed off (its batch's outputs are never read), a
+        save of it is dropped by the worker unless its load landed (the pass's saves exist only if its whole forward
+        was enqueued), a termination that waited for the load completes, and a request still alive restarts. Their
+        passes are released by their loads' outcomes, so the passes after them go on."""
+        self._landing_open = None
+        for request in requests:
+            entry = self._landing_requests.pop(request.request_id, None)
+            if entry is None:
+                continue
+            self._landing_dropped[request.request_id] = entry
+            self._landing_stats["dropped"] += 1
+            number = entry[2]
+            if not any(other[2] == number for other in self._landing_requests.values()):
+                self._landing_waits.pop(number, None)
+                self._landing_unwaited.discard(number)
+        self._finish_dropped_landings()
+
+    def _finish_dropped_landings(self) -> None:
+        gate = self._landing_gate
+        for request_id, (request, ticket, _) in list(self._landing_dropped.items()):
+            if gate.outcome(ticket) is None:
+                continue  # its load may still be writing its pages
+            del self._landing_dropped[request_id]
+            self._retire_landing_load(request, ticket.reservation_id, failed=True)
+            gate.forget(ticket.reservation_id)
+            request.py_landing_ticket = None
+            self.worker.forget_landing(request_id)
+            if request_id in self._deferred_load_terminations:
+                self._finished_load_terminations.append(self._deferred_load_terminations.pop(request_id))
+            elif request.state != LlmRequestState.GENERATION_COMPLETE:
+                self._landing_restarts.append(request)
+
+    def take_landing_restarts(self) -> List[LlmRequest]:
+        """Requests of a dropped batch still alive once their in-pass load was retired: the executor restarts them."""
+        restarts, self._landing_restarts = self._landing_restarts, []
+        return restarts
 
     def landing_settled_ok(self, request: LlmRequest) -> bool:
         """Whether `request` may be scheduled again: it has no unsettled in-pass load, or that load landed and its
@@ -2113,7 +2166,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         logger.info(
             f"in-pass loads (rank {mpi_rank()}): over {elapsed:.0f} s, kept {stats['kept']} (parked after all "
             f"{stats['kept_parked']}), passes {stats['passes']} with {stats['loads']} loads, landed {stats['landed']}, "
-            f"failed {stats['failed']}, vetoed {stats['vetoed']}, waits eager {stats['waits_eager']} / captured "
+            f"failed {stats['failed']}, vetoed {stats['vetoed']}, dropped {stats['dropped']}, waits eager "
+            f"{stats['waits_eager']} / captured "
             f"{stats['waits_captured']}, never waited {stats['unwaited']}; GPU wait per pass {stall}"
         )
         self._landing_stats = defaultdict(int)
