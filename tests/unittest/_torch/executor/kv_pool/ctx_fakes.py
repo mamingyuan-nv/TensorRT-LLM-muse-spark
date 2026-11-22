@@ -12,18 +12,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Stand-ins for the context side's CPU tests (kv_pool/ctx_side.py): a directory that keeps host copies of blocks
-with their writers' xxh3 signatures, read counts per bind, pins and tombstones; a mover link over the real Mover
-that reads a task's pages when it runs the task (at the post, or later on a thread) after asking the copy streams
-whether a queued copy still writes them; device pages in host memory; and `World`, the whole context rank wired up
-(two machines' arenas, the copy streams of dataplane_fakes). Not a test module."""
+"""Stand-ins for the context side's CPU tests (kv_pool/ctx_side.py), around the real in-process Directory
+(kv_pool/directory.py) on a fake clock: gen_fakes' synchronous router between it and its peers, behind one lock (the
+pool's own threads and a late mover post through it too); the context rank's directory client with injected
+timeouts; a mover per machine over the real Mover that runs an engine's task when it runs it (at the post, or later)
+after asking the copy streams whether a queued copy still writes its pages, answers the engine and the directory as
+MoverServer does, and runs the directory's landing checks; a generation rank played by hand (it pre-copies the
+writer's bytes into whatever grains the directory plans); device pages in host memory; and `World`, the whole
+context rank wired up (two machines' arenas, this machine's rank areas carved out of its export, the copy streams of
+dataplane_fakes). Not a test module."""
 
 import ctypes
+import itertools
 import threading
 import time
-from collections import defaultdict
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from dataplane_fakes import StreamOrderedCopies, load_kv_pool
@@ -31,22 +35,24 @@ from dataplane_fakes import StreamOrderedCopies, load_kv_pool
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import directory as kd  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
 
 SEG = 16 << 20  # 32 grains
 TPB = 4
+SB = 4  # blocks per segment (32 in the pool)
 WIN, FA = 0, 1  # ours: layer group 0 is a window group
 WINDOW_TOKENS = 16
+WINDOW_BLOCKS = WINDOW_TOKENS // TPB  # no sinks, no rewind tail: an end's snapshot is its last 4 blocks
 #: (bytes, element) per region: small pages (one grain each), two regions per group, a BF16 drafter region
 FA_REGIONS = ((24 << 10, "e4m3"), (40 << 10, "e4m3"))
 WIN_REGIONS = ((48 << 10, "e4m3"), (16 << 10, "bf16"))
-#: this rank's grains of machine m0's segment 1 (the hello reply): signing ring, check area, write lease
-RING = [[0, 1, 0, 4]]
-CHECK = [[0, 1, 4, 8]]
-LEASE = [[0, 1, 12, 20]]
+CTX_MACHINE, GEN_MACHINE = "m0", "m1"
+RING_GRAINS, CHECK_GRAINS = 16, 8
 
 
 def small_layout() -> PoolLayout:
@@ -74,8 +80,20 @@ def xxh3(data: bytes) -> int:
 
 
 def chain(n: int, seed: int = 0) -> List[bytes]:
-    """n distinct 16 B block hashes (a request's chain)."""
+    """n distinct 16 B block hashes (a request's chain); chains of one seed share their leading blocks."""
     return [bytes([seed & 0xFF, (seed >> 8) & 0xFF]) + i.to_bytes(4, "little") + bytes(10) for i in range(n)]
+
+
+def snapshot_blocks(end: int) -> List[int]:
+    """The blocks of end `end`'s window snapshot in snapshot order (scheduler.endpoint_unit_blocks of this layout)."""
+    return list(range(max(0, end - WINDOW_BLOCKS), end))
+
+
+def fake_cumem_export(machine: str, segments: int) -> dict:
+    """Another machine's export as its mover sends it: a cuMem arena of `segments` segments (RemoteArenas imports it
+    with the test's importer; the directory reads its shape)."""
+    return {"kind": "cumem", "machine": machine, "pid": 1, "segment_bytes": SEG, "grain_bytes": GRAIN_BYTES,
+            "numa": {"0": [{"seg": s} for s in range(segments)]}}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -125,150 +143,91 @@ def read_runs(arena, runs, nbytes: int) -> bytes:
     return out
 
 
+def request_transfers(rid: int, pages):
+    """A RequestTransfers stand-in: request_id and pages of (block_hash, layer_group_id, page_index)."""
+    return SimpleNamespace(request_id=rid, pages=[SimpleNamespace(block_hash=h, layer_group_id=g, page_index=i)
+                                                  for h, g, i in pages])
+
+
 # ---------------------------------------------------------------------------------------------------------------
-# the directory
+# the directory's peers
 
 
-class FakeDirectory:
-    """The directory as one context rank sees it (DirectoryLink's protocol): blocks' host copies by (group, block
-    hash) with their writers' signatures, read counts per bind, move pins until the hand-off, tombstones (I8)."""
+class InProcClient:
+    """client.DirectoryClient's interface (one hello at construction, request / send, on_message) over the World's
+    router as peer `peer`. A request is answered at once; "unknown" (the client's timeout) while `down`, for an op in
+    `hold` (never posted), or for an op in `late` (posted, and its late answer handled as client._late does: a bind
+    grant goes back with load_done). `calls`: everything sent, (op, fields)."""
 
-    def __init__(self, arenas: Dict[str, object], streams=(), reserved=(("m0", 1), )):
-        self.arenas = arenas
-        self.streams = list(streams)
-        #: every segment of every machine but the rank's own (its ring, check area and lease: segment 1 of m0)
-        self.free = {m: kc.GrainAllocator(m, [[0, seg, 0, a.grains_per_segment] for seg in range(a.segments(0))
-                                              if (m, seg) not in set(reserved)]) for m, a in arenas.items()}
-        self.objects: Dict[Tuple[int, bytes], dict] = {}
-        self.reads: Dict[Tuple[int, bytes], int] = defaultdict(int)
-        self.binds: Dict[Tuple[int, int], dict] = {}  # (rid, bind) -> {"copy": [keys], "move": [keys]}
-        self.chains: Dict[int, List[bytes]] = {}
-        self.messages: List[Tuple[str, dict]] = []
-        self.lookup_status = "ok"
-        self.bind_status = "ok"
-        self.move = False  # bind decides "move" for every page (a resumed private segment)
-        self.landing: Dict[Tuple[int, bytes], float] = {}  # wall time each lands at
-        self.gone = set()  # keys that went since the lookup (a final answer shorter than the lookup's)
-        self.tombstones = set()  # (rid, bind)
-        self.handoffs: List[dict] = []
-        self.void_handoffs: List[dict] = []
-        self.lost: List[dict] = []
-        self.on_load_done = None  # fn(fields, keys): after a non-final load_done (a test reuses the grains)
-        self.freed: List[Tuple[int, bytes]] = []
+    def __init__(self, world: "World", peer: str, role: str, machine: str, on_message=None, **hello):
+        self.world = world
+        self.peer = peer
+        self.on_message = on_message
+        self.down = False
+        self.hold: set = set()
+        self.late: set = set()
+        self.calls: List[Tuple[str, dict]] = []
+        self._seq = itertools.count(1)
+        world.router.peers[peer] = self._pushed
+        self.hello = self.request("hello", role=role, machine=machine, **hello)
+        assert self.hello["status"] == "ok", self.hello
 
-    def put(self, group: int, block_hash: bytes, data: bytes, machine: str = "m0") -> dict:
-        runs = self.free[machine].take(-(-len(data) // GRAIN_BYTES))
-        write_runs(self.arenas[machine], runs, data)
-        obj = self.objects[(group, block_hash)] = {"runs": runs, "sig": xxh3(data), "data": data, "machine": machine}
-        return obj
+    def _pushed(self, msg: dict, payload: bytes) -> None:
+        if self.on_message is not None:
+            self.on_message(msg, payload)
 
-    # ---- the link (client.py's contract) ----
+    def request(self, op: str, payload: bytes = b"", timeout: Optional[float] = None,
+                timeout_s: Optional[float] = None, **fields) -> dict:
+        self.calls.append((op, dict(fields)))
+        if self.down or op in self.hold:
+            return {"status": "unknown", "why": "timeout"}
+        seq = next(self._seq)
+        with self.world.lock:
+            self.world.router.post({"op": op, "peer": self.peer, "seq": seq, **fields}, payload)
+            got = self.world.router.answers.pop((self.peer, seq), None)
+        if got is None:
+            return {"status": "unknown", "why": "timeout"}
+        answer = dict(got[0], payload=got[1])
+        if op in self.late:
+            if op == "bind" and answer.get("grant"):
+                self.send("load_done", rid=answer.get("rid", fields.get("rid")), grant=answer["grant"])
+            return {"status": "unknown", "why": "timeout"}
+        return answer
 
-    def request(self, op, payload=b"", timeout_s=1.0, **fields):
-        self.messages.append((op, dict(fields)))
-        if op == "lookup":
-            if self.lookup_status != "ok":
-                return {"status": self.lookup_status, "in_s": 0.0}
-            hashes = [bytes(payload[i:i + 16]) for i in range(0, len(payload), 16)]
-            self.chains[int(fields["rid"])] = hashes
-            fa = 0
-            while fa < len(hashes) and ((FA, hashes[fa]) in self.objects or (FA, hashes[fa]) in self.landing):
-                fa += 1
-            blocks = sorted(b for b, h in enumerate(hashes) if (WIN, h) in self.objects)
-            return {"status": "ok", "fa": fa, "windows": {str(WIN): [[b, 1] for b in blocks]}, "version": 1}
-        if op == "bind":
-            if self.bind_status != "ok":
-                return {"status": self.bind_status}
-            rid, bind = int(fields["rid"]), int(fields["bind"])
-            hashes = self.chains[rid]
-            want = [(FA, b) for b in range(int(fields["first"]), int(fields["end"]))]
-            want += [(int(g), int(b)) for g, blocks in fields["windows"].items() for b in blocks]
-            if fields.get("again"):
-                want = [(int(g), b) for g, f, c in fields["waiting"] for b in range(f, f + c)]
-            rows, sigs, waiting, absent = [], [], [], []
-            entry = self.binds.setdefault((rid, bind), {"copy": [], "move": []})
-            now = time.time()
-            for group, block in want:
-                key = (group, hashes[block])
-                if self.landing.get(key, 0.0) > now:
-                    waiting.append([group, block, 1, self.landing[key]])
-                    continue
-                self.landing.pop(key, None)
-                if key not in self.objects or key in self.gone:
-                    absent.append([group, block, 1])
-                    continue
-                obj = self.objects[key]
-                move = self.move and group == FA
-                rows.append([group, block, [g.as_list() for g in obj["runs"]], int(move)])
-                sigs.append(obj["sig"])
-                self.reads[key] += 1
-                entry["move" if move else "copy"].append(key)
-            return {"status": "ok", "pages": rows, "waiting": waiting, "absent": absent, "version": 1}, \
-                km.pack_sigs(sigs)
-        if op == "hello":
-            return {"status": "ok", "ring": RING, "check": CHECK, "lease": LEASE}
-        raise AssertionError(f"unexpected request {op}")
-
-    def send(self, op, payload=b"", **fields):
-        self.messages.append((op, dict(fields)))
-        rid, bind = int(fields.get("rid", 0)), int(fields.get("bind", 0) or 0)
-        entry = self.binds.get((rid, bind))
-        if op == "load_done":
-            if entry is None:
-                return
-            if not fields["final"]:
-                keys, entry["copy"] = entry["copy"], []
-                for key in keys:
-                    self.reads[key] -= 1
-                if self.on_load_done is not None:
-                    self.on_load_done(fields, keys)
-            else:
-                self.tombstones.add((rid, bind))
-                for key in entry["copy"] + entry["move"]:
-                    self.reads[key] -= 1
-                entry["copy"], entry["move"] = [], []
-        elif op == "handoff":
-            if (rid, bind) in self.tombstones:
-                self.void_handoffs.append(dict(fields))  # I8: a hand-off after the release is void
-                return
-            self.handoffs.append(dict(fields))
-            if entry is not None:
-                for key in entry["copy"] + entry["move"]:
-                    self.reads[key] -= 1
-                entry["copy"], entry["move"] = [], []
-        elif op == "lost":
-            self.lost.append(dict(fields))
+    def send(self, op: str, payload: bytes = b"", **fields) -> bool:
+        self.calls.append((op, dict(fields)))
+        if self.down:
+            return False
+        self.world.post({"op": op, "peer": self.peer, **fields}, payload)
+        return True
 
     def ops(self, op: str) -> List[dict]:
-        return [f for o, f in self.messages if o == op]
-
-    def held(self) -> Dict[Tuple[int, bytes], int]:
-        """Read counts not given back."""
-        return {k: v for k, v in self.reads.items() if v}
+        return [f for o, f in self.calls if o == op]
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# the mover
+class Mover:
+    """A machine's mover over the real Mover of its arena. An engine's task (`post`, mover.MoverLink's interface)
+    runs when posted (`delay_s` None), on a thread `delay_s` later -- as late as a real mover may -- or when the test
+    says (`holding`, `run_held`); its answer goes to the engine, then to the directory (MoverServer's replies). The
+    directory's `copied` is a landing check, answered `landed` at once. Before a task reads its grains, every copy
+    stream is asked whether a queued copy still writes them (StreamOrderedCopies.host_read: a violation if so)."""
 
-
-class FakeMoverLink:
-    """mover.MoverLink over the real Mover of this machine's arena. A task runs when posted (`delay_s` None) or on a
-    thread `delay_s` later -- as late as a real mover may. Before it runs, every copy stream is asked whether a
-    queued copy still writes the bytes it reads (StreamOrderedCopies.host_read: a violation if so)."""
-
-    def __init__(self, arena, layout, streams, delay_s: Optional[float] = None):
+    def __init__(self, world: "World", arena, layout: PoolLayout, streams, delay_s: Optional[float] = None):
+        self.world = world
         self.arena = arena
         self.machine = arena.machine
+        self.peer = f"mv:{self.machine}"
         self.mover = km.Mover(arena, layout, threads=1)
         self.streams = list(streams)
         self.delay_s = delay_s
-        self.held: List[tuple] = []  # tasks posted while `holding`, run by `run_held`
+        self.held: List[tuple] = []
         self.holding = False
-        self.results: List[Tuple[dict, str, dict, bytes]] = []
+        self.results: List[Tuple[dict, str, dict, bytes]] = []  # (task, op, fields, payload)
         self._ids = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
+        world.router.peers[self.peer] = self.on_directory
 
     def post(self, header, payload=b"", on_result=None, timeout=5.0):
         with self._lock:
@@ -299,17 +258,37 @@ class FakeMoverLink:
         for header, payload, on_result in held:
             self._run(header, payload, on_result)
 
-    def _run(self, header, payload, on_result):
-        for page in header["pages"]:
+    def _reads(self, task: dict) -> None:
+        for page in task["pages"]:
             for numa, seg, off, count in page:
                 address = self.arena.address(Grains(self.machine, numa, seg, off, count))
                 for st in self.streams:
                     st.host_read(address, count * GRAIN_BYTES)
+
+    def _run(self, header, payload, on_result):
+        self._reads(header)
         op, fields, out = self.mover.run(header, payload, timeout=30)
         with self._lock:
             self.results.append((header, op, fields, out))
         if on_result is not None:
             on_result(op, fields, out)
+        self.world.post({"op": op, "peer": self.peer, **fields}, out)
+
+    def on_directory(self, msg: dict, payload: bytes) -> None:
+        if msg.get("op") != "copied":
+            return
+        task = {k: v for k, v in msg.items() if k != "op"}
+        task["kind"] = "land"
+        task.setdefault("machine", self.machine)
+        self._reads(task)
+        op, fields, out = self.mover.run(task, payload, timeout=30)
+        with self._lock:
+            self.results.append((task, op, fields, out))
+        self.world.post({"op": op, "peer": self.peer, **fields}, out)
+
+    def ops(self, op: str) -> List[Tuple[dict, dict, bytes]]:
+        with self._lock:
+            return [(h, f, p) for h, o, f, p in self.results if o == op]
 
     def join(self):
         for t in self._threads:
@@ -321,71 +300,194 @@ class FakeMoverLink:
         self.mover.close()
 
 
+class HandGen:
+    """A generation rank played by hand (instance "g", rank 0, on the generation machine): it has each handed-off
+    request's prompt blocks (the bytes the context rank computed) and pre-copies them into whatever grains the
+    directory plans -- `copied`, the mover's landing check, `landed` -- then ends the request (`gen_end`)."""
+
+    def __init__(self, world: "World"):
+        self.world = world
+        self.landed: List[list] = []
+        self.client = InProcClient(world, "gen0", "gen", GEN_MACHINE, on_message=self._pushed, instance="g", rank=0,
+                                   fingerprint=world.fp, layout=world.doc, name="gen:g:0")
+
+    def _pushed(self, msg: dict, payload: bytes) -> None:
+        if msg.get("op") == "landed":
+            self.landed.extend(msg.get("tasks") or [])
+
+    def land(self, rid: str, blocks: Mapping[int, bytes]) -> int:
+        """Pre-copy every block the directory plans for request `rid` from `blocks`; returns the pages copied."""
+        pages = 0
+        for _ in range(64):
+            plan = self.client.request("precopy_plan", rid=rid, gen=["g", 0, rid])
+            if plan.get("status") != "ok" or not plan.get("tasks"):
+                break
+            for tid, _version, first, count, machine, _numa, runs in plan["tasks"]:
+                arena = self.world.arena(machine)
+                for k, page in enumerate(kp.split_pages(runs, count, self.world.gpp[FA])):
+                    write_runs(arena, [Grains(machine, *r) for r in page], blocks[first + k])
+                    pages += 1
+                self.client.send("copied", rid=rid, tasks=[tid])
+        return pages
+
+    def end(self, rid: str) -> dict:
+        return self.client.request("gen_end", rid=rid, gen=["g", 0, rid])
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # a context rank, wired up
 
 
 class World:
-    """Machine m0 (this rank's: the directory's copies in segments 0, 2, 3, the rank's ring / check / lease in 1)
-    and m1 (another machine, imported), a FakeDirectory, a FakeMoverLink, a Device, a load and a save copier on
-    stream-ordered fake copies, and the CtxPool on top (threads off: the test pumps)."""
+    """The real Directory (fake clock, debug: its invariants checked after every message) with this context rank's
+    machine m0 (its mover, its export carrying this rank's ring and check area) and a generation machine m1 (its
+    mover; imported here), a HandGen on m1, a Device, a load and a save copier on stream-ordered fake copies, and the
+    CtxPool on top (threads off: the test pumps), connected with one hello through DirectoryLink.connect."""
 
-    def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64,
-                 max_inflight=64, clock=None, check=CHECK, lease=LEASE, threads=False):
+    def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64, max_inflight=64,
+                 clock=None, threads=False, ring_grains=RING_GRAINS, check_grains=CHECK_GRAINS, segments=4,
+                 **directory_options):
+        from gen_fakes import Router  # gen_fakes imports this module: taken when a World is made
+
+        self.t = 100.0
+        self.lock = threading.RLock()
         self.layout = small_layout()
-        self.m0 = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
-        self.m1 = ka.AnonArena.create("m1", {0: SEG}, segment_bytes=SEG, lock=False)
+        self.fp = self.layout.fingerprint()
+        self.doc = km.layout_doc(self.layout)
+        self.gpp = {g.group_id: kp.grains_for(g.page_bytes) for g in self.layout.groups}
+        options = dict(segment_blocks=SB, task_pages=8, plan_eta_s=0.05, gen_eta_s=0.05, win_eta_s=0.05)
+        options.update(directory_options)
+        self.d = kd.Directory(self.fp, clock=lambda: self.t, debug=True, **options)
+        self.router = Router(self.d)
+        self.m0 = ka.AnonArena.create(CTX_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
+        self.m1 = ka.AnonArena.create(GEN_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
         self.load_stream = StreamOrderedCopies()
         self.save_stream = StreamOrderedCopies()
         self.streams = [self.load_stream, self.save_stream]
-        self.arenas = kr.RemoteArenas("m0", device=None, importer=lambda export: self.m1, start=False)
+        base = self.m0.export()
+        self.export = dict(base, **kc.carve_rank_areas(base, slots=1, ring_grains=ring_grains,
+                                                       check_grains=check_grains))
+        self.mover = Mover(self, self.m0, self.layout, self.streams, delay_s=mover_delay_s)
+        self.gen_mover = Mover(self, self.m1, self.layout, self.streams)
+        self.post({"op": "hello", "peer": self.mover.peer, "role": "mover", "machine": CTX_MACHINE,
+                   "fingerprint": self.fp, "export": self.export})
+        self.post({"op": "hello", "peer": self.gen_mover.peer, "role": "mover", "machine": GEN_MACHINE,
+                   "fingerprint": self.fp, "export": fake_cumem_export(GEN_MACHINE, segments)})
+        self.gen = HandGen(self)
+        self.arenas = kr.RemoteArenas(CTX_MACHINE, device=None, importer=lambda export: self.m1, start=False)
         self.arenas.set_local(self.m0)
-        self.arenas.offer({"m1": {"kind": "cumem", "machine": "m1", "pid": 1, "segment_bytes": SEG, "numa": {}}})
-        self.arenas.import_pending()
-        self.directory = FakeDirectory({"m0": self.m0, "m1": self.m1}, self.streams)
-        self.mover = FakeMoverLink(self.m0, self.layout, self.streams, delay_s=mover_delay_s)
+        self.client: Optional[InProcClient] = None
+        self.directory = kc.DirectoryLink.connect("in-process", machine=CTX_MACHINE, timeout_s=0.05,
+                                                  connect=self.connect, fingerprint=self.fp, layout=self.doc, numa=0,
+                                                  rank=0, name="ctx:m0:0")
+        self.ring, self.check = kc.rank_areas(self.directory.exports[CTX_MACHINE], 0)
         self.device = Device(slots)
         self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=self.load_stream,
                                           max_inflight=max_inflight)
         self.save_copier = kr.BatchCopier(2, engine=self.save_stream, events=self.save_stream,
                                           max_inflight=max_inflight)
         self.pool = kc.CtxPool(
-            directory=kc.DirectoryLink(self.directory, timeout_s=0.05), mover=self.mover, layout=self.layout,
-            machine="m0", rank=0, local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
-            load_copiers=[self.load_copier], save_copier=self.save_copier, ring=RING, check=check, lease=lease,
-            mode=mode, readback=readback, tunables=tunables or kc.CtxTunables(admit_wait_s=0.0), threads=threads,
-            clock=clock or time.monotonic)
+            directory=self.directory, mover=self.mover, layout=self.layout, machine=CTX_MACHINE, rank=0,
+            local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
+            load_copiers=[self.load_copier], save_copier=self.save_copier, ring=self.ring, check=self.check,
+            mode=mode, readback=readback, threads=threads, clock=clock or time.monotonic,
+            tunables=tunables or kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.01))
+        self.arenas.import_pending()
+
+    def connect(self, address, role, machine, on_message=None, **hello) -> InProcClient:
+        """client.connect's signature: the context rank's one connection (one hello)."""
+        assert self.client is None, "a second connection of the context rank"
+        self.client = InProcClient(self, "ctx0", role, machine, on_message, **hello)
+        return self.client
+
+    # ---- the router ----
+
+    def post(self, msg: dict, payload: bytes = b"") -> None:
+        with self.lock:
+            self.router.post(msg, payload)
+
+    def tick(self, dt: float = 0.0) -> None:
+        with self.lock:
+            self.t += dt
+            self.router.tick()
+
+    def arena(self, machine: str):
+        return {CTX_MACHINE: self.m0, GEN_MACHINE: self.m1}[machine]
 
     def pump(self) -> None:
-        for _ in range(8):
+        for _ in range(16):
             if not (self.pool.pump_lookups() + self.pool.pump_outbox()):
                 break
 
     def violations(self):
         return [v for st in self.streams for v in st.violations]
 
-    def store_chain(self, rid_seed: int, fa_blocks: int, window: Tuple[int, ...] = (), on_m1=()):
-        """A chain in the directory: FA blocks [0, fa_blocks) (those in `on_m1` on machine m1), window pages of the
-        blocks in `window`; returns (hashes, {(group, block): data})."""
-        hashes = chain(fa_blocks + 8, rid_seed)
-        data = {}
-        for b in range(fa_blocks):
-            data[(FA, b)] = page_data(FA, rid_seed * 1000 + b)
-            self.directory.put(FA, hashes[b], data[(FA, b)], "m1" if b in on_m1 else "m0")
-        for b in window:
-            data[(WIN, b)] = page_data(WIN, rid_seed * 1000 + 500 + b)
-            self.directory.put(WIN, hashes[b], data[(WIN, b)])
-        return hashes, data
+    # ---- what the directory sees ----
+
+    def sent(self, op: str) -> List[dict]:
+        """The messages of `op` this context rank sent the directory."""
+        return self.client.ops(op)
+
+    def reads_held(self) -> int:
+        """Read counts the directory's grants still hold (a load's go back with its load_done)."""
+        return sum(len(g.reads) for g in self.d.grants.values())
+
+    def unit(self, hashes: Sequence[bytes], end: int):
+        """The live end unit at block `end` of the chain `hashes`, or None."""
+        u = self.d.by_end.get(bytes(hashes[end - 1]))
+        return u if u is not None and u.live and u.end == end else None
+
+    def host_page(self, hashes: Sequence[bytes], block: int) -> Tuple[object, List[Grains]]:
+        """(arena, runs) of the host copy of full-attention block `block` of the chain."""
+        for s in self.d.segs.values():
+            if s.start <= block < s.start + s.n and s.key == bytes(hashes[s.start]) and s.owner == "host":
+                page = kp.split_pages(s.host.wire(), s.n, s.host.gpp)[block - s.start]
+                return self.arena(s.host.machine), [Grains(s.host.machine, *r) for r in page]
+        raise KeyError(f"block {block} has no host copy")
+
+    # ---- a first turn ----
+
+    def store(self, hashes: Sequence[bytes], end: int, *, seed: int = 1, rid: Optional[int] = None,
+              slot_base: int = 40, land: bool = True, first: int = 0) -> Dict[Tuple[int, int], bytes]:
+        """A turn of `end` blocks of `hashes` through the pool that loads nothing -- lookup, the write bind, chunks of
+        FA pages as large as the ring, the window snapshot in the last, the signing, the hand-off -- and the
+        generation rank's landing: the end unit at `end` is registered with real bytes. FA blocks below `first` are
+        the pool's already (an earlier turn's: never signed again). Device pages slot_base + block. Returns
+        {(group, block): bytes} of what it wrote."""
+        rid = 900 + seed if rid is None else rid
+        urid = 9000 + seed
+        blocks = [bytes(h) for h in hashes[:end]]
+        win = snapshot_blocks(end)
+        data = {(FA, b): page_data(FA, seed * 1000 + b) for b in range(first, end)}
+        data.update({(WIN, b): page_data(WIN, seed * 1000 + 500 + b) for b in win})
+        for (group, b), raw in data.items():
+            self.device.write(group, slot_base + b, raw)
+        self.pool.lookup_ahead(rid, urid, blocks, end)
+        self.pump()
+        self.pool.note_unit(rid, end, win)
+        self.pump()
+        per = max(1, self.pool.ring.free_grains() // self.gpp[FA])
+        chunks = [list(range(lo, min(lo + per, end))) for lo in range(first, end, per)]
+        for i, chunk in enumerate(chunks):
+            pages = [(blocks[b], FA, slot_base + b) for b in chunk]
+            if i == len(chunks) - 1:
+                pages += [(blocks[b], WIN, slot_base + b) for b in win]
+            self.pool.snapshot([request_transfers(rid, pages)])
+            self.pool.complete_saves()
+        self.pump()
+        assert self.pool.handoff(rid, [("g", 0, urid)], max_new=64)
+        self.pump()
+        if land:
+            self.gen.land(str(urid), {b: data[(FA, b)] for b in range(first, end)})
+            self.gen.end(str(urid))
+            unit = self.unit(blocks, end)
+            assert unit is not None and not unit.pending, f"not registered: {self.d.counts} {self.pool.counts}"
+        return data
 
     def close(self):
         self.pool.close()
         self.mover.close()
+        self.gen_mover.close()
         self.arenas.close()
         self.m0.close()
         self.m1.close()
-
-
-def request_transfers(rid: int, pages):
-    """A RequestTransfers stand-in: request_id and pages of (block_hash, layer_group_id, page_index)."""
-    return SimpleNamespace(request_id=rid, pages=[SimpleNamespace(block_hash=h, layer_group_id=g, page_index=i)
-                                                  for h, g, i in pages])

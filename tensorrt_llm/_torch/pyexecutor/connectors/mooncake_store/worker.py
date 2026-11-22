@@ -3115,10 +3115,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
 
     def _snapshot_to_pool(self, saves: List[RequestTransfers], stream: torch.cuda.Stream) -> None:
-        """Pool mode's copy-on-save: the pass's pages go into this machine's arena, the signing ring (full attention,
-        unique) or leased grains (windows, rewind tails; full attention under copy), on the copy stream after
-        `stream`, and `stream` after the copies (kv_pool/ctx_side.CtxPool.snapshot); the mover signs them once the
-        copies ran. Nothing is put anywhere."""
+        """Pool mode's copy-on-save: the pass's pages go into the arena -- full attention into this rank's signing
+        ring (and, under copy, into the grains the directory gave the request's new blocks), window snapshot and
+        rewind tail pages into the request's window write target -- on the copy stream after `stream`, and `stream`
+        after the copies (kv_pool/ctx_side.CtxPool.snapshot); the mover signs them once the copies ran. Nothing is
+        put anywhere."""
         copy_stream = self._snapshot_stream
 
         def order_after():

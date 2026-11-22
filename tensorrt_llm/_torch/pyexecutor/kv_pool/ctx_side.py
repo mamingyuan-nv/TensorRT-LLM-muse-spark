@@ -16,43 +16,52 @@
 
 `CtxPool` is one object per context rank between the Mooncake store connector's mainline hooks (scheduler.py and
 worker.py call it only with TRTLLM_KV_POOL != off), the directory (through `DirectoryLink`, the one adapter to the
-directory client), this machine's mover (`mover.MoverLink`) and the copy engine (`remote.BatchCopier`).
+directory client; the messages are protocol.FIELDS, their meaning directory.py's), this machine's mover
+(`mover.MoverLink`) and the copy engine (`remote.BatchCopier`). A request is keyed here by the connector's request id
+and at the directory by the disaggregated request id, a string (`rid` on the wire).
 
 A request, stage by stage (spec 2.6):
 1. Lookup-ahead. The first time the connector sees a request (the V2 scheduler's gate, an estimate, a reservation)
-   `lookup_ahead` queues one `lookup` carrying the prompt's chain hashes, once; the lookup thread sends it and
-   caches the answer: how far the full-attention blocks are owned contiguously from block 0 (host grains, or a
-   generation rank that lands them by a time), which window-group blocks have a stored page on the chain, the
-   version. The directory refreshes the units' ages and takes no read count. A timeout or "wait" leaves the request
-   pending and is asked again: never "absent" (I5).
+   `lookup_ahead` queues one `lookup` with the prompt's chain (16 B per full block, from block 0) and `max_end`, the
+   deepest end the request may resume at; the lookup thread sends it and caches the answer: `fa` (leading blocks
+   with an owner), `resume` (the deepest end unit whose prefix and window are registered), `ready` (the deepest one
+   loadable now), `wait_s`. The directory refreshes ages and takes no read count. An unanswered lookup (the client's
+   "unknown") or "wait" leaves the request pending and is asked again: never "absent" (I5); "gone" and "refused"
+   are the directory's definitive "nothing for this request id".
 2. Admission. The V2 scheduler leaves a first chunk whose answer is not in out of the pass (`pending`: a bounded,
-   counted wait, then one round later); the executor thread only reads the cached answer, and once the runtime
-   confirms the reservation queues `bind` without waiting for it (`bind`; at most one call per request on the
-   executor thread, I9 -- the executor thread never calls the directory itself, it only fills queues).
-3. Load (a loader thread, `load`). The bind reply: read counts held on every slot read, move or copy decided per
-   segment by the directory (2.2 rule 3), segments still landing "wait until t" (bounded, counted, asked again),
-   never "absent". Then the copy engine copies straight from arena addresses -- this machine's arena over C2C,
+   counted wait, then one round later); the executor thread only reads the cached answer (`pool_resume`: which end
+   unit to resume at) and queues the bind (I9: it never calls the directory itself, it only fills queues). Every
+   request binds: a load's bind (`bind`, hit = the end it resumes at) or, without a load, a bind with hit 0 at its
+   first listing (`note_unit`). The answer carries `write`, where the new end's window snapshot goes, and in copy
+   mode `fa_write`, where its new full-attention blocks go.
+3. Load (a loader thread, `load`). The bind answer: per segment the grains to read and whether the hand-off moves
+   it (2.2 rule 3), the resumed end's window snapshot, the writers' signatures. A segment still landing is waited for
+   (`wait`: bound again from its first block, bounded, counted), never "absent"; a granted end below the asked one is
+   the load-failure path. The copy engine copies straight from arena addresses -- this machine's arena over C2C,
    another machine's imported arena over NVLink (`remote.RemoteArenas`) -- into the request's pages, after the
-   pages' release event, in batches with an event each, paced by the sources' token buckets only (2.5). Once those
-   copies ran: `load_done`. Then the loaded pages (all, or TRTLLM_KV_POOL_READBACK's share) are copied back into
-   this rank's check area and, once those copies ran, `readback` tasks go to the mover with the writer's
-   signatures (I12). The load is reported finished only after the read-back copies ran, so no page of it is reused
-   before its read-back copy read it.
+   pages' release event, in batches with an event each. Once those copies ran: `load_done` per grant (I3). Then the
+   loaded pages (all, or TRTLLM_KV_POOL_READBACK's share) are copied into this rank's check area and, once those
+   copies ran, `readback` tasks go to the mover with the writers' signatures (I12); its `verified` goes to the
+   directory as well.
 4. Prefill (`snapshot`, the executor thread's `wait_for_save`). A pass's pages are copied, in the pass, into this
-   machine's arena: full-attention pages into the rank's signing ring (`unique`: signed only, the ring range reused
-   once the mover answered, I3) or into leased grains (`copy`: kept as their host owner); window snapshots and
-   rewind tails into leased grains. Once the copies ran, `sign` tasks go to the mover, which answers `sig` /
-   `win_landed` to the directory and to this rank. Which old end unit a new one supersedes is the directory's
-   decision (I13): the rank only says where the new end is and which point it resumed from.
-5. Hand-off. `send_completed_context` holds a request until its read-back verdict (`SendGate`, `verdict`); a bad one
-   fails the request and sends `lost` (its unit is void). `release_transfer` success sends `handoff` with the
-   generation peer copied in `_add_req_info` (`handoff_table`).
-Every page-freeing path before the hand-off -- load failure restart, send failure, cancel, error, timeout (2.7) --
-ends in `release`: in M1 the host copy stays pinned to the hand-off (I14), so nothing the directory owns is lost or
-freed; the read counts and pins go back with a final `load_done`. A hand-off after that is void (I8).
+   machine's arena: full-attention pages into the rank's signing ring (signed, the ring range reused once the mover
+   answered, I3; in copy mode also into their `fa_write` grains, reported `copied` once a task's pages all ran), and
+   window pages into their place in the request's `write` target. Once the copies ran, `sign` tasks go to the mover:
+   one per contiguous full-attention block range (`sig`, meta first) and one for the whole window snapshot when its
+   last page is in (`win_landed`, meta task). The mover answers the directory and this rank.
+5. Hand-off. `send_completed_context` holds a request until its read-back verdict (`SendGate`, `verdict`); a bad
+   verdict fails the request: `verified` (every object of the load's grants is suspect) and `lost` go out.
+   `release_transfer` success sends `handoff` (gen: the generation peer `_add_req_info` copied, `handoff_table`;
+   blocks; loaded; max_new): the directory registers the new end unit and moves resumed private segments (I14).
+Every page-freeing path before the hand-off -- send failure, cancel, error, timeout (2.7) -- ends in `release`: the
+grants still out go back (`load_done`), then `lost` (side ctx; drained when no copy or signing of this rank for the
+request can still touch the arena, else `copied` names its write tasks drained once they ran). The directory drops
+what only the request held -- its unregistered window and writes -- and tombstones the id, so a later hand-off is
+void (I8); a host copy the request resumed from is never freed by it. A failed load's restart sends only
+`load_done`: the request runs again under the same id.
 
-The directory protocol this side relies on is in `DirectoryLink`'s doc. CUDA is never imported here: the worker
-passes the stream orderings (`order_after`, `order_before`, `wait_ready`) as callables.
+CUDA is never imported here: the worker passes the stream orderings (`order_after`, `order_before`, `wait_ready`) as
+callables.
 """
 
 import dataclasses
@@ -64,12 +73,12 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, deque
-from typing import Any, Callable, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import settings as pool_settings
 from .layout import PoolLayout
-from .mover import pack_sigs
-from .protocol import GRAIN_BYTES, HASH_BYTES, SEGMENT_BLOCKS, Grains, grains_for
+from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
+                       split_pages, unpack_u64)
 from .remote import NotReady, plan_copies
 
 __all__ = [
@@ -84,10 +93,14 @@ __all__ = [
     "LookupAnswer",
     "SendGate",
     "Verdict",
+    "WriteTarget",
     "active",
+    "carve_rank_areas",
     "gates_holding",
     "handoff_table",
-    "resume_point",
+    "pool_resume",
+    "rank_areas",
+    "slot_numa",
 ]
 
 #: Tunables, read once per process and only with the pool on (none of them is a switch).
@@ -97,6 +110,7 @@ REQUEST_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_REQUEST_TIMEOUT_S"  # one directory requ
 BIND_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_BIND_TIMEOUT_S"  # a bind the directory does not answer, at most (10 s)
 BIND_WAIT_S_ENV = "TRTLLM_KV_POOL_BIND_WAIT_S"  # segments still landing, waited for at most (2 s)
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
+WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
 MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
 REPORT_INTERVAL_S = 60.0
@@ -120,6 +134,7 @@ class CtxTunables:
     bind_timeout_s: float = 10.0
     bind_wait_s: float = 2.0
     verify_timeout_s: float = 30.0
+    write_wait_s: float = 0.02
     retry_s: float = 0.02  # first retry delay of an unanswered request; doubled up to retry_max_s
     retry_max_s: float = 0.5
     arena_wait_s: float = 5.0  # another machine's arena not imported yet
@@ -137,6 +152,7 @@ class CtxTunables:
                    bind_timeout_s=_env_float(BIND_TIMEOUT_S_ENV, 10.0),
                    bind_wait_s=_env_float(BIND_WAIT_S_ENV, 2.0),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
+                   write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
                    check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)))
 
 
@@ -162,26 +178,40 @@ def _warn(counter: int, text: str) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class LookupAnswer:
-    """The directory's lookup answer for one request's chain, from block 0."""
+    """The directory's lookup answer for one request's chain, from block 0 (protocol.FIELDS["lookup"])."""
 
-    #: Full-attention blocks owned contiguously from block 0 (host grains, or a generation rank still landing them).
-    fa_blocks: int
-    #: Per window group, the blocks with a stored page on this chain (the union of the chain's window snapshots and
-    #: rewind tails).
-    windows: Mapping[int, FrozenSet[int]]
-    #: (first, count, expected landing, wall-clock s) of the owned blocks still on a generation rank.
-    landing: Tuple[Tuple[int, int, float], ...] = ()
-    version: int = 0
-    #: When it arrived (this process's monotonic clock).
-    at: float = 0.0
+    fa_blocks: int  # leading blocks with a registered owner (host grains, or a generation rank landing them)
+    host_blocks: int = 0  # leading blocks the host owns
+    resume: int = 0  # the deepest end unit (prefix and window registered) at most max_end; 0: none
+    ready: int = 0  # the deepest end loadable now (prefix and window host-owned)
+    wait_s: float = 0.0  # until resume's landing parts are due (0 when ready == resume)
+    status: str = OK  # ok; gone / refused: the directory's definitive "nothing for this request id"
+    at: float = 0.0  # when it arrived (this process's monotonic clock)
 
-    def window_blocks(self, group: int) -> FrozenSet[int]:
-        return self.windows.get(int(group), frozenset())
+
+def pool_resume(answer: LookupAnswer, last_block: int, *, rewind_blocks: int, fallback: bool = True,
+                wait_budget_s: float = 2.0) -> Tuple[int, str]:
+    """(end block, outcome): the end unit a request resumes at, from the directory's answer. The directory resumes only
+    at exact end units: `resume`, or `ready` when the parts of `resume` still landing are due later than the bind
+    would wait for them. Mainline's rule on the window (`_find_prefix_hit`): an end at most `rewind_blocks` below the
+    full-attention reach is "full" / "rewound"; an earlier one is taken only with `fallback` ("recovered")."""
+    fa_end = min(int(answer.fa_blocks), int(last_block))
+    end = int(answer.resume)
+    if int(answer.ready) < end and float(answer.wait_s) > float(wait_budget_s):
+        end = int(answer.ready)
+    if end <= 0 or end > int(last_block):
+        return 0, ("fa_miss" if fa_end <= 0 else "window_miss")
+    if end >= fa_end - int(rewind_blocks):
+        return end, ("full" if end >= fa_end else "rewound")
+    if not fallback:
+        return 0, "window_miss"
+    return end, "recovered"
 
 
 @dataclasses.dataclass(frozen=True)
 class BoundPage:
-    """One page the bind gave: where its host copy is, the writer's signature, moved or copied (2.2 rule 3)."""
+    """One page a bind granted: its host grains, the writer's signature, moved or copied (2.2 rule 3). `block` is the
+    chain block of a full-attention page and the page's index in the resumed end's window snapshot."""
 
     group: int
     block: int
@@ -190,16 +220,48 @@ class BoundPage:
     move: bool = False
 
 
+@dataclasses.dataclass(frozen=True)
+class WriteTarget:
+    """Where something new of the request goes (the bind answer's `write` / `fa_write`): the directory's task and
+    version, the end (window) or first block (full attention), and per page its grains."""
+
+    task: int
+    version: int
+    first: int
+    machine: str
+    numa: int
+    pages: Tuple[Tuple[Grains, ...], ...]
+
+    @classmethod
+    def of_window(cls, doc: Mapping[str, Any], grains_per_page: int) -> "WriteTarget":
+        machine = str(doc["machine"])
+        return cls(int(doc["task"]), int(doc["version"]), int(doc["end"]), machine, int(doc["numa"]),
+                   _pages(machine, doc["runs"], int(doc["pages"]), grains_per_page))
+
+    @classmethod
+    def of_blocks(cls, row: Sequence[Any], grains_per_page: int) -> "WriteTarget":
+        task, version, first, count, machine, numa, runs = row
+        return cls(int(task), int(version), int(first), str(machine), int(numa),
+                   _pages(str(machine), runs, int(count), grains_per_page))
+
+
+def _pages(machine: str, runs, pages: int, grains_per_page: int) -> Tuple[Tuple[Grains, ...], ...]:
+    """Per page its grain runs, of an object whose runs cover its pages back to back (protocol.split_pages)."""
+    return tuple(tuple(Grains(machine, *(int(x) for x in r)) for r in page)
+                 for page in split_pages(runs, pages, grains_per_page))
+
+
 @dataclasses.dataclass
 class BindAnswer:
-    """What the loader takes from a bind: `status` ok (every page bound), short (the directory's final answer has
-    fewer blocks than its lookup: some page is gone), wait_timeout (a segment did not land in time) or unknown (the
-    directory did not answer in time)."""
+    """What the loader takes from a bind: `status` ok (everything granted), short (a granted end below the asked one:
+    some segment went since the lookup), wait_timeout (a segment did not land in time), gone / refused (the
+    directory's definitive answer) or unknown (no answer in time)."""
 
     bind: int
     status: str
-    pages: Dict[Tuple[int, int], BoundPage] = dataclasses.field(default_factory=dict)
-    version: int = 0
+    fa: Dict[int, BoundPage] = dataclasses.field(default_factory=dict)  # by block
+    win: Tuple[BoundPage, ...] = ()  # the resumed end's window snapshot, by page
+    grants: Tuple[int, ...] = ()
     detail: str = ""
     waited_s: float = 0.0
 
@@ -220,214 +282,218 @@ class LoadResult:
     readback_pages: int = 0
 
 
-def _live_blocks(sinks: int, stale_end: int, lo: int, hi: int) -> List[int]:
-    """Block ordinals in [lo, hi) a window still reads: its sinks and its tail (worker._live_blocks)."""
-    return [*range(lo, min(sinks, hi)), *range(max(lo, sinks, stale_end), hi)]
-
-
-def resume_point(first_block: int, fa_hit: int, stored: Mapping[int, FrozenSet[int]], *,
-                 sink_blocks: Callable[[int], int], stale_end: Callable[[int, int], int], tokens_per_block: int,
-                 rewind_tokens: int, fallback: bool = True) -> Tuple[int, Dict[int, int], str, int, Tuple[int, int]]:
-    """Where a request resumes, from the directory's answer: (hit blocks from `first_block`, per window group the
-    first block of the stored run ending at the hit, outcome, full-attention end, window pages (stored, needed) at
-    that end) -- mainline's `MooncakeStoreConnectorWorker._find_prefix_hit` after its full-attention count, with
-    `stored` the directory's window blocks instead of two probes.
-
-    A window continues only at a complete window end: from the full-attention end back at most `rewind_tokens`, the
-    first end whose every window group holds its sinks and live tail; with `fallback` (mainline's default), else
-    the latest earlier end whose window is complete. `stale_end(group, history_tokens)` is the end of the group's
-    stale range there (the cache's own life cycle)."""
-    end = first_block + fa_hit
-    if not stored or fa_hit <= 0:
-        return max(0, fa_hit), {}, ("full" if fa_hit > 0 else "fa_miss"), end, (0, 0)
-
-    def live(group: int, candidate: int) -> List[int]:
-        return _live_blocks(sink_blocks(group), stale_end(group, candidate * tokens_per_block), first_block, candidate)
-
-    def complete(candidate: int) -> bool:
-        return all(set(live(g, candidate)) <= blocks for g, blocks in stored.items())
-
-    def present_from(candidate: int) -> Dict[int, int]:
-        out = {}
-        for g, blocks in stored.items():
-            block = candidate
-            while block - 1 >= first_block and block - 1 in blocks:
-                block -= 1
-            out[g] = block
-        return out
-
-    needed = present = 0
-    for g, blocks in stored.items():
-        lv = live(g, end)
-        needed += len(lv)
-        present += sum(1 for b in lv if b in blocks)
-    end_window = (present, needed)
-    lowest_end = max(first_block + 1, end - -(-int(rewind_tokens) // int(tokens_per_block)))
-    for candidate in range(end, lowest_end - 1, -1):
-        if complete(candidate):
-            return candidate - first_block, present_from(candidate), ("full" if candidate == end else "rewound"), \
-                end, end_window
-    if not fallback or lowest_end <= first_block + 1:
-        return 0, {}, "window_miss", end, end_window
-    for candidate in range(lowest_end - 1, first_block, -1):
-        if complete(candidate):
-            return candidate - first_block, present_from(candidate), "recovered", end, end_window
-    return 0, {}, "window_miss", end, end_window
+@dataclasses.dataclass(frozen=True)
+class _BindReply:
+    grant: int
+    hit: int
+    fa: Dict[int, BoundPage]
+    win: Tuple[BoundPage, ...]
+    wait: Optional[Tuple[int, float]]
+    write: Optional[WriteTarget]
+    fa_write: Tuple[WriteTarget, ...]
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # the directory
 
 
-def _runs_to_set(runs) -> FrozenSet[int]:
-    return frozenset(b for first, count in runs for b in range(int(first), int(first) + int(count)))
-
-
-def _wait_s(reply: Mapping[str, Any], now_wall: float, default: float) -> float:
-    """Seconds until a "wait" reply's time: `in_s` (relative) or `until` (wall clock)."""
-    if reply.get("in_s") is not None:
-        return max(0.0, float(reply["in_s"]))
-    if reply.get("until") is not None:
-        return max(0.0, float(reply["until"]) - now_wall)
-    return default
-
-
 class DirectoryLink:
-    """The one adapter between a context rank and the directory client (client.py, `connect(address, role, machine,
-    on_message)`; the link's `send(op, payload=b"", **fields)` is fire and forget, `request(op, payload, timeout_s,
-    **fields)` returns the reply dict, `{"status": "unknown"}` on a timeout or `{"status": "wait", "until": t}`, never
-    "absent"). Everything protocol-shaped this side sends and expects is here, so a different directory reply format
-    is reconciled in this class only.
+    """The one adapter between a context rank and the directory client (client.py: `request(op, payload, timeout_s=,
+    **fields)` answers a dict with `status` and the payload under "payload" -- "unknown" when the directory did not
+    answer in time, never "absent" -- and `send(op, payload, **fields)` never blocks). Every message shape this side
+    sends or reads is here; protocol.FIELDS is the contract.
 
-    Requests (request / reply):
-    - hello: role="ctx", machine, rank, fingerprint, layout (mover.layout_doc), mode, pid. Reply: ring, check,
-      lease (grain runs [numa, segment, offset, count] of this machine's arena: this rank's signing ring, read-back
-      check area, first write lease), exports ({machine: arena export}, the other machines' arenas).
-    - lookup: rid, urid (the disaggregated request id), blocks, tpb, segment_blocks, lease_free; payload: the prompt's
-      chain hashes, 16 B each, from block 0 (sent once per request). Reply: fa (full-attention blocks owned
-      contiguously from block 0), landing [[first, count, until], ...] (those still on a generation rank), windows
-      {group: [[first, count], ...]} (window-group blocks with a stored page on the chain), version.
-    - bind: rid, urid, bind (this rank's id), first, end (full-attention blocks [first, end) to read), windows
-      {group: [blocks]}, hit_end (where the request resumes: the move-or-copy rule's input), version (the lookup's),
-      again (a second ask for segments that were landing), lease_free. Reply: pages [[group, block, [[machine,
-      numa, segment, offset, count], ...], move], ...] with the writers' signatures as payload (8 B little-endian
-      per page, in that order), waiting [[group, first, count, until], ...] (not landed yet), absent [[group,
-      first, count], ...] (definitively gone: the final answer is shorter than the lookup's), version.
-    Any reply may carry `lease` (more write grains for this rank) and `exports`.
-    Messages (fire and forget):
-    - load_done: rid, urid, bind, final, reason. Not final: the copies of the bind ran -- the copy-mode slots' read
-      counts go back (I3). Final: the request leaves without a hand-off (2.7) -- every read count and move pin the
-      bind still holds goes back; nothing is lost (M1, I14).
-    - lost: rid, urid, bind, reason, pages, first: a read-back that did not match the writer's signature, a non-finite
-      page, a check the mover refused or a verdict that never came: the end unit is void (I13).
-    - handoff: rid, urid, bind, gen [[instance_name, instance_rank, unique_rid], ...], end, resume: the generation
-      rank owns the request's blocks now; moved private segments release their host slots (I14).
-    The mover's `sig` / `win_landed` / `verified` answers reach the directory from the mover itself.
-    """
+    - hello (one, at connect): role ctx, machine, numa, rank, fingerprint, layout (mover.layout_doc), name. Answer:
+      exports {machine: arena export} (this machine's carries the rank areas, `rank_areas`), fa_group, win_group,
+      fa_grains, win_grains. Pushed later: hello with the exports of a mover that joined.
+    - lookup: rid, max_end; payload the chain. Answer: fa, host, resume, ready, wait_s (`parse_lookup`).
+    - bind: rid, hit, from, win_pages, mode, blocks; payload the chain only when the directory forgot the request.
+      Answer: grant, hit, reads, wait, win, write, fa_write; payload the writers' signatures (`parse_bind`).
+    - load_done {rid, grant}; lost {rid, why, side ctx, drained}; copied {rid, tasks | failed | drained} (copy-mode
+      FA writes, a window write given up -- failed first, drained in a message of its own: the directory reads
+      drained before failed); verified {rid, ok false, error, meta {grants}} (a read-back that failed here: every
+      object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded, copy,
+      max_new}.
+    The mover's `sig` / `win_landed` / `verified` reach the directory from the mover itself."""
 
-    def __init__(self, link, *, timeout_s: float = 1.0, on_message: Optional[Callable[[dict, bytes], None]] = None):
+    def __init__(self, link, *, timeout_s: float = 1.0, hello: Optional[Mapping[str, Any]] = None):
         self._link = link
         self.timeout_s = float(timeout_s)
-        self.on_lease: Optional[Callable[[list], None]] = None
+        self.hello: Dict[str, Any] = dict(hello if hello is not None else (getattr(link, "hello", None) or {}))
+        self.exports: Dict[str, dict] = {}
         self.on_exports: Optional[Callable[[Mapping[str, dict]], None]] = None
-        self._on_message = on_message
-        self.counts = {"requests": 0, "unknown": 0, "wait": 0, "sent": 0, "pushed": 0}
+        self.counts = dict.fromkeys(("requests", UNKNOWN, WAIT, GONE, REFUSED, "sent", "send_failed", "pushed"), 0)
+        self._take_exports(self.hello)
 
     @classmethod
-    def connect(cls, address: str, *, machine: str, timeout_s: float = 1.0, connect=None) -> "DirectoryLink":
-        """Connect through client.py (or `connect`, a stand-in with the same signature)."""
+    def connect(cls, address: str, *, machine: str, timeout_s: float = 1.0, connect=None, **hello) -> "DirectoryLink":
+        """One connection with one hello (client.connect sends it with `hello`'s fields: fingerprint, layout, numa,
+        rank, name; a refused hello raises client.DirectoryRefused). `connect`: a stand-in with client.connect's
+        signature."""
         if connect is None:
             from . import client  # the directory client, written with the directory
 
             connect = client.connect
+        lock = threading.Lock()
         box: List["DirectoryLink"] = []
+        early: List[Tuple[dict, bytes]] = []
 
         def on_message(msg, payload=b""):
-            if box:
-                box[0].pushed(msg, payload)
+            with lock:
+                target = box[0] if box else None
+                if target is None:
+                    early.append((dict(msg), payload))
+                    return
+            target.pushed(msg, payload)
 
-        link = connect(address, role="ctx", machine=machine, on_message=on_message)
+        link = connect(address, "ctx", machine, on_message, **hello)
         out = cls(link, timeout_s=timeout_s)
-        box.append(out)
+        with lock:
+            box.append(out)
+            pending, early[:] = list(early), []
+        for msg, payload in pending:
+            out.pushed(msg, payload)
         return out
 
-    # ---- replies' side channels ----
-
-    def _harvest(self, reply: Mapping[str, Any]) -> None:
-        lease = reply.get("lease")
-        if lease and self.on_lease is not None:
-            self.on_lease(lease)
-        exports = reply.get("exports")
-        if exports and self.on_exports is not None:
-            self.on_exports(exports)
+    def _take_exports(self, msg: Mapping[str, Any]) -> None:
+        exports = {str(m): e for m, e in (msg.get("exports") or {}).items() if e}
+        if exports:
+            self.exports.update(exports)
+            if self.on_exports is not None:
+                self.on_exports(exports)
 
     def pushed(self, msg: Mapping[str, Any], payload: bytes = b"") -> None:
-        """A message the directory sent on its own: only its lease and exports are read."""
+        """A message the directory sent on its own: only the exports of a mover that joined are read."""
         self.counts["pushed"] += 1
-        self._harvest(msg)
-        if self._on_message is not None:
-            self._on_message(dict(msg), payload)
+        self._take_exports(msg)
 
     def request(self, op: str, payload: bytes = b"", **fields) -> Tuple[dict, bytes]:
-        """(reply fields, reply payload); a reply without a status is "ok"."""
+        """(answer fields, answer payload); an answer without a known status is "unknown" (never "ok")."""
         self.counts["requests"] += 1
-        got = self._link.request(op, payload, timeout_s=self.timeout_s, **fields)
-        reply, body = (got if isinstance(got, tuple) else (got, b""))
-        reply = dict(reply or {"status": "unknown"})
-        if not body:
-            body = reply.pop("payload", b"") or b""
-        status = reply.setdefault("status", "ok")
-        if status == "unknown":
-            self.counts["unknown"] += 1
-        elif status == "wait":
-            self.counts["wait"] += 1
-        if status == "ok":
-            self._harvest(reply)
-        return reply, bytes(body)
+        reply = dict(self._link.request(op, payload, timeout_s=self.timeout_s, **fields) or {})
+        body = bytes(reply.pop("payload", b"") or b"")
+        status = reply.get("status")
+        if status not in (OK, WAIT, GONE, REFUSED):
+            reply["status"] = status = UNKNOWN
+        if status != OK:
+            self.counts[status] += 1
+        return reply, body
 
-    def send(self, op: str, payload: bytes = b"", **fields) -> None:
+    def send(self, op: str, payload: bytes = b"", **fields) -> bool:
         self.counts["sent"] += 1
-        self._link.send(op, payload, **fields)
-
-    # ---- typed calls ----
-
-    def hello(self, **fields) -> dict:
-        reply, _ = self.request("hello", b"", role="ctx", **fields)
-        if reply.get("status") != "ok":
-            raise RuntimeError(f"the kv-pool directory did not accept this context rank: {reply}")
-        return reply
+        if self._link.send(op, payload, **fields) is False:
+            self.counts["send_failed"] += 1
+            return False
+        return True
 
     @staticmethod
     def parse_lookup(reply: Mapping[str, Any], now: float) -> LookupAnswer:
-        windows = {int(g): _runs_to_set(runs) for g, runs in (reply.get("windows") or {}).items()}
-        landing = tuple((int(f), int(c), float(t)) for f, c, t in (reply.get("landing") or ()))
-        return LookupAnswer(max(0, int(reply.get("fa", 0))), windows, landing, int(reply.get("version", 0)), now)
+        return LookupAnswer(max(0, int(reply.get("fa") or 0)), max(0, int(reply.get("host") or 0)),
+                            max(0, int(reply.get("resume") or 0)), max(0, int(reply.get("ready") or 0)),
+                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now)
 
     @staticmethod
-    def parse_bind(reply: Mapping[str, Any], payload: bytes) -> Tuple[Dict[Tuple[int, int], BoundPage], list, list]:
-        """(pages by (group, block), waiting [(group, first, count, until)], absent [(group, first, count)])."""
-        rows = reply.get("pages") or []
-        if len(payload) != 8 * len(rows):
-            raise ValueError(f"a bind reply with {len(rows)} pages and {len(payload)} B of signatures")
-        sigs = [int.from_bytes(payload[8 * i:8 * i + 8], "little") for i in range(len(rows))]
-        pages = {}
-        for row, sig in zip(rows, sigs):
-            group, block, runs = int(row[0]), int(row[1]), row[2]
-            move = bool(row[3]) if len(row) > 3 else False
-            pages[(group, block)] = BoundPage(group, block, tuple(Grains.of(r) for r in runs), sig, move)
-        waiting = [(int(g), int(f), int(c), float(t)) for g, f, c, t in (reply.get("waiting") or ())]
-        absent = [(int(g), int(f), int(c)) for g, f, c in (reply.get("absent") or ())]
-        return pages, waiting, absent
+    def parse_bind(reply: Mapping[str, Any], payload: bytes, groups: Tuple[int, int],
+                   grains_per_page: Tuple[int, int]) -> _BindReply:
+        """The bind answer: per full-attention block its BoundPage (`reads` [[first, count, machine, numa, move,
+        runs], ...], the runs covering the segment's pages back to back), the window snapshot's pages (`win` [end,
+        machine, numa, pages, runs]), the signatures payload (8 B per granted FA block in `reads` order, then one per
+        window page), the write targets. `groups` / `grains_per_page`: (full attention, window). Raises ValueError on
+        an answer that does not add up."""
+        (fa_group, win_group), (fa_gpp, win_gpp) = groups, grains_per_page
+        sigs = unpack_u64(payload)
+        fa: Dict[int, BoundPage] = {}
+        i = 0
+        for first, count, machine, _numa, move, runs in reply.get("reads") or ():
+            first, count = int(first), int(count)
+            for k, page in enumerate(_pages(str(machine), runs, count, fa_gpp)):
+                fa[first + k] = BoundPage(fa_group, first + k, page, sigs[i + k], bool(move))
+            i += count
+        win: Tuple[BoundPage, ...] = ()
+        if reply.get("win"):
+            _end, machine, _numa, pages, runs = reply["win"]
+            win = tuple(BoundPage(win_group, k, page, sigs[i + k]) for k, page in
+                        enumerate(_pages(str(machine), runs, int(pages), win_gpp)))
+            i += int(pages)
+        if i != len(sigs):
+            raise ValueError(f"{len(sigs)} signatures for {i} granted pages")
+        wait = reply.get("wait")
+        write = WriteTarget.of_window(reply["write"], win_gpp) if reply.get("write") else None
+        fa_write = tuple(WriteTarget.of_blocks(row, fa_gpp) for row in reply.get("fa_write") or ())
+        return _BindReply(int(reply.get("grant") or 0), int(reply.get("hit") or 0), fa, win,
+                          (int(wait[0]), float(wait[1])) if wait else None, write, fa_write)
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# this machine's grains a rank writes, and the hand-off table
+# a rank's own grains: its signing ring and read-back check area (the mover's carve-out)
+
+
+def carve_rank_areas(export: Mapping[str, Any], *, slots: int, ring_grains: int, check_grains: int) -> dict:
+    """The carve-out proposed for the mover's export: per local rank slot (the rank's device index on its machine) a
+    signing ring and a read-back check area at the top of a NUMA node's last segments -- slot s on node
+    nodes[s * len(nodes) // slots], ring then check, each run inside one segment. Returns {"reserved": runs,
+    "rank_areas": {str(slot): {"ring": runs, "check": runs}}} ([numa, segment, offset, count] runs) to merge into the
+    export the mover sends at hello: the directory keeps `reserved` out of its free lists, and each rank finds its
+    own areas in its machine's export (`rank_areas`)."""
+    nodes = sorted(int(n) for n in export["numa"])
+    gps = int(export["segment_bytes"]) // GRAIN_BYTES
+    for name, count in (("ring", ring_grains), ("check", check_grains)):
+        if not 0 < int(count) <= gps:
+            raise ValueError(f"a {name} of {count} grains in segments of {gps}")
+    top = {n: (len(export["numa"][str(n)]) - 1, gps) for n in nodes}  # (segment, first grain above the free part)
+    reserved: List[List[int]] = []
+    areas: Dict[str, Dict[str, List[List[int]]]] = {}
+    for slot in range(int(slots)):
+        node = nodes[slot * len(nodes) // int(slots)]
+        mine: Dict[str, List[List[int]]] = {}
+        for name, count in (("ring", int(ring_grains)), ("check", int(check_grains))):
+            seg, high = top[node]
+            if high < count:
+                seg, high = seg - 1, gps
+            if seg < 0:
+                raise ValueError(f"NUMA node {node} has no room for slot {slot}'s {name} of {count} grains")
+            run = [node, seg, high - count, count]
+            top[node] = (seg, high - count)
+            mine[name] = [run]
+            reserved.append(run)
+        areas[str(slot)] = mine
+    return {"reserved": reserved, "rank_areas": areas}
+
+
+def rank_areas(export: Mapping[str, Any], slot: int) -> Tuple[List[List[int]], List[List[int]]]:
+    """(ring runs, check runs) of local slot `slot`: `rank_areas[str(slot)]` of its machine's arena export, every run
+    inside one of the export's `reserved` runs (the grains the directory never hands out, I1)."""
+    areas = (export.get("rank_areas") or {}).get(str(int(slot)))
+    if not areas:
+        raise ValueError(f"the arena export of {export.get('machine')} names no rank areas for slot {slot}: the "
+                         "mover's export needs its carve-out (ctx_side.carve_rank_areas)")
+    reserved = [[int(x) for x in r] for r in export.get("reserved") or ()]
+    out = []
+    for name in ("ring", "check"):
+        runs = [[int(x) for x in r] for r in areas.get(name) or ()]
+        for numa, seg, off, count in runs:
+            if not any(n == numa and s == seg and o <= off and off + count <= o + c for n, s, o, c in reserved):
+                raise ValueError(f"slot {slot}'s {name} run {[numa, seg, off, count]} is not reserved: the directory "
+                                 "could hand those grains to another writer")
+        out.append(runs)
+    return out[0], out[1]
+
+
+def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
+    """The NUMA node of local slot `slot` of `slots`: its rank areas' node when the export names them, else the
+    carve-out's rule (slots spread evenly over the nodes in order)."""
+    areas = (export.get("rank_areas") or {}).get(str(int(slot))) or {}
+    for name in ("ring", "check"):
+        for run in areas.get(name) or ():
+            return int(run[0])
+    nodes = sorted(int(n) for n in (export.get("numa") or {}))
+    return nodes[int(slot) * len(nodes) // max(1, int(slots))] if nodes else 0
 
 
 class GrainAllocator:
-    """Grains of this machine's arena a rank may write: its signing ring, or its write lease from the directory.
-    `take(count)` prefers one contiguous run (2 grains for a full-attention page, 7 for a window page) and cuts a
-    page across runs only when none is long enough; `give_back` returns runs (merged). Thread-safe."""
+    """Grains of this machine's arena a rank writes on its own: its signing ring. `take(count)` prefers one
+    contiguous run (2 grains for a full-attention page) and cuts a page across runs only when none is long enough;
+    `give_back` returns runs (merged). Thread-safe."""
 
     def __init__(self, machine: str, runs: Sequence[Sequence[int]] = ()):
         self.machine = str(machine)
@@ -485,6 +551,10 @@ class GrainAllocator:
     def free_grains(self) -> int:
         with self._lock:
             return self.grains
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the hand-off table
 
 
 class HandoffTable:
@@ -558,31 +628,58 @@ def gates_holding() -> int:
 
 @dataclasses.dataclass(eq=False)
 class _Req:
-    rid: int
-    urid: Optional[int]
+    rid: int  # the connector's request id (this rank's key)
+    urid: Optional[int]  # the disaggregated request id
+    drid: str  # the directory's request id (`rid` on the wire)
     chain: bytes  # the prompt's chain hashes, HASH_BYTES each, from block 0 (the lookup's payload)
+    max_end: int
     index: Optional[Dict[bytes, int]] = None
     answer: Optional[LookupAnswer] = None
     queued: bool = False  # a lookup is queued or in flight
     asked_at: float = 0.0
     unknown: int = 0  # consecutive unanswered lookups
+    # the new end (the chain's last block) and its window snapshot's blocks, in snapshot order (note_unit)
+    end_block: Optional[int] = None
+    win_blocks: Tuple[int, ...] = ()
+    win_slot: Dict[int, int] = dataclasses.field(default_factory=dict)
+    # the current bind: a load's (hit > 0) or the write-only one of a request without a load (hit 0)
     bind_id: int = 0
     bind_job: Optional[dict] = None
+    bind_load: bool = False
     bind_answer: Optional[BindAnswer] = None
     bind_event: threading.Event = dataclasses.field(default_factory=threading.Event)
     bind_started: float = 0.0
-    bind_pages: Dict[Tuple[int, int], BoundPage] = dataclasses.field(default_factory=dict)
-    reads_held: bool = False  # the bind's copy-mode read counts, until the copies ran
-    pins_held: bool = False  # anything the bind holds until the hand-off or a final load_done
+    fa_pages: Dict[int, BoundPage] = dataclasses.field(default_factory=dict)
+    win_pages: Tuple[BoundPage, ...] = ()
+    snapshot: Tuple[int, ...] = ()  # the resumed end's window snapshot blocks, in snapshot order
+    snapshot_slot: Dict[int, int] = dataclasses.field(default_factory=dict)
+    grants: List[int] = dataclasses.field(default_factory=list)  # each goes back once, with load_done
+    grants_done: Set[int] = dataclasses.field(default_factory=set)
+    load_started: bool = False
     loaded: bool = False
+    loaded_end: int = 0  # the hand-off's `loaded`: blocks [0, loaded_end) loaded and used
     readbacks: int = 0  # posted and unanswered
     readback_posting: bool = False  # the loader is still posting this load's read-backs
     verify_deadline: float = 0.0
     verdict: Optional[Verdict] = None
-    lost_binds: Set[int] = dataclasses.field(default_factory=set)  # binds whose unit `lost` already voided
-    end_block: Optional[int] = None
-    resume_block: Optional[int] = None
+    # where the new end's window snapshot and (copy mode) new full-attention blocks go, and how far they are
+    write: Optional[WriteTarget] = None
+    write_final: bool = False  # the binds are over and no write target came: none will
+    write_event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    win_written: Set[int] = dataclasses.field(default_factory=set)  # snapshot pages whose copies are queued
+    win_done: bool = False  # the window's sign task went out, or the window was given up
+    win_given_up: bool = False
+    fa_writes: Tuple[WriteTarget, ...] = ()
+    fa_slot: Dict[int, Tuple[int, int]] = dataclasses.field(default_factory=dict)  # block -> (target, page)
+    fa_written: Dict[int, Set[int]] = dataclasses.field(default_factory=dict)  # target -> pages queued
+    fa_reported: Set[int] = dataclasses.field(default_factory=set)
+    # this rank's copies and signings that may still touch the request's directory grains (drained = both 0)
+    writes_inflight: int = 0
+    signs_inflight: int = 0
+    drain: Set[int] = dataclasses.field(default_factory=set)  # tasks to report drained once nothing is in flight
     end_reason: str = ""
+    lost_sent: bool = False
+    handed: bool = False
 
     @property
     def blocks(self) -> int:
@@ -594,42 +691,60 @@ class _Req:
             self.index = {c[i * n:(i + 1) * n]: i for i in range(len(c) // n)}
         return self.index.get(bytes(block_hash))
 
+    def tasks(self) -> List[int]:
+        """The directory's write tasks of this request (its window, its copy-mode FA blocks)."""
+        return ([self.write.task] if self.write is not None else []) + [t.task for t in self.fa_writes]
+
 
 @dataclasses.dataclass(eq=False)
 class _SignTask:
-    rid: int
+    st: _Req
     group: int
-    kind: str  # fa | window
-    blocks: List[int]
-    runs: List[Tuple[Grains, ...]]
-    own: bool  # the grains become the host owner (lease) or go back to the rank (ring)
+    pages: List[Tuple[Grains, ...]]
     meta: dict
+    version: int = 0
+    ring: bool = True  # the rank's own ring (given back once signed) or the request's window write target
+
+
+@dataclasses.dataclass(eq=False)
+class _Pass:
+    """One snapshot's copies and what follows once they ran."""
+
+    signs: List[_SignTask]  # full-attention ring ranges, one per contiguous block range of a request
+    holders: List[_Req]  # requests the pass wrote for: one write in flight each until the copies ran
+    windows: List[_Req]  # requests whose window snapshot is whole with this pass: it is signed next
+    fa_tasks: List[Tuple[_Req, int]]  # copy mode: (request, fa_write task) whose pages are all in with this pass
+    touched: List[Tuple[_Req, List[int]]]  # (request, its fa_write tasks) the pass wrote window or FA pages of
 
 
 class CtxPool:
-    """A context rank's pool (see the module doc). The executor thread calls `pending`, `answer`, `bind`, `snapshot`,
-    `release`, `handoff`, `verdict` (none of them talks to the directory: they fill queues); loader threads call
-    `load`; the lookup, directory and save-completer threads (`threads=True`) or a test's `pump_*` calls do the
-    rest.
+    """A context rank's pool (see the module doc). The executor thread calls `pending`, `answer`, `bind`,
+    `note_unit`, `snapshot`, `release`, `handoff`, `verdict` (none of them talks to the directory: they fill queues,
+    `snapshot` waits a bounded moment for a write target); loader threads call `load`; the lookup, directory and
+    save-completer threads (`threads=True`) or a test's `pump_*` / `complete_saves` calls do the rest.
 
-    `layout`: this rank's PoolLayout. `device_regions(group, page_index)`: the page's device byte ranges in region
-    order. `local_arena`: this machine's arena as this process maps it (copy-engine access); `arenas`:
-    `remote.RemoteArenas` (this machine's set_local). `mover`: has `post(header, payload, on_result)`
-    (`mover.MoverLink`). `load_copiers`: one `remote.BatchCopier` per loader thread; `save_copier`: the copy-on-save
-    stream's. `ring` / `check` / `lease`: grain runs of this machine (the hello reply)."""
+    `layout`: this rank's PoolLayout (one full-attention and one window group, the directory's). `device_regions(group,
+    page_index)`: the page's device byte ranges in region order. `local_arena`: this machine's arena as this process
+    maps it (copy-engine access); `arenas`: `remote.RemoteArenas` (this machine's set_local). `mover`: has
+    `post(header, payload, on_result)` (`mover.MoverLink`). `load_copiers`: one `remote.BatchCopier` per loader
+    thread; `save_copier`: the copy-on-save stream's. `ring` / `check`: this rank's grain runs of this machine
+    (`rank_areas`)."""
 
     def __init__(self, *, directory: DirectoryLink, mover, layout: PoolLayout, machine: str, rank: int,
                  local_arena, arenas, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]],
                  load_copiers: Sequence[Any], save_copier, ring: Sequence[Sequence[int]] = (),
-                 check: Sequence[Sequence[int]] = (), lease: Sequence[Sequence[int]] = (), mode: str = "unique",
-                 readback: float = 1.0, tunables: Optional[CtxTunables] = None, threads: bool = True,
-                 clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time):
+                 check: Sequence[Sequence[int]] = (), mode: str = "unique", readback: float = 1.0,
+                 tunables: Optional[CtxTunables] = None, threads: bool = True,
+                 clock: Callable[[], float] = time.monotonic):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
             raise ValueError(f"pool mode {mode!r}: copy | unique")
         if not 0.0 <= float(readback) <= 1.0:
             raise ValueError(f"read-back share {readback}: in [0, 1]")
+        if len(layout.fa_groups) != 1 or len(layout.window_groups) != 1:
+            raise ValueError(f"the pool's end units need one full-attention and one window layer group, not "
+                             f"{layout.fa_groups} / {layout.window_groups}")
         self.directory = directory
         self.mover = mover
         self.layout = layout
@@ -643,16 +758,21 @@ class CtxPool:
         self.mode = mode
         self.readback = float(readback)
         self.tun = tunables or CtxTunables()
-        self._clock, self._wall = clock, wall
+        self._clock = clock
         self.tokens_per_block = int(layout.tokens_per_block)
-        self.fa_groups = frozenset(layout.fa_groups)
-        self.window_groups = frozenset(layout.window_groups)
+        self.fa_group = int(layout.fa_groups[0])
+        self.win_group = int(layout.window_groups[0])
         self._gpp = {g.group_id: grains_for(g.page_bytes) for g in layout.groups}
-        self._page_bytes = {g.group_id: g.page_bytes for g in layout.groups}
+        hello = directory.hello
+        theirs = (hello.get("fa_group", self.fa_group), hello.get("win_group", self.win_group),
+                  hello.get("fa_grains", self._gpp[self.fa_group]), hello.get("win_grains", self._gpp[self.win_group]))
+        ours = (self.fa_group, self.win_group, self._gpp[self.fa_group], self._gpp[self.win_group])
+        if tuple(int(x) for x in theirs) != ours:
+            raise ValueError(f"the directory's (fa group, window group, fa grains, window grains) {theirs} are not "
+                             f"this layout's {ours}")
         self.ring = GrainAllocator(self.machine, ring)
-        self.lease = GrainAllocator(self.machine, lease)
-        directory.on_lease = self.lease.add
         directory.on_exports = arenas.offer
+        arenas.offer(dict(directory.exports))
         self._check_rows: Dict[int, Tuple[int, int, int]] = {}  # region index -> (numa, segment, first grain)
         regions = []
         page_grains = max(self._gpp.values())  # a slice holds at least one page of every group
@@ -679,18 +799,23 @@ class CtxPool:
         self._timed: List[Tuple[float, int, str, Optional[int], dict, bytes]] = []  # heap of deferred outbox jobs
         self._seq = itertools.count()
         self._binds = itertools.count(1)
-        self._saves: Deque[Tuple[Any, List[_SignTask]]] = deque()  # (save ticket, its tasks)
-        self._sign_ready: Deque[List[_SignTask]] = deque()
+        self._saves: Deque[Tuple[Any, _Pass]] = deque()  # (save ticket, what follows its copies)
+        self._sign_ready: Deque[_Pass] = deque()
         self._save_cv = threading.Condition()
         self._closed = False
-        self.counts = {k: 0 for k in (
-            "lookups", "lookup_unknown", "lookup_wait", "answers", "answer_expired", "deferred", "gate_waits",
-            "admit_unanswered", "binds", "bind_unknown", "bind_waits", "bind_wait_timeout", "bind_short",
-            "loads", "load_failed", "load_pages", "load_bytes", "arena_waits", "load_done", "readback_pages",
-            "readback_tasks", "readback_bad", "verify_timeouts", "lost", "save_pages", "save_dropped", "sign_tasks",
-            "sign_refused", "handoffs", "handoff_void", "handoff_no_peer", "released", "release_final",
-            "evicted_states")}
-        self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0}
+        self.counts = dict.fromkeys((
+            "lookups", "lookup_unknown", "lookup_wait", "lookup_gone", "lookup_refused", "answers", "answer_expired",
+            "deferred", "gate_waits", "admit_unanswered", "binds", "write_binds", "bind_unknown", "bind_waits",
+            "bind_wait_timeout", "bind_short", "bind_gone", "bind_refused", "bind_unreadable", "bind_chain_again",
+            "grants", "grants_returned", "stale_grants", "loads", "load_failed", "load_pages", "load_bytes",
+            "load_moved_pages", "arena_waits", "readback_pages", "readback_tasks", "readback_bad",
+            "suspect_grants", "verify_timeouts", "lost", "save_pages", "save_dropped", "save_after_lost",
+            "sign_tasks", "sign_refused", "win_pages", "win_signed", "win_refused", "win_given_up", "win_unlisted",
+            "write_waits", "write_mismatch", "fa_write_pages", "fa_write_missing", "fa_tasks_copied",
+            "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
+            "kept", "kept_dropped", "evicted_states", "end_mismatch", "lookup_errors", "directory_errors",
+            "save_errors"), 0)
+        self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0}
         self._reported = clock()
         self._threads: List[threading.Thread] = []
         if threads:
@@ -705,24 +830,37 @@ class CtxPool:
     def _state(self, rid: int) -> Optional[_Req]:
         return self._req.get(int(rid))
 
-    def _new_state(self, rid: int, urid: Optional[int], hashes: Sequence[bytes]) -> _Req:
-        st = _Req(int(rid), None if urid is None else int(urid), b"".join(bytes(h) for h in hashes))
+    def _new_state(self, rid: int, urid: Optional[int], hashes: Sequence[bytes], max_end: Optional[int]) -> _Req:
+        chain = b"".join(bytes(h) for h in hashes)
+        n = len(chain) // HASH_BYTES
+        drid = str(int(urid)) if urid is not None else f"{self.machine}/{self.rank}/{int(rid)}"
+        st = _Req(int(rid), None if urid is None else int(urid), drid, chain,
+                  max(0, n - 1 if max_end is None else min(int(max_end), n)))
         self._req[st.rid] = st
         self._tombstones.pop(st.rid, None)  # a new incarnation (a restarted request) is no longer released
         while len(self._req) > self.tun.max_requests:
             old_rid, old = self._req.popitem(last=False)
+            self._kept.pop(old_rid, None)
             self.counts["evicted_states"] += 1
-            self._release_locked(old, "evicted")
+            self._tombstone_locked(old_rid)
+            self._end_locked(old, "evicted")
         return st
+
+    def _send_locked(self, key: Optional[int], op: str, payload: bytes = b"", **fields) -> None:
+        """Under self._lock: a fire-and-forget message behind the same request's earlier ones (`key`: its rid)."""
+        self._outbox.append(("send", key, dict(fields, op=op), payload))
+        self._lock.notify_all()
 
     # ---- 1. lookup-ahead ----
 
-    def lookup_ahead(self, rid: int, urid: Optional[int], hashes: Sequence[bytes]) -> None:
-        """Queue the request's one lookup (any thread; never blocks on the directory)."""
+    def lookup_ahead(self, rid: int, urid: Optional[int], hashes: Sequence[bytes],
+                     max_end: Optional[int] = None) -> None:
+        """Queue the request's one lookup (any thread; never blocks on the directory). `max_end`: the deepest end it
+        may resume at (its last block before the last token; default the chain's blocks - 1)."""
         with self._lock:
             st = self._state(rid)
             if st is None:
-                st = self._new_state(rid, urid, hashes)
+                st = self._new_state(rid, urid, hashes, max_end)
             elif st.answer is not None or st.queued:
                 self._kept.pop(st.rid, None)
                 return
@@ -736,15 +874,16 @@ class CtxPool:
             st = self._state(rid)
             return None if st is None else st.answer
 
-    def pending(self, items: Sequence[Tuple[int, Optional[int], Callable[[], Sequence[bytes]]]],
+    def pending(self, items: Sequence[Tuple[int, Optional[int], Callable[[], Tuple[Sequence[bytes], int]]]],
                 wait_s: Optional[float] = None) -> Set[int]:
-        """The V2 scheduler's gate, once per pass for the first chunks without an allocation: (rid, urid, chain hashes
-        callable) each. Queues the lookup of every request not asked yet (or whose answer is older than the TTL),
-        waits at most `wait_s` (default the admit wait) for all of them together, and returns the rids still
-        unanswered: those are admitted one round later (counted), never as "no hit" (I5)."""
+        """The V2 scheduler's gate, once per pass for the first chunks without an allocation: (rid, urid, ask) each,
+        `ask()` giving the chain hashes and max_end (called only for a request not asked yet). Queues the lookup of
+        every request not asked yet (or whose answer is older than the TTL), waits at most `wait_s` (default the
+        admit wait) for all of them together, and returns the rids still unanswered: those are admitted one round
+        later (counted), never as "no hit" (I5)."""
         now = self._clock()
         waiting: List[int] = []
-        for rid, urid, hashes in items:
+        for rid, urid, ask in items:
             with self._lock:
                 st = self._state(rid)
                 if st is not None and st.answer is not None:
@@ -753,7 +892,8 @@ class CtxPool:
                     st.answer = None  # stale: ask again before it is admitted
                     self.counts["answer_expired"] += 1
             if st is None:
-                self.lookup_ahead(rid, urid, hashes())
+                hashes, max_end = ask()
+                self.lookup_ahead(rid, urid, hashes, max_end)
             else:
                 self.lookup_ahead(rid, urid, ())
             waiting.append(int(rid))
@@ -788,7 +928,7 @@ class CtxPool:
         if st is None:
             return None
         if st.answer is None:
-            self.pending([(st.rid, st.urid, lambda: ())])
+            self.pending([(st.rid, st.urid, lambda: ((), st.max_end))])
         with self._lock:
             if st.answer is None:
                 self.counts["admit_unanswered"] += 1
@@ -814,28 +954,31 @@ class CtxPool:
                 st = self._state(rid)
                 if st is None or not st.queued:
                     continue
-                chain, urid = st.chain, st.urid
+                chain, drid, max_end = st.chain, st.drid, st.max_end
             self.counts["lookups"] += 1
-            reply, _ = self.directory.request(
-                "lookup", chain, rid=rid, urid=urid, blocks=len(chain) // HASH_BYTES, tpb=self.tokens_per_block,
-                segment_blocks=SEGMENT_BLOCKS, lease_free=self.lease.free_grains())
+            reply, _ = self.directory.request("lookup", chain, rid=drid, max_end=max_end)
             sent += 1
             status = reply.get("status")
             with self._lock:
                 st = self._state(rid)
                 if st is None or not st.queued:
                     continue
-                if status == "ok":
-                    st.answer = DirectoryLink.parse_lookup(reply, self._clock())
+                if status in (OK, GONE, REFUSED):
+                    if status == OK:
+                        st.answer = DirectoryLink.parse_lookup(reply, self._clock())
+                        self.counts["answers"] += 1
+                    else:  # the directory knows: a released id, a handed-off or rebound request -- nothing to resume
+                        st.answer = LookupAnswer(0, status=status, at=self._clock())
+                        self.counts[f"lookup_{status}"] += 1
+                        _warn(self.counts[f"lookup_{status}"], f"request {st.drid}: lookup {status} "
+                              f"({reply.get('error', '')}): it runs without the pool's prefix")
                     st.queued, st.unknown = False, 0
-                    self.counts["answers"] += 1
                 else:  # not an answer: the request stays pending and is asked again (I5)
                     st.unknown += 1
-                    key = "lookup_wait" if status == "wait" else "lookup_unknown"
-                    self.counts[key] += 1
+                    self.counts["lookup_wait" if status == WAIT else "lookup_unknown"] += 1
                     delay = min(self.tun.retry_max_s, self.tun.retry_s * (1 << min(st.unknown - 1, 8)))
-                    if status == "wait":
-                        delay = _wait_s(reply, self._wall(), delay)
+                    if status == WAIT:
+                        delay = max(delay, float(reply.get("wait_s") or 0.0))
                     heapq.heappush(self._lookups, (self._clock() + delay, next(self._seq), rid))
                 self._lock.notify_all()
 
@@ -844,46 +987,70 @@ class CtxPool:
             try:
                 self.pump_lookups(block=True)
             except Exception as exc:  # noqa: BLE001 - counted; the requests stay pending and are asked again
-                self.counts["lookup_errors"] = self.counts.get("lookup_errors", 0) + 1
+                self.counts["lookup_errors"] += 1
                 _warn(self.counts["lookup_errors"], f"lookup thread: {type(exc).__name__}: {exc}")
                 time.sleep(self.tun.retry_s)
 
-    # ---- 2. bind (queued by the executor thread, answered to the loader thread) ----
+    # ---- 2. binds (queued by the executor thread, answered to the loader thread and the snapshot) ----
 
-    def bind(self, rid: int, first: int, end: int, windows: Mapping[int, Sequence[int]]) -> int:
-        """Queue the bind of a confirmed reservation: full-attention blocks [first, end), the window blocks it reads.
+    def note_unit(self, rid: int, end_block: int, win_blocks: Sequence[int] = (), *, bind: bool = True) -> None:
+        """Where the request's prompt ends -- its new end unit, the chain's blocks -- and the blocks of that end's
+        window snapshot in snapshot order (sinks, then the run ending at the end: scheduler.endpoint_unit_blocks).
+        With `bind`, a request without a bind binds now (hit 0) for its window's write target."""
+        with self._lock:
+            st = self._state(rid)
+            if st is None:
+                return
+            if st.end_block is None:
+                st.end_block = int(end_block)
+                if st.end_block == st.blocks:
+                    st.win_blocks = tuple(int(b) for b in win_blocks)
+                    st.win_slot = {b: i for i, b in enumerate(st.win_blocks)}
+                else:  # the directory's end is the chain's: a window for another end would be misread there
+                    self.counts["end_mismatch"] += 1
+                    _warn(self.counts["end_mismatch"], f"request {st.drid}: its prompt ends at block {end_block}, its "
+                          f"chain at {st.blocks}: no window is saved")
+            if bind and not st.bind_id and st.write is None and not st.write_final and not st.lost_sent:
+                self._queue_bind_locked(st, 0)
+
+    def bind(self, rid: int, first: int, end: int, windows: Optional[Mapping[int, Sequence[int]]] = None, *,
+             snapshot: Sequence[int] = ()) -> int:
+        """Queue the bind of a confirmed reservation: resume at end unit `end`, loading full-attention blocks [first,
+        end) and the window blocks `windows` reads; `snapshot`: that end's window snapshot blocks in snapshot order.
         Returns the bind id (0: the request is unknown here, nothing is bound)."""
-        job_windows = {str(g): sorted(int(b) for b in blocks) for g, blocks in windows.items()}
+        key = (int(first), int(end), {str(int(g)): sorted(int(b) for b in blocks)
+                                      for g, blocks in (windows or {}).items()})
         with self._lock:
             st = self._state(rid)
             if st is None:
                 return 0
             self._kept.pop(st.rid, None)
-            job = st.bind_job
-            if st.bind_id and job is not None and (job["first"], job["end"], job["windows"]) == (
-                    int(first), int(end), job_windows):
+            if st.bind_id and st.bind_load and st.bind_job is not None and st.bind_job["key"] == key:
                 return st.bind_id  # the same reservation listed again (a metadata rebuild): one bind
-            if st.bind_id:
-                self._final_locked(st, "rebound")  # a different range: what the old bind holds goes back first
-            st.bind_id = next(self._binds)
-            st.bind_answer, st.bind_pages = None, {}
-            st.bind_event.clear()
-            st.reads_held = st.pins_held = True
-            st.loaded, st.verdict, st.readbacks = False, None, 0
-            st.bind_started = self._clock()
-            st.bind_job = {"rid": st.rid, "urid": st.urid, "bind": st.bind_id, "first": int(first), "end": int(end),
-                           "windows": job_windows, "hit_end": int(end),
-                           "version": st.answer.version if st.answer else 0}
-            self.counts["binds"] += 1
-            self._outbox.append(("bind", st.rid, dict(st.bind_job, again=False), b""))
-            self._lock.notify_all()
-            return st.bind_id
+            if st.bind_id and st.bind_load:
+                self._return_grants_locked(st)  # another range: the old bind's load never ran, its grants go back
+            st.snapshot = tuple(int(b) for b in snapshot)
+            st.snapshot_slot = {b: i for i, b in enumerate(st.snapshot)}
+            return self._queue_bind_locked(st, int(end), key)
 
-    def _send(self, op: str, key: Optional[int], payload: bytes = b"", **fields) -> None:
-        """Queue a fire-and-forget message behind the same request's earlier ones (`key`: its rid)."""
-        with self._lock:
-            self._outbox.append(("send", key, dict(fields, op=op), payload))
-            self._lock.notify_all()
+    def _queue_bind_locked(self, st: _Req, hit: int, key=None) -> int:
+        st.bind_id = next(self._binds)
+        st.bind_load = hit > 0
+        st.bind_answer = None
+        st.bind_event.clear()
+        st.fa_pages, st.win_pages = {}, ()
+        st.load_started = st.loaded = False
+        st.loaded_end, st.verdict, st.readbacks = 0, None, 0
+        st.bind_started = self._clock()
+        if st.write is None:
+            st.write_final = False
+            st.write_event.clear()
+        st.bind_job = {"bind": st.bind_id, "key": key, "rid": st.drid, "hit": int(hit), "from": 0,
+                       "win_pages": len(st.win_blocks), "mode": self.mode, "blocks": st.blocks, "chain": False}
+        self.counts["binds" if hit > 0 else "write_binds"] += 1
+        self._outbox.append(("bind", st.rid, dict(st.bind_job), b""))
+        self._lock.notify_all()
+        return st.bind_id
 
     def pump_outbox(self, block: bool = False) -> int:
         """Run the queued directory jobs in order (the directory thread's work); how many ran."""
@@ -916,7 +1083,7 @@ class CtxPool:
             try:
                 self.pump_outbox(block=True)
             except Exception as exc:  # noqa: BLE001 - counted; a lost bind is answered "unknown" by its deadline
-                self.counts["directory_errors"] = self.counts.get("directory_errors", 0) + 1
+                self.counts["directory_errors"] += 1
                 _warn(self.counts["directory_errors"], f"directory thread: {type(exc).__name__}: {exc}")
                 time.sleep(self.tun.retry_s)
 
@@ -924,71 +1091,138 @@ class CtxPool:
         with self._lock:
             st = self._state(rid)
             if st is None or st.bind_id != job["bind"] or st.bind_answer is not None:
-                return  # released (or bound again) meanwhile: its final load_done is queued after this
-        reply, payload = self.directory.request("bind", b"", lease_free=self.lease.free_grains(), **job)
+                return  # released (or bound again) meanwhile
+            payload = st.chain if job["chain"] else b""
+        fields = {k: job[k] for k in ("rid", "hit", "from", "win_pages", "mode", "blocks")}
+        reply, body = self.directory.request("bind", payload, **fields)
         status = reply.get("status")
         now = self._clock()
+        got, unreadable = None, ""
+        if status in (OK, WAIT):
+            try:
+                got = DirectoryLink.parse_bind(reply, body, (self.fa_group, self.win_group),
+                                               (self._gpp[self.fa_group], self._gpp[self.win_group]))
+            except (ValueError, TypeError, IndexError, KeyError) as exc:
+                unreadable = f"unreadable bind answer: {type(exc).__name__}: {exc}"
         with self._lock:
             st = self._state(rid)
-            if st is None or st.bind_id != job["bind"] or st.bind_answer is not None:
+            if st is not None and got is not None:
+                self._take_targets_locked(st, got, job)
+            current = st is not None and st.bind_id == job["bind"] and st.bind_answer is None
+            grant = int(reply.get("grant") or 0) if status in (OK, WAIT) else 0
+            if grant and not (current and st.bind_load and got is not None):
+                # A grant nobody loads (released or bound again meanwhile, or unreadable): back at once.
+                self.counts["stale_grants"] += 1
+                self._send_locked(rid, "load_done", rid=job["rid"], grant=grant)
+                grant = 0
+            if not current:
                 return
-            if status == "ok":
-                try:
-                    pages, waiting, absent = DirectoryLink.parse_bind(reply, payload)
-                except (ValueError, TypeError, IndexError, KeyError) as exc:
-                    self._finish_bind(st, "unknown", f"unreadable bind reply: {exc}")
+            if grant:
+                st.grants.append(grant)
+                self.counts["grants"] += 1
+            if unreadable:
+                self.counts["bind_unreadable"] += 1
+                self._finish_bind_locked(st, UNKNOWN, unreadable)
+                return
+            if status in (OK, WAIT):
+                if not st.bind_load:
+                    self._finish_bind_locked(st, OK)
                     return
-                st.bind_pages.update(pages)
-                if absent:
+                st.fa_pages.update(got.fa)
+                if got.win:
+                    st.win_pages = got.win
+                if got.hit < job["hit"]:
                     self.counts["bind_short"] += 1
-                    self._finish_bind(st, "short", f"{sum(c for _, _, c in absent)} blocks gone since the lookup "
-                                      f"(first {absent[0]})")
+                    self._finish_bind_locked(st, "short", f"granted end {got.hit} below {job['hit']}: gone since the "
+                                             "lookup")
                     return
-                if not waiting:
-                    self._finish_bind(st, "ok", "", int(reply.get("version", 0)))
+                if got.wait is None:
+                    self._finish_bind_locked(st, OK)
                     return
+                first, wait_s = got.wait
                 if now - st.bind_started >= self.tun.bind_wait_s:
                     self.counts["bind_wait_timeout"] += 1
-                    self._finish_bind(st, "wait_timeout", f"{len(waiting)} segments still landing after "
-                                      f"{now - st.bind_started:.2f} s (first {waiting[0]})")
+                    self._finish_bind_locked(st, "wait_timeout", f"block {first} still landing after "
+                                             f"{now - st.bind_started:.2f} s")
                     return
                 self.counts["bind_waits"] += 1
-                delay = max(0.0, max(t for *_, t in waiting) - self._wall())
-                delay = min(delay, st.bind_started + self.tun.bind_wait_s - now)
-                again = dict(job, again=True, waiting=[[g, f, c] for g, f, c, _ in waiting])
-            else:
+                delay = min(max(wait_s, self.tun.retry_s), st.bind_started + self.tun.bind_wait_s - now)
+                again = dict(job, **{"from": first})
+            elif status == GONE and not job["chain"] and "chain" in str(reply.get("error", "")):
+                self.counts["bind_chain_again"] += 1  # the directory forgot the request: bind again with its chain
+                delay, again = 0.0, dict(job, chain=True)
+            elif status in (GONE, REFUSED):
+                self.counts[f"bind_{status}"] += 1
+                self._finish_bind_locked(st, status, str(reply.get("error", "")))
+                return
+            else:  # unknown: asked again until the bind deadline, never "absent" (I5)
                 if now - st.bind_started >= self.tun.bind_timeout_s:
                     self.counts["bind_unknown"] += 1
-                    self._finish_bind(st, "unknown", f"no answer in {now - st.bind_started:.2f} s ({status})")
+                    self._finish_bind_locked(st, UNKNOWN, f"no answer in {now - st.bind_started:.2f} s")
                     return
-                delay = _wait_s(reply, self._wall(), self.tun.retry_s) if status == "wait" else self.tun.retry_s
-                again = dict(job)
+                delay, again = self.tun.retry_s, dict(job)
             heapq.heappush(self._timed, (now + max(delay, 0.0), next(self._seq), "bind", rid, again, b""))
             self._lock.notify_all()
 
-    def _finish_bind(self, st: _Req, status: str, detail: str = "", version: int = 0) -> None:
-        """Under self._lock: the loader's answer is final."""
-        st.bind_answer = BindAnswer(st.bind_id, status, dict(st.bind_pages), version, detail,
-                                    self._clock() - st.bind_started)
+    def _take_targets_locked(self, st: _Req, got: _BindReply, job: dict) -> None:
+        """Under self._lock: the write targets of any of the request's bind answers (they are the request's, not the
+        bind's: a bind asked again returns the same ones)."""
+        if got.write is not None and st.write is None and not st.lost_sent:
+            if got.write.first != st.blocks or len(got.write.pages) != len(st.win_blocks):
+                self.counts["write_mismatch"] += 1
+                _warn(self.counts["write_mismatch"], f"request {st.drid}: a window write for end {got.write.first} of "
+                      f"{len(got.write.pages)} pages, this rank's is end {st.blocks} of {len(st.win_blocks)}")
+                self._send_locked(st.rid, "copied", rid=st.drid, failed=[got.write.task])
+                self._send_locked(st.rid, "copied", rid=st.drid, drained=[got.write.task])
+            else:
+                st.write = got.write
+                if st.win_given_up:  # given up before its target came: the directory hears it now
+                    self._fail_window_locked(st)
+        if got.fa_write and not st.fa_writes:
+            st.fa_writes = got.fa_write
+            st.fa_slot = {t.first + k: (i, k) for i, t in enumerate(got.fa_write) for k in range(len(t.pages))}
+        if st.write is not None or (job["from"] == 0 and job["win_pages"] > 0):
+            st.write_final = st.write is None  # a first-round answer without one: the directory had no room
+            st.write_event.set()
+
+    def _finish_bind_locked(self, st: _Req, status: str, detail: str = "") -> None:
+        """Under self._lock: the bind's answer is final (the loader's, and the write target's)."""
+        st.bind_answer = BindAnswer(st.bind_id, status, dict(st.fa_pages), tuple(st.win_pages), tuple(st.grants),
+                                    detail, self._clock() - st.bind_started)
         st.bind_event.set()
+        if st.write is None:
+            st.write_final = True
+            st.write_event.set()
 
     def take_bind(self, rid: int, timeout_s: Optional[float] = None) -> BindAnswer:
         """The loader's side: the final bind answer (waits, bounded; "unknown" past the bind deadline)."""
         with self._lock:
             st = self._state(rid)
             if st is None or not st.bind_id:
-                return BindAnswer(0, "unknown", detail="no bind for this request")
+                return BindAnswer(0, UNKNOWN, detail="no bind for this request")
         timeout = self.tun.bind_timeout_s + self.tun.bind_wait_s + 1.0 if timeout_s is None else timeout_s
         started = self._clock()
         if not st.bind_event.wait(timeout):
             with self._lock:
                 if st.bind_answer is None:
                     self.counts["bind_unknown"] += 1
-                    self._finish_bind(st, "unknown", f"no final bind answer in {timeout:.1f} s")
+                    self._finish_bind_locked(st, UNKNOWN, f"no final bind answer in {timeout:.1f} s")
         self.wait_s["bind"] += self._clock() - started
         with self._lock:
             got = st.bind_answer
-        return got if got is not None else BindAnswer(st.bind_id, "unknown", detail="released while binding")
+        return got if got is not None else BindAnswer(st.bind_id, UNKNOWN, detail="released while binding")
+
+    def _return_grants_locked(self, st: _Req) -> int:
+        """Under self._lock: `load_done` for every grant of the request not given back yet (its copies ran, or never
+        will: the copier drains its stream before it raises)."""
+        n = 0
+        for gid in st.grants:
+            if gid not in st.grants_done:
+                st.grants_done.add(gid)
+                self._send_locked(st.rid, "load_done", rid=st.drid, grant=gid)
+                n += 1
+        self.counts["grants_returned"] += n
+        return n
 
     # ---- 3. load (a loader thread) ----
 
@@ -1012,33 +1246,43 @@ class CtxPool:
 
     def load(self, rid: int, pages: Sequence[Tuple[int, bytes, int]], copier, *,
              wait_ready: Optional[Callable[[], None]] = None) -> LoadResult:
-        """Load a confirmed reservation's pages ((group, block hash, page index) each) on `copier`'s stream: bind
-        answer, copies, `load_done`, read-back (see the module doc). Never raises: a failure returns ok=False and
-        sends the final `load_done` (every read count and pin goes back), re-offerable when a fresh lookup may serve
-        the request."""
+        """Load a confirmed reservation's pages ((group, block hash, page index) each) on `copier`'s stream: the bind
+        answer, the copies, `load_done`, the read-back (see the module doc). Never raises: a failure gives the grants
+        back and returns ok=False, re-offerable when a fresh lookup may serve the request."""
         self.counts["loads"] += 1
         with self._lock:
             st = self._state(rid)
-        if st is None or not st.bind_id:
+            if st is not None and st.bind_load:
+                st.load_started = True
+        if st is None or not st.bind_load:
             return self._load_failed(st, "no bind for this request", reoffer=True)
         answer = self.take_bind(rid)
-        if answer.status != "ok":
-            return self._load_failed(st, f"bind {answer.status}: {answer.detail}", reoffer=True)
+        if answer.status != OK:
+            return self._load_failed(st, f"bind {answer.status}: {answer.detail}", reoffer=answer.status != REFUSED)
+        if st.snapshot and answer.win and len(answer.win) != len(st.snapshot):
+            return self._load_failed(st, f"the end's window snapshot has {len(answer.win)} pages, this rank reads "
+                                     f"{len(st.snapshot)} (another rewind tail?)", reoffer=False)
         planned: Dict[Any, List[Tuple[Sequence[Tuple[int, int]], List[Tuple[int, int]]]]] = {}
         loaded: List[Tuple[int, int, BoundPage]] = []  # (group, page index, bound page)
         nbytes = 0
         try:
             for group, block_hash, page_index in pages:
+                group = int(group)
                 block = st.ordinal(block_hash)
-                bound = answer.pages.get((int(group), -1 if block is None else block))
+                bound = None
+                if block is not None and group == self.fa_group:
+                    bound = answer.fa.get(block)
+                elif block is not None and group == self.win_group:
+                    slot = st.snapshot_slot.get(block)
+                    bound = answer.win[slot] if slot is not None and slot < len(answer.win) else None
                 if bound is None:
                     self.counts["bind_short"] += 1
                     return self._load_failed(st, f"layer group {group} block {block} is not in the bind", True)
-                regions = [(int(a), int(n)) for a, n in self.device_regions(int(group), int(page_index))]
+                regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
                 spans = self._spans(bound.runs)
                 source = self.arenas.source(bound.runs[0])
                 planned.setdefault(source, []).append((regions, spans))
-                loaded.append((int(group), int(page_index), bound))
+                loaded.append((group, int(page_index), bound))
                 nbytes += sum(n for _, n in regions)
         except Exception as exc:  # noqa: BLE001 - an arena that cannot be reached: the request restarts
             return self._load_failed(st, f"{type(exc).__name__}: {exc}", reoffer=True)
@@ -1050,34 +1294,32 @@ class CtxPool:
             self._wait_copies(copier, tickets)
         except Exception as exc:  # noqa: BLE001 - the copier drained the stream before it raised (I3)
             return self._load_failed(st, f"copy failed: {type(exc).__name__}: {exc}", reoffer=True)
-        moved = sum(1 for _g, _i, bound in loaded if bound.move)
         with self._lock:
-            st.reads_held = False
             st.loaded = True
-            self.counts["load_done"] += 1
+            st.loaded_end = int(st.bind_job["hit"]) if st.bind_job is not None else 0
             self.counts["load_pages"] += len(loaded)
             self.counts["load_bytes"] += nbytes
-            self.counts["load_moved_pages"] = self.counts.get("load_moved_pages", 0) + moved
-        self._send("load_done", st.rid, rid=st.rid, urid=st.urid, bind=st.bind_id, final=False, reason="copied")
+            self.counts["load_moved_pages"] += sum(1 for _g, _i, bound in loaded if bound.move)
+            self._return_grants_locked(st)  # the copies reading the grains ran: the read counts go back (I3)
         posted = self._read_back(st, loaded, copier)
         self._maybe_report()
         return LoadResult(True, pages=len(loaded), nbytes=nbytes, readback_pages=posted)
 
     @staticmethod
     def _wait_copies(copier, tickets) -> None:
-        """Every copy of `tickets` ran: only now may `load_done` give the source slots back (I3)."""
+        """Every copy of `tickets` ran: only now may `load_done` give the source grains back (I3)."""
         for ticket in tickets:
             copier.wait(ticket)
 
     def _load_failed(self, st: Optional[_Req], reason: str, reoffer: bool) -> LoadResult:
         self.counts["load_failed"] += 1
-        _warn(self.counts["load_failed"], f"request {None if st is None else st.rid}: load failed ({reason}); the "
-              "request restarts" + (" with a fresh lookup" if reoffer else ""))
+        _warn(self.counts["load_failed"], f"request {None if st is None else st.drid}: load failed ({reason}); the "
+              "request restarts" + (" with a fresh lookup" if reoffer else " without the pool's prefix"))
         if st is not None:
             with self._lock:
                 st.end_reason = st.end_reason or "load_failed"
                 if self._state(st.rid) is st:
-                    self._final_locked(st, "load_failed")
+                    self._return_grants_locked(st)
                     st.answer = None  # the restart asks again (the old answer was too optimistic)
                     st.queued = False
         return LoadResult(False, reoffer=reoffer, reason=reason)
@@ -1100,7 +1342,7 @@ class CtxPool:
         with self._lock:
             st.readback_posting = True
             st.verify_deadline = self._clock() + self.tun.verify_timeout_s
-            bind_id = st.bind_id
+            bind_id, grants = st.bind_id, list(st.grants)
         outstanding: Deque[Any] = deque()
         try:
             by_group: Dict[int, List[Tuple[int, BoundPage]]] = {}
@@ -1121,9 +1363,9 @@ class CtxPool:
                         copies = [([(int(a), int(n)) for a, n in self.device_regions(group, page_index)],
                                    [(region.address + j * gpp * GRAIN_BYTES, gpp * GRAIN_BYTES)])
                                   for j, (page_index, _bound) in enumerate(chunk)]
-                        header = {"kind": "readback", "group": group, "pages": pages, "rid": st.rid,
-                                  "version": bind_id, "meta": {"rid": st.rid, "urid": st.urid, "bind": bind_id}}
-                        sigs = pack_sigs([bound.sig for _, bound in chunk])
+                        header = {"kind": "readback", "group": group, "pages": pages, "rid": st.drid, "version": 0,
+                                  "meta": {"grants": grants}}
+                        sigs = pack_u64([bound.sig for _, bound in chunk])
                         with self._lock:
                             st.readbacks += 1
                         counted = True
@@ -1144,9 +1386,9 @@ class CtxPool:
             self._wait_copies(copier, outstanding)
         except Exception as exc:  # noqa: BLE001 - unverifiable: the request fails at the send gate
             with self._lock:
-                if st.verdict is None or st.verdict.ok:
+                if self._state(st.rid) is st and st.bind_id == bind_id and (st.verdict is None or st.verdict.ok):
                     st.verdict = Verdict(False, f"readback_refused: not done: {type(exc).__name__}: {exc}")
-            self._lost(st, "readback_refused", 0, [], bind_id)
+                    self._lost_locked(st, "readback_refused")
             for ticket in outstanding:  # nothing queued may still read the pages once the load is reported
                 try:
                     copier.wait(ticket)
@@ -1177,12 +1419,13 @@ class CtxPool:
     def _post_readback(self, st: _Req, header: dict, sigs: bytes, region, bind_id: int) -> None:
         """After the read-back copies into `region` ran: the mover checks them against the writers' signatures."""
         def on_result(op: str, fields: dict, _payload: bytes) -> None:
-            self._on_verified(st, region, fields, bind_id)
+            self._on_verified(st, region, fields, bind_id, header["meta"]["grants"])
 
         try:
             self.mover.post(header, sigs, on_result)
         except Exception as exc:  # noqa: BLE001 - a check the mover cannot take is a failed check
-            self._on_verified(st, region, {"ok": False, "error": f"post failed: {type(exc).__name__}: {exc}"}, bind_id)
+            self._on_verified(st, region, {"ok": False, "error": f"post failed: {type(exc).__name__}: {exc}"},
+                              bind_id, header["meta"]["grants"])
             return
         self._check_posted(region)
 
@@ -1193,142 +1436,200 @@ class CtxPool:
         """The mover answered for a slice: free again (after its copies, which `RegionPool.release` also guards)."""
         self.check.release(region)
 
-    def _on_verified(self, st: _Req, region, fields: dict, bind_id: int) -> None:
-        """The mover's `verified` (its reader thread) for a read-back of bind `bind_id`. An answer for a bind that is
-        no longer the request's (it was released and bound again) frees its slice and voids that bind's unit when
-        bad, but says nothing about the current bind's verdict."""
+    def _on_verified(self, st: _Req, region, fields: dict, bind_id: int, grants: Sequence[int]) -> None:
+        """The mover's `verified` (its reader thread) for a read-back of bind `bind_id`. A bad one makes every object
+        of the load's grants suspect: `verified` from here too, since the mover's page indices are its task's, not the
+        grants' order the directory reads them in. An answer for a bind that is no longer the request's (released and
+        bound again) says nothing about the current bind's verdict."""
         self._check_done(region)
         bad = not fields.get("ok")
         why = ("readback_refused" if fields.get("error") else
                "readback_mismatch" if fields.get("mismatch_pages") else
                "readback_nonfinite" if fields.get("bad_pages") else "readback_failed")
         with self._lock:
-            if self._state(st.rid) is st and st.bind_id == bind_id:
+            current = self._state(st.rid) is st and st.bind_id == bind_id
+            if current:
                 st.readbacks -= 1
                 if bad and (st.verdict is None or st.verdict.ok):
                     st.verdict = Verdict(False, f"{why}: {fields.get('error') or fields.get('first') or fields}")
                 self._settle_locked(st)
             if bad:
                 self.counts["readback_bad"] += 1
-        if bad:
-            self._lost(st, why, int(fields.get("mismatch_pages", 0) or 0), fields.get("first") or [], bind_id)
+                _warn(self.counts["readback_bad"], f"request {st.drid}: {why}; the objects of its grants "
+                      f"{list(grants)} are given up")
+                if grants and why != "readback_refused":
+                    self.counts["suspect_grants"] += len(grants)
+                    self._send_locked(st.rid, "verified", rid=st.drid, ok=False, error=f"context read-back: {why}",
+                                      meta={"grants": list(grants)}, mismatch=[], mismatch_pages=0)
+                if current:
+                    self._lost_locked(st, why)
 
     def _settle_locked(self, st: _Req) -> None:
         if st.verdict is None and st.loaded and not st.readback_posting and st.readbacks <= 0:
             st.verdict = Verdict(True, "read back")
         self._lock.notify_all()
 
-    def _lost(self, st: _Req, reason: str, pages: int, first, bind_id: int) -> None:
-        """`lost` for the unit bind `bind_id` read from, once per bind."""
-        with self._lock:
-            if bind_id in st.lost_binds:
-                return
-            st.lost_binds.add(bind_id)
-            self.counts["lost"] += 1
-        _warn(self.counts["lost"], f"request {st.rid} (bind {bind_id}): {reason}; its unit is void")
-        self._send("lost", st.rid, rid=st.rid, urid=st.urid, bind=bind_id, reason=reason, pages=pages,
-                   first=list(first)[:4])
-
     # ---- the send gate's question ----
 
     def verdict(self, rid: int) -> Optional[Verdict]:
-        """None while a load's read-back is unanswered; ok for a request without a load (or not in the pool);
-        a verdict past the verify timeout is bad (counted, `lost`)."""
-        timed_out = None
+        """None while a load's read-back is unanswered; ok for a request without a load (or not in the pool); a
+        verdict past the verify timeout is bad (counted, `lost`)."""
         with self._lock:
             st = self._state(rid)
-            if st is None or not st.bind_id:
+            if st is None or not st.bind_load:
                 return Verdict(True, "no load")
             if st.verdict is not None:
                 return st.verdict
-            if st.loaded and st.verify_deadline and self._clock() > st.verify_deadline:
-                st.verdict = Verdict(False, f"verify_timeout: no verdict in {self.tun.verify_timeout_s:.0f} s")
-                self.counts["verify_timeouts"] += 1
-                timed_out = st
-            else:
+            if not (st.loaded and st.verify_deadline and self._clock() > st.verify_deadline):
                 return None
-        self._lost(timed_out, "verify_timeout", 0, [], timed_out.bind_id)
-        return timed_out.verdict
+            st.verdict = Verdict(False, f"verify_timeout: no verdict in {self.tun.verify_timeout_s:.0f} s")
+            self.counts["verify_timeouts"] += 1
+            self._lost_locked(st, "verify_timeout")
+            return st.verdict
 
     # ---- 4. saves (the executor thread's wait_for_save; the save completer) ----
 
-    def note_unit(self, rid: int, end_block: Optional[int], resume_block: Optional[int]) -> None:
-        """Where the request's prompt ends (its new end unit) and the point it resumed from (the end it may
-        supersede; the directory decides when, I13)."""
-        with self._lock:
-            st = self._state(rid)
-            if st is not None:
-                st.end_block = None if end_block is None else int(end_block)
-                st.resume_block = None if resume_block is None else int(resume_block)
+    def _write_for(self, st: _Req) -> Optional[WriteTarget]:
+        """The request's window write target; not in yet, waited for a bounded moment (executor thread, no lock)."""
+        if st.write is not None or st.write_final:
+            return st.write
+        started = self._clock()
+        self.counts["write_waits"] += 1
+        st.write_event.wait(self.tun.write_wait_s)
+        self.wait_s["write"] += self._clock() - started
+        return st.write
 
     def snapshot(self, saves: Sequence[Any], *, order_after: Optional[Callable[[], None]] = None,
                  order_before: Optional[Callable[[], None]] = None) -> int:
         """Copy-on-save into the arena, in the pass (executor thread): `saves` are RequestTransfers (request_id,
         pages of PageTransfer(block_hash, layer_group_id, page_index)). `order_after()` makes the copy stream wait
         for the pass; `order_before()` makes the pass's stream wait for the copies (nothing reuses a page before its
-        copy read it). Pages no grain is free for are dropped (counted). Returns the pages copied."""
-        tasks: Dict[Tuple[int, int, str], _SignTask] = {}
+        copy read it). A full-attention page no ring grain is free for is dropped (counted: its block has no writer
+        signature, so the new end is not registered); a window page without its write target gives the window up.
+        Returns the pages copied."""
         rows: List[Tuple[Sequence[Tuple[int, int]], List[Tuple[int, int]]]] = []
+        step = _Pass([], [], [], [], [])
         for entry in saves:
             with self._lock:
                 st = self._state(entry.request_id)
-            if st is None:
-                continue  # not in the pool (it bypassed the lookup): nothing of it is signed
+                if st is None:
+                    continue  # not in the pool (it bypassed the lookup): nothing of it is signed
+                if st.lost_sent:
+                    self.counts["save_after_lost"] += len(entry.pages)
+                    continue
+                st.writes_inflight += 1  # nothing of this pass may land unseen past a `lost` (drained)
+                step.holders.append(st)
+            ring: List[Tuple[int, Tuple[Grains, ...]]] = []
+            win_pages: Set[int] = set()
+            fa_pages: Dict[int, Set[int]] = {}
             for page in entry.pages:
                 group = int(page.layer_group_id)
                 block = st.ordinal(page.block_hash)
                 if block is None:
                     continue
-                kind = "fa" if group in self.fa_groups else "window"
-                own = kind == "window" or self.mode == "copy"
-                runs = (self.lease if own else self.ring).take(self._gpp[group])
-                if runs is None:
-                    self.counts["save_dropped"] += 1
-                    _warn(self.counts["save_dropped"], f"no {'lease' if own else 'ring'} grains for a {kind} page "
-                          f"of request {st.rid}: not saved")
-                    continue
-                key = (st.rid, group, kind)
-                task = tasks.get(key)
-                if task is None:
-                    task = tasks[key] = _SignTask(st.rid, group, kind, [], [], own, {
-                        "rid": st.rid, "urid": st.urid, "kind": kind, "end": st.end_block, "resume": st.resume_block,
-                        "own": own})
-                task.blocks.append(block)
-                task.runs.append(runs)
-                rows.append(([(int(a), int(n)) for a, n in self.device_regions(group, int(page.page_index))],
-                             self.local_arena.spans(runs)))
+                device = [(int(a), int(n)) for a, n in self.device_regions(group, int(page.page_index))]
+                if group == self.fa_group:
+                    runs = self.ring.take(self._gpp[group])
+                    if runs is None:
+                        self.counts["save_dropped"] += 1
+                        _warn(self.counts["save_dropped"], f"no ring grains for block {block} of request {st.drid}: "
+                              "not signed")
+                        continue
+                    rows.append((device, self.local_arena.spans(runs)))
+                    ring.append((block, runs))
+                    where = st.fa_slot.get(block) if self.mode == "copy" else None
+                    if self.mode == "copy" and where is None:
+                        self.counts["fa_write_missing"] += 1
+                    elif where is not None:
+                        try:
+                            rows.append((device, self._spans(st.fa_writes[where[0]].pages[where[1]])))
+                            fa_pages.setdefault(where[0], set()).add(where[1])
+                        except Exception:  # noqa: BLE001 - its arena is not reachable: that task never lands
+                            self.counts["fa_write_missing"] += 1
+                elif group == self.win_group:
+                    slot = st.win_slot.get(block)
+                    if slot is None or st.win_done:
+                        self.counts["win_unlisted"] += int(slot is None)
+                        continue
+                    write = self._write_for(st)
+                    try:
+                        if write is None:
+                            raise LookupError("no window write target")
+                        rows.append((device, self._spans(write.pages[slot])))
+                        win_pages.add(slot)
+                    except Exception as exc:  # noqa: BLE001 - the window cannot be whole: given up, never wrong
+                        with self._lock:
+                            self._give_up_window_locked(st, f"{type(exc).__name__}: {exc}")
+            ring.sort(key=lambda x: x[0])
+            for block, runs in ring:  # one sign task per contiguous block range (`sig` meta first)
+                last = step.signs[-1] if step.signs and step.signs[-1].st is st else None
+                if last is not None and last.meta["first"] + len(last.pages) == block:
+                    last.pages.append(runs)
+                else:
+                    step.signs.append(_SignTask(st, self.fa_group, [runs], {"first": block}))
+            if win_pages or fa_pages:
+                step.touched.append((st, [st.fa_writes[t].task for t in fa_pages]))
+            with self._lock:
+                if win_pages and not st.win_done:
+                    st.win_written |= win_pages
+                    self.counts["win_pages"] += len(win_pages)
+                    if st.write is not None and len(st.win_written) == len(st.write.pages):
+                        st.win_done = True  # whole with this pass: signed once its copies ran
+                        step.windows.append(st)
+                for target, done in fa_pages.items():
+                    have = st.fa_written.setdefault(target, set())
+                    have |= done
+                    self.counts["fa_write_pages"] += len(done)
+                    if len(have) == len(st.fa_writes[target].pages) and target not in st.fa_reported:
+                        st.fa_reported.add(target)
+                        step.fa_tasks.append((st, st.fa_writes[target].task))
         if not rows:
+            self._passed(step)  # nothing was queued: what the pass held is let go at once
             return 0
-        listed = list(tasks.values())
         if order_after is not None:
             order_after()
-        ticket = self._submit(self.save_copier, plan_copies(rows, to_host=True),
-                              then=lambda _t, ts=listed: self._signs_ready(ts))
+        try:
+            ticket = self._submit(self.save_copier, plan_copies(rows, to_host=True),
+                                  then=lambda _t, s=step: self._saved(s))
+        except BaseException:
+            # The copier drained the stream before it raised, but some of the pass's pages were never written: no
+            # sign task of the pass goes out, and every window and copy-mode write it touched is given up (signed
+            # later, a snapshot would register bytes nobody wrote).
+            for task in step.signs:
+                self.ring.give_back([g for runs in task.pages for g in runs])
+            step.signs, step.windows, step.fa_tasks = [], [], []
+            with self._lock:
+                for st, tasks in step.touched:
+                    self._give_up_window_locked(st, "the snapshot's copies failed", force=True)
+                    for task in tasks:
+                        self._send_locked(st.rid, "copied", rid=st.drid, failed=[task])
+                        st.drain.add(task)
+            self._passed(step)
+            raise
         if order_before is not None:
             order_before()
         self.counts["save_pages"] += len(rows)
         with self._save_cv:
-            self._saves.append((ticket, listed))
+            self._saves.append((ticket, step))
             self._save_cv.notify_all()
         return len(rows)
 
-    def _signs_ready(self, tasks: List[_SignTask]) -> None:
-        """A save ticket's copies ran (any thread): its sign tasks may go to the mover (the completer posts them)."""
+    def _saved(self, step: _Pass) -> None:
+        """A save ticket's copies ran (any thread): what follows goes out from the completer."""
         with self._save_cv:
-            self._sign_ready.append(tasks)
+            self._sign_ready.append(step)
             self._save_cv.notify_all()
 
     def complete_saves(self, block: bool = False) -> int:
-        """Post the sign tasks whose copies ran, then wait for the oldest save ticket (the completer's work)."""
+        """Post what follows the saves whose copies ran, then wait for the oldest save ticket (the completer's work);
+        returns the sign tasks posted."""
         posted = 0
         while True:
             with self._save_cv:
                 ready = list(self._sign_ready)
                 self._sign_ready.clear()
-            for tasks in ready:
-                for task in tasks:
-                    self._post_sign(task)
-                    posted += 1
+            for step in ready:
+                posted += self._passed(step)
             with self._save_cv:
                 while not self._saves and not self._sign_ready and block and not self._closed:
                     self._save_cv.wait(0.5)
@@ -1336,25 +1637,50 @@ class CtxPool:
                     continue
                 if not self._saves:
                     return posted
-                ticket, _tasks = self._saves.popleft()
-            self.save_copier.wait(ticket)  # its `then` queues the tasks
-            if not block and not self._saves and not self._sign_ready:
-                return posted
+                ticket, _step = self._saves.popleft()
+            self.save_copier.wait(ticket)  # its `then` queues what follows, posted on the next round
 
     def _save_loop(self) -> None:
         while not self._closed:
             try:
                 self.complete_saves(block=True)
             except Exception as exc:  # noqa: BLE001 - counted; the pages of that pass are not signed
-                self.counts["save_errors"] = self.counts.get("save_errors", 0) + 1
+                self.counts["save_errors"] += 1
                 _warn(self.counts["save_errors"], f"save completer: {type(exc).__name__}: {exc}")
 
+    def _passed(self, step: _Pass) -> int:
+        """A pass's copies ran: its full-attention sign tasks, the window snapshots it made whole, the copy-mode tasks
+        it finished; then its writes are no longer in flight. Returns the sign tasks posted."""
+        posted = 0
+        for task in step.signs:
+            if task.st.lost_sent:  # nothing of the request is registered any more: the ring range is free again
+                self.ring.give_back([g for runs in task.pages for g in runs])
+                continue
+            self._post_sign(task)
+            posted += 1
+        for st in step.windows:
+            with self._lock:
+                write = None if st.lost_sent else st.write
+                if write is not None:
+                    st.signs_inflight += 1
+            if write is not None:
+                self._post_sign(_SignTask(st, self.win_group, list(write.pages), {"task": write.task},
+                                          write.version, ring=False))
+                posted += 1
+        with self._lock:
+            for st, task in step.fa_tasks:
+                if not st.lost_sent:
+                    self.counts["fa_tasks_copied"] += 1
+                    self._send_locked(st.rid, "copied", rid=st.drid, tasks=[task])
+            for st in step.holders:
+                st.writes_inflight -= 1
+                self._drained_locked(st)
+        return posted
+
     def _post_sign(self, task: _SignTask) -> None:
-        meta = dict(task.meta, blocks=task.blocks)
-        if task.own:
-            meta["grains"] = [[g.as_list()[1:] for g in runs] for runs in task.runs]
-        header = {"kind": "sign", "group": task.group, "pages": [[g.as_list()[1:] for g in runs] for runs in task.runs],
-                  "rid": task.rid, "version": 0, "meta": meta}
+        pages = [[g.as_list()[1:] for g in runs] for runs in task.pages]
+        header = {"kind": "sign", "group": task.group, "pages": pages, "rid": task.st.drid, "version": task.version,
+                  "meta": dict(task.meta)}
         self.counts["sign_tasks"] += 1
 
         def on_result(op: str, fields: dict, _payload: bytes) -> None:
@@ -1362,55 +1688,88 @@ class CtxPool:
 
         try:
             self.mover.post(header, b"", on_result)
-        except Exception as exc:  # noqa: BLE001 - not signed: the grains go back, the blocks have no signature
+        except Exception as exc:  # noqa: BLE001 - not signed: the blocks have no writer signature
             self._on_signed(task, {"ok": False, "error": f"post failed: {type(exc).__name__}: {exc}"})
             return
         self._sign_posted(task)
 
     def _sign_posted(self, task: _SignTask) -> None:
-        """A sign task is with the mover: its grains stay out until it answered (`_sign_done`)."""
+        """A sign task is with the mover: a ring range stays out until it answered (`_sign_done`)."""
 
     def _sign_done(self, task: _SignTask, ok: bool) -> None:
-        """A ring range is reused only once the mover read it (I3); leased grains stay the directory's once
-        signed, and come back to the rank when refused."""
-        if not task.own:
-            for runs in task.runs:
-                self.ring.give_back(runs)
-        elif not ok:
-            for runs in task.runs:
-                self.lease.give_back(runs)
+        """A ring range is reused only once the mover read it (I3)."""
+        if task.ring:
+            self.ring.give_back([g for runs in task.pages for g in runs])
 
     def _on_signed(self, task: _SignTask, fields: dict) -> None:
-        """The mover's `sig` / `win_landed` (its reader thread)."""
+        """The mover's `sig` / `win_landed` (its reader thread; the directory has its own copy)."""
         ok = bool(fields.get("ok"))
         if not ok:
-            self.counts["sign_refused"] += 1
-            _warn(self.counts["sign_refused"], f"request {task.rid}: the mover refused to sign {len(task.runs)} "
-                  f"{task.kind} pages of group {task.group}: {fields.get('error') or fields.get('regions')}")
+            self.counts["sign_refused" if task.ring else "win_refused"] += 1
+            _warn(self.counts["sign_refused"] + self.counts["win_refused"], f"request {task.st.drid}: the mover "
+                  f"refused to sign {len(task.pages)} pages of group {task.group}: "
+                  f"{fields.get('error') or fields.get('regions')}")
         self._sign_done(task, ok)
+        if not task.ring:
+            with self._lock:
+                task.st.signs_inflight -= 1
+                self.counts["win_signed"] += int(ok)
+                self._drained_locked(task.st)
+
+    def _give_up_window_locked(self, st: _Req, why: str, force: bool = False) -> None:
+        """Under self._lock: the new end's window snapshot cannot be whole -- the directory fails its write task now
+        (`copied` failed) and gets its grains back once nothing of this rank writes them (`copied` drained, a
+        message of its own: the directory reads drained before failed). The new end is then not registered.
+        `force`: also a window marked whole whose sign task has not gone out (its last pass failed)."""
+        if st.win_done and not force:
+            return
+        st.win_done = st.win_given_up = True
+        self.counts["win_given_up"] += 1
+        _warn(self.counts["win_given_up"], f"request {st.drid}: {why}; its new end is not registered")
+        if st.write is not None:
+            self._fail_window_locked(st)
+
+    def _fail_window_locked(self, st: _Req) -> None:
+        if not st.lost_sent:
+            self._send_locked(st.rid, "copied", rid=st.drid, failed=[st.write.task])
+            st.drain.add(st.write.task)
+            self._drained_locked(st)
+
+    def _drained_locked(self, st: _Req) -> None:
+        """Under self._lock: once nothing of this rank can still write or sign the request's grains, the tasks
+        waiting for that are reported drained."""
+        if st.drain and st.writes_inflight <= 0 and st.signs_inflight <= 0:
+            tasks, st.drain = sorted(st.drain), set()
+            self.counts["drained_late"] += 1
+            self._send_locked(st.rid, "copied", rid=st.drid, drained=tasks)
 
     # ---- 5. hand-off, and the page-freeing paths ----
 
-    def handoff(self, rid: int, peers: Sequence[Tuple[str, int, int]]) -> bool:
-        """`release_transfer` succeeded (executor thread): the generation rank owns the request's blocks. Void after
-        the request was released (I8): nothing is sent. Returns whether it was sent."""
+    def handoff(self, rid: int, peers: Sequence[Tuple[str, int, int]], max_new: Optional[int] = None) -> bool:
+        """`release_transfer` succeeded (executor thread): the generation rank owns the request's blocks. Void after the
+        request was released or lost (I8): nothing is sent. `max_new`: the request's maximum new tokens (the
+        directory's short-decode valve, 2.2 rule 5). Returns whether it was sent."""
         with self._lock:
             st = self._state(rid)
-            if st is None:
-                if int(rid) in self._tombstones:
+            if st is None or st.lost_sent:
+                if st is not None or int(rid) in self._tombstones:
                     self.counts["handoff_void"] += 1
                 return False
             if not peers:
                 self.counts["handoff_no_peer"] += 1
+            self.counts["handoff_extra_peers"] += max(0, len(peers) - 1)  # one generation rank owns the request
             del self._req[st.rid]
             self._kept.pop(st.rid, None)
             self._tombstone_locked(st.rid)
-            st.pins_held = st.reads_held = False
+            st.handed = True
+            self._return_grants_locked(st)
+            name, rank, peer_rid = peers[0] if peers else ("", -1, "")
+            fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
+                      "loaded": st.loaded_end if st.loaded else 0, "copy": False}
+            if max_new is not None:
+                fields["max_new"] = int(max_new)
             self.counts["handoffs"] += 1
-            self._outbox.append(("send", st.rid, {"op": "handoff", "rid": st.rid, "urid": st.urid, "bind": st.bind_id,
-                                                  "gen": [list(p) for p in peers], "end": st.end_block,
-                                                  "resume": st.resume_block}, b""))
-            self._lock.notify_all()
+            self._send_locked(st.rid, "handoff", **fields)
         return True
 
     def note_end(self, rid: int, reason: str) -> None:
@@ -1421,55 +1780,63 @@ class CtxPool:
                 st.end_reason = str(reason)
 
     def release(self, rid: int, reason: str = "", keep: bool = False) -> bool:
-        """The request's pages are being freed (the connector's request_reset): any path that frees them before the
-        hand-off -- load failure restart, send failure, cancel, error, timeout (2.7). In M1 the host copy is pinned
-        to the hand-off, so the directory loses nothing: the read counts and pins go back with a final load_done.
-        After a hand-off there is nothing to do. `keep`: the request runs again (a claim that did not fit the pass, a
-        failed load's restart) -- its bind is over but its lookup answer stays (a failed load dropped it already),
-        and it is not tombstoned. Returns whether a final load_done was queued."""
+        """The request's pages are being freed (the connector's request_reset) before its hand-off: send failure,
+        cancel, error, timeout (2.7) -- its grants go back, then `lost`; a host copy it resumed from is not freed by it.
+        `keep`: the request runs again under the same id (a claim that did not fit the pass, a failed load's
+        restart): only its grants go back, its write target and lookup answer stay (a failed load dropped the answer
+        already), and it is not tombstoned. Returns whether the request was known here."""
         with self._lock:
             st = self._state(rid)
             if st is None:
                 return False
             self.counts["released"] += 1
-            # A reason noted by who saw the failure (the coordinator: send_failed, timeout) beats the request's own.
-            sent = self._final_locked(st, st.end_reason or reason or "freed")
             st.bind_event.set()
-            if keep:
-                self.counts["kept"] = self.counts.get("kept", 0) + 1
-                st.bind_id, st.bind_answer, st.bind_pages, st.bind_job = 0, None, {}, None
-                st.loaded, st.verdict, st.readbacks, st.end_reason = False, None, 0, ""
-                st.index = None
-                self._kept[st.rid] = None
-                while len(self._kept) > self.tun.max_kept:  # kept for a request that never came back: let it go
-                    old_rid, _ = self._kept.popitem(last=False)
-                    old = self._req.pop(old_rid, None)
-                    if old is not None:
-                        self.counts["kept_dropped"] = self.counts.get("kept_dropped", 0) + 1
-                        self._release_locked(old, "kept_dropped")
-                return sent
-            del self._req[st.rid]
-            self._kept.pop(st.rid, None)
-            st.queued = False
-            self._tombstone_locked(st.rid)
-            return sent
+            if not keep:
+                del self._req[st.rid]
+                self._kept.pop(st.rid, None)
+                self._tombstone_locked(st.rid)
+                # A reason noted by who saw the failure (the coordinator: send_failed, timeout) beats the request's.
+                self._end_locked(st, st.end_reason or reason or "freed")
+                return True
+            self.counts["kept"] += 1
+            self._return_grants_locked(st)
+            st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
+            st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot = {}, (), (), {}
+            st.grants, st.grants_done = [], set()
+            st.load_started = st.loaded = False
+            st.loaded_end, st.verdict, st.readbacks, st.end_reason = 0, None, 0, ""
+            if not st.win_done:
+                st.win_written = set()  # the run again writes the whole snapshot into the same target
+            st.index = None
+            self._kept[st.rid] = None
+            while len(self._kept) > self.tun.max_kept:  # kept for a request that never came back: let it go
+                old_rid, _ = self._kept.popitem(last=False)
+                old = self._req.pop(old_rid, None)
+                if old is not None:
+                    self.counts["kept_dropped"] += 1
+                    self._tombstone_locked(old_rid)
+                    self._end_locked(old, "kept_dropped")
+            return True
 
-    def _release_locked(self, st: _Req, reason: str) -> bool:
-        """Under self._lock: an evicted state (see `_new_state`)."""
+    def _end_locked(self, st: _Req, why: str) -> None:
+        """Under self._lock: the request is gone here before its hand-off (released, evicted)."""
         st.queued = False
         st.bind_event.set()
-        self._tombstone_locked(st.rid)
-        return self._final_locked(st, reason)
+        self._return_grants_locked(st)
+        self._lost_locked(st, why)
 
-    def _final_locked(self, st: _Req, reason: str) -> bool:
-        if not (st.pins_held or st.reads_held):
-            return False
-        st.pins_held = st.reads_held = False
-        self.counts["release_final"] += 1
-        self._outbox.append(("send", st.rid, {"op": "load_done", "rid": st.rid, "urid": st.urid, "bind": st.bind_id,
-                                              "final": True, "reason": reason}, b""))
-        self._lock.notify_all()
-        return True
+    def _lost_locked(self, st: _Req, why: str) -> None:
+        """Under self._lock: `lost` once (side ctx): the directory drops what only the request held and tombstones
+        it. `drained` when no copy or signing of this rank can still touch its grains, else its write tasks are
+        reported drained once they ran."""
+        if st.lost_sent or st.handed:
+            return
+        st.lost_sent = True
+        self.counts["lost"] += 1
+        drained = st.writes_inflight <= 0 and st.signs_inflight <= 0
+        self._send_locked(st.rid, "lost", rid=st.drid, why=str(why), side="ctx", drained=drained)
+        if not drained:
+            st.drain.update(st.tasks())
 
     def _tombstone_locked(self, rid: int) -> None:
         self._tombstones[int(rid)] = None
@@ -1482,8 +1849,8 @@ class CtxPool:
         with self._lock:
             live = len(self._req)
         return {"counts": dict(self.counts), "wait_s": {k: round(v, 3) for k, v in self.wait_s.items()},
-                "requests": live, "ring_free": self.ring.free_grains(), "lease_free": self.lease.free_grains(),
-                "check_out": self.check.in_use(), "directory": dict(self.directory.counts)}
+                "requests": live, "ring_free": self.ring.free_grains(), "check_out": self.check.in_use(),
+                "directory": dict(self.directory.counts)}
 
     def _maybe_report(self) -> None:
         now = self._clock()
@@ -1601,9 +1968,10 @@ class SendGate:
 
 def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]], rank: int,
                    device_index: Optional[int], load_streams: Sequence[Any], save_stream: Any) -> CtxPool:
-    """Attach to this machine's mover, map the arenas, say hello to the directory, and start the pool's threads.
-    `load_streams` / `save_stream`: CUDA streams (torch) the worker created on this rank's device, one per loader
-    thread and the copy-on-save one."""
+    """Attach to this machine's mover, map the arenas, say hello to the directory (once, with the layout), take this
+    rank's ring and check area from its machine's export, and start the pool's threads. `load_streams` /
+    `save_stream`: CUDA streams (torch) the worker created on this rank's device, one per loader thread and the
+    copy-on-save one."""
     from .layout import from_kv_layout
     from .mover import MoverLink, layout_doc
     from .remote import BatchCopier, RemoteArenas, SourceLimits
@@ -1619,30 +1987,34 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()
     if not socket_path:
         raise ValueError(f"the context side needs this machine's mover socket ({MOVER_SOCKET_ENV})")
-    mover = MoverLink(socket_path, fingerprint=layout.fingerprint(), rank=rank, role="ctx")
+    fingerprint = layout.fingerprint()
+    mover = MoverLink(socket_path, fingerprint=fingerprint, rank=rank, role="ctx")
     machine = mover.machine
     local = mover.import_arena(device=device_index)
     arenas = RemoteArenas(machine, device=device_index)
     arenas.set_local(local)
-    directory = DirectoryLink.connect(s.directory, machine=machine, timeout_s=tun.request_timeout_s)
-    hello = directory.hello(machine=machine, rank=rank, fingerprint=layout.fingerprint(), layout=layout_doc(layout),
-                            mode=s.mode, pid=os.getpid())
-    arenas.offer(hello.get("exports") or {})
     try:
         import torch
 
-        share = 1.0 / max(1, torch.cuda.device_count())
+        slots = max(1, torch.cuda.device_count())
     except Exception:  # noqa: BLE001
-        share = 0.25
-    limits = SourceLimits(machine, share=share)
+        slots = 4
+    slot = int(device_index or 0)
+    directory = DirectoryLink.connect(s.directory, machine=machine, timeout_s=tun.request_timeout_s,
+                                      fingerprint=fingerprint, layout=layout_doc(layout),
+                                      numa=slot_numa(mover.export, slot, slots), rank=rank,
+                                      name=f"ctx:{machine}:{rank}")
+    export = directory.exports.get(machine)
+    if not export:
+        raise RuntimeError(f"the directory has no arena export of {machine}: its mover said hello without one")
+    ring, check = rank_areas(export, slot)
+    limits = SourceLimits(machine, share=1.0 / slots)
     load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits) for st in load_streams]
     save_copier = BatchCopier(int(save_stream.cuda_stream), max_inflight=64)
     pool = CtxPool(directory=directory, mover=mover, layout=layout, machine=machine, rank=rank, local_arena=local,
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
-                   ring=hello.get("ring") or (), check=hello.get("check") or (), lease=hello.get("lease") or (),
-                   mode=s.mode, readback=s.readback, tunables=tun)
-    _log("info", f"rank {rank} on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
-         f"{layout.fingerprint()}, ring {pool.ring.free_grains()} / check {len(pool._check_rows)} slices / lease "
-         f"{pool.lease.free_grains()} grains, {len(load_copiers)} loaders")
+                   ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun)
+    _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
+         f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
+         f"{len(load_copiers)} loaders")
     return pool.register()
-

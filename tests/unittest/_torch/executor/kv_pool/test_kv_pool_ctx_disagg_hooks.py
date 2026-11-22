@@ -15,7 +15,8 @@
 """The unified KV pool's disaggregation hooks on the context path (TRTLLM_KV_POOL; kv_pool/ctx_side.py), on CPU:
 the coordinator's send gate holds a finished context-only request until its load's read-back verdict and fails a bad
 one through the rank-synchronized error pass; a successful `release_transfer` hands off with the generation peer that
-transfer.py's `_add_req_info` copied; a failed or timed-out one notes its reason for the release of the pages. The
+transfer.py's `_add_req_info` copied and the request's maximum new tokens; a failed or timed-out one notes its reason
+for the release of the pages. The context rank runs against the real in-process directory (ctx_fakes.World). The
 CPU harness stands in for the disaggregation package, so the tree's coordinator.py is loaded by path and
 `_add_req_info` compiled from transfer.py's source. Each hook has its off case."""
 
@@ -31,7 +32,7 @@ from types import SimpleNamespace
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import FA, World  # noqa: E402
+from ctx_fakes import FA, World, chain  # noqa: E402
 from dataplane_fakes import load_kv_pool  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -86,12 +87,26 @@ class Coordinated:
             enable_attention_dp=False, force_terminate_ctx_for_partial_reuse=False)
 
 
-def ctx_request(request_id, urid):
+def ctx_request(request_id, urid, max_new=128):
     return SimpleNamespace(
         request_id=request_id, py_request_id=request_id, is_context_only_request=True,
         is_finished_due_to_cancellation=False, is_context_finished=True, is_finished_due_to_length=False,
         is_child=False, parent_request_id=None, state=LlmRequestState.GENERATION_COMPLETE,
-        py_kv_transfer_timed_out=False, py_disaggregated_params=SimpleNamespace(disagg_request_id=urid))
+        py_kv_transfer_timed_out=False, py_max_new_tokens=max_new,
+        py_disaggregated_params=SimpleNamespace(disagg_request_id=urid))
+
+
+def loaded(w, rid, urid, end, blocks=10):
+    """A later turn of a stored chain loaded, its read-back held by the mover until the test says: its hashes."""
+    hashes = chain(blocks, rid)
+    w.store(hashes, end)
+    w.mover.holding = True
+    w.pool.lookup_ahead(rid, urid, hashes, blocks - 1)
+    w.pump()
+    w.pool.bind(rid, 0, end, {})
+    w.pump()
+    assert w.pool.load(rid, [(FA, hashes[b], b) for b in range(end)], w.load_copier).ok
+    return hashes
 
 
 def test_the_coordinator_holds_an_unverified_request_and_hands_off_a_sent_one(monkeypatch):
@@ -99,13 +114,7 @@ def test_the_coordinator_holds_an_unverified_request_and_hands_off_a_sent_one(mo
     try:
         w.pool.register()
         module = load_coordinator(monkeypatch)
-        hashes, _ = w.store_chain(1, 6)
-        w.mover.holding = True
-        w.pool.lookup_ahead(1, 501, hashes)
-        w.pump()
-        w.pool.bind(1, 0, 6, {})
-        w.pump()
-        assert w.pool.load(1, [(FA, hashes[b], b) for b in range(6)], w.load_copier).ok
+        loaded(w, 1, 501, 6)
         req = ctx_request(1, 501)
         c = Coordinated(module, [req])
         assert c.coordinator._kv_pool_gate is not None
@@ -119,7 +128,9 @@ def test_the_coordinator_holds_an_unverified_request_and_hands_off_a_sent_one(mo
         kc.handoff_table().note(501, "gen0", 2, 501)  # what _add_req_info copied when the peer asked
         c.coordinator.release_transfer(req)
         w.pump()
-        assert w.directory.handoffs[0]["gen"] == [["gen0", 2, 501]] and ("terminate", 1) in c.calls
+        handoff, = [f for f in w.sent("handoff") if f["rid"] == "501"]
+        assert (handoff["gen"], handoff["max_new"], handoff["loaded"]) == (["gen0", 2, "501"], 128, 6)
+        assert ("terminate", 1) in c.calls and w.d.reqs["501"].handed
     finally:
         w.close()
 
@@ -131,11 +142,12 @@ def test_the_coordinator_fails_a_bad_verdict_through_the_error_pass(monkeypatch)
     try:
         w.pool.register()
         module = load_coordinator(monkeypatch)
-        hashes, _ = w.store_chain(1, 6)
-        obj = w.directory.objects[(FA, hashes[1])]
-        address = w.m0.address(obj["runs"][0])
+        hashes = chain(10, 1)
+        w.store(hashes, 6)
+        arena, runs = w.host_page(hashes, 1)
+        address = arena.address(runs[0])
         ctypes.memmove(address, bytes([ctypes.string_at(address, 1)[0] ^ 0x04]), 1)
-        w.pool.lookup_ahead(1, 501, hashes)
+        w.pool.lookup_ahead(1, 501, hashes, 9)
         w.pump()
         w.pool.bind(1, 0, 6, {})
         w.pump()
@@ -148,12 +160,12 @@ def test_the_coordinator_fails_a_bad_verdict_through_the_error_pass(monkeypatch)
         c.coordinator.handle_errors_synced()
         assert req.state == LlmRequestState.DISAGG_TRANS_ERROR and c.calls == [("fail", [1])]
         w.pump()
-        assert w.directory.lost and w.directory.lost[0]["reason"] == "readback_mismatch"
-        c.coordinator.release_transfer(req)  # a failed one: no hand-off; the first reason noted stays
+        assert [(f["rid"], f["why"]) for f in w.sent("lost")] == [("501", "readback_mismatch")]
+        c.coordinator.release_transfer(req)  # a failed one: no hand-off; the request is lost already
         w.pool.release(1, "freed")
         w.pump()
-        assert not w.directory.handoffs
-        assert [f["reason"] for f in w.directory.ops("load_done") if f["final"]] == ["verify_failed"]
+        assert not [f for f in w.sent("handoff") if f["rid"] == "501"] and len(w.sent("lost")) == 1
+        assert "501" in w.d.tombs and w.unit(hashes, 6) is None and w.reads_held() == 0
     finally:
         w.close()
 
@@ -203,13 +215,7 @@ def test_a_request_cancelled_while_held_is_not_put_back(monkeypatch):
     try:
         w.pool.register()
         module = load_coordinator(monkeypatch)
-        hashes, _ = w.store_chain(1, 4)
-        w.mover.holding = True
-        w.pool.lookup_ahead(1, 501, hashes)
-        w.pump()
-        w.pool.bind(1, 0, 4, {})
-        w.pump()
-        assert w.pool.load(1, [(FA, hashes[b], b) for b in range(4)], w.load_copier).ok
+        loaded(w, 1, 501, 4)
         req = ctx_request(1, 501)
         c = Coordinated(module, [req])
         c.coordinator.send_completed_context([req])

@@ -14,11 +14,12 @@
 # limitations under the License.
 """The unified KV pool's connector hooks on the context path (TRTLLM_KV_POOL; kv_pool/ctx_side.py), on CPU:
 
-- the Mooncake store connector's leader (scheduler.py): the V2 scheduler's gate queues each request's directory
-  lookup and defers it while unanswered; the reservation takes the directory's answer (full-attention blocks owned
-  from block 0, a window only at a complete window end, rewinding as mainline does -- checked against the worker's
-  own `_find_prefix_hit` over random stored sets); the confirmed load is bound; saves skip what the pool owns; the
-  superseded window is the directory's to retire; `request_reset` gives back what the request held, with its path;
+- the Mooncake store connector's leader (scheduler.py), against the real in-process directory: the V2 scheduler's
+  gate queues each request's directory lookup and defers it while unanswered; the reservation takes the directory's
+  answer (it resumes only at whole end units; on a store that holds whole end units that is the worker's own
+  `_find_prefix_hit`, checked over random ones); the confirmed load is bound with its new end's window; saves skip
+  what the pool owns; the superseded window is the directory's to retire; `request_reset` gives back what the
+  request held, with its path;
 - the worker (worker.py): no Mooncake client, the pool's loader threads, no probe, no staged load, no put;
 - the V2 scheduler's gate (scheduler_v2.py) leaves deferred first chunks out of the pass;
 - the production wiring (ctx_side.start_ctx_pool) with the mover link, directory client and copy engine stood in
@@ -35,7 +36,8 @@ from types import SimpleNamespace
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import FA, TPB, WIN, WINDOW_TOKENS, World, page_data, request_transfers  # noqa: E402
+from ctx_fakes import (CHECK_GRAINS, FA, RING_GRAINS, TPB, WIN, WINDOW_TOKENS, InProcClient, World,  # noqa: E402
+                       page_data, request_transfers)
 from dataplane_fakes import load_kv_pool  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -151,15 +153,9 @@ def pool_world(monkeypatch, mode="unique", **kw):
     return World(mode=mode, **kw)
 
 
-def store(w, hashes, fa_blocks, window, seed=1):
-    data = {}
-    for b in range(fa_blocks):
-        data[(FA, b)] = page_data(FA, seed * 1000 + b)
-        w.directory.put(FA, hashes[b], data[(FA, b)])
-    for b in window:
-        data[(WIN, b)] = page_data(WIN, seed * 1000 + 500 + b)
-        w.directory.put(WIN, hashes[b], data[(WIN, b)])
-    return data
+def store(w, hashes, end, seed=1):
+    """An earlier turn of the chain through the pool, landed: the end unit at `end` with real bytes."""
+    return w.store(hashes, end, seed=seed)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -174,7 +170,7 @@ def test_a_request_goes_gate_reservation_bind_load_saves_without_a_store_probe(s
         scheduler._worker = worker
         tokens = list(range(13 * TPB + 2))  # 13 whole blocks, a forward left for the last token
         hashes = hashes_of(tokens)
-        data = store(w, hashes, 10, (6, 7, 8, 9))  # FA [0, 10) and the window of the end at block 10
+        data = store(w, hashes, 10)  # FA [0, 10) and the window of the end at block 10 (blocks 6-9)
         request = make_request(1, tokens, urid=501)
         assert scheduler.pool_pending_answers([request]) == [request]  # asked now, not in yet: one round later
         w.pump()
@@ -189,8 +185,8 @@ def test_a_request_goes_gate_reservation_bind_load_saves_without_a_store_probe(s
         assert sorted((p.layer_group_id, p.page_index) for p in pages) == sorted(
             [(FA, b) for b in range(10)] + [(WIN, 30 + b) for b in range(6, 10)])
         w.pump()  # the bind the executor thread queued
-        bind = w.directory.ops("bind")[0]
-        assert (bind["first"], bind["end"], bind["windows"], bind["urid"]) == (0, 10, {str(WIN): [6, 7, 8, 9]}, 501)
+        bind, = [f for f in w.sent("bind") if f["rid"] == "501"]
+        assert (bind["hit"], bind["from"], bind["win_pages"], bind["blocks"]) == (10, 0, 4, 13)  # new end: 9-12
         result = w.pool.load(1, [(p.layer_group_id, p.block_hash, p.page_index) for p in pages], w.load_copier)
         assert result.ok and w.pool.verdict(1).ok
         for p in pages:
@@ -210,17 +206,17 @@ def test_a_request_goes_gate_reservation_bind_load_saves_without_a_store_probe(s
             w.device.write(p.layer_group_id, p.page_index, page_data(p.layer_group_id, 77 + p.page_index))
         w.pool.snapshot(metadata.saves)
         w.pool.complete_saves()
-        signed = {(h["meta"]["kind"], b) for h, op, f, _p in w.mover.results if op in ("sig", "win_landed")
-                  for b in h["meta"]["blocks"] if f["ok"]}
-        assert signed == {("fa", 10), ("fa", 11), ("fa", 12), ("window", 9), ("window", 10), ("window", 11),
-                          ("window", 12)}
-        meta = [h["meta"] for h, op, _f, _p in w.mover.results if op == "win_landed"][0]
-        assert (meta["end"], meta["resume"]) == (13, 10)
+        sigs = [(h["meta"], len(h["pages"])) for h, f, _p in w.mover.ops("sig") if h["rid"] == "501" and f["ok"]]
+        assert sigs == [({"first": 10}, 3)]
+        write = w.pool._state(1).write
+        win, = [(h["meta"], len(h["pages"])) for h, f, _p in w.mover.ops("win_landed") if h["rid"] == "501"]
+        assert win == ({"task": write.task}, 4) and write.first == 13  # the new end's snapshot, whole
         assert not scheduler.request_finished(request, [])  # nothing pinned for a save
         assert w.pool.handoff(1, [("gen0", 1, 501)])
         scheduler.request_reset(request)
         w.pump()
-        assert w.directory.handoffs and not [f for f in w.directory.ops("load_done") if f["final"]]
+        assert [(f["blocks"], f["loaded"]) for f in w.sent("handoff") if f["rid"] == "501"] == [(13, 10)]
+        assert not [f for f in w.sent("lost") if f["rid"] == "501"] and w.reads_held() == 0
         assert worker.probes == [] and w.pool.counts["admit_unanswered"] == 0
     finally:
         w.close()
@@ -245,16 +241,16 @@ def test_a_directory_that_does_not_answer_defers_the_request_and_never_offers_a_
         scheduler = MooncakeStoreConnectorScheduler(llm_args())
         scheduler._worker = PoolWorker(w.pool)
         tokens = list(range(13 * TPB + 2))
-        store(w, hashes_of(tokens), 10, (6, 7, 8, 9))
+        store(w, hashes_of(tokens), 10)
         request = make_request(1, tokens)
-        w.directory.lookup_status = "unknown"
+        w.client.hold.add("lookup")
         for _ in range(4):
             assert scheduler.pool_pending_answers([request]) == [request]
             w.pump()
             time.sleep(0.05)  # past the retry delay
         assert w.pool.answer(1) is None and w.pool.counts["lookup_unknown"] >= 2
         assert scheduler.estimate_prefix_tokens(request, 0) == 0  # an estimate only, nothing decided
-        w.directory.lookup_status = "ok"
+        w.client.hold.discard("lookup")
         deadline = time.monotonic() + 5
         while scheduler.pool_pending_answers([request]) and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -273,14 +269,15 @@ def test_a_directory_that_does_not_answer_defers_the_request_and_never_offers_a_
     ({"state": LlmRequestState.GENERATION_COMPLETE}, "freed"),
 ])
 def test_request_reset_gives_back_the_reads_and_pins_naming_its_path(store_config, monkeypatch, fields, reason):
+    """The load's read counts go back once its copies ran; the segments the hand-off would move stay pinned to it
+    (I14). A reset that runs the request again keeps them; any other gives them back with `lost`, naming its path."""
     w = pool_world(monkeypatch)
     try:
-        w.directory.move = True
         scheduler = MooncakeStoreConnectorScheduler(llm_args())
         scheduler._worker = PoolWorker(w.pool)
         tokens = list(range(13 * TPB + 2))
         hashes = hashes_of(tokens)
-        store(w, hashes, 10, (6, 7, 8, 9))
+        store(w, hashes, 10)
         request = make_request(1, tokens, **fields)
         scheduler.pool_pending_answers([request])
         w.pump()
@@ -292,11 +289,16 @@ def test_request_reset_gives_back_the_reads_and_pins_naming_its_path(store_confi
         pages = [(FA, hashes[b], b) for b in range(10)] + [(WIN, hashes[b], 30 + b) for b in range(6, 10)]
         assert w.pool.load(1, pages, w.load_copier).ok
         w.pump()
-        assert w.directory.held()  # the moved segments stay pinned to the hand-off (M1)
+        pinned = [s for s in w.d.segs.values() if s.move_by == "m0/0/1"]
+        assert pinned and w.reads_held() == 0  # the moved segments stay pinned to the hand-off (I14)
         scheduler.request_reset(request)
         w.pump()
-        finals = [f for f in w.directory.ops("load_done") if f["final"]]
-        assert [f["reason"] for f in finals] == [reason] and w.directory.held() == {} and not w.directory.lost
+        assert len(w.sent("load_done")) == 1 and w.reads_held() == 0
+        lost = [(f["why"], f["side"], f["drained"]) for f in w.sent("lost")]
+        if reason == "restart":
+            assert lost == [] and all(s.move_by == "m0/0/1" for s in pinned)
+        else:
+            assert lost == [(reason, "ctx", True)] and all(s.move_by is None for s in pinned)
     finally:
         w.close()
 
@@ -310,7 +312,7 @@ def test_a_claim_reset_to_run_again_keeps_its_answer_and_its_next_bind_hands_off
         scheduler._worker = PoolWorker(w.pool)
         tokens = list(range(13 * TPB + 2))
         hashes = hashes_of(tokens)
-        store(w, hashes, 10, (6, 7, 8, 9))
+        store(w, hashes, 10)
         request = make_request(1, tokens, urid=501)
         scheduler.pool_pending_answers([request])
         w.pump()
@@ -321,9 +323,10 @@ def test_a_claim_reset_to_run_again_keeps_its_answer_and_its_next_bind_hands_off
         w.pump()
         scheduler.request_reset(request)  # still CONTEXT_INIT: it runs again
         w.pump()
-        assert [f["reason"] for f in w.directory.ops("load_done") if f["final"]] == ["restart"]
-        assert w.directory.held() == {} and w.pool.answer(1) is not None
-        assert scheduler.pool_pending_answers([request]) == [] and len(w.directory.ops("lookup")) == 1
+        returned = [f["grant"] for f in w.sent("load_done") if f["rid"] == "501"]
+        assert returned and w.reads_held() == 0 and w.pool.answer(1) is not None and not w.sent("lost")
+        lookups = [f for f in w.sent("lookup") if f["rid"] == "501"]
+        assert scheduler.pool_pending_answers([request]) == [] and len(lookups) == 1
         assert scheduler.reserve_prefix(request, 0, 8)[0] == 10 * TPB
         load = PrefixLoad(8, 1, 0, 10 * TPB, True, [windows, list(range(14))], tokens, None)
         scheduler.build_connector_meta(SchedulerOutput(prefix_loads=[load]))
@@ -332,21 +335,35 @@ def test_a_claim_reset_to_run_again_keeps_its_answer_and_its_next_bind_hands_off
         assert w.pool.load(1, pages, w.load_copier).ok
         assert w.pool.handoff(1, [("gen0", 1, 501)])
         w.pump()
-        assert [h["bind"] for h in w.directory.handoffs] == [2] and not w.directory.void_handoffs
+        assert len([f for f in w.sent("bind") if f["rid"] == "501"]) == 2
+        assert [f["loaded"] for f in w.sent("handoff") if f["rid"] == "501"] == [10] and not w.sent("lost")
+        assert w.d.reqs["501"].handed
     finally:
         w.close()
 
 
-def test_the_pool_window_rule_is_the_workers_over_random_stored_sets():
-    """resume_point (the directory's answer) against MooncakeStoreConnectorWorker._find_prefix_hit (the store's
-    probes) on the same stored windows: same hit, outcome, full-attention end and end window; the pool's
-    present-from never later than the worker's (it knows every stored block, the worker only those it probed)."""
+def test_the_pool_resume_rule_is_the_workers_on_a_store_of_whole_end_units(store_config):
+    """The scheduler's `_pool_hit` (the directory resumes only at whole end units) against
+    MooncakeStoreConnectorWorker._find_prefix_hit (the store's probes) on a store that holds FA blocks [0, fa) and
+    the window snapshots of whole end units, spaced so that no point between two of them has a whole window: the same
+    hit, outcome and full-attention end, and the pool's window present from no later than the window needs."""
     rng = random.Random(7)
+    schedulers = {}
     for case in range(600):
         sinks, first = rng.choice((0, 1)), rng.choice((0, 0, 2, 3))
-        fa_hit, rewind, fallback = rng.randrange(0, 24), rng.choice((0, 4, 8, 16, 40)), rng.random() < 0.7
-        end = first + fa_hit
-        stored = frozenset(b for b in range(end + 2) if rng.random() < rng.choice((0.3, 0.8, 0.95)))
+        rewind, fallback = rng.choice((0, 4, 8, 16, 40)), rng.random() < 0.7
+        fa = rng.randrange(0, 28)
+        last_block = fa + rng.randrange(0, 3)
+        ends, e = [], rng.randrange(1, 4)
+        while e <= fa:
+            ends.append(e)
+            e += WINDOW_TOKENS // TPB + 1 + rng.randrange(0, 4)
+        ends = [e for e in ends if rng.random() < 0.6]
+
+        def live(end, s=sinks):
+            return [*range(min(s, end)), *range(max(s, stale_blocks(s, WIN, end * TPB)[1]), end)]
+
+        stored = frozenset(b for e in ends for b in live(e))
         worker = object.__new__(MooncakeStoreConnectorWorker)
         worker._addressing = SimpleNamespace(tokens_per_block=TPB)
         worker._life_cycles = {WIN: None}
@@ -354,16 +371,22 @@ def test_the_pool_window_rule_is_the_workers_over_random_stored_sets():
         worker._window_fallback = fallback
         worker.sink_blocks = lambda g, s=sinks: s if g == WIN else 0
         worker.stale_blocks = lambda g, h, s=sinks: stale_blocks(s, g, h)
-        worker._count_leading = lambda hashes, groups, n=fa_hit: n
+        worker._count_leading = lambda hashes, groups, n=max(0, min(fa, last_block) - first): n
         worker._probe_window_blocks = lambda hashes, lo, by_group, st=stored: {
             g: {b for b in blocks if b in st} for g, blocks in by_group.items()}
-        hit, outcome, fa_end, end_window = worker._find_prefix_hit([b"h"] * (fa_hit + 3), first, rewind)
-        got = kc.resume_point(first, fa_hit, {WIN: stored}, sink_blocks=worker.sink_blocks,
-                              stale_end=lambda g, h, s=sinks: stale_blocks(s, g, h)[1], tokens_per_block=TPB,
-                              rewind_tokens=rewind, fallback=fallback)
-        assert (got[0], got[2], got[3], got[4]) == (hit.blocks, outcome, fa_end, end_window), case
-        if hit.blocks:
-            assert got[1][WIN] <= hit.window_present_from[WIN], case
+        hit, outcome, fa_end, _end_window = worker._find_prefix_hit([b"h"] * (last_block - first + 1), first,
+                                                                    rewind)
+        scheduler = schedulers.get(rewind)
+        if scheduler is None:
+            scheduler = schedulers[rewind] = MooncakeStoreConnectorScheduler(llm_args(rewind_tokens=rewind))
+        pool_worker = PoolWorker(SimpleNamespace(tun=kc.CtxTunables()), sinks=sinks)
+        pool_worker._window_fallback = fallback
+        scheduler._worker = pool_worker
+        resume = max([e for e in ends if e <= last_block], default=0)
+        got = scheduler._pool_hit(kc.LookupAnswer(fa, fa, resume, resume), first, last_block)
+        assert (got[0], got[2], got[3]) == (hit.blocks, outcome, fa_end), (case, got, hit, outcome, fa_end)
+        if got[0]:
+            assert got[1][WIN] <= stale_blocks(sinks, WIN, (first + got[0]) * TPB)[1], case
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -427,8 +450,9 @@ def test_the_pool_worker_makes_no_store_client_and_loads_on_its_own_threads(stor
         with pytest.raises(RuntimeError, match="store put"):
             worker._put([])
         # a parked request's load: the bind is queued by the leader, the loader thread takes its answer
-        hashes, data = w.store_chain(1, 6)
-        w.pool.lookup_ahead(1, None, hashes)
+        hashes = hashes_of(list(range(8 * TPB + 1)))
+        data = w.store(hashes, 6)
+        w.pool.lookup_ahead(1, None, hashes, 7)
         w.pump()
         w.pool.bind(1, 0, 6, {})
         transfers = request_transfers(1, [(hashes[b], FA, b) for b in range(6)])
@@ -532,6 +556,7 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
             def __init__(self, path, *, fingerprint, rank, role):
                 attached.append((path, fingerprint, rank, role))
                 self.machine = "m0"
+                self.export = w.m0.export()  # what the mover hands an engine at attach (no carve-out in it)
 
             def import_arena(self, device=None):
                 return w.m0
@@ -540,15 +565,17 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
                 return w.mover.post(header, payload, on_result, timeout)
 
         connected = []
+        real_connect = kc.DirectoryLink.connect.__func__
 
-        def connect(address, *, role, machine, on_message):
-            connected.append((address, role, machine))
-            return w.directory
+        def connect(cls, address, *, machine, timeout_s=1.0, connect=None, **hello):
+            def client(address, role, machine, on_message, **hello):  # client.connect: one hello, these fields
+                connected.append((address, role, machine, dict(hello)))
+                return InProcClient(w, "ctx1", role, machine, on_message, **hello)
+
+            return real_connect(cls, address, machine=machine, timeout_s=timeout_s, connect=client, **hello)
 
         monkeypatch.setattr(km, "MoverLink", Link)
-        monkeypatch.setattr(kc.DirectoryLink, "connect", classmethod(
-            lambda cls, address, *, machine, timeout_s=1.0, connect_fn=None: cls(connect(
-                address, role="ctx", machine=machine, on_message=None), timeout_s=timeout_s)))
+        monkeypatch.setattr(kc.DirectoryLink, "connect", classmethod(connect))
         monkeypatch.setattr(kr, "BatchCopier", lambda stream, **kw: SimpleNamespace(stream=stream, kw=kw))
         groups = []
         e4m3, bf16 = torch.float8_e4m3fn, torch.bfloat16
@@ -565,11 +592,15 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
                                  save_stream=SimpleNamespace(cuda_stream=13))
         assert kc.active() is pool and pool.mode == "unique" and pool.machine == "m0" and pool.rank == 3
         assert attached == [("/run/kvpool/mover.sock", pool.layout.fingerprint(), 3, "ctx")]
-        assert connected == [("/run/kvpool/directory.addr", "ctx", "m0")]
-        hello = w.directory.ops("hello")[0]
-        assert hello["fingerprint"] == pool.layout.fingerprint() and hello["role"] == "ctx" and hello["rank"] == 3
+        (address, role, machine, hello), = connected
+        assert (address, role, machine) == ("/run/kvpool/directory.addr", "ctx", "m0")
+        assert hello == {"fingerprint": w.fp, "layout": km.layout_doc(pool.layout), "numa": 0, "rank": 3,
+                         "name": "ctx:m0:3"}
+        assert pool.layout.fingerprint() == w.fp  # the directory took the hello: the same layout
         assert [c.stream for c in pool.load_copiers] == [11, 12] and pool.save_copier.stream == 13
-        assert pool.ring.free_grains() == 4 and pool.lease.free_grains() == 20 and len(pool._check_rows) == 1
+        # this rank's ring and check area: its slot's carve-out in its machine's export (rank_areas)
+        assert pool.ring.free_grains() == RING_GRAINS and sum(r[3] for r in w.check) == CHECK_GRAINS
+        assert len(pool._check_rows) == 1
         assert pool.layout.window_groups == (WIN, ) and pool.layout.fa_groups == (FA, )
     finally:
         if pool is not None:

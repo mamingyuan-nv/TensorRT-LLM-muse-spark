@@ -237,7 +237,8 @@ class DisaggTransferCoordinator:
 
     def _kv_pool_transfer_ended(self, request: LlmRequest, succeeded: bool) -> None:
         """A context send ended: on success the generation rank owns the request's blocks (`handoff`, with the peer
-        `_add_req_info` copied); otherwise the reason is noted for the release of its pages."""
+        `_add_req_info` copied and the request's maximum new tokens, the directory's short-decode valve); otherwise
+        the reason is noted for the release of its pages."""
         from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side
 
         pool = ctx_side.active()
@@ -245,7 +246,7 @@ class DisaggTransferCoordinator:
         if pool is None:
             return
         if succeeded:
-            pool.handoff(request.request_id, peers)
+            pool.handoff(request.request_id, peers, max_new=getattr(request, "py_max_new_tokens", None))
         else:
             pool.note_end(
                 request.request_id, "timeout" if getattr(request, "py_kv_transfer_timed_out", False) else "send_failed"
