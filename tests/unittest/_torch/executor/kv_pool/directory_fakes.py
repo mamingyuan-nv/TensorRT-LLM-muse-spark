@@ -58,7 +58,7 @@ class Pool:
     def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, **options):
         self.t = 100.0
         options.setdefault("segment_blocks", SB)
-        options.setdefault("local_weight", 1.0)  # spec 2.5's global placement: these tests are about other rules
+        options.setdefault("precopy_lead_s", 0.0)  # with handoff's max_new 1: every chain here may move (feasible)
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
                               **options)
         self.box: List[Tuple[str, dict, bytes]] = []
@@ -116,7 +116,11 @@ class Pool:
                    "bad_pages": int(bool(nonfinite)), "regions": regions}, kp.pack_u64(list(range(1, pages + 1))))
 
     def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0, **fields) -> None:
-        """`fields`: max_new, copy."""
+        """`fields`: max_new (default 1: one 50 ms step, which drains 134 MB at the 2.5 GiB/s budget with the
+        fixture's lead of 0, so a private chain of these tests moves; None sends none), copy."""
+        fields.setdefault("max_new", 1)
+        if fields["max_new"] is None:
+            del fields["max_new"]
         self.send({"op": "handoff", "peer": "ctx0", "rid": rid, "gen": ["g", gen, f"u-{rid}"],
                    "blocks": len(c) // kp.HASH_BYTES, "loaded": loaded, **fields})
 

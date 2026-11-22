@@ -40,10 +40,15 @@ Checked at the moment it happens:
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
-  quota     one per-step quota per instance epoch; an epoch a rank holds never goes back; one rate (I9)
-  budget    a plan writes into what its cards and machines have left under their caps after their reads (spec 2.5)
+  quota     one per-step quota and one budget per instance epoch; an epoch a rank holds never goes back (I9)
+  local     every write lands on its writer's machine: a pre-copy on the generation rank's (its GPU's NUMA node), a
+            window write on the context rank's (I15)
+  exclusive a chain whose private segments moved had the score and the drain the selective rule asks for: private
+            bytes x expected decode >= the threshold, the rank's backlog + those bytes <= budget x (decode - lead)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
-At the end (after a drain without new turns): no request is stuck, and in a clean run every rule was exercised.
+At the end (after a drain without new turns): no request is stuck, and in a clean run every rule was exercised and
+the adaptive budget settled: each rank's active step is base x (1 + STEP_TAX x its budget in GiB/s), its quiet step
+base, reported per quiet window with its plans; the tax at the final budget is at most 0.5 %.
 
 What the directory alone cannot exercise, and what is tested instead:
 - I9 is about lock-step cards (no kernels on them, copy engine only, the pre-copy per-step quota identical on the 16
@@ -55,7 +60,7 @@ What the directory alone cannot exercise, and what is tested instead:
 - I4 is about every page-release path of the generation and context ranks (gen-side audit net). The directory's part
   is what it tells the generation rank to hold at its end (`gen_end`), checked by `release` and `dangling`.
 
-With nothing ablated the world must pass on 8 seeds; with any one of I1..I14 ablated it must fail on all 8.
+With nothing ablated the world must pass on 8 seeds; with any one of I1..I15 ablated it must fail on all 8.
 """
 
 __extra_import_path__ = ["."]
@@ -72,28 +77,37 @@ pytestmark = pytest.mark.cpu_only
 
 H = kp.HASH_BYTES
 GW = 8  # bytes per grain in this world
+GIB = 1 << 30
+PAGE_BYTES = 2 * kp.GRAIN_BYTES  # what the directory counts per FA page (block)
 FA_GPP, WIN_GPP = 2, 7
 FA_W, WIN_W = FA_GPP * GW, WIN_GPP * GW
 WIN_E4M3 = 40  # a window page: 40 B e4m3 (target layers), then 16 B BF16 (drafter layers)
 WIN_PAGES = 2
 SB = 4
 STEP = 0.01
-GPS, SEGMENTS = 64, 4
+GPS = 64
+#: Arena segments per machine: the context machines hold the windows (their own writes), the generation machine every
+#: pre-copy of its ranks (I15).
+SEGMENTS = {"c0": 4, "c1": 4, "g0": 12}
 MACHINES = ("c0", "c1", "g0")
 CTX_PEERS = {"c0": "ctx:c0", "c1": "ctx:c1"}
 GEN_PEERS = ("gen:g0:0", "gen:g0:1")
 GEN_INSTANCE = "G"
 SYS_BLOCKS = 6
 #: The generation instance's decode step: a regime of 10 ms (one world step), then 6.7 ms, each rank's report jittered
-#: by +-2 %. The pre-copy rate puts the per-step quota at exactly 12 units of 64 KiB at 10 ms, so the jitter crosses a
-#: unit boundary (rank by rank: what the I9 ablation hands out); the caps let one rank at its quota through a card and
-#: two into a machine; at that rate decodes of 4 to 60 steps are both too short and long enough for their chains.
+#: by +-2 %. At the 1 GiB/s starting budget the per-step quota is 163.8 units of 64 KiB at 10 ms, so the jitter crosses
+#: unit boundaries (rank by rank: what the I9 ablation hands out). The quiet schedule, the budget's and the threshold's
+#: periods are the pool's scaled by 1/100 (0.3 s windows, 20 ms quiet); the step model's tax is STEP_TAX per GiB/s
+#: (0.6 % at the start: the budget must come down). With a 50 ms lead, decodes of 4 to 240 steps are both too short
+#: and long enough to drain their chains behind the rank's backlog.
 STEPS_S = (0.010, 0.0067)
 QUOTA_UNIT = 64 << 10
+STEP_TAX = 0.006
 OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5, sig_wait_s=0.8, win_timeout_s=1.5,
             lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
-            global_tries=4, record_events=True, precopy_gibps=12 * QUOTA_UNIT / STEPS_S[0] / (1 << 30),
-            quota_unit=QUOTA_UNIT, precopy_step_s=STEPS_S[0], card_bps=110e6, node_bps=170e6)
+            record_events=True, precopy_gibps=1.0, precopy_lead_s=0.05, quota_unit=QUOTA_UNIT,
+            precopy_step_s=STEPS_S[0], quiet_period_s=0.3, quiet_s=0.02, tax_every_s=0.3, theta_every_s=0.05,
+            demand_window_s=0.3, theta_min=float(1 << 20))
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
               check_slow=0.06, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
               idle=0.12)
@@ -204,10 +218,10 @@ class World:
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.t = 0.0
-        self.d = kd.Directory(FP, clock=lambda: self.t, ablate=self.ablate, **OPTS)
+        self.d = kd.Directory(FP, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate, **OPTS)
         self.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}
-        self.arena = {m: np.zeros(SEGMENTS * GPS * GW, np.uint8) for m in MACHINES}
-        self.busy = {m: np.zeros(SEGMENTS * GPS, np.int32) for m in MACHINES}
+        self.arena = {m: np.zeros(SEGMENTS[m] * GPS * GW, np.uint8) for m in MACHINES}
+        self.busy = {m: np.zeros(SEGMENTS[m] * GPS, np.int32) for m in MACHINES}
         self.ops = {}  # (machine, grain) -> {what: count}: the copies and checks in flight on it
         self.corrupt = {m: set() for m in MACHINES}
         self._q = []  # (t, seq, kind, args): messages and timers, in time order
@@ -216,8 +230,12 @@ class World:
         self.reqs = {}
         self.sessions = []
         self.use = {}
-        self.quotas = {}  # (instance, epoch) -> quota_bytes; ("bps", instance) -> quota_bps
+        self.quotas = {}  # (instance, epoch) -> quota_bytes; ("bps", instance, epoch) -> quota_bps
         self.epochs = {}  # rank -> the highest epoch it was answered
+        self.reports = {}  # rank -> (step_s, t) of its last plan: the instance step, as the world sees it
+        self.rate = {}  # rank -> the budget it was answered last (bytes/s): what it writes at, its step model's input
+        self.windows = {}  # rank -> the last quiet window it reported
+        self.quiet = None  # the instance's quiet schedule [period_s, quiet_s, t0], from the plan answers
         self.pinned = {}
         self.lost_seen = set()
         self.handoff_seen = set()
@@ -227,7 +245,7 @@ class World:
         self.sys = sys_chain
         for m in MACHINES:
             self._dir(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": FP,
-                                  "export": export(m, SEGMENTS, GPS)})
+                                  "export": export(m, SEGMENTS[m], GPS)})
         for m, peer in CTX_PEERS.items():
             self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
         for r, peer in enumerate(GEN_PEERS):
@@ -280,9 +298,16 @@ class World:
         op, rid = msg["op"], msg.get("rid")
         r = self.reqs.get(rid)
         tomb = rid in self.d.tombs
+        before = None
         if op == "handoff":
             self.handoff_seen.add(rid)
+            if r is not None and not tomb and rid in self.d.reqs:
+                before = self._selective_inputs(msg)
+        elif op == "precopy_plan" and msg.get("step_s"):
+            self.reports[int(msg["gen"][1])] = (float(msg["step_s"]), self.t)
         out = self.d.handle(msg, payload)
+        if before is not None:
+            self._check_exclusive(rid, before)
         now = self.t
         if r is not None and not tomb:
             if op == "lookup" or (op == "gen_end" and rid in self.handoff_seen):
@@ -305,22 +330,29 @@ class World:
             self.lost_seen.add(rid)
         self._after(out)
 
-    def _check_budget(self, m: dict) -> None:
-        """A plan's writes go into what its cards and machines have left under their caps after their reads: right
-        after the plan, planned + reads <= cap on every card and machine it wrote to. (Reads that come later are
-        never held back for writes already planned: writes yield.)"""
-        pp = self.d.planned_per_step()
-        for t in m["tasks"]:
-            if t[4] == "g0":
-                continue
-            keys = {f"{t[4]}/{self.d.arenas[(t[4], 0)].cards[r[1]]}" for r in t[6]}
-            for key in keys:
-                v = pp["cards"].get(key, 0) + pp["reads_card"].get(key, 0)
-                if v > pp["cap_card"] * (1 + 1e-9):
-                    self.fail("budget", f"a plan wrote through card {key}: {v} B a step with its reads")
-            v = pp["nodes"].get(t[4], 0) + pp["reads_node"].get(t[4], 0)
-            if v > pp["cap_node"] * (1 + 1e-9):
-                self.fail("budget", f"a plan wrote into machine {t[4]}: {v} B a step with its reads")
+    def _selective_inputs(self, msg: dict):
+        """What the selective rule must use at this hand-off, from the world's own view: the rank's backlog (its
+        registered pages that did not land), the instance's budget and threshold, the expected decode."""
+        rank = int(msg["gen"][1])
+        backlog = sum(s.n for s in self.d.segs.values()
+                      if s.owner == kp.GEN and s.gen is not None and (s.gen[0], int(s.gen[1])) == (GEN_INSTANCE, rank))
+        st = self.d._inst.get(GEN_INSTANCE) or {"B": OPTS["precopy_gibps"] * GIB, "theta": 0.0}
+        fresh = [x for x, t in self.reports.values() if self.t - t <= kd.STEP_FRESH_S]
+        expect = int(msg.get("max_new") or 0) * (min(fresh) if fresh else OPTS["precopy_step_s"])
+        return backlog * PAGE_BYTES, st["B"], st["theta"], expect
+
+    def _check_exclusive(self, rid: str, before) -> None:
+        """A chain whose private segments moved passed the selective rule's score and drain (see `exclusive`)."""
+        keys = [e["key"] for k, e in self.d.events if k == "move" and e["rid"] == rid]
+        if not keys:
+            return
+        backlog, budget, theta, expect = before
+        private = sum(self.d.segs[k].n for k in keys if k in self.d.segs) * PAGE_BYTES
+        drains = budget * max(0.0, expect - OPTS["precopy_lead_s"])
+        if expect <= 0 or private * expect < theta * (1 - 1e-9) or backlog + private > drains * (1 + 1e-9):
+            self.fail("exclusive", f"{rid} moved {private} B with backlog {backlog} B, decode {expect:.3f} s, budget "
+                                   f"{budget:.0f} B/s (drains {drains:.0f} B), threshold {theta:.0f} B x s")
+        self.count("exclusive_chains")
 
     def _after(self, out) -> None:
         for (m, _), a in self.d.arenas.items():
@@ -341,6 +373,8 @@ class World:
                 elif op == "bind" and r is not None:
                     if m.get("write"):
                         self._check_handout(m["write"]["machine"], m["write"]["runs"], "a window write")
+                        if m["write"]["machine"] != r.cm:
+                            self.fail("local", f"the window write of {r.rid} on {r.cm} goes to {m['write']['machine']}")
                     for x in m.get("fa_write") or ():
                         self._check_handout(x[4], x[6], "a copy-mode FA write")
                     keys = {r.chain[x[0] * H:(x[0] + 1) * H] for x in m.get("reads") or () if x[4]}
@@ -348,9 +382,10 @@ class World:
                         self.pinned.setdefault(r.rid, set()).update(keys)
                 elif op == "precopy_plan" and m["status"] == "ok":
                     self._check_quota(dest, m)
-                    self._check_budget(m)
                     for t in m["tasks"]:
                         self._check_handout(t[4], t[6], f"pre-copy task {t[0]}")
+                        if (t[4], t[5]) != ("g0", 0):
+                            self.fail("local", f"pre-copy task {t[0]} of {dest} on g0 writes into {t[4]} NUMA {t[5]}")
             self.send("dir", dest, m, p)
 
     def _check_quota(self, peer: str, m: dict) -> None:
@@ -363,9 +398,9 @@ class World:
         if m["quota_epoch"] < self.epochs.get(peer, 0):
             self.fail("quota", f"{peer} was answered epoch {m['quota_epoch']} after {self.epochs[peer]}")
         self.epochs[peer] = m["quota_epoch"]
-        if self.quotas.setdefault(("bps", GEN_INSTANCE), m["quota_bps"]) != m["quota_bps"]:
-            self.fail("quota", f"{GEN_INSTANCE} answered quota_bps {m['quota_bps']} and "
-                               f"{self.quotas[('bps', GEN_INSTANCE)]}")
+        if self.quotas.setdefault(("bps", ) + key, m["quota_bps"]) != m["quota_bps"]:
+            self.fail("quota", f"epoch {m['quota_epoch']} of {GEN_INSTANCE} answered quota_bps {m['quota_bps']} and "
+                               f"{self.quotas[('bps', ) + key]}")
 
     def _event(self, kind: str, e: dict) -> None:
         if kind == "evict":
@@ -702,13 +737,35 @@ class World:
             return
         r.planning = True
         regime = STEPS_S[0] if self.t < self.steps * STEP / 2 else STEPS_S[1]  # a regime shift half way
+        rank = GEN_PEERS.index(r.gen)
         self.send(r.gen, "dir", {"op": "precopy_plan", "seq": self._ask(), "rid": r.rid,
-                                 "gen": [GEN_INSTANCE, GEN_PEERS.index(r.gen), f"u-{r.rid}"], "pages": 8,
-                                 "step_s": regime * self.rng.uniform(0.98, 1.02), "tok_per_step": 1.0})
+                                 "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "pages": 8,
+                                 "step_s": regime * self.rng.uniform(0.98, 1.02), "tok_per_step": 1.0,
+                                 "step_windows": self._step_windows(rank, regime)})
+
+    def _step_windows(self, rank: int, base: float):
+        """The step model: the quiet windows this rank completed since its last report, its active step median base x
+        (1 + STEP_TAX x the budget it writes at in GiB/s), its quiet one base, each within +-0.02 %."""
+        if self.quiet is None:
+            return []
+        period, _, t0 = self.quiet
+        done = int((self.t - t0) // period) - 1
+        rows = []
+        for w in range(self.windows.get(rank, -1) + 1, done + 1):
+            rate = self.rate.get(rank, OPTS["precopy_gibps"] * GIB) / GIB
+            rows.append([w, base * (1 + STEP_TAX * rate) * (1 + self.rng.uniform(-2e-4, 2e-4)), 28,
+                         base * (1 + self.rng.uniform(-2e-4, 2e-4)), 2])
+        self.windows[rank] = max(done, self.windows.get(rank, -1))
+        return rows
 
     def on_gen(self, peer: str, m: dict, p: bytes) -> None:
         r = self.reqs.get(m.get("rid"))
         op = m["op"]
+        if op == "precopy_plan":  # the instance's schedule and this rank's budget, whatever the request
+            if m.get("quiet"):
+                self.quiet = m["quiet"]
+            if m.get("quota_bps"):
+                self.rate[GEN_PEERS.index(peer)] = m["quota_bps"]
         if r is None or r.gen_dead or r.done_gen:
             if op == "precopy_plan" and m.get("tasks"):  # nobody will copy these
                 tids = [t[0] for t in m["tasks"]]
@@ -1003,9 +1060,10 @@ class World:
 
 SEEDS = range(8)
 #: what a clean run must have exercised, for every ablation to have something to fail on
-COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits", "evicted_global", "superseded",
+COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits", "evicted_local", "superseded",
             "bind_wait", "refused_mismatch", "sig_refused", "win_refused", "verified_bad", "moved_segments",
-            "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "short_decode_copy", "quota_epochs")
+            "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "quota_epochs", "sel_release_chains",
+            "sel_short_chains", "theta_up", "theta_down", "budget_down")
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1014,6 +1072,9 @@ def test_randomized_world_keeps_every_invariant(seed):
     missing = [k for k in COVERAGE if not w.d.counts.get(k)]
     assert not missing, f"seed {seed} did not exercise {missing}: {w.d.counts} {w.stats}"
     assert w.stats.get("evictions", 0) and w.stats.get("supersedes", 0) and w.stats.get("moves", 0)
+    assert w.stats.get("exclusive_chains", 0)
+    budget = w.d._inst[GEN_INSTANCE]["B"]
+    assert STEP_TAX * budget / GIB <= 0.005 + 1e-9, f"seed {seed}: the budget ended at {budget / GIB:.3f} GiB/s"
 
 
 @pytest.mark.parametrize("invariant", kd.INVARIANTS)

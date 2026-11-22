@@ -120,7 +120,7 @@ def test_failed_or_timed_out_copies_quarantine_their_grains(ablate):
     c = chain("s", 8)
     p.prefill("r1", c)
     p.handoff("r1", c, 0)
-    first = p.plan("r1")["tasks"]  # (striped over cards: maybe more than one task)
+    first = p.plan("r1")["tasks"]
     t = first[0]
     p.copied("r1", [], failed=[t[0]])  # the copy failed: a late write may still land in its grains
     codes = set(p.grain_codes(t[4], t[6]))
@@ -382,12 +382,13 @@ def test_gen_end_before_the_hand_off_holds_everything():
     assert "r1" in p.d.tombs and p.unit(c, 6).pending == 0
 
 
-UNIT = 16 << 20
+UNIT = 4 << 20
+BPS = int(2.5 * (1 << 30))  # the starting budget (precopy_gibps 2.5)
 
 
 @pytest.mark.parametrize("ablate", [(), ("I9", )])
 def test_every_rank_of_an_instance_gets_the_same_per_step_quota(ablate):
-    """quota_bytes is the instance's (I9): whole 16 MiB units of quota_bps x the shortest step its ranks reported;
+    """quota_bytes is the instance's (I9): whole 4 MiB units of its budget x the shortest step its ranks reported;
     with I9 ablated each rank gets its own step's, under the same epoch."""
     p = Pool(ablate)
     c1, c2 = chain("a", 12), chain("b", 4)
@@ -395,13 +396,13 @@ def test_every_rank_of_an_instance_gets_the_same_per_step_quota(ablate):
     p.handoff("r1", c1, 0, gen=0)
     p.prefill("r2", c2)
     p.handoff("r2", c2, 0, gen=1)
-    a1 = p.plan("r1", 0, step_s=0.036, tok_per_step=1.0)  # 12 GiB/s x 36 ms = 27.6 units
-    a2 = p.plan("r2", 1, step_s=0.040, tok_per_step=1.0)  # its own step would make 30
-    assert a1["quota_bps"] == a2["quota_bps"] == 12 * (1 << 30) and a1["quota_epoch"] == a2["quota_epoch"] == 1
+    a1 = p.plan("r1", 0, step_s=0.036, tok_per_step=1.0)  # 2.5 GiB/s x 36 ms = 23.04 units
+    a2 = p.plan("r2", 1, step_s=0.040, tok_per_step=1.0)  # its own step would make 25.6
+    assert a1["quota_bps"] == a2["quota_bps"] == BPS and a1["quota_epoch"] == a2["quota_epoch"] == 1
     if ablate:
-        assert (a1["quota_bytes"], a2["quota_bytes"]) == (27 * UNIT, 30 * UNIT)
+        assert (a1["quota_bytes"], a2["quota_bytes"]) == (23 * UNIT, 25 * UNIT)
     else:
-        assert a1["quota_bytes"] == a2["quota_bytes"] == 27 * UNIT
+        assert a1["quota_bytes"] == a2["quota_bytes"] == 23 * UNIT
 
 
 def test_the_quota_moves_to_a_new_epoch_only_one_unit_down_or_two_up():
@@ -410,17 +411,17 @@ def test_the_quota_moves_to_a_new_epoch_only_one_unit_down_or_two_up():
     p.prefill("r1", c)
     p.handoff("r1", c, 0)
     seen = []
-    for step in (0.036, 0.0365, 0.0375, 0.038, 0.0375, 0.024):  # units 27, 28, 28, 29, 28, 18
+    for step in (0.036, 0.0365, 0.0375, 0.040, 0.0375, 0.024):  # units 23, 23, 24, 25, 24, 15
         a = p.plan("r1", step_s=step)
         seen.append((a["quota_bytes"] // UNIT, a["quota_epoch"]))
         p.t += 1.0
-    assert seen == [(27, 1), (27, 1), (27, 1), (29, 2), (28, 3), (18, 4)]
-    p.t += 11.0  # no fresh report: the nominal step (precopy_step_s 50 ms) -> 38 units
+    assert seen == [(23, 1), (23, 1), (23, 1), (25, 2), (24, 3), (15, 4)]
+    p.t += 11.0  # no fresh report: the nominal step (precopy_step_s 50 ms) -> 32 units
     a = p.plan("r1")
-    assert (a["quota_bytes"] // UNIT, a["quota_epoch"]) == (38, 5)
+    assert (a["quota_bytes"] // UNIT, a["quota_epoch"]) == (32, 5)
     w, _ = p.ask({"op": "precopy_plan", "peer": "gen0", "rid": "nobody", "gen": ["g", 0, "x"]})
     assert (w["status"], w["quota_bytes"], w["quota_epoch"]) == ("gone", 0, 0)
-    assert p.d.stats()["precopy"]["quota"] == {"g": [38 * UNIT, 5]}
+    assert p.d.stats()["precopy"]["g"]["quota"] == [32 * UNIT, 5]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -440,7 +441,8 @@ def test_eviction_takes_whole_leaf_units_oldest_by_last_real_use(ablate):
     p.turn("rc", chain("c", 8))
     ev = [e for k, e in p.d.events if k == "evict"]
     gone, kept = (a, b) if ablate else (b, a)
-    assert ev and ev[0]["key"] == gone[7 * H:8 * H] and ev[0]["how"] == "global"
+    # rc's window goes into the context machine's arena (I15), which holds both ends' windows: b's end goes there
+    assert ev and ev[0]["key"] == gone[7 * H:8 * H] and ev[0]["how"] == "local" and ev[0]["machine"] == "m0"
     assert p.unit(gone, 8) is None and p.seg(gone, 0) is None and p.seg(gone, 4) is None  # the whole unit
     assert p.unit(kept, 8) is not None
 
@@ -461,43 +463,31 @@ def test_eviction_never_leaves_a_unit_with_a_hole(ablate):
     assert bool(holes or orphans) == bool(ablate)
 
 
-def test_the_local_fallback_evicts_the_oldest_unit_of_that_arena_and_counts():
-    p = Pool(segments=1, gps=32, global_tries=0)
-    a, b = chain("a", 8), chain("b", 8)
-    p.turn("ra", a)
-    p.t += 10
-    p.turn("rb", b)
-    p.t += 10
-    p.turn("rc", chain("c", 8))
-    ev = [e for k, e in p.d.events if k == "evict"]
-    assert ev and ev[0]["how"] == "local" and ev[0]["key"] == a[7 * H:8 * H] and p.d.counts["evict_local"] >= 1
-
-
 def test_the_room_valve_gives_up_the_oldest_landing_unit_when_nothing_is_evictable():
-    """Every grain is held by ends still landing (their last parts on generation ranks), nothing is evictable, and a
-    pre-copy finds no room: the oldest such unit of another request is given up (void_room), its rank told to release
-    what it still holds, and the plan goes on in its grains -- never a deadlock."""
-    p = Pool(segments=1, gps=40)
-    only = [(a, 1.0) for (m, _), a in p.d.arenas.items() if m == "m0"]
-    p.d._precopy_cands = lambda gen_machine: only  # every pre-copy into the context machine's 40 grains
+    """Every grain of the generation machine's arena is held by ends still landing (their last parts on generation
+    ranks), nothing there is evictable, and a pre-copy finds no room: the oldest such unit of another request is given
+    up (void_room), its rank told to release what it still holds, and the plan goes on in its grains -- never a
+    deadlock, never a spill to the context machine (I15)."""
+    p = Pool(segments=1, gps=21)  # m0: three 7-grain windows; m1: two 8-grain segments and 5 grains
     for rid, name in (("ra", "a"), ("rb", "b")):
         c = chain(name, 8)
-        p.prefill(rid, c, win_pages=1)  # a 7-grain window
+        p.prefill(rid, c, win_pages=1)
         p.handoff(rid, c, 0)
-        t = p.plan(rid, pages=4)["tasks"]  # only its first segment now: 8 grains
+        t = p.plan(rid, pages=4)["tasks"]  # only its first segment now: 8 grains of m1
         p.copied(rid, [x[0] for x in t])
         for x in t:
             p.land(x[0])
         assert p.unit(c, 8).pending == 1  # its second segment is still on the generation rank
         p.t += 1
     c = chain("c", 4)
-    p.prefill("rc", c, win_pages=1)  # 37 of 40 grains held now
+    p.prefill("rc", c, win_pages=1)
     p.handoff("rc", c, 0)
     p.box.clear()
     got = p.plan("rc")
     notes = [row for _, m, _ in p.box if m["op"] == "landed" and m["rid"] == "ra" for row in m["tasks"]]
     assert p.d.counts.get("void_room") == 1 and p.unit(chain("a", 8), 8) is None
     assert got["status"] == "ok" and got["tasks"] and p.unit(chain("b", 8), 8) is not None
+    assert {t[4] for t in got["tasks"]} == {"m1"}
     assert notes and all(not ok and not retry for _, _, _, ok, retry in notes)  # ra's rank: release, given up
 
 
