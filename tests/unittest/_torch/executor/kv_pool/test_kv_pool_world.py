@@ -60,9 +60,10 @@ or stranded (Directory.orphan_bytes, reachability).
 Deterministic per seed: one random source, the world's clock everywhere (the directory's wall too -- its quiet
 schedule; the movers' thread pools are waited for in-line). A failing world writes its trace -- every input of the
 directory at its time, with a digest of each answer -- and `replay(path)` drives it through a fresh directory, every
-answer again. With nothing ablated the world passes on 8 seeds; with an invariant ablated it fails on all 8
-(CAUGHT_EVERY_SEED: so far). It found two directory bugs on its way (a decode that ended before its hand-off kept
-every page held; a planned pre-copy's given-up grains stayed quarantined), now I19 and I20."""
+answer again. With nothing ablated the world passes on 8 seeds, at a bind wait of 1 s and of 0.3 s; with an invariant
+ablated it fails on all 8 (CAUGHT_EVERY_SEED: so far). It found three directory bugs on its way (a decode that ended
+before its hand-off kept every page held; a planned pre-copy's given-up grains stayed quarantined -- now I19 and I20;
+a request answered `gone` while it still owed its rank a drain)."""
 
 __extra_import_path__ = ["."]
 
@@ -474,11 +475,11 @@ class GenRank:
 class World:
 
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
-                 sessions: int = 12, bind_wait_s: float = 0.3):
+                 sessions: int = 12, bind_wait_s: float = 1.0):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
-        self.bind_wait_s = float(bind_wait_s)  # how long a context rank's bind waits for landing segments
+        self.bind_wait_s = float(bind_wait_s)  # a context rank's bind waits this long for landing segments (prod: 2 s)
         self.topology = topology
         #: Every input of the directory in order -- each message (`_dir`) and each tick, at its world time -- and the
         #: digest of what it answered: written on any failure (`write_trace`), driven again by `replay`.
@@ -534,7 +535,7 @@ class World:
         self.sys = self._chain(b"sys", SYS_BLOCKS)
         self.turns: Dict[int, Turn] = {}
         self._rids = itertools.count(1)
-        self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)] + ["late_handoff", "slow_load"]
+        self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)] + ["late_handoff", "slow_load", "nan"]
         self.rng.shuffle(self.fault_plan)
         self.step_no = 0
         for _ in range(sessions):
@@ -1322,13 +1323,12 @@ def test_the_clean_world_exercises_every_rule():
     assert not missing, (missing, total)
 
 
-@pytest.mark.xfail(strict=True, reason="the directory bug a longer bind wait finds: a pre-copy task retired after its "
-                   "rank reported the request lost and drained keeps its grains quarantined to that rank")
-def test_with_a_longer_bind_wait_the_world_keeps_every_invariant():
-    """The same world with a context rank's bind waiting a whole second for landing segments (production waits two):
-    more loads go on through a landing, and G1 seed 4 meets a directory bug -- expected to fail until its fix lands
-    (the trace replays it)."""
-    World(4, bind_wait_s=1.0).run()
+@pytest.mark.parametrize("seed", SEEDS)
+def test_with_a_short_bind_wait_the_world_keeps_every_invariant(seed):
+    """The same world with a context rank's bind waiting only 0.3 s for landing segments: more loads give up on a
+    landing and run again with a fresh lookup."""
+    w = World(seed, bind_wait_s=0.3).run()
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
 
 
 def test_a_failing_world_leaves_a_trace_its_directory_replays_through(tmp_path, monkeypatch):
