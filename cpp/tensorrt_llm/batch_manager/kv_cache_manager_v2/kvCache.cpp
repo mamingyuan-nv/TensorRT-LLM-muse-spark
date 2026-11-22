@@ -192,15 +192,16 @@ std::vector<KvCache::ActivePage> KvCache::_activePages() const
             }
         }
 
-        // Window blocks: [staleEnd, numBlocks) — skip scratch blocks.
+        // Window blocks: [staleEnd, numBlocks) — skip scratch blocks and pages releaseBlockPages() released.
         for (BlockOrdinal ord{staleEnd}; ord < mBlocks.size(); ++ord)
         {
             auto& block = mBlocks[ord];
             for (BeamIndex bi{0}; bi < block.pages.size(); ++bi)
             {
                 bool isScratch = scratchRange.contains(ord);
-                TLLM_CHECK_DEBUG(isScratch == blockPageIsNull(block.pages[bi][lcId]));
-                if (!isScratch)
+                bool const isNull = blockPageIsNull(block.pages[bi][lcId]);
+                TLLM_CHECK_DEBUG(isScratch == isNull || (mReleasedPages > 0 && isNull));
+                if (!isScratch && !isNull)
                     result.push_back({ord, bi, lcId});
             }
         }
@@ -1597,6 +1598,36 @@ void KvCache::setCapacity(int cap)
         throw OutOfPagesError("Not enough pages in GPU memory");
 }
 
+int KvCache::releaseBlockPages(LayerGroupId layerGroupId, int begin, int end)
+{
+    KVCM2_API_GUARD();
+    auto const lock = mManager->lockExclusive();
+    TLLM_CHECK_WITH_INFO(mStatus == Status::ACTIVE, "releaseBlockPages: the cache must be active");
+    TLLM_CHECK_WITH_INFO(layerGroupId < mManager->storage().numLifeCycles(), "releaseBlockPages: no such layer group");
+    auto const* attn = std::get_if<AttnLifeCycle>(&mManager->lifeCycles().getLifeCycle(layerGroupId));
+    TLLM_CHECK_WITH_INFO(attn != nullptr && !attn->windowSize.has_value(),
+        "releaseBlockPages: full-attention layer groups only");
+    BlockOrdinal const lo{std::max(begin, 0)};
+    BlockOrdinal const hi = std::min(BlockOrdinal{std::max(end, 0)}, mBlocks.size());
+    int released = 0;
+    auto scope = recordEventScope();
+    for (BlockOrdinal ord = lo; ord < hi; ++ord)
+    {
+        auto& sb = mBlocks[ord];
+        for (BeamIndex bi{0}; bi < sb.pages.size(); ++bi)
+        {
+            auto& bp = sb.pages[bi][layerGroupId];
+            if (blockPageIsNull(bp))
+                continue;
+            bp = BlockPage{std::monostate{}}; // the lock goes: the page returns to the pool as at close
+            updateBasePageIndex(bi, ord, layerGroupId, kBadPageIndex.value());
+            ++released;
+        }
+    }
+    mReleasedPages += released;
+    return released;
+}
+
 void KvCache::setHistoryLength(int hist)
 {
     if (!resize(std::nullopt, hist))
@@ -2834,9 +2865,10 @@ bool KvCache::_checkSanity() const
                 else
                 {
                     // The page must be present, and locked exactly when the cache is
-                    // active; a suspended cache holds it instead.
-                    TLLM_CHECK_DEBUG(!std::holds_alternative<std::monostate>(bp)
-                        && ((mStatus == Status::ACTIVE) == std::holds_alternative<SharedPageLock>(bp)));
+                    // active; a suspended cache holds it instead (or releaseBlockPages() released it).
+                    TLLM_CHECK_DEBUG((mReleasedPages > 0 && std::holds_alternative<std::monostate>(bp))
+                        || (!std::holds_alternative<std::monostate>(bp)
+                            && ((mStatus == Status::ACTIVE) == std::holds_alternative<SharedPageLock>(bp))));
                 }
 
                 if (!blockPageIsNull(bp))

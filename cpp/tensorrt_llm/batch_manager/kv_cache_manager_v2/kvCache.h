@@ -278,6 +278,13 @@ public:
     void setCapacity(int capacity);
     void setHistoryLength(int historyLength);
 
+    //! Release this ACTIVE cache's own pages of blocks [begin, end) of one full-attention layer group once their bytes
+    //! were copied off the GPU, while the cache stays open, so a finished request's pages can be freed piece by piece
+    //! instead of all at close. The released blocks' base page indices become BAD. The caller must not run the cache
+    //! again: only close it (never resume, suspend or grow it). Takes the manager's exclusive lock. Returns the number
+    //! of pages released.
+    int releaseBlockPages(LayerGroupId layerGroupId, int begin, int end);
+
     //! Internal explicit demotion of complete, locked sparse history. Takes the manager's exclusive lock.
     //! Duplicate pages and pages already in host history are ignored. Does not advance history length.
     //! Caller must ensure every owner has finished the execution phase that requires these pages on GPU.
@@ -777,6 +784,8 @@ private:
 
     // SSM pages: [beamIdx][lcId] — always initialized (empty entries = monostate).
     BeamBlockPages mSsmBlocks;
+    //! Pages releaseBlockPages() released: a full-attention block may then hold no page while active.
+    int mReleasedPages = 0;
     bool mNeverResumed = true;
     bool mHasResumed = false; // Successful admission, independent of completed deferred copies.
 
