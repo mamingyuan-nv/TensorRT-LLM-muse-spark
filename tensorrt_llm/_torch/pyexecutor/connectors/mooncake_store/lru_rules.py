@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The pool evictor's LRU clock (eviction.py): when an end was last used, and how much older a small end is ordered.
+"""The pool evictor's LRU clock (eviction.py): when an end was last used, and how old ends are when the LRU evicts them.
 
 Pure bookkeeping in the evictor process; nothing here does I/O or runs on a rank.
 
@@ -37,11 +37,9 @@ it a conversation that idles T seconds keeps its chain iff T + its own decode ti
 save; with it, iff T < the horizon counted from the end of its response -- every conversation is judged by the same
 clock its client uses.
 
-Small-end lead (--demote-small-ratio R, with --demote-small-tokens N). A small end (prompt end under N tokens) is
-ordered R x the measured median LRU eviction age older (`EvictionAges`), instead of the fixed --demote-small-s. A
-fixed 300 s lead with an eviction age under 300 s (GL10 269 s, GL14 265 s) makes every small end the first to go the
-moment it is saved; R = 0.5 lets it live about half the horizon. Until enough evictions are measured the fixed lead
-applies.
+Eviction age (`EvictionAges`): the median age at which the LRU evicts ordinary ends, reported every 30 s; no
+decision reads it. (A small-end lead proportional to it was tried and removed: GL17 / GL18-11 kept ~260 more small
+ends, ~100 GiB, and the shorter horizon cost more than the small ends saved.)
 """
 
 import json
@@ -152,7 +150,7 @@ class DecodeEndRefresh:
 class EvictionAges:
     """The median LRU eviction age of ordinary ends (clean, not small): seconds from an end's last use (its save, or
     its decode-end refresh) to its eviction, over the last WINDOW such evictions; recomputed every EVERY additions once
-    MIN_SAMPLES are in. The small-end lead (--demote-small-ratio) is a proportion of it."""
+    MIN_SAMPLES are in. Reported every 30 s."""
 
     WINDOW = 2048
     EVERY = 128

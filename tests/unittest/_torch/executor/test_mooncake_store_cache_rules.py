@@ -13,9 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The pool evictor's mainline cache rules: the decode-end LRU refresh, the in-flight holds with the chain-break
-counters, and the small-end lead as a proportion of the measured eviction age (lru_rules.py, inflight.py,
-eviction.py; TRTLLM_MOONCAKE_STORE_DECODE_END_REFRESH, TRTLLM_MOONCAKE_STORE_INFLIGHT_HOLD, --inflight-holds,
---demote-small-ratio).
+counters, and the measured eviction age (lru_rules.py, inflight.py, eviction.py;
+TRTLLM_MOONCAKE_STORE_DECODE_END_REFRESH, TRTLLM_MOONCAKE_STORE_INFLIGHT_HOLD, --inflight-holds).
 
 What matters:
 * refresh order: an end whose response finished later leaves later; a refresh re-ages the retained ends on its path
@@ -26,7 +25,7 @@ What matters:
 * the counters: each chain-break class at the lookup stop;
 * the fix: with protect, an end evicted while an in-flight request relies on its blocks leaves those blocks and the
   request's end is indexed whole; count mode evicts exactly as before;
-* the small-end lead follows the measured eviction age;
+* the eviction age is measured over ordinary ends and moves no end;
 * the wire: endpoint / hold / release / refresh frames, the frontend's refresher over a real socket, the generation
   client naming finished requests, and the scheduler sending one hold per request.
 
@@ -132,13 +131,12 @@ class Pool:
     """A fake store, the real evictor over it, and a context rank's saves, holds and releases, and the frontend's
     refreshes, all sent through the evictor's message handlers."""
 
-    def __init__(self, *, mode="count", ratio=0.0, small_tokens=0, small_s=300.0, ttl_s=600.0):
+    def __init__(self, *, mode="count", small_tokens=0, small_s=300.0, ttl_s=600.0):
         self.store = FakeStore()
         self.clock = Clock()
         self.evictor = eviction.PoolEvictor(
             self.store.batch_remove, lambda: (self.store.bytes(), 1 << 40), high=0.9, low=0.8, clock=self.clock,
-            demote_small_tokens=small_tokens, demote_small_s=small_s, demote_small_ratio=ratio,
-            inflight_holds=mode, hold_ttl_s=ttl_s,
+            demote_small_tokens=small_tokens, demote_small_s=small_s, inflight_holds=mode, hold_ttl_s=ttl_s,
         )
 
     def save(self, toks, *, rid=None, skip=0, gc_end=0, clean=True):
@@ -527,14 +525,12 @@ def test_the_index_stays_consistent_under_a_random_mix(mode, seed):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# small-end lead
+# the measured eviction age (reported; no decision reads it)
 
 
-def test_the_small_end_lead_follows_the_measured_eviction_age():
-    pool = Pool(ratio=0.5, small_tokens=5 * TPB, small_s=300.0)  # ends under 5 blocks are small
+def test_the_eviction_age_is_measured_and_moves_no_end():
+    pool = Pool(small_tokens=5 * TPB, small_s=300.0)  # ends under 5 blocks are small, ordered 300 s older
     evictor = pool.evictor
-    first = pool.save(tokens(10 ** 6, 2))
-    assert pool.unit(first).priority == pool.clock.now - 300.0  # nothing measured yet: the fixed lead
     for i in range(lru_rules.EvictionAges.MIN_SAMPLES):
         unit = pool.unit(pool.save(tokens(10_000 * (i + 1), 6)))
         assert evictor.evict_unit(unit, unit.stamp + 200.0) is not None
@@ -543,27 +539,9 @@ def test_the_small_end_lead_follows_the_measured_eviction_age():
     dirty = pool.unit(pool.save(tokens(3 * 10 ** 6, 6), clean=False))
     assert evictor.evict_unit(dirty, dirty.stamp + 1.0) is not None  # ... nor unclean ones
     assert evictor.ages.count == lru_rules.EvictionAges.MIN_SAMPLES and evictor.ages.median == 200.0
-    assert evictor.index.demote_small_s == 100.0
-    # An ordinary end last used 150 s ago now leaves before a small end saved this instant (the fixed 300 s lead
-    # would send the small end first).
-    old = pool.save(tokens(4 * 10 ** 6, 6))
-    pool.clock.now += 150
-    new_small = pool.save(tokens(5 * 10 ** 6, 2))
-    assert pool.unit(new_small).priority == pool.clock.now - 100.0
-    assert pool.unit(first) is not None
-    order = [pool.evict_one() for _ in range(3)]
-    assert order == [first[-1], old[-1], new_small[-1]]
-    assert "small-end lead 100 s = 0.5 x the median" in evictor.report(0, 1)
-
-
-def test_without_a_ratio_the_lead_stays_fixed():
-    pool = Pool(small_tokens=5 * TPB, small_s=300.0)
-    for i in range(lru_rules.EvictionAges.MIN_SAMPLES):
-        unit = pool.unit(pool.save(tokens(10_000 * (i + 1), 6)))
-        pool.evictor.evict_unit(unit, unit.stamp + 200.0)
-    assert pool.evictor.ages.median == 200.0 and pool.evictor.index.demote_small_s == 300.0
-    with pytest.raises(ValueError):
-        Pool(ratio=1.0, small_tokens=5 * TPB)
+    later = pool.unit(pool.save(tokens(4 * 10 ** 6, 2)))
+    assert evictor.index.demote_small_s == 300.0 and later.priority == pool.clock.now - 300.0  # the fixed lead
+    assert "median LRU eviction age 200 s" in evictor.report(0, 1)
 
 
 def test_eviction_ages_median_is_recomputed_in_steps():

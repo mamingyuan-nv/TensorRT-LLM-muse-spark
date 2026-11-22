@@ -43,8 +43,7 @@ for the KV this connector stores:
   them (~300 s), while the deep conversations that come back after the harness's 300 s idle cap are evicted at
   ~300 s (77 % of those returns miss). Pool replay (pool_sim_r23p, 16 k / 300 s, served n1t): 81 % of the demoted
   ends are never used again, 11 % again within 60 s; U -868 (g3) / -396 (g2) tok/req alone, -297 / -247 on top of
-  +150 GiB of pool. With --demote-small-ratio R the lead is R x the measured median LRU eviction age instead
-  (lru_rules.py): a fixed 300 s lead with a horizon under 300 s sends every small end first, the moment it is saved.
+  +150 GiB of pool.
 * Decode-end refresh (lru_rules.py; TRTLLM_MOONCAKE_STORE_DECODE_END_REFRESH on the context ranks and the frontend):
   an endpoint carries its request id, and when that request's generation response has finished the frontend names
   it (REFRESH_MAGIC); the end and the retained ends on its path are re-aged then, as by a save of the end.
@@ -1353,7 +1352,6 @@ class PoolEvictor:
         receipt_scan_s: float = DEFAULT_RECEIPT_SCAN_S,
         exist: Optional[Callable[[List[str]], List[int]]] = None,
         put_receipt: Optional[Callable[[str, int], bool]] = None,
-        demote_small_ratio: float = 0.0,
         inflight_holds: str = "count",
         hold_ttl_s: float = DEFAULT_HOLD_TTL_S,
     ):
@@ -1362,8 +1360,6 @@ class PoolEvictor:
         if demote_small_tokens < 0 or demote_small_s < 0:
             raise ValueError(f"need demote_small_tokens >= 0 and demote_small_s >= 0, got {demote_small_tokens} / "
                              f"{demote_small_s}")
-        if not 0.0 <= demote_small_ratio < 1.0:
-            raise ValueError(f"need 0 <= demote_small_ratio < 1, got {demote_small_ratio}")
         self._remove = remove
         self._fill = fill
         self.high, self.low = high, low
@@ -1430,10 +1426,9 @@ class PoolEvictor:
                               "leased": 0, "reput": 0, "reput_failed": 0, "forgotten": 0, "swept_pages": 0,
                               "sweep_held": 0, "scanned": 0, "orphans": 0, "probe_failed": 0}
         #: The LRU clock (lru_rules.py): request id -> end for the decode-end refresh, and the measured eviction age
-        #: the small-end lead is a proportion of (--demote-small-ratio; 0: the fixed --demote-small-s).
+        #: (reported every 30 s; no decision reads it).
         self.refresh = DecodeEndRefresh(self.index, clock=clock)
         self.ages = EvictionAges()
-        self.demote_small_ratio = float(demote_small_ratio) if demote_small_tokens else 0.0
         #: In-flight holds and the chain-break counters (inflight.py): empty unless context ranks send holds.
         self.holds = InflightHolds(self.index, mode=inflight_holds, ttl_s=hold_ttl_s, clock=clock)
         if self.holds.protect:
@@ -1941,9 +1936,8 @@ class PoolEvictor:
         self.stats["removed_bytes"] += freed
         self.stats["max_unit_bytes"] = max(self.stats["max_unit_bytes"], freed)
         self.period_max_unit_bytes = max(self.period_max_unit_bytes, freed)
-        if unit.clean and not self.index.is_small(unit) and self.ages.add(now - unit.stamp) and self.demote_small_ratio:
-            # The small-end lead follows the measured horizon (lru_rules.py).
-            self.index.demote_small_s = self.demote_small_ratio * self.ages.median
+        if unit.clean and not self.index.is_small(unit):
+            self.ages.add(now - unit.stamp)
         if not self.engaged:
             self.engaged = True
             _note(
@@ -2107,9 +2101,6 @@ class PoolEvictor:
         ages = self.ages
         if ages.median is not None:
             out += f"; median LRU eviction age {ages.median:.0f} s (last {len(ages.ages)} ordinary ends evicted)"
-            if self.demote_small_ratio:
-                out += (f", small-end lead {self.index.demote_small_s:.0f} s = {self.demote_small_ratio:g} x the "
-                        "median")
         refresh = self.refresh.stats
         if refresh["saved"] or refresh["unknown"] or refresh["early"]:
             out += f"; {self.refresh.report()}"
@@ -2206,8 +2197,6 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
         f"pass every {interval:g}s, removes with force=False only"
         + (f", small-unit demotion: ends under {evictor.index.demote_small_tokens} tokens ordered "
            f"{evictor.index.demote_small_s:g} s older" if evictor.index.demote_small_tokens else "")
-        + (f" until the median eviction age is measured, then {evictor.demote_small_ratio:g} x it"
-           if evictor.demote_small_ratio else "")
         + f", in-flight holds (if context ranks send them): {evictor.holds.mode}"
     )
     poller = zmq.Poller()
@@ -2319,10 +2308,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--demote-small-tokens", type=int, default=0,
                         help="order prompt ends shallower than this many tokens --demote-small-s older (0: off)")
     parser.add_argument("--demote-small-s", type=float, default=300.0)
-    parser.add_argument("--demote-small-ratio", type=float, default=0.0,
-                        help="order small ends (--demote-small-tokens) this fraction of the measured median LRU "
-                             "eviction age older instead of --demote-small-s, which stays the lead until enough "
-                             "evictions are measured (0: off; lru_rules.py)")
     parser.add_argument("--inflight-holds", choices=HOLD_MODES, default="count",
                         help="what the context ranks' in-flight holds (TRTLLM_MOONCAKE_STORE_INFLIGHT_HOLD) do: count "
                              "= the chain-break counters only; protect = also keep every full-attention block an "
@@ -2417,8 +2402,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                           lease_min_age_s=args.lease_min_age_s, relay_liveness_s=args.relay_liveness_s,
                           receipt_cap=args.receipt_cap, receipt_sweep_s=args.receipt_sweep_s,
                           receipt_grace_s=args.receipt_grace_s, receipt_scan_s=args.receipt_scan_s, exist=exist,
-                          put_receipt=put_receipt, demote_small_ratio=args.demote_small_ratio,
-                          inflight_holds=args.inflight_holds, hold_ttl_s=args.hold_ttl_s)
+                          put_receipt=put_receipt, inflight_holds=args.inflight_holds, hold_ttl_s=args.hold_ttl_s)
     try:
         serve(evictor, args.bind, interval=args.interval, address_file=args.address_file, fill=fill,
               relay_bind=args.relay_bind or None, relay_address_file=args.relay_address_file)
