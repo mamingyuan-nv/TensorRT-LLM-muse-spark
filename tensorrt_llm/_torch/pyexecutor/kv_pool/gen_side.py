@@ -130,7 +130,18 @@ Two seams keep how bytes move apart from the schedule, the quota, the holds and 
   description published with the span map (the full-attention regions' base / stride / size: page p of region r at
   base + stride x p) so a reader turns (group, pages) into (address, length). A fabric copy-engine source (NVLink)
   would sit behind the same seam; it is not written (its cost on the generation GPU is unmeasured, and its reads would
-  cross the all-to-all links).
+  cross the all-to-all links). The registration has a hard deadline (TRTLLM_KV_POOL_GEN_SOURCE_WAIT_S) and fails
+  loudly -- an error line, `gen_source_failed`, and this rank's pages are not readable -- and its time goes in the
+  hello and the stats line.
+  The pool's pieces and the two registrations of them (the cache transceiver's, this agent's memory regions): a KV
+  cache manager v2 pool is one VA reservation whose physical pieces (cuMem chunks, 512 MiB on the M1 image) are mapped
+  when the manager is built and unmapped when it is destroyed; nothing in between re-maps them except
+  `KvCacheManager.adjust()` (pool ratios, with every cache suspended: it shrinks / extends pools at their ends and
+  defragments pages), which PyExecutor calls only with kv_cache_config.enable_kv_pool_rebalance (default off), and
+  the C++-only `KvCacheManager.resize(level, quota)` (not bound to Python). So the pieces are pinned for the pool's
+  life (rule a): the NIC source is refused when enable_kv_pool_rebalance is on, and the pool's piece map is compared
+  with the registered one every second (the audit) -- a change makes this rank's pages unreadable at once
+  (`gen_source_remapped`, an error line; strict raises), and gen_ends name nothing readable from then on.
 
 The directory protocol this side relies on is `GenDirectory`'s doc. CUDA is touched only by `create_for_executor`
 and `DriverBatchCopy`.
@@ -191,6 +202,9 @@ RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this 
 MAX_WINDOWS = 64  # completed step windows kept for the next `precopy_plan` at most (the directory uses the last 10)
 MAX_RELEASES = 8  # release_block_pages calls one step makes at most (one per landed range)
 POOLED_WINDOWS = 10  # completed step windows whose steps the pooled p99s cover
+#: At most this many copies in one step's driver batch call (2127844: ~5k copies a step cost +0.08 % with the GIL
+#: released in the call, ~20k +1.0 %): a step whose quota would need more takes fewer pages, the rest waits.
+MAX_STEP_COPIES = 4096
 STEP_LOG_ENV = "TRTLLM_KV_POOL_GEN_STEP_LOG"
 STEP_LOG_MAX_LINES = 2_000_000
 #: The gen source (see the module doc): nixl (the default in unique mode) | none (the default in copy mode, where this
@@ -394,7 +408,17 @@ class CopyTemplate:
             offset += int(size)
         if not rows:
             raise ValueError("the full-attention group has no regions")
-        cols = np.asarray(rows, dtype=np.int64)
+        # A piece that continues the one before it on both sides for every slot -- the same grain, right after it
+        # there, and on the device right after it with the same stride -- is one copy with it.
+        merged = [list(rows[0])]
+        for r, pos, g, goff, n in rows[1:]:
+            pr, ppos, pg, pgoff, pn = merged[-1]
+            if (g == pg and goff == pgoff + pn and int(regions[r][1]) == int(regions[pr][1])
+                    and int(regions[r][0]) + pos == int(regions[pr][0]) + ppos + pn):
+                merged[-1][4] += n
+            else:
+                merged.append([r, pos, g, goff, n])
+        cols = np.asarray(merged, dtype=np.int64)
         return cls(np.asarray([int(b) for b, _, _ in regions], np.int64),
                    np.asarray([int(t) for _, t, _ in regions], np.int64),
                    cols[:, 0].copy(), cols[:, 1].copy(), cols[:, 2].copy(), cols[:, 3].copy(), cols[:, 4].copy(),
@@ -420,18 +444,32 @@ class CopyTemplate:
         return dst.ravel(), src.ravel(), np.ascontiguousarray(size).ravel()
 
 
+def merge_copies(d: np.ndarray, s: np.ndarray, z: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Copies in order; each one that starts where the one before it ended, on both sides, joins it (vectorized)."""
+    if z.size < 2:
+        return d, s, z
+    joins = (d[:-1] + z[:-1] == d[1:]) & (s[:-1] + z[:-1] == s[1:])
+    if not joins.any():
+        return d, s, z
+    starts = np.flatnonzero(np.concatenate(([True], ~joins)))
+    return d[starts], s[starts], np.add.reduceat(z, starts)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the copy engine
 
 
 class DriverBatchCopy:
     """`cuMemcpyBatchAsync` of the CUDA 13 driver (the `_v2` symbol) through ctypes (phase 1, dep_kvcm_gpu.py): the
-    copy plan stays three numpy arrays and the call runs without the GIL. Source order: the stream; flag: prefer
-    the copy engines over SM copies (the decode's kernels keep every SM). `self_test(device)` must pass before use."""
+    copy plan stays three numpy arrays and the call runs without the GIL -- always: the function comes from
+    `ctypes.CDLL`, whose foreign calls release it (2127844: ~20k copies a step cost +1.0 % released, +21.5 % and p99
+    +70 % held, as `ctypes.PyDLL` would). Source order: the stream; flag: prefer the copy engines over SM copies (the
+    decode's kernels keep every SM). `self_test(device)` must pass before use. `fn`: a stand-in with the call's
+    shape (tests)."""
 
     takes_arrays = True
 
-    def __init__(self):
+    def __init__(self, fn=None):
         import ctypes
 
         class _Loc(ctypes.Structure):  # CUmemLocation: type + union {int id; ...} (8 bytes)
@@ -441,7 +479,10 @@ class DriverBatchCopy:
             _fields_ = [("srcAccessOrder", ctypes.c_int), ("srcLocHint", _Loc), ("dstLocHint", _Loc),
                         ("flags", ctypes.c_uint)]
 
-        fn = ctypes.CDLL("libcuda.so.1").cuMemcpyBatchAsync_v2
+        if fn is None:
+            fn = ctypes.CDLL("libcuda.so.1").cuMemcpyBatchAsync_v2  # CDLL: the GIL is released in the call
+        if getattr(fn, "_flags_", 0) & ctypes._FUNCFLAG_PYTHONAPI:
+            raise ValueError("the driver batch copy must not hold the GIL in its call (a PyDLL function)")
         fn.restype = ctypes.c_int
         fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
@@ -664,6 +705,7 @@ class D2HPush:
         self._closed = False
         self._pool: Optional["GenPool"] = None
         self._thread: Optional[threading.Thread] = None
+        self.copies_last = self.copies_total = self.copies_max = 0  # driver copies per step's batch (after merging)
 
     def start(self, pool: "GenPool") -> None:
         self._pool = pool
@@ -746,8 +788,11 @@ class D2HPush:
                 d = np.concatenate([t.dsts[lo * k:hi * k] for t, lo, hi in pieces])
                 s = np.concatenate([t.srcs[lo * k:hi * k] for t, lo, hi in pieces])
                 z = np.concatenate([t.sizes[lo * k:hi * k] for t, lo, hi in pieces])
-            pages = sum(hi - lo for _, lo, hi in pieces)
-            ends = np.arange(k, k * (pages + 1), k, dtype=np.int64)
+            d, s, z = merge_copies(d, s, z)  # consecutive pages whose bytes follow on both sides: one copy
+            self.copies_last = int(z.size)
+            self.copies_total += int(z.size)
+            self.copies_max = max(self.copies_max, int(z.size))
+            ends = np.asarray([z.size], dtype=np.int64)  # one batch: one driver call for the step
             return self._submit(self.copier, (d, s, z, ends), then=lambda ticket: pool._pieces_ran(pieces))
         except Exception as exc:  # noqa: BLE001 - the copier drained the stream before raising
             pool._pieces_failed(pieces, exc)
@@ -963,7 +1008,8 @@ class GenPool:
                  tunables: Optional[GenTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
                  strict: bool = False, on_close: Optional[Callable[[], None]] = None, path=None,
-                 pool_pages: int = 0, source=None, step_log: Optional[StepLog] = None,
+                 pool_pages: int = 0, source=None, source_error: Optional[str] = None,
+                 spans_now: Optional[Callable[[], List[List[int]]]] = None, step_log: Optional[StepLog] = None,
                  step_times: Optional[Callable[[], Tuple[int, Optional[float], Optional[float]]]] = None):
         self.directory = directory
         self.layout = layout
@@ -1026,6 +1072,11 @@ class GenPool:
         self._streak_quiet = 0  # quiet steps of the current refused-admission streak while pages were held
         self._windows_log: Deque[list] = deque(maxlen=20)  # the last completed step windows (reported)
         self.source = source  # the gen source (NixlGenSource) or None
+        # whether readers can read this rank's pages: a source whose registration is described in the hello, pieces
+        # unchanged since (`spans_now`: the pool's piece map now, compared once a second)
+        self.source_error = source_error or (getattr(source, "error", None) if source is not None else None)
+        self.readable = source is not None and not self.source_error
+        self._spans_now = spans_now
         self.step_log = step_log
         # (the executor's iteration, its latest host step ms, its latest device step ms); without it: this pool's tick
         # count and the step it measured
@@ -1053,6 +1104,10 @@ class GenPool:
         self.timer: Dict[str, List[float]] = {k: [0, 0.0, 0.0] for k in ("on_received", "take", "release_ready")}
         self.counts: Dict[str, int] = {}  # what happened, by name (`report_line`, the tests)
         self._count_lock = threading.Lock()  # every thread counts; taken after `_lock`, never before it
+        if self.source_error:
+            self._count("gen_source_failed")
+            _log("error", f"rank {self.gen[1]}: the gen source failed ({self.source_error}); this rank's pages are "
+                 "not readable by other machines")
         self._pool_thread: Optional[threading.Thread] = None
         self.path.start(self)
         if threads:
@@ -1215,8 +1270,10 @@ class GenPool:
             st.held_now = st.blocks
             self._held_blocks += st.blocks
             self._count("held")
-            # what the first gen_end names: this rank's page of every block it still holds (-1: not held here)
-            st.named = {str(self.fa_group): np.where(st.blocks_state != DONE, st.pages, -1).tolist()}
+            # what the first gen_end names: this rank's page of every block it still holds (-1: not held here);
+            # nothing while no reader can read them
+            st.named = ({str(self.fa_group): np.where(st.blocks_state != DONE, st.pages, -1).tolist()}
+                        if self.readable else {})
             self._queue_release_locked(st)  # what landed during the decode goes at once
             return True
 
@@ -1527,8 +1584,11 @@ class GenPool:
                 self._push_locked(t)
 
     def _take_pieces_locked(self) -> List[Tuple[_Task, int, int]]:
-        """At most `_step_pages` pages of queued copies, best first, in at most MAX_PIECES slices."""
-        left, pieces, stale = self._step_pages, [], 0
+        """At most `_step_pages` pages of queued copies, best first, in at most MAX_PIECES slices, and never more
+        pages than MAX_STEP_COPIES copies take (the step's driver call; the rest waits for the next step)."""
+        cap = max(1, MAX_STEP_COPIES // self.template.copies_per_page)
+        budget = min(self._step_pages, cap)
+        left, pieces, stale = budget, [], 0
         while self._heap and left > 0 and len(pieces) < MAX_PIECES and stale < MAX_STALE_POPS:
             _, _, qver, t = self._heap[0]
             if qver != t.qver or t.state != "queued":
@@ -1546,7 +1606,11 @@ class GenPool:
                 t.state = "issued"
         if stale:
             self._count("stale_pops", stale)
-        handed = self._step_pages - left
+        handed = budget - left
+        if budget < self._step_pages and left == 0 and any(q == t.qver and t.state == "queued"
+                                                           for _, _, q, t in self._heap[:MAX_PIECES]):
+            self._count("copies_capped")  # the quota had room for more pages than MAX_STEP_COPIES copies take
+            self._count("copies_capped_pages", self._step_pages - budget)
         if handed * self.page_bytes > max(self._quota_bytes + 0.5, self.page_bytes):  # never more than the quota
             self._count("quota_exceeded")
             self._violation(f"a step handed {handed} pages, the step quota is {self._quota_bytes:.0f} B")
@@ -2005,7 +2069,15 @@ class GenPool:
 
     def _audit(self, now: float) -> None:
         """A registered request whose KV cache object is gone or replaced without `take` was freed by another path
-        (scheduler preemption, a direct free_resources): it reports `lost` now (I4) and counts."""
+        (scheduler preemption, a direct free_resources): it reports `lost` now (I4) and counts. And the pool's pieces
+        must still be the ones the gen source registered (rule a, see the module doc)."""
+        if self.readable and self._spans_now is not None and self.source is not None:
+            spans = self._spans_now()
+            if spans != self.source.spans:
+                self.readable = False
+                self._count("gen_source_remapped")
+                self._violation(f"the KV pool's pieces changed since the NIC registration ({len(self.source.spans)} "
+                                f"spans then, {len(spans)} now): this rank's pages are not readable any more")
         with self._lock:
             live = [st for st in self._reqs.values() if st.state == "live" and not st.taken]
         for st in live:
@@ -2109,6 +2181,13 @@ class GenPool:
                 "model": {"step_s": round(self.model.step_s, 6), "tok_per_step": round(self.model.tok_per_step, 4),
                           "measured": self.model.measured},
                 "path": getattr(self.path, "kind", "?"),
+                "gen_source": None if self.source is None and not self.source_error else {
+                    "kind": getattr(self.source, "kind", None), "readable": self.readable,
+                    "register_s": getattr(self.source, "register_s", None), "error": self.source_error,
+                    "spans": len(getattr(self.source, "spans", ()) or ()),
+                    "bytes": sum(sp[1] for sp in getattr(self.source, "spans", ()) or ())},
+                "copies": {"per_page": self.template.copies_per_page, "batches": counts.get("batches", 0),
+                           "total": getattr(self.path, "copies_total", 0), "max": getattr(self.path, "copies_max", 0)},
                 "timer_us": {k: [int(v[0]), round(v[1] / max(1, v[0]), 1), round(v[2], 1)]
                              for k, v in self.timer.items()}}
 
@@ -2217,9 +2296,11 @@ def create_for_executor(executor) -> Optional[GenPool]:
     if not socket_path:
         raise ValueError(f"the generation side needs this machine's mover socket ({MOVER_SOCKET_ENV})")
     device_index = torch.cuda.current_device()
-    source = make_gen_source(s, kv_cache_manager, instance=str(instance), rank=rank, device=device_index,
-                             world=int(getattr(getattr(executor, "dist", None), "world_size", 1) or 1),
-                             regions={layout.fa_groups[0]: regions}, page_bytes=page_bytes)  # registers meanwhile
+    source, source_error = None, gen_source_refusal(executor)
+    if source_error is None:
+        source = make_gen_source(s, kv_cache_manager, instance=str(instance), rank=rank, device=device_index,
+                                 world=int(getattr(getattr(executor, "dist", None), "world_size", 1) or 1),
+                                 regions={layout.fa_groups[0]: regions}, page_bytes=page_bytes)  # registers meanwhile
     engine = DriverBatchCopy()
     why = engine.self_test(device_index)
     if why is not None:
@@ -2262,13 +2343,26 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
                                                      batch_pages=cap, max_inflight=2),
                    quota_gibps=s.precopy_gibps, lead_s=s.precopy_lead_s, tunables=tun,
-                   on_close=release, pool_pages=fa_slots, source=source, step_log=step_log, step_times=step_times)
+                   on_close=release, pool_pages=fa_slots, source=source if described is not None else None,
+                   source_error=source_error or (None if source is None or described is not None else
+                                                 source.error or "not described"),
+                   spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
+                   step_times=step_times)
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
          f"{described['kind'] if described else 'none'}")
     return pool.register()
+
+
+def gen_source_refusal(executor) -> Optional[str]:
+    """Why this executor's KV pool must not be registered for readers (its pieces are not pinned for its life, see
+    the module doc), else None."""
+    if getattr(executor, "enable_kv_pool_rebalance", False):
+        return ("kv_cache_config.enable_kv_pool_rebalance re-maps the KV pool's pieces (KvCacheManager.adjust): the "
+                "NIC source is refused")
+    return None
 
 
 def make_gen_source(s, kv_cache_manager, *, instance: str, rank: int, device: int, world: int,
