@@ -123,6 +123,7 @@ __all__ = [
     "TaskRing",
     "bench",
     "bench_path",
+    "burst",
     "gen_writeback",
     "hello_export",
     "layout_doc",
@@ -647,6 +648,10 @@ class Mover:
             self._node_stats[numa] = {"threads": max(1, int(n)), "cpus": pin, "bytes": 0, "busy_s": 0.0, "jobs": 0}
         self._kind_stats = {k: {"tasks": 0, "pages": 0, "refused": 0, "nonfinite_pages": 0, "mismatch_pages": 0}
                             for k in TASK_KINDS}
+        #: work not started yet, per kind: {key: (when queued, bytes)} -- jobs on the node pools, pulls waiting for a
+        #: reader -- for the queue depth in stats()
+        self._queued: Dict[str, Dict[int, Tuple[float, int]]] = {k: {} for k in TASK_KINDS}
+        self._qids = itertools.count()
         self.gen_source = gen_source
         self.pull_areas = [tuple(int(x) for x in run) for run in pull_areas]
         self.reserved = [tuple(int(x) for x in run) for run in reserved]
@@ -691,19 +696,31 @@ class Mover:
             else:
                 jobs.append((numa, [i]))
         if task.kind == "pull":  # read first, on a thread of its own (it waits on the transfer), then checked
-            self._pulls.submit(self._pull, task, jobs)
+            self._pulls.submit(self._pull, task, jobs, self._enqueue("pull", len(task.pieces) * task.plan.page_bytes))
             return task
         self._start(task, jobs)
         return task
+
+    def _enqueue(self, kind: str, nbytes: int) -> int:
+        key = next(self._qids)
+        with self._lock:
+            self._queued[kind][key] = (time.monotonic(), int(nbytes))
+        return key
+
+    def _dequeue(self, kind: str, key: int) -> None:
+        with self._lock:
+            self._queued[kind].pop(key, None)
 
     def _start(self, task: _Task, jobs: List[Tuple[int, List[int]]]) -> None:
         task.results = [None] * len(task.pieces)
         task.left = len(jobs)
         for numa, pages in jobs:
-            self._pools[numa].submit(self._job, task, numa, pages)
+            self._pools[numa].submit(self._job, task, numa, pages,
+                                     self._enqueue(task.kind, len(pages) * task.plan.page_bytes))
 
-    def _pull(self, task: _Task, jobs: List[Tuple[int, List[int]]]) -> None:
+    def _pull(self, task: _Task, jobs: List[Tuple[int, List[int]]], key: int = -1) -> None:
         """A pull's read into its pad pages, then the same check as a read-back; a read that failed is answered."""
+        self._dequeue("pull", key)
         instance, rank, generation, pages = task.source
         timeout = float(task.header.get("timeout_s") or PULL_TIMEOUT_S)
         started = time.perf_counter()
@@ -803,7 +820,8 @@ class Mover:
 
     # ---- work ----
 
-    def _job(self, task: _Task, numa: int, pages: List[int]) -> None:
+    def _job(self, task: _Task, numa: int, pages: List[int], key: int = -1) -> None:
+        self._dequeue(task.kind, key)
         scratch = getattr(self._tls, "scratch", None)
         if scratch is None:
             scratch = self._tls.scratch = _Scratch()
@@ -885,7 +903,12 @@ class Mover:
         with self._lock:
             nodes = {n: dict(s, gbps_per_core=round(s["bytes"] / s["busy_s"] / 1e9, 3) if s["busy_s"] else 0.0)
                      for n, s in self._node_stats.items()}
-            out = {"nodes": nodes, "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
+            now = time.monotonic()
+            queue = {k: {"jobs": len(q), "bytes": sum(b for _, b in q.values()),
+                         "oldest_s": round(now - min(t for t, _ in q.values()), 3) if q else 0.0}
+                     for k, q in self._queued.items()}
+            out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
+                   "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
                    "pulls": dict(self._pull_stats, land=dict(self._land_stats)), "pass": self.pass_info["impl"]}
         if self.gen_source is not None:
             out["gen_source"] = dict(getattr(self.gen_source, "counts", {}) or {})
@@ -1668,6 +1691,56 @@ def bench_path(pages: int = 256, threads: Sequence[int] = (1, 4, 8, 12), numa: O
     return out
 
 
+def burst(seconds: float, threads: int = 6, numa: Optional[Sequence[int]] = None, mib: int = 1024,
+          impl: Optional[str] = None, out=None) -> dict:
+    """A mover saturated on demand (G1b's interference check): Mover sign tasks over full-attention pages of Muse
+    Spark's layout (32 regions of 32 KiB e4m3) in an arena of its own -- `mib` MiB on each NUMA node (`numa`;
+    default every node with CPUs), past the caches: a real mover's memory traffic -- back to back for `seconds`,
+    `threads` a NUMA node on the last cores this process may use there. Launched in the mover's cpuset it is a
+    saturated mover on the mover's cores; it touches no engine, no directory and nothing of the real mover's arena.
+    Prints (to `out`, default stdout) a `burst` start line and an end line, epoch seconds, and returns the end."""
+    out = out or sys.stdout
+    nodes = sorted(int(n) for n in numa) if numa else _cpu_nodes()
+    allowed = set(os.sched_getaffinity(0))
+    cpus = {n: [c for c in pool_arena.node_cpus(n) if c in allowed][-int(threads):] for n in nodes}
+    if not all(cpus.values()):
+        raise MoverError(f"no core this process may use on NUMA nodes {[n for n, c in cpus.items() if not c]}")
+    seg = 64 << 20
+    per = seg // (1 << 20)  # 1 MiB pages a segment
+    count = max(1, int(mib))
+    arena = pool_arena.AnonArena.create("burst", {n: -(-count // per) * seg for n in nodes}, segment_bytes=seg,
+                                        lock=False)
+    mover = None
+    try:
+        fill = np.random.default_rng(17).integers(0, 0x40, seg, dtype=np.uint8)  # finite read with every width
+        for n in nodes:
+            for k in range(arena.segments(n)):
+                np.frombuffer((ctypes.c_ubyte * seg).from_address(arena.base(n, k)), dtype=np.uint8)[:] = fill
+        pages = [[[n, i // per, (i % per) * 2, 2]] for n in nodes for i in range(count)]
+        mover = Mover(arena, _bench_layout(), threads={n: len(c) for n, c in cpus.items()}, cpus=cpus,
+                      pass_impl=impl)
+        header = {"kind": "sign", "machine": "burst", "group": BENCH_FA, "pages": pages, "task": 1}
+        t0 = time.time()
+        print(json.dumps({"burst": "start", "t": round(t0, 3), "seconds": float(seconds), "threads": int(threads),
+                          "numa_nodes": nodes, "cpus": cpus, "pass": mover.pass_info["impl"],
+                          "mib_per_node": count}), file=out, flush=True)
+        deadline, nbytes, tasks = time.monotonic() + float(seconds), 0, 0
+        while time.monotonic() < deadline:
+            _, fields, _ = mover.run(dict(header, task=tasks + 1), timeout=600)
+            nbytes += int(fields.get("bytes", 0))
+            tasks += 1
+        t1 = time.time()
+        end = {"burst": "end", "t": round(t1, 3), "t0": round(t0, 3), "seconds": round(t1 - t0, 3), "tasks": tasks,
+               "bytes": nbytes, "gbps_machine": round(nbytes / max(t1 - t0, 1e-9) / 1e9, 2), "threads": int(threads),
+               "numa_nodes": nodes, "pass": mover.pass_info["impl"]}
+        print(json.dumps(end), file=out, flush=True)
+        return end
+    finally:
+        if mover is not None:
+            mover.close()
+        arena.close()
+
+
 def _directory_link(address: str, machine: str, on_message: Callable[[dict, bytes], None], *, export: dict,
                     fingerprint: str) -> Reply:
     """The directory connection: client.py's `connect(address, role, machine, on_message, **hello)` returning an
@@ -2152,6 +2225,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--bench-path", action="store_true",
                         help="the real check path's throughput (Mover sign and readback tasks over Muse Spark pages "
                         "in an arena per NUMA node, threads bound to it), then exit")
+    parser.add_argument("--burst-s", type=float, default=0.0,
+                        help="a saturated mover for this many seconds (burst: sign tasks over its own arena, "
+                        "--threads a NUMA node on the cores this process may use), then exit")
+    parser.add_argument("--burst-mib", type=int, default=1024, help="--burst-s: its arena, MiB a NUMA node")
     parser.add_argument("--bench-mib", type=int, default=256)
     parser.add_argument("--pages", type=int, default=256, help="--bench-path: full-attention pages per NUMA node")
     parser.add_argument("--numa", default="", help="--bench-path: NUMA nodes (default: every node with CPUs)")
@@ -2159,6 +2236,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--threads", default="", help="threads to measure (--bench: 1; --bench-path: 1,4,8,12 a node)")
     parser.add_argument("--element", default="e4m3")
     args = parser.parse_args(argv)
+    if args.burst_s > 0:
+        burst(args.burst_s, int(args.threads or 6), [int(n) for n in args.numa.split(",") if n] or None,
+              args.burst_mib, (args.impl or None))
+        return 0
     if args.bench or args.bench_path:
         threads = [int(t) for t in (args.threads or ("1,4,8,12" if args.bench_path else "1")).split(",")]
         impls = [x for x in args.impl.split(",") if x]

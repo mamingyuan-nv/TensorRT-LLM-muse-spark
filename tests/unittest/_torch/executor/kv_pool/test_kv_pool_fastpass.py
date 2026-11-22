@@ -184,3 +184,48 @@ def test_without_a_compiler_the_mover_falls_back_to_the_numpy_pass_and_says_so(t
     forced = subprocess.run([sys.executable, "-B", script, "--bench", "--bench-mib", "4", "--threads", "1", "--impl",
                              "c"], env=env, capture_output=True, text=True, timeout=300)
     assert forced.returncode != 0 and "the C pass is not to be had" in forced.stderr  # never quietly numpy
+
+
+def test_a_burst_saturates_a_mover_of_its_own_for_its_seconds_and_says_when(fast):
+    """G1b's interference check: a saturated mover on demand, by path, directory-free, on the cores it may use."""
+    script = os.path.join(os.path.dirname(km.__file__), "mover.py")
+    t0 = time.time()
+    done = subprocess.run([sys.executable, "-B", script, "--burst-s", "1", "--threads", "2", "--burst-mib", "16"],
+                          capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-3000:]
+    start, end = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+    assert start["burst"] == "start" and end["burst"] == "end" and t0 <= start["t"] <= end["t"] <= time.time()
+    assert end["seconds"] >= 1.0 and end["tasks"] >= 1 and end["gbps_machine"] > 0 and end["pass"] == "c"
+    assert all(len(c) == 2 for c in start["cpus"].values())
+
+
+def test_the_stats_line_says_when_and_what_waits_per_kind():
+    import ctypes
+
+    from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka
+    from tensorrt_llm._torch.pyexecutor.kv_pool.layout import GroupSpec, PoolLayout, RegionSpec
+
+    layout = PoolLayout(32, (GroupSpec(0, None, (RegionSpec(1 << 20, 1 << 20, "e4m3"), )), ))
+    arena = ka.AnonArena.create("m0", {0: 16 << 20}, segment_bytes=16 << 20, lock=False)
+    mover = km.Mover(arena, layout, threads=1)
+    gate = threading.Event()
+    try:
+        ctypes.memset(arena.base(0, 0), 0, 16 << 20)
+        first = mover.submit({"kind": "sign", "machine": "m0", "group": 0, "pages": [[[0, 0, 0, 2]]], "task": 1})
+        stuck = mover._pools[0].submit(gate.wait)  # the node's only worker held: what comes next waits
+        later = mover.submit({"kind": "readback", "machine": "m0", "group": 0, "task": 2,
+                              "pages": [[[0, 0, 2, 2]], [[0, 0, 4, 2]]]}, km.pack_sigs([1, 2]))
+        time.sleep(0.2)
+        stats = mover.stats()
+        assert abs(stats["t"] - time.time()) < 5
+        queue = stats["queue"]
+        assert queue["readback"]["jobs"] == 1 and queue["readback"]["bytes"] == 2 << 20
+        assert queue["readback"]["oldest_s"] >= 0.15 and queue["sign"]["jobs"] == 0
+        gate.set()
+        stuck.result(10)
+        assert first.done.wait(10) and later.done.wait(10)
+        assert mover.stats()["queue"]["readback"] == {"jobs": 0, "bytes": 0, "oldest_s": 0.0}
+    finally:
+        gate.set()
+        mover.close()
+        arena.close()
