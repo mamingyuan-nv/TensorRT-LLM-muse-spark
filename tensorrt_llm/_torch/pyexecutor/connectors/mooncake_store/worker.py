@@ -227,6 +227,13 @@ DEFAULT_COPY_ON_SAVE_GIB = 1.0
 #: off: drop at once.
 COPY_ON_SAVE_WAIT_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_WAIT"
 COPY_ON_SAVE_WAIT_TIMEOUT_S = 60.0
+#: Set to 1, with COPY_ON_SAVE_WAIT_ENV, so a pass larger than the whole ring goes out in pieces instead of dropping
+#: what does not fit (GL14 2106546 / GL14-11 2106547, 11-21: each of their 13 + 4 dropped prompt ends in the window
+#: was one pass of 4.5-16 GB -- a long cold prompt saved in one pass -- against a 4 GiB ring). A piece is whole pages,
+#: at most 1 / COPY_ON_SAVE_PIECE_SHARE of the ring; it waits for its room like a pass and is a save item of its own.
+#: The pass's held removals and its ends' ledger lines are recorded once, after every piece is done. Default off.
+COPY_ON_SAVE_SPLIT_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_SPLIT"
+COPY_ON_SAVE_PIECE_SHARE = 4
 #: Set to 1 so the save threads wait for a pass's copy (copy-on-save) or forward (without it) on a blocking-sync CUDA
 #: event, asleep in the driver, instead of the default event, which spins (GL12 2092034, 11-21: with the ctx host a
 #: step ahead of the GPU each save thread spun through most of that step; its CPU per GiB written went 0.65 -> 2.02 s
@@ -639,14 +646,55 @@ class _Snapshot:
     page_sums: Tuple[Tuple[int, ...], ...] = ()
 
 
+class _PassPieces:
+    """A copy-on-save pass larger than the ring, handed over in pieces (COPY_ON_SAVE_SPLIT_ENV). Each piece is a save
+    item of its own; a last item, queued after them, waits for every piece and then records the pass's held window
+    removals and its prompt ends' ledger lines, on whether all the pieces landed and stored all their pages, as one save
+    item's would."""
+
+    def __init__(self, entries: Sequence[RequestTransfers], removals):
+        self.entries = list(entries)
+        self.removals = removals
+        self._done = threading.Condition()
+        self._pending = 0
+        self.landed = self.stored = True
+        self.written = self.present = 0
+
+    def queued(self) -> None:
+        with self._done:
+            self._pending += 1
+
+    def piece_done(self, landed: bool, stored: bool, written: int, present: int) -> None:
+        with self._done:
+            self._pending -= 1
+            self.landed = self.landed and landed
+            self.stored = self.stored and stored
+            self.written += written
+            self.present += present
+            self._done.notify_all()
+
+    def fail(self) -> None:
+        """Pages of the pass were never handed over (the save threads freed no ring room in time)."""
+        with self._done:
+            self.stored = False
+
+    def wait(self) -> None:
+        """Until every piece is done; the last item comes after them in the queue, so none of them still waits there."""
+        with self._done:
+            while self._pending:
+                self._done.wait()
+
+
 class _SnapshotStats:
     """Copy-on-save totals, reported once per `LOAD_STATS_INTERVAL` from the executor thread.
 
     With `waits` (COPY_ON_SAVE_WAIT_ENV) the line also gives the passes that waited for ring room and how long
-    (part of their host time)."""
+    (part of their host time); with `pieces` (COPY_ON_SAVE_SPLIT_ENV) the passes larger than the ring and their
+    pieces."""
 
-    def __init__(self, waits: bool = False):
+    def __init__(self, waits: bool = False, pieces: bool = False):
         self.waits = waits
+        self.split = pieces
         self._reset(time.monotonic())
 
     def _reset(self, now: float) -> None:
@@ -655,12 +703,17 @@ class _SnapshotStats:
         self.host_s = self.max_host_s = 0.0
         self.waited_passes = 0
         self.wait_s = self.max_wait_s = 0.0
+        self.split_passes = self.split_pieces = 0
         self.gpu_ms: List[float] = []
 
     def add(
-        self, pages: int, nbytes: int, dropped_pages: int, dropped_bytes: int, host_s: float, wait_s: float = 0.0
+        self, pages: int, nbytes: int, dropped_pages: int, dropped_bytes: int, host_s: float, wait_s: float = 0.0,
+        pieces: int = 0,
     ) -> bool:
         self.passes += 1
+        if pieces:
+            self.split_passes += 1
+            self.split_pieces += pieces
         self.pages += pages
         self.bytes += nbytes
         self.dropped_pages += dropped_pages
@@ -694,6 +747,8 @@ class _SnapshotStats:
                 f"; waited for room in {self.waited_passes} passes ({1e3 * self.wait_s:.0f} ms, "
                 f"max {1e3 * self.max_wait_s:.0f} ms)"
             )
+        if self.split:
+            line += f"; {self.split_passes} passes larger than the ring went out in {self.split_pieces} pieces"
         self._reset(time.monotonic())
         return line
 
@@ -1100,6 +1155,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Copy-on-save: one pinned ring per saving rank instead of the save threads' staging pools.
         self._copy_on_save = bool(self._config.role.saves) and copy_on_save_enabled()
         self._copy_on_save_wait = self._copy_on_save and os.environ.get(COPY_ON_SAVE_WAIT_ENV, "0") == "1"
+        self._copy_on_save_split = self._copy_on_save_wait and os.environ.get(COPY_ON_SAVE_SPLIT_ENV, "0") == "1"
         self._blocking_save_wait = os.environ.get(BLOCKING_SAVE_WAIT_ENV, "0") == "1"
         self._snapshot_bytes = (
             int(float(os.environ.get(COPY_ON_SAVE_GIB_ENV, DEFAULT_COPY_ON_SAVE_GIB)) * (1 << 30))
@@ -1205,7 +1261,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._saved_sums: "OrderedDict[int, Tuple[int, ...]]" = OrderedDict()
         #: Keys whose tombstone this rank found and whose object it removed for a rewrite (save thread).
         self._rewritten_tombstones: set = set()
-        self._snapshot_stats = _SnapshotStats(waits=self._copy_on_save_wait)
+        self._snapshot_stats = _SnapshotStats(waits=self._copy_on_save_wait, pieces=self._copy_on_save_split)
         #: COPY_ON_SAVE_WAIT_ENV: passes that still dropped pages (larger than the ring, or no room within the timeout).
         self._wait_failures = 0
         #: Pool ledger: per request whose pages the ring cut, [window pages dropped from its prompt-end pass, its other
@@ -1872,7 +1928,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             logger.warning(
                 f"mooncake-store rank {self._rank}: copy-on-save on ({self._snapshot_bytes / (1 << 30):.2f} GiB "
                 "pinned ring; pages are copied at wait_for_save, before the pass commits; a pass that does not fit "
-                + ("waits for ring room, COPY_ON_SAVE_WAIT)" if self._copy_on_save_wait else "drops what does not fit)")
+                + ("waits for ring room, COPY_ON_SAVE_WAIT" if self._copy_on_save_wait else "drops what does not fit")
+                + ("; a pass larger than the ring goes out in pieces, COPY_ON_SAVE_SPLIT"
+                   if self._copy_on_save_split else "")
+                + ")"
             )
         elif self._config.role.saves:
             # Each save thread's own slots, so none waits on another's.
@@ -2812,18 +2871,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         `stream` then waits for the copy, so everything later on it -- and on the execution stream, which the executor
         orders after it (`requires_execution_stream_wait`) -- comes after the copy. Pages that do not fit the ring's
         free space are dropped from the end of the pass; with COPY_ON_SAVE_WAIT_ENV the executor thread first waits
-        for the save threads to free one range for the whole pass.
+        for the save threads to free one range for the whole pass, and with COPY_ON_SAVE_SPLIT_ENV a pass larger than
+        the whole ring goes out in pieces (`_queue_in_pieces`).
         """
         began = time.monotonic()
         keys, addresses, sizes, _ = self._resolve(saves)
         meta = self._dg2_meta(saves) if self._dg2 is not None else None
         totals = [sum(page_sizes) for page_sizes in sizes]
-        # Ring bytes after each page (the trailer, or the receipt's source) and how many of them belong to the object.
+        # Ring bytes after each page (the trailer, or the receipt's source).
         trailer = self._ring_tail
-        in_object = self._trailer_bytes
         ring = self._snapshot_ring
         waited = 0.0
         if self._copy_on_save_wait and keys:
+            if self._copy_on_save_split and sum(totals) + trailer * len(totals) > ring.capacity:
+                self._queue_in_pieces(saves, keys, addresses, sizes, totals, meta, stream, held_removals, began)
+                return
             waited = self._wait_for_ring_room(ring, sum(totals) + trailer * len(totals))
         room = ring.largest()
         kept = need = 0
@@ -2877,17 +2939,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
         else:
             trimmed = saves
+        need = self._queue_snapshot(
+            trimmed, keys[:kept], addresses[:kept], sizes[:kept], totals[:kept],
+            meta[:kept] if meta is not None else None, stream, held_removals,
+        )
+        if self._snapshot_stats.add(kept, need, dropped, dropped_bytes, time.monotonic() - began, waited):
+            logger.info(
+                f"mooncake-store rank {self._rank} copy-on-save: "
+                f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
+            )
+
+    def _queue_snapshot(self, entries, keys, addresses, sizes, totals, meta, stream, removals, pieces=None) -> int:
+        """Copy-on-save: copy `keys`' pages -- exactly the pages of `entries`, in order -- into one ring range, on the
+        worker's copy stream after `stream` (and `stream` after the copy), and queue their put with `removals`; the ring
+        bytes taken (0 with no pages). The caller has seen the range fit the ring's largest free one. `pieces`: the
+        _PassPieces of a pass that goes out in pieces (COPY_ON_SAVE_SPLIT_ENV), whose last item carries its removals."""
+        # Ring bytes after each page (the trailer, or the receipt's source) and how many of them belong to the object.
+        trailer = self._ring_tail
+        in_object = self._trailer_bytes
+        ring = self._snapshot_ring
+        kept = len(keys)
+        need = sum(totals) + trailer * kept
         with self._save_lock:
-            for entry in saves:
+            for entry in entries:
                 self._outstanding_saves[entry.request_id] += 1
         # Recorded for the alias diagnostic at the moment the pages are read, and released once the copy is ordered:
         # a page reassigned after this is reassigned after the copy.
-        self._claim(trimmed, "save")
+        self._claim(entries, "save")
         snapshot = None
         event: object = _Retired()
         if kept:
             offset = ring.take(need)
-            if offset is None:  # cannot happen: `need` fits the largest free range, taken on this thread only
+            if offset is None:  # cannot happen: the caller saw `need` fit the largest free range; only it takes
                 raise RuntimeError("copy-on-save ring refused a range it reported free")
             base = ring.address(offset)
             dsts: List[int] = []
@@ -2907,19 +2990,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._snapshot_stream = torch.cuda.Stream()
             copy_stream = self._snapshot_stream
             copy_stream.wait_stream(stream)
-            snapshot = _Snapshot(
-                offset, keys[:kept], slot_addresses, [t + in_object for t in totals[:kept]],
-                meta[:kept] if meta else None,
-            )
-            snapshot.payload = tuple(totals[:kept])
+            snapshot = _Snapshot(offset, list(keys), slot_addresses, [t + in_object for t in totals], meta or None)
+            snapshot.payload = tuple(totals)
             snapshot.region_sizes = tuple(tuple(int(z) for z in sizes[i]) for i in range(kept))
             if self._receipts:
                 snapshot.page_ids = tuple(
-                    (page.layer_group_id, page.block_hash) for entry in trimmed for page in entry.pages
-                )[:kept]
+                    (page.layer_group_id, page.block_hash) for entry in entries for page in entry.pages
+                )
             if (self._nonfinite_scan or self._checksum) and self._device_index is not None:
                 fork_indices, fork_owners, page_requests, index = [], [], [], 0
-                for entry in trimmed:
+                for entry in entries:
                     take = min(len(entry.pages), kept - index)
                     if take <= 0:
                         break
@@ -2928,7 +3008,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         fork_indices.extend(range(index, index + take))
                         fork_owners.append((entry.request_id, getattr(entry.branch, "end_block", None)))
                     index += take
-                page_groups = [page.layer_group_id for entry in trimmed for page in entry.pages][:kept]
+                page_groups = [page.layer_group_id for entry in entries for page in entry.pages]
                 regions = self._checksum_regions(page_groups, addresses, sizes, kept)
                 scan_pages = [i for i in range(kept) for _ in sizes[i]]
                 device = torch.device("cuda", self._device_index)
@@ -2980,13 +3060,83 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             event = torch.cuda.Event(blocking=self._blocking_save_wait)
             event.record(copy_stream)
             stream.wait_event(event)
-        self._release(trimmed, "save")
-        self._save_queue.put((event, trimmed, time.monotonic(), held_removals, snapshot))
-        if self._snapshot_stats.add(kept, need, dropped, dropped_bytes, time.monotonic() - began, waited):
+        self._release(entries, "save")
+        if pieces is not None:
+            pieces.queued()
+        self._save_queue.put((event, entries, time.monotonic(), removals, snapshot, pieces))
+        return need if kept else 0
+
+    def _queue_in_pieces(
+        self, saves, keys, addresses, sizes, totals, meta, stream, held_removals, began: float
+    ) -> None:
+        """COPY_ON_SAVE_SPLIT_ENV: a pass larger than the whole ring goes out in pieces of whole pages, each at most
+        1 / COPY_ON_SAVE_PIECE_SHARE of the ring, in page order. Each piece waits for its room like a pass and is a save
+        item of its own (`_slice_entries`: a request cut across pieces keeps its end, endpoint and branch on the piece
+        with its last page). The pass's held removals and its ends' ledger lines go with a last item queued after the
+        pieces (`_finish_pieces`), so they are recorded once, when every piece is done. The executor thread returns
+        once every piece's copy is ordered, before the next forward can reuse a page."""
+        ring = self._snapshot_ring
+        trailer = self._ring_tail
+        budget = max(1, ring.capacity // COPY_ON_SAVE_PIECE_SHARE)
+        plan, first, used = [], 0, 0
+        for index, total in enumerate(totals):
+            if index > first and used + total + trailer > budget:
+                plan.append((first, index))
+                first, used = index, 0
+            used += total + trailer
+        plan.append((first, len(totals)))
+        pieces = _PassPieces(saves, held_removals)
+        waited = 0.0
+        taken = sent = 0
+        for start, stop in plan:
+            need = sum(totals[start:stop]) + trailer * (stop - start)
+            waited += self._wait_for_ring_room(ring, need)
+            if ring.largest() < need:  # the save threads freed no room in time: the rest of the pass drops
+                break
+            taken += self._queue_snapshot(
+                self._slice_entries(saves, start, stop), keys[start:stop], addresses[start:stop], sizes[start:stop],
+                totals[start:stop], meta[start:stop] if meta is not None else None, stream, None, pieces,
+            )
+            sent = stop
+        dropped = len(keys) - sent
+        if dropped:
+            pieces.fail()
+            if self._ledger:
+                first = 0
+                for entry in saves:
+                    if first + len(entry.pages) > sent:
+                        self._count_ledger_drops(entry, max(0, sent - first))
+                    first += len(entry.pages)
+        self._save_queue.put((_Retired(), None, time.monotonic(), None, None, pieces))
+        if self._snapshot_stats.add(
+            sent, taken, dropped, sum(totals[sent:]), time.monotonic() - began, waited, pieces=len(plan)
+        ):
             logger.info(
                 f"mooncake-store rank {self._rank} copy-on-save: "
                 f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
             )
+
+    @staticmethod
+    def _slice_entries(saves: Sequence[RequestTransfers], start: int, stop: int) -> List[RequestTransfers]:
+        """A pass's entries cut to its pages [start, stop), pages counted across the entries in order. An entry whose
+        last page is in the range keeps all its fields (its end, endpoint and branch go out with its last page); one cut
+        before its last page keeps only its request id, its pages and its fork flag. Entries without pages go with the
+        range that ends the pass."""
+        total = sum(len(entry.pages) for entry in saves)
+        parts, first = [], 0
+        for entry in saves:
+            last = first + len(entry.pages)
+            if not entry.pages:
+                if stop == total:
+                    parts.append(entry)
+            elif first < stop and last > start:
+                lo, hi = max(start, first) - first, min(stop, last) - first
+                if hi == len(entry.pages):
+                    parts.append(entry if lo == 0 else replace(entry, pages=entry.pages[lo:hi]))
+                else:
+                    parts.append(RequestTransfers(entry.request_id, entry.pages[lo:hi], fork=entry.fork))
+            first = last
+        return parts
 
     def _wait_for_ring_room(self, ring: HostSnapshotRing, need: int) -> float:
         """COPY_ON_SAVE_WAIT_ENV: wait (executor thread) until the ring has one free range of `need` bytes, the whole
@@ -2997,7 +3147,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return 0.0
         waited = 0.0
         if need > ring.capacity:
-            why = f"a {need} B pass is larger than the {ring.capacity} B ring; raise {COPY_ON_SAVE_GIB_ENV}"
+            why = (f"a {need} B pass is larger than the {ring.capacity} B ring; raise {COPY_ON_SAVE_GIB_ENV} or set "
+                   f"{COPY_ON_SAVE_SPLIT_ENV}=1")
         elif not any(thread.is_alive() for thread in self._save_threads):
             why = "no save thread is running to free the ring"
         else:
@@ -3184,6 +3335,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             event, transfers, queued_at = item[:3]
             removals = item[3] if len(item) > 3 else None
             snapshot: Optional[_Snapshot] = item[4] if len(item) > 4 else None
+            pieces: Optional[_PassPieces] = item[5] if len(item) > 5 else None
+            if transfers is None:
+                try:
+                    self._finish_pieces(pieces)
+                except Exception as exc:  # the thread boundary, as for a save batch below
+                    logger.error(
+                        f"mooncake-store rank {self._rank} failed to finish a pass saved in pieces: "
+                        f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                    )
+                continue
             began = time.monotonic()
             began_cpu = time.thread_time()
             written = present = written_bytes = 0
@@ -3231,6 +3392,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._release(transfers, "save")
             # Copy-on-save: every page the snapshot carried is either written or found present, else a put failed.
             stored = landed and (snapshot is None or written + present >= len(snapshot.keys))
+            if pieces is not None:
+                # Its pass's removals and ends' ledger lines wait for the pass's last item (`_finish_pieces`).
+                pieces.piece_done(landed, stored, written, present)
             if removals and stored:
                 # Lease-aware GC: the delay runs from now, when the windows that
                 # supersede these are in the pool. A pass whose saves were
@@ -3240,7 +3404,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._withhold_removals(
                     len(removals), "its pass's put failed" if landed else "its pass's save batch was dropped"
                 )
-            if self._ledger:
+            if self._ledger and pieces is None:
                 ends = [entry for entry in transfers if getattr(entry, "end_block", None) is not None]
                 if ends:
                     self._log_end_saves(ends, transfers, landed, written, present, removals, stored)
@@ -3254,6 +3418,24 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if report:
                 logger.info(
                     f"mooncake-store rank {self._rank} {label}: {report}, {self._save_queue.qsize()} queued"
+                )
+
+    def _finish_pieces(self, pieces: _PassPieces) -> None:
+        """Save thread: the last item of a pass handed over in pieces (COPY_ON_SAVE_SPLIT_ENV). Waits for its pieces
+        still in flight on other save threads, then queues or withholds the pass's window removals and writes its ends'
+        ledger lines, on whether every piece landed and stored all its pages -- what one save item of the whole pass
+        would have done."""
+        pieces.wait()
+        removals = pieces.removals
+        if removals and pieces.stored:
+            self._queue_window_removals(removals)
+        elif removals:
+            self._withhold_removals(len(removals), "a piece of its pass was not stored")
+        if self._ledger:
+            ends = [entry for entry in pieces.entries if getattr(entry, "end_block", None) is not None]
+            if ends:
+                self._log_end_saves(
+                    ends, pieces.entries, pieces.landed, pieces.written, pieces.present, removals, pieces.stored
                 )
 
     @staticmethod
