@@ -138,7 +138,7 @@ def make_request(request_id, tokens, urid=None, **fields):
         request_id=request_id, py_request_id=request_id, cache_salt=None, lora_task_id=None, multimodal_hashes=None,
         multimodal_positions=None, multimodal_lengths=None, get_tokens=lambda _beam=0, t=tuple(tokens): list(t),
         py_disaggregated_params=SimpleNamespace(disagg_request_id=urid), is_context_init_state=True,
-        is_last_context_chunk=False, context_current_position=0, context_chunk_size=None,
+        py_max_new_tokens=48, is_last_context_chunk=False, context_current_position=0, context_chunk_size=None,
         state=LlmRequestState.CONTEXT_INIT, is_finished_due_to_cancellation=False, py_kv_transfer_timed_out=False)
     request.__dict__.update(fields)
     return request
@@ -187,6 +187,7 @@ def test_a_request_goes_gate_reservation_bind_load_saves_without_a_store_probe(s
         w.pump()  # the bind the executor thread queued
         bind, = [f for f in w.sent("bind") if f["rid"] == "501"]
         assert (bind["hit"], bind["from"], bind["win_pages"], bind["blocks"]) == (10, 0, 4, 13)  # new end: 9-12
+        assert bind["max_new"] == 48  # the request's py_max_new_tokens
         result = w.pool.load(1, [(p.layer_group_id, p.block_hash, p.page_index) for p in pages], w.load_copier)
         assert result.ok and w.pool.verdict(1).ok
         for p in pages:

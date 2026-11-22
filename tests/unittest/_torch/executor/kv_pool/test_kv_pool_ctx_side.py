@@ -466,6 +466,215 @@ def test_reads_from_a_generation_machine_are_capped_at_its_own_rate():
     assert limits.reserve(("m0", 0), 240_000_000) == 0.0 and limits.stats["local_bytes"] == 240_000_000
 
 
+def test_the_bind_carries_max_new_and_unique_mode_writes_the_fa_blocks_it_is_given(monkeypatch):
+    """Every bind carries the request's max_new. In unique mode a bind answer may hold fa_write (the directory
+    predicts the chain stays inclusive): those new blocks are written into this machine's arena as in copy mode --
+    the ring signs them, `copied` reports each task, the mover lands them. (This directory answers fa_write in copy
+    mode only: the test lets it answer this unique bind as it would a copy one.)"""
+    w = World(mode="unique")
+    try:
+        handle = w.d.handle
+
+        def inclusive(msg, payload=b""):
+            if msg.get("op") == "bind":
+                msg = dict(msg, mode="copy")
+            return handle(msg, payload)
+
+        monkeypatch.setattr(w.d, "handle", inclusive)
+        hashes = chain(8, 19)
+        w.pool.lookup_ahead(19, 1019, hashes, 7)
+        w.pump()
+        w.pool.note_unit(19, 8, snapshot_blocks(8), max_new=96)
+        w.pump()
+        bind, = [f for f in w.sent("bind") if f["rid"] == "1019"]
+        assert (bind["mode"], bind["max_new"]) == ("unique", 96)
+        st = w.pool._state(19)
+        assert [(t.first, len(t.pages)) for t in st.fa_writes] == [(0, 4), (4, 4)]
+        fa = save_pass(w, 19, hashes, range(8), seed=6)
+        save_pass(w, 19, hashes, snapshot_blocks(8), seed=7, group=WIN, base=32)
+        w.pool.complete_saves()
+        w.pump()
+        assert sorted(t for f in w.sent("copied") if f.get("tasks") for t in f["tasks"]) == sorted(
+            t.task for t in st.fa_writes)
+        for t in st.fa_writes:
+            for k, runs in enumerate(t.pages):
+                assert read_runs(w.arena(t.machine), runs, len(fa[t.first + k])) == fa[t.first + k]
+        assert all(s.owner == "host" for s in w.d.segs.values() if s.rid == "1019") and w.mover.ops("landed")
+    finally:
+        w.close()
+
+
+def test_a_bind_answer_for_a_released_request_returns_its_write_targets():
+    """The bind is on its way when the request is released (its pass's copies still queued, so `lost` says drained
+    false): the answer's window target -- which this rank never learns to write -- fails and drains at once, and
+    the directory ends with every grain free and nothing quarantined to this rank."""
+    w = World()
+    try:
+        hashes = chain(8, 20)
+        free = sum(a.free for a in w.d.arenas.values())
+        w.pool.lookup_ahead(20, 1020, hashes, 7)
+        w.pump()
+        w.pool.note_unit(20, 8, snapshot_blocks(8))
+        save_pass(w, 20, hashes, range(4), seed=8)  # queued, not run: a write in flight
+        request = w.client.request
+
+        def released_meanwhile(op, payload=b"", **fields):
+            if op == "bind":
+                w.pool.release(20, "cancelled")
+            return request(op, payload, **fields)
+
+        w.client.request = released_meanwhile
+        w.pump()
+        w.client.request = request
+        w.pool.complete_saves()
+        w.pump()
+        assert w.pool.counts["targets_returned"] == 1
+        lost, = w.sent("lost")
+        assert lost["drained"] is False
+        assert sum(a.free for a in w.d.arenas.values()) == free and not w.d.quarantine.get("ctx0")
+    finally:
+        w.close()
+
+
+def test_a_restart_after_a_given_up_window_binds_for_a_new_target_and_saves_it():
+    w = World()
+    try:
+        hashes = chain(8, 21)
+        w.pool.lookup_ahead(21, 1021, hashes, 7)
+        w.pump()
+        w.pool.note_unit(21, 8, snapshot_blocks(8))
+        w.client.hold.add("bind")
+        w.pump()
+        save_pass(w, 21, hashes, snapshot_blocks(8), seed=9, group=WIN, base=32)
+        w.pool.complete_saves()
+        w.client.hold.discard("bind")
+        assert wait_for(lambda: w.pool._state(21).write is not None, pump=w.pump)
+        old = w.pool._state(21).write.task
+        assert w.pool.release(21, "restart", keep=True)
+        w.pool.note_unit(21, 8, snapshot_blocks(8))  # the run again: a new bind for a new target
+        w.pump()
+        write = w.pool._state(21).write
+        assert write is not None and write.task != old and w.pool.counts["targets_returned"] == 0
+        win = save_pass(w, 21, hashes, snapshot_blocks(8), seed=10, group=WIN, base=32)
+        w.pool.complete_saves()
+        (header, fields, payload), = w.mover.ops("win_landed")
+        assert header["meta"] == {"task": write.task} and km.unpack_sigs(payload) == [xxh3(win[b])
+                                                                                      for b in snapshot_blocks(8)]
+    finally:
+        w.close()
+
+
+def test_a_restart_never_writes_again_into_fa_targets_it_reported():
+    """Copy mode: the FA blocks' tasks reported `copied` (checked and owned by the host now) are never written again
+    when the request runs again -- recomputed bytes would change a registered object under its signature."""
+    w = World(mode="copy")
+    try:
+        hashes = chain(8, 22)
+        w.pool.lookup_ahead(22, 1022, hashes, 7)
+        w.pump()
+        w.pool.note_unit(22, 8, snapshot_blocks(8))
+        w.pump()
+        st = w.pool._state(22)
+        fa = save_pass(w, 22, hashes, range(8), seed=11)
+        w.pool.complete_saves()
+        w.pump()
+        assert w.pool.release(22, "restart", keep=True)
+        save_pass(w, 22, hashes, range(8), seed=12)  # recomputed: other bytes
+        w.pool.complete_saves()
+        for t in st.fa_writes:
+            for k, runs in enumerate(t.pages):
+                assert read_runs(w.arena(t.machine), runs, len(fa[t.first + k])) == fa[t.first + k]
+        assert w.pool.counts["fa_write_pages"] == 8
+    finally:
+        w.close()
+
+
+def test_a_state_with_a_load_in_flight_or_unverified_is_never_evicted():
+    w = World(tunables=tun(max_requests=2))
+    try:
+        hashes = chain(10, 23)
+        w.store(hashes, 4)  # its own state is the oldest one: done, evicted first
+        w.mover.holding = True
+        assert second_turn(w, 1, hashes, 4, urid=301, window=False)[0].ok  # its verdict not in yet
+        for rid in (2, 3, 4):
+            w.pool.lookup_ahead(rid, 300 + rid, chain(6, 40 + rid), 5)
+        assert w.pool._state(1) is not None and w.pool.verdict(1) is None  # the idle newer ones went instead
+        assert w.pool._state(2) is None and w.pool._state(3) is None and w.pool.counts["evicted_states"] == 2
+        w.mover.run_held()
+        assert w.pool.verdict(1).ok
+    finally:
+        w.close()
+
+
+def test_a_kept_request_that_came_back_is_not_dropped_as_never_returning():
+    w = World(tunables=tun(max_kept=1))
+    try:
+        for rid in (1, 2, 3):
+            w.pool.lookup_ahead(rid, 400 + rid, chain(6, 50 + rid), 5)
+        w.pump()
+        w.pool.release(1, "restart", keep=True)
+        assert w.pool.pending([(1, 401, lambda: (chain(6, 51), 5))]) == set()  # it came back
+        w.pool.release(2, "restart", keep=True)
+        w.pool.release(3, "restart", keep=True)
+        assert w.pool._state(1) is not None and w.pool._state(2) is None and w.pool.counts["kept_dropped"] == 1
+    finally:
+        w.close()
+
+
+def test_a_save_pass_that_fails_part_way_gives_everything_back_and_never_raises():
+    w = World()
+    try:
+        hashes = chain(8, 24)
+        w.pool.lookup_ahead(24, 1024, hashes, 7)
+        w.pump()
+        w.pool.note_unit(24, 8, snapshot_blocks(8))
+        w.pump()
+        regions = w.device.regions
+        calls = []
+
+        def flaky(group, page_index):
+            calls.append(page_index)
+            if len(calls) == 6:
+                raise IndexError("an unaddressable page")
+            return regions(group, page_index)
+
+        w.pool.device_regions = flaky
+        pages = [(hashes[b], FA, b) for b in range(4)] + [(hashes[b], WIN, 32 + b) for b in snapshot_blocks(8)]
+        assert w.pool.snapshot([request_transfers(24, pages)]) == 0  # never raises onto the executor thread
+        w.pool.device_regions = regions
+        st = w.pool._state(24)
+        assert w.pool.counts["save_errors"] == 1 and w.pool.ring.free_grains() == RING_GRAINS
+        assert st.writes_inflight == 0 and st.win_given_up and not w.mover.ops("sig")
+        w.pump()
+        task = st.write.task
+        assert [f for f in w.sent("copied") if f["rid"] == "1024"] == [{"rid": "1024", "failed": [task]},
+                                                                      {"rid": "1024", "drained": [task]}]
+    finally:
+        w.close()
+
+
+def test_a_hand_off_gives_up_a_window_that_is_not_whole_before_it_goes():
+    w = World()
+    try:
+        hashes = chain(8, 25)
+        w.pool.lookup_ahead(25, 1025, hashes, 7)
+        w.pump()
+        w.pool.note_unit(25, 8, snapshot_blocks(8))
+        w.pump()
+        task = w.pool._state(25).write.task
+        save_pass(w, 25, hashes, range(8), seed=13)
+        save_pass(w, 25, hashes, snapshot_blocks(8)[:3], seed=14, group=WIN, base=32)  # one window page missing
+        w.pool.complete_saves()
+        assert w.pool.handoff(25, [("g", 0, 1025)])
+        w.pump()
+        ops = [(o, f.get("failed"), f.get("drained")) for o, f in w.client.calls if f.get("rid") == "1025"
+               and o in ("copied", "handoff")]
+        assert ops == [("copied", [task], None), ("copied", None, [task]), ("handoff", None, None)]
+        assert not w.d.quarantine.get("ctx0") and w.unit(hashes, 8) is None
+    finally:
+        w.close()
+
+
 def test_a_pass_waits_for_write_targets_not_in_yet_once_not_per_request():
     """Ten requests whose write binds the directory does not answer, their windows in one pass: the executor thread
     waits the write-wait budget once for the pass, then gives every one of those windows up."""

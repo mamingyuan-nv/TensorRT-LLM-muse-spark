@@ -725,12 +725,19 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         return list(self.endpoint_unit_blocks(end_block).get(windowed[0], ())) if windowed else []
 
     def _pool_note_unit(self, state: "_RequestState", request_id: int, bind: bool = True) -> None:
-        """TRTLLM_KV_POOL, once per request state: its new end unit (the prompt's last whole block) and that end's
-        window snapshot; with `bind`, a request without a bind binds for its window's write target."""
+        """TRTLLM_KV_POOL, once per request state: its new end unit (the prompt's last whole block), that end's window
+        snapshot and the request's maximum new tokens (every bind carries them); with `bind`, a request without a
+        bind binds for its write targets."""
         if not state.pool_noted:
             state.pool_noted = True
             end = min(state.prompt_blocks, len(state.chain.hashes))
-            self._pool().note_unit(request_id, end, self._pool_window_blocks(end), bind=bind)
+            self._pool().note_unit(
+                request_id,
+                end,
+                self._pool_window_blocks(end),
+                bind=bind,
+                max_new=getattr(state.request, "py_max_new_tokens", None),
+            )
 
     def _pool_lookup(
         self, request: LlmRequest, state: "_RequestState", first_block: int, last_block: int
