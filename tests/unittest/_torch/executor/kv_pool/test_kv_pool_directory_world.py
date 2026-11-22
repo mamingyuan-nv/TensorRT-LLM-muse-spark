@@ -90,7 +90,7 @@ Checked at the moment it happens:
   lazy_order pull_lazy: no chain is selected while an older held finished chain of its rank (by gen_end) is not (I26)
   lazy_count pull_lazy: under one room report a rank's chains are selected at most as many as that report asks for --
             its short groups' high marks over its pages per held finished request -- whatever landed since (a
-            chain that left the rank counts until a report shows its pages free)
+            chain that left the rank counts until a report shows its pages free, I30)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
 At the end (after a drain without new turns):
@@ -117,7 +117,7 @@ world (ROOMY_SEGMENTS, 8 sessions and four paced ones, PROBES) runs every check 
 binds wait for late writer sigs a few times on every seed (ROOMY_COVERAGE): the stressed world gets there now and
 then only. The lazy world (LAZY_SEGMENTS) runs every check as well, must select and land chains in shortness
 episodes of both pool groups and serve next turns from held chains on every seed (LAZY_COVERAGE), ends with nothing
-held, and fails on all 8 seeds with any one of I23..I26 ablated, each by its own check (LAZY_CAUGHT_BY).
+held, and fails on all 8 seeds with any one of I23..I26 and I30 ablated, each by its own check (LAZY_CAUGHT_BY).
 """
 
 __extra_import_path__ = ["."]
@@ -1789,7 +1789,7 @@ LAZY_COVERAGE = ("lazy_pull_chains", "lazy_chains_landed", "lazy_short_episodes"
                  "lazy_pull_binding_win", "lazy_pull_binding_both", "lazy_read_blocks", "room_reports", "pull_landed",
                  "pull_refused", "pull_failed", "pull_bad")
 #: pull_lazy's invariants, each caught in the lazy world by its own check (the d2h / pull world's are the others)
-LAZY_CAUGHT_BY = {"I23": "lazy_eager", "I24": "release", "I25": "lazy_drop", "I26": "lazy_order"}
+LAZY_CAUGHT_BY = {"I23": "lazy_eager", "I24": "release", "I25": "lazy_drop", "I26": "lazy_order", "I30": "lazy_count"}
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1869,6 +1869,7 @@ def test_randomized_world_fails_with_each_invariant_ablated(invariant):
 @pytest.mark.parametrize("invariant", sorted(LAZY_CAUGHT_BY))
 def test_a_lazy_world_fails_with_each_lazy_invariant_ablated(invariant):
     """I23 (pulls at gen_end) by lazy_eager, I24 (released before landing) by release, I25 (dropped when pulls lag)
-    by lazy_drop, I26 (newest first) by the ordering check, lazy_order: on every seed."""
+    by lazy_drop, I26 (newest first) by the ordering check, lazy_order, I30 (a chain forgotten once it left, the
+    report in hand older than its release) by lazy_count: on every seed."""
     seen = _caught(invariant, lazy=True)
     assert set(seen.values()) == {LAZY_CAUGHT_BY[invariant]}, seen

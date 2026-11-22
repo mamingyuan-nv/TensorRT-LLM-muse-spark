@@ -152,6 +152,8 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
   I24 pull_lazy has a held finished chain's pages released at its gen_end, before any pull landed
   I25 pull_lazy drops a rank's oldest held chain when the rank stays short longer than a plan's due time
   I26 pull_lazy selects a short rank's newest held chains first
+  I30 pull_lazy's selection forgets a chain once it left its rank (landed, voided), though the room report in hand
+      predates its release: every tick takes one more chain per landing
 """
 
 import gc
@@ -188,7 +190,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in range(1, 27))
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30))  # (I27-I29: pool-infra's victim pages)
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -3378,7 +3380,7 @@ class Directory:
         r = self._room.get(key)
         if r is None:
             return
-        for rid in [x for x, at in freed.items() if r["at"] >= at + self.lazy_release_s]:
+        for rid in [x for x, at in freed.items() if r["at"] >= at + self.lazy_release_s or "I30" in self.ablate]:
             del freed[rid]  # the report came after its rank released it: its pages are in the report's free
         n = r["held_finished"]
         short, chains = [], 0
