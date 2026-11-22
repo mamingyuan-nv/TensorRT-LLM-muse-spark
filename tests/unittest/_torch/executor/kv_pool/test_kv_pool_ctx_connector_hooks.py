@@ -28,6 +28,7 @@ Every hook is inert with the switch off: each section has its off case (the main
 
 __extra_import_path__ = ["."]
 
+import contextlib
 import random
 import threading
 import time
@@ -49,6 +50,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (  # no
     RequestData,
     SchedulerOutput,
 )
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import config as config_module  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as worker_module  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.keys import BlockHashChain  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import (  # noqa: E402
@@ -236,6 +238,105 @@ def test_with_the_pool_off_the_leader_probes_the_store_and_never_touches_a_pool(
     assert scheduler.reserve_prefix(request, 0, 7) == (0, False)
     assert worker.probes == ["find_prefix_hit"]
     scheduler.request_reset(request)  # a pool call would fail: the worker has none
+
+
+@pytest.fixture
+def mooncake_use(monkeypatch):
+    """This process's Mooncake store clients and master address reads (kv_pool.MOONCAKE_USE), from 0 for the test."""
+    from tensorrt_llm._torch.pyexecutor import kv_pool
+
+    use = {"store_clients": 0, "master_address_reads": 0}
+    monkeypatch.setattr(kv_pool, "MOONCAKE_USE", use)
+    return use
+
+
+def file_address_config(tmp_path, monkeypatch) -> str:
+    """The connector's config with its master address in a file no master ever writes (the recipes' `file:`)."""
+    import json
+
+    never = tmp_path / "never" / "master.addr"
+    path = tmp_path / "mooncake_file_address.json"
+    path.write_text(json.dumps({"metadata_server": "P2PHANDSHAKE", "master_server_address": f"file:{never}",
+                                "protocol": "tcp", "device_name": "", "global_segment_size": "1GiB",
+                                "local_buffer_size": "256MiB", "model_key": "test-model"}))
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(path))
+    return f"file:{never}"
+
+
+@pytest.mark.parametrize("mode", ["unique", "copy"])
+def test_pool_only_reads_no_master_address_and_makes_no_mooncake_client(store_config, tmp_path, monkeypatch,
+                                                                       mooncake_use, mode):
+    """Pool-only (the pool on, its reference arm off): no Mooncake master runs, so the connector's `file:` master
+    address is never read -- its config resolves at once, where it waited MASTER_ADDRESS_WAIT_ENV and then raised
+    (engine smoke 2137080) -- and neither the leader nor the worker makes a Mooncake store client. The pool start's
+    check says so (`check_pool_only`: the smoke readout's line), and raises if either happened."""
+    from tensorrt_llm._torch.pyexecutor import kv_pool
+
+    address = file_address_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("TRTLLM_KV_POOL", mode)
+    monkeypatch.setenv(config_module.MASTER_ADDRESS_WAIT_ENV, "30")
+    monkeypatch.setattr(worker_module, "_open_store", lambda _c: pytest.fail("a Mooncake store client, pool-only"))
+    started = time.monotonic()
+    config = config_module.MooncakeStoreConnectorConfig.resolve(llm_args())
+    scheduler = MooncakeStoreConnectorScheduler(llm_args())
+    worker = MooncakeStoreConnectorWorker(llm_args(attention_dp=True))
+    assert time.monotonic() - started < 10  # never the 30 s wait
+    assert config.master_server_address == address and scheduler._config.master_server_address == address
+    assert worker._store is None and worker._segment_host is None
+    assert mooncake_use == {"store_clients": 0, "master_address_reads": 0}
+    assert kv_pool.check_pool_only("ctx", 3) == "rank 3: pool-only: no Mooncake client, master address unread"
+    for key, what in (("store_clients", "made 1 Mooncake store client"), ("master_address_reads", "read a master")):
+        mooncake_use[key] = 1
+        with pytest.raises(RuntimeError, match=what):
+            kv_pool.check_pool_only("gen", 0)
+        mooncake_use[key] = 0
+
+
+@pytest.mark.parametrize("reference", [True, False], ids=["reference-arm", "pool-off"])
+def test_with_the_reference_arm_or_the_pool_off_a_file_master_address_is_still_waited_for(
+        store_config, tmp_path, monkeypatch, mooncake_use, reference):
+    """Everywhere else the connector still needs its master: with the reference arm (a store beside the pool), or
+    with the pool off, a `file:` address that never appears is waited for and refused as before -- and counted."""
+    from tensorrt_llm._torch.pyexecutor import kv_pool
+
+    file_address_config(tmp_path, monkeypatch)
+    if reference:
+        monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+        monkeypatch.setenv("TRTLLM_KV_POOL_REFERENCE", "1")
+    monkeypatch.setenv(config_module.MASTER_ADDRESS_WAIT_ENV, "0.3")
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="holds no host:port after waiting"):
+        config_module.MooncakeStoreConnectorConfig.resolve(llm_args())
+    assert time.monotonic() - started >= 0.3 and mooncake_use["master_address_reads"] == 1
+    assert kv_pool.check_pool_only("ctx", 0) is None  # not pool-only: nothing to check
+
+
+@pytest.mark.parametrize("pool_only", [True, False], ids=["pool-only", "pool-off"])
+def test_a_pool_only_server_joins_no_provisioned_mooncake_pool(monkeypatch, pool_only):
+    """The server side of the same rule: a `kv_connector_config.mooncake_store` the server would provision -- join
+    its pool, wait for its master -- is not joined in pool-only mode (no master is needed); with the pool off it is,
+    as before."""
+    from tensorrt_llm._torch.pyexecutor.connectors import registry
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import master
+
+    monkeypatch.delenv("TRTLLM_KV_POOL_REFERENCE", raising=False)
+    if pool_only:
+        monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    else:
+        monkeypatch.delenv("TRTLLM_KV_POOL", raising=False)
+    joined = []
+
+    @contextlib.contextmanager
+    def provision_pool(pool):
+        joined.append(pool)
+        yield "client.json"
+
+    monkeypatch.setattr(master, "provision_pool", provision_pool)
+    module = registry.CONNECTOR_REGISTRY["mooncake-store"]["connector_module"]
+    config = SimpleNamespace(connector_module=module, mooncake_store=SimpleNamespace(run_dir=None))
+    with master.maybe_provision_pool(config):
+        pass
+    assert len(joined) == (0 if pool_only else 1)
 
 
 def free_like_kv_cache_manager_v2(manager, request):
@@ -581,7 +682,7 @@ def test_the_v2_gate_is_off_unless_the_pool_is_on():
 # stood in for
 
 
-def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
+def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch, mooncake_use):
     import torch
     from dataplane_fakes import FakeCuMemDriver
 
@@ -671,6 +772,13 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
                               load_streams=[SimpleNamespace(cuda_stream=11)],
                               save_stream=SimpleNamespace(cuda_stream=13))
         gpus[0] = 1
+        # pool-only, and this process made a Mooncake store client: a design leak, the pool does not start
+        mooncake_use["store_clients"] = 1
+        with pytest.raises(RuntimeError, match="pool-only .* made 1 Mooncake store client"):
+            kc.start_ctx_pool(kv_layout=layout, device_regions=w.device.regions, rank=3, device_index=None,
+                              load_streams=[SimpleNamespace(cuda_stream=11)],
+                              save_stream=SimpleNamespace(cuda_stream=13))
+        mooncake_use["store_clients"] = 0
         # its machine's mover said hello without carving the ranks' areas: the rank refuses to start
         carved, w.d.exports["m0"] = w.d.exports["m0"], dict(w.m0.export(), machine_role="ctx")
         try:

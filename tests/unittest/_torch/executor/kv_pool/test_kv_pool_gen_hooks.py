@@ -267,6 +267,10 @@ def test_create_for_executor_makes_nothing_off_or_on_a_context_server_and_runs_i
 
 
 def test_create_for_executor_refuses_to_start_the_pool_on_a_gpu_its_machine_s_export_misplaces(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import kv_pool
+
+    use = {"store_clients": 0, "master_address_reads": 0}
+    monkeypatch.setattr(kv_pool, "MOONCAKE_USE", use)  # pool-only: this process made no Mooncake client so far
     """Once its mover attached, before it maps the arena or says hello, the generation rank checks its GPU against
     its machine's export (remote.check_slot): its driver naming another node than the segments the GPU forwards, or
     an engine that sees one GPU of the export's four, refuses to start the pool -- never a pool without the check;
@@ -328,6 +332,10 @@ def test_create_for_executor_refuses_to_start_the_pool_on_a_gpu_its_machine_s_ex
     assert not mapped
     gpu[0], gpus[0] = 2, 4  # GPU 2 on node 1 (the fake driver's d // 2), as its export says
     with pytest.raises(RuntimeError, match="past the check"):
+        gs.create_for_executor(executor)
+    assert mapped == [2]
+    use["master_address_reads"] = 1  # pool-only, and this process read a master address: the pool does not start
+    with pytest.raises(RuntimeError, match=r"\[kv-pool gen\] rank 2: pool-only .* read a master address 1 time"):
         gs.create_for_executor(executor)
     assert mapped == [2]
 

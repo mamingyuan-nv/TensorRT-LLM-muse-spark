@@ -101,3 +101,31 @@ def settings() -> PoolSettings:
         reference=os.environ.get(REFERENCE_ENV, "0").strip() == "1",
         arena=os.environ.get(ARENA_ENV, "cumem").strip() or "cumem",
     ).check()
+
+
+#: What this process did with Mooncake, counted where it happens: Mooncake store clients it made
+#: (connectors/mooncake_store/worker._open_store) and master addresses it read from a file or the environment
+#: (connectors/mooncake_store/config._resolve_indirect_address). Pool-only (`pool_only`): both stay 0, which
+#: `check_pool_only` asserts when a rank's pool starts.
+MOONCAKE_USE = {"store_clients": 0, "master_address_reads": 0}
+
+
+def pool_only() -> bool:
+    """The pool on (copy or unique) without the gates' reference arm: no Mooncake master runs, and nothing in this
+    process opens a Mooncake store client or reads a master address."""
+    mode = os.environ.get(POOL_ENV, "off").strip() or "off"
+    return mode != "off" and os.environ.get(REFERENCE_ENV, "0").strip() != "1"
+
+
+def check_pool_only(side: str, rank: int):
+    """At a rank's pool start: in pool-only mode the line the smoke readout keys on (without the `[kv-pool <side>]`
+    prefix its side's log adds), or RuntimeError if this process made a Mooncake store client or read a master
+    address -- a design leak, never run past. None when not pool-only."""
+    if not pool_only():
+        return None
+    clients, reads = MOONCAKE_USE["store_clients"], MOONCAKE_USE["master_address_reads"]
+    if clients or reads:
+        raise RuntimeError(f"[kv-pool {side}] rank {rank}: pool-only ({POOL_ENV}="
+                           f"{os.environ.get(POOL_ENV, '').strip()}, no reference arm), but this process made "
+                           f"{clients} Mooncake store client(s) and read a master address {reads} time(s)")
+    return f"rank {rank}: pool-only: no Mooncake client, master address unread"
