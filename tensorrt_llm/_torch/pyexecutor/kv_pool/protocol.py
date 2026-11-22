@@ -61,8 +61,8 @@ HASH_BYTES = 16
 SEGMENT_BLOCKS = 32
 GRAIN_BYTES = 512 << 10
 
-# owner kinds
-HOST, GEN, CTX = "host", "gen", "ctx"
+# owner kinds (VICTIM: blocks the host was about to evict, moved into a rank's lent free KV pages -- victim.py)
+HOST, GEN, CTX, VICTIM = "host", "gen", "ctx", "victim"
 # object states
 LANDING, OWNED, LEAVING = "landing", "owned", "leaving"
 # grain states (I3, I11)
@@ -118,6 +118,16 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
               "moves may go, its pages are the one copy until its hand-off (I14)"),
     "host_prefix": ("ctx -> directory", "how much of each of these chains the pool holds now (a context rank's "
                     "reuse-tree duplicate counter, tree_host_dup_bytes); read-only"),
+    "lend_offer": ("lender rank -> directory", "victim pages (TRTLLM_KV_POOL_VICTIM): how many free KV pages per pool "
+                   "group this rank can lend now, above its admission reserve"),
+    "victim_move": ("directory -> lender rank", "copy these host-owned objects (an end unit's own segments and its "
+                    "window) from this machine's arena into lent pages of yours; answer victim_landed"),
+    "victim_landed": ("lender rank -> directory", "the objects are in lent pages: slot and generation word per page; "
+                      "the owner becomes the lender, the host copies are released"),
+    "victim_lost": ("lender rank -> directory", "lent pages taken back by an allocation (or given back): every unit "
+                    "with a page among them is void"),
+    "victim_free": ("directory -> lender rank", "these lent pages hold nothing the pool needs any more (their rows left "
+                    "the tables): give them back (release_external_pages)"),
 }
 
 #: at most this many chains in one host_prefix
@@ -208,7 +218,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "fabric (a rank's NVLink domain, remote.fabric_of from NVML's nvmlDeviceGetGpuFabricInfo: {cluster: "
                  "its clusterUuid in hex, clique: its cliqueId}, the GPUs of one NVL72 rack sharing both; absent: "
                  "unknown, never guessed -- the directory maps each machine to the domain its ranks name, `domains` "
-                 "on the stats line, unknown when two of them disagree)",
+                 "on the stats line, unknown when two of them disagree), "
+                 "victim_source (a rank that lends free KV pages as victim pages, victim.py: the gen_source fields "
+                 "for its KV pool, regions for the window group too, plus gens {group: [address, slots]} -- the "
+                 "pool groups' generation words in host memory registered with the same agent, one u64 per slot; "
+                 "absent: lends nothing)",
         "answer": "status (ok|refused), error, peer, exports {arena_id: export} of every arena so far (a "
                   "machine's host arena by its machine name; a rank's device arena by '<machine>/gpu<d>': kind "
                   "cumem_device, machine, device, location 65536 + device -- what Grains.numa carries --, owner, "
@@ -216,7 +230,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "forward device}]}; sent in the owning rank's hello, refused for another machine, its objects "
                   "voided when the owner leaves; the mover cannot CPU-check its grains, a landing there is checked "
                   "by the writer's read-back), gen_sources {'instance/rank': gen_source} of every readable gen "
-                  "rank (to context ranks and movers: the NIC pull runs in the reading machine's mover), fa_group, "
+                  "rank (to context ranks and movers: the NIC pull runs in the reading machine's mover), "
+                  "victim_sources {'instance/rank': victim_source} likewise, fa_group, "
                   "win_group, fa_grains, win_grains, segment_blocks, version, gen_writeback (the directory's "
                   "TRTLLM_KV_POOL_GEN_WRITEBACK, d2h|pull|pull_lazy: a generation rank whose own differs refuses "
                   "to start -- a pull_lazy directory never hears a d2h rank's room, and never pulls from it; an "
@@ -263,7 +278,13 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "instance's threshold -- so the gen's D2H budget goes to exclusive chains only); payload: the "
                   "writer's signatures, 8 B per granted FA block in `reads` order, then one per window page, then "
                   "one per FA block in `gen_reads` order (every gen-owned block was signed when it was written: "
-                  "resumed blocks by an earlier writer, the turn's new blocks by this turn's sig)",
+                  "resumed blocks by an earlier writer, the turn's new blocks by this turn's sig); with victim pages "
+                  "also victim_reads [[first, count, instance, rank, [[slot, generation], ...]], ...] (FA blocks in "
+                  "a lender's lent pages) and victim_win [end, instance, rank, [[slot, generation], ...]] or null "
+                  "(the window, when the lender holds it): read over the NIC like gen_reads, the generation word "
+                  "of every slot read before and after the pages and equal to the value here, else the read is "
+                  "void (the lender's allocation took the slot back) and the request recomputes; their writer "
+                  "signatures follow the gen_reads ones in the payload, FA blocks then window pages",
     },
     "load_done": {"->dir": "rid, grant: the copies of this grant ran (read counts -1; a moved segment's pin stays "
                            "until the hand-off, I14; a gen_reads count -1 lets the gen's release go once landed)"},
@@ -410,6 +431,16 @@ FIELDS: Dict[str, Dict[str, str]] = {
                     "answer": "status ok | refused (malformed, or too many chains), host [per chain: its leading "
                               "blocks the pool holds now -- rows owned by the host, in a host or device arena; a "
                               "row still landing, leaving, or lent to a victim lender ends the count]"},
+    "lend_offer": {"->dir": "pages {group: count} the rank can lend now (free pages above its admission reserve, "
+                            "minus what it lends already), at (its clock); the latest offer replaces the last"},
+    "victim_move": {"dir->": "task, version, objects [{kind seg|win, key (hex), version, group, pages, runs [[numa, "
+                             "segment, offset, count], ...] in this machine's arena}], timeout_s; the directory "
+                             "pins the host copies until the answer or the timeout"},
+    "victim_landed": {"->dir": "task, ok, objects [{key (hex), version, slots [[slot, generation, tag], ...] per "
+                               "page}], error; ok false: nothing was lent (the host copies are kept)"},
+    "victim_lost": {"->dir": "tags [...] (revoked or given back since the last report): their objects' units are "
+                             "void"},
+    "victim_free": {"dir->": "tags [...]: release them; no answer (a tag already revoked is ignored)"},
 }
 
 
