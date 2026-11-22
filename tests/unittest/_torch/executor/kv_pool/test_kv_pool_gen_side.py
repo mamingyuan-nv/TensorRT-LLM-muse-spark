@@ -35,6 +35,8 @@ and a mover that checks every landing with the real Mover over the arenas' bytes
 
 __extra_import_path__ = ["."]
 
+from types import SimpleNamespace
+
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
@@ -86,7 +88,7 @@ def test_end_to_end_hand_off_plan_copied_landed_release_with_a_retry_and_a_bypas
     assert w.violations() == [] and w.kvms[0].early == []
     assert w.terminate(req) and w.kvms[0].freed  # everything landed: freed at its end, no hold
     w.pool.pump()  # the pool thread tells the directory
-    assert w.clients[0].ops("gen_end")[-1] == {"rid": "7", "gen": ["g", 0, 7]}
+    assert w.clients[0].ops("gen_end")[-1] == {"rid": "7", "gen": ["g", 0, 7], "generation": 1, "pages": {}}
     assert w.pool.counts.get("held", 0) == 0 and "7" in w.d.tombs
 
     # A second request leaves through a path that bypasses the hold: the audit finds it, it reports `lost`.
@@ -705,6 +707,153 @@ def test_a_refused_admission_copies_the_earliest_landing_tail_first_and_drops_no
     assert w.kvms[0].early == [] and landed_all(w, 21) and landed_all(w, 22)
     assert w.pool.counts.get("given_up_blocks", 0) == 0 and not w.clients[0].ops("lost")
     assert w.pool.step_pages_now == 2
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# reads from this rank's HBM, and no decode-end deadline (protocol 3d1bb3c9ae / ed6f85a013)
+
+
+def test_the_first_gen_end_names_the_unit_s_generation_and_the_pages_it_still_holds(world):
+    """A chain on this rank and not landed is readable where it is: the first gen_end (at take) carries the unit's
+    generation and this rank's page of every prompt block it still holds (-1: landed already, not readable here); it
+    is sent again until an answer heard it, never after. A request freed at its end names nothing readable."""
+    w = world(pages_per_step=2, lead_s=0.0, task_pages=2)
+    done = w.request(70, blocks=4, max_new=2)  # lands during its decode: freed at its end
+    w.receive(done)
+    w.until(lambda: not w.pool._reqs[70].pending())
+    assert w.terminate(done)
+    w.pool.pump()
+    first = [f for f in w.clients[0].ops("gen_end") if f["rid"] == "70"]
+    assert first == [{"rid": "70", "gen": ["g", 0, 70], "generation": 1, "pages": {}}]
+    req = w.request(71, blocks=6, max_new=1000)
+    slots = list(w.kvms[0].kv_cache_map[71].pages[FA])
+    w.receive(req)
+    w.step(1)
+    st = w.pool._reqs[71]
+    st.blocks_state[:2] = gs.DONE  # as if its first two blocks had landed during the decode
+    w.clients[0].down = True  # the first gen_end is not heard: asked again, with the names
+    assert not w.terminate(req)
+    w.pool.pump()
+    w.clients[0].down = False
+    w.step(1)
+    named = [f for f in w.clients[0].ops("gen_end") if f["rid"] == "71"]
+    want = {str(FA): [-1, -1] + slots[2:6]}
+    assert len(named) >= 2 and all(f["generation"] == 2 and f["pages"] == want for f in named)
+    w.pool._send_end(st, w.t)  # asked once more after it was heard: nothing named
+    assert w.clients[0].ops("gen_end")[-1] == {"rid": "71", "gen": ["g", 0, 71]}
+    assert w.pool.counts["gen_end_named_pages"] == 4 * len(named)
+
+
+def test_past_the_decode_end_the_pre_copy_keeps_the_strict_quota_ended_chains_first_then_by_due_time(world):
+    """No decode-end deadline: ended (held) requests are copied first, oldest end first, then the live ones by when
+    they are due -- every step at most the step quota (asserted in the pool too: quota_exceeded), no burst to catch
+    up, nothing dropped; a refused admission while holding is counted and changes neither."""
+    w = world(pages_per_step=2, lead_s=0.0, task_pages=2, segments=8, slots=96)
+    steps = []
+    submit = w.pool.path.submit
+
+    def recording(pieces):
+        steps.append((w.t, [(t.req.rid, hi - lo) for t, lo, hi in pieces]))
+        return submit(pieces)
+
+    w.pool.path.submit = recording
+    late = w.request(81, blocks=6, max_new=60)  # live, due in 3 s
+    soon = w.request(82, blocks=6, max_new=30)  # live, due in 1.5 s
+    old = w.request(83, blocks=6, max_new=10000)
+    new = w.request(84, blocks=6, max_new=10000)
+    for req in (late, soon, old, new):
+        w.receive(req)
+    w.step(1)
+    assert not w.terminate(old)  # ends first: its whole chain is due now, past any deadline
+    w.step(1)
+    assert not w.terminate(new)
+    for _ in range(3):
+        w.pool.report_deficit(0, 64)
+        w.step()
+    w.until(lambda: len(w.freed_rids) == 2 and not w.pool._reqs[82].pending() and not w.pool._reqs[81].pending())
+    order = [rid for _, pieces in steps for rid, _ in pieces]
+    firsts = {rid: order.index(rid) for rid in (81, 82, 83, 84)}
+    assert firsts[83] < firsts[84] < firsts[82] < firsts[81]  # ended (oldest first), then live by due time
+    assert all(sum(n for _, n in pieces) <= w.pool.step_pages_now for _, pieces in steps)
+    assert w.freed_rids == [83, 84] and landed_all(w, 83) and landed_all(w, 84) and w.kvms[0].early == []
+    assert "quota_exceeded" not in w.pool.counts and w.pool.counts["admission_held_steps"] == 3
+    assert w.pool.counts.get("given_up_blocks", 0) == 0 and not w.clients[0].ops("lost")
+
+
+class FakeNixl:
+    """tensorrt_llm's transfer-agent binding as NixlGenSource calls it; records the UCX settings at the agent's
+    creation and what was registered."""
+
+    def __init__(self, fail_register: bool = False):
+        import os
+
+        outer = self
+        self.env_at_create, self.registered, self.config = None, [], None
+        keys = ("UCX_TLS", "UCX_IB_GID_INDEX", "UCX_NET_DEVICES")
+
+        class Agent:
+            def __init__(self, config):
+                outer.env_at_create = {k: os.environ.get(k) for k in keys}
+                outer.config = config
+
+            def register_memory(self, descs):
+                if fail_register:
+                    raise RuntimeError("registration refused")
+                outer.registered.append(descs)
+
+            def get_local_agent_desc(self):
+                return SimpleNamespace(serialize=lambda: b"\x01\xab")
+
+        self.NixlTransferAgent = Agent
+        self.BaseAgentConfig = lambda name, *a, **k: (name, a, k)
+        self.MemoryDescs = lambda kind, spans: (kind, list(spans))
+        self.MemoryType = SimpleNamespace(VRAM="vram")
+
+
+def test_the_nic_gen_source_registers_the_pool_with_its_own_agent_and_describes_it(monkeypatch):
+    """The gen source of the NIC: an agent of this process's own, made with UCX rc on the VF rails for its creation
+    only (the server's values come back, an unset one unset), the KV pool's spans registered as VRAM, and the
+    hello's gen_source: the agent's description, the spans and the full-attention regions' span map. A failed
+    registration leaves no source (nothing readable here, nothing else changes); copy mode makes none."""
+    monkeypatch.setenv("UCX_TLS", "cuda_ipc,cuda_copy,sm,self,tcp")  # the server's (the cache transceiver's)
+    monkeypatch.delenv("UCX_IB_GID_INDEX", raising=False)
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    manager = SimpleNamespace(impl=SimpleNamespace(pool_group_descs=[
+        SimpleNamespace(num_slots=10, pools=[SimpleNamespace(base_address=1 << 30, slot_bytes=4096)]),
+        SimpleNamespace(num_slots=100, pools=[SimpleNamespace(base_address=2 << 30, slot_bytes=1 << 20),
+                                              SimpleNamespace(base_address=3 << 30, slot_bytes=1 << 20)])]))
+    spans = gs.pool_spans(manager, 2)
+    assert spans == [[1 << 30, 40960, 2], [2 << 30, 100 << 20, 2], [3 << 30, 100 << 20, 2]]
+    nixl = FakeNixl()
+    src = gs.NixlGenSource(name="kvpool-gen-g-0", rank=0, world=4, spans=spans, regions={1: [(2 << 30, 1 << 20, 4096)]},
+                           page_bytes=4096, binding=nixl, threads=False)
+    assert nixl.env_at_create == {"UCX_TLS": "rc,cuda_copy,self", "UCX_IB_GID_INDEX": "3",
+                                  "UCX_NET_DEVICES": gs.VF_RAILS}
+    import os
+
+    assert os.environ["UCX_TLS"] == "cuda_ipc,cuda_copy,sm,self,tcp"
+    assert "UCX_IB_GID_INDEX" not in os.environ and "UCX_NET_DEVICES" not in os.environ
+    assert nixl.registered == [("vram", [tuple(sp) for sp in spans])]
+    d = src.describe(0)
+    assert d["kind"] == "nixl" and d["desc"] == "01ab" and d["spans"] == spans and d["page_bytes"] == 4096
+    assert d["regions"] == {"1": [[2 << 30, 1 << 20, 4096]]} and d["register_s"] >= 0
+    failing = gs.NixlGenSource(name="x", rank=0, world=4, spans=spans, regions={}, page_bytes=4096,
+                               binding=FakeNixl(fail_register=True), threads=False)
+    assert failing.describe(0) is None and "registration refused" in failing.error
+    unique, copy = SimpleNamespace(unique=True), SimpleNamespace(unique=False)
+
+    def make(settings, **kw):
+        return gs.make_gen_source(settings, manager, instance="g", rank=1, device=2, world=4, regions={},
+                                  page_bytes=1, **kw)
+
+    made = make(unique, binding=FakeNixl())
+    assert isinstance(made, gs.NixlGenSource) and made.name == "kvpool-gen-g-1"
+    assert make(copy) is None  # this rank owns nothing in copy mode
+    monkeypatch.setenv(gs.GEN_SOURCE_ENV, "none")
+    assert make(unique) is None
+    monkeypatch.setenv(gs.GEN_SOURCE_ENV, "fabric")
+    with pytest.raises(ValueError, match="nixl or none"):
+        make(unique)
 
 
 # ---------------------------------------------------------------------------------------------------------------
