@@ -204,10 +204,13 @@ FIELDS: Dict[str, Dict[str, str]] = {
                             "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
     "handoff": {"->dir": "rid, gen [instance, rank, unique_rid], blocks (the prompt's full blocks), loaded (blocks "
                          "[0, loaded) loaded and used; default the granted hit), copy (true: no move, keep the host "
-                         "copies -- the write-back budget valve), want_drop (M3)"},
+                         "copies -- the write-back budget valve), want_drop (M3), max_new (the "
+                         "request's maximum new tokens: with the gen's measured step EMA the directory times the "
+                         "pre-copy and decides 'too short a decode to pre-copy' at the hand-off, spec 2.2 rule 5)"},
     "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
     "precopy_plan": {
-        "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all); asked by the "
+        "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all), step_s "
+                 "(the gen's measured decode-step EMA in seconds); asked by the "
                  "generation rank when its pre-copy is due (grains are reserved only from then), again after its "
                  "copies ran while `left` > 0, and after a `retry`",
         "answer": "status (ok; wait: the hand-off is not registered yet or there is no room, ask after wait_s; gone), "
