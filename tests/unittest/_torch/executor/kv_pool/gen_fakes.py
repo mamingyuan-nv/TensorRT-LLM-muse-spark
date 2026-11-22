@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from ctx_fakes import FA, FA_REGIONS, SEG, TPB, WIN, Device, page_data, small_layout, xxh3
+from ctx_fakes import FA, FA_REGIONS, SEG, TPB, WIN, Device, page_data, small_layout, write_runs, xxh3
 from dataplane_fakes import StreamOrderedCopies, load_kv_pool
 
 load_kv_pool()
@@ -265,9 +265,8 @@ class FakeKvManager:
 class GenWorld:
     """The real Directory with a context machine m0 (its mover, the context rank played by hand) and a generation
     machine m1 (its mover, `ranks` generation ranks of instance "g"), on a fake clock. Each rank has a Device, a
-    FakeKvManager and a GenPool (threads off) whose copies run on one stream-ordered copy engine per rank. The
-    directory plans pre-copies into the generation machine's own arena only (protocol 115c9ebc58: no write crosses
-    machines) -- held to that here while its planner still places globally."""
+    FakeKvManager and a GenPool (threads off) whose copies run on one stream-ordered copy engine per rank. Binds and
+    hand-offs carry the request's max_new (the directory's selective exclusivity scores the chain with it)."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
                  strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None,
@@ -284,9 +283,6 @@ class GenWorld:
         directory_options.setdefault("quiet_s", 0.0)
         self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t, debug=True, segment_blocks=SB,
                               task_pages=task_pages, precopy_gibps=gibps, **directory_options)
-        if hasattr(self.d, "_precopy_cands") and hasattr(self.d, "_arenas_of"):
-            self.d._precopy_cands = lambda gen_machine: [(a, 1.0) for a in self.d._arenas_of(gen_machine)] \
-                if gen_machine is not None else []
         self.router = Router(self.d)
         self.m0 = ka.AnonArena.create(CTX_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
         self.m1 = ka.AnonArena.create(GEN_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
@@ -342,14 +338,16 @@ class GenWorld:
         got = self.router.answers.pop(("ctx0", seq))
         return dict(got[0], payload=got[1])
 
-    def prefill(self, urid: str, data: List[bytes], session: Optional[str] = None) -> dict:
-        """lookup, bind at the lookup's resume point (a later turn of `session` loads its earlier blocks), the
-        writers' signatures of the blocks computed here, the new end's window: everything a context rank does before
-        its hand-off. Returns the bind answer."""
+    def prefill(self, urid: str, data: List[bytes], session: Optional[str] = None, max_new: int = 0) -> dict:
+        """lookup, bind at the lookup's resume point (a later turn of `session` loads its earlier blocks; `max_new`:
+        the directory predicts exclusivity there), the writers' signatures of the blocks computed here, the new end's
+        window, and the new FA blocks when the bind has the context rank write them (fa_write: a chain predicted
+        inclusive): everything a context rank does before its hand-off. Returns the bind answer."""
         n = len(data)
         lookup = self.ask({"op": "lookup", "rid": urid}, chain_of(session or urid, n))
         hit = int(lookup.get("ready") or 0)
-        bind = self.ask({"op": "bind", "rid": urid, "hit": hit, "win_pages": 1, "mode": "unique", "blocks": n})
+        bind = self.ask({"op": "bind", "rid": urid, "hit": hit, "win_pages": 1, "mode": "unique", "blocks": n,
+                         "max_new": int(max_new)})
         assert bind["status"] == "ok" and bind["hit"] == hit, bind
         if bind.get("grant"):
             self.router.post({"op": "load_done", "peer": "ctx0", "rid": urid, "grant": bind["grant"]})
@@ -360,11 +358,16 @@ class GenWorld:
         self.router.post({"op": "win_landed", "peer": f"mv:{CTX_MACHINE}", "rid": urid, "group": WIN,
                           "pages": w["pages"], "meta": {"task": w["task"]}, "ok": True, "nonfinite": 0,
                           "bad_pages": 0}, kp.pack_u64(list(range(1, w["pages"] + 1))))
+        for tid, _version, first, count, machine, _numa, runs in bind.get("fa_write") or ():
+            arena = self.m0 if machine == CTX_MACHINE else self.m1
+            for i, page in enumerate(kp.split_pages(runs, count, self.d.fa_grains)):
+                write_runs(arena, [kp.Grains(machine, *r) for r in page], data[first + i])
+            self.router.post({"op": "copied", "peer": "ctx0", "rid": urid, "tasks": [tid]})
         return bind
 
-    def handoff(self, urid: str, n: int, rank: int = 0, loaded: int = 0, copy: bool = False) -> None:
+    def handoff(self, urid: str, n: int, rank: int = 0, loaded: int = 0, copy: bool = False, max_new: int = 0) -> None:
         self.router.post({"op": "handoff", "peer": "ctx0", "rid": urid, "gen": ["g", rank, int(urid)], "blocks": n,
-                          "loaded": loaded, "copy": copy})
+                          "loaded": loaded, "copy": copy, "max_new": int(max_new)})
 
     # ---- a generation rank's requests ----
 
@@ -388,9 +391,9 @@ class GenWorld:
         self.chains[rid] = chain_of(session or str(rid), blocks)
         loaded = 0
         if prefill:
-            loaded = int(self.prefill(str(rid), data, session)["hit"])
+            loaded = int(self.prefill(str(rid), data, session, max_new=max_new)["hit"])
         if handoff:
-            self.handoff(str(rid), blocks, rank, loaded=loaded, copy=copy)
+            self.handoff(str(rid), blocks, rank, loaded=loaded, copy=copy, max_new=max_new)
         return req
 
     def receive(self, req, rank: int = 0) -> None:
