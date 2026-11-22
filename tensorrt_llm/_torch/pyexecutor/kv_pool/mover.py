@@ -343,7 +343,13 @@ def layout_doc(layout: PoolLayout) -> dict:
 
 
 class PadUnsafe(RuntimeError):
-    """A read that ended without every byte and may still write its destination later (it could not be stopped)."""
+    """A read that ended without every byte and may still write its destination later (it could not be stopped).
+    `ended`: an Event set once the read has really ended -- its transfer no longer in progress and let go -- when the
+    source watches it (NixlPullSource does); None when nothing will say."""
+
+    def __init__(self, message: str = "", ended: Optional[threading.Event] = None):
+        super().__init__(message)
+        self.ended = ended
 
 
 class GenSource:
@@ -553,13 +559,37 @@ class NixlPullSource(GenSource):
             if state == "PROC" or not self._release(handle):
                 self.counts["unsafe"] += 1
                 raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} still runs after "
-                                f"{time.monotonic() - started:.1f} s")
+                                f"{time.monotonic() - started:.1f} s", ended=self._watch(handle))
             raise TimeoutError(f"a NIXL read of {len(pages)} pages of {key} took over {float(timeout_s):g} s")
         self.counts["read_errors"] += 1
         if not self._release(handle):
             self.counts["unsafe"] += 1
-            raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} failed ({state}) and kept its handle")
+            raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} failed ({state}) and kept its handle",
+                            ended=self._watch(handle))
         raise RuntimeError(f"a NIXL read of {len(pages)} pages of {key} failed ({state})")
+
+    def _watch(self, handle, limit_s: float = 3600.0, every_s: float = 0.05) -> threading.Event:
+        """An unsafe read, watched on a thread of its own until it has really ended: its transfer no longer in
+        progress and its handle let go. The Event is set then; never if that does not happen in `limit_s` (or the
+        source is closed): its destination stays given up."""
+        ended = threading.Event()
+
+        def watch() -> None:
+            deadline = time.monotonic() + float(limit_s)
+            while time.monotonic() < deadline and self.agent is not None:
+                try:
+                    with self._lock:
+                        state = self.agent.check_xfer_state(handle)
+                except Exception:  # noqa: BLE001 - a handle NIXL no longer knows: no transfer behind it
+                    state = "ERR"
+                if state != "PROC" and self._release(handle):
+                    self.counts["unsafe_ended"] = self.counts.get("unsafe_ended", 0) + 1
+                    ended.set()
+                    return
+                time.sleep(float(every_s))
+
+        threading.Thread(target=watch, name="kvpool-mover-unsafe", daemon=True).start()
+        return ended
 
     def _poll(self, handle, state: str, deadline: float) -> str:
         delay = 0.0001
@@ -658,7 +688,7 @@ class Mover:
         self._pulls = ThreadPoolExecutor(max_workers=max(1, int(pull_threads)), thread_name_prefix="kvpool-mover-pull")
         self._connects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvpool-mover-connect")
         self._pull_stats = {"read": 0, "failed": 0, "unsafe": 0, "refused": 0, "bytes": 0, "read_s": 0.0}
-        self._land_stats = dict(self._pull_stats)  # the land pulls (write-back), apart from the pads'
+        self._land_stats = dict(self._pull_stats, ended=0)  # the land pulls (write-back), apart from the pads'
 
     def _pull_counts(self, task: "_Task") -> dict:
         return self._land_stats if task.header.get("land") else self._pull_stats
@@ -724,11 +754,13 @@ class Mover:
         instance, rank, generation, pages = task.source
         timeout = float(task.header.get("timeout_s") or PULL_TIMEOUT_S)
         started = time.perf_counter()
+        ended: Optional[threading.Event] = None
         try:
             self.gen_source.read(instance, rank, generation, pages, task.pieces, timeout)
             task.pull = "read"
         except PadUnsafe as exc:
             task.pull, task.error = "unsafe", f"pull: {exc}"
+            ended = getattr(exc, "ended", None)
         except Exception as exc:  # noqa: BLE001 - a read that failed: answered, never checked
             task.pull, task.error = "failed", f"pull: {type(exc).__name__}: {exc}"
         task.read_s = time.perf_counter() - started
@@ -740,12 +772,36 @@ class Mover:
                 counts["bytes"] += len(pages) * task.plan.page_bytes
         if task.pull != "read":
             self._finish(task)
+            if ended is not None and task.header.get("land") and task.trusted:
+                self._after_unsafe(task, ended)  # after its unsafe answer went out, never before
             return
         try:
             self._start(task, jobs)
         except Exception as exc:  # noqa: BLE001 - a pool that is shut down: the pull is answered failed
             task.pull, task.error = "failed", f"pull: the check could not start: {exc}"
             self._finish(task)
+
+    def _after_unsafe(self, task: _Task, ended: threading.Event, limit_s: float = 3600.0) -> None:
+        """A land pull answered unsafe: once its read has really ended (`ended`), one more `landed` for the task --
+        pull "failed" -- so the directory frees the grains it quarantined (no read writes them any more)."""
+        h = task.header
+
+        def wait() -> None:
+            if not ended.wait(float(limit_s)):
+                return
+            fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
+                      "pages": len(h.get("pages") or ()), "mover": self.machine, "pull": "failed", "land": True,
+                      "ok": False, "error": "pull: the read answered unsafe has ended; nothing writes its grains now"}
+            with self._lock:
+                self._land_stats["ended"] += 1
+            for reply in task.replies:
+                try:
+                    reply("landed", fields, b"")
+                except Exception as exc:  # noqa: BLE001 - one broken receiver must not keep it from the others
+                    print(f"[kv-pool mover] the follow-up of task {h.get('task')} failed: {exc!r}", file=sys.stderr,
+                          flush=True)
+
+        threading.Thread(target=wait, name="kvpool-mover-after-unsafe", daemon=True).start()
 
     def connect_gen_sources(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
         """The generation ranks' published sources (the directory's `gen_sources`): connected on a thread of their
