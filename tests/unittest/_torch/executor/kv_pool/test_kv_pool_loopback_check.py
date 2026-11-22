@@ -92,9 +92,12 @@ def read(flip=False):
 
 @pytest.fixture(autouse=True)
 def ucx_env(monkeypatch):
-    """make_gen_source sets the mover's UCX settings in the process environment: put them back after each test."""
+    """make_gen_source sets the mover's UCX settings in the process environment: put them back after each test. Each
+    is set through monkeypatch first -- a delenv of an unset variable records nothing to undo, and what the test's code
+    set would leak into later tests (a by-path mover inherits it: test_kv_pool_mover_pull)."""
     for key in ("UCX_TLS", "UCX_NET_DEVICES", "UCX_IB_GID_INDEX"):
-        monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
 
 
 def test_every_page_is_read_into_the_pad_and_checked():
