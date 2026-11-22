@@ -36,8 +36,9 @@ from the ranks' HBM (refused, failed, unsafe -- written later anyway --, slow, c
 writes back by pull_lazy, its pulls as faulty: each rank has LAZY_FA full-attention and LAZY_WIN window pages, a
 request's admission waits until both groups have its pages (its need reported, decaying) and keeps them until the
 request is released whole, so a finished chain the directory holds on its rank takes room from the next admissions;
-each rank sends its `room` as gen_side does (a group's free share or need moved by 1 %, its shortness flipped, at
-least every 1 s, never two within 0.1 s); in the drain every admission needs all (every held chain is pulled).
+each rank sends its `room` as gen_side does (a group's free share or need moved by 1 %, its shortness flipped, its
+held finished requests' number changed, at least every 1 s, never two within 0.1 s); in the drain every admission
+needs all (every held chain is pulled).
 
 Checked every 5 steps, from the bytes and the tables, independently of the directory's reasoning:
   tables    Directory.check_invariants()
@@ -1164,9 +1165,9 @@ class World:
             r.alloc = None
 
     def _room_tick(self) -> None:
-        """Each rank's `room` (protocol.FIELDS room) when a group's free share or need moved by 1 % of its total, or
-        its shortness flipped, at least every 1 s, never two within 0.1 s. In the drain every admission needs all:
-        every held chain is pulled (the run ends with nothing held)."""
+        """Each rank's `room` (protocol.FIELDS room) when a group's free share or need moved by 1 % of its total, its
+        shortness flipped or its number of held finished requests changed, at least every 1 s, never two within
+        0.1 s. In the drain every admission needs all: every held chain is pulled (the run ends with nothing held)."""
         drain = self.t >= self.steps * STEP
         for rank, peer in enumerate(GEN_PEERS):
             held = [r for r in self.reqs.values() if r.gen == peer and r.alloc is not None and r.ended]
@@ -1186,7 +1187,8 @@ class World:
                 flipped = any((rep[f"{g}free_pages"] < rep[f"{g}need_pages"]) != (was[f"{g}free_pages"] <
                                                                                 was[f"{g}need_pages"])
                               for g in ("", "win_"))
-                if age < 0.1 - 1e-9 or (age < 1.0 - 1e-9 and not moved and not flipped):
+                if age < 0.1 - 1e-9 or (age < 1.0 - 1e-9 and not moved and not flipped and
+                                        rep["held_finished"] == was["held_finished"]):
                     continue
             self.room_sent[rank] = (self.t, rep)
             for g in ("fa", "win"):
