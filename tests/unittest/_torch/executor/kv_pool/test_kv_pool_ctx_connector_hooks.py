@@ -540,6 +540,7 @@ def test_the_v2_gate_is_off_unless_the_pool_is_on():
 
 def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
     import torch
+    from dataplane_fakes import FakeCuMemDriver
 
     from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
         KvCacheBufferRef, KvCacheLayerGroupLayout, KvCacheLayout, KvCacheRegion)
@@ -579,6 +580,11 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
         monkeypatch.setattr(km, "MoverLink", Link)
         monkeypatch.setattr(kc.DirectoryLink, "connect", classmethod(connect))
         monkeypatch.setattr(kr, "BatchCopier", lambda stream, **kw: SimpleNamespace(stream=stream, kw=kw))
+        # this rank's GPU (device 0, the only one it sees) on node 0, as its machine's export says (remote.check_slot)
+        gpus, numa_of = [1], {}
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: gpus[0])
+        monkeypatch.setattr(kr, "CuMemDriver", lambda: FakeCuMemDriver(numa_of=numa_of))
         groups = []
         e4m3, bf16 = torch.float8_e4m3fn, torch.bfloat16
         for gid, window, regions in ((WIN, WINDOW_TOKENS, ((48 << 10, e4m3), (16 << 10, bf16))),
@@ -604,10 +610,25 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
         assert pool.ring.free_grains() == RING_GRAINS and sum(r[3] for r in w.check) == CHECK_GRAINS
         assert len(pool._check_rows) == 1
         assert pool.layout.window_groups == (WIN, ) and pool.layout.fa_groups == (FA, )
-        # its machine's mover said hello without carving the ranks' areas: the rank refuses to start
         pool.close()
         pool.arenas.close()
         pool = None
+        # its GPU's driver names another node than its machine's export: the rank refuses to start, before its hello
+        numa_of[0] = 1
+        with pytest.raises(kr.SlotMismatch, match=r"GPU 0 of the 1 .* NUMA node 0 .* node 1 \(CU_DEVICE_ATTRIBUTE"):
+            kc.start_ctx_pool(kv_layout=layout, device_regions=w.device.regions, rank=3, device_index=None,
+                              load_streams=[SimpleNamespace(cuda_stream=11)],
+                              save_stream=SimpleNamespace(cuda_stream=13))
+        assert len(connected) == 1
+        numa_of.clear()
+        # it sees two GPUs, its machine's export carves one context rank area: refused before it takes an area
+        gpus[0] = 2
+        with pytest.raises(kr.SlotMismatch, match="GPU 0 of the 2 .* carves 1 context rank areas"):
+            kc.start_ctx_pool(kv_layout=layout, device_regions=w.device.regions, rank=3, device_index=None,
+                              load_streams=[SimpleNamespace(cuda_stream=11)],
+                              save_stream=SimpleNamespace(cuda_stream=13))
+        gpus[0] = 1
+        # its machine's mover said hello without carving the ranks' areas: the rank refuses to start
         carved, w.d.exports["m0"] = w.d.exports["m0"], dict(w.m0.export(), machine_role="ctx")
         try:
             with pytest.raises(ValueError, match="names no rank areas"):

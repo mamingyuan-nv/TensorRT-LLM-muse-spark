@@ -414,3 +414,90 @@ def test_a_device_arena_that_cannot_be_imported_is_a_refusal_and_a_restarted_own
     finally:
         remote.close()
         dev.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# check_slot: a rank's GPU checked against its machine's arena export before its pool starts
+
+
+def tray_export(devices_by_numa=None, rank_areas=0, forward=True):
+    """A real cuMem arena's export (arena.CuMemArena over the fake driver): two NUMA nodes of two segments each,
+    a node's segments forwarded by its GPUs in turn (0, 1 and 2, 3 by default, as on a GB300 tray); with
+    `rank_areas`, a context machine's carve-out of that many slots (ctx_side.carve_rank_areas); without `forward`,
+    rows that name no forwarding GPU."""
+    from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc
+
+    a = ka.CuMemArena.create("m0", {0: 2 * SEG, 1: 2 * SEG}, devices_by_numa=devices_by_numa or {0: [0, 1], 1: [2, 3]},
+                             segment_bytes=SEG, driver=FakeCuMemDriver())
+    try:
+        export = a.export()
+    finally:
+        a.close()
+    if not forward:
+        export["numa"] = {n: [{k: v for k, v in row.items() if k != "forward"} for row in rows]
+                          for n, rows in export["numa"].items()}
+    if rank_areas:
+        export.update(kc.carve_rank_areas(export, slots=rank_areas, ring_grains=4, check_grains=4))
+    return export
+
+
+def test_check_slot_passes_a_gpu_its_export_places_on_its_driver_s_node(monkeypatch):
+    """Every GPU of a GB300 tray (the fake driver: GPU d on node d // 2) on the node its export names -- the segments
+    it forwards on a generation machine, its rank areas on a context machine; the mover's mapping, not the order of
+    the GPUs; a driver without NUMA (-1) with a one-node export; the real driver unless one is given."""
+    drv = FakeCuMemDriver()
+    assert [kr.check_slot(tray_export(), d, 4, driver=drv) for d in range(4)] == [0, 0, 1, 1]
+    assert [kr.check_slot(tray_export(rank_areas=4), d, 4, driver=drv) for d in range(4)] == [0, 0, 1, 1]
+    assert [kr.check_slot(tray_export(rank_areas=4, forward=False), d, 4, driver=drv) for d in range(4)] == [0, 0, 1, 1]
+    interleaved = FakeCuMemDriver(numa_of={0: 0, 1: 1, 2: 0, 3: 1})
+    assert [kr.check_slot(tray_export({0: [0, 2], 1: [1, 3]}), d, 4, driver=interleaved)
+            for d in range(4)] == [0, 1, 0, 1]
+    one = ka.CuMemArena.create("m0", {0: 4 * SEG}, devices_by_numa={0: [0, 1, 2, 3]}, segment_bytes=SEG,
+                               driver=FakeCuMemDriver())
+    try:
+        no_numa = FakeCuMemDriver(numa_of={d: -1 for d in range(4)})
+        assert [kr.check_slot(one.export(), d, 4, driver=no_numa) for d in range(4)] == [0, 0, 0, 0]
+    finally:
+        one.close()
+    made = []
+    monkeypatch.setattr(kr, "CuMemDriver", lambda: made.append(1) or FakeCuMemDriver())
+    assert kr.check_slot(tray_export(), 3, 4) == 1 and made == [1]
+
+
+def test_check_slot_refuses_a_gpu_whose_driver_names_another_node_than_its_export():
+    """The export's node against the driver's (CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID): another node -- the engine's CUDA
+    device index is not the GPU its export numbers it as -- refuses, naming the GPU, both nodes and the likely cause;
+    so does a driver without NUMA under a two-node export, and a driver that cannot say."""
+    swapped = FakeCuMemDriver(numa_of={0: 1, 1: 1, 2: 0, 3: 0})  # as a reordered CUDA_VISIBLE_DEVICES numbers them
+    for export, rule in ((tray_export(), "the segments it forwards"), (tray_export(rank_areas=4), "ring area")):
+        with pytest.raises(kr.SlotMismatch) as refused:
+            kr.check_slot(export, 0, 4, driver=swapped)
+        text = str(refused.value)
+        for words in ("GPU 0 of the 4", "on m0", "NUMA node 0", rule, "node 1 (CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID)",
+                      "CUDA_VISIBLE_DEVICES", "the pool does not start"):
+            assert words in text, (words, text)
+    with pytest.raises(kr.SlotMismatch, match="NUMA node 1 .* node -1"):
+        kr.check_slot(tray_export(), 2, 4, driver=FakeCuMemDriver(numa_of={2: -1}))
+    broken = FakeCuMemDriver()
+
+    def cannot_say(device):
+        raise ka.ArenaError("cuDeviceGetAttribute(HOST_NUMA_ID) failed")
+
+    broken.host_numa = cannot_say
+    with pytest.raises(kr.SlotMismatch, match="the driver does not say its host NUMA node .*HOST_NUMA_ID"):
+        kr.check_slot(tray_export(), 1, 4, driver=broken)
+    assert isinstance(kr.SlotMismatch("x"), ka.ArenaError)
+
+
+def test_check_slot_refuses_an_engine_that_sees_one_gpu_of_its_machine_s_four():
+    """Per-rank GPU binding: every rank sees one GPU (device 0 of 1), which a four-GPU export puts on node 0 for all
+    of them -- refused by the export's forwarding GPUs, or a context machine's four rank areas when its rows name
+    none; a device index past the GPUs the engine sees too."""
+    drv = FakeCuMemDriver()
+    with pytest.raises(kr.SlotMismatch, match=r"GPU 0 of the 1 .* forwarded by 4 GPUs \[0, 1, 2, 3\].*--gpus-per-task"):
+        kr.check_slot(tray_export(), 0, 1, driver=drv)
+    with pytest.raises(kr.SlotMismatch, match=r"GPU 0 of the 1 .* carves 4 context rank areas .*CUDA_VISIBLE_DEVICES"):
+        kr.check_slot(tray_export(rank_areas=4, forward=False), 0, 1, driver=drv)
+    with pytest.raises(kr.SlotMismatch, match="GPU 4 of the 4 .* no such GPU"):
+        kr.check_slot(tray_export(), 4, 4, driver=drv)
+    assert kr.forwarding_cards(tray_export()) == [0, 1, 2, 3] and kr.forwarding_cards(tray_export(forward=False)) == []

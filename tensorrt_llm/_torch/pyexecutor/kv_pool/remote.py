@@ -40,6 +40,8 @@ copies with an event per batch, and the source token buckets.
   buckets pace reads.
 - `page_copies` / `plan_copies`: the copies of a page between its device regions and its grain runs (a region may
   straddle two runs when the free list is fragmented).
+- `slot_numa` / `check_slot`: a rank's NUMA node by its machine's arena export (what its hello names), and the same
+  checked against its GPU before its pool starts (`SlotMismatch`: the engine refuses to start the pool).
 CUDA (the runtime's events, l1_peer's CopyEngine) is imported lazily, when no stand-in is given.
 """
 
@@ -52,7 +54,8 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Option
 
 import numpy as np
 
-from .arena import ArenaError, CuMemDeviceArena, HostArena, clip_pieces, import_export, is_device_location, pair_pieces
+from .arena import (ArenaError, CuMemDeviceArena, CuMemDriver, HostArena, clip_pieces, import_export,
+                    is_device_location, pair_pieces)
 from .protocol import GRAIN_BYTES, Grains
 
 __all__ = [
@@ -64,9 +67,12 @@ __all__ = [
     "NotReady",
     "RegionPool",
     "RemoteArenas",
+    "SlotMismatch",
     "SourceLimits",
     "Ticket",
     "TokenBucket",
+    "check_slot",
+    "forwarding_cards",
     "page_copies",
     "plan_copies",
     "slot_numa",
@@ -308,16 +314,84 @@ def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
     context machine); else the node whose segments the GPU forwards (the mover's devices_by_numa: a node's GPUs
     alternate as its segments' forwarding devices); else the carve-out's rule (slots spread evenly over the nodes in
     order)."""
+    return _slot_numa(export, slot, slots)[0]
+
+
+def _slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> Tuple[int, str]:
+    """slot_numa, and by which of its rules."""
     areas = (export.get("rank_areas") or {}).get(str(int(slot))) or {}
     for name in ("ring", "check"):
         for run in areas.get(name) or ():
-            return int(run[0])
+            return int(run[0]), f"its slot's {name} area"
     numa = export.get("numa") or {}
     for node in sorted(numa, key=int):
         if any(int(row.get("forward", -1)) == int(slot) for row in numa[node] or () if isinstance(row, Mapping)):
-            return int(node)
+            return int(node), "the segments it forwards"
     nodes = sorted(int(n) for n in numa)
-    return nodes[int(slot) * len(nodes) // max(1, int(slots))] if nodes else 0
+    if not nodes:
+        return 0, "an export without NUMA nodes"
+    return nodes[int(slot) * len(nodes) // max(1, int(slots))], f"slot {int(slot)} of {int(slots)} spread evenly"
+
+
+class SlotMismatch(ArenaError):
+    """This engine's GPU is not the one its machine's arena export takes it for (check_slot): its pool does not
+    start."""
+
+
+#: Why an engine's CUDA device index would not be the GPU its machine's export numbers it as.
+SLOT_CAUSES = ("likely per-rank GPU binding (srun --gpus-per-task / --gpu-bind, a CUDA_VISIBLE_DEVICES of its own "
+               "per rank) or another device order (a reordered CUDA_VISIBLE_DEVICES, CUDA_DEVICE_ORDER)")
+
+
+def forwarding_cards(export: Mapping[str, Any]) -> List[int]:
+    """The GPUs that forward an export's segments, sorted: a cuMem arena's rows' `forward`, a private arena's
+    `forward` lists (none named: [])."""
+    cards = set()
+    for rows in (export.get("numa") or {}).values():
+        for row in rows or ():
+            if isinstance(row, Mapping) and int(row.get("forward", -1)) >= 0:
+                cards.add(int(row["forward"]))
+    for row in (export.get("forward") or {}).values():
+        cards.update(int(c) for c in row or () if int(c) >= 0)
+    return sorted(cards)
+
+
+def check_slot(export: Mapping[str, Any], device_index: int, device_count: int, *, driver=None) -> int:
+    """This engine's NUMA node by its machine's arena export (slot_numa: what its hello names, where the directory
+    places its writes), checked against the GPU itself before its pool starts. Raises SlotMismatch -- the engine
+    refuses to start the pool, it never runs without the check -- when
+      - `device_index` is not one of the `device_count` GPUs this engine sees (torch.cuda.device_count());
+      - `device_count` is not the number of GPUs that forward the export's segments (forwarding_cards), when it names
+        them;
+      - on a context machine (`rank_areas` in its export), `device_count` is not its number of rank areas;
+      - the export's node is not the driver's (CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID of `device_index`; `driver`:
+        arena.CuMemDriver unless given). A driver that says no NUMA (-1) agrees with a one-node export only.
+    Each names the GPU, both nodes or counts, and the likely cause (SLOT_CAUSES)."""
+    machine = str(export.get("machine") or "this machine")
+    device, count = int(device_index), int(device_count)
+    gpu = f"GPU {device} of the {count} this engine sees (torch.cuda.device_count()) on {machine}"
+    if not 0 <= device < count:
+        raise SlotMismatch(f"{gpu}: no such GPU -- {SLOT_CAUSES}; the pool does not start")
+    cards = forwarding_cards(export)
+    if cards and len(cards) != count:
+        raise SlotMismatch(f"{gpu}: {machine}'s arena export is forwarded by {len(cards)} GPUs {cards} -- "
+                           f"{SLOT_CAUSES}, or a GPU forwards none of its segments; the pool does not start")
+    areas = export.get("rank_areas")
+    if areas is not None and len(areas) != count:
+        raise SlotMismatch(f"{gpu}: {machine}'s arena export carves {len(areas)} context rank areas -- "
+                           f"{SLOT_CAUSES}; the pool does not start")
+    numa, rule = _slot_numa(export, device, count)
+    try:
+        host = int((driver if driver is not None else CuMemDriver()).host_numa(device))
+    except Exception as exc:  # noqa: BLE001 - said as the refusal it is
+        raise SlotMismatch(f"{gpu}: the driver does not say its host NUMA node ({type(exc).__name__}: {exc}); "
+                           "the pool does not start") from exc
+    nodes = sorted(int(n) for n in export.get("numa") or {})
+    if host != numa and not (host < 0 and len(nodes) <= 1):
+        raise SlotMismatch(f"{gpu}: {machine}'s arena export puts it on NUMA node {numa} ({rule}), its driver on "
+                           f"node {host} (CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID) -- {SLOT_CAUSES}, or the mover's "
+                           "devices_by_numa is not this machine's; the pool does not start")
+    return numa
 
 
 # ---------------------------------------------------------------------------------------------------------------

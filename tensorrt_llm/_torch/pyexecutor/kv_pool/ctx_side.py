@@ -85,7 +85,7 @@ from . import settings as pool_settings
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
                        split_pages, unpack_u64)
-from .remote import NotReady, SourceLimits, plan_copies, slot_numa
+from .remote import NotReady, SourceLimits, check_slot, plan_copies, slot_numa
 
 __all__ = [
     "BindAnswer",
@@ -2568,10 +2568,13 @@ class SendGate:
 
 def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]], rank: int,
                    device_index: Optional[int], load_streams: Sequence[Any], save_stream: Any) -> CtxPool:
-    """Attach to this machine's mover, map the arenas, say hello to the directory (once, with the layout), take this
+    """Attach to this machine's mover, check this rank's GPU against its machine's export (remote.check_slot: the
+    pool does not start on a mismatch), map the arenas, say hello to the directory (once, with the layout), take this
     rank's ring and check area from its machine's export, and start the pool's threads. `load_streams` /
     `save_stream`: CUDA streams (torch) the worker created on this rank's device, one per loader thread and the
     copy-on-save one."""
+    import torch
+
     from .layout import from_kv_layout
     from .mover import MoverLink, layout_doc
     from .remote import BatchCopier, RemoteArenas
@@ -2587,23 +2590,19 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     fingerprint = layout.fingerprint()
     mover = MoverLink(socket_path, fingerprint=fingerprint, rank=rank, role="ctx")
     machine = mover.machine
+    slot = int(torch.cuda.current_device() if device_index is None else device_index)  # its device index: its slot
+    slots = int(torch.cuda.device_count())
+    numa = check_slot(mover.export, slot, slots)  # its GPU as its export numbers it, or the pool does not start
     local = mover.import_arena(device=device_index)
     arenas = RemoteArenas(machine, device=device_index)
     arenas.set_local(local)
-    try:
-        import torch
-
-        slots = max(1, torch.cuda.device_count())
-    except Exception:  # noqa: BLE001
-        slots = 4
-    slot = int(device_index or 0)
     directory = DirectoryLink.connect(s.directory, machine=machine, timeout_s=tun.request_timeout_s,
-                                      fingerprint=fingerprint, layout=layout_doc(layout),
-                                      numa=slot_numa(mover.export, slot, slots), rank=rank,
+                                      fingerprint=fingerprint, layout=layout_doc(layout), numa=numa, rank=rank,
                                       name=f"ctx:{machine}:{rank}")
     export = directory.exports.get(machine)
     if not export:
         raise RuntimeError(f"the directory has no arena export of {machine}: its mover said hello without one")
+    check_slot(export, slot, slots)  # the export this rank's areas come from: one per GPU, on its GPU's node
     ring, check = rank_areas(export, slot)
     pad = rank_pad(export, slot)
     limits = ReaderLimits(machine, share=1.0 / slots)

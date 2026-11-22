@@ -20,7 +20,7 @@ off case (the mainline suites are the rest):
 - the V2 scheduler: `_GenInitHeadroom.refusal` reports each refusal's missing pages to the pool (and decides as
   before); `_summarize_stall` lists the pool's held requests;
 - `create_for_executor`: nothing with the switch off, nothing on a context server, in both modes refused next to
-  the gen relay;
+  the gen relay; refused on a GPU its machine's export misplaces (remote.check_slot);
 - `write_layout` (TRTLLM_KV_POOL_LAYOUT_OUT, gates only): each rank's layout document, the pool on or off."""
 
 __extra_import_path__ = ["."]
@@ -264,6 +264,72 @@ def test_create_for_executor_makes_nothing_off_or_on_a_context_server_and_runs_i
     monkeypatch.setenv("TRTLLM_MOONCAKE_STORE_GEN_RELAY", "1")
     with pytest.raises(ValueError, match=f"TRTLLM_KV_POOL={mode} replaces the gen relay"):
         gs.create_for_executor(executor)
+
+
+def test_create_for_executor_refuses_to_start_the_pool_on_a_gpu_its_machine_s_export_misplaces(monkeypatch):
+    """Once its mover attached, before it maps the arena or says hello, the generation rank checks its GPU against
+    its machine's export (remote.check_slot): its driver naming another node than the segments the GPU forwards, or
+    an engine that sees one GPU of the export's four, refuses to start the pool -- never a pool without the check;
+    an agreeing GPU goes on to map the arena."""
+    import sys
+    import types
+
+    import torch
+    from dataplane_fakes import FakeCuMemDriver
+
+    from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km
+    from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr
+
+    def region(size, el, slots=96):
+        return SimpleNamespace(base=0, size=size, stride=size, dtype=el, num_slots=slots)
+
+    groups = [SimpleNamespace(layer_group_id=0, window_size=128,
+                              regions=(region(3014656, "torch.float8_e4m3fn"), region(655360, "torch.bfloat16"))),
+              SimpleNamespace(layer_group_id=1, window_size=None,
+                              regions=tuple(region(32 << 10, "torch.float8_e4m3fn", 5000) for _ in range(32)))]
+    fake = SimpleNamespace(tokens_per_block=32, groups=groups, dtype="torch.float8_e4m3fn",
+                           group=lambda gid: groups[gid])
+    module = types.ModuleType("tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout")
+    module.build_kv_cache_layout_v2 = lambda manager: fake
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    export = {"kind": "cumem", "machine": "m1", "numa": {"0": [{"seg": 0, "forward": 0}, {"seg": 1, "forward": 1}],
+                                                         "1": [{"seg": 0, "forward": 2}, {"seg": 1, "forward": 3}]}}
+    mapped = []
+
+    class Link:
+        def __init__(self, path, *, fingerprint, rank, role):
+            self.machine, self.export = "m1", export
+
+        def import_arena(self, device=None):
+            mapped.append(device)
+            raise RuntimeError("past the check")
+
+    gpu, gpus, numa_of = [2], [4], {}
+    monkeypatch.setattr(km, "MoverLink", Link)
+    monkeypatch.setattr(gs, "DriverBatchCopy", lambda: SimpleNamespace(self_test=lambda device: None))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: gpu[0])
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: gpus[0])
+    monkeypatch.setattr(kr, "CuMemDriver", lambda: FakeCuMemDriver(numa_of=numa_of))
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    monkeypatch.setenv("TRTLLM_KV_POOL_DIRECTORY", "/nonexistent/address")
+    monkeypatch.setenv(gs.MOVER_SOCKET_ENV, "/run/kvpool/mover.sock")
+    monkeypatch.delenv("TRTLLM_MOONCAKE_STORE_GEN_RELAY", raising=False)
+    executor = SimpleNamespace(dist=SimpleNamespace(rank=2, world_size=4), kv_connector_manager=None,
+                               kv_cache_manager=SimpleNamespace(kv_cache_map={}),
+                               kv_cache_transceiver=SimpleNamespace(_instance_name="g"),
+                               enable_kv_pool_rebalance=True)  # no gen source (refused, logged): none to register
+    numa_of[2] = 0  # GPU 2's driver says node 0, its export node 1 (the segments it forwards)
+    with pytest.raises(kr.SlotMismatch, match=r"GPU 2 of the 4 .* NUMA node 1 .* node 0 \(CU_DEVICE_ATTRIBUTE"):
+        gs.create_for_executor(executor)
+    numa_of.clear()
+    gpu[0], gpus[0] = 0, 1  # per-rank GPU binding: device 0 of 1
+    with pytest.raises(kr.SlotMismatch, match=r"GPU 0 of the 1 .* forwarded by 4 GPUs"):
+        gs.create_for_executor(executor)
+    assert not mapped
+    gpu[0], gpus[0] = 2, 4  # GPU 2 on node 1 (the fake driver's d // 2), as its export says
+    with pytest.raises(RuntimeError, match="past the check"):
+        gs.create_for_executor(executor)
+    assert mapped == [2]
 
 
 def test_the_pool_s_threads_run_it_without_a_test_pumping(world):

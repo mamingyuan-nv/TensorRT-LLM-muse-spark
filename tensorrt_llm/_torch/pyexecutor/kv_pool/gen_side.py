@@ -173,7 +173,7 @@ from .arena import ArenaError
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
 from .layout import PoolLayout
 from .protocol import GRAIN_BYTES, Grains, grains_for
-from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, slot_numa
+from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, check_slot, slot_numa
 
 __all__ = [
     "CopyTemplate",
@@ -2305,7 +2305,8 @@ def write_layout(executor) -> Optional[str]:
 def create_for_executor(executor) -> Optional[GenPool]:
     """The generation pool of a disaggregated generation executor (TRTLLM_KV_POOL=unique or copy: the directory's
     plans decide what this rank copies in either), or None (logged) when this executor is not one. Attaches to this
-    machine's mover, maps its arena, says hello to the directory and starts the pool's threads."""
+    machine's mover, checks this rank's GPU against its machine's export (remote.check_slot: the pool does not start
+    on a mismatch), maps its arena, says hello to the directory and starts the pool's threads."""
     s = pool_settings()
     if not s.on:
         return None
@@ -2356,12 +2357,10 @@ def create_for_executor(executor) -> Optional[GenPool]:
         raise RuntimeError(f"TRTLLM_KV_POOL={s.mode}: the driver batch copy failed its self-test ({why})")
     mover = MoverLink(socket_path, fingerprint=layout.fingerprint(), rank=rank, role="gen")
     machine = mover.machine
+    slots = int(torch.cuda.device_count())
+    check_slot(mover.export, device_index, slots)  # its GPU as its export numbers it, or the pool does not start
     arenas = RemoteArenas(machine, device=device_index, start=False)  # this machine's arena only: no FABRIC import
     arenas.set_local(mover.import_arena(device=device_index))
-    try:
-        slots = max(1, torch.cuda.device_count())
-    except Exception:  # noqa: BLE001
-        slots = 4
     hello = gen_hello(instance=str(instance), rank=rank, fingerprint=layout.fingerprint(), layout=layout_doc(layout),
                       export=mover.export, device=device_index, slots=slots)
     described = source.describe(_env_float(GEN_SOURCE_WAIT_ENV, GEN_SOURCE_WAIT_S)) if source is not None else None
