@@ -36,8 +36,9 @@ scanning, no per-chain planning loop, at most one driver batch copy call):
     every such block landed -- only `landed` ends a hold, never a timer, never an admission;
   - `report_deficit` (`_GenInitHeadroom.refusal`), `holds_pages` (the scheduler's page holder), `stall_summary`.
 - the pool thread ("kvpool-gen"): every directory request and message, the pre-copy schedule, the copy arrays.
-- the copy thread ("kvpool-gen-copy"): one `BatchCopier.submit` per step's batch (one driver batch call), then waits
-  for the batch's event; `copied` goes out only after it (`then=`).
+- the copy thread ("kvpool-gen-copy"): one `BatchCopier.submit` per step's batch (one driver batch call, the copy
+  arrays handed over as numpy, `DriverBatchCopy.takes_arrays`), then waits for the batch's event; `copied` goes out
+  only after it (`then=`).
 - the directory client's receiver thread: `landed` (a short update under the pool's lock).
 No GPU kernel runs for the pool on this rank (I9) and no byte is copied by a CPU: the copies are copy-engine D2H into
 the arena grains, no staging ring.
@@ -52,9 +53,17 @@ request resumed (copy, not move) is the directory's decision at the hand-off (`h
 predicted finish first; ended requests' tails before them (oldest end first; after a refused admission, earliest
 landing first).
 
-The per-step quota (I9): pages = TRTLLM_KV_POOL_PRECOPY_GIBPS (the directory's `quota_bps` once a plan came) times
-TRTLLM_KV_POOL_PRECOPY_STEP_MS, the nominal decode step: configuration only, so the same on every rank of an
-instance whatever its backlog, holds or deficits. A step hands no batch while the previous one has not run.
+The per-step quota (I9; coordinator 11-22) is the directory's, one value per instance epoch: `precopy_plan` answers
+carry `quota_bytes` / `quota_epoch` (quota_bps x the shortest step the instance's ranks reported, in 16 MiB units);
+this rank keeps the highest epoch it was answered, ignores older or equal ones (answers to different requests can
+come in any order) and 0 / 0, and applies a new one at its next `release_ready`, never within a step. Before the first
+it uses TRTLLM_KV_POOL_PRECOPY_GIBPS x TRTLLM_KV_POOL_PRECOPY_STEP_MS, the same on every rank. It never derives the
+quota from what it measures, holds, owes or is refused: its measured step and tokens per step go to the directory
+with every `precopy_plan` (`step_s`, `tok_per_step`) and time its own schedule only. A step hands no batch while the
+previous one has not run. Writes into another machine's arena also pass that forwarding card's and that machine's
+token buckets (remote.SourceLimits.take: this rank's share of 25 GB/s and 60 GB/s, spec 2.5), the second line behind
+the directory's placement: what does not fit is deferred to a later step, never waited for, and every such hold is
+counted (`write_bucket_waits`, 0 in a good run: a held-back write makes the ranks diverge).
 
 The free-path audit (phase 1 c5d546d3be; spec 2.7, I4): finished, cancelled and errored requests go through the hold
 (their prompt KV arrived whole and decode never writes the prompt's full pages; the landing check guards it); a
@@ -89,13 +98,12 @@ from .arena import ArenaError
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
 from .layout import PoolLayout
 from .protocol import GRAIN_BYTES, Grains, grains_for
-from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, _Batch
+from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, SourceLimits
 
 __all__ = [
     "CopyTemplate",
     "DecodeModel",
     "DriverBatchCopy",
-    "GenCopier",
     "GenDirectory",
     "GenPool",
     "GenTunables",
@@ -117,6 +125,7 @@ AUDIT_PERIOD_S = 1.0
 REPORT_INTERVAL_S = 60.0
 MAX_PIECES = 8  # task slices one step's batch is cut from: bounded executor work per step
 MAX_STALE_POPS = 64  # outdated heap entries dropped per step at most
+MAX_DEFERRED = 8  # tasks a step passes over because their destination card's bucket is full, at most
 RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this far apart
 LOG_FIRST = 20
 LOG_EVERY = 1000
@@ -209,18 +218,29 @@ def pool_rid(request) -> str:
 
 class DecodeModel:
     """The measured decode rate (phase 1, dep_kvcm_gen.py:949, 1131): tokens per step (from finished requests:
-    max_new_tokens over the steps they took; the client forces ignore_eos) and seconds per step (from the executor's
-    ticks), both EMAs. Only the schedule uses it -- when to start a pre-copy -- never the per-step quota."""
+    max_new_tokens over the steps they took; the client forces ignore_eos) and seconds per step, from the executor's
+    ticks: the nominal step (TRTLLM_KV_POOL_PRECOPY_STEP_MS) until the first is measured, the mean of the first
+    WARM_STEPS, then an EMA. It times this rank's pre-copy and goes to the directory with every `precopy_plan`
+    (`step_s`, `tok_per_step`); the per-step quota is the directory's, never derived from it."""
+
+    WARM_STEPS = 16
 
     def __init__(self, step_s: float = 0.05, tok_per_step: float = 1.0):
+        self.nominal_s = float(step_s)
         self.step_s = float(step_s)
+        self.measured = 0
         self.tok_per_step = float(tok_per_step)
         self._last: Optional[float] = None
 
     def tick(self, now: float) -> None:
         """Executor thread, once per iteration (an idle gap of a second or more is not a step)."""
         if self._last is not None and now - self._last < 1.0:
-            self.step_s += 0.02 * (now - self._last - self.step_s)
+            dt = now - self._last
+            self.measured += 1
+            if self.measured <= self.WARM_STEPS:
+                self.step_s = dt if self.measured == 1 else self.step_s + (dt - self.step_s) / self.measured
+            else:
+                self.step_s += 0.02 * (dt - self.step_s)
         self._last = now
 
     def note_finish(self, request) -> None:
@@ -253,11 +273,12 @@ def short_decode(expect_s: float, nbytes: int, quota_bps: float, lead_s: float) 
     return float(expect_s) - float(lead_s) < float(nbytes) / float(quota_bps)
 
 
-def step_pages(quota_bps: float, step_s: float, page_bytes: int, cap: int) -> int:
-    """Pages one decode step may pre-copy: the quota over the nominal step in whole pages, at least 1, at most
-    `cap` (what one driver batch call takes). Configuration and the directory's quota only -- never anything this
-    rank measured or holds -- so every rank of an instance has the same (I9)."""
-    return max(1, min(int(cap), int(float(quota_bps) * float(step_s) + 0.5) // int(page_bytes)))
+def step_pages(quota_bytes: float, page_bytes: int, cap: int) -> int:
+    """Pages one decode step may pre-copy for a step quota of `quota_bytes`: whole pages, at least 1, at most `cap`
+    (what one driver batch call takes)."""
+    return max(1, min(int(cap), int(float(quota_bytes) + 0.5) // int(page_bytes)))
+
+
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -306,6 +327,11 @@ class CopyTemplate:
     def copies_per_page(self) -> int:
         return int(self.size.size)
 
+    @property
+    def grain_bytes(self) -> np.ndarray:
+        """The bytes each grain of a page receives (int64, grains_per_page)."""
+        return np.bincount(self.grain, weights=self.size, minlength=self.grains_per_page).astype(np.int64)
+
     def plan(self, slots: np.ndarray, grain_addresses: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(dsts, srcs, sizes), int64, copies_per_page per page in page order: pages `slots` into the grains at
         `grain_addresses` (grains_per_page per page, in page order)."""
@@ -319,46 +345,6 @@ class CopyTemplate:
 
 # ---------------------------------------------------------------------------------------------------------------
 # the copy engine
-
-
-class GenCopier(BatchCopier):
-    """remote.BatchCopier whose engine takes a batch's copy arrays as they are: `copy(dsts, srcs, sizes, stream)`
-    with int64 numpy arrays (`DriverBatchCopy`, or a stand-in). The base class turns every batch into three Python
-    lists for the runtime's batch call; at about 20k copies a step (614 pages of 32 regions) that is milliseconds of
-    GIL in the engine process, the cost phase 1's driver call was written to avoid. Nothing on this rank reuses a
-    host range after a pre-copy (the grains are the directory's), so the batches keep no ranges and `guard` is
-    refused."""
-
-    def __init__(self, stream: int, **options):
-        if options.get("limits") is not None:
-            raise ValueError("the generation pre-copy is paced by its per-step quota (I9), not by token buckets")
-        super().__init__(stream, **options)
-
-    def _issue(self, ticket, d: np.ndarray, s: np.ndarray, z: np.ndarray) -> None:
-        nbytes = int(z.sum())
-        while True:
-            with self._lock:
-                oldest = self._open[0] if len(self._open) >= self.max_inflight else None
-            if oldest is None:
-                break
-            self.stats["inflight_waits"] += 1
-            self._wait_batch(oldest)
-        path = self._engine.copy(d, s, z, self.stream)
-        mark = self._events.record(self.stream)
-        empty = np.empty(0, dtype=np.int64)
-        batch = _Batch(mark, ticket, empty, empty)
-        with self._lock:
-            self._open.append(batch)
-            ticket.batches += 1
-            ticket._open += 1
-            ticket._last = batch
-        self.stats["batches"] += 1
-        self.stats["copies"] += int(z.size)
-        self.stats["bytes"] += nbytes
-        self.stats["paths"][path] = self.stats["paths"].get(path, 0) + 1
-
-    def guard(self, address: int, nbytes: int) -> int:
-        raise NotImplementedError("the generation pre-copy keeps no host ranges to guard")
 
 
 class DriverBatchCopy:
@@ -539,6 +525,10 @@ class _Task:
     inflight: int = 0  # batch pieces of it not run yet
     qver: int = 0  # the current heap entry
     owe_drained: bool = False  # retired with copies in flight: `drained` once they ran
+    #: Its writes' token-bucket key (remote.RemoteArenas.source: (machine, forwarding card); None: this machine's
+    #: arena, not limited), or, when its grains sit behind several cards, (keys, key index of every grain by page).
+    source: Any = None
+    sources: Optional[Tuple[list, np.ndarray]] = None
 
 
 @dataclasses.dataclass(eq=False)
@@ -584,11 +574,14 @@ class GenPool:
 
     `directory`: GenDirectory (over the directory client or a stand-in); `layout`: this rank's PoolLayout; `fa_regions`:
     (base, stride, size) of each device region of the full-attention group; `arenas`: remote.RemoteArenas with this
-    machine's arena set; `copier`: GenCopier on this rank's pre-copy stream; `gen`: (instance name, instance rank) as
-    the context side's hand-off names this rank."""
+    machine's arena set; `copier`: remote.BatchCopier on this rank's pre-copy stream (no `limits`: it must never
+    sleep); `limits`: remote.SourceLimits of the writes into other machines' arenas (`take`: a step's piece to a card
+    whose bucket is full is deferred); `gen`: (instance name, instance rank) as the context side's hand-off names this
+    rank."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
-                 gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 12.0,
+                 gen: Tuple[str, int], arenas, copier: BatchCopier, limits: Optional[SourceLimits] = None,
+                 quota_gibps: float = 12.0,
                  lead_s: float = 1.5, tunables: Optional[GenTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, strict: bool = False,
                  on_close: Optional[Callable[[], None]] = None):
@@ -598,6 +591,7 @@ class GenPool:
         self.gen = (str(gen[0]), int(gen[1]))
         self.arenas = arenas
         self.copier = copier
+        self.limits = limits
         self.tun = tunables or GenTunables()
         self.lead_s = float(lead_s)
         self.strict = bool(strict)
@@ -613,8 +607,12 @@ class GenPool:
         self.page_bytes = page_bytes
         self.model = DecodeModel(step_s=self.tun.step_s)
         self._batch_cap = max(MIN_BATCH_PAGES, int(getattr(copier, "batch_pages", MIN_BATCH_PAGES)))
-        self._quota_bps = float(quota_gibps) * (1 << 30)
-        self._step_pages = step_pages(self._quota_bps, self.tun.step_s, page_bytes, self._batch_cap)
+        # The per-step quota: the fallback (the same on every rank) until a plan answer brings an epoch.
+        self._quota_bps = float(quota_gibps) * (1 << 30)  # the rate: the schedule and the short-decode check only
+        self._quota_epoch = 0
+        self._quota_bytes = self._quota_bps * self.tun.step_s
+        self._quota_next: Optional[Tuple[int, int]] = None  # (epoch, bytes) answered, applied at the next tick
+        self._step_pages = step_pages(self._quota_bytes, page_bytes, self._batch_cap)
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._reqs: Dict[int, _Req] = {}
@@ -658,6 +656,11 @@ class GenPool:
     def step_pages_now(self) -> int:
         """Pages one decode step may pre-copy now: the per-step quota, the same on every rank of an instance."""
         return self._step_pages
+
+    @property
+    def quota_epoch(self) -> int:
+        """The directory's quota epoch this rank applies now (0: the fallback)."""
+        return self._quota_epoch
 
     # ---- small helpers ----
 
@@ -837,6 +840,11 @@ class GenPool:
 
     def _tick(self, now: float) -> None:
         self.model.tick(now)
+        answered = self._quota_next
+        if answered is not None and answered[0] > self._quota_epoch:  # a new epoch: from this step on
+            self._quota_epoch, self._quota_bytes = answered
+            self._step_pages = step_pages(self._quota_bytes, self.page_bytes, self._batch_cap)
+            self._count("quota_epochs")
         if self._deficit_step:
             self._deficit_last = self._deficit_step
             self._deficit_step = 0
@@ -955,26 +963,58 @@ class GenPool:
                 self._push_locked(t)
 
     def _take_pieces_locked(self) -> List[Tuple[_Task, int, int]]:
-        """At most `_step_pages` pages of queued copies, best first, in at most MAX_PIECES slices."""
-        left, pieces, stale = self._step_pages, [], 0
-        while self._heap and left > 0 and len(pieces) < MAX_PIECES and stale < MAX_STALE_POPS:
+        """At most `_step_pages` pages of queued copies, best first, in at most MAX_PIECES slices; a task whose
+        destination card's bucket is full gives way (deferred to a later step, at most MAX_DEFERRED a step)."""
+        left, pieces, stale, passed = self._step_pages, [], 0, []
+        while (self._heap and left > 0 and len(pieces) < MAX_PIECES and stale < MAX_STALE_POPS
+               and len(passed) < MAX_DEFERRED):
             _, _, qver, t = self._heap[0]
             if qver != t.qver or t.state != "queued":
                 heapq.heappop(self._heap)
                 stale += 1
                 continue
-            n = min(left, t.count - t.next_page)
-            pieces.append((t, t.next_page, t.next_page + n))
-            t.next_page += n
-            t.inflight += 1
-            t.req.inflight += 1
-            left -= n
+            want = min(left, t.count - t.next_page)
+            n = self._admit_locked(t, want)
+            if n:
+                pieces.append((t, t.next_page, t.next_page + n))
+                t.next_page += n
+                t.inflight += 1
+                t.req.inflight += 1
+                left -= n
             if t.next_page >= t.count:
                 heapq.heappop(self._heap)
                 t.state = "issued"
+            elif n < want:  # its card's bucket is full for this step: the others go first
+                passed.append(heapq.heappop(self._heap))
+                self._count("write_bucket_waits")  # 0 in a good run: a held-back write makes the ranks diverge
+                self._count("write_bucket_deferred_pages", want - n)
+        for entry in passed:
+            heapq.heappush(self._heap, entry)
         if stale:
             self._count("stale_pops", stale)
         return pieces
+
+    def _admit_locked(self, t: _Task, n: int) -> int:
+        """How many of the task's next `n` pages its destinations' buckets take now (booked): all of them for this
+        machine's arena, else as many as the forwarding card's and that machine's buckets have room for (spec 2.5:
+        25 GB/s a card, 60 GB/s a machine; the directory's planner spreads the writes, this is the second line)."""
+        if self.limits is None or (t.source is None and t.sources is None):
+            return n
+        if t.sources is None:
+            k = min(n, int(self.limits.room(t.source) // self.page_bytes))
+            return k if k and self.limits.take(t.source, k * self.page_bytes) else 0
+        keys, by_grain = t.sources  # grains behind several cards (rare): the leading pages that fit every bucket
+        grains = by_grain[t.next_page:t.next_page + n]
+        per_page = np.zeros((grains.shape[0], len(keys)))
+        np.add.at(per_page, (np.repeat(np.arange(grains.shape[0]), grains.shape[1]), grains.ravel()),
+                  np.tile(self.template.grain_bytes, grains.shape[0]))
+        cum = np.cumsum(per_page, axis=0)
+        fits = np.all(cum <= np.asarray([self.limits.room(k) for k in keys]), axis=1)
+        k = n if fits.all() else int(np.argmin(fits))
+        for j, key in enumerate(keys):
+            if k and cum[k - 1, j]:
+                self.limits.take(key, int(cum[k - 1, j]))
+        return k
 
     # ---- the copy thread ----
 
@@ -1333,11 +1373,14 @@ class GenPool:
             st.started = True
             st.more = False
         self._count("plans")
-        reply = self.directory.request("precopy_plan", rid=st.urid, gen=list(st.gen), pages=st.blocks)
+        reply = self.directory.request("precopy_plan", rid=st.urid, gen=list(st.gen), pages=st.blocks,
+                                       step_s=round(self.model.step_s, 6),
+                                       tok_per_step=round(self.model.tok_per_step, 4))
         status = str(reply.get("status"))
         self._count(f"plan_{status}" if status in ("ok", "wait", "gone", "refused") else "plan_unknown")
         with self._lock:
             st.asking = False
+            self._note_quota_locked(reply)
             if st.state not in ("live", "held"):
                 return  # ended or lost meanwhile: the directory retires its tasks with the request
             if status == "ok":
@@ -1356,12 +1399,22 @@ class GenPool:
                 st.backoff = min(self.tun.retry_max_s, max(self.tun.retry_s, 2 * st.backoff))
                 self._schedule_locked(now + st.backoff, "ask", st)
 
+    def _note_quota_locked(self, reply: Mapping[str, Any]) -> None:
+        """An answer's quota epoch: kept if newer than every one seen (answers to different requests come in any
+        order), applied at the next tick; 0 / 0 (wait, gone) carries none."""
+        epoch, nbytes = int(reply.get("quota_epoch") or 0), int(reply.get("quota_bytes") or 0)
+        seen = max(self._quota_epoch, self._quota_next[0] if self._quota_next else 0)
+        if epoch <= 0 or nbytes <= 0:
+            return
+        if epoch <= seen:
+            self._count("quota_stale_answers")
+            return
+        self._quota_next = (epoch, nbytes)
+
     def _on_plan_locked(self, st: _Req, reply: Mapping[str, Any], now: float) -> None:
         quota = float(reply.get("quota_bps") or 0.0)
-        if quota > 0 and quota != self._quota_bps:
-            self._count("plan_quota_changes")
-            self._quota_bps = quota
-            self._step_pages = step_pages(quota, self.tun.step_s, self.page_bytes, self._batch_cap)
+        if quota > 0:
+            self._quota_bps = quota  # the schedule's rate
         for row in reply.get("tasks") or ():
             tid, version, first, count, machine, numa, runs = row
             t = _Task(int(tid), int(version), st, int(first), int(count), str(machine), int(numa),
@@ -1399,6 +1452,7 @@ class GenPool:
         try:
             grains = self._grain_addresses(t)
             d, s, z = self.template.plan(t.req.pages[t.first:t.first + t.count], grains)
+            source, sources = self._sources(t)
         except NotReady:
             self._count("arena_waits")  # not imported yet: never "absent" (I5)
             with self._lock:
@@ -1421,8 +1475,22 @@ class GenPool:
             if t.state != "planned":
                 return
             t.dsts, t.srcs, t.sizes = d, s, z
+            t.source, t.sources = source, sources
             t.state = "queued"
             self._push_locked(t)
+
+    def _sources(self, t: _Task):
+        """(source, sources) of the task's writes for the buckets (see `_Task`)."""
+        if self.limits is None:
+            return None, None
+        keys = [self.arenas.source(Grains(t.machine, int(numa), int(seg), int(off), int(cnt)))
+                for numa, seg, off, cnt in t.runs]
+        if all(k == keys[0] for k in keys):
+            return keys[0], None
+        uniq = list(dict.fromkeys(keys))
+        index = np.repeat(np.asarray([uniq.index(k) for k in keys], dtype=np.int64),
+                          [int(r[3]) for r in t.runs]).reshape(t.count, self.template.grains_per_page)
+        return None, (uniq, index)
 
     def _grain_addresses(self, t: _Task) -> np.ndarray:
         """This process's address of every grain of the task, in page order."""
@@ -1529,8 +1597,8 @@ class GenPool:
         with self._count_lock:
             counts = " ".join(f"{k} {v}" for k, v in sorted(self.counts.items()) if v)
         return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages, p99 "
-                f"{p99} over {len(samples)} steps); quota {self._quota_bps / (1 << 30):.2f} GiB/s = "
-                f"{self._step_pages} pages per {self.tun.step_s * 1e3:.0f} ms step; decode model step "
+                f"{p99} over {len(samples)} steps); step quota epoch {self._quota_epoch}: {self._quota_bytes:.0f} B "
+                f"= {self._step_pages} pages a step (rate {self._quota_bps / (1 << 30):.2f} GiB/s); decode model step "
                 f"{self.model.step_s * 1e3:.1f} ms, {self.model.tok_per_step:.2f} tokens/step; executor thread {calls}")
 
 
@@ -1602,7 +1670,11 @@ def create_for_executor(executor) -> Optional[GenPool]:
     directory.on_exports = arenas.offer
     arenas.offer(answer.get("exports") or {})
     stream = torch.cuda.Stream(device=device_index)
-    cap = max(MIN_BATCH_PAGES, step_pages(32.0 * (1 << 30), tun.step_s, page_bytes, 1 << 20))  # one call a step
+    cap = max(MIN_BATCH_PAGES, step_pages(32.0 * (1 << 30) * tun.step_s, page_bytes, 1 << 20))  # one call a step
+    ranks = max(1, int(getattr(getattr(executor, "dist", None), "world_size", 1) or 1))
+    # Writes into other machines' arenas: this rank's share of each forwarding card's and machine's caps (every rank
+    # of the instance may write behind the same card), a step's worth of burst.
+    limits = SourceLimits(machine, share=1.0 / ranks, burst_s=tun.step_s)
 
     def release() -> None:
         stream.synchronize()  # (the copier drained it; the stream lives as long as the pool)
@@ -1611,9 +1683,10 @@ def create_for_executor(executor) -> Optional[GenPool]:
         mover.close()
 
     pool = GenPool(directory=directory, layout=layout, fa_regions=regions, machine=machine, gen=(str(instance), rank),
-                   arenas=arenas, copier=GenCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
-                                                   batch_pages=cap, max_inflight=2),
-                   quota_gibps=s.precopy_gibps, lead_s=s.precopy_lead_s, tunables=tun, on_close=release)
+                   arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
+                                                     batch_pages=cap, max_inflight=2),
+                   limits=limits, quota_gibps=s.precopy_gibps, lead_s=s.precopy_lead_s, tunables=tun,
+                   on_close=release)
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "

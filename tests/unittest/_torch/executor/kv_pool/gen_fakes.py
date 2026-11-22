@@ -92,13 +92,15 @@ class Router:
 
 class InProcClient:
     """client.DirectoryClient's interface (request / send / hello / on_message) over the Router, as peer `peer`.
-    `down`: every request is answered "unknown" (the client's timeout) and nothing is sent."""
+    `down`: every request is answered "unknown" (the client's timeout) and nothing is sent. `answer_hook(op, answer)`
+    may rewrite an answer before the caller sees it (a directory field the in-process one does not fill yet)."""
 
     def __init__(self, router: Router, peer: str, machine: str, **hello):
         self.router = router
         self.peer = peer
         self.on_message = None
         self.down = False
+        self.answer_hook = None
         self.calls: List[Tuple[str, dict]] = []
         self._seq = itertools.count(1)
         router.peers[peer] = lambda msg, payload: self.on_message(msg, payload) if self.on_message else None
@@ -114,7 +116,8 @@ class InProcClient:
         got = self.router.answers.pop((self.peer, seq), None)
         if got is None:
             return {"status": "unknown", "why": "timeout"}
-        return dict(got[0], payload=got[1])
+        answer = dict(got[0], payload=got[1])
+        return answer if self.answer_hook is None else self.answer_hook(op, answer)
 
     def send(self, op: str, payload: bytes = b"", **fields) -> bool:
         self.calls.append((op, dict(fields)))
@@ -223,7 +226,8 @@ class GenWorld:
     FakeKvManager and a GenPool (threads off) whose copies run on one stream-ordered copy engine per rank."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
-                 strict: bool = False, segments: int = 4, slots: int = 64, **directory_options):
+                 strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None, limits=None,
+                 **directory_options):
         self.t = 100.0
         self.layout = small_layout()
         self.fp = self.layout.fingerprint()
@@ -257,12 +261,15 @@ class GenWorld:
                                   layout=doc, name=f"gen:g:{r}")
             link = gs.GenDirectory(client, timeout_s=0.05)
             client.on_message = link.pushed
-            copier = gs.GenCopier(10 + r, engine=self.streams[r], events=self.streams[r], batch_pages=64,
-                                  max_inflight=4)
+            copier = kr.BatchCopier(10 + r, engine=self.streams[r], events=self.streams[r], batch_pages=64,
+                                    max_inflight=4)
             regions = [(a, n, n) for a, n in device.regions(FA, 0)]
+            scale = 1.0 if clock_scales is None else float(clock_scales[r])  # a rank whose steps measure longer
             pool = gs.GenPool(directory=link, layout=self.layout, fa_regions=regions, machine=GEN_MACHINE,
-                              gen=("g", r), arenas=self.arenas, copier=copier, quota_gibps=gibps, lead_s=lead_s,
-                              tunables=self.tun, threads=False, clock=lambda: self.t, strict=strict)
+                              gen=("g", r), arenas=self.arenas, copier=copier,
+                              limits=None if limits is None else limits(r), quota_gibps=gibps, lead_s=lead_s,
+                              tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
+                              strict=strict)
             link.on_landed = pool.on_directory_message
             self.devices.append(device)
             self.kvms.append(FakeKvManager(self, r, device))

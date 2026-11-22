@@ -77,7 +77,8 @@ def test_end_to_end_hand_off_plan_copied_landed_release_with_a_retry_and_a_bypas
     assert not w.clients[0].ops("precopy_plan")  # not due yet: no grain is reserved before it is
     w.until(lambda: landed_all(w, 7))
     plans = w.clients[0].ops("precopy_plan")
-    assert plans and all(set(p) == {"rid", "gen", "pages"} for p in plans) and plans[0]["gen"] == ["g", 0, 7]
+    assert plans and all(set(p) == {"rid", "gen", "pages", "step_s", "tok_per_step"} for p in plans)
+    assert plans[0]["gen"] == ["g", 0, 7]
     machines = {t[4] for _, m in w.router.log if m.get("op") == "precopy_plan" for t in m.get("tasks", ())}
     assert machines == {"m0", "m1"}  # global placement: this machine's arena and the context machine's
     assert w.pool.counts.get("landed_retry", 0) >= 1 and w.d.counts.get("refused_mismatch", 0) >= 1
