@@ -26,7 +26,8 @@ until the rank needs the room, then M1b's pull machinery takes it.
 - Never a drop: the room valve never takes a held unit; a chain goes by landing (task-0 releases) or for its own
   reasons. Latency (shortness began -> landed), lazy_held_bytes, lazy_reads on the stats line.
 - Every hello answer names the mode (gen_writeback): a generation rank set otherwise refuses to start.
-- The ablations I23 (eager), I24 (released before landing), I25 (dropped when pulls lag), I26 (newest first)."""
+- The ablations I23 (eager), I24 (released before landing), I25 (dropped when pulls lag), I26 (newest first), I30
+  (a chain forgotten once it left, the report in hand older than its release)."""
 
 __extra_import_path__ = ["."]
 
@@ -92,6 +93,9 @@ def test_a_finished_chain_stays_on_its_rank_until_the_rank_is_short():
     stats = p.d.stats()
     assert stats["lazy_held_bytes"] == {} and stats["lazy_pull_latency_s"] == {"p50": 0.5, "p99": 0.5, "n": 1}
     assert stats["held_finished"] == {"g/0": 1} and stats["lazy_pulls"] == 2 and stats["lazy_pull_bytes"] == 8 * PAGE
+    assert stats["lazy_room"] == {"g/0": {"fa": {"free": 5, "total": 100, "need": 0, "held_finished": 8},
+                                          "win": {"free": 0, "total": 0, "need": 0, "held_finished": 0}, "held": 1,
+                                          "age_s": 0.5}}
 
 
 def test_a_short_rank_gives_its_oldest_chains_whole_until_the_high_mark():
@@ -107,12 +111,14 @@ def test_a_short_rank_gives_its_oldest_chains_whole_until_the_high_mark():
     assert len(pulls(p)) == 4 and p.d.counts["lazy_pull_chains"] == 2 and p.d.counts["lazy_short_episodes"] == 1
 
 
-def test_a_chain_that_left_counts_until_a_room_shows_its_pages_free():
+@pytest.mark.parametrize("ablate", [(), ("I30", )])
+def test_a_chain_that_left_counts_until_a_room_shows_its_pages_free(ablate):
     """The gen helper's case: 12 of 40 pages free, an admission needing 16, three held chains of 8 -- one chain to the
     high mark. It lands; its rank releases it a step or two after the rows and only then reports, so the report in
     hand predates the release: neither the ticks nor a report sooner than lazy_release_s after the landing take
-    another chain (they took one per landing). A later report that is still short does."""
-    p = pool()
+    another chain (they took one per landing). A later report that is still short does. I30 ablated: the ticks
+    take the next chain at once."""
+    p = pool(ablate)
     for i, rid in enumerate(("a", "b", "c")):
         finished(p, rid, first_page=10 * i)
         p.t += 1.0
@@ -124,6 +130,9 @@ def test_a_chain_that_left_counts_until_a_room_shows_its_pages_free():
         landed(p, m)
     for _ in range(4):
         p.tick(0.02)
+    if ablate:
+        assert [m["rid"] for m in pulls(p)] == ["a", "a", "b", "b"]
+        return
     room(p, total=40, free=12, need=16, held=3, held_pages=24)  # sampled before the release
     assert len(pulls(p)) == 2 and p.d.counts["lazy_pull_chains"] == 1
     p.t += p.d.lazy_release_s

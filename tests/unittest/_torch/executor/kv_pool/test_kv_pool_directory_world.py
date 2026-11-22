@@ -36,8 +36,9 @@ from the ranks' HBM (refused, failed, unsafe -- written later anyway --, slow, c
 writes back by pull_lazy, its pulls as faulty: each rank has LAZY_FA full-attention and LAZY_WIN window pages, a
 request's admission waits until both groups have its pages (its need reported, decaying) and keeps them until the
 request is released whole, so a finished chain the directory holds on its rank takes room from the next admissions;
-each rank sends its `room` as gen_side does (a group's free share or need moved by 1 %, its shortness flipped, at
-least every 1 s, never two within 0.1 s); in the drain every admission needs all (every held chain is pulled).
+each rank sends its `room` as gen_side does (a group's free share or need moved by 1 %, its shortness flipped, its
+held finished requests' number changed, at least every 1 s, never two within 0.1 s); in the drain every admission
+needs all (every held chain is pulled).
 
 Checked every 5 steps, from the bytes and the tables, independently of the directory's reasoning:
   tables    Directory.check_invariants()
@@ -89,7 +90,7 @@ Checked at the moment it happens:
   lazy_order pull_lazy: no chain is selected while an older held finished chain of its rank (by gen_end) is not (I26)
   lazy_count pull_lazy: under one room report a rank's chains are selected at most as many as that report asks for --
             its short groups' high marks over its pages per held finished request -- whatever landed since (a
-            chain that left the rank counts until a report shows its pages free)
+            chain that left the rank counts until a report shows its pages free, I30)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
 At the end (after a drain without new turns):
@@ -116,7 +117,7 @@ world (ROOMY_SEGMENTS, 8 sessions and four paced ones, PROBES) runs every check 
 binds wait for late writer sigs a few times on every seed (ROOMY_COVERAGE): the stressed world gets there now and
 then only. The lazy world (LAZY_SEGMENTS) runs every check as well, must select and land chains in shortness
 episodes of both pool groups and serve next turns from held chains on every seed (LAZY_COVERAGE), ends with nothing
-held, and fails on all 8 seeds with any one of I23..I26 ablated, each by its own check (LAZY_CAUGHT_BY).
+held, and fails on all 8 seeds with any one of I23..I26 and I30 ablated, each by its own check (LAZY_CAUGHT_BY).
 """
 
 __extra_import_path__ = ["."]
@@ -1164,9 +1165,9 @@ class World:
             r.alloc = None
 
     def _room_tick(self) -> None:
-        """Each rank's `room` (protocol.FIELDS room) when a group's free share or need moved by 1 % of its total, or
-        its shortness flipped, at least every 1 s, never two within 0.1 s. In the drain every admission needs all:
-        every held chain is pulled (the run ends with nothing held)."""
+        """Each rank's `room` (protocol.FIELDS room) when a group's free share or need moved by 1 % of its total, its
+        shortness flipped or its number of held finished requests changed, at least every 1 s, never two within
+        0.1 s. In the drain every admission needs all: every held chain is pulled (the run ends with nothing held)."""
         drain = self.t >= self.steps * STEP
         for rank, peer in enumerate(GEN_PEERS):
             held = [r for r in self.reqs.values() if r.gen == peer and r.alloc is not None and r.ended]
@@ -1186,7 +1187,8 @@ class World:
                 flipped = any((rep[f"{g}free_pages"] < rep[f"{g}need_pages"]) != (was[f"{g}free_pages"] <
                                                                                 was[f"{g}need_pages"])
                               for g in ("", "win_"))
-                if age < 0.1 - 1e-9 or (age < 1.0 - 1e-9 and not moved and not flipped):
+                if age < 0.1 - 1e-9 or (age < 1.0 - 1e-9 and not moved and not flipped and
+                                        rep["held_finished"] == was["held_finished"]):
                     continue
             self.room_sent[rank] = (self.t, rep)
             for g in ("fa", "win"):
@@ -1787,7 +1789,7 @@ LAZY_COVERAGE = ("lazy_pull_chains", "lazy_chains_landed", "lazy_short_episodes"
                  "lazy_pull_binding_win", "lazy_pull_binding_both", "lazy_read_blocks", "room_reports", "pull_landed",
                  "pull_refused", "pull_failed", "pull_bad")
 #: pull_lazy's invariants, each caught in the lazy world by its own check (the d2h / pull world's are the others)
-LAZY_CAUGHT_BY = {"I23": "lazy_eager", "I24": "release", "I25": "lazy_drop", "I26": "lazy_order"}
+LAZY_CAUGHT_BY = {"I23": "lazy_eager", "I24": "release", "I25": "lazy_drop", "I26": "lazy_order", "I30": "lazy_count"}
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1867,6 +1869,7 @@ def test_randomized_world_fails_with_each_invariant_ablated(invariant):
 @pytest.mark.parametrize("invariant", sorted(LAZY_CAUGHT_BY))
 def test_a_lazy_world_fails_with_each_lazy_invariant_ablated(invariant):
     """I23 (pulls at gen_end) by lazy_eager, I24 (released before landing) by release, I25 (dropped when pulls lag)
-    by lazy_drop, I26 (newest first) by the ordering check, lazy_order: on every seed."""
+    by lazy_drop, I26 (newest first) by the ordering check, lazy_order, I30 (a chain forgotten once it left, the
+    report in hand older than its release) by lazy_count: on every seed."""
     seen = _caught(invariant, lazy=True)
     assert set(seen.values()) == {LAZY_CAUGHT_BY[invariant]}, seen

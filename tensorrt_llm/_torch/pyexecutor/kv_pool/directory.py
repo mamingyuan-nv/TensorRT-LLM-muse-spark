@@ -152,6 +152,8 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
   I24 pull_lazy has a held finished chain's pages released at its gen_end, before any pull landed
   I25 pull_lazy drops a rank's oldest held chain when the rank stays short longer than a plan's due time
   I26 pull_lazy selects a short rank's newest held chains first
+  I30 pull_lazy's selection forgets a chain once it left its rank (landed, voided), though the room report in hand
+      predates its release: every tick takes one more chain per landing
 """
 
 import gc
@@ -188,7 +190,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in range(1, 27))
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30))  # (I27-I29: pool-infra's victim pages)
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -2381,6 +2383,10 @@ class Directory:
             win = None
             if want > 0:
                 self._count("bind_short")
+        served = wait[0] if wait is not None else hit
+        req.granted = max(req.granted, served)
+        if frm == 0 and req.miss is None:  # counted at the hand-off, past what it loaded -- from the tables as it
+            req.miss = self._misses(req, served)  # found them: its own write rows below are not what the pool missed
         write = None
         fa_write = []
         if frm == 0 and int(msg.get("win_pages", 0) or 0) > 0:
@@ -2404,10 +2410,6 @@ class Directory:
         self._count("bind_copies", len(g.reads))
         if wait is not None:
             self._count("bind_wait")
-        served = wait[0] if wait is not None else hit
-        req.granted = max(req.granted, served)
-        if frm == 0 and req.miss is None:
-            req.miss = self._misses(req, served)  # counted at the hand-off, past what it loaded
         self._reply(msg, status, b"".join(sigs + gsigs), rid=rid, grant=g.gid, version=self._v, hit=hit,
                     reads=reads, gen_reads=greads, wait=wait, win=win, write=write, fa_write=fa_write)
 
@@ -3378,7 +3380,7 @@ class Directory:
         r = self._room.get(key)
         if r is None:
             return
-        for rid in [x for x, at in freed.items() if r["at"] >= at + self.lazy_release_s]:
+        for rid in [x for x, at in freed.items() if r["at"] >= at + self.lazy_release_s or "I30" in self.ablate]:
             del freed[rid]  # the report came after its rank released it: its pages are in the report's free
         n = r["held_finished"]
         short, chains = [], 0
@@ -3453,12 +3455,19 @@ class Directory:
             self._lazy_series.append((round(now, 1), sum(self.lazy_held_bytes().values())))
 
     def lazy_stats(self) -> dict:
-        """pull_lazy's part of the stats line: what is held (now, and over time), the ranks' held finished requests,
-        the binding group of every chain selected, the pulls and their latency, the reads served from held chains."""
+        """pull_lazy's part of the stats line: what is held (now, and over time), the ranks' held finished requests
+        and each rank's last room (per group free / total / need / held_finished pages, its held requests, the
+        report's age), the binding group of every chain selected, the pulls and their latency, the reads served from
+        held chains."""
         lat = sorted(self._lazy_lat)
         c = self.counts
+        now = self.clock()
+        fields = ("free", "total", "need", "held_finished")
+        room = {k: {"fa": {f: r[f"{f}_pages"] for f in fields}, "win": {f: r[f"win_{f}_pages"] for f in fields},
+                    "held": r["held_finished"], "age_s": round(now - r["at"], 3)}
+                for k, r in sorted(self._room.items())}
         return {"lazy_held_bytes": self.lazy_held_bytes(), "lazy_held_series": list(self._lazy_series),
-                "held_finished": {k: r["held_finished"] for k, r in sorted(self._room.items())},
+                "held_finished": {k: r["held_finished"] for k, r in sorted(self._room.items())}, "lazy_room": room,
                 "lazy_pull_binding": {g: c.get(f"lazy_pull_binding_{g}", 0) for g in ("fa", "win", "both")},
                 "lazy_pull_chains": c.get("lazy_pull_chains", 0), "lazy_pulls": c.get("lazy_pulls", 0),
                 "lazy_pull_bytes": c.get("lazy_pull_bytes", 0), "lazy_short_episodes": c.get("lazy_short_episodes", 0),
