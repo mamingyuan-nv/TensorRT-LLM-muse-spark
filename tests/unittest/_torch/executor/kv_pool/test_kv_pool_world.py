@@ -1346,13 +1346,18 @@ def test_with_a_short_bind_wait_the_world_keeps_every_invariant(seed):
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
 
 
-def test_a_generation_rank_whose_hello_drops_its_numa_is_caught():
-    """The generation ranks' hellos without their GPUs' NUMA nodes: the directory refuses such a hello, or places
-    their pre-copies on node 0 -- where half of the ranks' GPUs are not (the numa check). Either way it fails."""
-    with pytest.raises((Violation, AssertionError)) as info:
+def test_a_generation_rank_whose_hello_drops_its_numa_is_caught(tmp_path, monkeypatch):
+    """The generation ranks' hellos without their GPUs' NUMA nodes: the directory refuses such a hello (the world's
+    client asserts its hello answered ok), or places their pre-copies on node 0 -- where half of the ranks' GPUs are
+    not (the numa check). Either way it fails."""
+    monkeypatch.setenv(TRACE_DIR_ENV, str(tmp_path))  # the failing world's trace
+    with pytest.raises(AssertionError) as info:
         World(0, gen_hello_numa=False).run()
     v = info.value
-    assert (isinstance(v, Violation) and v.check == "numa") or "numa" in str(v), v
+    if isinstance(v, Violation):
+        assert v.check == "numa", v
+    else:  # the hello's answer: refused, saying why
+        assert f"'status': '{kp.REFUSED}'" in str(v) and "numa" in str(v).lower(), v
 
 
 def test_a_failing_world_leaves_a_trace_its_directory_replays_through(tmp_path, monkeypatch):
