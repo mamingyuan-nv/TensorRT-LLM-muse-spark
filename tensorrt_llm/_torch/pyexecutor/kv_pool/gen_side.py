@@ -637,7 +637,6 @@ class GenPool:
         self._deficit_streak = 0
         self._deficit_mode = False
         self._deficit_last = 0
-        self._steps = 0
         self._closed = False
         self._stopping = False
         now = clock()
@@ -837,7 +836,6 @@ class GenPool:
         return out
 
     def _tick(self, now: float) -> None:
-        self._steps += 1
         self.model.tick(now)
         if self._deficit_step:
             self._deficit_last = self._deficit_step
@@ -1534,14 +1532,6 @@ class GenPool:
                 f"{p99} over {len(samples)} steps); quota {self._quota_bps / (1 << 30):.2f} GiB/s = "
                 f"{self._step_pages} pages per {self.tun.step_s * 1e3:.0f} ms step; decode model step "
                 f"{self.model.step_s * 1e3:.1f} ms, {self.model.tok_per_step:.2f} tokens/step; executor thread {calls}")
-
-
-def _runs_of(blocks: np.ndarray) -> List[List[int]]:
-    """[[first, count], ...] of the sorted block indices."""
-    if blocks.size == 0:
-        return []
-    cuts = np.flatnonzero(np.diff(blocks) != 1) + 1
-    return [[int(run[0]), int(run.size)] for run in np.split(blocks, cuts)]
 
 
 # ---------------------------------------------------------------------------------------------------------------
