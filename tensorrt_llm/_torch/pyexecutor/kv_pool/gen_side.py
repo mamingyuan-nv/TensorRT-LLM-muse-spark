@@ -47,7 +47,7 @@ scanning, no per-chain planning loop, at most one driver batch copy call):
     (gen_relay.GenRelay._fa_pages); queued for the pool thread;
   - `release_ready` (once per iteration, `_gen_relay_release`): the step's tick; hands at most one step's quota of
     due copies to the copy thread (a few heap pops); returns the requests whose holds ended; the free-path audit once
-    a second;
+    a second; in pull_lazy the room's sample, at most every ROOM_GAP_S (one native call);
   - `take` (first in `_terminate_request`, as `relay.take`): a request ends. Every block the pool needs from it
     landed: its pages are freed as usual (False). Otherwise it is held (True) and `release_ready` returns it once
     every such block landed -- only `landed` ends a hold, never a timer, never an admission;
@@ -125,6 +125,30 @@ pre-copy has no decode-end deadline: past the decode's end it goes on at the str
 chains first, oldest end first, then the live ones by when they are due), never more than quota_bytes a step
 (checked: quota_exceeded), never a burst, nothing dropped; refused admissions while holding are counted.
 
+Write-back by lazy pull (TRTLLM_KV_POOL_GEN_WRITEBACK=pull_lazy, coordinator 11-22 after the colleague's measured
+mechanism; d2h stays the default). As in pull (M1b) the movers pull this rank's blocks from its HBM through its gen
+source and it pre-copies none of them while they can; but a finished chain stays here, held and readable, as the
+pool's one copy until this rank needs the room. It says when in `room` reports (protocol.FIELDS room; `Room`, as the
+colleague's keep.py): per GPU pool group -- the full-attention one and the window one that binds most -- its pages, the
+free ones, the need (the free pages a refused admission needed in all: the largest since the last report in full, else
+halved every 10 s) and what its held finished requests keep; while a group is below its need the directory pulls this
+rank's oldest held finished chains whole. Both groups: a held finished request keeps its window pages until it is
+released whole, so on Muse Spark (2,611 window pages a rank, 68 a request) the window group binds first. The need
+comes from the V2 scheduler, the gen-init headroom gate's refusals and (pull_lazy only) an allocation that failed
+(`_kv_pool_gen_short`: the gate admits when no live request holds KV). Such an admission waits, as it does whenever
+pages are not free: nothing is dropped, and no path frees a held page without a `landed` row (a pull that landed and
+that no reader holds, or the chain given up) or a `gone`. The steps it waited while the held finished requests' pages
+would have covered it are counted (lazy_admission_held_steps; per streak lazy_admission_waits and the seconds,
+lazy_admission_wait_s); the hold alarm is such a wait past TRTLLM_KV_POOL_GEN_HOLD_ALARM_S, and until it rings every
+held request counts as pages coming back (`holds_pages`). A held request gives its IndexMapper slot back at once
+(KVCacheManagerV2.release_index_slot, counted held_index_slots_released): it is never scheduled again, and its readers
+-- gen_reads, pulls -- take the pages its first gen_end named, not that row of the batched page table, so many held
+chains do not fill the mapper (2 x max_num_sequences rows in disaggregated serving). With
+TRTLLM_KV_POOL_GEN_RELEASE_WINDOW=1 (coordinator 11-22, way (a); off by default) its window layer groups' pages --
+the layout's window groups, target and drafter, never a full-attention group's -- go back too, its commits stopped
+first, through a release_block_pages that takes window groups: they are never the pool's, the next turn's window is
+the context rank's bind write. The first refusal turns it off for the process.
+
 Two seams keep how bytes move apart from the schedule, the quota, the holds and the landings:
 - the push (`D2HPush`, the only one written): `prepare` a planned task, `submit` a step's pieces, `report` what is in
   place, `pump`, `close`, and the pool's callbacks when a batch ran, failed or was never issued;
@@ -182,14 +206,18 @@ __all__ = [
     "GenDirectory",
     "GenPool",
     "GenTunables",
+    "PoolGroups",
+    "Room",
     "active",
     "create_for_executor",
     "free_reason",
     "is_dummy",
+    "pool_groups",
     "pool_rid",
     "precopy_start",
     "short_decode",
     "step_pages",
+    "writeback_mode",
 ]
 
 #: Tunables, read once per process and only with the pool on (none of them is a switch).
@@ -221,6 +249,24 @@ GEN_SOURCE_GID_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_GID_INDEX"
 GEN_SOURCE_WAIT_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_WAIT_S"
 GEN_SOURCE_WAIT_S = 300.0
 VF_RAILS = "rdma_vf_rail0:1,rdma_vf_rail1:1,rdma_vf_rail2:1,rdma_vf_rail3:1"
+#: How this rank's blocks get to the host (the directory's `gen_writeback`, read once at the start; the same env on
+#: every machine, mover.GEN_WRITEBACK_ENV): d2h (the default: this rank pre-copies them), pull (M1b: the movers pull
+#: them from its HBM), pull_lazy (pull, but a finished chain stays here as the one copy until this rank needs the room:
+#: its `room` reports say when; see the module doc).
+WRITEBACK_ENV = "TRTLLM_KV_POOL_GEN_WRITEBACK"
+WRITEBACKS = ("d2h", "pull", "pull_lazy")
+#: pull_lazy only, off unless 1 (coordinator 11-22, way (a)): when a finished request is held, its window layer groups'
+#: pages go back through release_block_pages -- they are never the pool's (the next turn's window is the context
+#: rank's bind write) -- while its full-attention pages stay held. Needs a KV cache whose release_block_pages takes
+#: window groups; the first refusal turns it off for the process (counted, logged once).
+RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
+#: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
+#: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
+#: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
+NEED_HALF_LIFE_S = 10.0
+ROOM_STEP = 0.01
+ROOM_EVERY_S = 1.0
+ROOM_GAP_S = 0.1
 LOG_FIRST = 20
 LOG_EVERY = 1000
 # block states: whether the pool needs this rank to keep a block's pages
@@ -304,6 +350,129 @@ def pool_rid(request) -> str:
     params = getattr(request, "py_disaggregated_params", None)
     rid = getattr(params, "disagg_request_id", None) if params else None
     return str(rid if rid is not None else request.py_request_id)
+
+
+def writeback_mode() -> str:
+    """WRITEBACK_ENV: d2h (unset), pull or pull_lazy."""
+    value = os.environ.get(WRITEBACK_ENV, "").strip().lower() or WRITEBACKS[0]
+    if value not in WRITEBACKS:
+        raise ValueError(f"{WRITEBACK_ENV}={value!r}: one of {' | '.join(WRITEBACKS)}")
+    return value
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# pull_lazy: this rank's room
+
+
+@dataclasses.dataclass(frozen=True)
+class PoolGroups:
+    """This rank's GPU pool groups as pull_lazy's room sees them, from its KV cache manager's layer-group life cycles
+    (`pool_groups`; never a hard-coded id): `layers` {layer group: (pool group, window)} of every attention layer
+    group -- target and drafter alike -- window True for a sliding-window one; `fa` the pool group of the pool's
+    full-attention layer group; `win` the other pool groups with window layer groups (none: a model without);
+    `stats()` {pool group: (total pages, pages an allocation can take now)}."""
+    layers: Mapping[int, Tuple[int, bool]]
+    fa: int
+    win: Tuple[int, ...]
+    stats: Callable[[], Mapping[int, Tuple[int, int]]]
+
+    @property
+    def window_layers(self) -> Tuple[int, ...]:
+        return tuple(sorted(lg for lg, (_, window) in self.layers.items() if window))
+
+
+def pool_groups(kv_cache_manager, fa_layer_group: int) -> PoolGroups:
+    """PoolGroups of a KVCacheManagerV2: its life cycles (one per layer group) and their pool groups, a window life
+    cycle being one shorter than max_seq_len (as the V2 scheduler's headroom gate tells them); `stats` reads its GPU
+    level's storage statistics (one native call)."""
+    from ..kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+
+    max_seq_len = int(kv_cache_manager.max_seq_len)
+    layers: Dict[int, Tuple[int, bool]] = {}
+    for life_cycle, (pool_group, window, kind) in kv_cache_manager._stats_life_cycle_metadata().items():
+        if kind != "attention":
+            raise ValueError(f"{WRITEBACK_ENV}=pull_lazy: layer group {life_cycle} is {kind}, not attention")
+        layers[int(life_cycle)] = (int(pool_group), window is not None and int(window) < max_seq_len)
+    if int(fa_layer_group) not in layers or layers[int(fa_layer_group)][1]:
+        raise ValueError(f"{WRITEBACK_ENV}=pull_lazy: the full-attention layer group {fa_layer_group} is not one of "
+                         f"the KV cache manager's full-attention life cycles {layers}")
+    fa = layers[int(fa_layer_group)][0]
+    win = tuple(sorted({pg for pg, window in layers.values() if window and pg != fa}))
+
+    def stats() -> Dict[int, Tuple[int, int]]:
+        got = kv_cache_manager._get_storage_statistics(GPU_LEVEL)
+        return {pg: (int(got[pg].total), int(got[pg].available)) for pg in (fa, ) + win}
+
+    return PoolGroups(layers=layers, fa=fa, win=win, stats=stats)
+
+
+class Room:
+    """pull_lazy's `room` reports (protocol.FIELDS room; the colleague's keep.py `need` and `room_report`). Per pool
+    group, a refused admission's need -- the free pages it needed in all: free at the refusal plus its shortfall --
+    counts in full until the next report and, as the largest one seen, halved every NEED_HALF_LIFE_S after that, so
+    the directory keeps free >= need and a request that waits is not starved by a need that faded below its
+    shortfall. Each report names the full-attention group and the window group that binds most (the largest need over
+    free, as a share of its total). Besides FIELDS' cadence a report also goes when the number of held finished
+    requests changed (within the 0.1 s gap): the directory counts a chain at its rank's average per held request.
+    Executor thread only."""
+
+    def __init__(self, groups: PoolGroups):
+        self.groups = groups
+        self._need: Dict[int, Tuple[float, float]] = {}  # pool group -> (pages, when): the largest need, decaying
+        self._live: Dict[int, int] = {}  # pool group -> the largest need since the last report
+        self._sent: Optional[Tuple[float, Dict[str, Tuple[float, float, bool]], int]] = None
+        self.last: Optional[dict] = None  # the last report's fields
+
+    def need(self, pool_group: int, pages: int, now: float) -> None:
+        pg, pages = int(pool_group), max(0, int(pages))
+        if pages >= self._decayed(pg, now):
+            self._need[pg] = (float(pages), now)
+        self._live[pg] = max(self._live.get(pg, 0), pages)
+
+    def _decayed(self, pool_group: int, now: float) -> float:
+        pages, at = self._need.get(pool_group, (0.0, now))
+        return pages * 0.5 ** (max(0.0, now - at) / NEED_HALF_LIFE_S) if pages else 0.0
+
+    def need_now(self, pool_group: int, now: float) -> int:
+        return max(self._live.get(pool_group, 0), int(self._decayed(pool_group, now)))
+
+    def rows(self, now: float, stats: Mapping[int, Tuple[int, int]],
+             held: Mapping[int, int]) -> Dict[str, Tuple[int, int, int, int]]:
+        """{"fa" | "win": (total, free, need, held)} now; the window row is the window pool group that binds most
+        (0s without one)."""
+        out = {}
+        for kind, groups in (("fa", (self.groups.fa, )), ("win", self.groups.win)):
+            best = None
+            for pg in groups:
+                total, free = (int(x) for x in stats.get(pg, (0, 0)))
+                need = self.need_now(pg, now)
+                key = (need - free) / max(1, total)
+                if best is None or key > best[0]:
+                    best = (key, (total, free, need, int(held.get(pg, 0))))
+            out[kind] = best[1] if best is not None else (0, 0, 0, 0)
+        return out
+
+    def report(self, now: float, stats: Mapping[int, Tuple[int, int]], held: Mapping[int, int],
+               held_finished: int) -> Optional[dict]:
+        """`stats` {pool group: (total, free)} now and `held` {pool group: pages this rank's held finished requests
+        keep}: the `room` fields when the directory should hear them, else None."""
+        rows = self.rows(now, stats, held)
+        shares = {k: (free / max(1, total), need / max(1, total), free < need)
+                  for k, (total, free, need, _) in rows.items()}
+        if self._sent is not None:
+            age, before, finished = now - self._sent[0], self._sent[1], self._sent[2]
+            changed = int(held_finished) != finished or any(
+                abs(a[0] - before[k][0]) >= ROOM_STEP or abs(a[1] - before[k][1]) >= ROOM_STEP or a[2] != before[k][2]
+                for k, a in shares.items())
+            if age < ROOM_GAP_S or (age < ROOM_EVERY_S and not changed):
+                return None
+        self._sent = (now, shares, int(held_finished))
+        self._live.clear()
+        (total, free, need, held_fa), (wtotal, wfree, wneed, held_win) = rows["fa"], rows["win"]
+        self.last = {"total_pages": total, "free_pages": free, "need_pages": need, "held_finished_pages": held_fa,
+                     "win_total_pages": wtotal, "win_free_pages": wfree, "win_need_pages": wneed,
+                     "win_held_finished_pages": held_win, "held_finished": int(held_finished)}
+        return dict(self.last)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -993,6 +1162,9 @@ class _Req:
     partial: bool = False  # some of its pages were released while held
     generation: int = 0  # the unit's number on this rank, from `take` (its pages are immutable from then on)
     named: Optional[dict] = None  # the pages the first gen_end names, until an answer heard them
+    #: pull_lazy, while held: {pool group: pages} its cache keeps besides its prompt blocks (its decode's own
+    #: full-attention pages, its window pages unless given back): they all go only when it is released whole
+    extra: Optional[Dict[int, int]] = None
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -1017,7 +1189,8 @@ class GenPool:
                  strict: bool = False, on_close: Optional[Callable[[], None]] = None, path=None,
                  pool_pages: int = 0, source=None, source_error: Optional[str] = None,
                  spans_now: Optional[Callable[[], List[List[int]]]] = None, step_log: Optional[StepLog] = None,
-                 step_times: Optional[Callable[[], Tuple[int, Optional[float], Optional[float]]]] = None):
+                 step_times: Optional[Callable[[], Tuple[int, Optional[float], Optional[float]]]] = None,
+                 writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1103,6 +1276,37 @@ class GenPool:
         self._deficit_streak = 0
         self._deficit_mode = False
         self._deficit_last = 0
+        # pull_lazy (WRITEBACK_ENV): a finished chain stays held here as the one copy until the directory pulls it,
+        # which it does when this rank's `room` reports say a pool group is below its need (see the module doc)
+        if writeback not in WRITEBACKS:
+            raise ValueError(f"write-back {writeback!r}: one of {WRITEBACKS}")
+        self.writeback = writeback
+        self.lazy = writeback == "pull_lazy"
+        if self.lazy and groups is None:
+            raise ValueError("pull_lazy needs this rank's GPU pool groups (its room reports)")
+        self.groups = groups
+        self.room = Room(groups) if self.lazy else None
+        self._room_at = float("-inf")
+        self._room_free: Dict[int, int] = {}  # pool group -> free pages at the last sample
+        self._held_extra: Dict[int, int] = {}  # pool group -> what held requests keep besides prompt blocks (_Req)
+        self._held_win_max = 0
+        self.release_window = bool(release_window) and self.lazy
+        self._window_release_ok = self.release_window
+        self._window_released: Dict[int, int] = {}  # layer group -> pages given back at holds
+        # what RELEASE_WINDOW_ENV releases: the layout's window groups (target and drafter), each one the KV cache
+        # manager's life cycles call a window too -- never a full-attention group
+        self._window_layers: Tuple[int, ...] = ()
+        odd = None
+        if self.lazy:
+            self._window_layers = tuple(sorted(lg for lg in layout.window_groups if groups.layers.get(lg, (0, 0))[1]))
+            if set(layout.window_groups) != set(groups.window_layers):
+                odd = (f"the layout's window groups {sorted(layout.window_groups)} are not the KV cache manager's "
+                       f"{list(groups.window_layers)}")
+        self._slot_release_ok = True  # until a manager without release_index_slot is seen
+        self._lazy_step = False  # this step refused an admission the held finished requests' pages would cover
+        self._lazy_since: Optional[float] = None  # when the current streak of such steps began
+        self._lazy_wait_s = 0.0
+        self._lazy_alarmed = False
         self._closed = False
         self._stopping = False
         now = clock()
@@ -1111,6 +1315,8 @@ class GenPool:
         self.timer: Dict[str, List[float]] = {k: [0, 0.0, 0.0] for k in ("on_received", "take", "release_ready")}
         self.counts: Dict[str, int] = {}  # what happened, by name (`report_line`, the tests)
         self._count_lock = threading.Lock()  # every thread counts; taken after `_lock`, never before it
+        if odd is not None and self.release_window:
+            self._window_release_off(odd)  # (never a group only one of them calls a window)
         if self.source_error:
             self._count("gen_source_failed")
             _log("error", f"rank {self.gen[1]}: the gen source failed ({self.source_error}); this rank's pages are "
@@ -1282,7 +1488,94 @@ class GenPool:
             st.named = ({str(self.fa_group): np.where(st.blocks_state != DONE, st.pages, -1).tolist()}
                         if self.readable else {})
             self._queue_release_locked(st)  # what landed during the decode goes at once
-            return True
+        if self.lazy:
+            self._after_hold(st)
+        return True
+
+    def _after_hold(self, st: _Req) -> None:
+        """pull_lazy, a finished request just held (executor thread): what its cache keeps besides its prompt blocks,
+        per pool group -- its decode's own full-attention pages and its window pages, which all go only when it is
+        released whole -- and, with RELEASE_WINDOW_ENV, the pages of every window layer group (target and drafter)
+        given back now; its full-attention pages stay held. Then its IndexMapper slot (its row of the batched page
+        table, KVCacheManagerV2.release_index_slot) goes back: a held cache is never scheduled again, its page indices
+        stay its own (get_base_page_indices) and every reader of its pages -- the gen_reads, the pulls -- takes the
+        pages the first gen_end named, never that row."""
+        extra: Dict[int, int] = {}
+        windows: List[Tuple[int, int, int]] = []
+        for lg, (pg, _window) in sorted(self.groups.layers.items()):
+            try:
+                view = np.asarray(st.cache.get_base_page_indices(lg))
+            except Exception:  # noqa: BLE001 - a layer group this cache does not have keeps nothing
+                continue
+            pages = int(np.count_nonzero(view >= 0)) - (st.blocks if lg == self.fa_group else 0)
+            if pages > 0:
+                extra[pg] = extra.get(pg, 0) + pages
+                if lg in self._window_layers:
+                    windows.append((lg, pg, int(view.shape[0])))
+        if windows and self._window_release_ok:
+            self._release_windows(st, windows, extra)
+        self._release_slot(st)
+        with self._lock:
+            if self._held.get(st.rid) is not st:
+                return
+            st.extra = extra
+            for pg, n in extra.items():
+                self._held_extra[pg] = self._held_extra.get(pg, 0) + n
+            self._held_win_max = max(self._held_win_max, sum(self._held_extra.get(pg, 0) for pg in self.groups.win))
+
+    def _release_windows(self, st: _Req, windows: List[Tuple[int, int, int]], extra: Dict[int, int]) -> None:
+        """RELEASE_WINDOW_ENV: release_block_pages(window layer group, 0, its blocks) for each of `windows` ((layer
+        group, pool group, blocks)); never a full-attention group. Its commits are stopped first (the binding refuses
+        a window release before: no later commit may publish a block without its window page; on a generation rank
+        they were stopped at admission already, so this changes nothing). A cache without the calls, or one that
+        refuses -- the binding before coordinator 11-22's (a), or a group whose scratch slots are in use -- turns it
+        off for the process."""
+        release, stop = (getattr(st.cache, name, None) for name in ("release_block_pages", "stop_committing"))
+        if release is None or stop is None:
+            self._window_release_off("the KV cache has no release_block_pages / stop_committing")
+            return
+        try:
+            stop()
+        except Exception as exc:  # noqa: BLE001 - its window pages stay held until its release, as without it
+            self._window_release_off(f"stop_committing() of request {st.rid} failed: {type(exc).__name__}: {exc}")
+            return
+        for lg, pg, blocks in windows:
+            try:
+                pages = int(release(lg, 0, blocks))
+            except Exception as exc:  # noqa: BLE001 - its window pages stay held until its release, as without it
+                self._window_release_off(f"release_block_pages({lg}, 0, {blocks}) of request {st.rid} refused: "
+                                         f"{type(exc).__name__}: {exc}")
+                return
+            extra[pg] = max(0, extra.get(pg, 0) - pages)
+            self._window_released[lg] = self._window_released.get(lg, 0) + pages
+            self._count("window_release_pages", pages)
+        self._count("window_release_requests")
+
+    def _release_slot(self, st: _Req) -> None:
+        """pull_lazy: a held request's IndexMapper slot back to its manager (see `_after_hold`), counted
+        (held_index_slots_released); a manager without the call keeps it, said once."""
+        if not self._slot_release_ok:
+            return
+        release = getattr(st.kvm, "release_index_slot", None)
+        if release is None:
+            self._slot_release_ok = False
+            self._count("index_slot_release_unsupported")
+            _log("info", f"rank {self.gen[1]}: the KV cache manager has no release_index_slot: a held request keeps "
+                 "its row of the batched page table until it is released")
+            return
+        try:
+            release(st.rid)
+        except Exception as exc:  # noqa: BLE001 - it keeps its row until its release, counted
+            n = self._count("index_slot_release_errors")
+            _warn(n, f"rank {self.gen[1]}: release_index_slot({st.rid}) failed: {type(exc).__name__}: {exc}")
+            return
+        self._count("held_index_slots_released")
+
+    def _window_release_off(self, why: str) -> None:
+        self._window_release_ok = False
+        self._count("window_release_refused")
+        _log("warning", f"rank {self.gen[1]}: {RELEASE_WINDOW_ENV}=1 but {why}: held finished requests keep their "
+             "window pages until they are released whole (counted as window_release_refused, logged once)")
 
     def release_ready(self) -> List[Any]:
         """Once per iteration: the step's tick, at most one step's quota of copies handed to the copy thread, and the
@@ -1292,6 +1585,9 @@ class GenPool:
         self._tick(now)
         if self._release_q:
             self._partial_releases()
+        if self.lazy and now - self._room_at >= ROOM_GAP_S:
+            self._room_at = now
+            self._room_tick(now)
         out = []
         pieces = None
         with self._lock:
@@ -1350,6 +1646,8 @@ class GenPool:
             self._prev_window = (window, self._step_quiet)
             if self._step_quiet:
                 self._count("quiet_steps")
+        if self.lazy:
+            self._lazy_tick(now)
         if self._deficit_step:
             self._deficit_last = self._deficit_step
             self._deficit_step = 0
@@ -1377,6 +1675,49 @@ class GenPool:
                 self._deficit_mode = False
                 with self._lock:
                     self._inbox.append(("deficit_end", ))
+
+    def _lazy_tick(self, now: float) -> None:
+        """pull_lazy: the step that just ended refused an admission the held finished requests' pages would have
+        covered (`report_deficit`): it waited for their pulls, as an admission waits whenever pages are not free --
+        counted (lazy_admission_held_steps; per streak lazy_admission_waits, its seconds lazy_admission_wait_s)."""
+        if self._lazy_step:
+            self._lazy_step = False
+            self._count("lazy_admission_held_steps")
+            if self._lazy_since is None:
+                self._lazy_since = now
+        elif self._lazy_since is not None:
+            self._count("lazy_admission_waits")
+            self._lazy_wait_s += now - self._lazy_since
+            self._lazy_since = None
+            self._lazy_alarmed = False
+
+    def _room_tick(self, now: float) -> None:
+        """pull_lazy, at most every ROOM_GAP_S (executor thread): this rank's room now (one native call), and a `room`
+        report for the pool thread to send when one is due (Room.report)."""
+        try:
+            stats = self.groups.stats()
+        except Exception as exc:  # noqa: BLE001 - the report waits for the next sample; the executor goes on
+            n = self._count("room_stats_errors")
+            _warn(n, f"rank {self.gen[1]}: the KV cache manager's GPU storage statistics failed: "
+                  f"{type(exc).__name__}: {exc}")
+            return
+        self._room_free = {int(pg): int(free) for pg, (_, free) in stats.items()}
+        with self._lock:
+            held = dict(self._held_extra)
+            held[self.groups.fa] = held.get(self.groups.fa, 0) + self._held_blocks
+            finished = len(self._held)
+        fields = self.room.report(now, stats, held, finished)
+        if fields is None:
+            return
+        self._count("room_reports")
+        fa_short = fields["free_pages"] < fields["need_pages"]
+        if fields["win_free_pages"] < fields["win_need_pages"]:
+            self._count("room_short_window" if fa_short else "room_short_window_only")
+        elif fa_short:
+            self._count("room_short_fa_only")
+        with self._lock:
+            self._outbox.append(("room", fields))
+            self._cv.notify_all()
 
     def _log_step(self, now: float, pieces) -> None:
         """The per-step log's line for this step (the executor thread: a few appends, a block write a second)."""
@@ -1423,12 +1764,24 @@ class GenPool:
             self._pooled = pooled
         self._count("step_windows")
 
-    def report_deficit(self, pool_group: int, pages: int, request=None) -> None:
+    def report_deficit(self, pool_group: int, pages: int, request=None, free: Optional[int] = None) -> None:
         """The V2 scheduler refused a generation-init admission for `pages` missing pages of `pool_group`
-        (`_GenInitHeadroom.refusal`). Nothing is dropped for it and the quota does not change (I9): the ended
-        requests' tails are copied first, earliest landing first; the wait is counted (its bound is one step)."""
+        (`_GenInitHeadroom.refusal`; in pull_lazy also an allocation that failed), `free` of them free then. Nothing is
+        dropped for it and the quota does not change (I9): the ended requests' tails are copied first, earliest
+        landing first; the wait is counted (its bound is one step). In pull_lazy its need -- free plus missing -- goes
+        into the room (Room.need), and when the held finished requests keep at least the missing pages of that group
+        the step counts as an admission waiting for their pulls."""
         self._count("deficit_reports")
         self._deficit_step = max(self._deficit_step, int(pages))
+        if self.lazy and int(pages) > 0:
+            pg = int(pool_group)
+            if free is None:
+                free = self._room_free.get(pg, 0)  # the last sample's
+            self.room.need(pg, int(free) + int(pages), self._clock())
+            with self._lock:
+                held = self._held_extra.get(pg, 0) + (self._held_blocks if pg == self.groups.fa else 0)
+            if held >= int(pages):
+                self._lazy_step = True
         if not self._deficit_mode:
             self._deficit_mode = True
             with self._lock:
@@ -1437,8 +1790,12 @@ class GenPool:
 
     def holds_pages(self) -> bool:
         """Whether ended requests' pages are held and will come back by themselves (their pre-copies land). A hold
-        past the alarm no longer counts (it is reported; the deadlock detector may see the stall)."""
+        past the alarm no longer counts (it is reported; the deadlock detector may see the stall). In pull_lazy every
+        held request counts -- its pages come back once this rank needs them, through its room reports -- until an
+        admission waited past the alarm for pulls that would cover it."""
         with self._lock:
+            if self.lazy:
+                return bool(self._held) and not self._lazy_alarmed
             return any(not st.alarmed for st in self._held.values())
 
     def stall_summary(self) -> str:
@@ -1484,6 +1841,9 @@ class GenPool:
         if self._held.pop(st.rid, None) is not None:
             self._held_blocks -= st.held_now
             st.held_now = 0
+            for pg, n in (st.extra or {}).items():
+                self._held_extra[pg] = self._held_extra.get(pg, 0) - n
+            st.extra = None
         if self._reqs.get(st.rid) is st:
             del self._reqs[st.rid]
         if self._by_urid.get(st.urid) is st:
@@ -2139,6 +2499,19 @@ class GenPool:
                 self._settle_locked(st)
                 self._cv.notify_all()
             self._violation(f"request {st.rid}'s KV was freed without passing take (its pre-copy is lost)")
+        if self.lazy:
+            # Held requests wait for this rank's need by design; the alarm is an admission that waited this long for
+            # pulls the held finished requests' pages would cover.
+            if (self._lazy_since is not None and not self._lazy_alarmed
+                    and now - self._lazy_since > self.tun.hold_alarm_s):
+                self._lazy_alarmed = True
+                n = self._count("lazy_wait_alarms")
+                with self._lock:
+                    held, pages = len(self._held), self._held_blocks
+                _warn(n, f"rank {self.gen[1]}: an admission waited {now - self._lazy_since:.0f} s for pulls while "
+                      f"{held} finished request(s) hold {pages} prompt pages (room {self.room.last}; never released "
+                      "without landed)", "error")
+            return
         with self._lock:
             for st in self._held.values():
                 if not st.alarmed and st.ended_at is not None and now - st.ended_at > self.tun.hold_alarm_s:
@@ -2216,7 +2589,9 @@ class GenPool:
             counts = dict(sorted(self.counts.items()))
         with self._lock:
             held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
+            lazy = self._lazy_stats_locked() if self.lazy else None
         return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
+                "writeback": self.writeback, "lazy": lazy,
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "permille_hist": sparse(self._held_hist)},
                 "quota": {"epoch": self._quota_epoch, "bytes": int(self._quota_bytes), "pages": self._step_pages,
@@ -2239,6 +2614,25 @@ class GenPool:
                            "total": getattr(self.path, "copies_total", 0), "max": getattr(self.path, "copies_max", 0)},
                 "timer_us": {k: [int(v[0]), round(v[1] / max(1, v[0]), 1), round(v[2], 1)]
                              for k, v in self.timer.items()}}
+
+    def _lazy_stats_locked(self) -> dict:
+        """pull_lazy's part of the stats line: the held finished requests (chains) and what they keep, the window
+        pages among it (now and the most seen), the oldest hold, the admission waits for pulls (their seconds include
+        a streak still running), the window release and the last room report."""
+        now = self._clock()
+        oldest = min((st.ended_at for st in self._held.values() if st.ended_at is not None), default=None)
+        waited = self._lazy_wait_s + (now - self._lazy_since if self._lazy_since is not None else 0.0)
+        return {"held_chains": len(self._held), "held_prompt_pages": self._held_blocks,
+                "held_extra_pages": {str(pg): n for pg, n in sorted(self._held_extra.items())},
+                "held_window_pages": sum(self._held_extra.get(pg, 0) for pg in self.groups.win),
+                "held_window_pages_max": self._held_win_max,
+                "oldest_hold_s": None if oldest is None else round(now - oldest, 3),
+                "lazy_admission_wait_s": round(waited, 3),
+                "window_release": {"on": self.release_window, "ok": self._window_release_ok,
+                                   "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
+                "groups": {"fa": self.groups.fa, "win": list(self.groups.win),
+                           "window_layers": list(self.groups.window_layers)},
+                "room": self.room.last}
 
     def _report(self, final: bool = False) -> None:
         """Every REPORT_INTERVAL_S (and at close): the JSON stats line, then the readable line (which starts a new
@@ -2338,8 +2732,13 @@ def create_for_executor(executor) -> Optional[GenPool]:
     from .remote import CudaEvents, RemoteArenas
 
     tun = GenTunables.from_env()
+    writeback = writeback_mode()
     kv_layout = build_kv_cache_layout_v2(kv_cache_manager)
     layout = from_kv_layout(kv_layout)
+    groups = pool_groups(kv_cache_manager, layout.fa_groups[0]) if writeback == "pull_lazy" else None
+    release_window = os.environ.get(RELEASE_WINDOW_ENV, "0").strip() == "1"
+    if release_window and groups is None:
+        _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull_lazy's only; ignored with write-back {writeback}")
     page_bytes = layout.group(layout.fa_groups[0]).page_bytes
     regions = [(int(r.base), int(r.stride), int(r.size)) for r in kv_layout.group(layout.fa_groups[0]).regions]
     socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()
@@ -2368,6 +2767,11 @@ def create_for_executor(executor) -> Optional[GenPool]:
         hello["gen_source"] = described
     directory = GenDirectory.connect(s.directory, machine=machine, timeout_s=tun.request_timeout_s, hello=hello)
     answer = directory.hello
+    told = answer.get("gen_writeback")
+    if told is not None and str(told) != writeback:
+        directory.close()  # one switch on every machine: a pull_lazy directory waits for room reports never sent
+        raise ValueError(f"{WRITEBACK_ENV}={writeback} on this rank, the directory runs gen_writeback {told}: the "
+                         "same switch on every machine")
     if int(answer.get("fa_grains") or grains_for(page_bytes)) != grains_for(page_bytes):
         raise ValueError(f"the directory plans {answer.get('fa_grains')} grains per full-attention page, this "
                          f"layout needs {grains_for(page_bytes)}")
@@ -2399,12 +2803,18 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    source_error=source_error or (None if source is None or described is not None else
                                                  source.error or "not described"),
                    spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
-                   step_times=step_times)
+                   step_times=step_times, writeback=writeback, groups=groups, release_window=release_window)
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
-         f"{described['kind'] if described else 'none'}")
+         f"{described['kind'] if described else 'none'}, write-back {writeback}"
+         + ("" if groups is None else f" (pool groups: full attention {groups.fa}, window {list(groups.win)}; window "
+                                      f"layer groups {list(groups.window_layers)} released at holds: "
+                                      f"{'on' if release_window else 'off'})"))
+    if groups is not None and described is None:
+        _log("warning", f"rank {rank}: write-back pull_lazy without a readable gen source: no mover can pull this "
+             "rank's blocks, the directory has it pre-copy them")
     return pool.register()
 
 

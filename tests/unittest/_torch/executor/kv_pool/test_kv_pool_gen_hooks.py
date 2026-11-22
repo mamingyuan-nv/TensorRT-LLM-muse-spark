@@ -211,10 +211,10 @@ def test_a_refusal_reports_its_missing_pages_and_decides_as_before():
     gate.hold(h.decoding(1, max_new=1000, generated=200), 7)
     heard = []
     why = gate.refusal(h.incoming(9), 150_007, 7)
-    gate.on_deficit = lambda pg, pages, req: heard.append((pg, pages, req.py_request_id))
+    gate.on_deficit = lambda pg, pages, req, free: heard.append((pg, pages, req.py_request_id, free))
     assert gate.refusal(h.incoming(9), 150_007, 7) == why and why is not None
     need = h.FULL_PROMPT + (-(-(1000 + 7) // h.TPB) + 1) + gate.reserve[0]
-    assert heard == [(0, need - gate.free[0], 9)]
+    assert heard == [(0, need - gate.free[0], 9, gate.free[0])]  # free + missing: the free pages it needed in all
     gate.on_deficit = None
     assert gate.refusal(h.incoming(10), 150_007, 7) == why and len(heard) == 1
 
@@ -228,7 +228,7 @@ def test_the_scheduler_reports_refusals_to_the_pool_only_with_it_on(monkeypatch,
     else:
         monkeypatch.delenv("TRTLLM_KV_POOL", raising=False)
     heard = []
-    pool = SimpleNamespace(report_deficit=lambda pg, pages, req: heard.append((pg, req.py_request_id)),
+    pool = SimpleNamespace(report_deficit=lambda pg, pages, req, free=None: heard.append((pg, req.py_request_id)),
                            stall_summary=lambda: "kv_pool_gen=held 1 request(s) / 9 prompt pages")
     monkeypatch.setattr(gs, "_ACTIVE", pool)
     tight = h.FULL_PROMPT + h.SWA_PROMPT + 10

@@ -17,7 +17,10 @@
 checks each landing with the real Mover over the real arena bytes (asking the copy stream first whether a queued copy
 still writes them); the context rank played by hand (lookup, bind, signatures, window, hand-off); and per generation
 rank device pages in host memory, a KV cache manager that writes over every page it frees and records whether the
-directory still needed it, and the GenPool with its threads off on a stream-ordered copy engine. Not a test module."""
+directory still needed it, and the GenPool with its threads off on a stream-ordered copy engine. In pull modes
+(M1b's pull, pull_lazy) the generation ranks name a gen source and the pulling machines' movers read their device
+pages through a FakeGenSource into the arena and check them with the real Mover; each rank's KV cache manager has a
+window pool group of its own size beside the full-attention one (pull_lazy's room). Not a test module."""
 
 import ctypes
 import itertools
@@ -26,7 +29,8 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from ctx_fakes import FA, FA_REGIONS, SEG, TPB, WIN, Device, page_data, small_layout, write_runs, xxh3
+from ctx_fakes import (FA, FA_REGIONS, SEG, TPB, WIN, Device, FakeGenSource, page_data, small_layout, write_runs,
+                       xxh3)
 from dataplane_fakes import StreamOrderedCopies, load_kv_pool
 
 load_kv_pool()
@@ -39,6 +43,7 @@ from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
 
 GEN_MACHINE, CTX_MACHINE = "m1", "m0"
 SB = 4  # blocks per segment (32 in the pool)
+FA_PG, WIN_PG = 0, 1  # the fake KV cache managers' GPU pool groups: full attention, window (as on Muse Spark)
 PAGE = sum(n for n, _ in FA_REGIONS)  # 64 KiB full-attention pages, one grain each
 STEP_S = 0.05
 
@@ -133,25 +138,37 @@ class InProcClient:
 class FakeMover:
     """A machine's mover for the directory's landing checks: the real Mover over the real arena. Before reading a
     task's grains it asks every copy stream whether a queued copy still writes them (a violation if so).
-    `hold`: checks wait for `release()`; `corrupt`: that many next checks find their first page one bit off."""
+    `hold`: checks and pulls wait for `release()`; `corrupt`: that many next checks find their first page one bit off.
+    With `source` (a FakeGenSource over the generation ranks' devices) it takes the directory's write-back pulls
+    (`pull`, M1b) as MoverServer.on_directory does: the real Mover reads the blocks into the grains and checks them."""
 
-    def __init__(self, router: Router, arena, layout, streams):
+    def __init__(self, router: Router, arena, layout, streams, source: Optional[FakeGenSource] = None):
         self.router = router
         self.arena = arena
         self.peer = f"mv:{arena.machine}"
-        self.mover = km.Mover(arena, layout, threads=1)
+        self.mover = km.Mover(arena, layout, threads=1, gen_source=source)
         self.streams = list(streams)
         self.hold = False
         self.corrupt = 0
         self.held: List[Tuple[dict, bytes]] = []
         self.results: List[dict] = []
+        self.pulls: List[dict] = []  # every pull order heard
         router.peers[self.peer] = self.on_directory
 
     def on_directory(self, msg: dict, payload: bytes) -> None:
-        if msg.get("op") != "copied":
+        sources = {str(k): v for k, v in (msg.get("gen_sources") or {}).items() if v}
+        if sources:
+            self.mover.connect_gen_sources(sources)
+        if msg.get("op") == "pull":
+            task = {k: v for k, v in msg.items() if k != "op"}
+            task.update(kind="pull", land=bool(task.get("land", True)))
+            task.setdefault("machine", self.arena.machine)
+            self.pulls.append(task)
+        elif msg.get("op") == "copied":
+            task = {k: v for k, v in msg.items() if k != "op"}
+            task["kind"] = "land"
+        else:
             return
-        task = {k: v for k, v in msg.items() if k != "op"}
-        task["kind"] = "land"
         if self.hold:
             self.held.append((task, payload))
         else:
@@ -163,6 +180,13 @@ class FakeMover:
             self._check(task, payload)
 
     def _check(self, task: dict, payload: bytes) -> None:
+        if task["kind"] == "pull":  # the directory's: the mover reads the gen pages into the grains, then checks
+            t = self.mover.submit(task, payload, trusted=True)
+            assert t.done.wait(30), task
+            op, fields, out = t.answer
+            self.results.append(dict(fields))
+            self.router.post({"op": op, "peer": self.peer, **fields}, out)
+            return
         for page in task["pages"]:
             for numa, seg, off, count in page:
                 address = self.arena.address(kp.Grains(self.arena.machine, numa, seg, off, count))
@@ -183,7 +207,8 @@ class FakeMover:
 
 
 class FakeKvCache:
-    """A request's KV cache as gen16-main has it: page indices per layer group, no partial release."""
+    """A request's KV cache as gen16-main has it: page indices per layer group (the window group's only for its last
+    blocks, BAD before), no partial release."""
 
     BAD = -1
 
@@ -198,13 +223,19 @@ class FakeKvCache:
 class ReleasingKvCache(FakeKvCache):
     """With the M1 C++ image's `release_block_pages(layer_group_id, begin, end) -> pages`: the full-attention pages
     of blocks [begin, end) go back to the manager (the next owner writes over them at once) and their indices become
-    BAD; it refuses window groups and a closed cache, and here also a call before the request's decode ended (after
-    the first call a cache may only be closed). Every call is recorded (group, begin, end, pages)."""
+    BAD; it refuses window groups -- unless the manager's `window_release` (coordinator 11-22's (a)): then a window
+    group's pages of those blocks go back to its window pool -- and a closed cache, and here also a call before the
+    request's decode ended (after the first call a cache may only be closed). Every call is recorded (group, begin,
+    end, pages)."""
 
     def __init__(self, pages: Dict[int, List[int]], manager: "FakeKvManager", rid: int):
         super().__init__(pages)
         self.manager, self.rid = manager, rid
         self.calls: List[Tuple[int, int, int, int]] = []
+        self.committing = True  # until stop_committing (a generation rank's admission stops it)
+
+    def stop_committing(self) -> None:
+        self.committing = False
 
     def release_block_pages(self, group: int, begin: int, end: int) -> int:
         if self.closed:
@@ -212,7 +243,18 @@ class ReleasingKvCache(FakeKvCache):
         if self.rid not in self.manager.world.ended:
             raise AssertionError(f"release_block_pages on request {self.rid} before its decode ended")
         if group != FA:
-            raise ValueError("release_block_pages refuses window (SWA) groups")
+            if not self.manager.window_release:
+                raise ValueError("release_block_pages refuses window (SWA) groups")
+            if self.committing:
+                raise RuntimeError("releaseBlockPages: a window group needs stop_committing() first")
+            n = 0
+            for block in range(begin, min(end, len(self.pages[group]))):
+                if self.pages[group][block] != self.BAD:
+                    self.manager.give_back_window(self.pages[group][block])
+                    self.pages[group][block] = self.BAD
+                    n += 1
+            self.calls.append((group, begin, end, n))
+            return n
         n = 0
         for block in range(begin, end):
             slot = self.pages[FA][block]
@@ -228,9 +270,11 @@ class ReleasingKvCache(FakeKvCache):
 class FakeKvManager:
     """`kv_cache_map` of a generation rank. `free(rid)` frees a request's pages the way the executor does and lets
     the next owner write over them at once; every freed prompt page the directory still needed from this rank is
-    an early free (`early`)."""
+    an early free (`early`). Two GPU pool groups: the full-attention one (the device's slots) and the window one
+    (`win_slots` pages, `win_pages` a request: its last blocks'); `stats()` is what PoolGroups.stats reads."""
 
-    def __init__(self, world: "GenWorld", rank: int, device: Device):
+    def __init__(self, world: "GenWorld", rank: int, device: Device, win_slots: Optional[int] = None,
+                 win_pages: int = 2, window_release: bool = False, index_rows: int = 1024):
         self.world = world
         self.rank = rank
         self.device = device
@@ -238,13 +282,45 @@ class FakeKvManager:
         self.freed: List[Tuple[int, int]] = []
         self.early: List[Tuple[int, int]] = []
         self._free_slots = deque(range(device.slots))
+        # (by default more window pages than the device's slots can ever need: two a request, one slot at least)
+        self.win_slots, self.win_pages = int(4 * device.slots if win_slots is None else win_slots), int(win_pages)
+        self._free_win = deque(range(self.win_slots))
+        self.window_release = bool(window_release)  # release_block_pages takes window groups (coordinator (a))
+        # the IndexMapper: a row of the batched page table per admitted request, until it is freed or its slot is
+        # released early (release_index_slot; then the next admission may take that row)
+        self.index_rows: Dict[int, int] = {}
+        self._free_rows = deque(range(index_rows))
+        self.slots_released: List[int] = []
+
+    def fits(self, pages: int) -> Dict[int, Tuple[int, int]]:
+        """{pool group: (pages a request of `pages` full-attention pages needs, free now)} of the groups it does not
+        fit in (empty: it fits)."""
+        need = {FA_PG: int(pages), WIN_PG: min(int(pages), self.win_pages)}
+        free = {FA_PG: len(self._free_slots), WIN_PG: len(self._free_win)}
+        return {pg: (need[pg], free[pg]) for pg in (FA_PG, WIN_PG) if need[pg] > free[pg]}
+
+    def stats(self) -> Dict[int, Tuple[int, int]]:
+        return {FA_PG: (self.device.slots, len(self._free_slots)), WIN_PG: (self.win_slots, len(self._free_win))}
 
     def admit(self, rid: int, pages: int) -> FakeKvCache:
+        assert not self.fits(pages), (rid, pages, self.fits(pages))
+        assert self._free_rows, f"no IndexMapper row for request {rid}"
+        self.index_rows[rid] = self._free_rows.popleft()
         slots = [self._free_slots.popleft() for _ in range(pages)]
-        groups = {FA: slots, WIN: [0] * pages}
+        w = min(pages, self.win_pages)
+        groups = {FA: slots, WIN: [FakeKvCache.BAD] * (pages - w) + [self._free_win.popleft() for _ in range(w)]}
         cache = ReleasingKvCache(groups, self, rid) if self.world.partial_release else FakeKvCache(groups)
         self.kv_cache_map[rid] = cache
         return cache
+
+    def give_back_window(self, slot: int) -> None:
+        self._free_win.append(slot)
+
+    def release_index_slot(self, rid: int) -> None:
+        """KVCacheManagerV2.release_index_slot: the request's row goes back, its KV cache and pages stay."""
+        assert rid in self.kv_cache_map, f"release_index_slot of request {rid}, which holds no KV cache"
+        self._free_rows.append(self.index_rows.pop(rid))
+        self.slots_released.append(rid)
 
     def give_back(self, rid: int, block: int, slot: int, urid: Optional[str] = None) -> None:
         """One page freed: early if the directory still needs it from this rank; the next owner writes over it."""
@@ -257,22 +333,57 @@ class FakeKvManager:
     def free(self, rid: int, urid: Optional[str] = None) -> None:
         cache = self.kv_cache_map.pop(rid)
         cache.closed = True
+        if rid in self.index_rows:  # (released early already: not twice)
+            self._free_rows.append(self.index_rows.pop(rid))
         for block, slot in enumerate(cache.pages[FA]):
             if slot != FakeKvCache.BAD:  # released while held: gone already
                 self.give_back(rid, block, slot, urid)
+        for slot in cache.pages[WIN]:
+            if slot != FakeKvCache.BAD:
+                self.give_back_window(slot)
+
+
+class FakeSource:
+    """A gen source that registered (the pool's `source`): this rank's pages are readable, the hello named it."""
+
+    kind = "fake"
+    spans: List[List[int]] = []
+    register_s = 0.0
+    error = None
+
+    def close(self) -> None:
+        pass
 
 
 class GenWorld:
     """The real Directory with a context machine m0 (its mover, the context rank played by hand) and a generation
     machine m1 (its mover, `ranks` generation ranks of instance "g"), on a fake clock. Each rank has a Device, a
     FakeKvManager and a GenPool (threads off) whose copies run on one stream-ordered copy engine per rank. Binds and
-    hand-offs carry the request's max_new (the directory's selective exclusivity scores the chain with it)."""
+    hand-offs carry the request's max_new (the directory's selective exclusivity scores the chain with it).
+
+    `writeback`: the pools' write-back (gen_side.WRITEBACK_ENV) and, unless `directory_writeback` says otherwise,
+    the directory's. In pull modes every rank's hello names a gen source, the `pullers` machines' movers take the
+    directory's pulls (their exports say writeback) through `source`, a FakeGenSource over the ranks' devices, and
+    pull_lazy pools report their room from their managers' two pool groups (`win_slots` window pages a rank,
+    `win_pages` a request; `window_release`: release_block_pages takes window groups; `release_window`: the pools'
+    RELEASE_WINDOW_ENV); `index_rows`: each manager's IndexMapper rows; `readable`: the ranks name a gen source
+    without pulls too."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
                  strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None,
-                 partial_release: bool = False, **directory_options):
+                 partial_release: bool = False, writeback: str = "d2h", directory_writeback: Optional[str] = None,
+                 win_slots: Optional[int] = None, win_pages: int = 2, window_release: bool = False,
+                 release_window: bool = False, pullers=(GEN_MACHINE, ), index_rows: int = 1024,
+                 readable: Optional[bool] = None, **directory_options):
         self.t = 100.0
         self.partial_release = partial_release  # the KV caches have release_block_pages (the M1 C++ image)
+        self.writeback = writeback
+        directory_writeback = writeback if directory_writeback is None else directory_writeback
+        pulls = directory_writeback in ("pull", "pull_lazy")
+        readable = pulls if readable is None else bool(readable)  # the ranks name a gen source (always to be pulled)
+        if directory_writeback != "d2h":
+            directory_options.setdefault("gen_writeback", directory_writeback)
+        self.source = FakeGenSource()  # what the pulling movers read the ranks' devices through
         self.layout = small_layout()
         self.fp = self.layout.fingerprint()
         doc = km.layout_doc(self.layout)
@@ -287,10 +398,13 @@ class GenWorld:
         self.m0 = ka.AnonArena.create(CTX_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
         self.m1 = ka.AnonArena.create(GEN_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
         self.streams = [StreamOrderedCopies() for _ in range(ranks)]
-        self.movers = {m.machine: FakeMover(self.router, m, self.layout, self.streams) for m in (self.m0, self.m1)}
+        pulling = set(pullers) if pulls else set()
+        self.movers = {m.machine: FakeMover(self.router, m, self.layout, self.streams,
+                                            self.source if m.machine in pulling else None) for m in (self.m0, self.m1)}
         for m in (self.m0, self.m1):
+            export = dict(m.export(), writeback=m.machine in pulling)
             self.router.post({"op": "hello", "peer": f"mv:{m.machine}", "role": "mover", "machine": m.machine,
-                              "fingerprint": self.fp, "export": m.export()})
+                              "fingerprint": self.fp, "export": export})
         self.ctx_log: List[dict] = []
         self.router.peers["ctx0"] = lambda msg, payload: self.ctx_log.append(msg)
         self.router.post({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": CTX_MACHINE, "numa": 0,
@@ -302,21 +416,30 @@ class GenWorld:
         self.tun = gs.GenTunables(step_s=STEP_S, request_timeout_s=0.05, retry_s=0.05, retry_max_s=0.2)
         for r in range(ranks):
             device = Device(slots)
+            self.source.hbm[("g", r)] = device
+            source = ({"gen_source": {"kind": "fake", "name": f"kvpool-gen-g-{r}", "page_bytes": PAGE}}
+                      if readable else {})
             client = InProcClient(self.router, f"gen{r}", GEN_MACHINE, instance="g", rank=r, numa=0,
-                                  fingerprint=self.fp, layout=doc, name=f"gen:g:{r}")  # one NUMA node here
+                                  fingerprint=self.fp, layout=doc, name=f"gen:g:{r}", **source)  # one NUMA node
             link = gs.GenDirectory(client, timeout_s=0.05)
             client.on_message = link.pushed
             copier = kr.BatchCopier(10 + r, engine=self.streams[r], events=self.streams[r], batch_pages=64,
                                     max_inflight=4)
             regions = [(a, n, n) for a, n in device.regions(FA, 0)]
             scale = 1.0 if clock_scales is None else float(clock_scales[r])  # a rank whose steps measure longer
+            kvm = FakeKvManager(self, r, device, win_slots, win_pages, window_release=window_release,
+                                index_rows=index_rows)
+            groups = (gs.PoolGroups(layers={FA: (FA_PG, False), WIN: (WIN_PG, True)}, fa=FA_PG, win=(WIN_PG, ),
+                                    stats=kvm.stats) if writeback == "pull_lazy" else None)
             pool = gs.GenPool(directory=link, layout=self.layout, fa_regions=regions, machine=GEN_MACHINE,
                               gen=("g", r), arenas=self.arenas, copier=copier, quota_gibps=gibps, lead_s=lead_s,
                               tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
-                              wall=lambda: self.t, strict=strict, pool_pages=slots)
+                              wall=lambda: self.t, strict=strict, pool_pages=slots,
+                              source=FakeSource() if readable else None, writeback=writeback, groups=groups,
+                              release_window=release_window)
             link.on_landed = pool.on_directory_message
             self.devices.append(device)
-            self.kvms.append(FakeKvManager(self, r, device))
+            self.kvms.append(kvm)
             self.clients.append(client)
             self.copiers.append(copier)
             self.pools.append(pool)
@@ -405,6 +528,23 @@ class GenWorld:
 
     def receive(self, req, rank: int = 0) -> None:
         self.pools[rank].on_received(req, self.kvms[rank])
+
+    def admit(self, rid: int, blocks: int, *, rank: int = 0, extra_pages: int = 1, **kw) -> Optional[SimpleNamespace]:
+        """The V2 scheduler's generation-init admission, as its headroom gate decides with no request decoding: a
+        request of `blocks` prompt blocks (+ `extra_pages`) is admitted -- `request` -- only if it fits in every pool
+        group; else the first short group's missing pages, with the free ones, go to the pool (`report_deficit`) and
+        None comes back: it waits, the caller asks again at the next step."""
+        short = self.kvms[rank].fits(blocks + extra_pages)
+        if short:
+            pg = min(short)
+            need, free = short[pg]
+            self.pools[rank].report_deficit(pg, need - free, None, free=free)
+            return None
+        return self.request(rid, blocks, rank=rank, extra_pages=extra_pages, **kw)
+
+    def rooms(self, rank: int = 0) -> List[dict]:
+        """The `room` reports rank `rank` sent, in order."""
+        return self.clients[rank].ops("room")
 
     def needed(self, urid: str, block: int) -> bool:
         """Whether the directory still needs `block` of request `urid` from its generation rank (a segment the
