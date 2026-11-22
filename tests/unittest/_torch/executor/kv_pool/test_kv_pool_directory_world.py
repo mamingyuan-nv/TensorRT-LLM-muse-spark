@@ -30,7 +30,8 @@ comes late (after the hand-off) or never (its save was dropped), a context rank'
 decode ends first. The generation ranks run gen_side.py's rules: a block is held until a hold or a task makes it
 needed or a plan with nothing left lets it go; a needed one goes only on a `landed` row (task-0, or the first row
 about a live task -- later ones are stale); its copies queue at its budget; a request is released once none of its
-blocks is needed and no write of it runs, its tasks never retired reported drained (drained_at_forget). Odd seeds
+blocks is needed and no write of it runs, its tasks never retired reported drained (drained_at_forget), and one
+answered `gone` drains every task it still has in one message, once none of its copies runs. Odd seeds
 write back by pull (M1b): the context machines' movers land pulls from the ranks' HBM (refused, failed, unsafe --
 written later anyway --, slow, corrupted on the wire).
 
@@ -93,7 +94,10 @@ What the directory alone cannot exercise, and what is tested instead:
 - I4 is about every page-release path of the generation and context ranks (gen-side audit net). The directory's part
   is what it tells the generation rank to hold at its end (`gen_end`), checked by `release` and `dangling`.
 
-With nothing ablated the world must pass on 8 seeds; with any one of I1..I20 ablated it must fail on all 8.
+With nothing ablated the world must pass on 8 seeds; with any one of I1..I20 ablated it must fail on all 8. A roomy
+world (ROOMY_SEGMENTS, 8 sessions and four paced ones, PROBES) runs every check too, and must supersede ends and make
+binds wait for late writer sigs a few times on every seed (ROOMY_COVERAGE): the stressed world gets there now and
+then only.
 """
 
 __extra_import_path__ = ["."]
@@ -122,6 +126,13 @@ GPS = 64
 #: Arena segments per machine: the context machines hold the windows (their own writes), the generation machine every
 #: pre-copy of its ranks (I15).
 SEGMENTS = {"c0": 2, "c1": 2, "g0": 10}
+#: ... and in the roomy world: most ends register and live to be resumed -- what the stressed one, its context
+#: machines full of windows whose ends are still landing, gets to now and then only (supersedes, binds waiting for a
+#: late writer sig on a rank's copy)
+ROOMY_SEGMENTS = {"c0": 8, "c1": 8, "g0": 30}
+#: ... and its paced sessions (`Session.probe`), PROBE_WAIT steps at most for an end to land
+PROBES = ("land", "fast", "land", "fast", "fast", "fast")
+PROBE_WAIT = 300
 MACHINES = ("c0", "c1", "g0")
 CTX_PEERS = {"c0": "ctx:c0", "c1": "ctx:c1"}
 GEN_PEERS = ("gen:g0:0", "gen:g0:1")
@@ -204,10 +215,14 @@ def page_grains(runs, pages: int, gpp: int):
 
 
 class Session:
-    __slots__ = ("sid", "chain", "turns", "next_at", "busy", "parent")
+    __slots__ = ("sid", "chain", "turns", "next_at", "busy", "parent", "probe", "after")
 
-    def __init__(self, sid: int, chain: bytes, turns: int, at: float, parent=None):
+    def __init__(self, sid: int, chain: bytes, turns: int, at: float, parent=None, probe: str = ""):
         self.sid, self.chain, self.turns, self.next_at, self.busy, self.parent = sid, chain, turns, at, False, parent
+        #: the roomy world's paced sessions: "land" -- the next turn once the end the last one registered landed
+        #: whole (its successor supersedes it); "fast" -- at once, every writer sig late (the bind waits for it)
+        self.probe = probe
+        self.after = None  # "land": the request whose end the next turn waits for
 
 
 class Req:
@@ -250,7 +265,8 @@ class Req:
         self.tasks = {}  # its rank's live tasks: tid -> [first, count, planned | issued | copied]
         self.running = set()  # tasks whose write runs
         self.owe = set()  # tasks retired while their write ran: drained once it ran
-        self.owe_lost = []  # lost with writes running: every task of it, drained once none runs
+        self.owe_lost = []  # lost or gone with writes running: every task of it, drained once none runs
+        self.gone = False  # answered gone
         self.plans_seen = {}
         self.page_ids = {}  # block -> its page in the generation rank's HBM
         self.generation = 0
@@ -263,7 +279,7 @@ class Req:
 class World:
 
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
-                 options=None, predict: bool = True):
+                 options=None, predict: bool = True, roomy: bool = False):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.t = 0.0
@@ -273,8 +289,9 @@ class World:
         if not predict:  # every unique chain a candidate at its bind (the counter check)
             self.d._predict = lambda *args, **kw: "candidate"
         self.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}
-        self.arena = {m: np.zeros(SEGMENTS[m] * GPS * GW, np.uint8) for m in MACHINES}
-        self.busy = {m: np.zeros(SEGMENTS[m] * GPS, np.int32) for m in MACHINES}
+        self.segments = ROOMY_SEGMENTS if roomy else SEGMENTS
+        self.arena = {m: np.zeros(self.segments[m] * GPS * GW, np.uint8) for m in MACHINES}
+        self.busy = {m: np.zeros(self.segments[m] * GPS, np.int32) for m in MACHINES}
         self.ops = {}  # (machine, grain) -> {what: count}: the copies and checks in flight on it
         self.corrupt = {m: set() for m in MACHINES}
         self._q = []  # (t, seq, kind, args): messages and timers, in time order
@@ -307,7 +324,7 @@ class World:
         self.sys = sys_chain
         for m in MACHINES:
             self._dir(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": FP,
-                                  "export": dict(export(m, SEGMENTS[m], GPS), writeback=m in CTX_PEERS)})
+                                  "export": dict(export(m, self.segments[m], GPS), writeback=m in CTX_PEERS)})
         for m, peer in CTX_PEERS.items():
             self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
         for r, peer in enumerate(GEN_PEERS):
@@ -317,6 +334,8 @@ class World:
                              "rank": r, "fingerprint": FP, "gen_source": source})
         for _ in range(sessions):
             self._new_session(sys_chain, 0.0)
+        for i, kind in enumerate(PROBES if roomy else ()):  # chains of their own: nobody else lands their rows
+            self._new_session(b"", (50 + 100 * i) * STEP, probe=kind)
 
     # ---- plumbing ----
 
@@ -347,11 +366,11 @@ class World:
             out += prev
         return bytes(out[:n * H])
 
-    def _new_session(self, base: bytes, at: float, parent=None) -> Session:
+    def _new_session(self, base: bytes, at: float, parent=None, probe: str = "") -> Session:
         sid = len(self.sessions)
         name = f"s{self.seed}-{sid}".encode()
         chain = self._chain(name, len(base) // H + self.rng.randint(2, 10), base)
-        s = Session(sid, chain, self.rng.randint(4, 10), at, parent)
+        s = Session(sid, chain, self.rng.randint(4, 10), at, parent, probe)
         self.sessions.append(s)
         return s
 
@@ -644,6 +663,8 @@ class World:
         r = Req(rid, s, s.chain, self.rng.choice(sorted(CTX_PEERS)))
         r.decode_steps = self.rng.randint(4, 60)  # one token a step; half run to max_new, the rest stop early
         r.max_new = r.decode_steps * (1 if self.rng.random() < 0.5 else self.rng.randint(2, 4))
+        if s.probe:  # a long expected decode: a candidate at its bind (its rank's copies, read where they are)
+            r.max_new = r.decode_steps * 4
         self.reqs[rid] = r
         self.count("requests")
         self.send(r.ctx, "dir", {"op": "lookup", "seq": self._ask(), "rid": rid}, r.chain)
@@ -823,7 +844,7 @@ class World:
             cuts = sorted({hit, r.n} | ({self.rng.randint(hit, r.n)} if r.n - hit > 2 else set()))
             for lo, hi in zip(cuts, cuts[1:]):
                 if hi > lo:
-                    roll = self.rng.random()
+                    roll = self.rng.random() if r.sess.probe != "fast" else FAULTS["sig_dropped"]  # (fast: late)
                     if roll < FAULTS["sig_dropped"]:  # its save was dropped for lack of ring grains: never signed
                         self.count("sig_dropped")
                         continue
@@ -938,7 +959,7 @@ class World:
         if r.cancelled or r.done_ctx:
             return
         r.handed = True
-        rank = self.rng.randrange(len(GEN_PEERS))
+        rank = self.rng.randrange(len(GEN_PEERS)) if r.sess.probe != "fast" else 0  # (rank 0: always a gen source)
         r.gen = GEN_PEERS[rank]
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
                "loaded": r.hit, "max_new": r.max_new}
@@ -1031,9 +1052,8 @@ class World:
             wait = max(1, int(round(float(m.get("wait_s") or 0.05) / STEP)))
             if m["status"] == "wait":
                 self.later(wait, self._gen_plan, r)
-            elif m["status"] == "gone":  # nothing to keep: past its decode it is lost, its tasks dead, undrained
-                self._gen_release(r, sorted(r.held), check=False)
-                self._gen_finish(r, drain=not r.ended)
+            elif m["status"] == "gone":
+                self._gen_gone(r)
             else:
                 for t in m["tasks"]:
                     r.tasks[t[0]] = [t[2], t[3], "planned"]
@@ -1081,9 +1101,8 @@ class World:
             self._gen_maybe_finish(r)
         elif op == "gen_end":
             r.pages_heard = True
-            if m["status"] != "ok":  # gone: lost, its tasks dead, undrained
-                self._gen_release(r, sorted(r.held), check=False)
-                return self._gen_finish(r, drain=False)
+            if m["status"] != "ok":
+                return self._gen_gone(r)
             want = {b for first, count in m["hold"] for b in range(first, first + count)} & r.held
             tasked = self._in_task(r)
             self._gen_release(r, sorted(r.held - want - tasked - r.need))
@@ -1159,7 +1178,7 @@ class World:
             self._hold(machine, gr, -1, f"pre-copy {tid} {r.rid}")
         r.running.discard(tid)
         t = r.tasks.get(tid)
-        if r.gen_dead:  # lost: every task of it drained at once when its last copy ran
+        if r.gen_dead or r.gone:  # lost or gone: every task of it drained at once when its last copy ran
             if not r.running and r.owe_lost:
                 self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": r.owe_lost})
                 r.owe_lost = []
@@ -1224,12 +1243,23 @@ class World:
         if not (r.gen_dead or r.done_gen or not r.ended or r.running or r.held):
             self._gen_finish(r)
 
-    def _gen_finish(self, r: Req, drain: bool = True) -> None:
-        """Released (gen_side's `_forget`): its tasks never retired are reported drained -- unless it is lost (a
-        `gone` past its decode: the rank drops them, dead, with no word)."""
+    def _gen_gone(self, r: Req) -> None:
+        """`gone` (a plan's or a gen_end's answer): nothing to keep. The rank retires every task it still has, one
+        drained for them all -- at once, or once its last copy of the request ran (gen side a90815ee40)."""
+        self._gen_release(r, sorted(r.held), check=False)
+        r.gone = True
+        if r.running:
+            r.owe_lost = sorted(set(r.tasks) | r.running)
+        elif r.tasks:
+            self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": sorted(r.tasks)})
+        r.tasks = {}
+        self._gen_finish(r)
+
+    def _gen_finish(self, r: Req) -> None:
+        """Released (gen_side's `_forget`): its tasks never retired are reported drained."""
         if not r.done_gen:
             r.done_gen = True
-            if r.tasks and drain:  # never retired (never issued, or copied and never landed): nothing writes now
+            if r.tasks:  # never retired (never issued, or copied and never landed): nothing writes now
                 self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": sorted(r.tasks)})
                 self.count("drained_at_forget", len(r.tasks))
             r.tasks = {}
@@ -1363,8 +1393,24 @@ class World:
             return
         grow = self.rng.randint(2, 8)
         s.chain = self._chain(f"s{self.seed}-{s.sid}".encode() + bytes([s.turns]), len(s.chain) // H + grow, s.chain)
-        idle = self.rng.randint(150, 400) if self.rng.random() < FAULTS["idle"] else self.rng.randint(0, 40)
+        if s.probe == "land":  # once its end landed whole (`_probe_poll`)
+            s.next_at, s.after = float("inf"), r
+            return
+        if s.probe == "fast":
+            idle = 0
+        else:
+            idle = self.rng.randint(150, 400) if self.rng.random() < FAULTS["idle"] else self.rng.randint(0, 40)
         s.next_at = self.t + idle * STEP
+
+    def _probe_poll(self) -> None:
+        """A "land" session's next turn: once the end its last turn registered landed whole, or went, or a while."""
+        for s in self.sessions:
+            r = s.after
+            if r is None:
+                continue
+            u = self.d.by_end.get(r.chain[(r.n - 1) * H:r.n * H])
+            if u is None or not u.live or u.end != r.n or not u.pending or self.t - r.end_at > PROBE_WAIT * STEP:
+                s.next_at, s.after = self.t, None
 
     # ---- checks ----
 
@@ -1444,6 +1490,8 @@ class World:
             for x in np.flatnonzero((a.state == kd.CODE[kp.G_OWNED]) | (a.state == kd.CODE[kp.G_READ])).tolist():
                 if (m, x) not in held:
                     self.fail("owner", f"grain {x} of {m} is owned by no object")
+        if d.counts.get("bad_message"):  # every message here is well formed: an exception in a handler
+            self.fail("answer", f"the directory refused {d.counts['bad_message']} well-formed messages")
         try:
             d.check_invariants()
         except AssertionError as exc:
@@ -1456,6 +1504,7 @@ class World:
         for step in range(total):
             self.t = step * STEP
             if step < self.steps:
+                self._probe_poll()
                 for s in self.sessions:
                     if not s.busy and s.turns > 0 and s.next_at <= self.t:
                         self._start(s)
@@ -1502,13 +1551,14 @@ class World:
 
 SEEDS = range(8)
 #: what a clean run must have exercised, for every ablation to have something to fail on (late deltas: the bind
-#: prediction's counter test below)
-COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits", "evicted_local", "superseded",
-            "bind_wait", "sig_refused", "win_refused", "verified_bad", "moved_segments", "quota_epochs",
-            "sel_release_chains", "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down",
-            "gen_copies", "gen_read_blocks", "gen_read_wait_sig", "release_held", "lost_resume_points",
-            "miss_pool_eviction", "miss_not_landed", "miss_other", "refused_sig_timeout", "unheld_blocks",
-            "unplanned_tasks")
+#: prediction's counter test below; supersedes and binds waiting for a late sig, rare here: the roomy world's)
+COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits", "evicted_local", "bind_wait",
+            "sig_refused", "win_refused", "verified_bad", "moved_segments", "quota_epochs", "sel_release_chains",
+            "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down", "gen_copies",
+            "gen_read_blocks", "release_held", "lost_resume_points", "miss_pool_eviction", "miss_not_landed",
+            "miss_other", "refused_sig_timeout", "unheld_blocks", "unplanned_tasks")
+#: what the roomy world must exercise on every seed, at least this often
+ROOMY_COVERAGE = {"superseded": 3, "gen_read_wait_sig": 3}
 #: and in each gen write-back mode (d2h: even seeds, the ranks' own copies failing and checked; pull: odd ones --
 #: where reads rarely wait, pulls keep half the bucket for them -- the pulls')
 COVERAGE_MODE = {False: ("gen_egress_waits", "refused_mismatch", "failed_copy_failed", "failed_copy_timeout",
@@ -1527,6 +1577,17 @@ def test_randomized_world_keeps_every_invariant(seed):
     budget = w.d._inst[GEN_INSTANCE]["B"]  # B (d2h) or P (pull): the step model is the same
     assert STEP_TAX * budget / GIB <= kd.TAX_HIGH + 1e-9, f"seed {seed}: the budget ended at {budget / GIB:.3f} GiB/s"
     assert STEP_TAX_P99 * budget / GIB <= kd.TAX_P99_HIGH + 1e-9 and w.d._inst[GEN_INSTANCE]["tax_p99"] is not None
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_roomy_world_supersedes_ends_and_waits_for_late_sigs(seed):
+    """Arenas four times the size, 8 sessions, and four paced ones (two turning once their last end landed whole, two
+    turning at once with every writer sig late): most ends register and the next turn resumes them. Every check
+    holds, and each seed supersedes ends (a turn's end landed whole replaces the one it continued) and makes binds
+    wait for a writer's late sig on a rank's copy a few times each."""
+    w = World(seed, roomy=True, sessions=8).run()
+    short = {k: w.d.counts.get(k, 0) for k, n in ROOMY_COVERAGE.items() if w.d.counts.get(k, 0) < n}
+    assert not short, f"seed {seed} exercised {short} only: {w.d.counts}"
 
 
 def test_without_the_bind_prediction_a_tight_budget_makes_late_deltas():
