@@ -46,9 +46,9 @@ scanning, no per-chain planning loop, at most one driver batch copy call):
     every such block landed -- only `landed` ends a hold, never a timer, never an admission;
   - `report_deficit` (`_GenInitHeadroom.refusal`), `holds_pages` (the scheduler's page holder), `stall_summary`.
 - the pool thread ("kvpool-gen"): every directory request and message, the pre-copy schedule, the copy arrays.
-- the copy thread ("kvpool-gen-copy"): one `BatchCopier.submit` per step's batch (one driver batch call, the copy
-  arrays handed over as numpy, `DriverBatchCopy.takes_arrays`), then waits for the batch's event; `copied` goes out
-  only after it (`then=`).
+- the data path's copy thread ("kvpool-gen-copy", `D2HPush`): one `BatchCopier.submit` per step's batch (one
+  driver batch call, the copy arrays handed over as numpy, `DriverBatchCopy.takes_arrays`), then waits for the
+  batch's event; `copied` goes out only after it (`then=`).
 - the directory client's receiver thread: `landed` (a short update under the pool's lock).
 No GPU kernel runs for the pool on this rank (I9) and no byte is copied by a CPU: the copies are copy-engine D2H into
 the arena grains, no staging ring.
@@ -82,6 +82,20 @@ shutdown reports what did not land as `lost`.
 
 Partial release: gen16-main's KV cache has no `release_block_pages` (the phase-1 C++ hook), so a held request keeps
 all of its pages until its last block landed.
+
+The data path is a seam (`D2HPush`, the only one written): `prepare` a planned task, `submit` a step's pieces,
+`report` what is in place, `pump`, `close`, and the pool's callbacks when a batch ran, failed or was never issued.
+The schedule, the quota, the holds and the landings do not depend on how the bytes move. The alternative it leaves
+room for is a NIC pull (not written; infra measures whether other machines' NICs reading a gen GPU's HBM is as cheap
+as on ctx, +0.08 % at 25 GB/s -- then the D2H budget stops binding): other machines' NICs read this rank's pages
+directly and this rank only holds them until they land. A pull needs
+- this rank's KV pool registered with the NIC as dmabuf memory regions of at most 2 GiB each, once at start (I10:
+  larger registrations wrap above 2^32; MC_MAX_MR_SIZE);
+- a `pull_ready` message (not in the protocol yet) carrying the task's page addresses -- region key and offset of
+  every page -- sent in place of `copied` when the pages are final, i.e. at `submit` (a prompt's full pages do not
+  change during decode);
+- the holds kept until `landed`, exactly as now (the pulling machine's mover checks the signatures and the directory
+  confirms).
 
 The directory protocol this side relies on is `GenDirectory`'s doc. CUDA is touched only by `create_for_executor`
 and `DriverBatchCopy`.
@@ -495,6 +509,153 @@ class GenDirectory:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# the data path: how a step's pieces reach the host (the seam between the schedule and the bytes)
+
+
+class D2HPush:
+    """The pre-copy's data path: this rank's copy engine pushes D2H into this machine's arena (C2C), one
+    `BatchCopier.submit` per step's batch on the copy thread, `copied` only after the batch's event (`then=`). The
+    pool -- schedule, quota, holds, landings -- sees only these calls (the module doc says what a NIC pull would put
+    behind them):
+    - `start(pool)`: bind to the pool (its callbacks `_pieces_ran`, `_pieces_failed`, `_pieces_unissued`) and start
+      the copy thread;
+    - `prepare(task)` (pool thread): what a planned task needs before its pages are handed over -- here its copy
+      arrays (its grains' addresses in this process, its pages' regions); raises NotReady (not yet, never "absent",
+      I5) or ArenaError / ValueError (it cannot be copied: failed);
+    - `submit(pieces)` (executor thread, never blocks): one step's pieces [(task, first page, end page)];
+    - `report(rid, tids)`: the message telling the directory those tasks' bytes are in place;
+    - `batch_pages`: the most pages one step may hand over; `pump(wait)` (threads off: the tests); `close(deadline)`:
+      nothing is issued any more and everything issued ran."""
+
+    kind = "d2h"
+
+    def __init__(self, copier: BatchCopier, arenas, template: "CopyTemplate", *, name: str = "kvpool-gen-copy",
+                 threads: bool = True):
+        self.copier = copier
+        self.arenas = arenas
+        self.template = template
+        self.batch_pages = max(MIN_BATCH_PAGES, int(getattr(copier, "batch_pages", MIN_BATCH_PAGES)))
+        self._name = name
+        self._threads = bool(threads)
+        self._queue: "queue.Queue[Optional[list]]" = queue.Queue()
+        self._issued: Deque[Any] = deque()  # tickets submitted and not waited for (threads off)
+        self._closed = False
+        self._pool: Optional["GenPool"] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self, pool: "GenPool") -> None:
+        self._pool = pool
+        if self._threads:
+            self._thread = threading.Thread(target=self._loop, name=self._name, daemon=True)
+            self._thread.start()
+
+    # ---- what the pool calls ----
+
+    def prepare(self, t: "_Task") -> None:
+        grains = self._grain_addresses(t)
+        t.dsts, t.srcs, t.sizes = self.template.plan(t.req.pages[t.first:t.first + t.count], grains)
+
+    def submit(self, pieces: List[Tuple["_Task", int, int]]) -> None:
+        self._queue.put(pieces)
+
+    @staticmethod
+    def report(rid: str, tids: List[int]) -> Tuple[str, dict]:
+        return "copied", {"rid": rid, "tasks": tids}
+
+    def pump(self, wait: bool = True) -> int:
+        """The copy thread's work: issue every queued step batch; with `wait`, wait for every issued one (their
+        `then` runs). Returns the batches issued."""
+        issued = 0
+        while True:
+            try:
+                pieces = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if pieces is None:
+                continue
+            ticket = self._issue(pieces)
+            issued += 1
+            if ticket is not None:
+                self._issued.append(ticket)
+        while wait and self._issued:
+            self._wait_issued(self._issued.popleft())
+        return issued
+
+    def pending(self) -> Optional[list]:
+        """The last step batch handed over and not issued yet (tests)."""
+        return self._queue.queue[-1] if self._queue.queue else None
+
+    def close(self, deadline: float) -> None:
+        self._closed = True
+        self._queue.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        else:
+            self.pump(wait=True)
+        try:
+            self.copier.drain()
+        except Exception as exc:  # noqa: BLE001 - a broken stream: the requests are lost all the same
+            _log("error", f"{self._name}: draining the pre-copy stream failed: {exc}")
+
+    # ---- the copy thread ----
+
+    def _loop(self) -> None:
+        while True:
+            pieces = self._queue.get()
+            if pieces is None:
+                return
+            ticket = self._issue(pieces)
+            if ticket is not None:
+                self._wait_issued(ticket)
+
+    def _issue(self, pieces: List[Tuple["_Task", int, int]]):
+        """One step's batch: one `BatchCopier.submit` (one driver batch call); `then` only after every copy ran.
+        After `close` nothing is issued any more: the pieces go back unread."""
+        pool = self._pool
+        if self._closed:
+            pool._pieces_unissued(pieces)
+            return None
+        try:
+            k = self.template.copies_per_page
+            if len(pieces) == 1:
+                t, lo, hi = pieces[0]
+                d, s, z = t.dsts[lo * k:hi * k], t.srcs[lo * k:hi * k], t.sizes[lo * k:hi * k]
+            else:
+                d = np.concatenate([t.dsts[lo * k:hi * k] for t, lo, hi in pieces])
+                s = np.concatenate([t.srcs[lo * k:hi * k] for t, lo, hi in pieces])
+                z = np.concatenate([t.sizes[lo * k:hi * k] for t, lo, hi in pieces])
+            pages = sum(hi - lo for _, lo, hi in pieces)
+            ends = np.arange(k, k * (pages + 1), k, dtype=np.int64)
+            return self._submit(self.copier, (d, s, z, ends), then=lambda ticket: pool._pieces_ran(pieces))
+        except Exception as exc:  # noqa: BLE001 - the copier drained the stream before raising
+            pool._pieces_failed(pieces, exc)
+            return None
+
+    def _submit(self, copier, plan, *, then):
+        """One `BatchCopier.submit`: `then` runs once every copy of it ran (the gate of `copied`; the CPU tests'
+        ablation patches this)."""
+        dsts, srcs, sizes, ends = plan
+        return copier.submit(dsts, srcs, sizes, page_ends=ends, then=then)
+
+    def _wait_issued(self, ticket) -> None:
+        try:
+            self.copier.wait(ticket)
+        except RuntimeError:
+            pass  # a failed submit: `_pieces_failed` handled it
+
+    def _grain_addresses(self, t: "_Task") -> np.ndarray:
+        """This process's address of every grain of the task, in page order."""
+        parts = []
+        for numa, seg, off, cnt in t.runs:
+            base = self.arenas.address(Grains(t.machine, int(numa), int(seg), int(off), int(cnt)))
+            parts.append(base + np.arange(int(cnt), dtype=np.int64) * GRAIN_BYTES)
+        out = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+        if out.size != t.count * self.template.grains_per_page:
+            raise ValueError(f"{out.size} grains for {t.count} pages of {self.template.grains_per_page}")
+        return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # the generation rank's pool
 
 _ACTIVE: Optional["GenPool"] = None
@@ -569,25 +730,24 @@ class _Req:
 class GenPool:
     """A generation rank's pool (see the module doc). Executor thread: `on_received`, `take`, `release_ready`,
     `report_deficit`, `holds_pages`, `stall_summary`, `close`. With `threads=False` a test runs the pool thread's
-    work (`pump`) and the copy thread's (`pump_copies`) itself.
+    work (`pump`) and the data path's (`pump_copies`) itself.
 
     `directory`: GenDirectory (over the directory client or a stand-in); `layout`: this rank's PoolLayout; `fa_regions`:
     (base, stride, size) of each device region of the full-attention group; `arenas`: remote.RemoteArenas with this
     machine's arena set (the only one written); `copier`: remote.BatchCopier on this rank's pre-copy stream (no
-    `limits`: it must never sleep); `gen`: (instance name, instance rank) as the context side's hand-off names this
-    rank."""
+    `limits`: it must never sleep), under the default data path, D2HPush; `path`: another data path with D2HPush's
+    calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 12.0, lead_s: float = 1.5,
                  tunables: Optional[GenTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, strict: bool = False,
-                 on_close: Optional[Callable[[], None]] = None):
+                 on_close: Optional[Callable[[], None]] = None, path=None):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
         self.gen = (str(gen[0]), int(gen[1]))
         self.arenas = arenas
-        self.copier = copier
         self.tun = tunables or GenTunables()
         self.lead_s = float(lead_s)
         self.strict = bool(strict)
@@ -602,7 +762,9 @@ class GenPool:
                              f"is {page_bytes} B")
         self.page_bytes = page_bytes
         self.model = DecodeModel(step_s=self.tun.step_s)
-        self._batch_cap = max(MIN_BATCH_PAGES, int(getattr(copier, "batch_pages", MIN_BATCH_PAGES)))
+        self.path = path if path is not None else D2HPush(copier, arenas, self.template,
+                                                          name=f"kvpool-gen-copy-{self.gen[1]}", threads=threads)
+        self._batch_cap = int(self.path.batch_pages)
         # The per-step quota: the fallback (the same on every rank) until a plan answer brings an epoch.
         self._quota_bps = float(quota_gibps) * (1 << 30)  # the rate: the schedule and the short-decode check only
         self._quota_epoch = 0
@@ -622,8 +784,6 @@ class GenPool:
         self._seq = itertools.count()
         self._inbox: Deque[tuple] = deque()
         self._outbox: Deque[Tuple[str, dict]] = deque()
-        self._copy_q: "queue.Queue[Optional[list]]" = queue.Queue()
-        self._issued: Deque[Any] = deque()  # tickets submitted and not waited for (threads=False)
         self._batch_open = False  # a step's batch is with the copy thread and has not run yet
         self._held_blocks = 0
         self._held_samples: Deque[int] = deque(maxlen=8192)
@@ -640,13 +800,10 @@ class GenPool:
         self.counts: Dict[str, int] = {}  # what happened, by name (`report_line`, the tests)
         self._count_lock = threading.Lock()  # every thread counts; taken after `_lock`, never before it
         self._pool_thread: Optional[threading.Thread] = None
-        self._copy_thread: Optional[threading.Thread] = None
+        self.path.start(self)
         if threads:
             self._pool_thread = threading.Thread(target=self._pool_loop, name=f"kvpool-gen-{self.gen[1]}", daemon=True)
-            self._copy_thread = threading.Thread(target=self._copy_loop, name=f"kvpool-gen-copy-{self.gen[1]}",
-                                                 daemon=True)
             self._pool_thread.start()
-            self._copy_thread.start()
 
     @property
     def step_pages_now(self) -> int:
@@ -824,7 +981,7 @@ class GenPool:
                 out.append(st.request)
             self._held_samples.append(self._held_blocks)
         if pieces:
-            self._copy_q.put(pieces)
+            self.path.submit(pieces)
         if now - self._audit_at >= AUDIT_PERIOD_S:
             self._audit_at = now
             self._audit(now)
@@ -980,59 +1137,13 @@ class GenPool:
             self._count("stale_pops", stale)
         return pieces
 
-    # ---- the copy thread ----
-
-    def _copy_loop(self) -> None:
-        while True:
-            pieces = self._copy_q.get()
-            if pieces is None:
-                return
-            ticket = self._issue(pieces)
-            if ticket is not None:
-                self._wait_issued(ticket)
+    # ---- the data path's callbacks (its thread; short) ----
 
     def pump_copies(self, wait: bool = True) -> int:
-        """The copy thread's work, for tests: issue every queued step batch; with `wait`, wait for every issued one
-        (their `then` runs). Returns the batches issued."""
-        issued = 0
-        while True:
-            try:
-                pieces = self._copy_q.get_nowait()
-            except queue.Empty:
-                break
-            if pieces is None:
-                continue
-            ticket = self._issue(pieces)
-            issued += 1
-            if ticket is not None:
-                self._issued.append(ticket)
-        while wait and self._issued:
-            self._wait_issued(self._issued.popleft())
-        return issued
+        """The data path's work, for tests (threads off)."""
+        return self.path.pump(wait)
 
-    def _issue(self, pieces: List[Tuple[_Task, int, int]]):
-        """One step's batch: one `BatchCopier.submit` (one driver batch call); `then` only after every copy ran.
-        After `close` nothing is issued any more: the pieces are given back unread."""
-        if self._closed:
-            self._unissued(pieces)
-            return None
-        try:
-            k = self.template.copies_per_page
-            if len(pieces) == 1:
-                t, lo, hi = pieces[0]
-                d, s, z = t.dsts[lo * k:hi * k], t.srcs[lo * k:hi * k], t.sizes[lo * k:hi * k]
-            else:
-                d = np.concatenate([t.dsts[lo * k:hi * k] for t, lo, hi in pieces])
-                s = np.concatenate([t.srcs[lo * k:hi * k] for t, lo, hi in pieces])
-                z = np.concatenate([t.sizes[lo * k:hi * k] for t, lo, hi in pieces])
-            pages = sum(hi - lo for _, lo, hi in pieces)
-            ends = np.arange(k, k * (pages + 1), k, dtype=np.int64)
-            return self._submit(self.copier, (d, s, z, ends), then=lambda ticket: self._copies_ran(pieces))
-        except Exception as exc:  # noqa: BLE001 - the copier drained the stream before raising
-            self._issue_failed(pieces, exc)
-            return None
-
-    def _unissued(self, pieces: List[Tuple[_Task, int, int]]) -> None:
+    def _pieces_unissued(self, pieces: List[Tuple[_Task, int, int]]) -> None:
         """Pieces that were never issued (shutdown): nothing of them reads a page or writes a grain."""
         with self._lock:
             for t, _, _ in pieces:
@@ -1043,20 +1154,8 @@ class GenPool:
             self._batch_open = False
             self._cv.notify_all()
 
-    def _submit(self, copier, plan, *, then):
-        """One `BatchCopier.submit`: `then` runs once every copy of it ran (the gate of `copied`; the CPU tests'
-        ablation patches this)."""
-        dsts, srcs, sizes, ends = plan
-        return copier.submit(dsts, srcs, sizes, page_ends=ends, then=then)
-
-    def _wait_issued(self, ticket) -> None:
-        try:
-            self.copier.wait(ticket)
-        except RuntimeError:
-            pass  # a failed submit: `_issue_failed` handled it
-
-    def _copies_ran(self, pieces: List[Tuple[_Task, int, int]]) -> None:
-        """Every copy of a step's batch ran (any thread; short): tasks whose last pages these were are `copied`."""
+    def _pieces_ran(self, pieces: List[Tuple[_Task, int, int]]) -> None:
+        """Every copy of a step's batch ran: tasks whose last pages these were are reported (the path's `copied`)."""
         with self._lock:
             done: Dict[_Req, List[int]] = {}
             for t, lo, hi in pieces:
@@ -1076,7 +1175,7 @@ class GenPool:
                     self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
             for st, tids in done.items():
                 if st.state in ("live", "held"):
-                    self._outbox.append(("copied", {"rid": st.urid, "tasks": tids}))
+                    self._outbox.append(self.path.report(st.urid, tids))
                     self._count("copied_sent", len(tids))
             for t, _, _ in pieces:
                 st = t.req
@@ -1089,7 +1188,7 @@ class GenPool:
             self._batch_open = False
             self._cv.notify_all()
 
-    def _issue_failed(self, pieces: List[Tuple[_Task, int, int]], exc: BaseException) -> None:
+    def _pieces_failed(self, pieces: List[Tuple[_Task, int, int]], exc: BaseException) -> None:
         """Issuing a batch failed part way (the copier drained the stream first: nothing of it still writes): its
         tasks are failed -- grains quarantined, planned again (I11) -- and then drained."""
         n = self._count("issue_failed")
@@ -1405,7 +1504,7 @@ class GenPool:
             self._count("pages_planned", t.count)
             self._schedule_locked(now, "build", t)
         if int(reply.get("left") or 0):
-            st.more = True  # asked again once these copies ran (`_copies_ran`)
+            st.more = True  # asked again once these copies ran (`_pieces_ran`)
             if not st.tasks:
                 self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
             return
@@ -1421,12 +1520,11 @@ class GenPool:
         self._settle_locked(st)
 
     def _build(self, t: _Task, now: float) -> None:
-        """The task's copy arrays (pool thread): its grains' addresses in this process and its pages' regions."""
+        """What the data path needs of a planned task (pool thread); then it waits for the steps."""
         if t.state != "planned":
             return
         try:
-            grains = self._grain_addresses(t)
-            d, s, z = self.template.plan(t.req.pages[t.first:t.first + t.count], grains)
+            self.path.prepare(t)
         except NotReady:
             self._count("arena_waits")  # not imported yet: never "absent" (I5)
             with self._lock:
@@ -1448,20 +1546,8 @@ class GenPool:
         with self._lock:
             if t.state != "planned":
                 return
-            t.dsts, t.srcs, t.sizes = d, s, z
             t.state = "queued"
             self._push_locked(t)
-
-    def _grain_addresses(self, t: _Task) -> np.ndarray:
-        """This process's address of every grain of the task, in page order."""
-        parts = []
-        for numa, seg, off, cnt in t.runs:
-            base = self.arenas.address(Grains(t.machine, int(numa), int(seg), int(off), int(cnt)))
-            parts.append(base + np.arange(int(cnt), dtype=np.int64) * GRAIN_BYTES)
-        out = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
-        if out.size != t.count * self.template.grains_per_page:
-            raise ValueError(f"{out.size} grains for {t.count} pages of {self.template.grains_per_page}")
-        return out
 
     # ---- the free-path audit (the executor thread, once a second) ----
 
@@ -1514,15 +1600,7 @@ class GenPool:
                 return
             self._closed = True
         deadline = time.monotonic() + timeout_s
-        self._copy_q.put(None)
-        if self._copy_thread is not None:
-            self._copy_thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        else:
-            self.pump_copies(wait=True)
-        try:
-            self.copier.drain()
-        except Exception as exc:  # noqa: BLE001 - a broken stream: the requests are lost all the same
-            _log("error", f"rank {self.gen[1]}: draining the pre-copy stream failed: {exc}")
+        self.path.close(deadline)
         with self._lock:
             for st in list(self._reqs.values()):
                 if st.state == "live":

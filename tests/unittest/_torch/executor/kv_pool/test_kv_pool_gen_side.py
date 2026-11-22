@@ -125,14 +125,14 @@ def test_copied_goes_out_only_after_the_batch_s_copies_ran(world, guarded, monke
     from `then` reaches the mover after they ran; sent at the submit (the ablation) the mover reads the grains while
     the copies still have to write them -- the landing does not match the writer and is refused."""
     if not guarded:
-        submit = gs.GenPool._submit
+        submit = gs.D2HPush._submit
 
         def eager(self, copier, plan, *, then):
             ticket = submit(self, copier, plan, then=lambda t: None)
             then(ticket)
             return ticket
 
-        monkeypatch.setattr(gs.GenPool, "_submit", eager)
+        monkeypatch.setattr(gs.D2HPush, "_submit", eager)
     w = world(pages_per_step=4, lead_s=0.0)
     req = w.request(11, blocks=4, max_new=1)
     w.receive(req)
@@ -331,7 +331,7 @@ def test_the_executor_does_bounded_work_per_step_counted_by_calls(world, monkeyp
                 return real_ready()
             finally:
                 inside.pop()
-                pieces.append(w.pool._copy_q.queue[-1] if w.pool._copy_q.queue else None)
+                pieces.append(w.pool.path.pending())
 
         w.pool.release_ready = ready
         w.pool._audit_at = w.t + 1e6  # measure the steps without the once-a-second audit
