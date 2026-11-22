@@ -35,6 +35,7 @@ To implement a custom KV connector, you need to implement both the scheduler and
 """
 
 import os
+import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -58,6 +59,15 @@ from .prefix_load_completion import PrefixLoadCompletionTracker
 if TYPE_CHECKING:
     from ..resource_manager import KVCacheManager
     from .kv_cache_layout import KvCacheLayout
+
+#: Opt-in (default off; attention DP): the completion step that runs right before an iteration schedules
+#: (`apply_local_prefix_load_completions`) first collects the prefix loads the worker finished since the last
+#: iteration's tail. Today a load is taken up only at the tail (`get_finished`), which runs right after the previous
+#: step's results come back; one that lands after it waits a whole iteration before its first chunk can be scheduled.
+#: Rank-local under attention DP (a rank's reservations are its own; the tracker exchanges nothing). Counts per
+#: collection point are logged once per PREFIX_LANDING_LOG_S.
+PREFIX_LANDING_POLL_ENV = "TRTLLM_KV_CONNECTOR_PREFIX_LANDING_POLL"
+PREFIX_LANDING_LOG_S = 60.0
 
 
 # `logger.warning_once` key for the KVCacheManagerV2 retention diagnostic
@@ -848,6 +858,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._bound_prefix_load_ids: Set[int] = set()
         self._dispatched_prefix_load_ids: Set[int] = set()
         self._local_finished_prefix_load_ids: Set[int] = set()
+        #: PREFIX_LANDING_POLL_ENV: whether the pre-scheduling completion step also collects landed loads, and how
+        #: many landed loads each collection point took up (logged once per PREFIX_LANDING_LOG_S).
+        self._landing_poll = os.environ.get(PREFIX_LANDING_POLL_ENV, "0") == "1"
+        self._landing_counts: Dict[str, int] = defaultdict(int)
+        self._landing_log_t: Optional[float] = None
         self._prefix_completion_tracker: PrefixLoadCompletionTracker | None = None
         self._deferred_load_terminations: Dict[int, LlmRequest] = {}
         self._finished_load_terminations: List[LlmRequest] = []
@@ -1641,32 +1656,60 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._finish_load(req, is_async=True)
 
         if self.prefix_reservations_enabled:
-            finished = (
-                set(self.worker.get_finished_prefix_loads())
-                & self._dispatched_prefix_load_ids - self._local_finished_prefix_load_ids
-            )
-            # A worker that restarts failed loads reports them separately; such a
-            # load has ended here (nothing is still writing its pages) but its
-            # pages are not to be trusted. Reported negated; see the tracker.
-            failed_report = getattr(self.worker, "get_failed_prefix_loads", None)
-            failed = (
-                set(failed_report()) & self._dispatched_prefix_load_ids
-                - self._local_finished_prefix_load_ids
-                if failed_report is not None
-                else set()
-            )
-            finished -= failed
-            reoffer = getattr(self.worker, "reoffer_after_failed_load", None)
-            if failed and reoffer is not None:
-                self._reoffer_prefix_load_ids.update(rid for rid in failed if reoffer(rid))
-            self._local_finished_prefix_load_ids.update(finished | failed)
-            self._local_failed_prefix_load_ids.update(failed)
-            self._prefix_completion_tracker.report(finished | {-rid for rid in failed})
-            self._prefix_completion_tracker.poll()
+            self._collect_landed_prefix_loads("tail")
 
         # Return the requests that have finished saving.
         # The execution loop will call _terminate_request on these requests.
         return list(all_finished.saving.values())
+
+    def _collect_landed_prefix_loads(self, where: str) -> None:
+        """Report the prefix loads the worker finished, or failed, since the last call to the completion tracker.
+
+        Called from `get_finished` at every iteration's tail and, with PREFIX_LANDING_POLL_ENV under attention DP,
+        once more right before the iteration schedules (`apply_local_prefix_load_completions`).
+        """
+        finished = (
+            set(self.worker.get_finished_prefix_loads())
+            & self._dispatched_prefix_load_ids - self._local_finished_prefix_load_ids
+        )
+        # A worker that restarts failed loads reports them separately; such a
+        # load has ended here (nothing is still writing its pages) but its
+        # pages are not to be trusted. Reported negated; see the tracker.
+        failed_report = getattr(self.worker, "get_failed_prefix_loads", None)
+        failed = (
+            set(failed_report()) & self._dispatched_prefix_load_ids
+            - self._local_finished_prefix_load_ids
+            if failed_report is not None
+            else set()
+        )
+        finished -= failed
+        reoffer = getattr(self.worker, "reoffer_after_failed_load", None)
+        if failed and reoffer is not None:
+            self._reoffer_prefix_load_ids.update(rid for rid in failed if reoffer(rid))
+        self._local_finished_prefix_load_ids.update(finished | failed)
+        self._local_failed_prefix_load_ids.update(failed)
+        self._prefix_completion_tracker.report(finished | {-rid for rid in failed})
+        self._prefix_completion_tracker.poll()
+        if self._landing_poll:
+            self._note_landings(where, len(finished) + len(failed))
+
+    def _note_landings(self, where: str, count: int) -> None:
+        """PREFIX_LANDING_POLL_ENV: count landed loads per collection point; one INFO line per PREFIX_LANDING_LOG_S."""
+        self._landing_counts[where] += count
+        now = time.monotonic()
+        if self._landing_log_t is None:
+            self._landing_log_t = now
+            return
+        elapsed = now - self._landing_log_t
+        if elapsed < PREFIX_LANDING_LOG_S:
+            return
+        counts = self._landing_counts
+        logger.info(
+            f"prefix landing poll: over {elapsed:.0f} s, landed loads taken up at the iteration tail "
+            f"{counts['tail']}, right before scheduling {counts['before_schedule']} (rank {mpi_rank()})"
+        )
+        self._landing_counts = defaultdict(int)
+        self._landing_log_t = now
 
     def estimate_prefix_tokens(self, request: LlmRequest, local_end: int) -> int:
         """Tokens the connector could serve beyond ``local_end``, without reserving them.
@@ -1697,9 +1740,16 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         Under attention DP a reservation belongs to one rank, so that rank
         applies its own completions; rank 0 must not broadcast its ids (they
         name nothing on the other ranks). Returns how many were applied.
+
+        With PREFIX_LANDING_POLL_ENV it first collects the loads that landed since
+        the last iteration's tail, so a load that lands between the tail and this
+        pass computes in this pass rather than the next one (rank-local here: the
+        tracker of a rank's own reservations exchanges nothing).
         """
         if not self.enable_attention_dp or not self.prefix_reservations_enabled:
             return 0
+        if self._landing_poll and self.worker is not None:
+            self._collect_landed_prefix_loads("before_schedule")
         completed = self.take_finished_prefix_loads()
         if completed:
             self.finish_prefix_loads(completed)
