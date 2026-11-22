@@ -169,7 +169,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
         "->dir": "role (ctx|gen|mover), machine, numa (a rank's NUMA node), instance, rank (ranks), fingerprint "
                  "(layout.PoolLayout.fingerprint), layout (optional: the fingerprint document {tpb, groups}), "
                  "export (mover: its arena export; free lists = per NUMA len(numa rows) segments of "
-                 "segment_bytes // grain_bytes grains; optional `reserved` runs are never handed out), name",
+                 "segment_bytes // grain_bytes grains; optional `reserved` runs are never handed out; "
+                 "machine_role ctx|gen from the mover's config: a reader caps its reads from a gen machine at "
+                 "24 GB/s, M0c 2122981; rank_areas {slot (device index): {ring, check}}: the staging ring and "
+                 "check area the mover carved for each context rank of this machine, inside `reserved`), name",
         "answer": "status (ok|refused), error, peer, exports {machine: export} of every mover so far, fa_group, "
                   "win_group, fa_grains, win_grains, segment_blocks, version",
         "dir->": "pushed to every rank when a mover joins later: exports",
