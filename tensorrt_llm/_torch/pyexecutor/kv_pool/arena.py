@@ -1,0 +1,1039 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The host arena (spec 2.4, M1 item 2): this machine's host memory for the pool, behind one interface. Mapping only:
+the free lists live in the directory.
+
+An arena is allocated once at start-up by this machine's mover process: per NUMA node a run of `segment_bytes`
+(`SEGMENT_BYTES`, 16 GiB) segments, cut into `protocol.GRAIN_BYTES` (0.5 MiB) grains. A grain run is
+`protocol.Grains(machine, numa, segment, offset, count)`; `HostArena.address(grains)` is where it is in THIS process.
+A run never crosses a segment (segments are separate allocations).
+
+Backends (`create_arena`, chosen by `settings().arena` = TRTLLM_KV_POOL_ARENA):
+- `cumem` (`CuMemArena`, the default; option 2): one cuMemCreate(location HOST_NUMA, handles FABRIC + POSIX FD) per
+  segment, all segments of a node mapped back to back in one VA reservation, CPU access granted with
+  cuMemSetAccess(HOST_NUMA). Engines of this machine import it by POSIX FD (the mover sends the FDs over its UNIX
+  socket, SCM_RIGHTS, see mover.py); engines of other machines import the FABRIC handles (remote.py) and copy straight
+  from / to it with their copy engines over NVLink. A segment's export goes through one GPU of its node, its
+  forwarding card (`forward_device`); segments alternate between the node's GPUs (spec 2.5: the export spread over
+  the 4 cards). If the driver refuses FABRIC + POSIX FD together, the segments carry FABRIC only and this machine's
+  engines import that (`posix_fd` False in the export).
+- `anon` (`AnonArena`; option 3, the fallback): private anonymous memory of the mover, as phase 1's HostRing
+  (dep_kvcm_extent.py:785-845): NUMA preferred before the first touch, huge pages where the kernel gives them,
+  excluded from children, pre-faulted, mlocked. Pinned private pages are skipped by compaction at their first check.
+  Not reachable by any copy engine of another process: same-machine processes read and write it with
+  process_vm_readv / writev (`import_export` returns a `ProcessArenaView`); other machines only over a network card
+  (not in M1).
+- `mooncake` (`MooncakeArena`): Mooncake used only as the host allocator, through its public Python API, unmodified:
+  each segment is one `mooncake.engine.TransferEngine.allocate_managed_buffer` (malloc + registration with Mooncake's
+  transport, so other machines can reach it with the transfer engine's reads and writes), allocated on a thread that
+  prefers the segment's NUMA node. No master, no store objects: Mooncake's store allocates objects itself, which
+  cannot sit behind an arena whose free lists are the directory's. Same-machine access as `anon`. MC_MAX_MR_SIZE is
+  held at <= 2 GiB (registrations past 2^32 bytes wrapped, 2014982 / 2030614).
+Shared-memory files (option 1) are not offered: pinned shared pages kept kcompactd busy at ~100 % (3790536 /
+3791461).
+
+Start-up `selftest()` writes patterns at the byte offsets 2^32, 2^33 and 2^34 of every node's arena (a window around
+each), reads them back by CPU, reads and writes them by copy engine, and checks that nothing landed at the offset
+modulo 2^32 (the wrap of 2014982 / 2030614).
+
+CUDA (cuda.bindings.driver) and Mooncake are imported lazily, inside the backends that need them: this module imports
+on a CPU-only machine and in the mover process, which loads this package by path without importing tensorrt_llm.
+Tests stand in for `CuMemDriver` and for the Mooncake transfer engine.
+"""
+
+import abc
+import contextlib
+import ctypes
+import mmap
+import os
+import platform
+import socket
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .protocol import GRAIN_BYTES, Grains
+
+__all__ = [
+    "AnonArena",
+    "ArenaError",
+    "CuMemArena",
+    "CuMemDriver",
+    "HostArena",
+    "MooncakeArena",
+    "ProcessArenaView",
+    "SEGMENT_BYTES",
+    "SELFTEST_OFFSETS",
+    "allow_readers",
+    "create_arena",
+    "import_export",
+    "node_cpus",
+]
+
+SEGMENT_BYTES = 16 << 30
+#: Byte offsets of every node's arena the start-up selftest probes (a window around each).
+SELFTEST_OFFSETS = (1 << 32, 1 << 33, 1 << 34)
+SELFTEST_WINDOW = 64 << 10
+#: A write that wrapped would land at its offset modulo this (registrations past 2^32 bytes, 2014982 / 2030614).
+SELFTEST_WRAP = 1 << 32
+#: Largest Mooncake registration (one memory region); MC_MAX_MR_SIZE above it is refused.
+MOONCAKE_MAX_MR_BYTES = 2 << 30
+
+HANDLE_POSIX_FD = 0x1  # CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+HANDLE_FABRIC = 0x8  # CU_MEM_HANDLE_TYPE_FABRIC
+
+_U64 = (1 << 64) - 1
+CopyFn = Callable[[Sequence[int], Sequence[int], Sequence[int]], None]
+
+
+class ArenaError(RuntimeError):
+    """An arena that cannot be built, imported or addressed as asked; a selftest that failed."""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the interface
+
+
+class HostArena(abc.ABC):
+    """One machine's host arena as this process sees it: segments per NUMA node, each `segment_bytes`.
+
+    `owner`: this process allocated it (the mover). `cpu_access` / `device_access`: this process's CPU / copy engine
+    may touch the bytes at `address()`. Thread-safe for addressing once built; `close()` only when no copy and no
+    reader touches it any more.
+    """
+
+    kind = ""
+
+    def __init__(self, machine: str, segment_bytes: int, *, owner: bool, cpu_access: bool, device_access: bool):
+        if segment_bytes <= 0 or segment_bytes % GRAIN_BYTES:
+            raise ArenaError(f"a segment of {segment_bytes} B is not a whole number of {GRAIN_BYTES} B grains")
+        self.machine = str(machine)
+        self.segment_bytes = int(segment_bytes)
+        self.owner = bool(owner)
+        self.cpu_access = bool(cpu_access)
+        self.device_access = bool(device_access)
+        self._bases: Dict[int, List[int]] = {}
+        self._forward: Dict[int, List[int]] = {}
+        self._closed = False
+
+    # ---- shape ----
+
+    @property
+    def grains_per_segment(self) -> int:
+        return self.segment_bytes // GRAIN_BYTES
+
+    @property
+    def numa_nodes(self) -> Tuple[int, ...]:
+        return tuple(sorted(self._bases))
+
+    def segments(self, numa: int) -> int:
+        return len(self._bases.get(int(numa), ()))
+
+    def nbytes(self, numa: Optional[int] = None) -> int:
+        nodes = self.numa_nodes if numa is None else (int(numa), )
+        return sum(self.segments(n) for n in nodes) * self.segment_bytes
+
+    def forward_device(self, numa: int, segment: int) -> int:
+        """The GPU of this machine the segment is exported through (its forwarding card), -1 if none."""
+        row = self._forward.get(int(numa), [])
+        return row[int(segment)] if 0 <= int(segment) < len(row) else -1
+
+    # ---- addressing ----
+
+    def _resolve(self, g: Grains) -> int:
+        if self._closed:
+            raise ArenaError(f"arena of {self.machine} is closed")
+        if g.machine != self.machine:
+            raise ArenaError(f"grains of {g.machine} asked of the arena of {self.machine}")
+        bases = self._bases.get(int(g.numa))
+        if bases is None:
+            raise ArenaError(f"{self.machine} has no arena on NUMA node {g.numa}")
+        if not 0 <= g.segment < len(bases):
+            raise ArenaError(f"{self.machine} NUMA {g.numa} has {len(bases)} segments, not {g.segment + 1}")
+        if g.count <= 0 or g.offset < 0 or g.offset + g.count > self.grains_per_segment:
+            raise ArenaError(f"grains [{g.offset}, {g.offset + g.count}) outside a segment of "
+                             f"{self.grains_per_segment}")
+        return bases[g.segment] + g.offset * GRAIN_BYTES
+
+    def address(self, grains: Grains) -> int:
+        """Where the run is in this process (CPU and / or this process's copy engine, see the access flags)."""
+        if not (self.cpu_access or self.device_access):
+            raise ArenaError(f"the {self.kind} arena of {self.machine} is not mapped in this process")
+        return self._resolve(grains)
+
+    def spans(self, runs: Sequence[Grains]) -> List[Tuple[int, int]]:
+        """(address, bytes) of each run, in order (one page may take several runs)."""
+        return [(self.address(g), g.count * GRAIN_BYTES) for g in runs]
+
+    def base(self, numa: int, segment: int) -> int:
+        return self.address(Grains(self.machine, int(numa), int(segment), 0, 1))
+
+    def view(self, grains: Grains) -> memoryview:
+        """The run's bytes, for this process's CPU (no copy)."""
+        if not self.cpu_access:
+            raise ArenaError(f"the {self.kind} arena of {self.machine} has no CPU access in this process")
+        address, nbytes = self._resolve(grains), grains.count * GRAIN_BYTES
+        return memoryview((ctypes.c_ubyte * nbytes).from_address(address)).cast("B")
+
+    # ---- lifecycle ----
+
+    @abc.abstractmethod
+    def export(self) -> dict:
+        """What other processes need to reach this arena (JSON-able except POSIX FDs, which are ints valid here)."""
+
+    def close(self) -> None:
+        self._closed = True
+        self._bases = {}
+
+    def describe(self) -> dict:
+        return {"kind": self.kind, "machine": self.machine, "owner": self.owner, "cpu": self.cpu_access,
+                "device": self.device_access, "segment_bytes": self.segment_bytes,
+                "segments": {n: self.segments(n) for n in self.numa_nodes}, "gib": self.nbytes() / (1 << 30)}
+
+    # ---- the start-up selftest ----
+
+    def _pieces(self, numa: int, start: int, nbytes: int) -> List[Tuple[int, int]]:
+        """(address, bytes) of [start, start + nbytes) of NUMA `numa`'s arena, split at segment ends."""
+        out = []
+        end = start + nbytes
+        while start < end:
+            seg, off = divmod(start, self.segment_bytes)
+            n = min(end - start, self.segment_bytes - off)
+            out.append((self._resolve(Grains(self.machine, numa, seg, 0, 1)) + off, n))
+            start += n
+        return out
+
+    def _cpu_write(self, numa: int, start: int, data: np.ndarray) -> None:
+        done = 0
+        src = int(data.ctypes.data)
+        for address, n in self._pieces(numa, start, data.nbytes):
+            ctypes.memmove(address, src + done, n)
+            done += n
+
+    def _cpu_read(self, numa: int, start: int, nbytes: int) -> bytes:
+        return b"".join(ctypes.string_at(address, n) for address, n in self._pieces(numa, start, nbytes))
+
+    def selftest_copier(self) -> Tuple[Optional[CopyFn], int]:
+        """(synchronous copy function of this process's copy engine, device scratch address) for `selftest`, or
+        (None, 0) when this backend has none."""
+        return None, 0
+
+    def selftest(self, copy: Optional[CopyFn] = None, scratch: int = 0, *, offsets: Sequence[int] = SELFTEST_OFFSETS,
+                 window: int = SELFTEST_WINDOW, wrap: int = SELFTEST_WRAP, strict: bool = True) -> dict:
+        """Probe every node's arena around each of `offsets` (a `window`-byte window centred on it):
+
+        1. the CPU writes pattern A into the window and reads it back;
+        2. with `copy` (a synchronous copy-engine copy; default: `selftest_copier()`): copies the window into a check
+           area of the arena (through `scratch`, a device buffer of `window` bytes, when given) and the CPU compares
+           it with A -- the copy engine READ at the offset;
+        3. the CPU writes pattern B into the check area and pattern Q into the window's image modulo `wrap`; the
+           copy engine copies B into the window; the CPU finds B there and Q untouched -- the copy engine WROTE at the
+           offset, and nothing wrapped.
+        Probes past a node's arena are listed as skipped. Returns {"ok", "probes", "skipped"}; `strict` raises
+        ArenaError when a probe failed."""
+        if not self.cpu_access:
+            raise ArenaError("the selftest needs CPU access to the arena in this process")
+        if copy is None:
+            copy, scratch = self.selftest_copier()
+        if window <= 0 or window % 16 or window > self.segment_bytes:
+            raise ArenaError(f"selftest window {window} B: a multiple of 16 up to one segment")
+        report = {"ok": True, "probes": [], "skipped": [], "copy_engine": copy is not None}
+        for numa in self.numa_nodes:
+            size = self.nbytes(numa)
+            for p in offsets:
+                lo, hi = int(p) - window // 2, int(p) + window // 2
+                if lo < 0 or hi > size:
+                    report["skipped"].append({"numa": numa, "offset": int(p), "why": f"arena of {size} B"})
+                    continue
+                probe = self._probe(numa, lo, window, int(p), copy, scratch, int(wrap), size)
+                report["probes"].append(probe)
+                report["ok"] = report["ok"] and all(v is not False for v in probe.values())
+        if strict and not report["ok"]:
+            raise ArenaError(f"host arena selftest failed on {self.machine}: {report['probes']}")
+        return report
+
+    def _probe(self, numa: int, lo: int, window: int, p: int, copy: Optional[CopyFn], scratch: int, wrap: int,
+               size: int) -> dict:
+        probe = {"numa": numa, "offset": p, "cpu": False, "copy_read": None, "copy_write": None, "wrap": None}
+        images = _wrapped_images(lo, window, wrap)
+        check = _free_slot(size, window, [(lo, window)] + images)
+        if check is None:
+            raise ArenaError(f"NUMA {numa}: no room for the selftest's check area beside offset {p}")
+        a, b = _pattern(_seed(numa, p, 1), window), _pattern(_seed(numa, p, 2), window)
+        self._cpu_write(numa, lo, a)
+        probe["cpu"] = self._cpu_read(numa, lo, window) == a.tobytes()
+        if copy is not None:
+            for start, n in images:  # a read that wrapped would return these bytes instead of A
+                self._cpu_write(numa, start, _pattern(_seed(numa, p, 3) + start, n))
+            self._copy_through(copy, scratch, self._pieces(numa, check, window), self._pieces(numa, lo, window))
+            probe["copy_read"] = self._cpu_read(numa, check, window) == a.tobytes()
+            self._cpu_write(numa, check, b)
+            before = [self._cpu_read(numa, start, n) for start, n in images]
+            self._copy_through(copy, scratch, self._pieces(numa, lo, window), self._pieces(numa, check, window))
+            probe["copy_write"] = self._cpu_read(numa, lo, window) == b.tobytes()
+            probe["wrap"] = before == [self._cpu_read(numa, start, n) for start, n in images]
+        zeros = np.zeros(window, dtype=np.uint8)
+        self._cpu_write(numa, lo, zeros)
+        self._cpu_write(numa, check, zeros)
+        for start, n in images:
+            self._cpu_write(numa, start, zeros[:n])
+        return probe
+
+    @staticmethod
+    def _copy_through(copy: CopyFn, scratch: int, dst: List[Tuple[int, int]], src: List[Tuple[int, int]]) -> None:
+        if scratch:
+            nbytes = sum(n for _, n in src)
+            copy(*_pair_pieces([(int(scratch), nbytes)], src))
+            copy(*_pair_pieces(dst, [(int(scratch), nbytes)]))
+        else:
+            copy(*_pair_pieces(dst, src))
+
+
+def _pattern(seed: int, nbytes: int) -> np.ndarray:
+    words = (np.arange(-(-nbytes // 8), dtype=np.uint64) + np.uint64(seed & _U64)) * np.uint64(0x9E3779B97F4A7C15)
+    words ^= words >> np.uint64(29)
+    return words.view(np.uint8)[:nbytes].copy()
+
+
+def _seed(numa: int, offset: int, which: int) -> int:
+    return (int(numa) * 0x100000001B3 + int(offset) * 0x9E3779B1 + which * 0x85EBCA77) & _U64
+
+
+def _wrapped_images(start: int, nbytes: int, wrap: int) -> List[Tuple[int, int]]:
+    """Where the bytes of [start, start + nbytes) at or past `wrap` would land modulo `wrap`, outside the range."""
+    out = []
+    pos, end = start, start + nbytes
+    while pos < end:
+        step = min(end, (pos // wrap + 1) * wrap) - pos
+        if pos >= wrap:
+            image = pos % wrap
+            lo, hi = max(image, start), min(image + step, end)
+            if lo >= hi:
+                out.append((image, step))
+            else:  # the part of the image inside the probed range itself cannot hold a sentinel
+                out += [(s, e - s) for s, e in ((image, lo), (hi, image + step)) if e > s]
+        pos += step
+    return out
+
+
+def _free_slot(size: int, nbytes: int, taken: Sequence[Tuple[int, int]]) -> Optional[int]:
+    """The first `nbytes`-aligned offset where `nbytes` fit in [0, size) clear of every (start, length) of `taken`."""
+    for start in range(0, size - nbytes + 1, nbytes):
+        if all(start + nbytes <= s or s + n <= start for s, n in taken):
+            return start
+    return None
+
+
+def _pair_pieces(dst: Sequence[Tuple[int, int]], src: Sequence[Tuple[int, int]]):
+    """(dsts, srcs, sizes) copying the concatenation of `src` pieces onto the concatenation of `dst` pieces."""
+    dsts, srcs, sizes = [], [], []
+    i = j = 0
+    da, dn = dst[0]
+    sa, sn = src[0]
+    while True:
+        n = min(dn, sn)
+        dsts.append(da)
+        srcs.append(sa)
+        sizes.append(n)
+        da, dn, sa, sn = da + n, dn - n, sa + n, sn - n
+        if dn == 0:
+            i += 1
+            if i == len(dst):
+                break
+            da, dn = dst[i]
+        if sn == 0:
+            j += 1
+            if j == len(src):
+                break
+            sa, sn = src[j]
+    return dsts, srcs, sizes
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# cuMem host-NUMA allocations (option 2, the default)
+
+
+class CuMemDriver:
+    """The CUDA driver calls of the cuMem arena, through cuda-python (imported here, lazily). Tests stand in for it.
+
+    The calls and their order are the probes' (05_tests/gpu/ctx_l1_2node/host_fabric.py, posixfd_test.py): cuMemCreate
+    of a PINNED allocation at a HOST_NUMA location, cuMemExportToShareableHandle per handle type,
+    cuMemImportFromShareableHandle, cuMemAddressReserve / cuMemMap / cuMemSetAccess. Every call runs in the context of
+    the device last given to `use` (its primary context)."""
+
+    def __init__(self):
+        try:
+            from cuda.bindings import driver as cu
+        except ImportError:  # older cuda-python
+            from cuda import cuda as cu
+        self.cu = cu
+        self._ck(cu.cuInit(0), "cuInit")
+        self._contexts: Dict[int, object] = {}
+        self._streams: Dict[int, object] = {}
+        self._device: Optional[int] = None
+
+    def _ck(self, ret, what: str):
+        cu = self.cu
+        err, values = (ret[0], ret[1:]) if isinstance(ret, tuple) else (ret, ())
+        if err != cu.CUresult.CUDA_SUCCESS:
+            try:
+                name = cu.cuGetErrorName(err)[1]
+                name = name.decode() if isinstance(name, bytes) else str(name)
+            except Exception:  # noqa: BLE001
+                name = str(err)
+            raise ArenaError(f"{what} failed: {name}")
+        if not values:
+            return None
+        return values[0] if len(values) == 1 else values
+
+    def use(self, device: int) -> None:
+        """Make `device`'s primary context current on the calling thread (retained once per process)."""
+        cu = self.cu
+        if int(device) not in self._contexts:
+            dev = self._ck(cu.cuDeviceGet(int(device)), "cuDeviceGet")
+            self._contexts[int(device)] = self._ck(cu.cuDevicePrimaryCtxRetain(dev), "cuDevicePrimaryCtxRetain")
+        self._ck(cu.cuCtxSetCurrent(self._contexts[int(device)]), "cuCtxSetCurrent")
+        self._device = int(device)
+
+    def _prop(self, numa: int, handle_types: int):
+        cu = self.cu
+        prop = cu.CUmemAllocationProp()
+        prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+        location = cu.CUmemLocation()
+        location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+        location.id = int(numa)
+        prop.location = location
+        try:
+            prop.requestedHandleTypes = int(handle_types)
+        except Exception:  # noqa: BLE001 - an enum-typed field: the combined value through the enum
+            prop.requestedHandleTypes = cu.CUmemAllocationHandleType(int(handle_types))
+        return prop
+
+    def granularity(self, numa: int, handle_types: int) -> int:
+        flag = self.cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
+        return int(self._ck(self.cu.cuMemGetAllocationGranularity(self._prop(numa, handle_types), flag),
+                            "cuMemGetAllocationGranularity"))
+
+    def create(self, size: int, numa: int, handle_types: int) -> int:
+        return int(self._ck(self.cu.cuMemCreate(int(size), self._prop(numa, handle_types), 0),
+                            f"cuMemCreate(HOST_NUMA {numa}, handles {handle_types:#x})"))
+
+    def reserve(self, size: int, align: int) -> int:
+        return int(self._ck(self.cu.cuMemAddressReserve(int(size), int(align), 0, 0), "cuMemAddressReserve"))
+
+    def free_va(self, va: int, size: int) -> None:
+        self._ck(self.cu.cuMemAddressFree(self.cu.CUdeviceptr(int(va)), int(size)), "cuMemAddressFree")
+
+    def map(self, va: int, size: int, handle: int) -> None:
+        self._ck(self.cu.cuMemMap(int(va), int(size), 0, int(handle), 0), "cuMemMap")
+
+    def unmap(self, va: int, size: int) -> None:
+        self._ck(self.cu.cuMemUnmap(int(va), int(size)), "cuMemUnmap")
+
+    def release(self, handle: int) -> None:
+        self._ck(self.cu.cuMemRelease(int(handle)), "cuMemRelease")
+
+    def set_access(self, va: int, size: int, devices: Sequence[int], host_numa: Optional[int]) -> None:
+        """Read-write access for each device and, with `host_numa`, for the CPU (HOST_NUMA location; HOST if the
+        driver refuses that)."""
+        cu = self.cu
+
+        def desc(kind, ident):
+            location = cu.CUmemLocation()
+            location.type = kind
+            location.id = int(ident)
+            d = cu.CUmemAccessDesc()
+            d.location = location
+            d.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            return d
+
+        descs = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, d) for d in devices]
+        if host_numa is None:
+            self._ck(cu.cuMemSetAccess(int(va), int(size), descs, len(descs)), "cuMemSetAccess")
+            return
+        try:
+            host = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA, host_numa)]
+            self._ck(cu.cuMemSetAccess(int(va), int(size), descs + host, len(descs) + 1), "cuMemSetAccess(HOST_NUMA)")
+        except ArenaError:
+            host = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0)]
+            self._ck(cu.cuMemSetAccess(int(va), int(size), descs + host, len(descs) + 1), "cuMemSetAccess(HOST)")
+
+    def export(self, handle: int, kind: str):
+        """FABRIC handle bytes, or a POSIX file descriptor (int, valid in this process)."""
+        cu = self.cu
+        if kind == "fabric":
+            blob = self._ck(cu.cuMemExportToShareableHandle(
+                int(handle), cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0),
+                "cuMemExportToShareableHandle(FABRIC)")
+            return bytes(blob.data) if hasattr(blob, "data") else bytes(blob)
+        return int(self._ck(cu.cuMemExportToShareableHandle(
+            int(handle), cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0),
+            "cuMemExportToShareableHandle(POSIX_FD)"))
+
+    def import_handle(self, value, kind: str) -> int:
+        cu = self.cu
+        if kind == "fabric":
+            return int(self._ck(cu.cuMemImportFromShareableHandle(
+                bytes(value), cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC),
+                "cuMemImportFromShareableHandle(FABRIC)"))
+        return int(self._ck(cu.cuMemImportFromShareableHandle(
+            int(value), cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
+            "cuMemImportFromShareableHandle(POSIX_FD)"))
+
+    def copy_sync(self, dsts: Sequence[int], srcs: Sequence[int], sizes: Sequence[int]) -> None:
+        """Copy-engine copies on a stream of the current device, then wait for them."""
+        cu = self.cu
+        device = -1 if self._device is None else self._device
+        if device not in self._streams:
+            self._streams[device] = self._ck(cu.cuStreamCreate(1), "cuStreamCreate")
+        stream = self._streams[device]
+        for dst, src, n in zip(dsts, srcs, sizes):
+            self._ck(cu.cuMemcpyAsync(int(dst), int(src), int(n), stream), "cuMemcpyAsync")
+        self._ck(cu.cuStreamSynchronize(stream), "cuStreamSynchronize")
+
+    def device_alloc(self, size: int) -> int:
+        return int(self._ck(self.cu.cuMemAlloc(int(size)), "cuMemAlloc"))
+
+    def device_free(self, address: int) -> None:
+        self._ck(self.cu.cuMemFree(int(address)), "cuMemFree")
+
+
+class CuMemArena(HostArena):
+    """Option 2: cuMem host-NUMA allocations, FABRIC + POSIX FD exportable (see the module doc)."""
+
+    kind = "cumem"
+
+    def __init__(self, machine: str, segment_bytes: int, driver, *, owner: bool, cpu_access: bool,
+                 device_access: bool, devices: Sequence[int] = ()):
+        super().__init__(machine, segment_bytes, owner=owner, cpu_access=cpu_access, device_access=device_access)
+        self._driver = driver
+        self.devices = [int(d) for d in devices]
+        self.align = 0
+        self.posix_fd = False
+        self.import_handle_kind = ""
+        self._handles: List[int] = []
+        self._maps: List[Tuple[int, int]] = []  # (va, size) mapped
+        self._vas: List[Tuple[int, int]] = []  # (va, size) reserved
+        self._exports: Dict[int, List[dict]] = {}  # owner: per node, per segment {"fabric": hex, "fd": int}
+        self._scratch = 0
+
+    @classmethod
+    def create(cls, machine: str, numa_bytes: Mapping[int, int], *, devices_by_numa: Mapping[int, Sequence[int]],
+               segment_bytes: int = SEGMENT_BYTES, driver=None, cpu_access: bool = True,
+               posix_fd: bool = True) -> "CuMemArena":
+        """Allocate `numa_bytes[n] // segment_bytes` segments on each node n, alternating the node's GPUs
+        (`devices_by_numa[n]`) as their forwarding cards; map them for every listed GPU (the selftest copies with
+        the first) and, with `cpu_access`, for this CPU."""
+        drv = driver if driver is not None else CuMemDriver()
+        devices = sorted({int(d) for ds in devices_by_numa.values() for d in ds})
+        arena = cls(machine, segment_bytes, drv, owner=True, cpu_access=cpu_access, device_access=True,
+                    devices=devices)
+        types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
+        try:
+            for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
+                count = nbytes // segment_bytes
+                cards = [int(d) for d in devices_by_numa.get(numa, ())]
+                if count <= 0:
+                    raise ArenaError(f"NUMA {numa}: {nbytes} B is less than one {segment_bytes} B segment")
+                if not cards:
+                    raise ArenaError(f"NUMA {numa}: no GPU of this node to export its arena through")
+                drv.use(cards[0])
+                types = arena._granularity(numa, types)
+                va = drv.reserve(count * segment_bytes, arena.align)
+                arena._vas.append((va, count * segment_bytes))
+                rows = arena._exports.setdefault(numa, [])
+                for s in range(count):
+                    drv.use(cards[s % len(cards)])
+                    handle, types = arena._create_segment(numa, types)
+                    rows.append({"fabric": drv.export(handle, "fabric").hex(),
+                                 "fd": drv.export(handle, "posix_fd") if types & HANDLE_POSIX_FD else None})
+                    drv.map(va + s * segment_bytes, segment_bytes, handle)
+                    arena._maps.append((va + s * segment_bytes, segment_bytes))
+                drv.use(cards[0])
+                drv.set_access(va, count * segment_bytes, devices, numa if cpu_access else None)
+                arena._bases[numa] = [va + s * segment_bytes for s in range(count)]
+                arena._forward[numa] = [cards[s % len(cards)] for s in range(count)]
+            arena.posix_fd = all(r["fd"] is not None for rows in arena._exports.values() for r in rows)
+        except BaseException:
+            arena.close()
+            raise
+        return arena
+
+    def _granularity(self, numa: int, types: int) -> int:
+        """Set self.align for `types`; FABRIC only if the driver refuses FABRIC + POSIX FD. Returns the types used."""
+        try:
+            gran = self._driver.granularity(numa, types)
+        except ArenaError:
+            if types == HANDLE_FABRIC:
+                raise
+            types = HANDLE_FABRIC
+            gran = self._driver.granularity(numa, types)
+        if self.segment_bytes % gran:
+            raise ArenaError(f"a {self.segment_bytes} B segment is not a multiple of the {gran} B granularity")
+        self.align = max(self.align, int(gran))
+        return types
+
+    def _create_segment(self, numa: int, types: int) -> Tuple[int, int]:
+        """(handle, handle types used): FABRIC only from the first segment on if the driver refuses both types."""
+        try:
+            handle = self._driver.create(self.segment_bytes, numa, types)
+        except ArenaError:
+            if not types & HANDLE_POSIX_FD or self._handles:
+                raise
+            types = HANDLE_FABRIC
+            handle = self._driver.create(self.segment_bytes, numa, types)
+        self._handles.append(handle)
+        return handle, types
+
+    @classmethod
+    def import_export(cls, export: dict, *, handle: str = "posix_fd", device: Optional[int] = None,
+                      cpu_access: bool = False, driver=None, close_fds: bool = True) -> "CuMemArena":
+        """Map another process's cuMem arena: by POSIX FD (this machine: `export` holds FDs valid in THIS process,
+        received over the mover's socket; closed once imported) or by FABRIC handle (any machine of the rack).
+        Access for `device` (its copy engine) and / or this CPU."""
+        if export.get("kind") != cls.kind:
+            raise ArenaError(f"not a cuMem arena export: {export.get('kind')!r}")
+        if handle not in ("posix_fd", "fabric"):
+            raise ArenaError(f"import by {handle!r}: posix_fd or fabric")
+        if device is None and not cpu_access:
+            raise ArenaError("an import needs a device or CPU access")
+        drv = driver if driver is not None else CuMemDriver()
+        if device is not None:
+            drv.use(int(device))
+        seg = int(export["segment_bytes"])
+        arena = cls(export["machine"], seg, drv, owner=False, cpu_access=cpu_access, device_access=device is not None,
+                    devices=() if device is None else (int(device), ))
+        arena.align = int(export.get("align") or seg)
+        fds, kinds = [], set()
+        try:
+            for key, rows in sorted(export["numa"].items(), key=lambda kv: int(kv[0])):
+                numa = int(key)
+                va = drv.reserve(len(rows) * seg, arena.align)
+                arena._vas.append((va, len(rows) * seg))
+                for s, row in enumerate(rows):
+                    # A segment without an FD (the owner's driver refused POSIX FDs) comes in by FABRIC here too.
+                    if handle == "posix_fd" and row.get("fd") is not None:
+                        fds.append(int(row["fd"]))
+                        h = drv.import_handle(int(row["fd"]), "posix_fd")
+                        kinds.add("posix_fd")
+                    else:
+                        h = drv.import_handle(bytes.fromhex(row["fabric"]), "fabric")
+                        kinds.add("fabric")
+                    arena._handles.append(h)
+                    drv.map(va + s * seg, seg, h)
+                    arena._maps.append((va + s * seg, seg))
+                drv.set_access(va, len(rows) * seg, [] if device is None else [int(device)],
+                               numa if cpu_access else None)
+                arena._bases[numa] = [va + s * seg for s in range(len(rows))]
+                arena._forward[numa] = [int(row.get("forward", -1)) for row in rows]
+            arena.import_handle_kind = "+".join(sorted(kinds))
+        except BaseException:
+            arena.close()
+            raise
+        finally:
+            if close_fds:
+                for fd in fds:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+        return arena
+
+    def export(self) -> dict:
+        if not self.owner:
+            raise ArenaError("only the process that allocated a cuMem arena exports it")
+        numa = {}
+        for n, rows in self._exports.items():
+            numa[str(n)] = [{"seg": s, "fabric": r["fabric"], "fd": r["fd"], "forward": self._forward[n][s]}
+                            for s, r in enumerate(rows)]
+        return {"kind": self.kind, "machine": self.machine, "pid": os.getpid(), "segment_bytes": self.segment_bytes,
+                "grain_bytes": GRAIN_BYTES, "align": self.align, "posix_fd": self.posix_fd, "numa": numa}
+
+    def selftest_copier(self) -> Tuple[Optional[CopyFn], int]:
+        if not self.device_access or not self.devices:
+            return None, 0
+        self._driver.use(self.devices[0])
+        if not self._scratch:
+            self._scratch = self._driver.device_alloc(SELFTEST_WINDOW)
+        return self._driver.copy_sync, self._scratch
+
+    def close(self) -> None:
+        """Unmap, release and free in reverse order; close the exported FDs. Errors are collected, then raised."""
+        errors = []
+        for call, args in ([(self._driver.device_free, (self._scratch, ))] if self._scratch else []) + \
+                [(self._driver.unmap, m) for m in reversed(self._maps)] + \
+                [(self._driver.release, (h, )) for h in reversed(self._handles)] + \
+                [(self._driver.free_va, v) for v in reversed(self._vas)]:
+            try:
+                call(*args)
+            except Exception as exc:  # noqa: BLE001 - keep tearing down, report once
+                errors.append(f"{getattr(call, '__name__', call)}: {exc}")
+        for rows in self._exports.values():
+            for r in rows:
+                if r.get("fd") is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(int(r["fd"]))
+        self._scratch, self._maps, self._handles, self._vas, self._exports = 0, [], [], [], {}
+        super().close()
+        if errors:
+            raise ArenaError(f"closing the cuMem arena of {self.machine}: {errors}")
+
+    def describe(self) -> dict:
+        out = super().describe()
+        out.update(posix_fd=self.posix_fd, align=self.align, import_by=self.import_handle_kind or None,
+                   forward={n: list(v) for n, v in self._forward.items()})
+        return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# private memory of one process (options 3 and Mooncake)
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+_libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+MADV_DONTFORK = 10
+MADV_HUGEPAGE = 14
+MADV_POPULATE_WRITE = 23
+PR_SET_PTRACER = 0x59616D61
+PR_SET_PTRACER_ANY = (1 << 64) - 1
+MPOL_DEFAULT, MPOL_PREFERRED = 0, 1
+_SYSCALLS = {"aarch64": {"mbind": 235, "set_mempolicy": 237, "move_pages": 239},
+             "x86_64": {"mbind": 237, "set_mempolicy": 238, "move_pages": 279}}
+
+
+def _syscall(name: str, *args) -> int:
+    nr = _SYSCALLS.get(platform.machine(), {}).get(name)
+    if nr is None:
+        return -1
+    _libc.syscall.restype = ctypes.c_long
+    return int(_libc.syscall(ctypes.c_long(nr), *args))
+
+
+def _nodemask(node: int):
+    mask = (ctypes.c_ulong * 4)()
+    mask[int(node) // 64] = 1 << (int(node) % 64)
+    return mask
+
+
+def numa_prefer(address: int, length: int, node: int) -> bool:
+    """mbind(MPOL_PREFERRED, node) over the range, before its pages are first touched (preferred, not bound: a node
+    short of memory falls back to the other one instead of an OOM kill)."""
+    return _syscall("mbind", ctypes.c_void_p(int(address)), ctypes.c_ulong(int(length)), ctypes.c_int(MPOL_PREFERRED),
+                    _nodemask(node), ctypes.c_ulong(256 + 1), ctypes.c_uint(0)) == 0
+
+
+@contextlib.contextmanager
+def preferred_node(node: int):
+    """The calling thread allocates preferably on `node` inside the block (set_mempolicy; restored after)."""
+    ok = _syscall("set_mempolicy", ctypes.c_int(MPOL_PREFERRED), _nodemask(node), ctypes.c_ulong(256 + 1)) == 0
+    try:
+        yield ok
+    finally:
+        if ok:
+            _syscall("set_mempolicy", ctypes.c_int(MPOL_DEFAULT), None, ctypes.c_ulong(0))
+
+
+def page_nodes(address: int, length: int, samples: int = 16) -> Dict[int, int]:
+    """NUMA node -> how many of `samples` pages spread over the range sit there (move_pages query; -errno if not)."""
+    page = mmap.PAGESIZE
+    first = int(address) - int(address) % page
+    count = max(1, min(samples, int(length) // page))
+    step = max(page, (int(length) // count) // page * page)
+    pages = (ctypes.c_void_p * count)(*[first + i * step for i in range(count)])
+    status = (ctypes.c_int * count)()
+    if _syscall("move_pages", ctypes.c_int(0), ctypes.c_ulong(count), pages, None, status, ctypes.c_int(0)) != 0:
+        return {}
+    out: Dict[int, int] = {}
+    for v in status:
+        out[int(v)] = out.get(int(v), 0) + 1
+    return out
+
+
+def node_cpus(node: int) -> List[int]:
+    """The CPUs of NUMA node `node` (sysfs cpulist), [] if unknown."""
+    try:
+        with open(f"/sys/devices/system/node/node{int(node)}/cpulist") as f:
+            text = f.read().strip()
+    except OSError:
+        return []
+    cpus: List[int] = []
+    for part in filter(None, text.split(",")):
+        lo, _, hi = part.partition("-")
+        cpus += list(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def allow_readers() -> bool:
+    """Let processes of this user read and write this process's memory with process_vm_readv / writev (Yama
+    ptrace_scope 1 allows only descendants otherwise). Always PR_SET_PTRACER_ANY, never one pid: a process has one
+    ptracer exception, and Open MPI may already have set ANY -- naming a pid would revoke that."""
+    return _libc.prctl(PR_SET_PTRACER, ctypes.c_ulong(PR_SET_PTRACER_ANY), 0, 0, 0) == 0
+
+
+class _IoVec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+for _name in ("process_vm_readv", "process_vm_writev"):
+    getattr(_libc, _name).restype = ctypes.c_ssize_t
+    getattr(_libc, _name).argtypes = [ctypes.c_int, ctypes.POINTER(_IoVec), ctypes.c_ulong, ctypes.POINTER(_IoVec),
+                                      ctypes.c_ulong, ctypes.c_ulong]
+
+
+def _vm_copy(write: bool, pid: int, local: int, remote: int, nbytes: int) -> None:
+    """One kernel copy between `local` here and `remote` in process `pid` (the GIL released); OSError if short."""
+    fn = _libc.process_vm_writev if write else _libc.process_vm_readv
+    done = 0
+    while done < nbytes:
+        here = _IoVec(int(local) + done, int(nbytes) - done)
+        there = _IoVec(int(remote) + done, int(nbytes) - done)
+        got = fn(int(pid), ctypes.byref(here), 1, ctypes.byref(there), 1, 0)
+        if got <= 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"process_vm_{'writev' if write else 'readv'} pid {pid} at {int(remote) + done:#x}: "
+                               f"{os.strerror(err)}")
+        done += int(got)
+
+
+class _AnonMapping:
+    """Phase 1's HostRing (dep_kvcm_extent.py:785-845) for one node: anonymous, private to this process, NUMA
+    preferred before the first touch, transparent huge pages where the kernel gives them, excluded from children,
+    pre-faulted and mlocked here, at start-up, never later."""
+
+    def __init__(self, nbytes: int, numa: Optional[int], *, huge: bool = True, lock: bool = True,
+                 populate: bool = True):
+        self.map_bytes = -(-int(nbytes) // mmap.PAGESIZE) * mmap.PAGESIZE
+        self._map = mmap.mmap(-1, self.map_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS,
+                              prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        self._view = np.frombuffer(self._map, dtype=np.uint8)
+        self.base = int(self._view.ctypes.data)
+        base = ctypes.c_void_p(self.base)
+        self.numa_bound = bool(numa is not None and numa >= 0 and numa_prefer(self.base, self.map_bytes, numa))
+        self.huge = bool(huge) and _libc.madvise(base, self.map_bytes, MADV_HUGEPAGE) == 0
+        _libc.madvise(base, self.map_bytes, MADV_DONTFORK)
+        if populate and _libc.madvise(base, self.map_bytes, MADV_POPULATE_WRITE) != 0:
+            self._view[::mmap.PAGESIZE] = 0  # older kernels: touch every page
+        self.locked = bool(lock) and _libc.mlock(base, self.map_bytes) == 0
+
+    def close(self) -> None:
+        self._view = None
+        try:
+            self._map.close()
+        except (BufferError, ValueError):
+            pass  # a view still alive: the mapping goes with the process
+
+
+class _PrivateArena(HostArena):
+    """Memory private to the process that allocated it: CPU access there; other processes of this machine reach it
+    with process_vm_readv / writev (`export` gives pid and addresses; `import_export` a ProcessArenaView)."""
+
+    def export(self) -> dict:
+        if not self.owner:
+            raise ArenaError(f"only the owner exports a {self.kind} arena")
+        return {"kind": self.kind, "machine": self.machine, "pid": os.getpid(), "segment_bytes": self.segment_bytes,
+                "grain_bytes": GRAIN_BYTES, "readers": self.readers_allowed,
+                "numa": {str(n): [[b, self.segment_bytes] for b in bases] for n, bases in self._bases.items()},
+                "forward": {str(n): list(v) for n, v in self._forward.items()}}
+
+    readers_allowed = False
+
+    def allow_readers(self) -> bool:
+        """Open this process to process_vm_readv / writev of this user's processes (before exporting)."""
+        self.readers_allowed = allow_readers()
+        return self.readers_allowed
+
+    def selftest_copier(self) -> Tuple[Optional[CopyFn], int]:
+        return None, 0  # no copy engine reaches it here unless the caller registered it and passes `copy`
+
+
+class AnonArena(_PrivateArena):
+    """Option 3 (the fallback): one anonymous private mapping per node, cut into segments (see `_AnonMapping`)."""
+
+    kind = "anon"
+
+    def __init__(self, machine: str, segment_bytes: int):
+        super().__init__(machine, segment_bytes, owner=True, cpu_access=True, device_access=False)
+        self._maps: List[_AnonMapping] = []
+
+    @classmethod
+    def create(cls, machine: str, numa_bytes: Mapping[int, int], *, segment_bytes: int = SEGMENT_BYTES,
+               huge: bool = True, lock: bool = True, populate: bool = True) -> "AnonArena":
+        arena = cls(machine, segment_bytes)
+        try:
+            for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
+                count = nbytes // segment_bytes
+                if count <= 0:
+                    raise ArenaError(f"NUMA {numa}: {nbytes} B is less than one {segment_bytes} B segment")
+                m = _AnonMapping(count * segment_bytes, numa, huge=huge, lock=lock, populate=populate)
+                arena._maps.append(m)
+                arena._bases[numa] = [m.base + s * segment_bytes for s in range(count)]
+                arena._forward[numa] = [-1] * count
+        except BaseException:
+            arena.close()
+            raise
+        return arena
+
+    def close(self) -> None:
+        for m in self._maps:
+            m.close()
+        self._maps = []
+        super().close()
+
+    def describe(self) -> dict:
+        out = super().describe()
+        out.update(numa_preferred=[m.numa_bound for m in self._maps], huge=[m.huge for m in self._maps],
+                   locked=[m.locked for m in self._maps],
+                   pages_on={n: page_nodes(b[0], self.nbytes(n)) for n, b in self._bases.items()})
+        return out
+
+
+def _mooncake_engine(hostname: str, metadata_server: str, protocol: str, device_name: str):
+    from mooncake.engine import TransferEngine  # public Python API, imported only for this backend
+
+    engine = TransferEngine()
+    status = engine.initialize(hostname, metadata_server, protocol, device_name)
+    if status != 0:
+        raise ArenaError(f"Mooncake TransferEngine.initialize({hostname!r}, {metadata_server!r}, {protocol!r}) "
+                         f"returned {status}")
+    return engine
+
+
+class MooncakeArena(_PrivateArena):
+    """Mooncake as the host allocator (see the module doc): one `allocate_managed_buffer` per segment."""
+
+    kind = "mooncake"
+
+    def __init__(self, machine: str, segment_bytes: int, engine, segment_name: str):
+        super().__init__(machine, segment_bytes, owner=True, cpu_access=True, device_access=False)
+        self._engine = engine
+        self.segment_name = segment_name
+        self._buffers: List[Tuple[int, int]] = []
+        self.numa_policy: List[bool] = []
+
+    @classmethod
+    def create(cls, machine: str, numa_bytes: Mapping[int, int], *, segment_bytes: int = SEGMENT_BYTES,
+               engine=None, hostname: str = "", protocol: str = "rdma", device_name: str = "",
+               metadata_server: str = "P2PHANDSHAKE", populate: bool = True) -> "MooncakeArena":
+        limit = os.environ.get("MC_MAX_MR_SIZE", "").strip()
+        if limit and int(limit) > MOONCAKE_MAX_MR_BYTES:
+            raise ArenaError(f"MC_MAX_MR_SIZE={limit}: above {MOONCAKE_MAX_MR_BYTES} B a registration wraps past 2^32 "
+                             "bytes (2014982 / 2030614)")
+        os.environ.setdefault("MC_MAX_MR_SIZE", str(MOONCAKE_MAX_MR_BYTES))  # read by the engine at registration
+        hostname = hostname or socket.gethostname()
+        te = engine if engine is not None else _mooncake_engine(hostname, metadata_server, protocol, device_name)
+        arena = cls(machine, segment_bytes, te, f"{hostname}:{te.get_rpc_port()}")
+        try:
+            for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
+                count = nbytes // segment_bytes
+                if count <= 0:
+                    raise ArenaError(f"NUMA {numa}: {nbytes} B is less than one {segment_bytes} B segment")
+                bases = []
+                for _ in range(count):
+                    # A registration pins (and so first-touches) the pages on the calling thread: prefer the node.
+                    with preferred_node(numa) as ok:
+                        address = int(te.allocate_managed_buffer(segment_bytes))
+                    if not address:
+                        raise ArenaError(f"Mooncake allocate_managed_buffer({segment_bytes}) failed on NUMA {numa}")
+                    arena._buffers.append((address, segment_bytes))
+                    ok = numa_prefer(address, segment_bytes, numa) or ok  # pages not touched yet (TCP) follow it
+                    arena.numa_policy.append(bool(ok))
+                    _libc.madvise(ctypes.c_void_p(address), segment_bytes, MADV_DONTFORK)
+                    if populate:
+                        _libc.madvise(ctypes.c_void_p(address), segment_bytes, MADV_POPULATE_WRITE)
+                    bases.append(address)
+                arena._bases[numa] = bases
+                arena._forward[numa] = [-1] * count
+        except BaseException:
+            arena.close()
+            raise
+        return arena
+
+    def export(self) -> dict:
+        out = super().export()
+        out["segment_name"] = self.segment_name  # what another machine's transfer engine opens (network path)
+        return out
+
+    def close(self) -> None:
+        for address, nbytes in reversed(self._buffers):
+            with contextlib.suppress(Exception):
+                self._engine.free_managed_buffer(address, nbytes)
+        self._buffers = []
+        super().close()
+
+    def describe(self) -> dict:
+        out = super().describe()
+        out.update(segment_name=self.segment_name, numa_policy=self.numa_policy,
+                   mc_max_mr_size=os.environ.get("MC_MAX_MR_SIZE"),
+                   pages_on={n: page_nodes(b[0], self.segment_bytes) for n, b in self._bases.items()})
+        return out
+
+
+class ProcessArenaView(HostArena):
+    """A private arena (anon / mooncake) of another process of this machine: not mapped here; its bytes are read and
+    written with process_vm_readv / writev into and out of buffers of this process."""
+
+    def __init__(self, export: dict):
+        super().__init__(export["machine"], int(export["segment_bytes"]), owner=False, cpu_access=False,
+                         device_access=False)
+        self.kind = str(export["kind"])
+        self.pid = int(export["pid"])
+        for key, rows in export["numa"].items():
+            self._bases[int(key)] = [int(b) for b, _ in rows]
+        for key, row in export.get("forward", {}).items():
+            self._forward[int(key)] = [int(v) for v in row]
+
+    def peer_address(self, grains: Grains) -> int:
+        """Where the run is in the owner's address space."""
+        return self._resolve(grains)
+
+    def read(self, grains: Grains, local: int, nbytes: Optional[int] = None) -> None:
+        """Copy the run (or its first `nbytes`) into `local`, an address of this process."""
+        _vm_copy(False, self.pid, local, self._resolve(grains), grains.count * GRAIN_BYTES if nbytes is None
+                 else int(nbytes))
+
+    def write(self, grains: Grains, local: int, nbytes: Optional[int] = None) -> None:
+        """Copy `local` (the run's bytes, or its first `nbytes`) into the run."""
+        _vm_copy(True, self.pid, local, self._resolve(grains), grains.count * GRAIN_BYTES if nbytes is None
+                 else int(nbytes))
+
+    def export(self) -> dict:
+        raise ArenaError("a view is not exported; its owner exports the arena")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# factories
+
+
+def create_arena(machine: str, numa_bytes: Mapping[int, int], *, kind: Optional[str] = None, **options) -> HostArena:
+    """This machine's arena, `kind` (default `settings().arena`: cumem | anon | mooncake). `options` go to the
+    backend's `create` (cumem: devices_by_numa, driver; mooncake: engine, hostname, protocol, device_name)."""
+    if kind is None:
+        from . import settings
+
+        kind = settings().arena
+    backends = {"cumem": CuMemArena, "anon": AnonArena, "mooncake": MooncakeArena}
+    if kind not in backends:
+        raise ArenaError(f"host arena {kind!r}: one of {sorted(backends)}")
+    return backends[kind].create(machine, numa_bytes, **options)
+
+
+def import_export(export: dict, **options) -> HostArena:
+    """Another process's arena from its `export()`: a cuMem arena is mapped here (`CuMemArena.import_export`
+    options: handle, device, cpu_access, driver); a private one comes back as a ProcessArenaView."""
+    kind = export.get("kind")
+    if kind == CuMemArena.kind:
+        return CuMemArena.import_export(export, **options)
+    if kind in (AnonArena.kind, MooncakeArena.kind):
+        return ProcessArenaView(export)
+    raise ArenaError(f"unknown arena export kind {kind!r}")

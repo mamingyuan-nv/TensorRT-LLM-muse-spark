@@ -1,0 +1,288 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Stand-ins for the data-plane tests of the unified KV pool (kv_pool/arena.py, remote.py, mover.py): the CUDA
+driver of the cuMem arena, Mooncake's transfer engine, and a copy stream that runs its copies only when an event
+after them is waited for. Not a test module (no test_ prefix); the tests import it from their own directory."""
+
+import ctypes
+import importlib
+import importlib.abc
+import importlib.machinery
+import itertools
+import os
+import sys
+from typing import Dict, List, Optional, Tuple
+
+PKG = "tensorrt_llm._torch.pyexecutor.kv_pool"
+
+
+class _PoolFiles(importlib.abc.MetaPathFinder):
+    """Finds the kv_pool package and its modules in the tree's files, ahead of any finder that would hand out a
+    stand-in for them (the local CPU harness stands in for every tensorrt_llm module outside its allow-list)."""
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname == PKG or fullname.startswith(PKG + "."):
+            return importlib.machinery.PathFinder.find_spec(fullname, path)
+        return None
+
+
+def load_kv_pool():
+    """The real kv_pool package (and, through it, its modules)."""
+    if not any(isinstance(f, _PoolFiles) for f in sys.meta_path):
+        sys.meta_path.insert(0, _PoolFiles())
+    for name in [n for n in sys.modules if n == PKG or n.startswith(PKG + ".")]:
+        if getattr(sys.modules[name], "__file__", None) is None:
+            del sys.modules[name]  # a stand-in imported before the finder was in place
+    return importlib.import_module(PKG)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# libc mmap: VA reservations and fixed mappings, as cuMemAddressReserve / cuMemMap make them
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.mmap.restype = ctypes.c_void_p
+_libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+_libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+PROT_NONE, PROT_RW = 0, 3
+MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_NORESERVE = 0x01, 0x02, 0x10, 0x20, 0x4000
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+
+def _mmap(address, size, prot, flags, fd=-1):
+    got = _libc.mmap(address, size, prot, flags, fd, 0)
+    if got is None or got == MAP_FAILED:
+        raise OSError(ctypes.get_errno(), f"mmap({address}, {size}) failed")
+    return int(got)
+
+
+class FakeCuMemDriver:
+    """Stands in for arena.CuMemDriver. An allocation is a memfd (its bytes are real); a VA reservation is a
+    PROT_NONE mapping; cuMemMap maps the memfd over it (MAP_FIXED | MAP_SHARED), so two mappings of one allocation
+    alias the same bytes, as two imports of one cuMem allocation do. FABRIC handles are tokens of a registry shared by
+    every FakeCuMemDriver of the process (another "machine" imports by token); POSIX FDs are real dup'd memfds.
+
+    Fault switches: `refuse_posix_fd` (cuMemCreate refuses FABRIC + POSIX FD together), `wrap` = (base, modulus,
+    span): a copy touching base + x for modulus <= x < span touches base + x % modulus instead (a registration that
+    wraps)."""
+
+    fabric: Dict[bytes, int] = {}
+
+    def __init__(self, gran: int = 1 << 20, refuse_posix_fd: bool = False):
+        self.gran = gran
+        self.refuse_posix_fd = refuse_posix_fd
+        self.wrap: Optional[Tuple[int, int, int]] = None
+        self.calls: List[tuple] = []
+        self.handles: Dict[int, dict] = {}
+        self.vas: Dict[int, int] = {}
+        self.maps: Dict[int, Tuple[int, int]] = {}
+        self.access: List[tuple] = []
+        self.current: Optional[int] = None
+        self.copies = 0
+        self._ids = itertools.count(1)
+        self._device_buffers: Dict[int, ctypes.Array] = {}
+
+    def use(self, device):
+        self.current = int(device)
+        self.calls.append(("use", int(device)))
+
+    def granularity(self, numa, handle_types):
+        self.calls.append(("granularity", numa, handle_types))
+        return self.gran
+
+    def create(self, size, numa, handle_types):
+        from tensorrt_llm._torch.pyexecutor.kv_pool.arena import HANDLE_POSIX_FD, ArenaError
+
+        self.calls.append(("create", size, numa, handle_types, self.current))
+        if self.refuse_posix_fd and handle_types & HANDLE_POSIX_FD:
+            raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_NOT_SUPPORTED")
+        fd = os.memfd_create("fake-cumem")
+        os.ftruncate(fd, size)
+        return self._handle(fd, size, numa=numa, types=handle_types, device=self.current)
+
+    def _handle(self, fd, size, **info):
+        h = next(self._ids)
+        self.handles[h] = dict(fd=fd, size=size, **info)
+        return h
+
+    def reserve(self, size, align):
+        va = _mmap(None, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)
+        self.vas[va] = size
+        return va
+
+    def free_va(self, va, size):
+        _libc.munmap(va, size)
+        del self.vas[va]
+
+    def map(self, va, size, handle):
+        if _mmap(va, size, PROT_RW, MAP_SHARED | MAP_FIXED, self.handles[handle]["fd"]) != va:
+            raise OSError("fixed mapping moved")
+        self.maps[va] = (size, handle)
+
+    def unmap(self, va, size):
+        _mmap(va, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE)
+        del self.maps[va]
+
+    def release(self, handle):
+        os.close(self.handles.pop(handle)["fd"])
+
+    def set_access(self, va, size, devices, host_numa):
+        self.access.append((va, size, tuple(devices), host_numa))
+
+    def export(self, handle, kind):
+        fd = self.handles[handle]["fd"]
+        if kind == "fabric":
+            token = os.urandom(16)
+            FakeCuMemDriver.fabric[token] = os.dup(fd)
+            return token
+        return os.dup(fd)
+
+    def import_handle(self, value, kind):
+        fd = os.dup(FakeCuMemDriver.fabric[bytes(value)] if kind == "fabric" else int(value))
+        self.calls.append(("import", kind))
+        return self._handle(fd, os.fstat(fd).st_size, imported=kind)
+
+    def _wrapped(self, address, nbytes):
+        if self.wrap is None:
+            return [(address, nbytes)]
+        base, modulus, span = self.wrap
+        out = []
+        while nbytes > 0:
+            off = address - base
+            if not 0 <= off < span:
+                return out + [(address, nbytes)]
+            step = min(nbytes, modulus - off % modulus, span - off)
+            out.append((address if off < modulus else base + off % modulus, step))
+            address, nbytes = address + step, nbytes - step
+        return out
+
+    def copy_sync(self, dsts, srcs, sizes):
+        for dst, src, n in zip(dsts, srcs, sizes):
+            self.copies += 1
+            data = b"".join(ctypes.string_at(a, k) for a, k in self._wrapped(int(src), int(n)))
+            done = 0
+            for a, k in self._wrapped(int(dst), int(n)):
+                ctypes.memmove(a, data[done:done + k], k)
+                done += k
+
+    def device_alloc(self, size):
+        buf = (ctypes.c_ubyte * int(size))()
+        self._device_buffers[ctypes.addressof(buf)] = buf
+        return ctypes.addressof(buf)
+
+    def device_free(self, address):
+        del self._device_buffers[int(address)]
+
+    def live(self) -> dict:
+        return {"handles": len(self.handles), "maps": len(self.maps), "vas": len(self.vas),
+                "device_buffers": len(self._device_buffers)}
+
+
+class FakeTransferEngine:
+    """Stands in for mooncake.engine.TransferEngine (the calls MooncakeArena makes)."""
+
+    def __init__(self, port: int = 17777):
+        self.port = port
+        self.buffers: Dict[int, ctypes.Array] = {}
+        self.freed: List[Tuple[int, int]] = []
+
+    def get_rpc_port(self):
+        return self.port
+
+    def allocate_managed_buffer(self, length):
+        buf = (ctypes.c_ubyte * int(length))()
+        self.buffers[ctypes.addressof(buf)] = buf
+        return ctypes.addressof(buf)
+
+    def free_managed_buffer(self, address, length):
+        self.freed.append((int(address), int(length)))
+        self.buffers.pop(int(address))
+        return 0
+
+
+class StreamOrderedCopies:
+    """A copy stream as CUDA runs it, for remote.BatchCopier (its `engine` and its `events`). `copy` (l1_peer
+    CopyEngine.copy) only queues the copies; they run, in order, when an event recorded after them is waited for
+    (`wait`) -- the latest a real stream may be (cudaMemcpyBatchAsync with srcAccessOrderStream reads its source when
+    the stream reaches the copy). `host_write` / `host_read` are the CPU touching host bytes: a write into bytes a
+    queued copy still has to read or write, or a read of bytes a queued copy still has to write, is recorded in
+    `violations` (I3: the staging reuse of 11-22)."""
+
+    def __init__(self, fail_on_call: Optional[int] = None):
+        self.issued: List[list] = []  # [dst, src, n, ran]
+        self.violations: List[tuple] = []
+        self.calls = 0
+        self.batch_sizes: List[int] = []
+        self.pending_at_call: List[int] = []
+        self.waits = 0
+        self.fail_on_call = fail_on_call
+
+    @property
+    def pending(self):
+        return [(d, s, n) for d, s, n, ran in self.issued if not ran]
+
+    # CopyEngine
+    def copy(self, dsts, srcs, sizes, stream):
+        self.calls += 1
+        if self.fail_on_call is not None and self.calls == self.fail_on_call:
+            self.issued += [[int(d), int(s), int(n), False] for d, s, n in list(zip(dsts, srcs, sizes))[:1]]
+            raise RuntimeError("cudaMemcpyAsync failed: injected")
+        self.pending_at_call.append(len(self.pending))
+        self.batch_sizes.append(len(sizes))
+        self.issued += [[int(d), int(s), int(n), False] for d, s, n in zip(dsts, srcs, sizes)]
+        return "batched"
+
+    # events
+    def record(self, stream):
+        return len(self.issued)
+
+    def wait(self, mark):
+        self.waits += 1
+        for c in self.issued[:mark]:
+            if not c[3]:
+                ctypes.memmove(c[0], c[1], c[2])
+                c[3] = True
+
+    def query(self, mark):
+        return all(c[3] for c in self.issued[:mark])
+
+    def release(self, mark):
+        pass
+
+    # the CPU
+    def host_write(self, address, nbytes):
+        for dst, src, n in self.pending:
+            for what, start in (("read", src), ("write", dst)):
+                if start < address + nbytes and address < start + n:
+                    self.violations.append(("cpu write", what, address, nbytes, start, n))
+
+    def host_read(self, address, nbytes):
+        for dst, _src, n in self.pending:
+            if dst < address + nbytes and address < dst + n:
+                self.violations.append(("cpu read", "write", address, nbytes, dst, n))
+
+
+class FakeClock:
+    """time.monotonic / time.sleep for token-bucket tests: sleeping advances the clock."""
+
+    def __init__(self, t: float = 100.0):
+        self.t = t
+        self.slept: List[float] = []
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.t += seconds
