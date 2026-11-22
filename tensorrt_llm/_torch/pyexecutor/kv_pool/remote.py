@@ -17,8 +17,10 @@ copies with an event per batch, and the source token buckets.
 
 - `RemoteArenas`: the arenas of the other machines, imported by FABRIC handle (the exports the directory hands out)
   on a background thread as they arrive, next to this machine's own (imported from the mover by POSIX FD,
-  `set_local`). `address(grains)` resolves a grain run of any machine. A machine whose arena is not imported yet
-  raises `NotReady`: "not yet" is never "absent" (I5) -- the caller waits, bounded and counted.
+  `set_local`); and the device arenas (ranks' spare HBM, arena.CuMemDeviceArena) of every machine, this one
+  included, by FABRIC too, but the one this process owns (`add_owned`). `address(grains)` resolves a grain run of
+  any arena by (machine, location). An arena not imported yet raises `NotReady`: "not yet" is never "absent" (I5) --
+  the caller waits, bounded and counted.
 - `BatchCopier`: the copy engine on one stream through l1_peer's `CopyEngine` (fabric.py:534: one
   cudaMemcpyBatchAsync per batch, every source read when the stream reaches its copy; an engine that declares
   `takes_arrays` gets each batch's int64 arrays as they are, no Python object per copy), in batches of at least
@@ -30,7 +32,9 @@ copies with an event per batch, and the source token buckets.
   reuse, 2113356, and 024ff7715a).
 - `SourceLimits`: one token bucket per source forwarding card (`CARD_BPS`, 25 GB/s) and one per source machine
   (`MACHINE_BPS`, 60 GB/s), each times `share`, this process's part of a source's budget; copies of this machine's
-  own arena are not limited (I9: a load is paced by its sources only, never per step). A submit's bytes reserve
+  own host arena are not limited (I9: a load is paced by its sources only, never per step). A device arena's reads
+  cross its GPU's NVLink, so they take that GPU's card bucket even on this machine (ctx DEP4 pool reads: +0.14% at
+  25 GB/s, 2115791). A submit's bytes reserve
   their source's buckets batch by batch, and at most `max_inflight` batches are queued on the stream, so the pacing
   holds on the wire, not just at issue. No write crosses machines (M0c 2122981: the writer's own arena only), so the
   buckets pace reads.
@@ -48,7 +52,7 @@ from typing import Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, S
 
 import numpy as np
 
-from .arena import ArenaError, HostArena, clip_pieces, import_export, pair_pieces
+from .arena import ArenaError, CuMemDeviceArena, HostArena, clip_pieces, import_export, is_device_location, pair_pieces
 from .protocol import GRAIN_BYTES, Grains
 
 __all__ = [
@@ -70,7 +74,9 @@ __all__ = [
 CARD_BPS = 25e9
 MACHINE_BPS = 60e9
 MIN_BATCH_PAGES = 32
-Source = Optional[Tuple[str, int]]  # (machine, forwarding card) of host memory on another machine; None: this one
+#: (machine, forwarding card) of host memory on another machine; (machine, GPU, "hbm") of a device arena on any
+#: machine; None: this machine's host arena (not paced).
+Source = Optional[Tuple]
 
 
 class NotReady(ArenaError):
@@ -88,9 +94,20 @@ def _identity(export: dict) -> str:
     return json.dumps([export.get("kind"), export.get("pid"), export.get("segment_bytes"), numa], sort_keys=True)
 
 
+def arena_id(export: dict, default_machine: str = "") -> str:
+    """The key of an arena export: its machine for a machine's host arena (the mover's), "<machine>/gpu<device>" for a
+    device arena (a rank's HBM)."""
+    machine = str(export.get("machine") or default_machine)
+    if export.get("kind") == CuMemDeviceArena.kind:
+        return f"{machine}/gpu{int(export['device'])}"
+    return machine
+
+
 class RemoteArenas:
-    """The arenas of every machine of the pool as this process maps them. Built and fed on any thread; the
-    background thread imports; loader / pre-copy threads only resolve addresses."""
+    """The arenas of every machine of the pool as this process maps them: per machine its host arena (the mover's)
+    and any device arenas (ranks' HBM, on any machine, this one included). Built and fed on any thread; the background
+    thread imports; loader / pre-copy threads only resolve addresses. Keys are `arena_id`s; grains find their arena by
+    (machine, location)."""
 
     def __init__(self, machine: str, *, device: Optional[int], importer: Optional[Callable[[dict], HostArena]] = None,
                  start: bool = True, retries: int = 3, backoff_s: float = 0.2, sleep: Callable = time.sleep):
@@ -100,7 +117,9 @@ class RemoteArenas:
         self._retries, self._backoff_s, self._sleep = max(1, int(retries)), float(backoff_s), sleep
         self._cv = threading.Condition()
         self._arenas: Dict[str, HostArena] = {}
+        self._where: Dict[Tuple[str, int], str] = {}  # (machine, location) -> arena id, known from the offer
         self._offered: Dict[str, dict] = {}
+        self._kept: set = set()  # ids this process holds itself (set_local, add_owned): not closed here
         self._queue: Deque[str] = deque()
         self.failed: Dict[str, str] = {}
         self.import_s: Dict[str, float] = {}
@@ -112,36 +131,60 @@ class RemoteArenas:
     def _import_fabric(self, export: dict) -> HostArena:
         return import_export(export, handle="fabric", device=self.device)
 
+    def _register(self, key: str, arena: HostArena) -> None:
+        """Under self._cv: `arena` serves every location it maps."""
+        self._arenas[key] = arena
+        for location in arena.numa_nodes:
+            self._where[(arena.machine, int(location))] = key
+
     def set_local(self, arena: HostArena) -> None:
-        """This machine's arena (the mover's, imported by POSIX FD)."""
+        """This machine's host arena (the mover's, imported by POSIX FD)."""
         if arena.machine != self.machine:
             raise ArenaError(f"the local arena is {arena.machine}'s, this process is on {self.machine}")
         with self._cv:
-            self._arenas[self.machine] = arena
+            self._register(self.machine, arena)
+            self._kept.add(self.machine)
+            self._cv.notify_all()
+
+    def add_owned(self, arena: HostArena) -> None:
+        """A device arena this process allocated itself (its rank's spare HBM): resolved here without an import."""
+        key = arena_id(arena.export())
+        with self._cv:
+            self._register(key, arena)
+            self._kept.add(key)
+            self._offered.setdefault(key, arena.export())
             self._cv.notify_all()
 
     def offer(self, exports: Mapping[str, dict]) -> int:
-        """Queue every machine's export not seen yet (this machine's own is skipped: `set_local`); returns how many
-        were queued. An arena no copy engine of another machine can reach (anon, mooncake) is recorded in `failed`;
-        so is a second, different export of a machine (its mover restarted: the run is void)."""
+        """Queue every arena export not seen yet: other machines' host arenas, every device arena but this process's
+        own (keys: machine names or `arena_id`s; each export names its machine). This machine's host arena is
+        skipped (`set_local`). An arena no copy engine of another machine can reach (anon, mooncake) is recorded in
+        `failed`; so is a second, different export of an arena (its owner restarted: the run is void). Returns how
+        many were queued."""
         queued = 0
         with self._cv:
-            for machine, export in exports.items():
-                machine = str(machine)
-                if machine == self.machine:
+            for key, export in exports.items():
+                if not export:
                     continue
-                seen = self._offered.get(machine)
+                key = arena_id(export, str(key))
+                device = export.get("kind") == CuMemDeviceArena.kind
+                machine = str(export.get("machine") or key)
+                if key == self.machine or key in self._kept:
+                    continue
+                seen = self._offered.get(key)
                 if seen is not None:
                     if _identity(seen) != _identity(export):
-                        self.failed[machine] = (f"a second export (pid {export.get('pid')} after {seen.get('pid')}):"
-                                                " its mover restarted")
+                        self.failed[key] = (f"a second export (pid {export.get('pid')} after {seen.get('pid')}): "
+                                            f"its {'rank' if device else 'mover'} restarted")
                     continue
-                self._offered[machine] = export
-                if export.get("kind") != "cumem":
-                    self.failed[machine] = (f"its arena is {export.get('kind')!r}: no copy engine of another machine "
-                                            "reaches it (the network path is not in M1)")
+                self._offered[key] = export
+                for location in export.get("numa", {}):
+                    self._where.setdefault((machine, int(location)), key)
+                if export.get("kind") not in ("cumem", CuMemDeviceArena.kind):
+                    self.failed[key] = (f"its arena is {export.get('kind')!r}: no copy engine of another machine "
+                                        "reaches it (the network path is not in M1)")
                     continue
-                self._queue.append(machine)
+                self._queue.append(key)
                 queued += 1
             self._cv.notify_all()
         return queued
@@ -153,8 +196,8 @@ class RemoteArenas:
             with self._cv:
                 if self._closed or not self._queue:
                     return done
-                machine = self._queue.popleft()
-                export = self._offered[machine]
+                key = self._queue.popleft()
+                export = self._offered[key]
             started, arena, error = time.perf_counter(), None, ""
             for attempt in range(self._retries):
                 try:
@@ -168,10 +211,10 @@ class RemoteArenas:
                 if arena is not None and self._closed:
                     arena.close()
                 elif arena is not None:
-                    self._arenas[machine] = arena
-                    self.import_s[machine] = time.perf_counter() - started
+                    self._register(key, arena)
+                    self.import_s[key] = time.perf_counter() - started
                 else:
-                    self.failed[machine] = error
+                    self.failed[key] = error
                 self._cv.notify_all()
             done += 1
 
@@ -185,40 +228,59 @@ class RemoteArenas:
             self.import_pending()
 
     def wait(self, machines: Sequence[str], timeout: float) -> bool:
-        """True once every machine's arena is mapped; False at `timeout` or as soon as one failed."""
+        """True once every arena offered for each machine (its host arena at least) is mapped; False at `timeout` or as
+        soon as one of them failed."""
         deadline = time.monotonic() + float(timeout)
         with self._cv:
             while True:
-                if any(m in self.failed for m in machines):
+                want = set(machines) | {k for k, e in self._offered.items()
+                                        if str(e.get("machine") or k) in set(machines)}
+                if any(k in self.failed for k in want):
                     return False
-                if all(m in self._arenas for m in machines):
+                if all(k in self._arenas for k in want):
                     return True
                 left = deadline - time.monotonic()
                 if left <= 0:
                     return False
                 self._cv.wait(left)
 
-    def arena(self, machine: str) -> HostArena:
+    def _get(self, key: str, what: str) -> HostArena:
         with self._cv:
-            arena = self._arenas.get(machine)
+            arena = self._arenas.get(key)
             if arena is not None:
                 return arena
-            if machine in self.failed:
-                raise ArenaError(f"the arena of {machine} cannot be used here: {self.failed[machine]}")
-        raise NotReady(f"the arena of {machine} is not imported yet")
+            if key in self.failed:
+                raise ArenaError(f"{what} cannot be used here: {self.failed[key]}")
+        raise NotReady(f"{what} is not imported yet")
+
+    def arena(self, machine: str) -> HostArena:
+        """A machine's host arena."""
+        return self._get(str(machine), f"the arena of {machine}")
+
+    def arena_at(self, machine: str, location: int) -> HostArena:
+        """The arena that holds (machine, location): a host NUMA node or a device location."""
+        with self._cv:
+            key = self._where.get((str(machine), int(location)), str(machine))
+        return self._get(key, f"the arena of {machine} at location {location}")
 
     def address(self, grains: Grains) -> int:
-        return self.arena(grains.machine).address(grains)
+        return self.arena_at(grains.machine, grains.numa).address(grains)
 
     def spans(self, runs: Sequence[Grains]) -> List[Tuple[int, int]]:
         """(address, bytes) of each run, in order (a page may take several runs, on any machine)."""
         return [(self.address(g), g.count * GRAIN_BYTES) for g in runs]
 
     def source(self, grains: Grains) -> Source:
-        """The token-bucket key of copies from / to the run: None on this machine, else (machine, forwarding card)."""
+        """The token-bucket key of copies from / to the run: None for this machine's host arena; (machine,
+        forwarding card) for another machine's; (machine, its GPU, "hbm") for a device arena on any machine -- its
+        reads cross that GPU's NVLink even from this machine, so they are paced too."""
+        arena = self.arena_at(grains.machine, grains.numa)
+        card = arena.forward_device(grains.numa, grains.segment)
+        if is_device_location(grains.numa):
+            return grains.machine, card, "hbm"
         if grains.machine == self.machine:
             return None
-        return grains.machine, self.arena(grains.machine).forward_device(grains.numa, grains.segment)
+        return grains.machine, card
 
     def describe(self) -> dict:
         with self._cv:
@@ -226,11 +288,12 @@ class RemoteArenas:
                     "failed": dict(self.failed), "import_s": {m: round(s, 4) for m, s in self.import_s.items()}}
 
     def close(self) -> None:
-        """Stop importing and unmap the other machines' arenas (no copy may be in flight; the local one stays)."""
+        """Stop importing and unmap the arenas this process imported (no copy may be in flight; the local host
+        arena and the device arena it owns stay with their owners)."""
         with self._cv:
             self._closed = True
-            arenas = [a for m, a in self._arenas.items() if m != self.machine]
-            self._arenas = {m: a for m, a in self._arenas.items() if m == self.machine}
+            arenas = [a for k, a in self._arenas.items() if k not in self._kept]
+            self._arenas = {k: a for k, a in self._arenas.items() if k in self._kept}
             self._cv.notify_all()
         if self._thread.is_alive():
             self._thread.join(timeout=5.0)
@@ -291,7 +354,7 @@ class SourceLimits:
 
     def reserve(self, source: Source, nbytes: int) -> float:
         """Book `nbytes` from / to `source`; the seconds to wait before issuing them."""
-        if source is None or source[0] == self.local_machine:
+        if source is None or (source[0] == self.local_machine and len(source) < 3):  # local HBM is paced too
             with self._lock:
                 self.stats["local_bytes"] += int(nbytes)
             return 0.0

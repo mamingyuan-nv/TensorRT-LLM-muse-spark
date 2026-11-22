@@ -346,3 +346,71 @@ def test_a_window_page_whose_regions_straddle_two_grain_runs_takes_one_copy_per_
     assert ends == [3, 5] and sum(z) == 2 * (e4m3 + bf16)
     with pytest.raises(ka.ArenaError):
         kr.page_copies(regions, [(0x90000000, 6 * GRAIN_BYTES)], to_host=False)  # 6 grains cannot hold the page
+
+
+def test_a_machines_host_and_device_arenas_resolve_by_location_and_local_hbm_reads_are_paced():
+    """Machine m1 exports its host arena (the mover's) and a device arena (a rank's HBM on GPU 2); on this machine
+    m0 one rank owns GPU 0's device arena and another rank's GPU 1 arena is offered like any other."""
+    m1_host = owner_arena("m1", FakeCuMemDriver())
+    m1_dev = ka.CuMemDeviceArena.create("m1", 2, 8 << 20, driver=FakeCuMemDriver())
+    m0_dev1 = ka.CuMemDeviceArena.create("m0", 1, 8 << 20, driver=FakeCuMemDriver())
+    owned = ka.CuMemDeviceArena.create("m0", 0, 8 << 20, driver=FakeCuMemDriver())
+    local = ka.AnonArena.create("m0", {0: SEG}, segment_bytes=SEG, lock=False)
+    drv = FakeCuMemDriver()
+    remote = kr.RemoteArenas("m0", device=0, start=False,
+                             importer=lambda e: ka.import_export(e, handle="fabric", device=0, driver=drv))
+    try:
+        remote.set_local(local)
+        remote.add_owned(owned)
+        exports = {"m1": m1_host.export(), "m1/gpu2": m1_dev.export(), "whatever": m0_dev1.export(),
+                   "m0/gpu0": owned.export()}
+        assert kr.arena_id(m1_dev.export()) == "m1/gpu2" and kr.arena_id(m1_host.export()) == "m1"
+        assert remote.offer(exports) == 3  # this process's own device arena is not imported again
+        g1 = Grains("m1", ka.device_location(2), 0, 3, 2)
+        with pytest.raises(kr.NotReady):
+            remote.address(g1)
+        assert not remote.wait(["m1"], timeout=0)
+        assert remote.import_pending() == 3 and remote.wait(["m1", "m0"], timeout=0)
+        ctypes.memmove(m1_dev.address(g1), b"m1-hbm", 6)
+        assert ctypes.string_at(remote.address(g1), 6) == b"m1-hbm"
+        g0 = Grains("m0", ka.device_location(1), 0, 0, 1)
+        ctypes.memmove(m0_dev1.address(g0), b"gpu1", 4)
+        assert ctypes.string_at(remote.address(g0), 4) == b"gpu1"
+        own = Grains("m0", ka.device_location(0), 0, 1, 1)
+        assert remote.address(own) == owned.address(own)  # resolved in place, no import
+        host1, host0 = Grains("m1", 1, 0, 2, 2), Grains("m0", 0, 0, 1, 1)
+        assert remote.address(host0) == local.address(host0)
+        assert remote.source(host1) == ("m1", 2) and remote.source(host0) is None
+        assert remote.source(g1) == ("m1", 2, "hbm") and remote.source(g0) == ("m0", 1, "hbm")
+        assert remote.source(own) == ("m0", 0, "hbm")
+        clock = FakeClock()
+        lim = kr.SourceLimits("m0", card_bps=1e9, machine_bps=1e10, burst_s=0.0, clock=clock)
+        assert lim.reserve(remote.source(host0), 10**9) == 0 and lim.reserve(remote.source(host0), 10**9) == 0
+        assert lim.reserve(remote.source(g0), 10**8) == 0 and lim.reserve(remote.source(g0), 10**8) == pytest.approx(
+            0.1)  # GPU 1's NVLink on this machine: paced by its card
+    finally:
+        remote.close()
+        assert drv.live()["maps"] == 0  # the three imports went; the owned and the local arenas are their owners'
+        assert owned.address(Grains("m0", ka.device_location(0), 0, 0, 1)) and local.address(Grains("m0", 0, 0, 0, 1))
+        for a in (m1_host, m1_dev, m0_dev1, owned, local):
+            a.close()
+
+
+def test_a_device_arena_that_cannot_be_imported_is_a_refusal_and_a_restarted_owner_is_caught():
+    dev = ka.CuMemDeviceArena.create("m1", 3, 8 << 20, driver=FakeCuMemDriver())
+
+    def refuse(export):
+        raise ka.ArenaError("cuMemImportFromShareableHandle(FABRIC) failed: CUDA_ERROR_NOT_PERMITTED")
+
+    remote = kr.RemoteArenas("m0", device=0, start=False, importer=refuse, backoff_s=0)
+    try:
+        assert remote.offer({"m1/gpu3": dev.export()}) == 1 and remote.import_pending() == 1
+        g = Grains("m1", ka.device_location(3), 0, 0, 1)
+        with pytest.raises(ka.ArenaError, match="NOT_PERMITTED") as refused:
+            remote.address(g)
+        assert not isinstance(refused.value, kr.NotReady) and not remote.wait(["m1"], timeout=0)
+        remote.offer({"m1/gpu3": dict(dev.export(), pid=4321)})
+        assert "rank restarted" in remote.failed["m1/gpu3"]
+    finally:
+        remote.close()
+        dev.close()

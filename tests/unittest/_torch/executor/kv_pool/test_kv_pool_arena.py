@@ -392,3 +392,88 @@ def test_the_driver_wrapper_grants_cpu_access_apart_when_a_driver_refuses_it_wit
     refused = (("dev", "numa"), ("numa", ), ("host", ))
     with pytest.raises(ka.ArenaError, match="CPU access refused"):
         drv.set_access(0x1000, 1 << 20, (0, ), 1)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# device arenas: a rank's spare HBM in the pool
+
+
+def test_a_device_arena_is_its_gpus_memory_with_a_fabric_handle_made_in_the_owners_context():
+    drv = FakeCuMemDriver(gran=2 * MIB)
+    loc = ka.device_location(3)
+    a = ka.CuMemDeviceArena.create("m0", 3, 24 * MIB + 12345, driver=drv, owner_name="ctx:i0:3")
+    try:
+        assert drv.calls[0] == ("use", 3)  # the owner's own context: no second one on the GPU
+        assert [c for c in drv.calls if c[0] == "create_device"] == [("create_device", 24 * MIB, 3, ka.HANDLE_FABRIC,
+                                                                      3)]  # one segment, rounded down to 2 MiB
+        assert a.numa_nodes == (loc, ) and a.segments(loc) == 1 and a.grains_per_segment == 48
+        assert [(acc[1], acc[2], acc[3]) for acc in drv.access] == [(24 * MIB, (3, ), None)]  # this GPU only
+        assert a.device_access and not a.cpu_access and a.forward_device(loc, 0) == 3
+        g = Grains("m0", loc, 0, 5, 2)
+        assert a.address(g) == a.base(loc, 0) + 5 * GRAIN_BYTES
+        with pytest.raises(ka.ArenaError):
+            a.view(g)  # no CPU access to HBM
+        with pytest.raises(ka.ArenaError, match="read-back"):
+            a.selftest()
+        exp = a.export()
+        assert exp["kind"] == "cumem_device" and exp["device"] == 3 and exp["location"] == loc
+        assert exp["owner"] == "ctx:i0:3" and exp["posix_fd"] is False and exp["segment_bytes"] == 24 * MIB
+        assert list(exp["numa"]) == [str(loc)] and exp["numa"][str(loc)][0]["fd"] is None
+        assert exp["numa"][str(loc)][0]["forward"] == 3 and len(bytes.fromhex(exp["numa"][str(loc)][0]["fabric"])) == 16
+    finally:
+        a.close()
+    assert drv.live() == {"handles": 0, "maps": 0, "vas": 0, "device_buffers": 0}
+    b = ka.CuMemDeviceArena.create("m0", 1, 24 * MIB, segment_bytes=8 * MIB, driver=FakeCuMemDriver(gran=2 * MIB))
+    try:
+        assert b.segments(ka.device_location(1)) == 3 and b.base(ka.device_location(1), 2) == \
+            b.base(ka.device_location(1), 0) + 16 * MIB
+    finally:
+        b.close()
+    with pytest.raises(ka.ArenaError):
+        ka.CuMemDeviceArena.create("m0", 1, 24 * MIB, segment_bytes=3 * MIB, driver=FakeCuMemDriver(gran=2 * MIB))
+    with pytest.raises(ka.ArenaError):
+        ka.CuMemDeviceArena.create("m0", 1, 1 * MIB, driver=FakeCuMemDriver(gran=2 * MIB))
+
+
+def test_a_reader_maps_a_device_arena_by_fabric_and_sees_the_owners_bytes():
+    owner = ka.CuMemDeviceArena.create("m0", 2, 16 * MIB, driver=FakeCuMemDriver(gran=2 * MIB))
+    try:
+        loc = ka.device_location(2)
+        g = Grains("m0", loc, 0, 9, 1)
+        ctypes.memmove(owner.address(g), b"hbm!", 4)  # what the owner's copy engine wrote
+        drv = FakeCuMemDriver()
+        reader = ka.import_export(owner.export(), handle="posix_fd", device=5, driver=drv)  # FABRIC regardless
+        try:
+            assert isinstance(reader, ka.CuMemDeviceArena) and reader.import_handle_kind == "fabric"
+            assert reader.device == 2 and reader.location == loc and not reader.owner and not reader.cpu_access
+            assert [(acc[1], acc[2], acc[3]) for acc in drv.access] == [(16 * MIB, (5, ), None)]
+            assert ctypes.string_at(reader.address(g), 4) == b"hbm!"  # the reader's copy engine reads them
+            assert reader.forward_device(loc, 0) == 2
+            with pytest.raises(ka.ArenaError):
+                reader.export()
+        finally:
+            reader.close()
+    finally:
+        owner.close()
+
+
+def test_device_arenas_are_sized_by_the_lenders_rule_from_free_memory_after_warmup():
+    gib = 1 << 30
+    size, why = ka.plan_device_bytes(int(10.93 * gib), 8 * gib)  # a ctx GPU of GL16-11 after CUDA graph capture
+    assert size == int(2.93 * gib) // (2 * MIB) * (2 * MIB) and why == ""
+    assert ka.plan_device_bytes(40 * gib, 8 * gib, cap_bytes=16 * gib)[0] == 16 * gib
+    size, why = ka.plan_device_bytes(int(8.5 * gib), 8 * gib)
+    assert size == 0 and "minimum" in why
+    drv = FakeCuMemDriver(gran=2 * MIB)
+    drv.free_bytes = 20 * MIB
+    arena, why = ka.create_device_arena("m0", 0, reserve_bytes=4 * MIB, min_bytes=MIB, driver=drv)
+    try:
+        assert why == "" and arena.segments(ka.device_location(0)) == 1 and arena.segment_bytes == 16 * MIB
+    finally:
+        arena.close()
+    drv.free_bytes = 4 * MIB
+    assert ka.create_device_arena("m0", 0, reserve_bytes=4 * MIB, min_bytes=MIB, driver=drv)[0] is None
+    assert ka.device_location(2) == ka.DEVICE_LOCATION_BASE + 2 and ka.is_device_location(ka.device_location(0))
+    assert not ka.is_device_location(1) and ka.location_device(ka.device_location(7)) == 7
+    with pytest.raises(ka.ArenaError):
+        ka.location_device(1)

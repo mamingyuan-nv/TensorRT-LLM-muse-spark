@@ -100,6 +100,7 @@ __all__ = [
     "layout_from_doc",
     "nonfinite",
     "pack_sigs",
+    "plan_numa_bytes",
     "page_pass",
     "unpack_sigs",
 ]
@@ -931,6 +932,58 @@ def hello_export(arena: pool_arena.HostArena, cfg: Mapping) -> dict:
     return export
 
 
+#: The keys of a mover config's `numa_plan` that go to host_lend_plan.PlanSettings (growth_gib and floor_gib required).
+PLAN_KEYS = ("growth_gib", "floor_gib", "cap_gib", "min_gib", "margin_gib", "file_credit", "dirty_percpu_gib",
+             "dirty_cgroups", "dirty_extra_gib", "dirty_file_credit")
+
+
+def host_lend_rule():
+    """connectors/mooncake_store/host_lend_plan.py, loaded by path (standard library only, so the mover still imports
+    nothing of tensorrt_llm): the rule mainline's donors size their host lend by."""
+    import importlib.util
+
+    path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "connectors",
+                                         "mooncake_store", "host_lend_plan.py"))
+    if not os.path.exists(path):
+        raise MoverError(f"no {path}: the mover sizes a planned arena with mainline's host lend rule")
+    spec = importlib.util.spec_from_file_location("kvpool_host_lend_plan", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses resolve their module by name
+    spec.loader.exec_module(module)
+    return module
+
+
+def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=None) -> Tuple[Dict[int, int], dict]:
+    """This machine's arena per NUMA node by the mainline donors' rule (host_lend_plan.plan_host_lend over the plan's
+    PLAN_KEYS): the node lends min(MemAvailable - growth - floor, sockets x the smallest socket's room, cap), bound in
+    equal shares to its sockets as Mooncake binds a donor's segment, each share rounded down to whole segments.
+    `engines_gib`: memory this machine's engines will still take (the mover plans before they start), taken off
+    MemAvailable and, in equal shares, off every socket's free memory. Returns ({numa: bytes}, the plan's report)."""
+    import dataclasses as _dc
+
+    rule = rule or host_lend_rule()
+    snap = snapshot if snapshot is not None else rule.read_snapshot()
+    engines = float(plan.get("engines_gib", 0.0))
+    if engines:
+        n = max(1, len(snap.sockets))
+        snap = _dc.replace(snap, mem_available=snap.mem_available - engines,
+                           sockets=[_dc.replace(sk, free=sk.free - engines / n) for sk in snap.sockets])
+    missing = [k for k in ("growth_gib", "floor_gib") if k not in plan]
+    if missing:
+        raise MoverError(f"numa_plan needs {missing}")
+    settings = rule.PlanSettings(**{k: plan[k] for k in PLAN_KEYS if k in plan})
+    lend = rule.plan_host_lend(snap, settings)
+    nodes = sorted(int(name[len("node"):]) for name in lend.socket_room) or [0]
+    share = (int(lend.lend_gib) << 30) // len(nodes) // int(segment_bytes) * int(segment_bytes)
+    numa_bytes = {n: share for n in nodes} if share > 0 else {}
+    report = {"lend_gib": int(lend.lend_gib), "binding": lend.binding, "node_limit_gib": round(lend.node_limit, 1),
+              "socket_limit_gib": round(lend.socket_limit, 1), "dirty": bool(lend.dirty),
+              "mem_available_gib": round(snap.mem_available, 1), "engines_gib": engines,
+              "numa_gib": {n: round(b / (1 << 30), 2) for n, b in numa_bytes.items()},
+              "rounding_gib": round(((int(lend.lend_gib) << 30) - sum(numa_bytes.values())) / (1 << 30), 2)}
+    return numa_bytes, report
+
+
 def _tensorrt_llm_imported() -> bool:
     """Whether anything in this process imported tensorrt_llm (the mover must not: no MPI, bindings or GPU state)."""
     return any(name.split(".")[0] == "tensorrt_llm" for name in sys.modules)
@@ -938,8 +991,8 @@ def _tensorrt_llm_imported() -> bool:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
-    parser.add_argument("--config", help="JSON: machine, arena, numa_bytes, segment_bytes, devices_by_numa, layout, "
-                        "socket, threads, cpus, directory, mooncake")
+    parser.add_argument("--config", help="JSON: machine, arena, numa_bytes or numa_plan, segment_bytes, "
+                        "devices_by_numa, layout, socket, threads, cpus, directory, mooncake")
     parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit")
     parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
     parser.add_argument("--bench", action="store_true", help="per-core throughput of the pass, then exit")
@@ -956,9 +1009,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with open(args.config) as f:
         cfg = json.load(f)
     machine = str(cfg["machine"])
-    numa_bytes = {int(k): int(v) for k, v in cfg["numa_bytes"].items()}
     kind = cfg.get("arena")
     options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
+    plan_report = None
+    if cfg.get("numa_plan"):  # sized like a mainline donor from this node's free memory now
+        numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], options["segment_bytes"])
+    else:
+        numa_bytes = {int(k): int(v) for k, v in cfg["numa_bytes"].items()}
     if (kind or "cumem") == "cumem":
         options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
         options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
@@ -968,7 +1025,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
-                          "arena": arena.describe(), "selftest": report}, default=str), flush=True)
+                          "plan": plan_report, "arena": arena.describe(), "selftest": report}, default=str),
+              flush=True)
         if not report["ok"]:
             return 2
         if args.selftest_only:

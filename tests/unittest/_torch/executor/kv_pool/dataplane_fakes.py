@@ -82,6 +82,7 @@ class FakeCuMemDriver:
     def __init__(self, gran: int = 1 << 20, refuse_posix_fd: bool = False):
         self.gran = gran
         self.refuse_posix_fd = refuse_posix_fd
+        self.free_bytes = 0  # mem_info's free device memory
         self.wrap: Optional[Tuple[int, int, int]] = None
         self.calls: List[tuple] = []
         self.handles: Dict[int, dict] = {}
@@ -97,19 +98,27 @@ class FakeCuMemDriver:
         self.current = int(device)
         self.calls.append(("use", int(device)))
 
-    def granularity(self, numa, handle_types):
-        self.calls.append(("granularity", numa, handle_types))
+    def granularity(self, numa, handle_types, device=None):
+        self.calls.append(("granularity", numa, handle_types) + (() if device is None else (device, )))
         return self.gran
 
-    def create(self, size, numa, handle_types):
+    def create(self, size, numa, handle_types, device=None):
         from tensorrt_llm._torch.pyexecutor.kv_pool.arena import HANDLE_POSIX_FD, ArenaError
 
+        if device is not None:  # GPU memory: the bytes still live in a memfd here
+            self.calls.append(("create_device", size, device, handle_types, self.current))
+            fd = os.memfd_create("fake-cumem-device")
+            os.ftruncate(fd, size)
+            return self._handle(fd, size, device_memory=device, types=handle_types, device=self.current)
         self.calls.append(("create", size, numa, handle_types, self.current))
         if self.refuse_posix_fd and handle_types & HANDLE_POSIX_FD:
             raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_NOT_SUPPORTED")
         fd = os.memfd_create("fake-cumem")
         os.ftruncate(fd, size)
         return self._handle(fd, size, numa=numa, types=handle_types, device=self.current)
+
+    def mem_info(self):
+        return self.free_bytes, self.free_bytes * 4
 
     def _handle(self, fd, size, **info):
         h = next(self._ids)

@@ -360,6 +360,57 @@ def test_another_machine_maps_the_arena_by_fabric_and_reads_it_byte_exact(rig):
     assert [p[2] for p in got["probes"]] == [True] * len(probes) and got["ok"] and got["tensorrt_llm"] is False
 
 
+def test_a_device_arena_is_exported_and_another_process_reads_it_byte_exact(rig):
+    """A rank's spare HBM in the pool: A allocates a device arena on GPU 0 in its own context (cuMemCreate DEVICE, a
+    FABRIC handle), writes 64 pages into it with its copy engine; process B on GPU 1 maps the FABRIC handle, as a
+    reader on any machine does, and reads every page byte for byte. Recorded, not gated: whether a process with no
+    CUDA context (as the mover) can read HBM by CPU through an import."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("the FABRIC reader needs a second GPU")
+    n = 64
+    arena = ka.CuMemDeviceArena.create(rig.machine, 0, 1 << 30, owner_name="smoke-a")
+    try:
+        loc = ka.device_location(0)
+        pages = [[loc, 0, 7 + 2 * i, 2] for i in range(n)]
+        src = torch.empty(n * peer.FA_PAGE, dtype=torch.uint8, device="cuda:0")
+        src.random_(0, 256)
+        stream = torch.cuda.Stream(device=0)
+        torch.cuda.synchronize()
+        rig.engine.copy(np.asarray([arena.address(Grains(rig.machine, *r)) for r in pages], np.int64),
+                        int(src.data_ptr()) + np.arange(n, dtype=np.int64) * peer.FA_PAGE,
+                        np.full(n, peer.FA_PAGE, np.int64), int(stream.cuda_stream))
+        stream.synchronize()
+        host = src.cpu().numpy()
+        sigs = [f"{xxhash.xxh3_64_intdigest(host[i * peer.FA_PAGE:(i + 1) * peer.FA_PAGE]):016x}" for i in range(n)]
+        export = arena.export()
+        assert export["kind"] == "cumem_device" and export["device"] == 0 and export["location"] == loc
+        assert export["posix_fd"] is False and len(export["numa"][str(loc)]) == 1
+        spec = {"kv_pool_dir": os.path.dirname(km.__file__), "device": 1,
+                "device_arena": {"export": export, "pages": pages, "sigs": sigs}}
+        (rig.out / "peer_device_spec.json").write_text(json.dumps(spec))
+        done = subprocess.run([sys.executable, "-B", peer.__file__, str(rig.out / "peer_device_spec.json"),
+                               str(rig.out / "peer_device_out.json")], capture_output=True, text=True, timeout=600)
+        assert done.returncode == 0, done.stderr[-4000:]
+        got = json.loads((rig.out / "peer_device_out.json").read_text())
+        assert "error" not in got, got.get("error")
+        record(rig, "device_arena_fabric_read", from_gpu=0, to_gpu=1, pages=n, gbps=got["gbps"],
+               import_ms=got["import_ms"])
+        assert got["ok"] and got["import_by"] == "fabric" and got["mismatch"] == [], got
+        probe = {"kv_pool_dir": os.path.dirname(km.__file__), "export": export, "page": pages[0],
+                 "bytes": peer.FA_PAGE, "sig": sigs[0]}
+        (rig.out / "cpu_probe_spec.json").write_text(json.dumps(probe))
+        done = subprocess.run([sys.executable, "-B", peer.__file__, "--cpu-probe", str(rig.out / "cpu_probe_spec.json"),
+                               str(rig.out / "cpu_probe_out.json")], capture_output=True, text=True, timeout=300)
+        try:
+            seen = json.loads((rig.out / "cpu_probe_out.json").read_text())
+        except (OSError, ValueError):
+            seen = {"crashed": done.returncode, "stderr": done.stderr[-300:]}
+        record(rig, "device_arena_cpu_read_without_context", **seen)
+    finally:
+        torch.cuda.synchronize()
+        arena.close()
+
+
 @pytest.mark.parametrize("waits", [True, False], ids=["waits", "does-not-wait"])
 def test_a_load_behind_a_late_page_writable_event(rig, waits):
     """(d): the KV pages' previous user writes them last 0.25 s from now; the load (grains -> pages, then the read-back
