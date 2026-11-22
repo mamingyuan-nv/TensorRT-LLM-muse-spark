@@ -184,6 +184,27 @@ def test_a_segment_whose_sig_is_late_is_held_with_its_chain(sig):
     assert [t[2:4] for t in tasks] == ([] if sig == "late" else [[4, 4]])
 
 
+def test_a_held_segment_whose_sig_never_comes_is_given_up_as_a_pre_copy_check_would():
+    """Its writer's sig refused or lost: held, nothing would ever check it, and every next turn that reads it would
+    wait for the sig. sig_wait_s after the decode ended it is given up (sig_timeout, its unit void), as the check of a
+    pre-copy would -- and with its end the signed head no other end reaches (I18): the rank holds nothing more."""
+    p = pool()
+    c = chain("r1", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0)
+    p.sign("r1", c, 0, 4)  # blocks 4-7: never signed
+    if b.get("write"):
+        p.win("r1", b["write"])
+    p.handoff("r1", c, 0)
+    p.gen_end("r1", 0, generation=1, pages={"1": list(range(8))})
+    room(p, free=50, held=1, held_pages=8)
+    p.tick(p.d.sig_wait_s / 2)
+    assert p.seg(c, 4) is not None and not p.d.counts.get("lazy_sig_timeout")
+    p.tick(p.d.sig_wait_s)
+    assert p.seg(c, 4) is None and p.d.counts["lazy_sig_timeout"] == 1 and p.d.counts.get("void_tail_sig_timeout")
+    assert p.seg(c, 0) is None and p.plan("r1")["left"] == 0 and pulls(p) == []
+
+
 def test_a_held_chain_is_never_given_up_for_room():
     """The room valve takes the oldest unit still landing -- never one whose parts its rank holds in pull_lazy: no
     "no room" path drops held pages (a pull waits for host eviction instead)."""

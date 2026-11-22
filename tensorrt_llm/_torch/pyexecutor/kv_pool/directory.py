@@ -3364,7 +3364,8 @@ class Directory:
         """pull_lazy, one rank: while it is short of room in a pool group -- its free share there under its low mark
         max(lazy_low, need / total) -- its oldest held finished chains (by gen_end) are selected, whole, until with
         those selected already every short group would be back at its high mark (lazy_band above), a chain counted
-        at the rank's own average pages per held finished request in that group. A chain that left the rank since
+        at the rank's own average pages per held finished request in that group; a held segment whose writer sig has
+        not come sig_wait_s after its decode ended is given up (sig_timeout). A chain that left the rank since
         (landed, or voided) counts as selected still until a room report lazy_release_s after it -- the report in
         hand may predate its release: re-checked at every tick, it would take one more chain per landing. Their
         segments go to the pull queue in chain order, chain after chain; nothing else in pull_lazy queues a pull.
@@ -3377,6 +3378,12 @@ class Directory:
             freed.setdefault(rid, now)
         for rid in [x for x in sel if x not in held]:
             sel.pop(rid, None)
+        for rid in list(held):  # a writer sig still missing sig_wait_s after the decode ended: given up, as the check
+            req = self.reqs.get(rid)  # of a pre-copy would (sig_timeout) -- else every reader of it waits for it
+            if req is not None and req.ended_at is not None and now - req.ended_at > self.sig_wait_s:
+                for x in [y for y in self._gen_owned(req) if not y.full() and y.task is None]:
+                    self._count("lazy_sig_timeout")
+                    self._lose(x, "sig_timeout")
         r = self._room.get(key)
         if r is None:
             return
