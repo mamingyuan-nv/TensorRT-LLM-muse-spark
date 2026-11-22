@@ -99,10 +99,15 @@ def task(kind, group, pages, **kw):
     return dict(kind=kind, machine="m0", group=group, pages=pages, task=kw.pop("task", 1), rid="r7", version=3, **kw)
 
 
-@pytest.fixture
-def pool():
+@pytest.fixture(params=["c", "numpy"])
+def pool(request):
+    """An arena on two nodes and a Mover over it -- on the C pass (where this machine builds it) and on the numpy
+    pass: every check below holds on both, bit for bit."""
+    if request.param == "c" and km.pass_info()["impl"] != "c":
+        pytest.skip(f"no C pass here: {km.pass_info()['why']}")
     arena = ka.AnonArena.create("m0", {0: 4 * SEG, 1: 2 * SEG}, segment_bytes=SEG, lock=False)
-    mover = km.Mover(arena, muse_layout(), threads={0: 2, 1: 1}, pages_per_job=2)
+    mover = km.Mover(arena, muse_layout(), threads={0: 2, 1: 1}, pages_per_job=2, pass_impl=request.param)
+    assert mover.pass_info["impl"] == request.param
     yield arena, mover
     mover.close()
     arena.close()
@@ -199,7 +204,7 @@ def test_forcing_e4m3_on_the_draft_region_reports_false_nans(pool):
     bytes hold 0x7F / 0xFF. The real layout (check_muse_spark) never does: the width comes from it, per region."""
     arena, _ = pool
     put(arena, [[0, 2, 0, 7]], win_page(5, TRAP_BF16))
-    wrong = km.Mover(arena, muse_layout(draft="e4m3"))
+    wrong = km.Mover(arena, muse_layout(draft="e4m3"), pass_impl=pool[1].pass_info["impl"])
     try:
         _, fields, _ = wrong.run(task("sign", WIN, [[[0, 2, 0, 7]]]), timeout=30)
         assert not fields["ok"] and fields["regions"] == [["e4m3", 0], ["e4m3", TRAP_FALSE_NANS]]
