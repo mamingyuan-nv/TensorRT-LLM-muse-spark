@@ -97,6 +97,20 @@ quarantined to that mover until its last word on the task or its link closes. Pu
 pre-copied by the rank. A plan counts the blocks being pulled in `left`: the rank holds them and asks again, after
 the decode's expected end, until they landed.
 
+Lazy write-back (`gen_writeback` pull_lazy; the coordinator 11-22, the colleague's measured mechanism). A finished
+chain stays on its generation rank as the one copy -- held there, readable through gen_reads -- until the rank needs
+the room: no pull at gen_end. Each rank reports its room per GPU pool group (`room`: full attention and window,
+free pages, what refused admissions needed free, what its held finished requests keep). While its free share in a
+group is under the low mark, max(lazy_low, need / total), the rank is short: its oldest held finished chains (by
+gen_end) are selected whole -- a chain frees its window pages only once released whole -- until, with those already
+selected, every short group would be back at its high mark (lazy_band above), each chain counted at the rank's own
+average per held request; their segments are pulled chain after chain by the pull machinery above (pacing, egress,
+quiet, checks; landed -> task-0 releases). Nothing else queues a pull. Never a drop: a held chain goes only by landing
+or for its own reasons (lost, superseded, a failed check); the room valve never takes a unit with held parts, and a
+pull with no room waits for host eviction. A held request asks for a plan every `lazy_recheck_s` (its pulls may give
+way). The stats line: lazy_held_bytes (now and a series), held_finished, lazy_pull_binding (fa / win / both per
+chain selected), lazy_pulls, lazy_pull_bytes, lazy_pull_latency_s (shortness began -> the chain landed), lazy_reads.
+
 Room. Allocation never waits on its own: no room in the writer's arena -> evict whole leaf units that have grains
 there, oldest by last real use first (one age heap per arena). When every grain there belongs to units that are still
 landing, nothing is evictable and their last parts cannot land; a pre-copy then gives up the oldest such leaf unit
@@ -133,6 +147,10 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
   I22 a hand-off registers rows below its `signed_from` as the request's new rows (blocks its writer loaded, its
       save dedupe left out or never signed: their signatures never come, and every end built on them goes when
       they time out)
+  I23 pull_lazy pulls a finished chain at its gen_end (eagerly, as pull), whatever its rank's room
+  I24 pull_lazy has a held finished chain's pages released at its gen_end, before any pull landed
+  I25 pull_lazy drops a rank's oldest held chain when the rank stays short longer than a plan's due time
+  I26 pull_lazy selects a short rank's newest held chains first
 """
 
 import gc
@@ -169,7 +187,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in range(1, 23))
+INVARIANTS = tuple(f"I{i}" for i in range(1, 27))
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -206,7 +224,11 @@ DEMAND_HIGH, DEMAND_LOW = 0.9, 0.8
 MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "failed_load", "stale_delete", "other")
 #: How a generation rank's segments get to the host: it pre-copies them (d2h, its D2H push), or the movers pull them
 #: from its HBM through its gen source (pull, M1b) -- planned here, charged to its GPU's egress, yielding to reads.
-GEN_WRITEBACKS = ("d2h", "pull")
+GEN_WRITEBACKS = ("d2h", "pull", "pull_lazy")
+PULL_MODES = ("pull", "pull_lazy")
+#: pull_lazy: a generation rank's `room` (protocol.FIELDS room): its full-attention and window pool groups
+ROOM_FIELDS = ("total_pages", "free_pages", "need_pages", "held_finished_pages", "win_total_pages", "win_free_pages",
+               "win_need_pages", "win_held_finished_pages", "held_finished")
 HB = HASH_BYTES
 CODE = {G_FREE: 0, G_WRITING: 1, G_OWNED: 2, G_READ: 3, G_RELEASED: 4, G_QUARANTINED: 5}
 RESERVED = 6  # grains an export keeps out of the free lists (rings, check areas)
@@ -248,10 +270,15 @@ DEFAULTS = {
     "min_age_s": 30.0,  # an evicted unit touched more recently than this is counted (evicted_young)
     "gen_egress_bps": 16e9,  # the hard ceiling of everything that reads one gen GPU's HBM, bytes/s (0: no limit)
     "gen_egress_burst": float(256 << 20),  # ... banked at most (a few 64 MiB pieces)
-    "gen_writeback": "d2h",  # d2h: the gen pre-copies (push); pull: movers pull from gen HBM (M1b; the env's
-    #                          TRTLLM_KV_POOL_GEN_WRITEBACK at the start)
+    "gen_writeback": "d2h",  # d2h: the gen pre-copies (push); pull: movers pull from gen HBM (M1b); pull_lazy:
+    #                          ... only when a rank is short of room (the env's TRTLLM_KV_POOL_GEN_WRITEBACK at the
+    #                          start)
     "pull_task_bytes": 32 << 20,  # a pull task's most bytes (at most 64 MiB): a longer segment is cut
     "pull_inflight_bytes": 1 << 30,  # pull bytes in flight per destination machine at most (its NIC ingress)
+    "lazy_low": 0.10,  # pull_lazy: a rank's free share in a pool group under max(this, its need) is short ...
+    "lazy_band": 0.10,  # ... until this much above that (the colleague's keep.py: 10 % / 20 %)
+    "lazy_recheck_s": 5.0,  # pull_lazy: a held finished request asks for a plan this often (its pulls may give way)
+    "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
     "debug": False,  # check_invariants() after every message and tick
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
@@ -488,7 +515,7 @@ class _Unit:
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
-                 "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive")
+                 "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at")
 
 
 class _Grant:
@@ -582,6 +609,13 @@ class Directory:
         self._pull_reads: Dict[int, List[_GenCopy]] = {}  # a pull task -> the gen copies it reads
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
+        self._room: Dict[str, dict] = {}  # pull_lazy: gen "instance/rank" -> its last `room`
+        self._lazy_held: Dict[str, Dict[str, float]] = {}  # gen -> rid -> gen_end time: its held finished chains
+        self._lazy_sel: Dict[str, Dict[str, float]] = {}  # gen -> selected rid -> when the shortness taking it began
+        self._lazy_short: Dict[str, float] = {}  # gen -> when its current shortness began
+        self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
+        self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
+        self._lazy_series_at = -math.inf
         self._rates_at: Tuple[float, Dict[str, int]] = (self.clock(), {})
         self.fa_page_bytes = self.fa_grains * GRAIN_BYTES
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
@@ -832,6 +866,8 @@ class Directory:
             own = self._own(u)
             if any(x.move_by is not None or (x.host is not None and x.host.readers) for x in own):
                 continue
+            if self.gen_writeback == "pull_lazy" and any(x.owner == GEN for x in own):
+                continue  # held on its rank, the one copy: never given up for room (pulls wait for eviction)
             if not any(x.host is not None for x in own) and u.win.host is None:
                 continue  # nothing of it in the host: giving it up frees nothing
             if arenas and not any(self._touches(u, a) for a in arenas):
@@ -994,7 +1030,7 @@ class Directory:
             elif tax < TAX_LOW and (p99 is None or p99 < TAX_P99_HIGH / 2):
                 b *= BUDGET_UP
             hi = self.budget_max_gibps * (1 << 30)
-            if self.gen_writeback == "pull" and self.egress.rate > 0:
+            if self.gen_writeback in PULL_MODES and self.egress.rate > 0:
                 hi = min(hi, self.egress.rate)  # P: never above the egress ceiling
             b = min(hi, max(self.budget_min_gibps * (1 << 30), b))
             if abs(b - st["B"]) > 1e-6 * st["B"]:
@@ -1123,7 +1159,7 @@ class Directory:
         out = {}
         for inst, st in sorted(self._inst.items()):
             q = self._quota.get(inst)
-            out[inst] = {"budget": "P" if self.gen_writeback == "pull" else "B",
+            out[inst] = {"budget": "P" if self.gen_writeback in PULL_MODES else "B",
                          "budget_gibps": round(st["B"] / (1 << 30), 4),
                          "ceiling_gbps": round(self.egress.rate / 1e9, 3), "tax": st["tax"], "tax_p99": st["tax_p99"],
                          "theta_gib_s": round(st["theta"] / (1 << 30), 3), "step_s": round(self._inst_step(inst), 6),
@@ -1444,6 +1480,10 @@ class Directory:
 
     def _drop_seg(self, s: _Seg, why: str = "", tid: int = 0) -> None:
         """`s` leaves the tables (`why`: its miss reason's cause, remembered for the lookups that will miss it)."""
+        if self.gen_writeback == "pull_lazy" and s.owner == GEN and s.rid is not None and self.segs.get(s.key) is s:
+            q = self.reqs.get(s.rid)
+            if q is not None and q.ended:  # a held finished chain's: the world checks why
+                self._event("lazy_drop", rid=s.rid, start=s.start, n=s.n, cause=why)
         if s.owner == GEN and s.state != LEAVING:
             self._backlog_add(s, -s.n)
         if self.segs.get(s.key) is s:
@@ -1619,7 +1659,7 @@ class Directory:
             for cps in self._pull_reads.values():
                 if any(x is cp for x in cps):
                     cps.append(tc)
-            if self.gen_writeback == "pull" and tc.live:
+            if tc.live and self._pull_wanted(t):
                 self._pull_queue.setdefault("/".join(map(str, tc.gen)), deque()).append(t)
         for uid in s.units:
             u = self.units[uid]
@@ -1742,7 +1782,7 @@ class Directory:
         r.sigs, r.known, r.sig_bad = bytearray(r.n * SIG_BYTES), bytearray(r.n), False
         r.gen, r.gen_peer, r.handed, r.unit, r.owned, r.tasks = None, None, False, None, [], {}
         r.ended, r.verify_bad, r.dead, r.expected_end, r.predicted = False, False, False, None, None
-        r.gen_pages, r.gencopies, r.miss, r.granted, r.inclusive = None, [], None, 0, False
+        r.gen_pages, r.gencopies, r.miss, r.granted, r.inclusive, r.ended_at = None, [], None, 0, False, None
         self.reqs[rid] = r
         return r
 
@@ -2284,6 +2324,10 @@ class Directory:
                             break
                         if self._in_quiet(str(s.gencopy.gen[0])):  # reads go on in quiet: part of the baseline
                             self._count("gen_reads_in_quiet_bytes", s.n * self.fa_page_bytes)
+                        src = self.reqs.get(s.rid)
+                        if self.gen_writeback == "pull_lazy" and src is not None and src.ended:
+                            self._count("lazy_read_blocks", s.n)  # a next turn served from a held finished chain
+                            self._count("lazy_read_bytes", s.n * self.fa_page_bytes)
                         self._gen_read(g, s, greads)
                         gsigs.append(s.sigs)
                         gpages.append((s, s.n))
@@ -2938,6 +2982,8 @@ class Directory:
         pulled = sum(s.n for s in self._gen_owned(req) if s.task is None and self._pull_only(s)
                      or s.task is not None and s.task.kind == "pull")
         wait_s = self.plan_wait_s if left or not pulled else max(self.plan_eta_s, 0.0 if req.ended else due)
+        if pulled and not left and req.ended and self.gen_writeback == "pull_lazy":
+            wait_s = self.lazy_recheck_s  # held until its rank needs the room
         left += pulled
         tasks = [[t.tid, t.stamp, t.first, t.count, t.arena.machine, t.arena.numa,
                   [r for _, h in t.parts for r in h.wire()]] for t in made]
@@ -3031,6 +3077,8 @@ class Directory:
         now = self.clock()
         req.gen_peer = peer
         req.ended = True
+        if req.ended_at is None:
+            req.ended_at = now
         if req.gen_pages is None and msg.get("pages") is not None:
             pages = self._fa_pages(msg["pages"])
             if pages is None:
@@ -3080,16 +3128,18 @@ class Directory:
                 s.gencopy = _GenCopy(req.rid, gen, generation, s.start, list(mine))
                 req.gencopies.append(s.gencopy)
                 self._count("gen_copies")
-                if self.gen_writeback == "pull":
+                if self.gen_writeback == "pull" or (self.gen_writeback == "pull_lazy" and "I23" in self.ablate):
                     self._pull_queue.setdefault("/".join(map(str, gen)), deque()).append(s)
             else:
                 self._count("gen_pages_unheld")
+        if self.gen_writeback == "pull_lazy" and req.ended:
+            self._lazy_hold(req, "/".join(map(str, gen)))
 
     def _pullers(self) -> Dict[str, str]:
         """The movers that land pulls from gen HBM in their arena (their hello export said `writeback`: its segments
         are registered with their NIXL agent; `pulls` alone reads into the landing pads only), by machine, if pulls
         are on."""
-        if self.gen_writeback != "pull":
+        if self.gen_writeback not in PULL_MODES:
             return {}
         return {i["machine"]: p for p, i in self.peers.items() if i["role"] == "mover" and i.get("writeback")
                 and self.movers.get(i["machine"]) == p and self._arenas_of(i["machine"])}
@@ -3097,7 +3147,7 @@ class Directory:
     def _pull_only(self, s: _Seg) -> bool:
         """In pull mode a gen-owned segment of a rank with a gen source is the movers' to pull while some mover
         pulls -- never the rank's to push as well -- unless its pulls kept failing (then it is pre-copied)."""
-        if self.gen_writeback != "pull" or s.gen is None or s.attempt >= self.max_attempts or not s.full():
+        if self.gen_writeback not in PULL_MODES or s.gen is None or s.attempt >= self.max_attempts or not s.full():
             return False  # (unsigned: the pull could not be checked -- the rank's own pre-copy waits for its sig)
         if not self.peers.get(self.gen_peers.get((str(s.gen[0]), int(s.gen[1]))), {}).get("gen_source"):
             return False
@@ -3191,6 +3241,9 @@ class Directory:
         self._pull_reads[t.tid] = [cp]
         self._count("pull_tasks")
         self._count("pull_bytes", s.n * self.fa_page_bytes)
+        if self.gen_writeback == "pull_lazy":
+            self._count("lazy_pulls")
+            self._count("lazy_pull_bytes", s.n * self.fa_page_bytes)
         self._send(mover, {"op": "pull", "task": t.tid, "rid": t.rid, "version": t.stamp, "group": self.fa_group,
                            "machine": arena.machine, "land": True, "pages": split_pages(h.wire(), h.pages, h.gpp),
                            "source": {"instance": cp.gen[0], "rank": cp.gen[1], "generation": cp.generation,
@@ -3214,9 +3267,12 @@ class Directory:
         cps = self._pull_reads.pop(t.tid, [])  # its read of the rank's pages is over (or its bytes are not used)
         if how == "read" and verdict == "accept":
             self._count("pull_landed")
+            gen = next((o.gen for o, _ in t.parts if o.gen is not None), None)
             self._apply(t)
             for cp in cps:
                 self._gen_unread(cp)
+            if self.gen_writeback == "pull_lazy" and gen is not None:
+                self._lazy_landed(t.rid, f"{gen[0]}/{gen[1]}")
             return
         current = [o for o, _ in t.parts if self._current(t, o)]
         self._retire(t)
@@ -3243,16 +3299,164 @@ class Directory:
 
     def _repull(self, s: _Seg) -> None:
         """A pre-copy of `s` ended without landing, or its writer's sig came: in pull mode, signed and without a task,
-        it is the movers' (again)."""
-        if s.task is None and s.gencopy is not None and self._pull_only(s):
+        it is the movers' (again) -- in pull_lazy only once its chain is selected."""
+        if s.task is None and s.gencopy is not None and self._pull_only(s) and self._pull_wanted(s):
             self._pull_queue.setdefault("/".join(map(str, s.gencopy.gen)), deque()).append(s)
+
+    def _pull_wanted(self, s: _Seg) -> bool:
+        """Whether a pull-only segment goes to the pull queue now: always in pull mode; in pull_lazy only when its
+        chain is selected (its rank short of room)."""
+        if self.gen_writeback == "pull":
+            return True
+        if self.gen_writeback != "pull_lazy" or s.gen is None:
+            return False
+        return "I23" in self.ablate or s.rid in self._lazy_sel.get(f"{s.gen[0]}/{s.gen[1]}", ())
+
+    # ---- pull_lazy: a finished chain stays on its rank, the one copy, until the rank needs the room ----
+
+    def _lazy_hold(self, req: _Req, key: str) -> None:
+        """pull_lazy: the request's decode ended, its rank keeps what has not landed -- a held finished chain, the one
+        copy, readable there (gen_reads) until its rank is short of room (`_lazy_check`)."""
+        owned = self._gen_owned(req)
+        if not owned:
+            return
+        self._lazy_held.setdefault(key, {}).setdefault(req.rid, req.ended_at if req.ended_at is not None else
+                                                       self.clock())
+        if "I24" in self.ablate:  # its pages released at once, the rows kept
+            for s in owned:
+                self._note(req.rid, 0, s.start, s.n, False, False)
+
+    def _lazy_holds(self, rid: str) -> bool:
+        req = self.reqs.get(rid)
+        return req is not None and bool(self._gen_owned(req))
+
+    def _on_room(self, msg: dict, payload: bytes) -> None:
+        """pull_lazy: a generation rank's room per GPU pool group (protocol.FIELDS room), kept, and the rank checked
+        against its marks at once."""
+        info = self.peers.get(msg.get("peer"), {})
+        if info.get("role") != "gen":
+            self._count("room_not_gen")
+            return
+        try:
+            r = {f: max(0, int(msg.get(f) or 0)) for f in ROOM_FIELDS}
+        except (TypeError, ValueError):
+            self._count("room_bad")
+            return
+        r["at"] = now = self.clock()
+        key = f"{info['instance']}/{info['rank']}"
+        self._room[key] = r
+        self._count("room_reports")
+        if self.gen_writeback == "pull_lazy":
+            self._lazy_check(key, now)
+            self._plan_pulls(now)
+
+    def _lazy_check(self, key: str, now: float) -> None:
+        """pull_lazy, one rank: while it is short of room in a pool group -- its free share there under its low mark
+        max(lazy_low, need / total) -- its oldest held finished chains (by gen_end) are selected, whole, until with
+        those selected already every short group would be back at its high mark (lazy_band above), a chain counted
+        at the rank's own average pages per held finished request in that group. Their segments go to the pull
+        queue in chain order, chain after chain; nothing else in pull_lazy queues a pull. Never a drop: a chain goes
+        only by landing, or for its own reasons (lost, superseded, a failed check)."""
+        held = self._lazy_held.get(key, {})
+        sel = self._lazy_sel.setdefault(key, {})
+        for rid in [x for x in held if not self._lazy_holds(x)]:  # landed or voided meanwhile
+            held.pop(rid, None)
+        for rid in [x for x in sel if x not in held]:
+            sel.pop(rid, None)
+        r = self._room.get(key)
+        if r is None:
+            return
+        n = r["held_finished"]
+        short, chains = [], 0
+        for g, name in (("", "fa"), ("win_", "win")):
+            total = r[f"{g}total_pages"]
+            if total <= 0:
+                continue
+            low = max(self.lazy_low, r[f"{g}need_pages"] / total)
+            high = min(1.0, low + self.lazy_band)
+            free = r[f"{g}free_pages"]
+            if free >= low * total:
+                continue
+            short.append(name)
+            per = r[f"{g}held_finished_pages"] / n if n else 0.0
+            chains = max(chains, math.ceil((high * total - free) / per) if per > 0 else len(held))
+        if not short:
+            self._lazy_short.pop(key, None)
+            return
+        if key not in self._lazy_short:
+            self._lazy_short[key] = now
+            self._count("lazy_short_episodes")
+        start = self._lazy_short[key]
+        binding = short[0] if len(short) == 1 else "both"
+        if "I25" in self.ablate and held and now - start > self.plan_due_s:  # dropped instead of waiting for pulls
+            rid = min(held, key=held.get)
+            for x in list(self._gen_owned(self.reqs[rid])):
+                self._lose(x, "lazy_lag")
+            held.pop(rid, None)
+            sel.pop(rid, None)
+            self._lazy_short[key] = now
+        q = None
+        for rid in sorted(held, key=held.get, reverse="I26" in self.ablate):  # (ties: in the order they ended)
+            if len(sel) >= chains:
+                break
+            if rid in sel:
+                continue
+            sel[rid] = start
+            self._count("lazy_pull_chains")
+            self._count(f"lazy_pull_binding_{binding}")
+            self._event("lazy_select", gen=key, rid=rid, ended_at=held[rid], binding=binding)
+            q = q if q is not None else self._pull_queue.setdefault(key, deque())
+            for x in sorted(self._gen_owned(self.reqs[rid]), key=lambda y: y.start):
+                if self._pullable(x) and self._pull_only(x):
+                    q.append(x)
+
+    def _lazy_landed(self, rid: str, key: str) -> None:
+        """A pull of a chain held on rank `key` landed: once nothing of it is held any more (its request may be done
+        and gone already), its latency -- shortness began -> its last block landed -- is taken."""
+        if self._lazy_holds(rid):
+            return
+        self._lazy_held.get(key, {}).pop(rid, None)
+        start = self._lazy_sel.get(key, {}).pop(rid, None)
+        if start is not None:
+            self._lazy_lat.append(self.clock() - start)
+            self._count("lazy_chains_landed")
+
+    def lazy_held_bytes(self) -> Dict[str, int]:
+        """pull_lazy: per gen rank, the bytes of its held finished chains (the one copy, on that rank: unique)."""
+        out = {}
+        for key, held in sorted(self._lazy_held.items()):
+            n = sum(x.n for rid in held if rid in self.reqs for x in self._gen_owned(self.reqs[rid]))
+            if n:
+                out[key] = n * self.fa_page_bytes
+        return out
+
+    def _lazy_sample(self) -> None:
+        now = self.wall()
+        if now - self._lazy_series_at >= self.lazy_series_s:
+            self._lazy_series_at = now
+            self._lazy_series.append((round(now, 1), sum(self.lazy_held_bytes().values())))
+
+    def lazy_stats(self) -> dict:
+        """pull_lazy's part of the stats line: what is held (now, and over time), the ranks' held finished requests,
+        the binding group of every chain selected, the pulls and their latency, the reads served from held chains."""
+        lat = sorted(self._lazy_lat)
+        c = self.counts
+        return {"lazy_held_bytes": self.lazy_held_bytes(), "lazy_held_series": list(self._lazy_series),
+                "held_finished": {k: r["held_finished"] for k, r in sorted(self._room.items())},
+                "lazy_pull_binding": {g: c.get(f"lazy_pull_binding_{g}", 0) for g in ("fa", "win", "both")},
+                "lazy_pull_chains": c.get("lazy_pull_chains", 0), "lazy_pulls": c.get("lazy_pulls", 0),
+                "lazy_pull_bytes": c.get("lazy_pull_bytes", 0), "lazy_short_episodes": c.get("lazy_short_episodes", 0),
+                "lazy_pull_latency_s": {"p50": round(lat[len(lat) // 2], 3),
+                                        "p99": round(lat[min(len(lat) - 1, len(lat) * 99 // 100)], 3),
+                                        "n": len(lat)} if lat else None,
+                "lazy_reads": {"blocks": c.get("lazy_read_blocks", 0), "bytes": c.get("lazy_read_bytes", 0)}}
 
     def _requeue(self, s: _Seg) -> None:
         """A segment pulled again later -- or, its pulls failing `max_attempts` times, pre-copied by its rank: in its
         next plan (it asks again while the pool needs blocks of it, `left`)."""
         if s.attempt >= self.max_attempts:
             self._count("pull_gave_way")
-        elif s.gencopy is not None and s.gen is not None:
+        elif s.gencopy is not None and s.gen is not None and self._pull_wanted(s):
             self._pull_queue.setdefault("/".join(map(str, s.gencopy.gen)), deque()).append(s)
 
     def _gen_readable(self, s: _Seg) -> Optional[str]:
@@ -3319,6 +3523,10 @@ class Directory:
             self.retired.pop(self._retired_q.popleft()[1], None)
         self._adapt(now)
         self._theta(now)
+        if self.gen_writeback == "pull_lazy":
+            for key in list(self._room):
+                self._lazy_check(key, now)
+            self._lazy_sample()
         self._plan_pulls(now)
         self._flush_notes()
         if self.debug:
@@ -3422,6 +3630,7 @@ class Directory:
                 "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
                 "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
                 "gen_egress": self.egress.stats(),
+                **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
                 "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
                 "counts": dict(sorted(counts.items()))}
 
@@ -3712,7 +3921,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["debug"] = True
     writeback = os.environ.get("TRTLLM_KV_POOL_GEN_WRITEBACK", "").strip()  # mover.GEN_WRITEBACK_ENV, the same
     if writeback and "gen_writeback" not in options:  # switch on every machine
-        options["gen_writeback"] = writeback  # d2h | pull (M1b), read once at the start
+        options["gen_writeback"] = writeback  # d2h | pull (M1b) | pull_lazy, read once at the start
     arenas = None
     if args.arenas:
         with open(args.arenas) as f:

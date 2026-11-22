@@ -1,0 +1,163 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""kv_pool/directory.py's lazy write-back (gen_writeback "pull_lazy"; the coordinator 11-22, the colleague's measured
+mechanism): a finished chain stays on its generation rank as the one copy -- held, readable through gen_reads --
+until the rank needs the room, then M1b's pull machinery takes it.
+
+- No pull at gen_end; a held request asks for a plan every lazy_recheck_s.
+- A rank's `room` per pool group (full attention, window): short while free < max(lazy_low, need) x total; its oldest
+  held finished chains (by gen_end) are selected whole until every short group would be at its high mark
+  (lazy_band above), counting the chains selected already, each at the rank's average per held request; their
+  segments pulled chain after chain. The binding group of every chain selected is counted (fa / win / both).
+- Never a drop: the room valve never takes a held unit; a chain goes by landing (task-0 releases) or for its own
+  reasons. Latency (shortness began -> landed), lazy_held_bytes, lazy_reads on the stats line.
+- The ablations I23 (eager), I24 (released before landing), I25 (dropped when pulls lag), I26 (newest first)."""
+
+__extra_import_path__ = ["."]
+
+import pytest
+from directory_fakes import Pool, chain
+
+pytestmark = pytest.mark.cpu_only
+
+PAGE = 2 * (512 << 10)  # a FA page (block) here
+
+
+def pool(ablate=(), **options) -> Pool:
+    options.setdefault("quiet_s", 0.0)
+    return Pool(ablate, gen_writeback="pull_lazy", pullers=("m0", ), **options)
+
+
+def finished(p: Pool, rid: str, n: int = 8, gen: int = 0, first_page: int = 0) -> bytes:
+    """A chain handed to gen rank `gen` and ended there: held, the one copy."""
+    c = chain(rid, n)
+    p.prefill(rid, c)
+    p.handoff(rid, c, 0, gen=gen)
+    p.gen_end(rid, gen, generation=1, pages={"1": list(range(first_page, first_page + n))})
+    return c
+
+
+def room(p: Pool, gen: int = 0, total=100, free=50, need=0, held=0, held_pages=0, win=(0, 0, 0, 0)):
+    wt, wf, wn, wh = win
+    p.send({"op": "room", "peer": f"gen{gen}", "total_pages": total, "free_pages": free, "need_pages": need,
+            "held_finished_pages": held_pages, "win_total_pages": wt, "win_free_pages": wf, "win_need_pages": wn,
+            "win_held_finished_pages": wh, "held_finished": held})
+
+
+def pulls(p: Pool):
+    return [m for d, m, _ in p.box if d == "mv:m0" and m["op"] == "pull"]
+
+
+def landed(p: Pool, order: dict):
+    p.send({"op": "landed", "peer": "mv:m0", "task": order["task"], "rid": order["rid"], "version": order["version"],
+            "group": order["group"], "pages": len(order["pages"]), "pull": "read", "ok": True, "mismatch": [],
+            "mismatch_pages": 0, "bad": [], "bad_pages": 0, "nonfinite": 0, "regions": [["e4m3", 0]],
+            "read_s": 0.01, "mover": "m0"})
+
+
+def test_a_finished_chain_stays_on_its_rank_until_the_rank_is_short():
+    p = pool()
+    c = finished(p, "r1")
+    assert pulls(p) == [] and p.seg(c, 0).owner == p.seg(c, 4).owner == "gen"
+    plan = p.plan("r1")
+    assert (plan["tasks"], plan["left"], plan["wait_s"]) == ([], 8, p.d.lazy_recheck_s)  # held: asks rarely
+    assert p.d.lazy_held_bytes() == {"g/0": 8 * PAGE}
+    room(p, free=50, held=1, held_pages=8)  # plenty of room: kept
+    assert pulls(p) == [] and p.d.counts.get("room_reports") == 1
+    p.t += 1.0
+    room(p, free=5, held=1, held_pages=8)  # under 10 %: its chain, whole
+    orders = pulls(p)
+    assert [(m["rid"], m["source"]["pages"]) for m in orders] == [("r1", [0, 1, 2, 3]), ("r1", [4, 5, 6, 7])]
+    assert p.d.counts["lazy_pull_chains"] == 1 and p.d.counts["lazy_pull_binding_fa"] == 1
+    p.t += 0.5
+    for m in orders:
+        landed(p, m)
+    rows = [r for d, m, _ in p.box if d == "gen0" and m["op"] == "landed" for r in m["tasks"]]
+    assert sorted(rows) == [[0, 0, 4, False, False], [0, 4, 4, False, False]]  # released once landed
+    stats = p.d.stats()
+    assert stats["lazy_held_bytes"] == {} and stats["lazy_pull_latency_s"] == {"p50": 0.5, "p99": 0.5, "n": 1}
+    assert stats["held_finished"] == {"g/0": 1} and stats["lazy_pulls"] == 2 and stats["lazy_pull_bytes"] == 8 * PAGE
+
+
+def test_a_short_rank_gives_its_oldest_chains_whole_until_the_high_mark():
+    """Free 5 of 100 (low 10 %, high 20 %): 15 pages to free at 8 a held chain -> its two oldest chains, chain after
+    chain; the newest stays. Chains selected already count: a second report selects nothing more."""
+    p = pool()
+    for i, rid in enumerate(("old", "mid", "new")):
+        finished(p, rid, first_page=10 * i)
+        p.t += 1.0
+    room(p, free=5, held=3, held_pages=24)
+    assert [m["rid"] for m in pulls(p)] == ["old", "old", "mid", "mid"]
+    room(p, free=5, held=3, held_pages=24)
+    assert len(pulls(p)) == 4 and p.d.counts["lazy_pull_chains"] == 2 and p.d.counts["lazy_short_episodes"] == 1
+
+
+def test_need_raises_the_low_mark_and_the_window_group_binds_too():
+    p = pool()
+    finished(p, "a")
+    p.t += 1.0
+    finished(p, "b", first_page=10)
+    room(p, free=50, need=60, held=2, held_pages=16)  # an admission needed 60 free: low 60 %, high 70 %
+    assert [m["rid"] for m in pulls(p)] == ["a", "a", "b", "b"] and p.d.counts["lazy_pull_binding_fa"] == 2
+    q = pool()
+    finished(q, "a")
+    room(q, free=90, held=1, held_pages=8, win=(40, 2, 0, 3))  # FA has room, the window group does not
+    assert [m["rid"] for m in pulls(q)] == ["a", "a"] and q.d.counts["lazy_pull_binding_win"] == 1
+    r = pool()
+    finished(r, "a")
+    room(r, free=5, held=1, held_pages=8, win=(40, 2, 0, 3))
+    assert r.d.counts["lazy_pull_binding_both"] == 1 and r.d.stats()["lazy_pull_binding"] == {"fa": 0, "win": 0,
+                                                                                              "both": 1}
+
+
+def test_a_held_chain_is_never_given_up_for_room():
+    """The room valve takes the oldest unit still landing -- never one whose parts its rank holds in pull_lazy: no
+    "no room" path drops held pages (a pull waits for host eviction instead)."""
+    lazy, eager = pool(), Pool(gen_writeback="pull", pullers=("m0", ), quiet_s=0.0)
+    for p in (lazy, eager):
+        finished(p, "r1")
+    arenas = [a for (m, _), a in lazy.d.arenas.items() if m == "m0"]
+    assert lazy.d._void_for_room("other", arenas) is False and lazy.d.counts.get("void_room") is None
+    assert eager.d._void_for_room("other", [a for (m, _), a in eager.d.arenas.items() if m == "m0"])
+
+
+def test_a_next_turn_read_from_a_held_chain_counts_as_a_lazy_read():
+    p = pool()
+    c = finished(p, "r1")
+    p.lookup("r2", chain("r1", 12, c))
+    b, _ = p.bind("r2", 8)
+    assert b["gen_reads"] and p.d.counts["lazy_read_blocks"] == 8
+    assert p.d.stats()["lazy_reads"] == {"blocks": 8, "bytes": 8 * PAGE}
+
+
+@pytest.mark.parametrize("ablate", [("I23", ), ("I24", ), ("I25", ), ("I26", )])
+def test_each_lazy_ablation_does_what_it_says(ablate):
+    p = pool(ablate, plan_due_s=1.0)
+    c = finished(p, "old")
+    p.t += 1.0
+    finished(p, "new", first_page=10)
+    if ablate == ("I23", ):  # pulled at gen_end, the room never asked
+        assert sorted(m["rid"] for m in pulls(p)) == ["new", "new", "old", "old"]
+    elif ablate == ("I24", ):  # released at gen_end though still the rank's
+        rows = [r[1:3] for d, m, _ in p.box if d == "gen0" and m["op"] == "landed" for r in m["tasks"]]
+        assert [0, 4] in rows and p.seg(c, 0).owner == "gen"
+    else:
+        room(p, free=9, held=2, held_pages=24)  # 11 pages to free, 12 a chain: one chain's worth
+        if ablate == ("I26", ):
+            assert {m["rid"] for m in pulls(p)} == {"new"}  # the newest first
+        else:
+            p.t += 2.0
+            p.tick(0.0)  # short past a plan's due time: dropped instead of waiting
+            assert p.d.counts.get("void_tail_lazy_lag") and p.seg(c, 0) is None

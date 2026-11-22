@@ -192,8 +192,39 @@ def test_with_write_back_the_nixl_source_registers_every_arena_segment(monkeypat
         arena.close()
 
 
+@pytest.mark.parametrize("mode", ["pull", "pull_lazy"])
+def test_a_pull_lazy_mover_starts_and_serves_land_pulls_as_pull(monkeypatch, tmp_path, mode):
+    """pull_lazy is pull's data path -- only the directory plans its pulls at other times: the switch reads as
+    write-back, the hello export says writeback, the mover's source is made to register every arena segment, and
+    its server takes the directory's land pulls and answers every outcome, alike in both modes."""
+    monkeypatch.setenv(km.GEN_WRITEBACK_ENV, mode)
+    assert km.gen_writeback() is True
+    source, made = FakeGenSource(), []
+    monkeypatch.setattr(km, "make_gen_source", lambda cfg, arena, pads, **kw: made.append(kw["writeback"]) or source)
+    arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
+    cfg = dict(mover_config(2, 2, pad_grains=4), gen_source={"kind": "nixl"}, threads=1)
+    export = km.hello_export(arena, cfg)
+    assert export["writeback"] is True and export["pulls"] == "nixl"
+    mover = km._mover_of(arena, small_layout(), cfg, km.pad_areas(export), export["reserved"])
+    told, done = [], threading.Semaphore(0)
+    server = km.MoverServer(mover, str(tmp_path / "mover.sock"),
+                            directory=lambda op, f, p: (told.append((op, f)), done.release()))
+    try:
+        assert made == [True]  # every arena segment registered with its NIXL agent
+        data, sigs = held(source, (1, 2))
+        msg = {k: v for k, v in writeback([1, 2], task=30).items() if k != "kind"}
+        server.on_directory(dict(msg, op="pull"), sigs)
+        assert done.acquire(timeout=10)
+        assert [(op, f["task"], f["pull"], f["ok"]) for op, f in told] == [("landed", 30, "read", True)]
+        assert [grain(arena, [0, 0, 2 * j, 1]) for j in (0, 1)] == [data[1], data[2]]
+    finally:
+        server.close()
+        mover.close()
+        arena.close()
+
+
 def test_the_mover_reads_the_write_back_switch_from_its_environment(monkeypatch):
-    for value, want in (("", False), ("d2h", False), ("pull", True), (" PULL ", True)):
+    for value, want in (("", False), ("d2h", False), ("pull", True), (" PULL ", True), ("pull_lazy", True)):
         monkeypatch.setenv(km.GEN_WRITEBACK_ENV, value)
         assert km.gen_writeback() is want
     monkeypatch.setenv(km.GEN_WRITEBACK_ENV, "push")

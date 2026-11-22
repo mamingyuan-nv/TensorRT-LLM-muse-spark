@@ -154,7 +154,7 @@ PULL_TIMEOUT_S = 10.0  # a pull whose header names no timeout_s
 #: M1b: generation blocks go to the host by the destination mover's pull ("pull") or the gen's own D2H ("d2h", the
 #: default). With "pull" the mover registers its arena's segments with its NIXL agent and takes land pulls.
 GEN_WRITEBACK_ENV = "TRTLLM_KV_POOL_GEN_WRITEBACK"
-GEN_WRITEBACK = ("d2h", "pull")
+GEN_WRITEBACK = ("d2h", "pull", "pull_lazy")  # pull_lazy: pull's data path; the directory pulls only for room
 _U64 = (1 << 64) - 1
 
 
@@ -163,11 +163,12 @@ class MoverError(RuntimeError):
 
 
 def gen_writeback() -> bool:
-    """Whether this machine writes generation blocks back by pull (GEN_WRITEBACK_ENV; d2h, the default, is not)."""
+    """Whether this machine writes generation blocks back by pull (GEN_WRITEBACK_ENV pull or pull_lazy -- the same
+    land pulls into this arena, only planned at other times; d2h, the default, is not)."""
     value = os.environ.get(GEN_WRITEBACK_ENV, "").strip().lower() or GEN_WRITEBACK[0]
     if value not in GEN_WRITEBACK:
         raise MoverError(f"{GEN_WRITEBACK_ENV}={value!r}: {' | '.join(GEN_WRITEBACK)}")
-    return value == "pull"
+    return value != "d2h"
 
 
 def _xxh3():
