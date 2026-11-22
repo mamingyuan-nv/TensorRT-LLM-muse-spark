@@ -36,7 +36,7 @@ cudaMemcpyBatchAsync (or one cudaMemcpyAsync per copy).
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -55,8 +55,9 @@ __all__ = [
 MIB = 1 << 20
 #: Smallest KVCM GPU chunk (kPageSize, storageManager.cpp); the walk's step.
 WALK_STEP = 2 * MIB
-#: Largest KVCM GPU chunk (kPageSize << 4).
-MAX_CHUNK = 32 * MIB
+#: Largest KVCM GPU chunk: kPageSize << 8, the largest TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB allows (the default
+#: cap is 32 MiB; gpuPhysMemSize, storageManager.cpp).
+MAX_CHUNK = 512 * MIB
 #: CU_MEM_HANDLE_TYPE_FABRIC.
 HT_FABRIC = 0x8
 
@@ -66,20 +67,26 @@ def _round_up(value: int, align: int) -> int:
 
 
 def walk_chunks(
-    base: int, limit_bytes: int, step: int, handle_at: Callable[[int], int]
+    base: int,
+    limit_bytes: int,
+    step: int,
+    handle_at: Callable[[int], int],
+    max_chunk: Optional[int] = None,
 ) -> Tuple[List[List[int]], str]:
-    """The physical chunks mapped at [base, base + limit_bytes) (the M0 probe's walk).
+    """The physical chunks that hold [base, base + limit_bytes) (the M0 probe's walk).
 
     `handle_at(addr)` returns the allocation handle mapped at `addr` (cuMemRetainAllocationHandle returns the handle
     used to map it) or raises when nothing is mapped there. Consecutive steps with the same handle are one chunk. The
-    walk stops at the first unmapped step; past `limit_bytes` it only continues while the last chunk does (it never
-    starts a new chunk there, so it cannot run into a neighbouring reservation). Returns ([[off, size, handle]], why).
+    walk stops at the first unmapped step; past `limit_bytes` it only continues while the last chunk does, for at most
+    `max_chunk` bytes (default MAX_CHUNK, the largest chunk the KV cache manager makes), and it never starts a new
+    chunk there, so it cannot run into a neighbouring reservation. Returns ([[off, size, handle]], why).
     """
+    bound = limit_bytes + (MAX_CHUNK if max_chunk is None else max_chunk)
     chunks: List[List[int]] = []
     off = 0
     while True:
-        if off >= limit_bytes + 64 * step:
-            return chunks, "limit+64 steps (chunk still continuing)"
+        if off >= bound:
+            return chunks, "limit + largest chunk (chunk still continuing)"
         try:
             handle = handle_at(base + off)
         except Exception as exc:  # noqa: BLE001 - unmapped VA ends the walk
@@ -312,8 +319,10 @@ class PeerFabric:
         pools = []
         n_chunks = 0
         for pool in self.pools:
-            limit = _round_up(pool.used_bytes, MAX_CHUNK)
-            chunks, stop = walk_chunks(pool.base, limit, WALK_STEP, self._driver.handle_at)
+            # Exactly the slots' bytes: the chunk holding the last slot is followed to its end, and no chunk is started
+            # past it (rounding the limit up to the largest chunk could reach into the next reservation when the
+            # pool's own chunks are smaller).
+            chunks, stop = walk_chunks(pool.base, pool.used_bytes, WALK_STEP, self._driver.handle_at)
             mapped = sum(c[1] for c in chunks)
             if not chunks or mapped < pool.used_bytes:
                 raise RuntimeError(
