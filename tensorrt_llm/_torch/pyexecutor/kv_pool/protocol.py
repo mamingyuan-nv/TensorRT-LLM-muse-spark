@@ -96,7 +96,8 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
                "written: check them"),
     "landed": ("slot machine's mover -> directory, gen", "every signature matched and the scan is clean: the owner "
                "becomes the host; the gen may release those pages"),
-    "gen_end": ("gen -> directory", "a request ended; which blocks have not landed yet"),
+    "gen_end": ("gen -> directory", "a request ended; which blocks have not landed yet, and where they are in this "
+                "rank's HBM: on gen and not landed is a readable location, not a miss (P1CAL 2125845)"),
     "lost": ("anyone -> directory", "cancelled, failed, a check that did not match: the whole end unit is void (I13)"),
 }
 
@@ -181,9 +182,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
         "->dir": "rid, max_end (deepest end to resume at; default blocks - 1); payload: the chain, 16 B per block",
         "answer": "rid, blocks, fa (leading blocks with a registered owner), host (leading blocks owned by the "
                   "host), resume (deepest end with a window whose prefix and window are registered; 0: none), "
-                  "ready (deepest end loadable now: prefix and window host-owned), wait_s (until resume's landing "
-                  "parts are due; 0 when ready == resume), segs [[first, count, kind host|gen|ctx, machine, "
-                  "version, wait_s], ...] up to resume",
+                  "ready (deepest end loadable now: prefix and window host-owned, or FA on a gen rank whose decode "
+                  "ended and whose gen_end named its pages), wait_s (until resume's other parts are due; 0 when "
+                  "ready == resume), segs [[first, count, kind host|gen|ctx, machine, version, wait_s], ...] up to "
+                  "resume (kind gen with wait_s 0: readable from that rank's HBM)",
     },
     "bind": {
         "->dir": "rid, hit (the end to resume from), from (a re-bind: first block not granted yet; default 0), "
@@ -192,7 +194,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "predicts here whether the chain will be exclusive); payload: the chain (only when the lookup "
                  "may have expired)",
         "answer": "status (ok|wait|gone), rid, grant, version, hit (granted end: smaller than asked = the load-"
-                  "failure path), reads [[first, count, machine, numa, move 0|1, runs], ...], wait [first, wait_s] "
+                  "failure path), reads [[first, count, machine, numa, move 0|1, runs], ...] (from host grains) and "
+                  "gen_reads [[first, count, instance, rank, generation, pages], ...] (from a gen rank's HBM: pages "
+                  "per FA block as its gen_end named them; read through the reader's pluggable gen source, nixl or "
+                  "fabric copy engine; a read count holds the gen's pages until load_done), wait [first, wait_s] "
                   "or null, win [end, machine, numa, pages, runs] or null (the window read, always a copy), write "
                   "{task, version, end, machine, numa, pages, runs} or null (where the new end's window goes), "
                   "fa_write [[task, version, first, count, machine, numa, runs], ...] (the new FA blocks, written "
@@ -202,7 +207,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "writer's signatures, 8 B per granted FA block in `reads` order, then one per window page",
     },
     "load_done": {"->dir": "rid, grant: the copies of this grant ran (read counts -1; a moved segment's pin stays "
-                           "until the hand-off, I14)"},
+                           "until the hand-off, I14); payload: 8 B per gen_reads page, the xxh3 of what was read "
+                           "(no kernel on a gen card signs it: the directory compares them with the mover's "
+                           "signatures when those blocks land; a mismatch voids the unit and counts "
+                           "gen_read_mismatch, a G1a hard fail)"},
     "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants}, ok, mismatch, "
                           "mismatch_pages (page indices in grant order: FA pages, then window pages)"},
     "sig": {"->dir": "the mover's result of signing new FA blocks: rid, group, pages, meta {first: block ordinal of "
@@ -216,9 +224,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                          "default; M0c 2122981: the gen's only push is D2H into its own machine's arena, about "
                          "2.5-3 GiB/s per GPU within a +0.5 % step tax): expected decode = max_new / tok_per_step x "
                          "step_s of the gen's instance (phase 1); score = the chain's private bytes x expected "
-                         "decode; exclusive (the host copies go, the gen owns the chain and pre-copies it) only when "
-                         "score >= the instance's threshold and the gen rank's pre-copy backlog plus these bytes "
-                         "drain at the instance's budget before the decode ends less the lead; else inclusive (the "
+                         "decode; exclusive (the host copies go, the gen owns the chain and pre-copies it at the "
+                         "strict per-step quota, past the decode's end if need be: no deadline, its unlanded blocks "
+                         "stay readable on the gen) only when score >= the instance's threshold; else inclusive (the "
                          "host copies stay, the gen owns only the delta: the turn's new FA blocks, none when the bind "
                          "had them written through by the context rank; window pages are always the context rank's "
                          "bind write)"},
@@ -256,14 +264,18 @@ FIELDS: Dict[str, Dict[str, str]] = {
         "->dir": "the mover's result of a landing check: task, rid, version, ok, nonfinite, bad_pages, regions, "
                  "mismatch_pages, error",
         "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry], ...]: ok -> the host owns "
-                 "these blocks, release their pages; not ok, retry -> refused, keep the pages and ask for a new "
+                 "these blocks, release their pages (sent only once no reader holds them: a gen_reads read count "
+                 "delays it); not ok, retry -> refused, keep the pages and ask for a new "
                  "plan; not ok, no retry -> the pool gave these blocks up, release their pages (task 0: blocks "
                  "given up outside a landing, e.g. their end unit was voided)",
     },
     "gen_end": {
-        "->dir": "rid, gen; may be asked again (each answer is the hold list of that moment)",
+        "->dir": "rid, gen; the first one also generation (this unit's: its pages are immutable from now on) and "
+                 "pages {group: [page index of block k, ...]} for its gen-owned FA blocks, so readers can read them "
+                 "where they are; may be asked again (each answer is the hold list of that moment)",
         "answer": "status (ok|gone: release everything), rid, hold [[first, count], ...] (keep these pages until "
-                  "`landed`; everything [0, blocks) while the hand-off is not registered yet)",
+                  "`landed` and until no reader holds them; everything [0, blocks) while the hand-off is not "
+                  "registered yet)",
     },
     "lost": {"->dir": "rid, why, side (ctx|gen), drained (bool: no copy or signing of THIS sender for the request "
                       "can still touch the arena; another rank's copies are not covered)"},
