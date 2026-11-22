@@ -2015,9 +2015,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             [](kv::KvCache& self, int layerGroupId, int begin, int end)
             { return self.releaseBlockPages(kv::LayerGroupId{layerGroupId}, begin, end); },
             nb::arg("layer_group_id"), nb::arg("begin"), nb::arg("end"), nb::call_guard<nb::gil_scoped_release>(),
-            "Release this active cache's pages of blocks [begin, end) of one full-attention layer "
-            "group after their bytes were copied off the GPU (the base page indices become BAD); the cache may then "
-            "only be closed. Returns the number of pages released.")
+            "Release this active cache's pages of blocks [begin, end) of one attention layer group: a "
+            "full-attention group's after their bytes were copied off the GPU, a window group's (after "
+            "stop_committing()) once nothing reads the window again. The base page indices become BAD; the cache may "
+            "then only be closed (after a window group's release, resize and resume raise). Returns the number of "
+            "pages released.")
         .def(
             "get_base_page_indices",
             [](kv::KvCache const& self, int layerGroupId, int beamIdx)
