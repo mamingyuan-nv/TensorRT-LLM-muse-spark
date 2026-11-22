@@ -1,0 +1,302 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A rank's or a mover's connection to the pool's directory (spec M1 item 5): one TCP connection per process role,
+TCP_NODELAY, `protocol.FRAME` frames, a receiver thread.
+
+- `send(op, payload, **fields)`: one-way, never blocks on an answer and never raises (False when the link is down:
+  callers sit on executor or copy threads).
+- `request(op, payload, timeout=, **fields)`: a call with an answer, returned as a dict with `status` (and the answer's
+  payload under "payload"). `ok` / `wait` / `gone` / `refused` come from the directory; `unknown` means the directory
+  did not answer in time or the link broke -- it is never "absent" (I5): the caller retries, admits the request a
+  round later or recomputes, and counts it (`counts["unknown_timeout"]`, `counts["unknown_closed"]`).
+- `request_async(op, payload, callback=, timeout=, **fields)`: the same, answered on the receiver thread (the context
+  loader thread's `bind`: the executor thread only queues it).
+- A call whose caller stopped waiting (timed out, `cancel`) can still be answered. Such a late answer is handled at
+  once on the receiver thread, as the colleague's link does with a late lease (kv_pool/client/link.py:96-129): a
+  `bind` grant is returned with `load_done` (its read counts would otherwise pin grains), a `precopy_plan` is
+  reported `copied` as failed and drained (its grains are free again, its segments planned again).
+- Messages the directory sends unasked (`hello` with new arena exports, `landed` to a generation rank, `copied` to a
+  mover, `drop_ok`) go to `on_message(msg, payload)` on the receiver thread.
+
+`connect(address, role, machine, on_message, **hello)` is the integration contract (mover.py `_directory_link`):
+`address` is "host:port" or the directory's address file (TRTLLM_KV_POOL_DIRECTORY), waited for while it does not
+exist yet; `hello` fields (fingerprint, layout, export, numa, instance, rank, name) go into the `hello`. A refused
+hello (another layout fingerprint, a second arena export) raises `DirectoryRefused`.
+
+Imports nothing outside this package (the mover loads it by path, without tensorrt_llm).
+"""
+
+import itertools
+import json
+import os
+import socket
+import threading
+import time
+from typing import Callable, Dict, Optional, Tuple
+
+from .protocol import FRAME, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, UNKNOWN, pack_frame
+
+__all__ = ["DirectoryClient", "DirectoryRefused", "connect", "resolve_address"]
+
+Answer = Dict[str, object]
+Callback = Callable[[Answer], None]
+OnMessage = Callable[[dict, bytes], None]
+
+
+class DirectoryRefused(ConnectionError):
+    """The directory refused this process at hello."""
+
+
+def resolve_address(address: str, timeout_s: float = 30.0, sleep: Callable[[float], None] = time.sleep
+                    ) -> Tuple[str, int]:
+    """(host, port) of "host:port", or of the address file at `address` (waited for up to `timeout_s`)."""
+    address = str(address).strip()
+    head, _, tail = address.rpartition(":")
+    if head and tail.isdigit() and not os.path.exists(address):
+        return head, int(tail)
+    deadline = time.monotonic() + float(timeout_s)
+    while True:
+        try:
+            with open(address) as f:
+                text = f.read().strip()
+            if text:
+                head, _, tail = text.rpartition(":")
+                return head, int(tail)
+        except (FileNotFoundError, ValueError):
+            pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"no directory address in {address!r} after {timeout_s} s")
+        sleep(0.05)
+
+
+class _Call:
+    __slots__ = ("op", "fields", "event", "answer", "callback", "deadline")
+
+    def __init__(self, op: str, fields: dict, callback: Optional[Callback], deadline: float):
+        self.op, self.fields, self.callback, self.deadline = op, fields, callback, deadline
+        self.event = threading.Event()
+        self.answer: Optional[Answer] = None
+
+
+class DirectoryClient:
+
+    def __init__(self, address: str, role: str, machine: str, on_message: Optional[OnMessage] = None, *,
+                 timeout_s: float = 5.0, connect_timeout_s: float = 30.0, **hello):
+        self.timeout_s = float(timeout_s)
+        self.on_message = on_message
+        self.role, self.machine = str(role), str(machine)
+        host, port = resolve_address(address, connect_timeout_s)
+        self._sock = socket.create_connection((host, port), timeout=connect_timeout_s)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._sock.settimeout(0.05)  # the receiver wakes up to expire calls nobody answered
+        self._send_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._calls: Dict[int, _Call] = {}
+        self._abandoned: Dict[int, _Call] = {}
+        self._seq = itertools.count(1)
+        self.closed = False
+        self.counts = dict.fromkeys(("sent", "send_failed", "answers", "unknown_timeout", "unknown_closed",
+                                     "late_answers", "grants_returned", "plans_returned", "pushes",
+                                     "push_errors"), 0)
+        self._reader = threading.Thread(target=self._read_loop, name="kvpool-directory-client", daemon=True)
+        self._reader.start()
+        answer = self.request("hello", role=self.role, machine=self.machine, timeout=connect_timeout_s, **hello)
+        if answer.get("status") != OK:
+            self.close()
+            raise DirectoryRefused(f"the directory refused this {role} of {machine}: "
+                                   f"{answer.get('error') or answer.get('why') or answer.get('status')}")
+        self.peer = answer.get("peer")
+        self.hello = answer
+
+    # ---- sending ----
+
+    def _write(self, header: dict, payload: bytes) -> bool:
+        if self.closed:
+            self.counts["send_failed"] += 1
+            return False
+        frame = pack_frame(header, payload)
+        try:
+            with self._send_lock:
+                self._sock.sendall(frame)
+        except OSError:
+            self.counts["send_failed"] += 1
+            self._broken()
+            return False
+        self.counts["sent"] += 1
+        return True
+
+    def send(self, op: str, payload: bytes = b"", **fields) -> bool:
+        """One-way: True if it went out. Never raises on a dead directory (an unknown op is a programming error)."""
+        if op not in MESSAGES:
+            raise ValueError(f"unknown pool message {op!r}")
+        return self._write({"op": op, **fields}, bytes(payload))
+
+    def request_async(self, op: str, payload: bytes = b"", *, callback: Callback, timeout: Optional[float] = None,
+                      **fields) -> int:
+        """Ask; `callback(answer)` runs on the receiver thread with the directory's answer or, after `timeout`,
+        {"status": "unknown", "why": "timeout"}. Returns the call's `seq` (for `cancel`)."""
+        return self._call(op, payload, fields, callback, timeout)[0]
+
+    def request(self, op: str, payload: bytes = b"", *, timeout: Optional[float] = None, **fields) -> Answer:
+        """Ask and wait: the answer, or {"status": "unknown", "why": "timeout" | "closed"} -- never "absent"."""
+        seq, call = self._call(op, payload, fields, None, timeout)
+        if call.event.wait(self.timeout_s if timeout is None else float(timeout)):
+            return call.answer
+        with self._lock:
+            mine = self._calls.pop(seq, None) is not None
+            if mine:
+                self._abandoned[seq] = call
+        if not mine:  # the receiver took the answer in the meantime: it is a moment away, never dropped
+            call.event.wait()
+            return call.answer
+        return self._unknown("closed" if self.closed else "timeout")
+
+    def _call(self, op: str, payload: bytes, fields: dict, callback: Optional[Callback],
+              timeout: Optional[float]) -> Tuple[int, "_Call"]:
+        if op not in MESSAGES:
+            raise ValueError(f"unknown pool message {op!r}")
+        seq = next(self._seq)
+        wait = self.timeout_s if timeout is None else float(timeout)
+        call = _Call(op, dict(fields), callback, time.monotonic() + wait)
+        with self._lock:
+            self._calls[seq] = call
+        if not self._write({"op": op, "seq": seq, **fields}, bytes(payload)):
+            with self._lock:
+                self._calls.pop(seq, None)
+            self._finish(call, self._unknown("closed"))
+        return seq, call
+
+    def cancel(self, seq: int) -> None:
+        """The caller no longer waits for call `seq`: a late answer is handled as described in the module doc."""
+        with self._lock:
+            call = self._calls.pop(seq, None)
+            if call is not None:
+                self._abandoned[seq] = call
+
+    def _unknown(self, why: str) -> Answer:
+        self.counts["unknown_closed" if why == "closed" else "unknown_timeout"] += 1
+        return {"status": UNKNOWN, "why": why}
+
+    # ---- receiving ----
+
+    def _finish(self, call: _Call, answer: Answer) -> None:
+        call.answer = answer
+        call.event.set()
+        if call.callback is not None:
+            try:
+                call.callback(answer)
+            except Exception:  # noqa: BLE001 - the caller's bug must not kill the receiver
+                self.counts["push_errors"] += 1
+
+    def _late(self, call: _Call, answer: Answer) -> None:
+        """An answer nobody waits for any more: give back what it granted."""
+        self.counts["late_answers"] += 1
+        if call.op == "bind" and answer.get("grant"):
+            self.send("load_done", rid=answer.get("rid", call.fields.get("rid")), grant=answer["grant"])
+            self.counts["grants_returned"] += 1
+        elif call.op == "precopy_plan" and answer.get("tasks"):
+            tids = [t[0] for t in answer["tasks"]]
+            self.send("copied", rid=answer.get("rid", call.fields.get("rid")), failed=tids, drained=tids)
+            self.counts["plans_returned"] += 1
+
+    def _dispatch(self, msg: dict, payload: bytes) -> None:
+        if "re" not in msg:
+            self.counts["pushes"] += 1
+            if self.on_message is not None:
+                try:
+                    self.on_message(msg, payload)
+                except Exception:  # noqa: BLE001
+                    self.counts["push_errors"] += 1
+            return
+        seq = int(msg["re"])
+        answer = dict(msg)
+        answer["payload"] = payload
+        with self._lock:
+            call = self._calls.pop(seq, None)
+            late = self._abandoned.pop(seq, None) if call is None else None
+        if call is not None:
+            self.counts["answers"] += 1
+            self._finish(call, answer)
+        elif late is not None:
+            self._late(late, answer)
+        else:
+            self.counts["late_answers"] += 1
+
+    def _expire(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            due = [(s, c) for s, c in self._calls.items() if c.callback is not None and c.deadline <= now]
+            for s, c in due:
+                del self._calls[s]
+                self._abandoned[s] = c
+        for _, c in due:
+            self._finish(c, self._unknown("timeout"))
+
+    def _read_loop(self) -> None:
+        buf = bytearray()
+        while not self.closed:
+            try:
+                data = self._sock.recv(1 << 20)
+            except socket.timeout:
+                self._expire()
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data
+            while len(buf) >= FRAME.size:
+                hlen, plen = FRAME.unpack_from(buf)
+                if hlen > MAX_HEADER or plen > MAX_PAYLOAD:
+                    self._broken()
+                    return
+                end = FRAME.size + hlen + plen
+                if len(buf) < end:
+                    break
+                msg = json.loads(bytes(buf[FRAME.size:FRAME.size + hlen]))
+                payload = bytes(buf[FRAME.size + hlen:end])
+                del buf[:end]
+                self._dispatch(msg, payload)
+            self._expire()
+        self._broken()
+
+    def _broken(self) -> None:
+        """The link is down: every waiting call gets "unknown" (never "absent")."""
+        self.closed = True
+        with self._lock:
+            calls, self._calls = list(self._calls.values()), {}
+        for c in calls:
+            self._finish(c, self._unknown("closed"))
+
+    def stats(self) -> Dict[str, int]:
+        return dict(self.counts, waiting=len(self._calls), abandoned=len(self._abandoned))
+
+    def close(self) -> None:
+        self.closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._sock.close()
+        if threading.current_thread() is not self._reader:
+            self._reader.join(timeout=5.0)
+        self._broken()
+
+
+def connect(address: str, role: str, machine: str, on_message: Optional[OnMessage] = None,
+            **hello) -> DirectoryClient:
+    """The integration contract: a connected, registered client whose `send(op, payload=b"", **fields)` never
+    blocks on an answer."""
+    return DirectoryClient(address, role, machine, on_message, **hello)

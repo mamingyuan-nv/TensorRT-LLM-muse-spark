@@ -1364,10 +1364,14 @@ class Directory:
                 self._count("bind_short")
         write = None
         fa_write = []
-        if frm == 0 and req.win is None and int(msg.get("win_pages", 0) or 0) > 0:
-            write = self._win_write(req, int(msg["win_pages"]), peer, now)
+        if frm == 0 and int(msg.get("win_pages", 0) or 0) > 0:
+            if req.win is None:
+                write = self._win_write(req, int(msg["win_pages"]), peer, now)
+            elif req.win.unit is None and req.win.task is not None and req.win.task.tid in self.tasks:
+                write = self._write_info(req.win)  # a bind again (its first answer was lost): the same target
         if frm == 0 and req.mode == "copy":
-            fa_write = self._fa_writes(req, peer, now)
+            old = [t for t in req.tasks.values() if t.kind == "fa"]
+            fa_write = [self._fa_info(t) for t in old] if old else self._fa_writes(req, peer, now)
         if g.reads or g.moves:
             self.grants[g.gid] = g
             req.grants[g.gid] = g
@@ -1402,8 +1406,18 @@ class Directory:
         t.count = pages
         w.task = t
         req.win = w
-        return {"task": t.tid, "version": t.stamp, "end": req.n, "machine": arena.machine, "numa": arena.numa,
-                "pages": pages, "runs": w.host.wire()}
+        return self._write_info(w)
+
+    @staticmethod
+    def _write_info(w: _Win) -> dict:
+        t = w.task
+        return {"task": t.tid, "version": t.stamp, "end": w.end, "machine": w.host.machine,
+                "numa": w.host.arena.numa, "pages": w.pages, "runs": w.host.wire()}
+
+    @staticmethod
+    def _fa_info(t: _Task) -> list:
+        s, h = t.parts[0]
+        return [t.tid, t.stamp, s.start, s.n, h.machine, h.arena.numa, h.wire()]
 
     def _fa_writes(self, req: _Req, peer: str, now: float) -> List[list]:
         """Copy mode: the request's new FA blocks are written by the context rank into the arena now."""
@@ -1428,7 +1442,7 @@ class Directory:
             t.count = s.n
             s.task = t
             req.owned.append(s)
-            out.append([t.tid, t.stamp, s.start, s.n, arena.machine, arena.numa, h.wire()])
+            out.append(self._fa_info(t))
         return out
 
     def _new_run(self, req: _Req, start: int, owner: str, now: float) -> List[_Seg]:
