@@ -1464,8 +1464,9 @@ class Directory:
         return 0 if named else t.tid
 
     def _drained(self, t: _Task) -> None:
-        """I20: its writer drained a planned task it never reported copied (it retired it on a row naming it):
-        nothing writes its grains any more -- they are free, its current parts planned again."""
+        """I20: its generation rank drained a planned pre-copy it never reported copied (it retired it on a row naming
+        it, or forgot it with its request): nothing writes its grains any more -- they are free, its current parts
+        planned again."""
         self._count("drained_planned")
         self._retire(t)
         for o, h in t.parts:
@@ -2897,7 +2898,8 @@ class Directory:
             t = self.tasks.get(int(tid)) or self.retired.get(int(tid))
             if t is None:
                 continue
-            if self.tasks.get(t.tid) is t and t.state == "planned" and t.writer == peer and "I20" not in self.ablate:
+            if self.tasks.get(t.tid) is t and t.kind == "pre" and t.state == "planned" and t.writer == peer and \
+                    "I20" not in self.ablate:
                 self._drained(t)
             else:
                 self._unquarantine(peer, [h for _, h in t.parts] + t.dropped)
