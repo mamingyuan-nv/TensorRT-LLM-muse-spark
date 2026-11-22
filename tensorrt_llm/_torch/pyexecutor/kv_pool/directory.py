@@ -1730,8 +1730,17 @@ class Directory:
 
     def _maybe_done(self, req: _Req) -> None:
         if req.handed and req.ended and not req.tasks and not self._gen_owned(req, (GEN, CTX)) and \
-                not any(cp.readers or cp.pending for cp in req.gencopies):
+                not any(cp.readers or cp.pending for cp in req.gencopies) and not self._owes_drain(req):
             self._tombstone(req.rid, "done")
+
+    def _owes_drain(self, req: _Req) -> bool:
+        """Grains of a task of `req` quarantined to its generation rank wait for that rank's drain. A rank answered
+        `gone` past its decode drops the request's tasks without a word: the request is done once the rank drained
+        them (I20)."""
+        if "I20" in self.ablate:
+            return False
+        dest = self._gen_dest(req.rid)
+        return dest is not None and any(h.qrid == req.rid for h in self.quarantine.get(dest, ()))
 
     def _kill(self, req: _Req, why: str, drained: bool, writer: str) -> None:
         """The request is gone (cancelled, failed, its generation rank lost its KV): what only it held is lost."""
@@ -2903,6 +2912,9 @@ class Directory:
                 self._drained(t)
             else:
                 self._unquarantine(peer, [h for _, h in t.parts] + t.dropped)
+            req = self.reqs.get(t.rid)
+            if req is not None:
+                self._maybe_done(req)
         tids = list(msg.get("tasks") or ())
         if msg.get("task") is not None:
             tids.append(msg["task"])
@@ -2913,6 +2925,9 @@ class Directory:
                 if rt is not None:  # the late end of a timed-out copy: nothing more of it can land
                     self._count("stale_copied")
                     self._unquarantine(rt.writer, [h for _, h in rt.parts] + rt.dropped)
+                    req = self.reqs.get(rt.rid)
+                    if req is not None:
+                        self._maybe_done(req)
                 continue
             if t.state != "planned":
                 continue
