@@ -13,27 +13,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """A randomized world around the real kv_pool directory (spec 2.3 / M1 "测"): two context machines and one generation
-machine (two ranks of one DEP instance), a mover on each, every one a stand-in holding real bytes -- numpy arrays as
-each machine's arena (8 B a grain here, 0.5 MiB in the pool) and as the ranks' GPU pages (each page an id in its
-rank's HBM). Many multi-turn sessions share a system prompt; a session's next turn may come as soon as the previous
-decode ended, while its rank still pre-copies, so it reads what has not landed from that rank's HBM (gen_reads, after
-the first gen_end named the pages; a rank without a gen source is never read); sub-agent siblings fork from a
-parent's chain at random blocks (cutting segments); some turns run twice at once (a retry). Every message travels on
-a link of its own (sender, receiver) with a random delay, in order per link, so reports from different senders
-cross. Copies are queued on copy engines and run later; a page a generation rank releases is overwritten at once
-(another request takes it). Injected faults: cancelled context and generation requests, a generation rank that never
-got the KV while the context rank's hand-off is late, a pre-copy corrupted on its way (first attempts only), a copy
-that fails and still writes later, a copy slower than its plan, a write given up (at once with failed + drained, or
-silently: drained when told to retry), a landing check slower than its timeout, NaN in new FA blocks or in a window's
-BF16 region, a window's BF16 region scanned as e4m3, a corrupted load (read back and caught), a writer's sig that
-comes late (after the hand-off) or never (its save was dropped), a context rank's hand-off so late that a short
-decode ends first. The generation ranks run gen_side.py's rules: a block is held until a hold or a task makes it
-needed or a plan with nothing left lets it go; a needed one goes only on a `landed` row (task-0, or the first row
-about a live task -- later ones are stale); its copies queue at its budget; a request is released once none of its
-blocks is needed and no write of it runs, its tasks never retired reported drained (drained_at_forget), and one
-answered `gone` drains every task it still has in one message, once none of its copies runs. Odd seeds
-write back by pull (M1b): the context machines' movers land pulls from the ranks' HBM (refused, failed, unsafe --
-written later anyway --, slow, corrupted on the wire).
+machine (two ranks of one DEP instance, their GPUs on its two NUMA nodes), a mover on each, every one a stand-in holding
+real bytes -- numpy arrays as each machine's arena (8 B a grain here, 0.5 MiB in the pool) and as the ranks' GPU pages
+(each page an id in its rank's HBM). Many multi-turn sessions share a system prompt; a session's next turn may come as
+soon as the previous decode ended, while its rank still pre-copies, so it reads what has not landed from that rank's HBM
+(gen_reads, after the first gen_end named the pages; a rank without a gen source is never read); sub-agent siblings fork
+from a parent's chain at random blocks (cutting segments); some turns run twice at once (a retry). Every message travels
+on a link of its own (sender, receiver) with a random delay, in order per link, so reports from different senders cross.
+Copies are queued on copy engines and run later; a page a generation rank releases is overwritten at once (another
+request takes it). Injected faults: cancelled context and generation requests, a generation rank that never got the KV
+while the context rank's hand-off is late, a pre-copy corrupted on its way (first attempts only), a copy that fails and
+still writes later, a copy slower than its plan, a write given up (at once with failed + drained, or silently: drained
+when told to retry), a landing check slower than its timeout, NaN in new FA blocks or in a window's BF16 region, a
+window's BF16 region scanned as e4m3, a corrupted load (read back and caught), a writer's sig that comes late (after the
+hand-off) or never (its save was dropped), a context rank's hand-off so late that a short decode ends first. The
+generation ranks run gen_side.py's rules: a block is held until a hold or a task makes it needed or a plan with nothing
+left lets it go; a needed one goes only on a `landed` row (task-0, or the first row about a live task -- later ones are
+stale); its copies queue at its budget; a request is released once none of its blocks is needed and no write of it runs,
+its tasks never retired reported drained (drained_at_forget), and one answered `gone` drains every task it still has in
+one message, once none of its copies runs. Odd seeds write back by pull (M1b): the context machines' movers land pulls
+from the ranks' HBM (refused, failed, unsafe -- written later anyway --, slow, corrupted on the wire).
 
 Checked every 5 steps, from the bytes and the tables, independently of the directory's reasoning:
   tables    Directory.check_invariants()
@@ -53,8 +52,9 @@ Checked at the moment it happens:
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
   quota     one per-step quota and one budget per instance epoch; an epoch a rank holds never goes back (I9)
-  local     every write lands on its writer's machine: a pre-copy on the generation rank's (its GPU's NUMA node), a
-            window write on the context rank's (I15)
+  local     every write lands on its writer's machine: a pre-copy on the generation rank's, on its GPU's NUMA node
+            (the generation machine has two, its ranks one each: the node its hello names, I21), a window write on
+            the context rank's (I15)
   exclusive a chain whose private segments moved had the score the selective rule asks for: private bytes (moved +
             new blocks) x expected decode >= the threshold (no deadline); its generation rank owns exactly the moved
             segments and the new blocks
@@ -94,7 +94,7 @@ What the directory alone cannot exercise, and what is tested instead:
 - I4 is about every page-release path of the generation and context ranks (gen-side audit net). The directory's part
   is what it tells the generation rank to hold at its end (`gen_end`), checked by `release` and `dangling`.
 
-With nothing ablated the world must pass on 8 seeds; with any one of I1..I20 ablated it must fail on all 8. A roomy
+With nothing ablated the world must pass on 8 seeds; with any one of I1..I21 ablated it must fail on all 8. A roomy
 world (ROOMY_SEGMENTS, 8 sessions and four paced ones, PROBES) runs every check too, and must supersede ends and make
 binds wait for late writer sigs a few times on every seed (ROOMY_COVERAGE): the stressed world gets there now and
 then only.
@@ -125,7 +125,10 @@ STEP = 0.01
 GPS = 64
 #: Arena segments per machine: the context machines hold the windows (their own writes), the generation machine every
 #: pre-copy of its ranks (I15).
-SEGMENTS = {"c0": 2, "c1": 2, "g0": 10}
+SEGMENTS = {"c0": 2, "c1": 2, "g0": 12}
+#: ... over its NUMA nodes (the generation machine's two, its GPUs split across them: GEN_NUMA; each rank pre-copies
+#: into its own node's 6 segments)
+NUMAS = {"c0": 1, "c1": 1, "g0": 2}
 #: ... and in the roomy world: most ends register and live to be resumed -- what the stressed one, its context
 #: machines full of windows whose ends are still landing, gets to now and then only (supersedes, binds waiting for a
 #: late writer sig on a rank's copy)
@@ -136,6 +139,7 @@ PROBE_WAIT = 300
 MACHINES = ("c0", "c1", "g0")
 CTX_PEERS = {"c0": "ctx:c0", "c1": "ctx:c1"}
 GEN_PEERS = ("gen:g0:0", "gen:g0:1")
+GEN_NUMA = (0, 1)  # each rank's GPU's NUMA node (its hello's `numa`): where its pre-copies land
 GEN_INSTANCE = "G"
 SYS_BLOCKS = 6
 #: The generation instance's decode step: a regime of 10 ms (one world step), then 6.7 ms, each rank's report jittered
@@ -203,11 +207,6 @@ def nan_win(b: bytes, bf16_as_e4m3: bool = False):
         return [["e4m3", e], ["e4m3", sum(1 for x in tail if x & 0x7F == 0x7F)]]
     f = sum(1 for i in range(0, len(tail), 2) if (tail[i] | tail[i + 1] << 8) & 0x7F80 == 0x7F80)
     return [["e4m3", e], ["bf16", f]]
-
-
-def page_grains(runs, pages: int, gpp: int):
-    """Per page, the global grain indices of its runs ([numa, segment, offset, count]; one NUMA node here)."""
-    return [[s * GPS + o + i for _, s, o, n in pg for i in range(n)] for pg in kp.split_pages(runs, pages, gpp)]
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -290,6 +289,7 @@ class World:
             self.d._predict = lambda *args, **kw: "candidate"
         self.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}
         self.segments = ROOMY_SEGMENTS if roomy else SEGMENTS
+        self.per = {m: self.segments[m] // NUMAS[m] for m in MACHINES}  # segments per NUMA node
         self.arena = {m: np.zeros(self.segments[m] * GPS * GW, np.uint8) for m in MACHINES}
         self.busy = {m: np.zeros(self.segments[m] * GPS, np.int32) for m in MACHINES}
         self.ops = {}  # (machine, grain) -> {what: count}: the copies and checks in flight on it
@@ -324,14 +324,15 @@ class World:
         self.sys = sys_chain
         for m in MACHINES:
             self._dir(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": FP,
-                                  "export": dict(export(m, self.segments[m], GPS), writeback=m in CTX_PEERS)})
+                                  "export": dict(export(m, self.per[m], GPS, numas=NUMAS[m]),
+                                                 writeback=m in CTX_PEERS)})
         for m, peer in CTX_PEERS.items():
             self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
         for r, peer in enumerate(GEN_PEERS):
             source = None if (r == 1 and seed % 4 == 3) else {"kind": "nixl", "name": peer, "desc": "00", "spans": [],
                                                          "regions": {str(FA): [[0, FA_W, FA_W]]}, "page_bytes": FA_W}
             self._dir(peer, {"op": "hello", "seq": 0, "role": "gen", "machine": "g0", "instance": GEN_INSTANCE,
-                             "rank": r, "fingerprint": FP, "gen_source": source})
+                             "rank": r, "numa": GEN_NUMA[r], "fingerprint": FP, "gen_source": source})
         for _ in range(sessions):
             self._new_session(sys_chain, 0.0)
         for i, kind in enumerate(PROBES if roomy else ()):  # chains of their own: nobody else lands their rows
@@ -474,10 +475,11 @@ class World:
         self.count("exclusive_chains")
 
     def _after(self, out) -> None:
-        for (m, _), a in self.d.arenas.items():
-            busy = np.flatnonzero((a.state == 0) & (self.busy[m] > 0))
+        for (m, nu), a in self.d.arenas.items():
+            base = self._gi(m, nu, 0, 0)
+            busy = np.flatnonzero((a.state == 0) & (self.busy[m][base:base + a.total] > 0))
             if busy.size:
-                x = int(busy[0])
+                x = base + int(busy[0])
                 self.fail("freed", f"grain {x} of {m} is on the free list while {self.ops.get((m, x))} still read "
                                    "or write it")
         for kind, e in self.d.events:
@@ -526,8 +528,9 @@ class World:
                         if r is not None:
                             self._written(r, "gen", range(t[2], t[2] + t[3]))
                         self._check_handout(t[4], t[6], f"pre-copy task {t[0]}")
-                        if (t[4], t[5]) != ("g0", 0):
-                            self.fail("local", f"pre-copy task {t[0]} of {dest} on g0 writes into {t[4]} NUMA {t[5]}")
+                        if (t[4], t[5]) != ("g0", GEN_NUMA[GEN_PEERS.index(dest)]):
+                            self.fail("local", f"pre-copy task {t[0]} of {dest} (NUMA {GEN_NUMA[GEN_PEERS.index(dest)]}"
+                                               f") writes into {t[4]} NUMA {t[5]}")
             elif op == "pull":
                 rank, nbytes = int(m["source"]["rank"]), len(m["pages"]) * PAGE_BYTES
                 self._egress(rank, nbytes, pull=True)
@@ -622,9 +625,18 @@ class World:
                 self.fail("move", f"{e['rid']} moved a segment another end uses too")
             self.count("moves")
 
+    def _gi(self, m: str, numa: int, seg: int, off: int) -> int:
+        """A grain's index in machine `m`'s arrays: its NUMA nodes one after the other."""
+        return (int(numa) * self.per[m] + int(seg)) * GPS + int(off)
+
+    def _page_grains(self, m: str, runs, pages: int, gpp: int):
+        """Per page, the grain indices of its runs ([numa, segment, offset, count]) in `m`'s arrays."""
+        return [[self._gi(m, nu, s, o) + i for nu, s, o, n in pg for i in range(n)]
+                for pg in kp.split_pages(runs, pages, gpp)]
+
     def _check_handout(self, machine: str, runs, what: str) -> None:
-        for _, s, o, n in runs:
-            for g in range(s * GPS + o, s * GPS + o + n):
+        for nu, s, o, n in runs:
+            for g in range(self._gi(machine, nu, s, o), self._gi(machine, nu, s, o) + n):
                 if self.busy[machine][g]:
                     self.fail("handout", f"{what} got grain {g} of {machine} while {self.ops.get((machine, g))} "
                                          "still read or write it")
@@ -740,11 +752,11 @@ class World:
         gid = m["grant"]
         pages = []
         for first, count, machine, _, _, runs in m["reads"]:
-            for i, gr in enumerate(page_grains(runs, count, FA_GPP)):
+            for i, gr in enumerate(self._page_grains(machine, runs, count, FA_GPP)):
                 pages.append((("fa", first + i), machine, gr))
         if m.get("win"):
             end, machine, _, npages, runs = m["win"]
-            for i, gr in enumerate(page_grains(runs, npages, WIN_GPP)):
+            for i, gr in enumerate(self._page_grains(machine, runs, npages, WIN_GPP)):
                 pages.append((("win", i), machine, gr))
         for first, count, _, rank, generation, gp in m.get("gen_reads") or ():
             for i in range(count):  # from that rank's HBM into this machine's landing pad, checked before use
@@ -852,7 +864,7 @@ class World:
                     self.later(self.rng.randint(1, 3) + late, self._mover_sign_fa, r, lo,
                                [r.fa[b] for b in range(lo, hi)])
         for t in r.fa_write or ():  # predicted inclusive: this context rank's D2H of the new blocks
-            grs = page_grains(t[6], t[3], FA_GPP)
+            grs = self._page_grains(t[4], t[6], t[3], FA_GPP)
             for gr in grs:
                 self._hold(t[4], gr, 1, f"FA D2H {r.rid}")
             r.d2h_pending += 1
@@ -866,7 +878,7 @@ class World:
                 if nanw and i == 0:
                     data[WIN_E4M3 + 1], data[WIN_E4M3] = 0x7F, 0xC0
                 datas.append(bytes(data))
-            grs = page_grains(w["runs"], w["pages"], WIN_GPP)
+            grs = self._page_grains(w["machine"], w["runs"], w["pages"], WIN_GPP)
             for gr in grs:
                 self._hold(w["machine"], gr, 1, f"window D2H {r.rid}")
             r.d2h_pending += 1
@@ -1148,7 +1160,7 @@ class World:
         r.plans_seen[first] = attempt + 1
         r.tasks[tid][2] = "issued"
         r.running.add(tid)
-        grs = page_grains(runs, count, FA_GPP)
+        grs = self._page_grains(machine, runs, count, FA_GPP)
         for gr in grs:
             self._hold(machine, gr, 1, f"pre-copy {tid} {r.rid}")
         roll = self.rng.random()
@@ -1286,7 +1298,7 @@ class World:
         if m["op"] != "copied":
             return
         machine = m["machine"]
-        grs = [[s * GPS + o + i for _, s, o, n in pg for i in range(n)] for pg in m["pages"]]
+        grs = [[self._gi(machine, nu, s, o) + i for nu, s, o, n in pg for i in range(n)] for pg in m["pages"]]
         for gr in grs:
             self._hold(machine, gr, 1, f"landing check {m['task']}")
         slow = self.rng.random() < FAULTS["check_slow"]
@@ -1302,7 +1314,7 @@ class World:
         machine = m["machine"]
         if self.d.peers.get(peer, {}).get("machine") != machine:
             self.fail("local", f"a pull for {machine} went to {peer}")
-        grs = [[s * GPS + o + i for _, s, o, n in pg for i in range(n)] for pg in m["pages"]]
+        grs = [[self._gi(machine, nu, s, o) + i for nu, s, o, n in pg for i in range(n)] for pg in m["pages"]]
         roll = self.rng.random()
         if roll < FAULTS["pull_refused"] + FAULTS["pull_failed"]:  # not attempted / the read ended: nothing written
             how = "refused" if roll < FAULTS["pull_refused"] else "failed"
@@ -1419,8 +1431,8 @@ class World:
         held = {}
 
         def own(h, what):
-            for _, s, o, n in h.wire():
-                for x in range(s * GPS + o, s * GPS + o + n):
+            for nu, s, o, n in h.wire():
+                for x in range(self._gi(h.machine, nu, s, o), self._gi(h.machine, nu, s, o) + n):
                     if (h.machine, x) in held:
                         self.fail("owner", f"grain {x} of {h.machine} is held by {what} and {held[(h.machine, x)]}")
                     held[(h.machine, x)] = what
@@ -1428,7 +1440,7 @@ class World:
         def read(h):
             m = h.machine
             return [b"".join(bytes(self.arena[m][x * GW:(x + 1) * GW]) for x in gr)
-                    for gr in page_grains(h.wire(), h.pages, h.gpp)]
+                    for gr in self._page_grains(m, h.wire(), h.pages, h.gpp)]
 
         for s in d.segs.values():
             if s.owner == kp.HOST and s.host is not None:
@@ -1486,8 +1498,10 @@ class World:
                         self.fail("finite", f"a host-owned window page at {w.end} holds non-finite values")
                     if data != true_win(key, i):
                         self.fail("bytes", f"window page {i} at {w.end} owned by the host is not the writer's bytes")
-        for (m, _), a in d.arenas.items():
-            for x in np.flatnonzero((a.state == kd.CODE[kp.G_OWNED]) | (a.state == kd.CODE[kp.G_READ])).tolist():
+        for (m, nu), a in d.arenas.items():
+            base = self._gi(m, nu, 0, 0)
+            held_here = np.flatnonzero((a.state == kd.CODE[kp.G_OWNED]) | (a.state == kd.CODE[kp.G_READ]))
+            for x in (base + held_here).tolist():
                 if (m, x) not in held:
                     self.fail("owner", f"grain {x} of {m} is owned by no object")
         if d.counts.get("bad_message"):  # every message here is well formed: an exception in a handler

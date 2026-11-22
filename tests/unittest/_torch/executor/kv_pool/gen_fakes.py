@@ -366,8 +366,15 @@ class GenWorld:
         return bind
 
     def handoff(self, urid: str, n: int, rank: int = 0, loaded: int = 0, copy: bool = False, max_new: int = 0) -> None:
+        """`copy`: an inclusive hand-off (the host keeps what it resumed): the instance's threshold above any score
+        for it (a hand-off has no `copy` flag any more)."""
+        st = self.d._state("g")
+        theta = st["theta"]
+        if copy:
+            st["theta"] = float("inf")
         self.router.post({"op": "handoff", "peer": "ctx0", "rid": urid, "gen": ["g", rank, int(urid)], "blocks": n,
-                          "loaded": loaded, "copy": copy, "max_new": int(max_new)})
+                          "loaded": loaded, "max_new": int(max_new)})
+        st["theta"] = theta
 
     # ---- a generation rank's requests ----
 

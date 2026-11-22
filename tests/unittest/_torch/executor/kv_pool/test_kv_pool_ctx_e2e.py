@@ -139,7 +139,7 @@ class Stack:
         self.landed = []
         self.gen = kcl.connect(self.address, "gen", "m1", lambda msg, payload: self.landed.extend(
             msg.get("tasks") or []) if msg.get("op") == "landed" else None, fingerprint=self.fp, layout=self.doc,
-            instance="g", rank=0, name="gen:g:0")
+            instance="g", rank=0, numa=0, name="gen:g:0")
 
     def arena(self, machine):
         return {"m0": self.m0, "m1": self.m1}[machine]

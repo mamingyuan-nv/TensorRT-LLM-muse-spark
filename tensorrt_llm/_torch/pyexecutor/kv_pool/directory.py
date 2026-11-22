@@ -46,7 +46,8 @@ Tables
   generation pre-copy, a context window write, a copy-mode FA write -- each with the version it was made at.
 
 Writes and the pre-copy budget (coordinator 11-22, on M0c 2122981). No write crosses machines (I15): a generation
-rank's pre-copy lands in its own machine's arena, the NUMA node of its GPU first; a context rank's window write and
+rank's pre-copy lands in its own machine's arena, on the NUMA node of its GPU (the `numa` every rank's hello names:
+required, one of its machine's arena nodes, I21); a context rank's window write and
 FA writes (copy mode, a chain predicted inclusive) land in its own machine's; readers pull. No room there after
 evicting there (oldest first) -> `wait`. Each generation instance has one write-back budget per rank (`quota_bps`,
 starting at `precopy_gibps`): B, its ranks' pre-copy rate, in d2h mode; P, the rate the movers pull from each of its
@@ -128,6 +129,7 @@ landed whole, the end it continued is deleted (I13).
   I18 windows evicted on their own age (the end's FA stays behind, stranded)
   I19 a gen_end before its hand-off ("hold everything") is never corrected: the rank keeps blocks not its own
   I20 a segment dropped from a planned pre-copy is given up in a task-0 row (its task never named, never drained)
+  I21 a rank's hello `numa` not required: its GPU's NUMA node taken as 0 (pre-copies land on another node)
 """
 
 import gc
@@ -164,7 +166,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in range(1, 21))
+INVARIANTS = tuple(f"I{i}" for i in range(1, 22))
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -483,7 +485,7 @@ class _Unit:
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
-                 "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted")
+                 "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive")
 
 
 class _Grant:
@@ -1064,24 +1066,24 @@ class Directory:
                     new=max(0, req.n - end))
         return side
 
-    def _selective(self, req: _Req, moving: List[_Seg], delta: int, expected: float, copy_only: bool,
+    def _selective(self, req: _Req, moving: List[_Seg], delta: int, expected: float, copy_mode: bool,
                    now: float) -> bool:
         """Selective exclusivity at the hand-off (phase 1's rule; protocol.FIELDS handoff). The chain's private bytes
         are its moving segments' plus `delta`, the turn's new blocks (0 when the bind had the context rank write
-        them). Inclusive: a chain predicted so at the bind (the generation rank owns nothing of it), copy: true, a
-        hand-off without max_new. Else exclusive -- the host copies of the moving segments go, the rank owns the
-        whole private chain and pre-copies it at the per-step quota, past its decode's end if need be (no deadline:
-        what has not landed stays readable on the rank) -- when the private bytes x the expected decode (`expected`
-        s) still reach the instance's threshold; a candidate whose score fell under it since the bind is inclusive
-        and its delta the rank's, late (`sel_late_delta`). The threshold's demand counts what the rank will copy: an
-        exclusive chain's private bytes, any other chain's delta."""
+        them). Inclusive: a chain predicted so at the bind (the generation rank owns nothing of it), copy mode (the
+        bind's `mode: copy`), a hand-off without max_new. Else exclusive -- the host copies of the moving segments
+        go, the rank owns the whole private chain and pre-copies it at the per-step quota, past its decode's end if
+        need be (no deadline: what has not landed stays readable on the rank) -- when the private bytes x the
+        expected decode (`expected` s) still reach the instance's threshold; a candidate whose score fell under it
+        since the bind is inclusive and its delta the rank's, late (`sel_late_delta`). The threshold's demand counts
+        what the rank will copy: an exclusive chain's private bytes, any other chain's delta."""
         inst, rank = str(req.gen[0]), int(req.gen[1])
         st = self._state(inst)
         private = sum(x.n for x in moving) * self.fa_page_bytes + delta
         score = private * expected
         if req.predicted == "inclusive":
             exclusive, reason = False, "predicted"
-        elif copy_only:
+        elif copy_mode:
             exclusive, reason = False, "copy"
         elif expected <= 0:
             exclusive, reason = False, "unscored"
@@ -1195,7 +1197,8 @@ class Directory:
 
     def unique_bytes(self) -> dict:
         """What the pool holds once, per card: host arenas (machine/numa: owned segments and windows), generation
-        ranks (instance/rank: the only copy of what has not landed), context ranks (their writes not landed)."""
+        ranks (instance/rank: the only copy of what has not landed), context ranks (their writes not landed). A
+        decoding rank's copy of host-owned blocks is never in it: `dup_gen_bytes`."""
         out: Dict[str, Dict[str, int]] = {"host": {}, "gen": {}, "ctx": {}}
         win_bytes = self.win_grains * GRAIN_BYTES
 
@@ -1214,6 +1217,22 @@ class Directory:
             if u.win.host is not None:
                 add("host", f"{u.win.host.machine}/{u.win.host.arena.numa}", u.win.pages * win_bytes)
         return {side: dict(sorted(v.items())) for side, v in out.items()}
+
+    def dup_gen_bytes(self) -> Dict[str, Dict[str, int]]:
+        """What a generation rank holds that the host owns too, per rank ("instance/rank"): every block of a handed
+        request whose decode is running -- from its hand-off to its gen_end, the rank holds its whole chain -- that is
+        host-owned now. `inclusive`: of inclusive chains (their resumed prefix stays on the host); `exclusive`: of
+        exclusive ones (a prefix other ends share, never moved, and what landed while it decodes). `unique_bytes`
+        counts every block once, by its owner: never these."""
+        out: Dict[str, Dict[str, int]] = {"inclusive": {}, "exclusive": {}}
+        for req in self.reqs.values():
+            if not req.handed or req.ended or req.gen is None:
+                continue
+            host = sum(min(k, s.n) for s, k in self._walk(req.chain, req.n) if s.owner == HOST)
+            if host:
+                side, key = out["inclusive" if req.inclusive else "exclusive"], f"{req.gen[0]}/{req.gen[1]}"
+                side[key] = side.get(key, 0) + host * self.fa_page_bytes
+        return {k: dict(sorted(v.items())) for k, v in out.items()}
 
     def read_rates(self) -> dict:
         """Bytes per second granted to readers since the last call, per machine and per forwarding card."""
@@ -1720,7 +1739,7 @@ class Directory:
         r.sigs, r.known, r.sig_bad = bytearray(r.n * SIG_BYTES), bytearray(r.n), False
         r.gen, r.gen_peer, r.handed, r.unit, r.owned, r.tasks = None, None, False, None, [], {}
         r.ended, r.verify_bad, r.dead, r.expected_end, r.predicted = False, False, False, None, None
-        r.gen_pages, r.gencopies, r.miss, r.granted = None, [], None, 0
+        r.gen_pages, r.gencopies, r.miss, r.granted, r.inclusive = None, [], None, 0, False
         self.reqs[rid] = r
         return r
 
@@ -2031,7 +2050,16 @@ class Directory:
         if doc is not None and not self.regions:
             self._set_layout(doc)
         machine = str(msg.get("machine", ""))
-        info = {"role": role, "machine": machine, "numa": int(msg.get("numa", 0) or 0),
+        numa = 0 if "I21" in self.ablate else msg.get("numa", 0 if role == "mover" else None)
+        if role != "mover":  # its GPU's NUMA node: where its pre-copies land, its windows first (I15, I21)
+            nodes = {a.numa for a in self._arenas_of(machine) if a.owner is None}
+            if not isinstance(numa, int) or isinstance(numa, bool) or numa < 0 or (nodes and numa not in nodes):
+                self._count("refused_numa")
+                self._reply(msg, REFUSED, error=f"a {role} rank's hello names its GPU's NUMA node (`numa`), one of "
+                                                f"{machine}'s arena nodes {sorted(nodes) or '(no export yet)'}: "
+                                                f"{numa!r}")
+                return
+        info = {"role": role, "machine": machine, "numa": int(numa or 0),
                 "instance": str(msg.get("instance", "")), "rank": int(msg.get("rank", -1) or 0),
                 "name": msg.get("name"), "gen_source": msg.get("gen_source") if role == "gen" else None,
                 "writeback": bool((msg.get("export") or {}).get("writeback")) if role == "mover" else False}
@@ -2049,6 +2077,10 @@ class Directory:
                     self._reply(msg, REFUSED, error=str(exc))
                     return
                 self.exports[machine] = export
+                nodes = {a.numa for a in self._arenas_of(machine) if a.owner is None}
+                for i in self.peers.values():  # ranks that said hello before this export came
+                    if i["role"] != "mover" and i["machine"] == machine and i["numa"] not in nodes:
+                        self._count("rank_numa_missing")
             elif not self._arenas_of(machine):
                 self._count("mover_without_arena")
             self.movers[machine] = peer
@@ -2677,7 +2709,7 @@ class Directory:
         req.handed = True
         n = min(req.n, int(msg.get("blocks", req.n) or req.n))
         loaded = int(msg.get("loaded", req.resume.end if req.resume is not None else 0) or 0)
-        copy_only = bool(msg.get("copy")) or req.mode == "copy"
+        copy_mode = req.mode == "copy"
         src = req.resume.uid if req.resume is not None else None
         max_new = int(msg.get("max_new") or 0)
         expected = 0.0
@@ -2693,7 +2725,8 @@ class Directory:
         start = walk[-1][0].start + walk[-1][1] if walk else 0
         news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
         exclusive = self._selective(req, list(moving), (n - start) * self.fa_page_bytes if news else 0, expected,
-                                    copy_only, now)
+                                    copy_mode, now)
+        req.inclusive = not exclusive
         for g in list(req.grants.values()):
             g.handed = True
             for s, h in g.moves:
@@ -3352,12 +3385,15 @@ class Directory:
             f["free"] += a.free
             f["total"] += a.total
             f["reserved"] += int(np.count_nonzero(a.state == RESERVED))
+        dup = self.dup_gen_bytes()
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
-                "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(), **self.reachability(),
+                "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(),
+                "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
+                **self.reachability(),
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
                 "lost_resume_points": counts.get("lost_resume_points", 0),
