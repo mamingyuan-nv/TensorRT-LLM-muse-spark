@@ -126,6 +126,7 @@ class CtxTunables:
     check_take_s: float = 30.0  # a free slice of the check area
     check_region_bytes: int = 64 << 20
     max_requests: int = 8192  # request states kept at most (oldest released first, counted)
+    max_kept: int = 1024  # states kept for a request that runs again (`release(keep=True)`), oldest dropped first
     tombstones: int = 65536
 
     @classmethod
@@ -578,7 +579,7 @@ class _Req:
     readback_posting: bool = False  # the loader is still posting this load's read-backs
     verify_deadline: float = 0.0
     verdict: Optional[Verdict] = None
-    lost_sent: bool = False
+    lost_binds: Set[int] = dataclasses.field(default_factory=set)  # binds whose unit `lost` already voided
     end_block: Optional[int] = None
     resume_block: Optional[int] = None
     end_reason: str = ""
@@ -654,17 +655,25 @@ class CtxPool:
         directory.on_exports = arenas.offer
         self._check_rows: Dict[int, Tuple[int, int, int]] = {}  # region index -> (numa, segment, first grain)
         regions = []
-        per = max(1, int(self.tun.check_region_bytes) // GRAIN_BYTES)
+        page_grains = max(self._gpp.values())  # a slice holds at least one page of every group
+        per = max(page_grains, int(self.tun.check_region_bytes) // GRAIN_BYTES)
+        self.check_grains_unused = 0
         for numa, seg, off, count in check:
             for first in range(int(off), int(off) + int(count), per):
                 n = min(per, int(off) + int(count) - first)
+                if n < page_grains:  # the run's tail: no page fits, a read-back there would overrun the slice
+                    self.check_grains_unused += n
+                    continue
                 g = Grains(self.machine, int(numa), int(seg), first, n)
                 self._check_rows[len(regions)] = (int(numa), int(seg), first)
                 regions.append((local_arena.address(g), n * GRAIN_BYTES))
+        if self.readback > 0 and not regions:
+            raise ValueError(f"read-back share {self.readback} with no check area slice of {page_grains} grains")
         self.check = RegionPool(regions, self.load_copiers)
         self._lock = threading.Condition()
         self._req: "OrderedDict[int, _Req]" = OrderedDict()
         self._tombstones: "OrderedDict[int, None]" = OrderedDict()
+        self._kept: "OrderedDict[int, None]" = OrderedDict()  # states kept by `release(keep=True)`, oldest first
         self._lookups: List[Tuple[float, int, int]] = []  # heap of (due, seq, rid)
         self._outbox: Deque[Tuple[str, Optional[int], dict, bytes]] = deque()
         self._timed: List[Tuple[float, int, str, Optional[int], dict, bytes]] = []  # heap of deferred outbox jobs
@@ -715,6 +724,7 @@ class CtxPool:
             if st is None:
                 st = self._new_state(rid, urid, hashes)
             elif st.answer is not None or st.queued:
+                self._kept.pop(st.rid, None)
                 return
             st.queued = True
             st.asked_at = self._clock()
@@ -843,19 +853,27 @@ class CtxPool:
     def bind(self, rid: int, first: int, end: int, windows: Mapping[int, Sequence[int]]) -> int:
         """Queue the bind of a confirmed reservation: full-attention blocks [first, end), the window blocks it reads.
         Returns the bind id (0: the request is unknown here, nothing is bound)."""
+        job_windows = {str(g): sorted(int(b) for b in blocks) for g, blocks in windows.items()}
         with self._lock:
             st = self._state(rid)
             if st is None:
                 return 0
+            self._kept.pop(st.rid, None)
+            job = st.bind_job
+            if st.bind_id and job is not None and (job["first"], job["end"], job["windows"]) == (
+                    int(first), int(end), job_windows):
+                return st.bind_id  # the same reservation listed again (a metadata rebuild): one bind
+            if st.bind_id:
+                self._final_locked(st, "rebound")  # a different range: what the old bind holds goes back first
             st.bind_id = next(self._binds)
             st.bind_answer, st.bind_pages = None, {}
             st.bind_event.clear()
             st.reads_held = st.pins_held = True
-            st.loaded, st.verdict, st.readbacks, st.lost_sent = False, None, 0, False
+            st.loaded, st.verdict, st.readbacks = False, None, 0
             st.bind_started = self._clock()
             st.bind_job = {"rid": st.rid, "urid": st.urid, "bind": st.bind_id, "first": int(first), "end": int(end),
-                           "windows": {str(g): sorted(int(b) for b in blocks) for g, blocks in windows.items()},
-                           "hit_end": int(end), "version": st.answer.version if st.answer else 0}
+                           "windows": job_windows, "hit_end": int(end),
+                           "version": st.answer.version if st.answer else 0}
             self.counts["binds"] += 1
             self._outbox.append(("bind", st.rid, dict(st.bind_job, again=False), b""))
             self._lock.notify_all()
@@ -1082,6 +1100,7 @@ class CtxPool:
         with self._lock:
             st.readback_posting = True
             st.verify_deadline = self._clock() + self.tun.verify_timeout_s
+            bind_id = st.bind_id
         outstanding: Deque[Any] = deque()
         try:
             by_group: Dict[int, List[Tuple[int, BoundPage]]] = {}
@@ -1092,30 +1111,42 @@ class CtxPool:
                 start = 0
                 while start < len(rows):
                     region = self._take_check(copier, outstanding)
-                    numa, seg, first = self._check_rows[region.index]
-                    fits = max(1, region.nbytes // (gpp * GRAIN_BYTES))
-                    chunk = rows[start:start + fits]
+                    counted = False
+                    try:
+                        numa, seg, first = self._check_rows[region.index]
+                        fits = region.nbytes // (gpp * GRAIN_BYTES)
+                        assert fits >= 1, f"a {region.nbytes} B check slice for {gpp}-grain pages"
+                        chunk = rows[start:start + fits]
+                        pages = [[[numa, seg, first + j * gpp, gpp]] for j in range(len(chunk))]
+                        copies = [([(int(a), int(n)) for a, n in self.device_regions(group, page_index)],
+                                   [(region.address + j * gpp * GRAIN_BYTES, gpp * GRAIN_BYTES)])
+                                  for j, (page_index, _bound) in enumerate(chunk)]
+                        header = {"kind": "readback", "group": group, "pages": pages, "rid": st.rid,
+                                  "version": bind_id, "meta": {"rid": st.rid, "urid": st.urid, "bind": bind_id}}
+                        sigs = pack_sigs([bound.sig for _, bound in chunk])
+                        with self._lock:
+                            st.readbacks += 1
+                        counted = True
+                        outstanding.append(self._submit(
+                            copier, plan_copies(copies, to_host=True),
+                            then=lambda _t, h=header, sg=sigs, r=region: self._post_readback(st, h, sg, r, bind_id)))
+                    except BaseException:
+                        # No task will answer for this slice (the copier drained the stream before it raised, and a
+                        # failed ticket runs no `then`): it is free again here, and not awaited.
+                        if counted:
+                            with self._lock:
+                                st.readbacks -= 1
+                        self.check.release(region)
+                        raise
                     start += len(chunk)
-                    pages = [[[numa, seg, first + j * gpp, gpp]] for j in range(len(chunk))]
-                    copies = [([(int(a), int(n)) for a, n in self.device_regions(group, page_index)],
-                               [(region.address + j * gpp * GRAIN_BYTES, gpp * GRAIN_BYTES)])
-                              for j, (page_index, _bound) in enumerate(chunk)]
-                    header = {"kind": "readback", "group": group, "pages": pages, "rid": st.rid,
-                              "version": st.bind_id, "meta": {"rid": st.rid, "urid": st.urid, "bind": st.bind_id}}
-                    sigs = pack_sigs([bound.sig for _, bound in chunk])
-                    with self._lock:
-                        st.readbacks += 1
                     self.counts["readback_tasks"] += 1
                     self.counts["readback_pages"] += len(chunk)
-                    outstanding.append(self._submit(
-                        copier, plan_copies(copies, to_host=True),
-                        then=lambda _t, h=header, sg=sigs, r=region: self._post_readback(st, h, sg, r)))
             self._wait_copies(copier, outstanding)
         except Exception as exc:  # noqa: BLE001 - unverifiable: the request fails at the send gate
             with self._lock:
                 if st.verdict is None or st.verdict.ok:
                     st.verdict = Verdict(False, f"readback_refused: not done: {type(exc).__name__}: {exc}")
-            self._lost(st, "readback_refused", 0, [])
+            self._lost(st, "readback_refused", 0, [], bind_id)
             for ticket in outstanding:  # nothing queued may still read the pages once the load is reported
                 try:
                     copier.wait(ticket)
@@ -1143,15 +1174,15 @@ class CtxPool:
                 raise TimeoutError(f"no free check area in {self.tun.check_take_s:.0f} s")
             return region
 
-    def _post_readback(self, st: _Req, header: dict, sigs: bytes, region) -> None:
+    def _post_readback(self, st: _Req, header: dict, sigs: bytes, region, bind_id: int) -> None:
         """After the read-back copies into `region` ran: the mover checks them against the writers' signatures."""
         def on_result(op: str, fields: dict, _payload: bytes) -> None:
-            self._on_verified(st, region, fields)
+            self._on_verified(st, region, fields, bind_id)
 
         try:
             self.mover.post(header, sigs, on_result)
         except Exception as exc:  # noqa: BLE001 - a check the mover cannot take is a failed check
-            self._on_verified(st, region, {"ok": False, "error": f"post failed: {type(exc).__name__}: {exc}"})
+            self._on_verified(st, region, {"ok": False, "error": f"post failed: {type(exc).__name__}: {exc}"}, bind_id)
             return
         self._check_posted(region)
 
@@ -1162,37 +1193,40 @@ class CtxPool:
         """The mover answered for a slice: free again (after its copies, which `RegionPool.release` also guards)."""
         self.check.release(region)
 
-    def _on_verified(self, st: _Req, region, fields: dict) -> None:
-        """The mover's `verified` (its reader thread)."""
+    def _on_verified(self, st: _Req, region, fields: dict, bind_id: int) -> None:
+        """The mover's `verified` (its reader thread) for a read-back of bind `bind_id`. An answer for a bind that is
+        no longer the request's (it was released and bound again) frees its slice and voids that bind's unit when
+        bad, but says nothing about the current bind's verdict."""
         self._check_done(region)
         bad = not fields.get("ok")
+        why = ("readback_refused" if fields.get("error") else
+               "readback_mismatch" if fields.get("mismatch_pages") else
+               "readback_nonfinite" if fields.get("bad_pages") else "readback_failed")
         with self._lock:
-            st.readbacks -= 1
-            if bad and (st.verdict is None or st.verdict.ok):
-                why = ("readback_refused" if fields.get("error") else
-                       "readback_mismatch" if fields.get("mismatch_pages") else
-                       "readback_nonfinite" if fields.get("bad_pages") else "readback_failed")
-                st.verdict = Verdict(False, f"{why}: {fields.get('error') or fields.get('first') or fields}")
+            if self._state(st.rid) is st and st.bind_id == bind_id:
+                st.readbacks -= 1
+                if bad and (st.verdict is None or st.verdict.ok):
+                    st.verdict = Verdict(False, f"{why}: {fields.get('error') or fields.get('first') or fields}")
+                self._settle_locked(st)
+            if bad:
                 self.counts["readback_bad"] += 1
-            self._settle_locked(st)
-            send_lost = bad and not st.lost_sent
-        if send_lost:
-            self._lost(st, st.verdict.reason.split(":", 1)[0], int(fields.get("mismatch_pages", 0) or 0),
-                       fields.get("first") or [])
+        if bad:
+            self._lost(st, why, int(fields.get("mismatch_pages", 0) or 0), fields.get("first") or [], bind_id)
 
     def _settle_locked(self, st: _Req) -> None:
         if st.verdict is None and st.loaded and not st.readback_posting and st.readbacks <= 0:
             st.verdict = Verdict(True, "read back")
         self._lock.notify_all()
 
-    def _lost(self, st: _Req, reason: str, pages: int, first) -> None:
+    def _lost(self, st: _Req, reason: str, pages: int, first, bind_id: int) -> None:
+        """`lost` for the unit bind `bind_id` read from, once per bind."""
         with self._lock:
-            if st.lost_sent:
+            if bind_id in st.lost_binds:
                 return
-            st.lost_sent = True
+            st.lost_binds.add(bind_id)
             self.counts["lost"] += 1
-        _warn(self.counts["lost"], f"request {st.rid} (bind {st.bind_id}): {reason}; its unit is void")
-        self._send("lost", st.rid, rid=st.rid, urid=st.urid, bind=st.bind_id, reason=reason, pages=pages,
+        _warn(self.counts["lost"], f"request {st.rid} (bind {bind_id}): {reason}; its unit is void")
+        self._send("lost", st.rid, rid=st.rid, urid=st.urid, bind=bind_id, reason=reason, pages=pages,
                    first=list(first)[:4])
 
     # ---- the send gate's question ----
@@ -1213,7 +1247,7 @@ class CtxPool:
                 timed_out = st
             else:
                 return None
-        self._lost(timed_out, "verify_timeout", 0, [])
+        self._lost(timed_out, "verify_timeout", 0, [], timed_out.bind_id)
         return timed_out.verdict
 
     # ---- 4. saves (the executor thread's wait_for_save; the save completer) ----
@@ -1369,6 +1403,7 @@ class CtxPool:
             if not peers:
                 self.counts["handoff_no_peer"] += 1
             del self._req[st.rid]
+            self._kept.pop(st.rid, None)
             self._tombstone_locked(st.rid)
             st.pins_held = st.reads_held = False
             self.counts["handoffs"] += 1
@@ -1403,10 +1438,18 @@ class CtxPool:
             if keep:
                 self.counts["kept"] = self.counts.get("kept", 0) + 1
                 st.bind_id, st.bind_answer, st.bind_pages, st.bind_job = 0, None, {}, None
-                st.loaded, st.verdict, st.readbacks, st.lost_sent, st.end_reason = False, None, 0, False, ""
+                st.loaded, st.verdict, st.readbacks, st.end_reason = False, None, 0, ""
                 st.index = None
+                self._kept[st.rid] = None
+                while len(self._kept) > self.tun.max_kept:  # kept for a request that never came back: let it go
+                    old_rid, _ = self._kept.popitem(last=False)
+                    old = self._req.pop(old_rid, None)
+                    if old is not None:
+                        self.counts["kept_dropped"] = self.counts.get("kept_dropped", 0) + 1
+                        self._release_locked(old, "kept_dropped")
                 return sent
             del self._req[st.rid]
+            self._kept.pop(st.rid, None)
             st.queued = False
             self._tombstone_locked(st.rid)
             return sent
@@ -1475,7 +1518,8 @@ class SendGate:
     """Holds a finished context-only request at `send_completed_context` until its read-back verdict (spec 2.8): no
     first token and no hand-off before it. A request without a verdict is held (`hold(request)` takes it out of
     every executor path -- out of the batch, no response -- and returns what `unhold` needs to put it back) and
-    offered again at every later round; an ok verdict puts it back and lets it through; a bad one (after `lost` went
+    offered again at every later round; an ok verdict puts it back and lets it through (unless `unhold` says False:
+    the request was cancelled or failed while held, and its own path ends it); a bad one (after `lost` went
     out) leaves it held and hands it to `fail(request, reason)`, the coordinator's rank-synchronized error path, which
     fails it from there -- a held request is never put back into a finished state that a response pass would answer.
 
@@ -1494,7 +1538,7 @@ class SendGate:
         self._key_of = key_of or rid_of
         self._held: "OrderedDict[int, Tuple[Any, Any]]" = OrderedDict()  # key -> (request, what unhold restores)
         self._failing: Set[int] = set()  # held, handed to `fail`, waiting for the error pass
-        self.counts = {"held": 0, "released": 0, "failed": 0, "passed": 0, "rounds_held": 0}
+        self.counts = {"held": 0, "released": 0, "failed": 0, "passed": 0, "rounds_held": 0, "stale": 0}
         _GATES.add(self)
 
     def admit(self, requests: Sequence[Any]) -> List[Any]:
@@ -1511,7 +1555,9 @@ class SendGate:
                     continue
                 if verdict.ok:
                     del self._held[key]
-                    self._unhold(req, state)
+                    if self._unhold(req, state) is False:
+                        self.counts["stale"] += 1  # cancelled or failed while held: its own path ends it
+                        continue
                     self.counts["released"] += 1
                     out.append(req)
                 else:

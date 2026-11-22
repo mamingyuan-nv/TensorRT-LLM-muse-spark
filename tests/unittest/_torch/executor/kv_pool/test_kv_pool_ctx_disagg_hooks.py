@@ -196,3 +196,29 @@ def test_add_req_info_copies_the_peer_for_the_hand_off_and_is_inert_off():
                           _kv_pool_peers=None)
     add(off, 501, 3, info)
     assert off._peer_requests == {501: {3: info}} and len(table) == 0
+
+
+def test_a_request_cancelled_while_held_is_not_put_back(monkeypatch):
+    w = pool_world(monkeypatch)
+    try:
+        w.pool.register()
+        module = load_coordinator(monkeypatch)
+        hashes, _ = w.store_chain(1, 4)
+        w.mover.holding = True
+        w.pool.lookup_ahead(1, 501, hashes)
+        w.pump()
+        w.pool.bind(1, 0, 4, {})
+        w.pump()
+        assert w.pool.load(1, [(FA, hashes[b], b) for b in range(4)], w.load_copier).ok
+        req = ctx_request(1, 501)
+        c = Coordinated(module, [req])
+        c.coordinator.send_completed_context([req])
+        assert req.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+        req.state = LlmRequestState.GENERATION_COMPLETE  # cancelled meanwhile; its free is deferred
+        req.is_finished_due_to_cancellation = True
+        w.mover.run_held()
+        c.coordinator.send_completed_context([])
+        assert c.calls == [] and req.state == LlmRequestState.GENERATION_COMPLETE
+        assert c.coordinator._kv_pool_gate.holding() == 0 and c.coordinator._kv_pool_gate.counts["stale"] == 1
+    finally:
+        w.close()

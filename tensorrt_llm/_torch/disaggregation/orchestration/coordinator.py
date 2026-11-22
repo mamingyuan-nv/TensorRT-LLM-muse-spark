@@ -207,8 +207,12 @@ class DisaggTransferCoordinator:
             req.state = LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
             return state
 
-        def unhold(req: LlmRequest, state) -> None:
+        def unhold(req: LlmRequest, state) -> bool:
+            # Only a request still held goes back: one cancelled or failed meanwhile keeps the state it has now.
+            if req.state != LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER:
+                return False
             req.state = state
+            return True
 
         def fail(req: LlmRequest, reason: str) -> None:
             pool = ctx_side.active()

@@ -133,10 +133,12 @@ class FakeDirectory:
     """The directory as one context rank sees it (DirectoryLink's protocol): blocks' host copies by (group, block
     hash) with their writers' signatures, read counts per bind, move pins until the hand-off, tombstones (I8)."""
 
-    def __init__(self, arenas: Dict[str, object], streams=()):
+    def __init__(self, arenas: Dict[str, object], streams=(), reserved=(("m0", 1), )):
         self.arenas = arenas
         self.streams = list(streams)
-        self.free = {m: kc.GrainAllocator(m, [[0, 0, 0, a.grains_per_segment]]) for m, a in arenas.items()}
+        #: every segment of every machine but the rank's own (its ring, check area and lease: segment 1 of m0)
+        self.free = {m: kc.GrainAllocator(m, [[0, seg, 0, a.grains_per_segment] for seg in range(a.segments(0))
+                                              if (m, seg) not in set(reserved)]) for m, a in arenas.items()}
         self.objects: Dict[Tuple[int, bytes], dict] = {}
         self.reads: Dict[Tuple[int, bytes], int] = defaultdict(int)
         self.binds: Dict[Tuple[int, int], dict] = {}  # (rid, bind) -> {"copy": [keys], "move": [keys]}
@@ -287,9 +289,13 @@ class FakeMoverLink:
             self._threads.append(t)
         return header["task"]
 
-    def run_held(self):
+    def run_held(self, count: Optional[int] = None):
+        """Run the held tasks (the first `count` of them, still holding the rest; all: stop holding)."""
         with self._lock:
-            held, self.held, self.holding = self.held, [], False
+            if count is None:
+                held, self.held, self.holding = self.held, [], False
+            else:
+                held, self.held = self.held[:count], self.held[count:]
         for header, payload, on_result in held:
             self._run(header, payload, on_result)
 
@@ -320,14 +326,14 @@ class FakeMoverLink:
 
 
 class World:
-    """Machine m0 (this rank's: the directory's copies in segment 0, the rank's ring / check / lease in segment 1)
+    """Machine m0 (this rank's: the directory's copies in segments 0, 2, 3, the rank's ring / check / lease in 1)
     and m1 (another machine, imported), a FakeDirectory, a FakeMoverLink, a Device, a load and a save copier on
     stream-ordered fake copies, and the CtxPool on top (threads off: the test pumps)."""
 
     def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64,
                  max_inflight=64, clock=None, check=CHECK, lease=LEASE, threads=False):
         self.layout = small_layout()
-        self.m0 = ka.AnonArena.create("m0", {0: 2 * SEG}, segment_bytes=SEG, lock=False)
+        self.m0 = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
         self.m1 = ka.AnonArena.create("m1", {0: SEG}, segment_bytes=SEG, lock=False)
         self.load_stream = StreamOrderedCopies()
         self.save_stream = StreamOrderedCopies()

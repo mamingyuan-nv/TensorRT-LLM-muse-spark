@@ -28,6 +28,7 @@ Every hook is inert with the switch off: each section has its off case (the main
 __extra_import_path__ = ["."]
 
 import random
+import threading
 import time
 from types import SimpleNamespace
 
@@ -589,3 +590,12 @@ def test_requests_held_for_their_verdict_are_pages_on_their_way_back_to_the_dead
     s._kv_pool_gate = False
     assert not s._kv_pool_holds_pages()  # the pool off: the detector as before
     gate.forget(1)
+
+
+def test_an_assembled_worker_answers_reoffer_with_the_pool_off():
+    """A worker assembled without __init__ (as tests do) with only what the method read before."""
+    worker = object.__new__(MooncakeStoreConnectorWorker)
+    worker._load_lock = threading.Lock()
+    worker._peer_failed = set()
+    assert worker.reoffer_after_failed_load(5) is False
+    assert worker.kv_pool is None and worker._kv_pool_mode is None

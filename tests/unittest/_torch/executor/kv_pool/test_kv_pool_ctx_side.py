@@ -597,3 +597,219 @@ def test_the_pools_own_threads_drive_lookup_bind_load_and_signing():
         assert w.directory.handoffs and w.directory.held() == {} and w.violations() == []
     finally:
         w.close()
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_a_random_world_of_requests_keeps_the_invariants(seed):
+    """Eight requests, their steps interleaved at random: a clean load, a host copy one bit off, a final answer
+    shorter than the lookup's, a segment still landing, the pages freed on any of the 2.7 paths or handed off, saves
+    in between. At the end: no copy race, every read count and pin back, each bind ended once, every clean load the
+    writer's bytes and a good verdict, every bad one a bad verdict and `lost`, no hand-off after a release."""
+    import random
+
+    rng = random.Random(seed)
+    w = World(slots=128)
+    try:
+        w.directory.move = rng.random() < 0.5
+        plans = {}
+        for rid in range(1, 9):
+            fa = rng.randint(2, 8)
+            window = tuple(range(max(0, fa - 2), fa)) if rng.random() < 0.6 else ()
+            hashes, data = w.store_chain(rid, fa, window)
+            kind = rng.choice(("clean", "clean", "bad", "short", "landing"))
+            if kind == "bad":
+                obj = w.directory.objects[(FA, hashes[rng.randrange(fa)])]
+                address = w.m0.address(obj["runs"][0]) if obj["machine"] == "m0" else w.m1.address(obj["runs"][0])
+                ctypes.memmove(address + 7, bytes([ctypes.string_at(address + 7, 1)[0] ^ 0x10]), 1)
+            elif kind == "short":
+                w.directory.gone.add((FA, hashes[fa - 1]))
+            elif kind == "landing":
+                w.directory.landing[(FA, hashes[0])] = time.time() + 0.05
+            ending = rng.choice(("handoff", "handoff", "cancelled", "error", "send_failed", "timeout"))
+            plans[rid] = dict(hashes=hashes, data=data, fa=fa, window=window, kind=kind, ending=ending, step=0,
+                              placed=[(FA, b, (rid - 1) * 16 + b) for b in range(fa)]
+                              + [(WIN, b, (rid - 1) * 16 + 8 + b) for b in window], result=None)
+        steps = ("lookup", "bind", "load", "save", "end")
+        live = list(plans)
+        while live:
+            rid = rng.choice(live)
+            p = plans[rid]
+            step = steps[p["step"]]
+            if step == "lookup":
+                w.pool.pending([(rid, 100 + rid, lambda h=p["hashes"]: h)], wait_s=0.0)
+                w.pump()
+            elif step == "bind":
+                w.pool.bind(rid, 0, p["fa"], {WIN: list(p["window"])} if p["window"] else {})
+                w.pump()
+            elif step == "load":
+                deadline = time.monotonic() + 5
+                while not w.pool._state(rid).bind_event.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    w.pump()
+                p["result"] = w.pool.load(rid, [(g, p["hashes"][b], i) for g, b, i in p["placed"]], w.load_copier)
+            elif step == "save":
+                w.pool.note_unit(rid, p["fa"] + 2, p["fa"])
+                save_pass(w, rid, p["hashes"], [p["fa"], p["fa"] + 1], seed=rid, base=(rid - 1) * 16 + 12 - p["fa"])
+                w.pool.complete_saves()
+            else:
+                if p["ending"] == "handoff" and p["result"].ok and w.pool.verdict(rid).ok:
+                    assert w.pool.handoff(rid, [("gen0", rid % 4, 1000 + rid)])
+                    assert not w.pool.release(rid, "freed")
+                else:
+                    if p["ending"] in ("send_failed", "timeout"):
+                        w.pool.note_end(rid, p["ending"])
+                    w.pool.release(rid, p["ending"])
+                    assert not w.pool.handoff(rid, [("gen0", 0, 1000 + rid)])  # void after the release
+                live.remove(rid)
+            p["step"] += 1
+            w.pump()
+        w.pump()
+        assert w.violations() == [] and w.directory.held() == {} and not w.directory.void_handoffs
+        finals = {}
+        for f in w.directory.ops("load_done"):
+            if f["final"]:
+                finals[(f["rid"], f["bind"])] = finals.get((f["rid"], f["bind"]), 0) + 1
+        assert all(n == 1 for n in finals.values())
+        handed = {h["rid"] for h in w.directory.handoffs}
+        lost = {f["rid"] for f in w.directory.lost}
+        for rid, p in plans.items():
+            result = p["result"]
+            assert result is not None
+            if p["kind"] == "short":
+                assert not result.ok and result.reoffer and rid not in handed
+                continue
+            assert result.ok, (rid, p["kind"], result)
+            if p["kind"] == "bad":
+                assert rid in lost and rid not in handed
+            else:
+                assert all(w.device.read(g, i) == p["data"][(g, b)] for g, b, i in p["placed"])
+                assert rid not in lost
+            assert (rid in handed) == (p["ending"] == "handoff" and p["kind"] != "bad")
+    finally:
+        w.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# review findings
+
+
+def test_check_slices_too_small_for_a_page_are_never_used():
+    """A check run whose tail cannot hold one page of every group leaves that tail unused (a read-back there would
+    overrun into the next slice); with read-backs on and no slice at all the pool refuses to start."""
+    from tensorrt_llm._torch.pyexecutor.kv_pool.layout import GroupSpec, PoolLayout, RegionSpec
+
+    w = World()
+    try:
+        big = PoolLayout(4, (GroupSpec(WIN, 16, (RegionSpec(600 << 10, 600 << 10, "e4m3"), )),
+                             GroupSpec(FA, None, (RegionSpec(64 << 10, 64 << 10, "e4m3"), ))))  # 2-grain pages
+
+        def pool(check, readback=1.0):
+            return kc.CtxPool(directory=kc.DirectoryLink(w.directory), mover=w.mover, layout=big, machine="m0",
+                              rank=0, local_arena=w.m0, arenas=w.arenas, device_regions=w.device.regions,
+                              load_copiers=[w.load_copier], save_copier=w.save_copier, check=check,
+                              readback=readback, threads=False,
+                              tunables=kc.CtxTunables(check_region_bytes=4 * GRAIN_BYTES))
+
+        p = pool([[0, 1, 4, 5]])  # one slice of 4 grains, a 1-grain tail
+        assert len(p._check_rows) == 1 and p.check_grains_unused == 1 and p.check._regions[0].nbytes == 4 * GRAIN_BYTES
+        with pytest.raises(ValueError, match="no check area"):
+            pool([[0, 1, 4, 1]])
+        assert pool([[0, 1, 4, 1]], readback=0.0).check_grains_unused == 1
+    finally:
+        w.close()
+
+
+def test_a_read_back_that_fails_before_its_copies_frees_its_slice():
+    """Read-back setup failing after a slice was taken (here: a device page that cannot be addressed) gives the
+    slice back and fails the verdict; the next load reads back as usual."""
+    w = World()
+    try:
+        hashes, data = w.store_chain(1, 4)
+        calls = []
+        regions = w.device.regions
+
+        def flaky(group, page_index):
+            calls.append(page_index)
+            if len(calls) == 5:  # the first read-back call (the load made 4)
+                raise IndexError("unaddressable page")
+            return regions(group, page_index)
+
+        w.pool.device_regions = flaky
+        result, _placed = bind_and_load(w, 1, hashes, 4)
+        assert result.ok and w.pool.check.in_use() == 0
+        verdict = w.pool.verdict(1)
+        assert not verdict.ok and verdict.reason.startswith("readback_refused")
+        w.pump()
+        assert [f["reason"] for f in w.directory.lost] == ["readback_refused"]
+        w.pool.device_regions = regions
+        hashes2, data2 = w.store_chain(2, 4)
+        result, placed = bind_and_load(w, 2, hashes2, 4, page_base=8)
+        assert result.ok and w.pool.verdict(2).ok and all(landed(w, data2, placed))
+    finally:
+        w.close()
+
+
+def test_an_answer_for_an_earlier_bind_never_settles_the_current_one():
+    """A request released to run again and bound anew: the mover's late answers for the first bind free their slices
+    but neither count for the second bind's verdict nor make it ok before its own read-back is answered."""
+    w = World(check=[[0, 1, 4, 16]], lease=[[0, 1, 20, 12]],
+              tunables=kc.CtxTunables(admit_wait_s=0.0, check_region_bytes=8 * GRAIN_BYTES))
+    try:
+        w.mover.holding = True
+        hashes, data = w.store_chain(1, 4)
+        assert bind_and_load(w, 1, hashes, 4)[0].ok
+        assert w.pool.release(1, "restart", keep=True)
+        w.pool.bind(1, 0, 4, {})
+        w.pump()
+        result = w.pool.load(1, [(FA, hashes[b], 10 + b) for b in range(4)], w.load_copier)
+        assert result.ok and len(w.mover.held) == 2
+        w.mover.run_held(1)  # the first bind's answer
+        assert w.pool.verdict(1) is None and w.pool.check.in_use() == 1
+        w.mover.run_held()
+        assert w.pool.verdict(1).ok and w.pool.check.in_use() == 0
+    finally:
+        w.close()
+
+
+def test_the_same_reservation_bound_twice_is_one_bind_and_a_new_range_ends_the_old_one(world):
+    w = world
+    hashes, _ = w.store_chain(1, 6)
+    w.pool.lookup_ahead(1, None, hashes)
+    w.pump()
+    first = w.pool.bind(1, 0, 6, {})
+    assert w.pool.bind(1, 0, 6, {}) == first  # a metadata rebuild lists it again
+    w.pump()
+    assert len(w.directory.ops("bind")) == 1
+    second = w.pool.bind(1, 0, 4, {})
+    w.pump()
+    assert second != first and [(f["bind"], f["reason"]) for f in w.directory.ops("load_done")] == [(first,
+                                                                                                    "rebound")]
+    assert w.directory.held() == {(FA, hashes[b]): 1 for b in range(4)}
+
+
+def test_states_kept_for_requests_that_never_come_back_are_bounded():
+    w = World(tunables=kc.CtxTunables(admit_wait_s=0.0, max_kept=2))
+    try:
+        for rid in (1, 2, 3):
+            hashes, _ = w.store_chain(rid, 3)
+            w.pool.lookup_ahead(rid, None, hashes)
+            w.pump()
+            w.pool.bind(rid, 0, 3, {})
+            w.pump()
+            w.pool.release(rid, "restart", keep=True)
+        assert w.pool._state(1) is None and w.pool._state(2) is not None and w.pool.counts["kept_dropped"] == 1
+        assert not w.pool.handoff(1, []) and w.pool.counts["handoff_void"] == 1  # dropped means released
+        w.pump()
+        assert w.directory.held() == {}
+    finally:
+        w.close()
+
+
+def test_the_send_gate_lets_a_request_changed_while_held_go_its_own_way():
+    pool = SimpleNamespace(verdict=lambda rid: None)
+    held = SimpleNamespace(request_id=1, state="done")
+    gate = kc.SendGate(lambda: pool, finished=lambda r: True, hold=lambda r: r.state,
+                       unhold=lambda r, st: False, fail=lambda r, why: None)
+    assert gate.admit([held]) == [] and gate.holding() == 1
+    pool.verdict = lambda rid: kc.Verdict(True)
+    assert gate.admit([]) == [] and gate.holding() == 0 and gate.counts["stale"] == 1

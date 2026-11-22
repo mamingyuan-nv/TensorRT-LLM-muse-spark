@@ -1110,6 +1110,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: The unified KV pool (KV_POOL_ENV): set by `__init__`; class-level so a worker assembled without it is off.
     _kv_pool_mode = None
     kv_pool = None
+    _pool_reoffer = frozenset()
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
