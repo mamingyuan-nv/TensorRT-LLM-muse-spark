@@ -48,7 +48,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -69,6 +69,7 @@ __all__ = [
     "TokenBucket",
     "page_copies",
     "plan_copies",
+    "slot_numa",
 ]
 
 CARD_BPS = 25e9
@@ -299,6 +300,24 @@ class RemoteArenas:
             self._thread.join(timeout=5.0)
         for a in arenas:
             a.close()
+
+
+def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
+    """The NUMA node of local slot `slot` (a rank's device index on its machine) of `slots`, from its machine's arena
+    export, the same for context and generation ranks: the node of its rank areas when the export names them (a
+    context machine); else the node whose segments the GPU forwards (the mover's devices_by_numa: a node's GPUs
+    alternate as its segments' forwarding devices); else the carve-out's rule (slots spread evenly over the nodes in
+    order)."""
+    areas = (export.get("rank_areas") or {}).get(str(int(slot))) or {}
+    for name in ("ring", "check"):
+        for run in areas.get(name) or ():
+            return int(run[0])
+    numa = export.get("numa") or {}
+    for node in sorted(numa, key=int):
+        if any(int(row.get("forward", -1)) == int(slot) for row in numa[node] or () if isinstance(row, Mapping)):
+            return int(node)
+    nodes = sorted(int(n) for n in numa)
+    return nodes[int(slot) * len(nodes) // max(1, int(slots))] if nodes else 0
 
 
 # ---------------------------------------------------------------------------------------------------------------

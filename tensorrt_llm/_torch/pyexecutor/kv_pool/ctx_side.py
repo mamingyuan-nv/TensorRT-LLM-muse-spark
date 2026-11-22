@@ -85,7 +85,7 @@ from . import settings as pool_settings
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
                        split_pages, unpack_u64)
-from .remote import NotReady, SourceLimits, plan_copies
+from .remote import NotReady, SourceLimits, plan_copies, slot_numa
 
 __all__ = [
     "BindAnswer",
@@ -573,17 +573,6 @@ def rank_pad(export: Mapping[str, Any], slot: int) -> List[List[int]]:
     """The landing pad runs of local slot `slot` (where reads of a generation rank's HBM land before the mover checks
     them); [] when the mover carved none."""
     return _slot_runs(export, slot, "pad")
-
-
-def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
-    """The NUMA node of local slot `slot` of `slots`: its rank areas' node when the export names them, else the
-    carve-out's rule (slots spread evenly over the nodes in order)."""
-    areas = (export.get("rank_areas") or {}).get(str(int(slot))) or {}
-    for name in ("ring", "check"):
-        for run in areas.get(name) or ():
-            return int(run[0])
-    nodes = sorted(int(n) for n in (export.get("numa") or {}))
-    return nodes[int(slot) * len(nodes) // max(1, int(slots))] if nodes else 0
 
 
 class ReaderLimits(SourceLimits):
