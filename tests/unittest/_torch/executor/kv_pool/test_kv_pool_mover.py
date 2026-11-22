@@ -832,7 +832,7 @@ def test_the_mover_sizes_its_arena_by_the_plan_and_logs_both_bases_before_and_af
     (tmp_path / "mover.json").write_text(json.dumps(cfg))
     assert km.main(["--config", str(tmp_path / "mover.json"), "--selftest-only"]) == 0
     out = capsys.readouterr()
-    first = json.loads([line for line in out.out.splitlines() if line.startswith("{")][0])
+    first = json.loads([line for line in out.out.splitlines() if line.startswith("{") and '"selftest"' in line][0])
     assert asked == [(numa_plan, SEG)] and first["arena"]["segments"] == {"0": 2} and first["selftest"]["ok"]
     report = first["plan"]
     assert report["basis"] == "free_clean_file" and report["binding"] == "socket" and report["lend_gib"] == 402

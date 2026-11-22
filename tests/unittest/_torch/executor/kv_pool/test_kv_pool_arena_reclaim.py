@@ -1,9 +1,10 @@
 """kv_pool on CPU: what runs before a cuMem node's creates (2138206 / 2138207: cuMemCreate(HOST_NUMA) ran out of
 memory after the engines attached) -- the checkpoint's page cache dropped by mainline's helper, then the anonymous
 MPOL_BIND reclaim pass -- the retry after one more pass, the arena shrunk at SHRINK_FLOOR or more of a node and refused
-below it, the memory facts and every node's outcome (on_event). numa_reclaim runs with stand-ins for the node's
-meminfo, mbind and the fault-in (and once, tiny, for real); the cuMem arena over the memfd-backed driver stand-in,
-whose host creates run out of memory after `host_room` of them."""
+below it, the memory facts said at the plan, after each node and at every out-of-memory, and the mover's per-NUMA
+report of planned and created bytes. numa_reclaim runs with stand-ins for the node's meminfo, mbind and the fault-in
+(and once, tiny, for real); the cuMem arena over the memfd-backed driver stand-in, whose host creates run out of
+memory after `host_room` of them."""
 
 __extra_import_path__ = ["."]
 
@@ -18,6 +19,7 @@ pytestmark = pytest.mark.cpu_only
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
 
 MIB = 1 << 20
 SEG = 4 * MIB
@@ -250,6 +252,53 @@ def test_slices_carry_their_passes_into_the_assembled_arena():
 
 
 @pytest.fixture
+def mover_driver(monkeypatch):
+    drv = FakeCuMemDriver()
+    monkeypatch.setattr(ka, "CuMemDriver", lambda: drv)
+    return drv
+
+
+def config(numa_bytes):
+    return {"machine": "m0", "arena": "cumem", "segment_bytes": SEG, "numa_bytes": {str(k): v for k, v in
+                                                                                    numa_bytes.items()},
+            "devices_by_numa": {"0": [0, 1], "1": [2, 3]}}
+
+
+def test_the_mover_reports_planned_and_created_per_numa(mover_driver, capsys):
+    mover_driver.host_room = 4 + 3  # node 0 whole, node 1 runs out a segment short
+    a, _ = km._arena_from_config(config({0: 4 * SEG, 1: 4 * SEG}), "m0")
+    try:
+        m0, m1 = a.made[0], a.made[1]
+        assert (m0["created_share"], m0["shrunk"]) == (1.0, False)
+        assert (m1["planned_bytes"], m1["created_bytes"], m1["created_share"], m1["shrunk"]) == (4 * SEG, 3 * SEG,
+                                                                                               0.75, True)
+        assert len(m1["reclaim"]) == 2 and json.dumps(a.made)  # the start line's `numa` is JSON
+        assert m1["oom_after_segments"] == 3 and m0["oom_after_segments"] is None
+        err = capsys.readouterr().err
+        assert "WARNING: arena shrunk on NUMA 1: 0 of 0 GiB (75.0% of the plan)" in err
+        assert err.count("reclaim pass on NUMA 1 (create)") == 2 and "reclaim pass on NUMA 0 (create)" in err
+    finally:
+        a.close()
+
+
+def test_the_mover_refuses_an_arena_below_the_floor(mover_driver):
+    mover_driver.host_room = 4 + 2
+    with pytest.raises(ka.ArenaError, match="below the 75%"):
+        km._arena_from_config(config({0: 4 * SEG, 1: 4 * SEG}), "m0")
+    assert not mover_driver.handles
+
+
+def test_the_selftest_only_start_line_carries_numa(mover_driver, tmp_path, capsys):
+    cfg = dict(config({0: 2 * SEG}), devices_by_numa={"0": [0]})
+    path = tmp_path / "mover.json"
+    path.write_text(json.dumps(cfg))
+    km.main(["--config", str(path), "--selftest-only"])
+    line = json.loads([x for x in capsys.readouterr().out.splitlines() if x.startswith("{")][-1])
+    assert line["numa"]["0"]["planned_bytes"] == 2 * SEG and line["numa"]["0"]["created_share"] == 1.0
+    assert len(line["rlimit_memlock"]) == 2
+    assert line["numa"]["0"]["shrunk"] is False and line["numa"]["0"]["reclaim"]
+
+
 def test_the_checkpoint_drop_is_mainlines_helper_loaded_by_path(tmp_path):
     """The same function the Mooncake store's ctx worker calls (validation.py re-exports it), loaded from its
     import-free module: every file of the directory advised DONTNEED, its bytes counted."""
@@ -356,3 +405,20 @@ def test_every_nodes_outcome_is_handed_to_on_event():
     assert seen == [("first", 1), ("refuse", 1)]
 
 
+def test_the_mover_says_its_memory_at_the_plan_and_at_each_out_of_memory(mover_driver, tmp_path, capsys):
+    mover_driver.host_room = 2 + 3
+    cfg = dict(config({0: 2 * SEG, 1: 4 * SEG}), model_dir=str(tmp_path))
+    a, _ = km._arena_from_config(cfg, "m0", pids=[os.getpid()])
+    try:
+        lines = [json.loads(x)["memory_facts"] for x in capsys.readouterr().out.splitlines()
+                 if x.startswith("{") and "memory_facts" in x]
+        assert [f["at"] for f in lines] == ["plan", "created", "first", "shrink", "created"]
+        assert all(set(f["nodes"]) == {"0", "1"} for f in lines)  # every planned node, every time
+        assert str(os.getpid()) in lines[0]["processes"] and lines[1]["create_error"] is None
+        assert lines[2]["numa"] == 1 and lines[2]["segments_made"] == 3 and lines[2]["segments"] == 4
+        assert "OUT_OF_MEMORY" in lines[2]["create_error"] and lines[3]["processes"][str(os.getpid())]["VmRSS"] > 0
+        out = capsys.readouterr()
+        assert '"error"' not in out.out  # the gate sbatch takes a "error" key in the mover's log for a failed mover
+        assert mover_driver.model_dirs == [str(tmp_path)] * 3  # each node's first pass and node 1's second
+    finally:
+        a.close()

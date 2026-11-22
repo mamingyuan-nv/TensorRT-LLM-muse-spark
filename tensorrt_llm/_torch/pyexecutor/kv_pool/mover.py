@@ -2108,6 +2108,43 @@ def plan_slices(numa_bytes: Mapping[int, int], here: Sequence[Mapping], segment_
     return requests, own
 
 
+def reclaim_text(p: Mapping) -> str:
+    """One reclaim pass (arena.reclaim_node: the checkpoint drop, then numa_reclaim) in a few words."""
+    gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+    drop = p.get("drop")
+    text = ("" if drop is None else
+            f"checkpoint drop {drop['skipped']}; " if "skipped" in drop else
+            f"checkpoint drop {drop['files']} files, {gib(drop['bytes'])} GiB in {drop['s']:.1f} s; ")
+    facts = p.get("facts") or {}
+    node = str(p.get("node"))
+    if facts.get("after_drop"):
+        free = [((facts.get(k) or {}).get("nodes") or {}).get(node, {}).get("MemFree")
+                for k in ("before", "after_drop")]
+        text += f"node MemFree {gib(free[0])} -> {gib(free[1])} GiB by the drop; "
+    text += (f"anonymous pass {p.get('s', 0):.1f} s, touched {gib(p.get('touched_bytes', 0))} GiB, MemFree "
+             f"{gib(p.get('memfree_before'))} -> {gib(p.get('memfree_after'))} GiB")
+    for key in ("skipped", "short_bytes"):
+        if p.get(key):
+            text += f", {key.replace('_', ' ')} {p[key] if key == 'skipped' else gib(p[key]) + ' GiB'}"
+    return text
+
+
+def numa_made(arena: pool_arena.HostArena, numa_bytes: Mapping[int, int], segment_bytes: int) -> Dict[int, dict]:
+    """Every planned node's planned_bytes (its plan in whole segments), created_bytes (what the arena holds there),
+    created_share, shrunk, its reclaim passes and how many segments it had when a create first ran out of memory
+    (the arena's `made`, if it keeps one)."""
+    seg = int(segment_bytes)
+    kept = getattr(arena, "made", None) or {}
+    out = {}
+    for n, b in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
+        planned = b // seg * seg
+        created = arena.segments(n) * arena.segment_bytes if n in arena.numa_nodes else 0
+        row = kept.get(n) or {}
+        out[n] = dict(pool_arena.made_row(planned, created, row.get("reclaim", [])),
+                      oom_after_segments=row.get("oom_after_segments"))
+    return out
+
+
 def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], options: Mapping,
                      server: "MoverServer") -> pool_arena.CuMemArena:
     """The arena as slices (`engine_slices`): every held engine names its GPU (`where`), makes its NUMA node's share
@@ -2118,6 +2155,12 @@ def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], 
     timeout_s = float(cfg.get("slice_timeout_s", 600.0))
     here = server.whereabouts(timeout_s)
     requests, own = plan_slices(numa_bytes, here, seg)
+    # the node's page cache reclaimed once for all its slices, before its engines' creates (each slice's create
+    # passes again only if its node is still short): cuMemCreate(HOST_NUMA) does not reclaim it (2138206)
+    driver = pool_arena.CuMemDriver()
+    model = {"model_dir": options["model_dir"]} if options.get("model_dir") else {}
+    passes = {n: [dict(driver.reclaim(n, sum(c for _, m, c, _ in requests if m == n) * seg, **model), by="mover")]
+              for n in sorted({m for _, m, _, _ in requests})}
     exports = server.slices([(i, {"machine": machine, "numa": n, "segments": c, "segment_bytes": seg})
                              for i, n, c, _ in requests], timeout_s)
     forward: List[Optional[int]] = [card for *_, card in requests]
@@ -2127,7 +2170,8 @@ def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], 
             _log(machine, f"WARNING: no engine on NUMA {sorted(own)}: the mover makes its "
                  f"{sum(own.values()) / (1 << 30):.0f} GiB itself, forwarded by each node's first GPU only")
             mine = pool_arena.CuMemArena.create(machine, own, devices_by_numa=options["devices_by_numa"],
-                                                segment_bytes=seg, device_access=bool(options.get("device_access")))
+                                                segment_bytes=seg, device_access=bool(options.get("device_access")),
+                                                model_dir=options.get("model_dir"), on_event=options.get("on_event"))
             export = mine.export()
             for rows in export["numa"].values():
                 for row in rows:
@@ -2137,7 +2181,11 @@ def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], 
         _log(machine, "arena of slices: " + ", ".join(f"NUMA {n}: {c} segments by GPU card {card}"
                                                       for _, n, c, card in requests)
              + (f"; the mover's own: {sorted(own)}" if own else ""))
-        return pool_arena.CuMemArena.assemble(machine, exports, forward=forward)
+        arena = pool_arena.CuMemArena.assemble(machine, exports, forward=forward)
+        for n, ps in passes.items():
+            row = arena.made.setdefault(n, pool_arena.made_row(0, 0, []))
+            row["reclaim"] = ps + row["reclaim"]
+        return arena
     except BaseException:
         for export in exports:
             for rows in export["numa"].values():
@@ -2150,11 +2198,26 @@ def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], 
             mine.close()
 
 
-def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer"] = None
+def log_memory_facts(machine: str, at: str, nodes: Sequence[int], pids: Sequence[int] = (), **extra) -> dict:
+    """One `memory_facts` line on stdout (arena.memory_facts of `nodes` and this machine's engines `pids`): at the
+    plan, when each node's creates are over, and at each out-of-memory of them, so that one run's log tells page
+    cache, fragmentation, a limit, memory taken since the plan and a node's creates eating into the next apart."""
+    facts = dict(pool_arena.memory_facts(nodes, pids), at=at, **extra)
+    print(json.dumps({"mover": machine, "memory_facts": facts}, default=str), flush=True)
+    return facts
+
+
+def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer"] = None, pids: Sequence[int] = ()
                        ) -> Tuple[pool_arena.HostArena, Optional[dict]]:
-    """Size the arena -- by `numa_plan` from this node's memory now, or as `numa_bytes` says -- and make it whole:
-    a backend that cannot have every planned segment raises, it never makes a smaller arena. With `engine_slices`
-    (off by default) and the server holding the engines, the engines make it, a slice each (_arena_of_slices)."""
+    """Size the arena -- by `numa_plan` from this node's memory now, or as `numa_bytes` says -- and make it. A
+    cuMem node's page cache is reclaimed before its creates (CuMemArena.create); a node that still runs out keeps
+    its segments if they are at least SHRINK_FLOOR of its plan -- the arena is then shrunk, said loudly and reported
+    -- and below that the arena is refused. `arena.made` gives every node's planned_bytes, created_bytes,
+    created_share, shrunk and reclaim passes (the start line's `numa`); the mover reports, a readout judges (a
+    scored run's parity wants nearly all of the plan). `model_dir` (the checkpoint, /model in the mover's container):
+    its page cache is dropped before every node's creates. The node's memory is logged at the plan and at every
+    out-of-memory (log_memory_facts, with the engines `pids`). With `engine_slices` (off by default) and the server
+    holding the engines, the engines make it, a slice each (_arena_of_slices)."""
     kind = cfg.get("arena")
     options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
     plan_report = None
@@ -2165,9 +2228,15 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
             raise MoverError(f"the plan leaves no arena ({plan_report['binding']}): {plan_report}")
     else:
         numa_bytes = {int(k): int(v) for k, v in cfg["numa_bytes"].items()}
+    log_memory_facts(machine, "plan", sorted(int(n) for n in numa_bytes), pids)
     if (kind or "cumem") == "cumem":
         options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
         options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
+        options["model_dir"] = cfg.get("model_dir") or None
+        nodes = sorted(int(n) for n in numa_bytes)
+        options["on_event"] = lambda event, numa, made, count, exc: log_memory_facts(
+            machine, event, nodes, pids, numa=numa, segments_made=made, segments=count,
+            create_error=None if exc is None else str(exc))  # never "error": the sbatch's sign of a failed mover
     elif kind == "mooncake":
         options.update(cfg.get("mooncake", {}))
     if cfg.get("engine_slices") and server is not None:
@@ -2177,10 +2246,20 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
     else:
         arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
     seg = options["segment_bytes"]
-    want = sum(int(b) // seg * seg for b in numa_bytes.values())
-    if arena.nbytes() != want:
+    made = numa_made(arena, numa_bytes, seg)
+    low = {n: m for n, m in made.items() if m["created_share"] < pool_arena.SHRINK_FLOOR - 1e-9}
+    if low:
         arena.close()
-        raise MoverError(f"the arena holds {arena.nbytes()} B of the {want} B asked: never a smaller arena")
+        raise MoverError(f"the arena holds less than {pool_arena.SHRINK_FLOOR:.0%} of its plan on NUMA "
+                         f"{sorted(low)}: {low}")
+    for n, m in made.items():
+        for p in m["reclaim"]:
+            who = p.get("by") or (f"slice {p['slice']}" if "slice" in p else "create")
+            _log(machine, f"reclaim pass on NUMA {n} ({who}): {reclaim_text(p)}")
+        if m["shrunk"]:
+            _log(machine, f"WARNING: arena shrunk on NUMA {n}: {m['created_bytes'] / (1 << 30):.0f} of "
+                 f"{m['planned_bytes'] / (1 << 30):.0f} GiB ({100 * m['created_share']:.1f}% of the plan)")
+    arena.made = made
     if plan_report is not None:  # both numbers again, now that the arena holds its memory
         after = memory_now(cfg["numa_plan"])
         took = plan_report["mem_available_gib"] + plan_report["engines_gib"] - after["mem_available_gib"]
@@ -2247,11 +2326,12 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
             print(json.dumps({"mover": machine, "attach_timeout": waited}), flush=True)
             raise MoverError(f"attach timeout: {len(attached)} of {engines} engines attached in {timeout_s:.0f} s "
                              f"(ranks {waited['ranks']})")
-        arena, plan_report = _arena_from_config(cfg, machine, server)
+        arena, plan_report = _arena_from_config(cfg, machine, server, pids=[p for p in waited["pids"] if p])
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
-                          "attach": waited, "plan": plan_report, "arena": arena.describe(), "selftest": report,
-                          "pass": checks, "rss_gib": rss_gib()}, default=str), flush=True)
+                          "attach": waited, "plan": plan_report, "numa": getattr(arena, "made", None),
+                          "rlimit_memlock": pool_arena.memlock_limit(), "arena": arena.describe(),
+                          "selftest": report, "pass": checks, "rss_gib": rss_gib()}, default=str), flush=True)
         if not report["ok"]:
             raise MoverError(f"the arena failed its selftest: {report}")
         if arena.kind in ("anon", "mooncake"):
@@ -2297,7 +2377,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--config", help="JSON: machine, arena, numa_bytes or numa_plan, segment_bytes, "
                         "devices_by_numa, layout, socket, engines, attach_timeout_s, engine_slices, "
                         "slice_timeout_s, require_pass, threads, cpus, directory, machine_role, rank_areas, "
-                        "gen_source, mooncake")
+                        "gen_source, mooncake, model_dir")
     parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit (no engines)")
     parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
     parser.add_argument("--bench", action="store_true", help="per-core throughput of the raw pass, then exit")
@@ -2347,8 +2427,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
-                          "plan": plan_report, "arena": arena.describe(), "selftest": report,
-                          "pass": checks}, default=str),
+                          "plan": plan_report, "numa": getattr(arena, "made", None),
+                          "rlimit_memlock": pool_arena.memlock_limit(), "arena": arena.describe(),
+                          "selftest": report, "pass": checks}, default=str),
               flush=True)
         return 0 if report["ok"] else 2
     finally:
