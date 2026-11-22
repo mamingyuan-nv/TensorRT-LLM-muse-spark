@@ -109,7 +109,391 @@ def test_a_request_ending_before_its_copies_landed_is_held_until_landed_then_rel
     assert w.pool.counts["short"] == 1 and w.clients[0].ops("precopy_plan")
     assert not w.terminate(req)  # it ends now: held
     assert w.pool.holds_pages() and w.pool.counts["held"] == 1
-    freed = []
-    w.until(lambda: freed.extend(w.step()) or freed)
-    assert freed == [9] and landed_all(w, 9) and w.kvms[0].early == []
+    w.until(lambda: w.freed_rids)
+    assert w.freed_rids == [9] and landed_all(w, 9) and w.kvms[0].early == []
     assert w.pool.counts["released"] == 1 and not w.pool.holds_pages()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# stream order: each wait, and its ablation that must fail
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_copied_goes_out_only_after_the_batch_s_copies_ran(world, guarded, monkeypatch):
+    """The step's batch is queued on the stream; its copies run only when an event after them is waited for. `copied`
+    from `then` reaches the mover after they ran; sent at the submit (the ablation) the mover reads the grains while
+    the copies still have to write them -- the landing does not match the writer and is refused."""
+    if not guarded:
+        submit = gs.GenPool._submit
+
+        def eager(self, copier, plan, *, then):
+            ticket = submit(self, copier, plan, then=lambda t: None)
+            then(ticket)
+            return ticket
+
+        monkeypatch.setattr(gs.GenPool, "_submit", eager)
+    w = world(pages_per_step=4, lead_s=0.0)
+    req = w.request(11, blocks=4, max_new=1)
+    w.receive(req)
+    w.step(3)
+    first = w.movers["m0"].results[:1] + w.movers["m1"].results[:1]
+    assert first
+    if guarded:
+        assert w.violations() == [] and all(r["ok"] for r in first) and landed_all(w, 11)
+    else:
+        reads = [v for v in w.violations() if v[0] == "cpu read"]
+        assert reads and not all(r["ok"] for r in first) and w.d.counts.get("refused_mismatch", 0) >= 1
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+def test_a_page_is_freed_only_after_its_landing(world, guarded, monkeypatch):
+    """A request ends while its landing checks are still out (and the first one is refused). Held until `landed`,
+    its pages are there for the retry; released once its copies ran (the ablation), they are freed while the
+    directory still needs them, the next owner writes over them, and the retry copies the wrong bytes."""
+    if not guarded:
+        monkeypatch.setattr(gs.GenPool, "_releasable_locked", lambda self, st: st.inflight == 0)
+    w = world(pages_per_step=8, lead_s=0.0)
+    req = w.request(12, blocks=4, max_new=1)
+    w.receive(req)
+    w.movers["m0"].hold = w.movers["m1"].hold = True
+    w.movers["m0"].corrupt = w.movers["m1"].corrupt = 1
+    w.step(2)  # planned, copied; the checks wait
+    assert w.pool.counts.get("copied_sent", 0) >= 1
+    freed_now = w.terminate(req)
+    for _ in range(40):
+        for m in w.movers.values():
+            m.hold = False
+            m.release()
+        w.step()
+    if guarded:
+        assert not freed_now and w.kvms[0].early == [] and landed_all(w, 12)
+        assert w.pool.counts["landed_retry"] >= 1 and w.pool.counts["released"] == 1
+    else:
+        assert w.kvms[0].early and not landed_all(w, 12)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# holds: only `landed` ends them
+
+
+def test_a_hold_is_never_released_by_a_timer_only_by_landed(world):
+    w = world(pages_per_step=8, lead_s=0.0, check_timeout_s=1e9, plan_due_s=1e9)
+    req = w.request(13, blocks=4, max_new=1)
+    w.receive(req)
+    w.movers["m0"].hold = w.movers["m1"].hold = True
+    w.step(2)
+    assert not w.terminate(req) and w.pool.holds_pages()
+    w.step(30, dt=5.0)  # 150 s: past the hold alarm
+    assert w.pool.counts["hold_alarms"] == 1 and not w.pool.holds_pages()  # reported, no longer "coming back"
+    assert w.pool.counts.get("released", 0) == 0 and w.kvms[0].freed == []
+    for m in w.movers.values():
+        m.hold = False
+        m.release()
+    assert w.step() == [13]  # landed now (the checks ran at the release): freed at the next iteration
+    assert w.kvms[0].early == [] and landed_all(w, 13)
+
+
+def test_a_landed_row_about_an_earlier_plan_or_before_the_copies_changes_nothing(world):
+    """I1 on this side: a row naming a task this rank does not have now (an earlier plan's, retired by a refusal: a
+    stale version of those blocks' plan) and an ok row for a task whose copies have not all run are both ignored;
+    only the current task's landing ends the hold."""
+    w = world(pages_per_step=8, lead_s=0.0, task_pages=8)
+    req = w.request(14, blocks=4, max_new=1)
+    w.receive(req)
+    for m in w.movers.values():
+        m.corrupt = 1  # the first landing is refused: a second plan, a new task
+    w.until(lambda: w.pool.counts.get("landed_retry"))
+    for m in w.movers.values():
+        m.corrupt, m.hold = 0, True  # the second task's check waits
+
+    def planned():
+        return [t[0] for _, m in w.router.log if m.get("op") == "precopy_plan" for t in m.get("tasks", ())]
+
+    w.until(lambda: len(planned()) == 2 and w.pool.counts.get("copied_sent", 0) == 2)
+    old, new = planned()
+    assert not w.terminate(req)
+    w.pool.on_directory_message({"op": "landed", "rid": "14", "tasks": [[old, 0, 4, True, False]]})  # stale
+    w.step(2)
+    assert w.pool.counts["landed_stale"] == 1 and w.kvms[0].freed == [] and w.pool.holds_pages()
+    st = w.pool._held[14]
+    st.tasks[new].state = "issued"  # as if its last copies were still queued: an ok row now is too early
+    w.pool.on_directory_message({"op": "landed", "rid": "14", "tasks": [[new, 0, 4, True, False]]})
+    assert w.pool.counts["landed_early"] == 1 and st.pending() == 4
+    st.tasks[new].state = "copied"
+    for m in w.movers.values():
+        m.hold = False
+        m.release()
+    w.until(lambda: w.freed_rids)
+    assert w.freed_rids == [14] and w.kvms[0].early == [] and landed_all(w, 14)
+
+
+def test_an_unanswered_plan_is_asked_again_and_never_read_as_absent(world):
+    w = world(pages_per_step=4, lead_s=0.0)
+    req = w.request(15, blocks=4, max_new=1)
+    w.clients[0].down = True  # the directory does not answer: "unknown"
+    w.receive(req)
+    w.step(4)
+    assert w.pool.counts["plan_unknown"] >= 2
+    assert not w.terminate(req)  # nothing known about its blocks: all of them are kept
+    w.step(3)
+    assert w.kvms[0].freed == [] and w.pool.holds_pages()
+    w.clients[0].down = False
+    w.until(lambda: w.freed_rids)
+    assert w.freed_rids == [15] and w.kvms[0].early == [] and landed_all(w, 15)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the per-step quota (I9) and the executor's work per step
+
+
+def test_the_per_step_quota_is_the_same_on_every_rank_whatever_its_load(world):
+    w = world(ranks=16, pages_per_step=4, lead_s=0.0, segments=16)
+    batches = {r: [] for r in range(16)}
+    for r, copier in enumerate(w.copiers):
+        submit = copier.submit
+
+        def counting(dsts, srcs, sizes, *, page_ends=None, source=None, then=None, r=r, submit=submit):
+            batches[r].append(len(page_ends))
+            return submit(dsts, srcs, sizes, page_ends=page_ends, source=source, then=then)
+
+        copier.submit = counting
+    rid = 100
+    for r in range(16):  # different loads: 1-4 requests, 24-32 pages a rank, some ended (held tails)
+        for k in range(1 + r % 4):
+            rid += 1
+            req = w.request(rid, blocks=24 // (1 + r % 4) + (r % 3), rank=r, max_new=1)
+            w.receive(req, r)
+            if r % 2 and k == 0:
+                w.terminate(req, r)
+    for step in range(6):
+        for r in (3, 7, 11):
+            w.pools[r].report_deficit(0, 50 + step)  # refused admissions on some ranks
+        w.step()
+    quotas = {p.step_pages_now for p in w.pools}
+    assert quotas == {4}  # the directory's quota_bps over the nominal step, nothing per rank
+    assert all(n <= 4 for b in batches.values() for n in b)
+    for i in range(1, 5):  # every rank had more queued than a step's quota: each step carried exactly the quota
+        assert {b[i] for b in batches.values()} == {4}, {r: b[:6] for r, b in batches.items()}
+    assert w.pools[3].counts["deficit_reports"] == 6
+
+
+def test_the_executor_does_bounded_work_per_step_counted_by_calls(world, monkeypatch):
+    """`release_ready` never talks to the directory, never touches a request one by one (outside the audit, once a
+    second), and hands at most one batch of at most MAX_PIECES slices per step -- with 1 live request or 40."""
+    inside = []
+    calls = {"directory": 0, "per_request": 0}
+    for name in ("finish_eta", "expected_decode_s"):
+        real = getattr(gs.DecodeModel, name)
+        monkeypatch.setattr(gs.DecodeModel, name,
+                            lambda self, req, real=real: (calls.__setitem__("per_request", calls["per_request"]
+                                                                            + bool(inside)), real(self, req))[1])
+    pending = gs._Req.pending
+    monkeypatch.setattr(gs._Req, "pending", lambda self: (calls.__setitem__("per_request", calls["per_request"]
+                                                                            + bool(inside)), pending(self))[1])
+    per_step = {}
+    for live in (1, 40):
+        w = world(pages_per_step=4, lead_s=0.0, segments=16, slots=128)
+        for c in w.clients:
+            for name in ("request", "send"):
+                real = getattr(c, name)
+                setattr(c, name, lambda *a, real=real, **k: (calls.__setitem__("directory", calls["directory"]
+                                                                               + bool(inside)), real(*a, **k))[1])
+        for rid in range(1, live + 1):
+            w.receive(w.request(rid, blocks=2, max_new=1000 if rid > 1 else 1))
+        w.step(2)
+        real_ready = w.pool.release_ready
+        pieces = []
+
+        def ready():
+            inside.append(1)
+            try:
+                return real_ready()
+            finally:
+                inside.pop()
+                pieces.append(w.pool._copy_q.queue[-1] if w.pool._copy_q.queue else None)
+
+        w.pool.release_ready = ready
+        w.pool._audit_at = w.t + 1e6  # measure the steps without the once-a-second audit
+        calls.update(directory=0, per_request=0)
+        submits = w.copiers[0].stats["submits"]
+        w.step(10)
+        per_step[live] = (dict(calls), w.copiers[0].stats["submits"] - submits)
+        assert all(p is None or len(p) <= gs.MAX_PIECES for p in pieces)
+    assert per_step[1][0] == per_step[40][0] == {"directory": 0, "per_request": 0}
+    assert per_step[1][1] <= 10 and per_step[40][1] <= 10  # at most one batch a step
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the schedule
+
+
+def test_a_long_decode_starts_at_its_finish_less_bytes_over_quota_less_lead(world):
+    w = world(pages_per_step=4, lead_s=1.0)
+    req = w.request(16, blocks=8, max_new=200)  # 10 s of decode at 1 token / 50 ms step; 8 pages = 0.1 s of quota
+    handed = w.t
+    w.receive(req)
+    checks = []
+    while not w.clients[0].ops("precopy_plan"):
+        checks.append(w.t)
+        w.step()
+    start = w.t - handed
+    assert 10.0 - 0.1 - 1.0 - 2 * gs.RECHECK_S <= start <= 10.0 - 0.1 - 1.0 + 0.1
+    assert len(w.pool.counts) and w.pool.counts.get("short", 0) == 0
+
+
+def test_the_start_moves_earlier_when_the_measured_rate_does(world):
+    w = world(pages_per_step=4, lead_s=1.0)
+    req = w.request(17, blocks=8, max_new=200)
+    handed = w.t
+    w.receive(req)
+    w.step(1)
+    w.pool.model.tok_per_step = 2.0  # what finished requests showed (speculative decoding): half the steps
+    while not w.clients[0].ops("precopy_plan"):
+        w.step()
+    assert w.t - handed <= 10.0 / 2 - 1.1 + 10.0 / 4  # re-checked halfway: well before the 8.9 s first predicted
+
+
+def test_a_short_decode_starts_at_once_and_with_the_directory_s_copy_valve_only_its_new_blocks_are_copied(world):
+    """Spec 2.2 rule 5: a decode too short to pre-copy its chain within the quota. Its pre-copy starts at once; when
+    the hand-off kept the host copies of what it resumed (copy, the directory's valve), only its new blocks are this
+    rank's to copy and nothing else is held. Moved instead, all of them are."""
+    w = world(pages_per_step=4, lead_s=0.0)
+    first = w.request(18, blocks=8, max_new=1, session="s")
+    w.receive(first)
+    w.until(lambda: landed_all(w, 18))
+    assert w.terminate(first)
+    for rid, blocks, copy in ((19, 12, True), (20, 16, False)):
+        req = w.request(rid, blocks=blocks, max_new=1, session="s", copy=copy)  # resumes the previous turn's end
+        w.receive(req)
+        w.step(1)
+        assert w.pool.counts["short"] == (1 if rid == 19 else 2) + 1
+        planned = [(t[2], t[3]) for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == str(rid)
+                   for t in m.get("tasks", ())]
+        got = sorted(b for f, c in planned for b in range(f, f + c))
+        assert got == (list(range(8, 12)) if copy else list(range(16)))  # copy: [8, 12) new; move: all 16
+        w.until(lambda: not w.pool._reqs[rid].pending())
+        assert w.terminate(req)  # nothing else to hold
+        w.pool.pump()
+    assert w.kvms[0].early == []
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# admission: the deficit reorders the held tails and drops none
+
+
+@pytest.mark.parametrize("deficit", [False, True])
+def test_a_refused_admission_copies_the_earliest_landing_tail_first_and_drops_none(world, deficit):
+    w = world(pages_per_step=2, lead_s=0.0, task_pages=2)
+    big = w.request(21, blocks=8, max_new=1000)  # long decodes: nothing pre-copied when they end
+    small = w.request(22, blocks=2, max_new=1000)
+    w.receive(big)
+    w.receive(small)
+    w.step(1)
+    assert not w.clients[0].ops("precopy_plan")
+    assert not w.terminate(big)  # ends first: 8 pages left
+    w.step(1)
+    assert not w.terminate(small)  # ends later: 2 pages left
+    w.pool.pump()
+    if deficit:
+        w.pool.report_deficit(0, 40)
+        w.pool.pump()
+    w.until(lambda: len(w.freed_rids) == 2)
+    assert w.freed_rids == ([22, 21] if deficit else [21, 22])
+    assert w.kvms[0].early == [] and landed_all(w, 21) and landed_all(w, 22)
+    assert w.pool.counts.get("given_up_blocks", 0) == 0 and not w.clients[0].ops("lost")
+    assert w.pool.step_pages_now == 2
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the free-path audit: every exit
+
+
+@pytest.mark.parametrize("reason", ["finished", "cancelled", "error"])
+def test_finished_cancelled_and_errored_requests_are_pre_copied_through_the_hold(world, reason):
+    w = world(pages_per_step=4, lead_s=0.0)
+    req = w.request(31, blocks=4, max_new=1)
+    w.receive(req)
+    if reason != "finished":
+        req.py_kv_pool_free_reason = reason  # what PyExecutor tags in _handle_canceled_requests / _handle_errors
+    assert not w.terminate(req)
+    w.until(lambda: w.freed_rids)
+    assert w.freed_rids == [31] and landed_all(w, 31) and w.kvms[0].early == []
+    assert w.pool.audit_counts() == {"watching": 0, f"free_{reason}": 1}
+
+
+@pytest.mark.parametrize("how", ["transfer_timeout", "not_received"])
+def test_a_request_whose_kv_did_not_arrive_whole_is_not_pre_copied_and_reports_lost(world, how):
+    w = world(pages_per_step=4, lead_s=0.0)
+    req = w.request(32, blocks=4, max_new=1000)
+    if how == "transfer_timeout":
+        w.receive(req)
+        req.py_kv_transfer_timed_out = True
+    else:
+        req.py_decoding_iter = 0  # its receive never completed: never registered
+    assert w.terminate(req)  # freed at once
+    w.step(2)
+    assert w.clients[0].ops("lost") == [{"rid": "32", "why": how, "side": "gen", "drained": True}]
+    assert not w.clients[0].ops("precopy_plan") and "32" in w.d.tombs
+    assert w.pool.counts[f"free_{how}" if how == "transfer_timeout" else "free_not_received"] == 1
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_free_that_bypasses_the_hold_is_caught_and_reports_lost(world, strict):
+    """The spec's fault injection: the generation rank frees pages through an exit that bypasses the hold (scheduler
+    preemption, a direct free_resources). The audit finds it within a second; strict mode raises."""
+    w = world(pages_per_step=1, lead_s=0.0, strict=strict)
+    req = w.request(33, blocks=8, max_new=1)
+    w.receive(req)
+    w.step(2)  # its pre-copy is under way
+    w.kvms[0].free(33)  # the bypass
+    if strict:
+        with pytest.raises(AssertionError, match="without passing take"):
+            w.step(int(gs.AUDIT_PERIOD_S / 0.05) + 1)
+        return
+    w.step(int(gs.AUDIT_PERIOD_S / 0.05) + 1)
+    assert w.pool.counts["freed_untaken"] == 1 and w.pool.audit_counts()["watching"] == 0
+    assert [x["why"] for x in w.clients[0].ops("lost")] == ["freed_untaken"]
+    assert "33" in w.d.tombs and not w.pool.take(req, w.kvms[0])
+
+
+@pytest.mark.parametrize("flag", ["is_attention_dp_dummy", "is_cuda_graph_dummy", "is_dummy_request",
+                                  "py_from_adp_pad_reserve"])
+def test_padding_and_dummy_requests_are_never_registered(world, flag):
+    w = world()
+    req = w.request(34, blocks=4, prefill=False, handoff=False)
+    setattr(req, flag, True)
+    w.receive(req)
+    assert not w.pool.take(req, w.kvms[0])
+    w.step(2)
+    assert w.pool.audit_counts() == {"watching": 0, "free_dummy": 1} and w.pool.counts["received_dummy"] == 1
+    assert w.clients[0].calls == [("hello", w.clients[0].calls[0][1])]  # nothing went to the directory
+
+
+def test_speculative_rollback_never_touches_what_is_pre_copied(world):
+    """Only the prompt's full blocks are registered: generated tokens -- and the draft tokens a rollback rewinds -- live
+    in the pages past them (the partial prompt block and decode pages), which no copy reads."""
+    w = world(pages_per_step=8, lead_s=0.0)
+    req = w.request(35, blocks=4, max_new=1, extra_tokens=3, extra_pages=2)
+    w.receive(req)
+    cache = w.kvms[0].kv_cache_map[35]
+    for slot in cache.pages[FA][4:]:
+        w.devices[0].write(FA, slot, b"\x99" * PAGE)  # decode and a rollback scribble past the full blocks
+    w.until(lambda: landed_all(w, 35))
+    reads = {s for st in w.streams for _, s, _, _ in st.issued}
+    past = {a for slot in cache.pages[FA][4:] for a, _ in w.devices[0].regions(FA, slot)}
+    assert not reads & past and w.pool.counts["pages_copied"] == 4
+
+
+def test_shutdown_reports_what_did_not_land_as_lost(world):
+    w = world(pages_per_step=1, lead_s=0.0)
+    live = w.request(36, blocks=4, max_new=1000)
+    held = w.request(37, blocks=6, max_new=1)
+    w.receive(live)
+    w.receive(held)
+    w.step(1)
+    assert not w.terminate(held)
+    w.pool.close()
+    assert w.pool.counts["closed_untaken"] == 1 and w.pool.counts["closed_held"] == 1
+    assert sorted((x["rid"], x["why"], x["drained"]) for x in w.clients[0].ops("lost")) == [
+        ("36", "shutdown", True), ("37", "shutdown", True)]
+    assert "36" in w.d.tombs and "37" in w.d.tombs

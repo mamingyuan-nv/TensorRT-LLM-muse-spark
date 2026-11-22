@@ -272,6 +272,8 @@ class GenWorld:
         self.requests: Dict[int, SimpleNamespace] = {}
         self.data: Dict[int, List[bytes]] = {}
         self.ended: set = set()  # rids `terminate` was called for (they decode no more)
+        self.freed_rids: List[int] = []  # rids whose pages the executor freed, in order
+        self.chains: Dict[int, bytes] = {}
 
     @property
     def pool(self) -> gs.GenPool:
@@ -285,33 +287,40 @@ class GenWorld:
         got = self.router.answers.pop(("ctx0", seq))
         return dict(got[0], payload=got[1])
 
-    def prefill(self, urid: str, data: List[bytes]) -> dict:
-        """lookup, bind (a first turn: nothing to load), the writers' signatures of every block, the new end's
-        window: everything a context rank does before its hand-off. Returns the bind answer."""
+    def prefill(self, urid: str, data: List[bytes], session: Optional[str] = None) -> dict:
+        """lookup, bind at the lookup's resume point (a later turn of `session` loads its earlier blocks), the
+        writers' signatures of the blocks computed here, the new end's window: everything a context rank does before
+        its hand-off. Returns the bind answer."""
         n = len(data)
-        self.ask({"op": "lookup", "rid": urid}, chain_of(urid, n))
-        bind = self.ask({"op": "bind", "rid": urid, "hit": 0, "win_pages": 1, "mode": "unique", "blocks": n})
-        assert bind["status"] == "ok", bind
-        self.router.post({"op": "sig", "peer": f"mv:{CTX_MACHINE}", "rid": urid, "group": FA, "pages": n,
-                          "meta": {"first": 0}, "ok": True, "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0},
-                         kp.pack_u64([xxh3(d) for d in data]))
+        lookup = self.ask({"op": "lookup", "rid": urid}, chain_of(session or urid, n))
+        hit = int(lookup.get("ready") or 0)
+        bind = self.ask({"op": "bind", "rid": urid, "hit": hit, "win_pages": 1, "mode": "unique", "blocks": n})
+        assert bind["status"] == "ok" and bind["hit"] == hit, bind
+        if bind.get("grant"):
+            self.router.post({"op": "load_done", "peer": "ctx0", "rid": urid, "grant": bind["grant"]})
+        self.router.post({"op": "sig", "peer": f"mv:{CTX_MACHINE}", "rid": urid, "group": FA, "pages": n - hit,
+                          "meta": {"first": hit}, "ok": True, "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0},
+                         kp.pack_u64([xxh3(d) for d in data[hit:]]))
         w = bind["write"]
         self.router.post({"op": "win_landed", "peer": f"mv:{CTX_MACHINE}", "rid": urid, "group": WIN,
                           "pages": w["pages"], "meta": {"task": w["task"]}, "ok": True, "nonfinite": 0,
                           "bad_pages": 0}, kp.pack_u64(list(range(1, w["pages"] + 1))))
         return bind
 
-    def handoff(self, urid: str, n: int, rank: int = 0) -> None:
+    def handoff(self, urid: str, n: int, rank: int = 0, loaded: int = 0, copy: bool = False) -> None:
         self.router.post({"op": "handoff", "peer": "ctx0", "rid": urid, "gen": ["g", rank, int(urid)], "blocks": n,
-                          "loaded": 0})
+                          "loaded": loaded, "copy": copy})
 
     # ---- a generation rank's requests ----
 
     def request(self, rid: int, blocks: int, *, rank: int = 0, max_new: int = 100, extra_tokens: int = 2,
-                prefill: bool = True, handoff: bool = True, extra_pages: int = 1) -> SimpleNamespace:
+                prefill: bool = True, handoff: bool = True, extra_pages: int = 1, session: Optional[str] = None,
+                copy: bool = False) -> SimpleNamespace:
         """A handed-off generation request of `blocks` full prompt blocks (+ a partial one and decode pages): its KV
-        written into the rank's pages, the context side's part done; `on_received` not called yet."""
-        data = [page_data(FA, rid * 1000 + b) for b in range(blocks)]
+        written into the rank's pages, the context side's part done (`copy`: the hand-off keeps the host copies of
+        what it resumed); `on_received` not called yet. Turns of one `session` share their earlier blocks."""
+        seed = (sum(session.encode()) + 7) * 100_000 if session else rid * 1000
+        data = [page_data(FA, seed + b) for b in range(blocks)]
         kvm = self.kvms[rank]
         cache = kvm.admit(rid, blocks + extra_pages)
         for b, d in enumerate(data):
@@ -321,10 +330,12 @@ class GenWorld:
                               py_disaggregated_params=SimpleNamespace(disagg_request_id=rid))
         self.requests[rid] = req
         self.data[rid] = data
+        self.chains[rid] = chain_of(session or str(rid), blocks)
+        loaded = 0
         if prefill:
-            self.prefill(str(rid), data)
+            loaded = int(self.prefill(str(rid), data, session)["hit"])
         if handoff:
-            self.handoff(str(rid), blocks, rank)
+            self.handoff(str(rid), blocks, rank, loaded=loaded, copy=copy)
         return req
 
     def receive(self, req, rank: int = 0) -> None:
@@ -346,6 +357,7 @@ class GenWorld:
         if self.pools[rank].take(req, self.kvms[rank]):
             return False
         self.kvms[rank].free(req.py_request_id)
+        self.freed_rids.append(req.py_request_id)
         return True
 
     def step(self, n: int = 1, dt: float = STEP_S) -> List[int]:
@@ -379,7 +391,7 @@ class GenWorld:
 
     def landed_bytes(self, rid: int) -> Dict[int, bytes]:
         """The bytes of each block of request `rid` the host owns now, read back from the arenas."""
-        c = chain_of(str(rid), len(self.data[rid]))
+        c = self.chains[rid]
         out = {}
         for s in self.d.segs.values():
             if s.key != c[s.start * kp.HASH_BYTES:(s.start + 1) * kp.HASH_BYTES] or s.owner != "host":

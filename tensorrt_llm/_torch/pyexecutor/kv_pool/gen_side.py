@@ -570,6 +570,7 @@ class _Req:
     queued_release: bool = False
     alarmed: bool = False
     owe_drained: List[int] = dataclasses.field(default_factory=list)  # lost with copies in flight: tasks to drain
+    lost_sent: bool = False
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -1272,6 +1273,9 @@ class GenPool:
 
     def _send_lost(self, st: _Req) -> None:
         with self._lock:
+            if st.lost_sent:
+                return
+            st.lost_sent = True
             drained = st.inflight == 0
             if not drained:
                 st.owe_drained = [t.tid for t in st.tasks.values()]
