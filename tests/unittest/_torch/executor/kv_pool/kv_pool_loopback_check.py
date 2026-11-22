@@ -23,7 +23,8 @@ Two processes on one node, each side made the way the pool makes it:
   RoCE GID index, from TRTLLM_KV_POOL_GEN_SOURCE_UCX_NET_DEVICES / _GID_INDEX as on a generation rank;
 - the mover side (a child process, `--mover SPEC OUT`): no CUDA context and no tensorrt_llm, the kv_pool package
   loaded from its directory as the mover loads it; a cuMem host arena on the GPU's host NUMA node
-  (arena.create_arena, the mover's backend and segment size), a pad of it registered by mover.make_gen_source (NIXL
+  (arena.create_arena, the mover's backend; one 2 GiB segment, enough for the pad), a pad of it registered by
+  mover.make_gen_source (NIXL
   Python, UCX_TLS rc,self: no CUDA transport, the gate's net devices and GID index) and NixlPullSource.read of the
   generation side's pages: an RDMA READ by this node's NIC from this node's GPU into this node's host memory.
 At 4 MiB, 64 MiB and 1 GiB (1 MiB pages, one request each, distinct pages per size), each size read `--repeats` times
@@ -34,8 +35,10 @@ devices the reads went over; a read that went over anything but rc fails the che
     python3 kv_pool_loopback_check.py [--device 0] [--sizes 4M,64M,1G] [--repeats 3] [--net-devices ...]
                                       [--gid-index 3] [--timeout-s 60] [--pool-gib 0]
 
-Prints exactly one line on stdout, `loopback READ: PASS ...` or `loopback READ: FAIL ...` (everything else goes to
-stderr); exit status 0 on PASS, 1 on FAIL. Runs inside the gate image with the pool overlay, as the GPU smoke does.
+Prints exactly one line on stdout, `loopback READ: PASS ...` or `loopback READ: FAIL at <step>: ...` (the step that
+failed: pool, pattern, register, arena, pad, connect, read <size> or compare <size> -- so a failure to make memory is
+never read as a failed READ; everything else goes to stderr); exit status 0 on PASS, 1 on FAIL. Runs inside the gate
+image with the pool overlay, as the GPU smoke does.
 """
 
 import argparse
@@ -141,9 +144,12 @@ def load_pool(pkg_dir: str):
     return arena, mover, protocol
 
 
-def mover_side(spec: Dict, *, nixl=None, driver=None) -> Dict:
+def mover_side(spec: Dict, *, nixl=None, driver=None, progress: Optional[Dict] = None) -> Dict:
     """Read the generation side's pages into a pad of this node's host arena, every byte checked. `nixl` / `driver`:
-    stand-ins (the CPU test of this script); otherwise NIXL Python and the cuMem driver."""
+    stand-ins (the CPU test of this script); otherwise NIXL Python and the cuMem driver. `progress["step"]`: the step
+    under way (what a failure is reported at)."""
+    progress = progress if progress is not None else {}
+    progress["step"] = "load"
     pool_arena, mover, protocol = load_pool(spec["kv_pool_dir"])
     if nixl is None and "tensorrt_llm" in sys.modules:
         raise RuntimeError("the mover side imported tensorrt_llm")
@@ -155,6 +161,7 @@ def mover_side(spec: Dict, *, nixl=None, driver=None) -> Dict:
     options = {"segment_bytes": seg, "devices_by_numa": {numa: [device]}, "device_access": False}
     if driver is not None:
         options["driver"] = driver
+    progress["step"] = "arena"
     arena = pool_arena.create_arena(machine, {numa: seg}, kind="cumem", **options)
     source = None
     try:
@@ -165,8 +172,10 @@ def mover_side(spec: Dict, *, nixl=None, driver=None) -> Dict:
         cfg = {"kind": "nixl", "ucx_tls": MOVER_TLS, "net_devices": spec["net_devices"],
                "gid_index": spec["gid_index"], "threads": 4}
         started = time.perf_counter()
+        progress["step"] = "pad"
         source = mover.make_gen_source(cfg, arena, [pad], fa_group=FA_GROUP,
                                        name=f"kvpool-loopback-mover-{os.getpid()}", nixl=nixl)
+        progress["step"] = "connect"
         source.connect({f"{INSTANCE}/{RANK}": spec["gen_source"]})
         out["connect_s"] = round(time.perf_counter() - started, 2)
         if source.counts.get("connected") != 1:
@@ -179,9 +188,11 @@ def mover_side(spec: Dict, *, nixl=None, driver=None) -> Dict:
             times, bad = [], 0
             for _ in range(int(spec["repeats"])):
                 view[:size // 8] = 0
+                progress["step"] = f"read {label(size)}"
                 t0 = time.perf_counter()
                 source.read(INSTANCE, RANK, 0, list(range(first, first + pages)), dsts, float(spec["timeout_s"]))
                 times.append(time.perf_counter() - t0)
+                progress["step"] = f"compare {label(size)}"
                 for w0 in range(0, size // 8, CHUNK_WORDS):  # every byte, against the pattern of its source pages
                     n = min(CHUNK_WORDS, size // 8 - w0)
                     got = view[w0:w0 + n]
@@ -194,6 +205,7 @@ def mover_side(spec: Dict, *, nixl=None, driver=None) -> Dict:
             log(f"{label(size)}: {out['reads'][str(size)]}")
         out["counts"] = dict(source.counts)
         out["ok"] = all(r["bad_words"] == 0 for r in out["reads"].values())
+        progress["step"] = "compare"
         return out
     finally:
         if source is not None:
@@ -202,11 +214,12 @@ def mover_side(spec: Dict, *, nixl=None, driver=None) -> Dict:
 
 
 def mover_main(spec_path: str, out_path: str) -> int:
+    progress: Dict = {}
     try:
-        result = mover_side(json.load(open(spec_path)))
+        result = mover_side(json.load(open(spec_path)), progress=progress)
     except Exception as exc:  # noqa: BLE001 - reported to the generation side, which prints the verdict
         traceback.print_exc()
-        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        result = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "step": progress.get("step", "start")}
     with open(out_path, "w") as f:
         json.dump(result, f)
     return 0  # main's caller ends the process at once (no library teardown after the answer)
@@ -216,7 +229,8 @@ def mover_main(spec_path: str, out_path: str) -> int:
 # the generation side (this process)
 
 
-def gen_side(a) -> Tuple[bool, str]:
+def gen_side(a, progress: Dict) -> Tuple[bool, str]:
+    progress["step"] = "pool"
     import torch
     from cuda.bindings import driver as cu
 
@@ -247,6 +261,7 @@ def gen_side(a) -> Tuple[bool, str]:
         if len(spans) != 1 or spans[0][1] < need:
             return False, f"the KV cache manager's pool is not one span of {need} B: {spans}"
         base = int(spans[0][0])
+        progress["step"] = "pattern"
         for w0 in range(0, need // 8, CHUNK_WORDS):  # the pattern, 64 MiB at a time
             chunk = pattern(w0, min(CHUNK_WORDS, need // 8 - w0))
             err, = cu.cuMemcpyHtoD(base + 8 * w0, chunk.ctypes.data, chunk.nbytes)
@@ -255,6 +270,7 @@ def gen_side(a) -> Tuple[bool, str]:
         torch.cuda.synchronize()
         log(f"pool of {spans[0][1] / (1 << 30):.2f} GiB on GPU {dev} at {base:#x}, {need >> 20} MiB of pattern, "
             f"{time.perf_counter() - started:.1f} s")
+        progress["step"] = "register"
         source = kv_gen.NixlGenSource(name=f"kvpool-loopback-gen-{os.getpid()}", rank=0, world=1, spans=spans,
                                       regions={FA_GROUP: [[base, PAGE, PAGE]]}, page_bytes=PAGE, net_devices=net,
                                       gid_index=gid, threads=False)
@@ -262,6 +278,7 @@ def gen_side(a) -> Tuple[bool, str]:
         if desc is None:
             return False, f"the generation side's NIXL registration failed: {source.error}; {facts}"
         log(f"generation side registered in {desc.get('register_s')} s")
+        progress["step"] = "mover"
         with tempfile.TemporaryDirectory(prefix="kvpool-loopback-") as tmp:
             spec = {"kv_pool_dir": os.path.dirname(kv_gen.__file__), "gen_source": desc, "device": dev, "numa": numa,
                     "plan": steps, "repeats": int(a.repeats), "timeout_s": float(a.timeout_s), "net_devices": net,
@@ -288,6 +305,7 @@ def gen_side(a) -> Tuple[bool, str]:
         rates = ", ".join(f"{label(int(s))} {r['gbps_median']:.2f} GB/s" for s, r in reads.items())
         where = f"transport {'+'.join(used) if used else 'not printed by UCX (mover UCX_TLS ' + MOVER_TLS + ')'}"
         if not result.get("ok"):
+            progress["step"] = result.get("step") or "compare"
             bad = {label(int(s)): r["bad_words"] for s, r in reads.items() if r.get("bad_words")}
             why = result.get("error") or f"bytes differ from the pattern (words per size: {bad})"
             return False, f"{why}; {rates}; {where}; {facts}"
@@ -316,18 +334,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--deadline-s", type=float, default=300.0, help="the mover side's whole deadline")
     p.add_argument("--pool-gib", type=float, default=0.0, help="the GPU pool's quota (default: just what is read; a "
                    "larger pool has larger cuMem pieces, as a generation rank's)")
-    p.add_argument("--segment-gib", type=float, default=16.0, help="the host arena's segment (the mover's default)")
+    p.add_argument("--segment-gib", type=float, default=2.0, help="the host arena's one segment (2 GiB: enough for the "
+                   "1 GiB pad, and far less to ask of the node than the mover's 16 GiB ones)")
     a = p.parse_args(argv)
     real_stdout = os.dup(1)
     os.dup2(2, 1)  # everything but the verdict to stderr, the C++ libraries' prints included
+    progress: Dict = {}
     try:
-        ok, text = gen_side(a)
+        ok, text = gen_side(a, progress)
     except Exception as exc:  # noqa: BLE001 - the verdict line says what failed
         traceback.print_exc()
         ok, text = False, f"{type(exc).__name__}: {exc}"
     sys.stdout.flush()
     os.dup2(real_stdout, 1)
-    line = f"loopback READ: {'PASS' if ok else 'FAIL'} {' '.join(text.split())}"
+    verdict = "PASS" if ok else f"FAIL at {progress.get('step', 'start')}:"
+    line = f"loopback READ: {verdict} {' '.join(text.split())}"
     os.write(1, (line + "\n").encode())
     return 0 if ok else 1
 
