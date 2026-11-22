@@ -98,7 +98,7 @@ BIND_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_BIND_TIMEOUT_S"  # a bind the directory doe
 BIND_WAIT_S_ENV = "TRTLLM_KV_POOL_BIND_WAIT_S"  # segments still landing, waited for at most (2 s)
 VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, waited for at most (30 s)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
-MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (or the hello reply's `mover`)
+MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
 REPORT_INTERVAL_S = 60.0
 LOG_FIRST = 20  # rate-limited warnings: the first ones, then every LOG_EVERY-th
 LOG_EVERY = 1000
@@ -301,8 +301,7 @@ class DirectoryLink:
     Requests (request / reply):
     - hello: role="ctx", machine, rank, fingerprint, layout (mover.layout_doc), mode, pid. Reply: ring, check,
       lease (grain runs [numa, segment, offset, count] of this machine's arena: this rank's signing ring, read-back
-      check area, first write lease), exports ({machine: arena export}, the other machines' arenas), mover (socket
-      path, optional).
+      check area, first write lease), exports ({machine: arena export}, the other machines' arenas).
     - lookup: rid, urid (the disaggregated request id), blocks, tpb, segment_blocks, lease_free; payload: the prompt's
       chain hashes, 16 B each, from block 0 (sent once per request). Reply: fa (full-attention blocks owned
       contiguously from block 0), landing [[first, count, until], ...] (those still on a generation rank), windows
@@ -1033,12 +1032,14 @@ class CtxPool:
             self._wait_copies(copier, tickets)
         except Exception as exc:  # noqa: BLE001 - the copier drained the stream before it raised (I3)
             return self._load_failed(st, f"copy failed: {type(exc).__name__}: {exc}", reoffer=True)
+        moved = sum(1 for _g, _i, bound in loaded if bound.move)
         with self._lock:
             st.reads_held = False
             st.loaded = True
             self.counts["load_done"] += 1
             self.counts["load_pages"] += len(loaded)
             self.counts["load_bytes"] += nbytes
+            self.counts["load_moved_pages"] = self.counts.get("load_moved_pages", 0) + moved
         self._send("load_done", st.rid, rid=st.rid, urid=st.urid, bind=st.bind_id, final=False, reason="copied")
         posted = self._read_back(st, loaded, copier)
         self._maybe_report()
