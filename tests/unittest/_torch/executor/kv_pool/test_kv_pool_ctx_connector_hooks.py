@@ -44,6 +44,7 @@ pytestmark = pytest.mark.cpu_only
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (  # noqa: E402
+    KvCacheConnectorManager,
     PrefixLoad,
     RequestData,
     SchedulerOutput,
@@ -235,6 +236,41 @@ def test_with_the_pool_off_the_leader_probes_the_store_and_never_touches_a_pool(
     assert scheduler.reserve_prefix(request, 0, 7) == (0, False)
     assert worker.probes == ["find_prefix_hit"]
     scheduler.request_reset(request)  # a pool call would fail: the worker has none
+
+
+def free_like_kv_cache_manager_v2(manager, request):
+    """KVCacheManagerV2.free_resources' connector calls, in its order (a warmup batch's `_release_batch_context`)."""
+    manager.release_unstarted_prefix_loads(request)
+    assert not manager.has_pending_load(request)
+    manager.release_prefix_reservation(request)
+    manager.reset_request_state(request)
+
+
+def test_warmup_requests_freed_before_the_pool_started_release_nothing_and_are_counted(store_config, monkeypatch):
+    """The executor warms up and captures CUDA graphs before it registers the connector, i.e. before this rank's
+    pool starts; its dummy requests are freed through the connector all the same (G1a 2135753: `_pool()` raised in
+    warmup on every context rank). They never held pool resources -- read counts, pins and binds live in the pool --
+    so their reset releases nothing, raises nothing, and is counted (`pre_pool_resets`). Admission still raises
+    without a pool; once the pool started, a reset without it raises again (misconfiguration is never hidden), and
+    after the pool closed a reset releases nothing (`closed_pool_resets`)."""
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    worker = PoolWorker(pool=None)
+    worker.capacity_only = False
+    scheduler = MooncakeStoreConnectorScheduler(llm_args())
+    scheduler._worker = worker
+    manager = KvCacheConnectorManager(worker, scheduler=scheduler)
+    dummies = [make_request(r, list(range(4 * TPB + 1)), is_dummy=True) for r in range(3)]
+    for request in dummies:
+        free_like_kv_cache_manager_v2(manager, request)
+    assert worker.pre_pool_resets == 3 and not getattr(worker, "closed_pool_resets", 0)
+    with pytest.raises(RuntimeError, match="has no pool"):
+        scheduler.pool_pending_answers([make_request(7, list(range(4 * TPB + 1)))])
+    worker.kv_pool_registered = True  # it started, and is gone without having closed
+    with pytest.raises(RuntimeError, match="has no pool"):
+        free_like_kv_cache_manager_v2(manager, dummies[0])
+    worker.kv_pool_closed = True
+    free_like_kv_cache_manager_v2(manager, dummies[1])
+    assert worker.closed_pool_resets == 1 and worker.pre_pool_resets == 3
 
 
 def test_a_directory_that_does_not_answer_defers_the_request_and_never_offers_a_miss(store_config, monkeypatch):
@@ -431,6 +467,12 @@ def test_the_pool_worker_makes_no_store_client_and_loads_on_its_own_threads(stor
         monkeypatch.setattr(kc, "start_ctx_pool", start_ctx_pool)
         worker = MooncakeStoreConnectorWorker(llm_args(attention_dp=True))
         assert worker._store is None and worker._breaker is None and worker._probe_pool is None
+        # the engine's warmup frees its dummy requests before the layout is registered: nothing of the pool's
+        leader = MooncakeStoreConnectorScheduler(llm_args())
+        leader._worker = worker
+        for r in range(2):
+            leader.request_reset(make_request(100 + r, list(range(4 * TPB + 1)), is_dummy=True))
+        assert worker.pre_pool_resets == 2 and not worker.kv_pool_registered
         from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
             KvCacheBufferRef, KvCacheLayerGroupLayout, KvCacheLayout, KvCacheRegion)
 
@@ -443,6 +485,7 @@ def test_the_pool_worker_makes_no_store_client_and_loads_on_its_own_threads(stor
                                                   regions=regions))
         worker.register_kv_cache_layout(KvCacheLayout(tokens_per_block=TPB, groups=tuple(groups)))
         assert worker.kv_pool is w.pool and len(started) == 1 and worker.windowed_group_ids == (WIN, )
+        assert worker.kv_pool_registered and w.pool.counts["pre_pool_resets"] == 2  # on the pool's stats line
         assert started[0]["device_regions"](FA, 2) == [(0x2000 + 2 * (24 << 10), 24 << 10),
                                                         (0x2001 + 2 * (40 << 10), 40 << 10)]
         with pytest.raises(RuntimeError, match="existence probe"):

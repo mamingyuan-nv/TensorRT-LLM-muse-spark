@@ -1121,6 +1121,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: The unified KV pool (KV_POOL_ENV): set by `__init__`; class-level so a worker assembled without it is off.
     _kv_pool_mode = None
     kv_pool = None
+    #: Whether this rank's pool started (its layout registered) and whether it closed since: a request freed before
+    #: it started -- the engine's warmup and CUDA-graph dummy requests -- held nothing of it (`pre_pool_resets`,
+    #: counted by the leader's `request_reset`, carried into the pool's counts when it starts), and nothing is
+    #: released after it closed (`closed_pool_resets`).
+    kv_pool_registered = False
+    kv_pool_closed = False
+    pre_pool_resets = 0
+    closed_pool_resets = 0
     _pool_reoffer = frozenset()
     _reference_arm = False
 
@@ -1786,9 +1794,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             raise RuntimeError(
                 f"mooncake-store: a pool load thread for rank {self._rank} could not start"
             ) from startup_error
+        self.kv_pool_registered = True
+        counts = getattr(self.kv_pool, "counts", None)  # (a test's stand-in pool may keep none)
+        if counts is not None:
+            counts["pre_pool_resets"] = self.pre_pool_resets
         logger.warning(
             f"mooncake-store worker rank {self._rank} registered layout with the unified KV pool "
-            f"({KV_POOL_ENV}={self._kv_pool_mode}, {loaders} loader threads): {addressing.describe()}"
+            f"({KV_POOL_ENV}={self._kv_pool_mode}, {loaders} loader threads; {self.pre_pool_resets} requests freed "
+            f"before it started, warmup's, held nothing of it): {addressing.describe()}"
         )
 
     def _reference_compare(self, transfers: RequestTransfers, index: int) -> None:
@@ -5015,6 +5028,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         pool, self.kv_pool = getattr(self, "kv_pool", None), None
         if pool is not None:
             # Every loader has stopped: no copy of this rank reads or writes an arena any more.
+            self.kv_pool_closed = True
             pool.close()
         if peer is not None:
             # Every loader has stopped: no copy reads a peer's pool any more.

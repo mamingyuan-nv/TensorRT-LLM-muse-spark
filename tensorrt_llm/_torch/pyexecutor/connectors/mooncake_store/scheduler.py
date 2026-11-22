@@ -675,6 +675,25 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             )
         return pool
 
+    def _pool_to_release(self):
+        """This rank's pool for `request_reset`, or None while there is nothing of it to give back: a request freed
+        before the worker registered its layout -- the engine's warmup and CUDA-graph dummy requests, which the
+        executor runs before it registers the connector -- never held pool resources (read counts, pins and binds
+        live in the pool), so it releases nothing (the worker's `pre_pool_resets`); nor does one after the pool
+        closed (`closed_pool_resets`). Admission, lookup, bind and load go through `_pool` and still raise without a
+        pool, and so does this once the pool started and is missing without having closed."""
+        worker = self._require_worker()
+        pool = getattr(worker, "kv_pool", None)
+        if pool is not None:
+            return pool
+        if not getattr(worker, "kv_pool_registered", False):
+            worker.pre_pool_resets = getattr(worker, "pre_pool_resets", 0) + 1
+            return None
+        if getattr(worker, "kv_pool_closed", False):
+            worker.closed_pool_resets = getattr(worker, "closed_pool_resets", 0) + 1
+            return None
+        return self._pool()
+
     def pool_pending_answers(self, requests: Sequence[LlmRequest]) -> List[LlmRequest]:
         """TRTLLM_KV_POOL: the V2 scheduler's gate, once per pass for the first chunks without an allocation. Queues the
         directory lookup of each one not asked yet (its chain hashed here, once) and returns those whose answer is
@@ -1495,12 +1514,15 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         l1x = self._l1x()
         if l1x is not None:
             l1x.release(request.request_id)
-        if getattr(self, "_kv_pool", None) is not None:
+        if getattr(self, "_kv_pool", None) is not None and not self._config.capacity_only:
             # Every path that frees a request's pages before its hand-off ends here (spec 2.7): the read counts and
             # pins its bind holds go back; in M1 the host copy is pinned to the hand-off, so nothing is lost. A request
             # that runs again (a claim that did not fit the pass, a failed load's restart) keeps its lookup answer.
-            reason = _end_reason(request)
-            self._pool().release(request.request_id, reason, keep=reason == "restart")
+            # One freed before the pool started (warmup) holds nothing of it (`_pool_to_release`).
+            pool = self._pool_to_release()
+            if pool is not None:
+                reason = _end_reason(request)
+                pool.release(request.request_id, reason, keep=reason == "restart")
 
     def bind_to_start_p50_ms(self) -> Optional[float]:
         """G1b-8, both arms: the median time from a prefix load's confirmation to its request's first pass (the last
