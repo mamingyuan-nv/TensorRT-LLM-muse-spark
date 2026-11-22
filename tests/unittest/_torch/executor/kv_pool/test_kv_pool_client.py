@@ -24,7 +24,6 @@ __extra_import_path__ = ["."]
 import json
 import os
 import socket
-import struct
 import subprocess
 import sys
 import threading

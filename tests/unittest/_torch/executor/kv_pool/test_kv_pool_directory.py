@@ -26,7 +26,6 @@ The last test is the microbenchmark of a 130-segment request: directory CPU per 
 
 __extra_import_path__ = ["."]
 
-import time
 
 import pytest
 from directory_fakes import FA, FP, WIN, Pool, chain, export, kd, kp, sig_of

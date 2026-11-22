@@ -42,6 +42,11 @@ Tables
 - Grants (`_Grant`): what one `bind` gave a context rank to read; tasks (`_Task`): writes into host grains -- a
   generation pre-copy, a context window write, a copy-mode FA write -- each with the version it was made at.
 
+Room. Allocation never waits on its own: no room -> evict whole leaf units, oldest in the pool first, then the oldest
+of the arena that must hold the object (counted). When every grain belongs to units that are still landing, nothing
+is evictable and their last parts cannot land; a pre-copy then gives up the oldest such leaf unit nobody reads
+(`void_room`, counted; its generation rank is told to release those pages). The world test reaches that state.
+
 Life of a request (unique mode): `lookup` (no read count, refreshes ages) -> `bind` (read counts; per segment move or
 copy: only a private segment of the unit the request continues moves, 2.2 rule 3; landing segments answered "wait";
 grains for the new end's window) -> `load_done` (copy reads end; a move stays pinned until the hand-off, I14) ->
@@ -62,6 +67,7 @@ hold) -> tombstone (I8). When the new end has landed whole, the end it continued
   I14 every granted segment moves; the pin ends at load_done        leaves its unit standing (no whole-unit void)
 """
 
+import gc
 import hashlib
 import heapq
 import itertools
@@ -403,7 +409,13 @@ class Directory:
             self._reply(msg, REFUSED, error=f"unknown op {op!r}")
         else:
             self._count(f"in_{op}")
-            fn(msg, bytes(payload))
+            try:
+                fn(msg, bytes(payload))
+            except (KeyError, TypeError, ValueError, IndexError) as exc:
+                if self.debug:
+                    raise
+                self._count("bad_message")  # a malformed message is refused; the tables are left as they were
+                self._reply(msg, REFUSED, error=f"{type(exc).__name__}: {exc}")
         self._flush_notes()
         if self.debug:
             self.check_invariants()
@@ -910,10 +922,11 @@ class Directory:
         s.start, s.n = start, n
         s.hashes = chain[start * HB:(start + n) * HB]
         s.sigs = bytes(req.sigs[start * SIG_BYTES:(start + n) * SIG_BYTES])
-        s.known = 0
-        for i in range(n):
-            if req.known[start + i]:
-                s.known |= 1 << i
+        known = req.known[start:start + n]
+        if known == b"\x01" * n:
+            s.known = (1 << n) - 1
+        else:
+            s.known = sum(1 << i for i in range(n) if known[i])
         s.owner, s.rid, s.gen = owner, req.rid, req.gen
         s.state = LANDING
         self._bump(s)
@@ -1081,7 +1094,9 @@ class Directory:
             return
         mover = self.movers.get(t.arena.machine)
         if mover is None:
-            t.state = "sigwait"  # no mover yet: bounded like a missing signature
+            if t.state != "sigwait":  # no mover yet: bounded like a missing signature
+                t.state = "sigwait"
+                t.deadline = self.clock() + self.check_timeout_s
             return
         pages, sigs = [], []
         for o, h in t.parts:
@@ -1177,7 +1192,6 @@ class Directory:
                 self._note(t.rid, t.tid, o.start, o.n, False, True)
         for h in t.dropped:
             self._quarantine(h, to)
-        t.parts = [(o, h) for o, h in t.parts]
         self._retire(t)
 
     # ---- grants ----
@@ -1292,7 +1306,7 @@ class Directory:
             self._reply(msg, REFUSED, rid=rid, error="this request was handed off")
             return
         if req is None or req.chain != payload:
-            if req is not None and req.grants:
+            if req is not None and (req.grants or req.win is not None or req.tasks):
                 self._reply(msg, REFUSED, rid=rid, error="a bound request cannot change its chain")
                 return
             req = self._new_req(rid, payload, msg.get("peer"))
@@ -1345,7 +1359,10 @@ class Directory:
             return
         now = self.clock()
         req = self.reqs.get(rid)
-        if req is None or (payload and req.chain != payload and not req.grants):
+        if req is not None and payload and req.chain != payload and (req.grants or req.win is not None or req.tasks):
+            self._reply(msg, REFUSED, rid=rid, error="a bound request cannot change its chain")
+            return
+        if req is None or (payload and req.chain != payload):
             if not payload:
                 self._reply(msg, GONE, rid=rid, error="no chain: look the request up first")
                 return
@@ -1567,22 +1584,30 @@ class Directory:
         if first < 0 or first + n > req.n:
             return False
         req.sigs[first * SIG_BYTES:(first + n) * SIG_BYTES] = blob
-        for i in range(n):
-            req.known[first + i] = 1
+        req.known[first:first + n] = b"\x01" * n
         ok = True
         for s, k in self._walk(req.chain, min(req.n, first + n)):
             lo, hi = max(first, s.start), min(first + n, s.start + k)
             if lo >= hi:
                 continue
-            for b in range(lo, hi):
-                i = b - s.start
-                mine = blob[(b - first) * SIG_BYTES:(b - first + 1) * SIG_BYTES]
-                if s.known >> i & 1:
-                    if s.sigs[i * SIG_BYTES:(i + 1) * SIG_BYTES] != mine:
-                        ok = False
-                elif s.rid == req.rid:
-                    s.sigs = s.sigs[:i * SIG_BYTES] + mine + s.sigs[(i + 1) * SIG_BYTES:]
-                    s.known |= 1 << i
+            i0, i1 = lo - s.start, hi - s.start
+            mask = ((1 << (i1 - i0)) - 1) << i0
+            mine = blob[(lo - first) * SIG_BYTES:(hi - first) * SIG_BYTES]
+            have = s.known & mask
+            if have == mask:  # another writer signed all of these: they must agree, block by block
+                ok = ok and s.sigs[i0 * SIG_BYTES:i1 * SIG_BYTES] == mine
+                continue
+            for i in range(i0, i1) if have else ():
+                if s.known >> i & 1 and s.sigs[i * SIG_BYTES:(i + 1) * SIG_BYTES] != \
+                        mine[(i - i0) * SIG_BYTES:(i - i0 + 1) * SIG_BYTES]:
+                    ok = False
+            if s.rid == req.rid:
+                keep = bytearray(s.sigs)
+                for i in range(i0, i1):
+                    if not s.known >> i & 1:
+                        keep[i * SIG_BYTES:(i + 1) * SIG_BYTES] = mine[(i - i0) * SIG_BYTES:(i - i0 + 1) * SIG_BYTES]
+                s.sigs = bytes(keep)
+                s.known |= mask
         return ok
 
     def _on_sig(self, msg: dict, payload: bytes) -> None:
@@ -1705,8 +1730,6 @@ class Directory:
                 self._split(walk[-1][0], walk[-1][1])
                 walk = self._walk(req.chain, n)
             start = walk[-1][0].start + walk[-1][1] if walk else 0
-            for b in range(loaded, min(start, n)):  # recomputed blocks the pool has: their signatures must agree
-                pass
             fresh = self._new_run(req, start, GEN, now) if (req.win is not None and not req.sig_bad) else []
             req.owned.extend(fresh)
             path = [s for s, _ in walk] + fresh
@@ -2165,7 +2188,7 @@ class DirectoryServer:
             msg["peer"] = c.peer
             try:
                 out = self.directory.handle(msg, payload)
-            except Exception as exc:  # noqa: BLE001 - one bad message must not stop the pool's directory
+            except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
                 self.log(f"[kv-pool directory] {c.peer} {msg.get('op')}: {type(exc).__name__}: {exc}")
                 raise
             self._route(out)
@@ -2235,6 +2258,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--options", default=None, help="JSON of directory options (DEFAULTS)")
     parser.add_argument("--debug", action="store_true", help="check the tables after every message")
     args = parser.parse_args(argv)
+    # Host copies and their objects reference each other: the cyclic collector's full passes over the tables cost
+    # 4-6 ms per pass at a 130-segment request load (one message in ten); rarer young passes keep a message < 0.5 ms.
+    gc.set_threshold(50_000, 50, 100)
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True

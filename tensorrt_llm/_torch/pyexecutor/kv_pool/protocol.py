@@ -207,15 +207,19 @@ FIELDS: Dict[str, Dict[str, str]] = {
                          "copies -- the write-back budget valve), want_drop (M3)"},
     "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
     "precopy_plan": {
-        "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all)",
-        "answer": "status (ok|wait|gone), rid, quota_bps (per-step pre-copy budget: the same for every rank of a "
+        "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all); asked by the "
+                 "generation rank when its pre-copy is due (grains are reserved only from then), again after its "
+                 "copies ran while `left` > 0, and after a `retry`",
+        "answer": "status (ok; wait: the hand-off is not registered yet or there is no room, ask after wait_s; gone), "
+                  "rid, quota_bps (per-step pre-copy budget: the same for every rank of a "
                   "generation instance, I9), due_s, left (pages not planned yet), tasks [[task, version, first, "
                   "count, machine, numa, runs], ...] (first / count in prompt blocks; runs cover the task's pages "
                   "back to back)",
     },
     "copied": {
         "->dir": "rid, tasks [task, ...] (their copies ran), failed [task, ...] (their copies failed: grains "
-                 "quarantined, I11), drained [task, ...] (no write of these can still land)",
+                 "quarantined, I11), drained [task, ...] (no write of these can still land: frees their "
+                 "quarantine; a context rank names its window write task here after a `lost` without drained)",
         "dir->": "to the slot machine's mover: task, rid, version, group, pages [[[numa, segment, offset, count], "
                  "...] per page], machine; payload: the writer's signatures, 8 B per page",
     },
@@ -224,13 +228,16 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "mismatch_pages, error",
         "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry], ...]: ok -> the host owns "
                  "these blocks, release their pages; not ok, retry -> refused, keep the pages and ask for a new "
-                 "plan; not ok, no retry -> the pool gave these blocks up, release their pages",
+                 "plan; not ok, no retry -> the pool gave these blocks up, release their pages (task 0: blocks "
+                 "given up outside a landing, e.g. their end unit was voided)",
     },
     "gen_end": {
-        "->dir": "rid, gen",
-        "answer": "status (ok|gone), rid, hold [[first, count], ...] (keep these pages until `landed`)",
+        "->dir": "rid, gen; may be asked again (each answer is the hold list of that moment)",
+        "answer": "status (ok|gone: release everything), rid, hold [[first, count], ...] (keep these pages until "
+                  "`landed`; everything [0, blocks) while the hand-off is not registered yet)",
     },
-    "lost": {"->dir": "rid, why, side (ctx|gen), drained (bool: no copy of this request can still write the arena)"},
+    "lost": {"->dir": "rid, why, side (ctx|gen), drained (bool: no copy or signing of THIS sender for the request "
+                      "can still touch the arena; another rank's copies are not covered)"},
 }
 
 
