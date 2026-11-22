@@ -38,7 +38,7 @@ __extra_import_path__ = ["."]
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import FA, SEG  # noqa: E402
+from ctx_fakes import FA, SEG, WIN  # noqa: E402
 from gen_fakes import CTX_MACHINE, GEN_MACHINE, PAGE, STEP_S, GenWorld, gs, kp  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -480,6 +480,56 @@ def test_a_short_decode_starts_at_once_and_with_the_directory_s_copy_valve_only_
         assert w.terminate(req)  # nothing else to hold
         w.pool.pump()
     assert w.kvms[0].early == []
+
+
+def test_an_inclusive_hand_off_leaves_this_rank_only_the_blocks_computed_for_this_turn(world):
+    """Selective exclusivity's other case (protocol 115c9ebc58; `handoff.copy`, the context side's valve, makes a
+    hand-off inclusive whatever the score; mode `copy` makes them all inclusive): the host copies of what the turn
+    resumed stay, and this rank owns only the delta -- the blocks the context rank computed for this turn. Its plans
+    name only those blocks; its copies read only their full-attention pages -- none of the resumed blocks, nothing of
+    the window group (the new end's window snapshot is the context rank's write at bind, host-owned before the
+    hand-off); its hold at the end covers only them; the resumed blocks keep their host grains throughout. The next
+    turn's exclusive hand-off moves the whole chain: every block is this rank's to pre-copy."""
+    w = world(pages_per_step=2, lead_s=0.0)
+    first = w.request(41, blocks=8, max_new=1, session="t")
+    w.receive(first)
+    w.until(lambda: landed_all(w, 41))
+    assert w.terminate(first)
+    w.pool.pump()
+
+    def host_runs(rid, lo, hi):
+        c = w.chains[rid]
+        return {s.start: s.host.wire() for s in w.d.segs.values() if s.owner == "host" and lo <= s.start < hi
+                and s.key == c[s.start * kp.HASH_BYTES:(s.start + 1) * kp.HASH_BYTES]}
+
+    before = host_runs(41, 0, 8)
+    issued = len(w.streams[0].issued)
+    req = w.request(42, blocks=12, max_new=400, session="t", copy=True)  # resumes block 8; a 20 s decode
+    fa_slots = list(w.kvms[0].kv_cache_map[42].pages[FA])
+    w.receive(req)
+    w.step(2)
+    assert not w.terminate(req)  # ends before its pre-copy came due: held
+    w.pool.pump()
+    hold = [m.get("hold") for d, m in w.router.log if d == "gen0" and m.get("op") == "gen_end"
+            and m.get("rid") == "42"]
+    assert hold and hold[0] == [[8, 4]]  # only the delta is kept for the pool
+    w.until(lambda: w.freed_rids[-1:] == [42])
+    planned = sorted(b for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == "42"
+                     for t in m.get("tasks", ()) for b in range(t[2], t[2] + t[3]))
+    assert planned == list(range(8, 12))
+    srcs = {src for _, src, _, _ in w.streams[0].issued[issued:]}
+    delta = {a for b in range(8, 12) for a, _ in w.devices[0].regions(FA, fa_slots[b])}
+    resumed = {a for b in range(8) for a, _ in w.devices[0].regions(FA, fa_slots[b])}
+    window = {a for slot in range(w.devices[0].slots) for a, _ in w.devices[0].regions(WIN, slot)}
+    assert srcs and srcs <= delta and not srcs & resumed and not srcs & window
+    assert host_runs(42, 0, 8) == before and landed_all(w, 42) and w.kvms[0].early == []
+
+    third = w.request(43, blocks=16, max_new=1, session="t")  # exclusive: the host copies go, all of it is ours
+    w.receive(third)
+    w.until(lambda: landed_all(w, 43))
+    planned = sorted(b for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == "43"
+                     for t in m.get("tasks", ()) for b in range(t[2], t[2] + t[3]))
+    assert planned == list(range(16)) and w.terminate(third) and w.kvms[0].early == []
 
 
 # ---------------------------------------------------------------------------------------------------------------

@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The generation rank's side of the unified KV pool (spec 2.2-2.7, milestone M1 item 8; TRTLLM_KV_POOL=unique).
+"""The generation rank's side of the unified KV pool (spec 2.2-2.7, milestone M1 item 8; TRTLLM_KV_POOL=unique|copy).
 
 While a request decodes, its prompt's full-attention pages on this rank are the one copy the pool counts of the
 blocks the directory made this rank's at the context rank's hand-off. Before the decode ends they are pre-copied by
@@ -22,6 +22,14 @@ signature and the directory confirms (`landed`). Only then are those pages freed
 (M0c 2122981: a gen GPU writing over NVLink into another machine's memory costs +1.4 % of its step at 3 GiB/s and
 +6.3 % at 6 GiB/s; other machines reading this machine's arena cost it <= +0.2 %): readers pull. A task that names
 another machine is refused (`remote_task_refused`, failed and drained; its blocks are asked again, never dropped).
+
+Which blocks are this rank's is the directory's decision at the hand-off (protocol 115c9ebc58, phase 1's 54cbb88561):
+`unique` (the default) is selective exclusivity -- a chain whose private bytes times its expected decode reach the
+instance's threshold, and whose bytes this rank can drain at the budget before its decode ends, is exclusive (the
+host copies go, the whole chain is this rank's to pre-copy); every other chain is inclusive (the host copies stay,
+this rank owns only the delta: the blocks the context rank computed for this turn). `copy` makes every chain
+inclusive. Both modes run this side, the same way: the plans say which blocks to copy, the hold lists which to keep.
+The new end's window snapshot is the context rank's write at bind (`bind.write`, `win_landed`), never this rank's.
 
 What runs where (the design rule of 11-22 from the phase-1 gates p1std03 / std04, whose gen step p99 was +7.9-9.3 %
 with 82 % of the slow steps host-bound: the engine process does O(1) Python per decode step -- no hashing, no
@@ -1555,13 +1563,13 @@ class GenPool:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# production wiring (PyExecutor, on a generation server, with TRTLLM_KV_POOL=unique)
+# production wiring (PyExecutor, on a generation server, with TRTLLM_KV_POOL=unique|copy)
 
 
 def create_for_executor(executor) -> Optional[GenPool]:
-    """The generation pool of a disaggregated generation executor (TRTLLM_KV_POOL=unique), or None (logged) when this
-    executor is not one or the mode needs none (`copy`: the context rank writes through, nothing is held here).
-    Attaches to this machine's mover, maps the arenas, says hello to the directory and starts the pool's threads."""
+    """The generation pool of a disaggregated generation executor (TRTLLM_KV_POOL=unique or copy: the directory's
+    plans decide what this rank copies in either), or None (logged) when this executor is not one. Attaches to this
+    machine's mover, maps its arena, says hello to the directory and starts the pool's threads."""
     s = pool_settings()
     if not s.on:
         return None
@@ -1570,9 +1578,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     kv_cache_manager = getattr(executor, "kv_cache_manager", None)
     transceiver = getattr(executor, "kv_cache_transceiver", None)
     reason = None
-    if not s.unique:
-        reason = f"mode {s.mode}: nothing is pre-copied or held on a generation rank"
-    elif connector is not None and not getattr(connector, "capacity_only", False):
+    if connector is not None and not getattr(connector, "capacity_only", False):
         reason = "a KV connector that saves is attached (a context server)"
     elif transceiver is None:
         reason = "no KV cache transceiver (not a disaggregated generation server)"
@@ -1582,10 +1588,10 @@ def create_for_executor(executor) -> Optional[GenPool]:
         _log("info", f"rank {rank}: generation side off: {reason}")
         return None
     if os.environ.get(RELAY_ENV, "0") == "1":
-        raise ValueError(f"TRTLLM_KV_POOL=unique replaces the gen relay on a generation server: unset {RELAY_ENV}")
+        raise ValueError(f"TRTLLM_KV_POOL={s.mode} replaces the gen relay on a generation server: unset {RELAY_ENV}")
     instance = getattr(transceiver, "_instance_name", None)  # what RecvReqInfo carries to the context side
     if not instance:
-        raise ValueError("TRTLLM_KV_POOL=unique: the KV cache transceiver has no instance name to register under")
+        raise ValueError(f"TRTLLM_KV_POOL={s.mode}: the KV cache transceiver has no instance name to register under")
 
     import torch
 
@@ -1606,7 +1612,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     engine = DriverBatchCopy()
     why = engine.self_test(device_index)
     if why is not None:
-        raise RuntimeError(f"TRTLLM_KV_POOL=unique: the driver batch copy failed its self-test ({why})")
+        raise RuntimeError(f"TRTLLM_KV_POOL={s.mode}: the driver batch copy failed its self-test ({why})")
     mover = MoverLink(socket_path, fingerprint=layout.fingerprint(), rank=rank, role="gen")
     machine = mover.machine
     arenas = RemoteArenas(machine, device=device_index, start=False)  # this machine's arena only: no FABRIC import

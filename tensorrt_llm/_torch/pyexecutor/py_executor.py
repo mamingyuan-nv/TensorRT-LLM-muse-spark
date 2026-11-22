@@ -1315,9 +1315,10 @@ class PyExecutor:
             if self._gen_relay is not None and hasattr(self.scheduler, "set_page_holder"):
                 # Pages the relay holds come back by themselves: not a scheduling deadlock.
                 self.scheduler.set_page_holder(self._gen_relay.holds_pages)
-        # The unified KV pool's generation side (TRTLLM_KV_POOL=unique, kv_pool/gen_side.py): a received prompt's KV
-        # is the only copy while the request decodes; it is pre-copied to the host arena before the decode ends, and
-        # its pages are freed only once the directory confirmed the landing. None unless on (a generation server).
+        # The unified KV pool's generation side (TRTLLM_KV_POOL=unique|copy, kv_pool/gen_side.py): the blocks of a
+        # received prompt the directory made this rank's are pre-copied to this machine's host arena before the decode
+        # ends, and their pages are freed only once the directory confirmed the landing. None unless on (a generation
+        # server).
         self._kv_pool_gen = None
         if os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off"):
             from .kv_pool.gen_side import \

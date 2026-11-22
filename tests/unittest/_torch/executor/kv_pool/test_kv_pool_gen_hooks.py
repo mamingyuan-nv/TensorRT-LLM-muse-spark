@@ -19,7 +19,7 @@ off case (the mainline suites are the rest):
   registers each request whose KV arrived (`on_received`); cancel and error tag the free reason;
 - the V2 scheduler: `_GenInitHeadroom.refusal` reports each refusal's missing pages to the pool (and decides as
   before); `_summarize_stall` lists the pool's held requests;
-- `create_for_executor`: nothing with the switch off or in copy mode, nothing on a context server, refused next to
+- `create_for_executor`: nothing with the switch off, nothing on a context server, in both modes refused next to
   the gen relay."""
 
 __extra_import_path__ = ["."]
@@ -245,21 +245,23 @@ def test_the_scheduler_reports_refusals_to_the_pool_only_with_it_on(monkeypatch,
 # create_for_executor
 
 
-def test_create_for_executor_makes_nothing_off_in_copy_mode_or_on_a_context_server(monkeypatch):
+@pytest.mark.parametrize("mode", ["unique", "copy"])
+def test_create_for_executor_makes_nothing_off_or_on_a_context_server_and_runs_in_both_modes(monkeypatch, mode):
+    """Off: nothing. On, in either mode (copy: every chain inclusive; the directory's plans decide what this rank
+    copies): nothing on a context server or without a transceiver; a generation server gets the pool -- shown here by
+    its refusal next to the gen relay, which only a pool about to start says."""
     executor = SimpleNamespace(dist=SimpleNamespace(rank=0), kv_connector_manager=None,
                                kv_cache_manager=SimpleNamespace(kv_cache_map={}),
                                kv_cache_transceiver=SimpleNamespace(_instance_name="g"))
     monkeypatch.delenv("TRTLLM_KV_POOL", raising=False)
     assert gs.create_for_executor(executor) is None
-    monkeypatch.setenv("TRTLLM_KV_POOL", "copy")
+    monkeypatch.setenv("TRTLLM_KV_POOL", mode)
     monkeypatch.setenv("TRTLLM_KV_POOL_DIRECTORY", "/nonexistent/address")
-    assert gs.create_for_executor(executor) is None
-    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
     ctx = SimpleNamespace(**dict(vars(executor), kv_connector_manager=SimpleNamespace(capacity_only=False)))
     assert gs.create_for_executor(ctx) is None
     assert gs.create_for_executor(SimpleNamespace(**dict(vars(executor), kv_cache_transceiver=None))) is None
     monkeypatch.setenv("TRTLLM_MOONCAKE_STORE_GEN_RELAY", "1")
-    with pytest.raises(ValueError, match="replaces the gen relay"):
+    with pytest.raises(ValueError, match=f"TRTLLM_KV_POOL={mode} replaces the gen relay"):
         gs.create_for_executor(executor)
 
 
