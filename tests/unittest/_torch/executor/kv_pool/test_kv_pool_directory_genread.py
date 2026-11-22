@@ -22,7 +22,8 @@ recomputed is counted under one reason (G1b).
    (gen_read_wait_sig); a rank whose hello named no gen source is never read. Each gen copy has a read count: the
    rank's release -- the `landed` note, ok or given up -- waits until load_done, and gen_end hold lists keep those
    pages meanwhile (I16; ablated, the release goes out at the landing). A pad-stage read-back failure voids the
-   source, not the reader (gen_read_bad).
+   source, not the reader (gen_read_bad). Every reader together draws on one egress bucket per gen GPU (2127844:
+   8 GB/s): a gen read it cannot cover is answered wait for that range (or, landed by then, read from the host).
 2. Gen sources go to every context rank and mover (hello answers, pushes on join and leave).
 3. No orphans: a write given up with failed and drained in one message is free at once; `orphan_bytes` stays 0.
 4. Device arenas: keyed `<machine>/gpu<d>`, refused from another machine, checked by the writer's read-back (the mover
@@ -154,6 +155,41 @@ def test_a_pad_stage_failure_voids_the_source_not_the_reader():
             "ok": False, "mismatch": [2], "mismatch_pages": 1})
     assert p.d.counts["gen_read_bad"] == 1 and p.unit(c, 8) is None and p.seg(c, 0) is None
     assert not p.d.reqs["r2"].verify_bad and p.d.counts["void_tail_verify_pad"] == 1
+
+
+def test_the_egress_bucket_takes_what_it_holds_and_says_how_long_the_rest_waits():
+    clock = [0.0]
+    e = kd.GenEgress(1e8, 10 * MIB, lambda: clock[0])
+    assert e.take("g/0", 8 * MIB) == 0.0 and e.level("g/0") == 2 * MIB
+    assert e.take("g/0", 4 * MIB) == pytest.approx(2 * MIB / 1e8) and e.waits["g/0"] == 1  # nothing taken
+    clock[0] += 2 * MIB / 1e8
+    assert e.take("g/0", 4 * MIB) == 0.0 and e.level("g/0") == pytest.approx(0.0)
+    clock[0] += 1.0  # refilled up to the burst only
+    assert e.level("g/0") == 10 * MIB and e.take("g/0", 20 * MIB) == 0.0  # a piece above the burst: when full ...
+    assert e.take("g/0", MIB) == pytest.approx(11 * MIB / 1e8)  # ... and the debt is waited out
+    assert e.take("g/1", 10 * MIB) == 0.0 and e.granted == {"g/0": 32 * MIB, "g/1": 10 * MIB}  # one bucket per GPU
+    assert kd.GenEgress(0, MIB, lambda: 0.0).take("g/0", 1 << 40) == 0.0  # rate 0: no limit
+
+
+def test_a_gen_read_past_its_gpus_egress_waits_and_reads_the_host_once_landed():
+    p = Pool(gen_egress_bps=1e8, gen_egress_burst=float(4 * MIB))
+    c = on_gen(p)
+    p.lookup("r2", chain("r1", 12, c))
+    b, _ = p.bind("r2", 8)  # [0, 4) fits the bucket, [4, 8) waits for it
+    assert [r[:2] for r in b["gen_reads"]] == [[0, 4]] and b["wait"] == [4, pytest.approx(4 * MIB / 1e8)]
+    assert p.d.counts["gen_egress_waits"] == 1 and p.d.counts["gen_egress_wait_us"] == int(4 * MIB / 1e8 * 1e6)
+    p.t += 4 * MIB / 1e8
+    b2, _ = p.bind("r2", 8, **{"from": 4})
+    assert [r[:2] for r in b2["gen_reads"]] == [[4, 4]] and b2["wait"] is None
+    assert p.d.stats()["gen_egress"]["ranks"]["g/0"]["granted_bytes"] == 8 * MIB
+    q = Pool(gen_egress_bps=1e8, gen_egress_burst=float(4 * MIB))
+    c = on_gen(q)
+    q.lookup("r2", chain("r1", 12, c))
+    assert q.bind("r2", 8)[0]["wait"][0] == 4
+    q.land_all("r1")  # landed meanwhile: the host serves it, the gen's egress is not touched
+    b2, _ = q.bind("r2", 8, **{"from": 4})
+    assert b2["gen_reads"] == [] and [r[:2] for r in b2["reads"]] == [[4, 4]]
+    assert q.d.egress.granted == {"g/0": 4 * MIB}
 
 
 # ---------------------------------------------------------------------------------------------------------------
