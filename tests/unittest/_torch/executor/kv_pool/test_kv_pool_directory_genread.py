@@ -1,0 +1,296 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""kv_pool/directory.py after P1CAL 2125845 (coordinator's change 2): a chain on gen and not landed is a readable
+location, there is no decode-end deadline, no grain is ever without an owner, and every block the pool had but a turn
+recomputed is counted under one reason (G1b).
+
+1. Gen-held reads: the first gen_end names the request's generation and HBM pages (-1: not held; {}: all landed);
+   lookup answers those blocks ready (kind gen, wait_s 0); bind grants them as gen_reads, with their writer
+   signatures after the reads' and the window's; a block whose writer sig is not in yet is answered wait
+   (gen_read_wait_sig); a rank whose hello named no gen source is never read. Each gen copy has a read count: the
+   rank's release -- the `landed` note, ok or given up -- waits until load_done, and gen_end hold lists keep those
+   pages meanwhile (I16; ablated, the release goes out at the landing). A pad-stage read-back failure voids the
+   source, not the reader (gen_read_bad).
+2. Gen sources go to every context rank and mover (hello answers, pushes on join and leave).
+3. No orphans: a write given up with failed and drained in one message is free at once; `orphan_bytes` stays 0.
+4. Device arenas: keyed `<machine>/gpu<d>`, refused from another machine, checked by the writer's read-back (the mover
+   cannot), no windows; their objects go, their grains with them, when the owner leaves.
+5. The miss buckets (`miss_<reason>`), counted once per request at its hand-off, and the stats line's readout fields."""
+
+__extra_import_path__ = ["."]
+
+import pytest
+from directory_fakes import FP, GEN_SOURCE, Pool, chain, kd, kp, sig_of
+
+pytestmark = pytest.mark.cpu_only
+
+H = kp.HASH_BYTES
+MIB = 1 << 20
+
+
+def on_gen(p: Pool, rid: str = "r1", n: int = 8, gen: int = 0, pages=None, sign: bool = True) -> bytes:
+    """A chain whose decode ended on its gen rank, nothing landed: its first gen_end named generation 7 and pages
+    100.. (or `pages`)."""
+    c = chain(rid, n)
+    if sign:
+        p.prefill(rid, c)
+    else:  # its writer's sig has not come yet
+        p.lookup(rid, c)
+        b, _ = p.bind(rid, 0)
+        p.win(rid, b["write"])
+    p.handoff(rid, c, 0, gen=gen)
+    p.gen_end(rid, gen, generation=7, pages={"1": list(range(100, 100 + n)) if pages is None else pages})
+    return c
+
+
+def notes(p: Pool, rid: str, dest: str = "gen0"):
+    return [row for d, m, _ in p.box if d == dest and m["op"] == "landed" and m["rid"] == rid for row in m["tasks"]]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1. gen-held reads
+
+
+def test_a_chain_on_gen_not_landed_is_ready_and_read_where_it_is():
+    p = Pool()
+    c = on_gen(p)
+    c2 = chain("r1", 12, c)
+    a = p.lookup("r2", c2)
+    assert (a["resume"], a["ready"], a["wait_s"]) == (8, 8, 0.0)
+    assert [(x[0], x[1], x[2], x[3], x[5]) for x in a["segs"]] == [(0, 4, "gen", "m1", 0.0), (4, 4, "gen", "m1", 0.0)]
+    b, payload = p.bind("r2", 8)
+    assert b["status"] == "ok" and b["reads"] == [] and b["win"][0] == 8
+    assert b["gen_reads"] == [[0, 8, "g", 0, 7, {"1": list(range(100, 108))}]]  # one row: one copy's generation
+    want = [1, 2] + [sig_of(c[i * H:(i + 1) * H]) for i in range(8)]  # the window's signatures, then the gen reads'
+    assert kp.unpack_u64(payload) == want
+    assert [s.gencopy.readers for s in (p.seg(c, 0), p.seg(c, 4))] == [1, 1]
+    assert p.d.counts["gen_read_blocks"] == 8 and p.d.counts["gen_copies"] == 2
+
+
+@pytest.mark.parametrize("ablate", [(), ("I16", )])
+def test_the_ranks_release_waits_for_its_readers(ablate):
+    """r1's blocks land while r2 still reads them from gen0's HBM: the `landed` note -- gen0 may release the pages --
+    goes out only at r2's load_done, and gen_end holds them meanwhile; with I16 ablated it goes at the landing."""
+    p = Pool(ablate)
+    c = on_gen(p)
+    b, _ = p.bind("r2", 8) if p.lookup("r2", chain("r1", 12, c)) else (None, None)
+    p.land_all("r1")
+    held = p.gen_end("r1")["hold"]
+    if ablate:
+        assert [r[1:4] for r in notes(p, "r1")] == [[0, 4, True], [4, 4, True]] and held == []
+        return
+    assert notes(p, "r1") == [] and held == [[0, 4], [4, 4]] and p.d.counts["release_held"] == 2
+    assert "r1" not in p.d.tombs  # its rank still holds pages a reader reads
+    p.load_done("r2", b["grant"])
+    assert [r[1:5] for r in notes(p, "r1")] == [[0, 4, True, False], [4, 4, True, False]]
+    assert p.gen_end("r1")["status"] == "gone" and "r1" in p.d.tombs
+
+
+def test_a_given_up_segment_still_read_is_released_after_its_readers():
+    p = Pool(max_attempts=1)
+    c = on_gen(p)
+    p.lookup("r2", chain("r1", 12, c))
+    b, _ = p.bind("r2", 8)
+    t = p.plan("r1")["tasks"][0]
+    p.copied("r1", [t[0]])
+    p.land(t[0], mismatch=1)  # refused, no attempt left: given up
+    assert notes(p, "r1") == [] and p.unit(c, 8) is None
+    assert p.gen_end("r1")["hold"] == [[0, 4], [4, 4]]
+    p.load_done("r2", b["grant"])
+    assert sorted(r[1:5] for r in notes(p, "r1")) == [[0, 4, False, False], [4, 4, False, False]]
+
+
+def test_a_writer_sig_not_in_yet_makes_the_bind_wait_never_read():
+    p = Pool()
+    c = on_gen(p, sign=False)
+    c2 = chain("r1", 12, c)
+    a = p.lookup("r2", c2)
+    assert (a["resume"], a["ready"], a["wait_s"]) == (8, 0, p.d.sig_eta_s)
+    b, _ = p.bind("r2", 8)
+    assert (b["status"], b["gen_reads"], b["wait"]) == ("wait", [], [0, p.d.sig_eta_s])
+    assert p.d.counts["gen_read_wait_sig"] == 1
+    p.sign("r1", c, 0, 8)
+    b, _ = p.bind("r2", 8)
+    assert b["status"] == "ok" and b["gen_reads"][0][:2] == [0, 8]
+
+
+def test_pages_not_held_and_ranks_without_a_gen_source_are_never_read():
+    p = Pool()
+    c = on_gen(p, pages=[100, 101, 102, 103, -1, -1, -1, -1])  # [4, 8) landed before the end
+    p.lookup("r2", chain("r1", 12, c))
+    b, _ = p.bind("r2", 8)
+    assert [r[:2] for r in b["gen_reads"]] == [[0, 4]] and b["wait"][0] == 4 and p.d.counts["gen_pages_unheld"] == 1
+    q = Pool()
+    c = on_gen(q, pages={})  # {}: everything landed already (here: nothing readable)
+    q.lookup("r2", chain("r1", 12, c))
+    assert q.bind("r2", 8)[0]["status"] == "wait"
+    s = Pool()
+    s.ask({"op": "hello", "peer": "gen2", "role": "gen", "machine": "m1", "instance": "g", "rank": 2,
+           "fingerprint": FP})  # no gen source: its KV pool is not readable
+    c = on_gen(s, gen=2)
+    s.lookup("r2", chain("r1", 12, c))
+    assert s.bind("r2", 8)[0]["gen_reads"] == [] and s.d.counts["gen_unreadable_rank"] == 1
+
+
+def test_a_pad_stage_failure_voids_the_source_not_the_reader():
+    p = Pool()
+    c = on_gen(p)
+    p.lookup("r2", chain("r1", 12, c))
+    b, _ = p.bind("r2", 8)
+    # grant order: the window's 2 pages, then the gen reads' 8 blocks: page 2 is block 0
+    p.send({"op": "verified", "peer": "mv:m0", "rid": "r2", "meta": {"grant": b["grant"], "stage": "pad"},
+            "ok": False, "mismatch": [2], "mismatch_pages": 1})
+    assert p.d.counts["gen_read_bad"] == 1 and p.unit(c, 8) is None and p.seg(c, 0) is None
+    assert not p.d.reqs["r2"].verify_bad and p.d.counts["void_tail_verify_pad"] == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 2. gen sources
+
+
+def test_gen_sources_reach_every_context_rank_and_mover():
+    p = Pool()
+    a, _ = p.ask({"op": "hello", "peer": "ctx9", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP})
+    assert a["gen_sources"] == {"g/0": GEN_SOURCE, "g/1": GEN_SOURCE}
+    src = dict(GEN_SOURCE, name="gen5")
+    out = p.send({"op": "hello", "seq": 77, "peer": "gen5", "role": "gen", "machine": "m1", "instance": "g",
+                  "rank": 5, "fingerprint": FP, "gen_source": src})
+    pushed = {d: m["gen_sources"] for d, m, _ in out if m["op"] == "hello" and "re" not in m}
+    assert pushed == {d: {"g/5": src} for d in ("ctx0", "ctx9", "mv:m0", "mv:m1")}
+    gone = {d: m["gen_sources"] for d, m, _ in p.d.peer_gone("gen5") if m["op"] == "hello"}
+    assert gone == {d: {"g/5": None} for d in ("ctx0", "ctx9", "mv:m0", "mv:m1")}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 3. no orphans
+
+
+def test_a_write_given_up_and_drained_in_one_message_is_free_at_once():
+    p = Pool()
+    c = chain("a", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    t = p.plan("r1")["tasks"][0]
+    p.copied("r1", [], failed=[t[0]], drained=[t[0]])
+    assert set(p.grain_codes(t[4], t[6])) == {0} and not p.d.quarantine and p.d.orphan_bytes() == 0
+    t2 = p.plan("r1")["tasks"][0]
+    p.copied("r1", [], failed=[t2[0]])  # failed alone: its write may still land, quarantined (I11) ...
+    assert p.d.quarantine.get("gen0") and p.d.orphan_bytes() == 0  # ... owned by the quarantine, not an orphan
+    p.copied("r1", [], drained=[t2[0]])
+    assert not p.d.quarantine and p.d.stats()["orphan_bytes"] == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 4. device arenas
+
+
+def device_export(machine: str, device: int, segments: int = 1, gps: int = 64) -> dict:
+    loc = 65536 + device
+    return {"kind": "cumem_device", "machine": machine, "device": device, "location": loc, "owner": "lender",
+            "pid": 7, "segment_bytes": gps * kp.GRAIN_BYTES, "grain_bytes": kp.GRAIN_BYTES, "align": 2 << 20,
+            "posix_fd": False, "numa": {str(loc): [{"seg": s, "fabric": "", "fd": None, "forward": device}
+                                                   for s in range(segments)]}}
+
+
+def test_a_device_arena_lives_and_goes_with_its_owner():
+    p = Pool(gps=8)  # m0's host arena: 8 grains -- a copy-mode write of 8 blocks needs the device arena
+    a, _ = p.ask({"op": "hello", "peer": "ctx1", "role": "ctx", "machine": "m1", "numa": 0, "fingerprint": FP,
+                  "export": device_export("m0", 3)})
+    assert a["status"] == "refused" and p.d.counts["refused_device_export"] == 1  # another machine's
+    out = p.send({"op": "hello", "seq": 5, "peer": "ctx1", "role": "ctx", "machine": "m0", "numa": 0,
+                  "fingerprint": FP, "export": device_export("m0", 3)})
+    pushed = {d for d, m, _ in out if m["op"] == "hello" and "re" not in m and "m0/gpu3" in m.get("exports", {})}
+    assert pushed == {"ctx0", "gen0", "gen1", "mv:m0", "mv:m1"} and ("m0", 65539) in p.d.arenas
+    c = chain("w", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0, win_pages=1, mode="copy")
+    assert b["write"]["numa"] == 0  # the window: the host arena (the mover signs windows)
+    assert {x[5] for x in b["fa_write"]} == {65539}
+    p.sign("r1", c, 0, 8)
+    p.box.clear()
+    p.copied("r1", [b["fa_write"][0][0]], gen=0)
+    assert [d for d, m, _ in p.box if m["op"] == "copied"] == ["ctx0"]  # checked by its writer's read-back
+    gone = [m for _, m, _ in p.d.peer_gone("ctx1") if m["op"] == "hello"]
+    assert ("m0", 65539) not in p.d.arenas and all(m["exports"] == {"m0/gpu3": None} for m in gone)
+    assert p.d.counts["arena_gone"] == 1 and p.seg(c, 0) is None and p.d.orphan_bytes() == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 5. the miss buckets and the stats line
+
+
+def misses(p: Pool) -> dict:
+    return {r: n for r, n in p.d.stats()["miss_blocks"].items() if n}
+
+
+def test_an_evicted_end_counts_its_blocks_under_pool_eviction():
+    p = Pool(segments=1, gps=32)
+    a, b = chain("a", 8), chain("b", 8)
+    p.turn("ra", a)
+    p.t += 10
+    p.turn("rb", b)
+    p.t += 10
+    p.turn("rc", chain("c", 8))  # evicts a's end (the oldest)
+    assert p.unit(a, 8) is None
+    a2 = chain("a", 12, a)
+    p.prefill("ra2", a2, hit=0)
+    p.handoff("ra2", a2, 0)
+    assert misses(p) == {"pool_eviction": 8}
+
+
+def test_a_superseded_end_counts_under_stale_delete_and_owned_blocks_past_every_end_under_other():
+    p = Pool()
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    c2 = chain("s", 12, c1)
+    p.turn("r2", c2)  # its end at 12 landed whole: the end at 8 is gone
+    assert p.unit(c1, 8) is None and p.d.counts["superseded"] == 1
+    c3 = chain("t", 10, c2)  # c2's first 10 blocks, then its own: it could only have resumed at 8
+    p.prefill("r3", c3, hit=0)
+    p.handoff("r3", c3, 0)
+    assert misses(p) == {"stale_delete": 8, "other": 2}
+
+
+def test_a_granted_load_not_used_counts_under_failed_load_and_a_landing_wait_under_not_landed():
+    p = Pool()
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    c2 = chain("s", 12, c1)
+    p.prefill("r2", c2)  # [0, 8) granted ...
+    p.handoff("r2", c2, 0)  # ... and not used
+    assert misses(p) == {"failed_load": 8}
+    q = Pool()
+    c = chain("q", 8)
+    q.prefill("r1", c)
+    q.handoff("r1", c, 0)  # its decode runs: no gen_end yet, nothing readable
+    c2 = chain("q", 12, c)
+    q.prefill("r2", c2, hit=0)  # it does not wait
+    q.handoff("r2", c2, 0)
+    assert misses(q) == {"not_landed": 8}
+
+
+def test_the_stats_line_shows_the_readouts_fields():
+    p = Pool()
+    c = on_gen(p)
+    p.lookup("r2", chain("r1", 12, c))
+    p.bind("r2", 8)
+    p.t += 2.0
+    st = p.d.stats()
+    assert st["orphan_bytes"] == 0 and set(st["miss_blocks"]) == set(kd.MISS_REASONS) | {"other_unsigned"}
+    win = 2 * 7 * kp.GRAIN_BYTES  # r1's end's window: 2 pages of 7 grains (r2's is not registered yet)
+    assert st["unique_bytes"]["gen"] == {"g/0": 8 * MIB} and st["unique_bytes"]["host"] == {"m0/0": win}
+    assert st["read_bps"]["m1"] == round(8 * MIB / 2.0) and st["read_bps"]["m1/gen0"] == round(8 * MIB / 2.0)
+    assert st["precopy"]["g"]["backlog_bytes"] == {0: 8 * MIB} and st["precopy"]["g"]["oldest_unlanded_s"] == {0: 2.0}
+    assert st["lost_resume_points"] == 0 and st["evict_age_s"] is None and "release_chains" in st["sel"]

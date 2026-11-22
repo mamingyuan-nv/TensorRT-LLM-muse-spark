@@ -56,10 +56,16 @@ blocks; its score, private bytes x the expected decode (max_new / tok_per_step x
 (unique mode) a chain scoring under the threshold of the most conservative generation instance is predicted
 inclusive: the context rank writes its new blocks (fa_write, as in copy mode), nothing moves, the generation rank owns
 nothing of it. Any other chain is a candidate; at the hand-off it is exclusive -- its private segments move, the rank
-pre-copies the whole chain -- only when the score still holds and the rank's backlog plus the private bytes drain at
-B before the decode ends less `precopy_lead_s`; else it is inclusive and its delta (the new blocks) is the rank's,
-late. The threshold follows what the ranks will copy (exclusive chains, deltas) against B (`theta_every_s`). The plan
-is due at the expected decode end.
+pre-copies the whole chain at the per-step quota, past its decode's end if need be -- when the score still holds; else
+it is inclusive and its delta (the new blocks) is the rank's, late. No deadline: what has not landed is read where it
+is. The threshold follows what the ranks will copy (exclusive chains, deltas) against B (`theta_every_s`), which
+bounds the long-run D2H. The plan is due at the expected decode end.
+
+Gen-held reads (P1CAL 2125845). A request's first gen_end names its generation and its HBM pages; from then on its
+gen-owned segments are readable there: lookup answers them ready (kind gen, wait_s 0), bind grants them as gen_reads
+with their writer signatures (the reader checks them before use; a segment whose writer `sig` is not in yet is
+answered wait). Each such copy has a read count (load_done ends it); the generation rank's release of those pages --
+the `landed` note, ok or given up -- waits until it is 0, and gen_end hold lists keep them meanwhile (I16).
 
 Room. Allocation never waits on its own: no room in the writer's arena -> evict whole leaf units that have grains
 there, oldest by last real use first (one age heap per arena). When every grain there belongs to units that are still
@@ -88,6 +94,7 @@ landed whole, the end it continued is deleted (I13).
   I7 per-object LRU eviction (not whole leaf units)            I13 old end deleted at the hand-off; a lost segment
   I14 every granted segment moves; the pin ends at load_done        leaves its unit standing (no whole-unit void)
   I15 writes placed on any machine (global placement by free grains, evictions anywhere)
+  I16 a gen copy's release goes out at its landing whatever reads it (and hold lists leave read pages out)
 """
 
 import gc
@@ -124,7 +131,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in range(1, 16))
+INVARIANTS = tuple(f"I{i}" for i in range(1, 17))
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -145,11 +152,13 @@ BUDGET_DOWN, BUDGET_UP = 0.85, 1.1
 BUDGET_MIN, BUDGET_MAX = 0.5 * (1 << 30), 8.0 * (1 << 30)
 #: Selective exclusivity's threshold per instance, in bytes x seconds: every THETA_EVERY_S, from the pre-copy demand per
 #: rank over the last DEMAND_WINDOW_S (exclusive private bytes and every delta assigned), x THETA_UP (at least
-#: THETA_MIN) above DEMAND_HIGH of the budget or after a chain refused for feasibility in that period, / THETA_DOWN
-#: below DEMAND_LOW (0 once under THETA_MIN).
+#: THETA_MIN) above DEMAND_HIGH of the budget, / THETA_DOWN below DEMAND_LOW (0 once under THETA_MIN).
 THETA_EVERY_S, DEMAND_WINDOW_S = 5.0, 30.0
 THETA_UP, THETA_DOWN, THETA_MIN = 1.5, 1.25, float(1 << 30)
 DEMAND_HIGH, DEMAND_LOW = 0.9, 0.8
+#: Why a block the pool had was recomputed (G1b): each such block counts under exactly one of these at its hand-off
+#: (`miss_<reason>`; `miss_other_unsigned` is the part of `other` whose writer signature never came).
+MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "failed_load", "stale_delete", "other")
 HB = HASH_BYTES
 CODE = {G_FREE: 0, G_WRITING: 1, G_OWNED: 2, G_READ: 3, G_RELEASED: 4, G_QUARANTINED: 5}
 RESERVED = 6  # grains an export keeps out of the free lists (rings, check areas)
@@ -172,19 +181,23 @@ DEFAULTS = {
     "plan_eta_s": 0.2,  # expected landing of a segment whose pre-copy is planned
     "gen_eta_s": 1.0,  # ... not planned yet (decode still running)
     "win_eta_s": 0.05,  # a window being signed
+    "sig_eta_s": 0.05,  # a gen-held segment whose writer signatures are not in yet
     "plan_wait_s": 0.05,  # `precopy_plan` before the hand-off arrived / no room: ask again after this long
     "max_attempts": 2,  # landing attempts of a segment before it is given up
     "precopy_gibps": 2.5,  # every generation rank's starting pre-copy budget B (quota_bps, adaptive, I9: per instance)
-    "precopy_lead_s": 1.5,  # a pre-copy is done this long before the decode is expected to end (feasibility)
     "precopy_step_s": PRECOPY_STEP_S,  # an instance's step while none of its ranks reported one recently
     "step_fresh_s": STEP_FRESH_S,  # a rank's step_s / tok_per_step report counts for this long
     "quota_unit": QUOTA_UNIT_BYTES,  # quota_bytes is whole units of this
     "quiet_period_s": QUIET_PERIOD_S,  # an instance's quiet schedule: QUIET_S of every QUIET_PERIOD_S
     "quiet_s": QUIET_S,
     "tax_every_s": TAX_EVERY_S,  # the adaptive budget's period
+    "budget_min_gibps": BUDGET_MIN / (1 << 30),  # ... and its bounds
+    "budget_max_gibps": BUDGET_MAX / (1 << 30),
     "theta_every_s": THETA_EVERY_S,  # selective exclusivity's threshold period
     "demand_window_s": DEMAND_WINDOW_S,  # ... over the pre-copy demand of this long
     "theta_min": THETA_MIN,  # ... its lowest value above 0, bytes x s
+    "gone_keep": 1 << 16,  # lost rows and ends remembered for the miss buckets (each)
+    "min_age_s": 30.0,  # an evicted unit touched more recently than this is counted (evicted_young)
     "debug": False,  # check_invariants() after every message and tick
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
@@ -219,6 +232,9 @@ class GrainArena:
         self._bins: List[set] = [set() for _ in range(self.gps.bit_length() + 1)]
         self.free = 0
         self.shape = {"one_run": 0, "paged": 0, "fragmented": 0}
+        self.forward = [-1] * self.segments  # each segment's forwarding card (the export's), -1 if none
+        self.owner: Optional[str] = None  # a device arena's rank (its objects go when it leaves)
+        self.arena_id = self.machine  # the export's key: the machine, or "<machine>/gpu<d>" for a device arena
         for s in range(self.segments):
             self._insert(s * self.gps, self.gps)
         for seg, off, count in reserved:
@@ -351,7 +367,7 @@ class _Host:
 
 class _Seg:
     __slots__ = ("key", "start", "n", "hashes", "sigs", "known", "owner", "rid", "gen", "state", "version", "host",
-                 "units", "last_use", "task", "move_by", "attempt")
+                 "units", "last_use", "task", "move_by", "attempt", "gencopy", "since")
 
     def full(self) -> bool:
         return self.known == (1 << self.n) - 1
@@ -369,11 +385,23 @@ class _Unit:
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
-                 "expected_end", "predicted")
+                 "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted")
 
 
 class _Grant:
-    __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer")
+    __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer", "gen_reads")
+
+
+class _GenCopy:
+    """A generation rank's HBM copy of blocks [first, first + len(pages)) its request owns, readable from that
+    request's first gen_end (which names the pages) until they land (P1CAL 2125845: on gen and not landed is a
+    readable location). `readers`: gen_reads not done (load_done); while there are any, the rank's release of these
+    pages -- a `landed` note, ok or given up -- waits in `pending` (I16)."""
+    __slots__ = ("rid", "gen", "generation", "first", "pages", "readers", "pending", "live")
+
+    def __init__(self, rid: str, gen: Tuple[str, int], generation, first: int, pages: List[int]):
+        self.rid, self.gen, self.generation, self.first, self.pages = rid, gen, generation, first, pages
+        self.readers, self.pending, self.live = 0, None, True
 
 
 class _Task:
@@ -439,6 +467,11 @@ class Directory:
         self._reports: Dict[str, Dict[int, Tuple[float, float, float]]] = {}  # instance -> rank -> (step, tok, t)
         self._quota: Dict[str, List[int]] = {}  # instance -> [quota units, quota epoch]
         self._inst: Dict[str, dict] = {}  # generation instance -> its budget, quiet schedule, windows, threshold
+        self._gone: Dict[bytes, Tuple[str, int]] = {}  # a lost row's key -> (miss reason, blocks), oldest first
+        self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
+        self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
+        self._read_bytes: Dict[str, int] = {}  # "machine" / "machine/card" -> bytes granted to readers so far
+        self._rates_at: Tuple[float, Dict[str, int]] = (self.clock(), {})
         self.fa_page_bytes = self.fa_grains * GRAIN_BYTES
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
         self._last_stats = clock()
@@ -511,13 +544,40 @@ class Directory:
             req.gen_peer = self.gen_peers.get((str(req.gen[0]), int(req.gen[1])))
         return req.gen_peer
 
-    def _note(self, rid: str, tid: int, first: int, count: int, ok: bool, retry: bool) -> None:
-        """Addressed now: the request may be tombstoned before the call ends, its rank must still hear it."""
-        dest = self._gen_dest(rid)
+    def _note(self, rid: str, tid: int, first: int, count: int, ok: bool, retry: bool,
+              dest: Optional[str] = "") -> None:
+        """Addressed now (or to `dest`, resolved earlier): the request may be tombstoned before the call ends, its rank
+        must still hear it."""
+        dest = self._gen_dest(rid) if dest == "" else dest
         if dest is None:
             self._count("note_without_rank")
             return
         self._notes.setdefault((dest, rid), []).append([tid, first, count, bool(ok), bool(retry)])
+
+    def _release(self, s: _Seg, tid: int, ok: bool) -> None:
+        """The generation rank may release `s`'s pages (`ok`: they landed; else the pool gave them up). Its gen copy
+        is readable no more; while gen_reads still hold the copy, the note waits for the last load_done (I16)."""
+        cp, s.gencopy = s.gencopy, None
+        if cp is not None:
+            cp.live = False
+            if cp.readers and "I16" not in self.ablate:
+                cp.pending = (self._gen_dest(s.rid), tid, ok)
+                self._count("release_held")
+                return
+        self._note(s.rid, tid, s.start, s.n, ok, False)
+
+    def _gen_unread(self, cp: _GenCopy) -> None:
+        """A gen read of `cp` ended (load_done, or its reader's link closed): the last one lets a held release go."""
+        cp.readers -= 1
+        if cp.readers > 0 or cp.pending is None:
+            return
+        dest, tid, ok = cp.pending
+        cp.pending = None
+        self._note(cp.rid, tid, cp.first, len(cp.pages), ok, False, dest)
+        src = self.reqs.get(cp.rid)
+        if src is not None:
+            src.gencopies = [x for x in src.gencopies if x.live or x.readers or x.pending]
+            self._maybe_done(src)
 
     # ---- hosts ----
 
@@ -613,10 +673,14 @@ class Directory:
         reserved: Dict[int, List[Sequence[int]]] = {}
         for numa, seg, off, count in doc.get("reserved", ()):
             reserved.setdefault(int(numa), []).append((seg, off, count))
+        forward = {int(n): [int(r.get("forward", -1)) if isinstance(r, dict) else -1 for r in rows]
+                   for n, rows in doc.get("numa", {}).items()}
+        forward.update({int(n): [int(x) for x in row] for n, row in (doc.get("forward") or {}).items()})
         for numa, segments in shape.items():
             if (machine, numa) not in self.arenas and segments > 0:
-                self.arenas[(machine, numa)] = GrainArena(machine, numa, segments, seg_bytes // grain,
-                                                          reserved.get(numa, ()))
+                a = self.arenas[(machine, numa)] = GrainArena(machine, numa, segments, seg_bytes // grain,
+                                                              reserved.get(numa, ()))
+                a.forward = (forward.get(numa, []) + [-1] * segments)[:segments]
 
     def _arenas_of(self, machine: str) -> List[GrainArena]:
         return [a for (m, _), a in sorted(self.arenas.items()) if m == machine]
@@ -695,8 +759,7 @@ class Directory:
         if st is None:
             st = self._inst[instance] = {
                 "B": self.precopy_gibps * (1 << 30), "t0": self.wall(), "windows": {}, "tax": None,
-                "tax_at": self.clock(), "theta": 0.0, "theta_at": self.clock(), "demand": deque(),
-                "refused_at": None, "backlog": {}}
+                "tax_at": self.clock(), "theta": 0.0, "theta_at": self.clock(), "demand": deque(), "backlog": {}}
         return st
 
     def _fresh(self, instance: str) -> List[Tuple[float, float, float]]:
@@ -767,7 +830,7 @@ class Directory:
 
     def _adapt(self, now: float) -> None:
         """Every `tax_every_s`: the budget B of each instance on its step tax (above TAX_HIGH x BUDGET_DOWN, below
-        TAX_LOW x BUDGET_UP, within [BUDGET_MIN, BUDGET_MAX]); every change is a new quota epoch."""
+        TAX_LOW x BUDGET_UP, within [budget_min_gibps, budget_max_gibps]); every change is a new quota epoch."""
         for instance, st in self._inst.items():
             if now - st["tax_at"] < self.tax_every_s:
                 continue
@@ -781,7 +844,7 @@ class Directory:
                 b *= BUDGET_DOWN
             elif tax < TAX_LOW:
                 b *= BUDGET_UP
-            b = min(BUDGET_MAX, max(BUDGET_MIN, b))
+            b = min(self.budget_max_gibps * (1 << 30), max(self.budget_min_gibps * (1 << 30), b))
             if abs(b - st["B"]) > 1e-6 * st["B"]:
                 self._count("budget_down" if b < st["B"] else "budget_up")
                 self._event("budget", instance=instance, tax=tax, before=st["B"], after=b)
@@ -803,9 +866,8 @@ class Directory:
             while log and now - log[0][0] > self.demand_window_s:
                 log.popleft()
             demand = sum(b for _, b in log) / self.demand_window_s / self._ranks(instance)
-            refused = st["refused_at"] is not None and now - st["refused_at"] <= self.theta_every_s
             theta = st["theta"]
-            if demand > DEMAND_HIGH * st["B"] or refused:
+            if demand > DEMAND_HIGH * st["B"]:
                 theta = max(THETA_UP * theta, self.theta_min)
             elif demand < DEMAND_LOW * st["B"]:
                 theta /= THETA_DOWN
@@ -817,7 +879,7 @@ class Directory:
                 st["theta"] = theta
 
     def _backlog_add(self, s: _Seg, pages: int) -> None:
-        """A generation rank's pre-copy backlog: pages it owns that have not landed (feasibility at a hand-off)."""
+        """A generation rank's pre-copy backlog: pages it owns that have not landed (the stats line)."""
         if s.gen is None:
             return
         key = (str(s.gen[0]), int(s.gen[1]))
@@ -860,18 +922,16 @@ class Directory:
         """Selective exclusivity at the hand-off (phase 1's rule; protocol.FIELDS handoff). The chain's private bytes
         are its moving segments' plus `delta`, the turn's new blocks (0 when the bind had the context rank write
         them). Inclusive: a chain predicted so at the bind (the generation rank owns nothing of it), copy: true, a
-        hand-off without max_new (no expected decode: nothing drains before it ends). Else exclusive -- the host
-        copies of the moving segments go, the rank owns and pre-copies the whole private chain -- only when the
-        private bytes x the expected decode (`expected` s) reach the instance's threshold and the rank's backlog plus
-        them drain at the instance's budget before the decode ends less `precopy_lead_s`; a candidate that fails is
-        inclusive and only its delta is the rank's, late (`sel_late_delta`). The threshold's demand counts what the
-        rank will copy: an exclusive chain's private bytes, any other chain's delta."""
+        hand-off without max_new. Else exclusive -- the host copies of the moving segments go, the rank owns the
+        whole private chain and pre-copies it at the per-step quota, past its decode's end if need be (no deadline:
+        what has not landed stays readable on the rank) -- when the private bytes x the expected decode (`expected`
+        s) still reach the instance's threshold; a candidate whose score fell under it since the bind is inclusive
+        and its delta the rank's, late (`sel_late_delta`). The threshold's demand counts what the rank will copy: an
+        exclusive chain's private bytes, any other chain's delta."""
         inst, rank = str(req.gen[0]), int(req.gen[1])
         st = self._state(inst)
         private = sum(x.n for x in moving) * self.fa_page_bytes + delta
         score = private * expected
-        backlog = st["backlog"].get(rank, 0) * self.fa_page_bytes
-        drains = st["B"] * max(0.0, expected - self.precopy_lead_s)
         if req.predicted == "inclusive":
             exclusive, reason = False, "predicted"
         elif copy_only:
@@ -880,9 +940,6 @@ class Directory:
             exclusive, reason = False, "unscored"
         elif score < st["theta"]:
             exclusive, reason = False, "score"
-        elif backlog + private > drains:
-            exclusive, reason = False, "feasibility"
-            st["refused_at"] = now
         else:
             exclusive, reason = True, "exclusive"
         if private:
@@ -890,23 +947,26 @@ class Directory:
             self._count(f"sel_{side}_chains")
             self._count(f"sel_{side}_bytes", private)
             self._count(f"sel_{side}_byte_s", int(score))
-            if reason == "feasibility":
-                self._count("sel_short_chains")
-                self._count("sel_short_bytes", private)
-            if reason in ("score", "feasibility") and delta:
+            if reason == "score" and delta:
                 self._count("sel_late_delta_chains")
                 self._count("sel_late_delta_bytes", delta)
             elif reason in ("copy", "unscored"):
                 self._count(f"sel_{reason}_chains")
         st["demand"].append((now, private if exclusive else delta))
         self._event("selective", rid=req.rid, instance=inst, rank=rank, exclusive=exclusive, reason=reason,
-                    private=private, delta=delta, expect_s=expected, score=score, theta=st["theta"],
-                    backlog=backlog, drains=drains, budget=st["B"])
+                    private=private, delta=delta, expect_s=expected, score=score, theta=st["theta"], budget=st["B"])
         return exclusive
 
     def precopy_stats(self) -> dict:
         """Per generation instance: its budget (GiB/s), tax, threshold (GiB x s), step, tokens per step, quota and
-        epoch, quiet schedule, and its ranks' backlog (pages): what the stats line shows."""
+        epoch, quiet schedule, and per rank its backlog (pages and bytes not landed) and the age of its oldest
+        segment not landed (s): what the stats line shows."""
+        now = self.clock()
+        oldest: Dict[Tuple[str, int], float] = {}
+        for x in self.segs.values():
+            if x.owner == GEN and x.gen is not None:
+                k = (str(x.gen[0]), int(x.gen[1]))
+                oldest[k] = min(oldest.get(k, now), x.since)
         out = {}
         for inst, st in sorted(self._inst.items()):
             q = self._quota.get(inst)
@@ -914,13 +974,89 @@ class Directory:
                          "theta_gib_s": round(st["theta"] / (1 << 30), 3), "step_s": round(self._inst_step(inst), 6),
                          "tok_per_step": round(self._inst_tok(inst), 3), "quiet": self._quiet(inst),
                          "quota": [q[0] * self.quota_unit, q[1]] if q else None,
-                         "backlog_pages": dict(sorted(st["backlog"].items())), "windows": len(st["windows"])}
+                         "backlog_pages": {r: n for r, n in sorted(st["backlog"].items()) if n},
+                         "backlog_bytes": {r: n * self.fa_page_bytes for r, n in sorted(st["backlog"].items()) if n},
+                         "oldest_unlanded_s": {r: round(now - t, 3) for (i, r), t in sorted(oldest.items())
+                                               if i == inst},
+                         "windows": len(st["windows"])}
+        return out
+
+    def _referenced(self) -> Dict[Tuple[str, int], np.ndarray]:
+        """Per arena, the grains some row, task, grant or quarantine entry holds (the owner every allocated grain must
+        have)."""
+        ref = {key: np.zeros(a.total, bool) for key, a in self.arenas.items()}
+
+        def mark(h: Optional[_Host]) -> None:
+            if h is not None and h.state != G_FREE and h.arena.key in ref:
+                r = ref[h.arena.key]
+                for seg, off, n in h.runs:
+                    a0 = seg * h.arena.gps + off
+                    r[a0:a0 + n] = True
+
+        for x in self.segs.values():
+            mark(x.host)
+        for u in self.units.values():
+            mark(u.win.host)
+        for q in self.reqs.values():
+            if q.win is not None:
+                mark(q.win.host)
+        for t in itertools.chain(self.tasks.values(), self.retired.values()):
+            for _, h in t.parts:
+                mark(h)
+            for h in t.dropped:
+                mark(h)
+        for g in self.grants.values():
+            for h in g.reads + [h for _, h in g.moves]:
+                mark(h)
+        for hosts in self.quarantine.values():
+            for h in hosts:
+                mark(h)
+        return ref
+
+    def orphan_bytes(self) -> int:
+        """Allocated grains that no segment, window, task, grant or quarantine entry references (G1b: about 0)."""
+        ref = self._referenced()
+        n = 0
+        for key, a in self.arenas.items():
+            n += int(((a.state != 0) & (a.state != RESERVED) & ~ref[key]).sum())
+        return n * GRAIN_BYTES
+
+    def unique_bytes(self) -> dict:
+        """What the pool holds once, per card: host arenas (machine/numa: owned segments and windows), generation
+        ranks (instance/rank: the only copy of what has not landed), context ranks (their writes not landed)."""
+        out: Dict[str, Dict[str, int]] = {"host": {}, "gen": {}, "ctx": {}}
+        win_bytes = self.win_grains * GRAIN_BYTES
+
+        def add(side: str, key: str, n: int) -> None:
+            out[side][key] = out[side].get(key, 0) + n
+
+        for x in self.segs.values():
+            if x.owner == HOST and x.host is not None:
+                add("host", f"{x.host.machine}/{x.host.arena.numa}", x.n * self.fa_page_bytes)
+            elif x.owner == GEN and x.gen is not None:
+                add("gen", f"{x.gen[0]}/{x.gen[1]}", x.n * self.fa_page_bytes)
+            elif x.owner == CTX:
+                q = self.reqs.get(x.rid)
+                add("ctx", str(q.peer if q is not None else ""), x.n * self.fa_page_bytes)
+        for u in self.units.values():
+            if u.win.host is not None:
+                add("host", f"{u.win.host.machine}/{u.win.host.arena.numa}", u.win.pages * win_bytes)
+        return {side: dict(sorted(v.items())) for side, v in out.items()}
+
+    def read_rates(self) -> dict:
+        """Bytes per second granted to readers since the last call, per machine and per forwarding card."""
+        now = self.clock()
+        t0, before = self._rates_at
+        dt = max(now - t0, 1e-9)
+        out = {k: round((v - before.get(k, 0)) / dt) for k, v in sorted(self._read_bytes.items())}
+        self._rates_at = (now, dict(self._read_bytes))
         return out
 
     # ---- units, ages, eviction ----
 
     def _touch(self, u: _Unit, now: float, force: bool = False) -> None:
-        """A real use of `u` (I6): decode end, load, lookup, creation."""
+        """A real use of `u` (I6) -- its age is its last touch: registration (the hand-off), a part landing, a
+        lookup, a bind and its load_done, its decode's end (P1CAL: 39 % of LRU victims had landed < 30 s before)."""
         if "I6" in self.ablate and not force:
             return
         u.last_use = now
@@ -1004,6 +1140,10 @@ class Directory:
                         alts=alts, removed=[s.key for s in own])
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
+        age = self.clock() - u.last_use
+        self._evict_ages.append(age)
+        if age < self.min_age_s:
+            self._count("evicted_young")
         self._void(u, "evicted")
 
     def _evict_object(self, arena: Optional[GrainArena]) -> bool:
@@ -1030,18 +1170,22 @@ class Directory:
         return True
 
     def _void(self, u: _Unit, cause: str) -> None:
-        """The whole unit goes: its window and the segments only it uses (I13)."""
+        """The whole unit goes: its window and the segments only it uses (I13). Every end but a superseded one is a
+        lost resume point; its blocks' miss reason is the cause's (`MISS_REASONS`)."""
         if not u.live:
             return
         u.live = False
         self.units.pop(u.uid, None)
         if self.by_end.get(u.key) is u:
             del self.by_end[u.key]
+        self._remember(self._gone_end, u.key, self._bucket(cause))
+        if cause != "superseded":
+            self._count("lost_resume_points")
         self._drop_win(u.win)
         for s in u.path:
             s.units.discard(u.uid)
             if not s.units and self.segs.get(s.key) is s:
-                self._drop_seg(s)
+                self._drop_seg(s, cause)
         parent = u.parent if u.parent is not None and u.parent.live else None
         if parent is not None:
             parent.kids.discard(u.uid)
@@ -1056,6 +1200,32 @@ class Directory:
             self._event("void", key=u.key, end=u.end, cause=cause, rid=u.rid, uid=u.uid, by=self._by)
             self._count(f"void_{cause}")
 
+    @staticmethod
+    def _bucket(cause: str) -> str:
+        """The miss reason of a lost row or end (G1b). Void causes: `tail_*` the unit's not-yet-landed part was lost
+        (its landing failed, timed out, or its request was lost), `win_*` its window, `evicted` / `room` the pool
+        made room, `superseded` its successor landed, `verify` / `tail_verify` / `unverified` a load failed its
+        check, `sig` / `sig_conflict` / `unused` its new blocks could not be registered."""
+        if cause in ("evicted", "room"):
+            return "pool_eviction"
+        if cause == "superseded":
+            return "stale_delete"
+        if "win" in cause:
+            return "window_loss"
+        if "verify" in cause:
+            return "failed_load"
+        if cause == "tail_sig_timeout":
+            return "other_unsigned"
+        if cause.startswith("tail_"):
+            return "not_landed"
+        return "other"
+
+    def _remember(self, d: dict, key: bytes, value) -> None:
+        d.pop(key, None)
+        d[key] = value
+        if len(d) > self.gone_keep:
+            del d[next(iter(d))]
+
     def _drop_win(self, w: Optional[_Win]) -> None:
         if w is None or w.state == LEAVING:
             return
@@ -1065,16 +1235,19 @@ class Directory:
         self._let_go(w.host)
         w.host = None
 
-    def _drop_seg(self, s: _Seg) -> None:
+    def _drop_seg(self, s: _Seg, why: str = "", tid: int = 0) -> None:
+        """`s` leaves the tables (`why`: its miss reason's cause, remembered for the lookups that will miss it)."""
         if s.owner == GEN and s.state != LEAVING:
             self._backlog_add(s, -s.n)
         if self.segs.get(s.key) is s:
             del self.segs[s.key]
+            if why:
+                self._remember(self._gone, s.key, (self._bucket(why), s.n))
         s.state = LEAVING
         if s.task is not None:
             self._drop_part(s.task, s)
         if s.owner == GEN and s.rid is not None:
-            self._note(s.rid, 0, s.start, s.n, False, False)  # the pool gave these blocks up: release them
+            self._release(s, tid, False)  # the pool gave these blocks up: release them (once nobody reads them)
         self._let_go(s.host)
         s.host = None
 
@@ -1091,18 +1264,21 @@ class Directory:
                 break
         obj.task = None
 
-    def _lose(self, s: _Seg, cause: str) -> None:
-        """`s` has no valid copy any more: every unit that uses it is void (I13)."""
+    def _lose(self, s: _Seg, cause: str, tid: int = 0) -> None:
+        """`s` has no valid copy any more: every unit that uses it is void (I13). A segment that never landed is its
+        units' tail: the cause is `tail_<cause>`."""
+        if s.owner != HOST:
+            cause = f"tail_{cause}"
         if "I13" in self.ablate:
             self._count(f"lost_{cause}")
-            self._drop_seg(s)  # its units keep standing, with a hole
+            self._drop_seg(s, cause, tid)  # its units keep standing, with a hole
             return
+        if self.segs.get(s.key) is s:
+            self._drop_seg(s, cause, tid)  # first: the release note carries the task that gave the blocks up
         for uid in list(s.units):
             u = self.units.get(uid)
             if u is not None:
                 self._void(u, cause)
-        if self.segs.get(s.key) is s:
-            self._drop_seg(s)
 
     def _set_owned(self, s: _Seg) -> None:
         if s.state != OWNED:
@@ -1173,12 +1349,24 @@ class Directory:
         t.sigs, s.sigs = s.sigs[k * SIG_BYTES:], s.sigs[:k * SIG_BYTES]
         t.known, s.known = s.known >> k, s.known & ((1 << k) - 1)
         s.n = k
-        for f in ("owner", "rid", "gen", "state", "version", "last_use", "move_by", "attempt"):
+        for f in ("owner", "rid", "gen", "state", "version", "last_use", "move_by", "attempt", "since"):
             setattr(t, f, getattr(s, f))
         t.units = set(s.units)
         t.host = None
         t.task = None
+        t.gencopy = None
         self.segs[t.key] = t
+        cp = s.gencopy
+        if cp is not None:  # the tail's pages are a copy of their own, read by the same readers
+            t.gencopy = tc = _GenCopy(cp.rid, cp.gen, cp.generation, t.start, cp.pages[k:])
+            cp.pages = cp.pages[:k]
+            tc.readers, tc.pending, tc.live = cp.readers, cp.pending, cp.live
+            src = self.reqs.get(cp.rid)
+            if src is not None:
+                src.gencopies.append(tc)
+            for g in self.grants.values():
+                if any(x is cp for x in g.gen_reads):
+                    g.gen_reads.append(tc)
         for uid in s.units:
             u = self.units[uid]
             u.path.insert(u.path.index(s) + 1, t)
@@ -1255,7 +1443,9 @@ class Directory:
         s.state = LANDING
         self._bump(s)
         s.host, s.units, s.last_use, s.task, s.move_by, s.attempt = None, set(), now, None, None, 0
+        s.gencopy, s.since = None, now
         self.segs[s.key] = s
+        self._gone.pop(s.key, None)
         if owner == GEN:
             self._backlog_add(s, n)
         return s
@@ -1268,6 +1458,7 @@ class Directory:
             self._event("move", key=s.key, rid=req.rid, private=s.units == {src})
         h = s.host
         s.owner, s.rid, s.gen, s.host, s.task, s.attempt = GEN, req.rid, req.gen, None, None, 0
+        s.gencopy, s.since = None, self.clock()
         self._backlog_add(s, s.n)
         self._bump(s)
         self._set_landing(s)
@@ -1297,6 +1488,7 @@ class Directory:
         r.sigs, r.known, r.sig_bad = bytearray(r.n * SIG_BYTES), bytearray(r.n), False
         r.gen, r.gen_peer, r.handed, r.unit, r.owned, r.tasks = None, None, False, None, [], {}
         r.ended, r.verify_bad, r.dead, r.expected_end, r.predicted = False, False, False, None, None
+        r.gen_pages, r.gencopies, r.miss, r.granted = None, [], None, 0
         self.reqs[rid] = r
         return r
 
@@ -1305,7 +1497,8 @@ class Directory:
         return [s for s in req.owned if s.owner in kinds and s.rid == req.rid and self.segs.get(s.key) is s]
 
     def _maybe_done(self, req: _Req) -> None:
-        if req.handed and req.ended and not req.tasks and not self._gen_owned(req, (GEN, CTX)):
+        if req.handed and req.ended and not req.tasks and not self._gen_owned(req, (GEN, CTX)) and \
+                not any(cp.readers or cp.pending for cp in req.gencopies):
             self._tombstone(req.rid, "done")
 
     def _kill(self, req: _Req, why: str, drained: bool, writer: str) -> None:
@@ -1345,7 +1538,7 @@ class Directory:
         for s in self._gen_owned(req, (GEN, CTX)):
             self._lose(s, "lost")
         if req.unit is not None and req.unit.live and req.unit.pending:
-            self._void(req.unit, "lost")
+            self._void(req.unit, "tail_lost")  # its parts still landing went with the request
         self._drop_unused(req)
         self._tombstone(req.rid, why)
 
@@ -1421,7 +1614,7 @@ class Directory:
                 t.state = "sigwait"
                 t.deadline = self.clock() + self.sig_wait_s
             return
-        mover = self.movers.get(t.arena.machine)
+        mover = self.movers.get(t.arena.machine) if t.arena.owner is None else t.writer  # device grains: read-back
         if mover is None:
             if t.state != "sigwait":  # no mover yet: bounded like a missing signature
                 t.state = "sigwait"
@@ -1461,12 +1654,13 @@ class Directory:
             for uid in o.units:
                 if uid in self.units:
                     self._push(self.units[uid], h.arena)
+                    self._touch(self.units[uid], now)  # landed: not old
             h.obj = o
             h.state = G_OWNED
             h.inflight = 0
             self._code(h)
             self._bump(o)
-            self._note(t.rid, t.tid, o.start, o.n, True, False)
+            self._release(o, t.tid, True)
             self._set_owned(o)
         self._count("landed_tasks")
         for h in t.dropped:
@@ -1489,8 +1683,7 @@ class Directory:
             o.task = None
             o.attempt += 1
             if give_up or o.attempt >= self.max_attempts or o.owner == CTX:
-                self._note(t.rid, t.tid, o.start, o.n, False, False)
-                self._lose(o, why)
+                self._lose(o, why, t.tid)  # its drop tells the generation rank to release them
             else:
                 self._note(t.rid, t.tid, o.start, o.n, False, True)
         for h in t.dropped:
@@ -1510,7 +1703,7 @@ class Directory:
                 o.task = None
                 o.host = None
                 if o.unit is not None:
-                    self._void(o.unit, why)
+                    self._void(o.unit, why if why.startswith("win") else f"win_{why}")
                 else:
                     req = self.reqs.get(t.rid)
                     if req is not None and req.win is o:
@@ -1522,8 +1715,7 @@ class Directory:
             o.task = None
             o.attempt += 1
             if o.attempt >= self.max_attempts or o.owner == CTX:
-                self._note(t.rid, t.tid, o.start, o.n, False, False)
-                self._lose(o, why)
+                self._lose(o, why, t.tid)
             else:
                 self._note(t.rid, t.tid, o.start, o.n, False, True)
         for h in t.dropped:
@@ -1584,7 +1776,7 @@ class Directory:
         machine = str(msg.get("machine", ""))
         info = {"role": role, "machine": machine, "numa": int(msg.get("numa", 0) or 0),
                 "instance": str(msg.get("instance", "")), "rank": int(msg.get("rank", -1) or 0),
-                "name": msg.get("name")}
+                "name": msg.get("name"), "gen_source": msg.get("gen_source") if role == "gen" else None}
         if role == "mover":
             export = msg.get("export")
             if export is not None:
@@ -1602,18 +1794,60 @@ class Directory:
             elif not self._arenas_of(machine):
                 self._count("mover_without_arena")
             self.movers[machine] = peer
-            for p, i in self.peers.items():
-                if i["role"] != "mover" and p != peer:
-                    self._send(p, {"op": "hello", "exports": {machine: self.exports.get(machine)}})
-        elif role == "ctx":
-            self.ctx_machines.add(machine)
+            self._announce("exports", {machine: self.exports.get(machine)}, peer)
         else:
-            self.gen_machines.add(machine)
-            self.gen_peers[(info["instance"], info["rank"])] = peer
+            export = msg.get("export")
+            if export is not None:  # a device arena this rank lends the pool (CuMemDeviceArena)
+                key = self._device_arena(msg, peer, machine, export)
+                if key is None:
+                    return
+                info["arena"] = key
+            if role == "ctx":
+                self.ctx_machines.add(machine)
+            else:
+                self.gen_machines.add(machine)
+                self.gen_peers[(info["instance"], info["rank"])] = peer
+                if info["gen_source"]:  # readers of its HBM pull through the source: ranks and movers hear of it
+                    self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": info["gen_source"]}, peer,
+                                   ("ctx", "mover"))
         self.peers[peer] = info
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
-                    version=self._v)
+                    version=self._v, gen_sources=self._gen_sources())
+
+    def _announce(self, field: str, value: dict, but: str = "", roles: Sequence[str] = ROLES) -> None:
+        """Pushed to every rank and mover of `roles` (but `but`): new or gone exports, gen sources (None: gone)."""
+        for p, i in self.peers.items():
+            if p != but and i["role"] in roles:
+                self._send(p, {"op": "hello", field: value})
+
+    def _device_arena(self, msg: dict, peer: str, machine: str, export: dict) -> Optional[str]:
+        """A rank's device arena: its export keyed `<machine>/gpu<device>`, grains under NUMA 65536 + device. Refused
+        (answered here) when it names another machine than the rank's. Its objects go when the rank leaves; the
+        mover cannot CPU-check its grains, so a landing in it is checked by its writer's read-back, and no window
+        (signed by the mover) goes there."""
+        if str(export.get("machine", "")) != machine or export.get("kind") != "cumem_device":
+            self._count("refused_device_export")
+            self._reply(msg, REFUSED, error=f"a device arena of {export.get('machine')!r} ({export.get('kind')!r}) "
+                                            f"in the hello of a rank on {machine!r}")
+            return None
+        key = f"{machine}/gpu{int(export.get('device', -1))}"
+        try:
+            before = set(self.arenas)
+            self._add_arena(machine, export)
+        except (ValueError, KeyError, TypeError) as exc:
+            self._reply(msg, REFUSED, error=str(exc))
+            return None
+        for k in set(self.arenas) - before:
+            self.arenas[k].owner, self.arenas[k].arena_id = peer, key
+        self.exports[key] = export
+        self._announce("exports", {key: export}, peer)
+        return key
+
+    def _gen_sources(self) -> Dict[str, dict]:
+        """Every generation rank's gen source so far, by "instance/rank": what a reader of gen_reads reads through."""
+        return {f"{i['instance']}/{i['rank']}": i["gen_source"] for i in self.peers.values()
+                if i["role"] == "gen" and i.get("gen_source")}
 
     def _set_layout(self, doc: dict) -> None:
         fa = [g for g in doc["groups"] if g[1] is None]
@@ -1655,17 +1889,22 @@ class Directory:
         wait_s = worst = 0.0
         all_host = True
         segs, keep = [], 0
+        all_ready = True
         for s, k in walk:
             owned = s.owner == HOST and s.state == OWNED
-            if "I5" in self.ablate and not owned:
+            gen = None if owned else self._gen_readable(s)
+            if "I5" in self.ablate and not owned and gen != "ready":
                 break
-            w = 0.0 if owned else self._eta(s)
+            w = 0.0 if owned or gen == "ready" else self.sig_eta_s if gen == "unsigned" else self._eta(s)
             worst = max(worst, w)
             fa = s.start + k
             all_host = all_host and owned
+            all_ready = all_ready and (owned or gen == "ready")
             if all_host:
                 host = fa
-            segs.append([s.start, k, s.owner, s.host.machine if s.host is not None else "", s.version, round(w, 3)])
+            where = s.host.machine if s.host is not None else \
+                self.peers.get(self.gen_peers.get(s.gencopy.gen), {}).get("machine", "") if gen else ""
+            segs.append([s.start, k, s.owner, where, s.version, round(w, 3)])
             if k < s.n:
                 break
             u = self.by_end.get(s.hashes[-HB:])
@@ -1679,7 +1918,7 @@ class Directory:
                 continue
             resume, keep = fa, len(segs)
             wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
-            if all_host and win_owned:
+            if all_ready and win_owned:
                 ready = fa
         if ready == resume:
             wait_s = 0.0
@@ -1726,7 +1965,9 @@ class Directory:
         g = _Grant()
         g.gid, g.rid, g.reads, g.moves, g.pinned, g.loaded, g.handed, g.dead, g.peer = (
             next(self._ids), rid, [], [], True, False, False, False, peer)
+        g.gen_reads = []
         reads, sigs, pages = [], [], []
+        greads, gsigs, gpages = [], [], []  # gen_reads: from a gen rank's HBM, after the host reads and the window
         wait = None
         hit = 0
         if unit is not None:
@@ -1740,13 +1981,26 @@ class Directory:
                     continue
                 owned = s.owner == HOST and s.state == OWNED and s.host is not None
                 if not owned:
-                    if s.state == LANDING and "I5" not in self.ablate:
+                    gen = self._gen_readable(s)
+                    if gen == "ready":  # on gen, not landed: read where it is, a read count holds the pages
+                        self._gen_read(g, s, greads)
+                        gsigs.append(s.sigs)
+                        gpages.append((s, s.n))
+                        req.sigs[s.start * SIG_BYTES:(s.start + s.n) * SIG_BYTES] = s.sigs
+                        req.known[s.start:s.start + s.n] = b"\x01" * s.n
+                        s.last_use = now
+                        continue
+                    if gen == "unsigned":  # its writer's sig is not in yet (the mover's own connection): wait
+                        self._count("gen_read_wait_sig")
+                        wait = [s.start, self.sig_eta_s]
+                    elif s.state == LANDING and "I5" not in self.ablate:
                         wait = [s.start, round(self._eta(s), 3)]
                     else:
                         hit = s.start  # gone since the lookup: shorter (the load-failure path)
                     break
                 h = s.host
                 self._read(h)
+                self._count_read(h)
                 s.last_use = now
                 move = not inclusive and self._moves(req, unit, s)
                 if move:
@@ -1765,6 +2019,7 @@ class Directory:
                 w = unit.win
                 if w.state == OWNED and w.host is not None:
                     self._read(w.host)
+                    self._count_read(w.host)
                     g.reads.append(w.host)
                     win = [want, w.host.machine, w.host.arena.numa, w.pages, w.host.wire()]
                     sigs.append(w.sigs)
@@ -1787,24 +2042,95 @@ class Directory:
         if frm == 0 and (req.mode == "copy" or inclusive):  # the context rank writes the new blocks (I15)
             old = [t for t in req.tasks.values() if t.kind == "fa"]
             fa_write = [self._fa_info(t) for t in old] if old else self._fa_writes(req, peer, now)
-        if g.reads or g.moves:
+        if g.reads or g.moves or g.gen_reads:
             self.grants[g.gid] = g
             req.grants[g.gid] = g
-            req.loads[g.gid] = pages
+            req.loads[g.gid] = pages + gpages  # grant order: FA reads, the window, gen reads
         else:
             g.gid = 0
-        status = WAIT if (wait is not None and not reads and win is None) else OK
+        status = WAIT if (wait is not None and not reads and not greads and win is None) else OK
         self._count("bind_moves", len(g.moves))
         self._count("bind_copies", len(g.reads))
         if wait is not None:
             self._count("bind_wait")
-        self._reply(msg, status, b"".join(sigs), rid=rid, grant=g.gid, version=self._v, hit=hit, reads=reads,
-                    wait=wait, win=win, write=write, fa_write=fa_write)
+        served = wait[0] if wait is not None else hit
+        req.granted = max(req.granted, served)
+        if frm == 0 and req.miss is None:
+            req.miss = self._misses(req, served)  # counted at the hand-off, past what it loaded
+        self._reply(msg, status, b"".join(sigs + gsigs), rid=rid, grant=g.gid, version=self._v, hit=hit,
+                    reads=reads, gen_reads=greads, wait=wait, win=win, write=write, fa_write=fa_write)
+
+    def _gen_read(self, g: _Grant, s: _Seg, rows: list) -> None:
+        """`s` read from its gen rank's HBM by grant `g`: its copy's read count holds those pages until load_done
+        (I16); consecutive segments of one copy's generation go in one gen_reads row."""
+        cp = s.gencopy
+        cp.readers += 1
+        g.gen_reads.append(cp)
+        inst, rank = cp.gen
+        row = rows[-1] if rows else None
+        if row is not None and row[2:5] == [inst, rank, cp.generation] and row[0] + row[1] == s.start:
+            row[1] += s.n
+            row[5][str(self.fa_group)] += cp.pages
+        else:
+            rows.append([s.start, s.n, inst, rank, cp.generation, {str(self.fa_group): list(cp.pages)}])
+        self._count("gen_read_blocks", s.n)
+        machine = self.peers.get(self.gen_peers.get(cp.gen), {}).get("machine", "")
+        for key in (machine, f"{machine}/gen{rank}"):
+            self._read_bytes[key] = self._read_bytes.get(key, 0) + s.n * self.fa_page_bytes
+
+    def _count_read(self, h: _Host) -> None:
+        """Bytes granted to readers, per machine and per forwarding card (G1 readout: read rates)."""
+        a = h.arena
+        for seg, _, n in h.runs:
+            for key in (a.machine, f"{a.machine}/card{a.forward[seg] if seg < len(a.forward) else -1}"):
+                self._read_bytes[key] = self._read_bytes.get(key, 0) + n * GRAIN_BYTES
+
+    def _misses(self, req: _Req, served: int) -> List[List]:
+        """Why blocks [served, n) of the chain are not served now, as [first, count, reason] (`MISS_REASONS`): rows
+        the pool has -- landing (or a gen copy not signed yet: other_unsigned), or owned but past every end that
+        could resume them (the lost end's reason, else other: structural) -- then rows it had (their loss), up to the
+        first block it never had. A row behind an unservable one has that one's reason."""
+        out: List[List] = []
+        cause, pending, b = None, [], served
+        for s, k in self._walk(req.chain, req.n):
+            hi = s.start + k
+            b = hi
+            if hi <= served:
+                continue
+            row = [max(s.start, served), hi - max(s.start, served), cause]
+            out.append(row)
+            if cause is None:
+                gen = self._gen_readable(s)
+                if not (s.owner == HOST and s.state == OWNED) and gen != "ready":
+                    cause = row[2] = "other_unsigned" if gen == "unsigned" else "not_landed"
+                    for r in pending:
+                        r[2] = "other"
+                    pending = []
+                else:
+                    pending.append(row)
+                    lost = self._gone_end.get(req.chain[(hi - 1) * HB:hi * HB])
+                    if lost is not None:  # an end that could have resumed these is gone
+                        for r in pending:
+                            r[2] = lost
+                        pending = []
+            if k < s.n:
+                break
+        for r in pending:
+            r[2] = "other"  # structural: owned, but no end there to resume at
+        while b < req.n:
+            rec = self._gone.get(req.chain[b * HB:(b + 1) * HB])
+            if rec is None:
+                break  # never in the pool from here on: new blocks
+            n = min(rec[1], req.n - b)
+            out.append([b, n, cause or rec[0]])
+            b += n
+        return out
 
     def _win_write(self, req: _Req, pages: int, peer: str, now: float) -> Optional[dict]:
         """The new end's window snapshot: written by the context rank into its own machine's arena (I15), its NUMA
         node first; no room there after evicting there: no write (the request registers no end)."""
-        got = self._alloc(self._writer_arenas(peer), pages, self.win_grains)
+        cands = [(a, w) for a, w in self._writer_arenas(peer) if a.owner is None]  # the mover signs windows
+        got = self._alloc(cands, pages, self.win_grains)
         if got is None:
             self._count("win_no_room")
             return None
@@ -1862,7 +2188,14 @@ class Directory:
         return out
 
     def _new_run(self, req: _Req, start: int, owner: str, now: float) -> List[_Seg]:
-        """New rows for blocks [start, n) of the request's chain, cut at `segment_blocks` boundaries."""
+        """New rows for blocks [start, n) of the request's chain, cut at `segment_blocks` boundaries. A row already
+        registered at one of those blocks is behind a hole (rows before it went: no walk reaches it) and gives way --
+        one row per block."""
+        for b in range(start, req.n):
+            old = self.segs.get(req.chain[b * HB:(b + 1) * HB])
+            if old is not None and old.start == b:
+                self._count("rows_replaced")
+                self._lose(old, "replaced")
         out = []
         b = start
         sb = self.segment_blocks
@@ -1881,6 +2214,12 @@ class Directory:
         for h in g.reads:
             self._unread(h)
         g.reads = []
+        gens, g.gen_reads = g.gen_reads, []
+        for cp in gens:
+            self._gen_unread(cp)
+        req = self.reqs.get(g.rid)
+        if req is not None and req.resume is not None and req.resume.live:
+            self._touch(req.resume, self.clock())  # read: not old
         if g.handed or g.dead or "I14" in self.ablate:
             self._unpin(g)
         self._close_grant(g)
@@ -1894,8 +2233,12 @@ class Directory:
         req = self.reqs.get(rid)
         if req is None:
             return
-        req.verify_bad = True
         meta = msg.get("meta") or {}
+        pad = meta.get("stage") == "pad"  # a gen read checked in the landing pad, never used: the source is bad
+        if pad:
+            self._count("gen_read_bad")
+        else:
+            req.verify_bad = True
         gids = meta.get("grants") or ([meta["grant"]] if "grant" in meta else list(req.loads))
         pages = [p for gid in gids for p in req.loads.get(int(gid), [])]
         bad = msg.get("mismatch") or []
@@ -1911,7 +2254,10 @@ class Directory:
                     j += 1
                 cum += n
         for o in objs:
-            if isinstance(o, _Win):
+            if pad:
+                if isinstance(o, _Seg) and o.owner == GEN and self.segs.get(o.key) is o:
+                    self._lose(o, "verify_pad")  # the source unit's objects; the reader recomputes them
+            elif isinstance(o, _Win):
                 if o.unit is not None:
                     self._void(o.unit, "verify")
             elif self.segs.get(o.key) is o:
@@ -1991,7 +2337,7 @@ class Directory:
         for s in list(req.owned):
             if self.segs.get(s.key) is s and not s.units and s.rid == req.rid:
                 self._count("rows_unused")
-                self._drop_seg(s)
+                self._drop_seg(s, "unused")
 
     def _on_win_landed(self, msg: dict, payload: bytes) -> None:
         tid = int((msg.get("meta") or {}).get("task", 0) or 0)
@@ -2022,6 +2368,7 @@ class Directory:
             self._bump(w)
             self._count("win_landed")
             if w.unit is not None:
+                self._touch(w.unit, self.clock())  # landed: not old
                 w.unit.pending -= 1
                 if w.unit.pending == 0:
                     self._complete(w.unit)
@@ -2101,10 +2448,27 @@ class Directory:
             self._drop_win(w)
         if req.unit is None:
             self._drop_unused(req)  # no new end: its rows (written by the context rank already, or fresh) go
+        self._attach_gen(req)  # its gen_end came first
+        self._count_misses(req, loaded)
         if msg.get("want_drop"):
             self._send(req.peer, {"op": "drop_ok", "rid": rid})
         self._count("handoffs")
         self._maybe_done(req)
+
+    def _count_misses(self, req: _Req, loaded: int) -> None:
+        """G1b, once per request at its hand-off: every block the pool had and this turn recomputed counts under one
+        reason -- past what it loaded, what its bind could not serve (`_misses`), and what was granted but not used
+        (failed_load)."""
+        rows, req.miss = req.miss or [], []
+        failed = max(0, min(req.granted, req.n) - loaded)
+        if failed:
+            self._count("miss_failed_load", failed)
+        for first, count, reason in rows:
+            n = first + count - max(first, loaded, req.granted)
+            if n > 0:
+                if reason == "other_unsigned":
+                    self._count("miss_other", n)
+                self._count(f"miss_{reason}", n)
 
     def _new_unit(self, req: _Req, path: List[_Seg], now: float) -> None:
         key = req.chain[(req.n - 1) * HB:req.n * HB]
@@ -2116,6 +2480,7 @@ class Directory:
             return
         u = _Unit()
         u.uid, u.key, u.end, u.path, u.win = next(self._ids), key, req.n, path, req.win
+        self._gone_end.pop(key, None)
         u.kids, u.rid, u.live, u.parent, u.source = set(), req.rid, True, None, None
         for s in path[:-1]:
             p = self.by_end.get(s.hashes[-HB:])
@@ -2232,14 +2597,14 @@ class Directory:
 
     def _on_copied(self, msg: dict, payload: bytes) -> None:
         peer = msg.get("peer")
+        for tid in msg.get("failed") or ():  # first: a write given up and drained in one message is free at once
+            t = self.tasks.get(int(tid))
+            if t is not None and t.state == "planned":
+                self._fail(t, "copy_failed", peer)
         for tid in msg.get("drained") or ():
             t = self.tasks.get(int(tid)) or self.retired.get(int(tid))
             if t is not None:
                 self._unquarantine(peer, [h for _, h in t.parts] + t.dropped)
-        for tid in msg.get("failed") or ():
-            t = self.tasks.get(int(tid))
-            if t is not None and t.state == "planned":
-                self._fail(t, "copy_failed", peer)
         tids = list(msg.get("tasks") or ())
         if msg.get("task") is not None:
             tids.append(msg["task"])
@@ -2295,10 +2660,17 @@ class Directory:
         now = self.clock()
         req.gen_peer = peer
         req.ended = True
+        if req.gen_pages is None and msg.get("pages") is not None:
+            pages = self._fa_pages(msg["pages"])
+            if pages is None:
+                self._count("gen_pages_bad")
+            else:
+                req.gen_pages = (msg.get("generation"), pages)
+                self._attach_gen(req)
         if not req.handed:
             hold = [[0, req.n]]  # the hand-off is on its way: hold everything until it is registered
         else:
-            hold = [[s.start, s.n] for s in self._gen_owned(req)]
+            hold = self._hold(req)
             for s, k in self._walk(req.chain, req.n):
                 u = self.by_end.get(s.hashes[-HB:])
                 if k == s.n and u is not None and u.live and u.end == s.start + s.n:
@@ -2307,6 +2679,52 @@ class Directory:
             hold = []
         self._reply(msg, OK, rid=rid, hold=hold)
         self._maybe_done(req)
+
+    def _fa_pages(self, pages) -> Optional[List[int]]:
+        """gen_end's pages {group: [page index of block k, ...]}: the full-attention group's list (-1: not readable
+        there -- landed before the end, or never the rank's; {}: everything landed), None if malformed."""
+        if not isinstance(pages, dict):
+            return None
+        row = pages.get(str(self.fa_group), pages.get(self.fa_group, []))
+        if not isinstance(row, list) or not all(isinstance(x, int) and x >= -1 for x in row):
+            return None
+        return row
+
+    def _attach_gen(self, req: _Req) -> None:
+        """Once the request's first gen_end named where its blocks are in the rank's HBM (and the hand-off made them
+        the rank's), its gen-owned segments are readable there: on gen and not landed is a location, not a miss."""
+        if req.gen_pages is None or req.gen is None:
+            return
+        gen = (str(req.gen[0]), int(req.gen[1]))
+        if not self.peers.get(self.gen_peers.get(gen), {}).get("gen_source"):
+            self._count("gen_unreadable_rank")  # its hello named no gen source: what has not landed waits
+            return
+        generation, pages = req.gen_pages
+        for s in self._gen_owned(req):
+            if s.gencopy is not None:
+                continue
+            mine = pages[s.start:s.start + s.n]
+            if len(mine) == s.n and min(mine) >= 0:
+                s.gencopy = _GenCopy(req.rid, gen, generation, s.start, list(mine))
+                req.gencopies.append(s.gencopy)
+                self._count("gen_copies")
+            else:
+                self._count("gen_pages_unheld")
+
+    def _gen_readable(self, s: _Seg) -> Optional[str]:
+        """'ready': a gen rank holds `s` and its gen_end named the pages, every block signed by its writer (a gen
+        read is checked against those signatures before use); 'unsigned': the same, a signature not in yet; None."""
+        if s.owner != GEN or s.gencopy is None or not s.gencopy.live:
+            return None
+        return "ready" if s.full() else "unsigned"
+
+    def _hold(self, req: _Req) -> List[List[int]]:
+        """What the generation rank must keep: its segments that did not land, and the pages of landed or given-up
+        ones whose release waits for the gen_reads still reading them (I16)."""
+        spans = [[s.start, s.n] for s in self._gen_owned(req)]
+        if "I16" not in self.ablate:
+            spans += [[cp.first, len(cp.pages)] for cp in req.gencopies if not cp.live and (cp.readers or cp.pending)]
+        return sorted(spans)
 
     def _on_lost(self, msg: dict, payload: bytes) -> None:
         rid = str(msg.get("rid"))
@@ -2374,6 +2792,9 @@ class Directory:
                 for h in g.reads:
                     self._unread(h)
                 g.reads = []
+                gens, g.gen_reads = g.gen_reads, []
+                for cp in gens:  # nothing of a closed connection reads any more
+                    self._gen_unread(cp)
                 g.dead = True
                 self._unpin(g)
             for r in list(self.reqs.values()):
@@ -2381,9 +2802,34 @@ class Directory:
                     self._kill(r, "peer_gone", True, peer)
             if role == "gen":
                 self.gen_peers = {k: v for k, v in self.gen_peers.items() if v != peer}
+                if info.get("gen_source"):
+                    self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("ctx", "mover"))
+            for a in [a for a in self.arenas.values() if a.owner == peer]:
+                self._drop_arena(a)
         self._flush_notes()
         out, self._out = self._out, []
         return out
+
+    def _drop_arena(self, a: GrainArena) -> None:
+        """A device arena whose owner left: every object in it goes (its units are void), every write into it fails
+        and its grains are free at once (that memory is gone: nothing can land in it), and it takes nothing new."""
+        self._count("arena_gone")
+        for t in [t for t in self.tasks.values() if t.arena is a]:
+            self._fail(t, "arena_gone", "")
+        self._unquarantine("")
+        for x in [x for x in self.segs.values() if x.host is not None and x.host.arena is a]:
+            if self.segs.get(x.key) is x:
+                self._lose(x, "arena_gone")
+        for u in [u for u in self.units.values() if u.win.host is not None and u.win.host.arena is a]:
+            self._void(u, "win_arena_gone")
+        for q in self.reqs.values():
+            if q.win is not None and q.win.unit is None and q.win.host is not None and q.win.host.arena is a:
+                w, q.win = q.win, None
+                self._drop_win(w)
+        self.arenas.pop(a.key, None)
+        self._heaps.pop(a.key, None)
+        self.exports.pop(a.arena_id, None)
+        self._announce("exports", {a.arena_id: None})
 
     # ---- reports ----
 
@@ -2391,12 +2837,32 @@ class Directory:
         free = sum(a.free for a in self.arenas.values())
         total = sum(a.total for a in self.arenas.values())
         per_msg = {op: round(c[1] / c[0] * 1e6, 1) for op, c in self.cpu.items() if c[0]}
+        ages = sorted(self._evict_ages)
+        counts = self.counts
         return {"segments": len(self.segs), "units": len(self.units), "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0,
+                "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(),
+                "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
+                                    other_unsigned=counts.get("miss_other_unsigned", 0)),
+                "lost_resume_points": counts.get("lost_resume_points", 0),
+                "evict_age_s": {"p50": round(ages[len(ages) // 2], 3), "p10": round(ages[len(ages) // 10], 3)}
+                if ages else None, "evicted_young": counts.get("evicted_young", 0),
+                "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
+                "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
                 "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
-                "counts": dict(sorted(self.counts.items()))}
+                "counts": dict(sorted(counts.items()))}
+
+    def _young_hist(self, ages: List[float]) -> Dict[str, int]:
+        """Evictions (of the last 4096) younger than `min_age_s`, by age: [0, 1), [1, 5), [5, 30) s (and the rest
+        up to min_age_s)."""
+        edges = [e for e in (1.0, 5.0, 30.0) if e < self.min_age_s] + [self.min_age_s]
+        out, lo = {}, 0.0
+        for hi in edges:
+            out[f"{lo:g}-{hi:g}"] = sum(1 for a in ages if lo <= a < hi)
+            lo = hi
+        return out
 
     def stats_line(self) -> str:
         return "[kv-pool directory] " + json.dumps(self.stats(), separators=(",", ":"), default=str)

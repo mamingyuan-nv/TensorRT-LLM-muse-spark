@@ -70,12 +70,12 @@ def test_hello_refuses_another_layout_and_a_second_export():
                          ).fingerprint() == fp  # the same function as layout.py's
 
 
-def test_a_mover_joining_later_is_announced_to_every_rank():
+def test_a_mover_joining_later_is_announced_to_every_rank_and_mover():
     p = Pool()
     out = p.send({"op": "hello", "seq": 99, "peer": "mv:m2", "role": "mover", "machine": "m2", "fingerprint": FP,
                   "export": export("m2", 1, 64)})
-    assert {d for d, m, _ in out if m["op"] == "hello" and "re" not in m} == {"ctx0", "gen0", "gen1"}
-    assert ("m2", 0) in p.d.arenas
+    pushed = {d for d, m, _ in out if m["op"] == "hello" and "re" not in m}
+    assert pushed == {"ctx0", "gen0", "gen1", "mv:m0", "mv:m1"} and ("m2", 0) in p.d.arenas
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -532,7 +532,7 @@ def test_fault_the_old_end_is_deleted_before_the_new_end_landed(ablate):
     if ablate:
         assert a["resume"] == 0  # caught: no resume point although [0, 8) is back in the host
         return
-    assert p.unit(c2, 12) is None and a["ready"] == 8 and p.d.counts["void_mismatch"] == 1
+    assert p.unit(c2, 12) is None and a["ready"] == 8 and p.d.counts["void_tail_mismatch"] == 1
 
 
 @pytest.mark.parametrize("ablate", [(), ("I8", )])
