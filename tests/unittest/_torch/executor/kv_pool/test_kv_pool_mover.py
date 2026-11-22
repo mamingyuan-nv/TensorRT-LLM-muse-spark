@@ -484,3 +484,45 @@ def test_the_mover_serves_by_path_and_reports_that_it_never_imported_tensorrt_ll
         proc.send_signal(signal.SIGINT)
         rc = proc.wait(timeout=60)
     assert rc == 0 and not os.path.exists(path)
+
+
+def test_a_planned_arena_is_sized_by_the_mainline_donors_rule():
+    rule = km.host_lend_rule()
+    sock = rule.SocketSnapshot
+    # P1CAL-off nvl72d094-T01 (ctx head) when its donor started: mainline lent 204 GiB there (node-bound)
+    off = rule.NodeSnapshot(254.4, [sock("node0", 44.6, 127.2, 0.0, 0.0, 31.1),
+                                    sock("node1", 195.0, 6.3, 0.1, 0.0, 30.7)], 5.1, 362)
+    mainline = {"growth_gib": 25, "floor_gib": 25, "cap_gib": 320, "min_gib": 16}
+    _, report = km.plan_numa_bytes(mainline, 2 << 30, snapshot=off, rule=rule)
+    assert report["lend_gib"] == 204 and report["binding"] == "node"
+    # M1 on that node: its ctx workers mount no 4 x 96 GiB Mooncake segments and their 4 x 4 GiB copy-on-save rings are
+    # in the arena -- 400 GiB more, 200 on each socket; the cap grows by as much
+    m1 = rule.NodeSnapshot(654.4, [sock("node0", 244.6, 127.2, 0.0, 0.0, 31.1), sock("node1", 395.0, 6.3, 0.1, 0.0,
+                                                                                       30.7)], 5.1, 362)
+    numa, report = km.plan_numa_bytes(dict(mainline, cap_gib=720), 2 << 30, snapshot=m1, rule=rule)
+    assert report["lend_gib"] == 604 == 204 + 4 * 96 + 4 * 4 and report["rounding_gib"] == 0
+    assert numa == {0: 302 << 30, 1: 302 << 30}  # equal shares per socket, as Mooncake binds a donor's segment
+    numa16, report16 = km.plan_numa_bytes(dict(mainline, cap_gib=720), 16 << 30, snapshot=m1, rule=rule)
+    assert numa16 == {0: 288 << 30, 1: 288 << 30} and report16["rounding_gib"] == 28  # 16 GiB segments lose 28 GiB
+    # planned before the engines start: their footprint comes off MemAvailable and off every socket
+    _, before = km.plan_numa_bytes(dict(mainline, cap_gib=720, engines_gib=100), 2 << 30, snapshot=m1, rule=rule)
+    assert before["mem_available_gib"] == 554.4 and before["lend_gib"] == 504
+    with pytest.raises(km.MoverError):
+        km.plan_numa_bytes({"floor_gib": 25}, 2 << 30, snapshot=m1, rule=rule)
+
+
+def test_the_mover_sizes_its_arena_by_the_plan_when_the_config_asks(tmp_path, monkeypatch, capsys):
+    asked = []
+
+    def plan(cfg, segment_bytes):
+        asked.append((cfg, segment_bytes))
+        return {0: 2 * SEG}, {"lend_gib": 0, "binding": "node"}
+
+    monkeypatch.setattr(km, "plan_numa_bytes", plan)
+    cfg = {"machine": "m0", "arena": "anon", "numa_plan": {"growth_gib": 15, "floor_gib": 25}, "segment_bytes": SEG,
+           "layout": km.layout_doc(muse_layout()), "socket": short_socket_path("plan")}
+    (tmp_path / "mover.json").write_text(json.dumps(cfg))
+    assert km.main(["--config", str(tmp_path / "mover.json"), "--selftest-only"]) == 0
+    first = json.loads([line for line in capsys.readouterr().out.splitlines() if line.startswith("{")][0])
+    assert asked == [({"growth_gib": 15, "floor_gib": 25}, SEG)]
+    assert first["plan"]["binding"] == "node" and first["arena"]["segments"] == {"0": 2} and first["selftest"]["ok"]
