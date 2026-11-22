@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 import numpy as np
 import pytest
@@ -441,16 +442,24 @@ def test_the_mover_runs_by_path_without_tensorrt_llm():
     assert "TRTLLM False" in out.stdout
 
 
-def json_lines(path, n: int, timeout: float = 60.0):
-    """The first `n` JSON lines a process wrote to `path`."""
+def json_rows(path) -> list:
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.startswith("{")]
+
+
+def rows_with(path, keys, timeout: float = 60.0, proc=None) -> list:
+    """The first JSON line holding each of `keys`, in that order (a mover prints `listening`, then its started line
+    with the `selftest`, then `serving`; or `error`)."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with open(path) as f:
-            rows = [json.loads(line) for line in f if line.startswith("{")]
-        if len(rows) >= n:
-            return rows[:n]
+    while True:
+        exited = proc is not None and proc.poll() is not None  # before the read: then it read all there will be
+        rows = json_rows(path)
+        found = [next((r for r in rows if key in r), None) for key in keys]
+        if all(r is not None for r in found):
+            return found
+        if exited or time.monotonic() > deadline:
+            raise AssertionError(f"{path}: no JSON lines with {keys} (exited: {exited}): {open(path).read()[-3000:]}")
         time.sleep(0.05)
-    raise AssertionError(f"{path}: fewer than {n} JSON lines after {timeout} s: {open(path).read()[-2000:]}")
 
 
 def test_the_mover_serves_by_path_and_reports_that_it_never_imported_tensorrt_llm(tmp_path):
@@ -464,9 +473,11 @@ def test_the_mover_serves_by_path_and_reports_that_it_never_imported_tensorrt_ll
         proc = subprocess.Popen([sys.executable, "-B", script, "--config", str(tmp_path / "mover.json"),
                                  "--no-directory"], stdout=out, stderr=subprocess.STDOUT)
     try:
-        started, serving = json_lines(tmp_path / "mover.out", 2)
+        listening, started, serving = rows_with(tmp_path / "mover.out", ("listening", "selftest", "serving"))
         assert started["tensorrt_llm"] is False and serving["tensorrt_llm"] is False and started["pid"] == proc.pid
         assert started["selftest"]["ok"] and started["arena"]["kind"] == "anon" and serving["serving"] == path
+        assert listening["listening"] == path and listening["engines"] == 0 and serving["answered"] == 0
+        assert started["attach"]["expected"] == 0 and not started["attach"]["timed_out"]
         link = km.MoverLink(path, fingerprint=layout.fingerprint(), rank=0, role="cpu-test")
         try:
             view = link.import_arena()  # a private arena: reached with process_vm_writev / readv
@@ -484,6 +495,165 @@ def test_the_mover_serves_by_path_and_reports_that_it_never_imported_tensorrt_ll
         proc.send_signal(signal.SIGINT)
         rc = proc.wait(timeout=60)
     assert rc == 0 and not os.path.exists(path)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# attach, then plan: the arena is sized once the engines are loaded; they wait for it
+
+
+def engines_attaching(path, layout, ranks, role="ctx"):
+    """Fake engines: each attaches from its own thread (a MoverLink blocks until the mover answers).
+    Returns ({rank: link}, {rank: error}, threads)."""
+    links, errors = {}, {}
+
+    def engine(rank):
+        try:
+            links[rank] = km.MoverLink(path, fingerprint=layout.fingerprint(), rank=rank, role=role)
+        except Exception as exc:  # noqa: BLE001 - the test reads it
+            errors[rank] = exc
+
+    threads = [threading.Thread(target=engine, args=(r, ), daemon=True) for r in ranks]
+    for t in threads:
+        t.start()
+    return links, errors, threads
+
+
+def test_attaches_wait_for_the_arena_and_are_answered_once_it_is_there():
+    layout = muse_layout()
+    path = short_socket_path("held")
+    with pytest.raises(km.MoverError, match="fingerprint"):
+        km.MoverServer(None, path)
+    server = km.MoverServer(None, path, fingerprint=layout.fingerprint())
+    links, errors, threads = engines_attaching(path, layout, (0, 1))
+    arena = mover = None
+    try:
+        with pytest.raises(km.MoverError, match="F16"):  # a wrong layout is refused at once, arena or not
+            km.MoverLink(path, fingerprint="0" * 32, rank=9)
+        held, timed_out = server.wait_attached(2, 30)
+        assert not timed_out and sorted(a["rank"] for a in held) == [0, 1] and {a["role"] for a in held} == {"ctx"}
+        time.sleep(0.3)
+        assert not links and not errors and all(t.is_alive() for t in threads)  # blocked: no arena yet
+        server.from_directory({"op": "gen_end", "rid": "g1"})  # waits with them
+        assert server.counts["ignored"] == 0
+        arena = ka.AnonArena.create("m0", {0: 2 * SEG}, segment_bytes=SEG, lock=False)
+        mover = km.Mover(arena, layout, threads=1)
+        assert server.start(mover) == 2 and server.counts["ignored"] == 1
+        for t in threads:
+            t.join(30)
+        assert not errors and sorted(links) == [0, 1]
+        assert all(link.machine == "m0" and link.export["kind"] == "anon" for link in links.values())
+        links[2] = km.MoverLink(path, fingerprint=layout.fingerprint(), rank=2)  # after start: answered at once
+        view = links[2].import_arena()
+        data = fa_page(5)
+        src = ctypes.create_string_buffer(data, len(data))
+        view.write(Grains("m0", 0, 1, 4, 2), ctypes.addressof(src), len(data))
+        got, done = [], threading.Event()
+        links[0].post({"kind": "sign", "group": FA, "pages": [[[0, 1, 4, 2]]]},
+                      on_result=lambda op, fields, payload: (got.append((op, payload)), done.set()))
+        assert done.wait(30) and got[0][0] == "sig" and km.unpack_sigs(got[0][1]) == [xxhash.xxh3_64_intdigest(data)]
+        assert server.counts["attached"] == 3 and server.counts["refused"] == 1
+        with pytest.raises(km.MoverError, match="already started"):
+            server.start(mover)
+    finally:
+        for link in links.values():
+            link.close()
+        server.close()
+        if mover is not None:
+            mover.close()
+        if arena is not None:
+            arena.close()
+
+
+def test_on_timeout_the_mover_plans_with_those_that_came_and_a_mover_that_cannot_start_refuses_them():
+    layout = muse_layout()
+    path = short_socket_path("timeout")
+    server = km.MoverServer(None, path, fingerprint=layout.fingerprint())
+    links, errors, threads = engines_attaching(path, layout, (3, ), role="gen")
+    try:
+        assert server.wait_attached(1, 30)[1] is False
+        t0 = time.monotonic()
+        held, timed_out = server.wait_attached(4, 0.3)
+        assert timed_out and [a["rank"] for a in held] == [3] and time.monotonic() - t0 >= 0.3
+        assert server.refuse_held("the plan leaves no arena") == 1
+        threads[0].join(30)
+        assert not links and "the plan leaves no arena" in str(errors[3])
+        links2, errors2, threads2 = engines_attaching(path, layout, (5, ))
+        assert server.wait_attached(1, 30)[1] is False
+    finally:
+        server.close()  # an engine still waiting hears that the mover closed
+    threads2[0].join(30)
+    assert not links2 and "closed" in str(errors2[5]) and server.counts["refused"] == 2
+
+
+def start_mover(tmp_path, cfg, name="mover"):
+    (tmp_path / f"{name}.json").write_text(json.dumps(cfg))
+    script = os.path.join(os.path.dirname(km.__file__), "mover.py")
+    with open(tmp_path / f"{name}.out", "w") as out:
+        return subprocess.Popen([sys.executable, "-B", script, "--config", str(tmp_path / f"{name}.json"),
+                                 "--no-directory"], stdout=out, stderr=subprocess.STDOUT)
+
+
+def test_the_mover_by_path_plans_only_once_its_engines_attached_or_the_attach_timeout_passed(tmp_path):
+    layout = muse_layout()
+    base = {"machine": "m0", "arena": "anon", "numa_bytes": {"0": 2 * SEG}, "segment_bytes": SEG,
+            "layout": km.layout_doc(layout), "threads": 1}
+    path = short_socket_path("wait")
+    proc = start_mover(tmp_path, dict(base, socket=path, engines=2, attach_timeout_s=120))
+    engines = []
+    try:
+        listening, = rows_with(tmp_path / "mover.out", ("listening", ), proc=proc)
+        assert listening["engines"] == 2 and listening["pid"] == proc.pid
+        engines.append(engines_attaching(path, layout, (0, ), role="gen"))
+        time.sleep(1.0)  # one of two: nothing planned, nobody answered
+        assert not [r for r in json_rows(tmp_path / "mover.out") if "selftest" in r] and not engines[0][0]
+        engines.append(engines_attaching(path, layout, (1, ), role="gen"))
+        started, serving = rows_with(tmp_path / "mover.out", ("selftest", "serving"), proc=proc)
+        for _, _, threads in engines:
+            threads[0].join(30)
+        assert sorted(r for links, _, _ in engines for r in links) == [0, 1] and serving["answered"] == 2
+        assert not [e for _, errors, _ in engines for e in errors.values()]
+        attach = started["attach"]
+        assert attach["attached"] == 2 and not attach["timed_out"] and sorted(attach["ranks"]) == [0, 1]
+    finally:
+        for links, _, _ in engines:
+            for link in links.values():
+                link.close()
+        proc.send_signal(signal.SIGINT)
+        rc = proc.wait(timeout=60)
+    assert rc == 0 and not os.path.exists(path)
+    # two expected, one comes: after attach_timeout_s the mover plans with it, says so loudly, and answers it
+    path = short_socket_path("late")
+    proc = start_mover(tmp_path, dict(base, socket=path, engines=2, attach_timeout_s=2.0), name="late")
+    links, errors, threads = engines_attaching(path, layout, (7, ), role="ctx")
+    try:
+        late, started, serving = rows_with(tmp_path / "late.out", ("attach_timeout", "selftest", "serving"),
+                                           proc=proc)
+        threads[0].join(30)
+        assert not errors and list(links) == [7] and serving["answered"] == 1
+        assert late["attach_timeout"]["ranks"] == [7] and started["attach"]["timed_out"]
+        assert "ATTACH TIMEOUT: 1 of 2 engines attached" in (tmp_path / "late.out").read_text()
+    finally:
+        for link in links.values():
+            link.close()
+        proc.send_signal(signal.SIGINT)
+        rc = proc.wait(timeout=60)
+    assert rc == 0
+
+
+def test_a_mover_by_path_whose_plan_leaves_no_arena_refuses_its_engines_and_exits_2(tmp_path):
+    layout = muse_layout()
+    path = short_socket_path("noplan")
+    plan = {"growth_gib": 1 << 30, "floor_gib": 25}  # more than any node has: the rule lends nothing
+    proc = start_mover(tmp_path, {"machine": "m0", "arena": "anon", "numa_plan": plan, "segment_bytes": SEG,
+                                  "layout": km.layout_doc(layout), "socket": path, "engines": 1})
+    links, errors, threads = engines_attaching(path, layout, (0, ))
+    threads[0].join(60)
+    rc = proc.wait(timeout=60)
+    text = (tmp_path / "mover.out").read_text()
+    assert rc == 2 and not links and "could not start" in str(errors[0]) and "leaves no arena" in str(errors[0])
+    assert "plan by MemAvailable" in text and "by free + clean file" in text  # both numbers, every time
+    error, = rows_with(tmp_path / "mover.out", ("error", ))
+    assert error["refused"] == 1 and not os.path.exists(path)
 
 
 def test_a_planned_arena_is_sized_by_the_mainline_donors_rule():
@@ -575,18 +745,31 @@ def test_the_free_clean_file_basis_plans_from_free_and_clean_file_pages_and_both
                                   "free_clean_file": {"lend_gib": 272, "binding": "node", "node_limit_gib": 272.5}}
 
 
-def test_the_mover_sizes_its_arena_by_the_plan_when_the_config_asks(tmp_path, monkeypatch, capsys):
+def test_the_mover_sizes_its_arena_by_the_plan_and_logs_both_bases_before_and_after(tmp_path, monkeypatch, capsys):
+    real_rule, real_plan = km.host_lend_rule(), km.plan_numa_bytes
+    tree = fake_node_tree(tmp_path / "proc", **NODE)
+    fake = types.SimpleNamespace(PlanSettings=real_rule.PlanSettings, plan_host_lend=real_rule.plan_host_lend,
+                                 read_snapshot=lambda: real_rule.read_snapshot(**tree))
+    monkeypatch.setattr(km, "host_lend_rule", lambda: fake)
     asked = []
 
-    def plan(cfg, segment_bytes):
-        asked.append((cfg, segment_bytes))
-        return {0: 2 * SEG}, {"lend_gib": 0, "binding": "node"}
+    def plan(cfg, segment_bytes):  # the real plan of the fake node, made into an arena this test machine can hold
+        asked.append((dict(cfg), segment_bytes))
+        return {0: 2 * SEG}, real_plan(cfg, segment_bytes)[1]
 
     monkeypatch.setattr(km, "plan_numa_bytes", plan)
-    cfg = {"machine": "m0", "arena": "anon", "numa_plan": {"growth_gib": 15, "floor_gib": 25}, "segment_bytes": SEG,
+    numa_plan = {"growth_gib": 15, "floor_gib": 25, "basis": "free_clean_file"}
+    cfg = {"machine": "m0", "arena": "anon", "numa_plan": numa_plan, "segment_bytes": SEG,
            "layout": km.layout_doc(muse_layout()), "socket": short_socket_path("plan")}
     (tmp_path / "mover.json").write_text(json.dumps(cfg))
     assert km.main(["--config", str(tmp_path / "mover.json"), "--selftest-only"]) == 0
-    first = json.loads([line for line in capsys.readouterr().out.splitlines() if line.startswith("{")][0])
-    assert asked == [({"growth_gib": 15, "floor_gib": 25}, SEG)]
-    assert first["plan"]["binding"] == "node" and first["arena"]["segments"] == {"0": 2} and first["selftest"]["ok"]
+    out = capsys.readouterr()
+    first = json.loads([line for line in out.out.splitlines() if line.startswith("{")][0])
+    assert asked == [(numa_plan, SEG)] and first["arena"]["segments"] == {"0": 2} and first["selftest"]["ok"]
+    report = first["plan"]
+    assert report["basis"] == "free_clean_file" and report["binding"] == "socket" and report["lend_gib"] == 402
+    assert report["by_basis"]["memavailable"]["lend_gib"] == 260
+    assert report["after"] == {"mem_available_gib": 300.0, "free_clean_file_gib": 455.0, "took_gib": 0.0}
+    assert "plan by free + clean file 455.0 GiB -> lend 402 GiB (socket) [used]; by MemAvailable 300.0 GiB -> " \
+           "lend 260 GiB (node)" in out.err
+    assert "MemAvailable 300.0 GiB (took 0.0), free + clean file 455.0 GiB" in out.err

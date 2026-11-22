@@ -44,6 +44,11 @@ Engines of this machine attach over the mover's UNIX socket (SOCK_SEQPACKET, `Mo
 its arena export, the POSIX FDs of a cuMem arena passed as SCM_RIGHTS, and the FD of a fresh task ring; results of
 their tasks come back on the socket. Every result also goes to the directory (`directory=` callable).
 
+Attach, then plan (`serve`): the mover listens at once but sizes its arena only once the `engines` its config expects
+attached -- each after its model, KV cache and warmup -- or `attach_timeout_s` passed: `numa_plan` then sees the
+node's memory with the engines loaded, as mainline's donors do. Until then every attach is held and its engine blocks
+in MoverLink; a mover that cannot start (no plan, an arena it cannot have whole, a failed selftest) refuses them.
+
 Run by path, without importing tensorrt_llm (the package is loaded from this directory):
     python3 mover.py --config mover.json          serve (needs the directory client, or --no-directory)
     python3 mover.py --config mover.json --selftest-only
@@ -636,17 +641,32 @@ class _Conn:
 
 class MoverServer:
     """The mover's side of its UNIX socket and task rings: attaches engines, polls their rings, submits their tasks,
-    answers each on its connection and to the directory; takes the directory's `copied` (`on_directory`)."""
+    answers each on its connection and to the directory; takes the directory's `copied` (`on_directory`).
 
-    def __init__(self, mover: Mover, path: str, *, directory: Optional[Reply] = None, ring_bytes: int = 8 << 20,
-                 stuck_s: float = 2.0):
+    Attach, then plan (main): with `mover` None the server listens before the arena exists. Each attach is checked
+    when it comes (its layout fingerprint against `fingerprint`) and then held unanswered -- the engine blocks in
+    MoverLink -- until `start(mover)` answers every held attach with the arena, and every later one at once.
+    `wait_attached` waits for the engines the mover expects; `refuse_held` tells them the mover could not start.
+    Directory messages that come before `start` (`from_directory`, the directory link's callback) wait as well."""
+
+    def __init__(self, mover: Optional[Mover], path: str, *, fingerprint: Optional[str] = None,
+                 directory: Optional[Reply] = None, ring_bytes: int = 8 << 20, stuck_s: float = 2.0):
+        if mover is None and not fingerprint:
+            raise MoverError("a mover server that listens before its arena exists needs the layout fingerprint")
+        if mover is not None and fingerprint and fingerprint != mover.fingerprint:
+            raise MoverError(f"fingerprint {fingerprint} differs from the mover's {mover.fingerprint}")
         self.mover = mover
+        self.fingerprint = mover.fingerprint if mover is not None else str(fingerprint)
         self.path = path
         self._directory = directory
         self._ring_bytes = int(ring_bytes)
         self._stuck_s = float(stuck_s)
         self._conns: List[_Conn] = []
         self._lock = threading.Lock()
+        self._held = threading.Condition()  # guards the three below
+        self._open = mover is not None  # attaches are answered at once
+        self._held_attaches: List[Tuple[socket.socket, dict]] = []
+        self._held_messages: List[Tuple[dict, bytes]] = []
         self._closed = False
         self.counts = {"attached": 0, "refused": 0, "tasks": 0, "copied": 0, "ignored": 0, "stuck": 0}
         with contextlib.suppress(FileNotFoundError):
@@ -680,16 +700,88 @@ class MoverServer:
         attach = got[0]
         if attach.get("op") != "attach":
             raise MoverError(f"expected attach, got {attach.get('op')!r}")
-        if attach.get("fingerprint") != self.mover.fingerprint:
+        if attach.get("fingerprint") != self.fingerprint:
             raise MoverError(f"layout fingerprint {attach.get('fingerprint')} differs from the mover's "
-                             f"{self.mover.fingerprint} (red team F16)")
+                             f"{self.fingerprint} (red team F16)")
+        with self._held:
+            if not self._open:  # no arena yet: the engine waits for start()
+                self._held_attaches.append((sock, attach))
+                self._held.notify_all()
+                return
+        self._answer(sock, attach)
+
+    def _answer(self, sock: socket.socket, attach: dict) -> None:
         ring = TaskRing(self._ring_bytes)
-        export, fds = _export_frame(self.mover.arena.export())
-        send_frame(sock, {"op": "attached", "export": export, "ring_fd": len(fds), "machine": self.mover.machine,
-                          "fingerprint": self.mover.fingerprint}, fds=fds + [ring.fd])
+        try:
+            export, fds = _export_frame(self.mover.arena.export())
+            send_frame(sock, {"op": "attached", "export": export, "ring_fd": len(fds), "machine": self.mover.machine,
+                              "fingerprint": self.fingerprint}, fds=fds + [ring.fd])
+        except BaseException:
+            ring.close()
+            raise
         with self._lock:
             self._conns.append(_Conn(sock, ring, attach))
         self.counts["attached"] += 1
+
+    def wait_attached(self, engines: int, timeout_s: float) -> Tuple[List[dict], bool]:
+        """Wait until `engines` attaches are held or `timeout_s` passed: (the held attach messages, timed out)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._held:
+            while len(self._held_attaches) < int(engines):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return [dict(a) for _, a in self._held_attaches], True
+                self._held.wait(left)
+            return [dict(a) for _, a in self._held_attaches], False
+
+    def start(self, mover: Mover, *, directory: Optional[Reply] = None) -> int:
+        """The arena is there and the directory has its export: answer every held attach (each engine maps the arena
+        and finds its rank areas in the directory's copy of the export), then every later one at once, and hand the
+        directory messages that came meanwhile to on_directory (each an independent task). Returns how many
+        attaches were held."""
+        if mover.fingerprint != self.fingerprint:
+            raise MoverError(f"the mover's fingerprint {mover.fingerprint} differs from the server's "
+                             f"{self.fingerprint}")
+        with self._held:
+            if self._open:
+                raise MoverError("the mover server is already started")
+            self.mover = mover
+            if directory is not None:
+                self._directory = directory
+            attaches, self._held_attaches = self._held_attaches, []
+            messages, self._held_messages = self._held_messages, []
+            self._open = True
+        for sock, attach in attaches:
+            try:
+                self._answer(sock, attach)
+            except Exception as exc:  # noqa: BLE001 - an engine that left while it waited must not stop the others
+                self.counts["refused"] += 1
+                print(f"[kv-pool mover] rank {attach.get('rank')} left before its answer: {exc}", file=sys.stderr,
+                      flush=True)
+                sock.close()
+        for msg, payload in messages:
+            self.on_directory(msg, payload)
+        return len(attaches)
+
+    def refuse_held(self, error: str) -> int:
+        """The mover cannot start: every held engine is told why (its MoverLink raises). Returns how many."""
+        with self._held:
+            attaches, self._held_attaches = self._held_attaches, []
+        for sock, _ in attaches:
+            with contextlib.suppress(Exception):
+                send_frame(sock, {"op": "refused", "error": str(error)})
+            sock.close()
+        self.counts["refused"] += len(attaches)
+        return len(attaches)
+
+    def from_directory(self, msg: dict, payload: bytes = b"") -> None:
+        """The directory link's callback: on_directory, or held until start() (the hello precedes it)."""
+        if not self._open:
+            with self._held:
+                if not self._open:
+                    self._held_messages.append((msg, bytes(payload)))
+                    return
+        self.on_directory(msg, payload)
 
     def _poll_loop(self) -> None:
         idle = 0.0001
@@ -756,6 +848,7 @@ class MoverServer:
         self._sock.close()
         for t in self._threads:
             t.join(timeout=5.0)
+        self.refuse_held("the mover closed before its arena was there")
         with self._lock:
             conns, self._conns = self._conns, []
         for c in conns:
@@ -769,10 +862,23 @@ class MoverLink:
     """An engine's attachment to its machine's mover: the arena export (FDs valid here), its task ring, and a reader
     of its results. `post` only after the copies the task is about ran (remote.BatchCopier `then=`)."""
 
-    def __init__(self, path: str, *, fingerprint: str, rank: int = -1, role: str = "", timeout_s: float = 30.0):
-        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    def __init__(self, path: str, *, fingerprint: str, rank: int = -1, role: str = "",
+                 timeout_s: Optional[float] = None, connect_s: float = 120.0):
+        """Attach to this machine's mover. The mover sizes its arena only once the engines it expects attached
+        (attach, then plan), so this blocks until its answer -- `timeout_s` None, the default -- or until it closes
+        the socket (it could not start: MoverError). A socket not there yet is retried for `connect_s` s."""
+        deadline = time.monotonic() + float(connect_s)
+        while True:
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            try:
+                self._sock.connect(path)
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                self._sock.close()
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
         self._sock.settimeout(timeout_s)
-        self._sock.connect(path)
         send_frame(self._sock, {"op": "attach", "fingerprint": fingerprint, "rank": int(rank), "role": role,
                                 "pid": os.getpid()})
         got = recv_frame(self._sock)
@@ -1022,16 +1128,147 @@ def memory_now(plan: Mapping, *, snapshot=None, rule=None) -> dict:
     return {"mem_available_gib": round(snap.mem_available, 1), "free_clean_file_gib": round(free_clean, 1)}
 
 
+def _plan_text(r: Mapping) -> str:
+    """One line with both bases of a plan's report, the used one first."""
+    by = r["by_basis"]
+    other = PLAN_BASES[1] if r["basis"] == PLAN_BASES[0] else PLAN_BASES[0]
+    numbers = {"memavailable": f"MemAvailable {r['mem_available_gib']}",
+               "free_clean_file": f"free + clean file {r['free_clean_file_gib']}"}
+    return (f"plan by {numbers[r['basis']]} GiB -> lend {by[r['basis']]['lend_gib']} GiB ({by[r['basis']]['binding']})"
+            f" [used]; by {numbers[other]} GiB -> lend {by[other]['lend_gib']} GiB ({by[other]['binding']}); "
+            f"socket limit {r['socket_limit_gib']} GiB; arena {r['numa_gib']} GiB per NUMA node")
+
+
 def _tensorrt_llm_imported() -> bool:
     """Whether anything in this process imported tensorrt_llm (the mover must not: no MPI, bindings or GPU state)."""
     return any(name.split(".")[0] == "tensorrt_llm" for name in sys.modules)
 
 
+#: How long a mover waits for the engines it expects before it plans with those that attached (config
+#: `attach_timeout_s`); an engine attaches after its model, KV cache and warmup.
+ATTACH_TIMEOUT_S = 1800.0
+
+
+def _log(machine: str, text: str) -> None:
+    print(f"[kv-pool mover] {machine}: {text}", file=sys.stderr, flush=True)
+
+
+def _arena_from_config(cfg: Mapping, machine: str) -> Tuple[pool_arena.HostArena, Optional[dict]]:
+    """Size the arena -- by `numa_plan` from this node's memory now, or as `numa_bytes` says -- and make it whole:
+    a backend that cannot have every planned segment raises, it never makes a smaller arena."""
+    kind = cfg.get("arena")
+    options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
+    plan_report = None
+    if cfg.get("numa_plan"):  # sized like a mainline donor from this node's free memory now
+        numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], options["segment_bytes"])
+        _log(machine, _plan_text(plan_report))
+        if not numa_bytes:
+            raise MoverError(f"the plan leaves no arena ({plan_report['binding']}): {plan_report}")
+    else:
+        numa_bytes = {int(k): int(v) for k, v in cfg["numa_bytes"].items()}
+    if (kind or "cumem") == "cumem":
+        options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
+        options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
+    elif kind == "mooncake":
+        options.update(cfg.get("mooncake", {}))
+    arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
+    seg = options["segment_bytes"]
+    want = sum(int(b) // seg * seg for b in numa_bytes.values())
+    if arena.nbytes() != want:
+        arena.close()
+        raise MoverError(f"the arena holds {arena.nbytes()} B of the {want} B asked: never a smaller arena")
+    if plan_report is not None:  # both numbers again, now that the arena holds its memory
+        after = memory_now(cfg["numa_plan"])
+        took = plan_report["mem_available_gib"] + plan_report["engines_gib"] - after["mem_available_gib"]
+        plan_report["after"] = dict(after, took_gib=round(took, 1))
+        gib = arena.nbytes() / (1 << 30)
+        _log(machine, f"arena of {gib:.0f} GiB made: MemAvailable {after['mem_available_gib']} GiB (took {took:.1f}), "
+             f"free + clean file {after['free_clean_file_gib']} GiB")
+        if not plan_report["engines_gib"] and gib >= 16 and took < 0.9 * gib:
+            _log(machine, f"WARNING: the {gib:.0f} GiB arena took only {took:.1f} GiB of MemAvailable: its pages "
+                 "may not all be there yet (the plan assumes an arena populated when made)")
+    return arena, plan_report
+
+
+def _mover_of(arena: pool_arena.HostArena, layout: PoolLayout, cfg: Mapping) -> Mover:
+    cpus = cfg.get("cpus") or {}
+    if cpus == "auto":
+        n = int(cfg.get("threads", 6))
+        cpus = {numa: pool_arena.node_cpus(numa)[-n:] for numa in arena.numa_nodes}
+    threads = cfg.get("threads", 6)
+    threads = {int(k): int(v) for k, v in threads.items()} if isinstance(threads, dict) else int(threads)
+    return Mover(arena, layout, threads=threads, cpus={int(k): v for k, v in cpus.items()})
+
+
+def serve(cfg: Mapping, *, directory: bool = True) -> int:
+    """Attach, then plan. Listen at once and hold the attaches of this machine's engines -- each attaches after its
+    model, KV cache and warmup, and blocks in MoverLink -- until the `engines` the config expects came, or
+    `attach_timeout_s` passed (then plan with those that came, said loudly). Then size the arena from the node's
+    memory as it is with the engines loaded (`numa_plan`), make it whole, selftest it, say hello to the directory
+    with its export and rank areas, and answer the held engines. Anything failing before that refuses them: rc 2."""
+    machine = str(cfg["machine"])
+    layout = layout_from_doc(cfg["layout"])
+    engines = int(cfg.get("engines", 0))
+    timeout_s = float(cfg.get("attach_timeout_s", ATTACH_TIMEOUT_S))
+    server = MoverServer(None, cfg["socket"], fingerprint=layout.fingerprint())
+    arena: Optional[pool_arena.HostArena] = None
+    mover: Optional[Mover] = None
+    try:
+        print(json.dumps({"mover": machine, "listening": cfg["socket"], "pid": os.getpid(), "engines": engines,
+                          "attach_timeout_s": timeout_s}), flush=True)
+        t0 = time.monotonic()
+        attached, timed_out = server.wait_attached(engines, timeout_s) if engines > 0 else ([], False)
+        waited = {"expected": engines, "attached": len(attached), "waited_s": round(time.monotonic() - t0, 1),
+                  "timed_out": timed_out, "ranks": [a.get("rank") for a in attached],
+                  "roles": [a.get("role") for a in attached], "pids": [a.get("pid") for a in attached]}
+        if timed_out:
+            _log(machine, f"ATTACH TIMEOUT: {len(attached)} of {engines} engines attached in {timeout_s:.0f} s "
+                 f"(ranks {waited['ranks']}); planning the arena with those -- memory the others still take is "
+                 "not in the plan")
+            print(json.dumps({"mover": machine, "attach_timeout": waited}), flush=True)
+        arena, plan_report = _arena_from_config(cfg, machine)
+        report = arena.selftest(strict=False)
+        print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
+                          "attach": waited, "plan": plan_report, "arena": arena.describe(), "selftest": report},
+                         default=str), flush=True)
+        if not report["ok"]:
+            raise MoverError(f"the arena failed its selftest: {report}")
+        if arena.kind in ("anon", "mooncake"):
+            arena.allow_readers()
+        mover = _mover_of(arena, layout, cfg)
+        link = None
+        if directory:  # the hello carries the export: before any engine is answered (it reads its rank areas there)
+            link = _directory_link(cfg["directory"], machine, server.from_directory,
+                                   export=hello_export(arena, cfg), fingerprint=mover.fingerprint)
+        answered = server.start(mover, directory=link)
+        print(json.dumps({"mover": machine, "serving": cfg["socket"], "answered": answered,
+                          "tensorrt_llm": _tensorrt_llm_imported(), "machine_role": cfg.get("machine_role"),
+                          "rank_areas": cfg.get("rank_areas")}), flush=True)
+        while True:
+            time.sleep(60.0)
+            print(json.dumps({"mover": machine, "stats": mover.stats(), "server": server.counts}), flush=True)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:  # noqa: BLE001 - every waiting engine hears why, then the mover exits non-zero
+        error = f"the mover of {machine} could not start: {type(exc).__name__}: {exc}"
+        refused = server.refuse_held(error)
+        _log(machine, f"{error} (refused {refused} waiting engines)")
+        print(json.dumps({"mover": machine, "error": error, "refused": refused}, default=str), flush=True)
+        return 2
+    finally:
+        server.close()
+        if mover is not None:
+            mover.close()
+        if arena is not None:
+            arena.close()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
     parser.add_argument("--config", help="JSON: machine, arena, numa_bytes or numa_plan, segment_bytes, "
-                        "devices_by_numa, layout, socket, threads, cpus, directory, mooncake")
-    parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit")
+                        "devices_by_numa, layout, socket, engines, attach_timeout_s, threads, cpus, directory, "
+                        "machine_role, rank_areas, mooncake")
+    parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit (no engines)")
     parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
     parser.add_argument("--bench", action="store_true", help="per-core throughput of the pass, then exit")
     parser.add_argument("--bench-mib", type=int, default=256)
@@ -1046,63 +1283,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("--config is required unless --bench")
     with open(args.config) as f:
         cfg = json.load(f)
+    if not args.selftest_only:
+        return serve(cfg, directory=not args.no_directory)
     machine = str(cfg["machine"])
-    kind = cfg.get("arena")
-    options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
-    plan_report = None
-    if cfg.get("numa_plan"):  # sized like a mainline donor from this node's free memory now
-        numa_bytes, plan_report = plan_numa_bytes(cfg["numa_plan"], options["segment_bytes"])
-    else:
-        numa_bytes = {int(k): int(v) for k, v in cfg["numa_bytes"].items()}
-    if (kind or "cumem") == "cumem":
-        options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
-        options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
-    elif kind == "mooncake":
-        options.update(cfg.get("mooncake", {}))
-    arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
+    arena, plan_report = _arena_from_config(cfg, machine)
     try:
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
                           "plan": plan_report, "arena": arena.describe(), "selftest": report}, default=str),
               flush=True)
-        if not report["ok"]:
-            return 2
-        if args.selftest_only:
-            return 0
-        if arena.kind in ("anon", "mooncake"):
-            arena.allow_readers()
-        layout = layout_from_doc(cfg["layout"])
-        cpus = cfg.get("cpus") or {}
-        if cpus == "auto":
-            n = int(cfg.get("threads", 6))
-            cpus = {numa: pool_arena.node_cpus(numa)[-n:] for numa in arena.numa_nodes}
-        threads = cfg.get("threads", 6)
-        threads = {int(k): int(v) for k, v in threads.items()} if isinstance(threads, dict) else int(threads)
-        mover = Mover(arena, layout, threads=threads, cpus={int(k): v for k, v in cpus.items()})
-        server_box: List[MoverServer] = []
-        directory = None
-        if not args.no_directory:
-            export = hello_export(arena, cfg)
-            directory = _directory_link(cfg["directory"], machine,
-                                        lambda msg, payload: server_box[0].on_directory(msg, payload),
-                                        export=export, fingerprint=mover.fingerprint)
-        server = MoverServer(mover, cfg["socket"], directory=directory)
-        server_box.append(server)
-        print(json.dumps({"mover": machine, "serving": cfg["socket"], "tensorrt_llm": _tensorrt_llm_imported(),
-                          "machine_role": cfg.get("machine_role"), "rank_areas": cfg.get("rank_areas")}), flush=True)
-        try:
-            while True:
-                time.sleep(60.0)
-                print(json.dumps({"mover": machine, "stats": mover.stats(), "server": server.counts}), flush=True)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.close()
-            mover.close()
+        return 0 if report["ok"] else 2
     finally:
         arena.close()
-    return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
