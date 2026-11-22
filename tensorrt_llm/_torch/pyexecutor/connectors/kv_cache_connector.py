@@ -73,6 +73,9 @@ PREFIX_LANDING_POLL_ENV = "TRTLLM_KV_CONNECTOR_PREFIX_LANDING_POLL"
 #: had (default off; decision-neutral).
 IN_PASS_TRACE_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_TRACE"
 PREFIX_LANDING_LOG_S = 60.0
+#: Once a pass that computed over in-pass loads completed on the GPU, how long settling gives a load's host-side
+#: judgment (its loader checks the post-load scan after the issue) before the load counts as failed.
+LANDING_JUDGE_WAIT_S = 5.0
 
 
 # `logger.warning_once` key for the KVCacheManagerV2 retention diagnostic
@@ -894,15 +897,19 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._landing_requests: Dict[int, Tuple[LlmRequest, object, int]] = {}
         #: The pass being issued (batch start to `close_landing_pass`), the pass whose forward is being enqueued
         #: (`close_landing_pass` to `end_landing_pass`) and whether that forward's wait went in; per pass with loads,
-        #: the timing events around its wait and the path (eager / captured), and the passes whose forward never
-        #: waited (their requests restart).
+        #: the GPU timing events around its stream's wait, the path (eager / captured) and the host's wait for the
+        #: issue (ms), and the passes whose forward never waited (their requests restart).
         self._landing_issuing: Optional[int] = None
         self._landing_open: Optional[int] = None
         self._landing_waited = False
-        self._landing_waits: Dict[int, Tuple[object, object, str]] = {}
+        self._landing_waits: Dict[int, Tuple[object, object, str, float]] = {}
         self._landing_unwaited: Set[int] = set()
         self._landing_stats: Dict[str, int] = defaultdict(int)
         self._landing_stall_ms: List[float] = []
+        self._landing_host_ms: List[float] = []
+        #: Tickets of passes vetoed after their batch start (`revert_unforwarded_landing`): their loads go on for their
+        #: requests, parked; forgotten once they have an outcome (`_finish_dropped_landings`).
+        self._landing_orphans: Dict[int, object] = {}
         self._in_pass_log_t: Optional[float] = None
         #: In-pass loads of batches the executor dropped without processing them (their forward raised): retired once
         #: they have an outcome (`_finish_dropped_landings`); the still-alive requests among them, to restart.
@@ -1478,7 +1485,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             allowed_context_requests = []
             for req in getattr(scheduled_requests, key):
                 if req.request_id in self._landing_requests:
-                    # In-pass load: it computes over its load in flight (or landed); its forward waits on the GPU.
+                    # In-pass load: it computes over its load in flight (or landed); its forward waits for it.
                     allowed_context_requests.append(req)
                     continue
                 # If this request is being loaded asynchronously, in
@@ -1710,7 +1717,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
         if self.prefix_reservations_enabled:
             self._collect_landed_prefix_loads("tail")
-        if self._landing_dropped:
+        if self._landing_dropped or self._landing_orphans:
             self._finish_dropped_landings()
 
         # Return the requests that have finished saving.
@@ -1963,10 +1970,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 self._landing_requests[req.request_id] = (req, ticket, number)
                 self._in_pass_request_ids.discard(req.request_id)
         finally:
-            # Closed now, before anything of the batch start or the forward can raise: a pass left open would hold
-            # back the release of every later pass (they release in order). It is released once its loads have an
-            # outcome -- landed, failed, or timed out by the watchdog (a ticket whose load never went out) -- whatever
-            # becomes of its forward.
+            # Closed now, before anything of the batch start or the forward can raise: no load joins it later. Each of
+            # its loads gets an outcome -- landed, failed, or failed unclaimed by the watchdog (a ticket whose load
+            # never went out) -- whatever becomes of its forward.
             gate.close_pass(number)
         self._landing_issuing = number
         self._landing_stats["passes"] += 1
@@ -1975,7 +1981,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def close_landing_pass(self) -> None:
         """Batch start, after `start_load_kv`: the pass's loads are out. Its forward, enqueued next, waits for them
-        before its first decoder layer (eager) or before its graph launch (captured)."""
+        before its first decoder layer (eager) or before its graph launch (captured): the host until each is issued,
+        then the stream for their completion events."""
         number, self._landing_issuing = self._landing_issuing, None
         if number is None:
             return
@@ -1990,19 +1997,28 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._wait_for_landing("captured")
 
     def _wait_for_landing(self, path: str) -> None:
+        """The host waits until every load of the open pass is issued (its copies and scan enqueued, its completion
+        event recorded; a load nobody claimed in time is failed, a claimed one never issued aborts), then the stream
+        waits on those recorded events: dependencies CUDA sees, so no work of the loader can queue behind the wait."""
         if self._landing_waited:
             return
         if torch.cuda.is_current_stream_capturing():
-            return  # never into a graph: the pass number changes every forward
+            return  # never into a graph: the events change every forward
         number = self._landing_open
         stream = torch.cuda.current_stream()
+        t0 = time.monotonic()
+        events, unclaimed = self._landing_gate.wait_issued(number)
+        host_ms = (time.monotonic() - t0) * 1000.0
+        if unclaimed:
+            self.worker.report_landing_failures(unclaimed, "no loader claimed it in time (the waiting executor)")
         began = torch.cuda.Event(enable_timing=True)
         ended = torch.cuda.Event(enable_timing=True)
         began.record(stream)
-        self._landing_gate.wait_on(stream.cuda_stream, number)
+        for event in events:
+            stream.wait_event(event.raw)
         ended.record(stream)
         self._landing_waited = True
-        self._landing_waits[number] = (began, ended, path)
+        self._landing_waits[number] = (began, ended, path, host_ms)
         self._landing_stats["waits_" + path] += 1
 
     def end_landing_pass(self) -> None:
@@ -2025,10 +2041,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         number, self._landing_open = self._landing_open, None
         if number is None:
             return
-        for request_id, (request, _, issued) in list(self._landing_requests.items()):
+        for request_id, (request, ticket, issued) in list(self._landing_requests.items()):
             if issued != number:
                 continue
             del self._landing_requests[request_id]
+            self._landing_orphans[ticket.reservation_id] = ticket
             request.py_landing_ticket = None
             request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
             self.worker.forget_landing(request_id)
@@ -2040,8 +2057,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         retired once it has an outcome -- until then its pages are its load's (`_finish_dropped_landings`, also at every
         iteration tail). Nothing of such a request is committed or handed off (its batch's outputs are never read), a
         save of it is dropped by the worker unless its load landed (the pass's saves exist only if its whole forward
-        was enqueued), a termination that waited for the load completes, and a request still alive restarts. Their
-        passes are released by their loads' outcomes, so the passes after them go on."""
+        was enqueued), a termination that waited for the load completes, and a request still alive restarts."""
         self._landing_open = None
         for request in requests:
             entry = self._landing_requests.pop(request.request_id, None)
@@ -2057,6 +2073,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def _finish_dropped_landings(self) -> None:
         gate = self._landing_gate
+        for reservation_id, ticket in list(self._landing_orphans.items()):
+            if gate.outcome(ticket) is not None:
+                del self._landing_orphans[reservation_id]
+                gate.forget(reservation_id)
         for request_id, (request, ticket, number) in list(self._landing_dropped.items()):
             if gate.outcome(ticket) is None:
                 continue  # its load may still be writing its pages
@@ -2107,7 +2127,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 continue
             _, ticket, number = entry
             passes.add(number)
-            outcome = gate.outcome(ticket)
+            outcome = gate.wait_outcome(ticket, LANDING_JUDGE_WAIT_S)
             if number in self._landing_unwaited:
                 outcome = False
             elif outcome is None:
@@ -2136,6 +2156,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             waits = self._landing_waits.pop(number, None)
             if waits is not None:
                 self._landing_stall_ms.append(waits[0].elapsed_time(waits[1]))
+                self._landing_host_ms.append(waits[3])
         self._log_landings()
         return landed, failed, dropped
 
@@ -2166,7 +2187,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._reoffer_request_ids.add(request.request_id)
 
     def _log_landings(self) -> None:
-        """One INFO line per PREFIX_LANDING_LOG_S: in-pass loads issued, landed, failed; waits; GPU wait percentiles."""
+        """One INFO line per PREFIX_LANDING_LOG_S: in-pass loads issued, landed, failed; waits; host and GPU wait
+        percentiles."""
         now = time.monotonic()
         if self._in_pass_log_t is None:
             self._in_pass_log_t = now
@@ -2175,22 +2197,27 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         if elapsed < PREFIX_LANDING_LOG_S:
             return
         stats = self._landing_stats
-        stalls = sorted(self._landing_stall_ms)
-        stall = (
-            f"p50 {stalls[len(stalls) // 2]:.2f} ms, p90 {stalls[min(len(stalls) - 1, 9 * len(stalls) // 10)]:.2f} ms, "
-            f"p99 {stalls[min(len(stalls) - 1, 99 * len(stalls) // 100)]:.2f} ms, max {stalls[-1]:.2f} ms"
-            if stalls
-            else "none"
-        )
+
+        def percentiles(values):
+            v = sorted(values)
+            if not v:
+                return "none"
+            return (f"p50 {v[len(v) // 2]:.2f} ms, p90 {v[min(len(v) - 1, 9 * len(v) // 10)]:.2f} ms, "
+                    f"p99 {v[min(len(v) - 1, 99 * len(v) // 100)]:.2f} ms, max {v[-1]:.2f} ms")
+
+        stall = percentiles(self._landing_stall_ms)
+        host = percentiles(self._landing_host_ms)
         logger.info(
             f"in-pass loads (rank {mpi_rank()}): over {elapsed:.0f} s, kept {stats['kept']} (parked after all "
             f"{stats['kept_parked']}), passes {stats['passes']} with {stats['loads']} loads, landed {stats['landed']}, "
             f"failed {stats['failed']}, vetoed {stats['vetoed']}, dropped {stats['dropped']}, waits eager "
             f"{stats['waits_eager']} / captured "
-            f"{stats['waits_captured']}, never waited {stats['unwaited']}; GPU wait per pass {stall}"
+            f"{stats['waits_captured']}, never waited {stats['unwaited']}; host wait for the issue per pass {host}; "
+            f"GPU wait per pass {stall}"
         )
         self._landing_stats = defaultdict(int)
         self._landing_stall_ms = []
+        self._landing_host_ms = []
         self._in_pass_log_t = now
 
     def shutdown(self) -> None:

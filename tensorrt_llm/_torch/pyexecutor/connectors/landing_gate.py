@@ -14,96 +14,69 @@
 # limitations under the License.
 """The landing gate: a pass may compute over prefix pages whose load is still in flight (M2 step 2).
 
-A request whose prefix loads from the pool today parks for the pass that binds it: its load cannot land before that
-pass's forward is enqueued. With the gate the request computes in its bind pass, and the forward waits on the GPU, not
-on the host, for its load: the execution stream waits until a per-rank counter G reaches the pass's number before the
-first layer that reads the prefix (gen_dep16_opt/04_impl/CTX_RUNTIME.md section 9.5).
+A request whose prefix loads from the pool today parks for the pass that binds it. With the gate it computes in its
+bind pass: right before the forward's first decoder layer (or its graph launch) the host waits until each load of the
+pass is *issued* -- its copies and its post-load scan enqueued on the loader's stream and its completion event
+recorded -- and the execution stream then waits on those recorded events (cudaStreamWaitEvent). The GPU still overlaps
+the last copies with the launch of the forward; the host never waits for the bytes themselves
+(gen_dep16_opt/04_impl/CTX_RUNTIME.md section 9.5).
+
+Every dependency is one CUDA sees. The first version made the execution stream wait on the GPU (cuStreamWaitValue32)
+for a counter that only the loader's later CUDA work released; CUDA cannot see that dependency, and PW2b 2135940 hung
+two ranks at their first in-pass loads (the loader's own CUDA work could be held behind the wait it was to release).
 
 Rules, each one a hazard a test makes visible when it is taken out:
-  * G is a device word that only ever grows, and only the release stream writes it -- never the host (the host runs a
-    pass ahead of the GPU; a host store could release a pass whose load is still in flight).
-  * Releases go onto the release stream in pass order, one per pass, through a host-side sequencer: pass N's release
-    (wait on each of its loads' completion events, then write G = N) is enqueued only once every one of those events
-    has been recorded -- a stream wait on an event not yet recorded waits for nothing -- and only after pass N-1's
-    release. A pass without loads still releases, in order, so G keeps pace. The stream being FIFO, a later pass whose
-    load lands first cannot release an earlier one.
-  * Each load is released by exactly one of its loader or the watchdog: a compare-and-swap on the load's ticket before
-    its first host-to-device copy. A watchdog that wins (the copy was never enqueued) releases the load failed and its
-    request restarts -- its output and KV are never used; a loader that lost enqueues nothing.
-  * A completion event goes back to the pool only once the release that waits on it has been enqueued (a later
-    record does not affect an enqueued wait), and is not recorded again before that.
+  * The execution stream waits only on recorded events: a cudaStreamWaitEvent on an event not recorded yet waits for
+    nothing, so `wait_issued` returns only events that `issued` checked were recorded.
+  * Each load is resolved by exactly one of its loader, the waiting executor or the watchdog thread: a try-lock on the
+    ticket, taken before the load's first host-to-device copy (a compare-and-swap; never waited on, never released).
+    A load whose claim nobody took within `watchdog_s` of its pass opening is failed: the loader that lost enqueues
+    nothing, the forward runs without it, and its request restarts -- its output and KV are never used.
+  * A load claimed but not issued within `hard_s` is a hang: the waiting executor calls `on_hang` (the full dump, then
+    a loud abort) and raises `LandingHang`.
+  * No lock is shared between the executor, the loader threads and the watchdog thread, and none is held across a
+    blocking or CUDA call: each hand-off is a ticket's own try-lock and threading.Events; the pass table and the
+    counters are the executor thread's alone (the others read copies; a ticket is counted when forgotten).
+  * After issue the loader judges its scan on the host. A load that failed verification fails after its forward ran
+    over it, so its request restarts the same way (`outcome` is False: nothing of it is stored, handed off or
+    committed). `wait_outcome` gives the judgment a moment.
+  * A completion event goes back to the pool only once its ticket is forgotten (after the forward's wait on it was
+    enqueued: a later record does not affect an enqueued wait).
 
-Thread-safe: the executor thread opens and closes passes and enqueues the waits, loader threads claim and land loads,
-the watchdog thread times them out. The CUDA calls go through `StreamOps`, which the CPU tests stand in for.
+The CPU tests stand in for the CUDA events (`event_factory`).
 """
 
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
-NONE, LOADER, WATCHDOG = 0, 1, 2
-_OWNERS = ("none", "loader", "watchdog")
+PENDING, ISSUED, LANDED, FAILED = 0, 1, 2, 3
+NONE, LOADER, EXECUTOR, WATCHDOG = 0, 1, 2, 3
+_STATES = ("pending", "issued", "landed", "failed")
+_OWNERS = ("none", "loader", "executor", "watchdog")
 
 #: Set to 1 for in-pass prefix loads (default off): under attention DP with bind-time prefetch
 #: (TRTLLM_SCHED_BIND_PREFETCH) and page waits (TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES), a request bound to a rank that
-#: would otherwise idle computes its first chunk in its bind pass, over its prefix load still in flight; the pass's
-#: forward waits on the GPU before its first decoder layer (PyExecutor._init_in_pass_loads).
+#: would otherwise idle computes its first chunk in its bind pass, over its prefix load in flight; before its first
+#: decoder layer the forward waits until the load is issued (PyExecutor._init_in_pass_loads).
 IN_PASS_LOADS_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_LOADS"
 #: At most this many in-pass loads per pass on a rank (default 2).
 IN_PASS_MAX_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_MAX"
-#: A load whose copy has not started this many seconds after its pass opened is released failed (default 2.0).
+#: A load whose claim nobody took this many seconds after its pass opened is failed (default 2.0).
 IN_PASS_WATCHDOG_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_WATCHDOG_S"
+#: A load claimed but not issued this many seconds after its pass opened is a hang: dump, then abort (default 60).
+IN_PASS_HARD_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_HARD_S"
+#: How long `wait_issued` sleeps between looks at the clock (it wakes at once on an issue).
+_WAIT_SLICE_S = 0.02
 
 
-def _driver():
-    try:
-        from cuda.bindings import driver
-    except ImportError:  # older cuda-python
-        from cuda import cuda as driver
-    return driver
-
-
-def _check(drv, result) -> None:
-    err = result[0] if isinstance(result, tuple) else result
-    if err != drv.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(f"landing gate: CUDA driver call failed with {err}")
-
-
-class StreamOps:
-    """The gate's three stream operations (cuStreamWaitValue32 GEQ, cuStreamWriteValue32, a stream wait on an event)."""
-
-    def wait_geq(self, stream: int, address: int, value: int) -> None:
-        drv = _driver()
-        _check(
-            drv,
-            drv.cuStreamWaitValue32(
-                drv.CUstream(int(stream)),
-                drv.CUdeviceptr(int(address)),
-                int(value),
-                drv.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
-            ),
-        )
-
-    def write(self, stream: int, address: int, value: int) -> None:
-        drv = _driver()
-        _check(
-            drv,
-            drv.cuStreamWriteValue32(
-                drv.CUstream(int(stream)),
-                drv.CUdeviceptr(int(address)),
-                int(value),
-                drv.CUstreamWriteValue_flags.CU_STREAM_WRITE_VALUE_DEFAULT,
-            ),
-        )
-
-    def wait_event(self, stream, event) -> None:
-        stream.wait_event(event)
+class LandingHang(RuntimeError):
+    """A claimed load was not issued within the hard limit."""
 
 
 class GateEvent:
-    """A load's completion event, as the gate hands it out: it knows whether it has been recorded, so a release is
-    never enqueued on an event not recorded yet (a stream wait on one waits for nothing)."""
+    """A load's completion event, as the gate hands it out: it knows whether it has been recorded, so the execution
+    stream is never made to wait on an event not recorded yet (that wait would wait for nothing)."""
 
     __slots__ = ("raw", "recorded")
 
@@ -116,260 +89,284 @@ class GateEvent:
         self.recorded = True
 
 
-@dataclass
 class LoadTicket:
     """One in-flight load of one pass."""
 
-    pass_no: int
-    reservation_id: int
-    issued_at: float
-    owner: int = NONE
-    event: Optional[GateEvent] = None
-    done: bool = False
+    __slots__ = ("pass_no", "reservation_id", "issued_at", "owner", "state", "why", "lost", "event", "_claim",
+                 "_issued", "_settled")
 
+    def __init__(self, pass_no: int, reservation_id: int, issued_at: float):
+        self.pass_no = pass_no
+        self.reservation_id = reservation_id
+        self.issued_at = issued_at  # when its pass opened it (the watchdog and the hard limit count from here)
+        self.owner = NONE
+        self.state = PENDING
+        self.why = ""
+        self.lost = False  # its loader came after the watchdog or the executor had failed it
+        self.event: Optional[GateEvent] = None
+        self._claim = threading.Lock()  # taken once and never released: the compare-and-swap
+        self._issued = threading.Event()  # issued, or failed before issue
+        self._settled = threading.Event()  # landed or failed: the outcome is final
 
-@dataclass
-class _Pass:
-    number: int
-    tickets: List[LoadTicket] = field(default_factory=list)
-    pending: int = 0
-    closed: bool = False
+    def try_claim(self, owner: int) -> bool:
+        if not self._claim.acquire(blocking=False):
+            return False
+        self.owner = owner
+        return True
+
+    def fail(self, why: str) -> None:
+        """The load ends without its bytes (before or after its issue): its request restarts."""
+        if self.state == LANDED:
+            raise RuntimeError(f"landing gate: reservation {self.reservation_id} failed after it landed")
+        self.why = self.why or why
+        self.state = FAILED
+        self._issued.set()
+        self._settled.set()
+
+    @property
+    def done(self) -> bool:
+        return self._settled.is_set()
 
 
 class LandingGate:
-    """Per-rank release of passes that compute over in-flight loads. See the module docstring for the rules."""
+    """Per-rank bookkeeping of the loads each pass computes over. See the module docstring for the rules."""
 
     def __init__(
         self,
         *,
-        counter_address: int,
-        release_stream,
         event_factory: Callable[[], object],
-        ops: Optional[StreamOps] = None,
         cap_per_pass: int = 2,
         watchdog_s: float = 2.0,
+        hard_s: float = 60.0,
+        on_hang: Optional[Callable[[str], None]] = None,
         clock: Callable[[], float] = time.monotonic,
     ):
-        """`counter_address`: device address of the int32 G (zero at start); `release_stream`: the stream every
-        release goes onto (a torch.cuda.Stream or a stand-in with `cuda_stream` and `wait_event`)."""
-        self._lock = threading.Lock()
-        self._address = int(counter_address)
-        self._release = release_stream
-        self._ops = ops or StreamOps()
         self._new_event = event_factory
-        self._pool: List[object] = []
         self._cap = max(1, int(cap_per_pass))
         self._watchdog_s = float(watchdog_s)
+        self._hard_s = float(hard_s)
+        self._on_hang = on_hang
         self._clock = clock
+        self._pool: List[GateEvent] = []  # appended by the executor thread, popped by loaders (atomic list ops)
         self._next_pass = 1
-        self._next_release = 1
-        self._passes: Dict[int, _Pass] = {}
-        self._failed: set = set()
-        self.stats = {"passes": 0, "loads": 0, "landed": 0, "loader_failed": 0, "watchdog": 0, "lost_claims": 0}
-
-    @property
-    def counter_address(self) -> int:
-        return self._address
+        # The executor thread's alone; the watchdog thread and the hang dump read copies.
+        self._passes: Dict[int, List[LoadTicket]] = {}
+        self._closed: set = set()
+        self._live: Dict[int, LoadTicket] = {}
+        #: Executor thread only (a ticket is counted when forgotten).
+        self.stats = {"passes": 0, "loads": 0, "issued": 0, "landed": 0, "failed_unclaimed": 0,
+                      "failed_loader": 0, "failed_after_issue": 0, "lost_claims": 0}
 
     # ---- the executor thread ----
 
     def begin_pass(self) -> int:
-        """Open the next pass (one per forward); returns its number N."""
-        with self._lock:
-            number = self._next_pass
-            self._next_pass += 1
-            self._passes[number] = _Pass(number)
-            self.stats["passes"] += 1
-            return number
+        """Open the next pass (one per forward that computes over in-pass loads); returns its number."""
+        number = self._next_pass
+        self._next_pass += 1
+        self._passes[number] = []
+        self.stats["passes"] += 1
+        return number
 
     def add_load(self, number: int, reservation_id: int) -> Optional[LoadTicket]:
-        """Register an in-flight load pass `number` computes over; None when the pass already holds `cap_per_pass`."""
-        with self._lock:
-            entry = self._passes[number]
-            if entry.closed or len(entry.tickets) >= self._cap:
-                return None
-            ticket = LoadTicket(number, reservation_id, self._clock())
-            entry.tickets.append(ticket)
-            entry.pending += 1
-            self.stats["loads"] += 1
-            return ticket
+        """Register an in-flight load pass `number` computes over; None when the pass is closed or full."""
+        tickets = self._passes[number]
+        if number in self._closed or len(tickets) >= self._cap:
+            return None
+        ticket = LoadTicket(number, reservation_id, self._clock())
+        tickets.append(ticket)
+        self._live[reservation_id] = ticket
+        self.stats["loads"] += 1
+        return ticket
 
     def close_pass(self, number: int) -> None:
-        """No more loads for pass `number`; its release goes out (in order) once they all land or fail."""
-        with self._lock:
-            self._passes[number].closed = True
-            self._release_ready()
+        """No more loads for pass `number` (a pass that got none is gone at once: nothing waits for it)."""
+        if not self._passes.get(number):
+            self._passes.pop(number, None)
+            return
+        self._closed.add(number)
 
     def has_loads(self, number: int) -> bool:
-        with self._lock:
-            entry = self._passes.get(number)
-            return bool(entry and entry.tickets)
+        return bool(self._passes.get(number))
 
-    def wait_on(self, stream: int, number: int) -> None:
-        """Make the work enqueued on `stream` after this call wait until pass `number` is released (no CPU block)."""
-        self._ops.wait_geq(stream, self._address, number)
+    def wait_issued(self, number: int) -> Tuple[List[GateEvent], List[int]]:
+        """Block until every load of pass `number` is issued or failed. Returns the recorded completion events of the
+        issued ones, for the execution stream to wait on, and the reservations this call failed: a load nobody
+        claimed within `watchdog_s` is failed here (this thread wins its claim; the caller reports it like the
+        watchdog's). One claimed but not issued within `hard_s` calls `on_hang`, then raises `LandingHang`."""
+        events: List[GateEvent] = []
+        unclaimed: List[int] = []
+        for ticket in list(self._passes.get(number, ())):
+            while not ticket._issued.is_set():
+                age = self._clock() - ticket.issued_at
+                if age >= self._watchdog_s and ticket.owner == NONE and ticket.try_claim(EXECUTOR):
+                    ticket.fail("unclaimed")
+                    unclaimed.append(ticket.reservation_id)
+                    break
+                if age >= self._hard_s:
+                    self._hang(ticket, age)
+                ticket._issued.wait(_WAIT_SLICE_S)
+            if ticket.state in (ISSUED, LANDED):
+                event = ticket.event
+                if event is None or not event.recorded:
+                    raise RuntimeError(
+                        f"landing gate: reservation {ticket.reservation_id} is issued without a recorded completion "
+                        "event (the stream would wait for nothing)"
+                    )
+                events.append(event)
+        return events, unclaimed
+
+    def _hang(self, ticket: LoadTicket, age: float) -> None:
+        text = (
+            f"landing gate: in-pass load {ticket.reservation_id} of pass {ticket.pass_no} was claimed by the "
+            f"{_OWNERS[ticket.owner]} but not issued {age:.1f} s after its pass opened (limit {self._hard_s:g} s)"
+        )
+        if self._on_hang is not None:
+            self._on_hang(text)
+        raise LandingHang(text)
 
     def outcome(self, ticket: LoadTicket) -> Optional[bool]:
-        """None while the load is in flight; True once it landed (its completion event is recorded, so its pass's
-        release follows its bytes), False once it was released without them (watchdog or loader failure)."""
-        with self._lock:
-            if not ticket.done:
-                return None
-            return ticket.event is not None
+        """None while the load is in flight or being judged; True once it landed (issued, its scan clean); False once
+        it failed (not claimed in time, its loader failed, or its scan failed after the issue)."""
+        if not ticket._settled.is_set():
+            return None
+        return ticket.state == LANDED
+
+    def wait_outcome(self, ticket: LoadTicket, timeout_s: float) -> Optional[bool]:
+        """`outcome`, giving the loader's judgment up to `timeout_s` (any thread)."""
+        ticket._settled.wait(timeout_s)
+        return self.outcome(ticket)
 
     def failed(self, reservation_id: int) -> bool:
-        """Whether a load was released without its bytes (watchdog or loader failure): its request must restart."""
-        with self._lock:
-            return reservation_id in self._failed
+        """Whether a live load failed (its request must restart)."""
+        ticket = self._live.get(reservation_id)
+        return ticket is not None and ticket.state == FAILED
 
     def forget(self, reservation_id: int) -> None:
-        with self._lock:
-            self._failed.discard(reservation_id)
+        """The executor settled the load; its completion event may be recorded again from here on."""
+        ticket = self._live.pop(reservation_id, None)
+        if ticket is None:
+            return
+        self.stats["issued"] += ticket.event is not None
+        self.stats["lost_claims"] += ticket.lost
+        if ticket.state == LANDED:
+            self.stats["landed"] += 1
+        elif ticket.state == FAILED:
+            key = {"unclaimed": "failed_unclaimed", "after issue": "failed_after_issue"}.get(ticket.why,
+                                                                                              "failed_loader")
+            self.stats[key] += 1
+        if ticket.event is not None:
+            self._pool.append(ticket.event)
+        tickets = self._passes.get(ticket.pass_no)
+        if tickets is not None:
+            tickets[:] = [t for t in tickets if t is not ticket]
+            if not tickets and ticket.pass_no in self._closed:
+                del self._passes[ticket.pass_no]
+                self._closed.discard(ticket.pass_no)
 
     # ---- loader threads ----
 
     def event(self) -> GateEvent:
-        """A completion event for a load, to be recorded on its stream after its copies and their verification (from
-        the pool when one is free)."""
-        with self._lock:
-            event = self._pool.pop() if self._pool else GateEvent(self._new_event())
-            event.recorded = False
-            return event
+        """A completion event for a load, to be recorded on its stream after its copies and scan are enqueued."""
+        try:
+            event = self._pool.pop()
+        except IndexError:
+            event = GateEvent(self._new_event())
+        event.recorded = False
+        return event
 
     def claim(self, ticket: LoadTicket) -> bool:
-        """Before the load's first host-to-device copy: True if the loader owns the release now, False if the watchdog
-        took it (the loader then enqueues nothing)."""
-        with self._lock:
-            if ticket.owner == NONE:
-                ticket.owner = LOADER
-                return True
-            self.stats["lost_claims"] += 1
-            return False
+        """Before the load's first host-to-device copy: True if the loader owns the load now, False if the watchdog or
+        the waiting executor already failed it (the loader then enqueues nothing)."""
+        if ticket.try_claim(LOADER):
+            return True
+        ticket.lost = True
+        return False
 
-    def landed(self, ticket: LoadTicket, event) -> None:
-        """The load's completion `event` is recorded on its stream (after the copies and their verification)."""
-        with self._lock:
-            if ticket.owner != LOADER or ticket.done:
-                raise RuntimeError(f"landing gate: reservation {ticket.reservation_id} landed without its claim")
-            if not getattr(event, "recorded", False):
-                raise RuntimeError(
-                    f"landing gate: reservation {ticket.reservation_id} landed with an event not recorded yet "
-                    "(its release would wait for nothing)"
-                )
-            ticket.event = event
-            ticket.done = True
-            self._passes[ticket.pass_no].pending -= 1
-            self.stats["landed"] += 1
-            self._release_ready()
+    def issued(self, ticket: LoadTicket, event: GateEvent) -> None:
+        """The load's copies and scan are enqueued and its completion `event` is recorded after them: the forward
+        may go (its stream waits on `event`)."""
+        if ticket.owner != LOADER or ticket.state != PENDING:
+            raise RuntimeError(
+                f"landing gate: reservation {ticket.reservation_id} issued by a {_OWNERS[ticket.owner]} owner in state "
+                f"{_STATES[ticket.state]}"
+            )
+        if not getattr(event, "recorded", False):
+            raise RuntimeError(
+                f"landing gate: reservation {ticket.reservation_id} issued with an event not recorded yet (the forward "
+                "would wait for nothing)"
+            )
+        ticket.event = event
+        ticket.state = ISSUED
+        ticket._issued.set()
 
-    def loader_failed(self, ticket: LoadTicket) -> None:
-        """The load failed (before or after its claim): its pass is released without it and its request restarts.
-        The caller has synchronized whatever copies it enqueued for the load."""
-        with self._lock:
-            if ticket.done:
-                return
-            ticket.done = True
-            if ticket.owner == NONE:
-                ticket.owner = LOADER
-            self._failed.add(ticket.reservation_id)
-            self._passes[ticket.pass_no].pending -= 1
-            self.stats["loader_failed"] += 1
-            self._release_ready()
-
-    # ---- the watchdog ----
-
-    def landed_after(self, ticket: LoadTicket, stream) -> None:
-        """What a loader does once its copies (and their verification) are enqueued on `stream`: record a completion
-        event there and report it."""
+    def issued_after(self, ticket: LoadTicket, stream) -> GateEvent:
+        """What a loader does once its copies and scan are enqueued on `stream`: record a completion event there and
+        issue the load."""
         event = self.event()
         event.record(stream)
-        self.landed(ticket, event)
+        self.issued(ticket, event)
+        return event
+
+    def landed(self, ticket: LoadTicket) -> None:
+        """After the issue: the load's scan found its pages clean. Its outcome is final."""
+        if ticket.state != ISSUED:
+            raise RuntimeError(
+                f"landing gate: reservation {ticket.reservation_id} landed in state {_STATES[ticket.state]}"
+            )
+        ticket.state = LANDED
+        ticket._settled.set()
+
+    def loader_failed(self, ticket: LoadTicket) -> None:
+        """The load failed: before its issue (the caller has synchronized whatever it enqueued; the forward goes on
+        without it) or after it (its forward ran over pages that failed verification). Its request restarts."""
+        if ticket.done:
+            return
+        if ticket.state == ISSUED:
+            ticket.fail("after issue")
+            return
+        if ticket.owner == NONE:
+            ticket.try_claim(LOADER)  # lost to the watchdog or the executor: their failure stands
+        ticket.fail("loader")
+
+    # ---- the watchdog thread ----
 
     def scan(self) -> List[int]:
-        """Time out the loads past `watchdog_s` whose copy was never enqueued; returns the reservations it released
-        (failed: their requests restart)."""
+        """Fail the loads nobody claimed within `watchdog_s`; returns their reservations (their requests restart)."""
         released: List[int] = []
-        with self._lock:
-            now = self._clock()
-            for entry in self._passes.values():
-                for ticket in entry.tickets:
-                    if ticket.done or ticket.owner != NONE or now - ticket.issued_at < self._watchdog_s:
-                        continue
-                    ticket.owner = WATCHDOG
-                    ticket.done = True
-                    self._failed.add(ticket.reservation_id)
-                    entry.pending -= 1
-                    self.stats["watchdog"] += 1
-                    released.append(ticket.reservation_id)
-            if released:
-                self._release_ready()
+        now = self._clock()
+        for ticket in list(self._live.values()):
+            if (not ticket._issued.is_set() and ticket.owner == NONE and now - ticket.issued_at >= self._watchdog_s
+                    and ticket.try_claim(WATCHDOG)):
+                ticket.fail("unclaimed")
+                released.append(ticket.reservation_id)
         return released
 
     # ---- the hang dump (hang_dump.py) ----
 
     def snapshot(self) -> str:
-        """The passes and their tickets (host state; the gate lock for at most 1 s, no CUDA call)."""
-        if not self._lock.acquire(timeout=1.0):
-            return "landing gate: its lock has been held for over 1 s"
-        try:
-            now = self._clock()
-            lines = [f"landing gate: next pass {self._next_pass}, next release {self._next_release}, {self.stats}"]
-            for number, entry in sorted(self._passes.items()):
-                lines.append(f"  pass {number}: closed {entry.closed}, {entry.pending} pending")
-                for ticket in entry.tickets:
-                    recorded = ticket.event is not None and ticket.event.recorded
-                    lines.append(
-                        f"    reservation {ticket.reservation_id}: owner {_OWNERS[ticket.owner]}, done {ticket.done}, "
-                        f"issued {now - ticket.issued_at:.1f} s ago, completion event "
-                        f"{'recorded' if recorded else 'none'}"
-                    )
-            return "\n".join(lines)
-        finally:
-            self._lock.release()
-
-    def query_device(self) -> str:
-        """G, the release stream and the tickets' completion events, queried (CUDA calls, outside the lock)."""
-        if not self._lock.acquire(timeout=1.0):
-            return "landing gate: its lock has been held for over 1 s"
-        try:
-            events = [(t.reservation_id, t.event) for entry in self._passes.values() for t in entry.tickets
-                      if t.event is not None]
-        finally:
-            self._lock.release()
-        lines = [f"landing gate release stream {int(self._release.cuda_stream):#x} idle {self._release.query()}"]
-        counter = getattr(self, "_counter", None)
-        if counter is not None:
-            lines.append(f"landing gate counter G = {int(counter.cpu().item())}")
-        lines += [f"reservation {rid}: completion event done {event.raw.query()}" for rid, event in events]
+        """The live loads (host state, no lock, no CUDA call)."""
+        now = self._clock()
+        lines = [f"landing gate: next pass {self._next_pass}, {dict(self.stats)}"]
+        for ticket in sorted(list(self._live.values()), key=lambda t: (t.pass_no, t.reservation_id)):
+            lines.append(
+                f"  pass {ticket.pass_no} reservation {ticket.reservation_id}: {_STATES[ticket.state]}"
+                f"{' (' + ticket.why + ')' if ticket.why else ''}, owner {_OWNERS[ticket.owner]}, opened "
+                f"{now - ticket.issued_at:.1f} s ago, completion event "
+                f"{'recorded' if ticket.event is not None and ticket.event.recorded else 'none'}"
+            )
         return "\n".join(lines)
 
-    # ---- the sequencer (under the lock) ----
-
-    def _release_ready(self) -> None:
-        while True:
-            entry = self._passes.get(self._next_release)
-            if entry is None or not entry.closed or entry.pending:
-                return
-            for ticket in entry.tickets:
-                if ticket.event is not None:
-                    self._ops.wait_event(self._release, ticket.event.raw)
-            self._ops.write(self._release.cuda_stream, self._address, entry.number)
-            # The waits are enqueued: their events may be recorded again from here on.
-            self._pool.extend(ticket.event for ticket in entry.tickets if ticket.event is not None)
-            del self._passes[entry.number]
-            self._next_release += 1
+    def query_device(self) -> str:
+        """Whether each live load's completion event has completed (CUDA queries: may block in a stuck driver)."""
+        return "\n".join(
+            f"landing gate reservation {ticket.reservation_id}: completion event done {ticket.event.raw.query()}"
+            for ticket in list(self._live.values())
+            if ticket.event is not None
+        ) or "landing gate: no recorded completion events"
 
 
-def make_device_gate(device: int, **kwargs) -> LandingGate:
-    """A gate on `device`: G is an int32 device tensor (kept alive by the gate), the release stream a new stream."""
+def make_gate(**kwargs) -> LandingGate:
+    """A gate whose completion events are CUDA events."""
     import torch
 
-    counter = torch.zeros(1, dtype=torch.int32, device=device)
-    gate = LandingGate(
-        counter_address=counter.data_ptr(),
-        release_stream=torch.cuda.Stream(device=device),
-        event_factory=lambda: torch.cuda.Event(),
-        **kwargs,
-    )
-    gate._counter = counter
-    return gate
+    return LandingGate(event_factory=lambda: torch.cuda.Event(), **kwargs)

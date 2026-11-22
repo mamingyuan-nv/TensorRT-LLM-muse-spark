@@ -22,13 +22,12 @@ byte for byte; their outstanding saves retire either way. A save queued after th
 and recomputes) is its own again and is stored.
 
 The real worker on one GPU (its KV pool a device tensor, the real device-to-host copies) over an in-process store that
-keeps what it is handed (test_mooncake_store_copy_on_save_wait.py); the gate is the real one over recorded stream
-operations (only outcomes reach the save thread). Each test holds the save thread in an earlier pass's put while the
-outcome is decided, as in serving, where the pass's forward waits for its release.
+keeps what it is handed (test_mooncake_store_copy_on_save_wait.py); the gate is the real one with stand-in completion
+events (only outcomes reach the save thread). Each test holds the save thread in an earlier pass's put while the
+outcome is decided, as in serving, where a load's scan is judged after its forward was let go.
 """
 
 import threading
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -54,37 +53,13 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.metadata import (
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
-class Ops:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self.writes = []
-
-    def wait_geq(self, stream, address, value):
-        pass
-
-    def write(self, stream, address, value):
-        with self._lock:
-            self.writes.append(value)
-
-    def wait_event(self, stream, event):
-        pass
-
-
 class RawEvent:
     def record(self, stream=None):
         pass
 
 
 def gated(worker):
-    gate = LG.LandingGate(
-        counter_address=0x1000,
-        release_stream=SimpleNamespace(cuda_stream=0),
-        event_factory=RawEvent,
-        ops=Ops(),
-        cap_per_pass=2,
-        watchdog_s=1e9,
-        clock=lambda: 0.0,
-    )
+    gate = LG.LandingGate(event_factory=RawEvent, cap_per_pass=2, watchdog_s=1e9, hard_s=2e9, clock=lambda: 0.0)
     worker.set_landing_gate(gate)
     return gate
 
@@ -100,7 +75,8 @@ def in_pass(worker, gate, request_id, reservation_id):
 
 def land(gate, ticket):
     assert gate.claim(ticket)
-    gate.landed_after(ticket, None)
+    gate.issued_after(ticket, None)
+    gate.landed(ticket)
 
 
 def save(worker, passes):
@@ -116,17 +92,21 @@ def save(worker, passes):
     worker.wait_for_save(torch.cuda.current_stream())
 
 
-def run_case(fake, worker, passes, failed_rid, landed_rid, hold=True):
+def run_case(fake, worker, passes, failed_rid, landed_rid, hold=True, after_issue=False):
     """Queue `passes` with in-pass tickets for `failed_rid` (and `landed_rid`), decide their outcomes -- with `hold`,
     after the pass is queued, while the (single) save thread is held in an earlier pass's put, as in serving, where the
-    outcome is decided before the pass's forward completes -- then let every save retire."""
+    outcome is decided before the pass's forward completes -- then let every save retire. With `after_issue` the
+    failed load was issued first (its forward let go) and its scan fails afterwards."""
     gate = gated(worker)
     tickets = {failed_rid: in_pass(worker, gate, failed_rid, 100 + failed_rid)}
     if landed_rid is not None:
         tickets[landed_rid] = in_pass(worker, gate, landed_rid, 100 + landed_rid)
+    if after_issue:
+        assert gate.claim(tickets[failed_rid])
+        gate.issued_after(tickets[failed_rid], None)
 
     def decide():
-        gate.loader_failed(tickets[failed_rid])  # watchdog or loader: released without its bytes
+        gate.loader_failed(tickets[failed_rid])  # watchdog, loader or scan: failed without good bytes
         if landed_rid is not None:
             land(gate, tickets[landed_rid])
 
@@ -171,6 +151,32 @@ def test_a_pass_saved_in_pieces_drops_the_failed_request_in_every_piece(store, m
         # Decided before the pass is handed over: its pieces wait for ring room the held save thread would not free.
         run_case(store, worker, passes, failed_rid=2, landed_rid=1, hold=False)
         check(worker, store, pages, passes, failed_rid=2)
+
+
+def test_a_load_whose_scan_failed_after_the_issue_keeps_its_request_out_of_the_store(store, monkeypatch):  # noqa: F811
+    set_ring(monkeypatch, 12)
+    pages = device_pages()
+    passes = {1: [0, 1, 2], 2: [3, 4, 5]}
+    with make_worker(store, pages) as worker:
+        run_case(store, worker, passes, failed_rid=2, landed_rid=1, after_issue=True)
+        check(worker, store, pages, passes, failed_rid=2)
+
+
+def test_a_save_waits_for_the_judgment_of_a_load_issued_before_it(store, monkeypatch):  # noqa: F811
+    """The forward was let go at the issue; the pass's save reaches the save thread before the loader judged its
+    scan: it waits for the judgment (LANDING_SAVE_WAIT_S) instead of dropping the pages."""
+    set_ring(monkeypatch, 12)
+    pages = device_pages()
+    with make_worker(store, pages) as worker:
+        gate = gated(worker)
+        ticket = in_pass(worker, gate, 2, 102)
+        assert gate.claim(ticket)
+        gate.issued_after(ticket, None)
+        save(worker, {2: [3, 4]})
+        threading.Timer(0.3, gate.landed, args=(ticket,)).start()
+        wait_until(lambda: None not in stored(worker, store, 2, [3, 4]).values())
+        assert stored(worker, store, 2, [3, 4]) == {3: page_bytes(pages, 3), 4: page_bytes(pages, 4)}
+        assert worker._landing_dropped == [0, 0, 0]
 
 
 def test_without_copy_on_save_the_failed_request_is_not_put(store, monkeypatch):  # noqa: F811

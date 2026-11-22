@@ -12,24 +12,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The landing gate's ordering rules (connectors/landing_gate.py), on a CPU model of CUDA streams.
+"""The landing gate's rules (connectors/landing_gate.py), on a CPU model of CUDA streams.
 
-What matters: a pass's compute never reads a prefix page before that page's own load landed -- when the next pass's
-load lands first, when a load times out and its loader comes back late, when the host runs passes ahead of the GPU,
-when one pass holds two loads, and when a release would wait on an event not recorded yet. Every case runs twice: with
-the gate as written the compute reads the loaded bytes; with the one guard that case is about taken out it reads stale
-bytes -- so each test can see the bug it guards against.
+What matters: a pass's compute never reads a prefix page before that page's own copy is done -- when a pass holds two
+loads that issue at different times, when a loader reports its load before recording its event -- a load nobody
+claimed is failed by the waiting executor even with no watchdog thread, a loader that comes back after its load was
+failed writes nothing, a claimed load that never issues is a loud hang, and no lock of the gate can hold the watchdog
+or the hang dump while a loader is stuck between its claim and its issue. Where a case is about one guard it runs
+twice: with the gate as written it passes; with that guard taken out by a stand-in gate it fails -- so each test can
+see the bug it guards against.
 
 The model keeps CUDA's semantics where the gate depends on them: a stream runs its work in order; an event completes
-when its stream reaches it; a stream wait on an event that was never recorded waits for nothing; a wait on the counter
-holds the stream until the counter reaches the value. The GPU test (kv_cache_manager_v2_tests) repeats the cases on
-real streams with byte compares.
+when its stream reaches it; a stream wait on an event never recorded waits for nothing. The GPU test
+(kv_cache_manager_v2_tests/test_landing_gate_gpu.py) repeats the ordering cases on real streams with byte compares.
 """
 
-import itertools
 import queue
 import threading
 import time
+
+import pytest
 
 from tensorrt_llm._torch.pyexecutor.connectors import landing_gate as LG
 
@@ -37,34 +39,14 @@ TIMEOUT = 10.0
 #: How long a case lets the compute run while a copy is still held: a gate as written keeps the read waiting, a
 #: broken one lets it read the stale bytes within this window.
 SETTLE_S = 0.5
-_HANDLES = itertools.count(1)
-
-
-class Device:
-    def __init__(self):
-        self.cond = threading.Condition()
-        self.words = {}
-        self.pages = {}
-
-    def write(self, address, value):
-        with self.cond:
-            self.words[address] = value
-            self.cond.notify_all()
-
-    def wait_geq(self, address, value):
-        with self.cond:
-            self.cond.wait_for(lambda: self.words.get(address, 0) >= value, TIMEOUT)
 
 
 class Stream:
     """Runs its work in order on its own thread."""
 
-    _handles = {}
-
     def __init__(self, name):
         self.name = name
-        self.cuda_stream = next(_HANDLES)
-        Stream._handles[self.cuda_stream] = self
+        self.cuda_stream = id(self)
         self._work = queue.Queue()
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"model-stream-{name}")
         self._thread.start()
@@ -106,19 +88,8 @@ class Event:
     def snapshot(self):
         return self._latest
 
-
-class Ops:
-    def __init__(self, device):
-        self.device = device
-
-    def wait_geq(self, stream, address, value):
-        Stream._handles[stream].enqueue(lambda: self.device.wait_geq(address, value))
-
-    def write(self, stream, address, value):
-        Stream._handles[stream].enqueue(lambda: self.device.write(address, value))
-
-    def wait_event(self, stream, event):
-        stream.wait_event(event)
+    def query(self):
+        return self._latest is None or self._latest.is_set()
 
 
 class Clock:
@@ -133,20 +104,16 @@ class Bench:
     """One rank: the gate, the execution stream, a loader stream per load, and the pages."""
 
     def __init__(self, gate_cls=LG.LandingGate, **gate_kwargs):
-        self.device = Device()
-        self.release = Stream("release")
         self.exec = Stream("exec")
         self.loaders = []
         self.clock = Clock()
-        self.gate = gate_cls(
-            counter_address=0x1000,
-            release_stream=self.release,
-            event_factory=Event,
-            ops=Ops(self.device),
-            clock=self.clock,
-            **gate_kwargs,
-        )
+        self.hangs = []
+        gate_kwargs.setdefault("on_hang", self.hangs.append)
+        self.gate = gate_cls(event_factory=Event, clock=self.clock, **gate_kwargs)
+        self.pages = {}
         self.reads = {}
+        self.forward_error = []
+        self.unclaimed = None
 
     def loader(self):
         stream = Stream(f"loader{len(self.loaders)}")
@@ -155,99 +122,115 @@ class Bench:
 
     def h2d(self, stream, page, data, hold=None):
         """Enqueue a host-to-device copy of `data` into `page` on `stream`, held until `hold` is set."""
+
         def copy():
             if hold is not None:
                 assert hold.wait(TIMEOUT)
-            self.device.pages[page] = data
+            self.pages[page] = data
+
         stream.enqueue(copy)
 
-    def land(self, ticket, stream):
-        """What the loader does after its copies: record the completion event on its stream and report it."""
-        event = self.gate.event()
-        event.record(stream)
-        self.gate.landed(ticket, event)
+    def forward(self, number, pages, label):
+        """The pass's forward, on a thread of its own (its host waits): wait for the issue, make the execution stream
+        wait on the events, read `pages`. Returns the thread."""
 
-    def compute(self, number, page, label, hold=None):
-        """The pass's forward on the execution stream: wait for its release when it has loads, then read `page`."""
-        if self.gate.has_loads(number):
-            self.gate.wait_on(self.exec.cuda_stream, number)
+        def run():
+            try:
+                events, self.unclaimed = self.gate.wait_issued(number)
+            except LG.LandingHang as exc:
+                self.forward_error.append(exc)
+                return
+            for event in events:
+                self.exec.wait_event(event.raw)
+            self.exec.enqueue(lambda: self.reads.__setitem__(label, [self.pages.get(p) for p in pages]))
 
-        def read():
-            if hold is not None:
-                assert hold.wait(TIMEOUT)
-            self.reads[label] = self.device.pages.get(page)
-        self.exec.enqueue(read)
+        thread = threading.Thread(target=run, daemon=True, name=f"forward-{label}")
+        thread.start()
+        return thread
 
-    def settle(self, expected):
+    def settle(self, label):
         """Give the compute SETTLE_S to read while copies are still held (see SETTLE_S)."""
         deadline = time.monotonic() + SETTLE_S
-        while len(self.reads) < expected and time.monotonic() < deadline:
+        while label not in self.reads and time.monotonic() < deadline:
             time.sleep(0.01)
 
     def finish(self):
         self.exec.drain()
-        for stream in [self.release, self.exec, *self.loaders]:
+        for stream in [self.exec, *self.loaders]:
             stream.close()
 
 
 # ---- the guards, each taken out by a stand-in gate ----
 
 
-class OutOfOrderGate(LG.LandingGate):
-    """Releases any pass whose loads are in, not only the next one in order."""
+class FirstLoadGate(LG.LandingGate):
+    """Lets the forward go once the first load of its pass is issued."""
 
-    def _release_ready(self):
-        for number in sorted(self._passes):
-            entry = self._passes[number]
-            if entry.closed and not entry.pending:
-                for ticket in entry.tickets:
-                    if ticket.event is not None:
-                        self._ops.wait_event(self._release, ticket.event.raw)
-                self._ops.write(self._release.cuda_stream, self._address, number)
-                del self._passes[number]
+    def wait_issued(self, number):
+        first = self._passes[number][0]
+        assert first._issued.wait(TIMEOUT)
+        return [first.event], []
 
 
-class HostWriteGate(LG.LandingGate):
-    """Releases a pass without loads by writing the counter itself (not on the release stream)."""
+class UncheckedEventGate(LG.LandingGate):
+    """Takes an issue whose event is not recorded yet."""
 
-    def close_pass(self, number):
-        with self._lock:
-            entry = self._passes[number]
-            entry.closed = True
-            if not entry.tickets:
-                self._host_device.write(self._address, number)  # a host store to the (mapped) word
-                del self._passes[number]
-                self._next_release = max(self._next_release, number + 1)
-                return
-            self._release_ready()
+    def issued(self, ticket, event):
+        ticket.event = event
+        ticket.state = LG.ISSUED
+        ticket._issued.set()
 
-
-class FirstEventGate(LG.LandingGate):
-    """Releases a pass once one of its loads landed."""
-
-    def landed(self, ticket, event):
-        with self._lock:
-            ticket.event = event
-            ticket.done = True
-            entry = self._passes.get(ticket.pass_no)
-            if entry is None:  # already released by the first one
-                return
-            entry.pending = 0
-            for other in entry.tickets:
-                other.done = True
-            self._release_ready()
+    def wait_issued(self, number):
+        events = []
+        for ticket in self._passes[number]:
+            assert ticket._issued.wait(TIMEOUT)
+            events.append(ticket.event)
+        return events, []
 
 
 class NoClaimGate(LG.LandingGate):
-    """Lets a loader the watchdog already released go on and copy."""
+    """Lets a loader whose load was already failed go on and copy."""
 
     def claim(self, ticket):
         ticket.owner = LG.LOADER
         return True
 
 
+class WatchdogOnlyGate(LG.LandingGate):
+    """The waiting executor never fails an unclaimed load itself: it relies on the watchdog thread."""
+
+    def wait_issued(self, number):
+        events = []
+        for ticket in self._passes[number]:
+            while not ticket._issued.is_set():
+                if self._clock() - ticket.issued_at >= self._hard_s:
+                    self._hang(ticket, self._clock() - ticket.issued_at)
+                ticket._issued.wait(0.01)
+        return events, []
+
+
+class SharedLockGate(LG.LandingGate):
+    """Holds one lock from a load's claim to its issue, as the first version held its lock across CUDA calls."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.lock = threading.Lock()
+
+    def claim(self, ticket):
+        self.lock.acquire()
+        return super().claim(ticket)
+
+    def issued(self, ticket, event):
+        super().issued(ticket, event)
+        self.lock.release()
+
+    def scan(self):
+        with self.lock:
+            return super().scan()
+
+
 def run_both(case):
-    """The case with the gate as written must read the loaded bytes; with its guard taken out, stale ones."""
+    """The case with the gate as written must pass; with its guard taken out, fail."""
     good = case(LG.LandingGate)
     assert good["ok"], good
     broken = case(case.broken_gate)
@@ -257,212 +240,231 @@ def run_both(case):
 # ---- the cases ----
 
 
-def next_pass_lands_first(gate_cls):
+def two_loads_issue_apart(gate_cls):
     bench = Bench(gate_cls)
-    late_a = threading.Event()
-    n1 = bench.gate.begin_pass()
-    t1 = bench.gate.add_load(n1, 101)
-    bench.gate.close_pass(n1)
-    n2 = bench.gate.begin_pass()
-    t2 = bench.gate.add_load(n2, 102)
-    bench.gate.close_pass(n2)
-    bench.compute(n1, "A", "pass1")
-    bench.compute(n2, "B", "pass2")
-    la, lb = bench.loader(), bench.loader()
-    assert bench.gate.claim(t2)
-    bench.h2d(lb, "B", "loaded-B")
-    bench.land(t2, lb)  # pass 2's load lands first
-    assert bench.gate.claim(t1)
-    bench.h2d(la, "A", "loaded-A", hold=late_a)
-    bench.land(t1, la)
-    bench.settle(1)
-    late_a.set()
+    number = bench.gate.begin_pass()
+    t1 = bench.gate.add_load(number, 11)
+    t2 = bench.gate.add_load(number, 12)
+    bench.gate.close_pass(number)
+    s1, s2 = bench.loader(), bench.loader()
+    assert bench.gate.claim(t1) and bench.gate.claim(t2)
+    hold1, hold2 = threading.Event(), threading.Event()
+    bench.h2d(s1, "a", "loaded-a", hold1)
+    bench.gate.issued_after(t1, s1)
+    forward = bench.forward(number, ["a", "b"], "pass")
+    time.sleep(0.05)
+    bench.h2d(s2, "b", "loaded-b", hold2)  # the second load issues after the forward started waiting
+    bench.gate.issued_after(t2, s2)
+    hold1.set()
+    bench.settle("pass")  # the second copy is still held
+    hold2.set()
+    forward.join(TIMEOUT)
     bench.finish()
-    return {"ok": bench.reads == {"pass1": "loaded-A", "pass2": "loaded-B"}, "reads": bench.reads}
+    return {"ok": bench.reads.get("pass") == ["loaded-a", "loaded-b"], "reads": bench.reads}
 
 
-next_pass_lands_first.broken_gate = OutOfOrderGate
+two_loads_issue_apart.broken_gate = FirstLoadGate
 
 
-def timed_out_load_and_its_late_loader(gate_cls):
-    bench = Bench(gate_cls, watchdog_s=1.0)
-    hold_compute = threading.Event()
-    n1 = bench.gate.begin_pass()
-    stuck = bench.gate.add_load(n1, 201)  # its loader is stuck before its copy
-    bench.gate.close_pass(n1)
-    bench.clock.now = 5.0
-    assert bench.gate.scan() == [201] and bench.gate.failed(201)
-    # Pass 1 is released failed (its output is discarded); its page is reused by pass 2's load.
-    n2 = bench.gate.begin_pass()
-    t2 = bench.gate.add_load(n2, 202)
-    bench.gate.close_pass(n2)
-    bench.compute(n2, "P", "pass2", hold=hold_compute)
-    lb = bench.loader()
-    assert bench.gate.claim(t2)
-    bench.h2d(lb, "P", "loaded-pass2")
-    bench.land(t2, lb)
-    lb.drain()
-    # The stuck loader comes back: it may copy only if it still owns its load.
-    la = bench.loader()
-    if bench.gate.claim(stuck):
-        bench.h2d(la, "P", "stale-pass1")
-    la.drain()
-    hold_compute.set()
-    bench.finish()
-    return {"ok": bench.reads == {"pass2": "loaded-pass2"}, "reads": bench.reads, "lost": bench.gate.stats["lost_claims"]}
-
-
-timed_out_load_and_its_late_loader.broken_gate = NoClaimGate
-
-
-def host_runs_ahead(gate_cls):
+def issue_before_record(gate_cls):
+    """A loader that reports its load before it recorded the event: refused, so it records first and reports again."""
     bench = Bench(gate_cls)
-    bench.gate._host_device = bench.device
-    late = threading.Event()
-    n1 = bench.gate.begin_pass()
-    t1 = bench.gate.add_load(n1, 301)
-    bench.gate.close_pass(n1)
-    bench.compute(n1, "A", "pass1")
-    n2 = bench.gate.begin_pass()  # the host is a pass ahead: pass 2 has no load and closes at once
-    bench.gate.close_pass(n2)
-    bench.compute(n2, "A", "pass2-reads-A-too")
-    la = bench.loader()
-    assert bench.gate.claim(t1)
-    bench.h2d(la, "A", "loaded-A", hold=late)
-    bench.land(t1, la)
-    bench.settle(1)
-    late.set()
-    bench.finish()
-    return {"ok": bench.reads.get("pass1") == "loaded-A", "reads": bench.reads}
-
-
-host_runs_ahead.broken_gate = HostWriteGate
-
-
-def two_loads_in_one_pass(gate_cls):
-    bench = Bench(gate_cls)
-    late_b = threading.Event()
-    n1 = bench.gate.begin_pass()
-    ta = bench.gate.add_load(n1, 401)
-    tb = bench.gate.add_load(n1, 402)
-    bench.gate.close_pass(n1)
-    bench.compute(n1, "A", "pass1-A")
-    bench.compute(n1, "B", "pass1-B")
-    la, lb = bench.loader(), bench.loader()
-    assert bench.gate.claim(ta) and bench.gate.claim(tb)
-    bench.h2d(la, "A", "loaded-A")
-    bench.land(ta, la)
-    bench.h2d(lb, "B", "loaded-B", hold=late_b)
-    bench.land(tb, lb)
-    bench.settle(2)
-    late_b.set()
-    bench.finish()
-    return {"ok": bench.reads == {"pass1-A": "loaded-A", "pass1-B": "loaded-B"}, "reads": bench.reads}
-
-
-two_loads_in_one_pass.broken_gate = FirstEventGate
-
-
-class EarlyReleaseGate(LG.LandingGate):
-    """Takes a load's report before its completion event is recorded (the gate as written refuses it)."""
-
-    def landed(self, ticket, event):
-        with self._lock:
-            ticket.event = event
-            ticket.done = True
-            self._passes[ticket.pass_no].pending -= 1
-            self._release_ready()
-
-
-def release_waits_on_recorded_events_only(gate_cls):
-    bench = Bench(gate_cls)
-    late = threading.Event()
-    n1 = bench.gate.begin_pass()
-    t1 = bench.gate.add_load(n1, 501)
-    bench.gate.close_pass(n1)
-    bench.compute(n1, "A", "pass1")
-    la = bench.loader()
-    assert bench.gate.claim(t1)
-    bench.h2d(la, "A", "loaded-A", hold=late)
+    number = bench.gate.begin_pass()
+    ticket = bench.gate.add_load(number, 21)
+    bench.gate.close_pass(number)
+    stream = bench.loader()
+    assert bench.gate.claim(ticket)
+    hold = threading.Event()
+    bench.h2d(stream, "a", "loaded", hold)
     event = bench.gate.event()
-    if gate_cls is EarlyReleaseGate:
-        bench.gate.landed(t1, event)  # reported before the record: the release waits on an unrecorded event
-        event.record(la)
-    else:
-        event.record(la)
-        bench.gate.landed(t1, event)
-    bench.settle(1)
-    late.set()
-    bench.finish()
-    return {"ok": bench.reads == {"pass1": "loaded-A"}, "reads": bench.reads}
-
-
-release_waits_on_recorded_events_only.broken_gate = EarlyReleaseGate
-
-
-def test_the_next_pass_landing_first_cannot_release_the_earlier_pass():
-    run_both(next_pass_lands_first)
-
-
-def test_a_timed_out_load_is_released_failed_and_its_late_loader_writes_nothing():
-    run_both(timed_out_load_and_its_late_loader)
-
-
-def test_the_host_running_ahead_cannot_release_a_pass_early():
-    run_both(host_runs_ahead)
-
-
-def test_a_pass_with_two_loads_waits_for_both():
-    run_both(two_loads_in_one_pass)
-
-
-def test_a_release_waits_only_on_recorded_events():
-    run_both(release_waits_on_recorded_events_only)
-
-
-def test_the_gate_refuses_a_load_reported_before_its_event_is_recorded():
-    bench = Bench()
-    n1 = bench.gate.begin_pass()
-    t1 = bench.gate.add_load(n1, 801)
-    bench.gate.close_pass(n1)
-    assert bench.gate.claim(t1)
+    refused = False
     try:
-        bench.gate.landed(t1, bench.gate.event())
-    except RuntimeError as exc:
-        assert "not recorded yet" in str(exc)
-    else:
-        raise AssertionError("an unrecorded completion event was accepted")
-    bench.gate.loader_failed(t1)
+        bench.gate.issued(ticket, event)  # not recorded yet
+    except RuntimeError:
+        refused = True
+    forward = bench.forward(number, ["a"], "pass")
+    if refused:
+        event.record(stream)
+        bench.gate.issued(ticket, event)
+    bench.settle("pass")
+    hold.set()
+    if not refused:
+        event.record(stream)
+    forward.join(TIMEOUT)
     bench.finish()
+    return {"ok": refused and bench.reads.get("pass") == ["loaded"], "refused": refused, "reads": bench.reads}
 
 
-def test_a_failed_load_releases_its_pass_and_marks_its_request():
+issue_before_record.broken_gate = UncheckedEventGate
+
+
+def late_loader_after_watchdog(gate_cls):
+    bench = Bench(gate_cls, watchdog_s=2.0)
+    number = bench.gate.begin_pass()
+    ticket = bench.gate.add_load(number, 31)
+    bench.gate.close_pass(number)
+    bench.clock.now = 2.5
+    released = bench.gate.scan()  # the watchdog fails it
+    forward = bench.forward(number, ["a"], "pass")
+    forward.join(TIMEOUT)
+    stream = bench.loader()
+    if bench.gate.claim(ticket):  # the loader comes back late
+        bench.h2d(stream, "a", "late bytes")
+        stream.drain()
+    bench.finish()
+    return {
+        "ok": released == [31] and bench.gate.outcome(ticket) is False and "a" not in bench.pages,
+        "released": released, "pages": bench.pages, "reads": bench.reads,
+    }
+
+
+late_loader_after_watchdog.broken_gate = NoClaimGate
+
+
+def executor_fails_unclaimed_alone(gate_cls):
+    """No watchdog thread runs: the waiting executor fails the load nobody claimed and its forward goes on."""
+    bench = Bench(gate_cls, watchdog_s=2.0, hard_s=10.0)
+    number = bench.gate.begin_pass()
+    ticket = bench.gate.add_load(number, 41)
+    bench.gate.close_pass(number)
+    forward = bench.forward(number, ["a"], "pass")
+    time.sleep(0.05)
+    bench.clock.now = 3.0
+    time.sleep(0.1)
+    bench.clock.now = 11.0  # a gate that leaves it to the watchdog reaches its hard limit
+    forward.join(TIMEOUT)
+    bench.finish()
+    return {
+        "ok": not bench.forward_error and bench.unclaimed == [41] and bench.gate.outcome(ticket) is False
+        and ticket.owner == LG.EXECUTOR and "pass" in bench.reads,
+        "errors": bench.forward_error, "hangs": bench.hangs,
+    }
+
+
+executor_fails_unclaimed_alone.broken_gate = WatchdogOnlyGate
+
+
+def stuck_loader_does_not_hold_the_watchdog(gate_cls):
+    """A loader stuck between its claim and its issue (in a CUDA call, say): the watchdog's scan and the hang dump's
+    snapshot still return at once."""
+    bench = Bench(gate_cls, watchdog_s=2.0)
+    number = bench.gate.begin_pass()
+    stuck = bench.gate.add_load(number, 51)
+    bench.gate.close_pass(number)
+    other_pass = bench.gate.begin_pass()
+    unclaimed = bench.gate.add_load(other_pass, 52)
+    bench.gate.close_pass(other_pass)
+    release = threading.Event()
+    claimed = threading.Event()
+
+    def loader():
+        assert bench.gate.claim(stuck)
+        claimed.set()
+        release.wait(TIMEOUT)  # stuck
+        stream = bench.loader()
+        bench.gate.issued_after(stuck, stream)
+        bench.gate.landed(stuck)
+
+    threading.Thread(target=loader, daemon=True).start()
+    assert claimed.wait(TIMEOUT)
+    bench.clock.now = 2.5
+    result = {}
+
+    def watchdog():
+        result["released"] = bench.gate.scan()
+        result["snapshot"] = bench.gate.snapshot()
+
+    thread = threading.Thread(target=watchdog, daemon=True)
+    thread.start()
+    thread.join(1.0)
+    returned = not thread.is_alive()
+    release.set()
+    thread.join(TIMEOUT)
+    bench.finish()
+    return {
+        "ok": returned and result.get("released") == [52] and bench.gate.outcome(unclaimed) is False,
+        "returned": returned, "result": result,
+    }
+
+
+stuck_loader_does_not_hold_the_watchdog.broken_gate = SharedLockGate
+
+
+@pytest.mark.parametrize("case", [
+    two_loads_issue_apart, issue_before_record, late_loader_after_watchdog, executor_fails_unclaimed_alone,
+    stuck_loader_does_not_hold_the_watchdog,
+], ids=lambda c: c.__name__)
+def test_guard(case):
+    run_both(case)
+
+
+def test_a_claimed_load_never_issued_dumps_then_raises():
+    bench = Bench(watchdog_s=2.0, hard_s=30.0)
+    number = bench.gate.begin_pass()
+    ticket = bench.gate.add_load(number, 61)
+    bench.gate.close_pass(number)
+    assert bench.gate.claim(ticket)
+    forward = bench.forward(number, ["a"], "pass")
+    time.sleep(0.05)
+    bench.clock.now = 5.0
+    time.sleep(0.05)
+    assert forward.is_alive()  # claimed: past the watchdog it is still the loader's
+    bench.clock.now = 31.0
+    forward.join(TIMEOUT)
+    bench.finish()
+    assert len(bench.forward_error) == 1 and "61" in str(bench.forward_error[0])
+    assert len(bench.hangs) == 1 and "claimed by the loader but not issued" in bench.hangs[0]
+
+
+def test_a_failure_after_the_issue_fails_the_outcome_and_the_judgment_gets_a_moment():
     bench = Bench()
-    n1 = bench.gate.begin_pass()
-    t1 = bench.gate.add_load(n1, 601)
-    bench.gate.close_pass(n1)
-    bench.compute(n1, "A", "pass1")
-    bench.gate.loader_failed(t1)
-    bench.finish()
-    assert bench.gate.failed(601) and bench.reads == {"pass1": None}
-    bench.gate.forget(601)
-    assert not bench.gate.failed(601)
-
-
-def test_a_pass_holds_at_most_its_cap_and_events_come_back_to_the_pool():
-    bench = Bench(cap_per_pass=2)
-    n1 = bench.gate.begin_pass()
-    tickets = [bench.gate.add_load(n1, 700 + i) for i in range(3)]
-    assert tickets[2] is None
-    bench.gate.close_pass(n1)
-    la = bench.loader()
-    events = []
-    for ticket in tickets[:2]:
+    number = bench.gate.begin_pass()
+    bad = bench.gate.add_load(number, 71)
+    good = bench.gate.add_load(number, 72)
+    bench.gate.close_pass(number)
+    stream = bench.loader()
+    for ticket in (bad, good):
         assert bench.gate.claim(ticket)
-        event = bench.gate.event()
-        events.append(event)
-        event.record(la)
-        bench.gate.landed(ticket, event)
+        bench.gate.issued_after(ticket, stream)
+    events, unclaimed = bench.gate.wait_issued(number)
+    assert len(events) == 2 and unclaimed == []
+    assert bench.gate.outcome(bad) is None  # issued, not judged yet
+    bench.gate.loader_failed(bad)  # its scan failed after the forward was let go
+    assert bench.gate.outcome(bad) is False and bad.why == "after issue" and bench.gate.failed(71)
+    threading.Timer(0.1, bench.gate.landed, args=(good,)).start()
+    assert bench.gate.wait_outcome(good, 5.0) is True
     bench.finish()
-    # both released (their waits enqueued): the next loads get the same event objects back
-    assert {id(bench.gate.event()), id(bench.gate.event())} == {id(e) for e in events}
+
+
+def test_issue_needs_the_loaders_claim():
+    bench = Bench()
+    number = bench.gate.begin_pass()
+    ticket = bench.gate.add_load(number, 81)
+    bench.gate.close_pass(number)
+    with pytest.raises(RuntimeError, match="issued by a none owner"):
+        bench.gate.issued_after(ticket, bench.loader())
+    bench.finish()
+
+
+def test_cap_counts_and_the_event_pool():
+    bench = Bench(cap_per_pass=2)
+    number = bench.gate.begin_pass()
+    t1 = bench.gate.add_load(number, 91)
+    t2 = bench.gate.add_load(number, 92)
+    assert bench.gate.add_load(number, 93) is None  # over the cap
+    bench.gate.close_pass(number)
+    assert bench.gate.add_load(number, 94) is None  # closed
+    stream = bench.loader()
+    assert bench.gate.claim(t1)
+    event = bench.gate.issued_after(t1, stream)
+    bench.gate.landed(t1)
+    bench.clock.now = 3.0
+    assert bench.gate.scan() == [92]
+    assert not bench.gate.claim(t2)  # its loader came late
+    bench.gate.forget(91)
+    bench.gate.forget(92)
+    assert bench.gate.event() is event  # back in the pool once forgotten
+    assert not bench.gate.has_loads(number)
+    stats = bench.gate.stats
+    assert (stats["landed"], stats["failed_unclaimed"], stats["issued"], stats["lost_claims"]) == (1, 1, 1, 1)
+    bench.finish()

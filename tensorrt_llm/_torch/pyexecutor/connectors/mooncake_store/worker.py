@@ -922,6 +922,9 @@ class _LostClaim(Exception):
 
 #: Seconds between the landing gate watchdog's scans (`set_landing_gate`).
 LANDING_WATCHDOG_TICK_S = 0.02
+#: A save of an in-pass request waits this long for its load's host-side judgment (its scan, checked after the issue)
+#: before it is dropped as unjudged.
+LANDING_SAVE_WAIT_S = 5.0
 
 #: Set to 1 for the allocator diagnostics of the load path (default off; decision-neutral). Every MEM_DIAG_INTERVAL_S
 #: the rank logs the deltas of the four torch.cuda.memory_stats() counters whose events can stall a stream or the whole
@@ -1114,7 +1117,8 @@ class _LoadStats:
             f"{1000.0 * self.cpu_max_s:.1f} ms"
         )
         if self.landed or self.lost_claims:
-            report += f"; landing gate: {self.landed} landed in flight, {self.lost_claims} lost to the watchdog"
+            report += (f"; landing gate: {self.landed} landed in flight, {self.lost_claims} lost to the watchdog or "
+                       "the waiting executor")
         if self.page_waits:
             report += f"; {self.page_waits} waited for their pages only"
             if self.page_split_n:
@@ -2656,6 +2660,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             lines.append(gate.query_device())
         return "\n".join(lines)
 
+    def report_landing_failures(self, reservations: Sequence[int], why: str) -> None:
+        """In-pass loads failed before any copy (the watchdog thread or the waiting executor won their claim): reported
+        failed once, so the runtime restarts their requests."""
+        logger.warning(
+            f"mooncake-store rank {self._rank}: {len(reservations)} in-pass load(s) failed because {why} "
+            f"(reservations {list(reservations)[:4]}); their requests restart"
+        )
+        with self._load_lock:
+            self._failed_prefix_loads.extend(reservations)
+
     def set_landing_gate(self, gate) -> None:
         """The executor's landing gate (connectors/landing_gate.py) for loads their pass computes over in flight
         (`PrefixLoadTransfers.landing`), and the thread that times their loads out: a load the watchdog releases is
@@ -2669,14 +2683,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         def watch():
             while not self._landing_watchdog_stop.wait(LANDING_WATCHDOG_TICK_S):
                 released = gate.scan()
-                if not released:
-                    continue
-                logger.warning(
-                    f"mooncake-store rank {self._rank}: landing gate watchdog released {len(released)} load(s) "
-                    f"whose copy never started (reservations {released[:4]}); their requests restart"
-                )
-                with self._load_lock:
-                    self._failed_prefix_loads.extend(released)
+                if released:
+                    self.report_landing_failures(released, "no loader claimed it in time (the watchdog)")
 
         self._landing_watchdog = threading.Thread(
             target=watch, daemon=True, name=f"mooncake-store-landing-watchdog-{self._rank}"
@@ -2684,10 +2692,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._landing_watchdog.start()
 
     def _warm_landing_kernels(self) -> None:
-        """In-pass loads: between its claim and its landing a loader must make no device-synchronizing call -- the
-        forward's gate wait is pending and waits for the very release that call would precede. The post-load scan's
-        kernel (`_scan_load`, the same variant a copy-on-save snapshot runs) is compiled and loaded on its first call,
-        which may be a rank's first load, before it ever saved: load it now, before any wait exists."""
+        """In-pass loads: the post-load scan's kernel (`_scan_load`, the same variant a copy-on-save snapshot runs) is
+        compiled and loaded on its first call, which may be a rank's first load, before it ever saved: load it now, so
+        no load pays the compile."""
         if self._device_index is None or not torch.cuda.is_available() or not (self._nonfinite_scan or self._checksum):
             return
         device = torch.device("cuda", self._device_index)
@@ -2797,7 +2804,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if not prefix_load.transfers.pages:
             ticket = getattr(prefix_load, "landing", None)
             if ticket is not None and self._landing_gate is not None and self._landing_gate.claim(ticket):
-                self._landing_gate.landed_after(ticket, stream)  # nothing to copy: lands with its pass's prior work
+                # Nothing to copy: issued and landed with its pass's prior work.
+                self._landing_gate.issued_after(ticket, stream)
+                self._landing_gate.landed(ticket)
             with self._load_lock:
                 self._finished_prefix_loads.append(prefix_load.reservation_id)
             return
@@ -2916,30 +2925,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     trailers=trailers,
                     claim=claim if gate is not None else None,
                     step=step,
+                    sync_last=gate is None,
                 )
+                if gate is not None:
+                    # In-pass: every copy is enqueued -- record the completion event after them and let the forward
+                    # go (its stream waits on that event); the last copies overlap its launch. Then this thread waits
+                    # for its own stream only, which waits for nothing of the forward's.
+                    step("issued")
+                    gate.issued_after(ticket, stream)
+                    _sync_stream(handle)
                 step("scan")
                 bad = self._scan_load([transfers], stream, trailers=trailers if self._checksum else None)
-                step("landing")
                 if bad:
                     raise RuntimeError(
                         f"the loaded pages failed verification ({bad} non-finite elements + checksum-mismatched "
                         f"(no receipt) + unverified pages; {NONFINITE_SCAN_ENV} / {CHECKSUM_ENV})"
                     )
                 if gate is not None:
-                    gate.landed_after(ticket, stream)
+                    gate.landed(ticket)
                     stats.landed += 1
                 if window[0] is not None:
                     diag.window("in-pass" if gate is not None else "parked", window[0],
                                 _memory_counters(self._device_index))
             except _LostClaim:
-                # The watchdog released this load (and reported it failed) before its first copy: nothing to undo.
+                # The watchdog or the waiting executor failed this load before its first copy: nothing to undo.
                 self._release([transfers], "load")
                 self._l1_load_ended(transfers, False)
                 stats.lost_claims += 1
                 continue
             except Exception as exc:
                 if gate is not None:
-                    # Whatever this load enqueued has finished before its pass is released without it.
+                    # Whatever this load enqueued has finished before it is reported failed: before its issue the
+                    # forward goes on without it, after it the forward ran over it; either way its request restarts.
                     _sync_stream(handle)
                     gate.loader_failed(ticket)
                 if window[0] is not None:
@@ -2957,8 +2974,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     if self._restart_failed_loads or ticket is not None:
                         # The load has ended (nothing of it is still in flight),
                         # so the runtime may drop the pages and recompute (an
-                        # in-pass load's request always restarts: its pass was
-                        # released without it).
+                        # in-pass load's request always restarts: its forward
+                        # computed without its bytes).
                         self._failed_prefix_loads.append(reservation_id)
                     elif self._load_error is None:
                         self._load_error = exc
@@ -2969,7 +2986,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             with self._load_lock:
                 self._finished_prefix_loads.append(reservation_id)
             if split is not None:
-                # Every event completed: _load_pages synchronized the stream after the last batch.
+                # Every event completed: the stream was synchronized after the last batch (here or in _load_pages).
                 stats.add_split(
                     e0.elapsed_time(er),
                     1000.0 * split["get_s"],
@@ -3029,11 +3046,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         trailers: Optional[list] = None,
         claim: Optional[Callable[[], bool]] = None,
         step: Optional[Callable[[str], None]] = None,
+        sync_last: bool = True,
     ) -> int:
         """Fetch pages batch by batch and land them on the device before returning.
 
         `claim` (a landing-gate load): asked once, right before the first write to a device page; False (the
-        watchdog released the load) raises `_LostClaim` with nothing written.
+        watchdog or the waiting executor failed the load) raises `_LostClaim` with nothing written. Without
+        `sync_last` the last batch's copies are only enqueued (an in-pass load: its completion event orders them).
 
         Shared by the executor thread (synchronous loads, on its stream) and the
         loader thread (on its own stream and staging pool).
@@ -3152,10 +3171,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     h1.record(split["stream"])
                     split["h2d"].append((h0, h1))
                 # The next batch reuses the slots and the forward pass reads
-                # these pages, so the scatter has to complete before either.
-                if step is not None:
-                    step(f"stream sync, batch at page {start} of {len(keys)}")
-                _sync_stream(handle)
+                # these pages, so the scatter has to complete before either
+                # (an in-pass load's forward waits on its completion event).
+                if sync_last or meta is not None or start + len(batch_keys) < len(keys):
+                    if step is not None:
+                        step(f"stream sync, batch at page {start} of {len(keys)}")
+                    _sync_stream(handle)
             if picked:
                 self._dg2_device(
                     "LD",
@@ -4167,18 +4188,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
     def _landing_doomed(self, landing: Dict[int, object]) -> Set[int]:
         """Save thread, after the pass's event: the requests among `landing` (request id -> in-pass load ticket, as
-        queued) whose load failed, or -- which the forward's wait rules out -- has no outcome yet. Their pages of this
-        item are not stored (counted, and logged)."""
+        queued) whose load failed, or has no outcome yet once its loader had LANDING_SAVE_WAIT_S to judge its scan
+        (the forward's wait covers the copies, not that host-side judgment). Their pages of this item are not stored
+        (counted, and logged)."""
         gate = self._landing_gate
         doomed = set()
         for request_id, ticket in landing.items():
-            outcome = gate.outcome(ticket) if gate is not None else None
+            outcome = gate.wait_outcome(ticket, LANDING_SAVE_WAIT_S) if gate is not None else None
             if outcome is not True:
                 doomed.add(request_id)
                 if outcome is None:
                     logger.error(
                         f"mooncake-store rank {self._rank}: a save of request {request_id} reached the save thread "
-                        "before its in-pass load had an outcome; it is not stored"
+                        f"before its in-pass load was judged ({LANDING_SAVE_WAIT_S:g} s); it is not stored"
                     )
         return doomed
 

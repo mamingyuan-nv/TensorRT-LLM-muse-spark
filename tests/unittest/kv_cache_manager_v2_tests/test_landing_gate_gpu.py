@@ -12,25 +12,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The landing gate on one GPU: a pass's compute reads its prefix pages only after their own load landed.
+"""The landing gate on one GPU: a pass's compute reads its prefix pages only after their own copies, and a loader's
+CUDA work can never queue behind the forward it is to let go.
 
 Real streams and events: each load's host-to-device copy is held late by a HostGate (a device-side spin on a
-host-mapped flag the test releases), the pass's compute reads its page into an output on the execution stream after
-the gate's wait (cuStreamWaitValue32 GEQ on the counter), and the output is compared byte for byte with what the
-load brought. Both paths of the forward: eager (the wait enqueued right before the read) and captured (the read is a
-CUDA graph captured beforehand, replayed after the wait enqueued in the eager prologue). Every case runs with the gate
-as written, where the bytes match, and with the guard the case is about taken out, where the compute reads the page
-before its load and the bytes differ -- so the test can see the bug.
+host-mapped flag the test releases); the pass's forward runs on a thread of its own -- its host waits in the gate
+until the pass's loads are issued, then its stream waits on their recorded completion events -- and reads its pages
+into outputs that are compared byte for byte with what the loads brought. Both paths of the forward: eager (the wait
+right before the read) and captured (the read is a CUDA graph captured beforehand, replayed after the wait). Each
+ordering case runs with the gate as written, where the bytes match, and with the guard it is about taken out, where
+the compute reads a page before its copy and the bytes differ -- so the test can see the bug.
 
-The cases: the next pass's load lands first; a load times out and its loader comes back; the host runs a pass ahead;
-a pass holds two loads; a release is enqueued before its completion event is recorded. And where the forward waits
-(the KV connector manager's own hooks): a load whose sliding-window pages land last, after its full-attention
-blocks -- layer 0, a sliding-window layer, still reads its window pages, and moving the wait to the first
-full-attention layer (layer 1) makes it read them before they land.
+The cases: a pass with two loads that issue apart; a loader that reports its load before recording its event; a load
+the watchdog failed whose loader comes back late. Where the forward waits (the KV connector manager's own hooks): a
+load whose sliding-window pages land last, after its full-attention blocks -- layer 0, a sliding-window layer, still
+reads its window pages, and moving the wait to the first full-attention layer (layer 1) makes it read them early.
+And the hazard that hung PW2b 2135940: a loader that makes a device-synchronizing call between its claim and its issue
+(a module load, an allocator release, cudaFree) -- it completes with the gate, and deadlocks with the first version's
+GPU-side counter wait (run in a subprocess with a deadline).
 """
 
 import os
+import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from types import SimpleNamespace
@@ -51,66 +56,43 @@ SETTLE_S = 0.5
 #: HostGate's bail-out budget (~1 ms per iteration): far longer than any hold here, short enough that a mistake ends
 #: in a failed compare rather than a hung job.
 MAX_ITERS = 20_000
+TIMEOUT = 30.0
 
 
 # ---- the guards, each taken out ----
 
 
-class OutOfOrderGate(LG.LandingGate):
-    def _release_ready(self):
-        for number in sorted(self._passes):
-            entry = self._passes[number]
-            if entry.closed and not entry.pending:
-                for ticket in entry.tickets:
-                    if ticket.event is not None:
-                        self._ops.wait_event(self._release, ticket.event.raw)
-                self._ops.write(self._release.cuda_stream, self._address, number)
-                del self._passes[number]
+class FirstLoadGate(LG.LandingGate):
+    """Lets the forward go once the first load of its pass is issued."""
+
+    def wait_issued(self, number):
+        first = self._passes[number][0]
+        assert first._issued.wait(TIMEOUT)
+        return [first.event], []
 
 
-class HostWriteGate(LG.LandingGate):
-    def close_pass(self, number):
-        with self._lock:
-            entry = self._passes[number]
-            entry.closed = True
-            if not entry.tickets:
-                self._counter.fill_(number)  # unordered with the release stream
-                del self._passes[number]
-                self._next_release = max(self._next_release, number + 1)
-                return
-            self._release_ready()
+class UncheckedEventGate(LG.LandingGate):
+    """Takes an issue whose event is not recorded yet."""
 
+    def issued(self, ticket, event):
+        ticket.event = event
+        ticket.state = LG.ISSUED
+        ticket._issued.set()
 
-class FirstEventGate(LG.LandingGate):
-    def landed(self, ticket, event):
-        with self._lock:
-            ticket.event = event
-            ticket.done = True
-            entry = self._passes.get(ticket.pass_no)
-            if entry is None:
-                return
-            entry.pending = 0
-            for other in entry.tickets:
-                other.done = True
-            self._release_ready()
+    def wait_issued(self, number):
+        events = []
+        for ticket in self._passes[number]:
+            assert ticket._issued.wait(TIMEOUT)
+            events.append(ticket.event)
+        return events, []
 
 
 class NoClaimGate(LG.LandingGate):
+    """Lets a loader whose load was already failed go on and copy."""
+
     def claim(self, ticket):
         ticket.owner = LG.LOADER
         return True
-
-
-class EarlyReleaseGate(LG.LandingGate):
-    def landed(self, ticket, event):
-        with self._lock:
-            ticket.event = event
-            ticket.done = True
-            self._passes[ticket.pass_no].pending -= 1
-            self._release_ready()
-
-
-# ---- the bench ----
 
 
 class Bench:
@@ -122,9 +104,6 @@ class Bench:
 
         init_cuda_once()
         Bench.live.append(self)
-        # Everything that synchronizes the device (pinned allocations, the spin kernel's module load) happens here,
-        # before any pass's wait is enqueued: with a wait pending, such a call waits for the very pass whose release
-        # it would precede -- a deadlock (the loader's rule in production: no synchronizing call while a claim is held).
         self._holds = [HostGate() for _ in range(3)]
         warm = torch.cuda.Stream()
         self._holds[0].block_stream(warm.cuda_stream, 1)
@@ -137,15 +116,7 @@ class Bench:
         self.graphs = {}
         self.hosts = []
         self.exec = torch.cuda.Stream()
-        counter = torch.zeros(1, dtype=torch.int32, device="cuda")
-        self.gate = gate_cls(
-            counter_address=counter.data_ptr(),
-            release_stream=torch.cuda.Stream(),
-            event_factory=lambda: torch.cuda.Event(),
-            clock=lambda: self.now,
-            **gate_kwargs,
-        )
-        self.gate._counter = counter
+        self.gate = gate_cls(event_factory=lambda: torch.cuda.Event(), clock=lambda: self.now, **gate_kwargs)
         for page, label in graphs:  # captured before any stream is held, at fixed addresses
             out = torch.zeros(PAGE, dtype=torch.uint8, device="cuda")
             self.outs[label] = out
@@ -167,35 +138,45 @@ class Bench:
         gate.block_stream(stream.cuda_stream, MAX_ITERS)
         return gate
 
-    def copy(self, page, data, hold=True):
+    def copy(self, page, data, hold=True, stream=None):
         """A loader stream copying `data` into `page`, held (when `hold`) until the returned gate is released."""
-        stream = self._streams.pop()
+        stream = stream or self._streams.pop()
         gate = self.hold(stream) if hold else None
         with torch.cuda.stream(stream):
             self.pages[page].copy_(data, non_blocking=True)
         return stream, gate
 
-    def land(self, ticket, stream):
-        event = self.gate.event()
-        event.record(stream)
-        self.gate.landed(ticket, event)
+    def forward(self, number, reads):
+        """The pass's forward on a thread of its own: the gate's wait, then the reads of `reads` ((page, label)) on
+        the execution stream. Returns (thread, box): box["done"] is the event after the reads."""
+        box = {}
 
-    def compute(self, number, page, label):
-        """The pass's read of `page` on the execution stream, after the gate's wait when the pass has loads."""
-        if self.gate.has_loads(number):
-            self.gate.wait_on(self.exec.cuda_stream, number)
-        with torch.cuda.stream(self.exec):
-            if self.captured:
-                self.graphs[label].replay()
-            else:
-                self.outs[label].copy_(self.pages[page])
-        done = torch.cuda.Event()
-        done.record(self.exec)
-        return done
+        def run():
+            torch.cuda.set_device(0)
+            try:
+                if self.gate.has_loads(number):
+                    events, _ = self.gate.wait_issued(number)
+                    for event in events:
+                        self.exec.wait_event(event.raw)
+                with torch.cuda.stream(self.exec):
+                    for page, label in reads:
+                        if self.captured:
+                            self.graphs[label].replay()
+                        else:
+                            self.outs[label].copy_(self.pages[page])
+                done = torch.cuda.Event()
+                done.record(self.exec)
+                box["done"] = done
+            except Exception as exc:  # noqa: BLE001 - reported by the case
+                box["error"] = exc
 
-    def settle(self, done):
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, box
+
+    def settle(self, thread, box):
         deadline = time.monotonic() + SETTLE_S
-        while not done.query() and time.monotonic() < deadline:
+        while time.monotonic() < deadline and not (box.get("done") is not None and box["done"].query()):
             time.sleep(0.005)
 
     def finish(self):
@@ -209,101 +190,81 @@ class Bench:
         return torch.equal(self.outs[label].cpu(), data)
 
 
-# ---- the cases (each returns whether every read got its load's bytes) ----
+# ---- the ordering cases (each returns whether every read got its load's bytes) ----
 
 
-def next_pass_lands_first(gate_cls, captured):
-    b = Bench(gate_cls, captured, 2, graphs=[(0, "p1"), (1, "p2")])
-    a, bb = b.data(1), b.data(2)
-    n1 = b.gate.begin_pass(); t1 = b.gate.add_load(n1, 1); b.gate.close_pass(n1)
-    n2 = b.gate.begin_pass(); t2 = b.gate.add_load(n2, 2); b.gate.close_pass(n2)
-    d1 = b.compute(n1, 0, "p1")
-    b.compute(n2, 1, "p2")
-    assert b.gate.claim(t2)
-    s2, _ = b.copy(1, bb, hold=False)
-    b.land(t2, s2)  # pass 2's load lands first
-    assert b.gate.claim(t1)
-    s1, g1 = b.copy(0, a)
-    b.land(t1, s1)
-    b.settle(d1)
+def two_loads_issue_apart(gate_cls, captured):
+    b = Bench(gate_cls, captured, 2, graphs=[(0, "p0"), (1, "p1")])
+    d0, d1 = b.data(1), b.data(2)
+    n = b.gate.begin_pass()
+    t0 = b.gate.add_load(n, 11)
+    t1 = b.gate.add_load(n, 12)
+    b.gate.close_pass(n)
+    assert b.gate.claim(t0) and b.gate.claim(t1)
+    s0, g0 = b.copy(0, d0)
+    b.gate.issued_after(t0, s0)
+    thread, box = b.forward(n, [(0, "p0"), (1, "p1")])
+    time.sleep(0.05)
+    s1, g1 = b.copy(1, d1)  # the second load issues after the forward started waiting
+    b.gate.issued_after(t1, s1)
+    g0.release()
+    b.settle(thread, box)  # the second copy is still held
     g1.release()
+    thread.join(TIMEOUT)
     b.finish()
-    return b.equal("p1", a) and b.equal("p2", bb)
+    return "error" not in box and b.equal("p0", d0) and b.equal("p1", d1)
 
 
-def timed_out_load_and_its_late_loader(gate_cls, captured):
-    b = Bench(gate_cls, captured, 1, graphs=[(0, "p2")], watchdog_s=1.0)
-    stale, fresh = b.data(3), b.data(4)
-    n1 = b.gate.begin_pass(); stuck = b.gate.add_load(n1, 31); b.gate.close_pass(n1)
-    b.now = 5.0
-    assert b.gate.scan() == [31] and b.gate.failed(31)
-    n2 = b.gate.begin_pass(); t2 = b.gate.add_load(n2, 32); b.gate.close_pass(n2)
-    hold_exec = b.hold(b.exec)  # pass 2's compute runs only after the stale loader had its chance
-    b.compute(n2, 0, "p2")
-    assert b.gate.claim(t2)
-    s2, _ = b.copy(0, fresh, hold=False)
-    b.land(t2, s2)
-    s2.synchronize()
-    if b.gate.claim(stuck):  # the stuck loader comes back
-        s1, _ = b.copy(0, stale, hold=False)
-        s1.synchronize()
-    hold_exec.release()
-    b.finish()
-    return b.equal("p2", fresh)
-
-
-def host_runs_ahead(gate_cls, captured):
-    b = Bench(gate_cls, captured, 1, graphs=[(0, "p1")])
-    a = b.data(5)
-    n1 = b.gate.begin_pass(); t1 = b.gate.add_load(n1, 51); b.gate.close_pass(n1)
-    d1 = b.compute(n1, 0, "p1")
-    n2 = b.gate.begin_pass(); b.gate.close_pass(n2)  # a pass ahead, without loads
-    assert b.gate.claim(t1)
-    s1, g1 = b.copy(0, a)
-    b.land(t1, s1)
-    b.settle(d1)
-    g1.release()
-    b.finish()
-    return b.equal("p1", a)
-
-
-def two_loads_in_one_pass(gate_cls, captured):
-    b = Bench(gate_cls, captured, 2, graphs=[(0, "pa"), (1, "pb")])
-    a, bb = b.data(6), b.data(7)
-    n1 = b.gate.begin_pass()
-    ta = b.gate.add_load(n1, 61); tb = b.gate.add_load(n1, 62)
-    b.gate.close_pass(n1)
-    b.compute(n1, 0, "pa")
-    d = b.compute(n1, 1, "pb")
-    assert b.gate.claim(ta) and b.gate.claim(tb)
-    sa, _ = b.copy(0, a, hold=False)
-    b.land(ta, sa)
-    sb, gb = b.copy(1, bb)
-    b.land(tb, sb)
-    b.settle(d)
-    gb.release()
-    b.finish()
-    return b.equal("pa", a) and b.equal("pb", bb)
-
-
-def release_waits_on_recorded_events_only(gate_cls, captured):
-    b = Bench(gate_cls, captured, 1, graphs=[(0, "p1")])
-    a = b.data(8)
-    n1 = b.gate.begin_pass(); t1 = b.gate.add_load(n1, 81); b.gate.close_pass(n1)
-    d1 = b.compute(n1, 0, "p1")
-    assert b.gate.claim(t1)
-    s1, g1 = b.copy(0, a)
+def issue_before_record(gate_cls, captured):
+    b = Bench(gate_cls, captured, 1, graphs=[(0, "p0")])
+    d0 = b.data(3)
+    n = b.gate.begin_pass()
+    t0 = b.gate.add_load(n, 21)
+    b.gate.close_pass(n)
+    assert b.gate.claim(t0)
+    s0, g0 = b.copy(0, d0)
     event = b.gate.event()
-    if gate_cls is EarlyReleaseGate:
-        b.gate.landed(t1, event)  # the release waits on an event not recorded yet
-        event.record(s1)
-    else:
-        event.record(s1)
-        b.gate.landed(t1, event)
-    b.settle(d1)
-    g1.release()
+    refused = False
+    try:
+        b.gate.issued(t0, event)  # before the record
+    except RuntimeError:
+        refused = True
+    thread, box = b.forward(n, [(0, "p0")])
+    if refused:
+        event.record(s0)
+        b.gate.issued(t0, event)
+    b.settle(thread, box)
+    g0.release()
+    if not refused:
+        event.record(s0)
+    thread.join(TIMEOUT)
     b.finish()
-    return b.equal("p1", a)
+    return refused and "error" not in box and b.equal("p0", d0)
+
+
+def late_loader_after_watchdog(gate_cls, captured):
+    """The watchdog failed the load; its forward reads the page as it was; the loader that comes back late must not
+    write it (the page may belong to another request by then)."""
+    b = Bench(gate_cls, captured, 1, graphs=[(0, "p0")], watchdog_s=2.0)
+    stale = b.pages[0].cpu().clone()
+    n = b.gate.begin_pass()
+    t0 = b.gate.add_load(n, 31)
+    b.gate.close_pass(n)
+    b.now = 2.5
+    assert b.gate.scan() == [31]
+    thread, box = b.forward(n, [(0, "p0")])
+    thread.join(TIMEOUT)
+    if b.gate.claim(t0):
+        b.copy(0, b.data(4), hold=False)
+    b.finish()
+    return "error" not in box and torch.equal(b.pages[0].cpu(), stale) and b.gate.outcome(t0) is False
+
+
+CASES = [
+    (two_loads_issue_apart, FirstLoadGate),
+    (issue_before_record, UncheckedEventGate),
+    (late_loader_after_watchdog, NoClaimGate),
+]
 
 
 # ---- where the forward waits (the connector manager's hooks, as written and with the wait moved) ----
@@ -321,7 +282,8 @@ class Hooks:
     _wait_for_landing = KvCacheConnectorManager._wait_for_landing
 
     def __init__(self, gate, number):
-        self.worker = SimpleNamespace(wait_for_layer_load=lambda layer_idx, stream: None)
+        self.worker = SimpleNamespace(wait_for_layer_load=lambda layer_idx, stream: None,
+                                      report_landing_failures=lambda reservations, why: None)
         self._landing_gate = gate
         self._landing_open = number
         self._landing_waited = False
@@ -351,21 +313,35 @@ def window_pages_land_last(hooks_cls, captured):
     """One load writes a full-attention block (read by layer 1) and then, held, a window page (read by layer 0)."""
     b = Bench(LG.LandingGate, captured, 2, graphs=[(0, "window"), (1, "full")])
     window, full = b.data(9), b.data(10)
-    n1 = b.gate.begin_pass(); t1 = b.gate.add_load(n1, 91); b.gate.close_pass(n1)
+    n1 = b.gate.begin_pass()
+    t1 = b.gate.add_load(n1, 91)
+    b.gate.close_pass(n1)
     hooks = hooks_cls(b.gate, n1)
     layers = [(0, "window"), (1, "full")]  # layer index == the page it reads
-    with torch.cuda.stream(b.exec):
-        if captured:
-            hooks.before_graph_replay()
-            for layer, (_, label) in enumerate(layers):
-                hooks.at_segment(layer)
-                b.graphs[label].replay()
-        else:
-            for layer, (page, label) in enumerate(layers):
-                hooks.layer_pre_hook(SimpleNamespace(layer_idx=layer))
-                b.outs[label].copy_(b.pages[page])
-    done = torch.cuda.Event()
-    done.record(b.exec)
+    box = {}
+
+    def forward():
+        torch.cuda.set_device(0)
+        try:
+            with torch.cuda.stream(b.exec):
+                if captured:
+                    hooks.before_graph_replay()
+                    for layer, (_, label) in enumerate(layers):
+                        hooks.at_segment(layer)
+                        b.graphs[label].replay()
+                else:
+                    for layer, (page, label) in enumerate(layers):
+                        hooks.layer_pre_hook(SimpleNamespace(layer_idx=layer))
+                        b.outs[label].copy_(b.pages[page])
+                done = torch.cuda.Event()
+                done.record(b.exec)
+                box["done"] = done
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    thread = threading.Thread(target=forward, daemon=True)
+    thread.start()
+    time.sleep(0.05)  # the forward is in its wait, or (wait moved) has enqueued layer 0's read already
     assert b.gate.claim(t1)
     stream = b._streams.pop()
     with torch.cuda.stream(stream):
@@ -373,20 +349,12 @@ def window_pages_land_last(hooks_cls, captured):
     held = b.hold(stream)
     with torch.cuda.stream(stream):
         b.pages[0].copy_(window, non_blocking=True)  # the window page last
-    b.land(t1, stream)
-    b.settle(done)
+    b.gate.issued_after(t1, stream)
+    b.settle(thread, box)
     held.release()
+    thread.join(TIMEOUT)
     b.finish()
-    return b.equal("window", window) and b.equal("full", full)
-
-
-CASES = [
-    (next_pass_lands_first, OutOfOrderGate),
-    (timed_out_load_and_its_late_loader, NoClaimGate),
-    (host_runs_ahead, HostWriteGate),
-    (two_loads_in_one_pass, FirstEventGate),
-    (release_waits_on_recorded_events_only, EarlyReleaseGate),
-]
+    return "error" not in box and b.equal("window", window) and b.equal("full", full)
 
 
 def run(case, gate_cls, captured):
@@ -419,3 +387,81 @@ def test_window_pages_landing_last_are_read_after_the_wait(captured):
 def test_the_compute_reads_its_load_and_the_test_sees_the_missing_guard(case, broken, captured):
     assert run(case, LG.LandingGate, captured), "with the gate as written the pass read bytes that were not its load's"
     assert not run(case, broken, captured), f"with {broken.__name__} the pass still read its load's bytes"
+
+
+# ---- the PW2b hazard: a device-synchronizing call of the loader between its claim and its issue ----
+
+_SCENARIO = r'''
+import importlib.util, sys, threading
+import torch
+design, gate_path = sys.argv[1], sys.argv[2]
+torch.cuda.set_device(0)
+exec_s, load_s, release_s = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
+src = torch.full((1 << 20,), 7, dtype=torch.uint8).pin_memory()
+page = torch.zeros(1 << 20, dtype=torch.uint8, device="cuda")
+out = torch.zeros_like(page)
+torch.cuda.synchronize()
+if design == "counter":  # the first version: the forward waits on the GPU for a counter the loader releases later
+    try:
+        from cuda.bindings import driver as drv
+    except ImportError:
+        from cuda import cuda as drv
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    drv.cuStreamWaitValue32(drv.CUstream(exec_s.cuda_stream), drv.CUdeviceptr(counter.data_ptr()), 1,
+                            drv.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ)
+    with torch.cuda.stream(exec_s):
+        out.copy_(page)
+    with torch.cuda.stream(load_s):  # the loader, after its claim
+        page.copy_(src, non_blocking=True)
+    torch.cuda.synchronize()  # a device-synchronizing call before its release
+    done = torch.cuda.Event()
+    done.record(load_s)
+    release_s.wait_event(done)
+    drv.cuStreamWriteValue32(drv.CUstream(release_s.cuda_stream), drv.CUdeviceptr(counter.data_ptr()), 1,
+                             drv.CUstreamWriteValue_flags.CU_STREAM_WRITE_VALUE_DEFAULT)
+else:  # the gate: the host waits for the issue, the stream for the recorded event
+    spec = importlib.util.spec_from_file_location("landing_gate", gate_path)
+    LG = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(LG)
+    gate = LG.make_gate()
+    number = gate.begin_pass()
+    ticket = gate.add_load(number, 1)
+    gate.close_pass(number)
+
+    def forward():
+        torch.cuda.set_device(0)
+        events, _ = gate.wait_issued(number)
+        for event in events:
+            exec_s.wait_event(event.raw)
+        with torch.cuda.stream(exec_s):
+            out.copy_(page)
+
+    thread = threading.Thread(target=forward)
+    thread.start()
+    assert gate.claim(ticket)
+    with torch.cuda.stream(load_s):
+        page.copy_(src, non_blocking=True)
+    torch.cuda.synchronize()  # the same call between the claim and the issue
+    gate.issued_after(ticket, load_s)
+    gate.landed(ticket)
+    thread.join()
+exec_s.synchronize()
+assert torch.equal(out.cpu(), src)
+print("DONE", flush=True)
+'''
+
+
+def _scenario(design, timeout_s):
+    gate_path = os.path.abspath(LG.__file__)
+    try:
+        out = subprocess.run([sys.executable, "-c", _SCENARIO, design, gate_path], capture_output=True, text=True,
+                             timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return "deadlock"
+    return "done" if out.returncode == 0 and "DONE" in out.stdout else f"failed: {out.stderr[-2000:]}"
+
+
+@pytest.mark.timeout(300)
+def test_a_device_synchronizing_call_of_the_loader_cannot_deadlock_the_forward():
+    assert _scenario("gate", 120) == "done"
+    assert _scenario("counter", 60) == "deadlock", "the counter design no longer shows the hazard this test guards"

@@ -79,8 +79,9 @@ from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import update_draft_len
 from .adp_iter_stats import ADPIterStatsBuffer
 from .connectors.kv_cache_connector import KvCacheConnectorManager
-from .connectors.landing_gate import (IN_PASS_LOADS_ENV, IN_PASS_MAX_ENV,
-                                      IN_PASS_WATCHDOG_ENV, make_device_gate)
+from .connectors.landing_gate import (IN_PASS_HARD_ENV, IN_PASS_LOADS_ENV,
+                                      IN_PASS_MAX_ENV, IN_PASS_WATCHDOG_ENV,
+                                      make_gate)
 from .connectors.kv_cache_layout import build_kv_cache_layout_v2
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
@@ -4678,11 +4679,13 @@ class PyExecutor:
 
         Under bind-time prefetch a request whose prefix loads from the pool parks for the pass that binds it. With this
         on, a request bound to a rank that would otherwise idle computes its first chunk in its bind pass instead (at
-        most IN_PASS_MAX_ENV per pass): its load goes out at the batch start with a landing-gate ticket, and the
-        forward waits on the GPU -- before its first decoder layer, or before a captured forward's graph launch --
-        until the rank's gate counter reaches the pass's number, which the release stream writes once the pass's loads
-        landed. A load whose copy has not started within IN_PASS_WATCHDOG_ENV seconds is released failed. Once the
-        pass completed, each such request is settled (``_update_requests_settling_landings``): landed, its blocks are
+        most IN_PASS_MAX_ENV per pass): its load goes out at the batch start with a landing-gate ticket, and before
+        its first decoder layer (or a captured forward's graph launch) the host waits until the pass's loads are
+        issued -- their copies enqueued, their completion events recorded -- and the stream then waits on those
+        events (only dependencies CUDA sees; PW2b 2135940 hung on the earlier GPU-side counter wait). A load nobody
+        claimed within IN_PASS_WATCHDOG_ENV seconds is failed; one claimed but not issued within IN_PASS_HARD_ENV
+        seconds dumps every thread's stack and the load state, then aborts (``_landing_hang``). Once the pass
+        completed, each such request is settled (``_update_requests_settling_landings``): landed, its blocks are
         committed for reuse (held back until then); failed, nothing of it is stored, handed off or committed and it
         restarts with no connector offer. Refused (WARNING, prefix loads park as before) unless: a prefix-reserving
         connector, attention DP, bind-time prefetch accepted by the scheduler, PP 1, a worker with a landing gate that
@@ -4720,12 +4723,15 @@ class PyExecutor:
             return
         cap = int(os.environ.get(IN_PASS_MAX_ENV, "") or 2)
         watchdog_s = float(os.environ.get(IN_PASS_WATCHDOG_ENV, "") or 2.0)
-        if cap < 1 or watchdog_s <= 0:
+        hard_s = float(os.environ.get(IN_PASS_HARD_ENV, "") or 60.0)
+        if cap < 1 or watchdog_s <= 0 or hard_s <= watchdog_s:
             raise ValueError(
-                f"{IN_PASS_MAX_ENV} must be >= 1 and {IN_PASS_WATCHDOG_ENV} > 0, got {cap} and {watchdog_s}")
-        gate = make_device_gate(self.device_id,
-                                cap_per_pass=cap,
-                                watchdog_s=watchdog_s)
+                f"{IN_PASS_MAX_ENV} must be >= 1 and 0 < {IN_PASS_WATCHDOG_ENV} < {IN_PASS_HARD_ENV}, got {cap}, "
+                f"{watchdog_s} and {hard_s}")
+        gate = make_gate(cap_per_pass=cap,
+                         watchdog_s=watchdog_s,
+                         hard_s=hard_s,
+                         on_hang=self._landing_hang)
         worker.set_landing_gate(gate)
         connector.set_landing_gate(gate)
         self.scheduler.enable_in_pass_loads(cap)
@@ -4736,9 +4742,27 @@ class PyExecutor:
         self._landing_gate = gate
         logger.info(
             f"{IN_PASS_LOADS_ENV}=1: a request bound to a rank with no other context work computes in its bind pass "
-            f"over its prefix load in flight (at most {cap} per pass), the forward waiting on the GPU before its "
-            f"first decoder layer{' or its graph launch' if runner is not None else ''}; a load whose copy has not "
-            f"started within {watchdog_s:g} s is released failed and its request restarts")
+            f"over its prefix load in flight (at most {cap} per pass); before its first decoder layer"
+            f"{' or its graph launch' if runner is not None else ''} the host waits until the loads are issued and the "
+            f"stream waits on their completion events; a load nobody claimed within {watchdog_s:g} s fails and its "
+            f"request restarts, one claimed but not issued within {hard_s:g} s dumps and aborts")
+
+    def _landing_hang(self, text: str) -> None:
+        """IN_PASS_HARD_ENV: a claimed in-pass load was not issued in time. Every thread's Python and native stack and
+        the load, gate and stream state go to stderr (hang_dump.py, whether or not TLLM_HANG_DUMP_S is on), then the
+        process aborts loudly: its ranks are stuck in this forward's collectives either way."""
+        logger.error(f"FATAL rank {self.dist.rank}: {text}; dumping, then aborting")
+        dump = getattr(self, "_hang_dump", None)
+        if dump is None:
+            dump = _hang_dump.HangDump(self.global_rank, float("inf"), lambda: None,
+                                       pyspy=os.environ.get(_hang_dump.HANG_DUMP_PYSPY_ENV) or None, start=False)
+            dump.add_provider("executor", self._hang_dump_status)
+            connector_worker = getattr(getattr(self, "kv_connector_manager", None), "worker", None)
+            if hasattr(connector_worker, "loader_state"):
+                dump.add_provider("connector loads", connector_worker.loader_state)
+                dump.add_provider("connector streams", connector_worker.loader_streams)
+        dump.dump(text)
+        os.abort()
 
     @property
     def _in_pass_gate(self):

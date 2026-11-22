@@ -2541,9 +2541,10 @@ class KVCacheV2Scheduler(RequestScheduler):
     def enable_in_pass_loads(self, cap: int) -> None:
         """In-pass prefix loads (the executor, once the landing gate is set up; requires bind-time prefetch): a first
         chunk bound to a rank that has no other context work this pass computes in its bind pass, over its prefix load
-        still in flight, instead of parking for it -- at most `cap` per pass. Its forward waits on the GPU for the
-        load; until the executor settles that pass (its load landed, or it failed and the request restarts) the
-        request is not scheduled again unless the load already landed (`_landing_held`)."""
+        still in flight, instead of parking for it -- at most `cap` per pass. Its forward waits for the load to be
+        issued, its stream for the copies (connectors/landing_gate.py); until the executor settles that pass (its
+        load landed, or it failed and the request restarts) the request is not scheduled again unless the load
+        already landed (`_landing_held`)."""
         self._in_pass_cap = max(0, int(cap)) if self._bind_prefetch else 0
 
     def _landing_held(self, req: LlmRequest) -> bool:
