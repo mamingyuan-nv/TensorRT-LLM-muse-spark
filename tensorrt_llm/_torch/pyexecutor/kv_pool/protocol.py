@@ -229,7 +229,7 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "period_s < quiet_s: the tax's baseline), quota_bytes and quota_epoch (what one decode step of "
                   "every rank of the instance may pre-copy, I9: computed only here, quota_bps x the shortest "
                   "step_s the instance's "
-                  "ranks reported in the last 10 s, in whole 16 MiB units; a new epoch only when that moves down "
+                  "ranks reported in the last 10 s, in whole 4 MiB units; a new epoch only when that moves down "
                   "by one unit or up by two; a rank keeps the highest epoch it was answered and computes none of "
                   "its own; 0 / 0 on wait and gone; a new budget or quiet schedule is a new epoch), due_s, left "
                   "(pages not planned yet), tasks [[task, version, first, count, machine, numa, runs], ...] (first "
