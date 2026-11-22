@@ -464,9 +464,12 @@ class CuMemDriver:
         self._ck(self.cu.cuMemRelease(int(handle)), "cuMemRelease")
 
     def set_access(self, va: int, size: int, devices: Sequence[int], host_numa: Optional[int]) -> None:
-        """Read-write access for each device and, with `host_numa`, for the CPU (HOST_NUMA location; HOST if the
-        driver refuses that)."""
+        """Read-write access for each device and, with `host_numa`, for the CPU: one call when the driver takes the
+        devices and the HOST_NUMA location together; else the devices alone, then the CPU alone (HOST_NUMA, or HOST
+        if the driver refuses that). M0b set device access in the engines and HOST_NUMA access in the mover, never
+        both in one call."""
         cu = self.cu
+        types = cu.CUmemLocationType
 
         def desc(kind, ident):
             location = cu.CUmemLocation()
@@ -477,16 +480,30 @@ class CuMemDriver:
             d.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
             return d
 
-        descs = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, d) for d in devices]
+        def call(descs, what):
+            self._ck(cu.cuMemSetAccess(int(va), int(size), descs, len(descs)), what)
+
+        gpus = [desc(types.CU_MEM_LOCATION_TYPE_DEVICE, d) for d in devices]
         if host_numa is None:
-            self._ck(cu.cuMemSetAccess(int(va), int(size), descs, len(descs)), "cuMemSetAccess")
+            call(gpus, "cuMemSetAccess(devices)")
             return
+        numa = desc(types.CU_MEM_LOCATION_TYPE_HOST_NUMA, host_numa)
         try:
-            host = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA, host_numa)]
-            self._ck(cu.cuMemSetAccess(int(va), int(size), descs + host, len(descs) + 1), "cuMemSetAccess(HOST_NUMA)")
-        except ArenaError:
-            host = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0)]
-            self._ck(cu.cuMemSetAccess(int(va), int(size), descs + host, len(descs) + 1), "cuMemSetAccess(HOST)")
+            call(gpus + [numa], "cuMemSetAccess(devices + HOST_NUMA)" if gpus else "cuMemSetAccess(HOST_NUMA)")
+            return
+        except ArenaError as exc:
+            first = exc
+        if gpus:
+            call(gpus, "cuMemSetAccess(devices)")
+            try:
+                call([numa], "cuMemSetAccess(HOST_NUMA)")
+                return
+            except ArenaError as exc:
+                first = exc
+        try:
+            call([desc(types.CU_MEM_LOCATION_TYPE_HOST, 0)], "cuMemSetAccess(HOST)")
+        except ArenaError as last:
+            raise ArenaError(f"CPU access refused: {first}; {last}") from last
 
     def export(self, handle: int, kind: str):
         """FABRIC handle bytes, or a POSIX file descriptor (int, valid in this process)."""

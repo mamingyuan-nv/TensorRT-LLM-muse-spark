@@ -21,6 +21,7 @@ __extra_import_path__ = ["."]
 import copy
 import ctypes
 import os
+from types import SimpleNamespace
 
 import pytest
 from dataplane_fakes import FakeCuMemDriver, FakeTransferEngine, load_kv_pool
@@ -361,3 +362,33 @@ def test_create_arena_takes_the_backend_from_the_switch(monkeypatch):
     monkeypatch.setenv("TRTLLM_KV_POOL_ARENA", "shm")
     with pytest.raises(ValueError):
         ka.create_arena("m0", {0: SEG})
+
+
+@pytest.mark.parametrize("refused, devices, want", [
+    ((), (0, ), [("dev", "numa")]),
+    ((("dev", "numa"), ), (0, ), [("dev", "numa"), ("dev", ), ("numa", )]),
+    ((("dev", "numa"), ("numa", )), (0, ), [("dev", "numa"), ("dev", ), ("numa", ), ("host", )]),
+    ((("numa", ), ), (), [("numa", ), ("host", )]),
+])
+def test_the_driver_wrapper_grants_cpu_access_apart_when_a_driver_refuses_it_with_the_devices(refused, devices, want):
+    calls = []
+
+    def set_access(va, size, descs, n):
+        kinds = tuple(d.location.type for d in descs)
+        calls.append(kinds)
+        return (1 if kinds in refused else 0, )
+
+    fake = SimpleNamespace(
+        CUresult=SimpleNamespace(CUDA_SUCCESS=0), cuGetErrorName=lambda err: (0, b"CUDA_ERROR_INVALID_VALUE"),
+        CUmemLocationType=SimpleNamespace(CU_MEM_LOCATION_TYPE_DEVICE="dev", CU_MEM_LOCATION_TYPE_HOST_NUMA="numa",
+                                          CU_MEM_LOCATION_TYPE_HOST="host"),
+        CUmemLocation=SimpleNamespace, CUmemAccessDesc=SimpleNamespace,
+        CUmemAccess_flags=SimpleNamespace(CU_MEM_ACCESS_FLAGS_PROT_READWRITE=3), cuMemSetAccess=set_access)
+    drv = object.__new__(ka.CuMemDriver)  # the real wrapper's logic over a stand-in for cuda-python
+    drv.cu = fake
+    drv.set_access(0x1000, 1 << 20, devices, 1)
+    assert calls == want
+    calls.clear()
+    refused = (("dev", "numa"), ("numa", ), ("host", ))
+    with pytest.raises(ka.ArenaError, match="CPU access refused"):
+        drv.set_access(0x1000, 1 << 20, (0, ), 1)
