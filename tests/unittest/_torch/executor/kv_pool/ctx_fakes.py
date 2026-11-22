@@ -89,11 +89,12 @@ def snapshot_blocks(end: int) -> List[int]:
     return list(range(max(0, end - WINDOW_BLOCKS), end))
 
 
-def fake_cumem_export(machine: str, segments: int, role: str = "gen") -> dict:
-    """Another machine's export as its mover sends it: a cuMem arena of `segments` segments (RemoteArenas imports it
-    with the test's importer; the directory reads its shape), and the machine's role (ctx_side.ReaderLimits)."""
+def fake_cumem_export(machine: str, segments: int, role: str = "gen", numas: int = 1) -> dict:
+    """Another machine's export as its mover sends it: a cuMem arena of `segments` segments on each of `numas` NUMA
+    nodes (RemoteArenas imports it with the test's importer; the directory reads its shape), and the machine's role
+    (ctx_side.ReaderLimits)."""
     return {"kind": "cumem", "machine": machine, "pid": 1, "segment_bytes": SEG, "grain_bytes": GRAIN_BYTES,
-            "numa": {"0": [{"seg": s} for s in range(segments)]}, "machine_role": role}
+            "numa": {str(n): [{"seg": s} for s in range(segments)] for n in range(numas)}, "machine_role": role}
 
 
 def mover_config(ring_grains: int = RING_GRAINS, check_grains: int = CHECK_GRAINS, slots: int = 1,

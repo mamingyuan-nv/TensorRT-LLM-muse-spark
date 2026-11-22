@@ -21,17 +21,18 @@ that run their copies only when an event after them is waited for, fake KV cache
 call flushes its own link first (it never overtakes what its sender sent before).
 
 Topologies: G1 (two context machines of four DEP ranks, one generation machine of four) and DEP16 (the same context
-side, one generation instance of sixteen ranks on four machines). Traffic: sessions of turns sharing a system prompt,
-sub-agent forks at random blocks, short and long decodes; a session's next turn may come as soon as the decode
-ended, while the generation rank still holds the chain (read from its HBM then: the bind's gen_reads, under read
-counts, I16); the arenas are small enough to evict. Every block's KV bytes are a function of its chain hash (any
-writer of a block writes the same bytes), so every page any rank loads and every page the host owns is checked
-against the truth. Faults, each at least twice a seed (a plan) and at random besides: a context request cancelled,
-failing its send or timing out before its hand-off, a load copy that fails (the request runs again), a host page
-one bit off, a NaN in a new block, a generation request cancelled or never receiving its KV while the context's
-hand-off is late, a pre-copy that fails and still writes later, a landing check that finds a bit off or answers
-after the directory gave it up, lookups the directory does not answer for a while, slow movers; the generation
-ranks' steps differ a little.
+side, one generation instance of sixteen ranks on four machines); a generation machine's arena has two NUMA nodes,
+its four GPUs split 2 + 2 over them, each rank saying its GPU's node at hello. Traffic: sessions of turns sharing a
+system prompt, sub-agent forks at random blocks, short and long decodes; a session's next turn may come as soon as
+the decode ended, while the generation rank still holds the chain (read from its HBM then: the bind's gen_reads,
+under read counts, I16); the arenas are small enough to evict. Every block's KV bytes are a function of its chain
+hash (any writer of a block writes the same bytes), so every page any rank loads and every page the host owns is
+checked against the truth. Faults, each at least twice a seed (a plan) and at random besides: a context request
+cancelled, failing its send or timing out before its hand-off, a load copy that fails (the request runs again), a
+host page one bit off, a NaN in a new block, a generation request cancelled or never receiving its KV while the
+context's hand-off is late, a pre-copy that fails and still writes later, a landing check that finds a bit off or
+answers after the directory gave it up, lookups the directory does not answer for a while, slow movers; the
+generation ranks' steps differ a little.
 
 Checked every few steps, from the bytes and the tables, independently of the components' own reasoning:
   bytes     every host-owned page is the truth of its block (I1, I3, I11, I12)
@@ -53,6 +54,7 @@ Checked at the moment it happens:
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
   quota     every rank of a generation instance gets the same per-step pre-copy quota for an epoch (I9)
+  numa      every pre-copy lands on the NUMA node of its generation rank's GPU
 At the end (a drain without new turns): no request is stuck on either side, no generation rank holds pages,
 nothing is quarantined, every landing pad slice is back, no grain is orphaned, nothing the host holds is unreachable
 or stranded (Directory.orphan_bytes, reachability).
@@ -107,7 +109,8 @@ from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains 
 H = kp.HASH_BYTES
 STEP = 0.01
 PAGE = 64 << 10
-SEGMENTS = 3  # a generation machine's arena; a context machine's has CTX_SEGMENTS (its ranks' areas come off it)
+SEGMENTS = 2  # a generation machine's arena per NUMA node; a context machine's has CTX_SEGMENTS (one node)
+GEN_NUMAS = 2  # a generation machine's host NUMA nodes, its four GPUs split 2 + 2
 CTX_SEGMENTS = 6
 PAD_GRAINS = 8  # a context rank's landing pad: two pulls of four pages in flight
 SYS_BLOCKS = 3
@@ -439,15 +442,18 @@ class Readable:
 
 
 class GenRank:
-    """A generation rank: its GenPool (threads off, the world's clock), device pages, KV cache manager, copy stream."""
+    """A generation rank: its GenPool (threads off, the world's clock), device pages, KV cache manager, copy stream;
+    `numa`, the host NUMA node of its GPU (a machine's GPUs split 2 + 2 over its two nodes), said at hello: its
+    pre-copies land there."""
 
-    def __init__(self, world: "World", machine: str, rank: int):
-        self.w, self.machine, self.rank = world, machine, rank
+    def __init__(self, world: "World", machine: str, rank: int, numa: int):
+        self.w, self.machine, self.rank, self.numa = world, machine, rank, int(numa)
         self.peer = f"gen:{machine}:{rank}"
         self.device = Device(GEN_SLOTS)
         self.stream = StreamOrderedCopies()
+        hello = dict(numa=self.numa) if world.gen_hello_numa else {}
         self.client = Client(world, self.peer, "gen", machine, instance="g", rank=rank, fingerprint=world.fp,
-                             layout=world.doc, name=self.peer, gen_source={"kind": "fake", "name": self.peer})
+                             layout=world.doc, name=self.peer, gen_source={"kind": "fake", "name": self.peer}, **hello)
         world.gen_source.hbm[("g", rank)] = self.device  # what the context machines' movers pull
         link = gs.GenDirectory(self.client, timeout_s=0.05)
         self.client.on_message = link.pushed
@@ -475,11 +481,12 @@ class GenRank:
 class World:
 
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
-                 sessions: int = 12, bind_wait_s: float = 1.0):
+                 sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
         self.bind_wait_s = float(bind_wait_s)  # a context rank's bind waits this long for landing segments (prod: 2 s)
+        self.gen_hello_numa = bool(gen_hello_numa)  # a generation rank says its GPU's NUMA node at hello
         self.topology = topology
         #: Every input of the directory in order -- each message (`_dir`) and each tick, at its world time -- and the
         #: digest of what it answered: written on any failure (`write_trace`), driven again by `replay`.
@@ -517,8 +524,9 @@ class World:
             exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
                                                                     pad_grains=PAD_GRAINS)), kind="cumem", pid=1)
         for machine, _ranks in gen_side:
-            self.arenas[machine] = ka.AnonArena.create(machine, {0: SEGMENTS * SEG}, segment_bytes=SEG, lock=False)
-            exports[machine] = fake_cumem_export(machine, SEGMENTS, role="gen")
+            self.arenas[machine] = ka.AnonArena.create(machine, {n: SEGMENTS * SEG for n in range(GEN_NUMAS)},
+                                                       segment_bytes=SEG, lock=False)
+            exports[machine] = fake_cumem_export(machine, SEGMENTS, role="gen", numas=GEN_NUMAS)
         ctx_machines = {m for m, _ in ctx_side}
         self.gen_machines = {m for m, _ in gen_side}
         self.movers = {m: MoverSim(self, a, self.layout, self.gen_source if m in ctx_machines else None,
@@ -529,8 +537,9 @@ class World:
         self.ctx = [CtxRank(self, m, s, 8 * i + s) for i, (m, ranks) in enumerate(ctx_side) for s in range(ranks)]
         self.gen: List[GenRank] = []
         for m, ranks in gen_side:
-            for _ in range(ranks):
-                self.gen.append(GenRank(self, m, len(self.gen)))
+            for j in range(ranks):  # the machine's GPUs, half on each NUMA node
+                self.gen.append(GenRank(self, m, len(self.gen), numa=j * GEN_NUMAS // ranks))
+        self.gen_by_peer = {g.peer: g for g in self.gen}
         self.sessions: List[Session] = []
         self.sys = self._chain(b"sys", SYS_BLOCKS)
         self.turns: Dict[int, Turn] = {}
@@ -722,8 +731,12 @@ class World:
                     seen = self.quotas.setdefault(int(epoch), int(quota))
                     if seen != int(quota):
                         self.fail("quota", f"epoch {epoch}: quota {quota} and {seen} on ranks of one instance")
+                g = self.gen_by_peer.get(dest)
                 for t in m["tasks"]:
                     self._check_handout(t[4], t[6], f"pre-copy task {t[0]}", busy)
+                    if g is not None and int(t[5]) != g.numa:
+                        self.fail("numa", f"pre-copy task {t[0]} of {dest} lands on NUMA {t[5]}: its GPU's node is "
+                                          f"{g.numa}")
 
     def _event(self, kind: str, e: dict) -> None:
         if kind == "evict":
@@ -788,7 +801,8 @@ class World:
                         if base <= address < base + SEG:
                             first = (address - base) // GRAIN_BYTES
                             last = (address + n - 1 - base) // GRAIN_BYTES
-                            out.update((machine, seg * (SEG // GRAIN_BYTES) + g) for g in range(first, last + 1))
+                            out.update((machine, numa, seg * (SEG // GRAIN_BYTES) + g)
+                                       for g in range(first, last + 1))
         return out
 
     def _check_handout(self, machine: str, runs, what: str, cache: list) -> None:
@@ -796,11 +810,11 @@ class World:
             cache.append(self._busy())
         busy = cache[0]
         gps = SEG // GRAIN_BYTES
-        for _numa, s, o, n in runs:
+        for numa, s, o, n in runs:
             for g in range(s * gps + o, s * gps + o + n):
-                if (machine, g) in busy:
-                    self.fail("handout", f"{what} got grain {g} of {machine} while a queued copy or check still "
-                                         "reads or writes it")
+                if (machine, int(numa), g) in busy:
+                    self.fail("handout", f"{what} got grain {g} of {machine} NUMA {numa} while a queued copy or check "
+                                         "still reads or writes it")
 
     # ---- the context side ----
 
@@ -1084,11 +1098,12 @@ class World:
         gps = SEG // GRAIN_BYTES
 
         def own(h, what):
-            for _numa, s, o, n in h.wire():
+            for numa, s, o, n in h.wire():
                 for x in range(s * gps + o, s * gps + o + n):
-                    if (h.machine, x) in held:
-                        self.fail("owner", f"grain {x} of {h.machine} is held by {what} and {held[(h.machine, x)]}")
-                    held[(h.machine, x)] = what
+                    key = (h.machine, int(numa), x)
+                    if key in held:
+                        self.fail("owner", f"grain {x} of {h.machine} NUMA {numa} is held by {what} and {held[key]}")
+                    held[key] = what
 
         def pages(h):
             a = self.arenas[h.machine]
@@ -1125,10 +1140,10 @@ class World:
         for q in d.reqs.values():
             if q.win is not None and q.win.unit is None and q.win.state == kp.OWNED and q.win.host is not None:
                 own(q.win.host, f"the window {q.rid} writes")
-        for (m, _), a in d.arenas.items():
+        for (m, numa), a in d.arenas.items():
             for x in np.flatnonzero((a.state == kd.CODE[kp.G_OWNED]) | (a.state == kd.CODE[kp.G_READ])).tolist():
-                if (m, x) not in held:
-                    self.fail("owner", f"grain {x} of {m} is owned by no object")
+                if (m, int(numa), x) not in held:
+                    self.fail("owner", f"grain {x} of {m} NUMA {numa} is owned by no object")
         for st in self.streams():
             if st.violations:
                 self.fail("copy", f"a CPU touched bytes a queued copy still reads or writes: {st.violations[:2]}")
@@ -1288,7 +1303,8 @@ def replay(path: str, check: bool = True):
 SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
-CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I11", "I12", "I13", "I14", "I15", "I16", "I19", "I20")
+CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16", "I19",
+                     "I20")
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
@@ -1329,6 +1345,15 @@ def test_with_a_short_bind_wait_the_world_keeps_every_invariant(seed):
     landing and run again with a fresh lookup."""
     w = World(seed, bind_wait_s=0.3).run()
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
+
+
+def test_a_generation_rank_whose_hello_drops_its_numa_is_caught():
+    """The generation ranks' hellos without their GPUs' NUMA nodes: the directory refuses such a hello, or places
+    their pre-copies on node 0 -- where half of the ranks' GPUs are not (the numa check). Either way it fails."""
+    with pytest.raises((Violation, AssertionError)) as info:
+        World(0, gen_hello_numa=False).run()
+    v = info.value
+    assert (isinstance(v, Violation) and v.check == "numa") or "numa" in str(v), v
 
 
 def test_a_failing_world_leaves_a_trace_its_directory_replays_through(tmp_path, monkeypatch):
