@@ -173,7 +173,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "segment_bytes // grain_bytes grains; optional `reserved` runs are never handed out; "
                  "machine_role ctx|gen from the mover's config: a reader caps its reads from a gen machine at "
                  "24 GB/s, M0c 2122981; rank_areas {slot (device index): {ring, check}}: the staging ring and "
-                 "check area the mover carved for each context rank of this machine, inside `reserved`), name",
+                 "check area the mover carved for each context rank of this machine, inside `reserved`), name, "
+                 "gen_source (a generation rank whose KV pool other machines may read, the data-path seam: kind "
+                 "nixl -- its own NIXL agent over rc, not the cache transceiver's --, name, desc (hex agent "
+                 "description), spans [[base, bytes, device], ...], regions {fa group: [[base, stride, size], "
+                 "...]} (page p of region r at base + stride x p), page_bytes, register_s; absent: not readable)",
         "answer": "status (ok|refused), error, peer, exports {machine: export} of every mover so far, fa_group, "
                   "win_group, fa_grains, win_grains, segment_blocks, version",
         "dir->": "pushed to every rank when a mover joins later: exports",
@@ -273,7 +277,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
     "gen_end": {
         "->dir": "rid, gen; the first one also generation (this unit's: its pages are immutable from now on) and "
                  "pages {group: [page index of block k, ...]} for its gen-owned FA blocks, so readers can read them "
-                 "where they are; may be asked again (each answer is the hold list of that moment)",
+                 "where they are (-1: not readable here -- landed before the end, or never this rank's; {} when "
+                 "everything landed already); sent again until an answer heard them, never after; may be asked "
+                 "again (each answer is the hold list of that moment)",
         "answer": "status (ok|gone: release everything), rid, hold [[first, count], ...] (keep these pages until "
                   "`landed` and until no reader holds them; everything [0, blocks) while the hand-off is not "
                   "registered yet)",
