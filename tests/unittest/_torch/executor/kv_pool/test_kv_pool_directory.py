@@ -223,6 +223,22 @@ def test_copy_mode_writes_new_blocks_through_the_arena_and_moves_nothing():
     assert p.seg(c2, 8) is None and p.d.quarantine.get("ctx0") and p.unit(c1, 8) is not None
 
 
+def test_a_bind_again_after_one_of_its_fa_rows_left_answers_the_rest():
+    """A bind again keeps the context rank's first FA targets; one whose row left since is not answered again --
+    the bind was refused (IndexError) and the rank's targets timed out into a quarantine it never drains. Its write
+    still comes: `copied` finds nothing to check and frees its grains."""
+    p = Pool(debug=False)
+    c1 = chain("s", 8)
+    p.lookup("r1", c1)
+    b, _ = p.bind("r1", 0, mode="copy")
+    (t1, t2) = b["fa_write"]
+    p.d._drop_seg(p.seg(c1, 4), "test")  # (as a newer turn's rows replacing it would)
+    b2, _ = p.bind("r1", 0, mode="copy")
+    assert b2["status"] == "ok" and b2["fa_write"] == [t1] and not p.d.counts.get("bad_message")
+    p.copied("r1", [t2[0]])
+    assert t2[0] not in p.d.tasks and p.d.orphan_bytes() == 0
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # move or copy, pins
 

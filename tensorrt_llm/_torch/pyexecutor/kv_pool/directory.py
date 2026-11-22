@@ -2306,8 +2306,10 @@ class Directory:
             elif req.win.unit is None and req.win.task is not None and req.win.task.tid in self.tasks:
                 write = self._write_info(req.win)  # a bind again (its first answer was lost): the same target
         if frm == 0 and (req.mode == "copy" or inclusive):  # the context rank writes the new blocks (I15)
+            # A bind again: the rank writes the targets it got first; one whose row left since is not answered (its
+            # grains wait for the rank's copied, which finds nothing to check, I3).
             old = [t for t in req.tasks.values() if t.kind == "fa"]
-            fa_write = [self._fa_info(t) for t in old] if old else self._fa_writes(req, peer, now)
+            fa_write = [self._fa_info(t) for t in old if t.parts] if old else self._fa_writes(req, peer, now)
         if g.reads or g.moves or g.gen_reads:
             self.grants[g.gid] = g
             req.grants[g.gid] = g
