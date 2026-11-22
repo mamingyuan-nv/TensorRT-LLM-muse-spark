@@ -77,7 +77,8 @@ def test_end_to_end_hand_off_plan_copied_landed_release_with_a_retry_and_a_bypas
     assert not w.clients[0].ops("precopy_plan")  # not due yet: no grain is reserved before it is
     w.until(lambda: landed_all(w, 7))
     plans = w.clients[0].ops("precopy_plan")
-    assert plans and all(set(p) == {"rid", "gen", "pages", "step_s", "tok_per_step"} for p in plans)
+    assert plans and all(set(p) == {"rid", "gen", "pages", "step_s", "tok_per_step", "step_windows"} for p in plans)
+    assert all(p["step_windows"] == [] for p in plans)  # no quiet schedule: no windows
     assert plans[0]["gen"] == ["g", 0, 7]
     machines = {t[4] for _, m in w.router.log if m.get("op") == "precopy_plan" for t in m.get("tasks", ())}
     assert machines == {GEN_MACHINE}  # this machine's own arena only
@@ -426,6 +427,60 @@ def test_a_task_planned_into_another_machine_s_arena_is_refused_and_its_blocks_a
     assert not any(t == rewritten[0] for f in w.clients[0].ops("copied") for t in f.get("tasks", ()))
     ctx_arena = [w.m0.address(kp.Grains(CTX_MACHINE, 0, seg, 0, 1)) for seg in range(4)]  # its 4 segments
     assert not any(a <= d < a + SEG for a in ctx_arena for st in w.streams for d, _, _, _ in st.issued)
+
+
+def test_quiet_windows_stop_every_rank_s_copies_by_the_wall_clock_and_their_medians_go_with_the_plans(world):
+    """The budget's baseline (protocol 115c9ebc58): an epoch's answer carries `quiet` [period_s, quiet_s, t0]; at
+    every tick where (time.time() - t0) mod period_s < quiet_s the step quota is 0 on every rank at once -- by the wall
+    clock, not the rank's own step clock (here 0-6 % apart) -- whatever is queued; the other steps carry the quota.
+    Each step's time goes into the window of the tick that started it, split quiet / active; completed windows go
+    with the next `precopy_plan` (`step_windows`), each once, with the medians of their steps."""
+    ranks, period, quiet_s, t0 = 4, 1.0, 0.2, 100.0  # 1 s windows from the world's start, the first 0.2 s quiet
+    w = world(ranks=ranks, pages_per_step=2, lead_s=0.0, segments=24, slots=160,
+              clock_scales=[1 + 0.02 * r for r in range(ranks)])
+
+    def is_quiet(t):
+        return (t - t0) % period < quiet_s
+
+    for client in w.clients:
+        client.answer_hook = lambda op, answer: dict(answer, quota_epoch=1, quota_bytes=2 * PAGE,
+                                                     quiet=[period, quiet_s, t0]) \
+            if op == "precopy_plan" and answer.get("status") == "ok" else answer
+    batches = {r: [] for r in range(ranks)}  # the wall time of each batch's tick
+    for r, copier in enumerate(w.copiers):
+        def counting(dsts, srcs, sizes, *, page_ends=None, source=None, then=None, r=r, submit=copier.submit):
+            batches[r].append(w.t)
+            return submit(dsts, srcs, sizes, page_ends=page_ends, source=source, then=then)
+
+        copier.submit = counting
+    reqs = []
+    for r in range(ranks):  # an ended request on every rank: copies queued for many steps
+        reqs.append(w.request(600 + r, blocks=130, rank=r, max_new=1))
+        w.receive(reqs[-1], r)
+        assert not w.terminate(reqs[-1], r)
+    ticks = []
+    for _ in range(70):  # 3.5 windows; a step after a quiet tick measures 40 ms, after an active one 50 ms
+        w.step(1, dt=0.04 if ticks and is_quiet(ticks[-1]) else 0.05)
+        ticks.append(w.t)
+    applied = ticks[1:]  # the first plans' answers came in during the first step: the schedule holds from the next
+    quiet_ticks = [t for t in applied if is_quiet(t)]
+    assert len(quiet_ticks) >= 12 and all(not any(abs(b - t) < 1e-9 for b in batches[r])
+                                          for r in range(ranks) for t in quiet_ticks)  # no rank copies when quiet
+    for r in range(ranks):  # ... and every active step carries the quota while work is queued
+        missing = [round(t, 3) for t in applied if not is_quiet(t) and not any(abs(b - t) < 1e-9 for b in batches[r])]
+        assert missing == [], (r, missing, w.pools[r].counts)
+    assert all(p.counts["quiet_steps"] == len(quiet_ticks) for p in w.pools)
+    for r in range(ranks):  # a new request on every rank: its plan brings the windows completed since the last
+        w.receive(w.request(700 + r, blocks=2, rank=r, max_new=1), r)
+    w.step(1)
+    for r, client in enumerate(w.clients):
+        rows = [row for p in client.ops("precopy_plan") for row in p["step_windows"]]
+        assert [row[0] for row in rows] == [0, 1, 2]  # windows 0-2 complete (3 is running), each reported once
+        scale = 1 + 0.02 * r
+        for window, active_median, active_n, quiet_median, quiet_n in rows[1:]:
+            assert quiet_n >= 4 and active_n >= 14
+            assert quiet_median == pytest.approx(0.04 * scale) and active_median == pytest.approx(0.05 * scale)
+        assert w.pools[r].counts["step_windows"] == 3
 
 
 # ---------------------------------------------------------------------------------------------------------------

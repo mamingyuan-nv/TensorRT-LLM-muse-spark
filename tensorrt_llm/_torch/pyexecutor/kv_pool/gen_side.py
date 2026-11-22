@@ -64,13 +64,22 @@ predicted finish first; ended requests' tails before them (oldest end first; aft
 landing first).
 
 The per-step quota (I9; coordinator 11-22) is the directory's, one value per instance epoch: `precopy_plan` answers
-carry `quota_bytes` / `quota_epoch` (quota_bps x the shortest step the instance's ranks reported, in 16 MiB units);
+carry `quota_bytes` / `quota_epoch` (the instance's budget x the shortest step its ranks reported, in 4 MiB units);
 this rank keeps the highest epoch it was answered, ignores older or equal ones (answers to different requests can
 come in any order) and 0 / 0, and applies a new one at its next `release_ready`, never within a step. Before the first
 it uses TRTLLM_KV_POOL_PRECOPY_GIBPS x TRTLLM_KV_POOL_PRECOPY_STEP_MS, the same on every rank. It never derives the
 quota from what it measures, holds, owes or is refused: its measured step and tokens per step go to the directory
 with every `precopy_plan` (`step_s`, `tok_per_step`) and time its own schedule only. A step hands no batch while the
 previous one has not run.
+
+Quiet windows (the budget's baseline; M0c 2122981: D2H into the own arena costs +0.76 % of the step at 4 GiB/s): an
+epoch's answer also carries `quiet` [period_s, quiet_s, t0], and at every tick where (time.time() - t0) mod period_s
+< quiet_s the step quota is 0 -- on every rank of the instance at once, by the wall clock, whatever is queued or held
+(a refused admission waits out the quiet part too, at most quiet_s). Each step's measured time goes into its window
+(int((time.time() - t0) / period_s), as of the tick that started the step), split by whether that step was quiet; a
+window is complete when the next one's first step was measured, and the completed windows go with the next
+`precopy_plan` as `step_windows` [[window, active_median_s, active_n, quiet_median_s, quiet_n], ...] (the directory
+takes the tax as active over quiet medians and adapts the budget, 2.5 GiB/s per GPU to start).
 
 The free-path audit (phase 1 c5d546d3be; spec 2.7, I4): finished, cancelled and errored requests go through the hold
 (their prompt KV arrived whole and decode never writes the prompt's full pages; the landing check guards it); a
@@ -147,6 +156,7 @@ REPORT_INTERVAL_S = 60.0
 MAX_PIECES = 8  # task slices one step's batch is cut from: bounded executor work per step
 MAX_STALE_POPS = 64  # outdated heap entries dropped per step at most
 RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this far apart
+MAX_WINDOWS = 64  # completed step windows kept for the next `precopy_plan` at most (the directory uses the last 10)
 LOG_FIRST = 20
 LOG_EVERY = 1000
 # block states: whether the pool needs this rank to keep a block's pages
@@ -252,8 +262,10 @@ class DecodeModel:
         self.tok_per_step = float(tok_per_step)
         self._last: Optional[float] = None
 
-    def tick(self, now: float) -> None:
-        """Executor thread, once per iteration (an idle gap of a second or more is not a step)."""
+    def tick(self, now: float) -> Optional[float]:
+        """Executor thread, once per iteration (an idle gap of a second or more is not a step). Returns the step it
+        measured (seconds since the last tick), None if none."""
+        dt = None
         if self._last is not None and now - self._last < 1.0:
             dt = now - self._last
             self.measured += 1
@@ -262,6 +274,7 @@ class DecodeModel:
             else:
                 self.step_s += 0.02 * (dt - self.step_s)
         self._last = now
+        return dt
 
     def note_finish(self, request) -> None:
         iters = int(getattr(request, "py_decoding_iter", 0) or 0)
@@ -739,10 +752,10 @@ class GenPool:
     calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
-                 gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 12.0, lead_s: float = 1.5,
+                 gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
                  tunables: Optional[GenTunables] = None, threads: bool = True,
-                 clock: Callable[[], float] = time.monotonic, strict: bool = False,
-                 on_close: Optional[Callable[[], None]] = None, path=None):
+                 clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
+                 strict: bool = False, on_close: Optional[Callable[[], None]] = None, path=None):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -752,6 +765,7 @@ class GenPool:
         self.lead_s = float(lead_s)
         self.strict = bool(strict)
         self._clock = clock
+        self._wall = wall  # the quiet windows' clock: the same on every rank of an instance
         self._on_close = on_close
         self.tokens_per_block = int(layout.tokens_per_block)
         self.fa_group = int(layout.fa_groups[0])
@@ -769,7 +783,13 @@ class GenPool:
         self._quota_bps = float(quota_gibps) * (1 << 30)  # the rate: the schedule and the short-decode check only
         self._quota_epoch = 0
         self._quota_bytes = self._quota_bps * self.tun.step_s
-        self._quota_next: Optional[Tuple[int, int]] = None  # (epoch, bytes) answered, applied at the next tick
+        self._quota_next: Optional[Tuple[int, int, Optional[Tuple[float, float, float]]]] = None  # (epoch, bytes,
+        #: quiet) answered, applied at the next tick
+        self._quiet: Optional[Tuple[float, float, float]] = None  # (period_s, quiet_s, t0) of the epoch held
+        self._step_quiet = False  # this step's quota is 0
+        self._prev_window: Optional[Tuple[int, bool]] = None  # (window, quiet) of the step now running
+        self._window: Optional[list] = None  # [window, active steps, quiet steps] being measured
+        self._windows: Deque[list] = deque(maxlen=MAX_WINDOWS)  # completed, not reported yet (under the lock)
         self._step_pages = step_pages(self._quota_bytes, page_bytes, self._batch_cap)
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
@@ -968,7 +988,7 @@ class GenPool:
         out = []
         pieces = None
         with self._lock:
-            if not self._batch_open and not self._closed:
+            if not self._batch_open and not self._closed and not self._step_quiet:
                 pieces = self._take_pieces_locked()
                 if pieces:
                     self._batch_open = True
@@ -992,12 +1012,27 @@ class GenPool:
         return out
 
     def _tick(self, now: float) -> None:
-        self.model.tick(now)
+        dt = self.model.tick(now)
+        if dt is not None and self._prev_window is not None:
+            self._note_step(dt, *self._prev_window)
         answered = self._quota_next
         if answered is not None and answered[0] > self._quota_epoch:  # a new epoch: from this step on
-            self._quota_epoch, self._quota_bytes = answered
+            self._quota_epoch, self._quota_bytes, quiet = answered
             self._step_pages = step_pages(self._quota_bytes, self.page_bytes, self._batch_cap)
             self._count("quota_epochs")
+            if quiet != self._quiet:
+                self._close_window()  # the window of the old schedule ends here
+                self._quiet = quiet
+        if self._quiet is None:
+            self._step_quiet, self._prev_window = False, None
+        else:
+            period, quiet_s, t0 = self._quiet
+            since = self._wall() - t0
+            window = int(since // period)
+            self._step_quiet = since - window * period < quiet_s
+            self._prev_window = (window, self._step_quiet)
+            if self._step_quiet:
+                self._count("quiet_steps")
         if self._deficit_step:
             self._deficit_last = self._deficit_step
             self._deficit_step = 0
@@ -1013,6 +1048,24 @@ class GenPool:
                 self._deficit_mode = False
                 with self._lock:
                     self._inbox.append(("deficit_end", ))
+
+    def _note_step(self, dt: float, window: int, quiet: bool) -> None:
+        """A measured step into its window (executor thread)."""
+        if self._window is None or self._window[0] != window:
+            self._close_window()
+            self._window = [window, [], []]
+        self._window[2 if quiet else 1].append(dt)
+
+    def _close_window(self) -> None:
+        """The window being measured is complete: its medians wait for the next `precopy_plan`."""
+        w, self._window = self._window, None
+        if w is None or not (w[1] or w[2]):
+            return
+        row = [int(w[0]), round(float(np.median(w[1])), 6) if w[1] else 0.0, len(w[1]),
+               round(float(np.median(w[2])), 6) if w[2] else 0.0, len(w[2])]
+        with self._lock:
+            self._windows.append(row)
+        self._count("step_windows")
 
     def report_deficit(self, pool_group: int, pages: int, request=None) -> None:
         """The V2 scheduler refused a generation-init admission for `pages` missing pages of `pool_group`
@@ -1435,14 +1488,18 @@ class GenPool:
             st.asking = True
             st.started = True
             st.more = False
+            windows = list(self._windows)
+            self._windows.clear()
         self._count("plans")
         reply = self.directory.request("precopy_plan", rid=st.urid, gen=list(st.gen), pages=st.blocks,
                                        step_s=round(self.model.step_s, 6),
-                                       tok_per_step=round(self.model.tok_per_step, 4))
+                                       tok_per_step=round(self.model.tok_per_step, 4), step_windows=windows)
         status = str(reply.get("status"))
         self._count(f"plan_{status}" if status in ("ok", "wait", "gone", "refused") else "plan_unknown")
         with self._lock:
             st.asking = False
+            if status == "unknown" and windows:  # not heard: they go with the next one
+                self._windows.extendleft(reversed(windows))
             self._note_quota_locked(reply)
             if st.state not in ("live", "held"):
                 return  # ended or lost meanwhile: the directory retires its tasks with the request
@@ -1463,8 +1520,8 @@ class GenPool:
                 self._schedule_locked(now + st.backoff, "ask", st)
 
     def _note_quota_locked(self, reply: Mapping[str, Any]) -> None:
-        """An answer's quota epoch: kept if newer than every one seen (answers to different requests come in any
-        order), applied at the next tick; 0 / 0 (wait, gone) carries none."""
+        """An answer's quota epoch and its quiet schedule: kept if newer than every one seen (answers to different
+        requests come in any order), applied at the next tick; 0 / 0 (wait, gone) carries none."""
         epoch, nbytes = int(reply.get("quota_epoch") or 0), int(reply.get("quota_bytes") or 0)
         seen = max(self._quota_epoch, self._quota_next[0] if self._quota_next else 0)
         if epoch <= 0 or nbytes <= 0:
@@ -1472,7 +1529,18 @@ class GenPool:
         if epoch <= seen:
             self._count("quota_stale_answers")
             return
-        self._quota_next = (epoch, nbytes)
+        quiet = None
+        raw = reply.get("quiet")
+        if raw:
+            try:
+                period, quiet_s, t0 = (float(x) for x in raw[:3])
+            except (TypeError, ValueError):
+                period = quiet_s = t0 = 0.0
+            if period > 0 and 0 <= quiet_s < period:
+                quiet = (period, quiet_s, t0)
+            else:
+                self._count("quiet_bad")
+        self._quota_next = (epoch, nbytes, quiet)
 
     def _on_plan_locked(self, st: _Req, reply: Mapping[str, Any], now: float) -> None:
         quota = float(reply.get("quota_bps") or 0.0)

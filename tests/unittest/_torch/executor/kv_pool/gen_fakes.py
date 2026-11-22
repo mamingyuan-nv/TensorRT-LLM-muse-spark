@@ -269,7 +269,7 @@ class GenWorld:
             pool = gs.GenPool(directory=link, layout=self.layout, fa_regions=regions, machine=GEN_MACHINE,
                               gen=("g", r), arenas=self.arenas, copier=copier, quota_gibps=gibps, lead_s=lead_s,
                               tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
-                              strict=strict)
+                              wall=lambda: self.t, strict=strict)
             link.on_landed = pool.on_directory_message
             self.devices.append(device)
             self.kvms.append(FakeKvManager(self, r, device))
