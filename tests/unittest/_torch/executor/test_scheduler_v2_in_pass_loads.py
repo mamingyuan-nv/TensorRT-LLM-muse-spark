@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""KVCacheV2Scheduler's side of in-pass prefix loads (connectors/landing_gate.py IN_PASS_LOADS_ENV).
+
+What matters: with bind-time prefetch and in-pass loads enabled (`enable_in_pass_loads`, the executor's call), a first
+chunk bound to a rank that has no other context work this pass is kept in its bind pass -- it computes there, charged
+to the pass, instead of parking for its load -- at most the cap per pass; a rank with other work (a started context,
+or a bound request that computes from scratch) parks it as before; nothing changes unless enabled; a request whose
+pass computed over a load still unsettled is held from the next pass until that load landed, and such a held request
+is no work that keeps another bound request from being kept. The stand-in manager / connector of the bind-prefetch
+tests. No GPU required.
+"""
+
+from unittest.mock import patch
+
+import pytest
+from test_scheduler_v2_bind_prefetch import LOADING, chunks, penv, req, setup  # noqa: F401  (penv: the fixture)
+from test_scheduler_v2_equal_cost import advance, env  # noqa: F401  (env: the fixture penv uses)
+
+import tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 as sv2
+
+pytestmark = pytest.mark.cpu_only
+
+
+def in_pass(env_fixture, cap=2, enable=True, **envs):
+    """The bind-prefetch stand-ins, with a manager whose early admission keeps the load in the pass when asked."""
+    t = setup(env_fixture, {}, **envs)
+    t.kept = []
+    t.conn.settled = {}
+
+    def try_admit(r, max_inflight, in_pass=False):
+        t.admits.append((r.py_request_id, in_pass))
+        if t.conn.offers.get(r.py_request_id, 0) <= 0 or len(t.conn.parked) >= max_inflight:
+            return False
+        r.py_connector_allocation_reported = True
+        if in_pass:
+            t.kept.append(r.py_request_id)  # stays CONTEXT_INIT: it computes in this pass over its load
+        else:
+            t.conn.parked.add(r.py_request_id)
+            r.state_value = LOADING
+        return True
+
+    t.mgr.try_admit_early_prefix_load = try_admit
+    t.conn.landing_settled_ok = lambda r: t.conn.settled.get(r.py_request_id, True)
+    if enable:
+        t.s.enable_in_pass_loads(cap)
+    return t
+
+
+def test_nothing_changes_unless_enabled(penv):  # noqa: F811
+    t = in_pass(penv, enable=False)
+    a = req(t, 1, 20000, offer=16000)
+    out = t.s.schedule_request([a], set())
+    assert t.admits == [(1, False)] and a.state_value == LOADING and chunks(out) == {}
+
+
+def test_a_rank_with_nothing_else_keeps_its_bound_request_in_the_pass(penv):  # noqa: F811
+    t = in_pass(penv)
+    a = req(t, 1, 20000, offer=16000)
+    with patch.object(sv2, "logger"):
+        out = t.s.schedule_request([a], set())
+    assert t.admits == [(1, True)] and t.kept == [1]
+    assert chunks(out) == {1: 4000}  # computes its first chunk now, over its prefix load in flight
+    assert a.context_current_position == 16000 and a.py_bind_prefetch is False
+    assert t.s._prefetch_stats["in_pass"] == 1
+
+
+def test_a_rank_with_other_work_parks_as_before(penv):  # noqa: F811
+    t = in_pass(penv)
+    a, c = req(t, 1, 20000, offer=16000), req(t, 2, 4000)  # C computes from scratch: the rank has work
+    out = t.s.schedule_request([a, c], set())
+    assert t.admits == [(1, False)] and a.state_value == LOADING and chunks(out) == {2: 4000}
+    t = in_pass(penv)
+    b = req(t, 3, 9000)
+    advance(t.s.schedule_request([b], set()))  # B started: a started context is work too
+    a = req(t, 1, 20000, offer=16000)
+    t.s.schedule_request([b, a], set())
+    assert (1, False) in t.admits and a.state_value == LOADING
+
+
+def test_at_most_the_cap_per_pass(penv):  # noqa: F811
+    t = in_pass(penv, cap=2)
+    reqs = [req(t, rid, 20000, offer=19000) for rid in (1, 2, 3)]
+    t.s.schedule_request(reqs, set())
+    assert t.admits == [(1, True), (2, True), (3, False)]
+    assert reqs[2].state_value == LOADING
+
+
+def test_a_request_is_held_until_its_landing_is_settled_and_a_held_request_is_no_work(penv):  # noqa: F811
+    t = in_pass(penv)
+    a = req(t, 1, 30000, offer=16000)  # 14,000 to compute: chunks over several passes
+    out = t.s.schedule_request([a], set())
+    assert set(chunks(out)) == {1} and a.context_remaining_length > chunks(out)[1]
+    advance(out)
+    a.py_landing_ticket = object()  # the batch start gave its load a ticket
+    t.conn.settled[1] = False  # its load has not landed yet
+    b = req(t, 2, 20000, offer=16000)
+    out = t.s.schedule_request([a, b], set())
+    assert 1 not in chunks(out) and t.s._prefetch_stats["held_landing"] >= 1
+    assert (2, True) in t.admits and 2 in chunks(out)  # A held is no work: B is kept in its bind pass
+    advance(out)
+    t.conn.settled[1] = True  # landed (or settled)
+    out = t.s.schedule_request([a, b], set())
+    assert 1 in chunks(out)

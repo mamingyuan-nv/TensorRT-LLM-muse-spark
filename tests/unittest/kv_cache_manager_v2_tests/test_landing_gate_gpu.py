@@ -23,12 +23,17 @@ as written, where the bytes match, and with the guard the case is about taken ou
 before its load and the bytes differ -- so the test can see the bug.
 
 The cases: the next pass's load lands first; a load times out and its loader comes back; the host runs a pass ahead;
-a pass holds two loads; a release is enqueued before its completion event is recorded.
+a pass holds two loads; a release is enqueued before its completion event is recorded. And where the forward waits
+(the KV connector manager's own hooks): a load whose sliding-window pages land last, after its full-attention
+blocks -- layer 0, a sliding-window layer, still reads its window pages, and moving the wait to the first
+full-attention layer (layer 1) makes it read them before they land.
 """
 
 import os
 import sys
 import time
+from collections import defaultdict
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -36,6 +41,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from tensorrt_llm._torch.pyexecutor.connectors import landing_gate as LG  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
@@ -300,6 +306,80 @@ def release_waits_on_recorded_events_only(gate_cls, captured):
     return b.equal("p1", a)
 
 
+# ---- where the forward waits (the connector manager's hooks, as written and with the wait moved) ----
+
+#: Muse Spark: layer 0 is sliding-window (it reads the loaded window pages), layer 1 the first full-attention layer.
+FIRST_FULL_ATTENTION = 1
+
+
+class Hooks:
+    """The KV connector manager's in-pass wait, its own code: the decoder layers' pre-hook and the graph-replay
+    announcement, over the pass `number` the batch start opened."""
+
+    layer_pre_hook = KvCacheConnectorManager.layer_pre_hook
+    before_graph_replay = KvCacheConnectorManager.before_graph_replay
+    _wait_for_landing = KvCacheConnectorManager._wait_for_landing
+
+    def __init__(self, gate, number):
+        self.worker = SimpleNamespace(wait_for_layer_load=lambda layer_idx, stream: None)
+        self._landing_gate = gate
+        self._landing_open = number
+        self._landing_waited = False
+        self._landing_waits = {}
+        self._landing_stats = defaultdict(int)
+
+    def at_segment(self, layer):
+        """Between the captured segments of a breakable graph (eager breaks): nothing to do as written."""
+
+
+class WaitAtFirstFullAttention(Hooks):
+    """The guard taken out: the wait moved to the first full-attention layer."""
+
+    def layer_pre_hook(self, module, *args):
+        if module.layer_idx == FIRST_FULL_ATTENTION:
+            self._wait_for_landing("eager")
+
+    def before_graph_replay(self):
+        pass
+
+    def at_segment(self, layer):
+        if layer == FIRST_FULL_ATTENTION:
+            self._wait_for_landing("captured")
+
+
+def window_pages_land_last(hooks_cls, captured):
+    """One load writes a full-attention block (read by layer 1) and then, held, a window page (read by layer 0)."""
+    b = Bench(LG.LandingGate, captured, 2, graphs=[(0, "window"), (1, "full")])
+    window, full = b.data(9), b.data(10)
+    n1 = b.gate.begin_pass(); t1 = b.gate.add_load(n1, 91); b.gate.close_pass(n1)
+    hooks = hooks_cls(b.gate, n1)
+    layers = [(0, "window"), (1, "full")]  # layer index == the page it reads
+    with torch.cuda.stream(b.exec):
+        if captured:
+            hooks.before_graph_replay()
+            for layer, (_, label) in enumerate(layers):
+                hooks.at_segment(layer)
+                b.graphs[label].replay()
+        else:
+            for layer, (page, label) in enumerate(layers):
+                hooks.layer_pre_hook(SimpleNamespace(layer_idx=layer))
+                b.outs[label].copy_(b.pages[page])
+    done = torch.cuda.Event()
+    done.record(b.exec)
+    assert b.gate.claim(t1)
+    stream = b._streams.pop()
+    with torch.cuda.stream(stream):
+        b.pages[1].copy_(full, non_blocking=True)  # the full-attention block lands first
+    held = b.hold(stream)
+    with torch.cuda.stream(stream):
+        b.pages[0].copy_(window, non_blocking=True)  # the window page last
+    b.land(t1, stream)
+    b.settle(done)
+    held.release()
+    b.finish()
+    return b.equal("window", window) and b.equal("full", full)
+
+
 CASES = [
     (next_pass_lands_first, OutOfOrderGate),
     (timed_out_load_and_its_late_loader, NoClaimGate),
@@ -320,6 +400,17 @@ def run(case, gate_cls, captured):
                 if gate._host_ptr:  # not closed by the case's finish() yet
                     gate.release()
         torch.cuda.synchronize()
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
+def test_window_pages_landing_last_are_read_after_the_wait(captured):
+    assert run(window_pages_land_last, Hooks, captured), (
+        "with the wait at the first decoder layer layer 0 read stale bytes"
+    )
+    assert not run(window_pages_land_last, WaitAtFirstFullAttention, captured), (
+        "with the wait moved to the first full-attention layer layer 0 still read its window pages"
+    )
 
 
 @pytest.mark.timeout(300)
