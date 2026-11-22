@@ -185,14 +185,18 @@ FIELDS: Dict[str, Dict[str, str]] = {
     "bind": {
         "->dir": "rid, hit (the end to resume from), from (a re-bind: first block not granted yet; default 0), "
                  "win_pages (pages of the new end's window snapshot, rewind tail included; 0: none), mode "
-                 "(unique|copy), blocks; payload: the chain (only when the lookup may have expired)",
+                 "(unique|copy), blocks, max_new (the request's maximum new tokens: in unique mode the directory "
+                 "predicts here whether the chain will be exclusive); payload: the chain (only when the lookup "
+                 "may have expired)",
         "answer": "status (ok|wait|gone), rid, grant, version, hit (granted end: smaller than asked = the load-"
                   "failure path), reads [[first, count, machine, numa, move 0|1, runs], ...], wait [first, wait_s] "
                   "or null, win [end, machine, numa, pages, runs] or null (the window read, always a copy), write "
                   "{task, version, end, machine, numa, pages, runs} or null (where the new end's window goes), "
-                  "fa_write [[task, version, first, count, machine, numa, runs], ...] (copy mode: the new FA "
-                  "blocks); payload: the writer's signatures, 8 B per granted FA block in `reads` order, then one "
-                  "per window page",
+                  "fa_write [[task, version, first, count, machine, numa, runs], ...] (the new FA blocks, written "
+                  "by this context rank into its own machine's arena: always in copy mode; in unique mode when "
+                  "the chain is predicted inclusive -- score = private bytes x expected decode below the gen "
+                  "instance's threshold -- so the gen's D2H budget goes to exclusive chains only); payload: the "
+                  "writer's signatures, 8 B per granted FA block in `reads` order, then one per window page",
     },
     "load_done": {"->dir": "rid, grant: the copies of this grant ran (read counts -1; a moved segment's pin stays "
                            "until the hand-off, I14)"},
@@ -212,7 +216,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                          "decode; exclusive (the host copies go, the gen owns the chain and pre-copies it) only when "
                          "score >= the instance's threshold and the gen rank's pre-copy backlog plus these bytes "
                          "drain at the instance's budget before the decode ends less the lead; else inclusive (the "
-                         "host copies stay, the gen owns only the delta: its new blocks and window pages)"},
+                         "host copies stay, the gen owns only the delta: the turn's new FA blocks, none when the bind "
+                         "had them written through by the context rank; window pages are always the context rank's "
+                         "bind write)"},
     "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
     "precopy_plan": {
         "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all), step_s "
