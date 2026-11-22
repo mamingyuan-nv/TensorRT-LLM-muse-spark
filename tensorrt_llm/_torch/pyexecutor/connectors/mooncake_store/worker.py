@@ -267,6 +267,17 @@ def kv_pool_mode() -> Optional[str]:
     return None if mode == "off" else mode
 
 
+#: The gates' reference arm (kv_pool settings: TRTLLM_KV_POOL_REFERENCE=1, with the pool on): every new end is also
+#: written through this connector's Mooncake store, and every page a pool load brings is compared with the store's
+#: copy (`reference_compared` / `reference_bad` / `reference_missing`, on the pool's counts). The store gets this
+#: share of its configured capacity (REF_SPLIT; the gate gives the arena the rest, in the mover's config).
+REF_SPLIT_ENV = "TRTLLM_KV_POOL_REF_SPLIT"
+
+
+def kv_pool_reference() -> bool:
+    return kv_pool_mode() is not None and os.environ.get("TRTLLM_KV_POOL_REFERENCE", "0").strip() == "1"
+
+
 #: Set to 0 to turn off the non-finite KV scans (default 1). The bytes of a stored or restored page are KV values, so an
 #: e4m3 NaN byte (0x7F / 0xFF; BF16 / FP16 Inf or NaN) in one is never valid data. A stored NaN page poisons every
 #: request that restores it, whose own saves then carry it on to the next turn (N7G 1993468: ~6000 requests in 15 min
@@ -1111,6 +1122,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     _kv_pool_mode = None
     kv_pool = None
     _pool_reoffer = frozenset()
+    _reference_arm = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -1192,7 +1204,27 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self.kv_pool = None
         #: Pool loads that failed in a way a fresh lookup may well serve (`reoffer_after_failed_load`).
         self._pool_reoffer: Set[int] = set()
-        if getattr(self, "_kv_pool_mode", None) is not None:
+        self._reference_arm = kv_pool_reference()
+        if getattr(self, "_kv_pool_mode", None) is not None and self._reference_arm:
+            self._check_kv_pool()
+            # The reference arm: the store too, at its share of the capacity, written through by every new end and read
+            # only to compare the pool's loads with (no lookup, no store load, no breaker).
+            split = float(os.environ.get(REF_SPLIT_ENV, "0.5") or 0.5)
+            if not 0.0 < split <= 1.0:
+                raise ValueError(f"{REF_SPLIT_ENV}={split}: the store's share of its capacity, in (0, 1]")
+            config = replace(
+                self._config, global_segment_size=int(self._config.global_segment_size * split)
+            )
+            self._store, self._segment_host = _open_store(config)
+            record_segment(
+                self._run_dir,
+                host=self._segment_host,
+                rank=self._rank,
+                segment_size=config.global_segment_size,
+                role=self._config.role.value,
+                model_key=self._model_key,
+            )
+        elif getattr(self, "_kv_pool_mode", None) is not None:
             self._check_kv_pool()
             # The pool replaces the store: no Mooncake client, no segment of this rank, no breaker over it.
             self._store, self._segment_host = None, None
@@ -1481,7 +1513,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
             return
 
-        if getattr(self, "_kv_pool_mode", None) is not None:
+        reference = getattr(self, "_kv_pool_mode", None) is not None and getattr(self, "_reference_arm", False)
+        if getattr(self, "_kv_pool_mode", None) is not None and not reference:
             self._register_kv_pool(layout)
             return
 
@@ -1584,7 +1617,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     "could never write to the pool."
                 ) from startup_error
 
-        if self._config.role.loads:
+        if self._config.role.loads and not reference:  # the reference arm loads through the pool's own threads
             started = []
             for index in range(self._num_load_threads):
                 # Set once the thread has finished its device and stream setup,
@@ -1610,6 +1643,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store: the load thread for rank {self._rank} "
                     "could not start, so asynchronous prefix loads would never land."
                 ) from startup_error
+
+        if reference:
+            # The store's save side is up (keys, staging, the copy-on-save ring, the save threads); the pool takes the
+            # loads. Nothing of the store's read side -- GC, evictor, L1, HBM lend, self-test -- runs.
+            logger.warning(
+                f"mooncake-store worker rank {self._rank}: the reference arm's store registered (saves only): "
+                f"{addressing.describe()}"
+            )
+            self._register_kv_pool(layout)
+            return
 
         if self._endpoint_gc and self._config.role.saves and self._life_cycles:
             self._gc_thread = threading.Thread(
@@ -1744,6 +1787,34 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             f"({KV_POOL_ENV}={self._kv_pool_mode}, {loaders} loader threads): {addressing.describe()}"
         )
 
+    def _reference_compare(self, transfers: RequestTransfers, index: int) -> None:
+        """The reference arm: every page a pool load brought, compared byte for byte with the store's copy of the same
+        page (written through by the new end that wrote the pool's), host and generation sources alike; on the pool's
+        counts as reference_compared / reference_bad / reference_missing (the store had none: evicted at its share)."""
+        keys, addresses, sizes, _ = self._resolve([transfers])
+        staging = self._async_load_stagings[index]
+        compared = bad = missing = 0
+        first_bad = None
+        for batch_keys, batch_addresses, batch_sizes in zip(
+            _batched(keys, self._batch_size), _batched(addresses, self._batch_size), _batched(sizes, self._batch_size)
+        ):
+            targets, target_sizes = describe_batch_for_get(staging, batch_sizes)
+            results = list(self._store.batch_get_into_multi_buffers(list(batch_keys), targets, target_sizes))
+            for i, key in enumerate(batch_keys):
+                result = results[i] if i < len(results) else -1
+                if not isinstance(result, int) or result < 0:
+                    missing += 1
+                    continue
+                stored = ctypes.string_at(targets[i][0], target_sizes[i][0])
+                loaded = b"".join(
+                    _device_bytes(a, n).numpy().tobytes() for a, n in zip(batch_addresses[i], batch_sizes[i])
+                )
+                compared += 1
+                if stored[: len(loaded)] != loaded:
+                    bad += 1
+                    first_bad = first_bad or str(key)
+        self.kv_pool.note_reference(compared, bad, missing, first_bad)
+
     def _pool_device_regions(self, layer_group_id: int, page_index: int) -> List[Tuple[int, int]]:
         """(address, bytes) of one page's device regions, in the order the pool's host copy concatenates them."""
         addresses, sizes = self._addressing.buffers(layer_group_id, page_index)
@@ -1780,6 +1851,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
             pages = [(page.layer_group_id, page.block_hash, page.page_index) for page in transfers.pages]
             result = self.kv_pool.load(transfers.request_id, pages, copier, wait_ready=wait_ready)
+            if result.ok and getattr(self, "_reference_arm", False):
+                try:
+                    self._reference_compare(transfers, index)
+                except Exception as exc:  # noqa: BLE001 - a comparison that could not run says nothing of the load
+                    logger.error(f"mooncake-store rank {self._rank}: a reference comparison failed: {exc!r}")
             self._release([transfers], "load")
             with self._load_lock:
                 if result.ok:
@@ -3038,7 +3114,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         if getattr(self, "kv_pool", None) is not None:
             self._snapshot_to_pool(saves, stream)
-            return
+            if not getattr(self, "_reference_arm", False):
+                return
+            # The reference arm: the same pages go through the store as well (the copy-on-save ring below).
         began = time.monotonic()
         keys, addresses, sizes, _ = self._resolve(saves)
         meta = self._dg2_meta(saves) if self._dg2 is not None else None
@@ -3653,7 +3731,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         Returns:
             Pages written, pages already stored, and the bytes written.
         """
-        if getattr(self, "_kv_pool_mode", None) is not None:
+        if getattr(self, "_kv_pool_mode", None) is not None and not getattr(self, "_reference_arm", False):
             # Pool mode stores nothing: a pass's pages are copied into the arena in the pass and signed by the mover
             # (`_snapshot_to_pool`); no save thread runs, so nothing reaches this put.
             raise RuntimeError(f"mooncake-store: a store put with {KV_POOL_ENV}={self._kv_pool_mode}")

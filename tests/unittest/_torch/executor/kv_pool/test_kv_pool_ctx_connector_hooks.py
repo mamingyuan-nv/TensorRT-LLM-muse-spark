@@ -666,3 +666,89 @@ def test_owned_blocks_a_request_computes_anyway_are_counted_by_why(store_config,
         assert (stats["recomputed_owned_blocks"], stats["recomputed_on_gen_blocks"]) == (8, 4)
     finally:
         w.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the reference arm (TRTLLM_KV_POOL_REFERENCE): the store written through, every pool load compared with it
+
+
+def test_the_reference_arm_opens_the_store_at_its_share_and_writes_every_pass_through_it(store_config, monkeypatch):
+    import torch
+
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    monkeypatch.setenv("TRTLLM_KV_POOL_REFERENCE", "1")
+    monkeypatch.setenv("TRTLLM_KV_POOL_REF_SPLIT", "0.5")
+    monkeypatch.setenv(worker_module.LOAD_THREADS_ENV, "1")
+    opened = []
+    store = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: (opened.append(config), (store, "h"))[1])
+    monkeypatch.setattr(worker_module, "record_segment", lambda *a, **k: None)
+    worker = MooncakeStoreConnectorWorker(llm_args(attention_dp=True))
+    try:
+        assert worker._reference_arm and worker._store is store and worker._breaker is None
+        full = worker._config.global_segment_size
+        assert len(opened) == 1 and opened[0].global_segment_size == full // 2  # half the store, half the arena
+        order = []
+        worker.kv_pool = SimpleNamespace()
+
+        class StoreSide(Exception):
+            pass
+
+        def resolve(saves):
+            order.append("store")
+            raise StoreSide  # the store's copy-on-save starts here (its ring is not registered in this test)
+
+        monkeypatch.setattr(worker, "_snapshot_to_pool", lambda saves, stream: order.append("pool"))
+        monkeypatch.setattr(worker, "_resolve", resolve)
+        with pytest.raises(StoreSide):
+            worker._snapshot_and_queue([], torch.cuda.current_stream() if torch.cuda.is_available() else None, [])
+        assert order == ["pool", "store"]  # the pool's copy-on-save, then the store's
+        monkeypatch.setenv("TRTLLM_KV_POOL_REFERENCE", "0")
+        assert not worker_module.kv_pool_reference()
+    finally:
+        worker.kv_pool = None
+        worker.shutdown()
+
+
+def test_the_reference_arm_compares_every_loaded_page_with_the_stores_copy(monkeypatch):
+    """Three pages a pool load brought: one the store holds the same, one it holds one byte off, one it does not
+    hold (evicted at its share): compared 2, bad 1, missing 1, on the pool's counts."""
+    import ctypes
+
+    pages = [bytes([b]) * 64 for b in (1, 2, 3)]
+    device = [ctypes.create_string_buffer(p, 64) for p in pages]
+    stored = {"k0": pages[0], "k1": pages[1][:-1] + b"\x00"}
+    slots = [ctypes.create_string_buffer(64) for _ in range(3)]
+    worker = object.__new__(MooncakeStoreConnectorWorker)
+    worker._batch_size = 8
+    worker._resolve = lambda transfers: (["k0", "k1", "k2"], [[ctypes.addressof(d)] for d in device], [[64]] * 3, 3)
+    worker._async_load_stagings = [SimpleNamespace(num_slots=3, reserve=lambda n: None,
+                                                   slot_address=lambda i: ctypes.addressof(slots[i]))]
+
+    def get(keys, addresses, sizes):
+        out = []
+        for key, (address, ), (n, ) in zip(keys, addresses, sizes):
+            if key not in stored:
+                out.append(-704)
+                continue
+            ctypes.memmove(address, stored[key], n)
+            out.append(n)
+        return out
+
+    worker._store = SimpleNamespace(batch_get_into_multi_buffers=get)
+    noted = []
+    worker.kv_pool = SimpleNamespace(note_reference=lambda *a: noted.append(a))
+    monkeypatch.setattr(worker_module, "_device_bytes",
+                        lambda address, size: SimpleNamespace(numpy=lambda: np_bytes(address, size)))
+    worker._reference_compare(SimpleNamespace(request_id=1, pages=[]), 0)
+    assert noted == [(2, 1, 1, "k1")]
+
+
+class np_bytes:
+    def __init__(self, address, size):
+        import ctypes
+
+        self.raw = ctypes.string_at(address, size)
+
+    def tobytes(self):
+        return self.raw

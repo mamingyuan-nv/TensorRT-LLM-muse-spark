@@ -1069,8 +1069,8 @@ class CtxPool:
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
             "kept", "kept_dropped", "evicted_states", "over_cap", "end_mismatch", "remote_task_refused",
             "targets_returned", "gen_read_loads", "gen_read_pages", "gen_read_bytes", "gen_read_pieces",
-            "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "lookup_errors", "directory_errors",
-            "save_errors"), 0)
+            "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "reference_compared", "reference_bad",
+            "reference_missing", "lookup_errors", "directory_errors", "save_errors"), 0)
         self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_check": 0.0}
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
         self.ms = {k: Samples() for k in ("lookup", "load_copy", "load_readback", "load_verdict")}
@@ -1821,6 +1821,16 @@ class CtxPool:
         for ticket in tickets:
             copier.wait(ticket)
 
+    def note_reference(self, compared: int, bad: int, missing: int, first_bad: Optional[str] = None) -> None:
+        """The reference arm's comparison of one load with the Mooncake store's copy (worker._reference_compare)."""
+        with self._lock:
+            self.counts["reference_compared"] += int(compared)
+            self.counts["reference_bad"] += int(bad)
+            self.counts["reference_missing"] += int(missing)
+        if bad:
+            _warn(self.counts["reference_bad"], f"rank {self.rank}: {bad} loaded pages differ from the reference "
+                  f"store's copy (first {first_bad})")
+
     def note_recomputed(self, blocks: int, reason: str, on_gen: int = 0) -> None:
         """Blocks the pool owned (host grains, or a generation rank's HBM: on gen and not landed counts) that a request
         computes anyway, and why -- the G1b readout's `recomputed_owned_blocks` by reason; `on_gen` of them were in a
@@ -2433,6 +2443,7 @@ class CtxPool:
                 "load_check_ms": ms["load_verdict"], "gen_read_bytes": self.counts["gen_read_bytes"],
                 "gen_read_pad_s": round(self.wait_s["gen_read"], 3), "gen_read_bad": self.counts["gen_read_bad"],
                 "gen_read_loads": self.counts["gen_read_loads"],
+                "reference_compared": self.counts["reference_compared"], "reference_bad": self.counts["reference_bad"],
                 "recomputed_owned_blocks": sum(self.recomputed_owned.values()),
                 "recomputed_owned_by_reason": dict(self.recomputed_owned),
                 "recomputed_on_gen_blocks": self.recomputed_on_gen}
@@ -2564,9 +2575,6 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     s = pool_settings()
     if not s.on:
         raise RuntimeError("start_ctx_pool with TRTLLM_KV_POOL=off")
-    if s.reference:
-        raise NotImplementedError("TRTLLM_KV_POOL_REFERENCE (the gates' Mooncake reference arm) is not in the "
-                                  "context side yet: run the gate arms without it")
     tun = CtxTunables.from_env()
     layout = from_kv_layout(kv_layout)
     socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()
