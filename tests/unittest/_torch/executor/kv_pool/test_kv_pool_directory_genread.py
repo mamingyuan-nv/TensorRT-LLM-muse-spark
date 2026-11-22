@@ -278,7 +278,10 @@ def misses(p: Pool) -> dict:
     return {r: n for r, n in p.d.stats()["miss_blocks"].items() if n}
 
 
-def test_an_evicted_end_counts_its_blocks_under_pool_eviction():
+@pytest.mark.parametrize("bind", ("unique", "copy", "inclusive"))
+def test_an_evicted_end_counts_its_blocks_under_pool_eviction(bind):
+    """Whatever the next turn's mode: in copy mode, and for a unique chain predicted inclusive, the bind makes the
+    request's own write rows (fa_write) -- not what the pool missed: they did not exist when it looked."""
     p = Pool(segments=1, gps=32)
     a, b = chain("a", 8), chain("b", 8)
     p.turn("ra", a)
@@ -288,7 +291,10 @@ def test_an_evicted_end_counts_its_blocks_under_pool_eviction():
     p.turn("rc", chain("c", 8))  # evicts a's end (the oldest)
     assert p.unit(a, 8) is None
     a2 = chain("a", 12, a)
-    p.prefill("ra2", a2, hit=0)
+    if bind == "inclusive":
+        p.d._state("g")["theta"] = 1e30  # every chain under the threshold at its bind
+    answer = p.prefill("ra2", a2, hit=0, **({"mode": "copy"} if bind == "copy" else {}))
+    assert bool(answer["fa_write"]) == (bind != "unique")
     p.handoff("ra2", a2, 0)
     assert misses(p) == {"pool_eviction": 8}
 

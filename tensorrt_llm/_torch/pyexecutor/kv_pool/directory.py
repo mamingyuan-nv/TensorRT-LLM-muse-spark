@@ -2381,6 +2381,10 @@ class Directory:
             win = None
             if want > 0:
                 self._count("bind_short")
+        served = wait[0] if wait is not None else hit
+        req.granted = max(req.granted, served)
+        if frm == 0 and req.miss is None:  # counted at the hand-off, past what it loaded -- from the tables as it
+            req.miss = self._misses(req, served)  # found them: its own write rows below are not what the pool missed
         write = None
         fa_write = []
         if frm == 0 and int(msg.get("win_pages", 0) or 0) > 0:
@@ -2404,10 +2408,6 @@ class Directory:
         self._count("bind_copies", len(g.reads))
         if wait is not None:
             self._count("bind_wait")
-        served = wait[0] if wait is not None else hit
-        req.granted = max(req.granted, served)
-        if frm == 0 and req.miss is None:
-            req.miss = self._misses(req, served)  # counted at the hand-off, past what it loaded
         self._reply(msg, status, b"".join(sigs + gsigs), rid=rid, grant=g.gid, version=self._v, hit=hit,
                     reads=reads, gen_reads=greads, wait=wait, win=win, write=write, fa_write=fa_write)
 
