@@ -291,7 +291,7 @@ def timed_out_load_and_its_late_loader(gate_cls):
     stuck = bench.gate.add_load(n1, 201)  # its loader is stuck before its copy
     bench.gate.close_pass(n1)
     bench.clock.now = 5.0
-    assert bench.gate.scan() == 1 and bench.gate.failed(201)
+    assert bench.gate.scan() == [201] and bench.gate.failed(201)
     # Pass 1 is released failed (its output is discarded); its page is reused by pass 2's load.
     n2 = bench.gate.begin_pass()
     t2 = bench.gate.add_load(n2, 202)

@@ -258,14 +258,16 @@ def make_harness(tmp_path, monkeypatch, *, wait_pages: bool):
             stream.close()
 
 
-def queue_load(h, reservation_id=11, request_id=REQUEST, page=PAGE):
-    """Queue one asynchronous load of one page the way `start_load_kv` does, on a host that claims a device."""
+def queue_load(h, reservation_id=11, request_id=REQUEST, page=PAGE, landing=None):
+    """Queue one asynchronous load of one page the way `start_load_kv` does, on a host that claims a device
+    (`landing`: the load's landing-gate ticket, test_mooncake_store_landing_loader.py)."""
     block_hash = bytes([page]) * 16
     h.store.objects.add(h.worker._namespaces[0].key(block_hash))
     prefix_load = PrefixLoadTransfers(
         reservation_id=reservation_id,
         is_async=True,
         transfers=RequestTransfers(request_id, [PageTransfer(block_hash, 0, page)]),
+        landing=landing,
     )
     original = torch.cuda.is_available
     torch.cuda.is_available = lambda: True

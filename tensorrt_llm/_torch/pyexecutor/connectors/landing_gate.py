@@ -259,9 +259,17 @@ class LandingGate:
 
     # ---- the watchdog ----
 
-    def scan(self) -> int:
-        """Time out the loads past `watchdog_s` whose copy was never enqueued; returns how many it released."""
-        released = 0
+    def landed_after(self, ticket: LoadTicket, stream) -> None:
+        """What a loader does once its copies (and their verification) are enqueued on `stream`: record a completion
+        event there and report it."""
+        event = self.event()
+        event.record(stream)
+        self.landed(ticket, event)
+
+    def scan(self) -> List[int]:
+        """Time out the loads past `watchdog_s` whose copy was never enqueued; returns the reservations it released
+        (failed: their requests restart)."""
+        released: List[int] = []
         with self._lock:
             now = self._clock()
             for entry in self._passes.values():
@@ -273,7 +281,7 @@ class LandingGate:
                     self._failed.add(ticket.reservation_id)
                     entry.pending -= 1
                     self.stats["watchdog"] += 1
-                    released += 1
+                    released.append(ticket.reservation_id)
             if released:
                 self._release_ready()
         return released

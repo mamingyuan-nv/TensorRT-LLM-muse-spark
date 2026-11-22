@@ -912,6 +912,15 @@ class _Retired:
         pass
 
 
+class _LostClaim(Exception):
+    """A load whose landing-gate ticket the watchdog took before its first copy: the loader copies nothing (its request
+    restarts; the watchdog already reported it failed)."""
+
+
+#: Seconds between the landing gate watchdog's scans (`set_landing_gate`).
+LANDING_WATCHDOG_TICK_S = 0.02
+
+
 class _PageWaits:
     """What one asynchronous load waits for under LOAD_WAIT_PAGES_ENV: the ready events of the pages it writes.
 
@@ -972,6 +981,10 @@ class _LoadStats:
         # user of one of their pages running (ready-wait > 1 ms) and the longest such wait.
         self.page_waits = self.page_split_n = self.page_waited = 0
         self.page_ready_max_ms = 0.0
+        # The loader thread's own CPU time per load (time.thread_time): the host work that competes with the executor
+        # thread for the interpreter while it runs.
+        self.cpu_s = self.cpu_max_s = 0.0
+        self.landed = self.lost_claims = 0
 
     def add_split(self, ready_ms: float, get_ms: float, h2d_ms: float, page_wait: bool = False) -> None:
         """Count one load's split (LOAD_SPLIT_ENV); reported with the next interval's line."""
@@ -1008,6 +1021,12 @@ class _LoadStats:
                 f"; split over {n} loads (per load, ms): ready-wait {self.ready_ms / n:.1f}, get {self.get_ms / n:.1f}, "
                 f"H2D {self.h2d_ms / n:.1f}, busy {1000.0 * self.busy / max(self.loads, 1):.1f}"
             )
+        report += (
+            f"; loader CPU per load mean {1000.0 * self.cpu_s / max(self.loads, 1):.1f} ms, max "
+            f"{1000.0 * self.cpu_max_s:.1f} ms"
+        )
+        if self.landed or self.lost_claims:
+            report += f"; landing gate: {self.landed} landed in flight, {self.lost_claims} lost to the watchdog"
         if self.page_waits:
             report += f"; {self.page_waits} waited for their pages only"
             if self.page_split_n:
@@ -1348,8 +1367,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # own staging slots and stream, while their requests wait outside the
         # batch. The threads share one queue.
         #: (reservation, transfers, what the scatters wait for -- an executor-stream event, or the pages' own events
-        #: under LOAD_WAIT_PAGES_ENV -- and the time queued).
-        self._load_queue: "Queue[Optional[Tuple[int, RequestTransfers, object, float]]]" = Queue()
+        #: under LOAD_WAIT_PAGES_ENV --, the time queued, and the load's landing-gate ticket or None).
+        self._load_queue: "Queue[Optional[Tuple[int, RequestTransfers, object, float, object]]]" = Queue()
         self._load_threads: List[threading.Thread] = []
         self._load_startup_error: Optional[BaseException] = None
         self._async_load_stagings: List[HostStagingPool] = []
@@ -1358,6 +1377,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._page_ready_source: Optional[Callable[[int, Sequence[int]], Optional[Dict[int, object]]]] = None
         #: Loads that fell back to the executor-stream event under the knob, by reason (under `_load_lock`).
         self._page_wait_fallbacks: Dict[str, int] = defaultdict(int)
+        #: The executor's landing gate (`set_landing_gate`) and its watchdog thread.
+        self._landing_gate = None
+        self._landing_watchdog: Optional[threading.Thread] = None
+        self._landing_watchdog_stop: Optional[threading.Event] = None
         self._window_fallback = os.environ.get(WINDOW_FALLBACK_ENV, "1") != "0"
         self._lookup_stats = _LookupStats()
         self._probe_chunk = int(os.environ.get(PROBE_CHUNK_ENV, DEFAULT_PROBE_CHUNK))
@@ -2451,6 +2474,32 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             failed, self._failed_prefix_loads = self._failed_prefix_loads, []
         return failed
 
+    def set_landing_gate(self, gate) -> None:
+        """The executor's landing gate (connectors/landing_gate.py) for loads their pass computes over in flight
+        (`PrefixLoadTransfers.landing`), and the thread that times their loads out: a load the watchdog releases is
+        reported failed here, once, so the runtime restarts its request."""
+        self._landing_gate = gate
+        if gate is None or self._landing_watchdog is not None:
+            return
+        self._landing_watchdog_stop = threading.Event()
+
+        def watch():
+            while not self._landing_watchdog_stop.wait(LANDING_WATCHDOG_TICK_S):
+                released = gate.scan()
+                if not released:
+                    continue
+                logger.warning(
+                    f"mooncake-store rank {self._rank}: landing gate watchdog released {len(released)} load(s) "
+                    f"whose copy never started (reservations {released[:4]}); their requests restart"
+                )
+                with self._load_lock:
+                    self._failed_prefix_loads.extend(released)
+
+        self._landing_watchdog = threading.Thread(
+            target=watch, daemon=True, name=f"mooncake-store-landing-watchdog-{self._rank}"
+        )
+        self._landing_watchdog.start()
+
     def set_page_ready_source(
         self, source: Optional[Callable[[int, Sequence[int]], Optional[Dict[int, object]]]]
     ) -> None:
@@ -2553,7 +2602,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 ready.record(stream)
         self._claim([prefix_load.transfers], "load")
         self._load_queue.put(
-            (prefix_load.reservation_id, prefix_load.transfers, ready, time.monotonic())
+            (
+                prefix_load.reservation_id,
+                prefix_load.transfers,
+                ready,
+                time.monotonic(),
+                getattr(prefix_load, "landing", None),
+            )
         )
 
     def _raise_load_error(self) -> None:
@@ -2598,8 +2653,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             item = self._load_queue.get()
             if item is None:
                 return
-            reservation_id, transfers, ready, queued_at = item
+            reservation_id, transfers, ready, queued_at, ticket = item
             began = time.monotonic()
+            cpu_began = time.thread_time()
+            gate = self._landing_gate if ticket is not None else None
             page_wait = isinstance(ready, _PageWaits)
             split = {"stream": stream, "get_s": 0.0, "h2d": []} if want_split else None
             if split is not None:
@@ -2622,14 +2679,34 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     er = torch.cuda.Event(enable_timing=True)
                     er.record(stream)
                 trailers: list = []
-                loaded_bytes = self._load_pages([transfers], staging, handle, split, trailers=trailers)
+                loaded_bytes = self._load_pages(
+                    [transfers],
+                    staging,
+                    handle,
+                    split,
+                    trailers=trailers,
+                    claim=(lambda: gate.claim(ticket)) if gate is not None else None,
+                )
                 bad = self._scan_load([transfers], stream, trailers=trailers if self._checksum else None)
                 if bad:
                     raise RuntimeError(
                         f"the loaded pages failed verification ({bad} non-finite elements + checksum-mismatched "
                         f"(no receipt) + unverified pages; {NONFINITE_SCAN_ENV} / {CHECKSUM_ENV})"
                     )
+                if gate is not None:
+                    gate.landed_after(ticket, stream)
+                    stats.landed += 1
+            except _LostClaim:
+                # The watchdog released this load (and reported it failed) before its first copy: nothing to undo.
+                self._release([transfers], "load")
+                self._l1_load_ended(transfers, False)
+                stats.lost_claims += 1
+                continue
             except Exception as exc:
+                if gate is not None:
+                    # Whatever this load enqueued has finished before its pass is released without it.
+                    _sync_stream(handle)
+                    gate.loader_failed(ticket)
                 self._release([transfers], "load")
                 self._l1_load_ended(transfers, False)
                 # Thread boundary: the executor thread raises it on its next
@@ -2658,6 +2735,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     sum(a.elapsed_time(b) for a, b in split["h2d"]),
                     page_wait=page_wait,
                 )
+            cpu = time.thread_time() - cpu_began
+            stats.cpu_s += cpu
+            stats.cpu_max_s = max(stats.cpu_max_s, cpu)
             report = stats.add(
                 len(transfers.pages), loaded_bytes, began - queued_at, time.monotonic() - began
             )
@@ -2706,8 +2786,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         handle: int,
         split: Optional[dict] = None,
         trailers: Optional[list] = None,
+        claim: Optional[Callable[[], bool]] = None,
     ) -> int:
         """Fetch pages batch by batch and land them on the device before returning.
+
+        `claim` (a landing-gate load): asked once, right before the first write to a device page; False (the
+        watchdog released the load) raises `_LostClaim` with nothing written.
 
         Shared by the executor thread (synchronous loads, on its stream) and the
         loader thread (on its own stream and staging pool).
@@ -2738,6 +2822,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     raise RuntimeError(
                         f"{CHECKSUM_ENV}: a load without host staging cannot receive the page trailers"
                     )
+                if claim is not None:  # the store writes the device pages itself
+                    if not claim():
+                        raise _LostClaim()
+                    claim = None
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
                 # With the checksum each object is the page plus its trailer; the trailer stays in the slot.
@@ -2805,6 +2893,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if staging is not None:
                 # Only reached once every page in the batch landed, so no slot
                 # holding a failed read is copied over a device page.
+                if claim is not None:  # the first write to a device page
+                    if not claim():
+                        raise _LostClaim()
+                    claim = None
                 if split is not None:
                     h0 = torch.cuda.Event(enable_timing=True)
                     h0.record(split["stream"])
@@ -4859,6 +4951,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._gc_cond.notify()
             self._gc_thread.join(timeout=SAVE_DRAIN_TIMEOUT)
             self._gc_thread = None
+        watchdog = getattr(self, "_landing_watchdog", None)
+        if watchdog is not None:
+            self._landing_watchdog_stop.set()
+            watchdog.join(timeout=SAVE_DRAIN_TIMEOUT)
+            self._landing_watchdog = None
         threads = [("save thread", thread, self._save_queue) for thread in self._save_threads]
         threads += [("load thread", thread, self._load_queue) for thread in self._load_threads]
         # One sentinel per thread: a loader stops at the first one it takes,

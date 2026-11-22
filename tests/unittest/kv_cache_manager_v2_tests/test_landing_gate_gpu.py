@@ -230,7 +230,7 @@ def timed_out_load_and_its_late_loader(gate_cls, captured):
     stale, fresh = b.data(3), b.data(4)
     n1 = b.gate.begin_pass(); stuck = b.gate.add_load(n1, 31); b.gate.close_pass(n1)
     b.now = 5.0
-    assert b.gate.scan() == 1 and b.gate.failed(31)
+    assert b.gate.scan() == [31] and b.gate.failed(31)
     n2 = b.gate.begin_pass(); t2 = b.gate.add_load(n2, 32); b.gate.close_pass(n2)
     hold_exec = b.hold(b.exec)  # pass 2's compute runs only after the stale loader had its chance
     b.compute(n2, 0, "p2")
