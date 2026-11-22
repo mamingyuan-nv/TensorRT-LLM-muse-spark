@@ -61,7 +61,7 @@ def test_hello_refuses_another_layout_and_a_second_export():
                   "layout": MUSE_DOC})[0][1]
     assert a["status"] == "refused"  # the document does not have the fingerprint it came with
     fp = kd._doc_fingerprint(MUSE_DOC)
-    a = d.handle({"op": "hello", "seq": 2, "peer": "c", "role": "ctx", "machine": "m0", "fingerprint": fp,
+    a = d.handle({"op": "hello", "seq": 2, "peer": "c", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": fp,
                   "layout": MUSE_DOC})[0][1]
     assert (a["status"], a["fa_group"], a["win_group"], a["fa_grains"], a["win_grains"]) == ("ok", 1, 0, 2, 7)
     assert d.regions == {0: ["e4m3", "bf16"], 1: ["e4m3"]}
@@ -69,6 +69,26 @@ def test_hello_refuses_another_layout_and_a_second_export():
     win = kl.GroupSpec(0, 128, (kl.RegionSpec(3014656, 3014656, "e4m3"), kl.RegionSpec(655360, 655360, "bf16")))
     assert kl.PoolLayout(32, (win, kl.GroupSpec(1, None, (kl.RegionSpec(1 << 20, 1 << 20, "e4m3"), )))
                          ).fingerprint() == fp  # the same function as layout.py's
+
+
+@pytest.mark.parametrize("ablate", [(), ("I21", )])
+def test_a_ranks_hello_names_a_numa_node_of_its_machines_arena(ablate):
+    """I21: every rank's hello names its GPU's NUMA node -- where its pre-copies land -- one its machine's arena has:
+    none, or another, is refused (no default); a hello before its machine's export is checked when the export comes
+    (rank_numa_missing). Ablated, any hello is taken as node 0."""
+    p = Pool(ablate)
+    base = {"op": "hello", "role": "gen", "machine": "m1", "instance": "g", "fingerprint": FP}
+    a, _ = p.ask(dict(base, peer="gen7", rank=7))
+    assert a["status"] == ("ok" if ablate else "refused") and (ablate or "numa" in a["error"])
+    a, _ = p.ask(dict(base, peer="gen8", rank=8, numa=1))  # m1's arena has node 0 only
+    assert a["status"] == ("ok" if ablate else "refused")
+    a, _ = p.ask(dict(base, peer="gen9", rank=9, numa=0))
+    assert a["status"] == "ok" and p.d.peers["gen9"]["numa"] == 0
+    a, _ = p.ask({"op": "hello", "peer": "ctx5", "role": "ctx", "machine": "m9", "numa": 3, "fingerprint": FP})
+    assert a["status"] == "ok"  # m9 has no export yet
+    p.ask({"op": "hello", "peer": "mv:m9", "role": "mover", "machine": "m9", "fingerprint": FP,
+           "export": export("m9", 2, 64)})
+    assert p.d.counts.get("rank_numa_missing", 0) == (0 if ablate else 1)
 
 
 def test_a_mover_joining_later_is_announced_to_every_rank_and_mover():
@@ -401,6 +421,33 @@ def test_gen_end_before_the_hand_off_holds_everything():
 
 def gen_rows(p: Pool, peer: str = "gen0"):
     return [r for d, m, _ in p.box if d == peer and m["op"] == "landed" for r in m["tasks"]]
+
+
+def test_what_a_decoding_rank_holds_that_the_host_owns_too_is_a_duplicate():
+    """While a chain decodes, its rank holds all of it: the host-owned blocks of an inclusive chain (its resumed
+    prefix), and of an exclusive one what landed since, are duplicates until its gen_end; unique_bytes counts every
+    block once, by its owner, and never these."""
+    page = 2 * kp.GRAIN_BYTES
+    p = Pool()
+    c1 = chain("s", 8)
+    p.turn("r0", c1)
+    c2 = chain("s2", 12, c1)
+    p.prefill("r1", c2)
+    p.handoff("r1", c2, 8, max_new=None)  # unscored: inclusive -- [0, 8) stay on the host, [8, 12) the rank's
+    assert p.d.dup_gen_bytes() == {"inclusive": {"g/0": 8 * page}, "exclusive": {}}
+    assert p.d.stats()["dup_gen_inclusive_bytes"] == {"g/0": 8 * page}
+    assert p.d.unique_bytes()["gen"] == {"g/0": 4 * page}  # its own blocks, once
+    p.gen_end("r1")
+    assert p.d.dup_gen_bytes() == {"inclusive": {}, "exclusive": {}}
+    q = Pool()
+    c = chain("x", 8)
+    q.prefill("r1", c)
+    q.handoff("r1", c, 0)  # scored, the threshold at 0: exclusive, all of it the rank's
+    assert q.d.dup_gen_bytes()["exclusive"] == {}
+    q.land_all("r1")  # landed while it decodes: on the host too
+    assert q.d.dup_gen_bytes()["exclusive"] == {"g/0": 8 * page} and q.d.stats()["dup_gen_exclusive_bytes"]
+    q.gen_end("r1")
+    assert q.d.dup_gen_bytes() == {"inclusive": {}, "exclusive": {}}
 
 
 @pytest.mark.parametrize("ablate", [(), ("I19", )])

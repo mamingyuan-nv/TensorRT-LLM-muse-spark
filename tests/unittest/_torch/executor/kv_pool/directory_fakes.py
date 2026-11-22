@@ -73,7 +73,7 @@ class Pool:
         self.ask({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP})
         for r in (0, 1):
             self.ask({"op": "hello", "peer": f"gen{r}", "role": "gen", "machine": "m1", "instance": "g", "rank": r,
-                      "fingerprint": FP, "gen_source": GEN_SOURCE})
+                      "numa": 0, "fingerprint": FP, "gen_source": GEN_SOURCE})
 
     def send(self, msg: dict, payload: bytes = b"") -> List[Tuple[str, dict, bytes]]:
         t0 = time.perf_counter()
@@ -119,8 +119,8 @@ class Pool:
                    "bad_pages": int(bool(nonfinite)), "regions": regions}, kp.pack_u64(list(range(1, pages + 1))))
 
     def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0, **fields) -> None:
-        """`fields`: max_new (default 1: scored, so with the threshold at 0 a private chain moves; None sends none),
-        copy."""
+        """`fields`: max_new (default 1: scored, so with the threshold at 0 a private chain moves; None sends none:
+        inclusive)."""
         fields.setdefault("max_new", 1)
         if fields["max_new"] is None:
             del fields["max_new"]

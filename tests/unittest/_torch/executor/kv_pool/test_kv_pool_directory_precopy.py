@@ -24,7 +24,7 @@ M0c 2122981: a generation GPU's only push is D2H into its own machine's arena; r
    writes its new blocks (fa_write), nothing moves, the generation rank owns nothing. A candidate is exclusive at the
    hand-off (its private segments move, the rank pre-copies the whole chain, past its decode's end if need be: no
    deadline) when the score still holds; else it is inclusive and its delta is the rank's, late (`sel_late_delta`).
-   `copy: true` and a hand-off without max_new are inclusive. The threshold rises (x1.5, at least theta_min) when
+   A hand-off without max_new is inclusive. The threshold rises (x1.5, at least theta_min) when
    what the ranks will copy exceeds 0.9 of the budget, and falls (/1.25, 0 under theta_min) below 0.8. The stats
    line shows each rank's backlog and its oldest segment not landed.
 3. The adaptive budget: every plan answer carries the budget and the quiet schedule; from the ranks' step_windows the
@@ -222,7 +222,7 @@ def test_without_the_prediction_the_same_chain_is_a_late_delta():
 
 def test_the_most_conservative_generation_instance_decides_the_prediction():
     p = Pool()
-    p.ask({"op": "hello", "peer": "gen9", "role": "gen", "machine": "m1", "instance": "h", "rank": 0,
+    p.ask({"op": "hello", "peer": "gen9", "role": "gen", "machine": "m1", "instance": "h", "rank": 0, "numa": 0,
            "fingerprint": FP})
     p.d._state("h")["theta"] = 1e30  # instance h would keep any chain inclusive; g (threshold 0) would not
     c = chain("q", 8)
@@ -231,17 +231,18 @@ def test_the_most_conservative_generation_instance_decides_the_prediction():
     assert (e["side"], e["instance"]) == ("inclusive", "h") and len(b["fa_write"]) == 2
 
 
-@pytest.mark.parametrize("fields, reason", [({"copy": True}, "copy"), ({"max_new": None}, "unscored")])
-def test_copy_and_a_hand_off_without_max_new_are_inclusive(fields, reason):
+def test_a_hand_off_without_max_new_is_inclusive():
+    """(A hand-off's `copy` flag is no more: copy mode is the bind's `mode`; inclusive chains come from the bind's
+    prediction and the threshold.)"""
     p = Pool()
-    c2, _, counts = continued(p, **fields)
-    assert p.seg(c2, 0).owner == "host" and selective(p)["reason"] == reason
+    c2, _, counts = continued(p, max_new=None)
+    assert p.seg(c2, 0).owner == "host" and selective(p)["reason"] == "unscored"
     g = grew(p, counts)
-    assert g[f"sel_{reason}_chains"] == 1 and g["sel_inclusive_chains"] == 1 and not g.get("sel_late_delta_chains")
+    assert g["sel_unscored_chains"] == 1 and g["sel_inclusive_chains"] == 1 and not g.get("sel_late_delta_chains")
     assert [(t[2], t[3]) for t in p.plan("r2")["tasks"]] == [(8, 4)]  # the delta is the generation rank's
     p.tick(5.0)
     assert p.d._state("g")["theta"] == 0.0  # little demand
-    assert (p.d.reqs["r2"].expected_end is None) == (reason == "unscored")
+    assert p.d.reqs["r2"].expected_end is None
 
 
 def test_the_stats_line_shows_each_ranks_backlog_and_its_oldest_segment_not_landed():

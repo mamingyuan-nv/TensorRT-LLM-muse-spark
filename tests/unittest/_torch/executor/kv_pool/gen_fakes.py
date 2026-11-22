@@ -302,8 +302,8 @@ class GenWorld:
         self.tun = gs.GenTunables(step_s=STEP_S, request_timeout_s=0.05, retry_s=0.05, retry_max_s=0.2)
         for r in range(ranks):
             device = Device(slots)
-            client = InProcClient(self.router, f"gen{r}", GEN_MACHINE, instance="g", rank=r, fingerprint=self.fp,
-                                  layout=doc, name=f"gen:g:{r}")
+            client = InProcClient(self.router, f"gen{r}", GEN_MACHINE, instance="g", rank=r, numa=0,
+                                  fingerprint=self.fp, layout=doc, name=f"gen:g:{r}")
             link = gs.GenDirectory(client, timeout_s=0.05)
             client.on_message = link.pushed
             copier = kr.BatchCopier(10 + r, engine=self.streams[r], events=self.streams[r], batch_pages=64,
@@ -366,8 +366,15 @@ class GenWorld:
         return bind
 
     def handoff(self, urid: str, n: int, rank: int = 0, loaded: int = 0, copy: bool = False, max_new: int = 0) -> None:
+        """`copy`: an inclusive hand-off (the host keeps what it resumed): the instance's threshold above any score
+        for it (a hand-off has no `copy` flag any more)."""
+        st = self.d._state("g")
+        theta = st["theta"]
+        if copy:
+            st["theta"] = float("inf")
         self.router.post({"op": "handoff", "peer": "ctx0", "rid": urid, "gen": ["g", rank, int(urid)], "blocks": n,
-                          "loaded": loaded, "copy": copy, "max_new": int(max_new)})
+                          "loaded": loaded, "max_new": int(max_new)})
+        st["theta"] = theta
 
     # ---- a generation rank's requests ----
 

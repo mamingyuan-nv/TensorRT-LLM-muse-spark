@@ -446,7 +446,7 @@ class GenRank:
         self.peer = f"gen:{machine}:{rank}"
         self.device = Device(GEN_SLOTS)
         self.stream = StreamOrderedCopies()
-        self.client = Client(world, self.peer, "gen", machine, instance="g", rank=rank, fingerprint=world.fp,
+        self.client = Client(world, self.peer, "gen", machine, instance="g", rank=rank, numa=0, fingerprint=world.fp,
                              layout=world.doc, name=self.peer, gen_source={"kind": "fake", "name": self.peer})
         world.gen_source.hbm[("g", rank)] = self.device  # what the context machines' movers pull
         link = gs.GenDirectory(self.client, timeout_s=0.05)

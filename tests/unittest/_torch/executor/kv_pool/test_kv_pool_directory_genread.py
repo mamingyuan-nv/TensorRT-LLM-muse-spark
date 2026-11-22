@@ -138,7 +138,7 @@ def test_pages_not_held_and_ranks_without_a_gen_source_are_never_read():
     q.lookup("r2", chain("r1", 12, c))
     assert q.bind("r2", 8)[0]["status"] == "wait"
     s = Pool()
-    s.ask({"op": "hello", "peer": "gen2", "role": "gen", "machine": "m1", "instance": "g", "rank": 2,
+    s.ask({"op": "hello", "peer": "gen2", "role": "gen", "machine": "m1", "instance": "g", "rank": 2, "numa": 0,
            "fingerprint": FP})  # no gen source: its KV pool is not readable
     c = on_gen(s, gen=2)
     s.lookup("r2", chain("r1", 12, c))
@@ -209,7 +209,7 @@ def test_gen_sources_reach_every_mover():
     assert a["gen_sources"] == {"g/0": GEN_SOURCE, "g/1": GEN_SOURCE}
     src = dict(GEN_SOURCE, name="gen5")
     out = p.send({"op": "hello", "seq": 77, "peer": "gen5", "role": "gen", "machine": "m1", "instance": "g",
-                  "rank": 5, "fingerprint": FP, "gen_source": src})
+                  "rank": 5, "numa": 0, "fingerprint": FP, "gen_source": src})
     pushed = {d: m["gen_sources"] for d, m, _ in out if m["op"] == "hello" and "re" not in m}
     assert pushed == {d: {"g/5": src} for d in ("mv:m0", "mv:m1", "mv:m9")}
     gone = {d: m["gen_sources"] for d, m, _ in p.d.peer_gone("gen5") if m["op"] == "hello"}

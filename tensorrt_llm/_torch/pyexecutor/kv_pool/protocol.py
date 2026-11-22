@@ -59,8 +59,6 @@ GRAIN_BYTES = 512 << 10
 
 # owner kinds
 HOST, GEN, CTX = "host", "gen", "ctx"
-# copy kinds besides the owner
-WORKING, CLEAN, IN_FLIGHT = "working", "clean", "in_flight"
 # object states
 LANDING, OWNED, LEAVING = "landing", "owned", "leaving"
 # grain states (I3, I11)

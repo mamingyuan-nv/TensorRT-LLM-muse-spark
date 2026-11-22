@@ -366,7 +366,7 @@ class HandGen:
         self.world = world
         self.landed: List[list] = []
         self.client = InProcClient(world, "gen0", "gen", GEN_MACHINE, on_message=self._pushed, instance="g", rank=0,
-                                   fingerprint=world.fp, layout=world.doc, name="gen:g:0")
+                                   numa=0, fingerprint=world.fp, layout=world.doc, name="gen:g:0")
 
     def _pushed(self, msg: dict, payload: bytes) -> None:
         if msg.get("op") == "landed":

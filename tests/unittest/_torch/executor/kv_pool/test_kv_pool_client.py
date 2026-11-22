@@ -119,10 +119,10 @@ class FakeDirectory:
 
 def test_hello_through_the_address_file_and_a_refused_layout(server):
     srv, path = server
-    c = kc.connect(path, "ctx", "m0", fingerprint=FP)
+    c = kc.connect(path, "ctx", "m0", numa=0, fingerprint=FP)
     assert c.peer and c.hello["status"] == "ok" and c.hello["segment_blocks"] == 4
     with pytest.raises(kc.DirectoryRefused, match="fingerprint"):
-        kc.connect(path, "ctx", "m0", fingerprint="0" * 32)
+        kc.connect(path, "ctx", "m0", numa=0, fingerprint="0" * 32)
     late = str(path) + ".later"
 
     def write_later():  # the address file appears after the client started waiting for it
@@ -132,7 +132,7 @@ def test_hello_through_the_address_file_and_a_refused_layout(server):
         os.replace(late + ".tmp", late)
 
     threading.Thread(target=write_later, daemon=True).start()
-    c2 = kc.connect(late, "gen", "m1", fingerprint=FP, instance="g", rank=0)
+    c2 = kc.connect(late, "gen", "m1", numa=0, fingerprint=FP, instance="g", rank=0)
     assert c2.hello["status"] == "ok"
     c.close()
     c2.close()
@@ -140,7 +140,7 @@ def test_hello_through_the_address_file_and_a_refused_layout(server):
 
 def test_a_call_the_directory_does_not_answer_is_unknown_never_absent():
     fake = FakeDirectory()
-    c = kc.connect(fake.address, "ctx", "m0", fingerprint=FP)
+    c = kc.connect(fake.address, "ctx", "m0", numa=0, fingerprint=FP)
     fake.hold.add("lookup")
     a = c.request("lookup", b"\0" * H, rid="r1", timeout=0.1)
     assert a == {"status": "unknown", "why": "timeout"} and c.counts["unknown_timeout"] == 1
@@ -158,7 +158,7 @@ def test_a_call_the_directory_does_not_answer_is_unknown_never_absent():
 
 def test_a_late_bind_grant_is_returned_at_once_and_a_late_plan_reported_drained():
     fake = FakeDirectory()
-    c = kc.connect(fake.address, "ctx", "m0", fingerprint=FP)
+    c = kc.connect(fake.address, "ctx", "m0", numa=0, fingerprint=FP)
     fake.hold.update({"bind", "precopy_plan"})
     assert c.request("bind", rid="r1", hit=8, timeout=0.05)["status"] == "unknown"
     assert wait_for(lambda: any(m["op"] == "bind" for m in fake.got))
@@ -193,7 +193,7 @@ def test_a_late_plan_returned_by_the_client_gives_its_grains_back_to_the_free_li
     pool.handoff("q1", c, answer["hit"])
     free = sum(a.free for a in pool.d.arenas.values())
     fake = FakeDirectory()
-    client = kc.connect(fake.address, "gen", "m1", fingerprint=FP, instance="g", rank=0)
+    client = kc.connect(fake.address, "gen", "m1", numa=0, fingerprint=FP, instance="g", rank=0)
     fake.hold.add("precopy_plan")
     seq = client.request_async("precopy_plan", callback=lambda a: None, timeout=30.0, rid="q1", gen=["g", 0, "u-q1"])
     client.cancel(seq)  # the generation rank stopped waiting for it
@@ -216,7 +216,7 @@ def test_a_late_plan_returned_by_the_client_gives_its_grains_back_to_the_free_li
 def test_a_broken_link_answers_unknown_and_sends_say_false():
     fake = FakeDirectory()
     pushes = []
-    c = kc.connect(fake.address, "gen", "m1", lambda m, p: pushes.append((m, p)), fingerprint=FP)
+    c = kc.connect(fake.address, "gen", "m1", lambda m, p: pushes.append((m, p)), numa=0, fingerprint=FP)
     fake.push({"op": "landed", "rid": "r1", "tasks": [[3, 0, 4, True, False]]})
     assert wait_for(lambda: pushes) and pushes[0][0]["op"] == "landed" and c.counts["pushes"] == 1
     fake.hold.add("gen_end")
@@ -238,7 +238,8 @@ def test_a_whole_request_through_the_real_server(server):
     mv = kc.connect(path, "mover", "m0", lambda m, p: mover_inbox.append((m, p)),
                     export=export("m0", 2, 64))  # mover.py passes no fingerprint
     gen_inbox = []
-    gen = kc.connect(path, "gen", "m0", lambda m, p: gen_inbox.append((m, p)), fingerprint=FP, instance="g", rank=0)
+    gen = kc.connect(path, "gen", "m0", lambda m, p: gen_inbox.append((m, p)), numa=0, fingerprint=FP, instance="g",
+                     rank=0)
     ctx = kc.connect(path, "ctx", "m0", fingerprint=FP, numa=0)
     assert "m0" in ctx.hello["exports"]
     c = chain("tcp", 6)
@@ -304,7 +305,7 @@ def test_the_directory_runs_by_path_without_tensorrt_llm(tmp_path):
                              text=True)
     try:
         assert wait_for(lambda: os.path.exists(address), 20)
-        c = kc.connect(address, "ctx", "m0", fingerprint=FP)
+        c = kc.connect(address, "ctx", "m0", numa=0, fingerprint=FP)
         assert c.hello["status"] == "ok"
         c.close()
         out, err = child.communicate(timeout=30)
