@@ -99,6 +99,8 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
     "gen_end": ("gen -> directory", "a request ended; which blocks have not landed yet, and where they are in this "
                 "rank's HBM: on gen and not landed is a readable location, not a miss (P1CAL 2125845)"),
     "lost": ("anyone -> directory", "cancelled, failed, a check that did not match: the whole end unit is void (I13)"),
+    "pull": ("directory -> a writeback mover", "M1b (TRTLLM_KV_POOL_GEN_WRITEBACK=pull): read a gen rank's blocks over "
+             "the NIC into this machine's grains, check them against the writer signatures, answer landed"),
 }
 
 
@@ -173,7 +175,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "segment_bytes // grain_bytes grains; optional `reserved` runs are never handed out; "
                  "machine_role ctx|gen from the mover's config: a reader caps its reads from a gen machine at "
                  "24 GB/s, M0c 2122981; rank_areas {slot (device index): {ring, check}}: the staging ring and "
-                 "check area the mover carved for each context rank of this machine, inside `reserved`), name, "
+                 "check area the mover carved for each context rank of this machine, inside `reserved`; "
+                 "writeback true: this mover takes M1b write-back pulls into its arena), name, "
                  "gen_source (a generation rank whose KV pool other machines may read, the data-path seam: kind "
                  "nixl -- its own NIXL agent over rc, not the cache transceiver's --, name, desc (hex agent "
                  "description), spans [[base, bytes, device], ...], regions {fa group: [[base, stride, size], "
@@ -270,7 +273,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "ranks reported in the last 10 s, in whole 4 MiB units; a new epoch only when that moves down "
                   "by one unit or up by two; a rank keeps the highest epoch it was answered and computes none of "
                   "its own; 0 / 0 on wait and gone; a new budget or quiet schedule is a new epoch), due_s, left "
-                  "(pages not planned yet), tasks [[task, version, first, count, machine, numa, runs], ...] (first "
+                  "(pages not planned yet, blocks being pulled included; when only pulls remain, wait_s = "
+                  "max(plan_eta_s, time to the expected decode end), or plan_eta_s once the decode ended), tasks "
+                  "[[task, version, first, count, machine, numa, runs], ...] (first "
                   "/ count in prompt blocks; runs cover the task's pages back to back; machine is always the "
                   "generation rank's own: no write crosses machines, readers pull)",
     },
@@ -283,12 +288,18 @@ FIELDS: Dict[str, Dict[str, str]] = {
     },
     "landed": {
         "->dir": "the mover's result of a landing check: task, rid, version, ok, nonfinite, bad_pages, regions, "
-                 "mismatch_pages, error",
+                 "mismatch_pages, error; for a pull also pull (read | refused | failed | unsafe): read and ok -> "
+                 "the host owns the blocks; read and not ok -> the source is void; refused or failed -> the grains "
+                 "are freed and the pull retried; unsafe or no answer -> the grains stay quarantined to that mover "
+                 "(a late unsafe for a retired pull keeps them until that mover's next answer on the task)",
         "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry], ...]: ok -> the host owns "
                  "these blocks, release their pages (sent only once no reader holds them: a gen_reads read count "
                  "delays it); not ok, retry -> refused, keep the pages and ask for a new "
                  "plan; not ok, no retry -> the pool gave these blocks up, release their pages (task 0: blocks "
-                 "given up outside a landing, e.g. their end unit was voided)",
+                 "given up outside a landing, e.g. their end unit was voided; a give-up row naming a task is "
+                 "always followed by a task-0 row for the same blocks, I20; a pull's landing releases the gen "
+                 "with task-0 rows; a pull that gave way sends no retry rows, the gen picks the segment up in "
+                 "its next plan)",
     },
     "gen_end": {
         "->dir": "rid, gen; the first one also generation (this unit's: its pages are immutable from now on) and "
@@ -301,7 +312,14 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "registered yet)",
     },
     "lost": {"->dir": "rid, why, side (ctx|gen), drained (bool: no copy or signing of THIS sender for the request "
-                      "can still touch the arena; another rank's copies are not covered)"},
+                      "can still touch the arena; another rank's copies are not covered; drained frees that "
+                      "sender's quarantine for the request's tasks, also after the tombstone, I20)"},
+    "pull": {"dir->": "task, rid, version, group, machine, land true, pages [per-block grain runs], source "
+                      "{instance, rank, generation, pages}, timeout_s (shorter than the task's due time: the mover "
+                      "still checks after the read); payload: the writer signatures, 8 B per page; sent only to a "
+                      "mover whose hello export says writeback, planned here from free space, paced at the "
+                      "instance's pull budget P and drawn from the gen rank's egress bucket only while it stays "
+                      "at least half full (reads first)"},
 }
 
 
