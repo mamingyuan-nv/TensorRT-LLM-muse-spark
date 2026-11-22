@@ -83,6 +83,8 @@ import pytest
 xxhash = pytest.importorskip("xxhash")
 from ctx_fakes import (FA, SB, SEG, TPB, WIN, WINDOW_BLOCKS, Device, FakeGenSource, fake_cumem_export,  # noqa: E402
                        mover_config)
+from ctx_fakes import FA_REGIONS as FA_REGIONS_TRUE  # noqa: E402
+from ctx_fakes import WIN_REGIONS as WIN_REGIONS_TRUE  # noqa: E402
 from ctx_fakes import page_data, request_transfers, small_layout, snapshot_blocks  # noqa: E402
 from dataplane_fakes import StreamOrderedCopies, load_kv_pool  # noqa: E402
 from gen_fakes import FakeKvManager, gibps_for  # noqa: E402
@@ -97,6 +99,7 @@ from tensorrt_llm._torch.pyexecutor.kv_pool import gen_side as gs  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool.layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
 
 H = kp.HASH_BYTES
@@ -306,6 +309,8 @@ class MoverSim:
                 byte.value ^= 1
                 self.w.count("land_flips")
             op, fields, out = self.mover.run(header, payload, timeout=30)
+            if header["kind"] == "sign" and fields.get("ok") is not None:
+                self.w.check_scan(self, header, fields)
             if header["kind"] == "pull":
                 self.w.count(f"pulls_{fields['pull']}" + ("" if fields.get("ok") or fields["pull"] != "read"
                                                            else "_bad"))
@@ -468,6 +473,7 @@ class World:
         self.pinned: Dict[str, set] = {}
         self.lost_seen: set = set()
         self.handed: set = set()  # requests whose hand-off the directory took
+        self.lease_check = True  # the release check; off, a pull's check in the landing pad is the only line left
         self.quotas: Dict[int, int] = {}
         self.ended: set = set()  # generation request ids whose decode ended (FakeKvManager's ReleasingKvCache)
         self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
@@ -538,6 +544,25 @@ class World:
     def cpu_reads(self, address: int, n: int) -> None:
         for st in self.streams():
             st.host_read(address, n)
+
+    def check_scan(self, mv: "MoverSim", header: dict, fields: dict) -> None:
+        """A sign task's non-finite count is the world's own, by the layout's true element widths: an e4m3 region
+        by its NaN byte, a BF16 one by an all-ones exponent (`scan`: a width read wrong finds NaNs that are not)."""
+        group = int(header["group"])
+        regions = FA_REGIONS_TRUE if group == FA else WIN_REGIONS_TRUE
+        want = 0
+        for page in header["pages"]:
+            data = b"".join(ctypes.string_at(mv.arena.address(Grains(mv.machine, *r)), r[3] * GRAIN_BYTES)
+                            for r in page)[:PAGE]
+            at = 0
+            for n, element in regions:
+                chunk = np.frombuffer(data[at:at + n], dtype=np.uint8 if element == "e4m3" else "<u2")
+                want += int(np.count_nonzero((chunk & 0x7F) == 0x7F)) if element == "e4m3" else int(
+                    np.count_nonzero((chunk & 0x7F80) == 0x7F80))
+                at += n
+        if int(fields.get("nonfinite") or 0) != want:
+            self.fail("scan", f"a sign of {len(header['pages'])} group {group} pages found {fields.get('nonfinite')} "
+                              f"non-finite elements, the true widths {want}")
 
     def cpu_writes(self, address: int, n: int) -> None:
         for st in self.streams():
@@ -988,8 +1013,11 @@ class World:
         if rid in g.kvm.kv_cache_map:
             g.kvm.free(rid, str(rid))
             self.count("gen_freed")
-        if g.kvm.early:
+        if g.kvm.early and self.lease_check:
             self.fail("release", f"generation rank {g.rank} freed pages the directory still needed: {g.kvm.early[:4]}")
+        if g.kvm.early:
+            self.count("early_freed_pages", len(g.kvm.early))
+            g.kvm.early.clear()
 
     # ---- the checks ----
 
@@ -1196,7 +1224,9 @@ KNOWN_BUGS = ("still hold pages after the drain", "grains still quarantined afte
 CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15")
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
-             "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "ctx_verify_failed")
+             "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts",
+             "ctx_verify_failed", "ctx_cancel_cancelled", "ctx_cancel_send_failed", "ctx_cancel_timeout",
+             "ctx_cancel_error")  # the last five: every path a context request's pages are freed by
 
 
 def known_bug(v: Violation) -> bool:
@@ -1253,6 +1283,73 @@ def test_a_failing_world_leaves_a_trace_its_directory_replays_through(tmp_path, 
     assert v.check == "answer" and os.path.dirname(v.trace) == str(tmp_path) and v.trace in str(v)
     d, n = replay(v.trace)  # raises at the first answer that differs from the recorded one
     assert n > 10 and d.reqs
+
+
+@pytest.mark.parametrize("seed", (0, 1, 2))
+def test_a_generation_rank_that_frees_early_is_caught_by_the_lease_check_and_then_by_the_pad_check(seed, monkeypatch):
+    """A generation rank that frees an ended request's pages while the pool still holds them (its gen_end named
+    them readable; pre-copies and pulls may still read them; the next owner writes over them at once): the lease
+    check catches it at the first such free; with that check off, the pulls that read the overwritten pages fail
+    their check in the landing pad (xxh3 against the writer) and nothing of them reaches a KV page -- no load check
+    fails."""
+    real = gs.GenPool.release_ready
+
+    def release_ready(self):
+        out = real(self)
+        with self._lock:  # the rank frees what the pool still holds: before the pool lets the pages go
+            return out + [st.request for st in self._held.values() if st.request not in out]
+
+    monkeypatch.setattr(gs.GenPool, "release_ready", release_ready)
+    with pytest.raises(Violation, match=r"^\[release\]"):
+        World(seed).run()
+    w = World(seed)
+    w.lease_check = False
+    try:
+        w.run()
+    except Violation as v:
+        assert v.check not in ("load", "bytes", "finite"), v  # whatever else breaks, no wrong byte was used
+    assert w.stats.get("early_freed_pages") and w.stats.get("pulls_read_bad"), w.stats
+
+
+def test_a_mover_that_scans_bf16_as_e4m3_is_caught():
+    """The mover's layout with the window group's BF16 region declared e4m3: its scans find NaNs in finite BF16 bytes
+    (0x7F / 0xFF halves) and refuse the windows -- the world's own count by the true widths catches the first one."""
+    wrong = PoolLayout(TPB, tuple(GroupSpec(g.group_id, g.window, tuple(
+        RegionSpec(r.size, r.stride, "e4m3") for r in g.regions)) if g.window is not None else g
+                                  for g in small_layout().groups)).check()
+    real = km.Mover
+
+    def mover(arena, layout, **kw):
+        return real(arena, wrong, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(km, "Mover", mover)
+        with pytest.raises(Violation, match=r"^\[scan\]"):
+            World(0).run()
+
+
+def test_a_context_rank_that_saves_another_page_than_its_block_is_caught():
+    """The copy-on-save's page table mixed up for window saves (each window page of a pass saved from the page of the
+    next one, the last from the first's): the host then owns snapshot bytes that are not the blocks', signed as they
+    are -- the bytes check catches them. (Full-attention blocks so mixed never land: the generation rank's pre-copy
+    of the true bytes fails its landing check against such a signature.)"""
+    real = kc.CtxPool.snapshot
+
+    def snapshot(self, saves, **kw):
+        mixed = []
+        for entry in saves:
+            fa = [p for p in entry.pages if p.layer_group_id == WIN]
+            slots = [p.page_index for p in fa]
+            pages = dict(zip(map(id, fa), slots[1:] + slots[:1]))
+            mixed.append(SimpleNamespace(request_id=entry.request_id, pages=[SimpleNamespace(
+                block_hash=p.block_hash, layer_group_id=p.layer_group_id, page_index=pages.get(id(p), p.page_index))
+                for p in entry.pages]))
+        return real(self, mixed, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(kc.CtxPool, "snapshot", snapshot)
+        with pytest.raises(Violation, match=r"^\[(bytes|load)\] .*window"):
+            World(0).run()
 
 
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
