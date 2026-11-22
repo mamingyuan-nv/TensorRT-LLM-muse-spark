@@ -953,14 +953,40 @@ def host_lend_rule():
     return module
 
 
+#: What a plan's node limit starts from (`numa_plan.basis`). memavailable, the default, is mainline's rule;
+#: free_clean_file stays off until validated on the cluster.
+PLAN_BASES = ("memavailable", "free_clean_file")
+
+
+def _free_clean_file(rule, snap, settings) -> Tuple[float, object]:
+    """The sockets' free plus clean file pages, GiB, with the rule's file credit (its dirty credit on a dirty node),
+    and the memavailable plan it took the credit from."""
+    by_mem = rule.plan_host_lend(snap, settings)
+    credit = min(settings.file_credit, settings.dirty_file_credit) if by_mem.dirty else settings.file_credit
+    return sum(sk.free + credit * sk.clean_file for sk in snap.sockets), by_mem
+
+
 def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=None) -> Tuple[Dict[int, int], dict]:
     """This machine's arena per NUMA node by the mainline donors' rule (host_lend_plan.plan_host_lend over the plan's
     PLAN_KEYS): the node lends min(MemAvailable - growth - floor, sockets x the smallest socket's room, cap), bound in
     equal shares to its sockets as Mooncake binds a donor's segment, each share rounded down to whole segments.
-    `engines_gib`: memory this machine's engines will still take (the mover plans before they start), taken off
-    MemAvailable and, in equal shares, off every socket's free memory. Returns ({numa: bytes}, the plan's report)."""
+
+    `basis` (PLAN_BASES): what the node limit starts from -- MemAvailable (the default, mainline's rule), or the
+    sockets' free plus clean file pages (`free_clean_file`, the rule's file credit). The arena is populated when it
+    is made (cuMem pins its pages at cuMemCreate, an anonymous arena is pre-faulted, a Mooncake one registered), so
+    the kernel reclaims that page cache at the start or the allocation fails whole: never later in the run, never a
+    smaller arena. Both bases are planned and reported every time (`by_basis`), whichever is used.
+    `engines_gib`: memory this machine's engines will still take (only when the mover plans before they started;
+    attach, then plan needs none), taken off MemAvailable and, in equal shares, off every socket's free memory.
+    Returns ({numa: bytes}, the plan's report)."""
     import dataclasses as _dc
 
+    basis = str(plan.get("basis", PLAN_BASES[0]))
+    if basis not in PLAN_BASES:
+        raise MoverError(f"numa_plan basis {basis!r}: one of {PLAN_BASES}")
+    missing = [k for k in ("growth_gib", "floor_gib") if k not in plan]
+    if missing:
+        raise MoverError(f"numa_plan needs {missing}")
     rule = rule or host_lend_rule()
     snap = snapshot if snapshot is not None else rule.read_snapshot()
     engines = float(plan.get("engines_gib", 0.0))
@@ -968,20 +994,32 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
         n = max(1, len(snap.sockets))
         snap = _dc.replace(snap, mem_available=snap.mem_available - engines,
                            sockets=[_dc.replace(sk, free=sk.free - engines / n) for sk in snap.sockets])
-    missing = [k for k in ("growth_gib", "floor_gib") if k not in plan]
-    if missing:
-        raise MoverError(f"numa_plan needs {missing}")
     settings = rule.PlanSettings(**{k: plan[k] for k in PLAN_KEYS if k in plan})
-    lend = rule.plan_host_lend(snap, settings)
+    free_clean, by_mem = _free_clean_file(rule, snap, settings)
+    by_fcf = rule.plan_host_lend(_dc.replace(snap, mem_available=free_clean), settings)
+    lend = by_fcf if basis == "free_clean_file" else by_mem
     nodes = sorted(int(name[len("node"):]) for name in lend.socket_room) or [0]
     share = (int(lend.lend_gib) << 30) // len(nodes) // int(segment_bytes) * int(segment_bytes)
     numa_bytes = {n: share for n in nodes} if share > 0 else {}
-    report = {"lend_gib": int(lend.lend_gib), "binding": lend.binding, "node_limit_gib": round(lend.node_limit, 1),
-              "socket_limit_gib": round(lend.socket_limit, 1), "dirty": bool(lend.dirty),
-              "mem_available_gib": round(snap.mem_available, 1), "engines_gib": engines,
+    report = {"basis": basis, "lend_gib": int(lend.lend_gib), "binding": lend.binding,
+              "node_limit_gib": round(lend.node_limit, 1), "socket_limit_gib": round(lend.socket_limit, 1),
+              "dirty": bool(lend.dirty), "mem_available_gib": round(snap.mem_available, 1),
+              "free_clean_file_gib": round(free_clean, 1), "engines_gib": engines,
+              "by_basis": {name: {"lend_gib": int(p.lend_gib), "binding": p.binding,
+                                  "node_limit_gib": round(p.node_limit, 1)}
+                           for name, p in zip(PLAN_BASES, (by_mem, by_fcf))},
               "numa_gib": {n: round(b / (1 << 30), 2) for n, b in numa_bytes.items()},
               "rounding_gib": round(((int(lend.lend_gib) << 30) - sum(numa_bytes.values())) / (1 << 30), 2)}
     return numa_bytes, report
+
+
+def memory_now(plan: Mapping, *, snapshot=None, rule=None) -> dict:
+    """Both bases of `plan` (a numa_plan) on this machine now, GiB: MemAvailable and the sockets' free + clean file."""
+    rule = rule or host_lend_rule()
+    snap = snapshot if snapshot is not None else rule.read_snapshot()
+    settings = rule.PlanSettings(**{k: plan[k] for k in PLAN_KEYS if k in plan})
+    free_clean, _ = _free_clean_file(rule, snap, settings)
+    return {"mem_available_gib": round(snap.mem_available, 1), "free_clean_file_gib": round(free_clean, 1)}
 
 
 def _tensorrt_llm_imported() -> bool:

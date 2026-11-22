@@ -511,6 +511,70 @@ def test_a_planned_arena_is_sized_by_the_mainline_donors_rule():
         km.plan_numa_bytes({"floor_gib": 25}, 2 << 30, snapshot=m1, rule=rule)
 
 
+GIB_KB = 1 << 20  # kB in a GiB
+
+
+def fake_node_tree(root, *, available, sockets, dying=0, pagesize=4096) -> dict:
+    """/proc/meminfo, /sys/devices/system/node/node*/meminfo, /proc/zoneinfo and cgroup.stat as host_lend_plan
+    reads them, GiB: `sockets` [(free, active file, inactive file, dirty, writeback, high watermark)], plus a GPU
+    node without memory (not a socket). Returns read_snapshot's paths."""
+    root.mkdir(parents=True, exist_ok=True)
+    kb = lambda gib: int(gib * GIB_KB)  # noqa: E731
+    total_free = sum(s[0] for s in sockets)
+    (root / "meminfo").write_text(f"MemTotal:       {kb(1000)} kB\nMemFree:        {kb(total_free)} kB\n"
+                                  f"MemAvailable:   {kb(available)} kB\nPercpu:         {kb(2)} kB\n")
+    zones = []
+    for i, (free, active, inactive, dirty, writeback, wm_high) in enumerate(sockets):
+        (root / "node" / f"node{i}").mkdir(parents=True)
+        (root / "node" / f"node{i}" / "meminfo").write_text(
+            f"Node {i} MemTotal:       {kb(480)} kB\nNode {i} MemFree:        {kb(free)} kB\n"
+            f"Node {i} Active(file):   {kb(active)} kB\nNode {i} Inactive(file): {kb(inactive)} kB\n"
+            f"Node {i} Dirty:          {kb(dirty)} kB\nNode {i} Writeback:      {kb(writeback)} kB\n")
+        zones.append(f"Node {i}, zone   Normal\n  pages free     4\n        min      1\n        low      2\n"
+                     f"        high     {int(wm_high * (1 << 30)) // pagesize}\n")
+    gpu = len(sockets)
+    (root / "node" / f"node{gpu}").mkdir(parents=True)
+    (root / "node" / f"node{gpu}" / "meminfo").write_text(f"Node {gpu} MemTotal:       0 kB\n")
+    (root / "zoneinfo").write_text("".join(zones))
+    (root / "cgroup").mkdir()
+    (root / "cgroup" / "cgroup.stat").write_text(f"nr_descendants 40\nnr_dying_descendants {dying}\n")
+    return {"meminfo": str(root / "meminfo"), "node_root": str(root / "node"), "zoneinfo": str(root / "zoneinfo"),
+            "cgroup_root": str(root / "cgroup"), "pagesize": pagesize}
+
+
+#: MemAvailable 300 GiB; socket 0: 150 free + 95 clean file (100 file, 4 dirty, 1 writeback); socket 1: 160 + 50
+NODE = {"available": 300, "sockets": [(150, 60, 40, 4, 1, 1.0), (160, 30, 20, 0, 0, 1.0)]}
+
+
+def test_the_free_clean_file_basis_plans_from_free_and_clean_file_pages_and_both_are_reported(tmp_path):
+    rule = km.host_lend_rule()
+    snap = rule.read_snapshot(**fake_node_tree(tmp_path / "clean", **NODE))
+    assert [s.name for s in snap.sockets] == ["node0", "node1"] and snap.mem_available == 300.0
+    plan = {"growth_gib": 15, "floor_gib": 25, "cap_gib": 720}
+    seg = 4 << 30
+    # rooms: 150 + 95 - 1 - 8 = 236 and 160 + 50 - 1 - 8 = 201, so 2 x 201 = 402 for the sockets
+    both = {"memavailable": {"lend_gib": 260, "binding": "node", "node_limit_gib": 260.0},  # 300 - 15 - 25
+            "free_clean_file": {"lend_gib": 402, "binding": "socket", "node_limit_gib": 415.0}}  # 455 - 40
+    numa, report = km.plan_numa_bytes(plan, seg, snapshot=snap, rule=rule)  # the default: mainline's rule
+    assert report["basis"] == "memavailable" and report["by_basis"] == both
+    assert report["mem_available_gib"] == 300.0 and report["free_clean_file_gib"] == 455.0
+    assert numa == {0: 128 << 30, 1: 128 << 30} and report["rounding_gib"] == 4  # 130 a socket, 4 GiB segments
+    numa, report = km.plan_numa_bytes(dict(plan, basis="free_clean_file"), seg, snapshot=snap, rule=rule)
+    assert report["basis"] == "free_clean_file" and report["by_basis"] == both and report["lend_gib"] == 402
+    assert report["binding"] == "socket" and numa == {0: 200 << 30, 1: 200 << 30} and report["rounding_gib"] == 2
+    _, capped = km.plan_numa_bytes(dict(plan, basis="free_clean_file", cap_gib=300), seg, snapshot=snap, rule=rule)
+    assert capped["lend_gib"] == 300 and capped["binding"] == "cap"
+    assert km.memory_now(plan, snapshot=snap, rule=rule) == {"mem_available_gib": 300.0, "free_clean_file_gib": 455.0}
+    with pytest.raises(km.MoverError, match="basis"):
+        km.plan_numa_bytes(dict(plan, basis="memfree"), seg, snapshot=snap, rule=rule)
+    # a dirty node (dying cgroups): 70 GiB more floor and half its clean file pages, on either basis
+    dirty = rule.read_snapshot(**fake_node_tree(tmp_path / "dirty", dying=5000, **NODE))
+    _, report = km.plan_numa_bytes(dict(plan, basis="free_clean_file"), seg, snapshot=dirty, rule=rule)
+    assert report["dirty"] and report["free_clean_file_gib"] == 382.5  # 150 + 47.5 + 160 + 25
+    assert report["by_basis"] == {"memavailable": {"lend_gib": 190, "binding": "node", "node_limit_gib": 190.0},
+                                  "free_clean_file": {"lend_gib": 272, "binding": "node", "node_limit_gib": 272.5}}
+
+
 def test_the_mover_sizes_its_arena_by_the_plan_when_the_config_asks(tmp_path, monkeypatch, capsys):
     asked = []
 
