@@ -34,12 +34,14 @@ Holds. At its lookup a context rank sends one HOLD message per request: its prom
 up to its prompt end), the block where its lookup's full-attention hit stopped, and its request id. The evictor counts
 holds per block apart from the retained ends' references (`UnitIndex.block_refs`, which the index report counts as
 pool bytes). A hold ends when the request's endpoint arrives (its end holds the path from then on), when its rank says
-it finished without listing an end (op "release"), or after --hold-ttl-s.
+it finished without listing an end (op "release"), or after --hold-ttl-s (then it is only dropped: its request may
+still be running -- a cold start queues requests past 10 minutes, KC5 2116707 had 21 over 600 s and GL16-11 2116487 16).
   * --inflight-holds count (the default): bookkeeping for the counters only; nothing is kept that would have gone.
   * --inflight-holds protect: a held block is in no removal plan (an LRU end's full-attention suffix, a demotion, a
-    lease sweep) and no held key is retried as garbage. A hold that ends without its end gives back the blocks of its
-    path that no retained end and no other hold references (kept for it, or written by it, and named by no index
-    entry): they are removed.
+    lease sweep) and no held key is retried as garbage. A released hold (its request finished without an end) gives
+    back the blocks of its path that no retained end and no other hold references (kept for it, or written by it, and
+    named by no index entry): they are removed. An expired hold removes nothing: if its request is still running, its
+    blocks are what its end will name.
 
 Chain-break counters. When a hold arrives, the block where its lookup's full-attention hit stopped is classified:
   * removed_in_flight: the evictor removed it while another in-flight request held it (count mode; protect prevents
@@ -83,9 +85,10 @@ INFLIGHT_HOLD_ENV = "TRTLLM_MOONCAKE_STORE_INFLIGHT_HOLD"
 #: [0, end) as the path; or {"op": "release", "o", "rid", "rank"} with an empty path.
 HOLD_MAGIC = b"mooncake-store-hold/1"
 HOLD_MODES = ("count", "protect")
-#: A hold whose end never arrives is dropped after this long (a request in flight longer is not expected: queueing plus
-#: the longest prefill is about two minutes).
-DEFAULT_HOLD_TTL_S = 600.0
+#: A hold whose end never arrives is dropped after this long, removing nothing. In steady state a request is in flight
+#: for at most about two minutes (queueing plus the longest prefill), but cold starts queue them longer: GL16-11
+#: (2116487) had 13 warmup and 3 scored requests with TTFT > 600 s (longest 723 s), KC5 (2116707) 21 (longest 996 s).
+DEFAULT_HOLD_TTL_S = 1200.0
 #: Count mode: blocks removed while held are remembered this long, at most this many (oldest first).
 REMOVED_KEEP_S = 600.0
 REMOVED_CAP = 1 << 20
@@ -206,9 +209,9 @@ class InflightHolds:
         self.stats["landed" if landed else "released"] += 1
         return None if landed else hold
 
-    def expire(self, now: float) -> List[Hold]:
-        """Holds older than the TTL, ended (the evictor cleans up after them); old removal records forgotten."""
-        out: List[Hold] = []
+    def expire(self, now: float) -> None:
+        """Drop holds older than the TTL, removing nothing for them (their request may still be running: what they kept
+        is what its end will name); forget old removal records."""
         holds = self.holds
         while holds:
             _, hold = next(iter(holds.items()))
@@ -217,11 +220,9 @@ class InflightHolds:
             holds.popitem(last=False)
             self._count(hold, -1)
             self.stats["expired"] += 1
-            out.append(hold)
         removed = self.removed
         while removed and now - next(iter(removed.values())) > REMOVED_KEEP_S:
             removed.popitem(last=False)
-        return out
 
     # ---- the evictor's removals ----
 
@@ -239,9 +240,9 @@ class InflightHolds:
             removed.popitem(last=False)
 
     def orphans(self, hold: Hold) -> List[bytes]:
-        """Protect mode, after `hold` ended without its end: the blocks of its path that no retained end and no live
-        hold references -- kept for it while their end was evicted, or written by it -- which no index entry will ever
-        name. The evictor removes them."""
+        """Protect mode, after `hold` was released (its request finished without an end): the blocks of its path that
+        no retained end and no live hold references -- kept for it while their end was evicted, or written by it --
+        which no index entry will ever name. The evictor removes them."""
         if not self.protect:
             return []
         refs = self.index.block_refs

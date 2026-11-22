@@ -1774,7 +1774,7 @@ class PoolEvictor:
             self._give_back(ended)
 
     def _give_back(self, hold) -> None:
-        """A hold ended without its end (protect mode): remove the blocks it alone kept in the pool."""
+        """A hold was released without its end (protect mode): remove the blocks it alone kept in the pool."""
         orphans = self.holds.orphans(hold)
         if not orphans or not self.index.namespaces:
             return
@@ -1994,8 +1994,7 @@ class PoolEvictor:
         self._scan_receipts(now)
         self.leases.expire(now)
         self.refresh.expire(now)
-        for hold in self.holds.expire(now):
-            self._give_back(hold)
+        self.holds.expire(now)
         allocated, capacity = self._fill()
         if capacity <= 0 or allocated <= self.high * capacity:
             return 0
@@ -2329,7 +2328,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                              "= the chain-break counters only; protect = also keep every full-attention block an "
                              "in-flight request relies on (inflight.py)")
     parser.add_argument("--hold-ttl-s", type=float, default=DEFAULT_HOLD_TTL_S,
-                        help="an in-flight hold whose request's end never arrives is dropped after this long")
+                        help="an in-flight hold whose request's end never arrives is dropped after this long, removing "
+                             "nothing (its request may still be running)")
     parser.add_argument("--relay-bind", default="",
                         help="gen relay: ZMQ ROUTER endpoint generation ranks release their leases on (e.g. "
                              "tcp://0.0.0.0:0; empty: off, leases context ranks send are still honoured but expire)")

@@ -368,7 +368,7 @@ def test_count_mode_evicts_exactly_as_without_holds():
 def test_a_hold_that_ends_without_its_end_gives_back_what_it_kept():
     pool = Pool(mode="protect", ttl_s=100.0)
     head = tokens(0, 6)
-    v = pool.save(head + tokens(100, 4), rid=1)
+    pool.save(head + tokens(100, 4), rid=1)
     pool.clock.now += 1
     r = pool.hold(head + tokens(200, 6), 2, write_from=6, stop=6)
     pool.hold(head[: 3 * TPB] + tokens(400, 3), 3, write_from=3, stop=3)  # another request relies on [0, 3)
@@ -379,12 +379,34 @@ def test_a_hold_that_ends_without_its_end_gives_back_what_it_kept():
     assert pool.evictor.holds.stats["released"] == 1 and pool.evictor.holds.stats["orphans_removed"] == 3
     check_index(pool)
     pool.clock.now += 101
-    pool.evictor.run_pass()  # the other hold expires: the rest goes back too
-    assert not any(pool.store.has(h) for h in v)
-    assert pool.evictor.holds.stats["expired"] == 1 and pool.evictor.holds.stats["orphans_removed"] == 6
+    pool.evictor.run_pass()  # the other hold expires: dropped, nothing removed (its request may still be running)
+    assert all(pool.store.has(h) for h in r[:3])
+    assert pool.evictor.holds.stats["expired"] == 1 and pool.evictor.holds.stats["orphans_removed"] == 3
     assert not pool.evictor.holds.refs and not pool.evictor.holds.pending
     pool.release(99)  # a release nobody holds: counted
     assert pool.evictor.holds.stats["unknown_releases"] == 1
+
+
+def test_an_expired_hold_removes_nothing_and_its_late_end_finds_its_blocks():
+    """A request queued past the TTL (a cold start): its hold is dropped, nothing of its path is removed, and when its
+    end finally lands the chain is whole -- as long as no eviction took the blocks after the expiry."""
+    pool = Pool(mode="protect", ttl_s=100.0)
+    head = tokens(0, 6)
+    pool.save(head + tokens(100, 4), rid=1)
+    pool.clock.now += 1
+    r_tokens = head + tokens(200, 6)
+    r = pool.hold(r_tokens, 2, write_from=6, stop=6)
+    pool.evict_one()  # the end that held [0, 6) goes while the hold keeps them
+    pool.clock.now += 101
+    pool.evictor.run_pass()
+    holds = pool.evictor.holds
+    assert holds.stats["expired"] == 1 and holds.stats["orphans_removed"] == 0 and not holds.refs
+    assert all(pool.store.has(h) for h in r[:6])
+    pool.save(r_tokens, rid=2, skip=6)  # the request was alive after all: its end lands
+    assert all(pool.store.has(h) for h in r) and pool.unit(r) is not None
+    assert holds.stats["landed"] == 0  # its hold had already ended
+    check_index(pool)
+    assert inflight.DEFAULT_HOLD_TTL_S == 1200.0
 
 
 @pytest.mark.parametrize("mode", ["count", "protect"])
