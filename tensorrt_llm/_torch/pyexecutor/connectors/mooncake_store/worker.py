@@ -254,6 +254,19 @@ def copy_on_save_enabled() -> bool:
     return os.environ.get(COPY_ON_SAVE_ENV, "0") == "1"
 
 
+#: The unified KV pool (tensorrt_llm/_torch/pyexecutor/kv_pool, spec v6 M1): off | copy | unique, off by default. With
+#: it on, this connector's lookups, loads and saves go to the pool's directory, host arena and mover (kv_pool/ctx_side)
+#: instead of the Mooncake store, and no Mooncake client is made. Off: nothing here changes and the pool package is
+#: never imported.
+KV_POOL_ENV = "TRTLLM_KV_POOL"
+
+
+def kv_pool_mode() -> Optional[str]:
+    """None with the pool off, else its mode (copy | unique), read the same way by the scheduler and the worker."""
+    mode = os.environ.get(KV_POOL_ENV, "off").strip() or "off"
+    return None if mode == "off" else mode
+
+
 #: Set to 0 to turn off the non-finite KV scans (default 1). The bytes of a stored or restored page are KV values, so an
 #: e4m3 NaN byte (0x7F / 0xFF; BF16 / FP16 Inf or NaN) in one is never valid data. A stored NaN page poisons every
 #: request that restores it, whose own saves then carry it on to the next turn (N7G 1993468: ~6000 requests in 15 min
@@ -1094,6 +1107,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: Owner-local under attention DP: each rank's worker moves its own
     #: requests' pages, which hold every KV head, so keys name no rank.
     supports_attention_dp = True
+    #: The unified KV pool (KV_POOL_ENV): set by `__init__`; class-level so a worker assembled without it is off.
+    _kv_pool_mode = None
+    kv_pool = None
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -1169,27 +1185,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"mooncake-store rank {self._rank}: dropped the checkpoint page cache before mounting the segment "
                     f"({dropped[0]} files, {dropped[1] / (1 << 30):.1f} GiB, {dropped[2]:.1f} s; {DROP_PAGE_CACHE_ENV})"
                 )
-        validate_node_budget(
-            self._config,
-            load_threads=self._num_load_threads,
-            save_threads=max(1, self._num_save_threads),
-            save_pinned_bytes=self._snapshot_bytes if self._copy_on_save else None,
-        )
+        #: The unified KV pool (KV_POOL_ENV): its mode, None while off; `kv_pool` is this rank's context pool
+        #: (kv_pool/ctx_side.CtxPool), started at layout registration.
+        self._kv_pool_mode = kv_pool_mode()
+        self.kv_pool = None
+        #: Pool loads that failed in a way a fresh lookup may well serve (`reoffer_after_failed_load`).
+        self._pool_reoffer: Set[int] = set()
+        if getattr(self, "_kv_pool_mode", None) is not None:
+            self._check_kv_pool()
+            # The pool replaces the store: no Mooncake client, no segment of this rank, no breaker over it.
+            self._store, self._segment_host = None, None
+        else:
+            validate_node_budget(
+                self._config,
+                load_threads=self._num_load_threads,
+                save_threads=max(1, self._num_save_threads),
+                save_pinned_bytes=self._snapshot_bytes if self._copy_on_save else None,
+            )
 
-        self._store, self._segment_host = _open_store(self._config)
-        record_segment(
-            self._run_dir,
-            host=self._segment_host,
-            rank=self._rank,
-            segment_size=self._config.global_segment_size,
-            role=self._config.role.value,
-            model_key=self._model_key,
-        )
+            self._store, self._segment_host = _open_store(self._config)
+            record_segment(
+                self._run_dir,
+                host=self._segment_host,
+                rank=self._rank,
+                segment_size=self._config.global_segment_size,
+                role=self._config.role.value,
+                model_key=self._model_key,
+            )
         #: Job-wide circuit breaker for store loads (store_health.py; BREAKER_ENV), on loading ranks; the startup
         #: self-test (SELFTEST_ENV) runs at the end of `register_kv_cache_layout`.
         self._breaker: Optional[LoadBreaker] = (
             LoadBreaker(self._store, self._rank, os.uname().nodename)
-            if self._config.role.loads and not self._config.capacity_only
+            if self._config.role.loads and not self._config.capacity_only and self._kv_pool_mode is None
             else None
         )
         self._selftest: Optional[StoreSelfTest] = None
@@ -1304,7 +1331,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             ThreadPoolExecutor(
                 max_workers=PROBE_THREADS, thread_name_prefix=f"mooncake-store-probe-{self._rank}"
             )
-            if self._config.role.loads and self._probe_chunk > 0
+            if self._config.role.loads and self._probe_chunk > 0 and self._kv_pool_mode is None
             else None
         )
         self._load_lock = threading.Lock()
@@ -1451,6 +1478,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "the KV cache layout is not registered and no page of it is "
                 "reachable from the pool."
             )
+            return
+
+        if getattr(self, "_kv_pool_mode", None) is not None:
+            self._register_kv_pool(layout)
             return
 
         validate_layout(layout)
@@ -1643,6 +1674,120 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 hostname=hostname,
             )
 
+    # ---- the unified KV pool (KV_POOL_ENV; kv_pool/ctx_side.py) ----
+
+    def _check_kv_pool(self) -> None:
+        """What the pool needs of this worker, refused at construction rather than at the first request."""
+        problems = []
+        if not self._attention_dp:
+            problems.append("attention DP (owner-local requests; the V2 scheduler's gate and the loads are per rank)")
+        if self._config.role.loads and self._num_load_threads == 0:
+            problems.append(f"asynchronous loads ({SYNC_LOAD_ENV}=1 is refused: a pool load is read back first)")
+        if not self._prefix_aware_scheduling:
+            problems.append("prefix reservations (scheduler_config.enable_prefix_aware_scheduling)")
+        if problems:
+            raise ValueError(f"{KV_POOL_ENV}={self._kv_pool_mode} needs " + "; ".join(problems))
+        # Copy-on-save addressing (the scheduler forces it too): a pass's pages are copied into the arena in the pass.
+        self._copy_on_save = bool(self._config.role.saves)
+
+    def _register_kv_pool(self, layout: KvCacheLayout) -> None:
+        """Pool mode: this rank's context pool takes the layout (kv_pool/ctx_side.start_ctx_pool: the mover's arena,
+        the other machines' arenas, the directory's hello) and the pool's loader threads start. None of the store's
+        registration -- buffers, staging, save threads, the endpoint GC, the evictor's publisher, the self-tests,
+        the HBM lend -- runs."""
+        validate_layout(layout)
+        addressing = PageAddressing(layout)
+        if torch.cuda.is_available():
+            self._device_index = torch.cuda.current_device()
+        for group in layout.groups:
+            if group.window_size is not None:
+                self._life_cycles[group.layer_group_id] = AttnLifeCycle.make(
+                    group.window_size, group.num_sink_tokens, layout.tokens_per_block
+                )
+        self._addressing = addressing
+        from ...kv_pool.ctx_side import start_ctx_pool
+
+        loaders = max(1, self._num_load_threads) if self._config.role.loads else 0
+        self._pool_streams = [torch.cuda.Stream() for _ in range(max(1, loaders))]
+        self._snapshot_stream = torch.cuda.Stream()
+        self.kv_pool = start_ctx_pool(
+            kv_layout=layout,
+            device_regions=self._pool_device_regions,
+            rank=self._rank,
+            device_index=self._device_index,
+            load_streams=self._pool_streams,
+            save_stream=self._snapshot_stream,
+        )
+        started = []
+        for index in range(loaders):
+            event = threading.Event()
+            thread = threading.Thread(
+                target=self._drain_pool_loads,
+                args=(index, event),
+                name=f"kvpool-load-{self._rank}-{index}",
+                daemon=True,
+            )
+            thread.start()
+            self._load_threads.append(thread)
+            started.append(event)
+        for event in started:
+            event.wait()
+        with self._load_lock:
+            startup_error, self._load_startup_error = self._load_startup_error, None
+        if startup_error is not None:
+            raise RuntimeError(
+                f"mooncake-store: a pool load thread for rank {self._rank} could not start"
+            ) from startup_error
+        logger.warning(
+            f"mooncake-store worker rank {self._rank} registered layout with the unified KV pool "
+            f"({KV_POOL_ENV}={self._kv_pool_mode}, {loaders} loader threads): {addressing.describe()}"
+        )
+
+    def _pool_device_regions(self, layer_group_id: int, page_index: int) -> List[Tuple[int, int]]:
+        """(address, bytes) of one page's device regions, in the order the pool's host copy concatenates them."""
+        addresses, sizes = self._addressing.buffers(layer_group_id, page_index)
+        return list(zip(addresses, sizes))
+
+    def _drain_pool_loads(self, index: int, started: threading.Event) -> None:
+        """Pool mode's loader thread: per parked request, the pool's direct copies from the host arena into its pages
+        and their read-back (kv_pool/ctx_side.CtxPool.load) -- no staging, and no scan kernel on this lockstep card
+        (spec I9). A failure never stops the thread: the reservation is reported failed and the request restarts
+        (re-offerable when a fresh lookup may serve it)."""
+        try:
+            if self._device_index is not None:
+                torch.cuda.set_device(self._device_index)
+            stream = self._pool_streams[index]
+            copier = self.kv_pool.load_copiers[index]
+        except Exception as exc:
+            with self._load_lock:
+                if self._load_startup_error is None:
+                    self._load_startup_error = exc
+            return
+        finally:
+            started.set()
+        while True:
+            item = self._load_queue.get()
+            if item is None:
+                return
+            reservation_id, transfers, ready, _queued_at = item
+
+            def wait_ready(ready=ready, stream=stream):
+                # The pages were just allocated: their previous owner's last forward may still be queued on the
+                # executor's stream, so the copies go after the event recorded there.
+                if ready is not None:
+                    stream.wait_event(ready)
+
+            pages = [(page.layer_group_id, page.block_hash, page.page_index) for page in transfers.pages]
+            result = self.kv_pool.load(transfers.request_id, pages, copier, wait_ready=wait_ready)
+            self._release([transfers], "load")
+            with self._load_lock:
+                if result.ok:
+                    self._finished_prefix_loads.append(reservation_id)
+                else:
+                    self._failed_prefix_loads.append(reservation_id)
+                    if result.reoffer:
+                        self._pool_reoffer.add(reservation_id)
+
     def _run_selftest(self, addressing: PageAddressing) -> None:
         """SELFTEST_ENV (store_health.py): after this rank's segments are mounted, write patterned objects of this
         job's page-object sizes onto every pool segment, read them back bitwise, then read every other loading rank's
@@ -1711,6 +1856,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """Why this worker cannot load prefixes from another rank of its worker, or None. Configuration only."""
         if self.capacity_only or not self._config.role.loads:
             return "the mooncake-store role loads nothing"
+        if getattr(self, "_kv_pool_mode", None) is not None:
+            return f"the unified KV pool is on ({KV_POOL_ENV}={self._kv_pool_mode})"
         if not self._attention_dp:
             return "the mooncake-store connector is not running owner-local (attention DP)"
         if self._num_load_threads == 0:
@@ -1724,10 +1871,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._l1_peer = service
 
     def reoffer_after_failed_load(self, reservation_id: int) -> bool:
-        """Whether a failed load was a peer load: its failure says nothing about the store, which is offered again."""
+        """Whether a failed load was a peer load: its failure says nothing about the store, which is offered again. In
+        pool mode: whether a fresh lookup may serve the request (the directory did not answer, a segment did not
+        land in time, the final answer was shorter than the lookup's)."""
         with self._load_lock:
             if reservation_id in self._peer_failed:
                 self._peer_failed.discard(reservation_id)
+                return True
+            if reservation_id in self._pool_reoffer:
+                self._pool_reoffer.discard(reservation_id)
                 return True
         return False
 
@@ -2288,6 +2440,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         just failed on this rank answer absent for LOAD_COOLDOWN_ENV seconds without being sent (`_cooling`): an
         existence probe renews the master's read lease, which would keep refusing their removal.
         """
+        if getattr(self, "_kv_pool_mode", None) is not None:
+            # The pool's lookups go to the directory, ahead of admission (kv_pool/ctx_side, the scheduler's lookups):
+            # nothing may fall back to an existence probe -- there is no store, and "absent" must never stand in for
+            # "not known yet" (spec I5).
+            raise RuntimeError(f"mooncake-store: an existence probe with {KV_POOL_ENV}={self._kv_pool_mode}")
         cooling = self._cooling(keys)
         if cooling:
             asked = [key for index, key in enumerate(keys) if index not in cooling]
@@ -2573,6 +2730,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         Returns:
             The bytes loaded.
         """
+        if getattr(self, "_kv_pool_mode", None) is not None:
+            # Pool loads copy straight from the host arena and are read back (`_drain_pool_loads`); the pool makes
+            # no synchronous offer, so nothing reaches the store's staged path.
+            raise RuntimeError(f"mooncake-store: a store load with {KV_POOL_ENV}={self._kv_pool_mode}")
         keys, addresses, sizes, total_pages = self._resolve(transfers)
         if not keys:
             return 0
@@ -2874,6 +3035,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         for the save threads to free one range for the whole pass, and with COPY_ON_SAVE_SPLIT_ENV a pass larger than
         the whole ring goes out in pieces (`_queue_in_pieces`).
         """
+        if getattr(self, "kv_pool", None) is not None:
+            self._snapshot_to_pool(saves, stream)
+            return
         began = time.monotonic()
         keys, addresses, sizes, _ = self._resolve(saves)
         meta = self._dg2_meta(saves) if self._dg2 is not None else None
@@ -2948,6 +3112,23 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"mooncake-store rank {self._rank} copy-on-save: "
                 f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
             )
+
+    def _snapshot_to_pool(self, saves: List[RequestTransfers], stream: torch.cuda.Stream) -> None:
+        """Pool mode's copy-on-save: the pass's pages go into this machine's arena, the signing ring (full attention,
+        unique) or leased grains (windows, rewind tails; full attention under copy), on the copy stream after
+        `stream`, and `stream` after the copies (kv_pool/ctx_side.CtxPool.snapshot); the mover signs them once the
+        copies ran. Nothing is put anywhere."""
+        copy_stream = self._snapshot_stream
+
+        def order_after():
+            copy_stream.wait_stream(stream)
+
+        def order_before():
+            event = torch.cuda.Event()
+            event.record(copy_stream)
+            stream.wait_event(event)
+
+        self.kv_pool.snapshot(saves, order_after=order_after, order_before=order_before)
 
     def _queue_snapshot(self, entries, keys, addresses, sizes, totals, meta, stream, removals, pieces=None) -> int:
         """Copy-on-save: copy `keys`' pages -- exactly the pages of `entries`, in order -- into one ring range, on the
@@ -3470,6 +3651,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         Returns:
             Pages written, pages already stored, and the bytes written.
         """
+        if getattr(self, "_kv_pool_mode", None) is not None:
+            # Pool mode stores nothing: a pass's pages are copied into the arena in the pass and signed by the mover
+            # (`_snapshot_to_pool`); no save thread runs, so nothing reaches this put.
+            raise RuntimeError(f"mooncake-store: a store put with {KV_POOL_ENV}={self._kv_pool_mode}")
         keys, addresses, sizes, _ = self._resolve(transfers)
         written = present_count = written_bytes = 0
         if not keys:
@@ -4743,6 +4928,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 return
         self._save_threads = []
         self._load_threads = []
+        pool, self.kv_pool = getattr(self, "kv_pool", None), None
+        if pool is not None:
+            # Every loader has stopped: no copy of this rank reads or writes an arena any more.
+            pool.close()
         if peer is not None:
             # Every loader has stopped: no copy reads a peer's pool any more.
             self._l1_peer = None

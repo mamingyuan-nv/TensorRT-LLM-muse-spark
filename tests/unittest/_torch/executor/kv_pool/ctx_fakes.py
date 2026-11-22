@@ -93,6 +93,8 @@ class Device:
                 self._bufs[(group, r)] = (ctypes.c_ubyte * (n * slots))()
 
     def regions(self, group: int, page_index: int) -> List[Tuple[int, int]]:
+        if not 0 <= page_index < self.slots:
+            raise IndexError(f"page {page_index} of a {self.slots}-slot device")
         sizes = FA_REGIONS if group == FA else WIN_REGIONS
         return [(ctypes.addressof(self._bufs[(group, r)]) + page_index * n, n) for r, (n, _el) in enumerate(sizes)]
 
@@ -323,7 +325,7 @@ class World:
     stream-ordered fake copies, and the CtxPool on top (threads off: the test pumps)."""
 
     def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64,
-                 max_inflight=64, clock=None, check=CHECK, lease=LEASE):
+                 max_inflight=64, clock=None, check=CHECK, lease=LEASE, threads=False):
         self.layout = small_layout()
         self.m0 = ka.AnonArena.create("m0", {0: 2 * SEG}, segment_bytes=SEG, lock=False)
         self.m1 = ka.AnonArena.create("m1", {0: SEG}, segment_bytes=SEG, lock=False)
@@ -345,7 +347,7 @@ class World:
             directory=kc.DirectoryLink(self.directory, timeout_s=0.05), mover=self.mover, layout=self.layout,
             machine="m0", rank=0, local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=RING, check=check, lease=lease,
-            mode=mode, readback=readback, tunables=tunables or kc.CtxTunables(admit_wait_s=0.0), threads=False,
+            mode=mode, readback=readback, tunables=tunables or kc.CtxTunables(admit_wait_s=0.0), threads=threads,
             clock=clock or time.monotonic)
 
     def pump(self) -> None:

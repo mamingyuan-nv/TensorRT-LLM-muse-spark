@@ -68,6 +68,7 @@ from .worker import (
     MooncakeStoreConnectorWorker,
     PrefixHit,
     copy_on_save_enabled,
+    kv_pool_mode,
     resolve_local_worker,
 )
 
@@ -270,6 +271,28 @@ def _reuse_scope(request: LlmRequest) -> Optional[ReuseScope]:
     return ReuseScope(cache_salt=request.cache_salt, multimodal_digests=digests)
 
 
+def _disagg_id(request: LlmRequest) -> Optional[int]:
+    """The disaggregated request id both servers know a request by (None outside disaggregated serving)."""
+    params = getattr(request, "py_disaggregated_params", None)
+    rid = getattr(params, "disagg_request_id", None) if params is not None else None
+    return None if rid is None else int(rid)
+
+
+def _end_reason(request: LlmRequest) -> str:
+    """Which page-freeing path (spec 2.7) frees a request's pages, as far as the request itself tells (the
+    coordinator names send failures and timeouts on its own, `CtxPool.note_end`)."""
+    if getattr(request, "is_finished_due_to_cancellation", False):
+        return "cancelled"
+    if getattr(request, "py_kv_transfer_timed_out", False):
+        return "timeout"
+    name = getattr(getattr(request, "state", None), "name", "")
+    if name == "DISAGG_TRANS_ERROR":
+        return "send_failed"
+    if name == "CONTEXT_INIT":
+        return "restart"  # a failed prefix load drops the allocation and restarts the request from its first chunk
+    return "freed"
+
+
 @dataclass
 class _CachedLookup:
     """A store lookup of one request, remembered for LOOKUP_CACHE_ENV."""
@@ -415,6 +438,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     """
 
     supports_attention_dp = True
+    #: The unified KV pool's mode (worker.kv_pool_mode): set by `__init__`; class-level so a leader assembled without
+    #: it is off.
+    _kv_pool = None
 
     def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
@@ -499,6 +525,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         #: Copy-on-save (worker COPY_ON_SAVE_ENV): a pass's saves are addressed with the page indices it runs on and
         #: handed over in the same pass, whose wait_for_save copies them before its commit.
         self._copy_on_save = copy_on_save_enabled()
+        #: The unified KV pool (worker.kv_pool_mode, kv_pool/ctx_side.py): its mode, None while off.
+        self._kv_pool = kv_pool_mode()
+        if getattr(self, "_kv_pool", None) is not None:
+            # The pool copies a pass's pages into its arena in the pass, before the pass commits: saves are addressed
+            # with the pass's page indices (copy-on-save), and no request's pages wait for a save.
+            self._copy_on_save = True
         #: Whether the first release of a saving request's pages without waiting for its puts was logged (engagement).
         self._cos_release_logged = False
         if self._copy_on_save:
@@ -595,11 +627,113 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 f"mooncake-store lookup cache on (TTL {self._lookup_cache_ttl:g} s)"
             )
 
+        if getattr(self, "_kv_pool", None) is not None:
+            self._init_kv_pool()
         logger.warning(
             f"mooncake-store leader ready (role={self._config.role.value}, "
             f"tokens_per_block={self._tokens_per_block}, "
             f"reserved prefixes load {'asynchronously' if self._async_loads else 'synchronously'})"
         )
+
+    # ---- the unified KV pool (TRTLLM_KV_POOL; kv_pool/ctx_side.py) ----
+
+    def _init_kv_pool(self) -> None:
+        """TRTLLM_KV_POOL on: what the store's own lookups, leases, endpoints and removals did is the pool's now."""
+        if not self._async_loads:
+            raise ValueError(f"TRTLLM_KV_POOL={self._kv_pool} loads asynchronously only ({SYNC_LOAD_ENV}=1 is refused)")
+        # Every answer is the directory's, asked once per request ahead of its admission.
+        self._lookup_cache_on = False
+        self._l1_peer_on = False
+        self._gen_relay = False
+        # No pool evictor: the directory evicts by end unit (spec I7) and retires superseded ones (I13).
+        self._attach_endpoints = False
+        self._gc_exact = False
+        self._fork = None
+        self._resave_min_tokens = 0
+        # Blocks the pool owns (from block 0, local prefix included) are never listed again: their writer's signature
+        # is the pool's, and no one signs bytes it read (I12).
+        self._save_dedupe = True
+        logger.info(
+            f"mooncake-store: unified KV pool on (TRTLLM_KV_POOL={self._kv_pool}): lookups ahead of admission go to "
+            "the directory, loads copy from the host arena and are read back, saves are copied into the arena in "
+            "the pass and signed by the mover; no Mooncake lookup, lease or removal from this leader"
+        )
+
+    def _pool(self):
+        """This rank's context pool (kv_pool/ctx_side.CtxPool), which the worker starts at layout registration."""
+        pool = getattr(self._require_worker(), "kv_pool", None)
+        if pool is None:
+            raise RuntimeError(
+                f"TRTLLM_KV_POOL={self._kv_pool}, but this rank's worker has no pool (its layout is not registered)"
+            )
+        return pool
+
+    def pool_pending_answers(self, requests: Sequence[LlmRequest]) -> List[LlmRequest]:
+        """TRTLLM_KV_POOL: the V2 scheduler's gate, once per pass for the first chunks without an allocation. Queues the
+        directory lookup of each one not asked yet (its chain hashed here, once) and returns those whose answer is
+        still not in after the pool's bounded wait: they are admitted one round later, never as a miss (spec I5). An
+        empty list with the pool off."""
+        if getattr(self, "_kv_pool", None) is None or self._config.capacity_only or not self._config.role.loads:
+            return []
+        items = []
+        by_id = {}
+        for request in requests:
+            scope = _reuse_scope(request)
+            if scope is None:
+                continue  # no key names its pages: no lookup, no saves, nothing to wait for
+
+            def hashes(request=request, scope=scope):
+                return self._state_for(request, request.get_tokens(0), scope).chain.hashes
+
+            items.append((request.request_id, _disagg_id(request), hashes))
+            by_id[request.request_id] = request
+        if not items:
+            return []
+        return [by_id[rid] for rid in self._pool().pending(items) if rid in by_id]
+
+    def _pool_hit(self, answer, first_block: int, last_block: int):
+        """(hit blocks, windows' first stored blocks, outcome, full-attention end, end window) from the directory's
+        answer: full-attention blocks owned contiguously from block 0, and a window continues only at a complete
+        window end, at most swa_endpoint_rewind_tokens back (and, as the worker does, at an earlier one after that)."""
+        fa_hit = max(0, min(int(answer.fa_blocks), last_block) - first_block)
+        windowed = self._windowed_groups()
+        if not windowed:
+            return fa_hit, {}, "full" if fa_hit else "fa_miss", first_block + fa_hit, (0, 0)
+        from ...kv_pool.ctx_side import resume_point
+
+        worker = self._require_worker()
+        return resume_point(
+            first_block,
+            fa_hit,
+            {group: answer.window_blocks(group) for group in windowed},
+            sink_blocks=worker.sink_blocks,
+            stale_end=lambda group, history: worker.stale_blocks(group, history)[1],
+            tokens_per_block=self._tokens_per_block,
+            rewind_tokens=self._window_rewind_tokens,
+            fallback=bool(getattr(worker, "_window_fallback", True)),
+        )
+
+    def _pool_lookup(
+        self, request: LlmRequest, state: "_RequestState", first_block: int, last_block: int
+    ) -> Optional[Tuple["_RequestState", int, int, Dict[int, int]]]:
+        """`_lookup` with the pool on: the directory's cached answer, never a probe. The V2 scheduler's gate admits
+        only requests whose answer is in; one that comes without (an admission path past the gate) waits as the gate
+        would, and is counted (`admit_unanswered`)."""
+        pool = self._pool()
+        answer = pool.answer(request.request_id)
+        if answer is None:
+            pool.lookup_ahead(request.request_id, _disagg_id(request), state.chain.hashes)
+            answer = pool.answer_now(request.request_id)
+            if answer is None:
+                return None
+        hit, present, outcome, fa_end, end_window = self._pool_hit(answer, first_block, last_block)
+        state.found = PrefixHit(hit, dict(present), outcome=outcome, fa_end=fa_end, end_window=end_window)
+        # Owned from block 0: the save dedupe leaves out every block the pool owns, the local prefix's included.
+        state.fa_stored = (0, min(int(answer.fa_blocks), len(state.chain.hashes)))
+        state.fa_end_exact = True
+        if hit == 0:
+            return None
+        return state, first_block, hit, dict(present)
 
     def wait_for_initialization(self):
         """Bind to the process-local worker, which owns the store handle."""
@@ -635,6 +769,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     def _sync_offers_refused(self) -> bool:
         """Whether this process's worker verifies loads with checksum receipts, which only asynchronous loads that
         restart their request can honour: no synchronous offer is made then (logged once)."""
+        if getattr(self, "_kv_pool", None) is not None:
+            # Pool loads are asynchronous only: each is read back and verified before its request is sent.
+            return True
         worker = self._worker
         if worker is None or not getattr(worker, "_receipts", False):
             return False
@@ -788,7 +925,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         `request` need only carry the request id and what the reuse scope reads (salt, LoRA, multimodal fields); a
         negative window entry means the probing rank reported none, and such a hit is not remembered.
         """
-        if not self._lookup_cache_on or self._config.capacity_only or not self._config.role.loads:
+        if (
+            getattr(self, "_kv_pool", None) is not None
+            or not self._lookup_cache_on
+            or self._config.capacity_only
+            or not self._config.role.loads
+        ):
             return
         scope = _reuse_scope(request)
         if scope is None:
@@ -821,6 +963,18 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         last_block = (len(tokens) - 1) // self._tokens_per_block
         if last_block <= first_block:
             return 0, {}
+        if getattr(self, "_kv_pool", None) is not None:
+            # An estimate only: the directory's answer if it is in, else its lookup is queued and the estimate is the
+            # local match (the admission itself waits for the answer at the V2 scheduler's gate).
+            pool = self._pool()
+            answer = pool.answer(request.request_id)
+            if answer is None:
+                pool.lookup_ahead(
+                    request.request_id, _disagg_id(request), self._state_for(request, tokens, scope).chain.hashes
+                )
+                return 0, {}
+            hit, present = self._pool_hit(answer, first_block, last_block)[:2]
+            return hit, (dict(present) if hit else {})
         seed = scope.seed()
         cached = self._cached_hit(request.request_id, seed, first_block)
         if cached is not None:
@@ -920,6 +1074,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         candidates = state.chain.hashes[first_block:last_block]
         if not candidates:
             return None
+        if getattr(self, "_kv_pool", None) is not None:
+            return self._pool_lookup(request, state, first_block, last_block)
 
         window_present_from: Dict[int, int] = {}
         seed = scope.seed()
@@ -1298,6 +1454,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         l1x = self._l1x()
         if l1x is not None:
             l1x.release(request.request_id)
+        if getattr(self, "_kv_pool", None) is not None:
+            # Every path that frees a request's pages before its hand-off ends here (spec 2.7): the read counts and
+            # pins its bind holds go back; in M1 the host copy is pinned to the hand-off, so nothing is lost.
+            self._pool().release(request.request_id, _end_reason(request))
 
     def _maybe_report_lookups(self) -> None:
         """Once per LOOKUP_REPORT_INTERVAL_S: the lookup cache's counters and the claim lookup's part timers."""
@@ -1419,6 +1579,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         windowed = self._windowed_groups()
         worker = self._require_worker()
         transfers = RequestTransfers(load.request_id)
+        #: TRTLLM_KV_POOL: the window blocks the load reads, per window group (the bind's).
+        bound_windows: Dict[int, List[int]] = {}
         for layer_group_id, indices in enumerate(load.block_ids_by_layer_group):
             is_window = layer_group_id in windowed
             # Sinks sit below the window's tail and every lookup requires them.
@@ -1439,6 +1601,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 transfers.pages.append(
                     PageTransfer(state.chain.hashes[block], layer_group_id, page_index)
                 )
+                if is_window and getattr(self, "_kv_pool", None) is not None:
+                    bound_windows.setdefault(layer_group_id, []).append(block)
+        if getattr(self, "_kv_pool", None) is not None and end > first:
+            # Queued, not waited for (the loader thread takes the answer): read counts on the slots, move or copy.
+            self._pool().bind(load.request_id, first, end, bound_windows)
         # The store already has what it supplies, so none of it is written back.
         state.saved_upto = max(state.saved_upto, end)
         l1x = self._l1x()
@@ -1546,6 +1713,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """This pass's saves; `ordinals`, when given, receives each page's block ordinal."""
         transfers = RequestTransfers(request_data.request_id)
         windowed = self._windowed_groups()
+        if getattr(self, "_kv_pool", None) is not None:
+            # The request's new end unit and the end it resumed from; the directory retires the old one (I13).
+            self._pool().note_unit(
+                request_data.request_id, min(state.prompt_blocks, len(state.chain.hashes)), state.resume_block
+            )
         limit = self._addressable_blocks(state)
         if self._prompt_blocks_only:
             limit = min(limit, state.prompt_blocks)
@@ -1775,6 +1947,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     ) -> Tuple[List[PageRemoval], int]:
         """The superseded-window removals this prompt end queues now, and the end block they belong to (0: none):
         the window this request resumed from (`_superseded_window`)."""
+        if getattr(self, "_kv_pool", None) is not None:
+            # The directory deletes the old end unit once the new one's FA and window all landed (I13).
+            return [], 0
         removals = self._superseded_window(state, windowed, request_id)
         if removals and self._gc_exact and not self._resume_unit_whole(state, windowed):
             return [], 0
@@ -1881,7 +2056,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         correctness (a missing window page makes the lookup fall back).
         """
         resume = state.resume_block or 0
-        if resume <= 0:
+        if resume <= 0 or getattr(self, "_kv_pool", None) is not None:
             return []
         prompt_end = self._prompt_end(state)
         removals: List[PageRemoval] = []

@@ -572,3 +572,28 @@ def test_resume_point_rewinds_to_a_complete_window_end_and_falls_back():
         0, {}, "window_miss")
     assert kc.resume_point(0, 0, {WIN: frozenset()}, **common)[:3] == (0, {}, "fa_miss")
     assert kc.resume_point(0, 9, {}, **common)[:3] == (9, {}, "full")  # no window group
+
+
+def test_the_pools_own_threads_drive_lookup_bind_load_and_signing():
+    """threads=True, as in an engine: nothing pumped by hand. The gate's bounded wait sees the answer arrive."""
+    w = World(threads=True, tunables=kc.CtxTunables(admit_wait_s=2.0))
+    try:
+        hashes, data = w.store_chain(1, 8, (4, 5, 6, 7))
+        assert w.pool.pending([(1, 1001, lambda: hashes)]) == set()  # answered within the wait
+        w.pool.bind(1, 0, 8, {WIN: [4, 5, 6, 7]})
+        placed = [(FA, b, b) for b in range(8)] + [(WIN, b, 32 + b) for b in (4, 5, 6, 7)]
+        result = w.pool.load(1, [(g, hashes[b], i) for g, b, i in placed], w.load_copier)
+        assert result.ok and all(landed(w, data, placed)) and w.pool.verdict(1).ok
+        w.pool.note_unit(1, 8, 0)
+        fa = save_pass(w, 1, hashes, [8, 9], seed=3, base=10)
+        deadline = time.monotonic() + 5
+        while len(signatures(w, "sig")) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert signatures(w, "sig") == {(1, b): [xxh3(fa[b])] for b in fa}
+        assert w.pool.handoff(1, [("gen0", 0, 1001)])
+        deadline = time.monotonic() + 5
+        while not w.directory.handoffs and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert w.directory.handoffs and w.directory.held() == {} and w.violations() == []
+    finally:
+        w.close()

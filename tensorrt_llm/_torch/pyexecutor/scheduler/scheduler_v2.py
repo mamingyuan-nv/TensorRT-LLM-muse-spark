@@ -974,6 +974,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._init_cost_chunking(max_num_tokens, share)
         # Opt-in (default off): bind-time pool prefetch; see _init_bind_prefetch.
         self._init_bind_prefetch()
+        # The unified KV pool (TRTLLM_KV_POOL, default off): first chunks whose directory answer is not in are left
+        # out of the pass; see _without_pending_pool_answers.
+        self._kv_pool_gate = os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off")
+        self._kv_pool_deferred = 0
         # Opt-in (default off) host-time accounting of context admission.
         self._admission_diag = None
         if os.environ.get("TRTLLM_SCHED_ADMISSION_DIAG", "0") == "1":
@@ -1057,7 +1061,38 @@ class KVCacheV2Scheduler(RequestScheduler):
 
     # ---- Main scheduling loop ----
 
+    def _without_pending_pool_answers(self, requests: RequestList) -> RequestList:
+        """TRTLLM_KV_POOL: `requests` without the first chunks (no allocation yet) whose directory lookup has not
+        answered after the pool's bounded wait (kv_pool/ctx_side.CtxPool.pending; their lookups are queued on first
+        sight): the pass, its estimates and bind-time prefetch see them from the pass after their answer arrived.
+        A missing answer is never taken for a miss (spec I5); the deferrals are counted. Attention DP only: the
+        connector scheduler is per rank there."""
+        connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+        if connector is None or getattr(connector, "enable_attention_dp", False) is not True:
+            return requests
+        pending_of = getattr(getattr(connector, "scheduler", None), "pool_pending_answers", None)
+        if pending_of is None:
+            return requests
+        ctx_state = self._context_init_state_value
+        candidates = [
+            r
+            for r in requests
+            if r.state_value == ctx_state
+            and r.is_first_context_chunk
+            and not r.is_dummy
+            and not self._holds_ctx_allocation(r)
+        ]
+        if not candidates:
+            return requests
+        pending = {id(r) for r in pending_of(candidates)}
+        if not pending:
+            return requests
+        self._kv_pool_deferred += len(pending)
+        return [r for r in requests if id(r) not in pending]
+
     def _schedule_loop(self, active_requests, inflight_request_ids):
+        if getattr(self, "_kv_pool_gate", False):
+            active_requests = self._without_pending_pool_answers(active_requests)
         if self._bind_prefetch:
             # Before any budget of the pass exists: a prefetch is never charged to a pass (see _init_bind_prefetch).
             self._run_bind_prefetch(active_requests, inflight_request_ids)
