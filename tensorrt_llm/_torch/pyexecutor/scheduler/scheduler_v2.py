@@ -2488,11 +2488,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._prefetch_seen: set[int] = set()
         #: requests already counted by the candidate-filter census (first sight only; pruned to the live set)
         self._prefetch_census_seen: set[int] = set()
-        #: request id -> [bind time, land time or None] for prefetches started and not yet computed
+        #: request id -> [bind time, land time or None, bind pass] for prefetches started and not yet computed
         self._prefetch_tracked: dict[int, list] = {}
         self._prefetch_stats: Counter = Counter()
         self._prefetch_window_start: Optional[float] = None
         self._prefetch_logged = False
+        #: scheduling passes so far (one per _schedule_loop), and this window's leads in seconds, bind -> land and
+        #: bind -> first schedule, for the line's percentiles. Decision-neutral.
+        self._prefetch_pass = 0
+        self._prefetch_leads: dict[str, list] = {"land": [], "sched": []}
         if os.environ.get(self._BIND_PREFETCH_ENV, "0") != "1":
             return
         connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
@@ -2549,6 +2553,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         first chunk this rank sees for the first time. Rank-local; no collective."""
         ctx_state = self._context_init_state_value
         now = time.monotonic()
+        self._prefetch_pass += 1
         tracked = self._prefetch_tracked
         stats = self._prefetch_stats
         live: set[int] = set()
@@ -2568,6 +2573,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     entry[1] = now
                     stats["landed"] += 1
                     stats["lead_land_s"] += now - entry[0]
+                    self._note_prefetch_lead("land", now - entry[0], self._prefetch_pass - entry[2])
                 continue
             skip = (
                 "not_ctx_init" if r.state_value != ctx_state
@@ -2653,7 +2659,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 stats["no_load"] += 1
                 continue
             r.py_bind_prefetch = True
-            self._prefetch_tracked[r.py_request_id] = [now, None]
+            self._prefetch_tracked[r.py_request_id] = [now, None, self._prefetch_pass]
             stats["started"] += 1
             page_left -= need
             if not self._prefetch_logged:
@@ -2669,7 +2675,29 @@ class KVCacheV2Scheduler(RequestScheduler):
         if entry is not None:
             stats = self._prefetch_stats
             stats["scheduled"] += 1
-            stats["lead_sched_s"] += time.monotonic() - entry[0]
+            lead = time.monotonic() - entry[0]
+            stats["lead_sched_s"] += lead
+            self._note_prefetch_lead("sched", lead, self._prefetch_pass - entry[2])
+
+    def _note_prefetch_lead(self, kind: str, seconds: float, passes: int) -> None:
+        """One prefetch's lead, bind -> land or bind -> first schedule, in seconds and scheduling passes."""
+        self._prefetch_leads[kind].append(seconds)
+        self._prefetch_stats[f"{kind}_passes_{min(max(passes, 0), 4)}"] += 1
+
+    def _prefetch_lead_summary(self) -> str:
+        """This window's lead distributions: scheduling passes (4 = four or more), then p50 / p90 in seconds."""
+        stats = self._prefetch_stats
+        parts = []
+        for kind, label in (("land", "bind -> land"), ("sched", "bind -> first schedule")):
+            leads = sorted(self._prefetch_leads[kind])
+            if not leads:
+                continue
+            passes = " ".join(f"{n}:{stats[f'{kind}_passes_{n}']}" for n in range(5) if stats[f"{kind}_passes_{n}"])
+            p50 = leads[len(leads) // 2]
+            p90 = leads[min(len(leads) - 1, (9 * len(leads)) // 10)]
+            parts.append(f"{label} passes {passes}, p50 {p50:.2f} s, p90 {p90:.2f} s")
+            self._prefetch_leads[kind] = []
+        return ("; " + "; ".join(parts)) if parts else ""
 
     def _record_bind_prefetch(self, now: float) -> None:
         """One INFO line per LOCKSTEP_LOG_S with the prefetch counters. Decision-neutral."""
@@ -2685,7 +2713,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"reserve {stats['deferred_reserve']}, by the in-flight bound {stats['deferred_inflight']}, nothing to "
             f"load {stats['no_load']}; in flight {len(self._prefetch_tracked)}; mean lead bind -> land "
             f"{stats['lead_land_s'] / max(1, stats['landed']):.2f} s, bind -> first schedule "
-            f"{stats['lead_sched_s'] / max(1, stats['scheduled']):.2f} s ({stats['scheduled']} scheduled); first sight: "
+            f"{stats['lead_sched_s'] / max(1, stats['scheduled']):.2f} s ({stats['scheduled']} scheduled)"
+            + self._prefetch_lead_summary()
+            + "; first sight: "
             + ", ".join(f"{k[5:]} {v}" for k, v in sorted(stats.items()) if k.startswith("seen_"))
         )
         stats.clear()
