@@ -858,3 +858,20 @@ def test_the_executor_and_the_v2_scheduler_feed_the_readouts_only_with_the_pool_
 
     assert 'if getattr(self, "_kv_pool_gate", False):\n            self._kv_pool_note_admission(' in open(
         sv2.__file__).read()
+
+
+def test_the_reference_arm_saves_a_pass_through_the_store_and_compares_a_load_with_its_copy(monkeypatch, tmp_path):
+    """kv_pool_reference_check on CPU (CUDA's streams, events, batch copy and device reads stood in for; the GPU
+    smoke runs the same flow on GPU 0): the store's save side registered next to the pool, one pass copied into the
+    ring and put by a save thread, then a load compared with the store's copy -- clean, one bit off, one page the
+    store no longer holds."""
+    import kv_pool_reference_check as ref
+
+    seen = ref.run("cpu", monkeypatch, tmp_path, cuda_fakes=True)
+    assert seen["save_threads"] >= 1 and seen["load_threads"] == 1 and len(seen["started"]) == 1
+    assert len(seen["registered"]) == 3  # the load staging, the loader's staging, the copy-on-save ring
+    assert seen["pool"].snapshots == [[0, 1, 2, 3, 4, 5, 8, 9, 10, 11]] and seen["puts"] == 10
+    assert seen["clean"] == (10, 0, 0, None)
+    assert seen["flipped"] == (10, 1, 0, seen["flipped_key"])
+    assert seen["missing"] == (9, 1, 1, seen["flipped_key"])
+    assert seen["pool_closed"] and seen["store_closed"]

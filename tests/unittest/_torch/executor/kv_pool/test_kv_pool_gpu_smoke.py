@@ -28,7 +28,9 @@
   mover verifies, and reads the high-offset windows A wrote.
 Also: a "page writable" event 0.25 s late (57ed8282c7) before the direct copy from the arena into KV pages, with an
 arm that does not wait (it must show the race); the mover's checks on real pages (per-region scan, one flipped bit).
-Throughput is printed (THROUGHPUT lines; $KVPOOL_SMOKE_OUT/throughput.jsonl), never gated.
+Throughput is printed (THROUGHPUT lines; $KVPOOL_SMOKE_OUT/throughput.jsonl), never gated. And (g) the reference
+arm's CUDA pieces (TRTLLM_KV_POOL_REFERENCE: the store's pinned staging, copy-on-save ring and save threads next to
+the pool, one pass put, a load compared with the store's copy) on this GPU without a model.
 
 Skips cleanly without a GPU, cuda-python, the CUDA 13 driver batch copy, host-NUMA ids or FABRIC handles, or host
 memory for the arena (the CPU suite stays green). On the node every skip is a failed smoke (the sbatch counts them).
@@ -515,3 +517,23 @@ def test_throughput_of_the_mover_pass_on_this_cpu(rig):
         for line in done.stdout.splitlines():
             if line.startswith("{"):
                 record(rig, "mover_bench", **json.loads(line))
+
+
+def test_the_reference_arm_saves_through_its_store_and_compares_a_pool_load_on_this_gpu(tmp_path, monkeypatch):
+    """(g) The reference arm's CUDA pieces on GPU 0, without a model, the mover or the directory
+    (kv_pool_reference_check; its CPU twin is in test_kv_pool_ctx_connector_hooks.py): the store connector worker's
+    real save-side registration -- pinned load staging and copy-on-save ring registered with a host stand-in of the
+    Mooncake store, the save threads on this device -- next to the pool's (stood in for); one pass's pages copied D2H
+    by the batch copy into the ring and put by a save thread; then a pool load of those pages compared with the
+    store's copy: every page equal, one bit flipped on the device found, one page the store dropped counted missing."""
+    import kv_pool_reference_check as ref
+
+    torch.cuda.set_device(0)
+    seen = ref.run("cuda", monkeypatch, tmp_path)
+    assert seen["save_threads"] >= 1 and seen["load_threads"] == 1 and len(seen["started"]) == 1
+    assert len(seen["registered"]) == 3 and seen["puts"] == 10  # load staging, the loader's staging, the ring
+    assert seen["pool"].snapshots == [[0, 1, 2, 3, 4, 5, 8, 9, 10, 11]]
+    assert seen["clean"] == (10, 0, 0, None)
+    assert seen["flipped"] == (10, 1, 0, seen["flipped_key"])
+    assert seen["missing"] == (9, 1, 1, seen["flipped_key"])
+    assert seen["pool_closed"] and seen["store_closed"]

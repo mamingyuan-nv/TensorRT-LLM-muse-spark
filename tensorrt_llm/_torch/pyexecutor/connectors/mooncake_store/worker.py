@@ -1733,6 +1733,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             raise ValueError(f"{KV_POOL_ENV}={self._kv_pool_mode} needs " + "; ".join(problems))
         # Copy-on-save addressing (the scheduler forces it too): a pass's pages are copied into the arena in the pass.
         self._copy_on_save = bool(self._config.role.saves)
+        if self._copy_on_save and not self._snapshot_bytes:
+            # Forced on here, so sized here: the reference arm opens the store's copy-on-save ring with this size.
+            gib = float(os.environ.get(COPY_ON_SAVE_GIB_ENV, DEFAULT_COPY_ON_SAVE_GIB))
+            self._snapshot_bytes = int(gib * (1 << 30))
 
     def _register_kv_pool(self, layout: KvCacheLayout) -> None:
         """Pool mode: this rank's context pool takes the layout (kv_pool/ctx_side.start_ctx_pool: the mover's arena,
