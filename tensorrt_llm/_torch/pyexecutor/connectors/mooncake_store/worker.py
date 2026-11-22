@@ -227,6 +227,12 @@ DEFAULT_COPY_ON_SAVE_GIB = 1.0
 #: off: drop at once.
 COPY_ON_SAVE_WAIT_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_WAIT"
 COPY_ON_SAVE_WAIT_TIMEOUT_S = 60.0
+#: Set to 1 so the save threads wait for a pass's copy (copy-on-save) or forward (without it) on a blocking-sync CUDA
+#: event, asleep in the driver, instead of the default event, which spins (GL12 2092034, 11-21: with the ctx host a
+#: step ahead of the GPU each save thread spun through most of that step; its CPU per GiB written went 0.65 -> 2.02 s
+#: and it was busy 83 % of the time instead of 31 %). Only how the save thread waits changes: the event marks the same
+#: point on the same stream. Default off.
+BLOCKING_SAVE_WAIT_ENV = "TRTLLM_MOONCAKE_STORE_BLOCKING_SAVE_WAIT"
 
 #: Pool ledger (tools/pool_ledger.py reads it): one INFO line per finished request (scheduler), per prompt-end save
 #: and per superseded-window removal batch of a request (worker). On by default; 0 turns the lines off.
@@ -1076,6 +1082,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Copy-on-save: one pinned ring per saving rank instead of the save threads' staging pools.
         self._copy_on_save = bool(self._config.role.saves) and copy_on_save_enabled()
         self._copy_on_save_wait = self._copy_on_save and os.environ.get(COPY_ON_SAVE_WAIT_ENV, "0") == "1"
+        self._blocking_save_wait = os.environ.get(BLOCKING_SAVE_WAIT_ENV, "0") == "1"
         self._snapshot_bytes = (
             int(float(os.environ.get(COPY_ON_SAVE_GIB_ENV, DEFAULT_COPY_ON_SAVE_GIB)) * (1 << 30))
             if self._copy_on_save
@@ -2761,7 +2768,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pages are written by kernels still queued on this stream, so the
         # event is the handoff: the thread reads GPU memory only after the
         # pass retires, without the executor loop waiting for it.
-        event = torch.cuda.Event()
+        event = torch.cuda.Event(blocking=self._blocking_save_wait)
         event.record(stream)
 
         with self._save_lock:
@@ -2952,7 +2959,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 snapshot.finished.record(copy_stream)
                 for i in picked:
                     snapshot.after[i] = self._device_copy(addresses[i], sizes[i])
-            event = torch.cuda.Event()
+            event = torch.cuda.Event(blocking=self._blocking_save_wait)
             event.record(copy_stream)
             stream.wait_event(event)
         self._release(trimmed, "save")

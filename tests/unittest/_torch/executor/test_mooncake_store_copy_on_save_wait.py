@@ -12,12 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The copy-on-save save path when the ring is short (TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_WAIT).
+"""The copy-on-save save path when the ring is short (TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_WAIT), and how the save
+thread waits for a pass's copy (TRTLLM_MOONCAKE_STORE_BLOCKING_SAVE_WAIT).
 
 What matters: with the switch a pass that does not fit the ring's free space waits in `wait_for_save` until the save
 thread gives room back, then goes out whole (no page dropped, the stored bytes are the pass's); without it the pass
 drops its tail at once, as before; a pass larger than the whole ring, or a wait that sees no room within the timeout,
-still drops what does not fit; the ring's wait returns only once its oldest ranges are back.
+still drops what does not fit; the ring's wait returns only once its oldest ranges are back. With the blocking-wait
+switch the event the save thread waits on is a blocking-sync one, and the thread sleeps rather than spins while the
+copy waits behind the GPU's queued work.
 
 The ring tests run on the CPU. The worker tests need a GPU: the KV pool is a device tensor, the copies are the real
 device-to-host copies on the worker's copy stream, and the store is an in-process fake that keeps the bytes it is
@@ -321,3 +324,48 @@ def test_a_pass_larger_than_the_ring_drops_without_waiting(store, monkeypatch):
         assert (stats.pages, stats.dropped_pages, stats.waited_passes) == (3, 1, 0) and worker._wait_failures == 1
         wait_until(lambda: None not in stored(worker, store, 1, [0, 1, 2]).values())
         assert stored(worker, store, 1, [3])[3] is None
+
+
+@cuda
+@pytest.mark.parametrize("blocking", [False, True])
+def test_the_save_thread_waits_on_a_blocking_event_only_with_the_switch(store, monkeypatch, blocking):
+    set_ring(monkeypatch, 4)
+    if blocking:
+        monkeypatch.setenv(W.BLOCKING_SAVE_WAIT_ENV, "1")
+    created = []
+    real = torch.cuda.Event
+
+    class Recording(real):
+        def __new__(cls, *args, **kwargs):
+            created.append((kwargs.get("enable_timing", False), kwargs.get("blocking", False)))
+            return super().__new__(cls, *args, **kwargs)
+
+    pages = device_pages()
+    with make_worker(store, pages) as worker:
+        monkeypatch.setattr(torch.cuda, "Event", Recording)
+        save_pass(worker, 1, [0, 1])
+        monkeypatch.setattr(torch.cuda, "Event", real)
+        # The copy's timing events, and the one event the save thread waits on.
+        assert sorted(created) == [(False, blocking), (True, False), (True, False)]
+        wait_until(lambda: None not in stored(worker, store, 1, [0, 1]).values())
+        assert stored(worker, store, 1, [0, 1]) == {s: page_bytes(pages, s) for s in (0, 1)}
+
+
+@cuda
+@pytest.mark.parametrize("blocking", [False, True])
+def test_with_the_switch_the_save_thread_sleeps_while_the_copy_waits_for_the_gpu(store, monkeypatch, blocking):
+    set_ring(monkeypatch, 4)
+    if blocking:
+        monkeypatch.setenv(W.BLOCKING_SAVE_WAIT_ENV, "1")
+    pages = device_pages()
+    with make_worker(store, pages) as worker:
+        torch.cuda.synchronize()
+        torch.cuda._sleep(int(2e9))  # ~1 s of queued GPU work ahead of the pass, as a step the host ran ahead of
+        save_pass(worker, 1, [0, 1])
+        began, cpu = time.monotonic(), time.process_time()
+        wait_until(lambda: None not in stored(worker, store, 1, [0, 1]).values())
+        wall, cpu = time.monotonic() - began, time.process_time() - cpu
+        print(f"blocking={blocking}: the save landed after {wall:.2f} s, process CPU {cpu:.2f} s")
+        assert wall >= 0.3  # the copy did wait for the queued work
+        if blocking:
+            assert cpu < 0.3 * wall
