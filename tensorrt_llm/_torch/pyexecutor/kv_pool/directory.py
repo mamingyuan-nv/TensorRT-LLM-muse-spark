@@ -44,16 +44,22 @@ Tables
 
 Writes and the pre-copy budget (coordinator 11-22, on M0c 2122981). No write crosses machines (I15): a generation
 rank's pre-copy lands in its own machine's arena, the NUMA node of its GPU first; a context rank's window write and
-copy-mode FA writes land in its own machine's; readers pull. No room there after evicting there (oldest first) ->
-`wait`. Each generation instance has one budget B per rank (`quota_bps`, starting at `precopy_gibps`), adapted every
-`tax_every_s` on the step tax its ranks measure (active over quiet step medians; their quota is 0 for `quiet_s` of
-every `quiet_period_s`). Its per-step quota, `quota_bytes`, is whole `quota_unit`s of B x its step (the shortest
-`step_s` its ranks reported in the last `step_fresh_s`, else `precopy_step_s`), with a new `quota_epoch` only one
-unit down or two up, or on a new B (I9: one value per instance epoch). At the hand-off, selective exclusivity decides
-whether the chain's private segments move: only when private bytes x the expected decode (max_new / tok_per_step x
-the step) reaches the instance's threshold and the rank's backlog plus these bytes drain at B before the decode ends
-less `precopy_lead_s`; else the chain is inclusive and the rank owns only the new blocks. The threshold follows the
-pre-copy demand per rank against B (`theta_every_s`). The plan is due at the expected decode end.
+FA writes (copy mode, a chain predicted inclusive) land in its own machine's; readers pull. No room there after
+evicting there (oldest first) -> `wait`. Each generation instance has one budget B per rank (`quota_bps`, starting at
+`precopy_gibps`), adapted every `tax_every_s` on the step tax its ranks measure (active over quiet step medians; their
+quota is 0 for `quiet_s` of every `quiet_period_s`). Its per-step quota, `quota_bytes`, is whole `quota_unit`s of B x
+its step (the shortest `step_s` its ranks reported in the last `step_fresh_s`, else `precopy_step_s`), with a new
+`quota_epoch` only one unit down or two up, or on a new B (I9: one value per instance epoch).
+
+Selective exclusivity. A chain's private bytes are the segments of its resumed prefix that would move plus its new
+blocks; its score, private bytes x the expected decode (max_new / tok_per_step x the instance step). At the bind
+(unique mode) a chain scoring under the threshold of the most conservative generation instance is predicted
+inclusive: the context rank writes its new blocks (fa_write, as in copy mode), nothing moves, the generation rank owns
+nothing of it. Any other chain is a candidate; at the hand-off it is exclusive -- its private segments move, the rank
+pre-copies the whole chain -- only when the score still holds and the rank's backlog plus the private bytes drain at
+B before the decode ends less `precopy_lead_s`; else it is inclusive and its delta (the new blocks) is the rank's,
+late. The threshold follows what the ranks will copy (exclusive chains, deltas) against B (`theta_every_s`). The plan
+is due at the expected decode end.
 
 Room. Allocation never waits on its own: no room in the writer's arena -> evict whole leaf units that have grains
 there, oldest by last real use first (one age heap per arena). When every grain there belongs to units that are still
@@ -62,8 +68,9 @@ nobody reads (`void_room`, counted; its generation rank is told to release those
 world test reaches that state.
 
 Life of a request (unique mode): `lookup` (no read count, refreshes ages) -> `bind` (read counts; per segment move or
-copy: only a private segment of the unit the request continues moves, 2.2 rule 3; landing segments answered "wait";
-grains for the new end's window) -> `load_done` (copy reads end; a move stays pinned until the hand-off, I14) ->
+copy: only a private segment of the unit the request continues moves, 2.2 rule 3, none of a chain predicted
+inclusive, whose new blocks the context rank writes; landing segments answered "wait"; grains for the new end's
+window) -> `load_done` (copy reads end; a move stays pinned until the hand-off, I14) ->
 `sig` / `win_landed` (writer signatures; never registered unless the mover passed them) -> `handoff` (an exclusive
 chain's moved segments and the request's new blocks become the generation rank's, an inclusive chain's new blocks
 only; the new end unit is registered) -> `precopy_plan` (asked by the generation rank when its pre-copy is due:
@@ -362,7 +369,7 @@ class _Unit:
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
-                 "expected_end")
+                 "expected_end", "predicted")
 
 
 class _Grant:
@@ -815,24 +822,58 @@ class Directory:
         backlog = self._state(key[0])["backlog"]
         backlog[key[1]] = backlog.get(key[1], 0) + pages
 
+    def _predict(self, req: _Req, unit: Optional[_Unit], walk: List[Tuple[_Seg, int]], want: int,
+                 max_new: int) -> str:
+        """Selective exclusivity predicted at the bind (protocol.FIELDS bind): the chain's private bytes -- the
+        segments of the resumed prefix that would move plus the blocks after its registered run -- x the expected
+        decode, against the threshold of every generation instance (the most conservative decides: inclusive if any
+        of them would be). "inclusive": the context rank writes the new blocks (fa_write) and nothing moves; else
+        "candidate", for the hand-off's checks. Without max_new the expected decode is 0."""
+        moving = 0
+        if unit is not None:
+            for s, _ in walk:
+                if s.start + s.n > want:
+                    break
+                if s.owner == HOST and s.state == OWNED and s.host is not None and self._moves(req, unit, s):
+                    moving += s.n
+        end = walk[-1][0].start + walk[-1][1] if walk else 0
+        private = (moving + max(0, req.n - end)) * self.fa_page_bytes
+        worst = None
+        for inst in sorted({i for i, _ in self.gen_peers}) or [""]:
+            st = self._inst.get(inst)
+            theta = st["theta"] if st is not None else 0.0
+            expect = max_new / self._inst_tok(inst) * self._inst_step(inst) if max_new > 0 else 0.0
+            if worst is None or private * expect - theta < worst[0]:
+                worst = (private * expect - theta, inst, expect, theta)
+        margin, inst, expect, theta = worst
+        side = "inclusive" if margin < 0 else "candidate"
+        self._count(f"sel_predicted_{side}_chains")
+        self._count(f"sel_predicted_{side}_bytes", private)
+        self._event("predict", rid=req.rid, instance=inst, side=side, private=private, expect_s=expect, theta=theta,
+                    new=max(0, req.n - end))
+        return side
+
     def _selective(self, req: _Req, moving: List[_Seg], delta: int, expected: float, copy_only: bool,
                    now: float) -> bool:
-        """Selective exclusivity at the hand-off (phase 1's rule; protocol.FIELDS handoff): whether the chain is
-        exclusive -- the host copies of its private segments go, the generation rank owns and pre-copies them -- or
-        inclusive (they stay; the rank owns only the delta, `delta` bytes). Exclusive only when its score, the
-        private bytes x the expected decode (`expected` s), reaches the instance's threshold and the rank's backlog
-        plus these bytes drain at the instance's budget before the decode ends less `precopy_lead_s`. A hand-off
-        without max_new has no expected decode: nothing drains before it ends, so it is inclusive (counted)."""
+        """Selective exclusivity at the hand-off (phase 1's rule; protocol.FIELDS handoff). The chain's private bytes
+        are its moving segments' plus `delta`, the turn's new blocks (0 when the bind had the context rank write
+        them). Inclusive: a chain predicted so at the bind (the generation rank owns nothing of it), copy: true, a
+        hand-off without max_new (no expected decode: nothing drains before it ends). Else exclusive -- the host
+        copies of the moving segments go, the rank owns and pre-copies the whole private chain -- only when the
+        private bytes x the expected decode (`expected` s) reach the instance's threshold and the rank's backlog plus
+        them drain at the instance's budget before the decode ends less `precopy_lead_s`; a candidate that fails is
+        inclusive and only its delta is the rank's, late (`sel_late_delta`). The threshold's demand counts what the
+        rank will copy: an exclusive chain's private bytes, any other chain's delta."""
         inst, rank = str(req.gen[0]), int(req.gen[1])
         st = self._state(inst)
-        private = sum(x.n for x in moving) * self.fa_page_bytes
+        private = sum(x.n for x in moving) * self.fa_page_bytes + delta
         score = private * expected
         backlog = st["backlog"].get(rank, 0) * self.fa_page_bytes
         drains = st["B"] * max(0.0, expected - self.precopy_lead_s)
-        if copy_only:
+        if req.predicted == "inclusive":
+            exclusive, reason = False, "predicted"
+        elif copy_only:
             exclusive, reason = False, "copy"
-        elif not moving:
-            exclusive, reason = False, "nothing_private"
         elif expected <= 0:
             exclusive, reason = False, "unscored"
         elif score < st["theta"]:
@@ -842,7 +883,7 @@ class Directory:
             st["refused_at"] = now
         else:
             exclusive, reason = True, "exclusive"
-        if moving:
+        if private:
             side = "release" if exclusive else "inclusive"
             self._count(f"sel_{side}_chains")
             self._count(f"sel_{side}_bytes", private)
@@ -850,9 +891,12 @@ class Directory:
             if reason == "feasibility":
                 self._count("sel_short_chains")
                 self._count("sel_short_bytes", private)
+            if reason in ("score", "feasibility") and delta:
+                self._count("sel_late_delta_chains")
+                self._count("sel_late_delta_bytes", delta)
             elif reason in ("copy", "unscored"):
                 self._count(f"sel_{reason}_chains")
-        st["demand"].append((now, (private if exclusive else 0) + delta))
+        st["demand"].append((now, private if exclusive else delta))
         self._event("selective", rid=req.rid, instance=inst, rank=rank, exclusive=exclusive, reason=reason,
                     private=private, delta=delta, expect_s=expected, score=score, theta=st["theta"],
                     backlog=backlog, drains=drains, budget=st["B"])
@@ -1250,7 +1294,7 @@ class Directory:
         r.mode, r.grants, r.loads, r.resume, r.win = "unique", {}, {}, None, None
         r.sigs, r.known, r.sig_bad = bytearray(r.n * SIG_BYTES), bytearray(r.n), False
         r.gen, r.gen_peer, r.handed, r.unit, r.owned, r.tasks = None, None, False, None, [], {}
-        r.ended, r.verify_bad, r.dead, r.expected_end = False, False, False, None
+        r.ended, r.verify_bad, r.dead, r.expected_end, r.predicted = False, False, False, None, None
         self.reqs[rid] = r
         return r
 
@@ -1300,6 +1344,7 @@ class Directory:
             self._lose(s, "lost")
         if req.unit is not None and req.unit.live and req.unit.pending:
             self._void(req.unit, "lost")
+        self._drop_unused(req)
         self._tombstone(req.rid, why)
 
     # ---- tasks ----
@@ -1431,7 +1476,8 @@ class Directory:
 
     def _refuse(self, t: _Task, why: str, give_up: bool = False) -> None:
         """A landing that did not pass: its grains are free again (the copy and the check ran); each segment gets
-        another attempt (the generation rank still holds its pages, I2) or, after `max_attempts`, is given up."""
+        another attempt (the generation rank still holds its pages, I2) or, after `max_attempts`, is given up -- a
+        context rank's write at once (it writes during its prefill only)."""
         self._count(f"refused_{why}")
         for o, h in t.parts:
             self._landed_io(h)
@@ -1440,7 +1486,7 @@ class Directory:
                 continue
             o.task = None
             o.attempt += 1
-            if give_up or o.attempt >= self.max_attempts:
+            if give_up or o.attempt >= self.max_attempts or o.owner == CTX:
                 self._note(t.rid, t.tid, o.start, o.n, False, False)
                 self._lose(o, why)
             else:
@@ -1453,7 +1499,8 @@ class Directory:
             self._maybe_done(req)
 
     def _fail(self, t: _Task, why: str, to: str) -> None:
-        """A transfer that failed or timed out: its grains are quarantined (I11), its segments planned again."""
+        """A transfer that failed or timed out: its grains are quarantined (I11), its segments planned again (a
+        context rank's write is given up)."""
         self._count(f"failed_{why}")
         for o, h in t.parts:
             self._quarantine(h, to)
@@ -1472,7 +1519,7 @@ class Directory:
                 continue
             o.task = None
             o.attempt += 1
-            if o.attempt >= self.max_attempts:
+            if o.attempt >= self.max_attempts or o.owner == CTX:
                 self._note(t.rid, t.tid, o.start, o.n, False, False)
                 self._lose(o, why)
             else:
@@ -1671,6 +1718,9 @@ class Directory:
                     if u is not None and u.live and u.end == want and u.win.state != LEAVING:
                         unit = u
                     break
+        if req.mode != "copy" and frm == 0 and req.predicted is None:
+            req.predicted = self._predict(req, unit, walk, want, int(msg.get("max_new") or 0))
+        inclusive = req.predicted == "inclusive"
         g = _Grant()
         g.gid, g.rid, g.reads, g.moves, g.pinned, g.loaded, g.handed, g.dead, g.peer = (
             next(self._ids), rid, [], [], True, False, False, False, peer)
@@ -1696,7 +1746,7 @@ class Directory:
                 h = s.host
                 self._read(h)
                 s.last_use = now
-                move = self._moves(req, unit, s)
+                move = not inclusive and self._moves(req, unit, s)
                 if move:
                     s.move_by = rid
                     g.moves.append((s, h))
@@ -1732,7 +1782,7 @@ class Directory:
                 write = self._win_write(req, int(msg["win_pages"]), peer, now)
             elif req.win.unit is None and req.win.task is not None and req.win.task.tid in self.tasks:
                 write = self._write_info(req.win)  # a bind again (its first answer was lost): the same target
-        if frm == 0 and req.mode == "copy":
+        if frm == 0 and (req.mode == "copy" or inclusive):  # the context rank writes the new blocks (I15)
             old = [t for t in req.tasks.values() if t.kind == "fa"]
             fa_write = [self._fa_info(t) for t in old] if old else self._fa_writes(req, peer, now)
         if g.reads or g.moves:
@@ -1782,8 +1832,9 @@ class Directory:
         return [t.tid, t.stamp, s.start, s.n, h.machine, h.arena.numa, h.wire()]
 
     def _fa_writes(self, req: _Req, peer: str, now: float) -> List[list]:
-        """Copy mode: the request's new FA blocks are written by the context rank into its own machine's arena now
-        (I15); what does not fit there after evicting there is not written (those blocks register no end)."""
+        """Copy mode, and a unique chain predicted inclusive: the request's new FA blocks are written by the context
+        rank into its own machine's arena now (I15); what does not fit there after evicting there is not written
+        (those blocks register no end)."""
         walk = self._walk(req.chain, req.n)
         if walk and walk[-1][1] < walk[-1][0].n:
             self._split(walk[-1][0], walk[-1][1])
@@ -1800,7 +1851,7 @@ class Directory:
             arena, runs = got
             h = self._new_host(arena, runs, s.n, self.fa_grains, peer)
             h.obj = s
-            t = self._new_task("fa", req, peer, arena, s.start, now + self.plan_due_s)
+            t = self._new_task("fa", req, peer, arena, s.start, now + self.win_timeout_s)  # written with the window
             t.parts.append((s, h))
             t.count = s.n
             s.task = t
@@ -1930,8 +1981,14 @@ class Directory:
         req.sig_bad = True
         if req.unit is not None and req.unit.live:
             self._void(req.unit, why)
-        for s in self._gen_owned(req, (GEN, CTX)):
-            if not s.units:
+        self._drop_unused(req)
+
+    def _drop_unused(self, req: _Req) -> None:
+        """Rows made for this request that no end unit uses go (whoever owns them now): nothing could read them, and
+        nothing would ever evict them -- eviction takes units."""
+        for s in list(req.owned):
+            if self.segs.get(s.key) is s and not s.units and s.rid == req.rid:
+                self._count("rows_unused")
                 self._drop_seg(s)
 
     def _on_win_landed(self, msg: dict, payload: bytes) -> None:
@@ -2011,7 +2068,7 @@ class Directory:
                   and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate)}
         walk = self._walk(req.chain, n) if req.mode != "copy" else []
         start = walk[-1][0].start + walk[-1][1] if walk else 0
-        news = req.mode != "copy" and req.win is not None and not req.sig_bad
+        news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
         exclusive = self._selective(req, list(moving), (n - start) * self.fa_page_bytes if news else 0, expected,
                                     copy_only, now)
         for g in list(req.grants.values()):
@@ -2040,6 +2097,8 @@ class Directory:
         elif req.win is not None:
             w, req.win = req.win, None
             self._drop_win(w)
+        if req.unit is None:
+            self._drop_unused(req)  # no new end: its rows (written by the context rank already, or fresh) go
         if msg.get("want_drop"):
             self._send(req.peer, {"op": "drop_ok", "rid": rid})
         self._count("handoffs")
@@ -2359,6 +2418,9 @@ class Directory:
 
         for key, s in self.segs.items():
             assert s.key == key and len(s.hashes) == s.n * HB and len(s.sigs) == s.n * SIG_BYTES, "segment row"
+            if not self.ablate:
+                assert s.units or (s.rid in self.reqs and not self.reqs[s.rid].dead), \
+                    f"segment {key.hex()} at {s.start}: no end unit uses it and its request {s.rid} is gone"
             assert s.state in (LANDING, OWNED), f"segment {key.hex()} state {s.state}"
             if s.owner == HOST:
                 assert s.state == OWNED and s.host is not None and s.host.obj is s, f"host segment {key.hex()}"

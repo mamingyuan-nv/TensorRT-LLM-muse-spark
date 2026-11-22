@@ -18,12 +18,15 @@ M0c 2122981: a generation GPU's only push is D2H into its own machine's arena; r
 1. Writes stay on the writer's machine (I15): a generation rank's pre-copy lands in its machine's arena on the NUMA
    node of its GPU, a context rank's window and copy-mode writes on its own machine. No room there: whole leaf units
    with grains there go, oldest first; then the room valve; else `wait` -- never another machine.
-2. Selective exclusivity at the hand-off: expected decode = max_new / tok_per_step x the instance step. A chain is
-   exclusive (its private segments move to the generation rank) only when private bytes x expected decode reach the
-   instance's threshold and the rank's backlog plus those bytes drain at the budget before the decode ends less the
-   lead; else inclusive (the rank owns only the new blocks). `copy: true` and a hand-off without max_new are
-   inclusive. The threshold rises (x1.5, at least theta_min) on demand above 0.9 of the budget or after a feasibility
-   refusal, and falls (/1.25, 0 under theta_min) below 0.8.
+2. Selective exclusivity: expected decode = max_new / tok_per_step x the instance step; private bytes = the resumed
+   prefix's segments that would move plus the new blocks. At the bind, a chain whose private bytes x expected decode
+   are under the threshold (of the most conservative generation instance) is predicted inclusive: the context rank
+   writes its new blocks (fa_write), nothing moves, the generation rank owns nothing. A candidate is exclusive at the
+   hand-off (its private segments move, the rank pre-copies the whole chain) only when the score still holds and
+   the rank's backlog plus the private bytes drain at the budget before the decode ends less the lead; else it is
+   inclusive and its delta is the rank's, late (`sel_late_delta`). `copy: true` and a hand-off without max_new are
+   inclusive. The threshold rises (x1.5, at least theta_min) when what the ranks will copy exceeds 0.9 of the budget
+   or after a feasibility refusal, and falls (/1.25, 0 under theta_min) below 0.8.
 3. The adaptive budget: every plan answer carries the budget and the quiet schedule; from the ranks' step_windows the
    tax is the median over the last 10 windows of (active / quiet step medians over the ranks) - 1; above 0.5 % the
    budget is x0.85, below 0.25 % x1.1, within [0.5, 8] GiB/s, each change a new quota epoch. Under the step model step
@@ -125,69 +128,120 @@ def test_nothing_evictable_on_its_machine_answers_wait_never_another_machine():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 2. selective exclusivity at the hand-off
+# 2. selective exclusivity: predicted at the bind, decided at the hand-off
 
 
-def continued(p: Pool, max_new=1000, before=None, **fields) -> bytes:
-    """r1 lands the end at 8 ([0, 4) and [4, 8) are private to it); r2 continues it to 12 and hands off with `max_new`
-    (`before()` runs just before that hand-off)."""
+def continued(p: Pool, max_new=1000, before=None, **fields):
+    """r1 lands the end at 8 ([0, 4) and [4, 8) are private to it); r2 continues it to 12, binds and hands off with
+    `max_new` (`before()` runs just before that hand-off). Returns (r2's chain, its bind answer, the directory's
+    counters just before the hand-off)."""
     c1 = chain("s", 8)
-    p.turn("r1", c1)
+    p.prefill("r1", c1, max_new=1000)
+    p.handoff("r1", c1, 0, max_new=1000)
+    p.land_all("r1")
+    p.gen_end("r1")
     c2 = chain("s", 12, c1)
-    b = p.prefill("r2", c2)
-    assert [x[4] for x in b["reads"]] == [1, 1]  # both segments would move
+    b = p.prefill("r2", c2, **({} if max_new is None else {"max_new": max_new}))
     if before is not None:
         before()
+    counts = dict(p.d.counts)
     p.handoff("r2", c2, 8, max_new=max_new, **fields)
-    return c2
+    return c2, b, counts
 
 
-def selective(p: Pool) -> dict:
-    return [e for k, e in p.d.events if k == "selective"][-1]
+def grew(p: Pool, counts: dict) -> dict:
+    return {k: v - counts.get(k, 0) for k, v in p.d.counts.items() if v != counts.get(k, 0)}
+
+
+def selective(p: Pool, kind: str = "selective") -> dict:
+    return [e for k, e in p.d.events if k == kind][-1]
 
 
 def test_a_long_decode_with_room_is_exclusive():
     p = Pool(precopy_lead_s=1.5)
-    c2 = continued(p, max_new=1000)  # 1000 tokens x 50 ms = 50 s: 8 MiB drain at 2.5 GiB/s in 48.5 s
+    c2, b, counts = continued(p, max_new=1000)  # 1000 tokens x 50 ms = 50 s: 12 MiB drain at 2.5 GiB/s in 48.5 s
+    assert [x[4] for x in b["reads"]] == [1, 1] and not b["fa_write"]  # an exclusive candidate: both would move
     assert p.seg(c2, 0).owner == p.seg(c2, 4).owner == "gen"
     e = selective(p)
     assert e["exclusive"] and e["reason"] == "exclusive" and e["expect_s"] == pytest.approx(50.0)
-    assert (p.d.counts["sel_release_chains"], p.d.counts["sel_release_bytes"]) == (1, 8 * MIB)
-    assert p.d.counts["sel_release_byte_s"] == int(8 * MIB * 50.0) and not p.d.counts.get("sel_inclusive_chains")
+    assert (e["private"], e["delta"]) == (12 * MIB, 4 * MIB)  # the moving segments and the new blocks
+    g = grew(p, counts)
+    assert (g["sel_release_chains"], g["sel_release_bytes"], g["sel_release_byte_s"]) == (1, 12 * MIB,
+                                                                                         int(12 * MIB * 50.0))
+    assert not p.d.counts.get("sel_inclusive_chains") and not p.d.counts.get("sel_late_delta_chains")
     planned = sorted(b for t in p.plan("r2")["tasks"] for b in range(t[2], t[2] + t[3]))
     assert planned == list(range(12))  # the moved blocks and the new ones
     assert p.d._state("g")["backlog"] == {0: 12}
 
 
-def test_a_decode_too_short_to_drain_is_inclusive_and_raises_the_threshold():
+def test_a_candidate_too_short_to_drain_is_a_late_delta_and_raises_the_threshold():
     p = Pool(precopy_lead_s=1.5)
-    c2 = continued(p, max_new=30)  # 1.5 s: nothing drains before the end less the lead
+    c2, b, counts = continued(p, max_new=30)  # 1.5 s: nothing drains before the end less the lead
+    assert [x[4] for x in b["reads"]] == [1, 1] and not b["fa_write"]  # the bind: a candidate (threshold 0)
     assert p.seg(c2, 0).owner == p.seg(c2, 4).owner == "host" and p.unit(chain("s", 8), 8) is not None
     e = selective(p)
     assert not e["exclusive"] and e["reason"] == "feasibility" and e["drains"] == 0
-    assert (p.d.counts["sel_short_chains"], p.d.counts["sel_short_bytes"]) == (1, 8 * MIB)
-    assert p.d.counts["sel_inclusive_chains"] == 1 and p.d.counts["move_kept_as_copy"] == 2
-    assert [(t[2], t[3]) for t in p.plan("r2")["tasks"]] == [(8, 4)]  # only the new blocks are pre-copied
+    g = grew(p, counts)
+    assert (g["sel_short_chains"], g["sel_short_bytes"]) == (1, 12 * MIB)
+    assert (g["sel_late_delta_chains"], g["sel_late_delta_bytes"]) == (1, 4 * MIB)
+    assert g["sel_inclusive_chains"] == 1 and g["move_kept_as_copy"] == 2
+    assert [(t[2], t[3]) for t in p.plan("r2")["tasks"]] == [(8, 4)]  # only the delta is pre-copied
     p.tick(5.0)
     assert p.d._state("g")["theta"] == kd.THETA_MIN and p.d.counts["theta_up"] == 1
 
 
-def test_a_chain_under_the_threshold_is_inclusive():
+def test_a_chain_under_the_threshold_at_the_bind_is_written_by_the_context_rank():
+    """Predicted inclusive (private bytes x expected decode under the threshold): the bind answers fa_write for the
+    new blocks on the context rank's machine and grants the resumed prefix as copies; at the hand-off the chain is
+    inclusive and the generation rank owns nothing of it -- no plan, nothing to hold -- and the threshold's demand
+    is 0."""
     p = Pool(precopy_lead_s=1.5)
-    p.d._state("g")["theta"] = 8 * MIB * 50.0 + 1  # just above this chain's score
-    c2 = continued(p, max_new=1000)
-    assert p.seg(c2, 0).owner == "host" and selective(p)["reason"] == "score"
-    assert p.d.counts["sel_inclusive_chains"] == 1 and not p.d.counts.get("sel_short_chains")
-    p.tick(5.0)  # not a feasibility refusal, and little demand: the threshold falls, under theta_min to 0
-    assert p.d._state("g")["theta"] == 0.0 and p.d.counts["theta_down"] == 1
+    p.d._state("g")["theta"] = 12 * MIB * 50.0 + 1  # just above r2's score (r1's is lower still)
+    c2, b, counts = continued(p, max_new=1000)
+    assert [x[4] for x in b["reads"]] == [0, 0] and [(x[2], x[3], x[4]) for x in b["fa_write"]] == [(8, 4, "m0")]
+    assert selective(p, "predict")["side"] == "inclusive" and selective(p)["reason"] == "predicted"
+    a = p.plan("r2")
+    assert (a["status"], a["tasks"], a["left"]) == ("ok", [], 0) and p.gen_end("r2")["hold"] == []
+    assert all(p.seg(c2, b).owner == "host" for b in (0, 4, 8)) and p.unit(c2, 12).pending == 0
+    assert p.d.counts["sel_predicted_inclusive_chains"] == 2  # r1 and r2
+    assert p.d.counts["sel_predicted_inclusive_bytes"] == (8 + 12) * MIB
+    assert not p.d.counts.get("sel_late_delta_chains") and not p.d.counts.get("sel_release_chains")
+    assert [d for t, d in p.d._state("g")["demand"]] == [0, 0]
+    p.tick(5.0)
+    assert p.d._state("g")["theta"] == 0.0  # no demand: /1.25, under theta_min
+
+
+def test_without_the_prediction_the_same_chain_is_a_late_delta():
+    """The counter check: with every unique chain a candidate (the prediction removed), the chain of the test above
+    is not written by the context rank; it fails the hand-off's checks and its delta becomes the generation rank's."""
+    p = Pool(precopy_lead_s=1.5)
+    p.d._state("g")["theta"] = 12 * MIB * 50.0 + 1
+    p.d._predict = lambda *args, **kw: "candidate"
+    c2, b, counts = continued(p, max_new=1000)
+    assert not b["fa_write"] and selective(p)["reason"] == "score"
+    assert grew(p, counts)["sel_late_delta_chains"] == 1 and p.d.counts["sel_late_delta_bytes"] == 12 * MIB
+    assert [(t[2], t[3]) for t in p.plan("r2")["tasks"]] == [(8, 4)]
+
+
+def test_the_most_conservative_generation_instance_decides_the_prediction():
+    p = Pool()
+    p.ask({"op": "hello", "peer": "gen9", "role": "gen", "machine": "m1", "instance": "h", "rank": 0,
+           "fingerprint": FP})
+    p.d._state("h")["theta"] = 1e30  # instance h would keep any chain inclusive; g (threshold 0) would not
+    c = chain("q", 8)
+    b = p.prefill("r1", c, max_new=1000)
+    e = selective(p, "predict")
+    assert (e["side"], e["instance"]) == ("inclusive", "h") and len(b["fa_write"]) == 2
 
 
 @pytest.mark.parametrize("fields, reason", [({"copy": True}, "copy"), ({"max_new": None}, "unscored")])
 def test_copy_and_a_hand_off_without_max_new_are_inclusive(fields, reason):
     p = Pool()
-    c2 = continued(p, **fields)
+    c2, _, counts = continued(p, **fields)
     assert p.seg(c2, 0).owner == "host" and selective(p)["reason"] == reason
-    assert p.d.counts[f"sel_{reason}_chains"] == 1 and p.d.counts["sel_inclusive_chains"] == 1
+    g = grew(p, counts)
+    assert g[f"sel_{reason}_chains"] == 1 and g["sel_inclusive_chains"] == 1 and not g.get("sel_late_delta_chains")
+    assert [(t[2], t[3]) for t in p.plan("r2")["tasks"]] == [(8, 4)]  # the delta is the generation rank's
     p.tick(5.0)
     assert p.d._state("g")["theta"] == 0.0  # neither is a feasibility refusal
     assert (p.d.reqs["r2"].expected_end is None) == (reason == "unscored")
@@ -195,32 +249,34 @@ def test_copy_and_a_hand_off_without_max_new_are_inclusive(fields, reason):
 
 @pytest.mark.parametrize("landed", [False, True])
 def test_the_ranks_backlog_counts_against_feasibility(landed):
-    """At 0.25 GiB/s one 50 ms step drains 12.8 MiB: the chain's 8 MiB alone fit, not with another request's 40 MiB
+    """At 0.25 GiB/s one 50 ms step drains 12.8 MiB: the chain's 12 MiB alone fit, not with another request's 40 MiB
     still to pre-copy on the same rank."""
     p = Pool(precopy_gibps=0.25)
     x = chain("x", 40)
 
     def other():
         p.prefill("rx", x)
-        p.handoff("rx", x, 0)
+        p.handoff("rx", x, 0, max_new=1000)
         if landed:
             p.land_all("rx")
         assert p.d._state("g")["backlog"].get(0, 0) == (0 if landed else 40)
 
-    c2 = continued(p, max_new=1, before=other)
+    c2, _, _ = continued(p, max_new=1, before=other)
     e = selective(p)
     assert e["exclusive"] == landed and e["backlog"] == (0 if landed else 40 * MIB)
     assert p.seg(c2, 0).owner == ("gen" if landed else "host")
 
 
 def test_the_threshold_follows_the_demand():
-    """1 MiB/s a rank, two ranks: 64 MiB of new blocks handed off in 30 s is 1.07 MiB/s a rank -- above 0.9 of the
-    budget: x1.5 every 5 s (from theta_min); once those leave the 30 s window, /1.25 every 5 s, 0 under theta_min."""
+    """1 MiB/s a rank, two ranks: 64 MiB of exclusive chains handed off in 30 s is 1.07 MiB/s a rank -- above 0.9 of
+    the budget: x1.5 every 5 s (from theta_min); once those leave the 30 s window, /1.25 every 5 s, 0 under
+    theta_min."""
     p = Pool(precopy_gibps=1 / 1024)
     for i in range(4):
         c = chain(f"n{i}", 16)
-        p.prefill(f"n{i}", c, win_pages=1)
-        p.handoff(f"n{i}", c, 0, gen=i % 2)
+        p.prefill(f"n{i}", c, win_pages=1, max_new=1000)
+        p.handoff(f"n{i}", c, 0, gen=i % 2, max_new=1000)  # 50 s: 50 MiB drain, both of a rank's chains fit
+    assert p.d.counts["sel_release_chains"] == 4
     seen = []
     for _ in range(16):
         p.tick(5.0)

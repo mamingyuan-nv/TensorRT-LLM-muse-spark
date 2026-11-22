@@ -158,21 +158,25 @@ class Pool:
 
     # ---- whole turns ----
 
-    def prefill(self, rid: str, c: bytes, hit: Optional[int] = None, win_pages: int = 2) -> dict:
-        """lookup, bind at `hit` (default: the lookup's resume), load, sign, window: everything up to the
-        hand-off. Returns the bind answer (with `payload`)."""
+    def prefill(self, rid: str, c: bytes, hit: Optional[int] = None, win_pages: int = 2, **bind_fields) -> dict:
+        """lookup, bind at `hit` (default: the lookup's resume; `bind_fields`: max_new), load, sign, window, and the
+        new FA blocks when the bind has the context rank write them (fa_write): everything up to the hand-off.
+        Returns the bind answer (with `payload`)."""
         n = len(c) // kp.HASH_BYTES
         if hit is None:
             hit = self.lookup(rid, c)["resume"]
         else:
             self.lookup(rid, c)
-        answer, payload = self.bind(rid, hit, win_pages)
+        answer, payload = self.bind(rid, hit, win_pages, **bind_fields)
         answer = dict(answer, payload=payload)
         if answer.get("grant"):
             self.load_done(rid, answer["grant"])
         self.sign(rid, c, hit, n - hit)
         if answer.get("write"):
             self.win(rid, answer["write"])
+        for t in answer.get("fa_write") or ():  # predicted inclusive: this context rank writes the new blocks
+            self.send({"op": "copied", "peer": "ctx0", "rid": rid, "tasks": [t[0]]})
+            self.land(t[0])
         return answer
 
     def land_all(self, rid: str, gen: int = 0) -> List[dict]:
