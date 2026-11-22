@@ -3453,12 +3453,19 @@ class Directory:
             self._lazy_series.append((round(now, 1), sum(self.lazy_held_bytes().values())))
 
     def lazy_stats(self) -> dict:
-        """pull_lazy's part of the stats line: what is held (now, and over time), the ranks' held finished requests,
-        the binding group of every chain selected, the pulls and their latency, the reads served from held chains."""
+        """pull_lazy's part of the stats line: what is held (now, and over time), the ranks' held finished requests
+        and each rank's last room (per group free / total / need / held_finished pages, its held requests, the
+        report's age), the binding group of every chain selected, the pulls and their latency, the reads served from
+        held chains."""
         lat = sorted(self._lazy_lat)
         c = self.counts
+        now = self.clock()
+        fields = ("free", "total", "need", "held_finished")
+        room = {k: {"fa": {f: r[f"{f}_pages"] for f in fields}, "win": {f: r[f"win_{f}_pages"] for f in fields},
+                    "held": r["held_finished"], "age_s": round(now - r["at"], 3)}
+                for k, r in sorted(self._room.items())}
         return {"lazy_held_bytes": self.lazy_held_bytes(), "lazy_held_series": list(self._lazy_series),
-                "held_finished": {k: r["held_finished"] for k, r in sorted(self._room.items())},
+                "held_finished": {k: r["held_finished"] for k, r in sorted(self._room.items())}, "lazy_room": room,
                 "lazy_pull_binding": {g: c.get(f"lazy_pull_binding_{g}", 0) for g in ("fa", "win", "both")},
                 "lazy_pull_chains": c.get("lazy_pull_chains", 0), "lazy_pulls": c.get("lazy_pulls", 0),
                 "lazy_pull_bytes": c.get("lazy_pull_bytes", 0), "lazy_short_episodes": c.get("lazy_short_episodes", 0),

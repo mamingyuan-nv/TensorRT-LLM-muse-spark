@@ -92,6 +92,9 @@ def test_a_finished_chain_stays_on_its_rank_until_the_rank_is_short():
     stats = p.d.stats()
     assert stats["lazy_held_bytes"] == {} and stats["lazy_pull_latency_s"] == {"p50": 0.5, "p99": 0.5, "n": 1}
     assert stats["held_finished"] == {"g/0": 1} and stats["lazy_pulls"] == 2 and stats["lazy_pull_bytes"] == 8 * PAGE
+    assert stats["lazy_room"] == {"g/0": {"fa": {"free": 5, "total": 100, "need": 0, "held_finished": 8},
+                                          "win": {"free": 0, "total": 0, "need": 0, "held_finished": 0}, "held": 1,
+                                          "age_s": 0.5}}
 
 
 def test_a_short_rank_gives_its_oldest_chains_whole_until_the_high_mark():
