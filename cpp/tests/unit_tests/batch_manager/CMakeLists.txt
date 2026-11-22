@@ -33,7 +33,8 @@ add_gtest(kvCacheManagerV2PhysPieceTest
           "kvCacheManagerV2PhysPieceTest.cpp;kvCacheManagerV2PoisonCheck.cpp")
 target_include_directories(
   kvCacheManagerV2PhysPieceTest
-  PRIVATE ${PROJECT_SOURCE_DIR}/tensorrt_llm/batch_manager)
+  PRIVATE ${PROJECT_SOURCE_DIR}/tensorrt_llm/batch_manager
+          ${PROJECT_SOURCE_DIR}/tensorrt_llm/common/sha256)
 add_gtest(
   kvCacheManagerV2DefaultColdPageCodecTest
   "kvCacheManagerV2DefaultColdPageCodecTest.cpp;kvCacheManagerV2PoisonCheck.cpp"
