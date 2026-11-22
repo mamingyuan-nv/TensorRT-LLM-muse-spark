@@ -315,7 +315,8 @@ def test_generation_scale_batches_into_the_arena_are_signed_by_the_mover_and_com
         assert op == ("sig" if group == peer.FA else "win_landed") and fields["ok"], fields
         assert km.unpack_sigs(payload) == sigs  # the mover read by CPU what the copy engine wrote
         record(rig, f"mover_sign_{name}", pages=len(pages), elapsed_ms=round(1e3 * fields["elapsed_s"], 2),
-               gbps_per_busy_core=round(fields["bytes"] / max(fields["busy_s"], 1e-9) / 1e9, 2))
+               gbps_per_busy_core=round(fields["bytes"] / max(fields["busy_s"], 1e-9) / 1e9, 2),
+               pass_impl=(rig.started.get("pass") or {}).get("impl"))
     back_fa = peer.DeviceKV(torch, 0, fa.sizes, fa.slots)
     back_win = peer.DeviceKV(torch, 0, win.sizes, win.slots)
     (d, s, z), ends = fa_copies(rig, back_fa, fa_pages)
@@ -508,15 +509,26 @@ def test_the_mover_checks_real_pages_per_region_and_catches_one_flipped_bit(rig)
 
 
 def test_throughput_of_the_mover_pass_on_this_cpu(rig):
-    """(f): GB/s per core of the mover's one pass (xxh3 + scan), by path in its own process: printed, not gated."""
+    """(f): GB/s of the mover's pass on this CPU, by path in its own process, printed and not gated: the raw pass
+    (1 MiB pages of one region) and the real check path (bench_path: Mover sign and readback tasks over Muse Spark
+    pages -- full attention 32 regions of 32 KiB, window e4m3 + BF16 -- in an arena on each NUMA node, its threads
+    bound to that node, every node at once), each on the C pass and on the numpy fallback it would fall back to."""
     mover_py = os.path.join(os.path.dirname(km.__file__), "mover.py")
+    record(rig, "mover_pass", **(rig.started.get("pass") or {}))
     for element in ("e4m3", "bf16"):
         done = subprocess.run([sys.executable, "-B", mover_py, "--bench", "--bench-mib", "1024", "--threads",
-                               "1,4,12", "--element", element], capture_output=True, text=True, timeout=900)
+                               "1,4,12", "--element", element, "--impl", "c,numpy"], capture_output=True, text=True,
+                              timeout=900)
         assert done.returncode == 0, done.stderr[-4000:]
         for line in done.stdout.splitlines():
             if line.startswith("{"):
                 record(rig, "mover_bench", **json.loads(line))
+    done = subprocess.run([sys.executable, "-B", mover_py, "--bench-path", "--pages", "1024", "--threads",
+                           "1,4,8,12"], capture_output=True, text=True, timeout=1800)
+    assert done.returncode == 0, done.stderr[-4000:]
+    for line in done.stdout.splitlines():
+        if line.startswith("{"):
+            record(rig, "mover_bench_path", **json.loads(line))
 
 
 def test_the_reference_arm_saves_through_its_store_and_compares_a_pool_load_on_this_gpu(tmp_path, monkeypatch):

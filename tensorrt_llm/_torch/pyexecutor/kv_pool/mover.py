@@ -33,7 +33,9 @@ Four task kinds, each over whole pages given as grain runs of this machine's are
   generation rank's finished blocks into arena grains the directory reserved for them -- never a rank area -- and
   is answered `landed` to the directory for every outcome: only `ok` lets the owner change, "unsafe" grains are
   quarantined. This mover is the writer of those grains, so writes stay machine-local (I15).
-One pass per page: each 0.5 MiB piece is hashed and then scanned while it is still in cache. The scan reads every
+One pass per page: each piece is hashed and then scanned while it is still in cache -- in C, a job's pages in one
+call with the interpreter lock released (fastpass: python-xxhash's own XXH3, bit-exact), or by numpy when the C pass
+cannot be had (said; it checks the same, slower). The scan reads every
 region with the element width of the layout (`layout.RegionSpec.element`): FP8 regions as e4m3 (NaN S.1111.111,
 0x7F / 0xFF), BF16 regions by the exponent all ones (Inf / NaN), FP16 / FP32 likewise; u8 regions are not scanned.
 A width is never guessed: a region whose element has no rule, or would cut an element, refuses the layout. A page
@@ -70,6 +72,7 @@ Run by path, without importing tensorrt_llm (the package is loaded from this dir
 import argparse
 import contextlib
 import ctypes
+import functools
 import importlib
 import itertools
 import json
@@ -99,6 +102,7 @@ if __package__ in (None, ""):  # run by path: this directory is the package; ten
     __package__ = "kv_pool"
 
 from . import arena as pool_arena  # noqa: E402
+from . import fastpass  # noqa: E402
 from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
 from .protocol import GRAIN_BYTES, Grains, encode  # noqa: E402
 
@@ -118,6 +122,7 @@ __all__ = [
     "TASK_KINDS",
     "TaskRing",
     "bench",
+    "bench_path",
     "gen_writeback",
     "hello_export",
     "layout_doc",
@@ -130,6 +135,7 @@ __all__ = [
     "page_pass",
     "pad_areas",
     "parse_agent_desc",
+    "pass_info",
     "unpack_sigs",
 ]
 
@@ -254,15 +260,30 @@ class PagePlan:
         """The answer to a sign task of this group."""
         return "sig" if self.window is None else "win_landed"
 
+    @functools.cached_property
+    def spans(self) -> Tuple[Tuple[int, int, str, int, int], ...]:
+        """Runs of consecutive regions of one element: (start, end, element, first region, last region + 1) -- the
+        numpy pass scans a run in one call (a full-attention page's 32 regions are one run)."""
+        out: List[Tuple[int, int, str, int, int]] = []
+        for i, (off, size, element) in enumerate(self.regions):
+            if out and out[-1][2] == element and out[-1][1] == off:
+                start, _, _, first, _ = out[-1]
+                out[-1] = (start, off + size, element, first, i + 1)
+            else:
+                out.append((off, off + size, element, i, i + 1))
+        return tuple(out)
+
 
 def page_pass(pieces: Sequence[Tuple[int, int]], plan: PagePlan, scratch: Optional[_Scratch] = None,
               hasher=None) -> Tuple[int, List[int]]:
     """(xxh3_64 of the page, non-finite elements per region) over the page's bytes: the first `plan.page_bytes` of
-    the concatenation of `pieces` ((address, bytes) in this process), each chunk hashed then scanned."""
+    the concatenation of `pieces` ((address, bytes) in this process), each chunk hashed then scanned. The numpy pass:
+    a run of regions of one element is scanned in one call (plan.spans), region by region only when it holds a
+    non-finite element; the mover's C pass (fastpass) gives the same, a job's pages in one call."""
     h = (hasher or _xxh3())()
     counts = [0] * len(plan.regions)
-    r, (r_off, r_size, element) = 0, plan.regions[0]
-    r_end = r_off + r_size
+    spans = plan.spans
+    s = 0
     pos = 0
     for address, nbytes in pieces:
         n = min(int(nbytes), plan.page_bytes - pos)
@@ -271,19 +292,34 @@ def page_pass(pieces: Sequence[Tuple[int, int]], plan: PagePlan, scratch: Option
         view = memoryview((ctypes.c_ubyte * n).from_address(int(address))).cast("B")
         off = 0
         while off < n:
-            while pos >= r_end:
-                r += 1
-                r_off, r_size, element = plan.regions[r]
-                r_end = r_off + r_size
-            take = min(n - off, r_end - pos, CHUNK_BYTES)
+            while pos >= spans[s][1]:
+                s += 1
+            _, end, element, first, last = spans[s]
+            take = min(n - off, end - pos, CHUNK_BYTES)
             chunk = view[off:off + take]
             h.update(chunk)
-            counts[r] += nonfinite(chunk, element, scratch)
+            if nonfinite(chunk, element, scratch):  # rare: counted region by region
+                for r in range(first, last):
+                    r_off, r_size, _ = plan.regions[r]
+                    lo, hi = max(pos, r_off), min(pos + take, r_off + r_size)
+                    if lo < hi:
+                        counts[r] += nonfinite(chunk[lo - pos:hi - pos], element, scratch)
             off += take
             pos += take
     if pos < plan.page_bytes:
         raise MoverError(f"the runs hold {pos} B of a {plan.page_bytes} B page")
     return h.intdigest(), counts
+
+
+def pass_info(impl: Optional[str] = None) -> dict:
+    """Which pass this process signs and checks with: the C pass (fastpass: its library, sha, compiler and flags) or
+    the numpy one and why. `impl` "numpy" asks for numpy, "c" requires C (MoverError without it)."""
+    fast, why = fastpass.load()
+    if impl == "numpy" or (fast is None and impl != "c"):
+        return {"impl": "numpy", "why": why if impl != "numpy" else "asked"}
+    if fast is None:
+        raise MoverError(f"the C pass is not to be had: {why}")
+    return dict(fast.info)
 
 
 def layout_from_doc(doc: Mapping) -> PoolLayout:
@@ -581,12 +617,13 @@ class Mover:
     workers are pinned to (missing: not pinned). `gen_source`: the GenSource of this machine's pulls (None: every
     pull is refused); `pull_areas`: the grain runs a pull may write (`pad_areas` of the hello export: the ranks'
     landing pads); `reserved`: every rank area (the hello export's `reserved`), which a land pull never writes;
-    `pull_threads`: pulls read at once (each waits on its transfer)."""
+    `pull_threads`: pulls read at once (each waits on its transfer). `pass_impl` (None: C if it is to be had, else
+    numpy -- said; "numpy"; "c": required): how pages are hashed and scanned (pass_info)."""
 
     def __init__(self, arena: pool_arena.HostArena, layout: PoolLayout, *, threads=1,
                  cpus: Optional[Mapping[int, Sequence[int]]] = None, pages_per_job: int = 16,
                  gen_source: Optional[GenSource] = None, pull_areas: Sequence[Sequence[int]] = (),
-                 reserved: Sequence[Sequence[int]] = (), pull_threads: int = 8):
+                 reserved: Sequence[Sequence[int]] = (), pull_threads: int = 8, pass_impl: Optional[str] = None):
         if not arena.cpu_access:
             raise MoverError("the mover reads the arena with its CPU: it needs CPU access to it")
         self.arena = arena
@@ -596,6 +633,8 @@ class Mover:
         self.plans = {g.group_id: PagePlan.of(g) for g in layout.groups}
         self._hasher = _xxh3()
         self.pages_per_job = max(1, int(pages_per_job))
+        self.pass_info = pass_info(pass_impl)
+        self._fast = fastpass.load()[0] if self.pass_info["impl"] == "c" else None
         self._tls = threading.local()
         self._lock = threading.Lock()
         self._pools: Dict[int, ThreadPoolExecutor] = {}
@@ -770,9 +809,14 @@ class Mover:
             scratch = self._tls.scratch = _Scratch()
         started, nbytes, error = time.perf_counter(), 0, ""
         try:
-            for i in pages:
-                task.results[i] = page_pass(task.pieces[i], task.plan, scratch, self._hasher)
-                nbytes += task.plan.page_bytes
+            if self._fast is not None:  # the job's pages in one call, the interpreter lock released
+                for i, result in zip(pages, self._fast.run(task.plan, [task.pieces[i] for i in pages])):
+                    task.results[i] = result
+                nbytes = len(pages) * task.plan.page_bytes
+            else:
+                for i in pages:
+                    task.results[i] = page_pass(task.pieces[i], task.plan, scratch, self._hasher)
+                    nbytes += task.plan.page_bytes
         except Exception as exc:  # noqa: BLE001 - a page that cannot be read fails its task, never passes
             error = f"{type(exc).__name__}: {exc}"
         busy = time.perf_counter() - started
@@ -842,7 +886,7 @@ class Mover:
             nodes = {n: dict(s, gbps_per_core=round(s["bytes"] / s["busy_s"] / 1e9, 3) if s["busy_s"] else 0.0)
                      for n, s in self._node_stats.items()}
             out = {"nodes": nodes, "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
-                   "pulls": dict(self._pull_stats, land=dict(self._land_stats))}
+                   "pulls": dict(self._pull_stats, land=dict(self._land_stats)), "pass": self.pass_info["impl"]}
         if self.gen_source is not None:
             out["gen_source"] = dict(getattr(self.gen_source, "counts", {}) or {})
         return out
@@ -1487,16 +1531,19 @@ class MoverLink:
 
 
 def bench(nbytes: int = 256 << 20, threads: Sequence[int] = (1, ), element: str = "e4m3",
-          cpus: Optional[Sequence[int]] = None, reps: int = 3) -> List[dict]:
-    """GB/s of the pass (xxh3 + scan of `element`, 1 MiB pages) over `nbytes` of finite data, per thread count,
-    each worker pinned to its own core of `cpus` (default: this process's): the best of `reps` as wall GB/s and as
-    GB/s per busy core."""
+          cpus: Optional[Sequence[int]] = None, reps: int = 3, impl: Optional[str] = None) -> List[dict]:
+    """GB/s of the raw pass (xxh3 + scan of `element`, 1 MiB pages of one region) over `nbytes` of finite data, per
+    thread count, each worker pinned to its own core of `cpus` (default: this process's), with the pass a Mover
+    would use (`impl`: pass_info's): the best of `reps` as wall GB/s and as GB/s per busy core. bench_path measures
+    the real path."""
     rng = np.random.default_rng(7)
     data = rng.integers(0, 0x7E, int(nbytes), dtype=np.uint8)  # finite in every width (no exponent all ones)
     base = int(data.ctypes.data)
     page = 1 << 20
     plan = PagePlan(0, None, page, ((0, page, element), ))
     hasher = _xxh3()
+    info = pass_info(impl)
+    fast = fastpass.load()[0] if info["impl"] == "c" else None
     allowed = sorted(cpus if cpus else os.sched_getaffinity(0))
     out = []
     for n in threads:
@@ -1510,8 +1557,13 @@ def bench(nbytes: int = 256 << 20, threads: Sequence[int] = (1, ), element: str 
 
         def work(lo: int, hi: int) -> float:
             t0 = time.perf_counter()
-            for o in range(lo, hi, page):
-                page_pass([(base + o, page)], plan, tls.scratch, hasher)
+            for o in range(lo, hi, 16 * page):
+                pages = [[(base + q, page)] for q in range(o, min(o + 16 * page, hi), page)]
+                if fast is not None:
+                    fast.run(plan, pages)
+                else:
+                    for pieces in pages:
+                        page_pass(pieces, plan, tls.scratch, hasher)
             return time.perf_counter() - t0
 
         step = -(-int(nbytes) // int(n) // page) * page
@@ -1524,8 +1576,95 @@ def bench(nbytes: int = 256 << 20, threads: Sequence[int] = (1, ), element: str 
                 wall = time.perf_counter() - t0
                 if best is None or wall < best[0]:
                     best = (wall, busy)
-        out.append({"threads": int(n), "element": element, "gbps": round(nbytes / best[0] / 1e9, 2),
-                    "gbps_per_core": round(nbytes / best[1] / 1e9, 2)})
+        out.append({"threads": int(n), "element": element, "pass": info["impl"],
+                    "gbps": round(nbytes / best[0] / 1e9, 2), "gbps_per_core": round(nbytes / best[1] / 1e9, 2)})
+    return out
+
+
+#: Muse Spark's pages as the path bench lays them out (layout.check_muse_spark): a full-attention page is 32 regions
+#: of 32 KiB e4m3 (1 MiB, 2 grains), a window page an e4m3 region and a BF16 one (3,670,016 B, 7 grains)
+BENCH_FA, BENCH_WIN = 1, 0
+
+
+def _bench_layout() -> PoolLayout:
+    fa = GroupSpec(BENCH_FA, None, tuple(RegionSpec(32 << 10, 32 << 10, "e4m3") for _ in range(32)))
+    win = GroupSpec(BENCH_WIN, 128, (RegionSpec(3014656, 3014656, "e4m3"), RegionSpec(655360, 655360, "bf16")))
+    return PoolLayout(32, (win, fa)).check_muse_spark()
+
+
+def _cpu_nodes() -> List[int]:
+    nodes = []
+    for name in sorted(os.listdir("/sys/devices/system/node")) if os.path.isdir("/sys/devices/system/node") else ():
+        if name.startswith("node") and name[4:].isdigit() and pool_arena.node_cpus(int(name[4:])):
+            nodes.append(int(name[4:]))
+    return nodes or [0]
+
+
+def bench_path(pages: int = 256, threads: Sequence[int] = (1, 4, 8, 12), numa: Optional[Sequence[int]] = None,
+               impls: Sequence[str] = ("c", "numpy"), reps: int = 3) -> List[dict]:
+    """GB/s of the mover's real check path: Mover tasks -- `sign` (a writer's signatures) and `readback` (the check
+    every load gets, against them) -- over `pages` full-attention pages and a quarter as many window pages of Muse
+    Spark's layout in an arena on each NUMA node (`numa`; default every node with CPUs), every node's workers pinned
+    to its own last cores, all nodes at once. Per pass (`impls`: c, numpy), thread count (`threads` per NUMA node;
+    `cores` the machine's), kind and op, the best of `reps`: GB/s per NUMA node and for the machine (wall) and per
+    busy core. A pass this process cannot have is a row saying why."""
+    layout = _bench_layout()
+    nodes = sorted(int(n) for n in numa) if numa else _cpu_nodes()
+    seg = 64 << 20
+    gps = seg // GRAIN_BYTES
+    kinds = {"fa": (BENCH_FA, 2, int(pages)), "win": (BENCH_WIN, 7, max(1, int(pages) // 4))}
+    need = sum(-(-n // (gps // g)) for _, g, n in kinds.values())  # whole pages in each segment
+    arena = pool_arena.AnonArena.create("bench", {n: need * seg for n in nodes}, segment_bytes=seg, lock=False)
+    out: List[dict] = []
+    try:
+        rng = np.random.default_rng(13)
+        fill = rng.integers(0, 0x40, seg, dtype=np.uint8)  # finite read with every width
+        for n in nodes:
+            for k in range(arena.segments(n)):
+                np.frombuffer((ctypes.c_ubyte * seg).from_address(arena.base(n, k)), dtype=np.uint8)[:] = fill
+                fill = np.roll(fill, 4099)  # no two segments alike
+        runs: Dict[str, List[list]] = {kind: [] for kind in kinds}
+        for n in nodes:
+            k = 0
+            for kind, (_, g, count) in kinds.items():
+                per = gps // g
+                for i in range(count):
+                    runs[kind].append([[n, k + i // per, (i % per) * g, g]])
+                k += -(-count // per)
+        for impl in impls:
+            try:
+                info = pass_info(impl)
+            except MoverError as exc:
+                out.append({"bench": "path", "pass": impl, "unavailable": str(exc)})
+                continue
+            for t in threads:
+                cpus = {n: pool_arena.node_cpus(n)[-int(t):] for n in nodes}
+                mover = Mover(arena, layout, threads={n: int(t) for n in nodes}, cpus=cpus, pass_impl=impl)
+                try:
+                    for kind, (group, _, _) in kinds.items():
+                        sign = {"kind": "sign", "machine": "bench", "group": group, "pages": runs[kind], "task": 1}
+                        _, _, sigs = mover.run(sign, timeout=3600)
+                        for op in ("sign", "readback"):
+                            best = None
+                            for _ in range(reps):
+                                _, fields, _ = mover.run(dict(sign, kind=op), b"" if op == "sign" else sigs,
+                                                         timeout=3600)
+                                if not fields.get("ok"):
+                                    raise MoverError(f"bench {kind} {op}: {fields}")
+                                if best is None or fields["elapsed_s"] < best["elapsed_s"]:
+                                    best = fields
+                            nbytes = best["bytes"]
+                            out.append({"bench": "path", "pass": info["impl"], "kind": kind, "op": op,
+                                        "threads": int(t), "numa_nodes": len(nodes), "cores": int(t) * len(nodes),
+                                        "pages": len(runs[kind]),
+                                        "gbps_per_numa_node": round(nbytes / best["elapsed_s"] / len(nodes) / 1e9,
+                                                                    2),
+                                        "gbps_machine": round(nbytes / best["elapsed_s"] / 1e9, 2),
+                                        "gbps_per_busy_core": round(nbytes / max(best["busy_s"], 1e-9) / 1e9, 2)})
+                finally:
+                    mover.close()
+    finally:
+        arena.close()
     return out
 
 
@@ -1781,6 +1920,17 @@ def _log(machine: str, text: str) -> None:
     print(f"[kv-pool mover] {machine}: {text}", file=sys.stderr, flush=True)
 
 
+def _pass_of(machine: str) -> dict:
+    """The pass this mover's checks run (pass_info), said once on stderr; the numpy one loudly."""
+    info = pass_info()
+    if info["impl"] == "c":
+        _log(machine, f"pass: C ({info['lib']}, sha256 {info['sha256'][:16]}, {info['cc']} {' '.join(info['flags'])})")
+    else:
+        _log(machine, f"WARNING: pass: numpy ({info['why']}) -- every page still checked, at a fraction of the C "
+             "pass's speed")
+    return info
+
+
 def plan_slices(numa_bytes: Mapping[int, int], here: Sequence[Mapping], segment_bytes: int
                 ) -> Tuple[List[Tuple[int, int, int, int]], Dict[int, int]]:
     """Each NUMA node's share of the arena split over the engines on that node (`here`: the held engines' `where`
@@ -1947,9 +2097,10 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
                              f"(ranks {waited['ranks']})")
         arena, plan_report = _arena_from_config(cfg, machine, server)
         report = arena.selftest(strict=False)
+        checks = _pass_of(machine)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
                           "attach": waited, "plan": plan_report, "arena": arena.describe(), "selftest": report,
-                          "rss_gib": rss_gib()}, default=str), flush=True)
+                          "pass": checks, "rss_gib": rss_gib()}, default=str), flush=True)
         if not report["ok"]:
             raise MoverError(f"the arena failed its selftest: {report}")
         if arena.kind in ("anon", "mooncake"):
@@ -1997,13 +2148,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "slice_timeout_s, threads, cpus, directory, machine_role, rank_areas, gen_source, mooncake")
     parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit (no engines)")
     parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
-    parser.add_argument("--bench", action="store_true", help="per-core throughput of the pass, then exit")
+    parser.add_argument("--bench", action="store_true", help="per-core throughput of the raw pass, then exit")
+    parser.add_argument("--bench-path", action="store_true",
+                        help="the real check path's throughput (Mover sign and readback tasks over Muse Spark pages "
+                        "in an arena per NUMA node, threads bound to it), then exit")
     parser.add_argument("--bench-mib", type=int, default=256)
-    parser.add_argument("--threads", default="1")
+    parser.add_argument("--pages", type=int, default=256, help="--bench-path: full-attention pages per NUMA node")
+    parser.add_argument("--numa", default="", help="--bench-path: NUMA nodes (default: every node with CPUs)")
+    parser.add_argument("--impl", default="", help="the passes to measure: c,numpy (--bench: the Mover's default)")
+    parser.add_argument("--threads", default="", help="threads to measure (--bench: 1; --bench-path: 1,4,8,12 a node)")
     parser.add_argument("--element", default="e4m3")
     args = parser.parse_args(argv)
-    if args.bench:
-        for row in bench(args.bench_mib << 20, [int(t) for t in args.threads.split(",")], args.element):
+    if args.bench or args.bench_path:
+        threads = [int(t) for t in (args.threads or ("1,4,8,12" if args.bench_path else "1")).split(",")]
+        impls = [x for x in args.impl.split(",") if x]
+        if args.bench_path:
+            rows = bench_path(args.pages, threads, [int(n) for n in args.numa.split(",") if n] or None,
+                              impls or ("c", "numpy"))
+        else:
+            rows = [r for impl in (impls or [None]) for r in bench(args.bench_mib << 20, threads, args.element,
+                                                                    impl=impl)]
+        for row in rows:
             print(json.dumps(row), flush=True)
         return 0
     if not args.config:
@@ -2017,7 +2182,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
-                          "plan": plan_report, "arena": arena.describe(), "selftest": report}, default=str),
+                          "plan": plan_report, "arena": arena.describe(), "selftest": report,
+                          "pass": _pass_of(machine)}, default=str),
               flush=True)
         return 0 if report["ok"] else 2
     finally:
