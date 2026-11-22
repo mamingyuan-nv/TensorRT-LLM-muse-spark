@@ -240,10 +240,10 @@ class DecodeModel:
         return max(0.0, steps) * self.step_s
 
 
-def precopy_start(handed_at: float, expect_s: float, nbytes: int, quota_bps: float, lead_s: float) -> float:
+def precopy_start(now: float, finish_in_s: float, nbytes: int, quota_bps: float, lead_s: float) -> float:
     """When a request's pre-copy starts (spec 2.6 stage 6): its predicted finish, less its bytes over the quota,
     less the lead."""
-    return float(handed_at) + float(expect_s) - float(nbytes) / float(quota_bps) - float(lead_s)
+    return float(now) + float(finish_in_s) - float(nbytes) / float(quota_bps) - float(lead_s)
 
 
 def short_decode(expect_s: float, nbytes: int, quota_bps: float, lead_s: float) -> bool:

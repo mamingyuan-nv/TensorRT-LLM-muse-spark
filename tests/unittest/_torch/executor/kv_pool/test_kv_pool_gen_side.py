@@ -37,7 +37,7 @@ __extra_import_path__ = ["."]
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import FA, xxh3  # noqa: E402
+from ctx_fakes import FA  # noqa: E402
 from gen_fakes import PAGE, GenWorld, gs  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
