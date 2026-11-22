@@ -131,16 +131,19 @@ def _devices_by_numa():
     return out
 
 
-def _json_lines(path: Path, n: int, proc, timeout: float):
+def _rows_with(path: Path, keys, proc, timeout: float):
+    """The first JSON line holding each of `keys`, in that order (the mover prints `listening`, then its started
+    line with the `selftest`, then `serving`)."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
+        exited = proc.poll() is not None  # before the read: then it read all there will be
         rows = [json.loads(line) for line in path.read_text().splitlines() if line.startswith("{")]
-        if len(rows) >= n:
-            return rows[:n]
-        if proc.poll() is not None:
-            break
+        found = [next((r for r in rows if key in r), None) for key in keys]
+        if all(r is not None for r in found):
+            return found
+        if exited or time.monotonic() > deadline:
+            raise AssertionError(f"the mover wrote {path.read_text()[-4000:]!r} (rc {proc.poll()})")
         time.sleep(0.2)
-    raise AssertionError(f"the mover wrote {path.read_text()[-4000:]!r} (rc {proc.poll()})")
 
 
 def record(rig, what: str, **values) -> None:
@@ -164,7 +167,7 @@ def rig(tmp_path_factory):
     cfg = {"machine": "smoke0", "arena": "cumem", "segment_bytes": SEG,
            "numa_bytes": {str(n): SEGMENTS * SEG for n in nodes},
            "devices_by_numa": {str(n): gpus for n, gpus in nodes.items()}, "layout": peer.layout_doc(),
-           "socket": sock, "threads": 8, "cpus": "auto"}
+           "socket": sock, "threads": 8, "cpus": "auto", "engines": 0}  # no wait: its one engine attaches after
     (out / "mover.json").write_text(json.dumps(cfg))
     mover_py = os.path.join(os.path.dirname(km.__file__), "mover.py")
     with open(out / "mover.out", "w") as log:
@@ -172,7 +175,7 @@ def rig(tmp_path_factory):
                                  "--no-directory"], stdout=log, stderr=subprocess.STDOUT)
     link = arena = None
     try:
-        started, serving = _json_lines(out / "mover.out", 2, proc, timeout=900)
+        started, serving = _rows_with(out / "mover.out", ("selftest", "serving"), proc, timeout=900)
         torch.cuda.set_device(0)
         link = km.MoverLink(sock, fingerprint=layout.fingerprint(), rank=0, role="smoke-a")
         arena = link.import_arena(device=0, cpu_access=True)  # by the POSIX FDs: this machine's engine

@@ -58,6 +58,7 @@ Tests stand in for `CuMemDriver` and for the Mooncake transfer engine.
 import abc
 import contextlib
 import ctypes
+import errno
 import math
 import mmap
 import os
@@ -1037,7 +1038,13 @@ class _AnonMapping:
         self.huge = bool(huge) and _libc.madvise(base, self.map_bytes, MADV_HUGEPAGE) == 0
         _libc.madvise(base, self.map_bytes, MADV_DONTFORK)
         if populate and _libc.madvise(base, self.map_bytes, MADV_POPULATE_WRITE) != 0:
-            self._view[::mmap.PAGESIZE] = 0  # older kernels: touch every page
+            err = ctypes.get_errno()
+            if err != errno.EINVAL:  # the memory is not there: say so, never shrink or wait for the OOM killer
+                self._view = None
+                self._map.close()
+                raise ArenaError(f"pre-faulting {self.map_bytes / (1 << 30):.1f} GiB on NUMA {numa} failed: "
+                                 f"{os.strerror(err)} (an arena is allocated whole or not at all)")
+            self._view[::mmap.PAGESIZE] = 0  # a kernel without MADV_POPULATE_WRITE (< 5.14): touch every page
         self.locked = bool(lock) and _libc.mlock(base, self.map_bytes) == 0
 
     def close(self) -> None:
