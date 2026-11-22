@@ -688,6 +688,44 @@ def test_a_refused_admission_copies_the_earliest_landing_tail_first_and_drops_no
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# what the gates read: the stats line
+
+
+def test_the_stats_line_carries_what_the_gates_read(world):
+    """The JSON stats line (cumulative): landed by the end (what had landed when each decode ended over that plus the
+    end's hold list), held pages per mille of the pool per step, the share of the step quota handed over per step,
+    refused-admission waits while pages were held (their steps), the quota and the last step windows."""
+    import json
+
+    w = world(pages_per_step=2, lead_s=0.0, task_pages=2, slots=100)
+    landed_first = w.request(61, blocks=4, max_new=2)  # lands during its decode
+    w.receive(landed_first)
+    w.until(lambda: not w.pool._reqs[61].pending())
+    assert w.terminate(landed_first)
+    held = w.request(62, blocks=10, max_new=1000)  # nothing copied before it ends
+    w.receive(held)
+    w.step(1)
+    assert not w.terminate(held)
+    w.pool.pump()
+    for _ in range(3):  # three refused admissions in a row while 62 holds its pages, then none
+        w.pool.report_deficit(0, 7)
+        w.step()
+    w.until(lambda: w.freed_rids[-1:] == [62])
+    st = w.pool.stats()
+    json.dumps(st)  # one JSON line
+    c = st["counts"]
+    assert (c["end_landed_pages"], c["end_needed_pages"]) == (4, 14)  # 4 of 4, then 0 of 10
+    assert st["pool_pages"] == 100 and st["held"]["now_pages"] == 0
+    held_hist = dict(map(tuple, st["held"]["permille_hist"]))
+    assert held_hist.get(100, 0) >= 1 and held_hist.get(0, 0) >= 1  # 10 of 100 pages held, then none
+    use = dict(map(tuple, st["quota"]["use_pct_hist"]))
+    assert use.get(100, 0) >= 5 and use.get(0, 0) >= 1  # full steps while work was queued, empty ones without
+    assert st["admission_waits_steps_hist"] == [[3, 1]] and c["admission_waits"] == 1
+    assert c["admission_held_steps"] == 3
+    assert st["quota"]["pages"] == 2 and st["quota"]["quiet"] is None and st["path"] == "d2h"
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # the free-path audit: every exit
 
 

@@ -1320,6 +1320,11 @@ class PyExecutor:
         # ends, and their pages are freed only once the directory confirmed the landing. None unless on (a generation
         # server).
         self._kv_pool_gen = None
+        if os.environ.get("TRTLLM_KV_POOL_LAYOUT_OUT", "").strip():
+            # Gates only (off unless set): this rank's pool layout into a file, the pool on or off -- the gates start
+            # the movers of the pool's arms from the off arm's.
+            from .kv_pool.gen_side import write_layout
+            write_layout(self)
         if os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off"):
             from .kv_pool.gen_side import \
                 create_for_executor as create_kv_pool_gen

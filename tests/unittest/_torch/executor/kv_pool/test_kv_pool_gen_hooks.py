@@ -20,7 +20,8 @@ off case (the mainline suites are the rest):
 - the V2 scheduler: `_GenInitHeadroom.refusal` reports each refusal's missing pages to the pool (and decides as
   before); `_summarize_stall` lists the pool's held requests;
 - `create_for_executor`: nothing with the switch off, nothing on a context server, in both modes refused next to
-  the gen relay."""
+  the gen relay;
+- `write_layout` (TRTLLM_KV_POOL_LAYOUT_OUT, gates only): each rank's layout document, the pool on or off."""
 
 __extra_import_path__ = ["."]
 
@@ -292,3 +293,43 @@ def test_the_pool_s_threads_run_it_without_a_test_pumping(world):
         time.sleep(0.01)
     assert pool.counts.get("landed_ok_blocks") == 4 and not pool.take(req, w.kvms[0])
     pool.close()
+
+
+def test_write_layout_puts_each_rank_s_pool_layout_where_the_gate_starts_its_movers_from(monkeypatch, tmp_path):
+    """Gates only: TRTLLM_KV_POOL_LAYOUT_OUT names a file ({role}, {rank}); every executor writes its pool layout
+    document there at start, the pool on or off -- what a mover's config carries (its fingerprint is the engines').
+    Unset: nothing. A manager without the layout API: logged, never raised."""
+    import json
+    import sys
+    import types
+
+    from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km
+
+    def region(size, el, slots=96):
+        return SimpleNamespace(base=0, size=size, stride=size, dtype=el, num_slots=slots)
+
+    groups = [SimpleNamespace(layer_group_id=0, window_size=128,
+                              regions=(region(3014656, "torch.float8_e4m3fn"), region(655360, "torch.bfloat16"))),
+              SimpleNamespace(layer_group_id=1, window_size=None,
+                              regions=tuple(region(32 << 10, "torch.float8_e4m3fn", 5000) for _ in range(32)))]
+    fake = SimpleNamespace(tokens_per_block=32, groups=groups, dtype="torch.float8_e4m3fn",
+                           group=lambda gid: groups[gid])
+    module = types.ModuleType("tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout")
+    module.build_kv_cache_layout_v2 = lambda manager: fake if manager == "v2" else manager.no_such_api
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    gen = SimpleNamespace(dist=SimpleNamespace(rank=2), kv_connector_manager=None, kv_cache_manager="v2")
+    ctx = SimpleNamespace(dist=SimpleNamespace(rank=1), kv_connector_manager=SimpleNamespace(capacity_only=False),
+                          kv_cache_manager="v2")
+    monkeypatch.delenv("TRTLLM_KV_POOL_LAYOUT_OUT", raising=False)
+    assert gs.write_layout(gen) is None and not list(tmp_path.iterdir())
+    monkeypatch.setenv("TRTLLM_KV_POOL_LAYOUT_OUT", str(tmp_path / "layout" / "{role}_{rank}.json"))
+    assert gs.write_layout(gen) == str(tmp_path / "layout" / "gen_2.json")
+    assert gs.write_layout(ctx) == str(tmp_path / "layout" / "ctx_1.json")
+    docs = [json.loads((tmp_path / "layout" / name).read_text()) for name in ("gen_2.json", "ctx_1.json")]
+    for doc in docs:
+        layout = km.layout_from_doc(doc["layout"]).check_muse_spark()
+        assert layout.fingerprint() == doc["fingerprint"] == docs[0]["fingerprint"]
+        assert doc["fa_pool_pages"] == 5000
+    assert [d["role"] for d in docs] == ["gen", "ctx"]
+    broken = SimpleNamespace(dist=SimpleNamespace(rank=0), kv_connector_manager=None, kv_cache_manager=object())
+    assert gs.write_layout(broken) is None

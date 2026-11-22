@@ -119,6 +119,7 @@ and `DriverBatchCopy`.
 import dataclasses
 import heapq
 import itertools
+import json
 import os
 import queue
 import sys
@@ -157,6 +158,10 @@ __all__ = [
 STEP_MS_ENV = "TRTLLM_KV_POOL_PRECOPY_STEP_MS"  # the nominal decode step of the per-step quota (50 ms)
 HOLD_ALARM_S_ENV = "TRTLLM_KV_POOL_GEN_HOLD_ALARM_S"  # a hold this old is an alarm (60 s); it is never released
 RELAY_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY"
+#: Gates only (off unless set; read in every PyExecutor, the pool on or off): this rank's pool layout document goes
+#: into this file ({role} and {rank} filled in) when the executor starts -- the gates start the movers from the off
+#: arm's (a mover refuses an attach whose fingerprint is not its own).
+LAYOUT_OUT_ENV = "TRTLLM_KV_POOL_LAYOUT_OUT"
 AUDIT_PERIOD_S = 1.0
 REPORT_INTERVAL_S = 60.0
 MAX_PIECES = 8  # task slices one step's batch is cut from: bounded executor work per step
@@ -742,6 +747,8 @@ class _Req:
     owe_drained: List[int] = dataclasses.field(default_factory=list)  # lost with copies in flight: tasks to drain
     lost_sent: bool = False
     held_now: int = 0  # its pages counted as held (its blocks, less those released while held)
+    landed: int = 0  # blocks whose landing this rank was told (ok)
+    landed_at_end: int = -1  # `landed` when its decode ended (-1: not ended / not counted)
     released: Optional[np.ndarray] = None  # blocks whose pages were released while held (release_block_pages)
     release_queued: bool = False
     release_failed: bool = False
@@ -766,7 +773,8 @@ class GenPool:
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
                  tunables: Optional[GenTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
-                 strict: bool = False, on_close: Optional[Callable[[], None]] = None, path=None):
+                 strict: bool = False, on_close: Optional[Callable[[], None]] = None, path=None,
+                 pool_pages: int = 0):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -817,6 +825,15 @@ class GenPool:
         self._outbox: Deque[Tuple[str, dict]] = deque()
         self._batch_open = False  # a step's batch is with the copy thread and has not run yet
         self._held_blocks = 0
+        # What the gates read (the stats line): per step, held pages per mille of this rank's full-attention pool
+        # (`pool_pages`, its slots; 0: unknown) and the share of the step quota handed over (non-quiet steps, %);
+        # per refused-admission streak while pages were held, its steps.
+        self.pool_pages = int(pool_pages)
+        self._held_hist = np.zeros(1001, dtype=np.int64)
+        self._use_hist = np.zeros(101, dtype=np.int64)
+        self._wait_hist = np.zeros(257, dtype=np.int64)
+        self._streak_held = False
+        self._windows_log: Deque[list] = deque(maxlen=20)  # the last completed step windows (reported)
         self._release_q: Deque[_Req] = deque()  # held requests with blocks the pool no longer needs (under the lock)
         self._partial_ok = True  # until a cache without release_block_pages is seen
         self._held_samples: Deque[int] = deque(maxlen=8192)
@@ -976,6 +993,7 @@ class GenPool:
         with self._lock:
             st.taken = True
             st.ended_at = self._clock()
+            st.landed_at_end = st.landed if lost is None else -1
             self._count("taken")
             if lost is not None:
                 self._lose_locked(st, lost)
@@ -1017,6 +1035,11 @@ class GenPool:
                 self._count("released")
                 out.append(st.request)
             self._held_samples.append(self._held_blocks)
+            if self.pool_pages > 0:
+                self._held_hist[min(1000, self._held_blocks * 1000 // self.pool_pages)] += 1
+            if not self._step_quiet:
+                handed = sum(hi - lo for _, lo, hi in pieces) if pieces else 0
+                self._use_hist[min(100, handed * 100 // max(1, self._step_pages))] += 1
         if pieces:
             self.path.submit(pieces)
         if now - self._audit_at >= AUDIT_PERIOD_S:
@@ -1024,7 +1047,7 @@ class GenPool:
             self._audit(now)
         if now - self._reported >= REPORT_INTERVAL_S:
             self._reported = now
-            _log("info", self.report_line())
+            self._report()
         self._time("release_ready", started)
         return out
 
@@ -1055,12 +1078,18 @@ class GenPool:
             self._deficit_step = 0
             self._deficit_streak += 1
             self._count("deficit_steps")
+            if self._held:
+                self._streak_held = True
+                self._count("admission_held_steps")  # a refused admission while ended requests held pages
             if self._deficit_streak > 1 and self._held:
                 n = self._count("deficit_over_1_step")
                 _warn(n, f"rank {self.gen[1]}: admission waited {self._deficit_streak} steps while "
                       f"{len(self._held)} ended request(s) hold {self._held_blocks} pages")
         elif self._deficit_streak:
-            self._deficit_streak = 0
+            if self._streak_held:
+                self._wait_hist[min(256, self._deficit_streak)] += 1
+                self._count("admission_waits")
+            self._deficit_streak, self._streak_held = 0, False
             if self._deficit_mode:
                 self._deficit_mode = False
                 with self._lock:
@@ -1082,6 +1111,7 @@ class GenPool:
                round(float(np.median(w[2])), 6) if w[2] else 0.0, len(w[2])]
         with self._lock:
             self._windows.append(row)
+            self._windows_log.append(row)
         self._count("step_windows")
 
     def report_deficit(self, pool_group: int, pages: int, request=None) -> None:
@@ -1383,6 +1413,7 @@ class GenPool:
                     if t.state != "copied":
                         self._count("landed_early")  # a landing cannot come before its copies ran
                         continue
+                    st.landed += int(np.count_nonzero(st.blocks_state[lo:hi] != DONE))
                     st.blocks_state[lo:hi] = DONE
                     self._count("landed_ok_blocks", max(0, hi - lo))
                     if (st.blocks_state[t.first:t.first + t.count] == DONE).all():
@@ -1531,6 +1562,13 @@ class GenPool:
         reply = self.directory.request("gen_end", rid=st.urid, gen=list(st.gen))
         status = reply.get("status")
         with self._lock:
+            if status == "ok" and st.landed_at_end >= 0:
+                # The gates' "landed by the end (bytes)": what had landed when the decode ended, over that plus what
+                # the pool still held for this rank in the end's answer (a landing racing the answer counts as held).
+                hold = sum(max(0, min(st.blocks, int(f) + int(c)) - max(0, int(f))) for f, c in reply.get("hold") or ())
+                self._count("end_landed_pages", st.landed_at_end)
+                self._count("end_needed_pages", st.landed_at_end + hold)
+                st.landed_at_end = -1
             if status == "ok":
                 st.backoff = 0.0
                 if st.state != "held":
@@ -1766,6 +1804,7 @@ class GenPool:
             self._pool_thread.join(timeout=max(0.0, deadline - time.monotonic()))
         else:
             self.pump()
+        self._report(final=True)
         if _ACTIVE is self:
             _ACTIVE = None
         if self._on_close is not None:
@@ -1773,6 +1812,42 @@ class GenPool:
                 self._on_close()
             except Exception as exc:  # noqa: BLE001
                 _log("warning", f"rank {self.gen[1]}: close: {type(exc).__name__}: {exc}")
+
+    def stats(self) -> dict:
+        """Cumulative, for the gates' readout (the JSON stats line): counts, the held-pages and quota-use histograms
+        (sparse [bin, steps]: held per mille of the full-attention pool, quota use in % of the step quota), the
+        refused-admission waits while pages were held ([steps, waits]), the quota and quiet schedule now, the last
+        completed step windows, the decode model and the executor thread's calls."""
+        def sparse(hist):
+            nz = np.flatnonzero(hist)
+            return [[int(i), int(hist[i])] for i in nz]
+
+        with self._count_lock:
+            counts = dict(sorted(self.counts.items()))
+        with self._lock:
+            held_now, held_reqs, windows = self._held_blocks, len(self._held), list(self._windows_log)
+        return {"rank": self.gen[1], "instance": self.gen[0], "machine": self.machine, "wall": round(self._wall(), 3),
+                "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
+                "held": {"now_pages": held_now, "requests": held_reqs, "permille_hist": sparse(self._held_hist)},
+                "quota": {"epoch": self._quota_epoch, "bytes": int(self._quota_bytes), "pages": self._step_pages,
+                          "bps": round(self._quota_bps), "quiet": list(self._quiet) if self._quiet else None,
+                          "use_pct_hist": sparse(self._use_hist)},
+                "admission_waits_steps_hist": sparse(self._wait_hist), "step_windows": windows,
+                "model": {"step_s": round(self.model.step_s, 6), "tok_per_step": round(self.model.tok_per_step, 4),
+                          "measured": self.model.measured},
+                "path": getattr(self.path, "kind", "?"),
+                "timer_us": {k: [int(v[0]), round(v[1] / max(1, v[0]), 1), round(v[2], 1)]
+                             for k, v in self.timer.items()}}
+
+    def _report(self, final: bool = False) -> None:
+        """Every REPORT_INTERVAL_S (and at close): the JSON stats line, then the readable line (which starts a new
+        period for its p99 and call times)."""
+        try:
+            _log("info", f"rank {self.gen[1]} stats{' final' if final else ''} "
+                 + json.dumps(self.stats(), separators=(",", ":")))
+        except Exception as exc:  # noqa: BLE001 - a report never breaks the executor
+            _log("warning", f"rank {self.gen[1]}: stats line failed: {type(exc).__name__}: {exc}")
+        _log("info", self.report_line())
 
     def report_line(self) -> str:
         samples = sorted(self._held_samples)
@@ -1791,6 +1866,39 @@ class GenPool:
 
 # ---------------------------------------------------------------------------------------------------------------
 # production wiring (PyExecutor, on a generation server, with TRTLLM_KV_POOL=unique|copy)
+
+
+def write_layout(executor) -> Optional[str]:
+    """LAYOUT_OUT_ENV (gates only): this rank's pool layout document, fingerprint and full-attention pool size into
+    that file ({role}: ctx or gen, {rank}), written once at executor start whether the pool is on or off; returns
+    the path. Never raises into the executor (a failure is logged)."""
+    pattern = os.environ.get(LAYOUT_OUT_ENV, "").strip()
+    if not pattern:
+        return None
+    rank = int(getattr(getattr(executor, "dist", None), "rank", 0) or 0)
+    connector = getattr(executor, "kv_connector_manager", None)
+    role = "ctx" if connector is not None and not getattr(connector, "capacity_only", False) else "gen"
+    path = pattern.replace("{role}", role).replace("{rank}", str(rank))
+    try:
+        from ..connectors.kv_cache_layout import build_kv_cache_layout_v2
+        from .layout import from_kv_layout
+        from .mover import layout_doc
+
+        kv_layout = build_kv_cache_layout_v2(executor.kv_cache_manager)
+        layout = from_kv_layout(kv_layout)
+        fa = kv_layout.group(layout.fa_groups[0])
+        doc = {"role": role, "rank": rank, "fingerprint": layout.fingerprint(), "layout": layout_doc(layout),
+               "fa_pool_pages": int(getattr(fa.regions[0], "num_slots", 0) or 0)}
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(doc, f)
+        os.replace(path + ".tmp", path)
+        _log("info", f"rank {rank} ({role}): pool layout {layout.fingerprint()} written to {path}")
+        return path
+    except Exception as exc:  # noqa: BLE001
+        _log("warning", f"rank {rank} ({role}): the pool layout could not be written to {path}: "
+             f"{type(exc).__name__}: {exc}")
+        return None
 
 
 def create_for_executor(executor) -> Optional[GenPool]:
@@ -1861,11 +1969,12 @@ def create_for_executor(executor) -> Optional[GenPool]:
         arenas.close()
         mover.close()
 
+    fa_slots = int(getattr(kv_layout.group(layout.fa_groups[0]).regions[0], "num_slots", 0) or 0)
     pool = GenPool(directory=directory, layout=layout, fa_regions=regions, machine=machine, gen=(str(instance), rank),
                    arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
                                                      batch_pages=cap, max_inflight=2),
                    quota_gibps=s.precopy_gibps, lead_s=s.precopy_lead_s, tunables=tun,
-                   on_close=release)
+                   on_close=release, pool_pages=fa_slots)
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
