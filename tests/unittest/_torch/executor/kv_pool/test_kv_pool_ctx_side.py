@@ -1507,3 +1507,40 @@ def test_the_landing_pad_is_carved_reserved_and_may_span_segments():
             RING_GRAINS + CHECK_GRAINS + 6)
     finally:
         w.close()
+
+
+def test_a_bind_still_waiting_when_its_budget_is_a_rounding_away_is_asked_again_a_retry_later_never_in_a_spin():
+    """The wait budget's remainder can be a float's rounding (0.67 + 0.3 - 0.97 = 5.6e-17): the retry still comes
+    at least retry_s later -- one bind per pump at a frozen clock, never a busy loop -- and past the deadline the
+    next answer ends the wait (the load-failure path)."""
+    t = [0.67]
+    w = World(clock=lambda: t[0], tunables=tun(bind_wait_s=0.3, retry_s=0.01))
+    try:
+        hashes = chain(10, 41)
+        w.store(hashes, 8)
+        asked = []
+
+        def request(op, payload=b"", **fields):
+            if op != "bind":
+                return real(op, payload, **fields)
+            asked.append(t[0])
+            if len(asked) > 50:
+                raise AssertionError("the bind is asked again and again at one clock")
+            return {"status": kp.WAIT, "grant": 0, "hit": fields["hit"], "reads": [], "gen_reads": [],
+                    "wait": [fields["from"], 0.1], "win": None, "write": None, "fa_write": []}, b""
+
+        real = w.directory.request
+        w.directory.request = request
+        w.pool.lookup_ahead(1, 601, hashes, 9)
+        w.pump()
+        w.pool.note_unit(1, 10, snapshot_blocks(10), bind=False)
+        w.pool.bind(1, 0, 8, {WIN: snapshot_blocks(8)}, snapshot=snapshot_blocks(8))
+        assert w.pool.pump_outbox() == 1 and asked == [0.67]
+        t[0] = 0.97  # 0.97 - 0.67 = 0.29999999999999993: still inside the 0.3 s budget, by a rounding
+        assert w.pool.pump_outbox() == 1 and asked == [0.67, 0.97]  # once at this clock, then a retry_s later
+        assert w.pool._timed and w.pool._timed[0][0] >= 0.98 - 1e-9
+        t[0] = 0.98
+        w.pool.pump_outbox()
+        assert w.pool.counts["bind_wait_timeout"] == 1 and len(asked) == 3
+    finally:
+        w.close()

@@ -1350,7 +1350,9 @@ class CtxPool:
                                              f"{now - st.bind_started:.2f} s")
                     return
                 self.counts["bind_waits"] += 1
-                delay = min(max(wait_s, self.tun.retry_s), st.bind_started + self.tun.bind_wait_s - now)
+                # At least retry_s later: a remainder of the budget smaller than that (a float's rounding) would
+                # spin; past the deadline, the next answer ends the wait.
+                delay = max(self.tun.retry_s, min(wait_s, st.bind_started + self.tun.bind_wait_s - now))
                 again = dict(job, **{"from": first})
             elif status == GONE and not job["chain"] and "chain" in str(reply.get("error", "")):
                 self.counts["bind_chain_again"] += 1  # the directory forgot the request: bind again with its chain
