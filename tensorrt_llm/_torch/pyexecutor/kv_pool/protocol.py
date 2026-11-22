@@ -178,9 +178,17 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "nixl -- its own NIXL agent over rc, not the cache transceiver's --, name, desc (hex agent "
                  "description), spans [[base, bytes, device], ...], regions {fa group: [[base, stride, size], "
                  "...]} (page p of region r at base + stride x p), page_bytes, register_s; absent: not readable)",
-        "answer": "status (ok|refused), error, peer, exports {machine: export} of every mover so far, fa_group, "
+        "answer": "status (ok|refused), error, peer, exports {arena_id: export} of every arena so far (a "
+                  "machine's host arena by its machine name; a rank's device arena by '<machine>/gpu<d>': kind "
+                  "cumem_device, machine, device, location 65536 + device -- what Grains.numa carries --, owner, "
+                  "pid, segment_bytes, grain_bytes, align, posix_fd false, numa {location: [{seg, fabric, fd null, "
+                  "forward device}]}; sent in the owning rank's hello, refused for another machine, its objects "
+                  "voided when the owner leaves; the mover cannot CPU-check its grains, a landing there is checked "
+                  "by the writer's read-back), gen_sources {'instance/rank': gen_source} of every readable gen "
+                  "rank (to context ranks and movers: the NIC pull runs in the reading machine's mover), fa_group, "
                   "win_group, fa_grains, win_grains, segment_blocks, version",
-        "dir->": "pushed to every rank when a mover joins later: exports",
+        "dir->": "pushed to every rank and mover when an arena or a gen source joins or leaves later: exports, "
+                 "gen_sources",
     },
     "lookup": {
         "->dir": "rid, max_end (deepest end to resume at; default blocks - 1); payload: the chain, 16 B per block",
@@ -216,8 +224,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
     },
     "load_done": {"->dir": "rid, grant: the copies of this grant ran (read counts -1; a moved segment's pin stays "
                            "until the hand-off, I14; a gen_reads count -1 lets the gen's release go once landed)"},
-    "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants}, ok, mismatch, "
-                          "mismatch_pages (page indices in grant order: FA pages, then window pages)"},
+    "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants} (stage pad: a "
+                          "gen_reads piece checked in the landing pad before any use -- a failure voids the SOURCE "
+                          "unit's objects and counts gen_read_bad, never verify_bad on the reader's request), ok, "
+                          "mismatch, mismatch_pages (page indices in grant order: FA pages, then window pages)"},
     "sig": {"->dir": "the mover's result of signing new FA blocks: rid, group, pages, meta {first: block ordinal of "
                      "the first page}, ok, nonfinite; payload: 8 B per page (never registered unless ok)"},
     "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "
