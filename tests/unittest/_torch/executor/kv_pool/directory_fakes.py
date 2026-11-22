@@ -1,0 +1,201 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""A directory driven by hand, for the directory's protocol tests and fault injections (kv_pool/directory.py).
+Not a test module (no test_ prefix): the tests import it from their own directory."""
+
+import hashlib
+import itertools
+import time
+from typing import List, Optional, Tuple
+
+from dataplane_fakes import load_kv_pool
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.kv_pool import directory as kd  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
+
+WIN, FA = 0, 1
+SB = 4  # blocks per segment in these tests (32 in the pool)
+FP = "f" * 32
+
+
+def chain(name: str, n: int, base: bytes = b"") -> bytes:
+    """`base` (a chain) followed by blocks of `name` up to `n` blocks: chains that share a base share its hashes."""
+    out = bytearray(base[:n * kp.HASH_BYTES])
+    prev = bytes(out[-kp.HASH_BYTES:]) if out else name.encode()
+    for i in range(len(out) // kp.HASH_BYTES, n):
+        prev = hashlib.blake2b(prev + name.encode() + i.to_bytes(4, "little"), digest_size=16).digest()
+        out += prev
+    return bytes(out)
+
+
+def sig_of(block_hash: bytes) -> int:
+    """The writer's signature of a block: a function of its content, i.e. of its chain hash."""
+    return int.from_bytes(hashlib.blake2b(block_hash + b"kv", digest_size=8).digest(), "little")
+
+
+def export(machine: str, segments: int, gps: int, numas: int = 1, pid: int = 1) -> dict:
+    return {"kind": "anon", "machine": machine, "pid": pid, "segment_bytes": gps * kp.GRAIN_BYTES,
+            "grain_bytes": kp.GRAIN_BYTES, "numa": {str(n): [[0, 0]] * segments for n in range(numas)}}
+
+
+class Pool:
+    """A directory with a ctx machine m0 (ctx0, its mover) and a gen machine m1 (gen0, gen1 of instance g, its
+    mover), and helpers that play each side of one request."""
+
+    def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, **options):
+        self.t = 100.0
+        options.setdefault("segment_blocks", SB)
+        self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
+                              **options)
+        self.box: List[Tuple[str, dict, bytes]] = []
+        self.times: List[Tuple[str, float]] = []  # (op, seconds in Directory.handle)
+        self._seq = itertools.count(1)
+        for m in ("m0", "m1"):
+            self.ask({"op": "hello", "peer": f"mv:{m}", "role": "mover", "machine": m, "fingerprint": FP,
+                      "export": export(m, segments, gps)})
+        self.ask({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP})
+        for r in (0, 1):
+            self.ask({"op": "hello", "peer": f"gen{r}", "role": "gen", "machine": "m1", "instance": "g", "rank": r,
+                      "fingerprint": FP})
+
+    def send(self, msg: dict, payload: bytes = b"") -> List[Tuple[str, dict, bytes]]:
+        t0 = time.perf_counter()
+        out = self.d.handle(msg, payload)
+        self.times.append((msg["op"], time.perf_counter() - t0))
+        self.box += out
+        return out
+
+    def ask(self, msg: dict, payload: bytes = b"") -> Tuple[dict, bytes]:
+        msg = dict(msg, seq=next(self._seq))
+        for _, m, p in self.send(msg, payload):
+            if m.get("re") == msg["seq"]:
+                return m, p
+        raise AssertionError(f"no answer to {msg['op']}")
+
+    def tick(self, dt: float) -> List[Tuple[str, dict, bytes]]:
+        self.t += dt
+        out = self.d.tick()
+        self.box += out
+        return out
+
+    # ---- the context side ----
+
+    def lookup(self, rid: str, c: bytes) -> dict:
+        return self.ask({"op": "lookup", "peer": "ctx0", "rid": rid}, c)[0]
+
+    def bind(self, rid: str, hit: int, win_pages: int = 2, **kw) -> Tuple[dict, bytes]:
+        return self.ask({"op": "bind", "peer": "ctx0", "rid": rid, "hit": hit, "win_pages": win_pages, **kw})
+
+    def load_done(self, rid: str, grant: int) -> None:
+        self.send({"op": "load_done", "peer": "ctx0", "rid": rid, "grant": grant})
+
+    def sign(self, rid: str, c: bytes, first: int, n: int, ok: bool = True, nonfinite: int = 0) -> None:
+        sigs = [sig_of(c[b * kp.HASH_BYTES:(b + 1) * kp.HASH_BYTES]) for b in range(first, first + n)]
+        self.send({"op": "sig", "peer": "mv:m0", "rid": rid, "group": FA, "pages": n, "meta": {"first": first},
+                   "ok": ok and not nonfinite, "nonfinite": nonfinite, "bad_pages": int(bool(nonfinite)),
+                   "mismatch_pages": 0}, kp.pack_u64(sigs))
+
+    def win(self, rid: str, write: dict, regions=None, nonfinite: int = 0) -> None:
+        pages = write["pages"]
+        self.send({"op": "win_landed", "peer": "mv:m0", "rid": rid, "group": WIN, "pages": pages,
+                   "meta": {"task": write["task"]}, "ok": not nonfinite, "nonfinite": nonfinite,
+                   "bad_pages": int(bool(nonfinite)), "regions": regions}, kp.pack_u64(list(range(1, pages + 1))))
+
+    def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0) -> None:
+        self.send({"op": "handoff", "peer": "ctx0", "rid": rid, "gen": ["g", gen, f"u-{rid}"],
+                   "blocks": len(c) // kp.HASH_BYTES, "loaded": loaded})
+
+    # ---- the generation side ----
+
+    def plan(self, rid: str, gen: int = 0, pages: Optional[int] = None) -> dict:
+        msg = {"op": "precopy_plan", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"]}
+        if pages is not None:
+            msg["pages"] = pages
+        return self.ask(msg)[0]
+
+    def copied(self, rid: str, tids, gen: int = 0, **kw) -> List[Tuple[str, dict, bytes]]:
+        return self.send({"op": "copied", "peer": f"gen{gen}", "rid": rid, "tasks": list(tids), **kw})
+
+    def check_order(self, tid: int) -> Tuple[str, dict, bytes]:
+        """The `copied` the directory sent a mover for task `tid` (the last one)."""
+        got = [x for x in self.box if x[1].get("op") == "copied" and x[1].get("task") == tid]
+        assert got, f"no landing check of task {tid} was sent"
+        return got[-1]
+
+    def land(self, tid: int, ok: bool = True, mismatch: int = 0, nonfinite: int = 0, payload: bytes = b""
+             ) -> List[Tuple[str, dict, bytes]]:
+        dest, order, _ = self.check_order(tid)
+        return self.send({"op": "landed", "peer": dest, "task": tid, "rid": order["rid"], "version": order["version"],
+                          "group": FA, "pages": len(order["pages"]), "ok": ok and not mismatch and not nonfinite,
+                          "nonfinite": nonfinite, "bad_pages": int(bool(nonfinite)), "mismatch_pages": mismatch,
+                          "mismatch": list(range(mismatch))}, payload)
+
+    def gen_end(self, rid: str, gen: int = 0) -> dict:
+        return self.ask({"op": "gen_end", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"]})[0]
+
+    def lost(self, rid: str, side: str = "gen", drained: bool = True, peer: str = "gen0") -> None:
+        self.send({"op": "lost", "peer": peer, "rid": rid, "why": "test", "side": side, "drained": drained})
+
+    # ---- whole turns ----
+
+    def prefill(self, rid: str, c: bytes, hit: Optional[int] = None, win_pages: int = 2) -> dict:
+        """lookup, bind at `hit` (default: the lookup's resume), load, sign, window: everything up to the
+        hand-off. Returns the bind answer (with `payload`)."""
+        n = len(c) // kp.HASH_BYTES
+        if hit is None:
+            hit = self.lookup(rid, c)["resume"]
+        else:
+            self.lookup(rid, c)
+        answer, payload = self.bind(rid, hit, win_pages)
+        answer = dict(answer, payload=payload)
+        if answer.get("grant"):
+            self.load_done(rid, answer["grant"])
+        self.sign(rid, c, hit, n - hit)
+        if answer.get("write"):
+            self.win(rid, answer["write"])
+        return answer
+
+    def land_all(self, rid: str, gen: int = 0) -> List[dict]:
+        """The generation rank pre-copies everything the request owns and every check passes."""
+        plans = []
+        while True:
+            p = self.plan(rid, gen)
+            plans.append(p)
+            if not p["tasks"]:
+                return plans
+            for t in p["tasks"]:
+                self.copied(rid, [t[0]], gen)
+                self.land(t[0])
+
+    def turn(self, rid: str, c: bytes, hit: Optional[int] = None, win_pages: int = 2) -> dict:
+        answer = self.prefill(rid, c, hit, win_pages)
+        self.handoff(rid, c, answer["hit"])
+        self.land_all(rid)
+        self.gen_end(rid)
+        return answer
+
+    # ---- reading the tables ----
+
+    def unit(self, c: bytes, end: int):
+        u = self.d.by_end.get(c[(end - 1) * kp.HASH_BYTES:end * kp.HASH_BYTES])
+        return u if u is not None and u.live and u.end == end else None
+
+    def seg(self, c: bytes, start: int):
+        return self.d.segs.get(c[start * kp.HASH_BYTES:(start + 1) * kp.HASH_BYTES])
+
+    def grain_codes(self, machine: str, runs) -> List[int]:
+        a = self.d.arenas[(machine, runs[0][0])]
+        return [int(a.state[s * a.gps + o + i]) for _, s, o, n in runs for i in range(n)]

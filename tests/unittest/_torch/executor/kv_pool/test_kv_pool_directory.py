@@ -1,0 +1,553 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""kv_pool/directory.py on CPU, one rule at a time, driven by hand (directory_fakes.Pool plays every side): the layout
+fingerprint refusal, the grain allocator (one run, contiguous pages, single grains; extents never cross a segment),
+wait-until answers (I5), stale reports (I1), tombstones (I8), quarantine (I11), move vs copy and the pin (2.2 rule 3,
+I14), writer signatures (I12), non-finite and wrong-width scans (I10), what gen_end holds (I4), whole-leaf-unit LRU on
+real use (I6, I7), the same pre-copy quota per instance (I9), forks that cut a segment under readers and landings.
+
+The spec's directory-side fault injections (M1 "测"): a new end whose predecessor is deleted before it landed (I13), a
+hand-off registered after the tombstone (I8), a grain reused before the copy that reads it completed (I3). Each is
+shown caught with its rule on and getting through with the rule ablated.
+
+The last test is the microbenchmark of a 130-segment request: directory CPU per message (reported, not asserted)."""
+
+__extra_import_path__ = ["."]
+
+import time
+
+import pytest
+from directory_fakes import FA, FP, WIN, Pool, chain, export, kd, kp, sig_of
+
+pytestmark = pytest.mark.cpu_only
+
+H = kp.HASH_BYTES
+QUARANTINED, RELEASED = kd.CODE[kp.G_QUARANTINED], kd.CODE[kp.G_RELEASED]
+MUSE_DOC = {"tpb": 32, "groups": [[0, 128, [[3014656, 3014656, "e4m3"], [655360, 655360, "bf16"]]],
+                                  [1, None, [[1048576, 1048576, "e4m3"]]]]}
+
+
+def grains(runs):
+    return {(r[0], r[1], r[2] + i) for r in runs for i in range(r[3])}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# hello
+
+
+def test_hello_refuses_another_layout_and_a_second_export():
+    p = Pool()
+    a, _ = p.ask({"op": "hello", "peer": "x", "role": "ctx", "machine": "m0", "fingerprint": "0" * 32})
+    assert a["status"] == "refused" and "fingerprint" in a["error"]
+    a, _ = p.ask({"op": "hello", "peer": "y", "role": "gen", "machine": "m1"})
+    assert a["status"] == "refused"  # a rank must report its layout
+    a, _ = p.ask({"op": "hello", "peer": "z", "role": "mover", "machine": "m0", "fingerprint": FP,
+                  "export": export("m0", 2, 64, pid=99)})
+    assert a["status"] == "refused" and "restarted" in a["error"]
+    d = kd.Directory()
+    a = d.handle({"op": "hello", "seq": 1, "peer": "c", "role": "ctx", "machine": "m0", "fingerprint": "1" * 32,
+                  "layout": MUSE_DOC})[0][1]
+    assert a["status"] == "refused"  # the document does not have the fingerprint it came with
+    fp = kd._doc_fingerprint(MUSE_DOC)
+    a = d.handle({"op": "hello", "seq": 2, "peer": "c", "role": "ctx", "machine": "m0", "fingerprint": fp,
+                  "layout": MUSE_DOC})[0][1]
+    assert (a["status"], a["fa_group"], a["win_group"], a["fa_grains"], a["win_grains"]) == ("ok", 1, 0, 2, 7)
+    assert d.regions == {0: ["e4m3", "bf16"], 1: ["e4m3"]}
+    from tensorrt_llm._torch.pyexecutor.kv_pool import layout as kl
+    win = kl.GroupSpec(0, 128, (kl.RegionSpec(3014656, 3014656, "e4m3"), kl.RegionSpec(655360, 655360, "bf16")))
+    assert kl.PoolLayout(32, (win, kl.GroupSpec(1, None, (kl.RegionSpec(1 << 20, 1 << 20, "e4m3"), )))
+                         ).fingerprint() == fp  # the same function as layout.py's
+
+
+def test_a_mover_joining_later_is_announced_to_every_rank():
+    p = Pool()
+    out = p.send({"op": "hello", "seq": 99, "peer": "mv:m2", "role": "mover", "machine": "m2", "fingerprint": FP,
+                  "export": export("m2", 1, 64)})
+    assert {d for d, m, _ in out if m["op"] == "hello" and "re" not in m} == {"ctx0", "gen0", "gen1"}
+    assert ("m2", 0) in p.d.arenas
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# grains
+
+
+def test_grain_allocator_one_run_then_contiguous_pages_then_single_grains():
+    a = kd.GrainArena("m", 0, segments=2, gps=64)
+    fa = a.alloc(32, 2)
+    win = a.alloc(4, 7)
+    assert fa == [(0, 0, 64)] and win == [(1, 0, 28)] and a.shape["one_run"] == 2
+    singles = [a.take(1) for _ in range(36)]
+    for s in singles[::2]:
+        a.give(s, 1)
+    assert a.free == 18 and a.take(2) == -1
+    frag = a.alloc(2, 7)  # no two free grains side by side: single grains, still 7 per page
+    assert a.shape["fragmented"] == 1 and sum(n for *_, n in frag) == 14 and {n for *_, n in frag} == {1}
+    assert [sum(r[3] for r in pg) for pg in kp.split_pages([[0, *r] for r in frag], 2, 7)] == [7, 7]
+    assert a.alloc(3, 2) is None  # 4 free grains left
+    b = kd.GrainArena("m", 0, segments=1, gps=16)
+    taken = [b.take(1) for _ in range(16)]
+    for s in (0, 1, 4, 5, 8, 9, 12, 13):
+        b.give(taken[s], 1)
+    assert b.alloc(4, 2) == [(0, 0, 2), (0, 4, 2), (0, 8, 2), (0, 12, 2)] and b.shape["paged"] == 1
+    for runs in (fa, win, frag):
+        a.release(runs)
+    for s in singles[1::2]:
+        a.give(s, 1)
+    assert a.extents() == [(0, 64), (64, 64)] and a.free == 128 and not a.state.any()  # never across segments
+
+
+def test_reserved_grains_are_never_handed_out():
+    a = kd.GrainArena("m", 0, segments=1, gps=32, reserved=[(0, 4, 8)])
+    got = a.alloc(24, 1)
+    assert a.free == 0 and not grains([[0, *r] for r in got]) & {(0, 0, 4 + i) for i in range(8)}
+    assert int((a.state == kd.RESERVED).sum()) == 8
+
+
+@pytest.mark.parametrize("ablate", [(), ("I11", )])
+def test_failed_or_timed_out_copies_quarantine_their_grains(ablate):
+    p = Pool(ablate, plan_due_s=1.0)
+    c = chain("s", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    t = p.plan("r1")["tasks"][0]
+    p.copied("r1", [], failed=[t[0]])  # the copy failed: a late write may still land in its grains
+    codes = set(p.grain_codes(t[4], t[6]))
+    if ablate:
+        assert codes == {0}  # back on the free list at once: the fault I11 guards against
+        return
+    assert codes == {QUARANTINED}
+    t2 = p.plan("r1")["tasks"]
+    assert not grains(t[6]) & {g for x in t2 if x[4] == t[4] for g in grains(x[6])}  # never handed out again
+    p.copied("r1", [], drained=[t[0]])  # the writer: nothing of that copy can land any more
+    assert set(p.grain_codes(t[4], t[6])) == {0}
+    p.tick(2.0)  # the second plan's copies never reported: timed out, quarantined until gen0's link closes
+    assert p.d.counts["failed_copy_timeout"] == len(t2) and p.d.quarantine.get("gen0")
+    p.d.peer_gone("gen0")
+    assert not p.d.quarantine
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# answers
+
+
+@pytest.mark.parametrize("ablate", [(), ("I5", )])
+def test_landing_parts_are_answered_wait_until_never_absent(ablate):
+    p = Pool(ablate)
+    c1 = chain("s", 10)
+    p.prefill("r1", c1)
+    p.handoff("r1", c1, 0)  # its blocks are on gen0 only: landing
+    c2 = chain("s", 14, c1)
+    a = p.lookup("r2", c2)
+    if ablate:
+        assert (a["fa"], a["resume"]) == (0, 0)  # answered "absent": r2 would recompute what the pool has
+        return
+    assert (a["fa"], a["resume"], a["ready"]) == (10, 10, 0) and a["wait_s"] > 0
+    assert {s[2] for s in a["segs"]} == {"gen"}
+    b, _ = p.bind("r2", 10)
+    assert b["status"] == "wait" and b["wait"][0] == 0 and not b["reads"] and b["hit"] == 10
+    p.land_all("r1")
+    p.gen_end("r1")
+    a = p.lookup("r2", c2)
+    assert a["ready"] == 10 and a["wait_s"] == 0
+    b, sigs = p.bind("r2", 10)
+    assert b["status"] == "ok" and b["hit"] == 10 and len(b["reads"]) == 3 and b["win"][0] == 10
+    assert kp.unpack_u64(sigs)[:10] == [sig_of(c1[i * H:(i + 1) * H]) for i in range(10)]
+
+
+def test_a_bind_again_gets_the_same_window_target():
+    p = Pool()
+    c = chain("s", 6)
+    p.lookup("r1", c)
+    b1, _ = p.bind("r1", 0)
+    b2, _ = p.bind("r1", 0)  # the first answer was lost on its way
+    assert b1["write"] == b2["write"] and len(p.d.tasks) == 1
+
+
+@pytest.mark.parametrize("ablate", [(), ("I1", )])
+def test_a_report_about_an_older_version_is_void(ablate):
+    p = Pool(ablate, check_timeout_s=1.0, task_pages=8)
+    c = chain("s", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    first = p.plan("r1")["tasks"][0][0]
+    p.copied("r1", [first])
+    p.tick(2.0)  # the check timed out: planned again, the grains quarantined to the mover
+    second = p.plan("r1")["tasks"][0][0]
+    p.copied("r1", [second])
+    p.land(second)
+    s = p.seg(c, 0)
+    host, version = s.host, s.version
+    p.land(first)  # the first check's answer, late
+    assert p.d.counts["stale_landed"] == 1
+    if ablate:
+        assert s.host is not host  # the stale report took the owner back: the landed copy leaked
+    else:
+        assert s.host is host and s.version == version and not p.d.quarantine
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# move or copy, pins
+
+
+def test_only_the_private_segments_of_the_continued_end_move():
+    p = Pool()
+    base = chain("sys", 8)
+    p.turn("r0", base)
+    a, b = chain("a", 12, base), chain("b", 12, base)
+    p.turn("ra", a)  # continues the end at 8 (moves its segments; the end at 8 is superseded once 12 landed)
+    p.turn("rb", b)  # no end on its path any more: recomputes, and [0, 8) is now shared by two ends
+    c = chain("c", 16, a)
+    p.lookup("rc", c)
+    bc, _ = p.bind("rc", 12)
+    assert [r[4] for r in bc["reads"]] == [0, 0, 1]  # shared -> copy, private to the end at 12 -> move
+    p.lookup("rd", chain("d", 16, a))
+    bd, _ = p.bind("rd", 12)  # a second request continuing the same end: it copies
+    assert [r[4] for r in bd["reads"]] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("ablate", [(), ("I14", )])
+def test_a_moved_segment_stays_pinned_from_bind_to_hand_off(ablate):
+    p = Pool(ablate)
+    base = chain("sys", 8)
+    p.turn("r0", base)
+    p.turn("ra", chain("a", 12, base))
+    p.turn("rb", chain("b", 12, base))
+    c = chain("c", 16, chain("a", 12, base))
+    b = p.prefill("rc", c)  # its load is done
+    moves = [r[4] for r in b["reads"]]
+    s = p.seg(c, 8)
+    if ablate:
+        assert moves == [1, 1, 1]  # the shared segments move too
+        assert s.host.readers == 0  # and the pin ended at load_done: the end at 12 can be evicted before the hand-off
+        return
+    assert moves == [0, 0, 1] and s.move_by == "rc" and s.host.readers == 1
+    assert not p.d._evictable(p.unit(c, 12))
+    p.lost("rc", side="ctx", peer="ctx0")  # cancelled before the hand-off: the host copy is still the owner
+    assert s.owner == "host" and s.host.readers == 0 and s.move_by is None
+
+
+def test_a_fork_cuts_a_segment_under_its_readers_and_its_landing():
+    p = Pool(task_pages=64)
+    a = chain("s", 8)
+    p.turn("ra", a)
+    c = chain("s", 12, a)
+    p.lookup("rc", c)
+    bc, _ = p.bind("rc", 8)  # rc continues the end at 8: both segments move; its copies still run
+    b = chain("b", 9, a[:6 * H])  # shares [0, 6) and forks inside [4, 8)
+    p.prefill("rb", b)
+    p.handoff("rb", b, 0)
+    s46, s68 = p.seg(a, 4), p.seg(a, 6)
+    assert (s46.n, s68.n) == (2, 2) and s46.host.readers == s68.host.readers == 1
+    assert len(p.unit(a, 8).path) == 3 and [s.n for s in p.unit(b, 9).path] == [4, 2, 2, 1]
+    p.load_done("rc", bc["grant"])
+    p.sign("rc", c, 8, 4)
+    p.win("rc", bc["write"])
+    p.handoff("rc", c, 8)
+    # [0, 6) is shared with rb's end since the fork: kept as copies; only [6, 8) was still private to the end at 8
+    assert (p.seg(a, 0).owner, s46.owner, s68.owner) == ("host", "host", "gen")
+    assert p.d.counts["move_kept_as_copy"] == 2
+    t = p.plan("rc")["tasks"]
+    b2 = chain("e", 11, c[:10 * H])  # forks inside rc's new segment [8, 12) while it lands
+    p.prefill("re", b2)
+    p.handoff("re", b2, 0)
+    assert p.seg(c, 8).n == 2 and p.seg(c, 10).task is p.seg(c, 8).task
+    for x in t:
+        p.copied("rc", [x[0]])
+        p.land(x[0])
+    assert p.seg(c, 8).owner == p.seg(c, 10).owner == "host" and p.unit(c, 12).pending == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# signatures and scans
+
+
+@pytest.mark.parametrize("ablate", [(), ("I12", )])
+def test_a_landing_that_does_not_match_the_writer_is_refused_never_re_signed(ablate):
+    p = Pool(ablate, task_pages=8)
+    c = chain("s", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    t = p.plan("r1")["tasks"][0]
+    p.copied("r1", [t[0]])
+    s = p.seg(c, 0)
+    want = s.sigs
+    p.land(t[0], mismatch=1, payload=kp.pack_u64([1] * t[3]))  # a mover that would sign what it read
+    if ablate:
+        assert s.owner == "host" and s.sigs != want  # the wrong bytes became the reference
+        return
+    assert s.owner == "gen" and s.sigs == want and p.d.counts["refused_mismatch"] == 1
+    t2 = p.plan("r1")["tasks"][0]  # another attempt: gen0 still holds the pages (I2)
+    p.copied("r1", [t2[0]])
+    p.land(t2[0])
+    assert s.owner == "host"
+
+
+def test_a_second_writer_must_match_the_first_writers_signatures():
+    p = Pool()
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    c2 = chain("s", 12, c1)
+    p.lookup("r2", c2)
+    b, _ = p.bind("r2", 0)  # r2 recomputes [0, 8) and gets block 3 different
+    sigs = [sig_of(c2[i * H:(i + 1) * H]) for i in range(12)]
+    sigs[3] ^= 1
+    p.send({"op": "sig", "peer": "mv:m0", "rid": "r2", "group": FA, "pages": 12, "meta": {"first": 0}, "ok": True,
+            "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0}, kp.pack_u64(sigs))
+    assert p.d.counts["sig_conflict"] == 1
+    p.win("r2", b["write"])
+    p.handoff("r2", c2, 0)
+    assert p.unit(c2, 12) is None and p.seg(c2, 8) is None  # its new end is void
+    assert p.seg(c2, 0).sigs[3 * 8:4 * 8] == kp.pack_u64([sig_of(c2[3 * H:4 * H])])  # the first writer's stays
+
+
+@pytest.mark.parametrize("ablate", [(), ("I10", )])
+def test_non_finite_or_wrong_width_pages_are_never_owned(ablate):
+    p = Pool(ablate)
+    p.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}  # what a layout document gives
+    c = chain("s", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0)
+    p.sign("r1", c, 0, 8, nonfinite=3)  # NaN in the new blocks: the mover says not ok and still signs
+    p.win("r1", b["write"])
+    p.handoff("r1", c, 0)
+    assert (p.unit(c, 8) is not None) == bool(ablate)
+    c2 = chain("t", 8)
+    p.lookup("r2", c2)
+    b2, _ = p.bind("r2", 0)
+    p.sign("r2", c2, 0, 8)
+    p.win("r2", b2["write"], regions=[["e4m3", 0], ["e4m3", 0]])  # the BF16 region scanned as e4m3
+    assert p.d.counts.get("win_refused", 0) == (0 if ablate else 1)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the generation side
+
+
+@pytest.mark.parametrize("ablate", [(), ("I4", )])
+def test_gen_end_holds_what_has_not_landed(ablate):
+    p = Pool(ablate)
+    c = chain("s", 10)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    hold = p.gen_end("r1")["hold"]
+    assert hold == ([] if ablate else [[0, 4], [4, 4], [8, 2]])
+    p.land_all("r1")
+    assert "r1" in p.d.tombs and p.unit(c, 10).pending == 0
+
+
+def test_gen_end_before_the_hand_off_holds_everything():
+    p = Pool()
+    c = chain("s", 6)
+    p.prefill("r1", c)
+    assert p.gen_end("r1")["hold"] == [[0, 6]]  # the hand-off is still on its way
+    p.handoff("r1", c, 0)
+    p.land_all("r1")
+    assert "r1" in p.d.tombs and p.unit(c, 6).pending == 0
+
+
+@pytest.mark.parametrize("ablate", [(), ("I9", )])
+def test_every_rank_of_an_instance_gets_the_same_pre_copy_quota(ablate):
+    p = Pool(ablate)
+    c1, c2 = chain("a", 12), chain("b", 4)
+    p.prefill("r1", c1)
+    p.handoff("r1", c1, 0, gen=0)
+    p.prefill("r2", c2)
+    p.handoff("r2", c2, 0, gen=1)
+    q1, q2 = p.plan("r1", 0)["quota_bps"], p.plan("r2", 1)["quota_bps"]
+    assert (q1 == q2) != bool(ablate)
+    assert ablate or q1 == 12.0 * (1 << 30)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# eviction
+
+
+@pytest.mark.parametrize("ablate", [(), ("I6", )])
+def test_eviction_takes_whole_leaf_units_oldest_by_last_real_use(ablate):
+    p = Pool(ablate, segments=1, gps=32)
+    a, b = chain("a", 8), chain("b", 8)
+    p.turn("ra", a)
+    p.t += 10
+    p.turn("rb", b)
+    p.t += 10
+    p.lookup("ra2", a)  # a real use of a's end: b's end is the oldest now
+    p.t += 10
+    p.turn("rc", chain("c", 8))
+    ev = [e for k, e in p.d.events if k == "evict"]
+    gone, kept = (a, b) if ablate else (b, a)
+    assert ev and ev[0]["key"] == gone[7 * H:8 * H] and ev[0]["how"] == "global"
+    assert p.unit(gone, 8) is None and p.seg(gone, 0) is None and p.seg(gone, 4) is None  # the whole unit
+    assert p.unit(kept, 8) is not None
+
+
+@pytest.mark.parametrize("ablate", [(), ("I7", )])
+def test_eviction_never_leaves_a_unit_with_a_hole(ablate):
+    p = Pool(ablate, segments=1, gps=32, debug=not ablate)
+    base = chain("sys", 8)
+    p.turn("r0", base)
+    p.turn("ra", chain("a", 12, base))  # the end at 12 hangs from [0, 8)
+    p.t += 10
+    p.turn("rb", chain("b", 8))
+    p.t += 10
+    p.turn("rc", chain("c", 8))
+    holes = [u for u in p.d.units.values()
+             if u.win.state == kp.LEAVING or any(p.d.segs.get(s.key) is not s for s in u.path)]
+    orphans = [s for s in p.d.segs.values() if not s.units]
+    assert bool(holes or orphans) == bool(ablate)
+
+
+def test_the_local_fallback_evicts_the_oldest_unit_of_that_arena_and_counts():
+    p = Pool(segments=1, gps=32, global_tries=0)
+    a, b = chain("a", 8), chain("b", 8)
+    p.turn("ra", a)
+    p.t += 10
+    p.turn("rb", b)
+    p.t += 10
+    p.turn("rc", chain("c", 8))
+    ev = [e for k, e in p.d.events if k == "evict"]
+    assert ev and ev[0]["how"] == "local" and ev[0]["key"] == a[7 * H:8 * H] and p.d.counts["evict_local"] >= 1
+
+
+def test_a_branch_point_is_not_evicted_while_an_end_hangs_from_it():
+    p = Pool(segments=1, gps=64)
+    base = chain("sys", 4)
+    p.turn("r0", base)
+    kids = {rid: chain(name, 8, base) for rid, name in (("ra", "a"), ("rb", "b"))}
+    for rid, c in kids.items():  # both continue the end at 4 before either has landed: it becomes a branch point
+        p.prefill(rid, c, hit=4)
+    for rid, c in kids.items():
+        p.handoff(rid, c, 4)
+    for rid in kids:
+        p.land_all(rid)
+        p.gen_end(rid)
+    parent = p.unit(base, 4)
+    assert parent is not None and len(parent.kids) == 2 and not p.d._evictable(parent)
+    assert all(p.unit(c, 8).parent is parent for c in kids.values())
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the spec's directory-side fault injections
+
+
+@pytest.mark.parametrize("ablate", [(), ("I13", )])
+def test_fault_the_old_end_is_deleted_before_the_new_end_landed(ablate):
+    """The new end fails to land (its blocks refused twice) while the old end's moved segments land back: the old end
+    must still be the resume point. With I13 ablated it was deleted at the hand-off, and the resume point is lost."""
+    p = Pool(ablate, task_pages=4)
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    c2 = chain("s", 12, c1)
+    p.prefill("r2", c2)
+    p.handoff("r2", c2, 8)
+    assert (p.unit(c1, 8) is None) == bool(ablate)
+    for _ in range(2):
+        for t in p.plan("r2")["tasks"]:
+            p.copied("r2", [t[0]])
+            p.land(t[0], mismatch=1 if t[2] >= 8 else 0)
+    p.gen_end("r2")
+    a = p.lookup("r3", c2)
+    if ablate:
+        assert a["resume"] == 0  # caught: no resume point although [0, 8) is back in the host
+        return
+    assert p.unit(c2, 12) is None and a["ready"] == 8 and p.d.counts["void_mismatch"] == 1
+
+
+@pytest.mark.parametrize("ablate", [(), ("I8", )])
+def test_fault_a_hand_off_registered_after_the_tombstone(ablate):
+    p = Pool(ablate)
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    c2 = chain("s", 12, c1)
+    b = p.prefill("r2", c2)
+    assert [r[4] for r in b["reads"]] == [1, 1]  # r2 continues the end at 8: its segments move at the hand-off
+    p.lost("r2", side="gen")  # the generation rank never got the KV ...
+    p.handoff("r2", c2, 8)  # ... and the context rank's hand-off arrives after that
+    moved = [p.seg(c2, 0), p.seg(c2, 4)]
+    if ablate:
+        assert {s.owner for s in moved} == {"gen"}  # owned by a request nobody holds: lost
+        return
+    assert p.d.counts["handoff_after_tomb"] == 1 and {s.owner for s in moved} == {"host"}
+    assert p.lookup("r3", c2)["ready"] == 8
+
+
+@pytest.mark.parametrize("ablate", [(), ("I3", )])
+def test_fault_a_grain_reused_before_the_copy_that_reads_it_completed(ablate):
+    p = Pool(ablate)
+    c1 = chain("s", 8)
+    p.turn("r1", c1)
+    p.lookup("rA", chain("t", 10, c1))
+    ba, _ = p.bind("rA", 8)  # rA reads the end at 8 (its window too); its copies have not run yet
+    machine, runs = ba["win"][1], ba["win"][4]
+    p.turn("r2", chain("s", 12, c1))  # r2's new end lands: the end at 8 is superseded under rA's read
+    assert p.unit(c1, 8) is None
+    arena = p.d.arenas[(machine, runs[0][0])]
+    if not ablate:
+        assert set(p.grain_codes(machine, runs)) == {RELEASED}
+    taken = arena.alloc(arena.free, 1)  # everything the free list has
+    reused = grains([[arena.numa, *r] for r in taken]) & grains(runs)
+    arena.release(taken)
+    assert bool(reused) == bool(ablate)  # ablated: handed out while rA's copy still reads them
+    p.load_done("rA", ba["grant"])
+    assert set(p.grain_codes(machine, runs)) == {0}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the cost of a request
+
+
+def test_microbenchmark_directory_cpu_per_message_for_a_130_segment_request():
+    """Directory CPU (time inside Directory.handle only) per message for 130-segment requests (4,160 blocks of 32, 84
+    window pages): a first turn (nothing to load, 130 new segments pre-copied) and the next turn (130 segments loaded,
+    129 of them moved, 6 new). Printed; the only assertion is against a pathological regression (spec target: <= 1-2 ms
+    per request, lookup p99 <= 5 ms)."""
+    gps = (16 << 30) // kp.GRAIN_BYTES
+    p = Pool(segments=4, gps=gps, debug=False, segment_blocks=32)
+    blocks, more = 130 * 32, 192
+    per_op, per_request = {}, {}
+    for turn in range(10):
+        kind = "first" if turn % 2 == 0 else "next"
+        rid = f"bench{turn}"
+        base = chain(f"s{turn // 2}", blocks)
+        c = base if kind == "first" else chain(f"s{turn // 2}", blocks + more, base)
+        n = len(c) // H
+        p.times.clear()
+        a = p.lookup(rid, c)
+        b, _ = p.bind(rid, a["resume"], 84)
+        if b["grant"]:
+            p.load_done(rid, b["grant"])
+        first = a["resume"]
+        for k in range(4):  # the copy-on-save ring is signed in 4 batches
+            lo, hi = first + (n - first) * k // 4, first + (n - first) * (k + 1) // 4
+            if hi > lo:
+                p.sign(rid, c, lo, hi - lo)
+        p.win(rid, b["write"])
+        p.handoff(rid, c, first)
+        for t in p.plan(rid)["tasks"]:
+            p.copied(rid, [t[0]])
+            p.land(t[0])
+        p.gen_end(rid)
+        for op, dt in p.times:
+            per_op.setdefault((kind, op), []).append(dt)
+        per_request.setdefault(kind, []).append((sum(dt for _, dt in p.times), len(p.times)))
+        p.t += 1.0
+    print("\n[directory microbenchmark] 130-segment requests: us in Directory.handle per message")
+    for (kind, op), v in sorted(per_op.items()):
+        v = sorted(v)
+        print(f"  {kind:5s} {op:12s} n={len(v):4d} median={v[len(v) // 2] * 1e6:8.1f} max={v[-1] * 1e6:8.1f}")
+    for kind, v in per_request.items():
+        v = sorted(v)
+        print(f"  {kind:5s} per request: {v[len(v) // 2][0] * 1e3:.2f} ms in {v[len(v) // 2][1]} messages "
+              f"(median of {len(v)})")
+    assert all(t < 0.5 for v in per_request.values() for t, _ in v)

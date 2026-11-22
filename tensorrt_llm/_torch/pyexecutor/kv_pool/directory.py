@@ -647,19 +647,9 @@ class Directory:
         self._count("evicted_objects")
         if isinstance(best, _Seg):
             self.segs.pop(best.key, None)
-            self._let_go(best.host)
-            best.host = None
-            best.state = LEAVING
-        else:
-            u = best.unit
-            self._let_go(best.host)
-            best.host = None
-            best.state = LEAVING
-            self.by_end.pop(u.key, None)
-            u.live = False
-            self.units.pop(u.uid, None)
-            for s in u.path:
-                s.units.discard(u.uid)
+        self._let_go(best.host)  # its unit stays listed, with a hole
+        best.host = None
+        best.state = LEAVING
         return True
 
     def _void(self, u: _Unit, cause: str) -> None:
@@ -932,11 +922,11 @@ class Directory:
         self._count(f"lost_req_{why}")
         if "I8" in self.ablate and not req.handed:
             # without a tombstone nothing records that this id was released: it stays bound for a late hand-off
-            for g in req.grants.values():
+            for g in list(req.grants.values()):
                 if g.loaded:
                     self._unpin(g)
             return
-        for g in req.grants.values():
+        for g in list(req.grants.values()):
             g.dead = True
             for s, _ in g.moves:
                 if s.move_by == req.rid:
@@ -1136,7 +1126,8 @@ class Directory:
         self._close_grant(g)
 
     def _close_grant(self, g: _Grant) -> None:
-        if g.loaded and not g.pinned and g.gid in self.grants:
+        """A grant goes once its copies ran, its pins are released and its moves were decided (hand-off or loss)."""
+        if g.loaded and not g.pinned and (not g.moves or g.handed or g.dead) and g.gid in self.grants:
             del self.grants[g.gid]
             req = self.reqs.get(g.rid)
             if req is not None:
@@ -1628,14 +1619,18 @@ class Directory:
         n = min(req.n, int(msg.get("blocks", req.n) or req.n))
         loaded = int(msg.get("loaded", req.resume.end if req.resume is not None else 0) or 0)
         copy_only = bool(msg.get("copy")) or req.mode == "copy"
+        src = req.resume.uid if req.resume is not None else None
         for g in list(req.grants.values()):
             g.handed = True
             for s, h in g.moves:
                 if s.move_by == rid:
                     s.move_by = None
-                    if (not copy_only and s.owner == HOST and s.host is h and s.start + s.n <= loaded
+                    private = s.units == {src} or "I14" in self.ablate  # a fork may have shared it since the bind
+                    if (not copy_only and private and s.owner == HOST and s.host is h and s.start + s.n <= loaded
                             and self.segs.get(s.key) is s):
                         self._to_gen(s, req)
+                    else:
+                        self._count("move_kept_as_copy")
             if g.loaded or "I14" in self.ablate:
                 self._unpin(g)
         if req.mode != "copy":
@@ -1716,10 +1711,13 @@ class Directory:
         for s in todo:
             if made and budget < s.n:
                 break
-            got = self._alloc(cands, s.n, self.fa_grains)
-            if got is None:
-                break
-            arena, runs = got
+            if cur is not None and cur.arena.free >= s.n * self.fa_grains and cur.count + s.n <= self.task_pages:
+                arena, runs = cur.arena, cur.arena.alloc(s.n, self.fa_grains)  # one task fills one arena first
+            else:
+                got = self._alloc(cands, s.n, self.fa_grains)
+                if got is None:
+                    break
+                arena, runs = got
             h = self._new_host(arena, runs, s.n, self.fa_grains, peer)
             h.obj = s
             if (cur is None or cur.arena is not arena or cur.count + s.n > self.task_pages
