@@ -79,7 +79,16 @@ epoch's answer also carries `quiet` [period_s, quiet_s, t0], and at every tick w
 (int((time.time() - t0) / period_s), as of the tick that started the step), split by whether that step was quiet; a
 window is complete when the next one's first step was measured, and the completed windows go with the next
 `precopy_plan` as `step_windows` [[window, active_median_s, active_n, quiet_median_s, quiet_n], ...] (the directory
-takes the tax as active over quiet medians and adapts the budget, 2.5 GiB/s per GPU to start).
+takes the tax as active over quiet medians and adapts the budget, 2.5 GiB/s per GPU to start), with `pooled`
+{quiet_p99_s, active_p99_s, quiet_n, active_n, windows}: the p99s over the steps of the last POOLED_WINDOWS completed
+windows (one window has about 55 quiet steps: its own p99 would be noise; the directory caps the p99 tax).
+
+The per-step log (TRTLLM_KV_POOL_GEN_STEP_LOG, gates only, off unless set: a path, {instance} / {rank} filled in, a
+file per rank, never the main log): one TSV line per step that handed pre-copy work -- the executor's iteration, the
+wall time, the bytes and slices handed, the largest slice's bytes, the quiet flag, this rank's D2H rate over the last
+1 s and 10 s, and that iteration's host and device step times as the executor measured them (host one iteration
+later, device two: its ping-pong events) -- so a readout can regress the step-time tail on burst size and on rate.
+Written in blocks at most once a second, at most STEP_LOG_MAX_LINES lines a file.
 
 The free-path audit (phase 1 c5d546d3be; spec 2.7, I4): finished, cancelled and errored requests go through the hold
 (their prompt KV arrived whole and decode never writes the prompt's full pages; the landing check guards it); a
@@ -181,6 +190,9 @@ MAX_STALE_POPS = 64  # outdated heap entries dropped per step at most
 RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this far apart
 MAX_WINDOWS = 64  # completed step windows kept for the next `precopy_plan` at most (the directory uses the last 10)
 MAX_RELEASES = 8  # release_block_pages calls one step makes at most (one per landed range)
+POOLED_WINDOWS = 10  # completed step windows whose steps the pooled p99s cover
+STEP_LOG_ENV = "TRTLLM_KV_POOL_GEN_STEP_LOG"
+STEP_LOG_MAX_LINES = 2_000_000
 #: The gen source (see the module doc): nixl (the default in unique mode) | none (the default in copy mode, where this
 #: rank owns nothing). The NIC settings of its agent alone, and how long the hello waits for its registration.
 GEN_SOURCE_ENV = "TRTLLM_KV_POOL_GEN_SOURCE"
@@ -557,6 +569,68 @@ class GenDirectory:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# the per-step log (gates only)
+
+
+class StepLog:
+    """STEP_LOG_ENV's file (see the module doc). `handed` (the executor thread, once per step with pre-copy work)
+    keeps a line until its iteration's host and device times are in; `tick` (every step) passes the executor's latest
+    times -- host of iteration it - 1, device of it - 2 -- and writes what is complete, a block at most once a
+    second."""
+
+    COLUMNS = ("iter", "wall", "bytes", "slices", "max_slice_bytes", "quiet", "d2h_1s_bps", "d2h_10s_bps", "host_ms",
+               "device_ms")
+
+    def __init__(self, path: str, *, max_lines: int = STEP_LOG_MAX_LINES, clock: Callable[[], float] = time.time):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self._f = open(path, "w")
+        self._f.write("\t".join(self.COLUMNS) + "\n")
+        self._clock = clock
+        self._max = int(max_lines)
+        self._pending: Deque[list] = deque()
+        self._out: List[str] = []
+        self._flushed = clock()
+        self.lines = self.dropped = 0
+
+    def handed(self, it: int, wall: float, nbytes: int, slices: int, max_slice: int, quiet: bool, rate_1s: float,
+               rate_10s: float) -> None:
+        self._pending.append([int(it), round(wall, 4), int(nbytes), int(slices), int(max_slice), int(quiet),
+                              int(rate_1s), int(rate_10s), None, None])
+
+    def tick(self, it: int, host_ms: Optional[float], device_ms: Optional[float]) -> None:
+        for row in self._pending:
+            if row[0] == it - 1 and host_ms is not None:
+                row[8] = round(float(host_ms), 3)
+            elif row[0] == it - 2 and device_ms is not None:
+                row[9] = round(float(device_ms), 3)
+        while self._pending and self._pending[0][0] <= it - 2:
+            self._emit(self._pending.popleft())
+        if self._out and self._clock() - self._flushed >= 1.0:
+            self.flush()
+
+    def _emit(self, row: list) -> None:
+        if self.lines >= self._max:
+            self.dropped += 1
+            return
+        self.lines += 1
+        self._out.append("\t".join("" if v is None else str(v) for v in row))
+
+    def flush(self) -> None:
+        if self._out:
+            self._f.write("\n".join(self._out) + "\n")
+            self._f.flush()
+            self._out = []
+        self._flushed = self._clock()
+
+    def close(self) -> None:
+        while self._pending:
+            self._emit(self._pending.popleft())
+        self.flush()
+        self._f.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # the data path: how a step's pieces reach the host (the seam between the schedule and the bytes)
 
 
@@ -889,7 +963,8 @@ class GenPool:
                  tunables: Optional[GenTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
                  strict: bool = False, on_close: Optional[Callable[[], None]] = None, path=None,
-                 pool_pages: int = 0, source=None):
+                 pool_pages: int = 0, source=None, step_log: Optional[StepLog] = None,
+                 step_times: Optional[Callable[[], Tuple[int, Optional[float], Optional[float]]]] = None):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -951,6 +1026,17 @@ class GenPool:
         self._streak_quiet = 0  # quiet steps of the current refused-admission streak while pages were held
         self._windows_log: Deque[list] = deque(maxlen=20)  # the last completed step windows (reported)
         self.source = source  # the gen source (NixlGenSource) or None
+        self.step_log = step_log
+        # (the executor's iteration, its latest host step ms, its latest device step ms); without it: this pool's tick
+        # count and the step it measured
+        self._step_times = step_times
+        self._ticks = 0
+        self._last_dt: Optional[float] = None
+        self._d2h_1s: Deque[Tuple[float, int]] = deque()
+        self._d2h_10s: Deque[Tuple[float, int]] = deque()
+        self._d2h_sums = [0, 0]
+        self._pool_windows: Deque[Tuple[List[float], List[float]]] = deque(maxlen=POOLED_WINDOWS)
+        self._pooled: Optional[dict] = None  # the pooled p99s, sent with each step_windows report
         self._generations = itertools.count(1)
         self._release_q: Deque[_Req] = deque()  # held requests with blocks the pool no longer needs (under the lock)
         self._partial_ok = True  # until a cache without release_block_pages is seen
@@ -1164,6 +1250,8 @@ class GenPool:
                 self._use_hist[min(100, handed * 100 // max(1, self._step_pages))] += 1
         if pieces:
             self.path.submit(pieces)
+        if self.step_log is not None:
+            self._log_step(now, pieces)
         if now - self._audit_at >= AUDIT_PERIOD_S:
             self._audit_at = now
             self._audit(now)
@@ -1176,6 +1264,8 @@ class GenPool:
     def _tick(self, now: float) -> None:
         was_quiet = self._step_quiet  # the step that just ended
         dt = self.model.tick(now)
+        self._ticks += 1
+        self._last_dt = dt
         if dt is not None and self._prev_window is not None:
             self._note_step(dt, *self._prev_window)
         answered = self._quota_next
@@ -1224,6 +1314,25 @@ class GenPool:
                 with self._lock:
                     self._inbox.append(("deficit_end", ))
 
+    def _log_step(self, now: float, pieces) -> None:
+        """The per-step log's line for this step (the executor thread: a few appends, a block write a second)."""
+        if self._step_times is not None:
+            it, host_ms, device_ms = self._step_times()
+        else:
+            it, host_ms, device_ms = self._ticks, None if self._last_dt is None else 1e3 * self._last_dt, None
+        self.step_log.tick(int(it), host_ms, device_ms)
+        if not pieces:
+            return
+        sizes = [hi - lo for _, lo, hi in pieces]
+        nbytes = sum(sizes) * self.page_bytes
+        for q, span, k in ((self._d2h_1s, 1.0, 0), (self._d2h_10s, 10.0, 1)):
+            q.append((now, nbytes))
+            self._d2h_sums[k] += nbytes
+            while q and q[0][0] <= now - span:
+                self._d2h_sums[k] -= q.popleft()[1]
+        self.step_log.handed(int(it), self._wall(), nbytes, len(sizes), max(sizes) * self.page_bytes,
+                             self._step_quiet, self._d2h_sums[0] / 1.0, self._d2h_sums[1] / 10.0)
+
     def _note_step(self, dt: float, window: int, quiet: bool) -> None:
         """A measured step into its window (executor thread)."""
         if self._window is None or self._window[0] != window:
@@ -1238,9 +1347,16 @@ class GenPool:
             return
         row = [int(w[0]), round(float(np.median(w[1])), 6) if w[1] else 0.0, len(w[1]),
                round(float(np.median(w[2])), 6) if w[2] else 0.0, len(w[2])]
+        self._pool_windows.append((w[1], w[2]))
+        active = [x for a, _ in self._pool_windows for x in a]
+        quiet = [x for _, q in self._pool_windows for x in q]
+        pooled = {"quiet_p99_s": round(float(np.percentile(quiet, 99)), 6) if quiet else 0.0,
+                  "active_p99_s": round(float(np.percentile(active, 99)), 6) if active else 0.0,
+                  "quiet_n": len(quiet), "active_n": len(active), "windows": len(self._pool_windows)}
         with self._lock:
             self._windows.append(row)
             self._windows_log.append(row)
+            self._pooled = pooled
         self._count("step_windows")
 
     def report_deficit(self, pool_group: int, pages: int, request=None) -> None:
@@ -1756,10 +1872,12 @@ class GenPool:
             st.more = False
             windows = list(self._windows)
             self._windows.clear()
+            pooled = dict(self._pooled) if windows and self._pooled else None
         self._count("plans")
+        extra = {} if pooled is None else {"pooled": pooled}
         reply = self.directory.request("precopy_plan", rid=st.urid, gen=list(st.gen), pages=st.blocks,
                                        step_s=round(self.model.step_s, 6),
-                                       tok_per_step=round(self.model.tok_per_step, 4), step_windows=windows)
+                                       tok_per_step=round(self.model.tok_per_step, 4), step_windows=windows, **extra)
         status = str(reply.get("status"))
         self._count(f"plan_{status}" if status in ("ok", "wait", "gone", "refused") else "plan_unknown")
         with self._lock:
@@ -1952,6 +2070,8 @@ class GenPool:
         else:
             self.pump()
         self._report(final=True)
+        if self.step_log is not None:
+            self.step_log.close()
         if self.source is not None:
             self.source.close()
         if _ACTIVE is self:
@@ -1982,6 +2102,10 @@ class GenPool:
                           "bps": round(self._quota_bps), "quiet": list(self._quiet) if self._quiet else None,
                           "use_pct_hist": sparse(self._use_hist)},
                 "admission_waits_steps_hist": sparse(self._wait_hist), "step_windows": windows,
+                "pooled": self._pooled,
+                "step_log": None if self.step_log is None else {"path": self.step_log.path,
+                                                                "lines": self.step_log.lines,
+                                                                "dropped": self.step_log.dropped},
                 "model": {"step_s": round(self.model.step_s, 6), "tok_per_step": round(self.model.tok_per_step, 4),
                           "measured": self.model.measured},
                 "path": getattr(self.path, "kind", "?"),
@@ -2124,11 +2248,21 @@ def create_for_executor(executor) -> Optional[GenPool]:
         mover.close()
 
     fa_slots = int(getattr(kv_layout.group(layout.fa_groups[0]).regions[0], "num_slots", 0) or 0)
+    step_log = None
+    pattern = os.environ.get(STEP_LOG_ENV, "").strip()
+    if pattern:
+        path = pattern.replace("{instance}", str(instance)).replace("{rank}", str(rank))
+        step_log = StepLog(path if path != pattern else f"{pattern}.{instance}.{rank}.tsv")
+
+    def step_times():
+        return (int(getattr(executor, "iter_counter", 0) or 0), getattr(executor, "_latest_host_step_time_ms", None),
+                getattr(executor, "_latest_prev_device_step_time_ms", None))
+
     pool = GenPool(directory=directory, layout=layout, fa_regions=regions, machine=machine, gen=(str(instance), rank),
                    arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
                                                      batch_pages=cap, max_inflight=2),
                    quota_gibps=s.precopy_gibps, lead_s=s.precopy_lead_s, tunables=tun,
-                   on_close=release, pool_pages=fa_slots, source=source)
+                   on_close=release, pool_pages=fa_slots, source=source, step_log=step_log, step_times=step_times)
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "

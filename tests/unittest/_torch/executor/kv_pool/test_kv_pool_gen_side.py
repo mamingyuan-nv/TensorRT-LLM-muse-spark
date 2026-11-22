@@ -480,13 +480,21 @@ def test_quiet_windows_stop_every_rank_s_copies_by_the_wall_clock_and_their_medi
         w.receive(w.request(700 + r, blocks=2, rank=r, max_new=1), r)
     w.step(1)
     for r, client in enumerate(w.clients):
-        rows = [row for p in client.ops("precopy_plan") for row in p["step_windows"]]
+        plans = client.ops("precopy_plan")
+        rows = [row for p in plans for row in p["step_windows"]]
         assert [row[0] for row in rows] == [0, 1, 2]  # windows 0-2 complete (3 is running), each reported once
         scale = 1 + 0.02 * r
         for window, active_median, active_n, quiet_median, quiet_n in rows[1:]:
             assert quiet_n >= 4 and active_n >= 14
             assert quiet_median == pytest.approx(0.04 * scale) and active_median == pytest.approx(0.05 * scale)
         assert w.pools[r].counts["step_windows"] == 3
+        # the pooled p99s go with each step_windows report (and only then), over every completed window's steps
+        assert all(("pooled" in p) == bool(p["step_windows"]) for p in plans)
+        pooled = [p["pooled"] for p in plans if p["step_windows"]][-1]
+        assert pooled["windows"] == 3 and pooled["quiet_n"] == sum(row[4] for row in rows)
+        assert pooled["active_n"] == sum(row[2] for row in rows)
+        assert pooled["quiet_p99_s"] == pytest.approx(0.04 * scale) and pooled["active_p99_s"] == pytest.approx(
+            0.05 * scale)
     pool = w.pools[0]  # refused admissions on rank 0 while it still holds pages, from a quiet step on
     while not is_quiet(w.t):
         w.step(1, dt=0.05)
@@ -860,6 +868,43 @@ def test_the_nic_gen_source_registers_the_pool_with_its_own_agent_and_describes_
     monkeypatch.setenv(gs.GEN_SOURCE_ENV, "fabric")
     with pytest.raises(ValueError, match="nixl or none"):
         make(unique)
+
+
+def test_the_step_log_has_a_line_per_step_with_pre_copy_work_with_its_burst_its_rates_and_its_times(world, tmp_path):
+    """TRTLLM_KV_POOL_GEN_STEP_LOG's file: one line per step that handed pre-copy work -- the executor's iteration,
+    bytes, slices, the largest slice, quiet, the D2H rate over the last 1 s and 10 s -- completed with that iteration's
+    host step time (the executor has it one iteration later) and device step time (two later); none for a step
+    without work; written in blocks."""
+    w = world(pages_per_step=4, lead_s=0.0, task_pages=2)
+    log = gs.StepLog(str(tmp_path / "steps.tsv"))
+    w.pool.step_log = log
+    ticks = {"n": 0}
+
+    def step_times():  # as the executor reads them: host of iteration it - 1, device of it - 2
+        ticks["n"] += 1
+        it = 1000 + ticks["n"]
+        return it, 10.0 * (it - 1), 20.0 * (it - 2)
+
+    w.pool._step_times = step_times
+    for rid in (51, 52):
+        req = w.request(rid, blocks=6, max_new=1)
+        w.receive(req)
+        assert not w.terminate(req)
+    w.until(lambda: len(w.freed_rids) == 2)
+    w.step(3)  # steps without work: no lines
+    log.close()
+    rows = [line.split("\t") for line in (tmp_path / "steps.tsv").read_text().splitlines()]
+    assert rows[0] == list(gs.StepLog.COLUMNS) and len(rows) - 1 == log.lines
+    body = [dict(zip(rows[0], r)) for r in rows[1:]]
+    assert sum(int(b["bytes"]) for b in body) == 12 * PAGE and all(int(b["bytes"]) <= 4 * PAGE for b in body)
+    for b in body:
+        it = int(b["iter"])
+        assert int(b["max_slice_bytes"]) <= int(b["bytes"]) and int(b["slices"]) >= 1 and b["quiet"] == "0"
+        assert float(b["host_ms"]) == pytest.approx(10.0 * it) and float(b["device_ms"]) == pytest.approx(20.0 * it)
+        assert int(b["d2h_1s_bps"]) >= int(b["bytes"]) and int(b["d2h_10s_bps"]) > 0
+    iters = [int(b["iter"]) for b in body]
+    assert iters == sorted(iters) and len(iters) == len(set(iters))
+    assert w.pool.stats()["step_log"] == {"path": log.path, "lines": log.lines, "dropped": 0}
 
 
 # ---------------------------------------------------------------------------------------------------------------
