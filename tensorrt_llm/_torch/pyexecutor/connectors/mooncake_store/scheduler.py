@@ -50,7 +50,6 @@ from ..l1_peer.protocol import PeerLoad
 from .config import MooncakeStoreConnectorConfig
 from .fork_snapshot import ForkSnapshots
 from .gen_relay import gen_relay_enabled, lease_floor_blocks
-from .inflight import INFLIGHT_HOLD_ENV
 from .keys import BlockHashChain, ReuseScope
 from .lru_rules import DECODE_END_REFRESH_ENV
 from .metadata import (
@@ -339,7 +338,6 @@ class _RequestState:
         "resume_window",
         "peer_tokens",
         "peer_donor",
-        "held",
     )
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
@@ -407,8 +405,6 @@ class _RequestState:
         #: rank (-1: none).
         self.peer_tokens = 0
         self.peer_donor = -1
-        #: In-flight holds (inflight.py): whether this request's hold went to the evictor.
-        self.held = False
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
@@ -465,13 +461,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 f"mooncake-store gen relay: context-only requests lease their full-attention blocks from block "
                 f"{self._lease_floor} ({self._lease_floor * self._tokens_per_block} tokens) to the evictor"
             )
-        #: In-flight holds (inflight.py): each request sends its prompt path to the evictor at its lookup. Decode-end
-        #: refresh (lru_rules.py): the frontend names a finished request to the evictor. Both need its endpoint to name
-        #: the request, and the pool evictor.
-        self._inflight_hold = os.environ.get(INFLIGHT_HOLD_ENV, "0") == "1" and self._attach_endpoints
-        self._endpoint_rid = self._attach_endpoints and (
-            self._inflight_hold or os.environ.get(DECODE_END_REFRESH_ENV, "0") == "1"
-        )
+        #: Decode-end refresh (lru_rules.py): the frontend names a finished request to the pool evictor, so its
+        #: endpoint names the request too.
+        self._endpoint_rid = self._attach_endpoints and os.environ.get(DECODE_END_REFRESH_ENV, "0") == "1"
         self._resave_min_tokens = int(os.environ.get(RESAVE_MIN_TOKENS_ENV, "0"))
         self._endpoint_gc = os.environ.get(ENDPOINT_GC_ENV, "0") == "1"
         #: ENDPOINT_GC_EXACT_ENV: retire the resumed-from window only at a whole stored end; decision counts since the
@@ -632,8 +624,6 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             Tokens the store can supply, and `False` for a synchronous load.
         """
         found = self._lookup(request, num_computed_tokens)
-        if self._inflight_hold:
-            self._send_hold(request)
         if found is None:
             return 0, False
         if self._sync_offers_refused():
@@ -681,8 +671,6 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         as far as the store's hit, otherwise given back.
         """
         found = self._lookup(request, num_computed_tokens)
-        if self._inflight_hold:
-            self._send_hold(request)
         if self._l1_peer_on:
             peer = self._reserve_from_peer(request, num_computed_tokens, reservation_id, found)
             if peer is not None:
@@ -1231,14 +1219,6 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             l1x.release(request.request_id)
         if state is not None and self._ledger:
             self._log_ledger(state, probes)
-        if state is not None and state.held and not state.saved_window:
-            # No end was listed, so no endpoint will end its hold (inflight.py).
-            publisher = getattr(self._worker, "endpoint_publisher", None)
-            try:
-                if publisher is not None:
-                    publisher.release(self._request_id(state, request.request_id))
-            except Exception as exc:  # noqa: BLE001 - the hold then expires (--hold-ttl-s)
-                logger.warning(f"mooncake-store: in-flight hold release not sent: {type(exc).__name__}: {exc}")
         if self._copy_on_save:
             # Copy-on-save: every page a save reads was copied in its pass, before the pass committed, and anything that
             # reuses a page is ordered after that copy on the GPU. So no page waits for a put: finishing and preemption
@@ -1652,29 +1632,6 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
     def _request_id(state: _RequestState, request_id: int) -> int:
         """The id both roles know the request by (its disaggregated request id when there is one)."""
         return int(getattr(state.request, "py_request_id", request_id))
-
-    def _send_hold(self, request: LlmRequest) -> None:
-        """In-flight hold (inflight.py), once per request, right after its lookup: its prompt path, where its
-        full-attention hit stopped, and from where it writes. A request the lookup left without state saves nothing."""
-        state = self._requests.get(request.request_id)
-        if state is None or state.held:
-            return
-        publisher = getattr(self._worker, "endpoint_publisher", None)
-        tokens_per_block = self._tokens_per_block
-        end = min(state.prompt_len // tokens_per_block, len(state.chain.hashes))
-        if publisher is None or end <= 0:
-            return
-        found = state.found
-        last = (state.prompt_len - 1) // tokens_per_block
-        # Where the probe met the first missing full-attention block, when this rank's probe says so exactly.
-        stop = found.fa_end if found is not None and state.fa_end_exact and 0 <= found.fa_end < min(last, end) else -1
-        write_from = state.fa_stored[1] if state.fa_stored is not None else state.local_tokens // tokens_per_block
-        state.held = True
-        try:
-            publisher.hold(self._request_id(state, request.request_id), state.chain.hashes, end,
-                           min(write_from, end), stop)
-        except Exception as exc:  # noqa: BLE001 - the evictor is advisory: a lookup must not fail on it
-            logger.warning(f"mooncake-store: in-flight hold not sent: {type(exc).__name__}: {exc}")
 
     def _lease_for(self, state: _RequestState, request_id: int, end: int) -> Optional[Tuple[int, int]]:
         """Gen relay: (lease id, first leasable block) for a context-only request's prompt end, or None.

@@ -47,10 +47,6 @@ for the KV this connector stores:
 * Decode-end refresh (lru_rules.py; TRTLLM_MOONCAKE_STORE_DECODE_END_REFRESH on the context ranks and the frontend):
   an endpoint carries its request id, and when that request's generation response has finished the frontend names
   it (REFRESH_MAGIC); the end and the retained ends on its path are re-aged then, as by a save of the end.
-* In-flight holds (inflight.py; TRTLLM_MOONCAKE_STORE_INFLIGHT_HOLD on the context ranks, --inflight-holds here): a
-  request sends its prompt path at its lookup (HOLD_MAGIC) and the hold ends when its endpoint arrives. Counted
-  always (the chain-break counters); with --inflight-holds protect no held full-attention block is removed, so an
-  end evicted while a request that relies on its blocks is in flight no longer leaves that request's end over holes.
 * Every remove is `batch_remove(keys, force=False)`. There is no force path:
   a leased (read in flight) or incomplete (put in flight) key is never removed.
 * Demotion (L1-exclusive, l1_exclusive.py): a rank whose asynchronous load brought every full-attention block of a
@@ -116,7 +112,6 @@ from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Se
 from tensorrt_llm.logger import logger
 
 from .config import _resolve_indirect_address, local_address
-from .inflight import DEFAULT_HOLD_TTL_S, HOLD_MAGIC, HOLD_MODES, InflightHolds, hold_message, release_message
 from .keys import HASH_DIGEST_BYTES
 from .lru_rules import REFRESH_MAGIC, DecodeEndRefresh, EvictionAges
 from .scheduler import EVICTOR_ENV
@@ -258,14 +253,13 @@ def endpoint_message(
     fork: bool = False,
     lease: Optional[Tuple[int, int]] = None,
     request_id: Optional[int] = None,
-    origin: int = 0,
 ) -> List[bytes]:
     """The frames one saved prompt end travels as: tag, JSON header, the chain hashes of blocks [0, end_block).
 
     `fork` marks a fork snapshot (fork_snapshot.py); the header carries it only then. `lease` (gen relay): (the
     disaggregated request id, the first leasable block) of a context-only request whose prompt a generation server
-    now holds; the header carries it only then. `request_id` (decode-end refresh, in-flight holds): the request whose
-    end this is, with the sender's `origin` (`EndpointPublisher.origin`, which its holds carry too); only then.
+    now holds; the header carries it only then. `request_id` (decode-end refresh): the request whose end this is;
+    only then.
     """
     header = {
         "end": int(end_block),
@@ -281,7 +275,7 @@ def endpoint_message(
         "rank": int(rank),
         **({"fork": True} if fork else {}),
         **({"lease": {"id": int(lease[0]), "from": int(lease[1])}} if lease is not None else {}),
-        **({"rid": int(request_id), "o": int(origin)} if request_id is not None else {}),
+        **({"rid": int(request_id)} if request_id is not None else {}),
     }
     return [MAGIC, json.dumps(header, separators=(",", ":")).encode(), b"".join(hashes[:end_block])]
 
@@ -376,10 +370,6 @@ class Removal:
     commit_keys: List[str]
     rest_keys: List[str]
     key_bytes: Dict[str, int] = field(default_factory=dict)
-    #: The lowest full-attention block the plan removes (the unit's end when none), and the blocks of the unshared
-    #: suffix below it that an in-flight hold kept in the pool (inflight.py, protect mode).
-    fa_from: int = -1
-    kept: int = 0
 
 
 class UnitIndex:
@@ -414,9 +404,6 @@ class UnitIndex:
         #: Set by `add`: the sliding-window pages (layer group, chain hash) the retired end alone held -- the pages the
         #: worker's endpoint GC removes (checksum receipts are swept after them).
         self.last_released: List[Tuple[int, bytes]] = []
-        #: In-flight holds (inflight.py, --inflight-holds protect): whether an in-flight request relies on a
-        #: full-attention block, which then is in no removal plan (None: no holds).
-        self.pinned: Optional[Callable[[bytes], bool]] = None
 
     # ---- intake ----
 
@@ -612,40 +599,26 @@ class UnitIndex:
             k = self.key(g, unit.hash_at(b))
             rest.append(k)
             key_bytes[k] = self.bytes_per_page[g]
-        fa_from, kept = self._fa_suffix(unit, rest, key_bytes)
-        return Removal(unit, commit_keys, rest, key_bytes, fa_from, kept)
+        self._fa_suffix(unit, rest, key_bytes)
+        return Removal(unit, commit_keys, rest, key_bytes)
 
-    def _fa_suffix(self, unit: EndpointUnit, rest: List[str], key_bytes: Dict[str, int]) -> Tuple[int, int]:
+    def _fa_suffix(self, unit: EndpointUnit, rest: List[str], key_bytes: Dict[str, int]) -> None:
         """Full-attention blocks: the suffix of the path no other retained end shares (references only fall along a
-        path, since every end that holds block i holds all blocks before it), down to the first block an in-flight
-        hold pins (a hold's path holds every block below a block it holds, so nothing below goes either).
-
-        Returns (the lowest block listed, or the end; the unshared blocks below it a pin kept).
-        """
+        path, since every end that holds block i holds all blocks before it)."""
         block = unit.end - 1
-        pinned = self.pinned
         while block >= 0 and self.block_refs.get(unit.hash_at(block), 0) <= 1:
-            if pinned is not None and pinned(unit.hash_at(block)):
-                break
             for g in self.global_groups:
                 k = self.key(g, unit.hash_at(block))
                 rest.append(k)
                 key_bytes[k] = self.bytes_per_page[g]
             block -= 1
-        fa_from = block + 1
-        kept = 0
-        if pinned is not None:
-            while block >= 0 and self.block_refs.get(unit.hash_at(block), 0) <= 1:
-                kept += 1
-                block -= 1
-        return fa_from, kept
 
     def fa_removal(self, unit: EndpointUnit) -> Removal:
         """Demotion: only the full-attention blocks no other retained end shares; no window page, no commit."""
         rest: List[str] = []
         key_bytes: Dict[str, int] = {}
-        fa_from, kept = self._fa_suffix(unit, rest, key_bytes)
-        return Removal(unit, [], rest, key_bytes, fa_from, kept)
+        self._fa_suffix(unit, rest, key_bytes)
+        return Removal(unit, [], rest, key_bytes)
 
     def evicted(self, unit: EndpointUnit) -> None:
         self._forget(unit)
@@ -995,15 +968,12 @@ class LeaseBook:
         out: List[int] = []
         covering = k = 0
         block = top - 1
-        pinned = index.pinned
         while block >= lease.floor:
             while k < len(ancestor_ends) and ancestor_ends[k] > block:
                 covering += 1
                 k += 1
             if index.block_refs.get(unit.hash_at(block), 0) - 1 - covering > 0:
                 break
-            if pinned is not None and pinned(unit.hash_at(block)):
-                break  # an in-flight request relies on it (and on every block below it)
             if not any(lo <= block < hi for lo, hi in removed):
                 out.append(block)
             block -= 1
@@ -1160,12 +1130,6 @@ class EndpointPublisher:
         self._again = zmq.Again
         self._noblock = zmq.NOBLOCK
         self.address = address
-        #: Names this sender: an in-flight hold is keyed by (origin, request id), so request ids local to a process
-        #: (non-disaggregated) cannot collide across ranks (inflight.py).
-        self.origin = int.from_bytes(os.urandom(8), "little") >> 1
-        #: In-flight holds sent, and releases (inflight.py; dropped messages count in `dropped`).
-        self.holds = 0
-        self.releases = 0
         self.sent = 0
         self.dropped = 0
         #: Demotions sent and blocks undemoted (L1-exclusive; dropped messages count in `dropped`).
@@ -1222,7 +1186,6 @@ class EndpointPublisher:
             fork=bool(getattr(endpoint, "fork", False)),
             lease=_endpoint_lease(endpoint, end) if clean else None,
             request_id=rid,
-            origin=self.origin if rid is not None else 0,
         )
         with self._lock:
             try:
@@ -1242,7 +1205,6 @@ class EndpointPublisher:
                     + (f", demotions sent {self.demoted}" if self.demoted else "")
                     + (f", receipts announced {self.receipts_sent} (dropped {self.receipts_dropped})"
                        if self.receipts_sent or self.receipts_dropped else "")
-                    + (f", in-flight holds {self.holds} (releases {self.releases})" if self.holds else "")
                 )
 
     def demote(self, end_hash: bytes, blocks: int, reply: Optional[str] = None,
@@ -1274,22 +1236,6 @@ class EndpointPublisher:
             self.receipts_sent += len(entries)
         else:
             self.receipts_dropped += len(entries)
-
-    def hold(self, request_id: int, hashes: Sequence[bytes], end: int, write_from: int, stop: int) -> None:
-        """In-flight hold (inflight.py): request `request_id`, just looked up, relies on its prompt path, the chain
-        hashes of blocks [0, end); it writes from `write_from`, its full-attention hit stopped at `stop` (-1: unknown).
-        Called once per request at its lookup; never blocks (a message the socket cannot queue is dropped and
-        counted)."""
-        frames = hold_message(origin=self.origin, request_id=request_id, rank=self._worker._rank,
-                              path=b"".join(hashes[:end]), end=end, write_from=write_from, stop=stop)
-        if self._send(frames):
-            self.holds += 1
-
-    def release(self, request_id: int) -> None:
-        """In-flight hold: request `request_id` finished without listing a prompt end, so no endpoint will end its
-        hold."""
-        if self._send(release_message(origin=self.origin, request_id=request_id, rank=self._worker._rank)):
-            self.releases += 1
 
     def _send(self, frames: List[bytes]) -> bool:
         with self._lock:
@@ -1352,8 +1298,6 @@ class PoolEvictor:
         receipt_scan_s: float = DEFAULT_RECEIPT_SCAN_S,
         exist: Optional[Callable[[List[str]], List[int]]] = None,
         put_receipt: Optional[Callable[[str, int], bool]] = None,
-        inflight_holds: str = "count",
-        hold_ttl_s: float = DEFAULT_HOLD_TTL_S,
     ):
         if not 0.0 < low < high <= 1.0:
             raise ValueError(f"need 0 < low < high <= 1, got low={low} high={high}")
@@ -1429,10 +1373,6 @@ class PoolEvictor:
         #: (reported every 30 s; no decision reads it).
         self.refresh = DecodeEndRefresh(self.index, clock=clock)
         self.ages = EvictionAges()
-        #: In-flight holds and the chain-break counters (inflight.py): empty unless context ranks send holds.
-        self.holds = InflightHolds(self.index, mode=inflight_holds, ttl_s=hold_ttl_s, clock=clock)
-        if self.holds.protect:
-            self.index.pinned = self.holds.pinned
 
     # ---- checksum receipts ----
 
@@ -1719,14 +1659,12 @@ class PoolEvictor:
                 f"tokens indexed (end block {unit.end}), ordered {self.index.demote_small_s:g} s older"
             )
         if "rid" in header:
-            # Its request is named (lru_rules.py, inflight.py): the end holds the request's path from now on, and its
-            # generation's finish re-ages it.
+            # Its request is named (lru_rules.py): its generation's finish re-ages it.
             try:
-                rid, origin = int(header["rid"]), int(header.get("o", 0))
+                rid = int(header["rid"])
             except (TypeError, ValueError):
                 self.stats["malformed"] += 1
             else:
-                self.holds.end((origin, rid), landed=True)
                 self.refresh.saved(rid, unit)
         if self.garbage:
             # A save stored (or found) these keys again for a retained end: they are no longer garbage.
@@ -1752,35 +1690,15 @@ class PoolEvictor:
                 return
             self.leases.grant(lease_id, floor, unit, int(header.get("rank", -1)), self._clock())
 
-    def rule_message(self, tag: bytes, header: dict, blob: bytes) -> None:
-        """A decode-end refresh from the frontend (REFRESH_MAGIC, lru_rules.py) or an in-flight hold from a context
-        rank (HOLD_MAGIC, inflight.py)."""
-        if tag == REFRESH_MAGIC:
-            try:
-                ids = [int(request_id) for request_id in header["ids"]]
-            except (KeyError, TypeError, ValueError):
-                self.stats["malformed"] += 1
-                return
-            for request_id in ids:
-                self.refresh.finished(request_id)
+    def refresh_message(self, header: dict) -> None:
+        """A decode-end refresh from the frontend (REFRESH_MAGIC, lru_rules.py): requests whose generation finished."""
+        try:
+            ids = [int(request_id) for request_id in header["ids"]]
+        except (KeyError, TypeError, ValueError):
+            self.stats["malformed"] += 1
             return
-        ended = self.holds.message(header, blob)
-        if ended is not None:
-            self._give_back(ended)
-
-    def _give_back(self, hold) -> None:
-        """A hold was released without its end (protect mode): remove the blocks it alone kept in the pool."""
-        orphans = self.holds.orphans(hold)
-        if not orphans or not self.index.namespaces:
-            return
-        groups = self.index.global_groups
-        keys = [self.index.key(g, block_hash) for block_hash in orphans for g in groups]
-        now = self._clock()
-        for key, rc in zip(keys, self._remove_keys(keys)):
-            if rc == 0:
-                self.holds.stats["orphans_removed"] += 1
-            elif rc in IN_USE:
-                self.garbage[key] = (now + GARBAGE_RETRY_S, 0)
+        for request_id in ids:
+            self.refresh.finished(request_id)
 
     def demote(self, header: dict) -> None:
         """Queue the end a demotion names (a retained, clean unit at least `blocks` deep); anything else is ignored."""
@@ -1896,8 +1814,6 @@ class PoolEvictor:
 
     def _retry_garbage(self, now: float) -> None:
         due = [k for k, (at, _) in self.garbage.items() if at <= now]
-        if due and self.holds.refs:
-            due = self._garbage_past_holds(due, now)
         for key, rc in zip(due, self._remove_keys(due)):
             at, tries = self.garbage.pop(key)
             if rc == 0:
@@ -1906,25 +1822,6 @@ class PoolEvictor:
                 self.garbage[key] = (now + GARBAGE_RETRY_S, tries + 1)
             elif rc in IN_USE:
                 self.stats["garbage_given_up"] += 1
-
-    def _garbage_past_holds(self, due: List[str], now: float) -> List[str]:
-        """The due garbage keys minus the full-attention ones an in-flight hold covers: protect mode keeps them (no
-        longer garbage: a request relies on them); count mode removes them as before and remembers it."""
-        fa_prefixes = {self.index.namespaces[g] for g in self.index.global_groups if g in self.index.namespaces}
-        out, held = [], []
-        for key in due:
-            prefix, _, tail = key.rpartition("/")
-            if prefix in fa_prefixes and len(tail) == 2 * HASH_DIGEST_BYTES:
-                block_hash = bytes.fromhex(tail)
-                if self.holds.pinned(block_hash):
-                    held.append(block_hash)
-                    if self.holds.protect:
-                        self.garbage.pop(key, None)
-                        self.holds.stats["garbage_kept"] += 1
-                        continue
-            out.append(key)
-        self.holds.note_removed(held, now)
-        return out
 
     def evict_unit(self, unit: EndpointUnit, now: float) -> Optional[int]:
         """Evict one unit, commit first. Returns the bytes freed, or None if it is in use (nothing removed)."""
@@ -1957,10 +1854,6 @@ class PoolEvictor:
             results = list(zip(plan.commit_keys, answers))
         else:
             results = []
-        # In-flight holds (inflight.py): what a pin kept, or (count mode) the held blocks this removes.
-        self.holds.stats["kept_blocks"] += plan.kept
-        if self.holds.refs and 0 <= plan.fa_from < unit.end:
-            self.holds.note_removed((unit.hash_at(b) for b in range(plan.fa_from, unit.end)), now)
         # Committed (or nothing of the unit is exclusive): the rest is unreachable for new lookups.
         results += list(zip(plan.rest_keys, self._remove_keys(plan.rest_keys)))
         freed = 0
@@ -1988,7 +1881,6 @@ class PoolEvictor:
         self._scan_receipts(now)
         self.leases.expire(now)
         self.refresh.expire(now)
-        self.holds.expire(now)
         allocated, capacity = self._fill()
         if capacity <= 0 or allocated <= self.high * capacity:
             return 0
@@ -2062,8 +1954,6 @@ class PoolEvictor:
             f"allocated={int(allocated)} capacity={int(capacity)}"
             + (f" fork_units={index.fork_retained} fork_added={index.fork_added}" if index.fork_added else "")
             + (f" receipt_pages={len(self.receipts)}" if self.receipt_stats["received"] else "")
-            + (f" holds={len(self.holds.holds)} held_blocks={len(self.holds.refs)}"
-               if self.holds.stats["holds"] else "")
             + f" t={time.time():.3f}"
         )
 
@@ -2096,7 +1986,8 @@ class PoolEvictor:
         )
 
     def _clock_report(self) -> str:
-        """The LRU clock (lru_rules.py) and the in-flight holds (inflight.py), when they have anything to say."""
+        """The LRU clock (lru_rules.py): the measured eviction age and the decode-end refresh, when they have anything
+        to say."""
         out = ""
         ages = self.ages
         if ages.median is not None:
@@ -2104,8 +1995,6 @@ class PoolEvictor:
         refresh = self.refresh.stats
         if refresh["saved"] or refresh["unknown"] or refresh["early"]:
             out += f"; {self.refresh.report()}"
-        if self.holds.stats["holds"] or self.holds.stats["malformed"]:
-            out += f"; {self.holds.report()}"
         return out
 
     def _receipt_report(self) -> str:
@@ -2197,7 +2086,6 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
         f"pass every {interval:g}s, removes with force=False only"
         + (f", small-unit demotion: ends under {evictor.index.demote_small_tokens} tokens ordered "
            f"{evictor.index.demote_small_s:g} s older" if evictor.index.demote_small_tokens else "")
-        + f", in-flight holds (if context ranks send them): {evictor.holds.mode}"
     )
     poller = zmq.Poller()
     poller.register(pull, zmq.POLLIN)
@@ -2231,16 +2119,16 @@ def serve(evictor: PoolEvictor, bind: str, *, interval: float, stop: Optional[th
                     except zmq.Again:
                         break
                     if len(frames) != 3 or frames[0] not in (MAGIC, DEMOTE_MAGIC, UNDEMOTE_MAGIC, RECEIPT_MAGIC,
-                                                             REFRESH_MAGIC, HOLD_MAGIC):
+                                                             REFRESH_MAGIC):
                         evictor.stats["malformed"] += 1
                         continue
-                    if frames[0] in (REFRESH_MAGIC, HOLD_MAGIC):
+                    if frames[0] == REFRESH_MAGIC:
                         try:
                             header = json.loads(frames[1])
                         except ValueError:
                             evictor.stats["malformed"] += 1
                             continue
-                        evictor.rule_message(frames[0], header, frames[2])
+                        evictor.refresh_message(header)
                         continue
                     if frames[0] == RECEIPT_MAGIC:
                         evictor.receive_receipts(json.loads(frames[1]), frames[2])
@@ -2308,13 +2196,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--demote-small-tokens", type=int, default=0,
                         help="order prompt ends shallower than this many tokens --demote-small-s older (0: off)")
     parser.add_argument("--demote-small-s", type=float, default=300.0)
-    parser.add_argument("--inflight-holds", choices=HOLD_MODES, default="count",
-                        help="what the context ranks' in-flight holds (TRTLLM_MOONCAKE_STORE_INFLIGHT_HOLD) do: count "
-                             "= the chain-break counters only; protect = also keep every full-attention block an "
-                             "in-flight request relies on (inflight.py)")
-    parser.add_argument("--hold-ttl-s", type=float, default=DEFAULT_HOLD_TTL_S,
-                        help="an in-flight hold whose request's end never arrives is dropped after this long, removing "
-                             "nothing (its request may still be running)")
     parser.add_argument("--relay-bind", default="",
                         help="gen relay: ZMQ ROUTER endpoint generation ranks release their leases on (e.g. "
                              "tcp://0.0.0.0:0; empty: off, leases context ranks send are still honoured but expire)")
@@ -2402,7 +2283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                           lease_min_age_s=args.lease_min_age_s, relay_liveness_s=args.relay_liveness_s,
                           receipt_cap=args.receipt_cap, receipt_sweep_s=args.receipt_sweep_s,
                           receipt_grace_s=args.receipt_grace_s, receipt_scan_s=args.receipt_scan_s, exist=exist,
-                          put_receipt=put_receipt, inflight_holds=args.inflight_holds, hold_ttl_s=args.hold_ttl_s)
+                          put_receipt=put_receipt)
     try:
         serve(evictor, args.bind, interval=args.interval, address_file=args.address_file, fill=fill,
               relay_bind=args.relay_bind or None, relay_address_file=args.relay_address_file)
