@@ -109,6 +109,7 @@ from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Se
 from tensorrt_llm.logger import logger
 
 from .config import _resolve_indirect_address, local_address
+from .eviction_ages import EvictionAges
 from .keys import HASH_DIGEST_BYTES
 from .scheduler import EVICTOR_ENV
 
@@ -343,6 +344,9 @@ class EndpointUnit:
     version: int = 0
     #: A fork snapshot (the header's "fork"): the window at a point inside a prompt, never demoted as small.
     fork: bool = False
+    #: When it was last pushed into the LRU order (`UnitIndex._push`), on the evictor's clock: read only by the
+    #: eviction-age report (eviction_ages.py).
+    stamp: float = 0.0
 
     def hash_at(self, block: int) -> bytes:
         return self.path[block * HASH_DIGEST_BYTES : (block + 1) * HASH_DIGEST_BYTES]
@@ -432,6 +436,7 @@ class UnitIndex:
         self._version += 1
         unit.version = self._version
         unit.priority = self._priority(unit)
+        unit.stamp = self._clock()
         heapq.heappush(self._heap, (unit.priority, unit.version, unit.uid))
 
     def add(self, header: dict, path: bytes) -> Optional[EndpointUnit]:
@@ -1343,6 +1348,8 @@ class PoolEvictor:
         self.receipt_stats = {"received": 0, "unstored": 0, "absent": 0, "back": 0, "removed": 0, "gone": 0,
                               "leased": 0, "reput": 0, "reput_failed": 0, "forgotten": 0, "swept_pages": 0,
                               "sweep_held": 0, "scanned": 0, "orphans": 0, "probe_failed": 0}
+        #: The measured LRU eviction age of ordinary ends (eviction_ages.py): reported every 30 s; no decision reads it.
+        self.ages = EvictionAges()
 
     # ---- checksum receipts ----
 
@@ -1785,6 +1792,8 @@ class PoolEvictor:
         self.stats["removed_bytes"] += freed
         self.stats["max_unit_bytes"] = max(self.stats["max_unit_bytes"], freed)
         self.period_max_unit_bytes = max(self.period_max_unit_bytes, freed)
+        if unit.clean and not self.index.is_small(unit):
+            self.ages.add(now - unit.stamp)
         if not self.engaged:
             self.engaged = True
             _note(
@@ -1931,6 +1940,7 @@ class PoolEvictor:
                if self.leases.stats["granted"] or self.leases.stats["release_unknown"] else "")
             + self._receipt_report()
             + self._largest_end_report()
+            + self.ages.report()
         )
 
     def _receipt_report(self) -> str:
