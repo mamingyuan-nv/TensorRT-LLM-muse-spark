@@ -33,7 +33,8 @@ seed (a plan) and at random besides: a context request cancelled, failing its se
 hand-off, a load copy that fails (the request runs again), a host page one bit off, a NaN in a new block, a
 generation request cancelled or never receiving its KV while the context's hand-off is late, a pre-copy that fails
 and still writes later, a landing check that finds a bit off or answers after the directory gave it up, lookups the
-directory does not answer for a while, slow movers; the generation ranks' steps differ a little.
+directory does not answer for a while, slow movers; the generation ranks' steps differ a little. In the drain one
+more client's NaN is refused only once its long pre-copy is planned, its rank paused meanwhile (NAN_AFTER_PLAN_STEP).
 
 Checked every few steps, from the bytes and the tables, independently of the components' own reasoning:
   bytes     every host-owned page is the truth of its block (I1, I3, I11, I12)
@@ -195,6 +196,14 @@ PEEKS = (130, 210, 300)
 #: Steps sub-agents fork off a session whose turn is in flight, three at once at its whole chain: they read the end
 #: its turn resumed from while that turn's new end lands and supersedes it (I3).
 FORK_BURSTS = (110, 190, 270)
+#: A drain step at which a client turns once more, on a chain of its own long enough that its pre-copy takes its rank
+#: several steps of quota, with a NaN in its last block: the refusal reaches the directory only once that pre-copy is
+#: planned (NAN_WAIT_S at most, below the directory's signature wait) while that rank pauses, so on every seed it drops
+#: segments of planned tasks the rank has not copied yet -- the rank drains them once told which (I20).
+NAN_AFTER_PLAN_STEP = 40
+NAN_AFTER_PLAN_BLOCKS = 6 * SB
+NAN_WAIT_S = 0.6
+NAN_FREEZE_S = 0.1  # the rank pauses its steps as the refusal goes: what it has not copied stays so meanwhile
 #: How long a sub-agent bound at its parent's end waits for that parent: past it, it loads all the same (its parent
 #: may wait for the device pages its sub-agents hold on its context rank, in its gate or after a restart).
 FORK_WAIT_S = 1.5
@@ -362,7 +371,14 @@ class MoverSim:
             self.w.count("slow_checks")
         if header.get("kind") == "sign" and header.get("group") == FA and self._has_nan(header):
             delay += rng.randint(5, 10)  # its refusal comes after the blocks' pre-copy was planned (I20)
+            if str(header.get("rid")) in self.w.hold_nan:
+                header["_nan_until"] = self.w.t + NAN_WAIT_S
         heapq.heappush(self.q, (self.w.t + delay * STEP, next(self._seq), header, payload, on_result))
+
+    def _planned(self, rid: str) -> bool:
+        """Whether the directory planned a pre-copy of `rid` that its generation rank has not reported yet."""
+        req = self.w.d.reqs.get(str(rid))
+        return req is not None and any(t.kind == "pre" and t.state == "planned" for t in req.tasks.values())
 
     def _has_nan(self, header) -> bool:
         return any(b"\x7f" in ctypes.string_at(self.arena.address(Grains(self.machine, *page[0])), 24 << 10)
@@ -379,9 +395,22 @@ class MoverSim:
         return out
 
     def run_due(self) -> None:
+        later = []
         while self.q and self.q[0][0] <= self.w.t + 1e-12:
-            _t, _s, header, payload, on_result = heapq.heappop(self.q)
+            t, s, header, payload, on_result = heapq.heappop(self.q)
+            until = header.get("_nan_until")
+            if until is not None:
+                if self.w.t < until and not self._planned(header["rid"]):
+                    later.append((t + STEP, s, header, payload, on_result))  # until its pre-copy is planned
+                    continue
+                header = {k: v for k, v in header.items() if k != "_nan_until"}
+                turn = self.w.turns.get(int(header["rid"]))
+                if turn is not None and turn.gen is not None:  # its rank pauses: its other tasks stay uncopied
+                    turn.gen.frozen_until = max(turn.gen.frozen_until, self.w.t + NAN_FREEZE_S)
+                self.w.count("nan_refused_planned" if self._planned(header["rid"]) else "nan_refused_unplanned")
             self._run(header, payload, on_result)
+        for item in later:
+            heapq.heappush(self.q, item)
 
     def _run(self, header, payload, on_result) -> None:
         if True:
@@ -455,13 +484,14 @@ class MoverSim:
 
 
 class Session:
-    __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek")
+    __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
         self.burst = False  # a sub-agent of a fork burst: it loads once its parent's turn ended and landed (I3)
         self.after: Optional["Turn"] = None
         self.peek = False  # a client that looks its chain up and goes (no bind)
+        self.nan_planned = False  # NAN_AFTER_PLAN_STEP's client: a NaN refused once its pre-copy is planned (I20)
 
 
 class Turn:
@@ -610,6 +640,7 @@ class GenRank:
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
         self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
+        self.frozen_until = 0.0  # no step of this rank before then (NAN_FREEZE_S)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -649,6 +680,7 @@ class World:
         self.use: Dict[bytes, float] = {}
         self.pinned: Dict[str, set] = {}
         self.lost_seen: set = set()
+        self.hold_nan: set = set()  # requests whose NaN refusal waits for their pre-copy to be planned (I20)
         self.handed: set = set()  # requests whose hand-off the directory took
         self.moved: Dict[str, set] = {}  # blocks of segments that moved to a request at its hand-off (with their sigs)
         self.signed: Dict[str, set] = {}  # blocks each request's writer gave its mover to sign (the movers' sign tasks)
@@ -1075,6 +1107,10 @@ class World:
         ctx.turns.append(t)
         if s.peek:
             t.fault = "peek"
+        elif s.nan_planned:
+            t.fault = "nan"
+            t.max_new = 2  # its decode ends at once: its pre-copy is due, and planned, right after its hand-off
+            self.hold_nan.add(t.drid)
         elif s.burst:
             pass  # its load waits for its parent (`after`): no other fault
         elif len(self.turns) % 3 == 0 and self.fault_plan:
@@ -1303,8 +1339,8 @@ class World:
     # ---- the generation side ----
 
     def _gen_step(self, g: GenRank) -> None:
-        if self.step_no % g.every:
-            return  # between this slower rank's steps
+        if self.step_no % g.every or self.t < g.frozen_until:
+            return  # between this slower rank's steps, or while it pauses (NAN_FREEZE_S)
         for req in g.pool.release_ready():
             self._gen_free(g, int(req.py_request_id))
         for rid, t in list(g.reqs.items()):
@@ -1438,6 +1474,11 @@ class World:
                 self.count("fork_bursts")
         if self.step_no in PEEKS:
             self._peek()
+        if self.step_no == self.steps + NAN_AFTER_PLAN_STEP:
+            nan = self._new_session([], self.t, extra=NAN_AFTER_PLAN_BLOCKS)  # a chain nobody else writes
+            nan.turns, nan.nan_planned = 1, True
+            self._start(nan)
+            self.count("nan_after_plan")
         if self.step_no in REVISITS:
             old = self.rng.choice(self.sessions[:max(1, len(self.sessions) // 2)])
             back = self._new_session(list(old.hashes), self.t, extra=self.rng.randint(1, 3))
@@ -1585,11 +1626,11 @@ SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
 CAUGHT_EVERY_SEED = ("I1", "I2", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16",
-                     "I17", "I18", "I19", "I21", "I22") + LAZY_INVARIANTS  # (pull_lazy's in the pull_lazy arm)
+                     "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS  # (pull_lazy's in the pull_lazy arm)
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
-             "fork_bursts", "ctx_peek",
+             "fork_bursts", "ctx_peek", "nan_refused_planned",
              "ctx_verify_failed", "ctx_cancel_cancelled", "ctx_cancel_send_failed", "ctx_cancel_timeout",
              "ctx_cancel_error")  # the last five: every path a context request's pages are freed by
 
