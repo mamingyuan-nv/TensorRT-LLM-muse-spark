@@ -30,7 +30,6 @@ import ctypes
 import os
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 

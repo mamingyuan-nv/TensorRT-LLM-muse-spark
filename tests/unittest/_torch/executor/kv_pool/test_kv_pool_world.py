@@ -85,8 +85,7 @@ import numpy as np
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import (FA, SB, SEG, TPB, WIN, WINDOW_BLOCKS, Device, FakeGenSource, fake_cumem_export,  # noqa: E402
-                       mover_config)
+from ctx_fakes import FA, SB, SEG, TPB, WIN, Device, FakeGenSource, fake_cumem_export, mover_config  # noqa: E402
 from ctx_fakes import FA_REGIONS as FA_REGIONS_TRUE  # noqa: E402
 from ctx_fakes import WIN_REGIONS as WIN_REGIONS_TRUE  # noqa: E402
 from ctx_fakes import page_data, request_transfers, small_layout, snapshot_blocks  # noqa: E402
@@ -1304,7 +1303,7 @@ SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
 CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16", "I19",
-                     "I20")
+                     "I20", "I21")
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
