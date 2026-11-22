@@ -4616,7 +4616,30 @@ class PyExecutor:
             f'scheduled {scheduled_batch.num_encoder_requests} encoder requests, '
             f'{scheduled_batch.num_context_requests} context requests and '
             f'{scheduled_batch.num_generation_requests} generation requests')
+        self._kv_pool_note_iteration()
         return scheduled_batch, iter_stats
+
+    def _kv_pool_note_iteration(self) -> None:
+        """The unified KV pool's G1b readout (TRTLLM_KV_POOL on a context rank; nothing otherwise): once scheduling
+        allocated this iteration's pages, each GPU pool group's page counts and the requests holding KV (active plus
+        in transfer) go to the context pool's stats (kv_pool/ctx_side.CtxPool.note_iteration). Read-only."""
+        on = getattr(self, "_kv_pool_readout", None)
+        if on is None:
+            from .kv_pool import POOL_ENV
+            on = self._kv_pool_readout = os.environ.get(
+                POOL_ENV, "off").strip() not in ("", "off")
+        if not on:
+            return
+        from .kv_pool.ctx_side import active
+        pool = active()
+        if pool is None:
+            return
+        from .kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+        transfers = getattr(self, "async_transfer_manager", None)
+        in_transfer = len(transfers.requests_in_transfer()
+                          ) if transfers is not None else 0
+        pool.note_iteration(self.kv_cache_manager, GPU_LEVEL,
+                            len(self.active_requests) + in_transfer)
 
     def _release_unused_connector_reservations(
             self, scheduled_batch: Optional[ScheduledRequests] = None) -> None:
