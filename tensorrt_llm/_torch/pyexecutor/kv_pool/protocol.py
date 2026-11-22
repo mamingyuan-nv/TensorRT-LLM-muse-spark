@@ -196,21 +196,22 @@ FIELDS: Dict[str, Dict[str, str]] = {
         "answer": "status (ok|wait|gone), rid, grant, version, hit (granted end: smaller than asked = the load-"
                   "failure path), reads [[first, count, machine, numa, move 0|1, runs], ...] (from host grains) and "
                   "gen_reads [[first, count, instance, rank, generation, pages], ...] (from a gen rank's HBM: pages "
-                  "per FA block as its gen_end named them; read through the reader's pluggable gen source, nixl or "
-                  "fabric copy engine; a read count holds the gen's pages until load_done), wait [first, wait_s] "
+                  "per FA block as its gen_end named them; verified before use: the reader's pluggable gen source "
+                  "-- NIC GPU-direct or a fabric copy engine -- lands them in this machine's host landing pad, the "
+                  "mover checks them against the writer signatures (payload), only then H2D; no kernel on any "
+                  "lockstep card; a read count holds the gen's pages until load_done), wait [first, wait_s] "
                   "or null, win [end, machine, numa, pages, runs] or null (the window read, always a copy), write "
                   "{task, version, end, machine, numa, pages, runs} or null (where the new end's window goes), "
                   "fa_write [[task, version, first, count, machine, numa, runs], ...] (the new FA blocks, written "
                   "by this context rank into its own machine's arena: always in copy mode; in unique mode when "
                   "the chain is predicted inclusive -- score = private bytes x expected decode below the gen "
                   "instance's threshold -- so the gen's D2H budget goes to exclusive chains only); payload: the "
-                  "writer's signatures, 8 B per granted FA block in `reads` order, then one per window page",
+                  "writer's signatures, 8 B per granted FA block in `reads` order, then one per window page, then "
+                  "one per FA block in `gen_reads` order (every gen-owned block was signed when it was written: "
+                  "resumed blocks by an earlier writer, the turn's new blocks by this turn's sig)",
     },
     "load_done": {"->dir": "rid, grant: the copies of this grant ran (read counts -1; a moved segment's pin stays "
-                           "until the hand-off, I14); payload: 8 B per gen_reads page, the xxh3 of what was read "
-                           "(no kernel on a gen card signs it: the directory compares them with the mover's "
-                           "signatures when those blocks land; a mismatch voids the unit and counts "
-                           "gen_read_mismatch, a G1a hard fail)"},
+                           "until the hand-off, I14; a gen_reads count -1 lets the gen's release go once landed)"},
     "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants}, ok, mismatch, "
                           "mismatch_pages (page indices in grant order: FA pages, then window pages)"},
     "sig": {"->dir": "the mover's result of signing new FA blocks: rid, group, pages, meta {first: block ordinal of "
