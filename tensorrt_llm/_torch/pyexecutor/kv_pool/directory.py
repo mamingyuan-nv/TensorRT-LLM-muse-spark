@@ -101,6 +101,23 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GrainArena", "INVARIANTS", "main"]
 
 INVARIANTS = tuple(f"I{i}" for i in range(1, 15))
+#: Spec 2.5's caps on what another machine's copy engines may push through one forwarding card and into one machine
+#: (2116963: forwarding 24 / 48 GB/s cost the forwarding card +0.24 / +0.65 %, 164 GB/s +2.34 %, superlinear when
+#: several cards forward at once). Pre-copy writes are held to them like reads: in bytes per decode step, at the
+#: generation instance's step time. Constants for M0c to revise.
+PRECOPY_CARD_BPS = 25e9
+PRECOPY_NODE_BPS = 60e9
+#: At most this many ranks of one generation instance write through one forwarding card at a time (a 16 -> 1 burst
+#: lands on one context card that runs in lock step).
+PRECOPY_CARD_WRITERS = 2
+#: A machine's segments alternate over the forwarding cards of their NUMA node when its export does not name them.
+CARDS_PER_NUMA = 2
+#: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
+#: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
+PRECOPY_STEP_S = 0.05
+STEP_FRESH_S = 10.0
+#: The per-step pre-copy quota is whole units of this many bytes (protocol.FIELDS precopy_plan).
+QUOTA_UNIT_BYTES = 16 << 20
 HB = HASH_BYTES
 CODE = {G_FREE: 0, G_WRITING: 1, G_OWNED: 2, G_READ: 3, G_RELEASED: 4, G_QUARANTINED: 5}
 RESERVED = 6  # grains an export keeps out of the free lists (rings, check areas)
@@ -126,6 +143,12 @@ DEFAULTS = {
     "plan_wait_s": 0.05,  # `precopy_plan` before the hand-off arrived / no room: ask again after this long
     "max_attempts": 2,  # landing attempts of a segment before it is given up
     "precopy_gibps": 12.0,  # quota_bps of every generation rank (I9: the same on every rank of an instance)
+    "card_bps": PRECOPY_CARD_BPS,  # pre-copy writes through one forwarding card of another machine, at most
+    "node_bps": PRECOPY_NODE_BPS,  # ... into one other machine, at most
+    "card_writers": PRECOPY_CARD_WRITERS,  # ranks of one generation instance writing through one card at a time
+    "precopy_step_s": PRECOPY_STEP_S,  # an instance's step while none of its ranks reported one recently
+    "step_fresh_s": STEP_FRESH_S,  # a rank's step_s / tok_per_step report counts for this long
+    "quota_unit": QUOTA_UNIT_BYTES,  # quota_bytes is whole units of this
     "local_weight": -1.0,  # global placement: weight of the generation machine's own arena (< 0: by capacity)
     "placement": "global",  # global | ctx
     "global_tries": 8,  # global-oldest evictions before the local-oldest fallback (I7)
@@ -146,15 +169,23 @@ def _doc_fingerprint(doc) -> str:
 
 class GrainArena:
     """The free list of one (machine, NUMA node): `segments` arena segments of `gps` grains each. Free extents
-    [start, start + length) by start and by end, binned by bit length; an extent never crosses a segment."""
+    [start, start + length) by start and by end, binned by bit length; an extent never crosses a segment. `cards`:
+    the forwarding card of every segment (spec 2.5: another machine's copy engine writing a segment goes through it);
+    an allocation can be held to the segments of some cards (`segs`)."""
 
-    def __init__(self, machine: str, numa: int, segments: int, gps: int, reserved: Iterable[Sequence[int]] = ()):
+    def __init__(self, machine: str, numa: int, segments: int, gps: int, reserved: Iterable[Sequence[int]] = (),
+                 cards: Optional[Sequence[int]] = None):
         self.machine, self.numa, self.segments, self.gps = str(machine), int(numa), int(segments), int(gps)
         self.key = (self.machine, self.numa)
+        self.cards = [int(c) for c in cards] if cards is not None else \
+            [self.numa * CARDS_PER_NUMA + s % CARDS_PER_NUMA for s in range(self.segments)]
+        if len(self.cards) != self.segments:
+            raise ValueError(f"{self.key}: {len(self.cards)} forwarding cards for {self.segments} segments")
         self.state = np.zeros(self.segments * self.gps, np.uint8)
         self._len: Dict[int, int] = {}
         self._end: Dict[int, int] = {}
         self._bins: List[set] = [set() for _ in range(self.gps.bit_length() + 1)]
+        self.seg_free = [0] * self.segments
         self.free = 0
         self.shape = {"one_run": 0, "paged": 0, "fragmented": 0}
         for s in range(self.segments):
@@ -171,13 +202,23 @@ class GrainArena:
         self._end[start + length] = start
         self._bins[length.bit_length() - 1].add(start)
         self.free += length
+        self.seg_free[start // self.gps] += length
 
     def _remove(self, start: int) -> int:
         length = self._len.pop(start)
         del self._end[start + length]
         self._bins[length.bit_length() - 1].discard(start)
         self.free -= length
+        self.seg_free[start // self.gps] -= length
         return length
+
+    def free_in(self, segs: Optional[Iterable[int]]) -> int:
+        """Free grains in the segments `segs` (None: all)."""
+        return self.free if segs is None else sum(self.seg_free[s] for s in segs)
+
+    def segs_of(self, cards: Iterable[int]) -> set:
+        want = set(cards)
+        return {s for s, c in enumerate(self.cards) if c in want}
 
     def _carve(self, start: int, count: int) -> None:
         for s, n in list(self._len.items()):
@@ -191,20 +232,24 @@ class GrainArena:
                 return
         raise ValueError(f"{self.key}: reserved grains [{start}, {start + count}) are not free")
 
-    def take(self, k: int) -> int:
-        """The start of `k` contiguous free grains, -1 if there is no such extent."""
+    def take(self, k: int, segs: Optional[set] = None) -> int:
+        """The start of `k` contiguous free grains (inside the segments `segs`, if given), -1 if none."""
         b = k.bit_length() - 1
         if b >= len(self._bins):
             return -1
+        gps = self.gps
         found = -1
         for s in self._bins[b]:
-            if self._len[s] >= k:
+            if self._len[s] >= k and (segs is None or s // gps in segs):
                 found = s
                 break
         if found < 0:
             for i in range(b + 1, len(self._bins)):
-                if self._bins[i]:
-                    found = next(iter(self._bins[i]))
+                for s in self._bins[i]:
+                    if segs is None or s // gps in segs:
+                        found = s
+                        break
+                if found >= 0:
                     break
         if found < 0:
             return -1
@@ -229,27 +274,28 @@ class GrainArena:
         else:
             runs.append([s, n])
 
-    def alloc(self, pages: int, gpp: int) -> Optional[List[Tuple[int, int, int]]]:
+    def alloc(self, pages: int, gpp: int, segs: Optional[set] = None) -> Optional[List[Tuple[int, int, int]]]:
         """(segment, offset, count) runs covering `pages` pages of `gpp` grains back to back: one run if one is free,
-        else contiguous pages, else single grains (the fragmented fallback). None if fewer grains are free."""
+        else contiguous pages, else single grains (the fragmented fallback); only in the segments `segs` if given.
+        None if fewer grains are free there."""
         need = pages * gpp
-        if need > self.free or need <= 0:
+        if need > self.free_in(segs) or need <= 0:
             return None
         runs: List[List[int]] = []
-        s = self.take(need) if need <= self.gps else -1
+        s = self.take(need, segs) if need <= self.gps else -1
         if s >= 0:
             runs.append([s, need])
             self.shape["one_run"] += 1
         else:
             split = False
             for _ in range(pages):
-                s = self.take(gpp)
+                s = self.take(gpp, segs)
                 if s >= 0:
                     self._add(runs, s, gpp)
                     continue
                 split = True
                 for _ in range(gpp):
-                    self._add(runs, self.take(1), 1)
+                    self._add(runs, self.take(1, segs), 1)
             self.shape["fragmented" if split else "paged"] += 1
         return [(st // self.gps, st % self.gps, n) for st, n in runs]
 
@@ -306,7 +352,8 @@ class _Unit:
 
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
-                 "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead")
+                 "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
+                 "expected_end")
 
 
 class _Grant:
@@ -370,6 +417,13 @@ class Directory:
         self._by: Optional[str] = None  # the request whose loss is being processed (events only)
         self.counts: Dict[str, int] = {}
         self.cpu: Dict[str, List[float]] = {}
+        self._reports: Dict[str, Dict[int, Tuple[float, float, float]]] = {}  # instance -> rank -> (step, tok, t)
+        self._quota: Dict[str, List[int]] = {}  # instance -> [quota units, quota epoch]
+        self._card_out: Dict[Tuple[str, int], Dict[str, int]] = {}  # (machine, card) -> {writer: bytes not done}
+        self._node_out: Dict[str, Dict[str, int]] = {}  # machine -> {writer: bytes not done}
+        self._charges: Dict[int, Tuple[str, str, Dict[Tuple[str, int], int]]] = {}  # task -> (writer, machine, ...)
+        self._peak = {"card": 0.0, "node": 0.0}
+        self.fa_page_bytes = self.fa_grains * GRAIN_BYTES
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
         self._last_stats = clock()
         for machine, doc in (arenas or {}).items():
@@ -536,35 +590,44 @@ class Directory:
         grain = int(doc.get("grain_bytes", GRAIN_BYTES))
         if grain != GRAIN_BYTES or seg_bytes % grain:
             raise ValueError(f"{machine}: grains of {grain} B in segments of {seg_bytes} B")
+        cards: Dict[int, List[int]] = {}  # the forwarding card of every segment, when the export names them
         if "numa" in doc:
             shape = {int(n): len(rows) for n, rows in doc["numa"].items()}
+            for n, rows in doc["numa"].items():
+                if rows and all(isinstance(r, dict) and r.get("forward") is not None for r in rows):
+                    cards[int(n)] = [int(r["forward"]) for r in rows]
         else:
             shape = {int(n): int(c) for n, c in doc.get("segments", {}).items()}
+        for n, row in (doc.get("forward") or {}).items():
+            cards.setdefault(int(n), [int(c) for c in row])
         reserved: Dict[int, List[Sequence[int]]] = {}
         for numa, seg, off, count in doc.get("reserved", ()):
             reserved.setdefault(int(numa), []).append((seg, off, count))
         for numa, segments in shape.items():
             if (machine, numa) not in self.arenas and segments > 0:
                 self.arenas[(machine, numa)] = GrainArena(machine, numa, segments, seg_bytes // grain,
-                                                          reserved.get(numa, ()))
+                                                          reserved.get(numa, ()), cards.get(numa))
 
     def _arenas_of(self, machine: str) -> List[GrainArena]:
         return [a for (m, _), a in sorted(self.arenas.items()) if m == machine]
 
-    def _alloc(self, cands: List[Tuple[GrainArena, float]], pages: int, gpp: int, valve: Optional[str] = None):
-        """(arena, runs) for an object of `pages` pages: the best-weighted candidate with room; else evict the
-        oldest unit of the whole pool and look again; after `global_tries`, the oldest unit that has grains in the
-        best candidate (the local fallback, counted, I7). With `valve` (a pre-copy of that request), when nothing is
-        evictable either, the oldest unit still landing is given up for room (counted). None: no room."""
-        got = self._alloc_once(cands, pages, gpp)
-        while got is None and valve is not None and self._void_for_room(valve):
-            got = self._alloc_once(cands, pages, gpp)
+    def _alloc(self, cands: list, pages: int, gpp: int, valve: Optional[str] = None, global_ok: bool = True):
+        """(arena, runs) for an object of `pages` pages. `cands`: (arena, weight[, segments]) -- an arena may be held to
+        some of its segments (the forwarding cards with cap room). The best-weighted candidate with room; else evict
+        the oldest unit of the whole pool and look again (not when `global_ok` is false: only the candidates' own
+        oldest may go); after `global_tries`, the oldest unit that has grains in the best candidate (the local
+        fallback, counted, I7). With `valve` (a pre-copy of that request), when nothing is evictable either, the
+        oldest unit still landing in a candidate is given up for room (counted). None: no room."""
+        cands = [(c[0], c[1], c[2] if len(c) > 2 else None) for c in cands]
+        got = self._alloc_once(cands, pages, gpp, global_ok)
+        while got is None and valve is not None and self._void_for_room(valve, [a for a, _, _ in cands]):
+            got = self._alloc_once(cands, pages, gpp, global_ok)
         return got
 
-    def _void_for_room(self, rid: str) -> bool:
+    def _void_for_room(self, rid: str, arenas: Sequence[GrainArena] = ()) -> bool:
         """Every grain is held by units that are still landing, so nothing is evictable and their last parts cannot
-        land: give up the oldest such leaf unit nobody reads (another request's first). Its landed parts go back to
-        the free list, its generation rank is told to release the rest."""
+        land: give up the oldest such leaf unit nobody reads (another request's first) that has grains in `arenas`.
+        Its landed parts go back to the free list, its generation rank is told to release the rest."""
         best = None
         for u in self.units.values():
             if not u.live or u.kids or not u.pending or (u.win.host is not None and u.win.host.readers):
@@ -574,6 +637,8 @@ class Directory:
                 continue
             if not any(x.host is not None for x in own) and u.win.host is None:
                 continue  # nothing of it in the host: giving it up frees nothing
+            if arenas and not any(self._touches(u, a) for a in arenas):
+                continue
             key = (u.rid == rid, u.last_use, u.uid)
             if best is None or key < best[0]:
                 best = (key, u)
@@ -582,36 +647,141 @@ class Directory:
         self._void(best[1], "room")
         return True
 
-    def _alloc_once(self, cands: List[Tuple[GrainArena, float]], pages: int, gpp: int):
+    def _alloc_once(self, cands: list, pages: int, gpp: int, global_ok: bool = True):
         need = pages * gpp
         if not cands:
             return None
         for i in range(self.global_tries + 1):
-            fits = [(a.free * w, a) for a, w in cands if a.free >= need]
+            fits = [(a.free_in(segs) * w, a, segs) for a, w, segs in cands if a.free_in(segs) >= need]
             if fits:
-                a = max(fits, key=lambda x: (x[0], x[1].key))[1]
-                return a, a.alloc(pages, gpp)
-            if i < self.global_tries and self._evict_one(None):
+                _, a, segs = max(fits, key=lambda x: (x[0], x[1].key))
+                return a, a.alloc(pages, gpp, segs)
+            if global_ok and i < self.global_tries and self._evict_one(None):
                 continue
             break
-        for a, _ in sorted(cands, key=lambda x: (-x[1], x[0].key)):
-            while a.free < need and self._evict_one(a):
+        for a, _, segs in sorted(cands, key=lambda x: (-x[1], x[0].key)):
+            while a.free_in(segs) < need and self._evict_one(a):
                 self._count("evict_local")
-            if a.free >= need:
-                return a, a.alloc(pages, gpp)
+            if a.free_in(segs) >= need:
+                return a, a.alloc(pages, gpp, segs)
         self._count("alloc_no_room")
         return None
 
-    def _precopy_cands(self, gen_machine: Optional[str]) -> List[Tuple[GrainArena, float]]:
-        ctx = [a for m in sorted(self.ctx_machines) for a in self._arenas_of(m)]
-        if self.placement == "ctx" or gen_machine is None:
-            return [(a, 1.0) for a in ctx]
-        local = self._arenas_of(gen_machine)
+    def _local_weight(self, local: List[GrainArena], remote: List[GrainArena]) -> float:
         w = self.local_weight
         if w < 0:
-            total = sum(a.total for a in local + ctx) or 1
-            w = max(1e-3, sum(a.total for a in local) / total * (len(local) + len(ctx)))
-        return [(a, w) for a in local] + [(a, 1.0) for a in ctx]
+            total = sum(a.total for a in local + remote) or 1
+            w = max(1e-3, sum(a.total for a in local) / total * (len(local) + len(remote)))
+        return w
+
+    # ---- the pre-copy write caps (spec 2.5) ----
+
+    def _instance(self, peer: Optional[str]) -> str:
+        return str(self.peers.get(peer, {}).get("instance", ""))
+
+    def _fresh(self, instance: str) -> List[Tuple[float, float, float]]:
+        now = self.clock()
+        return [r for r in self._reports.get(str(instance), {}).values() if now - r[2] <= self.step_fresh_s]
+
+    def _inst_step(self, instance: str) -> float:
+        """The instance's decode step: the shortest step_s its ranks reported in the last `step_fresh_s`, else the
+        nominal `precopy_step_s`. The per-step quota and the write caps are both counted in it."""
+        fresh = self._fresh(instance)
+        return min(r[0] for r in fresh) if fresh else self.precopy_step_s
+
+    def _inst_tok(self, instance: str) -> float:
+        """Tokens per decode step of the instance: the mean of its ranks' fresh reports (1.0 before any)."""
+        fresh = [r[1] for r in self._fresh(instance) if r[1] > 0]
+        return sum(fresh) / len(fresh) if fresh else 1.0
+
+    def _units(self, step: float) -> int:
+        return max(1, int(self.precopy_gibps * (1 << 30) * step // self.quota_unit))
+
+    def _quota_now(self, instance: str) -> Tuple[int, int]:
+        """(quota_bytes, quota_epoch) of the instance (I9: one value for all its ranks): whole units of quota_bps
+        times the instance step, changed -- with a new epoch -- only when that moves down one unit or up two."""
+        units = self._units(self._inst_step(instance))
+        cur = self._quota.get(instance)
+        if cur is None:
+            cur = self._quota[instance] = [units, 1]
+        elif units <= cur[0] - 1 or units >= cur[0] + 2:
+            cur[0] = units
+            cur[1] += 1
+            self._count("quota_epochs")
+        return cur[0] * self.quota_unit, cur[1]
+
+    def _step_bytes(self, instance: str) -> int:
+        cur = self._quota.get(instance)
+        return (cur[0] if cur is not None else self._units(self._inst_step(instance))) * self.quota_unit
+
+    def _rate(self, out: Dict[str, int]) -> float:
+        """The most bytes per second the writers in `out` (peer -> bytes planned, not reported done) push: in each
+        step of its instance a rank copies at most min(the instance's quota_bytes, what it has planned there)."""
+        total = 0.0
+        for p, b in out.items():
+            inst = self._instance(p)
+            total += min(self._step_bytes(inst), b) / self._inst_step(inst)
+        return total
+
+    def _room(self, peer: str, card: Tuple[str, int], add: int) -> bool:
+        """Whether `peer` may plan `add` more bytes through forwarding card `card` of machine card[0]: the card and
+        the machine stay under their caps and no more than `card_writers` ranks of its instance write through it."""
+        out = self._card_out.get(card, {})
+        if peer not in out:
+            inst = self._instance(peer)
+            if sum(1 for p in out if self._instance(p) == inst) >= self.card_writers:
+                return False
+        trial = dict(out)
+        trial[peer] = trial.get(peer, 0) + add
+        if self._rate(trial) > self.card_bps * (1 + 1e-9):
+            return False
+        trial = dict(self._node_out.get(card[0], {}))
+        trial[peer] = trial.get(peer, 0) + add
+        return self._rate(trial) <= self.node_bps * (1 + 1e-9)
+
+    def _charge(self, t: _Task, runs) -> None:
+        """A pre-copy into another machine counts on the forwarding cards and the machine it goes through until its
+        writer reports the copy done (`copied`, or `drained` after a failure or a timeout)."""
+        per: Dict[Tuple[str, int], int] = {}
+        for seg, _, n in runs:
+            card = (t.arena.machine, t.arena.cards[seg])
+            per[card] = per.get(card, 0) + n * GRAIN_BYTES
+        writer, machine, held = self._charges.setdefault(t.tid, (t.writer, t.arena.machine, {}))
+        for card, b in per.items():
+            held[card] = held.get(card, 0) + b
+            d = self._card_out.setdefault(card, {})
+            d[writer] = d.get(writer, 0) + b
+            nd = self._node_out.setdefault(machine, {})
+            nd[writer] = nd.get(writer, 0) + b
+            self._peak["card"] = max(self._peak["card"], self._rate(d))
+            self._peak["node"] = max(self._peak["node"], self._rate(nd))
+
+    def _uncharge(self, tid: int) -> None:
+        got = self._charges.pop(tid, None)
+        if got is None:
+            return
+        writer, machine, held = got
+        for card, b in held.items():
+            for table, key in ((self._card_out, card), (self._node_out, machine)):
+                d = table.get(key)
+                if d is None:
+                    continue
+                d[writer] = d.get(writer, 0) - b
+                if d[writer] <= 0:
+                    del d[writer]
+                if not d:
+                    del table[key]
+
+    def planned_per_step(self) -> dict:
+        """Planned pre-copy bytes per step on every forwarding card and machine, at the step of the (first)
+        generation instance, with the caps at that step: what the stats line shows."""
+        inst = next(iter(self._quota), "")
+        step = self._inst_step(inst)
+        return {"step_s": round(step, 6), "quota": {i: [q[0] * self.quota_unit, q[1]] for i, q in self._quota.items()},
+                "cap_card": int(self.card_bps * step), "cap_node": int(self.node_bps * step),
+                "cards": {f"{m}/{c}": int(self._rate(d) * step) for (m, c), d in sorted(self._card_out.items())},
+                "nodes": {m: int(self._rate(d) * step) for m, d in sorted(self._node_out.items())},
+                "peak_card": int(self._peak["card"] * step), "peak_node": int(self._peak["node"] * step)}
 
     # ---- units, ages, eviction ----
 
@@ -969,7 +1139,7 @@ class Directory:
         r.mode, r.grants, r.loads, r.resume, r.win = "unique", {}, {}, None, None
         r.sigs, r.known, r.sig_bad = bytearray(r.n * SIG_BYTES), bytearray(r.n), False
         r.gen, r.gen_peer, r.handed, r.unit, r.owned, r.tasks = None, None, False, None, [], {}
-        r.ended, r.verify_bad, r.dead = False, False, False
+        r.ended, r.verify_bad, r.dead, r.expected_end = False, False, False, None
         self.reqs[rid] = r
         return r
 
@@ -1047,6 +1217,8 @@ class Directory:
             else:
                 self._landed_io(h)
                 self._let_go(h)
+        if t.state != "planned" or (drained and t.writer == sender):
+            self._uncharge(t.tid)
 
     def _retire(self, t: _Task) -> None:
         self.tasks.pop(t.tid, None)
@@ -1285,7 +1457,8 @@ class Directory:
         win = [g for g in doc["groups"] if g[1] is not None]
         if len(fa) == 1:
             self.fa_group = int(fa[0][0])
-            self.fa_grains = grains_for(sum(int(r[0]) for r in fa[0][2]))
+            self.fa_page_bytes = sum(int(r[0]) for r in fa[0][2])
+            self.fa_grains = grains_for(self.fa_page_bytes)
         if len(win) == 1:
             self.win_group = int(win[0][0])
             self.win_grains = grains_for(sum(int(r[0]) for r in win[0][2]))
@@ -1712,6 +1885,13 @@ class Directory:
         loaded = int(msg.get("loaded", req.resume.end if req.resume is not None else 0) or 0)
         copy_only = bool(msg.get("copy")) or req.mode == "copy"
         src = req.resume.uid if req.resume is not None else None
+        max_new = int(msg.get("max_new") or 0)
+        if max_new > 0:  # phase 1's estimate: max_new / tokens per step x the instance's step
+            expected = max_new / self._inst_tok(req.gen[0]) * self._inst_step(req.gen[0])
+            req.expected_end = now + expected
+            if not copy_only and self._short_decode(req, n, loaded, src, expected):
+                copy_only = True
+                self._count("short_decode_copy")
         for g in list(req.grants.values()):
             g.handed = True
             for s, h in g.moves:
@@ -1746,6 +1926,20 @@ class Directory:
             self._send(req.peer, {"op": "drop_ok", "rid": rid})
         self._count("handoffs")
         self._maybe_done(req)
+
+    def _short_decode(self, req: _Req, n: int, loaded: int, src: Optional[int], expected: float) -> bool:
+        """2.2 rule 5: a decode too short for its pre-copy -- expected seconds x quota_bps under the chain's private
+        bytes (the segments a move would hand the generation rank plus the new blocks) -- moves nothing: the host
+        keeps the old blocks and the generation rank pre-copies only the new ones."""
+        moving = [s for g in req.grants.values() for s, h in g.moves
+                  if s.move_by == req.rid and s.owner == HOST and s.host is h and s.start + s.n <= loaded
+                  and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate)]
+        if not moving:
+            return False
+        walk = self._walk(req.chain, n)
+        fresh = n - (walk[-1][0].start + walk[-1][1] if walk else 0) if req.win is not None and not req.sig_bad else 0
+        private = (sum(s.n for s in moving) + max(0, fresh)) * self.fa_page_bytes
+        return expected * self.precopy_gibps * (1 << 30) < private
 
     def _new_unit(self, req: _Req, path: List[_Seg], now: float) -> None:
         key = req.chain[(req.n - 1) * HB:req.n * HB]
@@ -1783,21 +1977,38 @@ class Directory:
     def _on_precopy_plan(self, msg: dict, payload: bytes) -> None:
         rid, peer = str(msg.get("rid")), msg.get("peer")
         if self._tombstoned(rid):
-            self._reply(msg, GONE, rid=rid, tasks=[], left=0, quota_bps=0, due_s=0)
+            self._reply(msg, GONE, rid=rid, tasks=[], left=0, quota_bps=0, quota_bytes=0, quota_epoch=0, due_s=0)
             return
         req = self.reqs.get(rid)
         if req is None or not req.handed:
             self._reply(msg, WAIT if req is not None else GONE, rid=rid, tasks=[], left=0, quota_bps=0,
-                        due_s=0, wait_s=self.plan_wait_s)
+                        quota_bytes=0, quota_epoch=0, due_s=0, wait_s=self.plan_wait_s)
             return
         req.gen_peer = peer
         now = self.clock()
+        gen = msg.get("gen") or req.gen or ("", -1)
+        inst = str(gen[0]) if gen and gen[0] != "" else self._instance(peer)
+        rank = int(gen[1]) if len(gen) > 1 else -1
+        step, tok = float(msg.get("step_s") or 0.0), float(msg.get("tok_per_step") or 0.0)
+        if step > 0:  # this rank's measured decode step (and tokens per step): the instance's clock
+            self._reports.setdefault(inst, {})[rank] = (step, tok if tok > 0 else 1.0, now)
+        quota_bytes, epoch = self._quota_now(inst)
+        if "I9" in self.ablate:  # the asking rank's own step, no instance minimum, no hysteresis: ranks diverge
+            quota_bytes = self._units(step if step > 0 else self._inst_step(inst)) * self.quota_unit
         budget = int(msg.get("pages", 1 << 40) or (1 << 40))
-        info = self.peers.get(peer, {})
-        cands = self._precopy_cands(info.get("machine"))
+        gen_machine = self.peers.get(peer, {}).get("machine")
+        local = [] if self.placement == "ctx" or not gen_machine else self._arenas_of(gen_machine)
+        remote = [a for m in sorted(self.ctx_machines) if m != gen_machine for a in self._arenas_of(m)]
+        w_local = self._local_weight(local, remote)
+        if req.expected_end is None:
+            due, deadline = self.plan_due_s, now + self.plan_due_s
+        else:  # the copies are due when the decode is expected to end; the timeout counts from then
+            due, deadline = max(0.0, req.expected_end - now), max(now, req.expected_end) + self.plan_due_s
         todo = [s for s in self._gen_owned(req) if s.task is None]
         made: List[_Task] = []
         cur = None
+        capped = False
+
         def mine(x: _Seg) -> bool:  # the room valve may give up some of these while they are being planned
             return self.segs.get(x.key) is x and x.owner == GEN and x.rid == rid and x.task is None
 
@@ -1806,10 +2017,24 @@ class Directory:
                 continue
             if made and budget < s.n:
                 break
-            if cur is not None and cur.arena.free >= s.n * self.fa_grains and cur.count + s.n <= self.task_pages:
-                arena, runs = cur.arena, cur.arena.alloc(s.n, self.fa_grains)  # one task fills one arena first
+            need = s.n * self.fa_grains
+            # another machine's arena only through forwarding cards with room for these bytes (spec 2.5 caps); what
+            # the caps cannot take goes to this machine's own arena; neither -> wait (never over a cap)
+            cands = []
+            for a in remote:
+                ok = {c for c in set(a.cards) if self._room(peer, (a.machine, c), need * GRAIN_BYTES)}
+                if ok:
+                    cands.append((a, 1.0, a.segs_of(ok)))
+                elif a.free >= need:
+                    capped = True
+            cands += [(a, w_local, None) for a in local]
+            mine_now = next((c for c in cands if cur is not None and c[0] is cur.arena), None)
+            if mine_now is not None and cur.count + s.n <= self.task_pages and \
+                    mine_now[0].free_in(mine_now[2]) >= need:  # one task fills one arena first
+                arena, runs = mine_now[0], mine_now[0].alloc(s.n, self.fa_grains, mine_now[2])
             else:
-                got = self._alloc(cands, s.n, self.fa_grains, valve=None if made else rid)
+                got = self._alloc(cands, s.n, self.fa_grains, valve=None if made else rid,
+                                  global_ok=len(cands) > len(local))
                 if got is None:
                     break
                 arena, runs = got
@@ -1820,22 +2045,27 @@ class Directory:
             h.obj = s
             if (cur is None or cur.arena is not arena or cur.count + s.n > self.task_pages
                     or cur.first + cur.count != s.start):
-                cur = self._new_task("pre", req, peer, arena, s.start, now + self.plan_due_s)
+                cur = self._new_task("pre", req, peer, arena, s.start, deadline)
                 made.append(cur)
             cur.parts.append((s, h))
             cur.count += s.n
             s.task = cur
             budget -= s.n
+            if arena.machine != gen_machine:
+                self._charge(cur, runs)
+            elif capped:
+                self._count("precopy_capped_local")  # another machine had room, its cards did not
         left = sum(s.n for s in todo if mine(s))
-        quota = self.precopy_gibps * (1 << 30)
-        if "I9" in self.ablate:
-            quota *= 1.0 + len(todo) / 8.0  # a "smart" per-rank quota: the lock-step ranks diverge
         tasks = [[t.tid, t.stamp, t.first, t.count, t.arena.machine, t.arena.numa,
                   [r for _, h in t.parts for r in h.wire()]] for t in made]
         status = OK if (made or not todo) else WAIT
+        if status == WAIT:
+            quota_bytes = epoch = 0
+            if capped:
+                self._count("precopy_capped_wait")
         self._count("planned_pages", sum(t.count for t in made))
-        self._reply(msg, status, rid=rid, tasks=tasks, left=left, quota_bps=quota, due_s=self.plan_due_s,
-                    wait_s=self.plan_wait_s)
+        self._reply(msg, status, rid=rid, tasks=tasks, left=left, quota_bps=self.precopy_gibps * (1 << 30),
+                    quota_bytes=quota_bytes, quota_epoch=epoch, due_s=round(due, 3), wait_s=self.plan_wait_s)
 
     def _on_copied(self, msg: dict, payload: bytes) -> None:
         peer = msg.get("peer")
@@ -1843,6 +2073,7 @@ class Directory:
             t = self.tasks.get(int(tid)) or self.retired.get(int(tid))
             if t is not None:
                 self._unquarantine(peer, [h for _, h in t.parts] + t.dropped)
+            self._uncharge(int(tid))  # nothing of it is written any more: off the forwarding cards
         for tid in msg.get("failed") or ():
             t = self.tasks.get(int(tid))
             if t is not None and t.state == "planned":
@@ -1857,10 +2088,12 @@ class Directory:
                 if rt is not None:  # the late end of a timed-out copy: nothing more of it can land
                     self._count("stale_copied")
                     self._unquarantine(rt.writer, [h for _, h in rt.parts] + rt.dropped)
+                self._uncharge(int(tid))
                 continue
             if t.state != "planned":
                 continue
             t.state = "copied"
+            self._uncharge(t.tid)
             if "I2" in self.ablate:
                 for o, _ in t.parts:
                     self._note(t.rid, t.tid, o.start, o.n, True, False)  # released before the check
@@ -1966,6 +2199,8 @@ class Directory:
         lost; a mover's checks are planned again."""
         info = self.peers.pop(peer, None)
         self._unquarantine(peer)
+        for tid in [tid for tid, ch in self._charges.items() if ch[0] == peer]:
+            self._uncharge(tid)  # nothing of a closed connection writes any more
         if info is not None:
             role = info["role"]
             if role == "mover" and self.movers.get(info["machine"]) == peer:
@@ -1999,7 +2234,8 @@ class Directory:
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0,
-                "version": self._v, "us_per_msg": per_msg, "counts": dict(sorted(self.counts.items()))}
+                "version": self._v, "precopy": self.planned_per_step(), "us_per_msg": per_msg,
+                "counts": dict(sorted(self.counts.items()))}
 
     def stats_line(self) -> str:
         return "[kv-pool directory] " + json.dumps(self.stats(), separators=(",", ":"), default=str)
