@@ -31,11 +31,27 @@ Identifiers
 Owners (`Owner.kind`): HOST (an arena grain run), GEN (a generation instance + rank + unique request id: its pages),
 CTX (a context rank's pages, M4 only). Other copies are registered as WORKING (a context load target), CLEAN (an
 identical copy that may go at once) or IN_FLIGHT; there are no unregistered shadows.
+
+Conventions of every message (the field catalog is `FIELDS`)
+- `rid`: the request id the context and the generation side share (the disaggregated request id), a string.
+- A message that wants an answer carries `seq` (the sender's call number). The answer has the same `op`, `re` =
+  that `seq`, and `status`: `ok`; `wait` (not yet, come back after `wait_s` -- I5: never "absent" for something on
+  its way); `gone` (the directory KNOWS it is not there: lost, released, tombstoned); `refused` (a protocol or
+  layout refusal). `unknown` is never sent: it is what a client hands its caller when the directory did not answer
+  in time or the link broke, and it must never be read as "absent".
+- `peer`: the sender's connection id, set by the directory's server on every message it receives.
+- Task-carrying messages (`copied`, `landed`, `win_landed`, the directory's write targets) name a `task` the
+  directory assigned and its `version`: the directory's version counter when the task was made. A report applies
+  only to objects that did not change owner since (their version is not newer than the task's), else it is void.
+- Grain runs on the wire are `[numa, segment, offset, count]` of the machine the message names; an object's runs
+  cover its pages back to back (`split_pages` cuts them into per-page runs; a page may straddle two runs).
+- Payloads are binary: chains as 16 B hashes, signatures as 8 B little-endian xxh3_64 words (`pack_u64`).
 """
 
 import dataclasses
 import json
-from typing import Any, Dict, Optional, Tuple
+import struct
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 HASH_BYTES = 16
 SEGMENT_BLOCKS = 32
@@ -50,6 +66,12 @@ LANDING, OWNED, LEAVING = "landing", "owned", "leaving"
 # grain states (I3, I11)
 G_FREE, G_WRITING, G_OWNED, G_READ, G_RELEASED, G_QUARANTINED = (
     "free", "writing", "owned", "read", "released", "quarantined")
+GRAIN_STATES = (G_FREE, G_WRITING, G_OWNED, G_READ, G_RELEASED, G_QUARANTINED)
+# answer statuses (see the module doc); UNKNOWN is the client's, never sent
+OK, WAIT, GONE, REFUSED, UNKNOWN = "ok", "wait", "gone", "refused", "unknown"
+STATUSES = (OK, WAIT, GONE, REFUSED, UNKNOWN)
+ROLES = ("ctx", "gen", "mover")
+SIG_BYTES = 8
 
 #: The message catalog: op -> (sender -> receiver, what it does). Field names are the contract; `directory.py`
 #: validates them in debug mode.
@@ -134,3 +156,119 @@ def first_hash(hashes: bytes, i: int) -> bytes:
 
 def optional_float(v) -> Optional[float]:
     return None if v is None else float(v)
+
+
+#: The fields of every message, by op and direction ("->dir": what the directory takes; "dir->": what it sends; a
+#: reply is marked "answer"). The mover's results (`sig`, `win_landed`, `landed`, `verified`) carry its fixed set
+#: `MOVER_RESULT`; what the directory reads of them is listed. `peer`, `seq`, `re` and `status` follow the
+#: conventions of the module doc and are not repeated.
+MOVER_RESULT = ("task", "rid", "version", "group", "pages", "mover", "meta", "bytes", "ok", "nonfinite", "bad",
+                "bad_pages", "regions", "busy_s", "elapsed_s", "mismatch", "mismatch_pages", "first", "error")
+FIELDS: Dict[str, Dict[str, str]] = {
+    "hello": {
+        "->dir": "role (ctx|gen|mover), machine, numa (a rank's NUMA node), instance, rank (ranks), fingerprint "
+                 "(layout.PoolLayout.fingerprint), layout (optional: the fingerprint document {tpb, groups}), "
+                 "export (mover: its arena export; free lists = per NUMA len(numa rows) segments of "
+                 "segment_bytes // grain_bytes grains; optional `reserved` runs are never handed out), name",
+        "answer": "status (ok|refused), error, peer, exports {machine: export} of every mover so far, fa_group, "
+                  "win_group, fa_grains, win_grains, segment_blocks, version",
+        "dir->": "pushed to every rank when a mover joins later: exports",
+    },
+    "lookup": {
+        "->dir": "rid, max_end (deepest end to resume at; default blocks - 1); payload: the chain, 16 B per block",
+        "answer": "rid, blocks, fa (leading blocks with a registered owner), host (leading blocks owned by the "
+                  "host), resume (deepest end with a window whose prefix and window are registered; 0: none), "
+                  "ready (deepest end loadable now: prefix and window host-owned), wait_s (until resume's landing "
+                  "parts are due; 0 when ready == resume), segs [[first, count, kind host|gen|ctx, machine, "
+                  "version, wait_s], ...] up to resume",
+    },
+    "bind": {
+        "->dir": "rid, hit (the end to resume from), from (a re-bind: first block not granted yet; default 0), "
+                 "win_pages (pages of the new end's window snapshot, rewind tail included; 0: none), mode "
+                 "(unique|copy), blocks; payload: the chain (only when the lookup may have expired)",
+        "answer": "status (ok|wait|gone), rid, grant, version, hit (granted end: smaller than asked = the load-"
+                  "failure path), reads [[first, count, machine, numa, move 0|1, runs], ...], wait [first, wait_s] "
+                  "or null, win [end, machine, numa, pages, runs] or null (the window read, always a copy), write "
+                  "{task, version, end, machine, numa, pages, runs} or null (where the new end's window goes), "
+                  "fa_write [[task, version, first, count, machine, numa, runs], ...] (copy mode: the new FA "
+                  "blocks); payload: the writer's signatures, 8 B per granted FA block in `reads` order, then one "
+                  "per window page",
+    },
+    "load_done": {"->dir": "rid, grant: the copies of this grant ran (read counts -1; a moved segment's pin stays "
+                           "until the hand-off, I14)"},
+    "verified": {"->dir": "the mover's result of a read-back: rid, meta {grant} or {grants}, ok, mismatch, "
+                          "mismatch_pages (page indices in grant order: FA pages, then window pages)"},
+    "sig": {"->dir": "the mover's result of signing new FA blocks: rid, group, pages, meta {first: block ordinal of "
+                     "the first page}, ok, nonfinite; payload: 8 B per page (never registered unless ok)"},
+    "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "
+                            "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
+    "handoff": {"->dir": "rid, gen [instance, rank, unique_rid], blocks (the prompt's full blocks), loaded (blocks "
+                         "[0, loaded) loaded and used; default the granted hit), copy (true: no move, keep the host "
+                         "copies -- the write-back budget valve), want_drop (M3)"},
+    "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
+    "precopy_plan": {
+        "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all)",
+        "answer": "status (ok|wait|gone), rid, quota_bps (per-step pre-copy budget: the same for every rank of a "
+                  "generation instance, I9), due_s, left (pages not planned yet), tasks [[task, version, first, "
+                  "count, machine, numa, runs], ...] (first / count in prompt blocks; runs cover the task's pages "
+                  "back to back)",
+    },
+    "copied": {
+        "->dir": "rid, tasks [task, ...] (their copies ran), failed [task, ...] (their copies failed: grains "
+                 "quarantined, I11), drained [task, ...] (no write of these can still land)",
+        "dir->": "to the slot machine's mover: task, rid, version, group, pages [[[numa, segment, offset, count], "
+                 "...] per page], machine; payload: the writer's signatures, 8 B per page",
+    },
+    "landed": {
+        "->dir": "the mover's result of a landing check: task, rid, version, ok, nonfinite, bad_pages, regions, "
+                 "mismatch_pages, error",
+        "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry], ...]: ok -> the host owns "
+                 "these blocks, release their pages; not ok, retry -> refused, keep the pages and ask for a new "
+                 "plan; not ok, no retry -> the pool gave these blocks up, release their pages",
+    },
+    "gen_end": {
+        "->dir": "rid, gen",
+        "answer": "status (ok|gone), rid, hold [[first, count], ...] (keep these pages until `landed`)",
+    },
+    "lost": {"->dir": "rid, why, side (ctx|gen), drained (bool: no copy of this request can still write the arena)"},
+}
+
+
+def pack_u64(values: Sequence[int]) -> bytes:
+    """Signatures on the wire: 8 B little-endian each (mover.pack_sigs)."""
+    return struct.pack(f"<{len(values)}Q", *[int(v) & 0xFFFFFFFFFFFFFFFF for v in values])
+
+
+def unpack_u64(blob: bytes) -> List[int]:
+    if len(blob) % SIG_BYTES:
+        raise ValueError(f"{len(blob)} B of signatures is not whole 8 B words")
+    return list(struct.unpack(f"<{len(blob) // SIG_BYTES}Q", blob))
+
+
+def split_pages(runs: Sequence[Sequence[int]], pages: int, grains_per_page: int) -> List[List[List[int]]]:
+    """Per-page runs of an object whose `runs` ([numa, segment, offset, count]) cover its pages back to back."""
+    out: List[List[List[int]]] = []
+    page: List[List[int]] = []
+    need = grains_per_page
+    for numa, seg, off, count in runs:
+        while count > 0:
+            take = min(count, need)
+            page.append([int(numa), int(seg), int(off), int(take)])
+            off, count, need = off + take, count - take, need - take
+            if need == 0:
+                out.append(page)
+                page, need = [], grains_per_page
+    if page or len(out) != pages:
+        raise ValueError(f"runs of {sum(r[3] for r in runs)} grains are not {pages} pages of {grains_per_page}")
+    return out
+
+
+#: The TCP frame of the directory (the mover's frame layout): [header length u32][payload length u64][JSON][payload].
+FRAME = struct.Struct("<IQ")
+MAX_HEADER = 64 << 20
+MAX_PAYLOAD = 1 << 30
+
+
+def pack_frame(header: Dict[str, Any], payload: bytes = b"") -> bytes:
+    raw = json.dumps(header, separators=(",", ":")).encode()
+    return FRAME.pack(len(raw), len(payload)) + raw + bytes(payload)
