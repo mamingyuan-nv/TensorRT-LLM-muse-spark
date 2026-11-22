@@ -381,17 +381,45 @@ def test_gen_end_before_the_hand_off_holds_everything():
     assert "r1" in p.d.tombs and p.unit(c, 6).pending == 0
 
 
+UNIT = 16 << 20
+
+
 @pytest.mark.parametrize("ablate", [(), ("I9", )])
-def test_every_rank_of_an_instance_gets_the_same_pre_copy_quota(ablate):
+def test_every_rank_of_an_instance_gets_the_same_per_step_quota(ablate):
+    """quota_bytes is the instance's (I9): whole 16 MiB units of quota_bps x the shortest step its ranks reported;
+    with I9 ablated each rank gets its own step's, under the same epoch."""
     p = Pool(ablate)
     c1, c2 = chain("a", 12), chain("b", 4)
     p.prefill("r1", c1)
     p.handoff("r1", c1, 0, gen=0)
     p.prefill("r2", c2)
     p.handoff("r2", c2, 0, gen=1)
-    q1, q2 = p.plan("r1", 0)["quota_bps"], p.plan("r2", 1)["quota_bps"]
-    assert (q1 == q2) != bool(ablate)
-    assert ablate or q1 == 12.0 * (1 << 30)
+    a1 = p.plan("r1", 0, step_s=0.036, tok_per_step=1.0)  # 12 GiB/s x 36 ms = 27.6 units
+    a2 = p.plan("r2", 1, step_s=0.040, tok_per_step=1.0)  # its own step would make 30
+    assert a1["quota_bps"] == a2["quota_bps"] == 12 * (1 << 30) and a1["quota_epoch"] == a2["quota_epoch"] == 1
+    if ablate:
+        assert (a1["quota_bytes"], a2["quota_bytes"]) == (27 * UNIT, 30 * UNIT)
+    else:
+        assert a1["quota_bytes"] == a2["quota_bytes"] == 27 * UNIT
+
+
+def test_the_quota_moves_to_a_new_epoch_only_one_unit_down_or_two_up():
+    p = Pool()
+    c = chain("a", 4)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    seen = []
+    for step in (0.036, 0.0365, 0.0375, 0.038, 0.0375, 0.024):  # units 27, 28, 28, 29, 28, 18
+        a = p.plan("r1", step_s=step)
+        seen.append((a["quota_bytes"] // UNIT, a["quota_epoch"]))
+        p.t += 1.0
+    assert seen == [(27, 1), (27, 1), (27, 1), (29, 2), (28, 3), (18, 4)]
+    p.t += 11.0  # no fresh report: the nominal step (precopy_step_s 50 ms) -> 38 units
+    a = p.plan("r1")
+    assert (a["quota_bytes"] // UNIT, a["quota_epoch"]) == (38, 5)
+    w, _ = p.ask({"op": "precopy_plan", "peer": "gen0", "rid": "nobody", "gen": ["g", 0, "x"]})
+    assert (w["status"], w["quota_bytes"], w["quota_epoch"]) == ("gone", 0, 0)
+    assert p.d.stats()["precopy"]["quota"] == {"g": [38 * UNIT, 5]}
 
 
 # ---------------------------------------------------------------------------------------------------------------

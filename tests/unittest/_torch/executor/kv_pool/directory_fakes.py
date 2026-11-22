@@ -114,14 +114,16 @@ class Pool:
                    "meta": {"task": write["task"]}, "ok": not nonfinite, "nonfinite": nonfinite,
                    "bad_pages": int(bool(nonfinite)), "regions": regions}, kp.pack_u64(list(range(1, pages + 1))))
 
-    def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0) -> None:
+    def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0, **fields) -> None:
+        """`fields`: max_new, copy."""
         self.send({"op": "handoff", "peer": "ctx0", "rid": rid, "gen": ["g", gen, f"u-{rid}"],
-                   "blocks": len(c) // kp.HASH_BYTES, "loaded": loaded})
+                   "blocks": len(c) // kp.HASH_BYTES, "loaded": loaded, **fields})
 
     # ---- the generation side ----
 
-    def plan(self, rid: str, gen: int = 0, pages: Optional[int] = None) -> dict:
-        msg = {"op": "precopy_plan", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"]}
+    def plan(self, rid: str, gen: int = 0, pages: Optional[int] = None, **fields) -> dict:
+        """precopy_plan of gen rank `gen`; `fields`: step_s, tok_per_step."""
+        msg = {"op": "precopy_plan", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"], **fields}
         if pages is not None:
             msg["pages"] = pages
         return self.ask(msg)[0]
