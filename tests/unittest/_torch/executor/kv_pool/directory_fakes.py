@@ -58,6 +58,7 @@ class Pool:
     def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, **options):
         self.t = 100.0
         options.setdefault("segment_blocks", SB)
+        options.setdefault("local_weight", 1.0)  # spec 2.5's global placement: these tests are about other rules
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
                               **options)
         self.box: List[Tuple[str, dict, bytes]] = []

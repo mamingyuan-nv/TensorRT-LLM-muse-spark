@@ -14,12 +14,16 @@
 # limitations under the License.
 """kv_pool/directory.py's pre-copy planner under the coordinator's two rules of 11-22.
 
-1. Pre-copy writes into another machine pass through the forwarding card of the segment written: per decode step of the
-   generation instance, at most PRECOPY_CARD_BPS through a card and PRECOPY_NODE_BPS into a machine, and at most
-   PRECOPY_CARD_WRITERS ranks of one instance per card. A rank copies at most the instance's quota_bytes per step.
-   What the caps cannot take goes to the generation machine's own arena; when that is full too, `wait`.
-   Tested: a 16-rank burst spread under the caps, overflow local then wait, a many-step run in which every step's
-   actual bytes per card and per machine (each rank writing its quota per step, task after task) stay under the caps.
+1. Pre-copy writes into another machine pass through the forwarding card of the segment written, and share each card's
+   budget with the reads it forwards (load grants of engines on other machines, a bytes/s EMA over READ_EMA_S): per
+   decode step of the generation instance, writes are planned into PRECOPY_CARD_BPS less the card's reads and
+   PRECOPY_NODE_BPS less the machine's -- writes yield to reads. A rank writes at most its gen-side bucket, 1/W of a
+   card and of a machine, and the instance's quota_bytes per step; each request is striped round-robin over the cards
+   with the most headroom, so a rank's tasks span ceil(q W / (0.9 x 25 GB/s)) cards and ceil(q W / (0.9 x 60 GB/s))
+   machines (10 and 4 for DEP16, 3 and 1 for DEP4). What the cards cannot take goes to the generation machine's own
+   arena; when that is full too, `wait`. Tested: DEP16 and DEP4 plans span that many cards and machines (and do not
+   with striping off), reads shrink what a card takes, overflow local then wait, a many-step run in which every
+   step's actual bytes per card and per machine stay under the caps less the reads.
 2. The short-decode valve at the hand-off: expected decode = max_new / tok_per_step x the instance step; under the
    chain's private bytes at quota_bps the move becomes a copy (the host keeps the old blocks, only the new ones are
    pre-copied); the plan is due at the expected decode end."""
@@ -27,6 +31,7 @@
 __extra_import_path__ = ["."]
 
 import random
+from typing import Tuple
 
 import pytest
 from directory_fakes import FA, FP, WIN, Pool, chain, kd, kp, sig_of
@@ -40,11 +45,11 @@ BLOCKS = 32  # blocks per segment row (the pool's)
 
 
 class Rack:
-    """Context machines c0.. (one NUMA node; 8 GiB arena segments forwarded alternately by cards 0 and 1), a generation
-    machine g0 with its own arena, and `ranks` generation ranks of instance G on g0."""
+    """Context machines c0.. (one NUMA node; 8 GiB arena segments forwarded round-robin by `cards` cards), a generation
+    machine g0 with its own arena, and `ranks` generation ranks of instance G on g0 (W = ranks)."""
 
-    def __init__(self, ctx: int = 4, ranks: int = 16, ctx_gib: int = 64, local_gib: int = 16, debug: bool = True,
-                 **options):
+    def __init__(self, ctx: int = 4, ranks: int = 16, ctx_gib: int = 64, local_gib: int = 16, cards: int = 4,
+                 debug: bool = True, **options):
         self.t = 100.0
         self.d = kd.Directory(FP, clock=lambda: self.t, debug=debug, segment_blocks=BLOCKS, record_events=True,
                               **options)
@@ -57,7 +62,7 @@ class Rack:
             self.ask({"op": "hello", "peer": f"mv:{m}", "role": "mover", "machine": m, "fingerprint": FP,
                       "export": {"kind": "anon", "machine": m, "pid": 1, "segment_bytes": seg,
                                  "grain_bytes": kp.GRAIN_BYTES, "numa": {"0": [[0, 0]] * n},
-                                 "forward": {"0": [s % 2 for s in range(n)]}}})
+                                 "forward": {"0": [s % cards for s in range(n)]}}})
         for i, m in enumerate(self.ctx):  # pre-copies go to machines with context ranks (and this one)
             self.ask({"op": "hello", "peer": f"ctx{i}", "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
         for r in range(ranks):
@@ -74,17 +79,18 @@ class Rack:
         msg = dict(msg, seq=self._seq)
         return next(m for _, m, _ in self.send(msg, payload) if m.get("re") == msg["seq"])
 
-    def request(self, rid: str, rank: int, segs: int, **handoff) -> bytes:
+    def request(self, rid: str, rank: int, segs: int, ctx: int = 0, **handoff) -> bytes:
         """A request of `segs` segment rows the generation rank `rank` owns after its hand-off (nothing loaded)."""
         c = chain(rid, segs * BLOCKS)
         n = segs * BLOCKS
-        self.ask({"op": "lookup", "peer": "ctx0", "rid": rid}, c)
-        b = self.ask({"op": "bind", "peer": "ctx0", "rid": rid, "hit": 0, "win_pages": 1})
-        self.send({"op": "sig", "peer": "mv:c0", "rid": rid, "group": FA, "pages": n, "meta": {"first": 0},
+        peer, mv = f"ctx{ctx}", f"mv:{self.ctx[ctx]}"
+        self.ask({"op": "lookup", "peer": peer, "rid": rid}, c)
+        b = self.ask({"op": "bind", "peer": peer, "rid": rid, "hit": 0, "win_pages": 1})
+        self.send({"op": "sig", "peer": mv, "rid": rid, "group": FA, "pages": n, "meta": {"first": 0},
                    "ok": True, "nonfinite": 0}, kp.pack_u64([sig_of(c[i * H:(i + 1) * H]) for i in range(n)]))
-        self.send({"op": "win_landed", "peer": "mv:c0", "rid": rid, "group": WIN, "pages": 1,
+        self.send({"op": "win_landed", "peer": mv, "rid": rid, "group": WIN, "pages": 1,
                    "meta": {"task": b["write"]["task"]}, "ok": True, "nonfinite": 0}, kp.pack_u64([1]))
-        self.send({"op": "handoff", "peer": "ctx0", "rid": rid, "gen": ["G", rank, rid], "blocks": n, "loaded": 0,
+        self.send({"op": "handoff", "peer": peer, "rid": rid, "gen": ["G", rank, rid], "blocks": n, "loaded": 0,
                    **handoff})
         return c
 
@@ -101,54 +107,98 @@ class Rack:
     def card(self, machine: str, seg: int) -> int:
         return self.d.arenas[(machine, 0)].cards[seg]
 
+    def span(self, answer: dict) -> Tuple[set, set]:
+        """The other machines' (cards, machines) a plan's tasks go through."""
+        cards = {(t[4], self.card(t[4], r[1])) for t in answer["tasks"] if t[4] != "g0" for r in t[6]}
+        return cards, {m for m, _ in cards}
+
     def check_caps(self) -> dict:
+        """Every card's planned writes plus its reads' EMA under 25 GB/s, every machine's under 60 GB/s, per step; at
+        most half of an instance's ranks per card."""
         pp = self.d.planned_per_step()
-        assert all(v <= pp["cap_card"] for v in pp["cards"].values()), pp
-        assert all(v <= pp["cap_node"] for v in pp["nodes"].values()), pp
+        for key, v in pp["cards"].items():
+            assert v + pp["reads_card"].get(key, 0) <= pp["cap_card"] * (1 + 1e-9), (key, pp)
+        for key, v in pp["nodes"].items():
+            assert v + pp["reads_node"].get(key, 0) <= pp["cap_node"] * (1 + 1e-9), (key, pp)
         for card, out in self.d._card_out.items():
-            assert len(out) <= kd.PRECOPY_CARD_WRITERS, (card, sorted(out))  # never 16 -> 1
+            assert len(out) <= -(-self.d._ranks("G") // 2), (card, sorted(out))  # never 16 -> 1
         return pp
 
 
-def test_a_16_rank_burst_is_spread_under_the_caps():
-    # other machines preferred (a small local weight), two of them: 4 cards x 2 writers -- the caps decide
-    r = Rack(ctx=2, ranks=16, ctx_gib=64, local_gib=64, local_weight=0.05)
+@pytest.mark.parametrize("ranks, ctx, need", [(16, 7, (10, 4)), (4, 2, (3, 1))])
+def test_every_large_plan_spans_the_cards_and_machines_its_rank_needs(ranks, ctx, need):
+    """DEP16 over 7 context machines x 4 cards, DEP4 over 2: each rank's plan of a large request is striped over at
+    least ceil(q W / (0.9 x 25 GB/s)) cards on ceil(q W / (0.9 x 60 GB/s)) machines, under every cap."""
+    r = Rack(ctx=ctx, ranks=ranks, ctx_gib=64, local_gib=64)
+    assert r.d.stripe_need("G") == need
+    for k in range(ranks):
+        r.request(f"q{k}", k, segs=40)  # 1.25 GiB each
+    answers = [r.plan(f"q{k}", k, step_s=0.05, tok_per_step=1.0) for k in range(ranks)]
+    assert all(a["status"] == "ok" and a["left"] == 0 for a in answers)
+    for a in answers:
+        cards, machines = r.span(a)
+        assert len(cards) >= need[0] and len(machines) >= need[1], (len(cards), len(machines))
+    r.check_caps()
+    assert r.d.counts.get("planned_pages") == ranks * 40 * BLOCKS
+
+
+def test_without_striping_plans_stay_on_too_few_cards():
+    """The same DEP16 burst with striping off (one task fills one arena first): the span check fails."""
+    r = Rack(ctx=7, ranks=16, ctx_gib=64, local_gib=64, stripe=False)
     for k in range(16):
-        r.request(f"q{k}", k, segs=32)  # 1 GiB each: a rank pre-copies its full quota every step
-    answers = [r.plan(f"q{k}", k, step_s=0.05, tok_per_step=1.0) for k in range(16)]
-    assert all(a["status"] == "ok" and a["left"] == 0 and a["tasks"] for a in answers)
-    assert {(a["quota_bytes"], a["quota_epoch"]) for a in answers} == {(38 * 16 * MIB, 1)}  # 12 GiB/s x 50 ms
+        r.request(f"q{k}", k, segs=40)
+    answers = [r.plan(f"q{k}", k, step_s=0.05) for k in range(16)]
+    short = [k for k, a in enumerate(answers) if len(r.span(a)[0]) < 10 or len(r.span(a)[1]) < 4]
+    assert short  # what the striping prevents
+
+
+def test_writes_yield_to_the_reads_a_card_forwards():
+    """Engines of c1 load what c0 holds: c0's cards forward those reads (an EMA). A plan then takes from c0 only what
+    its cards have left under the cap less the reads -- here nothing -- and goes elsewhere."""
+    r = Rack(ctx=2, ranks=4, ctx_gib=64, local_gib=64, cards=1, card_bps=2e9, node_bps=4e9)
+    c = r.request("held", 0, segs=8, ctx=0)  # its window and, by placement, its blocks: then a unit on c0
+    a = r.plan("held", 0)
+    r.send({"op": "copied", "peer": "gen0", "rid": "held", "tasks": [t[0] for t in a["tasks"]]})
+    r.land_checks()
+    hosts = {s.host.machine for s in r.d.segs.values() if s.host is not None}
+    for i in range(8):  # 8 loads of 256 MiB each by c1's engines within a second
+        rid = f"read{i}"
+        r.ask({"op": "lookup", "peer": "ctx1", "rid": rid}, c + chain(rid, 8 * BLOCKS + 4, c)[8 * BLOCKS * H:])
+        g = r.ask({"op": "bind", "peer": "ctx1", "rid": rid, "hit": 8 * BLOCKS, "win_pages": 0})
+        assert g["status"] == "ok" and g["reads"]
+        r.t += 0.05
     pp = r.check_caps()
-    assert pp["cap_card"] == int(25e9 * 0.05) and pp["cap_node"] == int(60e9 * 0.05)
-    remote = {t[4] for a in answers for t in a["tasks"] if t[4] != "g0"}
-    assert len(pp["cards"]) == 4 and remote == set(r.ctx)  # spread over every card of the context machines
-    local = [k for k, a in enumerate(answers) if any(t[4] == "g0" for t in a["tasks"])]
-    assert local and r.d.counts.get("precopy_capped_local", 0) > 0  # what the caps did not take went local
-    # each card: no more than one rank at its full quota fits under 25 GB/s
-    full = 38 * 16 * MIB
-    for card, out in r.d._card_out.items():
-        assert sum(1 for b in out.values() if b >= full) <= 1, (card, out)
+    reads = {k: v for k, v in pp["reads_card"].items() if v}
+    assert reads and set(reads) <= {f"{m}/0" for m in hosts - {"g0"}}
+    r.request("next", 1, segs=8)
+    b = r.plan("next", 1)
+    assert b["status"] == "ok" and b["tasks"]
+    for t in b["tasks"]:
+        key = f"{t[4]}/0"
+        assert t[4] == "g0" or pp["reads_card"].get(key, 0) < pp["cap_card"], (t[4], pp)
+    r.check_caps()
 
 
 def test_overflow_goes_local_then_wait_and_a_freed_card_takes_the_next():
-    r = Rack(ctx=1, ranks=6, ctx_gib=64, local_gib=2)  # 2 cards elsewhere, 2 GiB here
-    for k in range(6):
+    """One instance alone never exceeds a card's cap (W ranks x 1/W each); what fills cards is reads and the writers'
+    limit. Here 8 ranks share one card of one machine (at most 4 writers of the instance): 4 go there, the next go to
+    this machine's small arena, and the last wait; once the copies through the card ran, it takes a waiting rank."""
+    r = Rack(ctx=1, ranks=8, ctx_gib=64, local_gib=2, cards=1)
+    for k in range(8):
         r.request(f"q{k}", k, segs=32)
-    answers = [r.plan(f"q{k}", k, step_s=0.05) for k in range(6)]
+    answers = [r.plan(f"q{k}", k, step_s=0.05) for k in range(8)]
     status = [a["status"] for a in answers]
-    assert status.count("ok") >= 3 and "wait" in status, status
+    remote = [k for k, a in enumerate(answers) if any(t[4] == "c0" for t in a["tasks"])]
+    local = [k for k, a in enumerate(answers) if a["tasks"] and all(t[4] == "g0" for t in a["tasks"])]
+    assert len(remote) == 4 and local and "wait" in status, (status, remote, local)
     for a in answers:
         if a["status"] == "wait":
             assert (a["quota_bytes"], a["quota_epoch"], a["tasks"]) == (0, 0, [])
     r.check_caps()
-    assert any(t[4] == "g0" for a in answers for t in a["tasks"])  # the local arena took overflow first
-    assert r.d.counts.get("precopy_capped_wait", 0) >= 1
-    # the copies of the remote plans run: their cards are free for the waiting ranks
-    for k, a in enumerate(answers):
-        if a["status"] == "ok":
-            r.send({"op": "copied", "peer": f"gen{k}", "rid": f"q{k}", "tasks": [t[0] for t in a["tasks"]]})
+    assert r.d.counts.get("precopy_capped_wait", 0) >= 1 and r.d.counts.get("precopy_capped_local", 0) >= 1
+    for k in remote:  # the copies through the card ran: it takes a waiting rank
+        r.send({"op": "copied", "peer": f"gen{k}", "rid": f"q{k}", "tasks": [t[0] for t in answers[k]["tasks"]]})
     r.land_checks()
-    assert not r.d._card_out
     waiting = [k for k, a in enumerate(answers) if a["status"] == "wait"]
     again = r.plan(f"q{waiting[0]}", waiting[0], step_s=0.05)
     assert again["status"] == "ok" and any(t[4] == "c0" for t in again["tasks"])
@@ -156,15 +206,16 @@ def test_overflow_goes_local_then_wait_and_a_freed_card_takes_the_next():
 
 
 def test_the_caps_hold_over_many_steps():
-    """16 ranks, requests arriving over time; each rank copies, task after task, at most its quota_bytes per step.
-    Every step's bytes written through each card and into each machine stay under the caps at the instance step."""
+    """16 ranks, requests arriving over time; each rank writes per step at most the instance's quota_bytes in all and
+    1/W of a card's and of a machine's cap through each (its gen-side buckets), over its queued tasks in turn. Every
+    step's bytes through each card and into each machine stay under the caps; every large plan is striped."""
     rng = random.Random(7)
     step = 0.04
-    r = Rack(ctx=4, ranks=16, ctx_gib=32, local_gib=32, debug=False)
-    queues = {k: [] for k in range(16)}  # rank -> [[task bytes left, {(machine, card): bytes per grain run}]]
-    pending = {}  # rid -> rank: GEN-owned rows not planned yet
-    seq = 0
-    worst = {"card": 0, "node": 0}
+    r = Rack(ctx=7, ranks=16, ctx_gib=32, local_gib=32, debug=False)
+    need = r.d.stripe_need("G")
+    queues = {k: [] for k in range(16)}  # rank -> [[task, rid, {(machine, card): bytes left}]]
+    pending = {}
+    seq, worst, spans = 0, {"card": 0.0, "node": 0.0}, []
     for _ in range(300):
         for k in range(16):
             if rng.random() < 0.08:
@@ -174,40 +225,54 @@ def test_the_caps_hold_over_many_steps():
                 pending[rid] = k
         for rid, k in list(pending.items()):
             a = r.plan(rid, k, step_s=step)
-            if a["status"] == "ok":
-                for t in a["tasks"]:
-                    share = {}
-                    for numa, seg, off, n in t[6]:
-                        key = (t[4], r.card(t[4], seg))
-                        share[key] = share.get(key, 0) + n * kp.GRAIN_BYTES
-                    queues[k].append([t[0], rid, sum(share.values()), share, a["quota_bytes"]])
-                if not a["left"]:
-                    del pending[rid]
+            if a["status"] != "ok":
+                continue
+            if sum(t[3] for t in a["tasks"]) >= 10 * BLOCKS and not any(t[4] == "g0" for t in a["tasks"]):
+                spans.append(r.span(a))
+            for t in a["tasks"]:
+                share = {}
+                for _, seg, _, n in t[6]:
+                    key = (t[4], r.card(t[4], seg))
+                    share[key] = share.get(key, 0) + n * kp.GRAIN_BYTES
+                queues[k].append([t[0], rid, share])
+            if not a["left"]:
+                del pending[rid]
+        card_cap, node_cap = 25e9 * step, 60e9 * step
+        quota = r.d._step_bytes("G")
         written_card, written_node = {}, {}
         for k, q in queues.items():
-            budget = q[0][4] if q else 0
-            while q and budget > 0:
-                tid, rid, left, share, _ = q[0]
-                take = min(budget, left)
-                for key, b in share.items():  # a task's bytes go through its cards in proportion
+            total, mine_card, mine_node = quota, {}, {}
+            for task in list(q):  # its gen-side buckets: 1/W of each card and machine a step
+                tid, rid, share = task
+                for key, left in list(share.items()):
+                    room = min(total, card_cap / 16 - mine_card.get(key, 0), node_cap / 16 - mine_node.get(key[0], 0))
+                    if key[0] == "g0":
+                        room = total
+                    take = int(max(0, min(left, room)))
+                    if not take:
+                        continue
+                    share[key] -= take
+                    total -= take
+                    mine_card[key] = mine_card.get(key, 0) + take
+                    mine_node[key[0]] = mine_node.get(key[0], 0) + take
                     if key[0] != "g0":
-                        part = take * b // sum(share.values())
-                        written_card[key] = written_card.get(key, 0) + part
-                        written_node[key[0]] = written_node.get(key[0], 0) + part
-                budget -= take
-                q[0][2] -= take
-                if q[0][2] <= 0:
-                    q.pop(0)
+                        written_card[key] = written_card.get(key, 0) + take
+                        written_node[key[0]] = written_node.get(key[0], 0) + take
+                if not any(share.values()):
+                    q.remove(task)
                     r.send({"op": "copied", "peer": f"gen{k}", "rid": rid, "tasks": [tid]})
+                if total <= 0:
+                    break
         r.land_checks()
-        assert all(v <= 25e9 * step for v in written_card.values()), written_card
-        assert all(v <= 60e9 * step for v in written_node.values()), written_node
+        assert all(v <= card_cap * (1 + 1e-9) for v in written_card.values()), written_card
+        assert all(v <= node_cap * (1 + 1e-9) for v in written_node.values()), written_node
         worst["card"] = max([worst["card"]] + list(written_card.values()))
         worst["node"] = max([worst["node"]] + list(written_node.values()))
         r.check_caps()
         r.t += step
-    assert worst["card"] > 0.5 * 25e9 * step and worst["node"] > 0  # the caps were reached, and held
-    assert r.d.counts.get("planned_pages", 0) > 10000
+    assert worst["card"] >= card_cap / 16 and r.d.counts.get("planned_pages", 0) > 10000  # a full bucket somewhere
+    bad = [(len(c), len(m)) for c, m in spans if len(c) < need[0] or len(m) < need[1]]
+    assert spans and not bad, (len(spans), bad[:10])
 
 
 def test_the_stats_line_shows_planned_bytes_per_step_per_card_and_node():

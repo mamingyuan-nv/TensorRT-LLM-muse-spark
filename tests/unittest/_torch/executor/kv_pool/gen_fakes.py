@@ -278,6 +278,10 @@ class GenWorld:
         self.fp = self.layout.fingerprint()
         doc = km.layout_doc(self.layout)
         gibps = gibps_for(pages_per_step)
+        # the directory's per-step quota in whole pages of this small layout (16 MiB units are for 1 MiB pages), and
+        # spec 2.5's global placement (this machine's arena by its share) as these tests were written for
+        directory_options.setdefault("quota_unit", PAGE)
+        directory_options.setdefault("local_weight", 1.0)
         self.d = kd.Directory(self.fp, clock=lambda: self.t, debug=True, segment_blocks=SB, task_pages=task_pages,
                               precopy_gibps=gibps, **directory_options)
         if hasattr(self.d, "_precopy_cands") and hasattr(self.d, "_arenas_of"):

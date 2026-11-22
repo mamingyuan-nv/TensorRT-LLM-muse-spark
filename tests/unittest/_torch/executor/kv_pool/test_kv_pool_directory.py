@@ -120,7 +120,8 @@ def test_failed_or_timed_out_copies_quarantine_their_grains(ablate):
     c = chain("s", 8)
     p.prefill("r1", c)
     p.handoff("r1", c, 0)
-    t = p.plan("r1")["tasks"][0]
+    first = p.plan("r1")["tasks"]  # (striped over cards: maybe more than one task)
+    t = first[0]
     p.copied("r1", [], failed=[t[0]])  # the copy failed: a late write may still land in its grains
     codes = set(p.grain_codes(t[4], t[6]))
     if ablate:
@@ -131,8 +132,8 @@ def test_failed_or_timed_out_copies_quarantine_their_grains(ablate):
     assert not grains(t[6]) & {g for x in t2 if x[4] == t[4] for g in grains(x[6])}  # never handed out again
     p.copied("r1", [], drained=[t[0]])  # the writer: nothing of that copy can land any more
     assert set(p.grain_codes(t[4], t[6])) == {0}
-    p.tick(2.0)  # the second plan's copies never reported: timed out, quarantined until gen0's link closes
-    assert p.d.counts["failed_copy_timeout"] == len(t2) and p.d.quarantine.get("gen0")
+    p.tick(2.0)  # the other copies never reported: timed out, quarantined until gen0's link closes
+    assert p.d.counts["failed_copy_timeout"] == len(first) - 1 + len(t2) and p.d.quarantine.get("gen0")
     p.d.peer_gone("gen0")
     assert not p.d.quarantine
 
@@ -470,6 +471,34 @@ def test_the_local_fallback_evicts_the_oldest_unit_of_that_arena_and_counts():
     p.turn("rc", chain("c", 8))
     ev = [e for k, e in p.d.events if k == "evict"]
     assert ev and ev[0]["how"] == "local" and ev[0]["key"] == a[7 * H:8 * H] and p.d.counts["evict_local"] >= 1
+
+
+def test_the_room_valve_gives_up_the_oldest_landing_unit_when_nothing_is_evictable():
+    """Every grain is held by ends still landing (their last parts on generation ranks), nothing is evictable, and a
+    pre-copy finds no room: the oldest such unit of another request is given up (void_room), its rank told to release
+    what it still holds, and the plan goes on in its grains -- never a deadlock."""
+    p = Pool(segments=1, gps=40)
+    only = [(a, 1.0) for (m, _), a in p.d.arenas.items() if m == "m0"]
+    p.d._precopy_cands = lambda gen_machine: only  # every pre-copy into the context machine's 40 grains
+    for rid, name in (("ra", "a"), ("rb", "b")):
+        c = chain(name, 8)
+        p.prefill(rid, c, win_pages=1)  # a 7-grain window
+        p.handoff(rid, c, 0)
+        t = p.plan(rid, pages=4)["tasks"]  # only its first segment now: 8 grains
+        p.copied(rid, [x[0] for x in t])
+        for x in t:
+            p.land(x[0])
+        assert p.unit(c, 8).pending == 1  # its second segment is still on the generation rank
+        p.t += 1
+    c = chain("c", 4)
+    p.prefill("rc", c, win_pages=1)  # 37 of 40 grains held now
+    p.handoff("rc", c, 0)
+    p.box.clear()
+    got = p.plan("rc")
+    notes = [row for _, m, _ in p.box if m["op"] == "landed" and m["rid"] == "ra" for row in m["tasks"]]
+    assert p.d.counts.get("void_room") == 1 and p.unit(chain("a", 8), 8) is None
+    assert got["status"] == "ok" and got["tasks"] and p.unit(chain("b", 8), 8) is not None
+    assert notes and all(not ok and not retry for _, _, _, ok, retry in notes)  # ra's rank: release, given up
 
 
 def test_a_branch_point_is_not_evicted_while_an_end_hangs_from_it():

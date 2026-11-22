@@ -72,6 +72,7 @@ import hashlib
 import heapq
 import itertools
 import json
+import math
 import os
 import selectors
 import socket
@@ -108,8 +109,12 @@ INVARIANTS = tuple(f"I{i}" for i in range(1, 15))
 PRECOPY_CARD_BPS = 25e9
 PRECOPY_NODE_BPS = 60e9
 #: At most this many ranks of one generation instance write through one forwarding card at a time (a 16 -> 1 burst
-#: lands on one context card that runs in lock step).
-PRECOPY_CARD_WRITERS = 2
+#: lands on one context card that runs in lock step); 0: half the instance's ranks.
+PRECOPY_CARD_WRITERS = 0
+#: A rank's tasks span enough cards (machines) that its quota fits this share of its 1/W bucket on each (stripe).
+STRIPE_MARGIN = 0.9
+#: The forwarding cards' and machines' remote reads (load grants of engines elsewhere) are a bytes/s EMA over this.
+READ_EMA_S = 1.0
 #: A machine's segments alternate over the forwarding cards of their NUMA node when its export does not name them.
 CARDS_PER_NUMA = 2
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
@@ -145,11 +150,15 @@ DEFAULTS = {
     "precopy_gibps": 12.0,  # quota_bps of every generation rank (I9: the same on every rank of an instance)
     "card_bps": PRECOPY_CARD_BPS,  # pre-copy writes through one forwarding card of another machine, at most
     "node_bps": PRECOPY_NODE_BPS,  # ... into one other machine, at most
-    "card_writers": PRECOPY_CARD_WRITERS,  # ranks of one generation instance writing through one card at a time
+    "card_writers": PRECOPY_CARD_WRITERS,  # ranks of one generation instance per card at a time (0: half of W)
+    "stripe": True,  # each request's pre-copy round-robin over the cards with the most headroom (False: one arena)
+    "stripe_margin": STRIPE_MARGIN,
+    "read_ema_s": READ_EMA_S,
     "precopy_step_s": PRECOPY_STEP_S,  # an instance's step while none of its ranks reported one recently
     "step_fresh_s": STEP_FRESH_S,  # a rank's step_s / tok_per_step report counts for this long
     "quota_unit": QUOTA_UNIT_BYTES,  # quota_bytes is whole units of this
-    "local_weight": -1.0,  # global placement: weight of the generation machine's own arena (< 0: by capacity)
+    "local_weight": -1.0,  # pre-copy: < 0, the generation machine's own arena takes what other machines' cards cannot
+    # (coordinator 11-22); >= 0, it competes by free grains x this weight (spec 2.5's global placement)
     "placement": "global",  # global | ctx
     "global_tries": 8,  # global-oldest evictions before the local-oldest fallback (I7)
     "debug": False,  # check_invariants() after every message and tick
@@ -423,6 +432,9 @@ class Directory:
         self._node_out: Dict[str, Dict[str, int]] = {}  # machine -> {writer: bytes not done}
         self._charges: Dict[int, Tuple[str, str, Dict[Tuple[str, int], int]]] = {}  # task -> (writer, machine, ...)
         self._peak = {"card": 0.0, "node": 0.0}
+        self._reads_card: Dict[Tuple[str, int], Tuple[float, float]] = {}  # (machine, card) -> (bytes/s EMA, at)
+        self._reads_node: Dict[str, Tuple[float, float]] = {}
+        self._writes_card: Dict[Tuple[str, int], Tuple[float, float]] = {}  # what landed through it (stats)
         self.fa_page_bytes = self.fa_grains * GRAIN_BYTES
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
         self._last_stats = clock()
@@ -668,14 +680,19 @@ class Directory:
         return None
 
 
-    def _local_weight(self, local: List[GrainArena], remote: List[GrainArena]) -> float:
-        """Spec 2.5's global placement: the generation machine's own arena competes for pre-copies by its free grains
-        times this weight (its capacity share unless `local_weight` >= 0); other machines' only within their caps."""
-        w = self.local_weight
-        if w < 0:
+    def _precopy_cands(self, gen_machine: Optional[str]) -> List[Tuple[GrainArena, float]]:
+        """Where a pre-copy of a rank on `gen_machine` may go, (arena, weight): every context machine's arena (1.0:
+        through its forwarding cards, under their caps, striped) and the generation machine's own (0.0: only what the
+        cards cannot take; with `local_weight` >= 0 it competes by free grains x that weight, or by its capacity
+        share when 0 < ... is not given)."""
+        local = [] if self.placement == "ctx" or not gen_machine else self._arenas_of(gen_machine)
+        remote = [a for m in sorted(self.ctx_machines) if m != gen_machine for a in self._arenas_of(m)]
+        if self.local_weight < 0:
+            w = 0.0
+        else:
             total = sum(a.total for a in local + remote) or 1
-            w = max(1e-3, sum(a.total for a in local) / total * (len(local) + len(remote)))
-        return w
+            w = self.local_weight or max(1e-3, sum(a.total for a in local) / total * (len(local) + len(remote)))
+        return [(a, w) for a in local] + [(a, 1.0) for a in remote]
 
     # ---- the pre-copy write caps (spec 2.5) ----
 
@@ -698,7 +715,7 @@ class Directory:
         return sum(fresh) / len(fresh) if fresh else 1.0
 
     def _units(self, step: float) -> int:
-        return max(1, int(self.precopy_gibps * (1 << 30) * step // self.quota_unit))
+        return max(1, math.floor(self.precopy_gibps * (1 << 30) * step / self.quota_unit + 1e-9))
 
     def _quota_now(self, instance: str) -> Tuple[int, int]:
         """(quota_bytes, quota_epoch) of the instance (I9: one value for all its ranks): whole units of quota_bps
@@ -717,33 +734,63 @@ class Directory:
         cur = self._quota.get(instance)
         return (cur[0] if cur is not None else self._units(self._inst_step(instance))) * self.quota_unit
 
-    def _rate(self, out: Dict[str, int]) -> float:
-        """The most bytes per second the writers in `out` (peer -> bytes planned, not reported done) push: in each
-        step of its instance a rank copies at most min(the instance's quota_bytes, what it has planned there)."""
-        total = 0.0
-        for p, b in out.items():
-            inst = self._instance(p)
-            total += min(self._step_bytes(inst), b) / self._inst_step(inst)
-        return total
+    def _ranks(self, instance: str) -> int:
+        """W: the ranks of a generation instance (those that said hello), at least 1."""
+        return max(1, sum(1 for i in self.peers.values() if i["role"] == "gen" and i["instance"] == str(instance)))
+
+    def _contrib(self, peer: str, nbytes: int, cap: float) -> float:
+        """The most bytes/s rank `peer` pushes through one card (machine) with `nbytes` planned there: its gen-side
+        bucket (1/W of the cap), its per-step quota, and what it has planned there over one step."""
+        inst = self._instance(peer)
+        step = self._inst_step(inst)
+        return min(cap / self._ranks(inst), self._step_bytes(inst) / step, nbytes / step)
+
+    def _rate(self, out: Dict[str, int], cap: float) -> float:
+        return sum(self._contrib(p, b, cap) for p, b in out.items())
+
+    def _ema_add(self, table: dict, key, nbytes: float) -> None:
+        now = self.clock()
+        v, t = table.get(key, (0.0, now))
+        table[key] = (v * math.exp(-max(0.0, now - t) / self.read_ema_s) + nbytes / self.read_ema_s, now)
+
+    def _ema(self, table: dict, key) -> float:
+        v, t = table.get(key, (0.0, self.clock()))
+        return v * math.exp(-max(0.0, self.clock() - t) / self.read_ema_s)
+
+    def _remote_reads(self, peer: Optional[str], h: _Host) -> None:
+        """A load grant read by an engine on another machine goes through the forwarding cards of its grains."""
+        if self.peers.get(peer, {}).get("machine") == h.machine:
+            return  # this machine's engine: local C2C, no card
+        for seg, _, n in h.runs:
+            self._ema_add(self._reads_card, (h.machine, h.arena.cards[seg]), n * GRAIN_BYTES)
+            self._ema_add(self._reads_node, h.machine, n * GRAIN_BYTES)
+
+    def _headroom(self, card: Tuple[str, int]) -> float:
+        """Bytes/s the card still has for writes: the cap less its reads' EMA (writes yield to reads) and the writes
+        planned through it."""
+        return self.card_bps - self._ema(self._reads_card, card) - self._rate(self._card_out.get(card, {}),
+                                                                              self.card_bps)
 
     def _room(self, peer: str, card: Tuple[str, int], add: int) -> bool:
         """Whether `peer` may plan `add` more bytes through forwarding card `card` of machine card[0]: the card and
-        the machine stay under their caps and no more than `card_writers` ranks of its instance write through it."""
+        the machine stay under their caps less their reads, and the card has no more than the limit of writers of
+        its instance (`card_writers`, 0: half the instance's ranks)."""
         out = self._card_out.get(card, {})
         if peer not in out:
             inst = self._instance(peer)
-            if sum(1 for p in out if self._instance(p) == inst) >= self.card_writers:
+            limit = self.card_writers or -(-self._ranks(inst) // 2)
+            if sum(1 for p in out if self._instance(p) == inst) >= limit:
                 return False
         trial = dict(out)
         trial[peer] = trial.get(peer, 0) + add
-        if self._rate(trial) > self.card_bps * (1 + 1e-9):
+        if self._rate(trial, self.card_bps) + self._ema(self._reads_card, card) > self.card_bps * (1 + 1e-9):
             return False
         trial = dict(self._node_out.get(card[0], {}))
         trial[peer] = trial.get(peer, 0) + add
-        return self._rate(trial) <= self.node_bps * (1 + 1e-9)
+        return self._rate(trial, self.node_bps) + self._ema(self._reads_node, card[0]) <= self.node_bps * (1 + 1e-9)
 
     def _charge(self, t: _Task, runs) -> None:
-        """A pre-copy into another machine counts on the forwarding cards and the machine it goes through until its
+        """A write into another machine counts on the forwarding cards and the machine it goes through until its
         writer reports the copy done (`copied`, or `drained` after a failure or a timeout)."""
         per: Dict[Tuple[str, int], int] = {}
         for seg, _, n in runs:
@@ -756,15 +803,19 @@ class Directory:
             d[writer] = d.get(writer, 0) + b
             nd = self._node_out.setdefault(machine, {})
             nd[writer] = nd.get(writer, 0) + b
-            self._peak["card"] = max(self._peak["card"], self._rate(d))
-            self._peak["node"] = max(self._peak["node"], self._rate(nd))
+            self._peak["card"] = max(self._peak["card"], self._rate(d, self.card_bps) +
+                                     self._ema(self._reads_card, card))
+            self._peak["node"] = max(self._peak["node"], self._rate(nd, self.node_bps) +
+                                     self._ema(self._reads_node, machine))
 
-    def _uncharge(self, tid: int) -> None:
+    def _uncharge(self, tid: int, landed: bool = False) -> None:
         got = self._charges.pop(tid, None)
         if got is None:
             return
         writer, machine, held = got
         for card, b in held.items():
+            if landed:
+                self._ema_add(self._writes_card, card, b)
             for table, key in ((self._card_out, card), (self._node_out, machine)):
                 d = table.get(key)
                 if d is None:
@@ -775,15 +826,80 @@ class Directory:
                 if not d:
                     del table[key]
 
+    def _stripe_set(self, peer: str, remote: List[GrainArena], cards: int, machines: int):
+        """(the cards a rank's next tasks go round-robin over, the other cards in order) of the other machines: first
+        the cards it writes through already (no new writer), then open cards with the most headroom, new machines
+        first until `machines` are covered, `cards` in all. The rest are the fallback when the set is full."""
+        inst = self._instance(peer)
+        limit = self.card_writers or -(-self._ranks(inst) // 2)
+        info = {}
+        for a in remote:
+            for c in set(a.cards):
+                out = self._card_out.get((a.machine, c), {})
+                mine = peer in out
+                info[(a, c)] = (mine, mine or sum(1 for p in out if self._instance(p) == inst) < limit,
+                                self._headroom((a.machine, c)))
+        pool = sorted(info, key=lambda x: (not info[x][0], -info[x][2], x[0].key, x[1]))
+        chosen: List[Tuple[GrainArena, int]] = []
+        used: set = set()
+        while len(chosen) < cards:
+            opened = [x for x in pool if info[x][1]]
+            if not opened:
+                break
+            fresh = [x for x in opened if x[0].machine not in used] if len(used) < machines else []
+            pick = (fresh or opened)[0]
+            chosen.append(pick)
+            used.add(pick[0].machine)
+            pool.remove(pick)
+        return chosen, pool
+
+    def _on_card(self, peer: str, s: _Seg, need: int, seq, state: dict):
+        """(arena, card, runs) on the first card of `seq` that has room for the segment under its caps and free grains
+        in its segments; None. A card passed over for its caps is noted in `state` ("capped"), an arena whose cards
+        had room but no free grains too ("full": only those the room valve may help)."""
+        for a, c in seq:
+            if not self._room(peer, (a.machine, c), need * GRAIN_BYTES):
+                state["capped"] = True
+                continue
+            runs = a.alloc(s.n, self.fa_grains, a.segs_of({c}))
+            if runs is not None:
+                return a, c, runs
+            state.setdefault("full", set()).add(a)
+        return None
+
+    def _local_first(self, local, need: int, nxt) -> bool:
+        """With weighted global placement: whether this machine's arena (free grains x its weight) beats the free
+        grains of the card the stripe would take next (`nxt`, or None)."""
+        best = max((a.free * w for a, w in local if w > 0 and a.free >= need), default=0.0)
+        if not best or nxt is None:
+            return bool(best)
+        a, c = nxt
+        return best >= a.free_in(a.segs_of({c}))
+
+    def stripe_need(self, instance: str) -> Tuple[int, int]:
+        """(cards, machines) one rank's queued tasks span so that its quota fits `stripe_margin` of its 1/W bucket
+        on each: ceil(q W / (margin x 25 GB/s)) and ceil(q W / (margin x 60 GB/s)) -- 10 and 4 for DEP16, 3 and 1 for
+        DEP4 at 12 GiB/s."""
+        q, w = self.precopy_gibps * (1 << 30), self._ranks(instance)
+        return (max(1, math.ceil(q * w / (self.stripe_margin * self.card_bps))),
+                max(1, math.ceil(q * w / (self.stripe_margin * self.node_bps))))
+
     def planned_per_step(self) -> dict:
-        """Planned pre-copy bytes per step on every forwarding card and machine, at the step of the (first)
-        generation instance, with the caps at that step: what the stats line shows."""
+        """Per forwarding card and machine, at the step of the (first) generation instance: the pre-copy bytes planned
+        per step, the reads' EMA per step, and the caps: what the stats line shows."""
         inst = next(iter(self._quota), "")
         step = self._inst_step(inst)
+        cards = sorted(set(self._card_out) | set(self._reads_card))
+        nodes = sorted(set(self._node_out) | set(self._reads_node))
         return {"step_s": round(step, 6), "quota": {i: [q[0] * self.quota_unit, q[1]] for i, q in self._quota.items()},
                 "cap_card": int(self.card_bps * step), "cap_node": int(self.node_bps * step),
-                "cards": {f"{m}/{c}": int(self._rate(d) * step) for (m, c), d in sorted(self._card_out.items())},
-                "nodes": {m: int(self._rate(d) * step) for m, d in sorted(self._node_out.items())},
+                "cards": {f"{m}/{c}": int(self._rate(self._card_out.get((m, c), {}), self.card_bps) * step)
+                          for (m, c) in cards if (m, c) in self._card_out},
+                "nodes": {m: int(self._rate(self._node_out.get(m, {}), self.node_bps) * step)
+                          for m in nodes if m in self._node_out},
+                "reads_card": {f"{m}/{c}": int(self._ema(self._reads_card, (m, c)) * step) for (m, c) in cards
+                               if (m, c) in self._reads_card},
+                "reads_node": {m: int(self._ema(self._reads_node, m) * step) for m in nodes if m in self._reads_node},
                 "peak_card": int(self._peak["card"] * step), "peak_node": int(self._peak["node"] * step)}
 
     # ---- units, ages, eviction ----
@@ -1584,6 +1700,7 @@ class Directory:
                     break
                 h = s.host
                 self._read(h)
+                self._remote_reads(peer, h)
                 s.last_use = now
                 move = self._moves(req, unit, s)
                 if move:
@@ -1602,6 +1719,7 @@ class Directory:
                 w = unit.win
                 if w.state == OWNED and w.host is not None:
                     self._read(w.host)
+                    self._remote_reads(peer, w.host)
                     g.reads.append(w.host)
                     win = [want, w.host.machine, w.host.arena.numa, w.pages, w.host.wire()]
                     sigs.append(w.sigs)
@@ -1678,10 +1796,18 @@ class Directory:
             self._split(walk[-1][0], walk[-1][1])
         start = walk[-1][0].start + walk[-1][1] if walk else 0
         info = self.peers.get(peer, {})
-        cands = [(a, 2.0 if a.machine == info.get("machine") else 1.0) for m in sorted(self.ctx_machines)
-                 for a in self._arenas_of(m)]
         out = []
         for s in self._new_run(req, start, CTX, now):
+            need = s.n * self.fa_grains
+            cands = []
+            for m in sorted(self.ctx_machines):
+                for a in self._arenas_of(m):
+                    if a.machine == info.get("machine"):
+                        cands.append((a, 2.0))  # this machine's arena: C2C, no card
+                        continue
+                    ok = {c for c in set(a.cards) if self._room(peer, (a.machine, c), need * GRAIN_BYTES)}
+                    if ok:
+                        cands.append((a, 1.0, a.segs_of(ok)))
             got = self._alloc(cands, s.n, self.fa_grains)
             if got is None:
                 self._drop_seg(s)
@@ -1693,6 +1819,8 @@ class Directory:
             t.parts.append((s, h))
             t.count = s.n
             s.task = t
+            if arena.machine != info.get("machine"):
+                self._charge(t, runs)  # it goes through that machine's forwarding card
             req.owned.append(s)
             out.append(self._fa_info(t))
         return out
@@ -2000,64 +2128,156 @@ class Directory:
             quota_bytes = self._units(step if step > 0 else self._inst_step(inst)) * self.quota_unit
         budget = int(msg.get("pages", 1 << 40) or (1 << 40))
         gen_machine = self.peers.get(peer, {}).get("machine")
-        local = [] if self.placement == "ctx" or not gen_machine else self._arenas_of(gen_machine)
-        remote = [a for m in sorted(self.ctx_machines) if m != gen_machine for a in self._arenas_of(m)]
-        w_local = self._local_weight(local, remote)
+        cands = self._precopy_cands(gen_machine)
+        local = [(a, w) for a, w in cands if a.machine == gen_machine]
+        remote = [a for a, _ in cands if a.machine != gen_machine]
         if req.expected_end is None:
             due, deadline = self.plan_due_s, now + self.plan_due_s
         else:  # the copies are due when the decode is expected to end; the timeout counts from then
             due, deadline = max(0.0, req.expected_end - now), max(now, req.expected_end) + self.plan_due_s
         todo = [s for s in self._gen_owned(req) if s.task is None]
         made: List[_Task] = []
-        cur = None
-        capped = False
+        state = {"cur": None, "capped": False}
 
         def mine(x: _Seg) -> bool:  # the room valve may give up some of these while they are being planned
             return self.segs.get(x.key) is x and x.owner == GEN and x.rid == rid and x.task is None
 
-        for s in todo:
-            if not mine(s):
-                continue
-            if made and budget < s.n:
-                break
-            need = s.n * self.fa_grains
-            # another machine's arena only through forwarding cards with room for these bytes (spec 2.5 caps); what
-            # the caps cannot take goes to this machine's own arena; neither -> wait (never over a cap)
-            cands = []
-            for a in remote:
-                ok = {c for c in set(a.cards) if self._room(peer, (a.machine, c), need * GRAIN_BYTES)}
-                if ok:
-                    cands.append((a, 1.0, a.segs_of(ok)))
-                elif a.free >= need:
-                    capped = True
-            cands += [(a, w_local, None) for a in local]
-            mine_now = next((c for c in cands if cur is not None and c[0] is cur.arena), None)
-            if mine_now is not None and cur.count + s.n <= self.task_pages and \
-                    mine_now[0].free_in(mine_now[2]) >= need:  # one task fills one arena first
-                arena, runs = mine_now[0], mine_now[0].alloc(s.n, self.fa_grains, mine_now[2])
-            else:
-                got = self._alloc(cands, s.n, self.fa_grains, valve=None if made else rid,
-                                  global_ok=len(cands) > len(local))
-                if got is None:
-                    break
-                arena, runs = got
-            if not mine(s):
-                arena.release(runs)
-                continue
+        def place(s: _Seg, arena: GrainArena, runs, first_of_task: bool) -> None:
             h = self._new_host(arena, runs, s.n, self.fa_grains, peer)
             h.obj = s
-            if (cur is None or cur.arena is not arena or cur.count + s.n > self.task_pages
+            cur = state["cur"]
+            if (first_of_task or cur is None or cur.arena is not arena or cur.count + s.n > self.task_pages
                     or cur.first + cur.count != s.start):
-                cur = self._new_task("pre", req, peer, arena, s.start, deadline)
+                cur = state["cur"] = self._new_task("pre", req, peer, arena, s.start, deadline)
                 made.append(cur)
             cur.parts.append((s, h))
             cur.count += s.n
             s.task = cur
-            budget -= s.n
             if arena.machine != gen_machine:
                 self._charge(cur, runs)
-            elif capped:
-                self._count("precopy_capped_local")  # another machine had room, its cards did not
+
+        def overflow(s: _Seg, need: int) -> bool:
+            """What the other machines' cards cannot take goes to this machine's arena (local eviction only, the
+            room valve last); None there too: the rest waits."""
+            got = self._alloc([(a, max(w, 1.0)) for a, w in local], s.n, self.fa_grains,
+                              valve=None if made else rid, global_ok=False) if local else None
+            if got is None:
+                return False
+            if not mine(s):  # the room valve gave it up meanwhile
+                got[0].release(got[1])
+                return True
+            if state["capped"]:
+                self._count("precopy_capped_local")
+            place(s, got[0], got[1], False)
+            return True
+
+        segs = []
+        for s in todo:
+            if budget < s.n and segs:
+                break
+            segs.append(s)
+            budget -= s.n
+        if self.stripe:
+            # one card per task, round-robin over the cards with the most headroom, alternating machines; a short
+            # request gets smaller tasks, not fewer: its tasks span min(its segments, the stripe need) cards
+            need_cards, need_machines = self.stripe_need(inst)
+            pages = sum(x.n for x in segs)
+            ntasks = max(-(-pages // self.task_pages), min(len(segs), need_cards)) if segs else 0
+            cuts = [0]  # exactly `ntasks` chunks of consecutive rows, as even as can be
+            for i in range(ntasks):
+                cuts.append(cuts[-1] + len(segs) // ntasks + (1 if i < len(segs) % ntasks else 0))
+            rr, rest = self._stripe_set(peer, remote, need_cards, need_machines)
+            k, evictions, stop, taken = 0, 0, False, []
+            for lo, hi in zip(cuts, cuts[1:]):
+                card, first = None, True  # the (arena, card) this task took
+                for s in segs[lo:hi]:
+                    if not mine(s):
+                        continue
+                    need = s.n * self.fa_grains
+                    # its card; else the stripe's next card; if that one is full, a card this plan has not used yet
+                    # (not another of the stripe's: that would narrow the span), then the stripe's others
+                    seq = [card] if card else []
+                    nxt = rr[k:k + 1]
+                    seq += nxt + [x for x in rest if x not in taken] + [x for x in rr if x not in nxt] + \
+                        [x for x in rest if x in taken]
+                    if card is None and self._local_first(local, need, seq[0] if seq else None):
+                        # weighted global placement (local_weight >= 0): this machine's arena has the most weighted
+                        # free grains for this task
+                        got_local = self._alloc([(a, w) for a, w in local if w > 0], s.n, self.fa_grains)
+                        if got_local is not None:
+                            place(s, got_local[0], got_local[1], first)
+                            first = False
+                            continue
+                    got = self._on_card(peer, s, need, seq, state)
+                    while got is None and evictions < self.global_tries and self._evict_one(None):
+                        evictions += 1  # the oldest unit of the pool makes room, then the cards again
+                        got = self._on_card(peer, s, need, seq, state)
+                    if got is None and overflow(s, need):
+                        first = True
+                        continue
+                    while got is None and not made and state.get("full") and \
+                            self._void_for_room(rid, sorted(state["full"], key=lambda a: a.key)):
+                        got = self._on_card(peer, s, need, seq, state)  # the deadlock's last resort: no grains
+                    if got is None:
+                        stop = True
+                        break
+                    a, c, runs = got
+                    if not mine(s):  # given up meanwhile
+                        a.release(runs)
+                        continue
+                    place(s, a, runs, first or (card is not None and (a, c) != card))
+                    card = card or (a, c)
+                    if (a, c) not in taken:
+                        taken.append((a, c))
+                    first = False
+                if stop:
+                    break
+                k = (k + 1) % len(rr) if rr else 0
+        else:
+            # the older rule (stripe off, for its ablation): one task fills one arena first
+            for s in segs:
+                if not mine(s):
+                    continue
+                need = s.n * self.fa_grains
+                opts = []
+                for a in remote:
+                    ok = {c for c in set(a.cards) if self._room(peer, (a.machine, c), need * GRAIN_BYTES)}
+                    if ok:
+                        opts.append((a, 1.0, a.segs_of(ok)))
+                    elif a.free >= need:
+                        state["capped"] = True
+                cur = state["cur"]
+                sticky = next((o for o in opts if cur is not None and o[0] is cur.arena), None)
+                if sticky is not None and cur.count + s.n <= self.task_pages and sticky[0].free_in(sticky[2]) >= need:
+                    place(s, sticky[0], sticky[0].alloc(s.n, self.fa_grains, sticky[2]), False)
+                    continue
+                got = self._alloc(opts + [(a, w) for a, w in local if w > 0], s.n, self.fa_grains,
+                                  valve=None if made else rid, global_ok=bool(opts)) if opts else None
+                if got is not None and mine(s):
+                    place(s, got[0], got[1], False)
+                elif got is not None:
+                    got[0].release(got[1])
+                elif not overflow(s, need):
+                    break
+        capped = state["capped"]
+        # A task of this plan whose parts were given up while it was made (the room valve can give up this request's
+        # own unit) is unplanned before it is sent: its grains are free at once, its segments planned again later.
+        sent: List[_Task] = []
+        for t in made:
+            if not t.dropped and all(self.segs.get(o.key) is o and o.owner == GEN and o.task is t for o, _ in t.parts):
+                sent.append(t)
+                continue
+            self._uncharge(t.tid)
+            for o, h in t.parts:
+                if o.task is t:
+                    o.task = None
+            for h in [h for _, h in t.parts] + t.dropped:
+                h.inflight = 0
+                self._free(h)
+            self.tasks.pop(t.tid, None)
+            req.tasks.pop(t.tid, None)
+            self._count("plan_unsent")
+        made = sent
         left = sum(s.n for s in todo if mine(s))
         tasks = [[t.tid, t.stamp, t.first, t.count, t.arena.machine, t.arena.numa,
                   [r for _, h in t.parts for r in h.wire()]] for t in made]
@@ -2096,7 +2316,7 @@ class Directory:
             if t.state != "planned":
                 continue
             t.state = "copied"
-            self._uncharge(t.tid)
+            self._uncharge(t.tid, landed=True)
             if "I2" in self.ablate:
                 for o, _ in t.parts:
                     self._note(t.rid, t.tid, o.start, o.n, True, False)  # released before the check

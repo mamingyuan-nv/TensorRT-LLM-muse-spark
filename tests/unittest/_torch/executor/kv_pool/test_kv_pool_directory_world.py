@@ -41,6 +41,7 @@ Checked at the moment it happens:
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
   quota     one per-step quota per instance epoch; an epoch a rank holds never goes back; one rate (I9)
+  budget    a plan writes into what its cards and machines have left under their caps after their reads (spec 2.5)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
 At the end (after a drain without new turns): no request is stuck, and in a clean run every rule was exercised.
 
@@ -94,7 +95,7 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
             global_tries=4, record_events=True, precopy_gibps=12 * QUOTA_UNIT / STEPS_S[0] / (1 << 30),
             quota_unit=QUOTA_UNIT, precopy_step_s=STEPS_S[0], card_bps=110e6, node_bps=170e6)
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
-              check_slow=0.06, nan=0.04, nan_win=0.03, width=0.03, h2d=0.08, slow_load=0.12, fork=0.25, dup=0.12,
+              check_slow=0.06, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
               idle=0.12)
 
 
@@ -304,6 +305,23 @@ class World:
             self.lost_seen.add(rid)
         self._after(out)
 
+    def _check_budget(self, m: dict) -> None:
+        """A plan's writes go into what its cards and machines have left under their caps after their reads: right
+        after the plan, planned + reads <= cap on every card and machine it wrote to. (Reads that come later are
+        never held back for writes already planned: writes yield.)"""
+        pp = self.d.planned_per_step()
+        for t in m["tasks"]:
+            if t[4] == "g0":
+                continue
+            keys = {f"{t[4]}/{self.d.arenas[(t[4], 0)].cards[r[1]]}" for r in t[6]}
+            for key in keys:
+                v = pp["cards"].get(key, 0) + pp["reads_card"].get(key, 0)
+                if v > pp["cap_card"] * (1 + 1e-9):
+                    self.fail("budget", f"a plan wrote through card {key}: {v} B a step with its reads")
+            v = pp["nodes"].get(t[4], 0) + pp["reads_node"].get(t[4], 0)
+            if v > pp["cap_node"] * (1 + 1e-9):
+                self.fail("budget", f"a plan wrote into machine {t[4]}: {v} B a step with its reads")
+
     def _after(self, out) -> None:
         for (m, _), a in self.d.arenas.items():
             busy = np.flatnonzero((a.state == 0) & (self.busy[m] > 0))
@@ -330,6 +348,7 @@ class World:
                         self.pinned.setdefault(r.rid, set()).update(keys)
                 elif op == "precopy_plan" and m["status"] == "ok":
                     self._check_quota(dest, m)
+                    self._check_budget(m)
                     for t in m["tasks"]:
                         self._check_handout(t[4], t[6], f"pre-copy task {t[0]}")
             self.send("dir", dest, m, p)
@@ -647,9 +666,10 @@ class World:
         r.handed = True
         rank = self.rng.randrange(len(GEN_PEERS))
         r.gen = GEN_PEERS[rank]
-        r.decode_steps = self.rng.randint(4, 60)  # one token a step; it may stop before max_new
+        r.decode_steps = self.rng.randint(4, 60)  # one token a step; half run to max_new, the rest stop early
+        tight = self.rng.random() < 0.5
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
-               "loaded": r.hit, "max_new": r.decode_steps + self.rng.randint(0, r.decode_steps // 2)}
+               "loaded": r.hit, "max_new": r.decode_steps * (1 if tight else self.rng.randint(2, 4))}
         if self.rng.random() < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True
@@ -985,8 +1005,7 @@ SEEDS = range(8)
 #: what a clean run must have exercised, for every ablation to have something to fail on
 COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits", "evicted_global", "superseded",
             "bind_wait", "refused_mismatch", "sig_refused", "win_refused", "verified_bad", "moved_segments",
-            "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "void_room", "short_decode_copy",
-            "quota_epochs")
+            "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "short_decode_copy", "quota_epochs")
 
 
 @pytest.mark.parametrize("seed", SEEDS)
