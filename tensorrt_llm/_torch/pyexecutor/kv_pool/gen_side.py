@@ -1204,6 +1204,7 @@ class GenPool:
             self._handle(item, now)
             self._flush_outbox()
         while True:
+            self._flush_outbox()  # what is queued goes first: a re-ask follows the `copied` of the plan before it
             with self._lock:
                 if not self._due or self._due[0][0] > now:
                     break
@@ -1245,7 +1246,7 @@ class GenPool:
                 self._send_lost(st)
                 return
             with self._lock:
-                if st.state == "held" and not st.planned_all and not st.asking:
+                if st.state == "held" and not st.planned_all and not st.asking and not st.more:
                     self._schedule_locked(now, "ask", st)  # an ended request's pre-copy is due at once
             self._send_end(st, now)
         elif kind == "lost":
@@ -1307,8 +1308,8 @@ class GenPool:
                     in_task[t.first:t.first + t.count] = True
                 st.blocks_state[~want & ~in_task & (st.blocks_state == UNKNOWN)] = DONE
                 st.blocks_state[want & (st.blocks_state == UNKNOWN)] = NEED
-                if (want & (st.blocks_state == NEED) & ~in_task).any() and not st.asking:
-                    self._schedule_locked(now, "ask", st)
+                if (want & (st.blocks_state == NEED) & ~in_task).any() and not st.asking and not st.more:
+                    self._schedule_locked(now, "ask", st)  # (with `more`: asked once the plan's copies ran)
                 self._settle_locked(st)
             elif status == "gone":  # the directory has nothing of it: release everything
                 self._count("gen_end_gone")

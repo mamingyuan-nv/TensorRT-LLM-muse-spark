@@ -242,6 +242,26 @@ def test_an_unanswered_plan_is_asked_again_and_never_read_as_absent(world):
     assert w.freed_rids == [15] and w.kvms[0].early == [] and landed_all(w, 15)
 
 
+def test_a_plan_that_leaves_pages_is_asked_again_once_its_copies_ran(world):
+    """Arenas too small for the chain: the plan leaves pages (`left`); the next ask goes out only after every copy of
+    the first plan ran. With no room left and nothing evictable the directory's valve gives the unit up: the pages
+    come back through its `landed` rows (task 0), never through a timer, and none is freed while still needed."""
+    w = world(pages_per_step=16, lead_s=0.0, segments=1, slots=128, task_pages=8)
+    req = w.request(81, blocks=80, max_new=1)
+    w.receive(req)
+    w.step(1)
+    answers = [m for d, m in w.router.log if d == "gen0" and m.get("op") == "precopy_plan"]
+    assert answers[0]["status"] == "ok" and answers[0]["left"] > 0
+    first = [t[0] for t in answers[0]["tasks"]]
+    assert not w.terminate(req)
+    w.until(lambda: w.freed_rids)
+    calls = w.clients[0].calls
+    second = [i for i, (op, _) in enumerate(calls) if op == "precopy_plan"][1]
+    copied = {t for op, f in calls[:second] if op == "copied" for t in f.get("tasks", ())}
+    assert copied >= set(first)  # the first plan's copies all ran (and were reported) before the next ask
+    assert w.freed_rids == [81] and w.kvms[0].early == [] and w.pool.counts["given_up_blocks"] > 0
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the per-step quota (I9) and the executor's work per step
 
