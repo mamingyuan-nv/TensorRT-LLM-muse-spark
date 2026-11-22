@@ -1,0 +1,403 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Stand-ins for the generation side's CPU tests (kv_pool/gen_side.py), around the real in-process Directory
+(kv_pool/directory.py) on a fake clock: a synchronous router between it and its peers; a mover per machine that
+checks each landing with the real Mover over the real arena bytes (asking the copy stream first whether a queued copy
+still writes them); the context rank played by hand (lookup, bind, signatures, window, hand-off); and per generation
+rank device pages in host memory, a KV cache manager that writes over every page it frees and records whether the
+directory still needed it, and the GenPool with its threads off on a stream-ordered copy engine. Not a test module."""
+
+import ctypes
+import itertools
+from collections import deque
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from ctx_fakes import FA, FA_REGIONS, SEG, TPB, WIN, Device, page_data, small_layout, xxh3
+from dataplane_fakes import StreamOrderedCopies, load_kv_pool
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import directory as kd  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import gen_side as gs  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
+
+GEN_MACHINE, CTX_MACHINE = "m1", "m0"
+SB = 4  # blocks per segment (32 in the pool)
+PAGE = sum(n for n, _ in FA_REGIONS)  # 64 KiB full-attention pages, one grain each
+STEP_S = 0.05
+
+
+def chain_of(urid: str, n: int) -> bytes:
+    return b"".join(urid.encode().ljust(8, b".")[:8] + i.to_bytes(8, "little") for i in range(n))
+
+
+def gibps_for(pages_per_step: int, step_s: float = STEP_S) -> float:
+    """The pre-copy quota (GiB/s) that makes `pages_per_step` pages of PAGE a step."""
+    return pages_per_step * PAGE / step_s / (1 << 30)
+
+
+class Router:
+    """Messages into the Directory and its answers out to the peers, synchronously and in order: a peer's handler
+    may post again (the mover's `landed`), its output is delivered after what was already queued."""
+
+    def __init__(self, directory: kd.Directory):
+        self.d = directory
+        self.peers: Dict[str, object] = {}  # peer -> handler(msg, payload)
+        self.queue: deque = deque()
+        self.answers: Dict[Tuple[str, int], Tuple[dict, bytes]] = {}
+        self.draining = False
+        self.log: List[Tuple[str, dict]] = []  # (destination, message) of everything the directory sent
+
+    def post(self, msg: dict, payload: bytes = b"") -> None:
+        self.queue.extend(self.d.handle(msg, payload))
+        self.drain()
+
+    def tick(self) -> None:
+        self.queue.extend(self.d.tick())
+        self.drain()
+
+    def drain(self) -> None:
+        if self.draining:
+            return
+        self.draining = True
+        try:
+            while self.queue:
+                dest, msg, payload = self.queue.popleft()
+                self.log.append((dest, msg))
+                if "re" in msg:
+                    self.answers[(dest, int(msg["re"]))] = (msg, payload)
+                    continue
+                handler = self.peers.get(dest)
+                if handler is not None:
+                    handler(msg, payload)
+        finally:
+            self.draining = False
+
+
+class InProcClient:
+    """client.DirectoryClient's interface (request / send / hello / on_message) over the Router, as peer `peer`.
+    `down`: every request is answered "unknown" (the client's timeout) and nothing is sent."""
+
+    def __init__(self, router: Router, peer: str, machine: str, **hello):
+        self.router = router
+        self.peer = peer
+        self.on_message = None
+        self.down = False
+        self.calls: List[Tuple[str, dict]] = []
+        self._seq = itertools.count(1)
+        router.peers[peer] = lambda msg, payload: self.on_message(msg, payload) if self.on_message else None
+        self.hello = self.request("hello", role="gen", machine=machine, **hello)
+        assert self.hello["status"] == "ok", self.hello
+
+    def request(self, op: str, payload: bytes = b"", timeout_s: Optional[float] = None, **fields) -> dict:
+        self.calls.append((op, dict(fields)))
+        if self.down:
+            return {"status": "unknown", "why": "timeout"}
+        seq = next(self._seq)
+        self.router.post({"op": op, "peer": self.peer, "seq": seq, **fields}, payload)
+        got = self.router.answers.pop((self.peer, seq), None)
+        if got is None:
+            return {"status": "unknown", "why": "timeout"}
+        return dict(got[0], payload=got[1])
+
+    def send(self, op: str, payload: bytes = b"", **fields) -> bool:
+        self.calls.append((op, dict(fields)))
+        if self.down:
+            return False
+        self.router.post({"op": op, "peer": self.peer, **fields}, payload)
+        return True
+
+    def ops(self, op: str) -> List[dict]:
+        return [f for o, f in self.calls if o == op]
+
+
+class FakeMover:
+    """A machine's mover for the directory's landing checks: the real Mover over the real arena. Before reading a
+    task's grains it asks every copy stream whether a queued copy still writes them (a violation if so).
+    `hold`: checks wait for `release()`; `corrupt`: that many next checks find their first page one bit off."""
+
+    def __init__(self, router: Router, arena, layout, streams):
+        self.router = router
+        self.arena = arena
+        self.peer = f"mv:{arena.machine}"
+        self.mover = km.Mover(arena, layout, threads=1)
+        self.streams = list(streams)
+        self.hold = False
+        self.corrupt = 0
+        self.held: List[Tuple[dict, bytes]] = []
+        self.results: List[dict] = []
+        router.peers[self.peer] = self.on_directory
+
+    def on_directory(self, msg: dict, payload: bytes) -> None:
+        if msg.get("op") != "copied":
+            return
+        task = {k: v for k, v in msg.items() if k != "op"}
+        task["kind"] = "land"
+        if self.hold:
+            self.held.append((task, payload))
+        else:
+            self._check(task, payload)
+
+    def release(self, count: Optional[int] = None) -> None:
+        held, self.held = (self.held, []) if count is None else (self.held[:count], self.held[count:])
+        for task, payload in held:
+            self._check(task, payload)
+
+    def _check(self, task: dict, payload: bytes) -> None:
+        for page in task["pages"]:
+            for numa, seg, off, count in page:
+                address = self.arena.address(kp.Grains(self.arena.machine, numa, seg, off, count))
+                for st in self.streams:
+                    st.host_read(address, count * kp.GRAIN_BYTES)
+        if self.corrupt:
+            self.corrupt -= 1
+            numa, seg, off, count = task["pages"][0][0]
+            address = self.arena.address(kp.Grains(self.arena.machine, numa, seg, off, 1))
+            byte = ctypes.c_ubyte.from_address(address)
+            byte.value ^= 1
+        op, fields, out = self.mover.run(task, payload, timeout=30)
+        self.results.append(dict(fields))
+        self.router.post({"op": op, "peer": self.peer, **fields}, out)
+
+    def close(self) -> None:
+        self.mover.close()
+
+
+class FakeKvCache:
+    def __init__(self, pages: Dict[int, List[int]]):
+        self.pages = {g: list(v) for g, v in pages.items()}
+
+    def get_base_page_indices(self, group: int):
+        return np.asarray(self.pages[group], dtype=np.int32)
+
+
+class FakeKvManager:
+    """`kv_cache_map` of a generation rank. `free(rid)` frees a request's pages the way the executor does and lets
+    the next owner write over them at once; every freed prompt page the directory still needed from this rank is
+    an early free (`early`)."""
+
+    def __init__(self, world: "GenWorld", rank: int, device: Device):
+        self.world = world
+        self.rank = rank
+        self.device = device
+        self.kv_cache_map: Dict[int, FakeKvCache] = {}
+        self.freed: List[Tuple[int, int]] = []
+        self.early: List[Tuple[int, int]] = []
+        self._free_slots = deque(range(device.slots))
+
+    def admit(self, rid: int, pages: int) -> FakeKvCache:
+        slots = [self._free_slots.popleft() for _ in range(pages)]
+        cache = self.kv_cache_map[rid] = FakeKvCache({FA: slots, WIN: [0] * pages})
+        return cache
+
+    def free(self, rid: int, urid: Optional[str] = None) -> None:
+        cache = self.kv_cache_map.pop(rid)
+        urid = str(rid) if urid is None else urid
+        for block, slot in enumerate(cache.pages[FA]):
+            self.freed.append((rid, block))
+            if self.world.needed(urid, block):
+                self.early.append((rid, block))
+            self.device.write(FA, slot, b"\xee" * PAGE)  # the next owner writes over it
+            self._free_slots.append(slot)
+
+
+class GenWorld:
+    """The real Directory with a context machine m0 (its mover, the context rank played by hand) and a generation
+    machine m1 (its mover, `ranks` generation ranks of instance "g"), on a fake clock. Each rank has a Device, a
+    FakeKvManager and a GenPool (threads off) whose copies run on one stream-ordered copy engine per rank."""
+
+    def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
+                 strict: bool = False, segments: int = 4, slots: int = 64, **directory_options):
+        self.t = 100.0
+        self.layout = small_layout()
+        self.fp = self.layout.fingerprint()
+        doc = km.layout_doc(self.layout)
+        gibps = gibps_for(pages_per_step)
+        self.d = kd.Directory(self.fp, clock=lambda: self.t, debug=True, segment_blocks=SB, task_pages=task_pages,
+                              precopy_gibps=gibps, **directory_options)
+        self.router = Router(self.d)
+        self.m0 = ka.AnonArena.create(CTX_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
+        self.m1 = ka.AnonArena.create(GEN_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
+        self.streams = [StreamOrderedCopies() for _ in range(ranks)]
+        self.movers = {m.machine: FakeMover(self.router, m, self.layout, self.streams) for m in (self.m0, self.m1)}
+        for m in (self.m0, self.m1):
+            self.router.post({"op": "hello", "peer": f"mv:{m.machine}", "role": "mover", "machine": m.machine,
+                              "fingerprint": self.fp, "export": m.export()})
+        self.ctx_log: List[dict] = []
+        self.router.peers["ctx0"] = lambda msg, payload: self.ctx_log.append(msg)
+        self.router.post({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": CTX_MACHINE, "numa": 0,
+                          "fingerprint": self.fp, "layout": doc})
+        self._seq = itertools.count(1)
+        self.arenas = kr.RemoteArenas(GEN_MACHINE, device=None, importer=lambda export: self.m0, start=False)
+        self.arenas.set_local(self.m1)
+        self.arenas.offer({CTX_MACHINE: {"kind": "cumem", "machine": CTX_MACHINE, "pid": 1, "segment_bytes": SEG,
+                                         "numa": {}}})
+        self.arenas.import_pending()
+        self.devices, self.kvms, self.clients, self.copiers, self.pools = [], [], [], [], []
+        self.tun = gs.GenTunables(step_s=STEP_S, request_timeout_s=0.05, retry_s=0.05, retry_max_s=0.2)
+        for r in range(ranks):
+            device = Device(slots)
+            client = InProcClient(self.router, f"gen{r}", GEN_MACHINE, instance="g", rank=r, fingerprint=self.fp,
+                                  layout=doc, name=f"gen:g:{r}")
+            link = gs.GenDirectory(client, timeout_s=0.05)
+            client.on_message = link.pushed
+            copier = gs.GenCopier(10 + r, engine=self.streams[r], events=self.streams[r], batch_pages=64,
+                                  max_inflight=4)
+            regions = [(a, n, n) for a, n in device.regions(FA, 0)]
+            pool = gs.GenPool(directory=link, layout=self.layout, fa_regions=regions, machine=GEN_MACHINE,
+                              gen=("g", r), arenas=self.arenas, copier=copier, quota_gibps=gibps, lead_s=lead_s,
+                              tunables=self.tun, threads=False, clock=lambda: self.t, strict=strict)
+            link.on_landed = pool.on_directory_message
+            self.devices.append(device)
+            self.kvms.append(FakeKvManager(self, r, device))
+            self.clients.append(client)
+            self.copiers.append(copier)
+            self.pools.append(pool)
+        self.requests: Dict[int, SimpleNamespace] = {}
+        self.data: Dict[int, List[bytes]] = {}
+        self.ended: set = set()  # rids `terminate` was called for (they decode no more)
+
+    @property
+    def pool(self) -> gs.GenPool:
+        return self.pools[0]
+
+    # ---- the context rank, by hand ----
+
+    def ask(self, msg: dict, payload: bytes = b"") -> dict:
+        seq = next(self._seq)
+        self.router.post(dict(msg, seq=seq, peer="ctx0"), payload)
+        got = self.router.answers.pop(("ctx0", seq))
+        return dict(got[0], payload=got[1])
+
+    def prefill(self, urid: str, data: List[bytes]) -> dict:
+        """lookup, bind (a first turn: nothing to load), the writers' signatures of every block, the new end's
+        window: everything a context rank does before its hand-off. Returns the bind answer."""
+        n = len(data)
+        self.ask({"op": "lookup", "rid": urid}, chain_of(urid, n))
+        bind = self.ask({"op": "bind", "rid": urid, "hit": 0, "win_pages": 1, "mode": "unique", "blocks": n})
+        assert bind["status"] == "ok", bind
+        self.router.post({"op": "sig", "peer": f"mv:{CTX_MACHINE}", "rid": urid, "group": FA, "pages": n,
+                          "meta": {"first": 0}, "ok": True, "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0},
+                         kp.pack_u64([xxh3(d) for d in data]))
+        w = bind["write"]
+        self.router.post({"op": "win_landed", "peer": f"mv:{CTX_MACHINE}", "rid": urid, "group": WIN,
+                          "pages": w["pages"], "meta": {"task": w["task"]}, "ok": True, "nonfinite": 0,
+                          "bad_pages": 0}, kp.pack_u64(list(range(1, w["pages"] + 1))))
+        return bind
+
+    def handoff(self, urid: str, n: int, rank: int = 0) -> None:
+        self.router.post({"op": "handoff", "peer": "ctx0", "rid": urid, "gen": ["g", rank, int(urid)], "blocks": n,
+                          "loaded": 0})
+
+    # ---- a generation rank's requests ----
+
+    def request(self, rid: int, blocks: int, *, rank: int = 0, max_new: int = 100, extra_tokens: int = 2,
+                prefill: bool = True, handoff: bool = True, extra_pages: int = 1) -> SimpleNamespace:
+        """A handed-off generation request of `blocks` full prompt blocks (+ a partial one and decode pages): its KV
+        written into the rank's pages, the context side's part done; `on_received` not called yet."""
+        data = [page_data(FA, rid * 1000 + b) for b in range(blocks)]
+        kvm = self.kvms[rank]
+        cache = kvm.admit(rid, blocks + extra_pages)
+        for b, d in enumerate(data):
+            self.devices[rank].write(FA, cache.pages[FA][b], d)
+        req = SimpleNamespace(py_request_id=rid, py_prompt_len=blocks * TPB + extra_tokens, py_max_new_tokens=max_new,
+                              py_decoding_iter=1, is_generation_only_request=True,
+                              py_disaggregated_params=SimpleNamespace(disagg_request_id=rid))
+        self.requests[rid] = req
+        self.data[rid] = data
+        if prefill:
+            self.prefill(str(rid), data)
+        if handoff:
+            self.handoff(str(rid), blocks, rank)
+        return req
+
+    def receive(self, req, rank: int = 0) -> None:
+        self.pools[rank].on_received(req, self.kvms[rank])
+
+    def needed(self, urid: str, block: int) -> bool:
+        """Whether the directory still needs `block` of request `urid` from its generation rank (a segment the
+        rank owns that has not landed)."""
+        req = self.d.reqs.get(urid)
+        if req is None:
+            return False
+        return any(s.start <= block < s.start + s.n for s in self.d._gen_owned(req))
+
+    # ---- the executor loop ----
+
+    def terminate(self, req, rank: int = 0) -> bool:
+        """PyExecutor._terminate_request on the pool's path: `take` first, else free now. True if freed."""
+        self.ended.add(req.py_request_id)
+        if self.pools[rank].take(req, self.kvms[rank]):
+            return False
+        self.kvms[rank].free(req.py_request_id)
+        return True
+
+    def step(self, n: int = 1, dt: float = STEP_S) -> List[int]:
+        """`n` decode steps on every rank: the executor's iteration end (`release_ready`, the released requests
+        terminated), the copy thread issuing the step's batch, the pool thread (while the copies are still queued),
+        the copy thread waiting for them, the pool thread again, the directory's timeouts. Returns the rids
+        freed."""
+        freed = []
+        for _ in range(n):
+            self.t += dt
+            for rid, req in self.requests.items():
+                if rid not in self.ended:
+                    req.py_decoding_iter += 1  # a decode step of every request still running
+            for r, pool in enumerate(self.pools):
+                for req in pool.release_ready():
+                    if self.terminate(req, r):
+                        freed.append(req.py_request_id)
+                pool.pump_copies(wait=False)
+                pool.pump()
+                pool.pump_copies(wait=True)
+                pool.pump()
+            self.router.tick()
+        return freed
+
+    def until(self, cond, steps: int = 400) -> int:
+        for i in range(steps):
+            if cond():
+                return i
+            self.step()
+        raise AssertionError(f"not reached in {steps} steps")
+
+    def landed_bytes(self, rid: int) -> Dict[int, bytes]:
+        """The bytes of each block of request `rid` the host owns now, read back from the arenas."""
+        c = chain_of(str(rid), len(self.data[rid]))
+        out = {}
+        for s in self.d.segs.values():
+            if s.key != c[s.start * kp.HASH_BYTES:(s.start + 1) * kp.HASH_BYTES] or s.owner != "host":
+                continue
+            arena = self.m0 if s.host.machine == CTX_MACHINE else self.m1
+            for i, runs in enumerate(kp.split_pages(s.host.wire(), s.n, s.host.gpp)):
+                out[s.start + i] = b"".join(ctypes.string_at(arena.address(kp.Grains(arena.machine, *r)),
+                                                             r[3] * kp.GRAIN_BYTES) for r in runs)[:PAGE]
+        return out
+
+    def violations(self) -> List[tuple]:
+        return [v for st in self.streams for v in st.violations]
+
+    def close(self) -> None:
+        for pool in self.pools:
+            pool.close()
+        for m in self.movers.values():
+            m.close()
+        self.arenas.close()
+        self.m0.close()
+        self.m1.close()
