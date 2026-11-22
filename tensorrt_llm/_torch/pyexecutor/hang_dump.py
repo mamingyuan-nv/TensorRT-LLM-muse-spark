@@ -143,17 +143,25 @@ class HangDump:
         self.dumps += 1
 
     def _pyspy_dump(self) -> str:
+        """`py-spy dump --native`; where native unwinding is not supported (py-spy on aarch64) the same without it --
+        every thread's Python frames, read from outside the process."""
         if not os.path.exists(self.pyspy):
             return f"---- py-spy: {self.pyspy} not found ----\n"
-        try:
-            out = subprocess.run([self.pyspy, "dump", "--native", "--pid", str(os.getpid())],
-                                 capture_output=True, text=True, timeout=PYSPY_DEADLINE_S)
-        except subprocess.TimeoutExpired:
-            return f"---- py-spy dump --native: no answer in {PYSPY_DEADLINE_S:g} s ----\n"
-        except Exception as exc:  # noqa: BLE001
-            return f"---- py-spy dump --native failed: {type(exc).__name__}: {exc} ----\n"
-        return (f"---- py-spy dump --native (rc {out.returncode}, attach allowed {self.ptrace_allowed}) ----\n"
-                f"{out.stdout}{out.stderr}\n")
+        text = ""
+        for flags in (["--native"], []):
+            label = " ".join(["py-spy dump"] + flags)
+            try:
+                out = subprocess.run([self.pyspy, "dump", *flags, "--pid", str(os.getpid())],
+                                     capture_output=True, text=True, timeout=PYSPY_DEADLINE_S)
+            except subprocess.TimeoutExpired:
+                return text + f"---- {label}: no answer in {PYSPY_DEADLINE_S:g} s ----\n"
+            except Exception as exc:  # noqa: BLE001
+                return text + f"---- {label} failed: {type(exc).__name__}: {exc} ----\n"
+            text += (f"---- {label} (rc {out.returncode}, attach allowed {self.ptrace_allowed}) ----\n"
+                     f"{out.stdout}{out.stderr}\n")
+            if out.returncode == 0 or "not supported" not in (out.stdout + out.stderr):
+                return text
+        return text
 
     def stop(self) -> None:
         self._stop.set()

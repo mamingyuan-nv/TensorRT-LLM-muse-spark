@@ -82,6 +82,18 @@ def test_missing_pyspy_is_reported(capfd):
     assert "py-spy: /nonexistent/py-spy not found" in capfd.readouterr().err
 
 
+def test_pyspy_without_native_unwinding_falls_back_to_python_frames(capfd, tmp_path):
+    fake = tmp_path / "py-spy"
+    native = "echo 'Collecting stack traces from native extensions (`--native`) is not supported on your platform.'"
+    fallback = 'echo "Thread 1 (idle): MainThread"; exit 0'
+    fake.write_text(f"#!/bin/sh\ncase \"$2\" in --native) {native}; exit 1;; *) {fallback};; esac\n")
+    fake.chmod(0o755)
+    dump, _, _ = make(20.0, pyspy=str(fake))
+    assert dump.check()
+    out = capfd.readouterr().err
+    assert "py-spy dump --native (rc 1" in out and "py-spy dump (rc 0" in out and "Thread 1 (idle): MainThread" in out
+
+
 def test_from_env_off_by_default(monkeypatch):
     monkeypatch.delenv(HD.HANG_DUMP_ENV, raising=False)
     assert HD.from_env(0, lambda: None) is None
