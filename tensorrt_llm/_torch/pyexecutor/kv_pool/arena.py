@@ -59,11 +59,15 @@ import abc
 import contextlib
 import ctypes
 import errno
+import importlib.util
 import math
 import mmap
 import os
 import platform
+import resource
 import socket
+import sys
+import time
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -97,6 +101,14 @@ __all__ = [
 ]
 
 SEGMENT_BYTES = 16 << 30
+#: A cuMem node whose creates still run out of memory after its reclaim passes keeps the segments it has if they are at
+#: least this share of what it was asked (the arena is reported shrunk), and refuses below it.
+SHRINK_FLOOR = 0.75
+#: numa_reclaim: what a node keeps free beyond the arena it is about to make (kernel watermarks, other users), the
+#: size of the anonymous chunks it faults, and what of the node's free + clean page cache it never takes.
+RECLAIM_MARGIN_BYTES = 2 << 30
+RECLAIM_CHUNK_BYTES = 1 << 30
+RECLAIM_SAFETY_BYTES = 1 << 30
 #: Byte offsets of every node's arena the start-up selftest probes (a window around each).
 SELFTEST_OFFSETS = (1 << 32, 1 << 33, 1 << 34)
 SELFTEST_WINDOW = 64 << 10
@@ -426,6 +438,10 @@ class CuMemDriver:
             return None
         return values[0] if len(values) == 1 else values
 
+    def reclaim(self, numa: int, nbytes: int, model_dir: Optional[str] = None) -> dict:
+        """Before cuMemCreate(HOST_NUMA) asks node `numa` for `nbytes`: reclaim_node (the stand-ins record it)."""
+        return reclaim_node(numa, nbytes, model_dir=model_dir)
+
     def use(self, device: int) -> None:
         """Make `device`'s primary context current on the calling thread (retained once per process)."""
         cu = self.cu
@@ -605,14 +621,28 @@ class CuMemArena(HostArena):
         self._exports: Dict[int, List[dict]] = {}  # owner: per node, per segment {"fabric": hex, "fd": int}
         self._scratch = 0
         self.context_device: Optional[int] = None  # owner: the GPU whose context a driver wanted, if any
+        #: per NUMA node: planned_bytes, created_bytes, created_share, shrunk, reclaim (its numa_reclaim passes)
+        self.made: Dict[int, dict] = {}
 
     @classmethod
     def create(cls, machine: str, numa_bytes: Mapping[int, int], *, devices_by_numa: Mapping[int, Sequence[int]],
                segment_bytes: int = SEGMENT_BYTES, driver=None, cpu_access: bool = True, posix_fd: bool = True,
-               device_access: bool = False) -> "CuMemArena":
+               device_access: bool = False, shrink_floor: float = SHRINK_FLOOR, model_dir: Optional[str] = None,
+               on_event: Optional[Callable[..., None]] = None) -> "CuMemArena":
         """Allocate `numa_bytes[n] // segment_bytes` segments on each node n and map them for this CPU (`cpu_access`)
         and, with `device_access`, for every GPU of `devices_by_numa`. A node's GPUs (`devices_by_numa[n]`) alternate
         as its segments' forwarding cards, the token buckets' keys.
+
+        Before a node's creates: the checkpoint's page cache dropped (`model_dir`, the engines' weights) and the rest
+        of the node's page cache reclaimed up to what it is asked (`driver.reclaim`, reclaim_node) -- cuMemCreate
+        (HOST_NUMA) does not reclaim it (2138206, 2138207 ran out of memory there). A create that still runs out of
+        memory gets one more pass for the rest of the node and is tried again; one that runs out after that leaves the
+        node with the segments it has if they are at least `shrink_floor` of the node's (reported in `made`, said on
+        stderr: the arena is shrunk), and refuses the arena below that. Each out-of-memory is said with what the node
+        looks like then (oom_facts: free memory, its blocks of 2 MiB and more, the cgroup, RLIMIT_MEMLOCK). Every
+        node's outcome goes to `on_event(event, numa, made, count, exc)`: "first" (its first out-of-memory, before
+        the second pass), "shrink" or "refuse", and "created" once its creates are over (exc None) -- the mover logs
+        every node's memory and its engines' with it, so a node's creates eating into the next node show.
 
         Without `device_access` -- the mover -- no CUDA context is made: M0b (2122173) allocated, exported, mapped and
         opened CPU access with none, so the mover takes no GPU memory and the copy-engine half of the selftest runs in
@@ -625,6 +655,7 @@ class CuMemArena(HostArena):
         devices = sorted({int(d) for ds in devices_by_numa.values() for d in ds})
         arena = cls(machine, segment_bytes, drv, owner=True, cpu_access=cpu_access, device_access=device_access,
                     devices=devices if device_access else ())
+        arena._model_dir = model_dir
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
         try:
             for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
@@ -634,32 +665,70 @@ class CuMemArena(HostArena):
                     raise ArenaError(f"NUMA {numa}: {nbytes} B is less than one {segment_bytes} B segment")
                 if not cards:
                     raise ArenaError(f"NUMA {numa}: no GPU of this node to export its arena through")
+                passes = [arena._reclaim(numa, count * segment_bytes)]
                 if device_access:
                     drv.use(cards[0])
                 types = arena._granularity(numa, types, cards[0])
                 va = arena._call(cards[0], drv.reserve, count * segment_bytes, arena.align)
                 arena._vas.append((va, count * segment_bytes))
                 rows = arena._exports.setdefault(numa, [])
-                for s in range(count):
+                made, oom_after = 0, None
+                while made < count:
                     if device_access:
-                        drv.use(cards[s % len(cards)])
-                    handle, types = arena._create_segment(numa, types, cards[0])
+                        drv.use(cards[made % len(cards)])
+                    try:
+                        handle, types = arena._create_segment(numa, types, cards[0])
+                    except ArenaError as exc:
+                        if "OUT_OF_MEMORY" not in str(exc):
+                            raise
+                        if len(passes) == 1:  # one more pass for the rest of the node, then this segment again
+                            oom_after = made
+                            print(f"[kv-pool arena] {machine}: NUMA {numa}: {exc} after {made} of {count} segments "
+                                  f"({made * segment_bytes / (1 << 30):.0f} GiB made; {oom_facts(numa)}): one more "
+                                  "reclaim pass for the rest of the node", file=sys.stderr, flush=True)
+                            if on_event is not None:
+                                on_event("first", numa, made, count, exc)
+                            passes.append(arena._reclaim(numa, (count - made) * segment_bytes))
+                            continue
+                        said = f"{exc} after {made} of {count} segments; reclaim passes {passes_text(passes)}"
+                        short = made < math.ceil(shrink_floor * count - 1e-9)
+                        if on_event is not None:
+                            on_event("refuse" if short else "shrink", numa, made, count, exc)
+                        if short:
+                            raise ArenaError(f"NUMA {numa}: {said}; {oom_facts(numa)}: below the "
+                                             f"{shrink_floor:.0%} a shrunk arena keeps") from exc
+                        print(f"[kv-pool arena] {machine}: WARNING: arena shrunk on NUMA {numa}: "
+                              f"{made * segment_bytes / (1 << 30):.0f} of {count * segment_bytes / (1 << 30):.0f} "
+                              f"GiB ({said})", file=sys.stderr, flush=True)
+                        break
                     rows.append({"fabric": arena._call(cards[0], drv.export, handle, "fabric").hex(),
                                  "fd": arena._call(cards[0], drv.export, handle, "posix_fd")
                                  if types & HANDLE_POSIX_FD else None})
-                    arena._call(cards[0], drv.map, va + s * segment_bytes, segment_bytes, handle)
-                    arena._maps.append((va + s * segment_bytes, segment_bytes))
+                    arena._call(cards[0], drv.map, va + made * segment_bytes, segment_bytes, handle)
+                    arena._maps.append((va + made * segment_bytes, segment_bytes))
+                    made += 1
                 if device_access:
                     drv.use(cards[0])
-                arena._call(cards[0], drv.set_access, va, count * segment_bytes, devices if device_access else [],
+                arena._call(cards[0], drv.set_access, va, made * segment_bytes, devices if device_access else [],
                             numa if cpu_access else None)
-                arena._bases[numa] = [va + s * segment_bytes for s in range(count)]
-                arena._forward[numa] = [cards[s % len(cards)] for s in range(count)]
+                arena._bases[numa] = [va + s * segment_bytes for s in range(made)]
+                arena._forward[numa] = [cards[s % len(cards)] for s in range(made)]
+                arena.made[numa] = dict(made_row(count * segment_bytes, made * segment_bytes, passes),
+                                        oom_after_segments=oom_after)
+                if on_event is not None:
+                    on_event("created", numa, made, count, None)
             arena.posix_fd = all(r["fd"] is not None for rows in arena._exports.values() for r in rows)
         except BaseException:
             arena.close()
             raise
         return arena
+
+    def _reclaim(self, numa: int, nbytes: int) -> dict:
+        reclaim = getattr(self._driver, "reclaim", None)
+        if reclaim is None:
+            return {"node": int(numa), "skipped": "no reclaim here"}
+        model_dir = getattr(self, "_model_dir", None)
+        return reclaim(numa, nbytes, model_dir=model_dir) if model_dir else reclaim(numa, nbytes)
 
     def _call(self, card: int, fn, *args):
         """One driver call of the owner; repeated once in `card`'s primary context if the driver wants one."""
@@ -687,11 +756,12 @@ class CuMemArena(HostArena):
         return types
 
     def _create_segment(self, numa: int, types: int, card: int) -> Tuple[int, int]:
-        """(handle, handle types used): FABRIC only from the first segment on if the driver refuses both types."""
+        """(handle, handle types used): FABRIC only from the first segment on if the driver refuses both types (out of
+        memory is not a refusal of the types: it goes to the caller, to reclaim and try again)."""
         try:
             handle = self._call(card, self._driver.create, self.segment_bytes, numa, types)
-        except ArenaError:
-            if not types & HANDLE_POSIX_FD or self._handles:
+        except ArenaError as exc:
+            if "OUT_OF_MEMORY" in str(exc) or not types & HANDLE_POSIX_FD or self._handles:
                 raise
             types = HANDLE_FABRIC
             handle = self._call(card, self._driver.create, self.segment_bytes, numa, types)
@@ -758,7 +828,8 @@ class CuMemArena(HostArena):
             numa[str(n)] = [{"seg": s, "fabric": r["fabric"], "fd": r["fd"], "forward": self._forward[n][s]}
                             for s, r in enumerate(rows)]
         return {"kind": self.kind, "machine": self.machine, "pid": os.getpid(), "segment_bytes": self.segment_bytes,
-                "grain_bytes": GRAIN_BYTES, "align": self.align, "posix_fd": self.posix_fd, "numa": numa}
+                "grain_bytes": GRAIN_BYTES, "align": self.align, "posix_fd": self.posix_fd, "numa": numa,
+                "made": {str(n): dict(m) for n, m in self.made.items()}}
 
     def selftest_copier(self) -> Tuple[Optional[CopyFn], int]:
         if not self.device_access or not self.devices:
@@ -800,8 +871,14 @@ class CuMemArena(HostArena):
         its slices' in that order, in one VA range, mapped for this CPU (no CUDA context). The imports hold the memory:
         a slice's owner may close its handles, or exit, and the arena stays whole."""
         merged: Dict[str, List[dict]] = {}
+        made: Dict[int, dict] = {}
         seg = align = 0
         for i, sl in enumerate(slices):
+            for key, m in (sl.get("made") or {}).items():
+                row = made.setdefault(int(key), made_row(0, 0, []))
+                row["planned_bytes"] += int(m.get("planned_bytes", 0))
+                row["created_bytes"] += int(m.get("created_bytes", 0))
+                row["reclaim"] += [dict(p, slice=i) for p in m.get("reclaim", [])]
             if sl.get("kind") != cls.kind:
                 raise ArenaError(f"slice {i}: not a cuMem arena export ({sl.get('kind')!r})")
             if seg and int(sl["segment_bytes"]) != seg:
@@ -823,13 +900,14 @@ class CuMemArena(HostArena):
         arena.slices = len(slices)
         arena._exports = {int(k): [{"fabric": r["fabric"], "fd": int(r["fd"])} for r in rows]
                           for k, rows in merged.items()}
+        arena.made = {n: made_row(m["planned_bytes"], m["created_bytes"], m["reclaim"]) for n, m in made.items()}
         return arena
 
     def describe(self) -> dict:
         out = super().describe()
         out.update(posix_fd=self.posix_fd, align=self.align, import_by=self.import_handle_kind or None,
                    context_device=self.context_device, forward={n: list(v) for n, v in self._forward.items()},
-                   slices=getattr(self, "slices", 0))
+                   slices=getattr(self, "slices", 0), made={n: dict(m) for n, m in self.made.items()})
         return out
 
 
@@ -980,7 +1058,7 @@ MADV_HUGEPAGE = 14
 MADV_POPULATE_WRITE = 23
 PR_SET_PTRACER = 0x59616D61
 PR_SET_PTRACER_ANY = (1 << 64) - 1
-MPOL_DEFAULT, MPOL_PREFERRED = 0, 1
+MPOL_DEFAULT, MPOL_PREFERRED, MPOL_BIND = 0, 1, 2
 _SYSCALLS = {"aarch64": {"mbind": 235, "set_mempolicy": 237, "move_pages": 239},
              "x86_64": {"mbind": 237, "set_mempolicy": 238, "move_pages": 279}}
 
@@ -1004,6 +1082,284 @@ def numa_prefer(address: int, length: int, node: int) -> bool:
     short of memory falls back to the other one instead of an OOM kill)."""
     return _syscall("mbind", ctypes.c_void_p(int(address)), ctypes.c_ulong(int(length)), ctypes.c_int(MPOL_PREFERRED),
                     _nodemask(node), ctypes.c_ulong(256 + 1), ctypes.c_uint(0)) == 0
+
+
+def numa_bind(address: int, length: int, node: int) -> bool:
+    """mbind(MPOL_BIND, node) over the range before its pages are first touched: they come from `node` or not at all
+    (numa_reclaim uses it to make the kernel reclaim that node's page cache)."""
+    return _syscall("mbind", ctypes.c_void_p(int(address)), ctypes.c_ulong(int(length)), ctypes.c_int(MPOL_BIND),
+                    _nodemask(node), ctypes.c_ulong(256 + 1), ctypes.c_uint(0)) == 0
+
+
+def node_meminfo(node: int) -> Dict[str, int]:
+    """/sys/devices/system/node/node<node>/meminfo, bytes ({} if unreadable)."""
+    out: Dict[str, int] = {}
+    try:
+        with open(f"/sys/devices/system/node/node{int(node)}/meminfo") as f:
+            for line in f:
+                parts = line.split()  # "Node 0 MemFree:   123456 kB" (counts like HugePages_Total have no unit)
+                if len(parts) >= 4:
+                    out[parts[2].rstrip(":")] = int(parts[3]) * (1024 if parts[4:5] == ["kB"] else 1)
+    except (OSError, ValueError):
+        return {}
+    return out
+
+
+def node_clean_cache(info: Mapping[str, int]) -> int:
+    """The page cache the kernel can drop on a node without writing it back: file pages less dirty and in-flight."""
+    return max(0, info.get("Active(file)", 0) + info.get("Inactive(file)", 0) - info.get("Dirty", 0)
+               - info.get("Writeback", 0))
+
+
+def _populate(view: np.ndarray, address: int, length: int) -> None:
+    """Fault every page of the range in (MADV_POPULATE_WRITE; a write a page on kernels without it, < 5.14)."""
+    if _libc.madvise(ctypes.c_void_p(int(address)), int(length), MADV_POPULATE_WRITE) != 0:
+        err = ctypes.get_errno()
+        if err != errno.EINVAL:
+            raise OSError(err, f"faulting {length} B in: {os.strerror(err)}")
+        view[::mmap.PAGESIZE] = 1
+
+
+def numa_reclaim(node: int, nbytes: int, *, margin: int = RECLAIM_MARGIN_BYTES, chunk: int = RECLAIM_CHUNK_BYTES,
+                 safety: int = RECLAIM_SAFETY_BYTES, meminfo=node_meminfo, bind=numa_bind, populate=_populate,
+                 hugepage: bool = True) -> dict:
+    """Make the kernel drop clean page cache on NUMA node `node` until `nbytes` + `margin` of it are free, before
+    cuMemCreate(HOST_NUMA) takes them -- cuMemCreate does not reclaim it; faulting anonymous memory bound to the node
+    does (Mooncake's donor faults its segments in, and its donors never hit this). Chunks of anonymous memory,
+    mbind MPOL_BIND to the node before their first touch, faulted in and held until enough are, then all unmapped.
+    The kernel hands out the node's free pages before it reclaims any, so a node short of free memory has the whole
+    target faulted in, not the shortfall: unmapped, it is the node's free memory plus the cache that had to go.
+    Never more than the node's free + clean page cache less `safety` (an MPOL_BIND fault the node cannot meet would
+    wake the OOM killer): before each chunk the node's meminfo is read again. Returns the pass: node, planned_bytes,
+    needed_bytes (the shortfall), touched_bytes, s, memfree_before, memfree_after, and, when it did less, skipped
+    or short_bytes."""
+    t0 = time.monotonic()
+    page = mmap.PAGESIZE
+    info = meminfo(node)
+    out = {"node": int(node), "planned_bytes": int(nbytes), "needed_bytes": 0, "touched_bytes": 0, "s": 0.0,
+           "memfree_before": info.get("MemFree"), "memfree_after": info.get("MemFree")}
+    if "MemFree" not in info:
+        out["skipped"] = "no meminfo for the node"
+        return out
+    target = int(nbytes) + int(margin)
+    out["needed_bytes"] = max(0, target - info["MemFree"])
+    if not out["needed_bytes"]:
+        return out
+    maps: List[Tuple[mmap.mmap, np.ndarray]] = []
+    touched = 0
+    try:
+        while touched < target:
+            room = info.get("MemFree", 0) + node_clean_cache(info) - int(safety)
+            size = -(-min(int(chunk), target - touched) // page) * page
+            if room < size:
+                out["short_bytes"] = target - touched
+                break
+            m = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            view = np.frombuffer(m, dtype=np.uint8)
+            maps.append((m, view))
+            base = int(view.ctypes.data)
+            if not bind(base, size, node):
+                out["skipped"] = f"mbind MPOL_BIND to node {node} refused: {os.strerror(ctypes.get_errno() or 0)}"
+                break
+            if hugepage:
+                _libc.madvise(ctypes.c_void_p(base), size, MADV_HUGEPAGE)
+            try:
+                populate(view, base, size)
+            except OSError as exc:
+                out["skipped"] = f"faulting in on node {node} failed: {exc}"
+                break
+            touched += size
+            info = meminfo(node) or info
+    finally:
+        for m, _ in maps:
+            with contextlib.suppress(BufferError, ValueError):
+                m.close()
+        maps.clear()
+    out["touched_bytes"] = touched
+    out["memfree_after"] = meminfo(node).get("MemFree")
+    out["s"] = round(time.monotonic() - t0, 3)
+    return out
+
+
+def memlock_limit() -> Tuple[Optional[int], Optional[int]]:
+    """RLIMIT_MEMLOCK (soft, hard) of this process, bytes, None for unlimited (or unknown)."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    except (OSError, ValueError):
+        return None, None
+    inf = resource.RLIM_INFINITY
+    return (None if soft == inf else int(soft)), (None if hard == inf else int(hard))
+
+
+def _kib_file(path: str) -> Dict[str, int]:
+    """The "Key: 123 kB" lines of a /proc or /sys file, bytes ({} if unreadable); "Node 0 Key:" gives "Key"."""
+    out: Dict[str, int] = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                parts = rest.split()
+                if key.strip() and parts and parts[0].isdigit():
+                    out[key.split()[-1]] = int(parts[0]) * (1024 if parts[1:2] == ["kB"] else 1)
+    except OSError:
+        return {}
+    return out
+
+
+def node_buddy(node: int) -> dict:
+    """/proc/buddyinfo of a node: free blocks per order and zone, the free bytes in blocks of 2 MiB and more (what a
+    large pinned allocation can take without compaction), the largest order with a free block ({} if unreadable)."""
+    zones: Dict[str, List[int]] = {}
+    try:
+        with open("/proc/buddyinfo") as f:
+            for line in f:
+                head, _, rest = line.partition("zone")
+                if head.replace(" ", "") == f"Node{int(node)},":
+                    parts = rest.split()
+                    zones[parts[0]] = [int(x) for x in parts[1:]]
+    except (OSError, ValueError, IndexError):
+        return {}
+    if not zones:
+        return {}
+    page = mmap.PAGESIZE
+    big = max(0, ((2 << 20) // page).bit_length() - 1)
+    blocks = [(o, c) for counts in zones.values() for o, c in enumerate(counts)]
+    return {"zones": zones, "page_bytes": page, "free_bytes": sum(c * (page << o) for o, c in blocks),
+            "free_2m_bytes": sum(c * (page << o) for o, c in blocks if o >= big),
+            "max_order": max((o for o, c in blocks if c), default=-1)}
+
+
+def _read_value(path: str) -> Optional[str]:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def cgroup_memory(levels: int = 4) -> List[dict]:
+    """This process's memory cgroup and its parents, nearest first: path, limit (v2 memory.max, v1 limit_in_bytes),
+    usage (memory.current / usage_in_bytes) and memory.stat's anon / file / shmem / unevictable (v1: rss / cache /
+    shmem / unevictable)."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    v2 = next((ln.split(":", 2)[2] for ln in lines if ln.startswith("0::")), None)
+    v1 = next((ln.split(":", 2)[2] for ln in lines if ":memory:" in ln), None)
+    base, path = ("/sys/fs/cgroup", v2) if v2 is not None else ("/sys/fs/cgroup/memory", v1)
+    if path is None:
+        return []
+    names = ("memory.max", "memory.current", ("anon", "file", "shmem", "unevictable")) if v2 is not None else \
+        ("memory.limit_in_bytes", "memory.usage_in_bytes", ("rss", "cache", "shmem", "unevictable"))
+    out = []
+    for _ in range(int(levels)):
+        d = base + path
+        stat = {}
+        for line in (_read_value(d + "/memory.stat") or "").splitlines():
+            key, _, value = line.partition(" ")
+            if key in names[2] and value.strip().isdigit():
+                stat[key] = int(value)
+        out.append({"path": path, "max": _read_value(d + "/" + names[0]), "current": _read_value(d + "/" + names[1]),
+                    "stat": stat})
+        if path in ("/", ""):
+            break
+        path = os.path.dirname(path.rstrip("/")) or "/"
+    return out
+
+
+def proc_memory(pid: int) -> Dict[str, Optional[int]]:
+    """A process's VmRSS, VmLck, VmPin, RssAnon and RssShmem, bytes (/proc/<pid>/status; {} if it is gone)."""
+    st = _kib_file(f"/proc/{int(pid)}/status")
+    return {k: st.get(k) for k in ("VmRSS", "VmLck", "VmPin", "RssAnon", "RssShmem")} if st else {}
+
+
+def memory_facts(nodes: Sequence[int], pids: Sequence[int] = ()) -> dict:
+    """What host memory looks like now, to tell a node out of memory for cuMemCreate apart: page cache (the nodes'
+    MemFree and clean cache), fragmentation (their free bytes in blocks of 2 MiB and more), a limit (the cgroup's
+    and RLIMIT_MEMLOCK), memory taken since the plan (the system's meminfo, `pids`' resident and pinned memory)."""
+    sysm = _kib_file("/proc/meminfo")
+    out = {"t": round(time.time(), 3),
+           "system": {k: sysm.get(k) for k in ("MemFree", "MemAvailable", "Cached", "Mlocked", "Unevictable", "Shmem")},
+           "nodes": {}, "cgroup": cgroup_memory(), "rlimit_memlock": memlock_limit(),
+           "processes": {str(int(p)): proc_memory(p) for p in pids if p is not None}}
+    for n in nodes:
+        info, buddy = node_meminfo(n), node_buddy(n)
+        out["nodes"][str(int(n))] = {"MemFree": info.get("MemFree"),
+                                     "clean_cache": node_clean_cache(info) if info else None,
+                                     **{k: info.get(k) for k in ("FilePages", "AnonPages", "Shmem", "Mlocked",
+                                                                 "Unevictable")},
+                                     **{k: buddy.get(k) for k in ("free_2m_bytes", "max_order", "zones")}}
+    return out
+
+
+def oom_facts(node: int) -> str:
+    """A node out of memory for cuMemCreate in a few words: MemFree, its blocks of 2 MiB and more, the clean cache,
+    the nearest cgroup limit and usage, RLIMIT_MEMLOCK."""
+    f = memory_facts([node])
+    n = f["nodes"].get(str(int(node)), {})
+    gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f} GiB"  # noqa: E731
+    cg = next((c for c in f["cgroup"] if c.get("max") not in (None, "max")), (f["cgroup"] or [{}])[0])
+    soft, hard = f["rlimit_memlock"]
+    return (f"node {node} MemFree {gib(n.get('MemFree'))} ({gib(n.get('free_2m_bytes'))} in blocks >= 2 MiB, largest "
+            f"order {n.get('max_order')}), clean page cache {gib(n.get('clean_cache'))}; cgroup {cg.get('path')} "
+            f"limit {cg.get('max')} usage {cg.get('current')}; RLIMIT_MEMLOCK soft "
+            f"{'unlimited' if soft is None else gib(soft)}, hard {'unlimited' if hard is None else gib(hard)}")
+
+
+_PAGE_CACHE = None
+
+
+def drop_checkpoint(model_dir: Optional[str]) -> Optional[dict]:
+    """Mainline's drop_checkpoint_page_cache (connectors/mooncake_store/page_cache.py, loaded by path: the mover does
+    not import tensorrt_llm) over `model_dir`: {files, bytes, s}, {skipped: why} if it could not run, None without
+    a directory to drop."""
+    global _PAGE_CACHE
+    if not model_dir:
+        return None
+    try:
+        if _PAGE_CACHE is None:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "connectors",
+                                "mooncake_store", "page_cache.py")
+            spec = importlib.util.spec_from_file_location("kv_pool_page_cache", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _PAGE_CACHE = mod
+        got = _PAGE_CACHE.drop_checkpoint_page_cache(str(model_dir))
+    except (OSError, ImportError, AttributeError) as exc:
+        return {"skipped": f"{type(exc).__name__}: {exc}"}
+    if got is None:
+        return {"skipped": f"{model_dir} is not a local directory"}
+    files, nbytes, secs = got
+    return {"files": int(files), "bytes": int(nbytes), "s": round(float(secs), 3)}
+
+
+def reclaim_node(node: int, nbytes: int, *, model_dir: Optional[str] = None, reclaim=None) -> dict:
+    """Before cuMemCreate(HOST_NUMA) asks node `node` for `nbytes`, in this order: (1) the checkpoint's page cache
+    dropped (drop_checkpoint over `model_dir`: the engines' weight load filled it), (2) numa_reclaim, the backstop
+    for any other page cache on the node; memory_facts of the node before and after each step. Returns numa_reclaim's
+    pass with `drop` and `facts` {before, after_drop, after}."""
+    before = memory_facts([node])
+    drop = drop_checkpoint(model_dir)
+    after_drop = memory_facts([node]) if drop is not None else None
+    p = (reclaim or numa_reclaim)(node, nbytes)
+    return dict(p, drop=drop, facts={"before": before, "after_drop": after_drop, "after": memory_facts([node])})
+
+
+def passes_text(passes: Sequence[Mapping]) -> str:
+    """A node's reclaim passes in a few words: MemFree before -> after, touched, seconds."""
+    gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
+    return "; ".join(f"MemFree {gib(p.get('memfree_before'))} -> {gib(p.get('memfree_after'))} GiB, touched "
+                     f"{gib(p.get('touched_bytes', 0))} GiB in {p.get('s', 0):.1f} s" for p in passes)
+
+
+def made_row(planned_bytes: int, created_bytes: int, passes: Sequence[Mapping]) -> dict:
+    """A node's line of an arena's `made`: what it was asked, what it holds, the share, shrunk, its reclaim passes."""
+    planned, created = int(planned_bytes), int(created_bytes)
+    return {"planned_bytes": planned, "created_bytes": created,
+            "created_share": round(created / planned, 4) if planned else 0.0, "shrunk": created < planned,
+            "reclaim": [dict(p) for p in passes]}
 
 
 @contextlib.contextmanager

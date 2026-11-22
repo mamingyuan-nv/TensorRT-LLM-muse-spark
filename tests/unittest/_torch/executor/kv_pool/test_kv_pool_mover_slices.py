@@ -16,8 +16,9 @@
 over NVLink by its NUMA node's first GPU only) on CPU, with engines as threads that each hold a CUDA driver stand-in
 of their own (as separate processes would): the split of each node's planned share over the engines on it, the
 `where` / `slice` round trips before the answer, every slice made in its engine's GPU context and assembled into one
-arena whose segments name the GPU that made them, the nodes no engine is on made by the mover, and an engine that
-cannot make its slice refusing them all (never a smaller arena)."""
+arena whose segments name the GPU that made them, the nodes no engine is on made by the mover, the mover's page-cache
+reclaim pass for each node before its engines' creates (reported with theirs in the arena's `made`), and an engine
+that cannot make its slice refusing them all (below SHRINK_FLOOR of it)."""
 
 __extra_import_path__ = ["."]
 
@@ -110,6 +111,12 @@ def test_engines_make_their_slices_in_their_own_gpu_context_and_get_back_one_are
         for d, drv in drivers.items():  # made in the engine's own GPU context, on its GPU's node
             assert {(c[2], c[4]) for c in drv.calls if c[0] == "create"} == {(d // 2, d)}
         assert not [c for c in mover_driver.calls if c[0] in ("use", "create")]  # the mover made none, no context
+        # one reclaim pass a node by the mover, for the node's whole plan, before any engine made its slice
+        assert mover_driver.reclaims == [(0, 5 * SEG), (1, 4 * SEG)]
+        for n in (0, 1):
+            made = arena.made[n]
+            assert made["reclaim"][0]["by"] == "mover" and len(made["reclaim"]) == 1 + 2  # + each engine's own pass
+            assert (made["planned_bytes"], made["created_share"], made["shrunk"]) == (arena.nbytes(n), 1.0, False)
         mover = km.Mover(arena, layout, threads=1)
         assert server.start(mover) == 4
         for t in threads:

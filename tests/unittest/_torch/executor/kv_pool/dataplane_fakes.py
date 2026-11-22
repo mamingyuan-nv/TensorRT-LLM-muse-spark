@@ -75,7 +75,9 @@ class FakeCuMemDriver:
 
     Fault switches: `refuse_posix_fd` (cuMemCreate refuses FABRIC + POSIX FD together), `wrap` = (base, modulus,
     span): a copy touching base + x for modulus <= x < span touches base + x % modulus instead (a registration that
-    wraps), `fail_create` (cuMemCreate runs out of memory). GPUs: device d sits on host NUMA node `numa_of[d]`
+    wraps), `fail_create` (cuMemCreate runs out of memory), `host_room` (None, or how many more host creates fit
+    before cuMemCreate runs out of memory) with `reclaim_frees` (what each `reclaim` call adds to it, in order;
+    every call is recorded in `reclaims`). GPUs: device d sits on host NUMA node `numa_of[d]`
     (default d // 2, as on a GB300 node) with PCI bus id 0000:<0x10 + d>:00.0; `current` is the device of the
     calling thread's current context (`use`)."""
 
@@ -86,6 +88,10 @@ class FakeCuMemDriver:
         self.refuse_posix_fd = refuse_posix_fd
         self.numa_of = dict(numa_of or {})
         self.fail_create = False
+        self.host_room: Optional[int] = None
+        self.reclaim_frees: List[int] = []
+        self.reclaims: List[Tuple[int, int]] = []
+        self.model_dirs: List[Optional[str]] = []
         self.free_bytes = 0  # mem_info's free device memory
         self.wrap: Optional[Tuple[int, int, int]] = None
         self.calls: List[tuple] = []
@@ -124,13 +130,27 @@ class FakeCuMemDriver:
             os.ftruncate(fd, size)
             return self._handle(fd, size, device_memory=device, types=handle_types, device=self.current)
         self.calls.append(("create", size, numa, handle_types, self.current))
-        if self.fail_create:
+        if self.fail_create or self.host_room == 0:
             raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_OUT_OF_MEMORY")
+        if self.host_room is not None:
+            self.host_room -= 1
         if self.refuse_posix_fd and handle_types & HANDLE_POSIX_FD:
             raise ArenaError("cuMemCreate(HOST_NUMA) failed: CUDA_ERROR_NOT_SUPPORTED")
         fd = os.memfd_create("fake-cumem")
         os.ftruncate(fd, size)
         return self._handle(fd, size, numa=numa, types=handle_types, device=self.current)
+
+    def reclaim(self, numa, nbytes, model_dir=None):
+        """arena.reclaim_node's stand-in: recorded (`model_dirs` the checkpoints it was to drop); frees what
+        `reclaim_frees` says next (host creates)."""
+        self.calls.append(("reclaim", int(numa), int(nbytes)))
+        self.reclaims.append((int(numa), int(nbytes)))
+        self.model_dirs.append(model_dir)
+        freed = self.reclaim_frees.pop(0) if self.reclaim_frees else 0
+        if self.host_room is not None:
+            self.host_room += freed
+        return {"node": int(numa), "planned_bytes": int(nbytes), "needed_bytes": 0, "touched_bytes": 0, "s": 0.0,
+                "memfree_before": None, "memfree_after": None, "freed_creates": freed}
 
     def mem_info(self):
         return self.free_bytes, self.free_bytes * 4

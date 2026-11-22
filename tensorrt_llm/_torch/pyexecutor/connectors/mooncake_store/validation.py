@@ -26,11 +26,12 @@ fails at startup instead of after the first cache hit.
 """
 
 import os
-import time
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional
 
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.logger import logger
+
+from .page_cache import drop_checkpoint_page_cache  # noqa: F401 - re-exported: the worker's and the mover's
 
 if TYPE_CHECKING:
     from ..kv_cache_layout import KvCacheLayout
@@ -125,38 +126,6 @@ def _available_host_memory() -> Optional[int]:
 #: Same switch as the engine's post-startup page-cache drop of the checkpoint (the image's KV host tier); the connector
 #: honours it earlier, right before the segment is mounted.
 DROP_PAGE_CACHE_ENV = "TRTLLM_KV_HOST_TIER_DROP_PAGE_CACHE"
-
-
-def drop_checkpoint_page_cache(model_dir: str) -> Optional[Tuple[int, int, float]]:
-    """Evict the checkpoint's file pages from the page cache (posix_fadvise DONTNEED) before the segment is mounted.
-
-    `validate_node_budget` measures against `MemAvailable`, which counts the page cache the weight load just filled
-    (~500 GiB of checkpoint on a GB300 node). Four ranks then mount and pin their segments at once (~436 GiB), so the
-    kernel must reclaim ~200 GiB of file pages within the seconds of the mount; when it cannot keep up, the step is
-    OOM-killed (OCI 1742958, 11-11: 4 oom_kill events 3 s after the mount, MemAvailable ~750 GiB). Dropping the pages
-    first turns the claim into free memory. Pages still mapped by a process stay; the call is idempotent across the
-    node's ranks. Returns (files, bytes, seconds), or None when `model_dir` is not a local directory.
-    """
-    if not model_dir or not os.path.isdir(model_dir):
-        return None
-    began = time.monotonic()
-    files = total = 0
-    for root, _, names in os.walk(model_dir):
-        for name in names:
-            path = os.path.join(root, name)
-            try:
-                fd = os.open(path, os.O_RDONLY)
-            except OSError:
-                continue
-            try:
-                total += os.fstat(fd).st_size
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                files += 1
-            except OSError:
-                pass
-            finally:
-                os.close(fd)
-    return files, total, time.monotonic() - began
 
 
 def validate_node_budget(
