@@ -26,6 +26,7 @@ __extra_import_path__ = ["."]
 import ctypes
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -438,3 +439,48 @@ def test_the_mover_runs_by_path_without_tensorrt_llm():
     rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
     assert [r["threads"] for r in rows] == [1, 2] and all(r["gbps_per_core"] > 0 for r in rows)
     assert "TRTLLM False" in out.stdout
+
+
+def json_lines(path, n: int, timeout: float = 60.0):
+    """The first `n` JSON lines a process wrote to `path`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with open(path) as f:
+            rows = [json.loads(line) for line in f if line.startswith("{")]
+        if len(rows) >= n:
+            return rows[:n]
+        time.sleep(0.05)
+    raise AssertionError(f"{path}: fewer than {n} JSON lines after {timeout} s: {open(path).read()[-2000:]}")
+
+
+def test_the_mover_serves_by_path_and_reports_that_it_never_imported_tensorrt_llm(tmp_path):
+    layout = muse_layout()
+    path = short_socket_path("main")
+    cfg = {"machine": "m0", "arena": "anon", "numa_bytes": {"0": 2 * SEG}, "segment_bytes": SEG,
+           "layout": km.layout_doc(layout), "socket": path, "threads": 2}
+    (tmp_path / "mover.json").write_text(json.dumps(cfg))
+    script = os.path.join(os.path.dirname(km.__file__), "mover.py")
+    with open(tmp_path / "mover.out", "w") as out:
+        proc = subprocess.Popen([sys.executable, "-B", script, "--config", str(tmp_path / "mover.json"),
+                                 "--no-directory"], stdout=out, stderr=subprocess.STDOUT)
+    try:
+        started, serving = json_lines(tmp_path / "mover.out", 2)
+        assert started["tensorrt_llm"] is False and serving["tensorrt_llm"] is False and started["pid"] == proc.pid
+        assert started["selftest"]["ok"] and started["arena"]["kind"] == "anon" and serving["serving"] == path
+        link = km.MoverLink(path, fingerprint=layout.fingerprint(), rank=0, role="cpu-test")
+        try:
+            view = link.import_arena()  # a private arena: reached with process_vm_writev / readv
+            data = fa_page(77)
+            src = ctypes.create_string_buffer(data, len(data))
+            view.write(Grains("m0", 0, 1, 4, 2), ctypes.addressof(src), len(data))
+            got, done = [], threading.Event()
+            link.post({"kind": "sign", "group": FA, "pages": [[[0, 1, 4, 2]]]},
+                      on_result=lambda op, fields, payload: (got.append((op, fields, payload)), done.set()))
+            assert done.wait(30)
+            assert got[0][0] == "sig" and km.unpack_sigs(got[0][2]) == [xxhash.xxh3_64_intdigest(data)]
+        finally:
+            link.close()
+    finally:
+        proc.send_signal(signal.SIGINT)
+        rc = proc.wait(timeout=60)
+    assert rc == 0 and not os.path.exists(path)

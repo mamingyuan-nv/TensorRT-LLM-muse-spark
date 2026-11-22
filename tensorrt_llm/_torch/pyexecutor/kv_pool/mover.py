@@ -897,6 +897,11 @@ def _directory_link(address: str, machine: str, on_message: Callable[[dict, byte
     return send
 
 
+def _tensorrt_llm_imported() -> bool:
+    """Whether anything in this process imported tensorrt_llm (the mover must not: no MPI, bindings or GPU state)."""
+    return any(name.split(".")[0] == "tensorrt_llm" for name in sys.modules)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
     parser.add_argument("--config", help="JSON: machine, arena, numa_bytes, segment_bytes, devices_by_numa, layout, "
@@ -922,12 +927,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
     if (kind or "cumem") == "cumem":
         options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
+        options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
     elif kind == "mooncake":
         options.update(cfg.get("mooncake", {}))
     arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
     try:
         report = arena.selftest(strict=False)
-        print(json.dumps({"mover": machine, "arena": arena.describe(), "selftest": report}, default=str), flush=True)
+        print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
+                          "arena": arena.describe(), "selftest": report}, default=str), flush=True)
         if not report["ok"]:
             return 2
         if args.selftest_only:
@@ -949,6 +956,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                         lambda msg, payload: server_box[0].on_directory(msg, payload))
         server = MoverServer(mover, cfg["socket"], directory=directory)
         server_box.append(server)
+        print(json.dumps({"mover": machine, "serving": cfg["socket"], "tensorrt_llm": _tensorrt_llm_imported()}),
+              flush=True)
         try:
             while True:
                 time.sleep(60.0)
