@@ -1,0 +1,1621 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The generation rank's side of the unified KV pool (spec 2.2-2.7, milestone M1 item 8; TRTLLM_KV_POOL=unique).
+
+While a request decodes, its prompt's full-attention pages on this rank are the one copy the pool counts of the
+blocks the directory made this rank's at the context rank's hand-off. Before the decode ends they are pre-copied by
+the copy engine straight into the host arena grains the directory names (`precopy_plan`, global placement: this
+machine's arena over C2C, or a context machine's imported arena over NVLink, `remote.RemoteArenas`); the mover of the
+grains' machine checks every page against its writer's signature and the directory confirms (`landed`). Only then
+are those pages freed (I2, I4). `copy` mode needs nothing here: the context rank writes through, nothing is held.
+
+What runs where (the design rule of 11-22 from the phase-1 gates p1std03 / std04, whose gen step p99 was +7.9-9.3 %
+with 82 % of the slow steps host-bound: the engine process does O(1) Python per decode step -- no hashing, no
+scanning, no per-chain planning loop, at most one driver batch copy call):
+- the executor thread
+  - `on_received` (py_executor, right after `try_finish_gen_receive`): the request's prompt full blocks
+    (`py_prompt_len // tokens_per_block`) and their page slots in this rank's own page table, one numpy slice
+    (gen_relay.GenRelay._fa_pages); queued for the pool thread;
+  - `release_ready` (once per iteration, `_gen_relay_release`): the step's tick; hands at most one step's quota of
+    due copies to the copy thread (a few heap pops); returns the requests whose holds ended; the free-path audit once
+    a second;
+  - `take` (first in `_terminate_request`, as `relay.take`): a request ends. Every block the pool needs from it
+    landed: its pages are freed as usual (False). Otherwise it is held (True) and `release_ready` returns it once
+    every such block landed -- only `landed` ends a hold, never a timer, never an admission;
+  - `report_deficit` (`_GenInitHeadroom.refusal`), `holds_pages` (the scheduler's page holder), `stall_summary`.
+- the pool thread ("kvpool-gen"): every directory request and message, the pre-copy schedule, the copy arrays.
+- the copy thread ("kvpool-gen-copy"): one `BatchCopier.submit` per step's batch (one driver batch call), then waits
+  for the batch's event; `copied` goes out only after it (`then=`).
+- the directory client's receiver thread: `landed` (a short update under the pool's lock).
+No GPU kernel runs for the pool on this rank (I9) and no byte is copied by a CPU: the copies are copy-engine D2H into
+the arena grains, no staging ring.
+
+The pre-copy schedule (phase 1's `expected_decode_s` / `_finish_eta`, dep_kvcm_gen.py:949, 1131; spec 2.6 stage 6):
+a request is predicted to finish after max_new_tokens over the measured tokens per step, times the measured step
+time; its pre-copy starts at that finish less its bytes over the quota less TRTLLM_KV_POOL_PRECOPY_LEAD_S. Phase 1
+re-sorted every live chain on every pass; here each request is checked when its start is near, else again halfway
+there with the rate measured by then (a few checks per request, none per step). A decode too short for its bytes
+(`short_decode`, spec 2.2 rule 5's case) starts at once and is counted; keeping the host copies of what such a
+request resumed (copy, not move) is the directory's decision at the hand-off (`handoff.copy`). Copies go earliest
+predicted finish first; ended requests' tails before them (oldest end first; after a refused admission, earliest
+landing first).
+
+The per-step quota (I9): pages = TRTLLM_KV_POOL_PRECOPY_GIBPS (the directory's `quota_bps` once a plan came) times
+TRTLLM_KV_POOL_PRECOPY_STEP_MS, the nominal decode step: configuration only, so the same on every rank of an
+instance whatever its backlog, holds or deficits. A step hands no batch while the previous one has not run.
+
+The free-path audit (phase 1 c5d546d3be; spec 2.7, I4): finished, cancelled and errored requests go through the hold
+(their prompt KV arrived whole and decode never writes the prompt's full pages; the landing check guards it); a
+request whose KV did not arrive whole (transfer timeout, incomplete) is not pre-copied and reports `lost`; one whose
+KV cache was freed or replaced without passing `take` (scheduler preemption, a direct free_resources) is found by
+the audit within a second, reports `lost` and counts `freed_untaken`; dummies (attention-DP and CUDA-graph padding,
+the pad reserve) are never registered; speculative rollback only touches pages past the prompt's full blocks;
+shutdown reports what did not land as `lost`.
+
+Partial release: gen16-main's KV cache has no `release_block_pages` (the phase-1 C++ hook), so a held request keeps
+all of its pages until its last block landed.
+
+The directory protocol this side relies on is `GenDirectory`'s doc. CUDA is touched only by `create_for_executor`
+and `DriverBatchCopy`.
+"""
+
+import dataclasses
+import heapq
+import itertools
+import os
+import queue
+import sys
+import threading
+import time
+from collections import OrderedDict, deque
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+from . import settings as pool_settings
+from .arena import ArenaError
+from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
+from .layout import PoolLayout
+from .protocol import GRAIN_BYTES, Grains, grains_for
+from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, _Batch
+
+__all__ = [
+    "CopyTemplate",
+    "DecodeModel",
+    "DriverBatchCopy",
+    "GenCopier",
+    "GenDirectory",
+    "GenPool",
+    "GenTunables",
+    "active",
+    "create_for_executor",
+    "free_reason",
+    "is_dummy",
+    "pool_rid",
+    "precopy_start",
+    "short_decode",
+    "step_pages",
+]
+
+#: Tunables, read once per process and only with the pool on (none of them is a switch).
+STEP_MS_ENV = "TRTLLM_KV_POOL_PRECOPY_STEP_MS"  # the nominal decode step of the per-step quota (50 ms)
+HOLD_ALARM_S_ENV = "TRTLLM_KV_POOL_GEN_HOLD_ALARM_S"  # a hold this old is an alarm (60 s); it is never released
+RELAY_ENV = "TRTLLM_MOONCAKE_STORE_GEN_RELAY"
+AUDIT_PERIOD_S = 1.0
+REPORT_INTERVAL_S = 60.0
+MAX_PIECES = 8  # task slices one step's batch is cut from: bounded executor work per step
+MAX_STALE_POPS = 64  # outdated heap entries dropped per step at most
+RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this far apart
+LOG_FIRST = 20
+LOG_EVERY = 1000
+# block states: whether the pool needs this rank to keep a block's pages
+UNKNOWN, NEED, DONE = 0, 1, 2
+#: Ends whose blocks are pre-copied as usual (spec 2.7 (1)); the others did not receive their KV whole (2.7 (2)).
+PRECOPY_REASONS = ("finished", "cancelled", "error")
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return float(raw) if raw else float(default)
+    except ValueError as exc:
+        raise ValueError(f"{name}={raw!r} is not a number") from exc
+
+
+def _log(level: str, text: str) -> None:
+    """Through tensorrt_llm's logger in an engine process, else stderr (this package also loads without it)."""
+    try:
+        from tensorrt_llm.logger import logger
+
+        getattr(logger, level)(f"[kv-pool gen] {text}")
+    except Exception:  # noqa: BLE001
+        print(f"[kv-pool gen] {text}", file=sys.stderr, flush=True)
+
+
+def _warn(counter: int, text: str, level: str = "warning") -> None:
+    """A message rate-limited by its counter (the first LOG_FIRST, then every LOG_EVERY-th)."""
+    if counter <= LOG_FIRST or counter % LOG_EVERY == 0:
+        _log(level, f"{text} ({counter} so far)")
+
+
+@dataclasses.dataclass(frozen=True)
+class GenTunables:
+    step_s: float = 0.05
+    request_timeout_s: float = 1.0
+    retry_s: float = 0.02  # first retry of an unanswered request; doubled up to retry_max_s
+    retry_max_s: float = 0.5
+    arena_retry_s: float = 0.05  # a task whose machine's arena is not imported yet is built again after this
+    plan_wait_s: float = 0.05  # a `wait` answer without its own wait_s
+    hold_alarm_s: float = 60.0
+    tombstones: int = 65536
+
+    @classmethod
+    def from_env(cls) -> "GenTunables":
+        return cls(step_s=_env_float(STEP_MS_ENV, 50.0) / 1e3,
+                   request_timeout_s=_env_float(REQUEST_TIMEOUT_S_ENV, 1.0),
+                   hold_alarm_s=_env_float(HOLD_ALARM_S_ENV, 60.0))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# requests: what ended them, who they are to the directory
+
+
+def is_dummy(request) -> bool:
+    """Attention-DP and CUDA-graph padding, the pad reserve: never handed off, never pre-copied."""
+    return any(getattr(request, name, False) is True for name in (
+        "is_attention_dp_dummy", "is_cuda_graph_dummy", "is_dummy_request", "py_from_adp_pad_reserve"))
+
+
+def free_reason(request) -> str:
+    """Why a generation request's KV is freed (phase 1's audit classes): dummy, what the executor tagged
+    (`py_kv_pool_free_reason`: cancelled -- client abort included -- or error), transfer_timeout, not_received (its
+    KV never fully arrived) or finished."""
+    if is_dummy(request):
+        return "dummy"
+    tagged = getattr(request, "py_kv_pool_free_reason", None)
+    if isinstance(tagged, str) and tagged:
+        return tagged
+    if getattr(request, "py_kv_transfer_timed_out", False) is True:
+        return "transfer_timeout"
+    if (getattr(request, "is_disagg_generation_transmission_in_progress", False) is True
+            or int(getattr(request, "py_decoding_iter", 0) or 0) < 1):
+        return "not_received"
+    return "finished"
+
+
+def pool_rid(request) -> str:
+    """The directory's id of a request: the disaggregated request id the context and the generation side share
+    (`get_unique_rid`; the executor uses it as both sides' request id), as a string."""
+    params = getattr(request, "py_disaggregated_params", None)
+    rid = getattr(params, "disagg_request_id", None) if params else None
+    return str(rid if rid is not None else request.py_request_id)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# when to pre-copy, and how much per step
+
+
+class DecodeModel:
+    """The measured decode rate (phase 1, dep_kvcm_gen.py:949, 1131): tokens per step (from finished requests:
+    max_new_tokens over the steps they took; the client forces ignore_eos) and seconds per step (from the executor's
+    ticks), both EMAs. Only the schedule uses it -- when to start a pre-copy -- never the per-step quota."""
+
+    def __init__(self, step_s: float = 0.05, tok_per_step: float = 1.0):
+        self.step_s = float(step_s)
+        self.tok_per_step = float(tok_per_step)
+        self._last: Optional[float] = None
+
+    def tick(self, now: float) -> None:
+        """Executor thread, once per iteration (an idle gap of a second or more is not a step)."""
+        if self._last is not None and now - self._last < 1.0:
+            self.step_s += 0.02 * (now - self._last - self.step_s)
+        self._last = now
+
+    def note_finish(self, request) -> None:
+        iters = int(getattr(request, "py_decoding_iter", 0) or 0)
+        max_new = int(getattr(request, "py_max_new_tokens", 0) or 0)
+        if iters > 0 and max_new > 0:
+            self.tok_per_step += 0.05 * (min(64.0, max_new / iters) - self.tok_per_step)
+
+    def expected_decode_s(self, request) -> float:
+        """The request's whole decode: max_new_tokens over the tokens per step, times the step."""
+        return int(getattr(request, "py_max_new_tokens", 0) or 0) / max(1e-3, self.tok_per_step) * self.step_s
+
+    def finish_eta(self, request) -> float:
+        """Seconds until the request is predicted to finish: its steps left times the step."""
+        steps = (int(getattr(request, "py_max_new_tokens", 0) or 0) / max(1e-3, self.tok_per_step)
+                 - int(getattr(request, "py_decoding_iter", 0) or 0))
+        return max(0.0, steps) * self.step_s
+
+
+def precopy_start(handed_at: float, expect_s: float, nbytes: int, quota_bps: float, lead_s: float) -> float:
+    """When a request's pre-copy starts (spec 2.6 stage 6): its predicted finish, less its bytes over the quota,
+    less the lead."""
+    return float(handed_at) + float(expect_s) - float(nbytes) / float(quota_bps) - float(lead_s)
+
+
+def short_decode(expect_s: float, nbytes: int, quota_bps: float, lead_s: float) -> bool:
+    """Spec 2.2 rule 5's case: a decode too short to pre-copy `nbytes` within the quota before it ends (lead
+    included). Its pre-copy starts at once; the directory, which decides at the hand-off, keeps the host copies of
+    what such a request resumed (copy, not move) so that only its new blocks are this rank's to pre-copy."""
+    return float(expect_s) - float(lead_s) < float(nbytes) / float(quota_bps)
+
+
+def step_pages(quota_bps: float, step_s: float, page_bytes: int, cap: int) -> int:
+    """Pages one decode step may pre-copy: the quota over the nominal step in whole pages, at least 1, at most
+    `cap` (what one driver batch call takes). Configuration and the directory's quota only -- never anything this
+    rank measured or holds -- so every rank of an instance has the same (I9)."""
+    return max(1, min(int(cap), int(float(quota_bps) * float(step_s) + 0.5) // int(page_bytes)))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the copies of a page, vectorized over pages
+
+
+@dataclasses.dataclass(frozen=True)
+class CopyTemplate:
+    """The copies of one full-attention page from its device regions (region r of slot i at base[r] + stride[r] * i,
+    the KV cache layout's regions) into its host grains (the page's bytes are its regions back to back, spec 2.3),
+    the same for every page: piece k copies size[k] bytes from offset region_off[k] of region region[k] to offset
+    grain_off[k] of the page's grain grain[k]. A region that straddles a grain boundary is two pieces, so a page whose
+    grains are not adjacent is copied right. `plan` turns a task's pages into copy arrays without a per-page loop."""
+
+    base: np.ndarray
+    stride: np.ndarray
+    region: np.ndarray
+    region_off: np.ndarray
+    grain: np.ndarray
+    grain_off: np.ndarray
+    size: np.ndarray
+    page_bytes: int
+    grains_per_page: int
+
+    @classmethod
+    def of(cls, regions: Sequence[Tuple[int, int, int]], grain_bytes: int = GRAIN_BYTES) -> "CopyTemplate":
+        """`regions`: (base, stride, size) of each region of the full-attention group, in region order."""
+        rows, offset = [], 0
+        for r, (_base, _stride, size) in enumerate(regions):
+            pos = 0
+            while pos < int(size):
+                g = (offset + pos) // grain_bytes
+                n = min(int(size) - pos, (g + 1) * grain_bytes - (offset + pos))
+                rows.append((r, pos, g, offset + pos - g * grain_bytes, n))
+                pos += n
+            offset += int(size)
+        if not rows:
+            raise ValueError("the full-attention group has no regions")
+        cols = np.asarray(rows, dtype=np.int64)
+        return cls(np.asarray([int(b) for b, _, _ in regions], np.int64),
+                   np.asarray([int(t) for _, t, _ in regions], np.int64),
+                   cols[:, 0].copy(), cols[:, 1].copy(), cols[:, 2].copy(), cols[:, 3].copy(), cols[:, 4].copy(),
+                   offset, grains_for(offset, grain_bytes))
+
+    @property
+    def copies_per_page(self) -> int:
+        return int(self.size.size)
+
+    def plan(self, slots: np.ndarray, grain_addresses: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(dsts, srcs, sizes), int64, copies_per_page per page in page order: pages `slots` into the grains at
+        `grain_addresses` (grains_per_page per page, in page order)."""
+        slots = np.asarray(slots, dtype=np.int64).reshape(-1, 1)
+        ga = np.asarray(grain_addresses, dtype=np.int64).reshape(slots.shape[0], self.grains_per_page)
+        dst = ga[:, self.grain] + self.grain_off
+        src = self.base[self.region] + self.stride[self.region] * slots + self.region_off
+        size = np.broadcast_to(self.size, dst.shape)
+        return dst.ravel(), src.ravel(), np.ascontiguousarray(size).ravel()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the copy engine
+
+
+class GenCopier(BatchCopier):
+    """remote.BatchCopier whose engine takes a batch's copy arrays as they are: `copy(dsts, srcs, sizes, stream)`
+    with int64 numpy arrays (`DriverBatchCopy`, or a stand-in). The base class turns every batch into three Python
+    lists for the runtime's batch call; at about 20k copies a step (614 pages of 32 regions) that is milliseconds of
+    GIL in the engine process, the cost phase 1's driver call was written to avoid. Nothing on this rank reuses a
+    host range after a pre-copy (the grains are the directory's), so the batches keep no ranges and `guard` is
+    refused."""
+
+    def __init__(self, stream: int, **options):
+        if options.get("limits") is not None:
+            raise ValueError("the generation pre-copy is paced by its per-step quota (I9), not by token buckets")
+        super().__init__(stream, **options)
+
+    def _issue(self, ticket, d: np.ndarray, s: np.ndarray, z: np.ndarray) -> None:
+        nbytes = int(z.sum())
+        while True:
+            with self._lock:
+                oldest = self._open[0] if len(self._open) >= self.max_inflight else None
+            if oldest is None:
+                break
+            self.stats["inflight_waits"] += 1
+            self._wait_batch(oldest)
+        path = self._engine.copy(d, s, z, self.stream)
+        mark = self._events.record(self.stream)
+        empty = np.empty(0, dtype=np.int64)
+        batch = _Batch(mark, ticket, empty, empty)
+        with self._lock:
+            self._open.append(batch)
+            ticket.batches += 1
+            ticket._open += 1
+            ticket._last = batch
+        self.stats["batches"] += 1
+        self.stats["copies"] += int(z.size)
+        self.stats["bytes"] += nbytes
+        self.stats["paths"][path] = self.stats["paths"].get(path, 0) + 1
+
+    def guard(self, address: int, nbytes: int) -> int:
+        raise NotImplementedError("the generation pre-copy keeps no host ranges to guard")
+
+
+class DriverBatchCopy:
+    """`cuMemcpyBatchAsync` of the CUDA 13 driver (the `_v2` symbol) through ctypes (phase 1, dep_kvcm_gpu.py): the
+    copy plan stays three numpy arrays and the call runs without the GIL. Source order: the stream; flag: prefer
+    the copy engines over SM copies (the decode's kernels keep every SM). `self_test(device)` must pass before use."""
+
+    takes_arrays = True
+
+    def __init__(self):
+        import ctypes
+
+        class _Loc(ctypes.Structure):  # CUmemLocation: type + union {int id; ...} (8 bytes)
+            _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
+
+        class _Attr(ctypes.Structure):  # CUmemcpyAttributes (24 bytes)
+            _fields_ = [("srcAccessOrder", ctypes.c_int), ("srcLocHint", _Loc), ("dstLocHint", _Loc),
+                        ("flags", ctypes.c_uint)]
+
+        fn = ctypes.CDLL("libcuda.so.1").cuMemcpyBatchAsync_v2
+        fn.restype = ctypes.c_int
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                       ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        self._ctypes = ctypes
+        self._fn = fn
+        self._attr = _Attr(1, _Loc(0, 0), _Loc(0, 0), 1)
+        self._idx = (ctypes.c_size_t * 1)(0)
+
+    def copy(self, dsts, srcs, sizes, stream: int) -> str:
+        d = np.ascontiguousarray(dsts, dtype=np.int64).view(np.uint64)
+        s = np.ascontiguousarray(srcs, dtype=np.int64).view(np.uint64)
+        z = np.ascontiguousarray(sizes, dtype=np.int64).view(np.uint64)
+        if not (len(d) == len(s) == len(z)):
+            raise ValueError("copy plan arrays differ in length")
+        if len(z) == 0:
+            return "none"
+        rc = int(self._fn(d.ctypes.data, s.ctypes.data, z.ctypes.data, len(z), self._ctypes.byref(self._attr),
+                          self._idx, 1, int(stream)))
+        if rc != 0:
+            raise RuntimeError(f"cuMemcpyBatchAsync_v2 returned {rc}")
+        return "driver"
+
+    def self_test(self, device_index: int) -> Optional[str]:
+        """Scattered device pieces -> pinned host through this path, compared byte for byte; None = ok, else why."""
+        import torch
+
+        try:
+            src = torch.randint(0, 256, (1 << 20, ), dtype=torch.uint8, device=f"cuda:{device_index}")
+            host = torch.zeros(1 << 20, dtype=torch.uint8, pin_memory=True)
+            stream = torch.cuda.Stream(device=device_index)
+            torch.cuda.synchronize(device_index)
+            pieces = np.arange(0, 1 << 20, 32 << 10, dtype=np.int64)[::-1].copy()  # reversed: a real scatter
+            dsts = int(host.data_ptr()) + np.arange(len(pieces), dtype=np.int64) * (32 << 10)
+            self.copy(dsts, int(src.data_ptr()) + pieces, np.full(len(pieces), 32 << 10, dtype=np.int64),
+                      int(stream.cuda_stream))
+            stream.synchronize()
+            if not torch.equal(host, src.view(-1, 32 << 10).flip(0).reshape(-1).cpu()):
+                return "bytes differ after the copy"
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return f"{type(exc).__name__}: {exc}"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the directory
+
+
+class GenDirectory:
+    """The generation rank's link to the directory: the directory client (client.py: `connect(address, role,
+    machine, on_message, **hello)`, `request(op, payload, timeout_s=, **fields)`, `send(op, payload, **fields)`)
+    with this side's calls. Fields are protocol.FIELDS', no others.
+
+    - hello (said by the client at connect): role="gen", machine, instance, rank (this rank in its instance),
+      fingerprint, layout (mover.layout_doc), name. Answer (`hello`): exports {machine: arena export}, fa_grains.
+    - precopy_plan (request): rid, gen [instance, rank, unique_rid], pages. Answer: status ok | wait (the hand-off is
+      not registered yet, or no room: ask after wait_s) | gone; quota_bps, due_s, left, wait_s, tasks [[task,
+      version, first, count, machine, numa, runs], ...]. Asked when the pre-copy comes due, again after its copies
+      ran while `left` > 0, and after a `retry`.
+    - gen_end (request, may be asked again): rid, gen. Answer: status ok | gone (release everything); hold [[first,
+      count], ...] (keep these pages until `landed`; all of them while the hand-off is not registered).
+    - copied (message): rid, and tasks [task, ...] (every copy of them ran), failed [task, ...] (issuing failed:
+      their grains are quarantined, I11) or drained [task, ...] (no copy of this rank's can still write them). The
+      directory reads drained before failed: they go in separate messages, failed first.
+    - lost (message): rid, why, side="gen", drained (no copy of this rank's for the request can still write).
+    - landed (pushed): rid, tasks [[task, first, count, ok, retry], ...]: ok -- the host owns these blocks; not ok,
+      retry -- refused, keep the pages and plan again; not ok, no retry -- given up (task 0: outside a landing).
+    - hello (pushed): exports of a mover that joined later.
+    `unknown` (no answer in time, the link broke) comes from the client only and is never read as "absent" (I5)."""
+
+    def __init__(self, client, *, timeout_s: float = 1.0):
+        self._client = client
+        self.timeout_s = float(timeout_s)
+        self.on_exports: Optional[Callable[[Mapping[str, dict]], None]] = None
+        self.on_landed: Optional[Callable[[Mapping[str, Any]], None]] = None
+        self.counts = {"requests": 0, "unknown": 0, "sent": 0, "send_failed": 0, "pushed": 0}
+
+    @classmethod
+    def connect(cls, address: str, *, machine: str, hello: Mapping[str, Any], timeout_s: float = 1.0,
+                connect=None) -> "GenDirectory":
+        """Connect through client.py (or `connect`, a stand-in with its signature); the hello goes with it."""
+        if connect is None:
+            from . import client  # the directory client
+
+            connect = client.connect
+        box: List["GenDirectory"] = []
+
+        def on_message(msg, payload=b""):
+            if box:
+                box[0].pushed(msg, payload)
+
+        out = cls(connect(address, "gen", machine, on_message, **dict(hello)), timeout_s=timeout_s)
+        box.append(out)
+        return out
+
+    @property
+    def hello(self) -> dict:
+        """The directory's answer to this rank's hello."""
+        return dict(getattr(self._client, "hello", None) or {})
+
+    def request(self, op: str, **fields) -> dict:
+        self.counts["requests"] += 1
+        answer = dict(self._client.request(op, b"", timeout_s=self.timeout_s, **fields) or {})
+        if answer.setdefault("status", "unknown") == "unknown":
+            self.counts["unknown"] += 1
+        return answer
+
+    def send(self, op: str, **fields) -> bool:
+        ok = self._client.send(op, b"", **fields) is not False
+        self.counts["sent" if ok else "send_failed"] += 1
+        return ok
+
+    def pushed(self, msg: Mapping[str, Any], payload: bytes = b"") -> None:
+        """A message the directory sent on its own (the client's receiver thread)."""
+        self.counts["pushed"] += 1
+        exports = msg.get("exports")
+        if exports and self.on_exports is not None:
+            self.on_exports(exports)
+        if msg.get("op") == "landed" and self.on_landed is not None:
+            self.on_landed(msg)
+
+    def close(self) -> None:
+        close = getattr(self._client, "close", None)
+        if close is not None:
+            close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the generation rank's pool
+
+_ACTIVE: Optional["GenPool"] = None
+
+
+def active() -> Optional["GenPool"]:
+    """This process's generation pool, else None (the V2 scheduler's deficit report and stall summary use it)."""
+    return _ACTIVE
+
+
+@dataclasses.dataclass(eq=False)
+class _Task:
+    """One `precopy_plan` task: blocks [first, first + count) into a grain run list of one machine's arena."""
+
+    tid: int
+    version: int
+    req: "_Req"
+    first: int
+    count: int
+    machine: str
+    numa: int
+    runs: List[List[int]]
+    dsts: Optional[np.ndarray] = None
+    srcs: Optional[np.ndarray] = None
+    sizes: Optional[np.ndarray] = None
+    #: planned (no copy arrays yet) | queued | issued (every page handed to a batch) | copied (every copy ran,
+    #: `copied` queued) | done (landed) | dead (retired: refused, failed, the request lost)
+    state: str = "planned"
+    next_page: int = 0  # pages handed to batches
+    ran_pages: int = 0  # pages whose batch ran
+    inflight: int = 0  # batch pieces of it not run yet
+    qver: int = 0  # the current heap entry
+    owe_drained: bool = False  # retired with copies in flight: `drained` once they ran
+
+
+@dataclasses.dataclass(eq=False)
+class _Req:
+    rid: int
+    urid: str
+    request: Any
+    kvm: Any
+    cache: Any  # the KV cache object of the hand-off (the audit compares identity)
+    blocks: int
+    pages: np.ndarray  # page slot of each prompt full block, full-attention group (this rank's page table)
+    gen: List[Any]
+    handed_at: float
+    finish_at: float = 0.0
+    short: bool = False
+    #: live (decoding) | held (ended, pages kept) | lost (the pool gave it up / it gave the pool up) | released
+    state: str = "live"
+    blocks_state: Optional[np.ndarray] = None
+    tasks: Dict[int, _Task] = dataclasses.field(default_factory=dict)
+    planned_all: bool = False  # a plan answer had nothing left: blocks in no task are not this rank's
+    started: bool = False  # its first `precopy_plan` went out (the schedule is no longer consulted)
+    more: bool = False  # the last plan left pages: asked again once its copies ran
+    asking: bool = False
+    backoff: float = 0.0
+    inflight: int = 0  # batch pieces reading its pages, not run yet
+    taken: bool = False
+    ended_at: Optional[float] = None
+    reason: str = ""
+    queued_release: bool = False
+    alarmed: bool = False
+    owe_drained: List[int] = dataclasses.field(default_factory=list)  # lost with copies in flight: tasks to drain
+
+    def pending(self) -> int:
+        """Blocks the pool may still need from this rank."""
+        return int(np.count_nonzero(self.blocks_state != DONE))
+
+
+class GenPool:
+    """A generation rank's pool (see the module doc). Executor thread: `on_received`, `take`, `release_ready`,
+    `report_deficit`, `holds_pages`, `stall_summary`, `close`. With `threads=False` a test runs the pool thread's
+    work (`pump`) and the copy thread's (`pump_copies`) itself.
+
+    `directory`: GenDirectory (over the directory client or a stand-in); `layout`: this rank's PoolLayout; `fa_regions`:
+    (base, stride, size) of each device region of the full-attention group; `arenas`: remote.RemoteArenas with this
+    machine's arena set; `copier`: GenCopier on this rank's pre-copy stream; `gen`: (instance name, instance rank) as
+    the context side's hand-off names this rank."""
+
+    def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
+                 gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 12.0,
+                 lead_s: float = 1.5, tunables: Optional[GenTunables] = None, threads: bool = True,
+                 clock: Callable[[], float] = time.monotonic, strict: bool = False,
+                 on_close: Optional[Callable[[], None]] = None):
+        self.directory = directory
+        self.layout = layout
+        self.machine = str(machine)
+        self.gen = (str(gen[0]), int(gen[1]))
+        self.arenas = arenas
+        self.copier = copier
+        self.tun = tunables or GenTunables()
+        self.lead_s = float(lead_s)
+        self.strict = bool(strict)
+        self._clock = clock
+        self._on_close = on_close
+        self.tokens_per_block = int(layout.tokens_per_block)
+        self.fa_group = int(layout.fa_groups[0])
+        self.template = CopyTemplate.of(fa_regions)
+        page_bytes = layout.group(self.fa_group).page_bytes
+        if self.template.page_bytes != page_bytes:
+            raise ValueError(f"the full-attention regions add up to {self.template.page_bytes} B, the layout's page "
+                             f"is {page_bytes} B")
+        self.page_bytes = page_bytes
+        self.model = DecodeModel(step_s=self.tun.step_s)
+        self._batch_cap = max(MIN_BATCH_PAGES, int(getattr(copier, "batch_pages", MIN_BATCH_PAGES)))
+        self._quota_bps = float(quota_gibps) * (1 << 30)
+        self._step_pages = step_pages(self._quota_bps, self.tun.step_s, page_bytes, self._batch_cap)
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._reqs: Dict[int, _Req] = {}
+        self._by_urid: Dict[str, _Req] = {}
+        self._held: Dict[int, _Req] = {}
+        self._ready: Deque[_Req] = deque()
+        self._done_rids: "OrderedDict[int, None]" = OrderedDict()  # ended here: `take` frees them as usual
+        self._lost_sent: "OrderedDict[str, None]" = OrderedDict()
+        self._heap: List[tuple] = []  # (prio, seq, qver, task): queued copies
+        self._due: List[tuple] = []  # (time, seq, kind, object): the pool thread's schedule
+        self._seq = itertools.count()
+        self._inbox: Deque[tuple] = deque()
+        self._outbox: Deque[Tuple[str, dict]] = deque()
+        self._copy_q: "queue.Queue[Optional[list]]" = queue.Queue()
+        self._issued: Deque[Any] = deque()  # tickets submitted and not waited for (threads=False)
+        self._batch_open = False  # a step's batch is with the copy thread and has not run yet
+        self._held_blocks = 0
+        self._held_samples: Deque[int] = deque(maxlen=8192)
+        self._deficit_step = 0
+        self._deficit_streak = 0
+        self._deficit_mode = False
+        self._deficit_last = 0
+        self._steps = 0
+        self._closed = False
+        self._stopping = False
+        now = clock()
+        self._audit_at = now
+        self._reported = now
+        self.timer: Dict[str, List[float]] = {k: [0, 0.0, 0.0] for k in ("on_received", "take", "release_ready")}
+        self.counts: Dict[str, int] = {}  # what happened, by name (`report_line`, the tests)
+        self._pool_thread: Optional[threading.Thread] = None
+        self._copy_thread: Optional[threading.Thread] = None
+        if threads:
+            self._pool_thread = threading.Thread(target=self._pool_loop, name=f"kvpool-gen-{self.gen[1]}", daemon=True)
+            self._copy_thread = threading.Thread(target=self._copy_loop, name=f"kvpool-gen-copy-{self.gen[1]}",
+                                                 daemon=True)
+            self._pool_thread.start()
+            self._copy_thread.start()
+
+    @property
+    def step_pages_now(self) -> int:
+        """Pages one decode step may pre-copy now: the per-step quota, the same on every rank of an instance."""
+        return self._step_pages
+
+    # ---- small helpers ----
+
+    def _count(self, key: str, n: int = 1) -> int:
+        self.counts[key] = self.counts.get(key, 0) + n
+        return self.counts[key]
+
+    def _time(self, name: str, started: float) -> None:
+        us = (time.perf_counter() - started) * 1e6
+        t = self.timer[name]
+        t[0] += 1
+        t[1] += us
+        t[2] = max(t[2], us)
+
+    def _schedule_locked(self, at: float, kind: str, obj) -> None:
+        heapq.heappush(self._due, (float(at), next(self._seq), kind, obj))
+        self._cv.notify_all()
+
+    def _violation(self, what: str) -> None:
+        n = self._count("audit_violations")
+        if self.strict:
+            raise AssertionError(f"kv-pool gen free-path audit: {what}")
+        _warn(n, f"rank {self.gen[1]} free-path audit: {what}", "error")
+
+    @staticmethod
+    def _kv_cache(kv_cache_manager, rid: int):
+        kv_cache_map = getattr(kv_cache_manager, "kv_cache_map", None)
+        return kv_cache_map.get(rid) if kv_cache_map is not None else None
+
+    def _fa_pages(self, cache, blocks: int) -> Optional[np.ndarray]:
+        """Page slots of blocks [0, blocks) of the full-attention group (a copy: the view dies with the cache), or
+        None if the cache has fewer or unset ones."""
+        if cache is None:
+            return None
+        view = np.asarray(cache.get_base_page_indices(self.fa_group))
+        if view.shape[0] < blocks:
+            return None
+        pages = view[:blocks].astype(np.int64)
+        return None if blocks and pages.min() < 0 else pages
+
+    # ---- the executor thread ----
+
+    def on_received(self, request, kv_cache_manager) -> None:
+        """A generation request's prompt KV arrived: its full blocks' page slots are registered for the pre-copy."""
+        started = time.perf_counter()
+        try:
+            if self._closed:
+                return
+            if is_dummy(request):
+                self._count("received_dummy")
+                return
+            if getattr(request, "is_generation_only_request", False) is not True:
+                return
+            rid = int(request.py_request_id)
+            if rid in self._reqs:
+                return
+            blocks = int(getattr(request, "py_prompt_len", 0) or 0) // self.tokens_per_block
+            if blocks <= 0:
+                self._count("empty_prompt")
+                return
+            cache = self._kv_cache(kv_cache_manager, rid)
+            pages = self._fa_pages(cache, blocks)
+            urid = pool_rid(request)
+            if pages is None:
+                # Nothing of it can be pre-copied: the directory hears now, not at the end (its unit is void).
+                self._count("no_pages")
+                with self._lock:
+                    self._note_done_locked(rid)
+                self._queue_lost(urid, "no_pages")
+                return
+            st = _Req(rid, urid, request, kv_cache_manager, cache, blocks, pages,
+                      [self.gen[0], self.gen[1], int(urid) if urid.lstrip("-").isdigit() else urid], self._clock(),
+                      blocks_state=np.zeros(blocks, dtype=np.uint8))
+            with self._lock:
+                self._reqs[rid] = st
+                self._by_urid[urid] = st
+                self._inbox.append(("register", st))
+                self._count("received")
+                self._cv.notify_all()
+        finally:
+            self._time("on_received", started)
+
+    def take(self, request, kv_cache_manager) -> bool:
+        """A request is being freed (`_terminate_request`). False: free its pages as usual. True: they are held
+        until every block the pool needs from them landed; `release_ready` hands the request back then."""
+        started = time.perf_counter()
+        try:
+            return self._take(request, kv_cache_manager)
+        finally:
+            self._time("take", started)
+
+    def _take(self, request, kv_cache_manager) -> bool:
+        rid = int(request.py_request_id)
+        with self._lock:
+            if rid in self._done_rids:
+                return False  # released by `release_ready`, freed at its end, or lost: freed as usual
+            st = self._reqs.get(rid)
+            if st is not None and st.taken:
+                return True  # still held
+        reason = free_reason(request)
+        if st is None:
+            if reason == "dummy":
+                self._count("free_dummy")
+            elif getattr(request, "is_generation_only_request", False) is True:
+                # Its KV never arrived whole (spec 2.7 (2)): nothing is pre-copied; the directory must not wait for
+                # it (and a hand-off that comes later is void, I8).
+                self._count("free_not_received")
+                with self._lock:
+                    self._note_done_locked(rid)
+                self._queue_lost(pool_rid(request), reason if reason not in PRECOPY_REASONS else "not_received")
+            return False
+        self._count(f"free_{reason}")
+        lost = None
+        if reason == "dummy":
+            self._violation(f"request {rid} is a dummy but was registered")
+            lost = "dummy"
+        elif reason not in PRECOPY_REASONS:
+            lost = reason
+        else:
+            current = self._fa_pages(self._kv_cache(kv_cache_manager, rid), st.blocks)
+            if current is None or not np.array_equal(current, st.pages):
+                self._count("pages_moved")
+                lost = "pages_moved"  # what was copied from the old slots cannot be trusted to be this request's
+            if reason == "finished":
+                self.model.note_finish(request)
+        with self._lock:
+            st.taken = True
+            st.ended_at = self._clock()
+            self._count("taken")
+            if lost is not None:
+                self._lose_locked(st, lost)
+            else:
+                st.state = "held"
+                self._rekey_locked(st)
+            self._inbox.append(("end", st))
+            self._cv.notify_all()
+            if self._releasable_locked(st):
+                self._forget_locked(st)
+                return False
+            self._held[rid] = st
+            self._held_blocks += st.blocks
+            self._count("held")
+            return True
+
+    def release_ready(self) -> List[Any]:
+        """Once per iteration: the step's tick, at most one step's quota of copies handed to the copy thread, and the
+        requests whose holds ended (terminate each: `take` declines it once)."""
+        started = time.perf_counter()
+        now = self._clock()
+        self._tick(now)
+        out = []
+        pieces = None
+        with self._lock:
+            if not self._batch_open and not self._closed:
+                pieces = self._take_pieces_locked()
+                if pieces:
+                    self._batch_open = True
+            while self._ready:
+                st = self._ready.popleft()
+                if st.state == "released":
+                    continue
+                self._forget_locked(st)
+                self._count("released")
+                out.append(st.request)
+            self._held_samples.append(self._held_blocks)
+        if pieces:
+            self._copy_q.put(pieces)
+        if now - self._audit_at >= AUDIT_PERIOD_S:
+            self._audit_at = now
+            self._audit(now)
+        if now - self._reported >= REPORT_INTERVAL_S:
+            self._reported = now
+            _log("info", self.report_line())
+        self._time("release_ready", started)
+        return out
+
+    def _tick(self, now: float) -> None:
+        self._steps += 1
+        self.model.tick(now)
+        if self._deficit_step:
+            self._deficit_last = self._deficit_step
+            self._deficit_step = 0
+            self._deficit_streak += 1
+            self._count("deficit_steps")
+            if self._deficit_streak > 1 and self._held:
+                n = self._count("deficit_over_1_step")
+                _warn(n, f"rank {self.gen[1]}: admission waited {self._deficit_streak} steps while "
+                      f"{len(self._held)} ended request(s) hold {self._held_blocks} pages")
+        elif self._deficit_streak:
+            self._deficit_streak = 0
+            if self._deficit_mode:
+                self._deficit_mode = False
+                with self._lock:
+                    self._inbox.append(("deficit_end", ))
+
+    def report_deficit(self, pool_group: int, pages: int, request=None) -> None:
+        """The V2 scheduler refused a generation-init admission for `pages` missing pages of `pool_group`
+        (`_GenInitHeadroom.refusal`). Nothing is dropped for it and the quota does not change (I9): the ended
+        requests' tails are copied first, earliest landing first; the wait is counted (its bound is one step)."""
+        self._count("deficit_reports")
+        self._deficit_step = max(self._deficit_step, int(pages))
+        if not self._deficit_mode:
+            self._deficit_mode = True
+            with self._lock:
+                self._inbox.append(("deficit", ))
+                self._cv.notify_all()
+
+    def holds_pages(self) -> bool:
+        """Whether ended requests' pages are held and will come back by themselves (their pre-copies land). A hold
+        past the alarm no longer counts (it is reported; the deadlock detector may see the stall)."""
+        with self._lock:
+            return any(not st.alarmed for st in self._held.values())
+
+    def stall_summary(self) -> str:
+        """The pool's part of the V2 scheduler's stall line: the held requests and their pages."""
+        now = self._clock()
+        with self._lock:
+            held = sorted(self._held.values(), key=lambda s: s.ended_at or 0.0)
+            rows = [f"{st.rid}: {st.blocks} pages, {st.pending()} not landed, {now - (st.ended_at or now):.1f}s"
+                    for st in held[:8]]
+            queued = sum(t.count - t.next_page for _, _, q, t in self._heap if q == t.qver and t.state == "queued")
+            live = sum(1 for st in self._reqs.values() if st.state == "live")
+            return (f"kv_pool_gen=held {len(held)} request(s) / {self._held_blocks} prompt pages"
+                    + (f" [{'; '.join(rows)}]" if rows else "")
+                    + f", live {live}, queued pre-copy pages {queued}, last deficit {self._deficit_last} pages")
+
+    # ---- holds (under the lock) ----
+
+    def _releasable_locked(self, st: _Req) -> bool:
+        return st.inflight == 0 and (st.state == "lost" or not st.pending())
+
+    def _settle_locked(self, st: _Req) -> None:
+        """After any change: an ended request that may go now is queued for `release_ready`; a lost one that was
+        never taken (its KV went another way) is forgotten once no copy reads its pages."""
+        if st.state == "released" or st.queued_release:
+            return
+        if st.taken and self._releasable_locked(st):
+            st.queued_release = True
+            self._ready.append(st)
+        elif st.state == "lost" and not st.taken and st.inflight == 0:
+            self._forget_locked(st)
+
+    def _forget_locked(self, st: _Req) -> None:
+        if self._held.pop(st.rid, None) is not None:
+            self._held_blocks -= st.blocks
+        if self._reqs.get(st.rid) is st:
+            del self._reqs[st.rid]
+        if self._by_urid.get(st.urid) is st:
+            del self._by_urid[st.urid]
+        self._note_done_locked(st.rid)
+        st.state = "released" if st.state != "lost" else st.state
+        st.queued_release = True
+        for t in st.tasks.values():
+            if t.state not in ("done", "dead"):
+                t.state = "dead"
+
+    def _note_done_locked(self, rid: int) -> None:
+        self._done_rids[int(rid)] = None
+        while len(self._done_rids) > self.tun.tombstones:
+            self._done_rids.popitem(last=False)
+
+    def _lose_locked(self, st: _Req, why: str) -> None:
+        """The request leaves the pool: nothing of it is kept for the pool any more (its unit is void)."""
+        st.state = "lost"
+        st.reason = why
+        st.blocks_state[:] = DONE
+        for t in st.tasks.values():
+            if t.state not in ("done", "dead"):
+                t.state = "dead"
+
+    def _queue_lost(self, urid: str, why: str) -> None:
+        with self._lock:
+            if urid in self._lost_sent:
+                return
+            self._lost_sent[urid] = None
+            while len(self._lost_sent) > self.tun.tombstones:
+                self._lost_sent.popitem(last=False)
+            self._inbox.append(("lost", urid, why, True))
+            self._cv.notify_all()
+
+    # ---- the copy queue (under the lock) ----
+
+    def _prio_locked(self, st: _Req) -> tuple:
+        if st.state == "held":
+            return (0, st.pending() if self._deficit_mode else 0, st.ended_at or 0.0)
+        return (1, st.finish_at, st.handed_at)
+
+    def _push_locked(self, t: _Task) -> None:
+        t.qver += 1
+        heapq.heappush(self._heap, (self._prio_locked(t.req), next(self._seq), t.qver, t))
+
+    def _rekey_locked(self, st: _Req) -> None:
+        for t in st.tasks.values():
+            if t.state == "queued":
+                self._push_locked(t)
+
+    def _take_pieces_locked(self) -> List[Tuple[_Task, int, int]]:
+        """At most `_step_pages` pages of queued copies, best first, in at most MAX_PIECES slices."""
+        left, pieces, stale = self._step_pages, [], 0
+        while self._heap and left > 0 and len(pieces) < MAX_PIECES and stale < MAX_STALE_POPS:
+            _, _, qver, t = self._heap[0]
+            if qver != t.qver or t.state != "queued":
+                heapq.heappop(self._heap)
+                stale += 1
+                continue
+            n = min(left, t.count - t.next_page)
+            pieces.append((t, t.next_page, t.next_page + n))
+            t.next_page += n
+            t.inflight += 1
+            t.req.inflight += 1
+            left -= n
+            if t.next_page >= t.count:
+                heapq.heappop(self._heap)
+                t.state = "issued"
+        if stale:
+            self._count("stale_pops", stale)
+        return pieces
+
+    # ---- the copy thread ----
+
+    def _copy_loop(self) -> None:
+        while True:
+            pieces = self._copy_q.get()
+            if pieces is None:
+                return
+            ticket = self._issue(pieces)
+            if ticket is not None:
+                self._wait_issued(ticket)
+
+    def pump_copies(self, wait: bool = True) -> int:
+        """The copy thread's work, for tests: issue every queued step batch; with `wait`, wait for every issued one
+        (their `then` runs). Returns the batches issued."""
+        issued = 0
+        while True:
+            try:
+                pieces = self._copy_q.get_nowait()
+            except queue.Empty:
+                break
+            if pieces is None:
+                continue
+            ticket = self._issue(pieces)
+            issued += 1
+            if ticket is not None:
+                self._issued.append(ticket)
+        while wait and self._issued:
+            self._wait_issued(self._issued.popleft())
+        return issued
+
+    def _issue(self, pieces: List[Tuple[_Task, int, int]]):
+        """One step's batch: one `BatchCopier.submit` (one driver batch call); `then` only after every copy ran.
+        After `close` nothing is issued any more: the pieces are given back unread."""
+        if self._closed:
+            self._unissued(pieces)
+            return None
+        try:
+            k = self.template.copies_per_page
+            if len(pieces) == 1:
+                t, lo, hi = pieces[0]
+                d, s, z = t.dsts[lo * k:hi * k], t.srcs[lo * k:hi * k], t.sizes[lo * k:hi * k]
+            else:
+                d = np.concatenate([t.dsts[lo * k:hi * k] for t, lo, hi in pieces])
+                s = np.concatenate([t.srcs[lo * k:hi * k] for t, lo, hi in pieces])
+                z = np.concatenate([t.sizes[lo * k:hi * k] for t, lo, hi in pieces])
+            pages = sum(hi - lo for _, lo, hi in pieces)
+            ends = np.arange(k, k * (pages + 1), k, dtype=np.int64)
+            return self._submit(self.copier, (d, s, z, ends), then=lambda ticket: self._copies_ran(pieces))
+        except Exception as exc:  # noqa: BLE001 - the copier drained the stream before raising
+            self._issue_failed(pieces, exc)
+            return None
+
+    def _unissued(self, pieces: List[Tuple[_Task, int, int]]) -> None:
+        """Pieces that were never issued (shutdown): nothing of them reads a page or writes a grain."""
+        with self._lock:
+            for t, _, _ in pieces:
+                t.inflight -= 1
+                t.req.inflight -= 1
+            for t, _, _ in pieces:
+                self._settle_locked(t.req)
+            self._batch_open = False
+            self._cv.notify_all()
+
+    def _submit(self, copier, plan, *, then):
+        """One `BatchCopier.submit`: `then` runs once every copy of it ran (the gate of `copied`; the CPU tests'
+        ablation patches this)."""
+        dsts, srcs, sizes, ends = plan
+        return copier.submit(dsts, srcs, sizes, page_ends=ends, then=then)
+
+    def _wait_issued(self, ticket) -> None:
+        try:
+            self.copier.wait(ticket)
+        except RuntimeError:
+            pass  # a failed submit: `_issue_failed` handled it
+
+    def _copies_ran(self, pieces: List[Tuple[_Task, int, int]]) -> None:
+        """Every copy of a step's batch ran (any thread; short): tasks whose last pages these were are `copied`."""
+        with self._lock:
+            done: Dict[_Req, List[int]] = {}
+            for t, lo, hi in pieces:
+                st = t.req
+                t.inflight -= 1
+                st.inflight -= 1
+                t.ran_pages += hi - lo
+                self._count("pages_copied", hi - lo)
+                if t.state == "issued" and t.ran_pages >= t.count:
+                    t.state = "copied"
+                    done.setdefault(st, []).append(t.tid)
+                elif t.state == "dead" and t.owe_drained and t.inflight == 0:
+                    t.owe_drained = False
+                    self._outbox.append(("copied", {"rid": st.urid, "drained": [t.tid]}))
+                if st.inflight == 0 and st.owe_drained:
+                    tids, st.owe_drained = st.owe_drained, []
+                    self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
+            for st, tids in done.items():
+                if st.state in ("live", "held"):
+                    self._outbox.append(("copied", {"rid": st.urid, "tasks": tids}))
+                    self._count("copied_sent", len(tids))
+            for t, _, _ in pieces:
+                st = t.req
+                if st.more and st.state in ("live", "held") and not st.asking and not any(
+                        x.state in ("planned", "queued", "issued") for x in st.tasks.values()):
+                    st.more = False
+                    self._schedule_locked(self._clock(), "ask", st)  # `left` > 0: the next part, now
+                self._settle_locked(st)
+            self._count("batches")
+            self._batch_open = False
+            self._cv.notify_all()
+
+    def _issue_failed(self, pieces: List[Tuple[_Task, int, int]], exc: BaseException) -> None:
+        """Issuing a batch failed part way (the copier drained the stream first: nothing of it still writes): its
+        tasks are failed -- grains quarantined, planned again (I11) -- and then drained."""
+        n = self._count("issue_failed")
+        _warn(n, f"rank {self.gen[1]}: a pre-copy batch failed: {type(exc).__name__}: {exc}", "error")
+        with self._lock:
+            failed: Dict[_Req, List[int]] = {}
+            for t, _, _ in pieces:
+                t.inflight -= 1
+                t.req.inflight -= 1
+                if t.state != "dead":
+                    t.state = "dead"
+                    failed.setdefault(t.req, []).append(t.tid)
+                    t.req.blocks_state[t.first:t.first + t.count] = NEED
+                    t.req.tasks.pop(t.tid, None)
+            for st, tids in failed.items():
+                self._outbox.append(("copied", {"rid": st.urid, "failed": tids}))
+                self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
+                if st.state in ("live", "held"):
+                    self._schedule_locked(self._clock(), "ask", st)
+            for t, _, _ in pieces:
+                self._settle_locked(t.req)
+            self._batch_open = False
+            self._cv.notify_all()
+
+    # ---- the directory's pushes (its client's receiver thread) ----
+
+    def on_directory_message(self, msg: Mapping[str, Any], payload: bytes = b"") -> None:
+        if msg.get("op") == "landed":
+            self._on_landed(msg)
+
+    def _on_landed(self, msg: Mapping[str, Any]) -> None:
+        """The landing checks of the slot machines' movers, per task part. Only an ok row ends a block's hold; a row
+        about a task this rank does not have now (an earlier plan's, retired after a refusal: a stale version of
+        those blocks' plan) changes nothing (I1)."""
+        replan = False
+        with self._lock:
+            st = self._by_urid.get(str(msg.get("rid")))
+            if st is None:
+                self._count("landed_unknown")
+                return
+            retired: List[_Task] = []
+            for row in msg.get("tasks") or ():
+                self._count("landed_rows")
+                tid, first, count, ok, retry = int(row[0]), int(row[1]), int(row[2]), bool(row[3]), bool(row[4])
+                lo, hi = max(0, first), min(st.blocks, first + count)
+                if tid == 0:  # the pool dropped blocks outside any task: they are not needed from this rank
+                    if ok or retry:
+                        self._count("landed_stale")
+                        continue
+                    st.blocks_state[lo:hi] = DONE
+                    self._count("given_up_blocks", max(0, hi - lo))
+                    continue
+                t = st.tasks.get(tid)
+                if t is None or t.state == "dead":
+                    self._count("landed_stale")
+                    continue
+                lo, hi = max(lo, t.first), min(hi, t.first + t.count)
+                if ok:
+                    if t.state != "copied":
+                        self._count("landed_early")  # a landing cannot come before its copies ran
+                        continue
+                    st.blocks_state[lo:hi] = DONE
+                    self._count("landed_ok_blocks", max(0, hi - lo))
+                    if (st.blocks_state[t.first:t.first + t.count] == DONE).all():
+                        t.state = "done"
+                        st.tasks.pop(t.tid, None)
+                    continue
+                if retry:  # refused: these pages stay, a new plan copies them again
+                    st.blocks_state[lo:hi] = NEED
+                    self._count("landed_retry")
+                    replan = True
+                else:  # given up by the pool: not needed from this rank any more
+                    st.blocks_state[lo:hi] = DONE
+                    self._count("landed_given_up")
+                retired.append(t)
+            for t in retired:
+                if t.state == "dead":
+                    continue
+                if t.state in ("queued", "issued", "planned"):
+                    # Retired by the directory before its copies were reported (its plan's due time): whatever
+                    # still writes its grains must have run before they are free again (I11).
+                    if t.inflight:
+                        t.owe_drained = True
+                    else:
+                        self._outbox.append(("copied", {"rid": st.urid, "drained": [t.tid]}))
+                t.state = "dead"
+                st.tasks.pop(t.tid, None)
+            if replan and st.state in ("live", "held"):
+                self._count("replans")
+                self._schedule_locked(self._clock(), "ask", st)
+            self._settle_locked(st)
+            self._cv.notify_all()
+
+    # ---- the pool thread ----
+
+    def _pool_loop(self) -> None:
+        while True:
+            wait = self.pump()
+            with self._cv:
+                if self._stopping and not self._inbox and not self._outbox:
+                    return
+                if not self._inbox and not self._outbox:
+                    self._cv.wait(min(0.5, wait))
+
+    def pump(self, now: Optional[float] = None) -> float:
+        """The pool thread's work due now (tests call it directly): the inbox, the due schedule, the outbox. Returns
+        the seconds until something else is due (0: more is waiting)."""
+        now = self._clock() if now is None else now
+        while True:
+            with self._lock:
+                if not self._inbox:
+                    break
+                item = self._inbox.popleft()
+            self._handle(item, now)
+            self._flush_outbox()
+        while True:
+            with self._lock:
+                if not self._due or self._due[0][0] > now:
+                    break
+                _, _, kind, obj = heapq.heappop(self._due)
+            if kind == "ask":
+                self._ask_plan(obj, now)
+            elif kind == "build":
+                self._build(obj, now)
+            elif kind == "end":
+                self._send_end(obj, now)
+            self._flush_outbox()
+        self._flush_outbox()
+        with self._lock:
+            if self._inbox or self._outbox:
+                return 0.0
+            return max(0.0, self._due[0][0] - now) if self._due else float("inf")
+
+    def _flush_outbox(self) -> None:
+        while True:
+            with self._lock:
+                if not self._outbox:
+                    return
+                op, fields = self._outbox.popleft()
+            self.directory.send(op, **fields)
+
+    def _handle(self, item: tuple, now: float) -> None:
+        kind = item[0]
+        if kind == "register":
+            st = item[1]
+            with self._lock:
+                st.short = short_decode(self.model.expected_decode_s(st.request), st.blocks * self.page_bytes,
+                                        self._quota_bps, self.lead_s)
+                if st.short:
+                    self._count("short")
+                self._schedule_locked(self._next_check_locked(st, now), "ask", st)
+        elif kind == "end":
+            st = item[1]
+            if st.state == "lost":
+                self._send_lost(st)
+                return
+            with self._lock:
+                if st.state == "held" and not st.planned_all and not st.asking:
+                    self._schedule_locked(now, "ask", st)  # an ended request's pre-copy is due at once
+            self._send_end(st, now)
+        elif kind == "lost":
+            _, urid, why, drained = item
+            self._count("lost_sent")
+            self.directory.send("lost", rid=urid, why=why, side="gen", drained=bool(drained))
+        elif kind == "deficit":
+            with self._lock:
+                tails = [st for st in self._held.values() if st.state == "held"]
+                if not any(t.state in ("planned", "queued") for st in tails for t in st.tasks.values()):
+                    self._count("deficit_no_tail")  # nothing of the held tails is waiting for this rank's copy
+                for st in tails:
+                    self._rekey_locked(st)  # earliest landing first from now on
+        elif kind == "deficit_end":
+            with self._lock:
+                for st in self._held.values():
+                    self._rekey_locked(st)
+
+    def _next_check_locked(self, st: _Req, now: float) -> float:
+        """Phase 1's `_precopy_due` without its per-pass loop over every chain: when this live request's start
+        (`precopy_start` from its `finish_eta`) is near, now; else halfway there -- re-checked then with the rate
+        measured by then, either way (a few checks per request, none per step). Also its copy priority."""
+        eta = self.model.finish_eta(st.request)
+        st.finish_at = now + eta
+        start = precopy_start(now, eta, st.blocks * self.page_bytes, self._quota_bps, self.lead_s)
+        return now if start <= now + RECHECK_S else now + max(RECHECK_S, (start - now) / 2)
+
+    def _send_lost(self, st: _Req) -> None:
+        with self._lock:
+            drained = st.inflight == 0
+            if not drained:
+                st.owe_drained = [t.tid for t in st.tasks.values()]
+        self._count("lost_sent")
+        self.directory.send("lost", rid=st.urid, why=st.reason or "lost", side="gen", drained=drained)
+
+    def _send_end(self, st: _Req, now: float) -> None:
+        """`gen_end`: the request ended. The answer's `hold` is what the pool needs from this rank at this moment:
+        blocks outside it that no task of this rank copies are not this rank's to keep; blocks in it that no task
+        covers yet are planned now."""
+        with self._lock:
+            if st.state == "lost":
+                return
+        self._count("gen_end")
+        reply = self.directory.request("gen_end", rid=st.urid, gen=list(st.gen))
+        status = reply.get("status")
+        with self._lock:
+            if status == "ok":
+                st.backoff = 0.0
+                if st.state != "held":
+                    return
+                want = np.zeros(st.blocks, dtype=bool)
+                for first, count in reply.get("hold") or ():
+                    want[max(0, int(first)):min(st.blocks, int(first) + int(count))] = True
+                in_task = np.zeros(st.blocks, dtype=bool)
+                for t in st.tasks.values():
+                    in_task[t.first:t.first + t.count] = True
+                st.blocks_state[~want & ~in_task & (st.blocks_state == UNKNOWN)] = DONE
+                st.blocks_state[want & (st.blocks_state == UNKNOWN)] = NEED
+                if (want & (st.blocks_state == NEED) & ~in_task).any() and not st.asking:
+                    self._schedule_locked(now, "ask", st)
+                self._settle_locked(st)
+            elif status == "gone":  # the directory has nothing of it: release everything
+                self._count("gen_end_gone")
+                if st.state == "held":
+                    self._lose_locked(st, "gone")
+                    self._settle_locked(st)
+            else:  # unknown or refused: asked again, never read as "absent"
+                self._count("gen_end_unknown")
+                st.backoff = min(self.tun.retry_max_s, max(self.tun.retry_s, 2 * st.backoff))
+                if st.state == "held":
+                    self._schedule_locked(now + st.backoff, "end", st)
+
+    def _ask_plan(self, st: _Req, now: float) -> None:
+        with self._lock:
+            if st.state not in ("live", "held") or st.asking:
+                return
+            if st.state == "live" and not st.started:
+                at = self._next_check_locked(st, now)
+                if at > now:
+                    self._schedule_locked(at, "ask", st)
+                    return
+            st.asking = True
+            st.started = True
+            st.more = False
+        self._count("plans")
+        reply = self.directory.request("precopy_plan", rid=st.urid, gen=list(st.gen), pages=st.blocks)
+        status = str(reply.get("status"))
+        self._count(f"plan_{status}" if status in ("ok", "wait", "gone", "refused") else "plan_unknown")
+        with self._lock:
+            st.asking = False
+            if st.state not in ("live", "held"):
+                return  # ended or lost meanwhile: the directory retires its tasks with the request
+            if status == "ok":
+                st.backoff = 0.0
+                self._on_plan_locked(st, reply, now)
+            elif status == "wait":  # the hand-off is not registered yet, or no room
+                self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
+            elif status == "gone":  # the directory has nothing of it: nothing to keep
+                if st.state == "held":
+                    self._lose_locked(st, "gone")
+                else:
+                    st.blocks_state[:] = DONE
+                    st.planned_all = True
+                self._settle_locked(st)
+            else:  # unknown (no answer in time / the link broke) or refused: asked again, never "absent"
+                st.backoff = min(self.tun.retry_max_s, max(self.tun.retry_s, 2 * st.backoff))
+                self._schedule_locked(now + st.backoff, "ask", st)
+
+    def _on_plan_locked(self, st: _Req, reply: Mapping[str, Any], now: float) -> None:
+        quota = float(reply.get("quota_bps") or 0.0)
+        if quota > 0 and quota != self._quota_bps:
+            self._count("plan_quota_changes")
+            self._quota_bps = quota
+            self._step_pages = step_pages(quota, self.tun.step_s, self.page_bytes, self._batch_cap)
+        for row in reply.get("tasks") or ():
+            tid, version, first, count, machine, numa, runs = row
+            t = _Task(int(tid), int(version), st, int(first), int(count), str(machine), int(numa),
+                      [[int(x) for x in r] for r in runs])
+            if t.count <= 0 or t.first < 0 or t.first + t.count > st.blocks or t.tid in st.tasks:
+                self._count("plan_bad_task")
+                self._outbox.append(("copied", {"rid": st.urid, "failed": [t.tid]}))
+                self._outbox.append(("copied", {"rid": st.urid, "drained": [t.tid]}))
+                continue
+            st.tasks[t.tid] = t
+            st.blocks_state[t.first:t.first + t.count] = NEED
+            self._count("tasks")
+            self._count("pages_planned", t.count)
+            self._schedule_locked(now, "build", t)
+        if int(reply.get("left") or 0):
+            st.more = True  # asked again once these copies ran (`_copies_ran`)
+            if not st.tasks:
+                self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
+            return
+        st.planned_all = True
+        st.blocks_state[st.blocks_state == UNKNOWN] = DONE  # in no task: the host keeps them, they are not ours
+        covered = np.zeros(st.blocks, dtype=bool)
+        for t in st.tasks.values():
+            covered[t.first:t.first + t.count] = True
+        if ((st.blocks_state == NEED) & ~covered).any():
+            # Refused earlier and in no task of this answer: asked again until a plan covers them (never dropped).
+            self._count("plan_missing_blocks")
+            self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
+        self._settle_locked(st)
+
+    def _build(self, t: _Task, now: float) -> None:
+        """The task's copy arrays (pool thread): its grains' addresses in this process and its pages' regions."""
+        if t.state != "planned":
+            return
+        try:
+            grains = self._grain_addresses(t)
+            d, s, z = self.template.plan(t.req.pages[t.first:t.first + t.count], grains)
+        except NotReady:
+            self._count("arena_waits")  # not imported yet: never "absent" (I5)
+            with self._lock:
+                self._schedule_locked(now + self.tun.arena_retry_s, "build", t)
+            return
+        except (ArenaError, ValueError, KeyError) as exc:
+            n = self._count("build_failed")
+            _warn(n, f"rank {self.gen[1]}: task {t.tid} of request {t.req.rid} cannot be copied: {exc}")
+            with self._lock:
+                if t.state == "planned":
+                    t.state = "dead"
+                    t.req.tasks.pop(t.tid, None)
+                    t.req.blocks_state[t.first:t.first + t.count] = NEED
+                    self._outbox.append(("copied", {"rid": t.req.urid, "failed": [t.tid]}))
+                    self._outbox.append(("copied", {"rid": t.req.urid, "drained": [t.tid]}))
+                    if t.req.state in ("live", "held"):
+                        self._schedule_locked(now + self.tun.arena_retry_s, "ask", t.req)
+            return
+        with self._lock:
+            if t.state != "planned":
+                return
+            t.dsts, t.srcs, t.sizes = d, s, z
+            t.state = "queued"
+            self._push_locked(t)
+
+    def _grain_addresses(self, t: _Task) -> np.ndarray:
+        """This process's address of every grain of the task, in page order."""
+        parts = []
+        for numa, seg, off, cnt in t.runs:
+            base = self.arenas.address(Grains(t.machine, int(numa), int(seg), int(off), int(cnt)))
+            parts.append(base + np.arange(int(cnt), dtype=np.int64) * GRAIN_BYTES)
+        out = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+        if out.size != t.count * self.template.grains_per_page:
+            raise ValueError(f"{out.size} grains for {t.count} pages of {self.template.grains_per_page}")
+        return out
+
+    # ---- the free-path audit (the executor thread, once a second) ----
+
+    def _audit(self, now: float) -> None:
+        """A registered request whose KV cache object is gone or replaced without `take` was freed by another path
+        (scheduler preemption, a direct free_resources): it reports `lost` now (I4) and counts."""
+        with self._lock:
+            live = [st for st in self._reqs.values() if st.state == "live" and not st.taken]
+        for st in live:
+            if self._kv_cache(st.kvm, st.rid) is st.cache:
+                continue
+            self._count("freed_untaken")
+            with self._lock:
+                self._lose_locked(st, "freed_untaken")
+                self._inbox.append(("end", st))
+                self._settle_locked(st)
+                self._cv.notify_all()
+            self._violation(f"request {st.rid}'s KV was freed without passing take (its pre-copy is lost)")
+        with self._lock:
+            for st in self._held.values():
+                if not st.alarmed and st.ended_at is not None and now - st.ended_at > self.tun.hold_alarm_s:
+                    st.alarmed = True
+                    n = self._count("hold_alarms")
+                    _warn(n, f"rank {self.gen[1]}: request {st.rid} held {now - st.ended_at:.0f} s, {st.pending()} "
+                          f"blocks not landed (never released without landed)", "error")
+
+    def audit_counts(self) -> Dict[str, int]:
+        """Registered requests not freed yet and the free-path counters (tests, reports)."""
+        with self._lock:
+            watching = sum(1 for st in self._reqs.values() if st.state == "live")
+            return {"watching": watching, **{k: v for k, v in self.counts.items() if v and (
+                k.startswith("free_") or k in ("freed_untaken", "audit_violations", "closed_untaken", "closed_held"))}}
+
+    # ---- life cycle ----
+
+    def register(self) -> "GenPool":
+        """Make this the process's pool (`active()`)."""
+        global _ACTIVE
+        _ACTIVE = self
+        return self
+
+    def close(self, timeout_s: float = 10.0) -> None:
+        """Shutdown: no batch is issued any more and every issued one ran (nothing of this rank still writes the
+        arena); what did not land is `lost` (spec 2.7 (6))."""
+        global _ACTIVE
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        deadline = time.monotonic() + timeout_s
+        self._copy_q.put(None)
+        if self._copy_thread is not None:
+            self._copy_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        else:
+            self.pump_copies(wait=True)
+        try:
+            self.copier.drain()
+        except Exception as exc:  # noqa: BLE001 - a broken stream: the requests are lost all the same
+            _log("error", f"rank {self.gen[1]}: draining the pre-copy stream failed: {exc}")
+        with self._lock:
+            for st in list(self._reqs.values()):
+                if st.state == "live":
+                    self._count("closed_untaken")
+                elif st.state == "held" and st.pending():
+                    self._count("closed_held")
+                else:
+                    continue
+                self._lose_locked(st, "shutdown")
+                self._inbox.append(("end", st))
+            self._stopping = True
+            self._cv.notify_all()
+        if self._pool_thread is not None:
+            self._pool_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        else:
+            self.pump()
+        if _ACTIVE is self:
+            _ACTIVE = None
+        if self._on_close is not None:
+            try:
+                self._on_close()
+            except Exception as exc:  # noqa: BLE001
+                _log("warning", f"rank {self.gen[1]}: close: {type(exc).__name__}: {exc}")
+
+    def report_line(self) -> str:
+        samples = sorted(self._held_samples)
+        self._held_samples.clear()
+        p99 = samples[min(len(samples) - 1, int(0.99 * len(samples)))] if samples else 0
+        calls = ", ".join(f"{k} {v[1] / max(1, v[0]):.0f} us mean / {v[2]:.0f} max over {int(v[0])}"
+                          for k, v in self.timer.items())
+        self.timer = {k: [0, 0.0, 0.0] for k in self.timer}
+        counts = " ".join(f"{k} {v}" for k, v in sorted(self.counts.items()) if v)
+        return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages, p99 "
+                f"{p99} over {len(samples)} steps); quota {self._quota_bps / (1 << 30):.2f} GiB/s = "
+                f"{self._step_pages} pages per {self.tun.step_s * 1e3:.0f} ms step; decode model step "
+                f"{self.model.step_s * 1e3:.1f} ms, {self.model.tok_per_step:.2f} tokens/step; executor thread {calls}")
+
+
+def _runs_of(blocks: np.ndarray) -> List[List[int]]:
+    """[[first, count], ...] of the sorted block indices."""
+    if blocks.size == 0:
+        return []
+    cuts = np.flatnonzero(np.diff(blocks) != 1) + 1
+    return [[int(run[0]), int(run.size)] for run in np.split(blocks, cuts)]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# production wiring (PyExecutor, on a generation server, with TRTLLM_KV_POOL=unique)
+
+
+def create_for_executor(executor) -> Optional[GenPool]:
+    """The generation pool of a disaggregated generation executor (TRTLLM_KV_POOL=unique), or None (logged) when this
+    executor is not one or the mode needs none (`copy`: the context rank writes through, nothing is held here).
+    Attaches to this machine's mover, maps the arenas, says hello to the directory and starts the pool's threads."""
+    s = pool_settings()
+    if not s.on:
+        return None
+    rank = int(getattr(getattr(executor, "dist", None), "rank", 0) or 0)
+    connector = getattr(executor, "kv_connector_manager", None)
+    kv_cache_manager = getattr(executor, "kv_cache_manager", None)
+    transceiver = getattr(executor, "kv_cache_transceiver", None)
+    reason = None
+    if not s.unique:
+        reason = f"mode {s.mode}: nothing is pre-copied or held on a generation rank"
+    elif connector is not None and not getattr(connector, "capacity_only", False):
+        reason = "a KV connector that saves is attached (a context server)"
+    elif transceiver is None:
+        reason = "no KV cache transceiver (not a disaggregated generation server)"
+    elif kv_cache_manager is None or not hasattr(kv_cache_manager, "kv_cache_map"):
+        reason = "the KV cache manager is not KVCacheManagerV2"
+    if reason is not None:
+        _log("info", f"rank {rank}: generation side off: {reason}")
+        return None
+    if os.environ.get(RELAY_ENV, "0") == "1":
+        raise ValueError(f"TRTLLM_KV_POOL=unique replaces the gen relay on a generation server: unset {RELAY_ENV}")
+    instance = getattr(transceiver, "_instance_name", None)  # what RecvReqInfo carries to the context side
+    if not instance:
+        raise ValueError("TRTLLM_KV_POOL=unique: the KV cache transceiver has no instance name to register under")
+
+    import torch
+
+    from ..connectors.kv_cache_layout import build_kv_cache_layout_v2
+    from .layout import from_kv_layout
+    from .mover import MoverLink, layout_doc
+    from .remote import CudaEvents, RemoteArenas
+
+    tun = GenTunables.from_env()
+    kv_layout = build_kv_cache_layout_v2(kv_cache_manager)
+    layout = from_kv_layout(kv_layout)
+    page_bytes = layout.group(layout.fa_groups[0]).page_bytes
+    regions = [(int(r.base), int(r.stride), int(r.size)) for r in kv_layout.group(layout.fa_groups[0]).regions]
+    socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()
+    if not socket_path:
+        raise ValueError(f"the generation side needs this machine's mover socket ({MOVER_SOCKET_ENV})")
+    device_index = torch.cuda.current_device()
+    engine = DriverBatchCopy()
+    why = engine.self_test(device_index)
+    if why is not None:
+        raise RuntimeError(f"TRTLLM_KV_POOL=unique: the driver batch copy failed its self-test ({why})")
+    mover = MoverLink(socket_path, fingerprint=layout.fingerprint(), rank=rank, role="gen")
+    machine = mover.machine
+    arenas = RemoteArenas(machine, device=device_index)
+    arenas.set_local(mover.import_arena(device=device_index))
+    directory = GenDirectory.connect(
+        s.directory, machine=machine, timeout_s=tun.request_timeout_s,
+        hello={"instance": str(instance), "rank": rank, "fingerprint": layout.fingerprint(),
+               "layout": layout_doc(layout), "name": f"gen:{instance}:{rank}"})
+    answer = directory.hello
+    if int(answer.get("fa_grains") or grains_for(page_bytes)) != grains_for(page_bytes):
+        raise ValueError(f"the directory plans {answer.get('fa_grains')} grains per full-attention page, this "
+                         f"layout needs {grains_for(page_bytes)}")
+    directory.on_exports = arenas.offer
+    arenas.offer(answer.get("exports") or {})
+    stream = torch.cuda.Stream(device=device_index)
+    cap = max(MIN_BATCH_PAGES, step_pages(32.0 * (1 << 30), tun.step_s, page_bytes, 1 << 20))  # one call a step
+
+    def release() -> None:
+        stream.synchronize()  # (the copier drained it; the stream lives as long as the pool)
+        directory.close()
+        arenas.close()
+        mover.close()
+
+    pool = GenPool(directory=directory, layout=layout, fa_regions=regions, machine=machine, gen=(str(instance), rank),
+                   arenas=arenas, copier=GenCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
+                                                   batch_pages=cap, max_inflight=2),
+                   quota_gibps=s.precopy_gibps, lead_s=s.precopy_lead_s, tunables=tun, on_close=release)
+    directory.on_landed = pool.on_directory_message
+    _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
+         f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
+         f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}")
+    return pool.register()
