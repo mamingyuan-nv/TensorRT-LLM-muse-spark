@@ -164,10 +164,47 @@ def test_a_late_bind_grant_is_returned_at_once_and_a_late_plan_reported_drained(
     assert wait_for(lambda: any(m["op"] == "precopy_plan" for m in fake.got))
     plan = [m for m in fake.got if m["op"] == "precopy_plan"][0]
     fake.answer(plan, status="ok", rid="r2", tasks=[[7, 3, 0, 4, "m1", 0, [[0, 0, 0, 8]]]], left=0)
-    assert wait_for(lambda: any(m["op"] == "copied" for m in fake.got))
-    rep = [m for m in fake.got if m["op"] == "copied"][0]
-    assert rep["failed"] == [7] and rep["drained"] == [7] and c.counts["plans_returned"] == 1
+    assert wait_for(lambda: sum(m["op"] == "copied" for m in fake.got) == 2)
+    failed, drained = [m for m in fake.got if m["op"] == "copied"]
+    assert (failed.get("failed"), failed.get("drained")) == ([7], None)  # failed first, in a message of its own
+    assert (drained.get("failed"), drained.get("drained")) == (None, [7]) and c.counts["plans_returned"] == 1
     c.close()
+    fake.close()
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_a_late_plan_returned_by_the_client_gives_its_grains_back_to_the_free_list(split):
+    """The real directory reads a `copied`'s drained before its failed: the client's two messages (failed, then
+    drained) put a late plan's grains back on the free list; one message with both (`split` False, what the client
+    sent before) leaves them quarantined until the link closes."""
+    from directory_fakes import Pool
+
+    pool = Pool()
+    c = chain("late", 8)
+    answer = pool.prefill("q1", c)
+    pool.handoff("q1", c, answer["hit"])
+    free = sum(a.free for a in pool.d.arenas.values())
+    fake = FakeDirectory()
+    client = kc.connect(fake.address, "gen", "m1", fingerprint=FP, instance="g", rank=0)
+    fake.hold.add("precopy_plan")
+    seq = client.request_async("precopy_plan", callback=lambda a: None, timeout=30.0, rid="q1", gen=["g", 0, "u-q1"])
+    client.cancel(seq)  # the generation rank stopped waiting for it
+    assert wait_for(lambda: any(m["op"] == "precopy_plan" for m in fake.got))
+    plan = pool.plan("q1")  # the directory's answer, reserved for gen0, arrives after that
+    assert plan["tasks"] and sum(a.free for a in pool.d.arenas.values()) < free
+    fake.answer([m for m in fake.got if m["op"] == "precopy_plan"][0], **{k: v for k, v in plan.items()
+                                                                          if k not in ("op", "re")})
+    assert wait_for(lambda: sum(m["op"] == "copied" for m in fake.got) == 2)
+    sent = [{k: v for k, v in m.items() if k != "op"} for m in fake.got if m["op"] == "copied"]
+    if not split:
+        sent = [{"rid": "q1", "failed": sent[0]["failed"], "drained": sent[1]["drained"]}]
+    for fields in sent:
+        pool.send({"op": "copied", "peer": "gen0", **fields})
+    if split:
+        assert sum(a.free for a in pool.d.arenas.values()) == free and not pool.d.quarantine.get("gen0")
+    else:
+        assert sum(a.free for a in pool.d.arenas.values()) < free and pool.d.quarantine.get("gen0")
+    client.close()
     fake.close()
 
 

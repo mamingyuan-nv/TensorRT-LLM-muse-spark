@@ -26,7 +26,8 @@ TCP_NODELAY, `protocol.FRAME` frames, a receiver thread.
 - A call whose caller stopped waiting (timed out, `cancel`) can still be answered. Such a late answer is handled at
   once on the receiver thread, as the colleague's link does with a late lease (kv_pool/client/link.py:96-129): a
   `bind` grant is returned with `load_done` (its read counts would otherwise pin grains), a `precopy_plan` is
-  reported `copied` as failed and drained (its grains are free again, its segments planned again).
+  reported `copied` as failed, then drained in a second message (the directory reads `drained` before `failed`, so
+  one message would leave the grains quarantined): its grains are free again, its segments planned again.
 - Messages the directory sends unasked (`hello` with new arena exports, `landed` to a generation rank, `copied` to a
   mover, `drop_ok`) go to `on_message(msg, payload)` on the receiver thread.
 
@@ -211,7 +212,9 @@ class DirectoryClient:
             self.counts["grants_returned"] += 1
         elif call.op == "precopy_plan" and answer.get("tasks"):
             tids = [t[0] for t in answer["tasks"]]
-            self.send("copied", rid=answer.get("rid", call.fields.get("rid")), failed=tids, drained=tids)
+            rid = answer.get("rid", call.fields.get("rid"))
+            self.send("copied", rid=rid, failed=tids)  # failed first: it quarantines the grains (I11) ...
+            self.send("copied", rid=rid, drained=tids)  # ... then nothing of this process writes them any more
             self.counts["plans_returned"] += 1
 
     def _dispatch(self, msg: dict, payload: bytes) -> None:

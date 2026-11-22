@@ -883,12 +883,16 @@ def bench(nbytes: int = 256 << 20, threads: Sequence[int] = (1, ), element: str 
     return out
 
 
-def _directory_link(address: str, machine: str, on_message: Callable[[dict, bytes], None]) -> Reply:
-    """The directory connection: client.py's `connect(address, role, machine, on_message)` returning an object with
-    `send(op, payload=b"", **fields)` (the integration contract with the directory client)."""
+def _directory_link(address: str, machine: str, on_message: Callable[[dict, bytes], None], *, export: dict,
+                    fingerprint: str) -> Reply:
+    """The directory connection: client.py's `connect(address, role, machine, on_message, **hello)` returning an
+    object with `send(op, payload=b"", **fields)` (the integration contract with the directory client). The hello
+    carries this machine's arena export -- without it the directory has no free list for the machine -- and the
+    layout fingerprint."""
     from . import client  # written with the directory; not part of the data plane
 
-    link = client.connect(address, role="mover", machine=machine, on_message=on_message)
+    link = client.connect(address, role="mover", machine=machine, on_message=on_message, export=export,
+                          fingerprint=fingerprint)
 
     def send(op: str, fields: dict, payload: bytes) -> None:
         encode(op, payload, **fields)  # the op must be in the protocol's catalog
@@ -953,7 +957,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         directory = None
         if not args.no_directory:
             directory = _directory_link(cfg["directory"], machine,
-                                        lambda msg, payload: server_box[0].on_directory(msg, payload))
+                                        lambda msg, payload: server_box[0].on_directory(msg, payload),
+                                        export=arena.export(), fingerprint=mover.fingerprint)
         server = MoverServer(mover, cfg["socket"], directory=directory)
         server_box.append(server)
         print(json.dumps({"mover": machine, "serving": cfg["socket"], "tensorrt_llm": _tensorrt_llm_imported()}),
