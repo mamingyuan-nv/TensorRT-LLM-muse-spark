@@ -729,6 +729,13 @@ def test_the_free_clean_file_basis_plans_from_free_and_clean_file_pages_and_both
     assert report["binding"] == "socket" and numa == {0: 200 << 30, 1: 200 << 30} and report["rounding_gib"] == 2
     _, capped = km.plan_numa_bytes(dict(plan, basis="free_clean_file", cap_gib=300), seg, snapshot=snap, rule=rule)
     assert capped["lend_gib"] == 300 and capped["binding"] == "cap"
+    # a reference arm's share: half the rule's lend (its store services, sized after the arena, take the rest)
+    numa, half = km.plan_numa_bytes(dict(plan, share=0.5), seg, snapshot=snap, rule=rule)
+    assert half["rule_lend_gib"] == 260 and half["lend_gib"] == 130 and numa == {0: 64 << 30, 1: 64 << 30}
+    assert half["rounding_gib"] == 2 and half["by_basis"] == both
+    for bad in (0, 1.5):
+        with pytest.raises(km.MoverError, match="share"):
+            km.plan_numa_bytes(dict(plan, share=bad), seg, snapshot=snap, rule=rule)
     assert km.memory_now(plan, snapshot=snap, rule=rule) == {"mem_available_gib": 300.0, "free_clean_file_gib": 455.0}
     with pytest.raises(km.MoverError, match="basis"):
         km.plan_numa_bytes(dict(plan, basis="memfree"), seg, snapshot=snap, rule=rule)

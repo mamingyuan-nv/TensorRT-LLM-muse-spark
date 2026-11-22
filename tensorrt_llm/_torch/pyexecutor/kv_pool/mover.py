@@ -1083,9 +1083,10 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
     is made (cuMem pins its pages at cuMemCreate, an anonymous arena is pre-faulted, a Mooncake one registered), so
     the kernel reclaims that page cache at the start or the allocation fails whole: never later in the run, never a
     smaller arena. Both bases are planned and reported every time (`by_basis`), whichever is used.
-    `engines_gib`: memory this machine's engines will still take (only when the mover plans before they started;
-    attach, then plan needs none), taken off MemAvailable and, in equal shares, off every socket's free memory.
-    Returns ({numa: bytes}, the plan's report)."""
+    `share` (default 1): the part of the rule's lend this arena takes -- a gate's reference arm, whose store services,
+    sized by the same rule after the arena exists, take the rest. `engines_gib`: memory this machine's engines will
+    still take (only when the mover plans before they started; attach, then plan needs none), taken off MemAvailable
+    and, in equal shares, off every socket's free memory. Returns ({numa: bytes}, the plan's report)."""
     import dataclasses as _dc
 
     basis = str(plan.get("basis", PLAN_BASES[0]))
@@ -1094,6 +1095,9 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
     missing = [k for k in ("growth_gib", "floor_gib") if k not in plan]
     if missing:
         raise MoverError(f"numa_plan needs {missing}")
+    part = float(plan.get("share", 1.0))
+    if not 0.0 < part <= 1.0:
+        raise MoverError(f"numa_plan share {part}: in (0, 1]")
     rule = rule or host_lend_rule()
     snap = snapshot if snapshot is not None else rule.read_snapshot()
     engines = float(plan.get("engines_gib", 0.0))
@@ -1105,10 +1109,12 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
     free_clean, by_mem = _free_clean_file(rule, snap, settings)
     by_fcf = rule.plan_host_lend(_dc.replace(snap, mem_available=free_clean), settings)
     lend = by_fcf if basis == "free_clean_file" else by_mem
+    lend_gib = int(int(lend.lend_gib) * part)
     nodes = sorted(int(name[len("node"):]) for name in lend.socket_room) or [0]
-    share = (int(lend.lend_gib) << 30) // len(nodes) // int(segment_bytes) * int(segment_bytes)
+    share = (lend_gib << 30) // len(nodes) // int(segment_bytes) * int(segment_bytes)
     numa_bytes = {n: share for n in nodes} if share > 0 else {}
-    report = {"basis": basis, "lend_gib": int(lend.lend_gib), "binding": lend.binding,
+    report = {"basis": basis, "share": part, "rule_lend_gib": int(lend.lend_gib), "lend_gib": lend_gib,
+              "binding": lend.binding,
               "node_limit_gib": round(lend.node_limit, 1), "socket_limit_gib": round(lend.socket_limit, 1),
               "dirty": bool(lend.dirty), "mem_available_gib": round(snap.mem_available, 1),
               "free_clean_file_gib": round(free_clean, 1), "engines_gib": engines,
@@ -1116,7 +1122,7 @@ def plan_numa_bytes(plan: Mapping, segment_bytes: int, *, snapshot=None, rule=No
                                   "node_limit_gib": round(p.node_limit, 1)}
                            for name, p in zip(PLAN_BASES, (by_mem, by_fcf))},
               "numa_gib": {n: round(b / (1 << 30), 2) for n, b in numa_bytes.items()},
-              "rounding_gib": round(((int(lend.lend_gib) << 30) - sum(numa_bytes.values())) / (1 << 30), 2)}
+              "rounding_gib": round(((lend_gib << 30) - sum(numa_bytes.values())) / (1 << 30), 2)}
     return numa_bytes, report
 
 
@@ -1135,9 +1141,10 @@ def _plan_text(r: Mapping) -> str:
     other = PLAN_BASES[1] if r["basis"] == PLAN_BASES[0] else PLAN_BASES[0]
     numbers = {"memavailable": f"MemAvailable {r['mem_available_gib']}",
                "free_clean_file": f"free + clean file {r['free_clean_file_gib']}"}
+    part = f", share {r['share']:g} -> {r['lend_gib']} GiB" if r["share"] != 1 else ""
     return (f"plan by {numbers[r['basis']]} GiB -> lend {by[r['basis']]['lend_gib']} GiB ({by[r['basis']]['binding']})"
             f" [used]; by {numbers[other]} GiB -> lend {by[other]['lend_gib']} GiB ({by[other]['binding']}); "
-            f"socket limit {r['socket_limit_gib']} GiB; arena {r['numa_gib']} GiB per NUMA node")
+            f"socket limit {r['socket_limit_gib']} GiB{part}; arena {r['numa_gib']} GiB per NUMA node")
 
 
 def _tensorrt_llm_imported() -> bool:
