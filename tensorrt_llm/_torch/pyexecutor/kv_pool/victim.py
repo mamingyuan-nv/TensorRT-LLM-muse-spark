@@ -1,0 +1,434 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Victim pages (design dep_kvcm/03_design/v6_unified_pool/50_CTX_HBM_IN_POOL.md, option C): the directory's side.
+
+Off unless the directory option `victim` is set (env TRTLLM_KV_POOL_VICTIM=1); then `Directory` keeps one `VictimBook`.
+
+What it does. The host arena's LRU is about to evict whole leaf units (an end's own segments and its window, I17 /
+I18) when an arena runs short. Instead of dropping the oldest ones, the book moves them into free KV pages a rank lends
+(KVCM v2 external pages, `borrow_external_pages`): the rank becomes their owner (owner kind VICTIM), the host copies are
+released, and the bytes stay readable until the rank needs its pages back. Its allocation takes them back at once
+(`take_revoked_external_pages`, no write-out, no wait): a victim is what the host was going to drop anyway, so losing
+it costs nothing that the pool had not already given up.
+
+- Lenders: a ctx (or gen) rank whose hello carries a `victim_source` (the gen_source fields for its KV pool, plus
+  `gens` {group: [address, slots]}: the generation words, registered with the same NIXL agent). It says how many
+  pages it can lend now in `lend_offer` (free pages above its own admission reserve). The book never asks a lender
+  for more than its latest offer minus what it has asked for since (I27).
+- Placement (`plan`, from `Directory.tick`): for every host arena below `victim_watermark` free, the parts the oldest
+  evictable units have in that arena (own segments, window) go to a lender of that arena's machine and NUMA node (the
+  copy is the lender's own C2C H2D, I15), spread over the lenders by the pages they offer. A unit's parts elsewhere
+  stay host-owned: it stays one unit, still evictable as a whole (its eviction or any part's loss voids all of it). The host copies are read-pinned until the
+  lender answers `victim_landed` or `victim_timeout_s` passes; an arena's eviction (`_evict_one`) stays the fallback
+  for what the book cannot place in time.
+- Ownership: on `victim_landed` (every object at the version it was ordered at) the rows' owner becomes the lender:
+  segments get owner VICTIM, the window keeps state OWNED with no host copy, and the book records every page's (slot,
+  generation, tag). The host copies are released.
+- Reads: lookups answer victim rows ready; binds answer `victim_reads` / `victim_win` with every slot's generation from
+  its latest landing (I28), the writer signatures in the payload. The reader reads the generation word, then the pages,
+  then the word again, over the NIC, and uses the bytes only if both words equal the answered value and the writer
+  signatures match (I29, the reader's side): a slot its lender took back reads as a miss, never as wrong bytes.
+- Loss: `victim_lost` (tags revoked by the lender's allocations) voids every unit with a page among them, counted as a
+  pool eviction (the miss bucket of `evicted`). A victim row that leaves the tables any other way (superseded,
+  replaced, dropped with its request) is given back to its lender (`victim_free`). A lender that leaves takes its
+  victims with it.
+
+Invariants the tests ablate (Directory(ablate=...)):
+  I27 a move ordered beyond the lender's offer (the planner ignores what the lender said it can spare)
+  I28 a victim read answered with a stale generation (the slot's first, not its latest landing's)
+  I29 (the reader) a victim read used without reading the generation word again after the pages
+"""
+
+import heapq
+from typing import Dict, List, Optional, Tuple
+
+from .protocol import GRAIN_BYTES, HOST, LANDING, OWNED, VICTIM
+
+VICTIM_ENV = "TRTLLM_KV_POOL_VICTIM"
+#: directory options of the book (Directory DEFAULTS): placement starts when an arena has less than `victim_watermark`
+#: of its grains free; a move not answered in `victim_timeout_s` is given up (host copies unpinned); at most
+#: `victim_moves_per_lender` moves in flight per lender and `victim_units_per_tick` new ones per tick.
+OPTIONS = {"victim": False, "victim_watermark": 0.05, "victim_timeout_s": 5.0, "victim_moves_per_lender": 4,
+           "victim_units_per_tick": 8}
+INVARIANTS = {
+    "I27": "a victim move ordered beyond the lender's offer",
+    "I28": "a victim read answered with a stale generation",
+    "I29": "a victim read used without the generation word read again after the pages (the reader)",
+}
+
+
+def read_usable(published: int, before: int, after: int, sigs_ok: bool, ablate=()) -> bool:
+    """The reader's rule for one lent slot (I29): the generation word read before the pages and again after them
+    both equal the value the directory answered, and the landed bytes match the writer signatures. Anything else is
+    a miss (the request recomputes), never a use."""
+    if "I29" in ablate:
+        return True
+    return before == published and after == published and sigs_ok
+
+
+class VictimRow:
+    """A row (segment or window) the lender `peer` holds in lent pages: per page (slot, generation, tag). Its units
+    are the directory's: a segment's every unit that uses it (a successor unit shares its predecessor's segments), a
+    window's its own unit (`VictimBook.units_of`)."""
+    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens")
+
+    def __init__(self, key: bytes, kind: str, peer: str, group: int, slots: List[Tuple[int, int, int]]):
+        self.key, self.kind, self.peer, self.group, self.slots = key, kind, peer, group, slots
+        self.first_gens = None  # for the I28 ablation: the generations of the slots' first landing
+
+
+class _Move:
+    __slots__ = ("task", "peer", "uid", "objects", "deadline", "hosts", "pages")
+
+
+class VictimBook:
+    """The directory's victim pages (module doc). `d`: the Directory it belongs to (its tables and helpers)."""
+
+    def __init__(self, d):
+        self.d = d
+        self.lenders: Dict[str, dict] = {}       # peer -> {instance, rank, machine, numa, source, offer, asked, moves}
+        self.rows: Dict[bytes, VictimRow] = {}   # segment / window key -> row
+        self.by_tag: Dict[Tuple[str, int], bytes] = {}  # (lender peer, tag) -> key
+        self.moves: Dict[int, _Move] = {}
+        self.moving_units: Dict[int, int] = {}   # unit uid -> task
+        self.seen_gens: Dict[Tuple[str, int, int], int] = {}  # (peer, group, slot) -> first generation (I28 ablation)
+        self._task = 0
+
+    # ---- lenders ----
+
+    def hello(self, peer: str, info: dict, msg: dict) -> None:
+        src = msg.get("victim_source")
+        if not src or info["role"] not in ("ctx", "gen"):
+            return
+        self.lenders[peer] = {"instance": info["instance"], "rank": info["rank"], "machine": info["machine"],
+                              "numa": info["numa"], "source": src, "offer": {}, "asked": {}, "moves": 0}
+        self.d._announce("victim_sources", {f"{info['instance']}/{info['rank']}": src}, peer, ("mover", ))
+        self.d._count("victim_lenders")
+
+    def sources(self) -> Dict[str, dict]:
+        return {f"{x['instance']}/{x['rank']}": x["source"] for x in self.lenders.values()}
+
+    def on_offer(self, peer: str, msg: dict) -> None:
+        lender = self.lenders.get(peer)
+        if lender is None:
+            self.d._count("victim_offer_unknown")
+            return
+        lender["offer"] = {int(g): int(n) for g, n in (msg.get("pages") or {}).items()}
+        lender["asked"] = {}  # the new offer already counts what was lent before it
+
+    def _room(self, lender: dict, group: int) -> int:
+        if "I27" in self.d.ablate:
+            return 1 << 40
+        return lender["offer"].get(group, 0) - lender["asked"].get(group, 0)
+
+    # ---- placement ----
+
+    def _parts_in(self, u, arena) -> list:
+        """The unit's own segments and window whose host copy is in `arena`: the parts a lender of that arena's
+        machine and NUMA node takes with its own copy engine (I15). The unit's other parts stay where they are; it
+        stays one unit (its loss voids all of it, I13)."""
+        parts = [("seg", s) for s in self.d._own(u) if s.host is not None and s.host.arena is arena]
+        if u.win.host is not None and u.win.host.arena is arena:
+            parts.append(("win", u.win))
+        return parts
+
+    def plan(self, now: float) -> None:
+        d = self.d
+        budget = int(d.cfg["victim_units_per_tick"])
+        for arena in list(d.arenas.values()):
+            if budget <= 0:
+                return
+            if arena.owner is not None or arena.total == 0:  # device arenas hold no windows: never a source
+                continue
+            if arena.free >= d.cfg["victim_watermark"] * arena.total:
+                continue
+            lenders = [(p, x) for p, x in self.lenders.items()
+                       if x["machine"] == arena.machine and x["numa"] == arena.numa
+                       and x["moves"] < int(d.cfg["victim_moves_per_lender"])]
+            if not lenders:
+                continue
+            heap = d._heaps.get(arena.key) or []
+            for item in heapq.nsmallest(4 * budget + 8, heap):
+                if budget <= 0:
+                    break
+                u = d.units.get(item[3])
+                if u is None or u.seq != item[2] or u.uid in self.moving_units:
+                    continue
+                if not d._evictable(u):
+                    continue
+                parts = self._parts_in(u, arena)
+                if not parts:
+                    continue
+                fa = sum(o.n for k, o in parts if k == "seg")
+                win = sum(o.pages for k, o in parts if k == "win")
+                lenders.sort(key=lambda px: -min(self._room(px[1], d.fa_group), self._room(px[1], d.win_group)))
+                for peer, x in lenders:
+                    if x["moves"] < int(d.cfg["victim_moves_per_lender"]) and self._room(x, d.fa_group) >= fa and \
+                            self._room(x, d.win_group) >= win:
+                        self._order(peer, x, u, parts, now)
+                        budget -= 1
+                        break
+
+    def _order(self, peer: str, lender: dict, u, parts, now: float) -> None:
+        d = self.d
+        self._task += 1
+        m = _Move()
+        m.task, m.peer, m.uid, m.deadline = self._task, peer, u.uid, now + float(d.cfg["victim_timeout_s"])
+        m.objects, m.hosts = [], []
+        objs = []
+        m.pages = {d.fa_group: 0, d.win_group: 0}
+        for kind, o in parts:
+            n, group = (o.n, d.fa_group) if kind == "seg" else (o.pages, d.win_group)
+            m.objects.append((kind, o.key, o.version, n))
+            m.hosts.append(o.host)
+            m.pages[group] += n
+            objs.append({"kind": kind, "key": o.key.hex(), "version": o.version, "group": group, "pages": n,
+                         "runs": o.host.wire()})
+        for h in m.hosts:  # pinned until the answer: the unit is not evictable meanwhile (I3)
+            d._read(h)
+        for g, n in m.pages.items():
+            lender["asked"][g] = lender["asked"].get(g, 0) + n
+        lender["moves"] += 1
+        self.moves[m.task] = m
+        self.moving_units[u.uid] = m.task
+        d._send(peer, {"op": "victim_move", "task": m.task, "version": d._v, "objects": objs,
+                       "timeout_s": float(d.cfg["victim_timeout_s"])})
+        d._count("victim_moves")
+        d._count("victim_move_pages", sum(m.pages.values()))
+
+    def _end_move(self, m: _Move) -> None:
+        self.moves.pop(m.task, None)
+        self.moving_units.pop(m.uid, None)
+        lender = self.lenders.get(m.peer)
+        if lender is not None:
+            lender["moves"] = max(0, lender["moves"] - 1)
+        for h in m.hosts:
+            self.d._unread(h)
+
+    def tick(self, now: float) -> None:
+        for m in [m for m in self.moves.values() if now >= m.deadline]:
+            self.d._count("victim_move_timeouts")
+            self._end_move(m)  # a late landed for it frees its tags (on_landed: unknown task)
+        self.plan(now)
+
+    # ---- the lender's answers ----
+
+    def on_landed(self, peer: str, msg: dict) -> None:
+        d = self.d
+        m = self.moves.get(int(msg.get("task", -1)))
+        tags_back = []
+        answered = {o.get("key"): o for o in (msg.get("objects") or [])}
+        if m is None or m.peer != peer:  # timed out (or unknown): give whatever it lent back
+            for o in answered.values():
+                tags_back += [int(t[2]) for t in o.get("slots") or []]
+            self._free(peer, tags_back)
+            d._count("victim_landed_late")
+            return
+        self._end_move(m)
+        if not msg.get("ok"):
+            d._count("victim_move_refused")
+            for o in answered.values():
+                tags_back += [int(t[2]) for t in o.get("slots") or []]
+            self._free(peer, tags_back)
+            return
+        u = d.units.get(m.uid)
+        current = []
+        for kind, key, version, pages in m.objects:
+            row = d.segs.get(key) if kind == "seg" else (u.win if u is not None and u.win.key == key else None)
+            o = answered.get(key.hex())
+            ok = row is not None and u is not None and u.live and row.version == version and o is not None and \
+                len(o.get("slots") or []) == pages and row.state == OWNED and row.host is not None
+            current.append((kind, key, row, o, ok))
+        if not all(c[4] for c in current):  # the unit changed under the move: keep the host, give the pages back
+            for _, _, _, o, _ in current:
+                if o is not None:
+                    tags_back += [int(t[2]) for t in o.get("slots") or []]
+            self._free(peer, tags_back)
+            d._count("victim_landed_stale")
+            return
+        for kind, key, row, o, _ in current:
+            slots = [(int(t[0]), int(t[1]), int(t[2])) for t in o["slots"]]
+            group = d.fa_group if kind == "seg" else d.win_group
+            vr = VictimRow(key, kind, peer, group, slots)
+            vr.first_gens = [self.seen_gens.setdefault((peer, group, sl), gen) for sl, gen, _ in slots]
+            self.rows[key] = vr
+            for _, _, tag in slots:
+                self.by_tag[(peer, tag)] = key
+            h = row.host
+            row.host = None
+            if kind == "seg":
+                row.owner = VICTIM
+            d._bump(row)
+            d._let_go(h)
+        d._count("victim_units_in")
+        d._count("victim_pages_in", sum(len(o["slots"]) for _, _, _, o, _ in current))
+
+    def units_of(self, row: VictimRow) -> set:
+        """The uids of the live units that use `row`: a segment's every unit, a window's own."""
+        d = self.d
+        if row.kind == "seg":
+            s = d.segs.get(row.key)
+            return {uid for uid in (s.units if s is not None else ()) if uid in d.units and d.units[uid].live}
+        u = d.by_end.get(row.key)
+        return {u.uid} if u is not None and u.live and u.win.key == row.key else set()
+
+    def on_lost(self, peer: str, msg: dict) -> None:
+        d = self.d
+        uids = set()
+        for t in msg.get("tags") or []:
+            key = self.by_tag.pop((peer, int(t)), None)
+            row = self.rows.get(key) if key is not None else None
+            if row is not None and row.peer == peer:
+                uids |= self.units_of(row)
+        for uid in uids:
+            u = d.units.get(uid)
+            if u is not None and u.live:
+                d._void(u, "victim_lost")
+                d._count("victim_units_lost")
+
+    # ---- rows leaving the tables ----
+
+    def held(self, key: bytes) -> Optional[VictimRow]:
+        return self.rows.get(key)
+
+    def drop(self, key: bytes) -> None:
+        """`key`'s row leaves the directory's tables (`_drop_seg` / `_drop_win`): its pages go back to the lender."""
+        row = self.rows.pop(key, None)
+        if row is None:
+            return
+        tags = []
+        for _, _, tag in row.slots:
+            if self.by_tag.get((row.peer, tag)) == key:
+                del self.by_tag[(row.peer, tag)]
+                tags.append(tag)
+        self._free(row.peer, tags)
+
+    def split(self, s, t, k: int) -> None:
+        """`Directory._split` cut the victim segment `s` after its first `k` blocks into `t`: the tail's pages go
+        with `t`."""
+        row = self.rows.get(s.key)
+        if row is None:
+            return
+        tail = VictimRow(t.key, "seg", row.peer, row.group, row.slots[k:])
+        tail.first_gens = row.first_gens[k:] if row.first_gens is not None else None
+        row.slots = row.slots[:k]
+        if row.first_gens is not None:
+            row.first_gens = row.first_gens[:k]
+        self.rows[t.key] = tail
+        for _, _, tag in tail.slots:
+            self.by_tag[(row.peer, tag)] = t.key
+
+    def _free(self, peer: str, tags: List[int]) -> None:
+        if tags and peer in self.lenders:
+            self.d._send(peer, {"op": "victim_free", "tags": tags})
+            self.d._count("victim_pages_freed", len(tags))
+
+    def peer_gone(self, peer: str) -> None:
+        d = self.d
+        lender = self.lenders.pop(peer, None)
+        if lender is None:
+            return
+        for m in [m for m in self.moves.values() if m.peer == peer]:
+            self._end_move(m)
+        uids = set().union(*[self.units_of(r) for r in self.rows.values() if r.peer == peer])
+        for uid in uids:
+            u = d.units.get(uid)
+            if u is not None and u.live:
+                d._void(u, "victim_lost")
+        for k in [k for k, r in self.rows.items() if r.peer == peer]:
+            self.rows.pop(k, None)
+        for k in [k for k in self.by_tag if k[0] == peer]:
+            del self.by_tag[k]
+        d._announce("victim_sources", {f"{lender['instance']}/{lender['rank']}": None}, "", ("mover", ))
+
+    # ---- reads ----
+
+    def readable(self, key: bytes) -> bool:
+        row = self.rows.get(key)
+        return row is not None and row.peer in self.lenders
+
+    def where(self, key: bytes) -> str:
+        row = self.rows.get(key)
+        return self.lenders.get(row.peer, {}).get("machine", "") if row is not None else ""
+
+    def _slots(self, row: VictimRow) -> List[List[int]]:
+        if "I28" in self.d.ablate and row.first_gens is not None:
+            return [[sl, g0] for (sl, _, _), g0 in zip(row.slots, row.first_gens)]
+        return [[sl, gen] for sl, gen, _ in row.slots]
+
+    def seg_read(self, s, rows: list) -> None:
+        """`s` read from its lender's lent pages: consecutive segments of one lender go in one victim_reads row."""
+        row = self.rows[s.key]
+        x = self.lenders[row.peer]
+        last = rows[-1] if rows else None
+        if last is not None and last[2:4] == [x["instance"], x["rank"]] and last[0] + last[1] == s.start:
+            last[1] += s.n
+            last[4] += self._slots(row)
+        else:
+            rows.append([s.start, s.n, x["instance"], x["rank"], self._slots(row)])
+        self.d._count("victim_read_blocks", s.n)
+
+    def win_read(self, end: int, w) -> list:
+        row = self.rows[w.key]
+        x = self.lenders[row.peer]
+        self.d._count("victim_read_windows")
+        return [end, x["instance"], x["rank"], self._slots(row)]
+
+    # ---- accounting and checks ----
+
+    def unique_bytes(self) -> Dict[str, int]:
+        d, out = self.d, {}
+        for row in self.rows.values():
+            x = self.lenders.get(row.peer, {})
+            key = f"victim:{x.get('instance')}/{x.get('rank')}"
+            per = d.fa_page_bytes if row.kind == "seg" else d.win_grains * GRAIN_BYTES
+            out[key] = out.get(key, 0) + len(row.slots) * per
+        return out
+
+    def check(self) -> List[str]:
+        """Violations of the book's own invariants (the directory's check_invariants raises on any)."""
+        d, bad = self.d, []
+        for key, row in self.rows.items():
+            if row.kind == "seg":
+                obj = d.segs.get(key)
+                if obj is None or obj.owner != VICTIM or obj.host is not None:
+                    bad.append(f"victim row {key.hex()[:12]} without a VICTIM segment")
+                elif not self.units_of(row):
+                    bad.append(f"victim segment {key.hex()[:12]} that no live unit uses")
+            else:
+                u = d.by_end.get(key)
+                if u is None or not u.live or u.win.key != key or u.win.host is not None or u.win.state != OWNED:
+                    bad.append(f"victim window {key.hex()[:12]} not a live unit's held window")
+        for s in d.segs.values():
+            if s.owner == VICTIM and s.key not in self.rows:
+                bad.append(f"VICTIM segment {s.key.hex()[:12]} without a row")
+        for p, x in self.lenders.items():
+            if "I27" not in d.ablate:
+                for g, n in x["asked"].items():
+                    if n > x["offer"].get(g, 0):
+                        bad.append(f"lender {p} asked {n} pages of group {g} over its offer {x['offer'].get(g, 0)}")
+        for m in self.moves.values():
+            for h in m.hosts:
+                if h.readers <= 0:
+                    bad.append(f"victim move {m.task}: a host copy not pinned")
+        return bad
+
+    def stats(self) -> dict:
+        return {"lenders": len(self.lenders), "rows": len(self.rows), "moves": len(self.moves),
+                "pages": sum(len(r.slots) for r in self.rows.values()),
+                "offers": {p: x["offer"] for p, x in self.lenders.items()}}
+
+
+__all__ = ["VICTIM_ENV", "OPTIONS", "INVARIANTS", "VictimBook", "VictimRow", "read_usable", "HOST", "LANDING", "OWNED", "VICTIM"]

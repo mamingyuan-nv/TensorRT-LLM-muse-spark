@@ -175,6 +175,15 @@ that end: the chain's blocks up to the point and that end's window are read, not
 end stays when the request's own end lands (the chain leaves its path: no supersede). A point whose window only two
 ends' snapshots would hold together resumes at the exact end below it, counted (rollback_union_needed).
 
+Victim pages (option `victim`, env TRTLLM_KV_POOL_VICTIM; design 50_CTX_HBM_IN_POOL.md option C; victim.py). Off:
+nothing below happens. On: ranks whose hello carries a `victim_source` lend free KV pages (`lend_offer`); when an
+arena runs short, the parts the oldest evictable units have in it (own segments, window) move to a lender of its
+machine and NUMA node (`victim_move` -> `victim_landed`: owner VICTIM, host copies released) instead of being
+dropped, each unit staying one unit (any part's loss voids all of it); lookups answer them
+ready and binds as `victim_reads` / `victim_win` with each slot's generation (the reader checks it before and after
+the pages over the NIC, and the writer signatures); a lender's `victim_lost` (its allocation took pages back) voids
+their units (a pool eviction); a victim row that leaves the tables otherwise is given back (`victim_free`).
+
 `ablate` (tests only) names invariants whose enforcement is switched off, to prove the tests see each one:
   I1 stale reports (retired tasks, newer versions) applied     I8 no tombstones: a late hand-off finds the request
   I2 the generation rank released at `copied`, before the check    still bound
@@ -199,6 +208,9 @@ ends' snapshots would hold together resumes at the exact end below it, counted (
   I24 pull_lazy has a held finished chain's pages released at its gen_end, before any pull landed
   I25 pull_lazy drops a rank's oldest held chain when the rank stays short longer than a plan's due time
   I26 pull_lazy selects a short rank's newest held chains first
+  I27 a victim move ordered beyond the lender's offer
+  I28 a victim read answered with a stale generation (the slot's first landing, not its latest)
+  I29 (the reader's) a victim read used without reading the slot's generation word again after the pages
   I30 pull_lazy's selection forgets a chain once it left its rank (landed, voided), though the room report in hand
       predates its release: every tick takes one more chain per landing
   I31 pulls placed segment by segment: a chain's pulls begin without room for all of it, and a full arena leaves it
@@ -245,8 +257,11 @@ if __package__ in (None, ""):  # run by path (as mover.py): this directory is th
 
 from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QUARANTINED, G_READ,  # noqa: E402
                        G_RELEASED, G_WRITING, HASH_BYTES, HOST, HOST_PREFIX_CHAINS, LANDING, LEAVING, MAX_HEADER,
-                       MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, WAIT, grains_for,
-                       pack_frame, pack_u64, split_pages)
+                       MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, VICTIM, WAIT,
+                       grains_for, pack_frame, pack_u64, split_pages)
+from .victim import INVARIANTS as VICTIM_INVARIANTS  # noqa: E402
+from .victim import OPTIONS as VICTIM_OPTIONS  # noqa: E402
+from .victim import VictimBook  # noqa: E402
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
@@ -378,6 +393,7 @@ DEFAULTS = {
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
 }
+DEFAULTS.update(VICTIM_OPTIONS)  # victim pages (victim.py), off by default
 
 
 #: The cyclic collector's pauses in this process (`gc_probe`, installed by the server; the stats line's `gc`).
@@ -701,9 +717,9 @@ class Directory:
                  ablate: Iterable[str] = frozenset(), arenas: Optional[Dict[str, dict]] = None,
                  wall: Callable[[], float] = time.time, **options):
         self.ablate = frozenset(ablate)
-        bad = sorted(self.ablate - set(INVARIANTS))
+        bad = sorted(self.ablate - set(INVARIANTS) - set(VICTIM_INVARIANTS))  # victim pages' own: victim.py
         if bad:
-            raise ValueError(f"unknown invariants {bad}: one of {INVARIANTS}")
+            raise ValueError(f"unknown invariants {bad}: one of {INVARIANTS + tuple(VICTIM_INVARIANTS)}")
         unknown = sorted(set(options) - set(DEFAULTS))
         if unknown:
             raise TypeError(f"unknown directory options {unknown}")
@@ -713,6 +729,7 @@ class Directory:
         if self.gen_writeback not in GEN_WRITEBACKS:
             raise ValueError(f"gen_writeback {self.gen_writeback!r}: one of {GEN_WRITEBACKS}")
         self.pull_task_bytes = min(int(self.pull_task_bytes), 64 << 20)
+        self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
         self.clock = clock
@@ -800,6 +817,8 @@ class Directory:
         self._rates_at: Tuple[float, Dict[str, int]] = (self.clock(), {})
         self.fa_page_bytes = self.fa_grains * GRAIN_BYTES
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
+        if self.victim:
+            self.victims = VictimBook(self)
         self._last_stats = clock()
         for machine, doc in (arenas or {}).items():
             self._add_arena(str(machine), doc)
@@ -1579,7 +1598,8 @@ class Directory:
                 reach.update(id(x) for x in u.path)
             elif u.win.state == OWNED:
                 stranded_w += 1
-        heads = sum(1 for u in self.units.values() if u.win.state == LEAVING or u.win.host is None)
+        heads = sum(1 for u in self.units.values() if u.win.state == LEAVING or (
+            u.win.host is None and (self.victims is None or self.victims.held(u.win.key) is None)))
         unreachable = 0
         for x in self.segs.values():
             pending = not x.units and x.rid in self.reqs and not self.reqs[x.rid].dead
@@ -1611,6 +1631,8 @@ class Directory:
         for u in self.units.values():
             if u.win.host is not None:
                 add("host", f"{u.win.host.machine}/{u.win.host.arena.numa}", u.win.pages * win_bytes)
+        if self.victims is not None:
+            out["victim"] = self.victims.unique_bytes()
         return {side: dict(sorted(v.items())) for side, v in out.items()}
 
     def dup_gen_bytes(self) -> Dict[str, Dict[str, int]]:
@@ -1771,11 +1793,17 @@ class Directory:
 
     def _evictable(self, u: _Unit) -> bool:
         """A whole leaf unit (I17: nothing registered descends from it on its chain) nobody reads and nothing lands
-        into."""
-        if not u.live or (u.kids and "I17" not in self.ablate) or u.pending or u.win.host is None or \
-                u.win.host.readers:
+        into. With victim pages, a part a lender holds is no obstacle: evicting the unit gives those pages back."""
+        if not u.live or (u.kids and "I17" not in self.ablate) or u.pending:
+            return False
+        if u.win.host is None:
+            if self.victims is None or self.victims.held(u.win.key) is None:
+                return False
+        elif u.win.host.readers:
             return False
         for s in self._own(u):
+            if s.owner == VICTIM and self.victims is not None:
+                continue
             if s.host is None or s.host.readers or s.move_by is not None or s.state != OWNED:
                 return False
         return True
@@ -1841,7 +1869,8 @@ class Directory:
     def _evict(self, u: _Unit, how: str, machine: str, arena: Optional[GrainArena] = None,
                among: Sequence[GrainArena] = ()) -> None:
         own = self._own(u)
-        grains = sum(n for _, _, n in u.win.host.runs) + sum(n for s in own for _, _, n in s.host.runs)
+        grains = sum(n for _, _, n in (u.win.host.runs if u.win.host is not None else ())) + \
+            sum(n for s in own if s.host is not None for _, _, n in s.host.runs)
         if self.record_events:  # the alternatives: what was evictable in any arena the allocation could use
             arenas = list(among) or ([arena] if arena is not None else [])
             alts = [x.key for x in self.units.values()
@@ -1926,7 +1955,7 @@ class Directory:
         (its landing failed, timed out, or its request was lost), `win_*` its window, `evicted` / `room` the pool
         made room, `superseded` its successor landed, `verify` / `tail_verify` / `unverified` a load failed its
         check, `sig` / `sig_conflict` / `unused` its new blocks could not be registered."""
-        if cause in ("evicted", "room"):
+        if cause in ("evicted", "room", "victim_lost"):
             return "pool_eviction"
         if cause == "superseded":
             return "stale_delete"
@@ -1950,6 +1979,8 @@ class Directory:
         if w is None or w.state == LEAVING:
             return
         w.state = LEAVING
+        if self.victims is not None:
+            self.victims.drop(w.key)  # a lent window goes back to its lender
         if w.task is not None:
             self._drop_part(w.task, w)
         self._let_go(w.host)
@@ -1978,6 +2009,8 @@ class Directory:
             if t is not None and t.kind == "pre" and t.state == "planned" and self.tasks.get(t.tid) is t and not tid:
                 tid = self._unplan(t)
             self._release(s, tid, False)  # the pool gave these blocks up: release them (once nobody reads them)
+        if s.owner == VICTIM and self.victims is not None:
+            self.victims.drop(s.key)  # its lent pages go back to the lender
         self._let_go(s.host)
         s.host = None
 
@@ -2145,6 +2178,8 @@ class Directory:
                     cps.append(tc)
             if tc.live and self._pull_wanted(t):
                 self._pull_queue.setdefault("/".join(map(str, tc.gen)), deque()).append(t)
+        if s.owner == VICTIM and self.victims is not None:
+            self.victims.split(s, t, k)  # the tail's lent pages go with the tail
         for uid in s.units:
             u = self.units[uid]
             u.path.insert(u.path.index(s) + 1, t)
@@ -2677,6 +2712,8 @@ class Directory:
                 if key is None:
                     return
                 info["arena"] = key
+            if self.victims is not None:
+                self.victims.hello(peer, info, msg)
             if role == "ctx":
                 self.ctx_machines.add(machine)
             else:
@@ -2691,7 +2728,8 @@ class Directory:
             self._hold_check((info["instance"], info["rank"]))  # (its FA pool: its budget)
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
-                    version=self._v, gen_sources=self._gen_sources(), gen_writeback=self.gen_writeback)
+                    version=self._v, gen_sources=self._gen_sources(), gen_writeback=self.gen_writeback,
+                    **({"victim_sources": self.victims.sources()} if self.victims is not None else {}))
 
     def _fabric(self, machine: str, fabric) -> Optional[str]:
         """A rank's NVLink domain from its hello's `fabric` (remote.fabric_of: NVML's clusterUuid and cliqueId) as
@@ -2792,17 +2830,18 @@ class Directory:
         resume_unit = None
         for s, k in walk:
             owned = s.owner == HOST and s.state == OWNED
-            gen = None if owned else self._gen_readable(s)
-            if "I5" in self.ablate and not owned and gen != "ready":
+            vic = self.victims is not None and s.owner == VICTIM and self.victims.readable(s.key)
+            gen = None if owned or vic else self._gen_readable(s)
+            if "I5" in self.ablate and not owned and not vic and gen != "ready":
                 break
-            w = 0.0 if owned or gen == "ready" else self.sig_eta_s if gen == "unsigned" else self._eta(s)
+            w = 0.0 if owned or vic or gen == "ready" else self.sig_eta_s if gen == "unsigned" else self._eta(s)
             worst = max(worst, w)
             fa = s.start + k
             all_host = all_host and owned
-            all_ready = all_ready and (owned or gen == "ready")
+            all_ready = all_ready and (owned or vic or gen == "ready")
             if all_host:
                 host = fa
-            where = s.host.machine if s.host is not None else \
+            where = s.host.machine if s.host is not None else self.victims.where(s.key) if vic else \
                 self.peers.get(self.gen_peers.get(s.gencopy.gen), {}).get("machine", "") if gen else ""
             segs.append([s.start, k, s.owner, where, s.version, round(w, 3)])
             if k < s.n:
@@ -2948,6 +2987,7 @@ class Directory:
         g.gen_reads, g.ctx = [], set()
         reads, sigs, pages = [], [], []
         greads, gsigs, gpages = [], [], []  # gen_reads: from a gen rank's HBM, after the host reads and the window
+        vreads, vsigs, vpages, vwin = [], [], [], None  # victim pages: from a lender's lent pages, after the gen reads
         wait = None
         hit = 0
         if unit is not None:
@@ -2960,6 +3000,14 @@ class Directory:
                 if s.start + s.n <= frm:
                     continue
                 owned = s.owner == HOST and s.state == OWNED and s.host is not None
+                if not owned and self.victims is not None and s.owner == VICTIM and self.victims.readable(s.key):
+                    self.victims.seg_read(s, vreads)  # no read count: the reader checks the slots' generations
+                    vsigs.append(s.sigs)
+                    vpages.append((s, s.n))
+                    req.sigs[s.start * SIG_BYTES:(s.start + s.n) * SIG_BYTES] = s.sigs
+                    req.known[s.start:s.start + s.n] = b"\x01" * s.n
+                    s.last_use = now
+                    continue
                 if not owned:
                     gen = self._gen_readable(s)
                     if gen == "ready":  # on gen, not landed: read where it is, a read count holds the pages
@@ -3020,6 +3068,9 @@ class Directory:
                     win = [want, w.host.machine, w.host.arena.numa, w.pages, w.host.wire()]
                     sigs.append(w.sigs)
                     pages.append((w, w.pages))
+                elif self.victims is not None and w.state == OWNED and self.victims.readable(w.key):
+                    vwin = self.victims.win_read(want, w)
+                    vpages.append((w, w.pages))
                 elif "I5" not in self.ablate:
                     wait = [want, self.win_eta_s]
                 else:
@@ -3044,19 +3095,23 @@ class Directory:
             # grains wait for the rank's copied, which finds nothing to check, I3).
             old = [t for t in req.tasks.values() if t.kind == "fa"]
             fa_write = [self._fa_info(t) for t in old if t.parts] if old else self._fa_writes(req, peer, now)
-        if g.reads or g.moves or g.gen_reads:
+        if g.reads or g.moves or g.gen_reads or vpages:
             self.grants[g.gid] = g
             req.grants[g.gid] = g
-            req.loads[g.gid] = pages + gpages  # grant order: FA reads, the window, gen reads
+            req.loads[g.gid] = pages + gpages + vpages  # grant order: FA reads, the window, gen reads, victim reads
         else:
             g.gid = 0
-        status = WAIT if (wait is not None and not reads and not greads and win is None) else OK
+        status = WAIT if (wait is not None and not reads and not greads and win is None and not vreads and
+                          vwin is None) else OK
         self._count("bind_moves", len(g.moves))
         self._count("bind_copies", len(g.reads))
         if wait is not None:
             self._count("bind_wait")
-        self._reply(msg, status, b"".join(sigs + gsigs), rid=rid, grant=g.gid, version=self._v, hit=hit,
-                    reads=reads, gen_reads=greads, wait=wait, win=win, write=write, fa_write=fa_write)
+        vwin_sigs = [unit.win.sigs] if vwin is not None else []
+        extra = {"victim_reads": vreads, "victim_win": vwin} if self.victims is not None else {}
+        self._reply(msg, status, b"".join(sigs + gsigs + vsigs + vwin_sigs), rid=rid, grant=g.gid, version=self._v,
+                    hit=hit, reads=reads, gen_reads=greads, wait=wait, win=win, write=write, fa_write=fa_write,
+                    **extra)
 
     def _gen_read(self, g: _Grant, s: _Seg, rows: list) -> None:
         """`s` read from its gen rank's HBM by grant `g`: its copy's read count holds those pages until load_done
@@ -3098,7 +3153,8 @@ class Directory:
             row = [max(s.start, served), hi - max(s.start, served), cause]
             out.append(row)
             if cause is None:
-                gen = self._gen_readable(s)
+                vic = self.victims is not None and s.owner == VICTIM and self.victims.readable(s.key)
+                gen = "ready" if vic else self._gen_readable(s)
                 if not (s.owner == HOST and s.state == OWNED) and gen != "ready":
                     cause = row[2] = "other_unsigned" if gen == "unsigned" else "not_landed"
                     for r in pending:
@@ -3222,6 +3278,26 @@ class Directory:
             self._unpin(g)
         self._close_grant(g)
 
+    # ---- victim pages (victim.py; off unless the option `victim` is set) ----
+
+    def _on_lend_offer(self, msg: dict, payload: bytes) -> None:
+        if self.victims is None:
+            self._count("victim_off_ignored")
+            return
+        self.victims.on_offer(msg.get("peer"), msg)
+
+    def _on_victim_landed(self, msg: dict, payload: bytes) -> None:
+        if self.victims is None:
+            self._count("victim_off_ignored")
+            return
+        self.victims.on_landed(msg.get("peer"), msg)
+
+    def _on_victim_lost(self, msg: dict, payload: bytes) -> None:
+        if self.victims is None:
+            self._count("victim_off_ignored")
+            return
+        self.victims.on_lost(msg.get("peer"), msg)
+
     def _on_verified(self, msg: dict, payload: bytes) -> None:
         rid = str(msg.get("rid"))
         if msg.get("ok") and not msg.get("error"):
@@ -3257,8 +3333,11 @@ class Directory:
                 cum += n
         for o in objs:
             if pad:
-                if isinstance(o, _Seg) and o.owner == GEN and self.segs.get(o.key) is o:
+                if isinstance(o, _Seg) and o.owner in (GEN, VICTIM) and self.segs.get(o.key) is o:
                     self._lose(o, "verify_pad")  # the source unit's objects; the reader recomputes them
+                elif isinstance(o, _Win) and o.unit is not None and self.victims is not None and \
+                        self.victims.held(o.key) is not None:
+                    self._void(o.unit, "verify_pad")  # a lent window that differs
             elif isinstance(o, _Win):
                 if o.unit is not None:
                     self._void(o.unit, "verify")
@@ -4518,6 +4597,8 @@ class Directory:
             self._lazy_sample()
         self._plan_pulls(now)
         self._revoke_done()
+        if self.victims is not None:
+            self.victims.tick(now)
         self._flush_notes()
         if self.debug:
             self.check_invariants()
@@ -4563,6 +4644,8 @@ class Directory:
                     self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("mover", ))
             for a in [a for a in self.arenas.values() if a.owner == peer]:
                 self._drop_arena(a)
+            if self.victims is not None:
+                self.victims.peer_gone(peer)  # its lent pages are gone with it
         self._flush_notes()
         out, self._out = self._out, []
         return out
@@ -4774,6 +4857,7 @@ class Directory:
                 "pull_reserved_pages": sum(h.pages for h in self._resv.values()),
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
                 **(self.load_move_stats() if self.load_is_move else {}),
+                **({"victims": self.victims.stats()} if self.victims is not None else {}),
                 "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
                 "msg_us": self.msg_stats(), "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
                                                        max_ms=round(GC_PAUSES["max_ms"], 3)),
@@ -4827,6 +4911,9 @@ class Directory:
             if s.owner == HOST:
                 assert s.state == OWNED and s.host is not None and s.host.obj is s, f"host segment {key.hex()}"
                 mark(s.host, f"segment {key.hex()}")
+            elif s.owner == VICTIM:
+                assert self.victims is not None and s.state == OWNED and s.host is None and \
+                    self.victims.held(key) is not None, f"victim segment {key.hex()}"
             else:
                 assert s.state == LANDING and s.host is None, f"{s.owner} segment {key.hex()}"
             for uid in s.units:
@@ -4904,6 +4991,9 @@ class Directory:
             budgets = sum(self._hold_budget(k) for k in self.gen_peers)
             assert math.isclose(self._hold_budget_sum(), budgets, rel_tol=1e-9, abs_tol=1.0), \
                 f"hold budgets {self._hold_budget_total} != {budgets}"
+        if self.victims is not None:
+            bad = self.victims.check()
+            assert not bad, f"victim pages: {bad}"
         if "I3" in self.ablate or "I1" in self.ablate:
             return
         for key, a in self.arenas.items():
@@ -5118,6 +5208,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["gen_writeback"] = writeback  # d2h | pull (M1b) | pull_lazy, read once at the start
     if "load_is_move" not in options:  # M4: kv_pool.LOAD_IS_MOVE_ENV, the same switch on the context ranks
         options["load_is_move"] = os.environ.get("TRTLLM_KV_POOL_LOAD_IS_MOVE", "0").strip() == "1"
+    if os.environ.get("TRTLLM_KV_POOL_VICTIM", "").strip() == "1" and "victim" not in options:  # victim.VICTIM_ENV
+        options["victim"] = True
     arenas = None
     if args.arenas:
         with open(args.arenas) as f:
