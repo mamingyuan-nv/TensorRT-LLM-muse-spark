@@ -495,6 +495,10 @@ class _GenInitHeadroom:
     that room, every decision is the one the scheduler makes without the gate.
     """
 
+    #: TRTLLM_KV_POOL: ``on_deficit(pool_group, pages, req)`` hears each refusal's missing pages (the unified pool's
+    #: generation side copies its held tails first; it never drops one for admission). None: nothing is reported.
+    on_deficit = None
+
     def __init__(self, groups, tokens_per_block: int, cap_tokens: int):
         # groups: {pool group: (free pages, [window or None (full attention) per life cycle in the group])}
         self.free = {int(pg): int(free) for pg, (free, _) in groups.items()}
@@ -545,6 +549,8 @@ class _GenInitHeadroom:
         for pg in self.free:
             need = self.prompt_pages(pg, prompt_tokens) + self.growth_pages(pg, growth)
             if self.free[pg] < need + self.reserve[pg]:
+                if self.on_deficit is not None:
+                    self.on_deficit(pg, need + self.reserve[pg] - self.free[pg], req)
                 return (
                     f"pool group {pg}: {self.free[pg]} free pages < {need} for the request "
                     f"+ {self.reserve[pg]} reserved for {self.holders} request(s)"
@@ -1089,6 +1095,18 @@ class KVCacheV2Scheduler(RequestScheduler):
             return requests
         self._kv_pool_deferred += len(pending)
         return [r for r in requests if id(r) not in pending]
+
+    @staticmethod
+    def _kv_pool_gen():
+        """TRTLLM_KV_POOL: this process's generation pool (kv_pool/gen_side.GenPool), or None."""
+        from ..kv_pool import gen_side
+
+        return gen_side.active()
+
+    def _kv_pool_gen_deficit(self):
+        """TRTLLM_KV_POOL: where a refused generation-init admission reports its missing pages, or None."""
+        pool = self._kv_pool_gen()
+        return pool.report_deficit if pool is not None else None
 
     def _kv_pool_holds_pages(self) -> bool:
         """TRTLLM_KV_POOL: finished context-only requests the coordinator's send gate holds for their read-back verdict
@@ -3134,6 +3152,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 logger.warning(f"[V2Scheduler] gen-init headroom gate unavailable ({err!r}); admitting as before")
             return None
         gate = _GenInitHeadroom(groups, mgr.tokens_per_block, self._gen_growth_reserve_tokens)
+        if getattr(self, "_kv_pool_gate", False):
+            gate.on_deficit = self._kv_pool_gen_deficit()
         if not getattr(self, "_gen_headroom_first_logged", False):
             self._gen_headroom_first_logged = True
             logger.info(
@@ -4246,12 +4266,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._async_transfer_manager is not None
             and self._async_transfer_manager.has_any_inflight_requests()
         )
+        pool = self._kv_pool_gen() if getattr(self, "_kv_pool_gate", False) else None
         return (
             f"{len(gen)} generation and {len(ctx)} context request(s) blocked; "
             f"states={dict(states)}; sample_ids={sample_ids}; "
             f"kv_connector={has_connector}; "
             f"cache_tier_below_gpu={self.kv_cache_manager.has_cache_tier_below_gpu}; "
             f"transfers_in_flight={transfers_in_flight}"
+            + (f"; {pool.stall_summary()}" if pool is not None else "")
         )
 
     def _free_kv_caches(self, req: LlmRequest) -> None:

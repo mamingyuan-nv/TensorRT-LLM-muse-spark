@@ -1315,6 +1315,17 @@ class PyExecutor:
             if self._gen_relay is not None and hasattr(self.scheduler, "set_page_holder"):
                 # Pages the relay holds come back by themselves: not a scheduling deadlock.
                 self.scheduler.set_page_holder(self._gen_relay.holds_pages)
+        # The unified KV pool's generation side (TRTLLM_KV_POOL=unique, kv_pool/gen_side.py): a received prompt's KV
+        # is the only copy while the request decodes; it is pre-copied to the host arena before the decode ends, and
+        # its pages are freed only once the directory confirmed the landing. None unless on (a generation server).
+        self._kv_pool_gen = None
+        if os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off"):
+            from .kv_pool.gen_side import \
+                create_for_executor as create_kv_pool_gen
+            self._kv_pool_gen = create_kv_pool_gen(self)
+            if self._kv_pool_gen is not None and hasattr(self.scheduler, "set_page_holder"):
+                # Held pages come back by themselves once their pre-copies land: not a scheduling deadlock.
+                self.scheduler.set_page_holder(self._kv_pool_gen.holds_pages)
         # Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH, engaged only when the scheduler accepted it) parks
         # its loads outside a batch: dispatch at the top of an iteration the loads a skipped batch start left behind
         # (_dispatch_parked_prefix_loads). Off by default.
@@ -2202,6 +2213,8 @@ class PyExecutor:
         self.worker_thread.join()
         if getattr(self, "_gen_relay", None) is not None:
             self._gen_relay.close()
+        if getattr(self, "_kv_pool_gen", None) is not None:
+            self._kv_pool_gen.close()
         if self.kv_connector_manager is not None:
             self.kv_connector_manager.shutdown()
         if self.dist.pp_size > 1:
@@ -4679,12 +4692,16 @@ class PyExecutor:
                 self.kv_connector_manager.defer_load_termination(req)
 
     def _gen_relay_release(self) -> None:
-        """Free the pages of requests the gen relay is done with (its copy completed, or it let them go)."""
+        """Free the pages of requests the gen relay is done with (its copy completed, or it let them go), and of those
+        whose pre-copied blocks all landed (TRTLLM_KV_POOL; its `release_ready` is also the pre-copy's step tick)."""
         relay = getattr(self, "_gen_relay", None)
-        if relay is None:
-            return
-        for request in relay.release_ready():
-            self._terminate_request(request)
+        if relay is not None:
+            for request in relay.release_ready():
+                self._terminate_request(request)
+        pool_gen = getattr(self, "_kv_pool_gen", None)
+        if pool_gen is not None:
+            for request in pool_gen.release_ready():
+                self._terminate_request(request)
 
     def _kv_connector_terminate_requests(self):
         self._gen_relay_release()
@@ -8935,6 +8952,10 @@ class PyExecutor:
             # and terminated the request, leaving nothing to finish.
             if not self.disagg.try_finish_gen_receive(req):
                 continue
+            pool_gen = getattr(self, "_kv_pool_gen", None)
+            if pool_gen is not None:
+                # TRTLLM_KV_POOL: the prompt KV arrived; its full blocks' pages are registered for the pre-copy.
+                pool_gen.on_received(req, self.kv_cache_manager)
             req.decoding_iter = 1
             req.py_decoding_iter = 1
             first_gen_tokens = req.context_phase_params.first_gen_tokens
@@ -9766,9 +9787,13 @@ class PyExecutor:
 
         failed_requests = (list(self.active_requests)
                            if requests is None else requests)
+        pool_tag = getattr(self, "_kv_pool_gen", None) is not None
         for request in failed_requests:
             req_id = request.py_request_id
             request.state = LlmRequestState.GENERATION_COMPLETE
+            if pool_tag:
+                # TRTLLM_KV_POOL: why this request's KV is freed (the generation side's free-path audit counts it).
+                request.py_kv_pool_free_reason = "error"
             # A context request failing before its first chunk completed has
             # written no KV. Tag it so the V1 KV-cache release skips the
             # block-reuse store: the legacy releaseBlocks fallback would
@@ -9858,6 +9883,10 @@ class PyExecutor:
         relay = getattr(self, "_gen_relay", None)
         if relay is not None and relay.take(request, self.kv_cache_manager):
             # The gen relay holds its pages until it copied what the pool evicted; `_gen_relay_release` ends it.
+            return
+        pool_gen = getattr(self, "_kv_pool_gen", None)
+        if pool_gen is not None and pool_gen.take(request, self.kv_cache_manager):
+            # TRTLLM_KV_POOL: held until every pre-copied block of it landed; `_gen_relay_release` ends it.
             return
         connector = getattr(self, "kv_connector_manager", None)
         if connector is not None:
@@ -9993,6 +10022,8 @@ class PyExecutor:
                 # to clean up the KV cache resources.
                 request.py_kv_transfer_timed_out = False
                 request.finish_by_reason(FinishReason.CANCELLED)
+                if getattr(self, "_kv_pool_gen", None) is not None:
+                    request.py_kv_pool_free_reason = "cancelled"
                 request.decoding_iter = request.py_decoding_iter
                 if self._kv_connector_moves_kv:
                     # A request cancelled mid-prefill can have a connector save
