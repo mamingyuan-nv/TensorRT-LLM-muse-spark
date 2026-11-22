@@ -14,9 +14,10 @@
 # limitations under the License.
 """The generation side of the unified KV pool (kv_pool/gen_side.py) on CPU, against the real in-process Directory
 and a mover that checks every landing with the real Mover over the arenas' bytes (gen_fakes.GenWorld):
-- end to end: hand-off, the pre-copy plan when due, copy-engine D2H straight into the planned grains (this machine
-  and the context machine), `copied`, the movers' checks, `landed`, the pages freed; a refused landing retried on new
-  grains while the pages are kept (I2); an exit that bypasses the hold caught by the audit;
+- end to end: hand-off, the pre-copy plan when due, copy-engine D2H straight into the planned grains (this machine's
+  own arena: no write crosses machines), `copied`, the mover's checks, `landed`, the pages freed; a refused landing
+  retried on new grains while the pages are kept (I2); an exit that bypasses the hold caught by the audit; a task
+  planned into another machine's arena refused;
 - stream order, each wait with the ablation that must fail: `copied` only after the batch's copies ran, a page freed
   only after its landing;
 - holds end only by `landed`: never on a timer; a row about an earlier plan's task (a stale version) changes nothing
@@ -37,8 +38,8 @@ __extra_import_path__ = ["."]
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import FA  # noqa: E402
-from gen_fakes import CTX_MACHINE, GEN_MACHINE, PAGE, STEP_S, GenWorld, gs, kr  # noqa: E402
+from ctx_fakes import FA, SEG  # noqa: E402
+from gen_fakes import CTX_MACHINE, GEN_MACHINE, PAGE, STEP_S, GenWorld, gs, kp  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -72,7 +73,6 @@ def test_end_to_end_hand_off_plan_copied_landed_release_with_a_retry_and_a_bypas
     req = w.request(7, blocks=10, max_new=40)  # a 2 s decode: its pre-copy is due 1.6 s after the hand-off
     w.receive(req)
     w.movers["m1"].corrupt = 1  # the first check on this machine finds a page one bit off: refused, retried
-    w.movers["m0"].corrupt = 1  # ... and on the context machine
     w.step(20)
     assert not w.clients[0].ops("precopy_plan")  # not due yet: no grain is reserved before it is
     w.until(lambda: landed_all(w, 7))
@@ -80,7 +80,7 @@ def test_end_to_end_hand_off_plan_copied_landed_release_with_a_retry_and_a_bypas
     assert plans and all(set(p) == {"rid", "gen", "pages", "step_s", "tok_per_step"} for p in plans)
     assert plans[0]["gen"] == ["g", 0, 7]
     machines = {t[4] for _, m in w.router.log if m.get("op") == "precopy_plan" for t in m.get("tasks", ())}
-    assert machines == {"m0", "m1"}  # global placement: this machine's arena and the context machine's
+    assert machines == {GEN_MACHINE}  # this machine's own arena only
     assert w.pool.counts.get("landed_retry", 0) >= 1 and w.d.counts.get("refused_mismatch", 0) >= 1
     assert w.violations() == [] and w.kvms[0].early == []
     assert w.terminate(req) and w.kvms[0].freed  # everything landed: freed at its end, no hold
@@ -399,29 +399,33 @@ def test_every_rank_takes_the_directory_s_step_quota_by_epoch_and_an_older_one_n
     assert len(sent) == ranks  # every rank reported its own step; the quota is the instance's
 
 
-def test_a_burst_aimed_at_one_card_is_deferred_by_its_bucket_and_every_hold_counted(world, monkeypatch):
-    """The directory's placement is the first line; here it puts every task behind one forwarding card of the context
-    machine. That card's bucket (this rank's share: two pages a step) lets each step carry two pages there; the rest
-    of the step's quota waits for later steps -- never a sleep -- and every hold is counted; everything lands and no
-    page is freed while still needed."""
-    w = world(pages_per_step=8, lead_s=0.0, task_pages=4, limits=lambda w, r: kr.SourceLimits(
-        GEN_MACHINE, card_bps=2 * PAGE / STEP_S, machine_bps=1e12, burst_s=STEP_S, clock=lambda: w.t))
-    monkeypatch.setattr(w.d, "_precopy_cands",
-                        lambda gen_machine: [(a, 1.0) for (m, _), a in w.d.arenas.items() if m == CTX_MACHINE])
-    batches = []
-    submit = w.copiers[0].submit
+def test_a_task_planned_into_another_machine_s_arena_is_refused_and_its_blocks_asked_again(world):
+    """No write crosses machines (M0c 2122981). A plan answer naming the context machine's arena is refused before
+    anything is copied: counted, `copied` failed then drained for it (the directory quarantines its grains, then
+    frees them), its blocks kept and asked again; the next plan (this machine's) lands and nothing is freed early."""
+    w = world(pages_per_step=4, lead_s=0.0, task_pages=4)
+    rewritten = []
 
-    def counting(dsts, srcs, sizes, *, page_ends=None, source=None, then=None):
-        batches.append(len(page_ends))
-        return submit(dsts, srcs, sizes, page_ends=page_ends, source=source, then=then)
+    def hook(op, answer):
+        if op == "precopy_plan" and answer.get("tasks") and not rewritten:
+            rewritten.extend(t[0] for t in answer["tasks"][:1])
+            answer = dict(answer, tasks=[[*t[:4], CTX_MACHINE, *t[5:]] if t[0] in rewritten else t
+                                         for t in answer["tasks"]])
+        return answer
 
-    w.copiers[0].submit = counting
-    req = w.request(95, blocks=12, max_new=1)
+    w.clients[0].answer_hook = hook
+    req = w.request(96, blocks=8, max_new=1)
     w.receive(req)
-    w.until(lambda: landed_all(w, 95))
-    assert batches and max(batches) <= 2 and sum(batches) == 12  # never more than the card's share in a step
-    assert w.pool.counts["write_bucket_waits"] >= 4 and w.pool.limits.stats["waits"] == 0  # deferred, never slept
-    assert w.terminate(req) and w.kvms[0].early == []
+    assert not w.terminate(req)
+    w.until(lambda: w.freed_rids)
+    assert w.freed_rids == [96] and landed_all(w, 96) and w.kvms[0].early == []
+    assert w.pool.counts["remote_task_refused"] == 1 and w.violations() == []
+    sent = [f for op, f in w.clients[0].calls if op == "copied" and rewritten[0] in (f.get("failed", []) +
+                                                                                     f.get("drained", []))]
+    assert sent == [{"rid": "96", "failed": rewritten}, {"rid": "96", "drained": rewritten}]
+    assert not any(t == rewritten[0] for f in w.clients[0].ops("copied") for t in f.get("tasks", ()))
+    ctx_arena = [w.m0.address(kp.Grains(CTX_MACHINE, 0, seg, 0, 1)) for seg in range(4)]  # its 4 segments
+    assert not any(a <= d < a + SEG for a in ctx_arena for st in w.streams for d, _, _, _ in st.issued)
 
 
 # ---------------------------------------------------------------------------------------------------------------

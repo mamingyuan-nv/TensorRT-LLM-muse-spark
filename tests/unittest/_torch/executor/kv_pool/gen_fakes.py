@@ -223,11 +223,12 @@ class FakeKvManager:
 class GenWorld:
     """The real Directory with a context machine m0 (its mover, the context rank played by hand) and a generation
     machine m1 (its mover, `ranks` generation ranks of instance "g"), on a fake clock. Each rank has a Device, a
-    FakeKvManager and a GenPool (threads off) whose copies run on one stream-ordered copy engine per rank."""
+    FakeKvManager and a GenPool (threads off) whose copies run on one stream-ordered copy engine per rank. The
+    directory plans pre-copies into the generation machine's own arena only (protocol 115c9ebc58: no write crosses
+    machines) -- held to that here while its planner still places globally."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
-                 strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None, limits=None,
-                 **directory_options):
+                 strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None, **directory_options):
         self.t = 100.0
         self.layout = small_layout()
         self.fp = self.layout.fingerprint()
@@ -235,6 +236,9 @@ class GenWorld:
         gibps = gibps_for(pages_per_step)
         self.d = kd.Directory(self.fp, clock=lambda: self.t, debug=True, segment_blocks=SB, task_pages=task_pages,
                               precopy_gibps=gibps, **directory_options)
+        if hasattr(self.d, "_precopy_cands") and hasattr(self.d, "_arenas_of"):
+            self.d._precopy_cands = lambda gen_machine: [(a, 1.0) for a in self.d._arenas_of(gen_machine)] \
+                if gen_machine is not None else []
         self.router = Router(self.d)
         self.m0 = ka.AnonArena.create(CTX_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
         self.m1 = ka.AnonArena.create(GEN_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
@@ -248,11 +252,8 @@ class GenWorld:
         self.router.post({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": CTX_MACHINE, "numa": 0,
                           "fingerprint": self.fp, "layout": doc})
         self._seq = itertools.count(1)
-        self.arenas = kr.RemoteArenas(GEN_MACHINE, device=None, importer=lambda export: self.m0, start=False)
+        self.arenas = kr.RemoteArenas(GEN_MACHINE, device=None, start=False)  # the generation machine's own only
         self.arenas.set_local(self.m1)
-        self.arenas.offer({CTX_MACHINE: {"kind": "cumem", "machine": CTX_MACHINE, "pid": 1, "segment_bytes": SEG,
-                                         "numa": {}}})
-        self.arenas.import_pending()
         self.devices, self.kvms, self.clients, self.copiers, self.pools = [], [], [], [], []
         self.tun = gs.GenTunables(step_s=STEP_S, request_timeout_s=0.05, retry_s=0.05, retry_max_s=0.2)
         for r in range(ranks):
@@ -266,8 +267,7 @@ class GenWorld:
             regions = [(a, n, n) for a, n in device.regions(FA, 0)]
             scale = 1.0 if clock_scales is None else float(clock_scales[r])  # a rank whose steps measure longer
             pool = gs.GenPool(directory=link, layout=self.layout, fa_regions=regions, machine=GEN_MACHINE,
-                              gen=("g", r), arenas=self.arenas, copier=copier,
-                              limits=None if limits is None else limits(self, r), quota_gibps=gibps, lead_s=lead_s,
+                              gen=("g", r), arenas=self.arenas, copier=copier, quota_gibps=gibps, lead_s=lead_s,
                               tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
                               strict=strict)
             link.on_landed = pool.on_directory_message
