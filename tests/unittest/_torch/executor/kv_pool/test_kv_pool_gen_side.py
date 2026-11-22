@@ -1063,6 +1063,35 @@ def test_a_change_of_the_pool_s_pieces_after_the_nic_registration_makes_this_ran
     assert failed.stats()["gen_source"]["error"] == "the registration did not finish in 300 s"
 
 
+def test_the_gen_hello_names_its_gpu_s_numa_node_as_a_context_rank_would():
+    """The directory places a generation rank's pre-copies on its hello's NUMA node only (no numa: node 0, so every
+    GPU of the machine would land there and two of four across the socket). The hello's numa is the context side's
+    function (remote.slot_numa, one function for both): the node whose segments the GPU forwards (the mover's
+    devices_by_numa), else slots spread evenly over the nodes; a context machine's rank areas first."""
+    from gen_fakes import kr
+
+    from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc
+
+    def export(forwards):
+        return {"kind": "cumem", "numa": {str(n): [{"seg": i, "forward": d} for i, d in enumerate(ds)]
+                                          for n, ds in forwards.items()}}
+
+    def hellos(exp):
+        return [gs.gen_hello(instance="g", rank=r, fingerprint="fp", layout={}, export=exp, device=r, slots=4)["numa"]
+                for r in range(4)]
+
+    assert hellos(export({0: [0, 1, 0, 1], 1: [2, 3, 2, 3]})) == [0, 0, 1, 1]  # GB300: GPUs 0-1 on node 0
+    assert hellos(export({0: [0], 1: [2]})) == [0, 0, 1, 1]  # GPUs 1 and 3 forward nothing: the even rule
+    assert hellos(export({0: [0, 2], 1: [1, 3]})) == [0, 1, 0, 1]  # the mover's mapping, not the even rule
+    assert hellos({"numa": {}}) == [0, 0, 0, 0]
+    areas = dict(export({0: [0, 1], 1: [2, 3]}), rank_areas={"0": {"ring": [[1, 0, 0, 4]]}})
+    assert kr.slot_numa(areas, 0, 4) == 1  # a context machine's rank areas name the node
+    assert kc.slot_numa is kr.slot_numa  # one function for both sides
+    h = gs.gen_hello(instance="g", rank=2, fingerprint="fp", layout={"tpb": 32}, export=export({0: [0, 1], 1: [2, 3]}),
+                     device=2, slots=4)
+    assert h == {"instance": "g", "rank": 2, "numa": 1, "fingerprint": "fp", "layout": {"tpb": 32}, "name": "gen:g:2"}
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # what the gates read: the stats line
 

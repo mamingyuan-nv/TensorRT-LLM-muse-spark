@@ -302,8 +302,8 @@ class GenWorld:
         self.tun = gs.GenTunables(step_s=STEP_S, request_timeout_s=0.05, retry_s=0.05, retry_max_s=0.2)
         for r in range(ranks):
             device = Device(slots)
-            client = InProcClient(self.router, f"gen{r}", GEN_MACHINE, instance="g", rank=r, fingerprint=self.fp,
-                                  layout=doc, name=f"gen:g:{r}")
+            client = InProcClient(self.router, f"gen{r}", GEN_MACHINE, instance="g", rank=r, numa=0,
+                                  fingerprint=self.fp, layout=doc, name=f"gen:g:{r}")  # one NUMA node here
             link = gs.GenDirectory(client, timeout_s=0.05)
             client.on_message = link.pushed
             copier = kr.BatchCopier(10 + r, engine=self.streams[r], events=self.streams[r], batch_pages=64,

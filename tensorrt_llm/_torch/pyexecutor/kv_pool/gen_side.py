@@ -23,13 +23,20 @@ signature and the directory confirms (`landed`). Only then are those pages freed
 +6.3 % at 6 GiB/s; other machines reading this machine's arena cost it <= +0.2 %): readers pull. A task that names
 another machine is refused (`remote_task_refused`, failed and drained; its blocks are asked again, never dropped).
 
-Which blocks are this rank's is the directory's decision at the hand-off (protocol 115c9ebc58, phase 1's 54cbb88561):
-`unique` (the default) is selective exclusivity -- a chain whose private bytes times its expected decode reach the
-instance's threshold, and whose bytes this rank can drain at the budget before its decode ends, is exclusive (the
-host copies go, the whole chain is this rank's to pre-copy); every other chain is inclusive (the host copies stay,
-this rank owns only the delta: the blocks the context rank computed for this turn). `copy` makes every chain
-inclusive. Both modes run this side, the same way: the plans say which blocks to copy, the hold lists which to keep.
-The new end's window snapshot is the context rank's write at bind (`bind.write`, `win_landed`), never this rank's.
+Which blocks are this rank's is the directory's decision (protocol 115c9ebc58 / 7f253a1ead / 3d1bb3c9ae, phase 1's
+54cbb88561): `unique` (the default) is selective exclusivity by the threshold alone -- a chain whose private bytes
+times its expected decode (max_new / tokens per step x the instance's step) reach the instance's threshold theta is
+exclusive (the host copies go, the whole chain is this rank's to pre-copy, at the strict per-step quota and past the
+decode's end if need be: no deadline, its unlanded blocks readable here meanwhile); a chain the bind predicts below
+theta is written by its context rank (fa_write) and owes this rank nothing; a candidate that falls below theta at the
+hand-off is inclusive and only its delta (the turn's new blocks) is this rank's. `copy` makes every chain inclusive
+(the context rank writes the new blocks). Both modes run this side, the same way: the plans say which blocks to copy,
+the hold lists which to keep. The new end's window snapshot is always the context rank's write at bind (`bind.write`,
+`win_landed`). Every task this rank ever had for a request ends in exactly one `landed` or drained report: retired
+by a refusal or a give-up while its copies ran, owed until they ran; left unretired when the request goes; or
+retired by a `gone` (something else killed the request after its hand-off) -- drained once no copy of it is in
+flight. This rank's hello names its GPU's NUMA node (`gen_hello`): its pre-copies land in that node's arena, on its
+own socket.
 
 What runs where (the design rule of 11-22 from the phase-1 gates p1std03 / std04, whose gen step p99 was +7.9-9.3 %
 with 82 % of the slow steps host-bound: the engine process does O(1) Python per decode step -- no hashing, no
@@ -58,10 +65,9 @@ a request is predicted to finish after max_new_tokens over the measured tokens p
 time; its pre-copy starts at that finish less its bytes over the quota less TRTLLM_KV_POOL_PRECOPY_LEAD_S. Phase 1
 re-sorted every live chain on every pass; here each request is checked when its start is near, else again halfway
 there with the rate measured by then (a few checks per request, none per step). A decode too short for its bytes
-(`short_decode`, spec 2.2 rule 5's case) starts at once and is counted; keeping the host copies of what such a
-request resumed (copy, not move) is the directory's decision at the hand-off (`handoff.copy`). Copies go earliest
-predicted finish first; ended requests' tails before them (oldest end first; after a refused admission, earliest
-landing first).
+(`short_decode`, spec 2.2 rule 5's case) starts at once and is counted (whether such a chain is exclusive at all is
+the directory's theta). Copies go earliest predicted finish first; ended requests' tails before them (oldest end
+first; after a refused admission, earliest landing first).
 
 The per-step quota (I9; coordinator 11-22) is the directory's, one value per instance epoch: `precopy_plan` answers
 carry `quota_bytes` / `quota_epoch` (the instance's budget x the shortest step its ranks reported, in 4 MiB units);
@@ -167,7 +173,7 @@ from .arena import ArenaError
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
 from .layout import PoolLayout
 from .protocol import GRAIN_BYTES, Grains, grains_for
-from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady
+from .remote import MIN_BATCH_PAGES, BatchCopier, NotReady, slot_numa
 
 __all__ = [
     "CopyTemplate",
@@ -535,9 +541,10 @@ class GenDirectory:
     machine, on_message, **hello)`, `request(op, payload, timeout_s=, **fields)`, `send(op, payload, **fields)`)
     with this side's calls. Fields are protocol.FIELDS', no others.
 
-    - hello (said by the client at connect): role="gen", machine, instance, rank (this rank in its instance),
-      fingerprint, layout (mover.layout_doc), name, gen_source (the gen source's description once it registered:
-      kind, name, desc, spans, regions, page_bytes). Answer (`hello`): exports {machine: arena export}, fa_grains.
+    - hello (said by the client at connect): role="gen", machine, instance, rank (this rank in its instance), numa
+      (its GPU's NUMA node: `gen_hello`), fingerprint, layout (mover.layout_doc), name, gen_source (the gen source's
+      description once it registered: kind, name, desc, spans, regions, page_bytes). Answer (`hello`): exports
+      {arena_id: arena export}, fa_grains.
     - precopy_plan (request): rid, gen [instance, rank, unique_rid], pages. Answer: status ok | wait (the hand-off is
       not registered yet, or no room: ask after wait_s) | gone; quota_bps, due_s, left, wait_s, tasks [[task,
       version, first, count, machine, numa, runs], ...]. Asked when the pre-copy comes due, again after its copies
@@ -2351,8 +2358,12 @@ def create_for_executor(executor) -> Optional[GenPool]:
     machine = mover.machine
     arenas = RemoteArenas(machine, device=device_index, start=False)  # this machine's arena only: no FABRIC import
     arenas.set_local(mover.import_arena(device=device_index))
-    hello = {"instance": str(instance), "rank": rank, "fingerprint": layout.fingerprint(),
-             "layout": layout_doc(layout), "name": f"gen:{instance}:{rank}"}
+    try:
+        slots = max(1, torch.cuda.device_count())
+    except Exception:  # noqa: BLE001
+        slots = 4
+    hello = gen_hello(instance=str(instance), rank=rank, fingerprint=layout.fingerprint(), layout=layout_doc(layout),
+                      export=mover.export, device=device_index, slots=slots)
     described = source.describe(_env_float(GEN_SOURCE_WAIT_ENV, GEN_SOURCE_WAIT_S)) if source is not None else None
     if described is not None:
         hello["gen_source"] = described
@@ -2396,6 +2407,15 @@ def create_for_executor(executor) -> Optional[GenPool]:
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
          f"{described['kind'] if described else 'none'}")
     return pool.register()
+
+
+def gen_hello(*, instance: str, rank: int, fingerprint: str, layout: Mapping[str, Any], export: Mapping[str, Any],
+              device: int, slots: int) -> dict:
+    """This rank's hello to the directory (GenDirectory's doc): with `numa`, its GPU's NUMA node from its machine's
+    arena export exactly as a context rank's (remote.slot_numa) -- the directory places this rank's pre-copies on
+    that node's arena only, so a missing one would put every GPU of the machine on node 0's (and across the socket)."""
+    return {"instance": str(instance), "rank": int(rank), "numa": slot_numa(export, int(device), int(slots)),
+            "fingerprint": fingerprint, "layout": dict(layout), "name": f"gen:{instance}:{rank}"}
 
 
 def gen_source_refusal(executor) -> Optional[str]:
