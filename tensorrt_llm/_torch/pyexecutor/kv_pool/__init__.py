@@ -38,16 +38,15 @@ import os
 #: generation rank's pages are the only copy while it decodes (milestone M1).
 POOL_ENV = "TRTLLM_KV_POOL"
 DIRECTORY_ENV = "TRTLLM_KV_POOL_DIRECTORY"  # the directory's address file
-PRECOPY_GIBPS_ENV = "TRTLLM_KV_POOL_PRECOPY_GIBPS"  # per generation GPU, the same on every rank of an instance
+#: The directory's starting pre-copy budget per generation GPU (GiB/s; it adapts on the measured step tax, the same on
+#: every rank of an instance).
+PRECOPY_GIBPS_ENV = "TRTLLM_KV_POOL_PRECOPY_GIBPS"
 PRECOPY_LEAD_S_ENV = "TRTLLM_KV_POOL_PRECOPY_LEAD_S"
-PLACEMENT_ENV = "TRTLLM_KV_POOL_PLACEMENT"  # global | ctx
-LOCAL_WEIGHT_ENV = "TRTLLM_KV_POOL_LOCAL_WEIGHT"  # global placement: weight of this generation machine's own arena
 READBACK_ENV = "TRTLLM_KV_POOL_READBACK"  # share of every load read back and checked (1.0)
 REFERENCE_ENV = "TRTLLM_KV_POOL_REFERENCE"  # gates only: also write through the mainline store, compare every load
 ARENA_ENV = "TRTLLM_KV_POOL_ARENA"  # cumem | anon | mooncake: the host arena backend (arena.py)
 
 MODES = ("off", "copy", "unique")
-PLACEMENTS = ("global", "ctx")
 ARENAS = ("cumem", "anon", "mooncake")
 
 
@@ -63,10 +62,8 @@ def _float(name: str, default: float) -> float:
 class PoolSettings:
     mode: str = "off"
     directory: str = ""
-    precopy_gibps: float = 12.0
+    precopy_gibps: float = 2.5
     precopy_lead_s: float = 1.5
-    placement: str = "global"
-    local_weight: float = -1.0  # < 0: by capacity share
     readback: float = 1.0
     reference: bool = False
     arena: str = "cumem"
@@ -82,8 +79,6 @@ class PoolSettings:
     def check(self) -> "PoolSettings":
         if self.mode not in MODES:
             raise ValueError(f"{POOL_ENV}={self.mode!r}: one of {MODES}")
-        if self.placement not in PLACEMENTS:
-            raise ValueError(f"{PLACEMENT_ENV}={self.placement!r}: one of {PLACEMENTS}")
         if self.arena not in ARENAS:
             raise ValueError(f"{ARENA_ENV}={self.arena!r}: one of {ARENAS}")
         if self.on and not self.directory:
@@ -100,10 +95,8 @@ def settings() -> PoolSettings:
     return PoolSettings(
         mode=os.environ.get(POOL_ENV, "off").strip() or "off",
         directory=os.environ.get(DIRECTORY_ENV, "").strip(),
-        precopy_gibps=_float(PRECOPY_GIBPS_ENV, 12.0),
+        precopy_gibps=_float(PRECOPY_GIBPS_ENV, 2.5),
         precopy_lead_s=_float(PRECOPY_LEAD_S_ENV, 1.5),
-        placement=os.environ.get(PLACEMENT_ENV, "global").strip() or "global",
-        local_weight=_float(LOCAL_WEIGHT_ENV, -1.0),
         readback=_float(READBACK_ENV, 1.0),
         reference=os.environ.get(REFERENCE_ENV, "0").strip() == "1",
         arena=os.environ.get(ARENA_ENV, "cumem").strip() or "cumem",

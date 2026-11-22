@@ -58,6 +58,7 @@ class Pool:
     def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, **options):
         self.t = 100.0
         options.setdefault("segment_blocks", SB)
+        options.setdefault("precopy_lead_s", 0.0)  # with handoff's max_new 1: every chain here may move (feasible)
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
                               **options)
         self.box: List[Tuple[str, dict, bytes]] = []
@@ -114,14 +115,20 @@ class Pool:
                    "meta": {"task": write["task"]}, "ok": not nonfinite, "nonfinite": nonfinite,
                    "bad_pages": int(bool(nonfinite)), "regions": regions}, kp.pack_u64(list(range(1, pages + 1))))
 
-    def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0) -> None:
+    def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0, **fields) -> None:
+        """`fields`: max_new (default 1: one 50 ms step, which drains 134 MB at the 2.5 GiB/s budget with the
+        fixture's lead of 0, so a private chain of these tests moves; None sends none), copy."""
+        fields.setdefault("max_new", 1)
+        if fields["max_new"] is None:
+            del fields["max_new"]
         self.send({"op": "handoff", "peer": "ctx0", "rid": rid, "gen": ["g", gen, f"u-{rid}"],
-                   "blocks": len(c) // kp.HASH_BYTES, "loaded": loaded})
+                   "blocks": len(c) // kp.HASH_BYTES, "loaded": loaded, **fields})
 
     # ---- the generation side ----
 
-    def plan(self, rid: str, gen: int = 0, pages: Optional[int] = None) -> dict:
-        msg = {"op": "precopy_plan", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"]}
+    def plan(self, rid: str, gen: int = 0, pages: Optional[int] = None, **fields) -> dict:
+        """precopy_plan of gen rank `gen`; `fields`: step_s, tok_per_step."""
+        msg = {"op": "precopy_plan", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"], **fields}
         if pages is not None:
             msg["pages"] = pages
         return self.ask(msg)[0]
@@ -151,21 +158,25 @@ class Pool:
 
     # ---- whole turns ----
 
-    def prefill(self, rid: str, c: bytes, hit: Optional[int] = None, win_pages: int = 2) -> dict:
-        """lookup, bind at `hit` (default: the lookup's resume), load, sign, window: everything up to the
-        hand-off. Returns the bind answer (with `payload`)."""
+    def prefill(self, rid: str, c: bytes, hit: Optional[int] = None, win_pages: int = 2, **bind_fields) -> dict:
+        """lookup, bind at `hit` (default: the lookup's resume; `bind_fields`: max_new), load, sign, window, and the
+        new FA blocks when the bind has the context rank write them (fa_write): everything up to the hand-off.
+        Returns the bind answer (with `payload`)."""
         n = len(c) // kp.HASH_BYTES
         if hit is None:
             hit = self.lookup(rid, c)["resume"]
         else:
             self.lookup(rid, c)
-        answer, payload = self.bind(rid, hit, win_pages)
+        answer, payload = self.bind(rid, hit, win_pages, **bind_fields)
         answer = dict(answer, payload=payload)
         if answer.get("grant"):
             self.load_done(rid, answer["grant"])
         self.sign(rid, c, hit, n - hit)
         if answer.get("write"):
             self.win(rid, answer["write"])
+        for t in answer.get("fa_write") or ():  # predicted inclusive: this context rank writes the new blocks
+            self.send({"op": "copied", "peer": "ctx0", "rid": rid, "tasks": [t[0]]})
+            self.land(t[0])
         return answer
 
     def land_all(self, rid: str, gen: int = 0) -> List[dict]:

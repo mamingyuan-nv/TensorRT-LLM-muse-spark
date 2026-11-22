@@ -358,7 +358,11 @@ def test_the_measured_step_goes_with_every_plan_and_never_sizes_the_quota(world)
     w.step(1, dt=STEP_S / 2)
     later = w.clients[0].ops("precopy_plan")[-1]
     assert later["rid"] == "92" and later["step_s"] == pytest.approx(STEP_S / 2)
-    assert w.pool.quota_epoch == 0 and w.pool.step_pages_now == 4  # not half: the rank derives no quota
+    w.step(1, dt=STEP_S / 2)
+    # the rank derives no quota of its own: it runs the directory's epoch, which the directory sized from the
+    # shortest step the instance's ranks reported (protocol.FIELDS precopy_plan, coordinator 11-22)
+    units, epoch = w.d._quota["g"]
+    assert (w.pool.quota_epoch, w.pool.step_pages_now) == (epoch, units) and epoch >= 1
 
 
 def test_every_rank_takes_the_directory_s_step_quota_by_epoch_and_an_older_one_never_reverts_it(world):
