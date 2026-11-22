@@ -973,11 +973,12 @@ class Directory:
         self.reqs[rid] = r
         return r
 
-    def _gen_owned(self, req: _Req) -> List[_Seg]:
-        return [s for s in req.owned if s.owner == GEN and s.rid == req.rid and self.segs.get(s.key) is s]
+    def _gen_owned(self, req: _Req, kinds: Tuple[str, ...] = (GEN, )) -> List[_Seg]:
+        """The request's segments its ranks still own (the generation rank's; with CTX also copy-mode writes)."""
+        return [s for s in req.owned if s.owner in kinds and s.rid == req.rid and self.segs.get(s.key) is s]
 
     def _maybe_done(self, req: _Req) -> None:
-        if req.handed and req.ended and not req.tasks and not self._gen_owned(req):
+        if req.handed and req.ended and not req.tasks and not self._gen_owned(req, (GEN, CTX)):
             self._tombstone(req.rid, "done")
 
     def _kill(self, req: _Req, why: str, drained: bool, writer: str) -> None:
@@ -1014,7 +1015,7 @@ class Directory:
         for t in list(req.tasks.values()):
             self._settle(t, drained, writer)
         req.tasks = {}
-        for s in self._gen_owned(req):
+        for s in self._gen_owned(req, (GEN, CTX)):
             self._lose(s, "lost")
         if req.unit is not None and req.unit.live and req.unit.pending:
             self._void(req.unit, "lost")
@@ -1642,9 +1643,9 @@ class Directory:
         req.sig_bad = True
         if req.unit is not None and req.unit.live:
             self._void(req.unit, why)
-            for s in self._gen_owned(req):
-                if not s.units:
-                    self._drop_seg(s)
+        for s in self._gen_owned(req, (GEN, CTX)):
+            if not s.units:
+                self._drop_seg(s)
 
     def _on_win_landed(self, msg: dict, payload: bytes) -> None:
         tid = int((msg.get("meta") or {}).get("task", 0) or 0)

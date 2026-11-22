@@ -196,6 +196,31 @@ def test_a_report_about_an_older_version_is_void(ablate):
         assert s.host is host and s.version == version and not p.d.quarantine
 
 
+def test_copy_mode_writes_new_blocks_through_the_arena_and_moves_nothing():
+    """TRTLLM_KV_POOL=copy (the attribution arm): the context rank writes its new FA blocks into the arena while it
+    prefills, the hand-off moves nothing, the generation rank pre-copies nothing."""
+    p = Pool()
+    c1 = chain("s", 8)
+    p.lookup("r1", c1)
+    b, _ = p.bind("r1", 0, mode="copy")
+    assert [x[2:4] for x in b["fa_write"]] == [[0, 4], [4, 4]] and p.seg(c1, 0).owner == "ctx"
+    p.sign("r1", c1, 0, 8)
+    p.win("r1", b["write"])
+    for t in b["fa_write"]:
+        p.copied("r1", [t[0]], gen=0)  # (any connection may report a write; here the ctx's copies ran)
+        p.land(t[0])
+    assert p.seg(c1, 0).owner == p.seg(c1, 4).owner == "host"
+    p.handoff("r1", c1, 0)
+    assert p.unit(c1, 8).pending == 0 and p.plan("r1")["tasks"] == [] and p.gen_end("r1")["hold"] == []
+    assert "r1" in p.d.tombs
+    c2 = chain("s", 12, c1)
+    p.lookup("r2", c2)
+    b2, _ = p.bind("r2", 8, mode="copy")
+    assert [r[4] for r in b2["reads"]] == [0, 0]  # copy mode never moves
+    p.lost("r2", side="ctx", drained=False, peer="ctx0")  # its FA write [8, 12) never lands
+    assert p.seg(c2, 8) is None and p.d.quarantine.get("ctx0") and p.unit(c1, 8) is not None
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # move or copy, pins
 
