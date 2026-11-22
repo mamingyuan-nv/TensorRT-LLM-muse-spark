@@ -20,8 +20,9 @@ until the rank needs the room, then M1b's pull machinery takes it.
   lazy_recheck_s.
 - A rank's `room` per pool group (full attention, window): short while free < max(lazy_low, need) x total; its oldest
   held finished chains (by gen_end) are selected whole until every short group would be at its high mark
-  (lazy_band above), counting the chains selected already, each at the rank's average per held request; their
-  segments pulled chain after chain. The binding group of every chain selected is counted (fa / win / both).
+  (lazy_band above), counting the chains selected already -- and those that left since, until a report
+  lazy_release_s later --, each at the rank's average per held request; their segments pulled chain after chain.
+  The binding group of every chain selected is counted (fa / win / both).
 - Never a drop: the room valve never takes a held unit; a chain goes by landing (task-0 releases) or for its own
   reasons. Latency (shortness began -> landed), lazy_held_bytes, lazy_reads on the stats line.
 - Every hello answer names the mode (gen_writeback): a generation rank set otherwise refuses to start.
@@ -104,6 +105,30 @@ def test_a_short_rank_gives_its_oldest_chains_whole_until_the_high_mark():
     assert [m["rid"] for m in pulls(p)] == ["old", "old", "mid", "mid"]
     room(p, free=5, held=3, held_pages=24)
     assert len(pulls(p)) == 4 and p.d.counts["lazy_pull_chains"] == 2 and p.d.counts["lazy_short_episodes"] == 1
+
+
+def test_a_chain_that_left_counts_until_a_room_shows_its_pages_free():
+    """The gen helper's case: 12 of 40 pages free, an admission needing 16, three held chains of 8 -- one chain to the
+    high mark. It lands; its rank releases it a step or two after the rows and only then reports, so the report in
+    hand predates the release: neither the ticks nor a report sooner than lazy_release_s after the landing take
+    another chain (they took one per landing). A later report that is still short does."""
+    p = pool()
+    for i, rid in enumerate(("a", "b", "c")):
+        finished(p, rid, first_page=10 * i)
+        p.t += 1.0
+    room(p, total=40, free=12, need=16, held=3, held_pages=24)
+    orders = pulls(p)
+    assert [m["rid"] for m in orders] == ["a", "a"]
+    p.t += 0.05
+    for m in orders:
+        landed(p, m)
+    for _ in range(4):
+        p.tick(0.02)
+    room(p, total=40, free=12, need=16, held=3, held_pages=24)  # sampled before the release
+    assert len(pulls(p)) == 2 and p.d.counts["lazy_pull_chains"] == 1
+    p.t += p.d.lazy_release_s
+    room(p, total=40, free=20, need=24, held=2, held_pages=16)  # released; short again (24 needed): one more
+    assert [m["rid"] for m in pulls(p)] == ["a", "a", "b", "b"] and p.d.counts["lazy_short_episodes"] == 1
 
 
 def test_need_raises_the_low_mark_and_the_window_group_binds_too():

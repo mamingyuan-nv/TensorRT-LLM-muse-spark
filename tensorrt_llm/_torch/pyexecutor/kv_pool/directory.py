@@ -279,6 +279,8 @@ DEFAULTS = {
     "lazy_low": 0.10,  # pull_lazy: a rank's free share in a pool group under max(this, its need) is short ...
     "lazy_band": 0.10,  # ... until this much above that (the colleague's keep.py: 10 % / 20 %)
     "lazy_recheck_s": 5.0,  # pull_lazy: a held finished request asks for a plan this often (its pulls may give way)
+    "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
+    #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
     "debug": False,  # check_invariants() after every message and tick
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
@@ -614,6 +616,7 @@ class Directory:
         self._lazy_held: Dict[str, Dict[str, float]] = {}  # gen -> rid -> gen_end time: its held finished chains
         self._lazy_sel: Dict[str, Dict[str, float]] = {}  # gen -> selected rid -> when the shortness taking it began
         self._lazy_short: Dict[str, float] = {}  # gen -> when its current shortness began
+        self._lazy_freed: Dict[str, Dict[str, float]] = {}  # gen -> rid -> when its held chain left (landed, lost)
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
@@ -3359,18 +3362,24 @@ class Directory:
         """pull_lazy, one rank: while it is short of room in a pool group -- its free share there under its low mark
         max(lazy_low, need / total) -- its oldest held finished chains (by gen_end) are selected, whole, until with
         those selected already every short group would be back at its high mark (lazy_band above), a chain counted
-        at the rank's own average pages per held finished request in that group. Their segments go to the pull
-        queue in chain order, chain after chain; nothing else in pull_lazy queues a pull. Never a drop: a chain goes
-        only by landing, or for its own reasons (lost, superseded, a failed check)."""
+        at the rank's own average pages per held finished request in that group. A chain that left the rank since
+        (landed, or voided) counts as selected still until a room report lazy_release_s after it -- the report in
+        hand may predate its release: re-checked at every tick, it would take one more chain per landing. Their
+        segments go to the pull queue in chain order, chain after chain; nothing else in pull_lazy queues a pull.
+        Never a drop: a chain goes only by landing, or for its own reasons (lost, superseded, a failed check)."""
         held = self._lazy_held.get(key, {})
         sel = self._lazy_sel.setdefault(key, {})
+        freed = self._lazy_freed.setdefault(key, {})
         for rid in [x for x in held if not self._lazy_holds(x)]:  # landed or voided meanwhile
             held.pop(rid, None)
+            freed.setdefault(rid, now)
         for rid in [x for x in sel if x not in held]:
             sel.pop(rid, None)
         r = self._room.get(key)
         if r is None:
             return
+        for rid in [x for x, at in freed.items() if r["at"] >= at + self.lazy_release_s]:
+            del freed[rid]  # the report came after its rank released it: its pages are in the report's free
         n = r["held_finished"]
         short, chains = [], 0
         for g, name in (("", "fa"), ("win_", "win")):
@@ -3387,6 +3396,7 @@ class Directory:
             chains = max(chains, math.ceil((high * total - free) / per) if per > 0 else len(held))
         if not short:
             self._lazy_short.pop(key, None)
+            freed.clear()
             return
         if key not in self._lazy_short:
             self._lazy_short[key] = now
@@ -3402,7 +3412,7 @@ class Directory:
             self._lazy_short[key] = now
         q = None
         for rid in sorted(held, key=held.get, reverse="I26" in self.ablate):  # (ties: in the order they ended)
-            if len(sel) >= chains:
+            if len(sel) + len(freed) >= chains:
                 break
             if rid in sel:
                 continue
@@ -3420,7 +3430,8 @@ class Directory:
         and gone already), its latency -- shortness began -> its last block landed -- is taken."""
         if self._lazy_holds(rid):
             return
-        self._lazy_held.get(key, {}).pop(rid, None)
+        if self._lazy_held.get(key, {}).pop(rid, None) is not None:
+            self._lazy_freed.setdefault(key, {}).setdefault(rid, self.clock())
         start = self._lazy_sel.get(key, {}).pop(rid, None)
         if start is not None:
             self._lazy_lat.append(self.clock() - start)

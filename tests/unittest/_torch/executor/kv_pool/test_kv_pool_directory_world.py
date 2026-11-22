@@ -87,6 +87,9 @@ Checked at the moment it happens:
             selected only while its rank's room as the directory heard it is short in a pool group: under
             max(lazy_low, need / total) x total free pages (I23)
   lazy_order pull_lazy: no chain is selected while an older held finished chain of its rank (by gen_end) is not (I26)
+  lazy_count pull_lazy: under one room report a rank's chains are selected at most as many as that report asks for --
+            its short groups' high marks over its pages per held finished request -- whatever landed since (a
+            chain that left the rank counts until a report shows its pages free)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
 At the end (after a drain without new turns):
@@ -120,6 +123,7 @@ __extra_import_path__ = ["."]
 
 import hashlib
 import heapq
+import math
 import random
 from collections import deque
 
@@ -359,6 +363,7 @@ class World:
         self.room_sent = [None] * len(GEN_PEERS)
         self.dir_ended = {}  # rid -> the order the directory handled its first gen_end in
         self.selected = set()
+        self.sel_under = {}  # rank -> (the room report the directory last heard from it, chains selected under it)
         self.ask_seq = 0
         self.stats = {}
         sys_chain = self._chain(b"sys", SYS_BLOCKS)
@@ -699,6 +704,13 @@ class World:
             for g in ("", "win_"))
         if not short:
             self.fail("lazy_eager", f"{rid} selected on gen rank {rank} while its room was not short: {rep}")
+        last = self.sel_under.get(rank)
+        n = last[1] + 1 if last is not None and last[0] is rep else 1
+        self.sel_under[rank] = (rep, n)
+        want = self._lazy_want(rep)
+        if want is not None and n > want:
+            self.fail("lazy_count", f"{rid} is chain {n} selected on gen rank {rank} under one room report, which "
+                                    f"asks for {want}: {rep}")
         mine = self.dir_ended.get(rid)
         for q in self.reqs.values():
             if q.gen != GEN_PEERS[rank] or q.rid == rid or q.rid in self.selected or q.rid not in self.dir_ended:
@@ -707,6 +719,22 @@ class World:
                     x.owner == kp.GEN and x.rid == q.rid for x in self.d.segs.values()):
                 self.fail("lazy_order", f"{rid} selected on gen rank {rank} before the older held chain {q.rid}")
         self.selected.add(rid)
+
+    @staticmethod
+    def _lazy_want(rep: dict):
+        """The chains a room report asks for, from the report alone: per short group, its high mark's pages over the
+        rank's pages per held finished request; None when it names no held pages (every held chain)."""
+        want = 0
+        for g in ("", "win_"):
+            total, free = rep[f"{g}total_pages"], rep[f"{g}free_pages"]
+            low = max(LAZY_OPTS["lazy_low"], rep[f"{g}need_pages"] / total) if total > 0 else 0.0
+            if total <= 0 or free >= low * total:
+                continue
+            if not rep["held_finished"] or not rep[f"{g}held_finished_pages"]:
+                return None
+            per = rep[f"{g}held_finished_pages"] / rep["held_finished"]
+            want = max(want, math.ceil((min(1.0, low + LAZY_OPTS["lazy_band"]) * total - free) / per))
+        return want
 
     def _gi(self, m: str, numa: int, seg: int, off: int) -> int:
         """A grain's index in machine `m`'s arrays: its NUMA nodes one after the other."""
