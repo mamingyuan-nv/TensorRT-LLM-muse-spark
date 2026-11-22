@@ -198,6 +198,33 @@ def test_a_task_left_unretired_when_its_request_goes_is_reported_drained(world):
     assert not any(t.state in ("planned", "queued") for t in st.tasks.values())
 
 
+def test_a_request_gone_after_its_hand_off_drains_every_task_once_its_copies_ran(world):
+    """Something else kills the request after its hand-off (here its context rank's `lost`) while this rank has one
+    task issued -- its copies queued, not run -- and one planned. The directory settles them by quarantining their
+    grains to this rank and answers `gone`; `gone` never sends `lost`. Every task this rank had is owed one drain:
+    exactly one drained report names both, and only once the issued copy ran."""
+    w = world(pages_per_step=4, lead_s=0.0, task_pages=4)
+    req = w.request(121, blocks=8, max_new=1)
+    w.receive(req)
+    w.pool.pump()  # planned: two tasks of 4 pages
+    st = w.pool._reqs[121]
+    tids = sorted(st.tasks)
+    assert len(tids) == 2
+    w.pool.release_ready()  # the step's batch: the first task's 4 pages
+    w.pool.pump_copies(wait=False)  # issued, not run
+    assert st.inflight == 1 and {t.state for t in st.tasks.values()} == {"issued", "queued"}
+    w.router.post({"op": "lost", "peer": "ctx0", "rid": "121", "why": "test", "side": "ctx", "drained": True})
+    assert not w.terminate(req)  # it ends: its gen_end hears gone
+    w.pool.pump()
+    drained = lambda: [f for f in w.clients[0].ops("copied") if f.get("rid") == "121" and "drained" in f]
+    assert w.pool.counts["gen_end_gone"] == 1 and drained() == []  # a copy is still in flight: not yet
+    w.pool.pump_copies(wait=True)  # the issued copy ran
+    w.pool.pump()
+    assert drained() == [{"rid": "121", "drained": tids}] and w.pool.counts["drained_after_gone"] == 2
+    w.step(3)
+    assert len(drained()) == 1 and w.freed_rids == [121] and w.violations() == []
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # holds: only `landed` ends them
 

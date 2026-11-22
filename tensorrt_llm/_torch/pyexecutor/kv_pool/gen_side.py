@@ -1493,6 +1493,23 @@ class GenPool:
         while len(self._done_rids) > self.tun.tombstones:
             self._done_rids.popitem(last=False)
 
+    def _drain_unretired_locked(self, st: _Req) -> None:
+        """The directory says it has nothing of the request any more (`gone`: something else killed it after the
+        hand-off). Its tasks this rank still has -- planned, issued, copied -- were settled there by quarantining
+        their grains to this rank, so each is owed one drained report: now, or once no copy of the request is in
+        flight (`_flush_drains_locked`); `gone` never sends `lost`, and these tasks are retired here."""
+        tids = [t.tid for t in st.tasks.values() if t.state not in ("done", "dead")]
+        for t in st.tasks.values():
+            if t.state not in ("done", "dead"):
+                t.state = "dead"
+        if not tids:
+            return
+        self._count("drained_after_gone", len(tids))
+        if st.inflight:
+            st.owe_drained = sorted(set(st.owe_drained) | set(tids))
+        else:
+            self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
+
     def _lose_locked(self, st: _Req, why: str) -> None:
         """The request leaves the pool: nothing of it is kept for the pool any more (its unit is void)."""
         st.state = "lost"
@@ -1632,12 +1649,29 @@ class GenPool:
         """The data path's work, for tests (threads off)."""
         return self.path.pump(wait)
 
+    def _flush_drains_locked(self, pieces: List[Tuple[_Task, int, int]]) -> None:
+        """After a batch's pieces ran, failed or were never issued: the drains owed once no copy of them is in flight
+        -- a task retired while in flight (`t.owe_drained`), a request given up while its copies ran
+        (`st.owe_drained`: lost, gone) -- one `copied` drained a request."""
+        owed: Dict[_Req, List[int]] = {}
+        for t, _, _ in pieces:
+            if t.state == "dead" and t.owe_drained and t.inflight == 0:
+                t.owe_drained = False
+                owed.setdefault(t.req, []).append(t.tid)
+        for st in {id(t.req): t.req for t, _, _ in pieces}.values():
+            if st.inflight == 0 and st.owe_drained:
+                owed.setdefault(st, []).extend(st.owe_drained)
+                st.owe_drained = []
+        for st, tids in owed.items():
+            self._outbox.append(("copied", {"rid": st.urid, "drained": sorted(set(tids))}))
+
     def _pieces_unissued(self, pieces: List[Tuple[_Task, int, int]]) -> None:
         """Pieces that were never issued (shutdown): nothing of them reads a page or writes a grain."""
         with self._lock:
             for t, _, _ in pieces:
                 t.inflight -= 1
                 t.req.inflight -= 1
+            self._flush_drains_locked(pieces)
             for t, _, _ in pieces:
                 self._settle_locked(t.req)
             self._batch_open = False
@@ -1656,12 +1690,7 @@ class GenPool:
                 if t.state == "issued" and t.ran_pages >= t.count:
                     t.state = "copied"
                     done.setdefault(st, []).append(t.tid)
-                elif t.state == "dead" and t.owe_drained and t.inflight == 0:
-                    t.owe_drained = False
-                    self._outbox.append(("copied", {"rid": st.urid, "drained": [t.tid]}))
-                if st.inflight == 0 and st.owe_drained:
-                    tids, st.owe_drained = st.owe_drained, []
-                    self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
+            self._flush_drains_locked(pieces)
             for st, tids in done.items():
                 if st.state in ("live", "held"):
                     self._outbox.append(self.path.report(st.urid, tids))
@@ -1697,6 +1726,7 @@ class GenPool:
                 self._outbox.append(("copied", {"rid": st.urid, "drained": tids}))
                 if st.state in ("live", "held"):
                     self._schedule_locked(self._clock(), "ask", st)
+            self._flush_drains_locked(pieces)  # tasks retired while in flight, requests given up meanwhile
             for t, _, _ in pieces:
                 self._settle_locked(t.req)
             self._batch_open = False
@@ -1921,8 +1951,9 @@ class GenPool:
                 if (want & (st.blocks_state == NEED) & ~in_task).any() and not st.asking and not st.more:
                     self._schedule_locked(now, "ask", st)  # (with `more`: asked once the plan's copies ran)
                 self._settle_locked(st)
-            elif status == "gone":  # the directory has nothing of it: release everything
+            elif status == "gone":  # the directory has nothing of it: release everything, drain every task
                 self._count("gen_end_gone")
+                self._drain_unretired_locked(st)
                 if st.state == "held":
                     self._lose_locked(st, "gone")
                     self._settle_locked(st)
@@ -1966,7 +1997,8 @@ class GenPool:
                 self._on_plan_locked(st, reply, now)
             elif status == "wait":  # the hand-off is not registered yet, or no room
                 self._schedule_locked(now + float(reply.get("wait_s") or self.tun.plan_wait_s), "ask", st)
-            elif status == "gone":  # the directory has nothing of it: nothing to keep
+            elif status == "gone":  # the directory has nothing of it: nothing to keep, every task owed its drain
+                self._drain_unretired_locked(st)
                 if st.state == "held":
                     self._lose_locked(st, "gone")
                 else:
