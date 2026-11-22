@@ -98,19 +98,30 @@ request's pages is in flight; only the not-landed blocks and the window groups s
 groups). Never before the decode ended or after the request's close: after the first call a cache may only be closed
 (never resumed, suspended or grown). The binding takes the manager's exclusive lock and releases the GIL.
 
-The data path is a seam (`D2HPush`, the only one written): `prepare` a planned task, `submit` a step's pieces,
-`report` what is in place, `pump`, `close`, and the pool's callbacks when a batch ran, failed or was never issued.
-The schedule, the quota, the holds and the landings do not depend on how the bytes move. The alternative it leaves
-room for is a NIC pull (not written; infra measures whether other machines' NICs reading a gen GPU's HBM is as cheap
-as on ctx, +0.08 % at 25 GB/s -- then the D2H budget stops binding): other machines' NICs read this rank's pages
-directly and this rank only holds them until they land. A pull needs
-- this rank's KV pool registered with the NIC as dmabuf memory regions of at most 2 GiB each, once at start (I10:
-  larger registrations wrap above 2^32; MC_MAX_MR_SIZE);
-- a `pull_ready` message (not in the protocol yet) carrying the task's page addresses -- region key and offset of
-  every page -- sent in place of `copied` when the pages are final, i.e. at `submit` (a prompt's full pages do not
-  change during decode);
-- the holds kept until `landed`, exactly as now (the pulling machine's mover checks the signatures and the directory
-  confirms).
+Reads from this rank's HBM (protocol 3d1bb3c9ae / ed6f85a013; P1CAL 2125845: the inter-turn gap p50 was 2.5 s and
+17.5 % of the pre-copied bytes had not landed at decode end, so next turns recomputed KV that was intact here). A
+chain on this rank and not landed is a readable location: the first `gen_end` (at `take`) carries the unit's
+`generation` (its pages are immutable from then on) and `pages` {group: [page index of block k, ...]}, this rank's
+KV cache page of every prompt block it still holds (-1: landed or never this rank's, not readable here). A reader's
+gen source lands them in its own host landing pad and its mover checks them against the writer signatures before
+use; this rank runs nothing for it. Its pages stay until the directory's `landed` ok, which comes only once the
+blocks landed and no reader holds them; a partial release takes only blocks the directory released that way. The
+pre-copy has no decode-end deadline: past the decode's end it goes on at the strict per-step quota (decode-finished
+chains first, oldest end first, then the live ones by when they are due), never more than quota_bytes a step
+(checked: quota_exceeded), never a burst, nothing dropped; refused admissions while holding are counted.
+
+Two seams keep how bytes move apart from the schedule, the quota, the holds and the landings:
+- the push (`D2HPush`, the only one written): `prepare` a planned task, `submit` a step's pieces, `report` what is in
+  place, `pump`, `close`, and the pool's callbacks when a batch ran, failed or was never issued;
+- the gen source (`NixlGenSource`, the hello's `gen_source`): what other machines need to read this rank's KV pool.
+  The NIC first (coordinator 11-22, pool-infra's advice): a NIXL agent of this process's own -- the cache
+  transceiver's runs UCX without rc, so a NIC has nothing to read through -- made at start-up with UCX rc on the
+  machine's VF rails only (UCX_TLS / UCX_IB_GID_INDEX / UCX_NET_DEVICES set for its creation alone, the server's
+  values put back), the KV pool's spans (`impl.pool_group_descs`) registered as VRAM on its own thread, and its
+  description published with the span map (the full-attention regions' base / stride / size: page p of region r at
+  base + stride x p) so a reader turns (group, pages) into (address, length). A fabric copy-engine source (NVLink)
+  would sit behind the same seam; it is not written (its cost on the generation GPU is unmeasured, and its reads would
+  cross the all-to-all links).
 
 The directory protocol this side relies on is `GenDirectory`'s doc. CUDA is touched only by `create_for_executor`
 and `DriverBatchCopy`.
@@ -118,6 +129,7 @@ and `DriverBatchCopy`.
 
 import dataclasses
 import heapq
+import importlib
 import itertools
 import json
 import os
@@ -169,6 +181,14 @@ MAX_STALE_POPS = 64  # outdated heap entries dropped per step at most
 RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this far apart
 MAX_WINDOWS = 64  # completed step windows kept for the next `precopy_plan` at most (the directory uses the last 10)
 MAX_RELEASES = 8  # release_block_pages calls one step makes at most (one per landed range)
+#: The gen source (see the module doc): nixl (the default in unique mode) | none (the default in copy mode, where this
+#: rank owns nothing). The NIC settings of its agent alone, and how long the hello waits for its registration.
+GEN_SOURCE_ENV = "TRTLLM_KV_POOL_GEN_SOURCE"
+GEN_SOURCE_DEVICES_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_UCX_NET_DEVICES"
+GEN_SOURCE_GID_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_GID_INDEX"
+GEN_SOURCE_WAIT_ENV = "TRTLLM_KV_POOL_GEN_SOURCE_WAIT_S"
+GEN_SOURCE_WAIT_S = 300.0
+VF_RAILS = "rdma_vf_rail0:1,rdma_vf_rail1:1,rdma_vf_rail2:1,rdma_vf_rail3:1"
 LOG_FIRST = 20
 LOG_EVERY = 1000
 # block states: whether the pool needs this rank to keep a block's pages
@@ -463,13 +483,16 @@ class GenDirectory:
     with this side's calls. Fields are protocol.FIELDS', no others.
 
     - hello (said by the client at connect): role="gen", machine, instance, rank (this rank in its instance),
-      fingerprint, layout (mover.layout_doc), name. Answer (`hello`): exports {machine: arena export}, fa_grains.
+      fingerprint, layout (mover.layout_doc), name, gen_source (the gen source's description once it registered:
+      kind, name, desc, spans, regions, page_bytes). Answer (`hello`): exports {machine: arena export}, fa_grains.
     - precopy_plan (request): rid, gen [instance, rank, unique_rid], pages. Answer: status ok | wait (the hand-off is
       not registered yet, or no room: ask after wait_s) | gone; quota_bps, due_s, left, wait_s, tasks [[task,
       version, first, count, machine, numa, runs], ...]. Asked when the pre-copy comes due, again after its copies
       ran while `left` > 0, and after a `retry`.
-    - gen_end (request, may be asked again): rid, gen. Answer: status ok | gone (release everything); hold [[first,
-      count], ...] (keep these pages until `landed`; all of them while the hand-off is not registered).
+    - gen_end (request, may be asked again): rid, gen; until an answer heard them also generation and pages
+      {group: [page of block k, or -1 where not held here]}. Answer: status ok | gone (release everything); hold
+      [[first, count], ...] (keep these pages until `landed` and until no reader holds them; all of them while the
+      hand-off is not registered).
     - copied (message): rid, and tasks [task, ...] (every copy of them ran), failed [task, ...] (issuing failed:
       their grains are quarantined, I11) or drained [task, ...] (no copy of this rank's can still write them). The
       directory reads drained before failed: they go in separate messages, failed first.
@@ -680,6 +703,95 @@ class D2HPush:
         return out
 
 
+def pool_spans(kv_cache_manager, device: int) -> List[List[int]]:
+    """[[base, bytes, device], ...] of the KV cache manager's pools (`impl.pool_group_descs`: each pool's slots)."""
+    impl = getattr(kv_cache_manager, "impl", kv_cache_manager)
+    return [[int(p.base_address), int(p.slot_bytes) * int(g.num_slots), int(device)]
+            for g in impl.pool_group_descs for p in g.pools]
+
+
+class NixlGenSource:
+    """The gen source of the NIC (see the module doc): this process's own NIXL agent, made by `__init__` on the
+    calling thread with the NIC's UCX settings for its creation alone (the server's values put back at once), the
+    KV pool's spans registered as VRAM on a thread of its own (seconds for a large pool), and `describe(timeout_s)`,
+    the hello's `gen_source` once the registration is done (None if it failed or did not finish in time: this rank's
+    pages are then not readable, the pre-copy is unchanged). `binding`: tensorrt_llm's transfer-agent binding (or a
+    stand-in with its names); `on_thread`: run first on the registering thread (the engine's CUDA device made current
+    there, as the probes did before registering GPU memory)."""
+
+    kind = "nixl"
+
+    def __init__(self, *, name: str, rank: int, world: int, spans: Sequence[Sequence[int]],
+                 regions: Mapping[int, Sequence[Sequence[int]]], page_bytes: int, binding=None,
+                 net_devices: str = VF_RAILS, gid_index: str = "3", threads: bool = True,
+                 on_thread: Optional[Callable[[], None]] = None):
+        self.name, self.spans = str(name), [[int(x) for x in sp] for sp in spans]
+        self.regions = {str(g): [[int(x) for x in r] for r in rs] for g, rs in regions.items()}
+        self.page_bytes = int(page_bytes)
+        self.env = {"UCX_TLS": "rc,cuda_copy,self", "UCX_IB_GID_INDEX": str(gid_index), "UCX_NET_DEVICES": net_devices}
+        self.error: Optional[str] = None
+        self.register_s: Optional[float] = None
+        self._done = threading.Event()
+        self._desc: Optional[dict] = None
+        self._agent = None
+        self._on_thread = on_thread
+        try:
+            self._b = binding or importlib.import_module("tensorrt_llm.tensorrt_llm_transfer_agent_binding")
+            saved = {k: os.environ.get(k) for k in self.env}
+            os.environ.update(self.env)
+            try:
+                self._agent = self._b.NixlTransferAgent(self._b.BaseAgentConfig(
+                    self.name, True, multi_thread=False, use_listen_thread=False, enable_telemetry=False,
+                    backend_params={"num_threads": "4", "ucx_error_handling_mode": "none"}, rank=int(rank),
+                    world_size=int(world)))
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+        except Exception as exc:  # noqa: BLE001 - no source: this rank's pages are not readable, nothing else changes
+            self._fail(exc)
+            return
+        if threads:
+            threading.Thread(target=self._register, name=f"{self.name}-register", daemon=True).start()
+        else:
+            self._register()
+
+    def _fail(self, exc: BaseException) -> None:
+        self.error = f"{type(exc).__name__}: {exc}"
+        _log("error", f"{self.name}: the NIC gen source failed ({self.error}); this rank's pages are not readable")
+        self._done.set()
+
+    def _register(self) -> None:
+        try:
+            if self._on_thread is not None:
+                self._on_thread()
+            started = time.perf_counter()
+            self._agent.register_memory(self._b.MemoryDescs(self._b.MemoryType.VRAM,
+                                                            [tuple(sp) for sp in self.spans]))
+            self.register_s = round(time.perf_counter() - started, 3)
+            self._desc = {"kind": self.kind, "name": self.name,
+                          "desc": bytes(self._agent.get_local_agent_desc().serialize()).hex(), "spans": self.spans,
+                          "regions": self.regions, "page_bytes": self.page_bytes, "register_s": self.register_s}
+            _log("info", f"{self.name}: KV pool readable by the NIC, {len(self.spans)} spans of "
+                 f"{sum(sp[1] for sp in self.spans) / (1 << 30):.1f} GiB registered in {self.register_s:.1f} s")
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+        finally:
+            self._done.set()
+
+    def describe(self, timeout_s: float = GEN_SOURCE_WAIT_S) -> Optional[dict]:
+        if not self._done.wait(timeout_s):
+            self.error = self.error or f"the registration did not finish in {timeout_s:g} s"
+            _log("error", f"{self.name}: {self.error}; this rank's pages are not readable")
+            return None
+        return self._desc
+
+    def close(self) -> None:
+        self._agent = None  # the agent and its registrations go with the process
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the generation rank's pool
 
@@ -753,6 +865,8 @@ class _Req:
     release_queued: bool = False
     release_failed: bool = False
     partial: bool = False  # some of its pages were released while held
+    generation: int = 0  # the unit's number on this rank, from `take` (its pages are immutable from then on)
+    named: Optional[dict] = None  # the pages the first gen_end names, until an answer heard them
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -775,7 +889,7 @@ class GenPool:
                  tunables: Optional[GenTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, wall: Callable[[], float] = time.time,
                  strict: bool = False, on_close: Optional[Callable[[], None]] = None, path=None,
-                 pool_pages: int = 0):
+                 pool_pages: int = 0, source=None):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -836,6 +950,8 @@ class GenPool:
         self._streak_held = False
         self._streak_quiet = 0  # quiet steps of the current refused-admission streak while pages were held
         self._windows_log: Deque[list] = deque(maxlen=20)  # the last completed step windows (reported)
+        self.source = source  # the gen source (NixlGenSource) or None
+        self._generations = itertools.count(1)
         self._release_q: Deque[_Req] = deque()  # held requests with blocks the pool no longer needs (under the lock)
         self._partial_ok = True  # until a cache without release_block_pages is seen
         self._held_samples: Deque[int] = deque(maxlen=8192)
@@ -996,6 +1112,7 @@ class GenPool:
             st.taken = True
             st.ended_at = self._clock()
             st.landed_at_end = st.landed if lost is None else -1
+            st.generation = next(self._generations)
             self._count("taken")
             if lost is not None:
                 self._lose_locked(st, lost)
@@ -1005,12 +1122,15 @@ class GenPool:
             self._inbox.append(("end", st))
             self._cv.notify_all()
             if self._releasable_locked(st):
+                st.named = {}  # freed now: nothing of it is readable here
                 self._forget_locked(st)
                 return False
             self._held[rid] = st
             st.held_now = st.blocks
             self._held_blocks += st.blocks
             self._count("held")
+            # what the first gen_end names: this rank's page of every block it still holds (-1: not held here)
+            st.named = {str(self.fa_group): np.where(st.blocks_state != DONE, st.pages, -1).tolist()}
             self._queue_release_locked(st)  # what landed during the decode goes at once
             return True
 
@@ -1310,6 +1430,10 @@ class GenPool:
                 t.state = "issued"
         if stale:
             self._count("stale_pops", stale)
+        handed = self._step_pages - left
+        if handed * self.page_bytes > max(self._quota_bytes + 0.5, self.page_bytes):  # never more than the quota
+            self._count("quota_exceeded")
+            self._violation(f"a step handed {handed} pages, the step quota is {self._quota_bytes:.0f} B")
         return pieces
 
     # ---- the data path's callbacks (its thread; short) ----
@@ -1575,9 +1699,16 @@ class GenPool:
             if st.state == "lost":
                 return
         self._count("gen_end")
-        reply = self.directory.request("gen_end", rid=st.urid, gen=list(st.gen))
+        with self._lock:
+            named = st.named
+        fields = {} if named is None else {"generation": st.generation, "pages": named}  # the first one only
+        if named:
+            self._count("gen_end_named_pages", sum(1 for p in named[str(self.fa_group)] if p >= 0))
+        reply = self.directory.request("gen_end", rid=st.urid, gen=list(st.gen), **fields)
         status = reply.get("status")
         with self._lock:
+            if status in ("ok", "gone"):
+                st.named = None  # heard: later gen_ends name nothing
             if status == "ok" and st.landed_at_end >= 0:
                 # The gates' "landed by the end (bytes)": what had landed when the decode ended, over that plus what
                 # the pool still held for this rank in the end's answer (a landing racing the answer counts as held).
@@ -1821,6 +1952,8 @@ class GenPool:
         else:
             self.pump()
         self._report(final=True)
+        if self.source is not None:
+            self.source.close()
         if _ACTIVE is self:
             _ACTIVE = None
         if self._on_close is not None:
@@ -1960,6 +2093,9 @@ def create_for_executor(executor) -> Optional[GenPool]:
     if not socket_path:
         raise ValueError(f"the generation side needs this machine's mover socket ({MOVER_SOCKET_ENV})")
     device_index = torch.cuda.current_device()
+    source = make_gen_source(s, kv_cache_manager, instance=str(instance), rank=rank, device=device_index,
+                             world=int(getattr(getattr(executor, "dist", None), "world_size", 1) or 1),
+                             regions={layout.fa_groups[0]: regions}, page_bytes=page_bytes)  # registers meanwhile
     engine = DriverBatchCopy()
     why = engine.self_test(device_index)
     if why is not None:
@@ -1968,10 +2104,12 @@ def create_for_executor(executor) -> Optional[GenPool]:
     machine = mover.machine
     arenas = RemoteArenas(machine, device=device_index, start=False)  # this machine's arena only: no FABRIC import
     arenas.set_local(mover.import_arena(device=device_index))
-    directory = GenDirectory.connect(
-        s.directory, machine=machine, timeout_s=tun.request_timeout_s,
-        hello={"instance": str(instance), "rank": rank, "fingerprint": layout.fingerprint(),
-               "layout": layout_doc(layout), "name": f"gen:{instance}:{rank}"})
+    hello = {"instance": str(instance), "rank": rank, "fingerprint": layout.fingerprint(),
+             "layout": layout_doc(layout), "name": f"gen:{instance}:{rank}"}
+    described = source.describe(_env_float(GEN_SOURCE_WAIT_ENV, GEN_SOURCE_WAIT_S)) if source is not None else None
+    if described is not None:
+        hello["gen_source"] = described
+    directory = GenDirectory.connect(s.directory, machine=machine, timeout_s=tun.request_timeout_s, hello=hello)
     answer = directory.hello
     if int(answer.get("fa_grains") or grains_for(page_bytes)) != grains_for(page_bytes):
         raise ValueError(f"the directory plans {answer.get('fa_grains')} grains per full-attention page, this "
@@ -1990,9 +2128,31 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    arenas=arenas, copier=BatchCopier(int(stream.cuda_stream), engine=engine, events=CudaEvents(),
                                                      batch_pages=cap, max_inflight=2),
                    quota_gibps=s.precopy_gibps, lead_s=s.precopy_lead_s, tunables=tun,
-                   on_close=release, pool_pages=fa_slots)
+                   on_close=release, pool_pages=fa_slots, source=source)
     directory.on_landed = pool.on_directory_message
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
-         f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}")
+         f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
+         f"{described['kind'] if described else 'none'}")
     return pool.register()
+
+
+def make_gen_source(s, kv_cache_manager, *, instance: str, rank: int, device: int, world: int,
+                    regions: Mapping[int, Sequence[Sequence[int]]], page_bytes: int, binding=None):
+    """The gen source GEN_SOURCE_ENV names (nixl by default in unique mode, none in copy mode: there this rank owns
+    nothing), or None."""
+    kind = os.environ.get(GEN_SOURCE_ENV, "").strip() or ("nixl" if s.unique else "none")
+    if kind == "none":
+        return None
+    if kind != "nixl":
+        raise ValueError(f"{GEN_SOURCE_ENV}={kind!r}: nixl or none")
+    def current_device() -> None:
+        import torch
+
+        torch.cuda.set_device(device)
+
+    return NixlGenSource(name=f"kvpool-gen-{instance}-{rank}", rank=rank, world=world,
+                         spans=pool_spans(kv_cache_manager, device), regions=regions, page_bytes=page_bytes,
+                         binding=binding, net_devices=os.environ.get(GEN_SOURCE_DEVICES_ENV, "").strip() or VF_RAILS,
+                         gid_index=os.environ.get(GEN_SOURCE_GID_ENV, "").strip() or "3",
+                         on_thread=current_device if binding is None else None)
