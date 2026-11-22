@@ -258,9 +258,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "then), again after its copies ran while `left` > 0, and after a `retry`",
         "answer": "status (ok; wait: the hand-off is not registered yet or there is no room, ask after wait_s; gone), "
                   "rid, quota_bps (the instance's pre-copy budget per rank in bytes/s, adaptive on the measured "
-                  "gen step: from TRTLLM_KV_POOL_PRECOPY_GIBPS, x0.85 while the tax -- active over quiet step "
-                  "medians of the last 10 windows -- is above 0.5 % or the p99 tax (pooled active over pooled quiet "
-                  "p99, median over ranks) above 2 %, "
+                  "gen step: from TRTLLM_KV_POOL_PRECOPY_GIBPS, x0.85 while the incremental tax -- active over "
+                  "quiet step medians of the last 10 windows -- is above 0.4 % or the p99 tax (pooled active over "
+                  "pooled quiet p99, median over ranks) above 1.5 % (11-22: margin under the 0.5 / 2 % gate; quiet "
+                  "pauses the pool's write-back only, never hand-offs or change-2 reads), "
                   "x1.1 only while both are under half that, within [0.5, 8] GiB/s), "
                   "quiet [period_s, quiet_s, t0] (every rank's step quota is 0 while (time.time() - t0) mod "
                   "period_s < quiet_s: the tax's baseline), quota_bytes and quota_epoch (what one decode step of "
