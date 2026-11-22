@@ -980,6 +980,9 @@ class _SessionQuiescence:
 
 
 class Sender(SenderBase):
+    #: The unified KV pool's hand-off table (kv_pool/ctx_side.handoff_table), while TRTLLM_KV_POOL is on; else None
+    #: and the pool package is never imported. Class-level so a sender assembled without ``__init__`` has none.
+    _kv_pool_peers = None
     # Time-to-live for orphaned RecvReqInfo entries (seconds).
     # In gen-first ADP broadcast, non-assigned DP ranks accumulate
     # RecvReqInfo that never gets consumed.  Entries older than this
@@ -1003,6 +1006,10 @@ class Sender(SenderBase):
         self._peer_requests: dict = {}
         self._peer_requests_timestamps: dict[int, float] = {}  # unique_rid -> insert time
         self._peer_requests_lock = threading.Lock()
+        if os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off"):
+            from tensorrt_llm._torch.pyexecutor.kv_pool.ctx_side import handoff_table
+
+            self._kv_pool_peers = handoff_table()
         self._messenger = ZMQMessenger(mode="ROUTER")
         self._dealers = {}  # used by listener thread only (single-threaded path)
         self._thread_local = threading.local()  # per-thread DEALER cache for worker threads
@@ -1073,6 +1080,11 @@ class Sender(SenderBase):
                 self._peer_requests[unique_rid] = {}
                 self._peer_requests_timestamps[unique_rid] = time.monotonic()
             self._peer_requests[unique_rid][instance_rank] = req_info
+        peers = getattr(self, "_kv_pool_peers", None)
+        if peers is not None:
+            # The unified KV pool registers the generation rank as the owner at release_transfer, after
+            # TxSession.close -> clear_session has deleted this entry: the peer's identity is copied now.
+            peers.note(unique_rid, req_info.instance_name, instance_rank, req_info.unique_rid)
 
     def _is_req_ready(self, unique_rid: int, expected_count: int) -> bool:
         with self._peer_requests_lock:

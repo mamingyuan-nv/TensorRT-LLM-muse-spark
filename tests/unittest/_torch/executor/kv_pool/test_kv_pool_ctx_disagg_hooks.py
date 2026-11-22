@@ -1,0 +1,198 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The unified KV pool's disaggregation hooks on the context path (TRTLLM_KV_POOL; kv_pool/ctx_side.py), on CPU:
+the coordinator's send gate holds a finished context-only request until its load's read-back verdict and fails a bad
+one through the rank-synchronized error pass; a successful `release_transfer` hands off with the generation peer that
+transfer.py's `_add_req_info` copied; a failed or timed-out one notes its reason for the release of the pages. The
+CPU harness stands in for the disaggregation package, so the tree's coordinator.py is loaded by path and
+`_add_req_info` compiled from transfer.py's source. Each hook has its off case."""
+
+__extra_import_path__ = ["."]
+
+import ast
+import importlib.util
+import os
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+xxhash = pytest.importorskip("xxhash")
+from ctx_fakes import FA, World  # noqa: E402
+from dataplane_fakes import load_kv_pool  # noqa: E402
+
+pytestmark = pytest.mark.cpu_only
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState  # noqa: E402
+
+TREE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(kc.__file__)))))
+
+
+def pool_world(monkeypatch, mode="unique", **kw):
+    monkeypatch.setenv("TRTLLM_KV_POOL", mode)
+    return World(mode=mode, **kw)
+
+
+def load_coordinator(monkeypatch):
+    """The tree's coordinator.py (the CPU harness stands in for the disaggregation package)."""
+    path = os.path.join(TREE, "tensorrt_llm/_torch/disaggregation/orchestration/coordinator.py")
+    name = "tensorrt_llm._torch.disaggregation.orchestration._coordinator_under_test"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.get_unique_rid = lambda req: req.py_disaggregated_params.disagg_request_id
+    return module
+
+
+class Coordinated:
+    """A coordinator over recording stand-ins (transceiver, transfer manager, registry, effects)."""
+
+    def __init__(self, module, requests):
+        self.calls = []
+        self.requests = list(requests)
+        transceiver = SimpleNamespace(
+            pipeline_transfer_enabled=False, kv_transfer_timeout_ms=None, _fp4_mla_bridge_enabled=False,
+            has_retired_send_session=lambda r: False, has_inflight_transfer=lambda r: False,
+            respond_and_send_async=lambda r: self.calls.append(("respond", r.request_id)),
+            check_context_transfer_status=lambda n: SimpleNamespace(error_request_ids=[], completed_request_ids=[]),
+            prepare_context_requests=lambda reqs: None)
+        transfers = SimpleNamespace(start_transfer=lambda r: self.calls.append(("start", r.request_id)),
+                                    end_transfer=lambda r: True, requests_in_transfer=lambda: {},
+                                    has_any_inflight_requests=lambda: False)
+        registry = SimpleNamespace(canceled_request_ids=lambda: [], contains=lambda r: False,
+                                   active_requests=lambda: self.requests, remove=lambda r: None)
+        effects = SimpleNamespace(terminate_request=lambda r: self.calls.append(("terminate", r.request_id)),
+                                  fail_requests=lambda why, reqs, charge_budget=False: self.calls.append(
+                                      ("fail", [r.request_id for r in reqs])),
+                                  stage_transfer_response=lambda *a: None, fail_fatal=lambda why: None)
+        self.coordinator = module.DisaggTransferCoordinator(
+            transceiver=transceiver, transfer_manager=transfers, kv_cache_manager=SimpleNamespace(),
+            dist=SimpleNamespace(world_size=1, rank=0), effects=effects, registry=registry,
+            enable_attention_dp=False, force_terminate_ctx_for_partial_reuse=False)
+
+
+def ctx_request(request_id, urid):
+    return SimpleNamespace(
+        request_id=request_id, py_request_id=request_id, is_context_only_request=True,
+        is_finished_due_to_cancellation=False, is_context_finished=True, is_finished_due_to_length=False,
+        is_child=False, parent_request_id=None, state=LlmRequestState.GENERATION_COMPLETE,
+        py_kv_transfer_timed_out=False, py_disaggregated_params=SimpleNamespace(disagg_request_id=urid))
+
+
+def test_the_coordinator_holds_an_unverified_request_and_hands_off_a_sent_one(monkeypatch):
+    w = pool_world(monkeypatch)
+    try:
+        w.pool.register()
+        module = load_coordinator(monkeypatch)
+        hashes, _ = w.store_chain(1, 6)
+        w.mover.holding = True
+        w.pool.lookup_ahead(1, 501, hashes)
+        w.pump()
+        w.pool.bind(1, 0, 6, {})
+        w.pump()
+        assert w.pool.load(1, [(FA, hashes[b], b) for b in range(6)], w.load_copier).ok
+        req = ctx_request(1, 501)
+        c = Coordinated(module, [req])
+        assert c.coordinator._kv_pool_gate is not None
+        c.coordinator.send_completed_context([req])
+        assert req.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER and c.calls == []
+        c.coordinator.poll_progress_when_idle()  # no verdict yet: still held
+        assert c.calls == []
+        w.mover.run_held()
+        c.coordinator.poll_progress_when_idle()  # the verdict came: sent from the idle poll
+        assert req.state == LlmRequestState.GENERATION_COMPLETE and c.calls == [("start", 1), ("respond", 1)]
+        kc.handoff_table().note(501, "gen0", 2, 501)  # what _add_req_info copied when the peer asked
+        c.coordinator.release_transfer(req)
+        w.pump()
+        assert w.directory.handoffs[0]["gen"] == [["gen0", 2, 501]] and ("terminate", 1) in c.calls
+    finally:
+        w.close()
+
+
+def test_the_coordinator_fails_a_bad_verdict_through_the_error_pass(monkeypatch):
+    import ctypes
+
+    w = pool_world(monkeypatch)
+    try:
+        w.pool.register()
+        module = load_coordinator(monkeypatch)
+        hashes, _ = w.store_chain(1, 6)
+        obj = w.directory.objects[(FA, hashes[1])]
+        address = w.m0.address(obj["runs"][0])
+        ctypes.memmove(address, bytes([ctypes.string_at(address, 1)[0] ^ 0x04]), 1)
+        w.pool.lookup_ahead(1, 501, hashes)
+        w.pump()
+        w.pool.bind(1, 0, 6, {})
+        w.pump()
+        assert w.pool.load(1, [(FA, hashes[b], b) for b in range(6)], w.load_copier).ok
+        req = ctx_request(1, 501)
+        c = Coordinated(module, [req])
+        c.coordinator.send_completed_context([req])
+        assert req.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER and c.calls == []
+        assert 501 in c.coordinator._pending_ctx_transfer_failures
+        c.coordinator.handle_errors_synced()
+        assert req.state == LlmRequestState.DISAGG_TRANS_ERROR and c.calls == [("fail", [1])]
+        w.pump()
+        assert w.directory.lost and w.directory.lost[0]["reason"] == "readback_mismatch"
+        c.coordinator.release_transfer(req)  # a failed one: no hand-off; the first reason noted stays
+        w.pool.release(1, "freed")
+        w.pump()
+        assert not w.directory.handoffs
+        assert [f["reason"] for f in w.directory.ops("load_done") if f["final"]] == ["verify_failed"]
+    finally:
+        w.close()
+
+
+def test_with_the_pool_off_the_coordinator_sends_at_once(monkeypatch):
+    monkeypatch.delenv("TRTLLM_KV_POOL", raising=False)
+    module = load_coordinator(monkeypatch)
+    req = ctx_request(1, 501)
+    c = Coordinated(module, [req])
+    assert c.coordinator._kv_pool_gate is None
+    c.coordinator.send_completed_context([req])
+    assert c.calls == [("start", 1), ("respond", 1)]
+    c.coordinator.release_transfer(req)
+    assert ("terminate", 1) in c.calls
+
+
+def sender_method(name):
+    """A method of transfer.py's Sender, compiled from the tree's source (the harness stands in for the module)."""
+    path = os.path.join(TREE, "tensorrt_llm/_torch/disaggregation/native/transfer.py")
+    tree = ast.parse(open(path).read(), path)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Sender")
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    namespace = {"time": time}
+    exec(compile(ast.Module([fn], []), path, "exec"), namespace)
+    return namespace[name], cls
+
+
+def test_add_req_info_copies_the_peer_for_the_hand_off_and_is_inert_off():
+    add, cls = sender_method("_add_req_info")
+    defaults = [n for n in cls.body if isinstance(n, ast.AnnAssign) or isinstance(n, ast.Assign)]
+    assert any(isinstance(n, ast.Assign) and n.targets[0].id == "_kv_pool_peers" and n.value.value is None
+               for n in defaults)
+    info = SimpleNamespace(instance_name="gen0", instance_rank=3, unique_rid=777)
+    table = kc.HandoffTable()
+    sender = SimpleNamespace(_peer_requests_lock=threading.Lock(), _peer_requests={}, _peer_requests_timestamps={},
+                             _kv_pool_peers=table)
+    add(sender, 501, 3, info)
+    assert sender._peer_requests[501][3] is info and table.take(501) == [("gen0", 3, 777)]
+    off = SimpleNamespace(_peer_requests_lock=threading.Lock(), _peer_requests={}, _peer_requests_timestamps={},
+                          _kv_pool_peers=None)
+    add(off, 501, 3, info)
+    assert off._peer_requests == {501: {3: info}} and len(table) == 0
