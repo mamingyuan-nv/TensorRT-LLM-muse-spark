@@ -140,6 +140,7 @@ TEST(KvCacheManagerV2PhysPieceTest, LargePiecesBackEveryPageAtItsAddress)
     std::mt19937_64 rng(7);
     size_t poolOrdinal = 0;
     size_t numPieces = 0;
+    size_t usedTotal = 0;
     for (auto const& group : manager->poolGroupDescs())
     {
         size_t const numSlots = static_cast<size_t>(group.numSlots);
@@ -164,6 +165,9 @@ TEST(KvCacheManagerV2PhysPieceTest, LargePiecesBackEveryPageAtItsAddress)
             }
             EXPECT_EQ(handles.size(), pieces);
             numPieces += pieces;
+            usedTotal += usedBytes;
+            // Rounding to whole pieces costs each pool less than one piece (the unified pool spec allows 0.75 GiB).
+            EXPECT_LT(pieces * piece - usedBytes, piece);
 
             // Addressing: a distinct word per slot over the whole slot.
             for (size_t slot = 0; slot < numSlots; ++slot)
@@ -208,8 +212,12 @@ TEST(KvCacheManagerV2PhysPieceTest, LargePiecesBackEveryPageAtItsAddress)
         }
     }
     EXPECT_GE(poolOrdinal, 2U);
-    std::printf("[ phys piece ] quota %zu GiB, piece %zu MiB, %zu pools, %zu pieces\n", quota / kGiB, piece / kMiB,
-        poolOrdinal, numPieces);
+    // The quota is split in whole pieces: what the slots do not use is at most one piece (plus a slot) per pool.
+    EXPECT_GE(usedTotal + poolOrdinal * (piece + 3 * kMiB), quota);
+    std::printf("[ phys piece ] quota %zu GiB, piece %zu MiB, %zu pools, %zu pieces, slots use %.3f GiB "
+                "(%.3f GiB not)\n",
+        quota / kGiB, piece / kMiB, poolOrdinal, numPieces, static_cast<double>(usedTotal) / kGiB,
+        static_cast<double>(quota - std::min(quota, usedTotal)) / kGiB);
 
     // A cache whose full-attention pages span many pieces: valid, distinct pages that hold what is written to them
     // through the pool address (pool base + slot * slot bytes, the address another process's mapping uses).
