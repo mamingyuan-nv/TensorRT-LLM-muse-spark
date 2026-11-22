@@ -63,11 +63,31 @@ At the end (a drain without new turns): no request is stuck on either side, no g
 nothing is quarantined, every landing pad slice is back, no grain is orphaned, nothing the host holds is unreachable
 or stranded (Directory.orphan_bytes, reachability).
 
+The pull_lazy arm (World(gen_writeback="pull_lazy"), both topologies): a finished chain stays on its generation rank
+as the one copy -- the next turn reads it there -- until the rank is short of room; then the context machines'
+movers (their exports say writeback) pull its oldest held chains whole into their arenas (land pulls, the real
+Mover through the NIC source), the rank releasing a chain once its pull landed. Each rank's KV cache manager has a
+window pool group (LAZY_WIN_SLOTS) beside the full-attention one, its admission waits until both have its pages --
+the headroom gate's refusal reported to its GenPool as need (report_deficit) --, and the real GenPool sends its
+room. The write-back's NIC reads fail, cannot be stopped -- their late bytes go into grains the directory keeps
+quarantined until the mover says the read ended --, or break on their way now and then (LAZY_NIC_FAULT). In the drain
+every admission needs every page: every held chain is pulled. Checked besides, at the moment it happens:
+  lazy_eager a land pull, or a rank's pre-copy, only of a chain the directory selected, and a chain selected only
+            while its rank's room as the directory heard it is short in a pool group (I23)
+  lazy_order no chain selected before an older held finished chain of its rank (by its first gen_end, I26)
+  lazy_count under one room report no more chains selected than it asks for, whatever landed since (I30)
+  lazy_drop a held finished chain never loses a block for room, an eviction or a lagging pull (I25)
+  sigwait   (every few steps) no held segment waits for its writer's signature longer than a pre-copy's check would:
+            sig_wait_s after its decode ended -- one whose sig was refused, a shared prefix, would hold every reader
+  release   (as above) a held chain's pages are never freed before its pull landed (I24)
+and at the end, nothing held.
+
 Deterministic per seed: one random source, the world's clock everywhere (the directory's wall too -- its quiet
 schedule; the movers' thread pools are waited for in-line). A failing world writes its trace -- every input of the
 directory at its time, with a digest of each answer -- and `replay(path)` drives it through a fresh directory, every
-answer again. With nothing ablated the world passes on 8 seeds, at a bind wait of 1 s and of 0.3 s; with an invariant
-ablated it fails on all 8 (CAUGHT_EVERY_SEED: so far). It found four directory bugs on its way (a decode that ended
+answer again. With nothing ablated the world passes on 8 seeds, at a bind wait of 1 s and of 0.3 s, and its pull_lazy
+arm on 8 seeds of each topology; with an invariant ablated it fails on all 8 (CAUGHT_EVERY_SEED: so far; pull_lazy's,
+LAZY_INVARIANTS, in the pull_lazy arm). It found four directory bugs on its way (a decode that ended
 before its hand-off kept every page held; a planned pre-copy's given-up grains stayed quarantined -- now I19 and I20;
 a request answered `gone` while it still owed its rank a drain; a hand-off that made rows its writer never signs its
 request's own -- blocks its save dedupe left out as owned at its lookup, whose rows went before the hand-off -- so
@@ -81,9 +101,12 @@ import hashlib
 import heapq
 import itertools
 import json
+import math
 import os
 import random
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
@@ -96,7 +119,7 @@ from ctx_fakes import FA_REGIONS as FA_REGIONS_TRUE  # noqa: E402
 from ctx_fakes import WIN_REGIONS as WIN_REGIONS_TRUE  # noqa: E402
 from ctx_fakes import page_data, request_transfers, small_layout, snapshot_blocks  # noqa: E402
 from dataplane_fakes import StreamOrderedCopies, load_kv_pool  # noqa: E402
-from gen_fakes import FakeKvManager, gibps_for  # noqa: E402
+from gen_fakes import FA_PG, WIN_PG, FakeKvManager, gibps_for  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -130,6 +153,23 @@ TOPOLOGIES = {
 OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5, sig_wait_s=0.8, win_timeout_s=1.5,
             lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
             quiet_period_s=3.0, quiet_s=0.2, quota_unit=64 << 10, record_events=True)
+#: The pull_lazy arm (World(gen_writeback="pull_lazy")): the directory's options for it -- a held request asks for a
+#: plan every 0.1 s, the held series every 0.1 s, the marks the pool's (lazy_low, lazy_band 0.10) --, and each
+#: generation rank's window pool group, LAZY_WIN_SLOTS pages (2 a request) beside its GEN_SLOTS full-attention ones:
+#: the window group binds when the requests are short, the full-attention one when they are long.
+LAZY_OPTS = dict(gen_writeback="pull_lazy", lazy_recheck_s=0.1, lazy_series_s=0.1)
+LAZY_WIN_SLOTS = 12
+#: ... and its context machines' arenas, where every pull lands (only the context machines' movers pull: the
+#: generation machines' arenas stay empty). The write-back must find room there by eviction, and a held chain's window
+#: and a chain half landed are not evictable (the room valve never takes a held chain): arenas as small as the d2h
+#: world's fill with them in the drain -- every held chain selected at once -- and the pulls wait for ever. Twice the
+#: d2h world's for G1, and four times for DEP16 (sixteen ranks over this world's two context machines, a quarter of
+#: production's ratio, ctx8 x DEP4 for one DEP16).
+LAZY_CTX_SEGMENTS = {"g1": 2 * CTX_SEGMENTS, "dep16": 4 * CTX_SEGMENTS}
+#: ... and the chance a step makes the next land pull's NIC read fail, unstoppable, or one bit off (each)
+LAZY_NIC_FAULT = 0.02
+#: pull_lazy's invariants: nothing of them runs in the d2h world, the lazy arm catches them
+LAZY_INVARIANTS = ("I23", "I24", "I25", "I26", "I30")
 #: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
 TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
 FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05, not_received=0.04,
@@ -277,6 +317,9 @@ class MoverSim:
         self.w, self.arena, self.machine = world, arena, arena.machine
         self.peer = f"mv:{self.machine}"
         self.mover = km.Mover(arena, layout, threads=1, gen_source=gen_source, pull_areas=pull_areas)
+        self.lock = threading.Lock()  # (the mover's threads reply: `_land_reply`)
+        self.answered: set = set()  # land pulls whose answer came (from `_run`)
+        self.follow_ups: Dict[int, tuple] = {}  # land pull -> the mover's later `landed` (an unsafe one that ended)
         self.q: List[tuple] = []
         self._ids = itertools.count(1)
         self._seq = itertools.count()
@@ -298,6 +341,12 @@ class MoverSim:
     def pushed(self, msg: dict, payload: bytes) -> None:
         if msg.get("gen_sources"):  # MoverServer.on_directory: the generation ranks' sources, for pulls
             self.mover.connect_gen_sources(msg["gen_sources"])
+        if msg.get("op") == "pull":  # pull_lazy's write-back, the directory's alone: a land pull into the arena
+            task = {k: v for k, v in msg.items() if k != "op"}
+            task.update(kind="pull", land=bool(task.get("land", True)))
+            task.setdefault("machine", self.machine)
+            self._queue(task, payload, None)
+            return
         if msg.get("op") != "copied":
             return
         task = {k: v for k, v in msg.items() if k != "op"}
@@ -344,16 +393,54 @@ class MoverSim:
                 byte = ctypes.c_ubyte.from_address(self.arena.address(Grains(self.machine, numa, seg, off, 1)) + 5)
                 byte.value ^= 1
                 self.w.count("land_flips")
-            op, fields, out = self.mover.run(header, payload, timeout=30)
+            if header["kind"] == "pull" and header.get("land"):  # trusted: the directory's (MoverServer)
+                self.w.gen_source.land = True
+                try:
+                    task = self.mover.submit(header, payload, replies=[self._land_reply], trusted=True)
+                    if not task.done.wait(30):
+                        raise km.MoverError(f"land pull {header.get('task')} did not finish in 30 s")
+                finally:
+                    self.w.gen_source.land = False
+                op, fields, out = task.answer
+                if fields.get("pull") == "unsafe" and self.w.unsafe_reads:  # it really ends a few steps later
+                    ended, dsts = self.w.unsafe_reads.pop()
+                    self.w.unsafe_ends.append((self.w.t + self.w.rng.randint(2, 12) * STEP, ended, dsts, self,
+                                               int(header["task"])))
+            else:
+                op, fields, out = self.mover.run(header, payload, timeout=30)
             if header["kind"] == "sign" and fields.get("ok") is not None:
                 self.w.check_scan(self, header, fields)
             if header["kind"] == "pull":
-                self.w.count(f"pulls_{fields['pull']}" + ("" if fields.get("ok") or fields["pull"] != "read"
-                                                           else "_bad"))
+                self.w.count(("land_pulls_" if header.get("land") else "pulls_") + str(fields["pull"]) +
+                             ("" if fields.get("ok") or fields["pull"] != "read" else "_bad"))
             if on_result is not None:
                 on_result(op, fields, out)
-            if fields.get("pull") in (None, "read"):  # MoverServer: a pull that checked nothing is the rank's alone
-                self.w.links.send(self.peer, "dir", dict(fields, op=op), out)
+            if fields.get("pull") in (None, "read") or fields.get("land"):  # MoverServer: a pull that checked
+                self.w.links.send(self.peer, "dir", dict(fields, op=op), out)  # nothing is the rank's alone
+
+    def _land_reply(self, op: str, fields: dict, payload: bytes) -> None:
+        """A land pull's replies, on the mover's threads: its answer (sent by `_run`), then -- an unsafe one, once its
+        read really ended -- the mover's `landed` pull failed, held for the world's step (`follow_up`)."""
+        tid = int(fields.get("task") or 0)
+        with self.lock:
+            if tid in self.answered:
+                self.follow_ups[tid] = (op, dict(fields), payload)
+            else:
+                self.answered.add(tid)
+
+    def follow_up(self, tid: int) -> None:
+        """The mover's follow-up of unsafe land pull `tid`, whose read the world just let end: to the directory."""
+        for _ in range(5000):
+            with self.lock:
+                got = self.follow_ups.pop(tid, None)
+            if got is not None:
+                break
+            time.sleep(0.001)
+        else:
+            self.w.fail("stuck", f"{self.peer}: no follow-up of unsafe land pull {tid} after its read ended")
+        op, fields, payload = got
+        self.w.count("unsafe_follow_ups")
+        self.w.links.send(self.peer, "dir", dict(fields, op=op), payload)
 
     def busy_of(self, header) -> List[Tuple[int, int]]:
         return [(self.arena.address(Grains(self.machine, numa, seg, off, count)), count * GRAIN_BYTES)
@@ -444,6 +531,38 @@ class CtxRank:
         return [self.load_stream, self.save_stream]
 
 
+class NicSource(FakeGenSource):
+    """The context machines' NIC reads of generation HBM in the pull_lazy arm (FakeGenSource). The faults a step
+    plans (`land_faults`) go to the write-back's reads alone -- a land pull reads while `land` is set (MoverSim._run);
+    a next turn's reads into its landing pad are the context side's business --: one fails, one breaks a bit on its
+    way, one cannot be stopped -- its PadUnsafe carries the Event a source sets once the read has really ended
+    (mover.PadUnsafe.ended); the world writes its late bytes over the read's destination and then sets it, a few
+    steps later (World.unsafe_ends)."""
+
+    def __init__(self, world: "World"):
+        super().__init__()
+        self.w = world
+        self.land = False
+        self.land_faults = {"fail": 0, "unsafe": 0, "flip": 0}
+
+    def read(self, instance, rank, generation, pages, dsts, timeout_s):
+        fault = next((f for f, n in self.land_faults.items() if n), None) if self.land else None
+        if fault is not None:
+            self.land_faults[fault] -= 1
+            self.w.count(f"nic_{fault}")
+        if fault == "fail":
+            self.reads.append((instance, int(rank), int(generation), list(pages)))
+            raise RuntimeError("an injected NIC read failure")
+        if fault == "unsafe":
+            self.reads.append((instance, int(rank), int(generation), list(pages)))
+            ended = threading.Event()
+            self.w.unsafe_reads.append((ended, [list(spans) for spans in dsts]))
+            raise km.PadUnsafe("an injected NIC read that could not be stopped", ended=ended)
+        if fault == "flip":
+            self.flip += 1
+        return super().read(instance, rank, generation, pages, dsts, timeout_s)
+
+
 class Readable:
     """A generation rank's gen source as GenPool holds it (gen_side.NixlGenSource): its pages are readable where
     they are; the context machines' movers read them from the rank's Device (World.gen_source)."""
@@ -477,15 +596,17 @@ class GenRank:
         copier = kr.BatchCopier(300 + rank, engine=self.stream, events=self.stream, batch_pages=64, max_inflight=4)
         arenas = kr.RemoteArenas(machine, device=None, start=False)
         arenas.set_local(world.arenas[machine])
-        self.kvm = FakeKvManager(world, rank, self.device)
+        self.kvm = FakeKvManager(world, rank, self.device, **({"win_slots": LAZY_WIN_SLOTS} if world.lazy else {}))
         regions = [(a, n, n) for a, n in self.device.regions(FA, 0)]
+        lazy = dict(writeback="pull_lazy", groups=gs.PoolGroups(layers={FA: (FA_PG, False), WIN: (WIN_PG, True)},
+                                                                fa=FA_PG, win=(WIN_PG, ), stats=self.kvm.stats))
         self.pool = gs.GenPool(directory=link, layout=world.layout, fa_regions=regions, machine=machine,
                                gen=("g", rank), arenas=arenas, copier=copier, quota_gibps=world.gibps, lead_s=0.05,
                                tunables=gs.GenTunables(step_s=STEP * (1 + 0.1 * (rank % 4)), request_timeout_s=0.05,
                                                        retry_s=STEP,
                                                        retry_max_s=4 * STEP),
                                threads=False, clock=lambda: world.t, wall=lambda: world.t, strict=False,
-                               pool_pages=GEN_SLOTS, source=Readable())
+                               pool_pages=GEN_SLOTS, source=Readable(), **(lazy if world.lazy else {}))
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
         self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
@@ -498,7 +619,10 @@ class GenRank:
 class World:
 
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
-                 sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True):
+                 sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h"):
+        if gen_writeback not in ("d2h", "pull_lazy"):
+            raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
+        self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
@@ -518,7 +642,10 @@ class World:
         self.links = Links(self)
         self.gibps = gibps_for(4, STEP)
         self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
-                              precopy_gibps=self.gibps, **OPTS)
+                              precopy_gibps=self.gibps, **OPTS, **(LAZY_OPTS if self.lazy else {}))
+        self.lazy_selected: set = set()  # pull_lazy: the chains (directory rids) the directory selected to pull
+        self.lazy_ended: Dict[str, float] = {}  # pull_lazy: rid -> when the directory took its first gen_end
+        self.lazy_under: Dict[str, tuple] = {}  # pull_lazy: gen "g/<rank>" -> (its room in hand, selections since)
         self.use: Dict[bytes, float] = {}
         self.pinned: Dict[str, set] = {}
         self.lost_seen: set = set()
@@ -531,7 +658,10 @@ class World:
         self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
         self.corrupted: set = set()  # block hashes whose host copy the world flipped a bit of
         self.partial_release = False
-        self.gen_source = FakeGenSource()  # every context machine's mover pulls generation HBM through it
+        self.gen_source = NicSource(self) if self.lazy else FakeGenSource()  # every context machine's mover pulls
+        #                                                                    generation HBM through it
+        self.unsafe_reads: List[tuple] = []  # pull_lazy: (ended, destination spans) of the unstoppable read just made
+        self.unsafe_ends: List[tuple] = []  # ... (when it really ends, ended, spans, its mover, its land pull)
         self.mute: Dict[Tuple[str, str], float] = {}
         self.slow: Dict[Tuple[str, str], int] = {}
         ctx_side, gen_side = TOPOLOGIES[topology]
@@ -541,11 +671,14 @@ class World:
         #: machine 0, 2 and 1, 3 -- a node's GPUs as its export's rows name them, not by the order of the GPUs
         self.gen_gpus = {m: {n: [j for j in range(ranks) if (j % GEN_NUMAS if i % 2 else j * GEN_NUMAS // ranks) == n]
                              for n in range(GEN_NUMAS)} for i, (m, ranks) in enumerate(gen_side)}
+        ctx_segments = LAZY_CTX_SEGMENTS[topology] if self.lazy else CTX_SEGMENTS
         for machine, ranks in ctx_side:
-            a = self.arenas[machine] = ka.AnonArena.create(machine, {0: CTX_SEGMENTS * SEG}, segment_bytes=SEG,
+            a = self.arenas[machine] = ka.AnonArena.create(machine, {0: ctx_segments * SEG}, segment_bytes=SEG,
                                                            lock=False)
             exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
                                                                     pad_grains=PAD_GRAINS)), kind="cumem", pid=1)
+            if self.lazy:  # its arena registered for the write-back: the directory's land pulls go here
+                exports[machine]["writeback"] = True
         for machine, _ranks in gen_side:
             self.arenas[machine] = ka.AnonArena.create(machine, {n: SEGMENTS * SEG for n in range(GEN_NUMAS)},
                                                        segment_bytes=SEG, lock=False)
@@ -690,7 +823,11 @@ class World:
             self.pinned.pop(rid, None)
         if op == "lost":
             self.lost_seen.add(rid)
+        if self.lazy and op == "gen_end":
+            self.lazy_ended.setdefault(rid, self.t)
         self._after(out)
+        if self.lazy:
+            self._check_pulls(out)
         return out
 
     def _landing_parts(self, msg: dict) -> list:
@@ -762,6 +899,9 @@ class World:
                     if seen != int(quota):
                         self.fail("quota", f"epoch {epoch}: quota {quota} and {seen} on ranks of one instance")
                 g = self.gen_by_peer.get(dest)
+                if self.lazy and r is not None and r.drid not in self.lazy_selected:
+                    self.fail("lazy_eager", f"{r.drid}'s rank was planned a pre-copy {m['tasks'][0][:4]} before its "
+                                            "chain was selected: pull_lazy holds it there, the one copy")
                 signed = self.signed.get(r.drid, set()) | self.moved.get(r.drid, set()) if r is not None else None
                 for t in m["tasks"]:
                     self._check_handout(t[4], t[6], f"pre-copy task {t[0]}", busy)
@@ -796,6 +936,70 @@ class World:
                 self.fail("move", f"{e['rid']} moved a segment another end uses too")
             self.moved.setdefault(str(e["rid"]), set()).update(range(e["start"], e["start"] + e["n"]))
             self.count("moves")
+        elif kind == "lazy_select":
+            self._lazy_selected(e)
+        elif kind == "lazy_drop" and any(x in str(e["cause"]) for x in ("room", "evicted", "lazy_lag")):
+            self.fail("lazy_drop", f"{e['rid']}'s held finished chain lost blocks [{e['start']}, "
+                                   f"{e['start'] + e['n']}) for {e['cause']}: never dropped while held -- a pull "
+                                   "waits for room instead")
+
+    def _lazy_selected(self, e: dict) -> None:
+        """pull_lazy: a chain is selected only while its rank's room as the directory heard it is short in a pool
+        group (lazy_eager); never before an older held finished chain of its rank (lazy_order); under one room, at
+        most as many chains as that room asks for (lazy_count)."""
+        rid, key = str(e["rid"]), str(e["gen"])
+        rep = self.d._room.get(key)
+        low, band = self.d.lazy_low, self.d.lazy_band
+        want, short = 0, False
+        for g in ("", "win_"):
+            total, free = (rep[f"{g}total_pages"], rep[f"{g}free_pages"]) if rep is not None else (0, 0)
+            mark = max(low, rep[f"{g}need_pages"] / total) if total > 0 else 0.0
+            if total <= 0 or free >= mark * total:
+                continue
+            short = True
+            n, pages = rep["held_finished"], rep[f"{g}held_finished_pages"]
+            want = max(want, math.ceil((min(1.0, mark + band) * total - free) / (pages / n)) if n and pages else
+                       1 << 30)
+        if not short:
+            self.fail("lazy_eager", f"{rid} selected on {key} while its room was not short: {rep}")
+        rank = int(key.rsplit("/", 1)[1])
+        mine = self.lazy_ended.get(rid)
+        for q, at in self.lazy_ended.items():
+            if q == rid or q in self.lazy_selected or mine is None or at >= mine - 1e-9:
+                continue
+            req = self.d.reqs.get(q)
+            if req is not None and req.gen is not None and int(req.gen[1]) == rank and self.d._lazy_holds(q) and \
+                    any(self.d._pull_only(x, True) for x in self.d._gen_owned(req)):
+                self.fail("lazy_order", f"{rid} selected on {key} before the older held chain {q}")
+        last = self.lazy_under.get(key)
+        n = last[1] + 1 if last is not None and last[0] is rep else 1
+        self.lazy_under[key] = (rep, n)
+        if n > want:
+            self.fail("lazy_count", f"{rid} is chain {n} selected on {key} under one room report, which asks for "
+                                    f"{want}: {rep}")
+        self.lazy_selected.add(rid)
+        self.count("lazy_selected")
+
+    def _unsafe_ended(self) -> None:
+        """pull_lazy: an unstoppable NIC read whose end is due writes its late bytes over its destination -- grains
+        the directory keeps quarantined until the mover says it ended -- then ends; its mover's follow-up goes."""
+        for item in [x for x in self.unsafe_ends if x[0] <= self.t + 1e-12]:
+            self.unsafe_ends.remove(item)
+            _due, ended, dsts, mv, tid = item
+            for spans in dsts:
+                for address, n in spans:
+                    self.cpu_writes(address, n)  # no queued copy may read or write them now
+                    ctypes.memset(address, 0xDD, n)
+            ended.set()
+            mv.follow_up(tid)
+
+    def _check_pulls(self, out) -> None:
+        """pull_lazy: the directory orders a land pull of a chain only once it selected it (lazy_eager)."""
+        for _dest, m, _p in out:
+            if m.get("op") == "pull" and "re" not in m and m.get("land", True) and \
+                    str(m.get("rid")) not in self.lazy_selected:
+                self.fail("lazy_eager", f"a pull of {m.get('rid')}, a chain never selected: pull_lazy pulls only a "
+                                        "short rank's held chains")
 
     def _oracle(self, chain: bytes, n: int, max_end: int) -> Tuple[int, int]:
         """(fa, resume) of the tables, walked independently (the directory world's walk)."""
@@ -1065,7 +1269,15 @@ class World:
     def _hand_off(self, c: CtxRank, t: Turn) -> None:
         g = self.rng.choice(self.gen)
         need = t.n + 2
-        if len(g.kvm._free_slots) < need:
+        if self.lazy:  # the headroom gate over both pool groups: its refusal's need goes into the rank's room
+            short = g.kvm.fits(need)
+            if short:
+                pg = min(short)
+                want, free = short[pg]
+                g.pool.report_deficit(pg, want - free, None, free=free)
+                self.count("admission_waits")
+                return
+        elif len(g.kvm._free_slots) < need:
             return  # the generation rank has no pages for it yet: sent later
         cache = g.kvm.admit(t.rid, need)
         for b in range(t.n):
@@ -1133,6 +1345,18 @@ class World:
             g.kvm.early.clear()
 
     # ---- the checks ----
+
+    def _check_lazy_sigs(self) -> None:
+        """pull_lazy: no held segment waits for its writer's signature longer than a pre-copy's check would -- the
+        directory's sig_wait_s after its decode ended, and a tick -- else every reader of it waits (sigwait)."""
+        late = self.d.sig_wait_s + 0.15
+        for x in self.d.segs.values():
+            if x.owner != kp.GEN or x.full() or x.task is not None:
+                continue
+            req = self.d.reqs.get(x.rid)
+            if req is not None and req.ended_at is not None and self.t - req.ended_at > late:
+                self.fail("sigwait", f"{x.rid}'s blocks [{x.start}, {x.start + x.n}) wait for their writer's "
+                                     f"signatures {self.t - req.ended_at:.2f} s after its decode ended")
 
     def check(self) -> None:
         d = self.d
@@ -1224,6 +1448,8 @@ class World:
                 if not s.busy and s.turns > 0 and s.next_at <= self.t:
                     self._start(s)
         self.links.due()
+        if self.lazy:
+            self._unsafe_ended()
         for mv in self.movers.values():
             mv.run_due()
         if self.rng.random() < FAULTS["land_flip"] / 4:
@@ -1232,6 +1458,13 @@ class World:
             self.rng.choice([mv for m, mv in self.movers.items() if m in self.gen_machines]).flip += 1
         for c in self.ctx:
             self._ctx_step(c)
+        if self.lazy:  # the write-back's NIC reads fail, cannot be stopped, or break on their way now and then
+            for fault in ("fail", "unsafe", "flip"):
+                if self.rng.random() < LAZY_NIC_FAULT:
+                    self.gen_source.land_faults[fault] += 1
+        if self.lazy and not live:  # the drain: an admission would need every page -- every held chain is pulled
+            for g in self.gen:
+                g.pool.report_deficit(FA_PG, GEN_SLOTS, None, free=len(g.kvm._free_slots))
         for g in self.gen:
             self._gen_step(g)
         out = self.d.tick()
@@ -1239,6 +1472,8 @@ class World:
         for dest, m, p in out:
             self.links.send("dir", dest, m, p)
         self._after([])
+        if self.lazy:
+            self._check_pulls(out)
 
     def write_trace(self, why: str) -> str:
         """The trace as JSONL: a header (what made the directory: seed, topology, ablation, fingerprint, budget,
@@ -1272,6 +1507,8 @@ class World:
                 self.step(i < self.steps)
                 if i % 5 == 0:
                     self.check()
+                    if self.lazy:
+                        self._check_lazy_sigs()
             self.check()
             stuck = [t.drid for t in self.turns.values() if not t.done]
             if stuck:
@@ -1279,6 +1516,8 @@ class World:
             held = [g.rank for g in self.gen if g.pool.holds_pages()]
             if held:
                 self.fail("stuck", f"generation ranks {held} still hold pages after the drain")
+            if self.lazy and self.d.lazy_held_bytes():
+                self.fail("stuck", f"held finished chains after the drain: {self.d.lazy_held_bytes()}")
             if any(self.d.quarantine.values()):
                 self.fail("stuck", f"grains still quarantined after the drain: {list(self.d.quarantine)}")
             orphans = self.d.orphan_bytes()
@@ -1346,7 +1585,7 @@ SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
 CAUGHT_EVERY_SEED = ("I1", "I2", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16",
-                     "I17", "I18", "I19", "I21", "I22")
+                     "I17", "I18", "I19", "I21", "I22") + LAZY_INVARIANTS  # (pull_lazy's in the pull_lazy arm)
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
@@ -1379,6 +1618,25 @@ def test_the_clean_world_exercises_every_rule():
             total[k] = total.get(k, 0) + v
     missing = [k for k in EXERCISED if not total.get(k)]
     assert not missing, (missing, total)
+
+
+#: What the pull_lazy arm exercises on every seed of each topology (the directory's counters).
+LAZY_EXERCISED = ("lazy_pull_chains", "lazy_chains_landed", "lazy_short_episodes", "lazy_read_blocks", "room_reports",
+                  "pull_landed", "lazy_pull_binding_fa", "lazy_pull_binding_win")
+
+
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
+    """pull_lazy on both topologies: every check holds -- no pull or pre-copy of a chain never selected, a chain
+    selected only while its rank is short and oldest first, never more than the room asks for, never released before
+    its pull landed nor dropped while held --, chains are held, read there by next turns, selected in shortness
+    episodes of either pool group and pulled through faulty NIC reads, and nothing is held after the drain."""
+    w = World(seed, topology=topology, gen_writeback="pull_lazy").run()
+    print(f"\n[world {topology} pull_lazy {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
+    missing = [k for k in LAZY_EXERCISED if not w.d.counts.get(k)]
+    assert not missing, f"{topology} seed {seed} did not exercise {missing}: {w.d.counts}"
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "admission_waits")), w.stats
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1518,11 +1776,12 @@ def test_a_signing_ring_range_reused_before_the_mover_read_it_is_caught():
     strict=False, reason="not caught on every seed yet: more exposure"))
                                  for i in kd.INVARIANTS])
 def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
-    """Each invariant ablated in the directory (directory.INVARIANTS): the world catches it on all eight seeds."""
+    """Each invariant ablated in the directory (directory.INVARIANTS): the world catches it on all eight seeds --
+    pull_lazy's (LAZY_INVARIANTS) in the pull_lazy arm."""
     missed = []
     for seed in SEEDS:
         try:
-            World(seed, ablate={inv}).run()
+            World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS else {})).run()
             missed.append(seed)
         except Violation:
             pass
