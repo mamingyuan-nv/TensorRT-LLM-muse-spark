@@ -1,0 +1,381 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The mover's `pull` (a context rank's load of pages a generation rank's HBM holds, the lead's decision 11-22): read
+into the rank's landing pad through the mover's GenSource, then checked as a read-back would be, answered `verified`
+with `pull` read / refused / failed / unsafe. Only the pads are ever written; the directory hears only of pulls that
+checked something; the sources the directory forwards are connected ahead.
+
+NixlPullSource (the mover's own NIXL agent, NIXL Python only) against a stand-in of NIXL's API -- the descriptors
+it builds, VMM chunks never crossed, a read that times out waited for until it ended -- and against a real NIXL agent
+pair (DRAM loopback over UCX) when NIXL Python is importable (KVPOOL_TEST_NIXL_PATH may name a directory holding
+it): the generation side's description in tensorrt_llm's AgentDesc format, as gen_side.NixlGenSource publishes it.
+"""
+
+__extra_import_path__ = ["."]
+
+import ctypes
+import os
+import struct
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from ctx_fakes import FA, SEG, Device, FakeGenSource, mover_config, page_data, small_layout, xxh3
+from dataplane_fakes import load_kv_pool
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
+
+PAGE = sum(n for n, _el in ((24 << 10, "e4m3"), (40 << 10, "e4m3")))  # the small layout's full-attention page
+
+
+def rig(source=None, pad_grains=4):
+    """An arena (one node, 4 segments), its hello export with one rank's ring, check area and pad, and a Mover that
+    may write that pad only."""
+    arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
+    export = km.hello_export(arena, mover_config(2, 2, pad_grains=pad_grains))
+    mover = km.Mover(arena, small_layout(), threads=1, gen_source=source, pull_areas=km.pad_areas(export))
+    return arena, export, mover
+
+
+def pull(export, gen_pages, *, rank=0, runs=None, timeout_s=5.0):
+    """A pull of `gen_pages` of generation rank g/`rank` into the first pad grains, one grain a page."""
+    numa, seg, off, _count = km.pad_areas(export)[0]
+    runs = runs or [[[numa, seg, off + j, 1]] for j in range(len(gen_pages))]
+    return {"kind": "pull", "group": FA, "rid": "r1", "version": 0, "machine": "m0", "pages": runs,
+            "source": {"instance": "g", "rank": rank, "generation": 3, "pages": list(gen_pages)},
+            "timeout_s": timeout_s, "meta": {"grants": [5], "stage": "pad"}}
+
+
+def held(source, pages, rank=0, seed=40):
+    """Pages `pages` of generation rank g/`rank`'s HBM: their bytes and writer signatures."""
+    device = source.hbm.setdefault(("g", rank), Device(16))
+    data = {p: page_data(FA, seed + p) for p in pages}
+    for p, b in data.items():
+        device.write(FA, p, b)
+    return data, km.pack_sigs([xxh3(data[p]) for p in pages])
+
+
+def pad_bytes(arena, export, index):
+    numa, seg, off, _count = km.pad_areas(export)[0]
+    return ctypes.string_at(arena.address(Grains("m0", numa, seg, off + index, 1)), PAGE)
+
+
+def test_a_pull_is_read_into_the_pad_then_checked_and_answered_verified():
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    try:
+        data, sigs = held(source, (3, 5))
+        op, fields, _ = mover.run(pull(export, [3, 5]), sigs, timeout=10)
+        assert op == "verified" and fields["ok"] and fields["pull"] == "read" and fields["mismatch_pages"] == 0
+        assert fields["meta"] == {"grants": [5], "stage": "pad"} and fields["read_s"] >= 0
+        assert [pad_bytes(arena, export, i) for i in (0, 1)] == [data[3], data[5]]
+        assert source.reads == [("g", 0, 3, [3, 5])]
+        assert mover.stats()["pulls"]["read"] == 1 and mover.stats()["pulls"]["bytes"] == 2 * PAGE
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_pulled_page_that_differs_from_its_writer_is_a_mismatch_of_the_pull():
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    try:
+        _data, sigs = held(source, (2, 4))
+        source.flip = 1  # one bit off in the first page, on its way
+        _, fields, _ = mover.run(pull(export, [2, 4]), sigs, timeout=10)
+        assert not fields["ok"] and fields["pull"] == "read" and fields["mismatch"] == [0]
+        assert fields["mismatch_pages"] == 1 and mover.stats()["kinds"]["pull"]["mismatch_pages"] == 1
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_read_that_fails_or_may_still_write_is_answered_without_a_check():
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    try:
+        _data, sigs = held(source, (1, ))
+        source.fail = 1
+        _, failed, _ = mover.run(pull(export, [1]), sigs, timeout=10)
+        source.unsafe = 1
+        _, unsafe, _ = mover.run(pull(export, [1]), sigs, timeout=10)
+        for fields, how in ((failed, "failed"), (unsafe, "unsafe")):
+            assert not fields["ok"] and fields["pull"] == how and fields["error"].startswith("pull: ")
+            assert "mismatch_pages" not in fields  # nothing was checked
+        stats = mover.stats()["pulls"]
+        assert (stats["failed"], stats["unsafe"], stats["read"]) == (1, 1, 0)
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_pull_is_refused_without_a_source_outside_a_pad_or_with_its_pages_off():
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    bare = km.Mover(arena, small_layout(), threads=1, pull_areas=km.pad_areas(export))
+    try:
+        _data, sigs = held(source, (1, 2))
+        ring = export["rank_areas"]["0"]["ring"][0]
+        before = ctypes.string_at(arena.address(Grains("m0", ring[0], ring[1], ring[2], 1)), PAGE)
+        cases = {
+            "no gen_source": (bare, pull(export, [1, 2]), sigs),
+            "landing pad": (mover, pull(export, [1], runs=[[[ring[0], ring[1], ring[2], 1]]]), sigs[:8]),
+            "generation pages": (mover, dict(pull(export, [1, 2]), source={"instance": "g", "rank": 0,
+                                                                         "pages": [1]}), sigs),
+            "writer signatures": (mover, pull(export, [1, 2]), sigs[:8]),
+        }
+        for why, (m, header, payload) in cases.items():
+            op, fields, _ = m.run(header, payload, timeout=10)
+            assert op == "verified" and not fields["ok"] and fields["pull"] == "refused", why
+            assert fields["error"].startswith("refused") and why in fields["error"], (why, fields["error"])
+        assert source.reads == []  # nothing was read for a refused pull
+        assert ctypes.string_at(arena.address(Grains("m0", ring[0], ring[1], ring[2], 1)), PAGE) == before
+    finally:
+        bare.close()
+        mover.close()
+        arena.close()
+
+
+def test_the_server_tells_the_directory_only_of_pulls_that_checked_and_connects_forwarded_sources(tmp_path):
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    told = []
+    server = km.MoverServer(mover, str(tmp_path / "mover.sock"), directory=lambda op, f, p: told.append((op, f)))
+    link = km.MoverLink(str(tmp_path / "mover.sock"), fingerprint=mover.fingerprint, rank=0, role="ctx")
+    try:
+        server.on_directory({"op": "hello", "gen_sources": {"g/0": {"kind": "fake"}, "g/1": None}})
+        deadline = time.monotonic() + 10
+        while "g/0" not in source.connected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert source.connected == {"g/0": {"kind": "fake"}} and server.counts["gen_sources"] == 1
+        _data, sigs = held(source, (1, 2))
+        answers, done = [], threading.Semaphore(0)
+        for fail in (False, True):
+            source.fail = int(fail)
+            link.post(pull(export, [1, 2]), sigs, on_result=lambda op, f, p: (answers.append(f), done.release()))
+            assert done.acquire(timeout=10)
+        assert [f["pull"] for f in answers] == ["read", "failed"]
+        assert [(op, f["pull"]) for op, f in told] == [("verified", "read")]  # the failed one is the rank's alone
+    finally:
+        link.close()
+        server.close()
+        mover.close()
+        arena.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# NixlPullSource
+
+
+def agent_desc(blob: bytes, regions=(), handshake: bytes = b"") -> bytes:
+    """tensorrt_llm's AgentDesc::serialize: u64 length + the NIXL metadata, u64 count + (base, total, chunk)
+    triples, u64 length + the bounce handshake."""
+    out = struct.pack("<Q", len(blob)) + blob + struct.pack("<Q", len(regions))
+    for region in regions:
+        out += struct.pack("<QQQ", *region)
+    return out + struct.pack("<Q", len(handshake)) + handshake
+
+
+def test_an_agent_description_is_read_as_tensorrt_llm_serializes_it():
+    blob, regions = b"\x01nixl-metadata\x00", [(1 << 40, 3 << 20, 1 << 20), (2 << 40, 4096, 0)]
+    assert km.parse_agent_desc(agent_desc(blob, regions, b"bounce")) == (blob, regions)
+    assert km.parse_agent_desc(agent_desc(blob)[:-8]) == (blob, [])  # a peer from before the handshake field
+    for cut in (agent_desc(blob)[:5], agent_desc(blob, regions)[:-30], struct.pack("<Q", 99) + b"x"):
+        with pytest.raises(km.MoverError):
+            km.parse_agent_desc(cut)
+
+
+class FakeAgent:
+    """NIXL Python's nixl_agent as NixlPullSource calls it: registrations, remote agents, connections and transfers
+    recorded; a transfer's states come from `states` (one per call of transfer / check_xfer_state, the last one
+    repeating); `release_fails`: release_xfer_handle raises (NIXL keeps a handle it cannot cancel)."""
+
+    def __init__(self, name, config, states=("DONE", ), release_fails=False):
+        self.name, self.config = name, config
+        self.states, self.release_fails = list(states), release_fails
+        self.registered, self.remotes, self.connected, self.xfers, self.released = [], [], [], [], 0
+        self.polls = 0
+
+    def register_memory(self, descs, mem):
+        self.registered.append((mem, list(descs)))
+
+    def add_remote_agent(self, blob):
+        self.remotes.append(blob)
+        return blob.decode()
+
+    def make_connection(self, name):
+        self.connected.append(name)
+
+    def remove_remote_agent(self, name):
+        self.remotes.append(("removed", name))
+
+    def get_xfer_descs(self, descs, mem):
+        return (mem, list(descs))
+
+    def initialize_xfer(self, op, local, remote, name):
+        handle = SimpleNamespace(op=op, local=local, remote=remote, name=name)
+        self.xfers.append(handle)
+        return handle
+
+    def _next(self):
+        self.polls += 1
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def transfer(self, handle):
+        return self._next()
+
+    def check_xfer_state(self, handle):
+        return self._next()
+
+    def release_xfer_handle(self, handle):
+        if self.release_fails:
+            raise RuntimeError("NIXL_ERR_REPOST_ACTIVE")
+        self.released += 1
+
+
+def fake_nixl(**agent):
+    box = []
+
+    def make(name, config):
+        box.append(FakeAgent(name, config, **agent))
+        return box[-1]
+
+    return SimpleNamespace(nixl_agent=make, nixl_agent_config=lambda **kw: kw), box
+
+
+def gen_published(regions, spans, chunks=(), name="kvpool-gen-g-0"):
+    return {"kind": "nixl", "name": name, "desc": agent_desc(name.encode(), chunks).hex(), "spans": spans,
+            "regions": {str(FA): regions}, "page_bytes": PAGE}
+
+
+def test_a_nixl_read_names_every_region_of_a_page_and_never_crosses_a_vmm_chunk():
+    base0, base1, chunk = 1 << 40, 2 << 40, 64 << 10
+    mod, box = fake_nixl()
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod)
+    agent = box[0]
+    assert agent.registered == [("DRAM", [(0x1000, 1 << 20, 0, "")])] and agent.config["backends"] == ["UCX"]
+    src.connect({"g/0": gen_published([[base0, 24 << 10, 24 << 10], [base1, 40 << 10, 40 << 10]],
+                                      [[base0, 1 << 20, 4], [base1, 1 << 20, 5]], [(base1, 1 << 20, chunk)]),
+                 "g/1": {"kind": "fabric"}})
+    assert list(src.peers) == ["g/0"] and agent.connected == ["kvpool-gen-g-0"]
+    src.read("g", 0, 9, [1, 3], [[(0x1000, PAGE)], [(0x1000 + PAGE, PAGE)]], 5.0)
+    xfer, = agent.xfers
+    assert xfer.op == "READ" and xfer.name == "kvpool-gen-g-0" and agent.released == 1
+    assert xfer.local[0] == "DRAM" and xfer.remote[0] == "VRAM"
+    # page 1: region 0 [24K, 48K) of pool 0; region 1 [40K, 80K) of pool 1 crosses the 64 KiB chunk at 64K
+    assert xfer.remote[1] == [(base0 + (24 << 10), 24 << 10, 4), (base1 + (40 << 10), 24 << 10, 5),
+                              (base1 + (64 << 10), 16 << 10, 5), (base0 + (72 << 10), 24 << 10, 4),
+                              (base1 + (120 << 10), 8 << 10, 5), (base1 + (128 << 10), 32 << 10, 5)]
+    assert xfer.local[1] == [(0x1000, 24 << 10, 0), (0x1000 + (24 << 10), 24 << 10, 0),
+                             (0x1000 + (48 << 10), 16 << 10, 0), (0x1000 + PAGE, 24 << 10, 0),
+                             (0x1000 + PAGE + (24 << 10), 8 << 10, 0), (0x1000 + PAGE + (32 << 10), 32 << 10, 0)]
+    with pytest.raises(LookupError):
+        src.read("g", 1, 9, [1], [[(0x1000, PAGE)]], 5.0)  # a rank that published no NIXL source
+    src.connect({"g/0": gen_published([[base0, 24 << 10, 24 << 10]], [[base0, 1 << 20, 4]], name="g0-again")})
+    assert src.peers["g/0"].name == "g0-again" and ("removed", "kvpool-gen-g-0") in agent.remotes
+
+
+@pytest.mark.parametrize("states,release_fails,error", [
+    (("PROC", ) * 6 + ("DONE", ), False, TimeoutError),  # late: waited for until it ended, then failed
+    (("PROC", ), False, km.PadUnsafe),  # never ends: it may still write
+    (("ERR", ), False, RuntimeError),
+    (("ERR", ), True, km.PadUnsafe),  # NIXL keeps its handle
+], ids=["late", "hung", "error", "kept"])
+def test_a_nixl_read_that_does_not_finish_in_time_is_never_left_writing_unannounced(states, release_fails, error):
+    mod, box = fake_nixl(states=states, release_fails=release_fails)
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05)
+    src.connect({"g/0": gen_published([[1 << 40, PAGE, PAGE]], [[1 << 40, 1 << 20, 0]])})
+    with pytest.raises(error):
+        src.read("g", 0, 1, [0], [[(0x1000, PAGE)]], 0.0005)
+    if error is TimeoutError:
+        assert box[0].states == ["DONE"] and box[0].released == 1  # polled on past the timeout until it ended
+    assert src.counts["unsafe"] == int(error is km.PadUnsafe)
+
+
+def ucx_unset(monkeypatch) -> None:
+    """No UCX setting of this process survives the test (make_gen_source writes os.environ itself)."""
+    for env in ("UCX_TLS", "UCX_NET_DEVICES", "UCX_IB_GID_INDEX"):
+        monkeypatch.setenv(env, "")  # recorded first, so that teardown puts back what was there
+        monkeypatch.delenv(env)
+
+
+def test_the_mover_config_makes_the_nixl_source_with_ucx_set_first_and_the_pads_registered(monkeypatch):
+    ucx_unset(monkeypatch)
+    arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
+    try:
+        cfg = dict(mover_config(2, 2, pad_grains=3), gen_source={"kind": "nixl", "net_devices": "mlx5_0:1"})
+        export = km.hello_export(arena, cfg)
+        assert export["pulls"] == "nixl" and "pulls" not in km.hello_export(arena, mover_config(2, 2, pad_grains=3))
+        pads = km.pad_areas(export)
+        mod, box = fake_nixl()
+        src = km.make_gen_source(cfg["gen_source"], arena, pads, fa_group=FA, name="kvpool-mover-m0", nixl=mod)
+        assert isinstance(src, km.NixlPullSource) and os.environ["UCX_TLS"] == "rc,self"
+        assert os.environ["UCX_NET_DEVICES"] == "mlx5_0:1" and "UCX_IB_GID_INDEX" not in os.environ
+        spans = arena.spans([Grains("m0", *run) for run in pads])
+        assert box[0].registered == [("DRAM", [(a, n, 0, "") for a, n in spans])]
+        assert sum(n for _a, n in spans) == 3 * GRAIN_BYTES
+        with pytest.raises(km.MoverError):
+            km.make_gen_source({"kind": "fabric"}, arena, pads, fa_group=FA, name="x", nixl=mod)
+    finally:
+        arena.close()
+
+
+def _real_nixl():
+    extra = os.environ.get("KVPOOL_TEST_NIXL_PATH", "").strip()
+    if extra and extra not in sys.path:
+        sys.path.append(extra)
+    try:
+        return km._nixl_module()
+    except km.MoverError:
+        pytest.skip("NIXL Python is not importable here (KVPOOL_TEST_NIXL_PATH may name a directory holding it)")
+
+
+def test_the_nixl_pull_source_reads_a_generation_ranks_pages_through_a_real_agent(monkeypatch):
+    """A real NIXL agent pair in this process (DRAM loopback over UCX): the "generation rank" registers its two
+    region pools, the second one 64 KiB chunk by chunk as a VMM pool would be, and publishes tensorrt_llm's AgentDesc
+    of its metadata; the mover's source reads pages 1 and 3 -- the second region of page 1 crosses a chunk -- into
+    its pad, byte for byte."""
+    mod = _real_nixl()
+    ucx_unset(monkeypatch)
+    monkeypatch.setenv("UCX_TLS", os.environ.get("KVPOOL_TEST_UCX_TLS", "tcp,sm,self"))
+    chunk = 64 << 10
+    pool0 = np.random.default_rng(1).integers(0, 0x7F, 8 * (24 << 10), dtype=np.uint8)
+    pool1 = np.random.default_rng(2).integers(0, 0x7F, 8 * (40 << 10), dtype=np.uint8)
+    pad = np.zeros(2 * PAGE, dtype=np.uint8)
+    b0, b1, bp = (int(x.ctypes.data) for x in (pool0, pool1, pad))
+    holder = mod.nixl_agent(f"kvpool-gen-test-{os.getpid()}", mod.nixl_agent_config(backends=["UCX"]))
+    holder.register_memory([(b0, pool0.nbytes, 0, "")] + [(b1 + k, min(chunk, pool1.nbytes - k), 0, "")
+                                                         for k in range(0, pool1.nbytes, chunk)], "DRAM")
+    published = {"kind": "nixl", "name": holder.name, "desc": agent_desc(holder.get_agent_metadata(),
+                                                                          [(b1, pool1.nbytes, chunk)]).hex(),
+                 "spans": [[b0, pool0.nbytes, 0], [b1, pool1.nbytes, 0]],
+                 "regions": {str(FA): [[b0, 24 << 10, 24 << 10], [b1, 40 << 10, 40 << 10]]}, "page_bytes": PAGE}
+    src = km.NixlPullSource(f"kvpool-mover-test-{os.getpid()}", [(bp, pad.nbytes)], fa_group=FA, nixl=mod,
+                            remote_mem="DRAM")
+    try:
+        src.connect({"g/0": published})
+        assert list(src.peers) == ["g/0"], src.counts
+        src.read("g", 0, 1, [1, 3], [[(bp, PAGE)], [(bp + PAGE, PAGE)]], 10.0)
+        want = b"".join(pool0[p * (24 << 10):(p + 1) * (24 << 10)].tobytes() +
+                        pool1[p * (40 << 10):(p + 1) * (40 << 10)].tobytes() for p in (1, 3))
+        assert pad.tobytes() == want and src.counts["reads"] == 1 and src.counts["read_errors"] == 0
+    finally:
+        src.close()

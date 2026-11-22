@@ -15,7 +15,7 @@
 """The mover (spec 2.3 / 2.8, M1 item 6): one process per machine that owns the host arena and checks every byte that
 enters or leaves it, on CPU cores of its own -- no lock-step GPU runs any integrity kernel (I9).
 
-Three task kinds, each over whole pages given as grain runs of this machine's arena:
+Four task kinds, each over whole pages given as grain runs of this machine's arena:
 - `sign`: the writer-side signatures of bytes an engine just wrote (the copy-on-save ring, a window snapshot, a
   rewind tail): per page one xxh3_64, plus a non-finite scan. Answer `sig` (full-attention group) or `win_landed`
   (a window group), the signatures as the payload (8 B little-endian per page). Only the writer's own bytes are ever
@@ -24,6 +24,11 @@ Three task kinds, each over whole pages given as grain runs of this machine's ar
   recomputed and compared with the writer's signature, plus the scan. Answer `landed`; only `ok` lets the owner
   change; one bit off in one page refuses the whole task.
 - `readback` (a load's pages copied back into the engine's check area): the same comparison. Answer `verified`.
+- `pull` (a context rank's load of pages a generation rank's HBM holds, a bind's gen_reads): the mover reads them
+  into that rank's landing pad through its GenSource (`NixlPullSource`: the NIC, its own NIXL agent), then the same
+  comparison; answer `verified` with `pull` "read" (the check's verdict is the answer's), "refused" (not attempted),
+  "failed" (nothing more is written) or "unsafe" (the read may still write the pad: the rank never reuses that
+  slice). Only the pads are ever written (`pull_areas`); only a checked piece is copied H2D by the rank.
 One pass per page: each 0.5 MiB piece is hashed and then scanned while it is still in cache. The scan reads every
 region with the element width of the layout (`layout.RegionSpec.element`): FP8 regions as e4m3 (NaN S.1111.111,
 0x7F / 0xFF), BF16 regions by the exponent all ones (Inf / NaN), FP16 / FP32 likewise; u8 regions are not scanned.
@@ -59,6 +64,7 @@ Run by path, without importing tensorrt_llm (the package is loaded from this dir
 import argparse
 import contextlib
 import ctypes
+import importlib
 import itertools
 import json
 import mmap
@@ -71,7 +77,7 @@ import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -92,10 +98,14 @@ from .protocol import GRAIN_BYTES, Grains, encode  # noqa: E402
 
 __all__ = [
     "CHUNK_BYTES",
+    "GenSource",
     "Mover",
     "MoverError",
     "MoverLink",
     "MoverServer",
+    "NixlPullSource",
+    "PULL_STATES",
+    "PadUnsafe",
     "PagePlan",
     "RESULT_OPS",
     "TASK_KINDS",
@@ -104,19 +114,27 @@ __all__ = [
     "hello_export",
     "layout_doc",
     "layout_from_doc",
+    "make_gen_source",
     "nonfinite",
     "pack_sigs",
     "plan_numa_bytes",
     "page_pass",
+    "pad_areas",
+    "parse_agent_desc",
     "unpack_sigs",
 ]
 
-TASK_KINDS = ("sign", "land", "readback")
+TASK_KINDS = ("sign", "land", "readback", "pull")
 #: The answers, protocol messages all (protocol.MESSAGES): sign -> sig (full attention) / win_landed (a window
-#: group), land -> landed, readback -> verified.
+#: group), land -> landed, readback and pull -> verified.
 RESULT_OPS = ("sig", "win_landed", "landed", "verified")
 CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
+#: A pull's answer says how its read went: "read" (then checked: ok / mismatch as any check), "refused" (the task
+#: was not attempted), "failed" (the read ended without every byte; nothing writes the pad any more), "unsafe" (it
+#: may still write the pad: that slice is never reused).
+PULL_STATES = ("read", "refused", "failed", "unsafe")
+PULL_TIMEOUT_S = 10.0  # a pull whose header names no timeout_s
 _U64 = (1 << 64) - 1
 
 
@@ -263,6 +281,250 @@ def layout_doc(layout: PoolLayout) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# pulls: reads of a generation rank's HBM into a context rank's landing pad
+
+
+class PadUnsafe(RuntimeError):
+    """A read that ended without every byte and may still write its destination later (it could not be stopped)."""
+
+
+class GenSource:
+    """How this machine's mover reads a generation rank's HBM pages (a context rank's `pull`, for a bind's gen_reads)
+    into the arena -- the rank's landing pad, where the mover checks them against their writers' signatures before
+    the rank copies anything H2D. One small interface, so a transport drops in without rework: `NixlPullSource` (NIC
+    GPU-direct reads by the mover's own NIXL agent, wired first) or a copy engine over NVLink from FABRIC-imported
+    KVCM v2 pieces (behind this seam, not enabled: its cost on the gen, over the DEP16 all-to-all links, is
+    unmeasured). CPU tests use a fake.
+
+    `connect(sources)`: the generation ranks' published sources, {"instance/rank": source} (their hello's gen_source,
+    as the directory forwards them to movers), connected ahead: a first request to a new peer costs 310-360 ms.
+    `read(instance, rank, generation, pages, dsts, timeout_s)`: page `pages[i]` of that rank's full-attention pool
+    into the spans `dsts[i]` ((address, bytes) in this process, region order), returning once every byte landed;
+    raises on any failure -- `PadUnsafe` when the read may still write `dsts` afterwards -- and nothing of that read
+    is used then. It never reads outside a live grant: the read count the bind took and its generation keep the
+    pages from being reused."""
+
+    def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
+        pass
+
+    def read(self, instance: str, rank: int, generation: int, pages: Sequence[int],
+             dsts: Sequence[Sequence[Tuple[int, int]]], timeout_s: float) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+def pad_areas(export: Mapping[str, Any]) -> List[List[int]]:
+    """Every rank's landing pad of a hello export's rank areas ([numa, segment, offset, count] runs): the only grains
+    a pull may write."""
+    return [[int(x) for x in run] for area in (export.get("rank_areas") or {}).values()
+            for run in (area or {}).get("pad") or ()]
+
+
+def _pair(dst: Sequence[Tuple[int, int]], src: Sequence[Tuple[int, int]]) -> List[Tuple[int, int, int]]:
+    """(dst address, src address, bytes) copying the concatenation of `src` onto the concatenation of `dst`, cut
+    wherever a piece of either side ends."""
+    out, i, j = [], 0, 0
+    da, dn = dst[0] if dst else (0, 0)
+    sa, sn = src[0] if src else (0, 0)
+    while i < len(dst) and j < len(src):
+        n = min(dn, sn)
+        out.append((da, sa, n))
+        da, dn, sa, sn = da + n, dn - n, sa + n, sn - n
+        if dn == 0:
+            i += 1
+            if i < len(dst):
+                da, dn = dst[i]
+        if sn == 0:
+            j += 1
+            if j < len(src):
+                sa, sn = src[j]
+    return out
+
+
+def parse_agent_desc(desc: bytes) -> Tuple[bytes, List[Tuple[int, int, int]]]:
+    """(the NIXL agent metadata, [(base, bytes, chunk bytes), ...] of its VRAM registrations) of tensorrt_llm's
+    AgentDesc serialization, what a generation rank's gen_source "desc" carries: a u64 length and the metadata, a
+    u64 count and (base, total, chunk) u64 triples, then an optional u64 length and the bounce handshake (ignored),
+    little-endian (executor/serializeUtils.h)."""
+    view, at = memoryview(bytes(desc)), 0
+
+    def u64() -> int:
+        nonlocal at
+        if at + 8 > len(view):
+            raise MoverError(f"an agent description cut at byte {at} of {len(view)}")
+        value = struct.unpack_from("<Q", view, at)[0]
+        at += 8
+        return value
+
+    n = u64()
+    if at + n > len(view):
+        raise MoverError(f"an agent description whose metadata ({n} B) runs past its end ({len(view)} B)")
+    blob = bytes(view[at:at + n])
+    at += n
+    count = u64()
+    if count > (len(view) - at) // 24:
+        raise MoverError(f"an agent description naming {count} regions in {len(view) - at} B")
+    regions = [(u64(), u64(), u64()) for _ in range(count)]
+    return blob, regions
+
+
+def _chunks(address: int, nbytes: int, regions: Sequence[Tuple[int, int, int]]) -> List[Tuple[int, int]]:
+    """[address, address + nbytes) cut at the VMM chunk boundaries of the registration holding it: the generation
+    rank registered every chunk on its own, so a request may not cross one."""
+    for base, total, chunk in regions:
+        if base <= address < base + total and 0 < chunk < total:
+            out = []
+            while nbytes > 0:
+                end = min(address + nbytes, base + ((address - base) // chunk + 1) * chunk)
+                out.append((address, end - address))
+                nbytes -= end - address
+                address = end
+            return out
+    return [(address, nbytes)]
+
+
+def _nixl_module():
+    """NIXL's Python package (nixl-cu13, nixl-cu12 or the nixl meta-package): no tensorrt_llm, no torch."""
+    for name in ("nixl_cu13", "nixl_cu12", "nixl"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    raise MoverError("no NIXL Python package (nixl-cu13 / nixl-cu12): this mover cannot pull generation HBM")
+
+
+@dataclass
+class _Peer:
+    name: Any  # what add_remote_agent returned
+    desc: str
+    regions: List[Tuple[int, int, int]]  # the full-attention group's (base, stride, size) per region
+    spans: List[Tuple[int, int, int]]  # (base, bytes, device) the rank registered
+    chunks: List[Tuple[int, int, int]]  # (base, bytes, chunk bytes) of its registrations
+
+    def device_of(self, address: int) -> int:
+        for base, nbytes, device in self.spans:
+            if base <= address < base + nbytes:
+                return device
+        raise LookupError(f"{self.name!r} registered no span holding address {address:#x}")
+
+
+class NixlPullSource(GenSource):
+    """The NIC pull (the lead's decision 11-22, after pool-infra's m0c_nicg_reader.py): the mover's own NIXL agent
+    (NIXL Python: no tensorrt_llm) reads a generation rank's registered KV pool straight into a landing pad of this
+    machine's arena -- every rank's pad registered as DRAM once (`pads`, (address, bytes) in this process). A
+    generation rank's source, as its hello publishes it (gen_side.NixlGenSource): {"kind": "nixl", "name" (its
+    agent), "desc" (hex tensorrt_llm AgentDesc: the NIXL metadata and its registrations' VMM chunks,
+    parse_agent_desc), "spans" [[base, bytes, device], ...], "regions" {fa group: [[base, stride, size], ...]} (page p
+    of region r at base + stride * p), "page_bytes"}. No request crosses a VMM chunk. The process's UCX has no CUDA
+    transport (UCX_TLS=rc,self, set by main before the agent is made): the mover never touches a GPU. `remote_mem`:
+    the sources' memory type (VRAM; DRAM in CPU tests). The agent's calls are serialized here; a read polls its
+    transfer, a timed-out one on until it ended (one still running after `hard_s` is PadUnsafe)."""
+
+    kind = "nixl"
+
+    def __init__(self, name: str, pads: Sequence[Tuple[int, int]], *, fa_group: int, threads: int = 4, nixl=None,
+                 remote_mem: str = "VRAM", hard_s: float = 30.0):
+        mod = nixl if nixl is not None else _nixl_module()
+        self.name = str(name)
+        self.fa_group = int(fa_group)
+        self.remote_mem = str(remote_mem)
+        self.hard_s = float(hard_s)
+        self._lock = threading.Lock()
+        self.agent = mod.nixl_agent(self.name, mod.nixl_agent_config(enable_prog_thread=True, backends=["UCX"],
+                                                                     num_threads=int(threads)))
+        if pads:
+            self.agent.register_memory([(int(a), int(n), 0, "") for a, n in pads], "DRAM")
+        self.peers: Dict[str, _Peer] = {}
+        self.counts = {"connected": 0, "connect_errors": 0, "reads": 0, "read_errors": 0, "timeouts": 0, "unsafe": 0}
+
+    def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
+        for key, src in sources.items():
+            key, src = str(key), dict(src or {})
+            old = self.peers.get(key)
+            if src.get("kind") != self.kind or (old is not None and old.desc == src.get("desc")):
+                continue
+            try:
+                blob, chunks = parse_agent_desc(bytes.fromhex(str(src["desc"])))
+                with self._lock:
+                    if old is not None:  # a generation rank that came back: its new registration replaces the old
+                        self.peers.pop(key, None)
+                        with contextlib.suppress(Exception):
+                            self.agent.remove_remote_agent(old.name)
+                    name = self.agent.add_remote_agent(blob)
+                    with contextlib.suppress(Exception):  # ahead of the first read; else that read connects
+                        self.agent.make_connection(name)
+                regions = [(int(b), int(st), int(n))
+                           for b, st, n in (src.get("regions") or {}).get(str(self.fa_group)) or ()]
+                spans = [(int(b), int(n), int(d)) for b, n, d in src.get("spans") or ()]
+                self.peers[key] = _Peer(name, str(src["desc"]), regions, spans, list(chunks))
+                self.counts["connected"] += 1
+            except Exception as exc:  # noqa: BLE001 - that rank's pages are not readable here; the rest are
+                self.counts["connect_errors"] += 1
+                print(f"[kv-pool mover] gen source {key}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
+    def read(self, instance: str, rank: int, generation: int, pages: Sequence[int],
+             dsts: Sequence[Sequence[Tuple[int, int]]], timeout_s: float) -> None:
+        key = f"{instance}/{int(rank)}"
+        peer = self.peers.get(key)
+        if peer is None:
+            raise LookupError(f"no NIXL source of generation rank {key} (not published or not connected)")
+        if not peer.regions:
+            raise LookupError(f"generation rank {key} published no regions of layer group {self.fa_group}")
+        local, remote = [], []
+        for page, spans in zip(pages, dsts):
+            pieces = [(base + stride * int(page), size) for base, stride, size in peer.regions]
+            for da, sa, n in _pair([(int(a), int(m)) for a, m in spans], pieces):
+                for address, m in _chunks(sa, n, peer.chunks):
+                    local.append((da + address - sa, m, 0))
+                    remote.append((address, m, peer.device_of(address)))
+        with self._lock:
+            handle = self.agent.initialize_xfer("READ", self.agent.get_xfer_descs(local, "DRAM"),
+                                                self.agent.get_xfer_descs(remote, self.remote_mem), peer.name)
+            state = self.agent.transfer(handle)
+        self.counts["reads"] += 1
+        started = time.monotonic()
+        state = self._poll(handle, state, started + float(timeout_s))
+        if state == "DONE":
+            self._release(handle)
+            return
+        if state == "PROC":  # timed out: never cancelled under the NIC's feet -- waited for until it ended
+            self.counts["timeouts"] += 1
+            state = self._poll(handle, state, started + max(self.hard_s, float(timeout_s)))
+            if state == "PROC" or not self._release(handle):
+                self.counts["unsafe"] += 1
+                raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} still runs after "
+                                f"{time.monotonic() - started:.1f} s")
+            raise TimeoutError(f"a NIXL read of {len(pages)} pages of {key} took over {float(timeout_s):g} s")
+        self.counts["read_errors"] += 1
+        if not self._release(handle):
+            self.counts["unsafe"] += 1
+            raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} failed ({state}) and kept its handle")
+        raise RuntimeError(f"a NIXL read of {len(pages)} pages of {key} failed ({state})")
+
+    def _poll(self, handle, state: str, deadline: float) -> str:
+        delay = 0.0001
+        while state == "PROC" and time.monotonic() < deadline:
+            time.sleep(delay)
+            delay = min(delay * 2, 0.005)
+            with self._lock:
+                state = self.agent.check_xfer_state(handle)
+        return state
+
+    def _release(self, handle) -> bool:
+        try:
+            with self._lock:
+                self.agent.release_xfer_handle(handle)
+            return True
+        except Exception:  # noqa: BLE001 - a handle NIXL keeps: its transfer may still be active
+            return False
+
+    def close(self) -> None:
+        self.agent = None  # the agent and its registrations go with the process
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # the mover
 
 
@@ -285,16 +547,23 @@ class _Task:
     error: str = ""
     done: threading.Event = field(default_factory=threading.Event)
     answer: Optional[Tuple[str, dict, bytes]] = None
+    source: Optional[Tuple[str, int, int, List[int]]] = None  # a pull's (instance, rank, generation, pages)
+    pull: str = "refused"  # a pull's PULL_STATES
+    read_s: float = 0.0
 
 
 class Mover:
     """Signs and checks pages of `arena` (this process must have CPU access to it) per `layout`.
 
     `threads`: workers per NUMA node (an int for every node, or {node: n}); `cpus`: {node: cores} the node's
-    workers are pinned to (missing: not pinned)."""
+    workers are pinned to (missing: not pinned). `gen_source`: the GenSource of this machine's pulls (None: every
+    pull is refused); `pull_areas`: the grain runs a pull may write (`pad_areas` of the hello export: the ranks'
+    landing pads); `pull_threads`: pulls read at once (each waits on its transfer)."""
 
     def __init__(self, arena: pool_arena.HostArena, layout: PoolLayout, *, threads=1,
-                 cpus: Optional[Mapping[int, Sequence[int]]] = None, pages_per_job: int = 16):
+                 cpus: Optional[Mapping[int, Sequence[int]]] = None, pages_per_job: int = 16,
+                 gen_source: Optional[GenSource] = None, pull_areas: Sequence[Sequence[int]] = (),
+                 pull_threads: int = 8):
         if not arena.cpu_access:
             raise MoverError("the mover reads the arena with its CPU: it needs CPU access to it")
         self.arena = arena
@@ -316,6 +585,11 @@ class Mover:
             self._node_stats[numa] = {"threads": max(1, int(n)), "cpus": pin, "bytes": 0, "busy_s": 0.0, "jobs": 0}
         self._kind_stats = {k: {"tasks": 0, "pages": 0, "refused": 0, "nonfinite_pages": 0, "mismatch_pages": 0}
                             for k in TASK_KINDS}
+        self.gen_source = gen_source
+        self.pull_areas = [tuple(int(x) for x in run) for run in pull_areas]
+        self._pulls = ThreadPoolExecutor(max_workers=max(1, int(pull_threads)), thread_name_prefix="kvpool-mover-pull")
+        self._connects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvpool-mover-connect")
+        self._pull_stats = {"read": 0, "failed": 0, "unsafe": 0, "refused": 0, "bytes": 0, "read_s": 0.0}
 
     @staticmethod
     def _pin(cpus: Sequence[int]) -> None:
@@ -336,6 +610,9 @@ class Mover:
             self._plan(task, payload)
         except (MoverError, pool_arena.ArenaError, KeyError, TypeError, ValueError) as exc:
             task.error = f"refused: {exc}"
+            if task.kind == "pull":
+                with self._lock:
+                    self._pull_stats["refused"] += 1
             self._finish(task)
             return task
         jobs: List[Tuple[int, List[int]]] = []
@@ -344,11 +621,61 @@ class Mover:
                 jobs[-1][1].append(i)
             else:
                 jobs.append((numa, [i]))
+        if task.kind == "pull":  # read first, on a thread of its own (it waits on the transfer), then checked
+            self._pulls.submit(self._pull, task, jobs)
+            return task
+        self._start(task, jobs)
+        return task
+
+    def _start(self, task: _Task, jobs: List[Tuple[int, List[int]]]) -> None:
         task.results = [None] * len(task.pieces)
         task.left = len(jobs)
         for numa, pages in jobs:
             self._pools[numa].submit(self._job, task, numa, pages)
-        return task
+
+    def _pull(self, task: _Task, jobs: List[Tuple[int, List[int]]]) -> None:
+        """A pull's read into its pad pages, then the same check as a read-back; a read that failed is answered."""
+        instance, rank, generation, pages = task.source
+        timeout = float(task.header.get("timeout_s") or PULL_TIMEOUT_S)
+        started = time.perf_counter()
+        try:
+            self.gen_source.read(instance, rank, generation, pages, task.pieces, timeout)
+            task.pull = "read"
+        except PadUnsafe as exc:
+            task.pull, task.error = "unsafe", f"pull: {exc}"
+        except Exception as exc:  # noqa: BLE001 - a read that failed: answered, never checked
+            task.pull, task.error = "failed", f"pull: {type(exc).__name__}: {exc}"
+        task.read_s = time.perf_counter() - started
+        with self._lock:
+            self._pull_stats[task.pull] += 1
+            self._pull_stats["read_s"] += task.read_s
+            if task.pull == "read":
+                self._pull_stats["bytes"] += len(pages) * task.plan.page_bytes
+        if task.pull != "read":
+            self._finish(task)
+            return
+        try:
+            self._start(task, jobs)
+        except Exception as exc:  # noqa: BLE001 - a pool that is shut down: the pull is answered failed
+            task.pull, task.error = "failed", f"pull: the check could not start: {exc}"
+            self._finish(task)
+
+    def connect_gen_sources(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
+        """The generation ranks' published sources (the directory's `gen_sources`): connected on a thread of their
+        own, ahead of the first pull from them."""
+        if self.gen_source is not None and sources:
+            self._connects.submit(self._connect, dict(sources))
+
+    def _connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
+        try:
+            self.gen_source.connect(sources)
+        except Exception as exc:  # noqa: BLE001 - those ranks' pages are not readable here; nothing else changes
+            print(f"[kv-pool mover] connecting gen sources {sorted(sources)} failed: {exc!r}", file=sys.stderr,
+                  flush=True)
+
+    def _in_pads(self, runs: Sequence[Sequence[int]]) -> bool:
+        return all(any(n == int(r[0]) and s == int(r[1]) and o <= int(r[2]) and int(r[2]) + int(r[3]) <= o + c
+                       for n, s, o, c in self.pull_areas) for r in runs)
 
     def run(self, header: dict, payload: bytes = b"", timeout: Optional[float] = None) -> Tuple[str, dict, bytes]:
         """`submit` and wait: the answer (op, fields, payload)."""
@@ -379,11 +706,21 @@ class Mover:
                 raise MoverError(f"{sum(n for _, n in spans)} B of grains for a {plan.page_bytes} B page")
             task.pieces.append(spans)
             task.numas.append(int(runs[0][0]))  # the job runs on the pool of the node the page starts on
-        if task.kind in ("land", "readback"):
+        if task.kind in ("land", "readback", "pull"):
             task.want = unpack_sigs(payload)
             if len(task.want) != len(pages):
                 raise MoverError(f"{len(task.want)} writer signatures for {len(pages)} pages: a check needs every "
                                  "page's (I12)")
+        if task.kind == "pull":
+            if self.gen_source is None:
+                raise MoverError("this mover reads no generation HBM (no gen_source in its config)")
+            src = h["source"]
+            gen_pages = [int(x) for x in src["pages"]]
+            if len(gen_pages) != len(pages):
+                raise MoverError(f"a pull of {len(gen_pages)} generation pages into {len(pages)} pad pages")
+            if not all(self._in_pads(runs) for runs in pages):
+                raise MoverError("a pull writes only into a rank's landing pad")
+            task.source = (str(src["instance"]), int(src["rank"]), int(src.get("generation", 0)), gen_pages)
 
     # ---- work ----
 
@@ -418,8 +755,11 @@ class Mover:
                   "pages": n, "mover": self.machine}
         if "meta" in h:
             fields["meta"] = h["meta"]
-        op = {"land": "landed", "readback": "verified"}.get(task.kind, task.plan.op if task.plan else "sig")
+        op = {"land": "landed", "readback": "verified", "pull": "verified"}.get(task.kind,
+                                                                                 task.plan.op if task.plan else "sig")
         payload = b""
+        if task.kind == "pull":
+            fields.update(pull=task.pull, read_s=round(task.read_s, 6))
         if task.error:
             fields.update(ok=False, error=task.error)
         else:
@@ -459,11 +799,19 @@ class Mover:
         with self._lock:
             nodes = {n: dict(s, gbps_per_core=round(s["bytes"] / s["busy_s"] / 1e9, 3) if s["busy_s"] else 0.0)
                      for n, s in self._node_stats.items()}
-            return {"nodes": nodes, "kinds": {k: dict(v) for k, v in self._kind_stats.items()}}
+            out = {"nodes": nodes, "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
+                   "pulls": dict(self._pull_stats)}
+        if self.gen_source is not None:
+            out["gen_source"] = dict(getattr(self.gen_source, "counts", {}) or {})
+        return out
 
     def close(self) -> None:
+        self._connects.shutdown(wait=True)
+        self._pulls.shutdown(wait=True)
         for pool in self._pools.values():
             pool.shutdown(wait=True)
+        if self.gen_source is not None:
+            self.gen_source.close()
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -829,12 +1177,28 @@ class MoverServer:
         return reply
 
     def _to_directory(self) -> List[Reply]:
-        return [] if self._directory is None else [self._directory]
+        """Every result to the directory, except a pull that checked nothing (refused, failed, unsafe): the
+        requesting engine's alone -- the source's bytes are not in question."""
+        if self._directory is None:
+            return []
+        directory = self._directory
+
+        def reply(op: str, fields: dict, payload: bytes) -> None:
+            if fields.get("pull") in (None, "read"):
+                directory(op, fields, payload)
+
+        return [reply]
 
     def on_directory(self, msg: dict, payload: bytes = b"") -> None:
-        """A message from the directory: `copied` becomes a landing check answered `landed` to the directory."""
+        """A message from the directory: `copied` becomes a landing check answered `landed` to the directory; the
+        generation ranks' sources it forwards (`gen_sources`, at hello and when one joins) are connected for pulls."""
+        sources = {str(k): v for k, v in (msg.get("gen_sources") or {}).items() if v}
+        if sources:
+            self.counts["gen_sources"] = self.counts.get("gen_sources", 0) + len(sources)
+            self.mover.connect_gen_sources(sources)
         if msg.get("op") != "copied":
-            self.counts["ignored"] += 1
+            if not sources:
+                self.counts["ignored"] += 1
             return
         self.counts["copied"] += 1
         task = {k: v for k, v in msg.items() if k != "op"}
@@ -997,7 +1361,7 @@ def _directory_link(address: str, machine: str, on_message: Callable[[dict, byte
     """The directory connection: client.py's `connect(address, role, machine, on_message, **hello)` returning an
     object with `send(op, payload=b"", **fields)` (the integration contract with the directory client). The hello
     carries this machine's arena export -- without it the directory has no free list for the machine -- and the
-    layout fingerprint."""
+    layout fingerprint. The returned `send` keeps the hello's answer as `send.hello` (its gen_sources)."""
     from . import client  # written with the directory; not part of the data plane
 
     link = client.connect(address, role="mover", machine=machine, on_message=on_message, export=export,
@@ -1007,6 +1371,7 @@ def _directory_link(address: str, machine: str, on_message: Callable[[dict, byte
         encode(op, payload, **fields)  # the op must be in the protocol's catalog
         link.send(op, payload, **fields)
 
+    send.hello = dict(getattr(link, "hello", None) or {})
     return send
 
 
@@ -1019,12 +1384,15 @@ def hello_export(arena: pool_arena.HostArena, cfg: Mapping) -> dict:
     generation machine), and on a context machine the rank areas the mover carves for its ranks (`rank_areas`
     {slots, ring_mib, check_mib, pad_mib (1024)} from the config: per slot -- a rank's device index -- a staging
     ring, a check area and a landing pad for reads of generation HBM at the top of a NUMA node's last segments,
-    ctx_side.carve_rank_areas), listed in `reserved` so the directory never hands them out."""
+    ctx_side.carve_rank_areas), listed in `reserved` so the directory never hands them out; with a `gen_source` in
+    the config, `pulls` names its kind (this machine's mover reads generation HBM for its ranks' loads)."""
     role = str(cfg.get("machine_role", "")).strip()
     if role not in MACHINE_ROLES:
         raise MoverError(f"machine_role {role!r} in the mover's config: one of {MACHINE_ROLES} (readers cap their "
                          "reads from a generation machine)")
     export = dict(arena.export(), machine_role=role)
+    if (cfg.get("gen_source") or {}).get("kind"):
+        export["pulls"] = str(cfg["gen_source"]["kind"])
     areas = cfg.get("rank_areas")
     if role == "ctx" and not areas:
         raise MoverError("a context machine's mover needs rank_areas {slots, ring_mib, check_mib[, pad_mib]} in its "
@@ -1140,6 +1508,23 @@ def _plan_text(r: Mapping) -> str:
             f"socket limit {r['socket_limit_gib']} GiB; arena {r['numa_gib']} GiB per NUMA node")
 
 
+def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: Sequence[Sequence[int]], *,
+                    fa_group: int, name: str, nixl=None) -> GenSource:
+    """The mover's GenSource from its config's `gen_source` {kind "nixl", ucx_tls ("rc,self": no CUDA transport),
+    net_devices, gid_index, threads}: the UCX settings go into this process's environment before the agent is made
+    (the mover is UCX's only user here), the ranks' landing pads (`pads` grain runs) are registered once."""
+    kind = str(cfg.get("kind", ""))
+    if kind != NixlPullSource.kind:
+        raise MoverError(f"gen_source kind {kind!r}: {NixlPullSource.kind}")
+    os.environ["UCX_TLS"] = str(cfg.get("ucx_tls", "rc,self"))
+    for key, env in (("net_devices", "UCX_NET_DEVICES"), ("gid_index", "UCX_IB_GID_INDEX")):
+        if cfg.get(key) not in (None, ""):
+            os.environ[env] = str(cfg[key])
+    spans = arena.spans([Grains(arena.machine, *(int(x) for x in run)) for run in pads])
+    return NixlPullSource(name, spans, fa_group=fa_group, threads=int(cfg.get("threads", 4)), nixl=nixl,
+                          remote_mem=str(cfg.get("remote_mem", "VRAM")))
+
+
 def _tensorrt_llm_imported() -> bool:
     """Whether anything in this process imported tensorrt_llm (the mover must not: no MPI, bindings or GPU state)."""
     return any(name.split(".")[0] == "tensorrt_llm" for name in sys.modules)
@@ -1204,14 +1589,21 @@ def _arena_from_config(cfg: Mapping, machine: str) -> Tuple[pool_arena.HostArena
     return arena, plan_report
 
 
-def _mover_of(arena: pool_arena.HostArena, layout: PoolLayout, cfg: Mapping) -> Mover:
+def _mover_of(arena: pool_arena.HostArena, layout: PoolLayout, cfg: Mapping,
+              pads: Sequence[Sequence[int]] = ()) -> Mover:
+    """The Mover of the config: its threads and cores, and with a `gen_source` its pulls into the ranks' landing
+    pads (`pads`, pad_areas of the hello export: the only grains a pull writes)."""
     cpus = cfg.get("cpus") or {}
     if cpus == "auto":
         n = int(cfg.get("threads", 6))
         cpus = {numa: pool_arena.node_cpus(numa)[-n:] for numa in arena.numa_nodes}
     threads = cfg.get("threads", 6)
     threads = {int(k): int(v) for k, v in threads.items()} if isinstance(threads, dict) else int(threads)
-    return Mover(arena, layout, threads=threads, cpus={int(k): v for k, v in cpus.items()})
+    pulls = dict(cfg.get("gen_source") or {})
+    source = make_gen_source(pulls, arena, pads, fa_group=layout.fa_groups[0] if layout.fa_groups else 0,
+                             name=f"kvpool-mover-{arena.machine}") if pulls else None
+    return Mover(arena, layout, threads=threads, cpus={int(k): v for k, v in cpus.items()}, gen_source=source,
+                 pull_areas=pads, pull_threads=int(pulls.get("pull_threads", 8)))
 
 
 def serve(cfg: Mapping, *, directory: bool = True) -> int:
@@ -1251,15 +1643,21 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
             raise MoverError(f"the arena failed its selftest: {report}")
         if arena.kind in ("anon", "mooncake"):
             arena.allow_readers()
-        mover = _mover_of(arena, layout, cfg)
+        pulls = cfg.get("gen_source") or {}
+        export = hello_export(arena, cfg) if directory or pulls else None
+        pads = pad_areas(export or {})
+        mover = _mover_of(arena, layout, cfg, pads)
         link = None
         if directory:  # the hello carries the export: before any engine is answered (it reads its rank areas there)
-            link = _directory_link(cfg["directory"], machine, server.from_directory,
-                                   export=hello_export(arena, cfg), fingerprint=mover.fingerprint)
+            link = _directory_link(cfg["directory"], machine, server.from_directory, export=export,
+                                   fingerprint=mover.fingerprint)
         answered = server.start(mover, directory=link)
+        # the generation ranks' sources in the hello's answer, connected ahead of the first pull from them
+        server.on_directory({"op": "hello", "gen_sources": (getattr(link, "hello", None) or {}).get("gen_sources")})
         print(json.dumps({"mover": machine, "serving": cfg["socket"], "answered": answered,
                           "tensorrt_llm": _tensorrt_llm_imported(), "machine_role": cfg.get("machine_role"),
-                          "rank_areas": cfg.get("rank_areas")}), flush=True)
+                          "rank_areas": cfg.get("rank_areas"), "pulls": pulls.get("kind"), "pad_runs": len(pads)}),
+              flush=True)
         while True:
             time.sleep(60.0)
             print(json.dumps({"mover": machine, "stats": mover.stats(), "server": server.counts,
@@ -1284,7 +1682,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
     parser.add_argument("--config", help="JSON: machine, arena, numa_bytes or numa_plan, segment_bytes, "
                         "devices_by_numa, layout, socket, engines, attach_timeout_s, threads, cpus, directory, "
-                        "machine_role, rank_areas, mooncake")
+                        "machine_role, rank_areas, gen_source, mooncake")
     parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit (no engines)")
     parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
     parser.add_argument("--bench", action="store_true", help="per-core throughput of the pass, then exit")
