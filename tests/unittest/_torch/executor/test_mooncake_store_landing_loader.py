@@ -26,6 +26,7 @@ test_mooncake_store_load_wait_pages.py and the gate's three stream operations ma
 import threading
 import time
 
+import pytest
 from test_mooncake_store_load_wait_pages import (
     NUM_SLOTS,
     PAGE,
@@ -166,8 +167,12 @@ def test_a_load_the_watchdog_released_copies_nothing_and_is_reported_failed_once
             release.close()
 
 
-def test_a_failed_load_fails_its_ticket_and_its_pass_goes_on(tmp_path, monkeypatch):
-    monkeypatch.setenv(worker_module.RESTART_FAILED_LOADS_ENV, "1")
+@pytest.mark.parametrize("restart", ["1", None], ids=["restart_failed_loads", "without_restarting_failed_loads"])
+def test_a_failed_load_fails_its_ticket_and_its_pass_goes_on(tmp_path, monkeypatch, restart):
+    if restart is None:
+        monkeypatch.delenv(worker_module.RESTART_FAILED_LOADS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(worker_module.RESTART_FAILED_LOADS_ENV, restart)
     with make_harness(tmp_path, monkeypatch, wait_pages=False) as h:
         gate, words, release = gated(h)
         h.store.batch_get_into_multi_buffers = lambda keys, addresses, sizes: [-1 for _ in keys]
@@ -188,6 +193,7 @@ def test_a_failed_load_fails_its_ticket_and_its_pass_goes_on(tmp_path, monkeypat
                 failed = h.worker.get_failed_prefix_loads()
                 time.sleep(0.01)
             assert failed == [13]
+            h.worker._raise_load_error()  # never fatal for an in-pass load: its request restarts
         finally:
             release.close()
 

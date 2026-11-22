@@ -44,6 +44,16 @@ from typing import Callable, Dict, List, Optional
 
 NONE, LOADER, WATCHDOG = 0, 1, 2
 
+#: Set to 1 for in-pass prefix loads (default off): under attention DP with bind-time prefetch
+#: (TRTLLM_SCHED_BIND_PREFETCH) and page waits (TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES), a request bound to a rank that
+#: would otherwise idle computes its first chunk in its bind pass, over its prefix load still in flight; the pass's
+#: forward waits on the GPU before its first decoder layer (PyExecutor._init_in_pass_loads).
+IN_PASS_LOADS_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_LOADS"
+#: At most this many in-pass loads per pass on a rank (default 2).
+IN_PASS_MAX_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_MAX"
+#: A load whose copy has not started this many seconds after its pass opened is released failed (default 2.0).
+IN_PASS_WATCHDOG_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_WATCHDOG_S"
+
 
 def _driver():
     try:
@@ -197,6 +207,14 @@ class LandingGate:
     def wait_on(self, stream: int, number: int) -> None:
         """Make the work enqueued on `stream` after this call wait until pass `number` is released (no CPU block)."""
         self._ops.wait_geq(stream, self._address, number)
+
+    def outcome(self, ticket: LoadTicket) -> Optional[bool]:
+        """None while the load is in flight; True once it landed (its completion event is recorded, so its pass's
+        release follows its bytes), False once it was released without them (watchdog or loader failure)."""
+        with self._lock:
+            if not ticket.done:
+                return None
+            return ticket.event is not None
 
     def failed(self, reservation_id: int) -> bool:
         """Whether a load was released without its bytes (watchdog or loader failure): its request must restart."""
