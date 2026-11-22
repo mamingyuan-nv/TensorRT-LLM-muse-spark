@@ -1,0 +1,963 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The mover (spec 2.3 / 2.8, M1 item 6): one process per machine that owns the host arena and checks every byte that
+enters or leaves it, on CPU cores of its own -- no lock-step GPU runs any integrity kernel (I9).
+
+Three task kinds, each over whole pages given as grain runs of this machine's arena:
+- `sign`: the writer-side signatures of bytes an engine just wrote (the copy-on-save ring, a window snapshot, a
+  rewind tail): per page one xxh3_64, plus a non-finite scan. Answer `sig` (full-attention group) or `win_landed`
+  (a window group), the signatures as the payload (8 B little-endian per page). Only the writer's own bytes are ever
+  signed (I12).
+- `land` (`copied` from the directory: grains another machine wrote, the generation pre-copy): every page's xxh3
+  recomputed and compared with the writer's signature, plus the scan. Answer `landed`; only `ok` lets the owner
+  change; one bit off in one page refuses the whole task.
+- `readback` (a load's pages copied back into the engine's check area): the same comparison. Answer `verified`.
+One pass per page: each 0.5 MiB piece is hashed and then scanned while it is still in cache. The scan reads every
+region with the element width of the layout (`layout.RegionSpec.element`): FP8 regions as e4m3 (NaN S.1111.111,
+0x7F / 0xFF), BF16 regions by the exponent all ones (Inf / NaN), FP16 / FP32 likewise; u8 regions are not scanned.
+A width is never guessed: a region whose element has no rule, or would cut an element, refuses the layout. A page
+may come in several runs (the free list was fragmented): the hash streams over them in order and a region's
+elements are scanned in whichever run they sit.
+
+A task that cannot be checked as asked (another machine's grains, an unknown group, runs short of a page, a land
+or read-back without the writer's signatures) is answered `ok: false` with `error`, never passed (I12).
+
+Tasks reach the mover from the engines of this machine through a shared-memory ring each (`TaskRing`, a memfd the
+mover makes per engine), posted only after the engine's copy events completed (remote.BatchCopier `then=`), and
+from the directory (`copied`, `MoverServer.on_directory`). Pages are split into jobs (`pages_per_job`) run by a
+thread pool per NUMA node, pinned to that node's cores (phase 1's SumThreads: xxh3 and numpy release the GIL);
+`stats()` reports bytes over busy seconds per node, i.e. per core.
+
+Engines of this machine attach over the mover's UNIX socket (SOCK_SEQPACKET, `MoverLink`): the mover answers with
+its arena export, the POSIX FDs of a cuMem arena passed as SCM_RIGHTS, and the FD of a fresh task ring; results of
+their tasks come back on the socket. Every result also goes to the directory (`directory=` callable).
+
+Run by path, without importing tensorrt_llm (the package is loaded from this directory):
+    python3 mover.py --config mover.json          serve (needs the directory client, or --no-directory)
+    python3 mover.py --config mover.json --selftest-only
+    python3 mover.py --bench [--bench-mib 256] [--threads 1,2,4] [--element e4m3]
+"""
+
+import argparse
+import contextlib
+import ctypes
+import itertools
+import json
+import mmap
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+if __package__ in (None, ""):  # run by path: this directory is the package; tensorrt_llm is not imported
+    import importlib.util as _importlib_util
+
+    _HERE = os.path.dirname(os.path.abspath(__file__))
+    _SPEC = _importlib_util.spec_from_file_location("kv_pool", os.path.join(_HERE, "__init__.py"),
+                                                    submodule_search_locations=[_HERE])
+    _PKG = _importlib_util.module_from_spec(_SPEC)
+    sys.modules["kv_pool"] = _PKG
+    _SPEC.loader.exec_module(_PKG)
+    __package__ = "kv_pool"
+
+from . import arena as pool_arena  # noqa: E402
+from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
+from .protocol import GRAIN_BYTES, Grains, encode  # noqa: E402
+
+__all__ = [
+    "CHUNK_BYTES",
+    "Mover",
+    "MoverError",
+    "MoverLink",
+    "MoverServer",
+    "PagePlan",
+    "TASK_KINDS",
+    "TaskRing",
+    "bench",
+    "layout_doc",
+    "layout_from_doc",
+    "nonfinite",
+    "pack_sigs",
+    "page_pass",
+    "unpack_sigs",
+]
+
+TASK_KINDS = ("sign", "land", "readback")
+CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
+LIST_CAP = 64  # page indices listed per result field; the counts are always complete
+_U64 = (1 << 64) - 1
+
+
+class MoverError(RuntimeError):
+    """A task, layout, ring or connection the mover refuses."""
+
+
+def _xxh3():
+    try:
+        import xxhash
+    except ImportError as exc:  # the image has python-xxhash; without it nothing can be signed or checked
+        raise MoverError("the mover needs python-xxhash for its signatures") from exc
+    return xxhash.xxh3_64
+
+
+def pack_sigs(sigs: Sequence[int]) -> bytes:
+    return struct.pack(f"<{len(sigs)}Q", *[int(s) & _U64 for s in sigs])
+
+
+def unpack_sigs(blob: bytes) -> List[int]:
+    if len(blob) % 8:
+        raise MoverError(f"{len(blob)} B of signatures is not whole 8 B words")
+    return list(struct.unpack(f"<{len(blob) // 8}Q", blob))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the pass: xxh3_64 and the non-finite scan, per region with its own element width
+
+#: element -> (how its bits are read, the mask whose bits all set means "not finite")
+_NONFINITE = {"e4m3": (np.dtype(np.uint8), 0x7F), "bf16": (np.dtype("<u2"), 0x7F80),
+              "fp16": (np.dtype("<u2"), 0x7C00), "fp32": (np.dtype("<u4"), 0x7F800000)}
+_UNSCANNED = ("u8", )  # bytes only (no float meaning): never scanned
+
+
+class _Scratch:
+    """Per-thread buffers for the scan (allocating a 0.5 MiB temporary per chunk costs 5x the scan)."""
+
+    def __init__(self):
+        self._bufs: Dict[np.dtype, np.ndarray] = {}
+
+    def get(self, dtype: np.dtype, n: int) -> np.ndarray:
+        buf = self._bufs.get(dtype)
+        if buf is None or buf.size < n:
+            buf = self._bufs[dtype] = np.empty(max(n, CHUNK_BYTES // dtype.itemsize), dtype=dtype)
+        return buf[:n]
+
+
+def nonfinite(buf, element: str, scratch: Optional[_Scratch] = None) -> int:
+    """How many elements of `buf` are not finite when read as `element` (see the module doc). An element without a
+    rule raises: the width is never guessed."""
+    if element in _UNSCANNED:
+        return 0
+    rule = _NONFINITE.get(element)
+    if rule is None:
+        raise MoverError(f"no non-finite rule for {element!r} elements")
+    dtype, mask = rule
+    if len(buf) % dtype.itemsize:
+        raise MoverError(f"{len(buf)} B cuts {element} elements of {dtype.itemsize} B")
+    v = np.frombuffer(buf, dtype=dtype)
+    if not v.size:
+        return 0
+    t = scratch.get(dtype, v.size) if scratch is not None else np.empty_like(v)
+    np.bitwise_and(v, mask, out=t)
+    if int(t.max()) != mask:  # the common case: one reduction says "all finite"
+        return 0
+    return int(np.count_nonzero(t == mask))
+
+
+@dataclass(frozen=True)
+class PagePlan:
+    """A layer group's page as the mover reads it: its bytes are the regions back to back, in layout order."""
+
+    group: int
+    window: Optional[int]
+    page_bytes: int
+    regions: Tuple[Tuple[int, int, str], ...]  # (offset in the page, bytes, element)
+
+    @classmethod
+    def of(cls, g: GroupSpec) -> "PagePlan":
+        offset, regions = 0, []
+        for r in g.regions:
+            if r.element not in _NONFINITE and r.element not in _UNSCANNED:
+                raise MoverError(f"group {g.group_id}: no non-finite rule for {r.element!r}")
+            width = r.element_bytes
+            if offset % width or r.size % width:
+                raise MoverError(f"group {g.group_id}: a {r.element} region at byte {offset} of {r.size} B cuts "
+                                 "elements")
+            regions.append((offset, int(r.size), r.element))
+            offset += int(r.size)
+        if not regions:
+            raise MoverError(f"group {g.group_id} has no regions")
+        return cls(int(g.group_id), g.window, offset, tuple(regions))
+
+    @property
+    def op(self) -> str:
+        """The answer to a sign task of this group."""
+        return "sig" if self.window is None else "win_landed"
+
+
+def page_pass(pieces: Sequence[Tuple[int, int]], plan: PagePlan, scratch: Optional[_Scratch] = None,
+              hasher=None) -> Tuple[int, List[int]]:
+    """(xxh3_64 of the page, non-finite elements per region) over the page's bytes: the first `plan.page_bytes` of
+    the concatenation of `pieces` ((address, bytes) in this process), each chunk hashed then scanned."""
+    h = (hasher or _xxh3())()
+    counts = [0] * len(plan.regions)
+    r, (r_off, r_size, element) = 0, plan.regions[0]
+    r_end = r_off + r_size
+    pos = 0
+    for address, nbytes in pieces:
+        n = min(int(nbytes), plan.page_bytes - pos)
+        if n <= 0:
+            break
+        view = memoryview((ctypes.c_ubyte * n).from_address(int(address))).cast("B")
+        off = 0
+        while off < n:
+            while pos >= r_end:
+                r += 1
+                r_off, r_size, element = plan.regions[r]
+                r_end = r_off + r_size
+            take = min(n - off, r_end - pos, CHUNK_BYTES)
+            chunk = view[off:off + take]
+            h.update(chunk)
+            counts[r] += nonfinite(chunk, element, scratch)
+            off += take
+            pos += take
+    if pos < plan.page_bytes:
+        raise MoverError(f"the runs hold {pos} B of a {plan.page_bytes} B page")
+    return h.intdigest(), counts
+
+
+def layout_from_doc(doc: Mapping) -> PoolLayout:
+    """The PoolLayout of a fingerprint document (`{"tpb": ..., "groups": [[id, window, [[size, stride, element]...]]
+    ...]}`, as layout.PoolLayout.fingerprint builds it): what the mover's config carries."""
+    groups = tuple(GroupSpec(int(gid), None if window is None else int(window),
+                             tuple(RegionSpec(int(size), int(stride), str(el)) for size, stride, el in regions))
+                   for gid, window, regions in doc["groups"])
+    return PoolLayout(int(doc["tpb"]), groups).check()
+
+
+def layout_doc(layout: PoolLayout) -> dict:
+    return {"tpb": layout.tokens_per_block,
+            "groups": [[g.group_id, g.window, [[r.size, r.stride, r.element] for r in g.regions]]
+                       for g in sorted(layout.groups, key=lambda g: g.group_id)]}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the mover
+
+
+Reply = Callable[[str, dict, bytes], None]
+
+
+@dataclass(eq=False)
+class _Task:
+    kind: str
+    header: dict
+    plan: Optional[PagePlan]
+    pieces: List[List[Tuple[int, int]]]
+    want: List[int]
+    replies: List[Reply]
+    started: float
+    numas: List[int] = field(default_factory=list)
+    results: list = field(default_factory=list)
+    left: int = 0
+    busy_s: float = 0.0
+    error: str = ""
+    done: threading.Event = field(default_factory=threading.Event)
+    answer: Optional[Tuple[str, dict, bytes]] = None
+
+
+class Mover:
+    """Signs and checks pages of `arena` (this process must have CPU access to it) per `layout`.
+
+    `threads`: workers per NUMA node (an int for every node, or {node: n}); `cpus`: {node: cores} the node's
+    workers are pinned to (missing: not pinned)."""
+
+    def __init__(self, arena: pool_arena.HostArena, layout: PoolLayout, *, threads=1,
+                 cpus: Optional[Mapping[int, Sequence[int]]] = None, pages_per_job: int = 16):
+        if not arena.cpu_access:
+            raise MoverError("the mover reads the arena with its CPU: it needs CPU access to it")
+        self.arena = arena
+        self.machine = arena.machine
+        self.layout = layout
+        self.fingerprint = layout.fingerprint()
+        self.plans = {g.group_id: PagePlan.of(g) for g in layout.groups}
+        self._hasher = _xxh3()
+        self.pages_per_job = max(1, int(pages_per_job))
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._pools: Dict[int, ThreadPoolExecutor] = {}
+        self._node_stats: Dict[int, dict] = {}
+        for numa in arena.numa_nodes:
+            n = threads.get(numa, 1) if isinstance(threads, Mapping) else threads
+            pin = [int(c) for c in (cpus or {}).get(numa, ())]
+            self._pools[numa] = ThreadPoolExecutor(max_workers=max(1, int(n)), thread_name_prefix=f"kvpool-mover{numa}",
+                                                   initializer=self._pin, initargs=(pin, ))
+            self._node_stats[numa] = {"threads": max(1, int(n)), "cpus": pin, "bytes": 0, "busy_s": 0.0, "jobs": 0}
+        self._kind_stats = {k: {"tasks": 0, "pages": 0, "refused": 0, "nonfinite_pages": 0, "mismatch_pages": 0}
+                            for k in TASK_KINDS}
+
+    @staticmethod
+    def _pin(cpus: Sequence[int]) -> None:
+        if cpus:
+            try:
+                os.sched_setaffinity(0, cpus)  # the calling thread only
+            except OSError:
+                pass
+
+    # ---- intake ----
+
+    def submit(self, header: dict, payload: bytes = b"", replies: Sequence[Reply] = ()) -> _Task:
+        """Check `header` (a task, see the module doc), split it into jobs on the pools of the nodes its pages sit
+        on, and answer through every reply(op, fields, payload) once all jobs ran. Never blocks on the work."""
+        kind = header.get("kind")
+        task = _Task(str(kind), dict(header), None, [], [], list(replies), time.perf_counter())
+        try:
+            self._plan(task, payload)
+        except (MoverError, pool_arena.ArenaError, KeyError, TypeError, ValueError) as exc:
+            task.error = f"refused: {exc}"
+            self._finish(task)
+            return task
+        jobs: List[Tuple[int, List[int]]] = []
+        for i, numa in enumerate(task.numas):
+            if jobs and jobs[-1][0] == numa and len(jobs[-1][1]) < self.pages_per_job:
+                jobs[-1][1].append(i)
+            else:
+                jobs.append((numa, [i]))
+        task.results = [None] * len(task.pieces)
+        task.left = len(jobs)
+        for numa, pages in jobs:
+            self._pools[numa].submit(self._job, task, numa, pages)
+        return task
+
+    def run(self, header: dict, payload: bytes = b"", timeout: Optional[float] = None) -> Tuple[str, dict, bytes]:
+        """`submit` and wait: the answer (op, fields, payload)."""
+        task = self.submit(header, payload)
+        if not task.done.wait(timeout):
+            raise MoverError(f"task {header.get('task')} did not finish in {timeout} s")
+        return task.answer
+
+    def _plan(self, task: _Task, payload: bytes) -> None:
+        h = task.header
+        if task.kind not in TASK_KINDS:
+            raise MoverError(f"unknown task kind {task.kind!r}")
+        if h.get("machine") != self.machine:
+            raise MoverError(f"grains of {h.get('machine')!r}: this mover holds {self.machine}'s arena")
+        plan = self.plans.get(int(h["group"]))
+        if plan is None:
+            raise MoverError(f"layer group {h['group']} is not in this layout")
+        task.plan = plan
+        pages = h["pages"]
+        if not pages:
+            raise MoverError("no pages")
+        for runs in pages:
+            if not runs:
+                raise MoverError("a page without grains")
+            spans = [(self.arena.address(Grains(self.machine, int(r[0]), int(r[1]), int(r[2]), int(r[3]))),
+                      int(r[3]) * GRAIN_BYTES) for r in runs]
+            if sum(n for _, n in spans) < plan.page_bytes:
+                raise MoverError(f"{sum(n for _, n in spans)} B of grains for a {plan.page_bytes} B page")
+            task.pieces.append(spans)
+            task.numas.append(int(runs[0][0]))  # the job runs on the pool of the node the page starts on
+        if task.kind in ("land", "readback"):
+            task.want = unpack_sigs(payload)
+            if len(task.want) != len(pages):
+                raise MoverError(f"{len(task.want)} writer signatures for {len(pages)} pages: a check needs every "
+                                 "page's (I12)")
+
+    # ---- work ----
+
+    def _job(self, task: _Task, numa: int, pages: List[int]) -> None:
+        scratch = getattr(self._tls, "scratch", None)
+        if scratch is None:
+            scratch = self._tls.scratch = _Scratch()
+        started, nbytes, error = time.perf_counter(), 0, ""
+        try:
+            for i in pages:
+                task.results[i] = page_pass(task.pieces[i], task.plan, scratch, self._hasher)
+                nbytes += task.plan.page_bytes
+        except Exception as exc:  # noqa: BLE001 - a page that cannot be read fails its task, never passes
+            error = f"{type(exc).__name__}: {exc}"
+        busy = time.perf_counter() - started
+        with self._lock:
+            s = self._node_stats[numa]
+            s["bytes"] += nbytes
+            s["busy_s"] += busy
+            s["jobs"] += 1
+            task.busy_s += busy
+            task.error = task.error or error
+            task.left -= 1
+            last = task.left == 0
+        if last:
+            self._finish(task)
+
+    def _finish(self, task: _Task) -> None:
+        h = task.header
+        n = len(h.get("pages") or ())
+        fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
+                  "pages": n, "mover": self.machine}
+        if "meta" in h:
+            fields["meta"] = h["meta"]
+        op = {"land": "landed", "readback": "verified"}.get(task.kind, task.plan.op if task.plan else "sig")
+        payload = b""
+        if task.error:
+            fields.update(ok=False, error=task.error)
+        else:
+            sigs = [r[0] for r in task.results]
+            bad = [i for i, r in enumerate(task.results) if any(r[1])]
+            per_region = [sum(r[1][k] for r in task.results) for k in range(len(task.plan.regions))]
+            fields.update(bytes=n * task.plan.page_bytes, nonfinite=sum(per_region), bad=bad[:LIST_CAP],
+                          bad_pages=len(bad), regions=[[el, c] for (_, _, el), c in zip(task.plan.regions,
+                                                                                         per_region)])
+            ok = not bad
+            if task.kind == "sign":
+                payload = pack_sigs(sigs)
+            else:
+                mismatch = [i for i, (got, want) in enumerate(zip(sigs, task.want)) if got != want]
+                fields.update(mismatch=mismatch[:LIST_CAP], mismatch_pages=len(mismatch),
+                              first=[[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:4]])
+                ok = ok and not mismatch
+            fields["ok"] = ok
+        fields.update(busy_s=round(task.busy_s, 6), elapsed_s=round(time.perf_counter() - task.started, 6))
+        with self._lock:
+            k = self._kind_stats.get(task.kind)
+            if k is not None:
+                k["tasks"] += 1
+                k["pages"] += n
+                k["refused"] += int(bool(task.error))
+                k["nonfinite_pages"] += fields.get("bad_pages", 0)
+                k["mismatch_pages"] += fields.get("mismatch_pages", 0)
+        task.answer = (op, fields, payload)
+        task.done.set()
+        for reply in task.replies:
+            try:
+                reply(op, fields, payload)
+            except Exception as exc:  # noqa: BLE001 - one broken receiver must not keep the answer from the others
+                print(f"[kv-pool mover] reply of task {h.get('task')} failed: {exc!r}", file=sys.stderr, flush=True)
+
+    def stats(self) -> dict:
+        with self._lock:
+            nodes = {n: dict(s, gbps_per_core=round(s["bytes"] / s["busy_s"] / 1e9, 3) if s["busy_s"] else 0.0)
+                     for n, s in self._node_stats.items()}
+            return {"nodes": nodes, "kinds": {k: dict(v) for k, v in self._kind_stats.items()}}
+
+    def close(self) -> None:
+        for pool in self._pools.values():
+            pool.shutdown(wait=True)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the task ring: one per engine, a memfd the mover makes; the engine produces, the mover consumes
+
+RING_HEADER = 64
+_RING = struct.Struct("<QQQQ")  # magic, capacity, head (bytes ever put), tail (bytes ever taken)
+_REC = struct.Struct("<IIQ")  # body length, sequence number (low 32 bits), crc32 of sequence + body
+RING_MAGIC = 0x314753414B4C4F50
+_SKIP = 0xFFFFFFFF
+
+
+def _align8(n: int) -> int:
+    return (n + 7) & ~7
+
+
+def _crc(seq: int, body: bytes) -> int:
+    return zlib.crc32(body, zlib.crc32(struct.pack("<I", seq & 0xFFFFFFFF)))
+
+
+class TaskRing:
+    """A single-producer, single-consumer ring of records in shared memory (a memfd).
+
+    Each process maps it with its own TaskRing (the mover makes it; the engine opens the FD it received) and uses
+    one role: `put` (engine) or `get` (mover). A record is [length, sequence, crc][JSON header + payload], 8 B
+    aligned; a record that would not fit before the ring's end is preceded by a skip record. The producer writes
+    the body, then the record header, then the head counter; the consumer takes a record only once its sequence
+    number and crc both match -- a reader on a weakly ordered CPU (Grace) that sees the head before the bytes just
+    tries again -- and moves the tail on only after copying the record out."""
+
+    def __init__(self, capacity: int = 8 << 20, fd: Optional[int] = None):
+        fresh = fd is None
+        if fresh:
+            if capacity < 4096 or capacity % 8:
+                raise MoverError(f"ring capacity {capacity}: a multiple of 8, at least 4096")
+            fd = os.memfd_create("kvpool-task-ring")
+            os.ftruncate(fd, RING_HEADER + capacity)
+        self.fd = int(fd)
+        self._map = mmap.mmap(self.fd, os.fstat(self.fd).st_size)
+        self._words = memoryview(self._map)[:_RING.size].cast("Q")
+        if fresh:
+            self._words[1], self._words[2], self._words[3] = capacity, 0, 0
+            self._words[0] = RING_MAGIC
+        elif self._words[0] != RING_MAGIC or RING_HEADER + self._words[1] != len(self._map):
+            raise MoverError("not a kv-pool task ring")
+        self.capacity = int(self._words[1])
+        self._data = memoryview(self._map)[RING_HEADER:]
+        self._lock = threading.Lock()
+        self._put_seq = 0
+        self._get_seq = 0
+
+    def put(self, header: dict, payload: bytes = b"", timeout: float = 0.0) -> bool:
+        """Append one record (producer); waits up to `timeout` for room, False if there was none. Never drops."""
+        raw = json.dumps(header, separators=(",", ":")).encode()
+        body = struct.pack("<I", len(raw)) + raw + bytes(payload)
+        total = _align8(_REC.size + len(body))
+        cap = self.capacity
+        if total > cap // 2:
+            raise MoverError(f"a {total} B record in a {cap} B ring")
+        deadline = time.monotonic() + float(timeout)
+        with self._lock:
+            while True:
+                head, tail = int(self._words[2]), int(self._words[3])
+                off = head % cap
+                pad = cap - off if cap - off < total else 0
+                if head + pad + total - tail <= cap:
+                    break
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.0002)
+            if pad:
+                if pad >= _REC.size:  # a skip record (it takes a sequence number); less room: skipped implicitly
+                    _REC.pack_into(self._data, off, _SKIP, self._put_seq & 0xFFFFFFFF, _crc(self._put_seq, b""))
+                    self._put_seq += 1
+                head, off = head + pad, 0
+            self._data[off + _REC.size:off + _REC.size + len(body)] = body
+            _REC.pack_into(self._data, off, len(body), self._put_seq & 0xFFFFFFFF, _crc(self._put_seq, body))
+            self._words[2] = head + total
+            self._put_seq += 1
+        return True
+
+    def get(self) -> Optional[Tuple[dict, bytes]]:
+        """The next record (consumer), or None if there is none yet."""
+        cap = self.capacity
+        while True:
+            head, tail = int(self._words[2]), int(self._words[3])
+            if tail >= head:
+                return None
+            off = tail % cap
+            if cap - off < _REC.size:
+                self._words[3] = tail + cap - off
+                continue
+            length, seq, crc = _REC.unpack_from(self._data, off)
+            if seq != self._get_seq & 0xFFFFFFFF:
+                return None  # not visible yet
+            if length == _SKIP:
+                if crc != _crc(seq, b""):
+                    return None
+                self._get_seq += 1
+                self._words[3] = tail + cap - off
+                continue
+            if length > cap - off - _REC.size:
+                return None
+            body = bytes(self._data[off + _REC.size:off + _REC.size + length])
+            if _crc(seq, body) != crc:
+                return None
+            self._get_seq += 1
+            self._words[3] = tail + _align8(_REC.size + length)
+            (hlen, ) = struct.unpack_from("<I", body)
+            return json.loads(body[4:4 + hlen]), body[4 + hlen:]
+
+    def backlog(self) -> int:
+        """Bytes put and not taken yet."""
+        return int(self._words[2]) - int(self._words[3])
+
+    def close(self) -> None:
+        self._words.release()
+        self._data.release()
+        with contextlib.suppress(BufferError):
+            self._map.close()
+        os.close(self.fd)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the mover's UNIX socket: engines of this machine attach, get the arena and a ring, and receive their results
+
+_FRAME = struct.Struct("<IQ")
+MAX_FRAME = 1 << 20
+
+
+def send_frame(sock: socket.socket, header: dict, payload: bytes = b"", fds: Sequence[int] = ()) -> None:
+    """One message on a SOCK_SEQPACKET socket: [header length][payload length][JSON header][payload], with `fds`
+    passed as SCM_RIGHTS."""
+    raw = json.dumps(header, separators=(",", ":")).encode()
+    data = _FRAME.pack(len(raw), len(payload)) + raw + bytes(payload)
+    if len(data) > MAX_FRAME:
+        raise MoverError(f"a {len(data)} B frame (at most {MAX_FRAME})")
+    sent = socket.send_fds(sock, [data], list(fds)) if fds else sock.send(data)
+    if sent != len(data):
+        raise MoverError(f"frame sent {sent} of {len(data)} B")
+
+
+def recv_frame(sock: socket.socket) -> Optional[Tuple[dict, bytes, List[int]]]:
+    """(header, payload, fds) of the next message, None at end of stream."""
+    data, fds, flags, _ = socket.recv_fds(sock, MAX_FRAME, 253)
+    if not data:
+        return None
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+        raise MoverError("a frame or its descriptors were truncated")
+    hlen, plen = _FRAME.unpack_from(data)
+    header = json.loads(data[_FRAME.size:_FRAME.size + hlen])
+    return header, data[_FRAME.size + hlen:_FRAME.size + hlen + plen], list(fds)
+
+
+def _export_frame(export: dict) -> Tuple[dict, List[int]]:
+    """A copy of the export with every POSIX FD replaced by its index into the frame's descriptors, and those FDs."""
+    out = json.loads(json.dumps(export))
+    fds: List[int] = []
+    for key, rows in export.get("numa", {}).items():
+        for i, row in enumerate(rows):
+            if isinstance(row, dict) and row.get("fd") is not None:
+                out["numa"][key][i]["fd"] = len(fds)
+                fds.append(int(row["fd"]))
+    return out, fds
+
+
+@dataclass(eq=False)
+class _Conn:
+    sock: socket.socket
+    ring: TaskRing
+    attach: dict
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    stuck_since: float = 0.0
+    broken: str = ""
+
+
+class MoverServer:
+    """The mover's side of its UNIX socket and task rings: attaches engines, polls their rings, submits their tasks,
+    answers each on its connection and to the directory; takes the directory's `copied` (`on_directory`)."""
+
+    def __init__(self, mover: Mover, path: str, *, directory: Optional[Reply] = None, ring_bytes: int = 8 << 20,
+                 stuck_s: float = 2.0):
+        self.mover = mover
+        self.path = path
+        self._directory = directory
+        self._ring_bytes = int(ring_bytes)
+        self._stuck_s = float(stuck_s)
+        self._conns: List[_Conn] = []
+        self._lock = threading.Lock()
+        self._closed = False
+        self.counts = {"attached": 0, "refused": 0, "tasks": 0, "copied": 0, "ignored": 0, "stuck": 0}
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self._sock.bind(path)
+        self._sock.listen(64)
+        self._threads = [threading.Thread(target=self._accept_loop, name="kvpool-mover-accept", daemon=True),
+                         threading.Thread(target=self._poll_loop, name="kvpool-mover-poll", daemon=True)]
+        for t in self._threads:
+            t.start()
+
+    def _accept_loop(self) -> None:
+        while not self._closed:
+            try:
+                sock, _ = self._sock.accept()
+            except OSError:
+                return
+            try:
+                self._attach(sock)
+            except Exception as exc:  # noqa: BLE001 - one engine's bad attach must not stop the others
+                self.counts["refused"] += 1
+                with contextlib.suppress(Exception):
+                    send_frame(sock, {"op": "refused", "error": f"{exc}"})
+                sock.close()
+
+    def _attach(self, sock: socket.socket) -> None:
+        got = recv_frame(sock)
+        if got is None:
+            raise MoverError("the engine left before attaching")
+        attach = got[0]
+        if attach.get("op") != "attach":
+            raise MoverError(f"expected attach, got {attach.get('op')!r}")
+        if attach.get("fingerprint") != self.mover.fingerprint:
+            raise MoverError(f"layout fingerprint {attach.get('fingerprint')} differs from the mover's "
+                             f"{self.mover.fingerprint} (red team F16)")
+        ring = TaskRing(self._ring_bytes)
+        export, fds = _export_frame(self.mover.arena.export())
+        send_frame(sock, {"op": "attached", "export": export, "ring_fd": len(fds), "machine": self.mover.machine,
+                          "fingerprint": self.mover.fingerprint}, fds=fds + [ring.fd])
+        with self._lock:
+            self._conns.append(_Conn(sock, ring, attach))
+        self.counts["attached"] += 1
+
+    def _poll_loop(self) -> None:
+        idle = 0.0001
+        while not self._closed:
+            busy = False
+            with self._lock:
+                conns = [c for c in self._conns if not c.broken]
+            for c in conns:
+                item = c.ring.get()
+                if item is None:
+                    self._watch_stuck(c)
+                    continue
+                busy = True
+                c.stuck_since = 0.0
+                header, payload = item
+                self.counts["tasks"] += 1
+                self.mover.submit(header, payload, replies=[self._to_engine(c)] + self._to_directory())
+            if busy:
+                idle = 0.0001
+            else:
+                time.sleep(idle)
+                idle = min(0.002, idle * 2)
+
+    def _watch_stuck(self, c: _Conn) -> None:
+        if c.ring.backlog() <= 0:
+            c.stuck_since = 0.0
+            return
+        now = time.monotonic()
+        c.stuck_since = c.stuck_since or now
+        if now - c.stuck_since > self._stuck_s:  # bytes are there but no record matches its crc: refuse loudly
+            c.broken = f"ring of rank {c.attach.get('rank')} stuck for {self._stuck_s} s"
+            self.counts["stuck"] += 1
+            print(f"[kv-pool mover] {c.broken}", file=sys.stderr, flush=True)
+
+    def _to_engine(self, c: _Conn) -> Reply:
+        def reply(op: str, fields: dict, payload: bytes) -> None:
+            with c.lock:
+                try:
+                    send_frame(c.sock, {"op": op, **fields}, payload)
+                except OSError as exc:  # the engine is gone: stop reading its ring
+                    c.broken = f"rank {c.attach.get('rank')}: {exc}"
+                    raise
+
+        return reply
+
+    def _to_directory(self) -> List[Reply]:
+        return [] if self._directory is None else [self._directory]
+
+    def on_directory(self, msg: dict, payload: bytes = b"") -> None:
+        """A message from the directory: `copied` becomes a landing check answered `landed` to the directory."""
+        if msg.get("op") != "copied":
+            self.counts["ignored"] += 1
+            return
+        self.counts["copied"] += 1
+        task = {k: v for k, v in msg.items() if k != "op"}
+        task["kind"] = "land"
+        task.setdefault("machine", self.mover.machine)
+        self.mover.submit(task, payload, replies=self._to_directory())
+
+    def close(self) -> None:
+        self._closed = True
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        self._sock.close()
+        for t in self._threads:
+            t.join(timeout=5.0)
+        with self._lock:
+            conns, self._conns = self._conns, []
+        for c in conns:
+            c.sock.close()
+            c.ring.close()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path)
+
+
+class MoverLink:
+    """An engine's attachment to its machine's mover: the arena export (FDs valid here), its task ring, and a reader
+    of its results. `post` only after the copies the task is about ran (remote.BatchCopier `then=`)."""
+
+    def __init__(self, path: str, *, fingerprint: str, rank: int = -1, role: str = "", timeout_s: float = 30.0):
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self._sock.settimeout(timeout_s)
+        self._sock.connect(path)
+        send_frame(self._sock, {"op": "attach", "fingerprint": fingerprint, "rank": int(rank), "role": role,
+                                "pid": os.getpid()})
+        got = recv_frame(self._sock)
+        if got is None or got[0].get("op") != "attached":
+            raise MoverError(f"the mover refused this engine: {got[0] if got else 'closed'}")
+        header, _, fds = got
+        self._sock.settimeout(None)
+        self.machine = header["machine"]
+        self.export = header["export"]
+        for rows in self.export.get("numa", {}).values():
+            for row in rows:
+                if isinstance(row, dict) and row.get("fd") is not None:
+                    row["fd"] = fds[int(row["fd"])]
+        self.ring = TaskRing(fd=fds[int(header["ring_fd"])])
+        self._ids = 0
+        self._lock = threading.Lock()
+        self._waiting: Dict[int, Callable[[str, dict, bytes], None]] = {}
+        self.unclaimed: List[Tuple[str, dict, bytes]] = []
+        self._reader = threading.Thread(target=self._read_loop, name="kvpool-mover-link", daemon=True)
+        self._reader.start()
+
+    def import_arena(self, **options) -> pool_arena.HostArena:
+        """This machine's arena mapped here (cuMem: by POSIX FD; options as arena.import_export, e.g. device)."""
+        return pool_arena.import_export(self.export, **options)
+
+    def post(self, header: dict, payload: bytes = b"", on_result: Optional[Reply] = None,
+             timeout: float = 5.0) -> int:
+        """Queue a task (its `task` id is assigned here); `on_result(op, fields, payload)` runs on the reader thread.
+        Raises if the ring stayed full for `timeout` s (a mover that cannot keep up is a stall, never a drop)."""
+        with self._lock:
+            self._ids += 1
+            task_id = self._ids
+            if on_result is not None:
+                self._waiting[task_id] = on_result
+        if not self.ring.put(dict(header, task=task_id, machine=self.machine), payload, timeout=timeout):
+            with self._lock:
+                self._waiting.pop(task_id, None)
+            raise MoverError(f"the mover's ring stayed full for {timeout} s")
+        return task_id
+
+    def _read_loop(self) -> None:
+        while True:
+            try:
+                got = recv_frame(self._sock)
+            except OSError:
+                return
+            if got is None:
+                return
+            header, payload, _ = got
+            op = header.pop("op")
+            with self._lock:
+                cb = self._waiting.pop(header.get("task"), None)
+            if cb is None:
+                self.unclaimed.append((op, header, payload))
+            else:
+                cb(op, header, payload)
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        self._sock.close()
+        self._reader.join(timeout=5.0)
+        self.ring.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# throughput and the command line
+
+
+def bench(nbytes: int = 256 << 20, threads: Sequence[int] = (1, ), element: str = "e4m3",
+          cpus: Optional[Sequence[int]] = None, reps: int = 3) -> List[dict]:
+    """GB/s of the pass (xxh3 + scan of `element`, 1 MiB pages) over `nbytes` of finite data, per thread count,
+    each worker pinned to its own core of `cpus` (default: this process's): the best of `reps` as wall GB/s and as
+    GB/s per busy core."""
+    rng = np.random.default_rng(7)
+    data = rng.integers(0, 0x7E, int(nbytes), dtype=np.uint8)  # finite in every width (no exponent all ones)
+    base = int(data.ctypes.data)
+    page = 1 << 20
+    plan = PagePlan(0, None, page, ((0, page, element), ))
+    hasher = _xxh3()
+    allowed = sorted(cpus if cpus else os.sched_getaffinity(0))
+    out = []
+    for n in threads:
+        tls = threading.local()
+        slots = itertools.count()
+
+        def init():
+            with contextlib.suppress(OSError):
+                os.sched_setaffinity(0, [allowed[next(slots) % len(allowed)]])
+            tls.scratch = _Scratch()
+
+        def work(lo: int, hi: int) -> float:
+            t0 = time.perf_counter()
+            for o in range(lo, hi, page):
+                page_pass([(base + o, page)], plan, tls.scratch, hasher)
+            return time.perf_counter() - t0
+
+        step = -(-int(nbytes) // int(n) // page) * page
+        best = None
+        with ThreadPoolExecutor(max_workers=int(n), initializer=init) as pool:
+            for _ in range(reps):
+                t0 = time.perf_counter()
+                busy = sum(f.result() for f in [pool.submit(work, lo, min(lo + step, int(nbytes)))
+                                                for lo in range(0, int(nbytes), step)])
+                wall = time.perf_counter() - t0
+                if best is None or wall < best[0]:
+                    best = (wall, busy)
+        out.append({"threads": int(n), "element": element, "gbps": round(nbytes / best[0] / 1e9, 2),
+                    "gbps_per_core": round(nbytes / best[1] / 1e9, 2)})
+    return out
+
+
+def _directory_link(address: str, machine: str, on_message: Callable[[dict, bytes], None]) -> Reply:
+    """The directory connection: client.py's `connect(address, role, machine, on_message)` returning an object with
+    `send(op, payload=b"", **fields)` (the integration contract with the directory client)."""
+    from . import client  # written with the directory; not part of the data plane
+
+    link = client.connect(address, role="mover", machine=machine, on_message=on_message)
+
+    def send(op: str, fields: dict, payload: bytes) -> None:
+        encode(op, payload, **fields)  # the op must be in the protocol's catalog
+        link.send(op, payload, **fields)
+
+    return send
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
+    parser.add_argument("--config", help="JSON: machine, arena, numa_bytes, segment_bytes, devices_by_numa, layout, "
+                        "socket, threads, cpus, directory, mooncake")
+    parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit")
+    parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
+    parser.add_argument("--bench", action="store_true", help="per-core throughput of the pass, then exit")
+    parser.add_argument("--bench-mib", type=int, default=256)
+    parser.add_argument("--threads", default="1")
+    parser.add_argument("--element", default="e4m3")
+    args = parser.parse_args(argv)
+    if args.bench:
+        for row in bench(args.bench_mib << 20, [int(t) for t in args.threads.split(",")], args.element):
+            print(json.dumps(row), flush=True)
+        return 0
+    if not args.config:
+        parser.error("--config is required unless --bench")
+    with open(args.config) as f:
+        cfg = json.load(f)
+    machine = str(cfg["machine"])
+    numa_bytes = {int(k): int(v) for k, v in cfg["numa_bytes"].items()}
+    kind = cfg.get("arena")
+    options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
+    if (kind or "cumem") == "cumem":
+        options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
+    elif kind == "mooncake":
+        options.update(cfg.get("mooncake", {}))
+    arena = pool_arena.create_arena(machine, numa_bytes, kind=kind, **options)
+    try:
+        report = arena.selftest(strict=False)
+        print(json.dumps({"mover": machine, "arena": arena.describe(), "selftest": report}, default=str), flush=True)
+        if not report["ok"]:
+            return 2
+        if args.selftest_only:
+            return 0
+        if arena.kind in ("anon", "mooncake"):
+            arena.allow_readers()
+        layout = layout_from_doc(cfg["layout"])
+        cpus = cfg.get("cpus") or {}
+        if cpus == "auto":
+            n = int(cfg.get("threads", 6))
+            cpus = {numa: pool_arena.node_cpus(numa)[-n:] for numa in arena.numa_nodes}
+        threads = cfg.get("threads", 6)
+        threads = {int(k): int(v) for k, v in threads.items()} if isinstance(threads, dict) else int(threads)
+        mover = Mover(arena, layout, threads=threads, cpus={int(k): v for k, v in cpus.items()})
+        server_box: List[MoverServer] = []
+        directory = None
+        if not args.no_directory:
+            directory = _directory_link(cfg["directory"], machine,
+                                        lambda msg, payload: server_box[0].on_directory(msg, payload))
+        server = MoverServer(mover, cfg["socket"], directory=directory)
+        server_box.append(server)
+        try:
+            while True:
+                time.sleep(60.0)
+                print(json.dumps({"mover": machine, "stats": mover.stats(), "server": server.counts}), flush=True)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.close()
+            mover.close()
+    finally:
+        arena.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

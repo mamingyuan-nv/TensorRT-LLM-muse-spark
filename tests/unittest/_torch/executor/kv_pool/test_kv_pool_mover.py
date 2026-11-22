@@ -1,0 +1,436 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""kv_pool/mover.py on CPU, over a real anonymous arena: the per-width non-finite rules, writer-side signing, landing
+and read-back checks, and the spec's fault injections -- a landed byte one bit off (refused), a BF16 region scanned
+as e4m3 (only a wrong layout can make the mover do it, and then it reports false NaNs), a window page whose regions
+straddle grain runs of a fragmented free list (signed and checked as the contiguous page). Plus the per-node thread
+pools, the shared-memory task ring (torn records, wrap-around, another process producing), the engines' socket
+(arena FDs as SCM_RIGHTS, results back), and the mover started by path without importing tensorrt_llm.
+
+xxhash is required (the signatures are xxh3_64): without it the module is skipped."""
+
+__extra_import_path__ = ["."]
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+import pytest
+from dataplane_fakes import FakeCuMemDriver, load_kv_pool
+
+xxhash = pytest.importorskip("xxhash")
+pytestmark = pytest.mark.cpu_only
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool.layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
+
+MIB = 1 << 20
+SEG = 16 * MIB  # 32 grains per segment here
+WIN, FA = 0, 1  # ours: layer group 0 is a window group
+E4M3_BYTES, BF16_BYTES = 3014656, 655360
+WIN_PAGE = E4M3_BYTES + BF16_BYTES  # 7 grains
+#: finite BF16 values whose bytes include 0x7F / 0xFF (e4m3 NaN bytes): 0.996, -3.4e38, 7.97, -3.99
+TRAP_BF16 = np.array([0x3F7F, 0xFF7F, 0x40FF, 0xC07F], dtype="<u2")
+#: the false NaNs of a draft region of TRAP_BF16 read as e4m3: 5 of its every 8 bytes are 0x7F / 0xFF
+TRAP_FALSE_NANS = int(np.isin(np.resize(TRAP_BF16, BF16_BYTES // 2).view(np.uint8), [0x7F, 0xFF]).sum())
+
+
+def muse_layout(draft: str = "bf16") -> PoolLayout:
+    win = GroupSpec(WIN, 128, (RegionSpec(E4M3_BYTES, E4M3_BYTES, "e4m3"), RegionSpec(BF16_BYTES, BF16_BYTES, draft)))
+    fa = GroupSpec(FA, None, (RegionSpec(MIB // 2, MIB // 2, "e4m3"), RegionSpec(MIB // 2, MIB // 2, "e4m3")))
+    layout = PoolLayout(32, (win, fa))
+    return layout.check_muse_spark() if draft == "bf16" else layout.check()
+
+
+def fa_page(seed: int) -> bytes:
+    return np.random.default_rng(seed).integers(0, 0x7F, MIB, dtype=np.uint8).tobytes()  # finite e4m3
+
+
+def win_page(seed: int, draft: np.ndarray = None) -> bytes:
+    rng = np.random.default_rng(seed)
+    e4m3 = rng.integers(0, 0x7F, E4M3_BYTES, dtype=np.uint8)
+    if draft is None:  # finite BF16: the top half of finite float32 values
+        draft = (rng.standard_normal(BF16_BYTES // 2).astype(np.float32).view(np.uint32) >> 16).astype("<u2")
+    return e4m3.tobytes() + np.resize(draft, BF16_BYTES // 2).astype("<u2").tobytes()
+
+
+def put(arena, runs, data: bytes) -> None:
+    """Write `data` over the grain runs ([numa, segment, offset, count]) in order."""
+    done = 0
+    for numa, seg, off, count in runs:
+        n = min(count * GRAIN_BYTES, len(data) - done)
+        ctypes.memmove(arena.address(Grains(arena.machine, numa, seg, off, count)), data[done:done + n], n)
+        done += n
+    assert done == len(data)
+
+
+def set_byte(arena, runs, pos: int, value: int) -> None:
+    for numa, seg, off, count in runs:
+        if pos < count * GRAIN_BYTES:
+            ctypes.memmove(arena.address(Grains(arena.machine, numa, seg, off, count)) + pos, bytes([value]), 1)
+            return
+        pos -= count * GRAIN_BYTES
+    raise IndexError(pos)
+
+
+def task(kind, group, pages, **kw):
+    return dict(kind=kind, machine="m0", group=group, pages=pages, task=kw.pop("task", 1), rid="r7", version=3, **kw)
+
+
+@pytest.fixture
+def pool():
+    arena = ka.AnonArena.create("m0", {0: 4 * SEG, 1: 2 * SEG}, segment_bytes=SEG, lock=False)
+    mover = km.Mover(arena, muse_layout(), threads={0: 2, 1: 1}, pages_per_job=2)
+    yield arena, mover
+    mover.close()
+    arena.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the scan
+
+
+def test_each_element_width_has_its_own_non_finite_rule():
+    e4m3 = np.array([0x00, 0x7E, 0x7F, 0x80, 0xFE, 0xFF, 0x3F], dtype=np.uint8)
+    assert km.nonfinite(e4m3.tobytes(), "e4m3") == 2  # S.1111.111 only
+    bf16 = np.array([0x7F80, 0xFF80, 0x7FC1, 0x7F7F, 0x0080, 0xFFFF, 0x3F80], dtype="<u2")
+    assert km.nonfinite(bf16.tobytes(), "bf16") == 4  # +-Inf and NaNs: the exponent all ones
+    as_fp32 = (bf16.astype(np.uint32) << 16).view(np.float32)
+    assert km.nonfinite(bf16.tobytes(), "bf16") == int((~np.isfinite(as_fp32)).sum())
+    rng = np.random.default_rng(3)
+    for element, dtype in (("fp16", np.float16), ("fp32", np.float32)):
+        raw = rng.integers(0, 256, 1 << 16, dtype=np.uint8).tobytes()
+        assert km.nonfinite(raw, element) == int((~np.isfinite(np.frombuffer(raw, dtype))).sum())
+    assert km.nonfinite(bytes([0xFF]) * 64, "u8") == 0  # bytes only: never scanned
+    with pytest.raises(km.MoverError):
+        km.nonfinite(b"\x00" * 4, "int4")  # no rule: never a guessed width
+    with pytest.raises(km.MoverError):
+        km.nonfinite(b"\x00" * 3, "bf16")
+
+
+def test_bf16_read_as_e4m3_shows_false_nans_which_the_layout_widths_never_do():
+    draft = np.resize(TRAP_BF16, BF16_BYTES // 2).tobytes()
+    assert km.nonfinite(draft, "bf16") == 0  # finite BF16
+    assert km.nonfinite(draft, "e4m3") == TRAP_FALSE_NANS == BF16_BYTES * 5 // 8  # worker.py:477-485's bug
+    plan = km.PagePlan.of(muse_layout().group(WIN))
+    assert plan.regions == ((0, E4M3_BYTES, "e4m3"), (E4M3_BYTES, BF16_BYTES, "bf16"))
+    with pytest.raises(ValueError):
+        muse_layout(draft="e4m3").check_muse_spark()  # the start-up assertion refuses the wrong width too
+
+
+def test_a_layout_whose_region_would_cut_elements_is_refused():
+    with pytest.raises(km.MoverError, match="cuts elements"):
+        km.PagePlan.of(GroupSpec(5, None, (RegionSpec(3, 3, "u8"), RegionSpec(4, 4, "bf16"))))
+    with pytest.raises(km.MoverError, match="rule"):
+        km.PagePlan.of(GroupSpec(5, None, (RegionSpec(4, 4, "int4"), )))
+    layout = muse_layout()
+    again = km.layout_from_doc(json.loads(json.dumps(km.layout_doc(layout))))
+    assert again.fingerprint() == layout.fingerprint()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# sign / land / read-back
+
+
+def fa_runs(n, numa=0, seg=0, first=0):
+    return [[[numa, seg, first + 2 * i, 2]] for i in range(n)]
+
+
+def test_sign_answers_the_xxh3_of_each_written_page_and_its_scan(pool):
+    arena, mover = pool
+    pages = fa_runs(5)
+    data = [fa_page(i) for i in range(5)]
+    for runs, d in zip(pages, data):
+        put(arena, runs, d)
+    op, fields, payload = mover.run(task("sign", FA, pages, meta={"first_block": 64}), timeout=30)
+    assert op == "sig" and fields["ok"] and fields["pages"] == 5 and fields["bytes"] == 5 * MIB
+    assert km.unpack_sigs(payload) == [xxhash.xxh3_64_intdigest(d) for d in data]
+    assert fields["nonfinite"] == 0 and fields["bad"] == [] and fields["regions"] == [["e4m3", 0], ["e4m3", 0]]
+    assert (fields["task"], fields["rid"], fields["version"], fields["meta"]) == (1, "r7", 3, {"first_block": 64})
+    set_byte(arena, pages[2][0:1], MIB // 2 + 10, 0xFF)  # a NaN in page 2's second region
+    op, fields, _ = mover.run(task("sign", FA, pages), timeout=30)
+    assert not fields["ok"] and fields["bad"] == [2] and fields["regions"] == [["e4m3", 0], ["e4m3", 1]]
+
+
+def test_a_window_snapshot_is_signed_with_bf16_rules_for_its_draft_region(pool):
+    arena, mover = pool
+    runs = [[[0, 1, 0, 7]], [[0, 1, 7, 7]]]
+    pages = [win_page(1, TRAP_BF16), win_page(2)]
+    for r, d in zip(runs, pages):
+        put(arena, r, d)
+    op, fields, payload = mover.run(task("sign", WIN, runs), timeout=30)
+    assert op == "win_landed" and fields["ok"] and fields["nonfinite"] == 0  # no false NaN from 0x7F / 0xFF bytes
+    assert fields["regions"] == [["e4m3", 0], ["bf16", 0]]
+    assert km.unpack_sigs(payload) == [xxhash.xxh3_64_intdigest(d) for d in pages]
+    set_byte(arena, runs[1], E4M3_BYTES, 0x80)  # the draft region's first element (little-endian) becomes
+    set_byte(arena, runs[1], E4M3_BYTES + 1, 0x7F)  # 0x7F80: BF16 +Inf
+    _, fields, _ = mover.run(task("sign", WIN, runs), timeout=30)
+    assert not fields["ok"] and fields["bad"] == [1] and fields["regions"] == [["e4m3", 0], ["bf16", 1]]
+
+
+def test_forcing_e4m3_on_the_draft_region_reports_false_nans(pool):
+    """The ablation: a mover given a layout that calls the BF16 draft region e4m3 flags every finite element whose
+    bytes hold 0x7F / 0xFF. The real layout (check_muse_spark) never does: the width comes from it, per region."""
+    arena, _ = pool
+    put(arena, [[0, 2, 0, 7]], win_page(5, TRAP_BF16))
+    wrong = km.Mover(arena, muse_layout(draft="e4m3"))
+    try:
+        _, fields, _ = wrong.run(task("sign", WIN, [[[0, 2, 0, 7]]]), timeout=30)
+        assert not fields["ok"] and fields["regions"] == [["e4m3", 0], ["e4m3", TRAP_FALSE_NANS]]
+    finally:
+        wrong.close()
+
+
+def test_a_landing_one_bit_off_is_refused_and_an_exact_one_passes(pool):
+    arena, mover = pool
+    pages = fa_runs(6, numa=0, seg=2)
+    data = [fa_page(10 + i) for i in range(6)]
+    want = km.pack_sigs([xxhash.xxh3_64_intdigest(d) for d in data])  # the writer's signatures
+    for runs, d in zip(pages, data):
+        put(arena, runs, d)
+    op, fields, _ = mover.run(task("land", FA, pages), want, timeout=30)
+    assert op == "landed" and fields["ok"] and fields["mismatch"] == [] and fields["mismatch_pages"] == 0
+    byte = data[3][777]
+    set_byte(arena, pages[3], 777, byte ^ 0x01)  # one bit, still finite: only the signature can see it
+    op, fields, _ = mover.run(task("land", FA, pages), want, timeout=30)
+    assert not fields["ok"] and fields["mismatch"] == [3] and fields["mismatch_pages"] == 1
+    assert fields["nonfinite"] == 0 and fields["first"][0][0] == 3
+    op, fields, _ = mover.run(task("readback", FA, pages), want, timeout=30)
+    assert op == "verified" and not fields["ok"] and fields["mismatch"] == [3]
+    set_byte(arena, pages[3], 777, byte)
+    assert mover.run(task("readback", FA, pages), want, timeout=30)[1]["ok"]
+
+
+def test_checks_that_cannot_be_made_as_asked_are_refused_never_passed(pool):
+    arena, mover = pool
+    pages = fa_runs(2)
+    want = km.pack_sigs([1, 2])
+    cases = {
+        "no writer signatures": (task("land", FA, pages), b""),
+        "one signature short": (task("readback", FA, pages), km.pack_sigs([1])),
+        "another machine's grains": (dict(task("land", FA, pages), machine="m9"), want),
+        "runs short of a page": (task("land", FA, [[[0, 0, 0, 1]], [[0, 0, 2, 2]]]), want),
+        "grains outside the arena": (task("land", FA, [[[0, 9, 0, 2]], [[0, 0, 2, 2]]]), want),
+        "unknown group": (task("sign", 7, pages), b""),
+        "unknown kind": (task("hash", FA, pages), b""),
+        "no pages": (task("land", FA, []), b""),
+    }
+    for why, (header, payload) in cases.items():
+        _, fields, _ = mover.run(header, payload, timeout=30)
+        assert fields["ok"] is False and fields["error"].startswith("refused"), why
+    assert mover.stats()["kinds"]["land"]["refused"] == 5
+
+
+def test_a_window_page_split_across_grain_runs_is_signed_and_checked_as_the_contiguous_page(pool):
+    """The free list had no 7 grains in a row: the page sits in three runs on two segments, out of order, and the
+    region boundary (byte 3,014,656) falls inside the third run. A second shape puts the BF16 region across two runs.
+    Signatures equal the contiguous page's; a NaN either side of the boundary is counted in its own region."""
+    arena, mover = pool
+    shapes = [[[0, 3, 20, 3], [0, 0, 30, 2], [0, 2, 25, 2]],  # grains 0-2 | 3-4 | 5-6 (boundary in grain 5)
+              [[1, 1, 0, 6], [1, 0, 31, 1]]]  # the BF16 region: 131,072 B in run one, 524,288 B in run two
+    data = win_page(9)
+    for runs in shapes:
+        put(arena, runs, data)
+    want = km.pack_sigs([xxhash.xxh3_64_intdigest(data)] * 2)
+    _, signed, payload = mover.run(task("sign", WIN, shapes), timeout=30)
+    assert signed["ok"] and payload == want
+    assert mover.run(task("land", WIN, shapes), want, timeout=30)[1]["ok"]
+    set_byte(arena, shapes[0], E4M3_BYTES - 1, 0x7F)  # the last e4m3 byte: NaN
+    set_byte(arena, shapes[0], E4M3_BYTES, 0x80)  # the first BF16 element: 0xFF80, -Inf
+    set_byte(arena, shapes[0], E4M3_BYTES + 1, 0xFF)
+    set_byte(arena, shapes[1], WIN_PAGE - 2, 0x80)  # the last BF16 element, in the second run: 0x7F80, +Inf
+    set_byte(arena, shapes[1], WIN_PAGE - 1, 0x7F)
+    _, fields, _ = mover.run(task("land", WIN, shapes), want, timeout=30)
+    assert not fields["ok"] and fields["mismatch"] == [0, 1] and fields["bad"] == [0, 1]
+    assert fields["regions"] == [["e4m3", 1], ["bf16", 2]]
+
+
+def test_pages_on_both_nodes_run_on_each_node_pool_in_jobs(pool):
+    arena, mover = pool
+    pages = fa_runs(4, numa=0, seg=3) + fa_runs(3, numa=1, seg=1)
+    data = [fa_page(30 + i) for i in range(7)]
+    for runs, d in zip(pages, data):
+        put(arena, runs, d)
+    _, fields, payload = mover.run(task("sign", FA, pages), timeout=30)
+    assert fields["ok"] and km.unpack_sigs(payload) == [xxhash.xxh3_64_intdigest(d) for d in data]
+    nodes = mover.stats()["nodes"]
+    assert nodes[0]["bytes"] == 4 * MIB and nodes[0]["jobs"] == 2 and nodes[0]["threads"] == 2
+    assert nodes[1]["bytes"] == 3 * MIB and nodes[1]["jobs"] == 2 and nodes[1]["gbps_per_core"] > 0
+
+
+def test_workers_are_pinned_to_their_node_cores():
+    arena = ka.AnonArena.create("m0", {0: SEG}, segment_bytes=SEG, lock=False)
+    cpu = sorted(os.sched_getaffinity(0))[-1]
+    mover = km.Mover(arena, muse_layout(), threads=1, cpus={0: [cpu]})
+    try:
+        seen = mover._pools[0].submit(lambda: sorted(os.sched_getaffinity(0))).result()
+        assert seen == [cpu] and mover.stats()["nodes"][0]["cpus"] == [cpu]
+    finally:
+        mover.close()
+        arena.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the task ring
+
+
+def test_the_ring_keeps_order_across_its_end_and_never_drops():
+    ring = km.TaskRing(4096)
+    reader = km.TaskRing(fd=ring.fd)  # the consumer's own mapping of the same memfd
+    sent, got = [], []
+    rng = np.random.default_rng(1)
+    for i in range(400):
+        payload = bytes(rng.integers(0, 256, int(rng.integers(0, 700)), dtype=np.uint8))
+        while not ring.put({"i": i}, payload):
+            got.append(reader.get())
+        sent.append(({"i": i}, payload))
+        if rng.random() < 0.4:
+            item = reader.get()
+            if item is not None:
+                got.append(item)
+    while (item := reader.get()) is not None:
+        got.append(item)
+    assert got == sent and ring.backlog() == 0
+    with pytest.raises(km.MoverError):
+        ring.put({}, b"x" * 4096)  # larger than half the ring
+
+
+def test_a_record_is_taken_only_once_its_bytes_match_their_crc():
+    """A consumer on a weakly ordered CPU may see the head counter before the record's bytes: it must wait, not
+    take a torn record."""
+    ring = km.TaskRing(4096)
+    reader = km.TaskRing(fd=ring.fd)
+    assert ring.put({"op": "x"}, b"payload")
+    body = km.RING_HEADER + km._REC.size + 4  # the first header byte of the record's JSON
+    keep = ring._map[body]
+    ring._map[body] = keep ^ 0x20  # as if this byte were not visible yet
+    assert reader.get() is None and reader.backlog() > 0
+    ring._map[body] = keep
+    assert reader.get() == ({"op": "x"}, b"payload")
+    full = km.TaskRing(4096)
+    assert full.put({}, b"a" * 1500) and full.put({}, b"b" * 1500)
+    assert not full.put({}, b"c" * 1500, timeout=0.01)  # no room: the producer is told, nothing is lost
+
+
+def test_another_process_produces_into_the_ring():
+    ring = km.TaskRing(1 << 16)
+    pkg = os.path.dirname(km.__file__)
+    child = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('kv_pool', {os.path.join(pkg, '__init__.py')!r}, "
+        f"submodule_search_locations=[{pkg!r}])\n"
+        "pkg = importlib.util.module_from_spec(spec); sys.modules['kv_pool'] = pkg; spec.loader.exec_module(pkg)\n"
+        "from kv_pool import mover\n"
+        f"r = mover.TaskRing(fd={ring.fd})\n"
+        "for i in range(300):\n"
+        "    assert r.put({'i': i}, bytes([i % 256]) * (i % 97), timeout=10)\n"
+        "print('TRTLLM', any(m.split('.')[0] == 'tensorrt_llm' for m in sys.modules))\n")
+    proc = subprocess.Popen([sys.executable, "-B", "-c", child], pass_fds=[ring.fd], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    got, deadline = [], time.monotonic() + 60
+    while len(got) < 300 and time.monotonic() < deadline:
+        item = ring.get()
+        if item is None:
+            time.sleep(0.001)
+        else:
+            got.append(item)
+    out, err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, err
+    assert "TRTLLM False" in out  # the ring (and the mover) load without tensorrt_llm
+    assert got == [({"i": i}, bytes([i % 256]) * (i % 97)) for i in range(300)]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the engines' socket
+
+
+def short_socket_path(name: str) -> str:
+    return f"/tmp/kvpm-{os.getpid()}-{name}.sock"  # AF_UNIX paths are short; the file itself is empty
+
+
+def test_an_engine_attaches_gets_the_arena_by_fd_and_its_results_back():
+    owner = ka.CuMemArena.create("m0", {0: 2 * SEG}, devices_by_numa={0: [0]}, segment_bytes=SEG,
+                                 driver=FakeCuMemDriver())
+    layout = muse_layout()
+    mover = km.Mover(owner, layout, threads=2)
+    to_directory = []
+    path = short_socket_path("attach")
+    server = km.MoverServer(mover, path, directory=lambda op, f, p: to_directory.append((op, f, p)))
+    link = None
+    try:
+        with pytest.raises(km.MoverError, match="refused"):
+            km.MoverLink(path, fingerprint="0" * 32, rank=9)
+        link = km.MoverLink(path, fingerprint=layout.fingerprint(), rank=1, role="ctx")
+        mine = link.import_arena(device=0, driver=FakeCuMemDriver())  # by the POSIX FDs the mover passed
+        pages = fa_runs(3, seg=1)
+        data = [fa_page(50 + i) for i in range(3)]
+        for runs, d in zip(pages, data):  # what this engine's copy engine wrote (its D2H, after its event)
+            put(mine, runs, d)
+        results, done = [], threading.Event()
+
+        def on_result(op, fields, payload):
+            results.append((op, fields, payload))
+            done.set()
+
+        link.post({"kind": "sign", "group": FA, "pages": pages, "rid": "q1"}, on_result=on_result)
+        assert done.wait(30)
+        op, fields, payload = results[0]
+        assert op == "sig" and fields["ok"] and km.unpack_sigs(payload) == [xxhash.xxh3_64_intdigest(d)
+                                                                            for d in data]
+        done.clear()
+        link.post({"kind": "readback", "group": FA, "pages": pages, "rid": "q1"}, payload, on_result=on_result)
+        assert done.wait(30) and results[1][0] == "verified" and results[1][1]["ok"]
+        server.on_directory({"op": "copied", "task": 77, "group": FA, "pages": pages, "rid": "g5", "version": 2},
+                            payload)
+        server.on_directory({"op": "gen_end", "rid": "g5"})
+        deadline = time.monotonic() + 30
+        while len(to_directory) < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        answers = {op: fields for op, fields, _ in to_directory}  # each worker thread replies on its own
+        assert sorted(answers) == ["landed", "sig", "verified"]
+        assert answers["landed"]["task"] == 77 and answers["landed"]["ok"] and answers["verified"]["ok"]
+        assert server.counts == {"attached": 1, "refused": 1, "tasks": 2, "copied": 1, "ignored": 1, "stuck": 0}
+        mine.close()
+    finally:
+        if link is not None:
+            link.close()
+        server.close()
+        mover.close()
+        owner.close()
+    assert not os.path.exists(path)
+
+
+def test_the_mover_runs_by_path_without_tensorrt_llm():
+    script = os.path.join(os.path.dirname(km.__file__), "mover.py")
+    child = ("import runpy, sys\n"
+             "sys.argv = ['mover.py', '--bench', '--bench-mib', '8', '--threads', '1,2']\n"
+             "try:\n"
+             f"    runpy.run_path({script!r}, run_name='__main__')\n"
+             "except SystemExit as e:\n"
+             "    assert not e.code, e.code\n"
+             "print('TRTLLM', any(m.split('.')[0] == 'tensorrt_llm' for m in sys.modules))\n")
+    out = subprocess.run([sys.executable, "-B", "-c", child], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+    assert [r["threads"] for r in rows] == [1, 2] and all(r["gbps_per_core"] > 0 for r in rows)
+    assert "TRTLLM False" in out.stdout
