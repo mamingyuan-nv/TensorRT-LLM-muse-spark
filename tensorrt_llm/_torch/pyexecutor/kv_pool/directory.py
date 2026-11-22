@@ -68,7 +68,11 @@ Gen-held reads (P1CAL 2125845). A request's first gen_end names its generation a
 gen-owned segments are readable there: lookup answers them ready (kind gen, wait_s 0), bind grants them as gen_reads
 with their writer signatures (the reader checks them before use; a segment whose writer `sig` is not in yet is
 answered wait). Each such copy has a read count (load_done ends it); the generation rank's release of those pages --
-the `landed` note, ok or given up -- waits until it is 0, and gen_end hold lists keep them meanwhile (I16).
+the `landed` note, ok or given up -- waits until it is 0, and gen_end hold lists keep them meanwhile (I16). Every
+reader of a gen GPU together draws on its egress bucket (`GenEgress`, `gen_egress_bps` with `gen_egress_burst`
+banked; 2127844): a gen read the bucket cannot cover is answered wait for that range -- landed by then, it is read
+from the host. The same bucket is the hook for M1b's NIC-pull write-back: `egress.take("instance/rank", bytes)`
+returns 0.0 (taken) or the seconds until those bytes may go.
 
 Room. Allocation never waits on its own: no room in the writer's arena -> evict whole leaf units that have grains
 there, oldest by last real use first (one age heap per arena). When every grain there belongs to units that are still
@@ -134,7 +138,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
                        OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, WAIT, grains_for, pack_frame, pack_u64,
                        split_pages)
 
-__all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GrainArena", "INVARIANTS", "main"]
+__all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
 INVARIANTS = tuple(f"I{i}" for i in range(1, 19))
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
@@ -207,6 +211,8 @@ DEFAULTS = {
     "theta_min": THETA_MIN,  # ... its lowest value above 0, bytes x s
     "gone_keep": 1 << 16,  # lost rows and ends remembered for the miss buckets (each)
     "min_age_s": 30.0,  # an evicted unit touched more recently than this is counted (evicted_young)
+    "gen_egress_bps": 8e9,  # what every reader together may pull from one gen GPU's HBM, bytes/s (0: no limit)
+    "gen_egress_burst": float(256 << 20),  # ... banked at most (a few 64 MiB pieces)
     "debug": False,  # check_invariants() after every message and tick
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
@@ -355,6 +361,51 @@ class GrainArena:
         return sorted(self._len.items())
 
 
+class GenEgress:
+    """The NIC egress of each generation GPU, shared by everything that reads its HBM: gen_reads granted at bind and
+    (M1b) the movers' write-back pulls (`take` is their hook). One token bucket per gen rank ("instance/rank"):
+    `rate` bytes/s, at most `burst` banked (2127844: 16 GPUs at 7.8 GB/s cost +0.43 % / p99 +1.1 %; higher is
+    unmeasured). A piece larger than `burst` goes when the bucket is full, leaving a debt the next pieces wait out."""
+
+    def __init__(self, rate: float, burst: float, clock: Callable[[], float]):
+        self.rate, self.burst, self.clock = float(rate), max(1.0, float(burst)), clock
+        self._b: Dict[str, List[float]] = {}  # gen -> [tokens, at]
+        self.granted: Dict[str, int] = {}
+        self.waits: Dict[str, int] = {}
+
+    def level(self, gen: str, now: Optional[float] = None) -> float:
+        """The bytes `gen`'s bucket holds now (negative: a debt)."""
+        b = self._b.get(gen)
+        if b is None:
+            return self.burst
+        now = self.clock() if now is None else now
+        return min(self.burst, b[0] + max(0.0, now - b[1]) * self.rate)
+
+    def take(self, gen: str, nbytes: int, now: Optional[float] = None) -> float:
+        """Consume `nbytes` of `gen`'s egress: 0.0 if the bucket holds them (taken), else the seconds until it will
+        (nothing taken). A rate of 0 or less: no limit."""
+        if self.rate <= 0:
+            self.granted[gen] = self.granted.get(gen, 0) + nbytes
+            return 0.0
+        now = self.clock() if now is None else now
+        tokens = self.level(gen, now)
+        need = min(float(nbytes), self.burst)
+        if tokens >= need:
+            self._b[gen] = [tokens - nbytes, now]
+            self.granted[gen] = self.granted.get(gen, 0) + nbytes
+            return 0.0
+        self._b[gen] = [tokens, now]
+        self.waits[gen] = self.waits.get(gen, 0) + 1
+        return (need - tokens) / self.rate
+
+    def stats(self) -> dict:
+        now = self.clock()
+        return {"bps": self.rate, "burst": self.burst,
+                "ranks": {g: {"granted_bytes": self.granted.get(g, 0), "waits": self.waits.get(g, 0),
+                              "level_bytes": round(self.level(g, now))}
+                          for g in sorted(set(self.granted) | set(self.waits))}}
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # rows
 
@@ -480,6 +531,7 @@ class Directory:
         self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
         self._read_bytes: Dict[str, int] = {}  # "machine" / "machine/card" -> bytes granted to readers so far
+        self.egress = GenEgress(self.gen_egress_bps, self.gen_egress_burst, clock)  # per gen GPU, all readers
         self._rates_at: Tuple[float, Dict[str, int]] = (self.clock(), {})
         self.fa_page_bytes = self.fa_grains * GRAIN_BYTES
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
@@ -1873,9 +1925,9 @@ class Directory:
             else:
                 self.gen_machines.add(machine)
                 self.gen_peers[(info["instance"], info["rank"])] = peer
-                if info["gen_source"]:  # readers of its HBM pull through the source: ranks and movers hear of it
+                if info["gen_source"]:  # the readers' movers pull from its HBM through the source
                     self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": info["gen_source"]}, peer,
-                                   ("ctx", "mover"))
+                                   ("mover", ))
         self.peers[peer] = info
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
@@ -1911,7 +1963,7 @@ class Directory:
         return key
 
     def _gen_sources(self) -> Dict[str, dict]:
-        """Every generation rank's gen source so far, by "instance/rank": what a reader of gen_reads reads through."""
+        """Every generation rank's gen source so far, by "instance/rank": what the movers pull gen_reads through."""
         return {f"{i['instance']}/{i['rank']}": i["gen_source"] for i in self.peers.values()
                 if i["role"] == "gen" and i.get("gen_source")}
 
@@ -2049,6 +2101,12 @@ class Directory:
                 if not owned:
                     gen = self._gen_readable(s)
                     if gen == "ready":  # on gen, not landed: read where it is, a read count holds the pages
+                        wait_s = self.egress.take("/".join(map(str, s.gencopy.gen)), s.n * self.fa_page_bytes)
+                        if wait_s > 0:  # its GPU's egress is spent: wait (or, landed by then, read the host)
+                            self._count("gen_egress_waits")
+                            self._count("gen_egress_wait_us", int(wait_s * 1e6))
+                            wait = [s.start, round(wait_s, 6)]
+                            break
                         self._gen_read(g, s, greads)
                         gsigs.append(s.sigs)
                         gpages.append((s, s.n))
@@ -2302,6 +2360,10 @@ class Directory:
         meta = msg.get("meta") or {}
         pad = meta.get("stage") == "pad"  # a gen read checked in the landing pad, never used: the source is bad
         if pad:
+            if not msg.get("mismatch") and not int(msg.get("mismatch_pages") or 0) and \
+                    not int(msg.get("bad_pages") or 0):
+                self._count("gen_read_pad_failed")  # it failed without a page that differs: nothing to blame
+                return
             self._count("gen_read_bad")
         else:
             req.verify_bad = True
@@ -2876,7 +2938,7 @@ class Directory:
             if role == "gen":
                 self.gen_peers = {k: v for k, v in self.gen_peers.items() if v != peer}
                 if info.get("gen_source"):
-                    self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("ctx", "mover"))
+                    self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("mover", ))
             for a in [a for a in self.arenas.values() if a.owner == peer]:
                 self._drop_arena(a)
         self._flush_notes()
@@ -2924,6 +2986,7 @@ class Directory:
                 if ages else None, "evicted_young": counts.get("evicted_young", 0),
                 "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
                 "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
+                "gen_egress": self.egress.stats(),
                 "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
                 "counts": dict(sorted(counts.items()))}
 

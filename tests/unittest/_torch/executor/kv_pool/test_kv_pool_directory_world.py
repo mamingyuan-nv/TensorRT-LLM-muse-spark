@@ -40,7 +40,8 @@ Checked at the moment it happens:
   freed     no grain is on the free list while a copy or a check still reads or writes it (I3, I11)
   handout   grains are never handed to a writer while a copy or a check still reads or writes them (I3, I11)
   answer    a lookup's answer is the tables' (an oracle walk): nothing registered is answered absent (I5)
-  lru       an evicted end unit was the oldest by last real use of all the units evictable then (I6, I7)
+  lru       an evicted end unit's age was its last touch, and it was the oldest by last touch of all the units
+            evictable then (I6, I7)
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
@@ -58,6 +59,7 @@ Checked at the moment it happens:
             nothing a reader still read (I16; only a lost request's pages go under their readers)
   gensig    every gen read comes with its block's writer signature (a late sig makes the bind wait, never read)
   orphan    no allocated grain without an owner -- row, window, task, grant or quarantine entry -- at any check
+  egress    what bind grants from a gen GPU's HBM, all readers together, stays within rate x window + burst
   leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17)
   stranded  no window without its end's rows, no end without its window, no row no end reaches (I18)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
@@ -115,7 +117,8 @@ SYS_BLOCKS = 6
 #: threshold's periods are the pool's scaled by 1/100 (0.3 s windows, 20 ms quiet), the budget's bounds and the
 #: threshold's floor scaled down with the world's chains (a few MiB): what the ranks will copy crosses 0.9 of the
 #: budget now and then, so the threshold rises and falls and some chains are predicted inclusive. The step model's tax
-#: is STEP_TAX per GiB/s (0.6 % at the start: the budget must come down).
+#: is STEP_TAX per GiB/s (0.6 % at the start: the budget must come down). Each gen GPU's egress is 300 MB/s with
+#: 12 MiB banked (8 GB/s and 256 MiB in the pool): a next turn reading a few blocks more than that from it waits.
 STEPS_S = (0.010, 0.0067)
 QUOTA_UNIT = 64 << 10
 STEP_TAX = 0.02
@@ -124,9 +127,9 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
             lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
             record_events=True, precopy_gibps=0.3, budget_min_gibps=0.02, quota_unit=QUOTA_UNIT,
             precopy_step_s=STEPS_S[0], quiet_period_s=0.3, quiet_s=0.02, tax_every_s=0.3, theta_every_s=0.05,
-            demand_window_s=0.3, theta_min=float(1 << 20))
+            demand_window_s=0.3, theta_min=float(1 << 20), gen_egress_bps=3e8, gen_egress_burst=float(12 << 20))
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
-              check_slow=0.06, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
+              check_slow=0.1, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
               idle=0.12, abandon=0.05, late_sig=0.25, sig_dropped=0.04)
 
 
@@ -234,13 +237,14 @@ class Req:
         self.generation = 0
         self.pages_heard = False  # an answer to a gen_end that named the pages came back
         self.next_done = False  # its session's next turn may start (once: at its decode's end, or when it ended)
+        self.resumed = None  # the end unit its bind resumed
         self.done_gen = False
         self.last_end_ask = -1.0
 
 
 class World:
 
-    def __init__(self, seed: int, ablate=(), steps: int = 1400, drain: int = 700, sessions: int = 12,
+    def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
@@ -265,6 +269,7 @@ class World:
         self.reports = {}  # rank -> (step_s, t) of its last plan: the instance step, as the world sees it
         self.hbm = {}  # (rank, page) -> (request, block): what each generation rank's HBM pages hold
         self.hbm_gone = {}  # (rank, page) -> "dir" (released as the directory said) | "lost" (its request was lost)
+        self.egress = {}  # rank -> [bytes banked, at]: its GPU's egress as the world counts what bind grants
         self._pid = 0
         self._generation = {}
         self.rate = {}  # rank -> the budget it was answered last (bytes/s): what it writes at, its step model's input
@@ -363,11 +368,14 @@ class World:
                     u = self.d.by_end.get(r.chain[(e - 1) * H:e * H])
                     if u is not None and u.live and u.end == e:
                         self.use[u.key] = now
-            elif (op == "bind" and msg.get("hit")) or (op == "load_done" and r.want):
-                e = int(msg["hit"]) if op == "bind" else r.want  # a read, and the end it resumed
+            elif op == "bind" and msg.get("hit"):  # a read of the end it resumes
+                e = int(msg["hit"])
                 u = self.d.by_end.get(r.chain[(e - 1) * H:e * H])
                 if u is not None and u.live and u.end == e:
                     self.use[u.key] = now
+                    r.resumed = u
+            elif op == "load_done" and r.resumed is not None and r.resumed.live:
+                self.use[r.resumed.key] = now  # its reads ran
             elif op == "handoff":
                 u = self.d.by_end.get(r.chain[(r.n - 1) * H:r.n * H])
                 if u is not None and u.live and u.rid == rid:
@@ -451,6 +459,14 @@ class World:
                     rows = [self.d.segs.get(r.chain[x[0] * H:(x[0] + 1) * H]) for x in m.get("reads") or () if x[4]]
                     if rows:
                         self.pinned.setdefault(r.rid, []).extend(x for x in rows if x is not None)
+                    for row in m.get("gen_reads") or ():  # every reader together within each gen GPU's egress
+                        level, at = self.egress.get(row[3], (OPTS["gen_egress_burst"], self.t))
+                        level = min(OPTS["gen_egress_burst"], level + (self.t - at) * OPTS["gen_egress_bps"])
+                        level -= row[1] * PAGE_BYTES
+                        if level < -1e-6:
+                            self.fail("egress", f"gen rank {row[3]}'s reads exceed {OPTS['gen_egress_bps']:.0f} B/s "
+                                                f"x the window + {OPTS['gen_egress_burst']:.0f} B: {level:.0f}")
+                        self.egress[row[3]] = (level, self.t)
                     blocks = [b for row in m.get("gen_reads") or () for b in range(row[0], row[0] + row[1])]
                     if blocks:  # every gen read comes with its block's writer signature, checked before use
                         got = kp.unpack_u64(p)[-len(blocks):]
@@ -496,6 +512,10 @@ class World:
 
     def _event(self, kind: str, e: dict) -> None:
         if kind == "evict":
+            mine = self.use.get(e["key"], -1.0)
+            if mine > e["last_use"] + 1e-9:  # its age is its last touch: registration, landing, lookup, bind, ...
+                self.fail("lru", f"evicted the end at {e['end']} as last used at {e['last_use']:.2f}; it was used at "
+                                 f"{mine:.2f}")
             for x in self.d.units.values():  # I17: nothing registered descends from it on its chain
                 if x.live and x.end > e["end"]:
                     seg = next((s for s in x.path if s.start < e["end"] <= s.start + s.n), None)
@@ -1268,7 +1288,7 @@ COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits"
             "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "quota_epochs", "sel_release_chains",
             "sel_late_delta_chains", "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down",
             "gen_copies", "gen_read_blocks", "gen_read_wait_sig", "release_held", "lost_resume_points",
-            "miss_pool_eviction", "miss_not_landed", "miss_other", "refused_sig_timeout")
+            "miss_pool_eviction", "miss_not_landed", "miss_other", "refused_sig_timeout", "gen_egress_waits")
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1291,6 +1311,14 @@ def test_without_the_bind_prediction_a_tight_budget_makes_late_deltas():
         w = World(seed, options={"precopy_gibps": 0.05}, predict=False).run()
         assert w.d.counts.get("sel_late_delta_chains", 0) > 0, f"seed {seed}: {w.d.counts}"
         assert not w.d.counts.get("sel_predicted_inclusive_chains")
+
+
+def test_without_the_egress_limit_a_gen_gpu_is_read_past_its_rate():
+    """The egress check sees the limit: the directory without it (gen_egress_bps 0) lets the readers of a gen GPU pull
+    more than rate x window + burst on every seed."""
+    for seed in SEEDS:
+        with pytest.raises(Violation, match=r"\[egress\]"):
+            World(seed, options={"gen_egress_bps": 0}).run()
 
 
 @pytest.mark.parametrize("invariant", kd.INVARIANTS)

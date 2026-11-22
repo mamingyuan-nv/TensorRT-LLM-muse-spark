@@ -105,14 +105,16 @@ def mover_config(ring_grains: int = RING_GRAINS, check_grains: int = CHECK_GRAIN
 
 
 class FakeGenSource:
-    """ctx_side.GenSource over fake generation HBM: per (instance, rank) a Device whose full-attention page p is
-    what that rank holds at page index p. `flip`: the next read finds one bit off in its first page (its bytes broke
-    on the way); `fail`: the next read raises. `reads`: (instance, rank, generation, pages) of every read."""
+    """mover.GenSource over fake generation HBM: per (instance, rank) a Device whose full-attention page p is what
+    that rank holds at page index p. `flip`: the next read finds one bit off in its first page (its bytes broke on
+    the way); `fail`: the next read raises; `unsafe`: the next read raises mover.PadUnsafe (it may still write).
+    `reads`: (instance, rank, generation, pages) of every read."""
 
     def __init__(self):
         self.hbm: Dict[Tuple[str, int], Device] = {}
         self.flip = 0
         self.fail = 0
+        self.unsafe = 0
         self.reads: List[tuple] = []
         self.connected: Dict[str, dict] = {}
 
@@ -124,6 +126,9 @@ class FakeGenSource:
         if self.fail:
             self.fail -= 1
             raise RuntimeError("an injected NIC read failure")
+        if self.unsafe:
+            self.unsafe -= 1
+            raise km.PadUnsafe("an injected NIC read that could not be stopped")
         device = self.hbm[(instance, int(rank))]
         for i, (page, spans) in enumerate(zip(pages, dsts)):
             data = bytearray(device.read(FA, int(page)))
@@ -131,7 +136,10 @@ class FakeGenSource:
                 self.flip -= 1
                 data[7] ^= 0x01
             done = 0
-            for address, n in spans:
+            for address, n in spans:  # the page's bytes over its spans (they may hold more: whole grains)
+                n = min(int(n), len(data) - done)
+                if n <= 0:
+                    break
                 ctypes.memmove(address, bytes(data[done:done + n]), n)
                 done += n
 
@@ -255,12 +263,13 @@ class Mover:
     directory's `copied` is a landing check, answered `landed` at once. Before a task reads its grains, every copy
     stream is asked whether a queued copy still writes them (StreamOrderedCopies.host_read: a violation if so)."""
 
-    def __init__(self, world: "World", arena, layout: PoolLayout, streams, delay_s: Optional[float] = None):
+    def __init__(self, world: "World", arena, layout: PoolLayout, streams, delay_s: Optional[float] = None,
+                 gen_source=None, pull_areas=()):
         self.world = world
         self.arena = arena
         self.machine = arena.machine
         self.peer = f"mv:{self.machine}"
-        self.mover = km.Mover(arena, layout, threads=1)
+        self.mover = km.Mover(arena, layout, threads=1, gen_source=gen_source, pull_areas=pull_areas)
         self.streams = list(streams)
         self.delay_s = delay_s
         self.held: List[tuple] = []
@@ -302,11 +311,15 @@ class Mover:
             self._run(header, payload, on_result)
 
     def _reads(self, task: dict) -> None:
+        """The task's grains as its CPU touches them: read (a check), or written first (a pull's landing pad)."""
         for page in task["pages"]:
             for numa, seg, off, count in page:
                 address = self.arena.address(Grains(self.machine, numa, seg, off, count))
                 for st in self.streams:
-                    st.host_read(address, count * GRAIN_BYTES)
+                    if task.get("kind") == "pull":
+                        st.host_write(address, count * GRAIN_BYTES)
+                    else:
+                        st.host_read(address, count * GRAIN_BYTES)
 
     def _run(self, header, payload, on_result):
         self._reads(header)
@@ -315,7 +328,8 @@ class Mover:
             self.results.append((header, op, fields, out))
         if on_result is not None:
             on_result(op, fields, out)
-        self.world.post({"op": op, "peer": self.peer, **fields}, out)
+        if fields.get("pull") in (None, "read"):  # MoverServer: a pull that checked nothing is the engine's alone
+            self.world.post({"op": op, "peer": self.peer, **fields}, out)
 
     def on_directory(self, msg: dict, payload: bytes) -> None:
         if msg.get("op") != "copied":
@@ -383,9 +397,10 @@ class HandGen:
 
 class World:
     """The real Directory (fake clock, debug: its invariants checked after every message) with this context rank's
-    machine m0 (its mover, its export carrying this rank's ring and check area) and a generation machine m1 (its
-    mover; imported here), a HandGen on m1, a Device, a load and a save copier on stream-ordered fake copies, and the
-    CtxPool on top (threads off: the test pumps), connected with one hello through DirectoryLink.connect."""
+    machine m0 (its mover, its export carrying this rank's ring, check area and landing pad; `gen_source`: the
+    GenSource that mover pulls generation HBM through) and a generation machine m1 (its mover; imported here), a
+    HandGen on m1, a Device, a load and a save copier on stream-ordered fake copies, and the CtxPool on top (threads
+    off: the test pumps), connected with one hello through DirectoryLink.connect."""
 
     def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64, max_inflight=64,
                  clock=None, threads=False, ring_grains=RING_GRAINS, check_grains=CHECK_GRAINS, segments=4,
@@ -408,7 +423,9 @@ class World:
         self.save_stream = StreamOrderedCopies()
         self.streams = [self.load_stream, self.save_stream]
         self.export = km.hello_export(self.m0, mover_config(ring_grains, check_grains, pad_grains=pad_grains))
-        self.mover = Mover(self, self.m0, self.layout, self.streams, delay_s=mover_delay_s)
+        self.gen_source = gen_source  # the context machine's mover pulls generation HBM through it
+        self.mover = Mover(self, self.m0, self.layout, self.streams, delay_s=mover_delay_s, gen_source=gen_source,
+                           pull_areas=km.pad_areas(self.export))
         self.gen_mover = Mover(self, self.m1, self.layout, self.streams)
         self.post({"op": "hello", "peer": self.mover.peer, "role": "mover", "machine": CTX_MACHINE,
                    "fingerprint": self.fp, "export": self.export})
@@ -423,7 +440,6 @@ class World:
                                                   rank=0, name="ctx:m0:0")
         self.ring, self.check = kc.rank_areas(self.directory.exports[CTX_MACHINE], 0)
         self.pad = kc.rank_pad(self.directory.exports[CTX_MACHINE], 0)
-        self.gen_source = gen_source
         self.device = Device(slots)
         self.limits = kc.ReaderLimits(CTX_MACHINE)
         self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=self.load_stream,
@@ -435,7 +451,7 @@ class World:
             local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=self.ring, check=self.check,
             mode=mode, readback=readback, threads=threads, clock=clock or time.monotonic, limits=self.limits,
-            pad=self.pad, gen_source=gen_source,
+            pad=self.pad,
             tunables=tunables or kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.01))
         self.arenas.import_pending()
 

@@ -38,6 +38,7 @@ __extra_import_path__ = ["."]
 
 import ctypes
 import random
+import threading
 import time
 from types import SimpleNamespace
 
@@ -1366,29 +1367,44 @@ def gen_held(w, monkeypatch, source, data, blocks, *, instance="g", rank=0, gene
     monkeypatch.setattr(w.d, "handle", inject)
 
 
-def test_a_load_reads_the_blocks_a_generation_rank_holds_checked_in_the_pad_before_h2d(monkeypatch):
-    """Blocks 4-11 in a generation rank's HBM: read into the landing pad two pages a piece, each piece checked by the
-    mover against its writers' signatures while the next one is read, and copied H2D only once checked. The loaded
-    pages are the writer's bytes, the read count goes back with load_done, every pad slice comes back."""
+def test_a_load_pulls_the_blocks_a_generation_rank_holds_and_copies_them_h2d_only_once_checked(monkeypatch):
+    """Blocks 4-11 in a generation rank's HBM: four `pull` tasks of two pages, two in flight (one read while the one
+    before is checked), each read by the mover into the landing pad and checked against its writers' signatures
+    before it answers; copied H2D only once checked. The loaded pages are the writer's bytes, the read count goes
+    back with load_done, every pad slice comes back."""
     source = FakeGenSource()
     w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
     try:
         hashes = chain(14, 31)
         data = w.store(hashes, 12)
-        w.mover.delay_s = 0.02  # checks answered late, from another thread: the next piece is read meanwhile
+        w.mover.delay_s = 0.02  # answered late, from another thread: the next pull is posted meanwhile
         gen_held(w, monkeypatch, source, data, range(4, 12))
-        log = []
-        read, run = source.read, w.mover._run
-        source.read = lambda *a: (log.append(("read", list(a[3]))), read(*a))[1]
-        w.mover._run = lambda h, p, cb: (run(h, p, cb), log.append(("check", h["meta"].get("stage"))))[0]
+        flight, lock = {"now": 0, "most": 0}, threading.Lock()
+        post = w.mover.post
+
+        def counted(header, payload=b"", on_result=None, timeout=5.0):
+            if header.get("kind") != "pull":
+                return post(header, payload, on_result, timeout)
+
+            def answered(op, fields, out):
+                with lock:
+                    flight["now"] -= 1
+                on_result(op, fields, out)
+
+            with lock:
+                flight["now"] += 1
+                flight["most"] = max(flight["most"], flight["now"])
+            return post(header, payload, answered, timeout)
+
+        w.mover.post = counted
         result, placed = second_turn(w, 1, hashes, 12, urid=501, window=False)
         w.mover.join()
         assert result.ok and all(landed(w, data, placed)), result
-        assert [x for x in log if x[0] == "read"] == [("read", [0, 1]), ("read", [2, 3]), ("read", [4, 5]),
-                                                      ("read", [6, 7])]
-        assert log.index(("read", [2, 3])) < log.index(("check", "pad"))  # the next piece read while one is checked
+        assert sorted(r[3] for r in source.reads) == [[0, 1], [2, 3], [4, 5], [6, 7]]
+        assert flight["most"] == 2  # the next piece read while one is checked, never more than two
         pads = [(h, f) for h, f, _p in w.mover.ops("verified") if h["meta"].get("stage") == "pad"]
-        assert len(pads) == 4 and all(f["ok"] for _h, f in pads)
+        assert len(pads) == 4 and all(f["ok"] and f["pull"] == "read" and h["kind"] == "pull" for h, f in pads)
+        assert {tuple(h["source"]["pages"]) for h, _f in pads} == {(0, 1), (2, 3), (4, 5), (6, 7)}
         c = w.pool.counts
         assert (c["gen_read_pieces"], c["gen_read_pages"], c["gen_read_bad"], c["gen_read_loads"]) == (4, 8, 0, 1)
         assert w.pool.pad.in_use() == 0 and w.pool.verdict(1).ok
@@ -1414,8 +1430,9 @@ def test_a_gen_read_that_does_not_match_its_writer_is_never_copied_h2d_and_the_r
         assert all(w.device.read(FA, b) == b"\x33" * len(data[(FA, b)]) for b in (4, 5))  # never H2D
         assert w.pool.counts["gen_read_bad"] == 1 and w.pool.pad.in_use() == 0
         w.pump()
-        suspect, = w.sent("verified")
-        assert suspect["error"].startswith("context gen read") and suspect["meta"]["grants"]
+        bad, = [f for h, f, _p in w.mover.ops("verified") if not f["ok"]]  # the mover's answer, to the directory too
+        assert bad["pull"] == "read" and bad["mismatch_pages"] == 1 and bad["meta"]["stage"] == "pad"
+        assert not w.sent("verified")  # the rank adds nothing: the directory has the mover's verdict
         assert w.sent("load_done") and w.reads_held() == 0 and not w.sent("lost")  # it runs again, recomputed
     finally:
         w.close()
@@ -1434,11 +1451,13 @@ def test_a_gen_read_that_fails_gives_its_grant_back_and_is_offered_again(monkeyp
         assert w.pool.counts["gen_read_errors"] == 1 and w.pool.pad.in_use() == 0
         w.pump()
         assert w.sent("load_done") and w.reads_held() == 0 and not w.sent("verified")
+        failed, = [f for _h, f, _p in w.mover.ops("verified") if not f["ok"]]
+        assert failed["pull"] == "failed" and "verified_bad" not in w.d.counts  # never the directory's to judge
     finally:
         w.close()
 
 
-def test_without_a_gen_source_a_gen_held_prefix_is_recomputed(monkeypatch):
+def test_without_a_gen_source_in_the_mover_a_gen_held_prefix_is_recomputed(monkeypatch):
     w = World(pad_grains=4)
     try:
         hashes = chain(14, 34)
@@ -1446,8 +1465,30 @@ def test_without_a_gen_source_a_gen_held_prefix_is_recomputed(monkeypatch):
         gen_held(w, monkeypatch, FakeGenSource(), data, range(0, 4))
         result, _placed = second_turn(w, 4, hashes, 8, urid=504, window=False)
         assert not result.ok and not result.reoffer and w.pool.counts["gen_reads_unreadable"] == 1
+        refused, = [f for _h, f, _p in w.mover.ops("verified")]
+        assert refused["pull"] == "refused" and "no gen_source" in refused["error"]
         w.pump()
-        assert w.reads_held() == 0
+        assert w.reads_held() == 0 and w.pool.pad.in_use() == 0
+    finally:
+        w.close()
+
+
+def test_a_pull_the_mover_could_not_stop_retires_its_pad_slice(monkeypatch):
+    """A read that may still write its pad slice (`pull` "unsafe"): the load fails and is offered again, that slice
+    never comes back (pad_retired), the other one serves the next pull."""
+    source = FakeGenSource()
+    w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
+    try:
+        hashes = chain(14, 35)
+        data = w.store(hashes, 12)
+        gen_held(w, monkeypatch, source, data, range(8, 12))
+        source.unsafe = 1
+        result, _placed = second_turn(w, 5, hashes, 12, urid=505, window=False)
+        assert not result.ok and result.reoffer and "could not be stopped" in result.reason
+        c = w.pool.counts
+        assert (c["pad_retired"], c["gen_read_errors"]) == (1, 1) and w.pool.pad.in_use() == 1
+        w.pump()
+        assert w.sent("load_done") and w.reads_held() == 0
     finally:
         w.close()
 
