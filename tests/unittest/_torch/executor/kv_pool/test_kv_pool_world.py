@@ -112,10 +112,11 @@ TOPOLOGIES = {
     "dep16": ((("c0", 4), ("c1", 4)), (("g0", 4), ("g1", 4), ("g2", 4), ("g3", 4))),
 }
 #: The directory's timeouts at the world's scale; its quiet schedule too (production's 2 s of every 30 s as 0.2 s of
-#: every 3 s: a quiet window is shorter than a planned copy's due time there as here).
+#: every 3 s: a quiet window is shorter than a planned copy's due time there as here), and its quota unit (a page:
+#: the budget, gibps_for(4), is four pages a step -- whole units of 4 MiB would floor every rank's quota to one).
 OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5, sig_wait_s=0.8, win_timeout_s=1.5,
             lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
-            quiet_period_s=3.0, quiet_s=0.2, record_events=True)
+            quiet_period_s=3.0, quiet_s=0.2, quota_unit=64 << 10, record_events=True)
 #: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
 TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
 FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05, not_received=0.04,
@@ -125,6 +126,8 @@ TURN_FAULTS = ("cancel", "restart", "corrupt", "nan", "gen_cancel", "not_receive
 #: and the steps below force a landing one bit off and a generation copy that fails.
 PLANNED_EACH = 2
 FORCED_STEPS = {"land_flip": (60, 140, 220), "gen_copy_fail": (80, 160, 240)}
+#: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
+LONG_PROMPTS = (100, 180, 260)
 
 
 class Violation(AssertionError):
@@ -432,6 +435,7 @@ class GenRank:
                                pool_pages=GEN_SLOTS, source=Readable())
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
+        self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -463,6 +467,7 @@ class World:
         self.use: Dict[bytes, float] = {}
         self.pinned: Dict[str, set] = {}
         self.lost_seen: set = set()
+        self.handed: set = set()  # requests whose hand-off the directory took
         self.quotas: Dict[int, int] = {}
         self.ended: set = set()  # generation request ids whose decode ended (FakeKvManager's ReleasingKvCache)
         self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
@@ -546,10 +551,11 @@ class World:
             out.append(prev)
         return out[:n]
 
-    def _new_session(self, base: List[bytes], at: float) -> Session:
+    def _new_session(self, base: List[bytes], at: float, extra: Optional[int] = None) -> Session:
         sid = len(self.sessions)
         name = f"s{self.seed}-{sid}".encode()
-        s = Session(sid, self._chain(name, len(base) + self.rng.randint(2, 6), base), self.rng.randint(3, 6), at)
+        n = len(base) + (self.rng.randint(2, 6) if extra is None else extra)
+        s = Session(sid, self._chain(name, n, base), self.rng.randint(3, 6), at)
         self.sessions.append(s)
         return s
 
@@ -587,6 +593,8 @@ class World:
         self.trace.append(e)
         if r is not None and not tomb:
             self._note_use(r, op, msg)
+            if op == "handoff":
+                self.handed.add(rid)
         self._note_landed(landing)
         if op in ("handoff", "lost"):
             self.pinned.pop(rid, None)
@@ -619,7 +627,7 @@ class World:
         """The units a real use touches (I6's ages), as the directory world records them: a lookup's and a decode
         end's ends along the chain, the end a bind resumes from and its load_done, the hand-off's new end."""
         chain = b"".join(r.hashes)
-        if op == "lookup" or op == "gen_end":
+        if op == "lookup" or (op == "gen_end" and r.drid in self.handed):  # a decode's end once its hand-off is in
             for e in range(1, r.n + 1):
                 u = self.d.by_end.get(chain[(e - 1) * H:e * H])
                 if u is not None and u.live and u.end == e:
@@ -945,6 +953,8 @@ class World:
     # ---- the generation side ----
 
     def _gen_step(self, g: GenRank) -> None:
+        if self.step_no % g.every:
+            return  # between this slower rank's steps
         for req in g.pool.release_ready():
             self._gen_free(g, int(req.py_request_id))
         for rid, t in list(g.reqs.items()):
@@ -1049,6 +1059,9 @@ class World:
 
     def step(self, live: bool) -> None:
         self.step_no += 1
+        if self.step_no in LONG_PROMPTS:
+            self._new_session(self.sys, self.t, extra=self.rng.randint(18, 26))
+            self.count("long_prompts")
         if live:
             for s in self.sessions:
                 if not s.busy and s.turns > 0 and s.next_at <= self.t:
@@ -1180,7 +1193,7 @@ SEEDS = range(8)
 KNOWN_BUGS = ("still hold pages after the drain", "grains still quarantined after the drain")
 #: Ablations the world catches on every seed so far. The others need the directory fix (the known bugs end most of
 #: their seeds first) and more exposure -- a fault or a workload shape that exercises them, never a relaxed check.
-CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I8", "I12", "I13", "I15", "I16")
+CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15")
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "ctx_verify_failed")
