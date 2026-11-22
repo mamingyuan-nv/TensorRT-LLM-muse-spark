@@ -139,6 +139,9 @@ def test_a_call_the_directory_does_not_answer_is_unknown_never_absent():
     got = []
     c.request_async("lookup", b"\0" * H, callback=got.append, timeout=0.1, rid="r2")
     assert wait_for(lambda: got) and got[0]["status"] == "unknown" and c.counts["unknown_timeout"] == 2
+    assert wait_for(lambda: any(m.get("rid") == "r2" for m in fake.got))
+    assert c.request("lookup", b"\0" * H, rid="r4", timeout_s=0.1)["status"] == "unknown"  # DirectoryLink's spelling
+    assert "timeout_s" not in [m for m in fake.got if m.get("rid") == "r4"][0]
     fake.hold.discard("lookup")
     assert c.request("lookup", b"\0" * H, rid="r3")["status"] == "ok"
     c.close()

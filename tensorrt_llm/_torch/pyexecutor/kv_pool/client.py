@@ -144,13 +144,16 @@ class DirectoryClient:
         return self._write({"op": op, **fields}, bytes(payload))
 
     def request_async(self, op: str, payload: bytes = b"", *, callback: Callback, timeout: Optional[float] = None,
-                      **fields) -> int:
+                      timeout_s: Optional[float] = None, **fields) -> int:
         """Ask; `callback(answer)` runs on the receiver thread with the directory's answer or, after `timeout`,
         {"status": "unknown", "why": "timeout"}. Returns the call's `seq` (for `cancel`)."""
-        return self._call(op, payload, fields, callback, timeout)[0]
+        return self._call(op, payload, fields, callback, timeout_s if timeout is None else timeout)[0]
 
-    def request(self, op: str, payload: bytes = b"", *, timeout: Optional[float] = None, **fields) -> Answer:
-        """Ask and wait: the answer, or {"status": "unknown", "why": "timeout" | "closed"} -- never "absent"."""
+    def request(self, op: str, payload: bytes = b"", *, timeout: Optional[float] = None,
+                timeout_s: Optional[float] = None, **fields) -> Answer:
+        """Ask and wait: the answer, or {"status": "unknown", "why": "timeout" | "closed"} -- never "absent".
+        `timeout_s` is the same as `timeout` (ctx_side.DirectoryLink's spelling); neither is sent."""
+        timeout = timeout_s if timeout is None else timeout
         seq, call = self._call(op, payload, fields, None, timeout)
         if call.event.wait(self.timeout_s if timeout is None else float(timeout)):
             return call.answer
