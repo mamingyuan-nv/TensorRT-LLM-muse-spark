@@ -24,7 +24,7 @@ recomputed is counted under one reason (G1b).
    pages meanwhile (I16; ablated, the release goes out at the landing). A pad-stage read-back failure voids the
    source, not the reader (gen_read_bad). Every reader together draws on one egress bucket per gen GPU (2127844:
    8 GB/s): a gen read it cannot cover is answered wait for that range (or, landed by then, read from the host).
-2. Gen sources go to every context rank and mover (hello answers, pushes on join and leave).
+2. Gen sources go to every mover, the NIC pull's runner (hello answers, pushes on join and leave).
 3. No orphans: a write given up with failed and drained in one message is free at once; `orphan_bytes` stays 0.
 4. Device arenas: keyed `<machine>/gpu<d>`, refused from another machine, checked by the writer's read-back (the mover
    cannot), no windows; their objects go, their grains with them, when the owner leaves.
@@ -146,13 +146,18 @@ def test_pages_not_held_and_ranks_without_a_gen_source_are_never_read():
 
 
 def test_a_pad_stage_failure_voids_the_source_not_the_reader():
+    """The mover's pad check of a gen read (pull "read"): not ok with a page that differs voids the source's
+    objects (gen_read_bad), never marks the reader; not ok with none to blame leaves the source alone."""
     p = Pool()
     c = on_gen(p)
     p.lookup("r2", chain("r1", 12, c))
     b, _ = p.bind("r2", 8)
+    p.send({"op": "verified", "peer": "mv:m0", "rid": "r2", "meta": {"grant": b["grant"], "stage": "pad"},
+            "pull": "read", "ok": False, "mismatch": [], "mismatch_pages": 0, "bad_pages": 0})
+    assert p.d.counts["gen_read_pad_failed"] == 1 and p.unit(c, 8) is not None
     # grant order: the window's 2 pages, then the gen reads' 8 blocks: page 2 is block 0
     p.send({"op": "verified", "peer": "mv:m0", "rid": "r2", "meta": {"grant": b["grant"], "stage": "pad"},
-            "ok": False, "mismatch": [2], "mismatch_pages": 1})
+            "pull": "read", "ok": False, "mismatch": [2], "mismatch_pages": 1})
     assert p.d.counts["gen_read_bad"] == 1 and p.unit(c, 8) is None and p.seg(c, 0) is None
     assert not p.d.reqs["r2"].verify_bad and p.d.counts["void_tail_verify_pad"] == 1
 
@@ -196,17 +201,19 @@ def test_a_gen_read_past_its_gpus_egress_waits_and_reads_the_host_once_landed():
 # 2. gen sources
 
 
-def test_gen_sources_reach_every_context_rank_and_mover():
+def test_gen_sources_reach_every_mover():
+    """The movers run the NIC pull: a mover saying hello later gets every gen source in its answer, a gen rank joining
+    later is pushed to the movers (not to the ranks), its removal too when it leaves."""
     p = Pool()
-    a, _ = p.ask({"op": "hello", "peer": "ctx9", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP})
+    a, _ = p.ask({"op": "hello", "peer": "mv:m9", "role": "mover", "machine": "m9", "fingerprint": FP})
     assert a["gen_sources"] == {"g/0": GEN_SOURCE, "g/1": GEN_SOURCE}
     src = dict(GEN_SOURCE, name="gen5")
     out = p.send({"op": "hello", "seq": 77, "peer": "gen5", "role": "gen", "machine": "m1", "instance": "g",
                   "rank": 5, "fingerprint": FP, "gen_source": src})
     pushed = {d: m["gen_sources"] for d, m, _ in out if m["op"] == "hello" and "re" not in m}
-    assert pushed == {d: {"g/5": src} for d in ("ctx0", "ctx9", "mv:m0", "mv:m1")}
+    assert pushed == {d: {"g/5": src} for d in ("mv:m0", "mv:m1", "mv:m9")}
     gone = {d: m["gen_sources"] for d, m, _ in p.d.peer_gone("gen5") if m["op"] == "hello"}
-    assert gone == {d: {"g/5": None} for d in ("ctx0", "ctx9", "mv:m0", "mv:m1")}
+    assert gone == {d: {"g/5": None} for d in ("mv:m0", "mv:m1", "mv:m9")}
 
 
 # ---------------------------------------------------------------------------------------------------------------

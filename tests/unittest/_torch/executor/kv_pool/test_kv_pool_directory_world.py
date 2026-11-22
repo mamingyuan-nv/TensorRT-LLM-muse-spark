@@ -129,7 +129,7 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
             precopy_step_s=STEPS_S[0], quiet_period_s=0.3, quiet_s=0.02, tax_every_s=0.3, theta_every_s=0.05,
             demand_window_s=0.3, theta_min=float(1 << 20), gen_egress_bps=3e8, gen_egress_burst=float(12 << 20))
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
-              check_slow=0.06, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
+              check_slow=0.1, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
               idle=0.12, abandon=0.05, late_sig=0.25, sig_dropped=0.04)
 
 
@@ -244,7 +244,7 @@ class Req:
 
 class World:
 
-    def __init__(self, seed: int, ablate=(), steps: int = 1400, drain: int = 700, sessions: int = 12,
+    def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain

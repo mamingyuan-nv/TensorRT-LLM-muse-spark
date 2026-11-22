@@ -1925,9 +1925,9 @@ class Directory:
             else:
                 self.gen_machines.add(machine)
                 self.gen_peers[(info["instance"], info["rank"])] = peer
-                if info["gen_source"]:  # readers of its HBM pull through the source: ranks and movers hear of it
+                if info["gen_source"]:  # the readers' movers pull from its HBM through the source
                     self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": info["gen_source"]}, peer,
-                                   ("ctx", "mover"))
+                                   ("mover", ))
         self.peers[peer] = info
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
@@ -1963,7 +1963,7 @@ class Directory:
         return key
 
     def _gen_sources(self) -> Dict[str, dict]:
-        """Every generation rank's gen source so far, by "instance/rank": what a reader of gen_reads reads through."""
+        """Every generation rank's gen source so far, by "instance/rank": what the movers pull gen_reads through."""
         return {f"{i['instance']}/{i['rank']}": i["gen_source"] for i in self.peers.values()
                 if i["role"] == "gen" and i.get("gen_source")}
 
@@ -2360,6 +2360,10 @@ class Directory:
         meta = msg.get("meta") or {}
         pad = meta.get("stage") == "pad"  # a gen read checked in the landing pad, never used: the source is bad
         if pad:
+            if not msg.get("mismatch") and not int(msg.get("mismatch_pages") or 0) and \
+                    not int(msg.get("bad_pages") or 0):
+                self._count("gen_read_pad_failed")  # it failed without a page that differs: nothing to blame
+                return
             self._count("gen_read_bad")
         else:
             req.verify_bad = True
@@ -2934,7 +2938,7 @@ class Directory:
             if role == "gen":
                 self.gen_peers = {k: v for k, v in self.gen_peers.items() if v != peer}
                 if info.get("gen_source"):
-                    self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("ctx", "mover"))
+                    self._announce("gen_sources", {f"{info['instance']}/{info['rank']}": None}, "", ("mover", ))
             for a in [a for a in self.arenas.values() if a.owner == peer]:
                 self._drop_arena(a)
         self._flush_notes()
