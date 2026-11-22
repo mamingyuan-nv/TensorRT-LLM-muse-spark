@@ -485,6 +485,16 @@ def test_quiet_windows_stop_every_rank_s_copies_by_the_wall_clock_and_their_medi
             assert quiet_n >= 4 and active_n >= 14
             assert quiet_median == pytest.approx(0.04 * scale) and active_median == pytest.approx(0.05 * scale)
         assert w.pools[r].counts["step_windows"] == 3
+    pool = w.pools[0]  # refused admissions on rank 0 while it still holds pages, from a quiet step on
+    while not is_quiet(w.t):
+        w.step(1, dt=0.05)
+    assert pool.holds_pages()
+    for _ in range(3):
+        pool.report_deficit(0, 9)
+        w.step(1, dt=0.05)
+    w.step(1, dt=0.05)  # no refusal: the wait ends
+    assert pool.counts["admission_waits"] == 1 and pool.counts["admission_waits_in_quiet"] == 1
+    assert pool.counts["admission_waits_in_quiet_steps"] == pool.counts["admission_held_quiet_steps"] >= 2
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -517,28 +527,35 @@ def test_the_start_moves_earlier_when_the_measured_rate_does(world):
     assert w.t - handed <= 10.0 / 2 - 1.1 + 10.0 / 4  # re-checked halfway: well before the 8.9 s first predicted
 
 
-def test_a_short_decode_starts_at_once_and_with_the_directory_s_copy_valve_only_its_new_blocks_are_copied(world):
-    """Spec 2.2 rule 5: a decode too short to pre-copy its chain within the quota. Its pre-copy starts at once; when
-    the hand-off kept the host copies of what it resumed (copy, the directory's valve), only its new blocks are this
-    rank's to copy and nothing else is held. Moved instead, all of them are."""
+def plan_blocks(w, rid):
+    """Every block the directory's plan answers gave this request's tasks, sorted."""
+    return sorted(b for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == str(rid)
+                  for t in m.get("tasks", ()) for b in range(t[2], t[2] + t[3]))
+
+
+def test_a_short_decode_starts_at_once_and_the_directory_s_choice_says_what_is_copied(world):
+    """Spec 2.2 rule 5's case on this side: a decode too short to pre-copy its chain within the quota starts its
+    pre-copy at once (counted). What it copies is the directory's choice at the hand-off: inclusive (copy: true, the
+    context side's valve) -- the host copies of what it resumed stay, only its new blocks are this rank's and nothing
+    else is held; exclusive (a long decode, ended early here) -- all of them, the resumed ones moved."""
     w = world(pages_per_step=4, lead_s=0.0)
     first = w.request(18, blocks=8, max_new=1, session="s")
     w.receive(first)
     w.until(lambda: landed_all(w, 18))
     assert w.terminate(first)
-    for rid, blocks, copy in ((19, 12, True), (20, 16, False)):
-        req = w.request(rid, blocks=blocks, max_new=1, session="s", copy=copy)  # resumes the previous turn's end
-        w.receive(req)
-        w.step(1)
-        assert w.pool.counts["short"] == (1 if rid == 19 else 2) + 1
-        planned = [(t[2], t[3]) for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == str(rid)
-                   for t in m.get("tasks", ())]
-        got = sorted(b for f, c in planned for b in range(f, f + c))
-        assert got == (list(range(8, 12)) if copy else list(range(16)))  # copy: [8, 12) new; move: all 16
-        w.until(lambda: not w.pool._reqs[rid].pending())
-        assert w.terminate(req)  # nothing else to hold
-        w.pool.pump()
-    assert w.kvms[0].early == []
+    short = w.request(19, blocks=12, max_new=1, session="s", copy=True)  # resumes block 8, inclusive
+    w.receive(short)
+    w.step(1)
+    assert w.pool.counts["short"] == 2 and plan_blocks(w, 19) == list(range(8, 12))
+    w.until(lambda: not w.pool._reqs[19].pending())
+    assert w.terminate(short)  # nothing else to hold
+    w.pool.pump()
+    long = w.request(20, blocks=16, max_new=400, session="s")  # a 20 s decode: exclusive
+    w.receive(long)
+    w.step(1)
+    assert w.pool.counts["short"] == 2 and not w.terminate(long)  # it ends early: its whole chain is due now
+    w.until(lambda: w.freed_rids[-1:] == [20])
+    assert plan_blocks(w, 20) == list(range(16)) and landed_all(w, 20) and w.kvms[0].early == []
 
 
 def test_an_inclusive_hand_off_leaves_this_rank_only_the_blocks_computed_for_this_turn(world):
@@ -573,9 +590,7 @@ def test_an_inclusive_hand_off_leaves_this_rank_only_the_blocks_computed_for_thi
             and m.get("rid") == "42"]
     assert hold and hold[0] == [[8, 4]]  # only the delta is kept for the pool
     w.until(lambda: w.freed_rids[-1:] == [42])
-    planned = sorted(b for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == "42"
-                     for t in m.get("tasks", ()) for b in range(t[2], t[2] + t[3]))
-    assert planned == list(range(8, 12))
+    assert plan_blocks(w, 42) == list(range(8, 12))
     srcs = {src for _, src, _, _ in w.streams[0].issued[issued:]}
     delta = {a for b in range(8, 12) for a, _ in w.devices[0].regions(FA, fa_slots[b])}
     resumed = {a for b in range(8) for a, _ in w.devices[0].regions(FA, fa_slots[b])}
@@ -583,12 +598,12 @@ def test_an_inclusive_hand_off_leaves_this_rank_only_the_blocks_computed_for_thi
     assert srcs and srcs <= delta and not srcs & resumed and not srcs & window
     assert host_runs(42, 0, 8) == before and landed_all(w, 42) and w.kvms[0].early == []
 
-    third = w.request(43, blocks=16, max_new=1, session="t")  # exclusive: the host copies go, all of it is ours
+    third = w.request(43, blocks=16, max_new=400, session="t")  # exclusive: the host copies go, all of it is ours
     w.receive(third)
-    w.until(lambda: landed_all(w, 43))
-    planned = sorted(b for _, m in w.router.log if m.get("op") == "precopy_plan" and m.get("rid") == "43"
-                     for t in m.get("tasks", ()) for b in range(t[2], t[2] + t[3]))
-    assert planned == list(range(16)) and w.terminate(third) and w.kvms[0].early == []
+    w.step(1)
+    assert not w.terminate(third)  # it ends early: its whole chain is due now
+    w.until(lambda: w.freed_rids[-1:] == [43])
+    assert plan_blocks(w, 43) == list(range(16)) and landed_all(w, 43) and w.kvms[0].early == []
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -622,6 +637,7 @@ def test_a_held_request_releases_each_landed_range_and_keeps_only_its_tail_and_i
     assert held[0] == 12 and 4 in held and held[-1] == 0 and held == sorted(held, reverse=True)
     assert cache.closed and w.kvms[0].early == [] and landed_all(w, 52)
     assert w.pool.counts["partial_release_calls"] == 2 and w.pool.counts["partial_release_pages"] == 8
+    assert w.pool.counts["partial_release_requests"] == 1 and "landed_retry_partial" not in w.pool.counts
     w.pool.on_directory_message({"op": "landed", "rid": "52", "tasks": [[1, 0, 4, True, False]]})  # after its close
     w.step(2)
     assert len(cache.calls) == 2  # nothing after the close (the fake cache raises on one)
