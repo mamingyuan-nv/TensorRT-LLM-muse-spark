@@ -353,8 +353,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 0 if ok else 1
 
 
+def _finalize_mpi() -> None:
+    """MPI_Finalize if tensorrt_llm brought MPI up (its PMIx client, under srun): an exit without it makes slurmstepd
+    log a PMIx error and kill the step (2139132), though the step's status stays COMPLETED."""
+    mpi4py = sys.modules.get("mpi4py.MPI")
+    if mpi4py is None:
+        return
+    try:
+        if mpi4py.Is_initialized() and not mpi4py.Is_finalized():
+            mpi4py.Finalize()
+    except Exception as exc:  # noqa: BLE001 - the verdict is already out
+        log(f"MPI_Finalize failed: {type(exc).__name__}: {exc}")
+
+
 if __name__ == "__main__":
     code = main()
     sys.stdout.flush()
     sys.stderr.flush()
+    _finalize_mpi()
     os._exit(code)  # the verdict is out: no NIXL / UCX / CUDA teardown may hang or change the status
