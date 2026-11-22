@@ -40,14 +40,14 @@ Checked at the moment it happens:
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
-  quota     every rank of a generation instance gets the same pre-copy quota (I9)
+  quota     one per-step quota per instance epoch; an epoch a rank holds never goes back; one rate (I9)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
 At the end (after a drain without new turns): no request is stuck, and in a clean run every rule was exercised.
 
 What the directory alone cannot exercise, and what is tested instead:
 - I9 is about lock-step cards (no kernels on them, copy engine only, the pre-copy per-step quota identical on the 16
   cards of an instance, context loads not paced per step, one executor-thread call per request). The directory sees
-  only the quota it hands out: the `quota` check (the ablation gives each rank its own quota).
+  only the quota it hands out: the `quota` check (the ablation gives each rank the quota of its own step).
 - I10 is about the mover's scan (element width per region) and the network path's registrations (not in M1). The
   directory sees the scan's verdict and per-region element names: it must never register a page whose signing or
   landing found non-finite values or used another width than the layout's (`finite`; the ablation registers them).
@@ -83,9 +83,16 @@ CTX_PEERS = {"c0": "ctx:c0", "c1": "ctx:c1"}
 GEN_PEERS = ("gen:g0:0", "gen:g0:1")
 GEN_INSTANCE = "G"
 SYS_BLOCKS = 6
+#: The generation instance's decode step: a regime of 10 ms (one world step), then 6.7 ms, each rank's report jittered
+#: by +-2 %. The pre-copy rate puts the per-step quota at exactly 12 units of 64 KiB at 10 ms, so the jitter crosses a
+#: unit boundary (rank by rank: what the I9 ablation hands out); the caps let one rank at its quota through a card and
+#: two into a machine; at that rate decodes of 4 to 60 steps are both too short and long enough for their chains.
+STEPS_S = (0.010, 0.0067)
+QUOTA_UNIT = 64 << 10
 OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5, sig_wait_s=0.8, win_timeout_s=1.5,
             lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
-            global_tries=4, record_events=True)
+            global_tries=4, record_events=True, precopy_gibps=12 * QUOTA_UNIT / STEPS_S[0] / (1 << 30),
+            quota_unit=QUOTA_UNIT, precopy_step_s=STEPS_S[0], card_bps=110e6, node_bps=170e6)
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
               check_slow=0.06, nan=0.04, nan_win=0.03, width=0.03, h2d=0.08, slow_load=0.12, fork=0.25, dup=0.12,
               idle=0.12)
@@ -187,6 +194,7 @@ class Req:
         self.inflight = set()  # tasks whose copies are still queued
         self.done_gen = False
         self.last_end_ask = -1.0
+        self.decode_steps = 0
 
 
 class World:
@@ -207,7 +215,8 @@ class World:
         self.reqs = {}
         self.sessions = []
         self.use = {}
-        self.quotas = set()
+        self.quotas = {}  # (instance, epoch) -> quota_bytes; ("bps", instance) -> quota_bps
+        self.epochs = {}  # rank -> the highest epoch it was answered
         self.pinned = {}
         self.lost_seen = set()
         self.handoff_seen = set()
@@ -319,13 +328,25 @@ class World:
                     keys = {r.chain[x[0] * H:(x[0] + 1) * H] for x in m.get("reads") or () if x[4]}
                     if keys:
                         self.pinned.setdefault(r.rid, set()).update(keys)
-                elif op == "precopy_plan" and m.get("tasks"):
-                    self.quotas.add(m["quota_bps"])
-                    if len(self.quotas) > 1:
-                        self.fail("quota", f"the ranks of instance {GEN_INSTANCE} got quotas {sorted(self.quotas)}")
+                elif op == "precopy_plan" and m["status"] == "ok":
+                    self._check_quota(dest, m)
                     for t in m["tasks"]:
                         self._check_handout(t[4], t[6], f"pre-copy task {t[0]}")
             self.send("dir", dest, m, p)
+
+    def _check_quota(self, peer: str, m: dict) -> None:
+        """I9 as the directory sees it: one quota_bytes per instance epoch, an epoch a rank holds never goes back,
+        one quota_bps per instance."""
+        key = (GEN_INSTANCE, m["quota_epoch"])
+        if self.quotas.setdefault(key, m["quota_bytes"]) != m["quota_bytes"]:
+            self.fail("quota", f"epoch {m['quota_epoch']} of {GEN_INSTANCE} answered {m['quota_bytes']} B to {peer} "
+                               f"and {self.quotas[key]} B before")
+        if m["quota_epoch"] < self.epochs.get(peer, 0):
+            self.fail("quota", f"{peer} was answered epoch {m['quota_epoch']} after {self.epochs[peer]}")
+        self.epochs[peer] = m["quota_epoch"]
+        if self.quotas.setdefault(("bps", GEN_INSTANCE), m["quota_bps"]) != m["quota_bps"]:
+            self.fail("quota", f"{GEN_INSTANCE} answered quota_bps {m['quota_bps']} and "
+                               f"{self.quotas[('bps', GEN_INSTANCE)]}")
 
     def _event(self, kind: str, e: dict) -> None:
         if kind == "evict":
@@ -626,8 +647,9 @@ class World:
         r.handed = True
         rank = self.rng.randrange(len(GEN_PEERS))
         r.gen = GEN_PEERS[rank]
+        r.decode_steps = self.rng.randint(4, 60)  # one token a step; it may stop before max_new
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
-               "loaded": r.hit}
+               "loaded": r.hit, "max_new": r.decode_steps + self.rng.randint(0, r.decode_steps // 2)}
         if self.rng.random() < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True
@@ -647,7 +669,7 @@ class World:
     def _gen_start(self, r: Req) -> None:
         r.pages = dict(r.fa)
         r.held = set(range(r.n))
-        steps = self.rng.randint(4, 60)
+        steps = r.decode_steps
         lead = self.rng.randint(0, steps)
         r.end_at = self.t + steps * STEP
         self.later(steps - lead, self._gen_plan, r)
@@ -659,8 +681,10 @@ class World:
         if r.gen_dead or r.done_gen or r.planning:
             return
         r.planning = True
+        regime = STEPS_S[0] if self.t < self.steps * STEP / 2 else STEPS_S[1]  # a regime shift half way
         self.send(r.gen, "dir", {"op": "precopy_plan", "seq": self._ask(), "rid": r.rid,
-                                 "gen": [GEN_INSTANCE, GEN_PEERS.index(r.gen), f"u-{r.rid}"], "pages": 8})
+                                 "gen": [GEN_INSTANCE, GEN_PEERS.index(r.gen), f"u-{r.rid}"], "pages": 8,
+                                 "step_s": regime * self.rng.uniform(0.98, 1.02), "tok_per_step": 1.0})
 
     def on_gen(self, peer: str, m: dict, p: bytes) -> None:
         r = self.reqs.get(m.get("rid"))
@@ -891,8 +915,9 @@ class World:
                 if missing and r.gen is not None:
                     self.fail("dangling", f"segment at {s.start} is owned by {s.rid}, which released blocks "
                                           f"{missing}")
-        wins = [(u.win, u.key) for u in d.units.values()] + \
-            [(q.win, q.chain[(q.n - 1) * H:q.n * H]) for q in d.reqs.values() if q.win is not None and q.win.unit is None]
+        wins = [(u.win, u.key) for u in d.units.values()]
+        wins += [(q.win, q.chain[(q.n - 1) * H:q.n * H]) for q in d.reqs.values()
+                 if q.win is not None and q.win.unit is None]
         for u in d.units.values():
             b = 0
             for s in u.path:
@@ -960,7 +985,8 @@ SEEDS = range(8)
 #: what a clean run must have exercised, for every ablation to have something to fail on
 COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits", "evicted_global", "superseded",
             "bind_wait", "refused_mismatch", "sig_refused", "win_refused", "verified_bad", "moved_segments",
-            "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "void_room")
+            "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "void_room", "short_decode_copy",
+            "quota_epochs")
 
 
 @pytest.mark.parametrize("seed", SEEDS)
