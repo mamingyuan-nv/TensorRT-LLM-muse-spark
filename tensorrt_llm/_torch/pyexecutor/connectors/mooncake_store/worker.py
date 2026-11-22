@@ -216,6 +216,17 @@ COPY_ON_SAVE_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE"
 #: Pinned GiB per saving rank for copy-on-save's ring.
 COPY_ON_SAVE_GIB_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_GIB"
 DEFAULT_COPY_ON_SAVE_GIB = 1.0
+#: Set to 1 so a copy-on-save pass that does not fit the ring's free space waits for the save threads to give room
+#: back instead of dropping pages (GL12 2092034, 11-21: once the ctx host ran a step ahead of the GPU -- fused V-tail
+#: zeroing, 4x launch queues -- each pass held its range from `wait_for_save` until its put landed, ~2-3 passes of
+#: ~0.5 GiB at once, and the 2 GiB ring cut 2.05 % of the prompt ends; a cut end breaks its conversation's chain and
+#: the next turn recomputes 73-91K tokens). The executor thread waits in `wait_for_save` for one contiguous range for
+#: the whole pass, so the pass is still one save item; the host only falls behind the GPU if the wait outlasts its
+#: lead. A pass larger than the whole ring (a ring sized below one pass), or a wait that sees no room for
+#: COPY_ON_SAVE_WAIT_TIMEOUT_S (the save threads are stuck), still drops what does not fit, with an ERROR. Default
+#: off: drop at once.
+COPY_ON_SAVE_WAIT_ENV = "TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_WAIT"
+COPY_ON_SAVE_WAIT_TIMEOUT_S = 60.0
 
 #: Pool ledger (tools/pool_ledger.py reads it): one INFO line per finished request (scheduler), per prompt-end save
 #: and per superseded-window removal batch of a request (worker). On by default; 0 turns the lines off.
@@ -623,18 +634,26 @@ class _Snapshot:
 
 
 class _SnapshotStats:
-    """Copy-on-save totals, reported once per `LOAD_STATS_INTERVAL` from the executor thread."""
+    """Copy-on-save totals, reported once per `LOAD_STATS_INTERVAL` from the executor thread.
 
-    def __init__(self):
+    With `waits` (COPY_ON_SAVE_WAIT_ENV) the line also gives the passes that waited for ring room and how long
+    (part of their host time)."""
+
+    def __init__(self, waits: bool = False):
+        self.waits = waits
         self._reset(time.monotonic())
 
     def _reset(self, now: float) -> None:
         self.since = now
         self.passes = self.pages = self.bytes = self.dropped_pages = self.dropped_bytes = 0
         self.host_s = self.max_host_s = 0.0
+        self.waited_passes = 0
+        self.wait_s = self.max_wait_s = 0.0
         self.gpu_ms: List[float] = []
 
-    def add(self, pages: int, nbytes: int, dropped_pages: int, dropped_bytes: int, host_s: float) -> bool:
+    def add(
+        self, pages: int, nbytes: int, dropped_pages: int, dropped_bytes: int, host_s: float, wait_s: float = 0.0
+    ) -> bool:
         self.passes += 1
         self.pages += pages
         self.bytes += nbytes
@@ -642,6 +661,10 @@ class _SnapshotStats:
         self.dropped_bytes += dropped_bytes
         self.host_s += host_s
         self.max_host_s = max(self.max_host_s, host_s)
+        if wait_s > 0.0:
+            self.waited_passes += 1
+            self.wait_s += wait_s
+            self.max_wait_s = max(self.max_wait_s, wait_s)
         return time.monotonic() - self.since >= LOAD_STATS_INTERVAL
 
     def report(self, peak: int, capacity: int) -> str:
@@ -660,6 +683,11 @@ class _SnapshotStats:
             f"host {1e3 * self.host_s / max(1, self.passes):.2f} ms/pass mean, max {1e3 * self.max_host_s:.2f}; "
             f"ring peak {peak / (1 << 30):.2f} of {capacity / (1 << 30):.2f} GiB"
         )
+        if self.waits:
+            line += (
+                f"; waited for room in {self.waited_passes} passes ({1e3 * self.wait_s:.0f} ms, "
+                f"max {1e3 * self.max_wait_s:.0f} ms)"
+            )
         self._reset(time.monotonic())
         return line
 
@@ -1047,6 +1075,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._num_save_threads = _save_thread_count() if self._config.role.saves else 0
         # Copy-on-save: one pinned ring per saving rank instead of the save threads' staging pools.
         self._copy_on_save = bool(self._config.role.saves) and copy_on_save_enabled()
+        self._copy_on_save_wait = self._copy_on_save and os.environ.get(COPY_ON_SAVE_WAIT_ENV, "0") == "1"
         self._snapshot_bytes = (
             int(float(os.environ.get(COPY_ON_SAVE_GIB_ENV, DEFAULT_COPY_ON_SAVE_GIB)) * (1 << 30))
             if self._copy_on_save
@@ -1151,7 +1180,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._saved_sums: "OrderedDict[int, Tuple[int, ...]]" = OrderedDict()
         #: Keys whose tombstone this rank found and whose object it removed for a rewrite (save thread).
         self._rewritten_tombstones: set = set()
-        self._snapshot_stats = _SnapshotStats()
+        self._snapshot_stats = _SnapshotStats(waits=self._copy_on_save_wait)
+        #: COPY_ON_SAVE_WAIT_ENV: passes that still dropped pages (larger than the ring, or no room within the timeout).
+        self._wait_failures = 0
         #: Pool ledger: per request whose pages the ring cut, [window pages dropped from its prompt-end pass, its other
         #: pages dropped from that pass, window pages dropped from earlier passes (rewind tail), full-attention pages
         #: dropped from earlier passes, removals withheld]. Written on the executor thread (drop path only), read by
@@ -1815,7 +1846,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
             logger.warning(
                 f"mooncake-store rank {self._rank}: copy-on-save on ({self._snapshot_bytes / (1 << 30):.2f} GiB "
-                "pinned ring; pages are copied at wait_for_save, before the pass commits)"
+                "pinned ring; pages are copied at wait_for_save, before the pass commits; a pass that does not fit "
+                + ("waits for ring room, COPY_ON_SAVE_WAIT)" if self._copy_on_save_wait else "drops what does not fit)")
             )
         elif self._config.role.saves:
             # Each save thread's own slots, so none waits on another's.
@@ -2754,7 +2786,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         of the worker's own (the batched copy API refuses the legacy default stream) that waits for `stream`, and
         `stream` then waits for the copy, so everything later on it -- and on the execution stream, which the executor
         orders after it (`requires_execution_stream_wait`) -- comes after the copy. Pages that do not fit the ring's
-        free space are dropped from the end of the pass.
+        free space are dropped from the end of the pass; with COPY_ON_SAVE_WAIT_ENV the executor thread first waits
+        for the save threads to free one range for the whole pass.
         """
         began = time.monotonic()
         keys, addresses, sizes, _ = self._resolve(saves)
@@ -2764,6 +2797,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         trailer = self._ring_tail
         in_object = self._trailer_bytes
         ring = self._snapshot_ring
+        waited = 0.0
+        if self._copy_on_save_wait and keys:
+            waited = self._wait_for_ring_room(ring, sum(totals) + trailer * len(totals))
         room = ring.largest()
         kept = need = 0
         for total in totals:
@@ -2921,11 +2957,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             stream.wait_event(event)
         self._release(trimmed, "save")
         self._save_queue.put((event, trimmed, time.monotonic(), held_removals, snapshot))
-        if self._snapshot_stats.add(kept, need, dropped, dropped_bytes, time.monotonic() - began):
+        if self._snapshot_stats.add(kept, need, dropped, dropped_bytes, time.monotonic() - began, waited):
             logger.info(
                 f"mooncake-store rank {self._rank} copy-on-save: "
                 f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
             )
+
+    def _wait_for_ring_room(self, ring: HostSnapshotRing, need: int) -> float:
+        """COPY_ON_SAVE_WAIT_ENV: wait (executor thread) until the ring has one free range of `need` bytes, the whole
+        pass; the seconds waited. The save threads give the room back as their puts land. A pass larger than the ring,
+        or no room within COPY_ON_SAVE_WAIT_TIMEOUT_S, returns with what is free (the caller drops the rest), with an
+        ERROR (the first ten and then every hundredth)."""
+        if ring.largest() >= need:
+            return 0.0
+        waited = 0.0
+        if need > ring.capacity:
+            why = f"a {need} B pass is larger than the {ring.capacity} B ring; raise {COPY_ON_SAVE_GIB_ENV}"
+        elif not any(thread.is_alive() for thread in self._save_threads):
+            why = "no save thread is running to free the ring"
+        else:
+            began = time.monotonic()
+            room = ring.wait_for_room(need, COPY_ON_SAVE_WAIT_TIMEOUT_S)
+            waited = time.monotonic() - began
+            if room:
+                return waited
+            why = f"the save threads freed no room for {COPY_ON_SAVE_WAIT_TIMEOUT_S:g} s"
+        self._wait_failures += 1
+        if self._wait_failures <= 10 or self._wait_failures % 100 == 0:
+            logger.error(
+                f"mooncake-store rank {self._rank} copy-on-save: {why}; this pass drops what does not fit "
+                f"({self._wait_failures} such passes)"
+            )
+        return waited
 
     def _count_ledger_drops(self, entry: RequestTransfers, take: int) -> None:
         """Pool ledger: count the pages of `entry` the ring cut, `entry.pages[take:]`, by kind (drop path only)."""

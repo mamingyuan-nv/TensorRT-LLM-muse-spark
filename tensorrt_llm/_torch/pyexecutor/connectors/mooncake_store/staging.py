@@ -31,6 +31,7 @@ memory and the copy engines move that over the host link by DMA.
 
 import os
 import threading
+import time
 from collections import deque
 from typing import List, Optional, Sequence, Tuple
 
@@ -377,7 +378,8 @@ class HostSnapshotRing:
     The executor thread takes one range per pass and copies the pass's pages into it; a save thread gives it back once
     the pool holds those bytes. Ranges are cut from the head, so the free space is the gap from the head round to the
     oldest range still out, and a range given back before older ones frees its space once they are back too. A take
-    that does not fit returns None rather than waiting, since the executor thread must not block on the pool.
+    that does not fit returns None rather than waiting; a caller that would rather wait than go without (copy-on-save
+    with TRTLLM_MOONCAKE_STORE_COPY_ON_SAVE_WAIT) blocks in `wait_for_room` until the save threads give enough back.
     """
 
     def __init__(self, *, capacity: int, store, label: str = "copy-on-save"):
@@ -396,6 +398,8 @@ class HostSnapshotRing:
                 f"[{self._base:#x}, {self._base + self._capacity:#x})."
             )
         self._lock = threading.Lock()
+        # Notified whenever a give-back moves the oldest range out on (`wait_for_room`).
+        self._room = threading.Condition(self._lock)
         self._head = 0
         # [offset, size, given back] per range out, oldest first.
         self._out: "deque[List]" = deque()
@@ -448,10 +452,31 @@ class HostSnapshotRing:
                     break
             else:
                 raise KeyError(f"no {self._label} range out at offset {offset}")
+            freed = False
             while self._out and self._out[0][2]:
                 self._out.popleft()
+                freed = True
             if not self._out:
                 self._head = 0
+            if freed:
+                self._room.notify_all()
+
+    def wait_for_room(self, size: int, timeout: float) -> bool:
+        """Block until `take(size)` would succeed, at most `timeout` seconds; whether it would.
+
+        The room comes from `give_back` (the save threads, as their puts land), so this never waits on the caller's
+        own thread. False at once for a size larger than the whole ring, which can never fit.
+        """
+        if size > self._capacity:
+            return False
+        deadline = time.monotonic() + timeout
+        with self._room:
+            while max((length for _, length in self._free_spans()), default=0) < size:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._room.wait(left)
+            return True
 
     def _in_use_locked(self) -> int:
         if not self._out:
