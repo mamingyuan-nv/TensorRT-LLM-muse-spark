@@ -2027,6 +2027,22 @@ def _tensorrt_llm_imported() -> bool:
     return any(name.split(".")[0] == "tensorrt_llm" for name in sys.modules)
 
 
+#: A mover config's `require_pass`: "c" -- a mover whose C pass cannot be built or verified refuses to serve (its
+#: engines hear why, rc 2) instead of checking at numpy's fraction of the speed; unset: the loud numpy fallback.
+REQUIRE_PASS = ("", "c")
+
+
+def required_pass(cfg: Mapping, machine: str) -> Tuple[dict, str]:
+    """(this mover's pass -- pass_info --, why it may not serve, "" when it may) under the config's require_pass."""
+    want = str(cfg.get("require_pass") or "").strip().lower()
+    if want not in REQUIRE_PASS:
+        raise MoverError(f"require_pass {cfg.get('require_pass')!r}: c, or unset")
+    checks = _pass_of(machine)
+    if want == "c" and checks["impl"] != "c":
+        return checks, f"require_pass c: no C pass here ({checks.get('why')}): this mover does not serve"
+    return checks, ""
+
+
 #: How long a mover waits for the engines it expects (config `attach_timeout_s`); an engine attaches after its model,
 #: KV cache and warmup. One still missing then: the mover refuses them all (an instance short of an engine is broken,
 #: and a plan without its memory would lend on a guess).
@@ -2206,6 +2222,10 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
     engines = int(cfg.get("engines", 0))
     timeout_s = float(cfg.get("attach_timeout_s", ATTACH_TIMEOUT_S))
     gen_writeback()  # an unknown write-back switch fails before anything waits on this mover
+    checks, refusal = required_pass(cfg, machine)  # the C pass built and verified at the start, once
+    if refusal:  # said at once, before it listens (a gate stops here); its engines are refused with it below
+        _log(machine, f"ERROR: {refusal}")
+        print(json.dumps({"mover": machine, "error": refusal, "pass": checks}, default=str), flush=True)
     server = MoverServer(None, cfg["socket"], fingerprint=layout.fingerprint())
     arena: Optional[pool_arena.HostArena] = None
     mover: Optional[Mover] = None
@@ -2217,6 +2237,8 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
         waited = {"expected": engines, "attached": len(attached), "waited_s": round(time.monotonic() - t0, 1),
                   "timed_out": timed_out, "ranks": [a.get("rank") for a in attached],
                   "roles": [a.get("role") for a in attached], "pids": [a.get("pid") for a in attached]}
+        if refusal:
+            raise MoverError(refusal)
         if timed_out:
             _log(machine, f"ATTACH TIMEOUT: {len(attached)} of {engines} engines attached in {timeout_s:.0f} s "
                  f"(ranks {waited['ranks']}): refusing them -- an instance short of an engine is broken, and a plan "
@@ -2226,7 +2248,6 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
                              f"(ranks {waited['ranks']})")
         arena, plan_report = _arena_from_config(cfg, machine, server)
         report = arena.selftest(strict=False)
-        checks = _pass_of(machine)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
                           "attach": waited, "plan": plan_report, "arena": arena.describe(), "selftest": report,
                           "pass": checks, "rss_gib": rss_gib()}, default=str), flush=True)
@@ -2274,7 +2295,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="kv-pool mover: this machine's host arena and its checks")
     parser.add_argument("--config", help="JSON: machine, arena, numa_bytes or numa_plan, segment_bytes, "
                         "devices_by_numa, layout, socket, engines, attach_timeout_s, engine_slices, "
-                        "slice_timeout_s, threads, cpus, directory, machine_role, rank_areas, gen_source, mooncake")
+                        "slice_timeout_s, require_pass, threads, cpus, directory, machine_role, rank_areas, "
+                        "gen_source, mooncake")
     parser.add_argument("--selftest-only", action="store_true", help="allocate, selftest, print, exit (no engines)")
     parser.add_argument("--no-directory", action="store_true", help="serve without a directory (results to engines)")
     parser.add_argument("--bench", action="store_true", help="per-core throughput of the raw pass, then exit")
@@ -2315,12 +2337,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.selftest_only:
         return serve(cfg, directory=not args.no_directory)
     machine = str(cfg["machine"])
+    checks, refusal = required_pass(cfg, machine)
+    if refusal:
+        _log(machine, f"ERROR: {refusal}")
+        print(json.dumps({"mover": machine, "error": refusal, "pass": checks}, default=str), flush=True)
+        return 2
     arena, plan_report = _arena_from_config(cfg, machine)
     try:
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
                           "plan": plan_report, "arena": arena.describe(), "selftest": report,
-                          "pass": _pass_of(machine)}, default=str),
+                          "pass": checks}, default=str),
               flush=True)
         return 0 if report["ok"] else 2
     finally:

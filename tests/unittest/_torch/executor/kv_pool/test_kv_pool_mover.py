@@ -590,12 +590,12 @@ def test_on_timeout_the_mover_plans_with_those_that_came_and_a_mover_that_cannot
     assert not links2 and "closed" in str(errors2[5]) and server.counts["refused"] == 2
 
 
-def start_mover(tmp_path, cfg, name="mover"):
+def start_mover(tmp_path, cfg, name="mover", env=None):
     (tmp_path / f"{name}.json").write_text(json.dumps(cfg))
     script = os.path.join(os.path.dirname(km.__file__), "mover.py")
     with open(tmp_path / f"{name}.out", "w") as out:
         return subprocess.Popen([sys.executable, "-B", script, "--config", str(tmp_path / f"{name}.json"),
-                                 "--no-directory"], stdout=out, stderr=subprocess.STDOUT)
+                                 "--no-directory"], stdout=out, stderr=subprocess.STDOUT, env=env)
 
 
 def test_the_mover_by_path_plans_only_once_its_engines_attached_and_refuses_them_after_the_attach_timeout(tmp_path):
@@ -654,6 +654,36 @@ def test_a_mover_by_path_whose_plan_leaves_no_arena_refuses_its_engines_and_exit
     assert "plan by MemAvailable" in text and "by free + clean file" in text  # both numbers, every time
     error, = rows_with(tmp_path / "mover.out", ("error", ))
     assert error["refused"] == 1 and not os.path.exists(path)
+
+
+def test_a_mover_that_requires_the_c_pass_and_cannot_build_it_refuses_its_engines(tmp_path):
+    """require_pass c (the gate's pool arms): a C pass that cannot be built or verified -- here no compiler -- is no
+    numpy fallback: said before the mover listens (a gate stops the arm at once), every engine that attaches refused
+    with the reason, no arena made, rc 2."""
+    layout = muse_layout()
+    path = short_socket_path("needc")
+    env = dict(os.environ, CC=str(tmp_path / "no-such-cc"), TRTLLM_KV_POOL_PASS_CACHE=str(tmp_path / "empty-cache"))
+    proc = start_mover(tmp_path, {"machine": "m0", "arena": "anon", "numa_bytes": {"0": 2 * SEG}, "segment_bytes": SEG,
+                                  "layout": km.layout_doc(layout), "socket": path, "engines": 1,
+                                  "require_pass": "c"}, env=env)
+    links, errors, threads = engines_attaching(path, layout, (0, ))
+    threads[0].join(60)
+    rc = proc.wait(timeout=60)
+    rows = json_rows(tmp_path / "mover.out")
+    assert rc == 2 and not links and "require_pass c" in str(errors[0]) and "no-such-cc" in str(errors[0])
+    assert "error" in rows[0] and "listening" not in rows[0] and rows[0]["pass"]["impl"] == "numpy"
+    assert not [r for r in rows if "selftest" in r] and not os.path.exists(path)  # nothing made, socket gone
+    # without require_pass the same mover checks on numpy, loudly, and serves
+    proc = start_mover(tmp_path, {"machine": "m0", "arena": "anon", "numa_bytes": {"0": 2 * SEG}, "segment_bytes": SEG,
+                                  "layout": km.layout_doc(layout), "socket": path, "engines": 0}, name="fallback",
+                       env=env)
+    try:
+        started, serving = rows_with(tmp_path / "fallback.out", ("selftest", "serving"), proc=proc)
+        assert started["pass"]["impl"] == "numpy" and "no-such-cc" in started["pass"]["why"]
+        assert "WARNING: pass: numpy" in (tmp_path / "fallback.out").read_text()
+    finally:
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(timeout=60) == 0
 
 
 def test_a_planned_arena_is_sized_by_the_mainline_donors_rule():
