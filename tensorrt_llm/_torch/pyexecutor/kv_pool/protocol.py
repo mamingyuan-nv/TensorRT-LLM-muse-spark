@@ -351,8 +351,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "end, TRTLLM_KV_POOL_GEN_RELEASE_WINDOW with a release_block_pages that takes window groups: "
                       "they are never the pool's, the next turn's window is the context rank's bind write); "
                       "held_finished: its finished requests held now. "
-                      "Sent when a group's free share or need moved by >= 1 % of its total, or a group's shortness "
-                      "(free < need) flipped, since the last report; at least every 1 s; never two within 0.1 s"},
+                      "Sent when a group's free share or need moved by >= 1 % of its total, a group's shortness "
+                      "(free < need) flipped, or held_finished changed, since the last report; at least every 1 s; "
+                      "never two within 0.1 s"},
 }
 
 
