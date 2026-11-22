@@ -495,8 +495,9 @@ class _GenInitHeadroom:
     that room, every decision is the one the scheduler makes without the gate.
     """
 
-    #: TRTLLM_KV_POOL: ``on_deficit(pool_group, pages, req)`` hears each refusal's missing pages (the unified pool's
-    #: generation side copies its held tails first; it never drops one for admission). None: nothing is reported.
+    #: TRTLLM_KV_POOL: ``on_deficit(pool_group, pages, req, free=)`` hears each refusal's missing pages and the free
+    #: pages it saw (the unified pool's generation side copies its held tails first, in pull_lazy it needs that
+    #: room; it never drops one for admission). None: nothing is reported.
     on_deficit = None
 
     def __init__(self, groups, tokens_per_block: int, cap_tokens: int):
@@ -550,7 +551,7 @@ class _GenInitHeadroom:
             need = self.prompt_pages(pg, prompt_tokens) + self.growth_pages(pg, growth)
             if self.free[pg] < need + self.reserve[pg]:
                 if self.on_deficit is not None:
-                    self.on_deficit(pg, need + self.reserve[pg] - self.free[pg], req)
+                    self.on_deficit(pg, need + self.reserve[pg] - self.free[pg], req, free=self.free[pg])
                 return (
                     f"pool group {pg}: {self.free[pg]} free pages < {need} for the request "
                     f"+ {self.reserve[pg]} reserved for {self.holders} request(s)"
@@ -3237,8 +3238,32 @@ class KVCacheV2Scheduler(RequestScheduler):
         # gets no transfer and no paired-reuse path here.
         if not self.kv_cache_manager.prepare_disagg_gen_init(req):
             logger.debug("prepare_disagg_gen_init failed for request %s", req.py_request_id)
+            if getattr(self, "_kv_pool_gate", False):
+                self._kv_pool_gen_short(req)
             return ScheduleAction.SKIP, 0
         return ScheduleAction.SCHEDULED, 0
+
+    def _kv_pool_gen_short(self, req: LlmRequest) -> None:
+        """TRTLLM_KV_POOL pull_lazy: a generation-init allocation failed -- the headroom gate admitted it (no live
+        request holds KV) or is off. Its missing prompt pages per GPU pool group go to the generation pool as a
+        refusal's would: the room's need, without which the held finished chains keep the pages it waits for."""
+        pool = self._kv_pool_gen()
+        if pool is None or not getattr(pool, "lazy", False):
+            return
+        mgr = self.kv_cache_manager
+        try:
+            gate = _GenInitHeadroom(self._gen_headroom_layout(mgr), mgr.tokens_per_block, 0)
+        except Exception:  # noqa: BLE001 - a report is never a new failure mode
+            return
+        prompt_tokens = (
+            req.prompt_len
+            + get_draft_token_length(req)
+            + getattr(mgr, "_kv_alloc_extra_tokens", mgr.num_extra_kv_tokens)
+        )
+        for pg, free in gate.free.items():
+            need = gate.prompt_pages(pg, prompt_tokens)
+            if need > free:
+                pool.report_deficit(pg, need - free, req, free=free)
 
     def _try_schedule_context(
         self,
