@@ -26,7 +26,13 @@ got the KV while the context rank's hand-off is late, a pre-copy corrupted on it
 that fails and still writes later, a copy slower than its plan, a write given up (at once with failed + drained, or
 silently: drained when told to retry), a landing check slower than its timeout, NaN in new FA blocks or in a window's
 BF16 region, a window's BF16 region scanned as e4m3, a corrupted load (read back and caught), a writer's sig that
-comes late (after the hand-off) or never (its save was dropped).
+comes late (after the hand-off) or never (its save was dropped), a context rank's hand-off so late that a short
+decode ends first. The generation ranks run gen_side.py's rules: a block is held until a hold or a task makes it
+needed or a plan with nothing left lets it go; a needed one goes only on a `landed` row (task-0, or the first row
+about a live task -- later ones are stale); its copies queue at its budget; a request is released once none of its
+blocks is needed and no write of it runs, its tasks never retired reported drained (drained_at_forget). Odd seeds
+write back by pull (M1b): the context machines' movers land pulls from the ranks' HBM (refused, failed, unsafe --
+written later anyway --, slow, corrupted on the wire).
 
 Checked every 5 steps, from the bytes and the tables, independently of the directory's reasoning:
   tables    Directory.check_invariants()
@@ -59,13 +65,23 @@ Checked at the moment it happens:
             nothing a reader still read (I16; only a lost request's pages go under their readers)
   gensig    every gen read comes with its block's writer signature (a late sig makes the bind wait, never read)
   orphan    no allocated grain without an owner -- row, window, task, grant or quarantine entry -- at any check
-  egress    what bind grants from a gen GPU's HBM, all readers together, stays within rate x window + burst
+  egress    what bind grants from a gen GPU's HBM, all readers together, stays within rate x window + burst; a
+            pull (M1b, odd seeds) leaves at least half of the burst for the reads
+  quiet     no pull of a gen GPU's HBM is granted in its instance's quiet part (the write-back pauses; reads go on)
+  pace      a gen GPU's pulls stay within the instance's budget P x window + a pull task
+  pull      a pull order carries its blocks' writer signatures; no block is planned a pre-copy while a live pull of
+            it writes (never both)
   leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17)
   stranded  no window without its end's rows, no end without its window, no row no end reaches (I18)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
-At the end (after a drain without new turns): no request is stuck, and in a clean run every rule was exercised and
-the adaptive budget settled: each rank's active step is base x (1 + STEP_TAX x its budget in GiB/s), its quiet step
-base, reported per quiet window with its plans; the tax at the final budget is at most 0.5 %.
+At the end (after a drain without new turns):
+  hold      no generation rank holds a block the directory does not list in its hold, nor anything at all (I19)
+  quarantine no grain is still quarantined: every writer that may still have written drained (I11, I20)
+  stuck     every request finished
+and in a clean run every rule was exercised and
+the adaptive budget settled: each rank's active step is base x (1 + STEP_TAX x its budget in GiB/s) -- B, what it
+pre-copies at (d2h), or P, what the movers pull from it at (pull: `pace` holds them to it) --, its quiet step base,
+reported per quiet window with its plans; the tax at the final budget is at most 0.4 % (p99: 1.5 %).
 
 What the directory alone cannot exercise, and what is tested instead:
 - I9 is about lock-step cards (no kernels on them, copy engine only, the pre-copy per-step quota identical on the 16
@@ -77,7 +93,7 @@ What the directory alone cannot exercise, and what is tested instead:
 - I4 is about every page-release path of the generation and context ranks (gen-side audit net). The directory's part
   is what it tells the generation rank to hold at its end (`gen_end`), checked by `release` and `dangling`.
 
-With nothing ablated the world must pass on 8 seeds; with any one of I1..I18 ablated it must fail on all 8.
+With nothing ablated the world must pass on 8 seeds; with any one of I1..I20 ablated it must fail on all 8.
 """
 
 __extra_import_path__ = ["."]
@@ -130,7 +146,8 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
             demand_window_s=0.3, theta_min=float(1 << 20), gen_egress_bps=3e8, gen_egress_burst=float(12 << 20))
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
               check_slow=0.1, nan=0.04, nan_win=0.03, width=0.03, h2d=0.15, slow_load=0.18, fork=0.25, dup=0.15,
-              idle=0.12, abandon=0.05, late_sig=0.25, sig_dropped=0.04)
+              idle=0.12, abandon=0.05, late_sig=0.25, sig_dropped=0.04, pull_refused=0.04, pull_failed=0.04,
+              pull_unsafe=0.02, pull_slow=0.04, pull_corrupt=0.03, late_handoff=0.08)
 
 
 class Violation(AssertionError):
@@ -227,19 +244,19 @@ class Req:
         self.held = set()
         self.ended = False
         self.end_at = 0.0
-        self.copies = 0
-        self.planning = False
-        self.plan_done = False
+        self.planning = False  # a precopy_plan of it is out
+        self.more = False  # its last plan left blocks for later
+        self.need = set()  # held blocks a hold or a task made needed (the other held ones are unknown)
+        self.tasks = {}  # its rank's live tasks: tid -> [first, count, planned | issued | copied]
+        self.running = set()  # tasks whose write runs
+        self.owe = set()  # tasks retired while their write ran: drained once it ran
         self.plans_seen = {}
-        self.inflight = set()  # tasks whose copies are still queued
-        self.abandoned = set()  # tasks its generation rank gave up without a word (drained when told to retry)
         self.page_ids = {}  # block -> its page in the generation rank's HBM
         self.generation = 0
         self.pages_heard = False  # an answer to a gen_end that named the pages came back
         self.next_done = False  # its session's next turn may start (once: at its decode's end, or when it ended)
         self.resumed = None  # the end unit its bind resumed
         self.done_gen = False
-        self.last_end_ask = -1.0
 
 
 class World:
@@ -249,8 +266,9 @@ class World:
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.t = 0.0
+        self.pull = seed % 2 == 1  # odd seeds: M1b -- the context machines' movers pull from gen HBM
         self.d = kd.Directory(FP, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
-                              **dict(OPTS, **(options or {})))
+                              **dict(OPTS, gen_writeback="pull" if self.pull else "d2h", **(options or {})))
         if not predict:  # every unique chain a candidate at its bind (the counter check)
             self.d._predict = lambda *args, **kw: "candidate"
         self.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}
@@ -270,9 +288,12 @@ class World:
         self.hbm = {}  # (rank, page) -> (request, block): what each generation rank's HBM pages hold
         self.hbm_gone = {}  # (rank, page) -> "dir" (released as the directory said) | "lost" (its request was lost)
         self.egress = {}  # rank -> [bytes banked, at]: its GPU's egress as the world counts what bind grants
+        self.pulling = {}  # (rid, block) -> the pull task that last wrote it
+        self.paced = {}  # rank -> [bytes banked, at]: its pulls at the instance's budget P, as the world counts them
         self._pid = 0
         self._generation = {}
         self.rate = {}  # rank -> the budget it was answered last (bytes/s): what it writes at, its step model's input
+        self.gen_busy = {}  # rank -> when its copy engine is through the copies queued so far
         self.windows = {}  # rank -> the last quiet window it reported
         self.quiet = None  # the instance's quiet schedule [period_s, quiet_s, t0], from the plan answers
         self.pinned = {}  # rid -> the segment rows its binds move at its hand-off (rows, not keys: a row given up
@@ -285,7 +306,7 @@ class World:
         self.sys = sys_chain
         for m in MACHINES:
             self._dir(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": FP,
-                                  "export": export(m, SEGMENTS[m], GPS)})
+                                  "export": dict(export(m, SEGMENTS[m], GPS), writeback=m in CTX_PEERS)})
         for m, peer in CTX_PEERS.items():
             self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
         for r, peer in enumerate(GEN_PEERS):
@@ -329,7 +350,7 @@ class World:
         sid = len(self.sessions)
         name = f"s{self.seed}-{sid}".encode()
         chain = self._chain(name, len(base) // H + self.rng.randint(2, 10), base)
-        s = Session(sid, chain, self.rng.randint(3, 8), at, parent)
+        s = Session(sid, chain, self.rng.randint(4, 10), at, parent)
         self.sessions.append(s)
         return s
 
@@ -393,7 +414,7 @@ class World:
         fresh = [x for x, t in self.reports.values() if self.t - t <= kd.STEP_FRESH_S]
         expect = int(msg.get("max_new") or 0) * (min(fresh) if fresh else OPTS["precopy_step_s"])
         r = self.reqs[msg["rid"]]
-        return st["theta"], expect, self._oracle(r.chain, r.n, r.n)[0]
+        return st["theta"], expect, self._oracle(r.chain, r.n, r.n)[0], len(self.d.events)
 
     def _check_exclusive(self, rid: str, before) -> None:
         """The hand-off as the selective rule has it (see `exclusive`, `predicted`, `delta`): what the generation rank
@@ -401,7 +422,9 @@ class World:
         which had the score -- exactly the delta for an inclusive one, nothing for a chain the bind predicted
         inclusive."""
         r = self.reqs[rid]
-        theta, expect, run_end = before
+        theta, expect, run_end, mark = before
+        if any(k == "void" and e["rid"] == rid and e["cause"] == "room" for k, e in self.d.events[mark:]):
+            return  # its new end went at once for room (a pull planned in the same message, its room valve)
         moved = {e["key"] for k, e in self.d.events if k == "move" and e["rid"] == rid}
         sel = [e for k, e in self.d.events if k == "selective" and e["rid"] == rid]
         owned = {b for s in self.d.segs.values() if s.owner == kp.GEN and s.rid == rid
@@ -460,13 +483,7 @@ class World:
                     if rows:
                         self.pinned.setdefault(r.rid, []).extend(x for x in rows if x is not None)
                     for row in m.get("gen_reads") or ():  # every reader together within each gen GPU's egress
-                        level, at = self.egress.get(row[3], (OPTS["gen_egress_burst"], self.t))
-                        level = min(OPTS["gen_egress_burst"], level + (self.t - at) * OPTS["gen_egress_bps"])
-                        level -= row[1] * PAGE_BYTES
-                        if level < -1e-6:
-                            self.fail("egress", f"gen rank {row[3]}'s reads exceed {OPTS['gen_egress_bps']:.0f} B/s "
-                                                f"x the window + {OPTS['gen_egress_burst']:.0f} B: {level:.0f}")
-                        self.egress[row[3]] = (level, self.t)
+                        self._egress(row[3], row[1] * PAGE_BYTES)
                     blocks = [b for row in m.get("gen_reads") or () for b in range(row[0], row[0] + row[1])]
                     if blocks:  # every gen read comes with its block's writer signature, checked before use
                         got = kp.unpack_u64(p)[-len(blocks):]
@@ -475,6 +492,12 @@ class World:
                                 self.fail("gensig", f"{r.rid}'s gen read of block {b} carries signature {x:#x}, not "
                                                     "its writer's")
                 elif op == "precopy_plan" and m["status"] == "ok":
+                    for t in m["tasks"]:  # never both: no pre-copy of a block a live pull writes
+                        live = [x for b in range(t[2], t[2] + t[3]) for x in [self.pulling.get((m["rid"], b))]
+                                if x is not None and x in self.d.tasks]
+                        if live:
+                            self.fail("pull", f"{m['rid']}'s rank was planned a pre-copy of blocks pull {live[0]} "
+                                              "writes")
                     self._check_quota(dest, m)
                     if m["tasks"] and r is not None and r.fa_write:
                         self.fail("predicted", f"{r.rid} was predicted inclusive at its bind and its generation "
@@ -485,7 +508,45 @@ class World:
                         self._check_handout(t[4], t[6], f"pre-copy task {t[0]}")
                         if (t[4], t[5]) != ("g0", 0):
                             self.fail("local", f"pre-copy task {t[0]} of {dest} on g0 writes into {t[4]} NUMA {t[5]}")
+            elif op == "pull":
+                rank, nbytes = int(m["source"]["rank"]), len(m["pages"]) * PAGE_BYTES
+                self._egress(rank, nbytes, pull=True)
+                self._pace(rank, nbytes)
+                r = self.reqs.get(m["rid"])
+                first = self._pull_block(m)
+                for i, x in enumerate(kp.unpack_u64(p)):  # checked against its writer's signatures: it has them
+                    b = first + i
+                    self.pulling[(m["rid"], b)] = m["task"]
+                    if r is not None and x != sig(true_fa(r.chain[b * H:(b + 1) * H])):
+                        self.fail("pull", f"the pull of block {b} of {m['rid']} carries signature {x:#x}, not its "
+                                          "writer's")
             self.send("dir", dest, m, p)
+
+    def _egress(self, rank: int, nbytes: int, pull: bool = False) -> None:
+        """The gen GPU's egress as the world counts it: within rate x window + burst, all readers together; a pull
+        leaves at least half of the burst (reads first)."""
+        level, at = self.egress.get(rank, (OPTS["gen_egress_burst"], self.t))
+        level = min(OPTS["gen_egress_burst"], level + (self.t - at) * OPTS["gen_egress_bps"]) - nbytes
+        if level < (OPTS["gen_egress_burst"] / 2 if pull else 0) - 1e-6:
+            self.fail("egress", f"gen rank {rank}'s {'pulls' if pull else 'reads'} exceed "
+                                f"{OPTS['gen_egress_bps']:.0f} B/s x the window + {OPTS['gen_egress_burst']:.0f} B "
+                                f"(level {level:.0f} B after)")
+        self.egress[rank] = (level, self.t)
+
+    def _pace(self, rank: int, nbytes: int) -> None:
+        """M1b's write-back as the budget loop runs it: no pull of a gen GPU in its instance's quiet part (the tax's
+        baseline), and its pulls within the instance's budget P x the window + a pull task."""
+        st = self.d._inst[GEN_INSTANCE]
+        period, quiet, t0 = self.d._quiet(GEN_INSTANCE)
+        if (self.t - t0) % period < quiet:
+            self.fail("quiet", f"a pull of gen rank {rank}'s HBM was granted in its instance's quiet part")
+        burst = float(self.d.pull_task_bytes)
+        level, at = self.paced.get(rank, (burst, self.t))
+        level = min(burst, level + (self.t - at) * st["B"]) - nbytes
+        if level < -1e-6:
+            self.fail("pace", f"gen rank {rank}'s pulls exceed the budget P {st['B']:.0f} B/s x the window + "
+                              f"{burst:.0f} B")
+        self.paced[rank] = (level, self.t)
 
     def _written(self, r: Req, side: str, blocks) -> None:
         """No block is written by both sides: what the context rank writes through and what its generation rank
@@ -890,7 +951,10 @@ class World:
             r.done_ctx = True
             self._session_next(r)
             return
-        self.send(r.ctx, "dir", msg)
+        late = self.rng.randint(15, 60) if self.rng.random() < FAULTS["late_handoff"] else 0
+        if late:  # the context rank's link to the directory is slow: a short decode may end first
+            self.count("late_handoff")
+        self.send(r.ctx, "dir", msg, extra=late)
         r.done_ctx = True
         self._gen_start(r)
 
@@ -944,6 +1008,11 @@ class World:
         return rows
 
     def on_gen(self, peer: str, m: dict, p: bytes) -> None:
+        """The generation rank as gen_side.py runs it: a held block is unknown until a gen_end's hold or a task makes
+        it needed; a plan with nothing left releases every unknown block; a needed block goes only on a `landed` row
+        -- a task-0 give-up, or a row about a live task of the rank (the first one about a task that is not ok
+        retires it; a retired task that never reported copied is drained, once its write ran); a request whose
+        blocks all went is released once no write of it runs, its tasks never retired reported drained."""
         r = self.reqs.get(m.get("rid"))
         op = m["op"]
         if op == "precopy_plan":  # the instance's schedule and this rank's budget, whatever the request
@@ -958,69 +1027,124 @@ class World:
             return
         if op == "precopy_plan":
             r.planning = False
+            wait = max(1, int(round(float(m.get("wait_s") or 0.05) / STEP)))
             if m["status"] == "wait":
-                self.later(max(1, int(m.get("wait_s", 0.05) / STEP)), self._gen_plan, r)
+                self.later(wait, self._gen_plan, r)
             elif m["status"] == "gone":
                 self._gen_release(r, sorted(r.held), check=False)
                 self._gen_finish(r)
             else:
                 for t in m["tasks"]:
+                    r.tasks[t[0]] = [t[2], t[3], "planned"]
+                    r.need.update(b for b in range(t[2], t[2] + t[3]) if b in r.held)
                     self._gen_copy(r, t)
-                if not m["tasks"] and not m["left"]:
-                    r.plan_done = True
-                    self._gen_maybe_finish(r)
-        elif op == "landed":
-            for tid, first, count, ok, retry in m["tasks"]:
-                if tid in r.abandoned:  # nothing of it was ever written: say so
-                    r.abandoned.discard(tid)
-                    self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": [tid]})
-                if ok or not retry:
-                    self._gen_release(r, [b for b in range(first, first + count) if b in r.held])
+                if m["left"]:
+                    r.more = True
+                    if not m["tasks"]:
+                        self.later(wait, self._gen_plan, r)
                 else:
-                    r.plan_done = False
-                    self.later(1, self._gen_plan, r)
+                    self._gen_release(r, sorted(r.held - r.need))  # unknown, in no task: not this rank's to keep
+                    if r.need - self._in_task(r):
+                        self.later(wait, self._gen_plan, r)  # needed, in no task: asked until a plan covers them
+                self._gen_maybe_finish(r)
+        elif op == "landed":
+            replan = False
+            for tid, first, count, ok, retry in m["tasks"]:
+                if tid == 0:  # blocks outside any task of the rank: given up (an ok or retry one is stale)
+                    if ok or retry:
+                        self.count("gen_landed_stale")
+                    else:
+                        self._gen_release(r, [b for b in range(first, first + count) if b in r.held])
+                    continue
+                t = r.tasks.get(tid)
+                if t is None:  # not a live task of the rank (retired on the first row about it)
+                    self.count("gen_landed_stale")
+                    continue
+                blocks = [b for b in range(max(first, t[0]), min(first + count, t[0] + t[1])) if b in r.held]
+                if ok:
+                    if t[2] != "copied":
+                        self.count("gen_landed_early")
+                        continue
+                    self._gen_release(r, blocks)
+                    if not any(b in r.held for b in range(t[0], t[0] + t[1])):
+                        del r.tasks[tid]
+                    continue
+                if retry:  # refused: planned again
+                    r.need.update(blocks)
+                    replan = True
+                else:  # given up
+                    self._gen_release(r, blocks)
+                self._gen_retire(r, tid)
+            if replan:
+                self._gen_plan(r)
             self._gen_maybe_finish(r)
         elif op == "gen_end":
             r.pages_heard = True
             if m["status"] != "ok":
                 self._gen_release(r, sorted(r.held), check=False)
                 return self._gen_finish(r)
-            keep = {b for first, count in m["hold"] for b in range(first, first + count)}
-            self._gen_release(r, [b for b in sorted(r.held) if b not in keep])
+            want = {b for first, count in m["hold"] for b in range(first, first + count)} & r.held
+            tasked = self._in_task(r)
+            self._gen_release(r, sorted(r.held - want - tasked - r.need))
+            r.need |= want
+            if want - tasked and not r.planning and not r.more:
+                self._gen_plan(r)
             self._gen_maybe_finish(r)
 
+    @staticmethod
+    def _in_task(r: Req) -> set:
+        return {b for first, count, _ in r.tasks.values() for b in range(first, first + count)}
+
+    def _gen_retire(self, r: Req, tid: int) -> None:
+        t = r.tasks.pop(tid)
+        if t[2] != "copied":  # never reported: drained, once its write ran
+            if tid in r.running:
+                r.owe.add(tid)
+            else:
+                self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": [tid]})
+
     def _gen_copy(self, r: Req, t) -> None:
+        """A planned task waits in the rank's queue (its copies one after the other at its budget) -- or is given up:
+        at once with failed + drained, or by never issuing it (drained once a row retires it or its request goes)."""
+        tid = t[0]
+        if self.rng.random() < FAULTS["abandon"]:
+            self.count("abandoned")
+            if self.rng.random() < 0.5:
+                del r.tasks[tid]
+                self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "failed": [tid], "drained": [tid]})
+                if not r.planning:
+                    self.later(1, self._gen_plan, r)  # its blocks are planned again
+            return
+        rank = GEN_PEERS.index(r.gen)  # queued behind the rank's other copies, issued at its budget
+        start = max(self.t + STEP, self.gen_busy.get(rank, 0.0))
+        self.gen_busy[rank] = start + t[3] * PAGE_BYTES / self.rate.get(rank, OPTS["precopy_gibps"] * GIB)
+        self._push(start, "call", self._gen_issue, (r, t))
+
+    def _gen_issue(self, r: Req, t) -> None:
         tid, _, first, count, machine, _, runs = t
+        if r.done_gen or r.gen_dead or tid not in r.tasks:
+            return  # retired before it was issued (drained then), or its request was released: never issued
         attempt = r.plans_seen.get(first, 0)
         r.plans_seen[first] = attempt + 1
+        r.tasks[tid][2] = "issued"
+        r.running.add(tid)
         grs = page_grains(runs, count, FA_GPP)
         for gr in grs:
             self._hold(machine, gr, 1, f"pre-copy {tid} {r.rid}")
         roll = self.rng.random()
-        if roll < FAULTS["abandon"]:  # the rank gives the write up: at once and says so, or silently
-            self.count("abandoned")
-            for gr in grs:
-                self._hold(machine, gr, -1, f"pre-copy {tid} {r.rid}")
-            if self.rng.random() < 0.5:
-                self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "failed": [tid], "drained": [tid]})
-            else:
-                r.abandoned.add(tid)  # it times out; the rank drains it when told to retry, or when it finishes
-            if not r.planning:
-                self.later(1, self._gen_plan, r)  # its blocks are planned again
-            return
-        r.copies += 1
-        r.inflight.add(tid)
-        roll = self.rng.random()
-        if roll < FAULTS["copy_fail"]:
+        if roll < FAULTS["copy_fail"]:  # failed at once; its write still runs, later
             self.count("copy_failed")
+            del r.tasks[tid]
             self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "failed": [tid]})
             self.later(self.rng.randint(10, 30), self._gen_copy_run, r, tid, first, machine, grs, "late")
+            if not r.planning:
+                self.later(1, self._gen_plan, r)
         elif roll < FAULTS["copy_fail"] + FAULTS["copy_slow"]:
             self.count("copy_slow")
             self.later(self.rng.randint(70, 100), self._gen_copy_run, r, tid, first, machine, grs, "slow")
         else:
             bad = attempt == 0 and self.rng.random() < FAULTS["corrupt"]
-            self.later(self.rng.randint(1, 4), self._gen_copy_run, r, tid, first, machine, grs,
+            self.later(self.rng.randint(0, 2), self._gen_copy_run, r, tid, first, machine, grs,
                        "corrupt" if bad else "ok")
 
     def _gen_copy_run(self, r: Req, tid: int, first: int, machine: str, grs, how: str) -> None:
@@ -1032,14 +1156,17 @@ class World:
             if how == "corrupt" and i == 0:
                 self.corrupt[machine].update(gr)
             self._hold(machine, gr, -1, f"pre-copy {tid} {r.rid}")
-        r.copies -= 1
-        r.inflight.discard(tid)
-        if how == "late" or r.gen_dead:  # the write of a failed copy or of a lost request ended: nothing more lands
+        r.running.discard(tid)
+        t = r.tasks.get(tid)
+        if how == "late" or r.gen_dead or tid in r.owe:  # a failed copy's, a lost request's, a retired task's write
+            r.owe.discard(tid)
             self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": [tid]})
-        else:
+        elif t is not None and t[2] == "issued":
+            t[2] = "copied"
             self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [tid]})
-        if not r.gen_dead and not r.planning and not r.plan_done:
-            self.later(1, self._gen_plan, r)
+            if r.more and not r.planning and not any(x[2] != "copied" for x in r.tasks.values()):
+                r.more = False
+                self._gen_plan(r)  # `left` > 0: the next part, now
         self._gen_maybe_finish(r)
 
     def _gen_release(self, r: Req, blocks, check: bool = True, by_dir: bool = True) -> None:
@@ -1058,6 +1185,7 @@ class World:
                                          "directory")
         for b in blocks:
             r.held.discard(b)
+            r.need.discard(b)
             r.pages[b] = b"\xee" * FA_W  # another request takes the page at once
 
     def _owners(self, r: Req):
@@ -1079,7 +1207,6 @@ class World:
         if not r.ended:  # the turn's output is out: the next turn may come while this rank still pre-copies
             self.later(0, self._session_next, r)
         r.ended = True
-        r.last_end_ask = self.t
         msg = {"op": "gen_end", "seq": self._ask(), "rid": r.rid,
                "gen": [GEN_INSTANCE, GEN_PEERS.index(r.gen), f"u-{r.rid}"]}
         if not r.pages_heard:  # where its blocks are (-1: not held any more): readable there until they land
@@ -1088,23 +1215,17 @@ class World:
         self.send(r.gen, "dir", msg)
 
     def _gen_maybe_finish(self, r: Req) -> None:
-        if r.gen_dead or r.done_gen or not r.ended:
-            return
-        if not r.held:
-            return self._gen_finish(r)
-        if r.plan_done and not r.copies and self.t - r.last_end_ask > 10 * STEP:
-            self._gen_end(r)  # ask again what to hold (the hand-off may have come after the first ask)
-        elif not r.planning and not r.copies:
-            if not r.plan_done:
-                self._gen_plan(r)
-            self.later(11, self._gen_maybe_finish, r)
+        """Released once its decode ended, no write of it runs and the pool needs none of its blocks."""
+        if not (r.gen_dead or r.done_gen or not r.ended or r.running or r.held):
+            self._gen_finish(r)
 
     def _gen_finish(self, r: Req) -> None:
         if not r.done_gen:
             r.done_gen = True
-            if r.abandoned:  # nothing of these will ever be written
-                self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": sorted(r.abandoned)})
-                r.abandoned = set()
+            if r.tasks:  # never retired (never issued, or copied and never landed): nothing of them writes now
+                self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": sorted(r.tasks)})
+                self.count("drained_at_forget", len(r.tasks))
+            r.tasks = {}
             self._session_next(r)
 
     def _gen_cancel(self, r: Req) -> None:
@@ -1114,13 +1235,15 @@ class World:
         self.count("gen_cancelled")
         self._gen_release(r, sorted(r.held), check=False, by_dir=False)
         self.send(r.gen, "dir", {"op": "lost", "rid": r.rid, "why": "cancelled", "side": "gen",
-                                 "drained": not r.inflight})
+                                 "drained": not r.running})
         r.done_gen = True
         self._session_next(r)
 
     # ---- movers ----
 
     def on_mover(self, peer: str, m: dict, p: bytes) -> None:
+        if m["op"] == "pull":
+            return self._mover_pull(peer, m, kp.unpack_u64(p))
         if m["op"] != "copied":
             return
         machine = m["machine"]
@@ -1132,6 +1255,68 @@ class World:
             self.count("check_slow")
         self.later(self.rng.randint(60, 90) if slow else self.rng.randint(1, 3), self._mover_land, peer, m,
                    kp.unpack_u64(p), grs)
+
+    def _mover_pull(self, peer: str, m: dict, want) -> None:
+        """M1b: a pull order -- read the blocks from their gen rank's HBM (they must still be held there, I16), write
+        them into the reserved grains, check them, answer landed (refused / failed: nothing written; unsafe: the
+        write may still come, and does, later; slow: past its deadline)."""
+        machine = m["machine"]
+        if self.d.peers.get(peer, {}).get("machine") != machine:
+            self.fail("local", f"a pull for {machine} went to {peer}")
+        grs = [[s * GPS + o + i for _, s, o, n in pg for i in range(n)] for pg in m["pages"]]
+        roll = self.rng.random()
+        if roll < FAULTS["pull_refused"] + FAULTS["pull_failed"]:  # not attempted / the read ended: nothing written
+            how = "refused" if roll < FAULTS["pull_refused"] else "failed"
+            self.count(f"pull_{how}")
+            return self.send(peer, "dir", self._pull_answer(m, how, False, [], []))
+        for gr in grs:
+            self._hold(machine, gr, 1, f"pull {m['task']}")
+        if roll < FAULTS["pull_refused"] + FAULTS["pull_failed"] + FAULTS["pull_unsafe"]:
+            self.count("pull_unsafe")  # it answers at once; its write still comes, later, with anything in it
+            self.send(peer, "dir", self._pull_answer(m, "unsafe", False, [], []))
+            return self.later(self.rng.randint(20, 60), self._pull_write, peer, m, want, grs,
+                              [b"\xee" * FA_W] * len(grs), False)
+        src, r = m["source"], self.reqs.get(m["rid"])
+        first = self._pull_block(m)
+        g = {"bad": r is None}  # set when its request was lost meanwhile: anything may be read then
+        datas = [self._gen_read(r, g, ("fa", first + i), int(src["rank"]), int(src["generation"]), page)
+                 if r is not None else b"\xee" * FA_W for i, page in enumerate(src["pages"])]
+        if datas and self.rng.random() < FAULTS["pull_corrupt"]:  # a bit flipped on the wire: the check catches it
+            self.count("pull_corrupt")
+            datas[0] = bytes([datas[0][0] ^ 0x10]) + datas[0][1:]
+            g["bad"] = True
+        slow = roll < sum(FAULTS[k] for k in ("pull_refused", "pull_failed", "pull_unsafe", "pull_slow"))
+        if slow:
+            self.count("pull_slow")  # read now, written and answered past its deadline
+        self.later(self.rng.randint(70, 100) if slow else self.rng.randint(1, 4), self._pull_write, peer, m, want,
+                   grs, datas, True, g["bad"])
+
+    def _pull_write(self, peer: str, m: dict, want, grs, datas, answer: bool, bad: bool = False) -> None:
+        for gr, data in zip(grs, datas):
+            self._write(m["machine"], gr, data)
+            self._hold(m["machine"], gr, -1, f"pull {m['task']}")
+        if answer:
+            mismatch = [i for i, (x, w) in enumerate(zip(datas, want)) if sig(x) != w]
+            if mismatch and not bad:
+                self.fail("load", f"pull {m['task']} ({m['rid']}) read pages {mismatch} that differ from the "
+                                  "signatures it carries, with no injected fault")
+            self.count("pulls")
+            self.send(peer, "dir", self._pull_answer(m, "read", not mismatch, mismatch, datas))
+        else:  # an unsafe pull's read ended: its last word, nothing more writes those grains
+            self.send(peer, "dir", self._pull_answer(m, "failed", False, [], []))
+
+    def _pull_block(self, m: dict) -> int:
+        """The first block of a pull order (its task's)."""
+        task = self.d.tasks.get(m["task"]) or self.d.retired.get(m["task"])
+        return task.first if task is not None else 0
+
+    @staticmethod
+    def _pull_answer(m: dict, how: str, ok: bool, mismatch, datas) -> dict:
+        return {"op": "landed", "task": m["task"], "rid": m["rid"], "version": m["version"], "group": m["group"],
+                "pages": len(m["pages"]), "ok": ok, "pull": how, "mismatch": mismatch[:64],
+                "mismatch_pages": len(mismatch), "bad": [], "bad_pages": 0,
+                "nonfinite": sum(nan_fa(x) for x in datas), "regions": [["e4m3", 0]], "read_s": 0.01,
+                "mover": m["machine"]}
 
     def _mover_land(self, peer: str, m: dict, want, grs) -> None:
         machine = m["machine"]
@@ -1209,6 +1394,18 @@ class World:
                 if missing and r.gen is not None:
                     self.fail("dangling", f"segment at {s.start} is owned by {s.rid}, which released blocks "
                                           f"{missing}")
+        flying = {(a[1], a[2].get("rid")) for _, _, kind, a in self._q if kind == "msg" and a[0] == "dir"}
+        for r in self.reqs.values():
+            if r.gen is None or r.gen_dead or r.done_gen or not r.need or (r.gen, r.rid) in flying:
+                continue
+            q = d.reqs.get(r.rid)
+            if q is None or not q.handed:
+                continue  # forgotten (its rank hears gone when it asks), or not handed yet (it holds everything)
+            listed = {b for first, count in d._hold(q) for b in range(first, first + count)}
+            stale = sorted(r.need - listed)
+            if stale:
+                self.fail("hold", f"{r.rid}'s generation rank holds blocks {stale[:8]} as needed, the directory does "
+                                  "not list them in its hold, and nothing about them is on its way")
         reach = d.reachability()  # the G1b metrics first: unreachable bytes, stranded windows and FA heads
         if any(reach.values()):
             self.fail("stranded", f"an end left behind part of it: {reach}")
@@ -1272,7 +1469,20 @@ class World:
             if step % 5 == 0:
                 self.check()
         self.check()
-        stuck = [r.rid for r in self.reqs.values() if not r.done_gen or (r.held and not r.gen_dead)]
+        for r in self.reqs.values():
+            if r.held and not r.gen_dead:
+                q = self.d.reqs.get(r.rid)
+                listed = {b for first, count in (self.d._hold(q) if q is not None else ())
+                          for b in range(first, first + count)}
+                extra = sorted(r.held - listed)
+                if extra:
+                    self.fail("hold", f"{r.rid}'s generation rank holds blocks {extra[:8]} the directory does not "
+                                      "list in its hold")
+                self.fail("hold", f"{r.rid}'s generation rank still holds blocks {sorted(r.held)[:8]} after the drain")
+        held = {to: len(hs) for to, hs in self.d.quarantine.items() if hs}
+        if held:
+            self.fail("quarantine", f"grains still quarantined after the drain: {held}")
+        stuck = [r.rid for r in self.reqs.values() if not r.done_gen]
         if stuck:
             self.fail("stuck", f"{len(stuck)} requests never finished: {stuck[:5]}")
         return self
@@ -1282,25 +1492,32 @@ class World:
 # the tests
 
 SEEDS = range(8)
-#: what a clean run must have exercised, for every ablation to have something to fail on
+#: what a clean run must have exercised, for every ablation to have something to fail on (late deltas: the bind
+#: prediction's counter test below)
 COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits", "evicted_local", "superseded",
-            "bind_wait", "refused_mismatch", "sig_refused", "win_refused", "verified_bad", "moved_segments",
-            "failed_copy_failed", "failed_copy_timeout", "failed_check_timeout", "quota_epochs", "sel_release_chains",
-            "sel_late_delta_chains", "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down",
+            "bind_wait", "sig_refused", "win_refused", "verified_bad", "moved_segments", "quota_epochs",
+            "sel_release_chains", "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down",
             "gen_copies", "gen_read_blocks", "gen_read_wait_sig", "release_held", "lost_resume_points",
-            "miss_pool_eviction", "miss_not_landed", "miss_other", "refused_sig_timeout", "gen_egress_waits")
+            "miss_pool_eviction", "miss_not_landed", "miss_other", "refused_sig_timeout", "unheld_blocks",
+            "unplanned_tasks")
+#: and in each gen write-back mode (d2h: even seeds, the ranks' own copies failing and checked; pull: odd ones --
+#: where reads rarely wait, pulls keep half the bucket for them -- the pulls')
+COVERAGE_MODE = {False: ("gen_egress_waits", "refused_mismatch", "failed_copy_failed", "failed_copy_timeout",
+                         "failed_check_timeout"),
+                 True: ("pull_tasks", "pull_landed", "pull_refused", "pull_failed", "pull_unsafe", "pull_timeout",
+                        "pull_bad", "void_tail_pull_bad", "pull_quiet_waits")}
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_randomized_world_keeps_every_invariant(seed):
     w = World(seed).run()
-    missing = [k for k in COVERAGE if not w.d.counts.get(k)]
+    missing = [k for k in COVERAGE + COVERAGE_MODE[w.pull] if not w.d.counts.get(k)]
     assert not missing, f"seed {seed} did not exercise {missing}: {w.d.counts} {w.stats}"
     assert w.stats.get("evictions", 0) and w.stats.get("supersedes", 0) and w.stats.get("moves", 0)
     assert w.stats.get("exclusive_chains", 0)
-    budget = w.d._inst[GEN_INSTANCE]["B"]
-    assert STEP_TAX * budget / GIB <= 0.005 + 1e-9, f"seed {seed}: the budget ended at {budget / GIB:.3f} GiB/s"
-    assert STEP_TAX_P99 * budget / GIB <= 0.02 + 1e-9 and w.d._inst[GEN_INSTANCE]["tax_p99"] is not None
+    budget = w.d._inst[GEN_INSTANCE]["B"]  # B (d2h) or P (pull): the step model is the same
+    assert STEP_TAX * budget / GIB <= kd.TAX_HIGH + 1e-9, f"seed {seed}: the budget ended at {budget / GIB:.3f} GiB/s"
+    assert STEP_TAX_P99 * budget / GIB <= kd.TAX_P99_HIGH + 1e-9 and w.d._inst[GEN_INSTANCE]["tax_p99"] is not None
 
 
 def test_without_the_bind_prediction_a_tight_budget_makes_late_deltas():

@@ -16,7 +16,8 @@
 fingerprint refusal, the grain allocator (one run, contiguous pages, single grains; extents never cross a segment),
 wait-until answers (I5), stale reports (I1), tombstones (I8), quarantine (I11), move vs copy and the pin (2.2 rule 3,
 I14), writer signatures (I12), non-finite and wrong-width scans (I10), what gen_end holds (I4), whole-leaf-unit LRU on
-real use (I6, I7), the same pre-copy quota per instance (I9), forks that cut a segment under readers and landings.
+real use (I6, I7), the same pre-copy quota per instance (I9), forks that cut a segment under readers and landings, a
+gen_end before its hand-off corrected there (I19), a segment dropped from a planned pre-copy naming its task (I20).
 
 The spec's directory-side fault injections (M1 "测"): a new end whose predecessor is deleted before it landed (I13), a
 hand-off registered after the tombstone (I8), a grain reused before the copy that reads it completed (I3). Each is
@@ -380,6 +381,102 @@ def test_gen_end_before_the_hand_off_holds_everything():
     p.handoff("r1", c, 0)
     p.land_all("r1")
     assert "r1" in p.d.tombs and p.unit(c, 6).pending == 0
+
+
+def gen_rows(p: Pool, peer: str = "gen0"):
+    return [r for d, m, _ in p.box if d == peer and m["op"] == "landed" for r in m["tasks"]]
+
+
+@pytest.mark.parametrize("ablate", [(), ("I19", )])
+def test_a_gen_end_before_its_hand_off_is_corrected_at_the_hand_off(ablate):
+    """I19: a rank told to hold everything lets go of a block only on a `landed` row. At the hand-off every block it
+    does not own -- here the 8 resumed ones of an inclusive next turn, landed at the host -- is given up in a task-0
+    row; ablated, nothing tells it, and it holds them (asking for their plan) for good."""
+    p = Pool(ablate)
+    c = chain("s", 8)
+    p.turn("r0", c)
+    c2 = chain("s2", 12, c)
+    p.prefill("r1", c2)
+    assert p.gen_end("r1")["hold"] == [[0, 12]]  # the hand-off is still on its way
+    p.box.clear()
+    p.handoff("r1", c2, 8, max_new=None)  # unscored: inclusive, only the new blocks are the rank's
+    assert gen_rows(p) == ([] if ablate else [[0, 0, 8, False, False]])
+    assert p.gen_end("r1")["hold"] == [[8, 4]] and p.d.counts.get("unheld_blocks", 0) == (0 if ablate else 8)
+
+
+@pytest.mark.parametrize("ablate", [(), ("I20", )])
+def test_a_segment_dropped_from_a_planned_pre_copy_names_its_task(ablate):
+    """I20 (the integrated world's DEP16 leak): a task-0 row only releases blocks, so a rank whose task's blocks all
+    went that way forgets the task with its request. The new blocks' sig comes back non-finite while their pre-copies
+    are planned: each row giving them up names its task -- then a task-0 row for the same blocks, should the rank
+    have dropped the task meanwhile -- the rank retires and drains it, and here it is retired at once, its grains
+    quarantined to the rank until that drain. Ablated (task-0 rows, the tasks kept planned) the rank never drains
+    them: at their deadline they are quarantined to it for good."""
+    p = Pool(ablate, plan_due_s=1.0)
+    c = chain("s", 8)
+    p.lookup("r1", c)
+    answer, _ = p.bind("r1", 0, 2)
+    p.sign("r1", c, 0, 4)
+    p.win("r1", answer["write"])
+    p.handoff("r1", c, 0)
+    (t1, ), (t2, ) = p.plan("r1", pages=4)["tasks"], p.plan("r1", pages=4)["tasks"]
+    p.box.clear()
+    p.sign("r1", c, 4, 4, nonfinite=1)  # refused: the new end is void while both are planned
+    named = [] if ablate else [[t[0], t[2], 4, False, False] for t in (t1, t2)]
+    assert sorted(gen_rows(p)) == sorted(named + [[0, t[2], 4, False, False] for t in (t1, t2)])
+    if not ablate:  # what the rank answers: both retired before it issued them, nothing of them writes
+        assert p.d.counts["unplanned_tasks"] == 2 and not p.d.tasks and len(p.d.quarantine["gen0"]) == 2
+        p.copied("r1", [], drained=[t1[0], t2[0]])
+        assert not p.d.quarantine and p.d.orphan_bytes() == 0
+    p.tick(2.0)
+    assert bool(p.d.quarantine.get("gen0")) == bool(ablate)
+
+
+def test_rows_about_a_named_task_after_the_first_are_task_0():
+    """I20's order: a part lost from a planned task takes the task's other parts out of it too, their retry rows
+    naming it first (the rank retires it and asks again); every later row about it is task-0 -- here the rest of the
+    void end, given up -- since a rank honours only the first row about a task. Retired at once, its grains wait for
+    its drain."""
+    p = Pool(plan_due_s=1.0)
+    c = chain("s", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    (t, ) = p.plan("r1")["tasks"]
+    assert (t[2], t[3]) == (0, 8)
+    p.box.clear()
+    p.d._lose(p.seg(c, 4), "test")  # (as a refused sig or a lost grant would)
+    p.tick(0.0)  # its notes go out
+    assert gen_rows(p) == [[t[0], 0, 4, False, True], [0, 4, 4, False, False], [0, 0, 4, False, False]]
+    assert t[0] not in p.d.tasks and p.d.counts["unplanned_tasks"] == 1 and p.d.quarantine["gen0"]
+    p.copied("r1", [], drained=[t[0]])
+    assert not p.d.quarantine and p.d.orphan_bytes() == 0
+    p.tick(2.0)
+    assert not p.d.quarantine
+
+
+@pytest.mark.parametrize("ablate", [(), ("I20", )])
+def test_a_lost_that_says_drained_frees_what_its_tasks_left_quarantined(ablate):
+    """A pre-copy that timed out is quarantined to its rank until it drains that task; a `lost` whose `drained` says
+    nothing of the rank's writes runs any more drains them all -- also after the request's tombstone (it can come
+    after the directory let the request go)."""
+    p = Pool(ablate, plan_due_s=1.0)
+    c = chain("s", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    p.plan("r1")
+    p.tick(2.0)  # never reported: timed out, quarantined to gen0, planned again
+    assert p.d.quarantine["gen0"] and p.d.counts["failed_copy_timeout"] == 1
+    p.lost("r1", drained=True)
+    assert bool(p.d.quarantine.get("gen0")) == bool(ablate) and "r1" in p.d.tombs
+    q = Pool(ablate, plan_due_s=1.0)
+    q.prefill("r1", c)
+    q.handoff("r1", c, 0)
+    q.plan("r1")
+    q.tick(2.0)
+    q.lost("r1", drained=False, peer="ctx0")  # its context rank goes first: tombstoned, gen0's tasks still out
+    assert "r1" in q.d.tombs and q.d.quarantine["gen0"]
+    q.lost("r1", drained=True)  # the rank's own lost, after the tombstone
+    assert bool(q.d.quarantine.get("gen0")) == bool(ablate) and q.d.counts["lost_after_tomb"] == 1
 
 
 UNIT = 4 << 20

@@ -1,0 +1,308 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""kv_pool/directory.py's M1b write-back (gen_writeback "pull", settled with the data-plane helper): the directory
+plans pulls of gen-owned segments from their rank's HBM -- placement and the gen GPU's egress bucket in one place --
+and a mover whose hello export said `writeback` executes them (here a fake one: the tests answer its `landed`).
+
+- In pull mode a signed segment of a rank with a gen source is never the rank's to pre-copy while a mover pulls; once
+  its gen_end named the pages (and its writer signed it), a `pull` order {task, rid, version, group, machine, land:
+  true, pages (grain runs per block), source {instance, rank, generation, pages}, timeout_s} goes to the pulling
+  mover of the machine with the most free grains (its own: I15), writer signatures as payload. timeout_s is less than
+  the task's deadline.
+- landed: read and ok -> the host owns the blocks, the rank releases them on task-0 rows (not its tasks) once no
+  gen_reads hold them (I16), and a plan counts the blocks being pulled in `left` till then; read but not ok -> the
+  source is void; refused / failed -> grains free at once, pulled again; unsafe or no answer -> grains quarantined to
+  the mover (until its last word on the task, or its link), pulled again; after max_attempts the rank pre-copies it
+  (in its next plan). At most pull_task_bytes a task (a longer segment is cut).
+- Pulls yield to reads: a pull takes its bytes only while the gen GPU's bucket stays at least half full; at most
+  pull_inflight_bytes per destination; round-robin over the gen ranks; a mover that leaves gives its pulls back.
+- The budget loop sets the pull rate: at most P (the instance's budget, kept under the egress ceiling) per gen GPU,
+  none in the instance's quiet part -- while reads go on there, counted (`gen_reads_in_quiet_bytes`)."""
+
+__extra_import_path__ = ["."]
+
+import time
+
+import pytest
+from directory_fakes import Pool, chain, kp, sig_of
+
+pytestmark = pytest.mark.cpu_only
+
+H = kp.HASH_BYTES
+MIB = 1 << 20
+PAGE = 2 * kp.GRAIN_BYTES  # a FA page (block) here
+
+
+def pool(**options) -> Pool:
+    """Pull mode with m0's mover landing pulls; no quiet windows unless asked (the schedule runs on the wall clock)."""
+    options.setdefault("quiet_s", 0.0)
+    return Pool(gen_writeback="pull", pullers=("m0", ), **options)
+
+
+def handed(p: Pool, rid: str = "r1", n: int = 8, gen: int = 0) -> bytes:
+    c = chain(rid, n)
+    p.prefill(rid, c)
+    p.handoff(rid, c, 0, gen=gen)
+    return c
+
+
+def pulls(p: Pool, dest: str = "mv:m0"):
+    return [(m, pl) for d, m, pl in p.box if d == dest and m["op"] == "pull"]
+
+
+def landed(p: Pool, order: dict, how: str = "read", ok: bool = True, mismatch: int = 0, peer: str = "mv:m0"):
+    return p.send({"op": "landed", "peer": peer, "task": order["task"], "rid": order["rid"],
+                   "version": order["version"], "group": order["group"], "pages": len(order["pages"]), "pull": how,
+                   "ok": ok and not mismatch, "mismatch": list(range(mismatch)), "mismatch_pages": mismatch,
+                   "bad": [], "bad_pages": 0, "nonfinite": 0, "regions": [["e4m3", 0]], "read_s": 0.01,
+                   "mover": "m0"})
+
+
+def test_a_pull_order_for_a_segment_readable_on_its_rank():
+    p = pool()
+    c = handed(p)
+    plan = p.plan("r1")  # not the rank's to push, but the pool needs them from it: `left`, asked again after the end
+    assert plan["tasks"] == [] and plan["left"] == 8 and plan["status"] == "ok" and plan["wait_s"] >= p.d.plan_eta_s
+    assert pulls(p) == []  # its pages are not named yet
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    orders = pulls(p)
+    assert [(m["rid"], m["machine"], m["land"], len(m["pages"])) for m, _ in orders] == [("r1", "m0", True, 4)] * 2
+    m, payload = orders[0]
+    assert m["source"] == {"instance": "g", "rank": 0, "generation": 3, "pages": [50, 51, 52, 53]}
+    assert m["group"] == 1 and all(len(page) >= 1 and page[0][0] == 0 for page in m["pages"])  # per-block runs
+    assert kp.unpack_u64(payload) == [sig_of(c[i * H:(i + 1) * H]) for i in range(4)]
+    assert 0 < m["timeout_s"] < p.d.plan_due_s and p.d.counts["pull_tasks"] == 2
+    assert p.gen_end("r1")["hold"] == [[0, 4], [4, 4]]  # the rank keeps them while they are pulled
+
+
+def test_a_pull_that_lands_makes_the_host_the_owner_and_lets_the_rank_release():
+    p = pool()
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    for m, _ in pulls(p):
+        landed(p, m)
+    assert p.seg(c, 0).owner == p.seg(c, 4).owner == "host" and p.seg(c, 0).host.machine == "m0"
+    rows = [r for d, m, _ in p.box if d == "gen0" and m["op"] == "landed" for r in m["tasks"]]
+    assert sorted(rows) == [[0, 0, 4, False, False], [0, 4, 4, False, False]]  # task-0 rows: not the rank's tasks
+    assert p.d.counts["pull_landed"] == 2
+    assert p.gen_end("r1")["hold"] == [] and p.unit(c, 8).pending == 0
+
+
+@pytest.mark.parametrize("how", ["refused", "failed", "unsafe", "timeout"])
+def test_a_pull_that_did_not_read_is_pulled_again(how):
+    p = pool()
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    m, _ = pulls(p)[0]
+    p.box.clear()
+    if how == "timeout":
+        p.tick(p.d.plan_due_s + 0.1)  # no answer: as unsafe
+    else:
+        landed(p, m, how=how, ok=False)
+    held = p.d.quarantine.get("mv:m0")
+    assert bool(held) == (how in ("unsafe", "timeout")) and p.d.counts[f"pull_{how}"] == (2 if how == "timeout" else 1)
+    assert p.seg(c, 0).owner == "gen" and p.d.orphan_bytes() == 0
+    again = [x for x, _ in pulls(p) if x["source"]["pages"][0] == 50]
+    assert again and again[0]["task"] != m["task"]  # pulled again (on the tick, or the answer, that freed it)
+
+
+def test_a_late_unsafe_answer_keeps_the_grains_quarantined_until_the_movers_last_word():
+    """The request is lost while its pulls are out: their grains are quarantined to the mover. A late `unsafe` (its
+    read may still write them) keeps them there; its last word (failed, read or refused) frees them."""
+    p = pool()
+    handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    (m, _), (m2, _) = pulls(p)
+    p.lost("r1")
+    assert len(p.d.quarantine["mv:m0"]) == 2
+    landed(p, m, how="unsafe", ok=False)
+    assert len(p.d.quarantine["mv:m0"]) == 2 and p.d.counts["stale_landed"] == 1
+    landed(p, m, how="failed", ok=False)
+    landed(p, m2, how="read")
+    assert not p.d.quarantine.get("mv:m0") and p.d.orphan_bytes() == 0
+
+
+def test_a_segment_signed_after_its_gen_end_is_pulled_then():
+    """Unsigned, a pull could not be checked (the rank's own pre-copy would wait for the sig); its writer's sig after
+    the gen_end makes it the movers' to pull, at the next tick."""
+    p = pool()
+    c = chain("r1", 8)
+    p.lookup("r1", c)
+    answer, _ = p.bind("r1", 0, 2)
+    p.sign("r1", c, 0, 4)
+    if answer.get("write"):
+        p.win("r1", answer["write"])
+    p.handoff("r1", c, 0)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    assert [m["source"]["pages"][0] for m, _ in pulls(p)] == [50] and p.seg(c, 4).owner == "gen"
+    p.sign("r1", c, 4, 4)
+    assert len(pulls(p)) == 1
+    p.tick(0.0)
+    assert [m["source"]["pages"][0] for m, _ in pulls(p)] == [50, 54]
+    assert p.gen_end("r1")["hold"] == [[0, 4], [4, 4]]
+
+
+def test_a_pull_read_but_not_matching_voids_the_source():
+    p = pool()
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    m, _ = pulls(p)[0]
+    landed(p, m, mismatch=1)
+    assert p.d.counts["pull_bad"] == 1 and p.unit(c, 8) is None and p.seg(c, 0) is None
+    assert p.d.counts["void_tail_pull_bad"] == 1 and p.d.orphan_bytes() == 0
+
+
+def test_pulls_failing_max_attempts_give_way_to_the_ranks_pre_copy():
+    """No row about it: the rank asks again while a plan counts blocks it holds as `left`, and its next plan has it."""
+    p = pool(max_attempts=2)
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    for _ in range(2):
+        m = [x for x, _ in pulls(p) if x["source"]["pages"][0] == 50][-1]
+        landed(p, m, how="failed", ok=False)
+    assert p.d.counts["pull_gave_way"] == 1 and not [x for d, x, _ in p.box if d == "gen0" and x["op"] == "landed"]
+    plan = p.plan("r1")
+    assert [(t[2], t[3]) for t in plan["tasks"]] == [(0, 4)] and plan["left"] == 4  # its own pre-copy; 4 pulled
+    assert p.seg(c, 0).owner == "gen"
+
+
+def test_pulls_yield_to_reads_and_stay_under_the_destinations_cap():
+    """A 4 MiB pull is taken only while the bucket keeps at least half of its 12 MiB: two go, the third waits for the
+    bucket; and at most 6 MiB in flight per destination: one more waits for that."""
+    p = pool(gen_egress_bps=1e8, gen_egress_burst=float(12 * MIB),
+             pull_inflight_bytes=8 * MIB)
+    handed(p, n=16)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 66))})
+    first = pulls(p)
+    assert len(first) == 1 and p.d.egress.level("g/0") == 8 * MIB  # 8 - 4 < 6: the second waits
+    p.t += 2 * MIB / 1e8  # the bucket is back at 10 MiB: one more (6 MiB left), then the destination is full
+    p.tick(0.0)
+    assert len(pulls(p)) == 2
+    p.t += 10.0
+    p.tick(0.0)
+    assert len(pulls(p)) == 2  # 8 MiB in flight at m0: the cap
+    landed(p, first[0][0])
+    assert len(pulls(p)) == 3 and p.d.egress.granted["g/0"] == 12 * MIB
+
+
+def test_pulls_go_round_robin_over_the_gen_ranks():
+    """8 MiB in flight at m0: rank 0's gen_end, first, fills it; as its pulls land, the next ones alternate."""
+    p = pool(pull_inflight_bytes=8 * MIB)
+    for rid, gen in (("ra", 0), ("rb", 1)):
+        handed(p, rid, n=16, gen=gen)
+        p.gen_end(rid, gen, generation=1, pages={"1": list(range(16))})
+    first = pulls(p)
+    assert [m["source"]["rank"] for m, _ in first] == [0, 0]
+    for m, _ in first:
+        landed(p, m)
+    assert sorted(m["source"]["rank"] for m, _ in pulls(p)[2:]) == [0, 1]
+
+
+def test_a_segment_longer_than_a_pull_task_is_cut():
+    p = pool(pull_task_bytes=3 * PAGE)
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    for _ in range(4):  # (one task at a time through the budget's bucket of one task)
+        p.tick(0.01)
+    assert sorted(m["source"]["pages"] for m, _ in pulls(p)) == [[50, 51, 52], [53], [54, 55, 56], [57]]
+    assert p.seg(c, 3).start == 3 and p.d.counts["splits"] == 2
+
+
+def test_a_plan_counts_what_is_pulled_until_it_landed():
+    """A rank releases, at a plan with nothing left, every block no task of its covers: the blocks being pulled stay
+    in `left` until they land."""
+    p = pool()
+    handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    first, second = pulls(p)
+    assert p.plan("r1")["left"] == 8
+    landed(p, first[0])
+    assert p.plan("r1")["left"] == 4
+    landed(p, second[0])
+    plan = p.plan("r1")
+    assert plan["left"] == 0 and plan["wait_s"] == p.d.plan_wait_s
+
+
+def test_without_a_puller_or_in_d2h_mode_the_rank_pre_copies():
+    """A mover whose export does not say `writeback` reads only into its pads: no pulls land in its grains."""
+    for opts in ({"gen_writeback": "pull"}, {"gen_writeback": "d2h", "pullers": ("m0", )}):
+        p = Pool(**opts)
+        handed(p)
+        p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+        assert pulls(p) == [] and [(t[2], t[3]) for t in p.plan("r1")["tasks"]] == [(0, 8)]
+    with pytest.raises(ValueError, match="gen_writeback"):
+        Pool(gen_writeback="push")
+
+
+def test_a_pulling_mover_that_leaves_gives_its_pulls_back():
+    p = pool()
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    assert len(pulls(p)) == 2
+    p.d.peer_gone("mv:m0")
+    assert p.d.counts["pull_mover_gone"] == 2 and p.seg(c, 0).task is None and p.d.orphan_bytes() == 0
+    assert [(t[2], t[3]) for t in p.plan("r1")["tasks"]] == [(0, 8)]  # no puller left: the rank pre-copies
+
+
+def test_pulls_go_at_the_instance_budget_p():
+    """P = 4 pages a second, a bucket of one 4-page task: the second pull waits a second for it."""
+    p = pool(pull_task_bytes=4 * PAGE)
+    handed(p)
+    p.d._state("g")["B"] = 4.0 * PAGE
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    assert len(pulls(p)) == 1
+    p.t += 0.5
+    p.tick(0.0)
+    assert len(pulls(p)) == 1
+    p.t += 0.5
+    p.tick(0.0)
+    assert len(pulls(p)) == 2 and p.d.precopy_stats()["g"]["budget"] == "P"
+
+
+def test_pulls_pause_in_the_quiet_part_and_reads_go_on():
+    """The quiet part pauses the write-back only: no pull of the instance's GPUs is granted, a gen read is (counted:
+    how much of the baseline reads are); after it the pulls go."""
+    p = pool(quiet_s=2.0)
+    p.d.wall = lambda: p.t
+    p.d._state("g")["t0"] = p.t - 1.0  # 1 s into a 2 s quiet part
+    c = handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    assert pulls(p) == [] and p.d.counts["pull_quiet_waits"] >= 1
+    p.lookup("r2", chain("r1", 12, c))
+    b, _ = p.bind("r2", 8)
+    assert b["gen_reads"] and p.d.counts["gen_reads_in_quiet_bytes"] == 8 * PAGE
+    p.t += 1.5
+    p.tick(0.0)
+    assert len(pulls(p)) == 2
+
+
+def test_in_pull_mode_the_budget_stays_under_the_egress_ceiling():
+    p = pool(gen_egress_bps=float(4 << 30), budget_max_gibps=8.0)
+    handed(p)
+    st = p.d._state("g")
+    st["B"] = float(4 << 30)
+    st["windows"] = {w: {0: (0.010001, 0.010)} for w in range(10)}  # a 0.01 % tax: it would step up
+    p.t += p.d.tax_every_s + 1
+    p.tick(0.0)
+    assert st["B"] == float(4 << 30) and p.d.precopy_stats()["g"]["ceiling_gbps"] == round((4 << 30) / 1e9, 3)
+
+
+def test_the_stats_line_shows_the_time_and_every_arenas_fill():
+    p = pool()
+    st = p.d.stats()
+    assert abs(st["t"] - time.time()) < 60 and set(st["arenas"]) == {"m0/0", "m1/0"}
+    assert st["arenas"]["m0/0"] == {"free": 128, "total": 128, "reserved": 0}
+    handed(p)
+    assert p.d.stats()["arenas"]["m0/0"]["free"] < 128  # the window

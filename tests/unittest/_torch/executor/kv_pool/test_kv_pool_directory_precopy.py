@@ -29,16 +29,16 @@ M0c 2122981: a generation GPU's only push is D2H into its own machine's arena; r
    line shows each rank's backlog and its oldest segment not landed.
 3. The adaptive budget: every plan answer carries the budget and the quiet schedule; from the ranks' step_windows the
    tax is the median over the last 10 windows of (active / quiet step medians over the ranks) - 1, from their pooled
-   p99s the p99 tax the median over the ranks of (active / quiet p99) - 1; above 0.5 % or 2 % the budget is x0.85,
+   p99s the p99 tax the median over the ranks of (active / quiet p99) - 1; above 0.4 % or 1.5 % the budget is x0.85,
    with both under half of that x1.1, within [0.5, 8] GiB/s, each change a new quota epoch. Under the step model step
-   = base x (1 + k x rate) the loop settles with the tax at most 0.5 %."""
+   = base x (1 + k x rate) the loop settles with the tax at most 0.4 %."""
 
 __extra_import_path__ = ["."]
 
 import random
 
 import pytest
-from directory_fakes import FP, Pool, chain, export, kp
+from directory_fakes import FP, Pool, chain, export, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -314,8 +314,8 @@ def test_every_plan_answer_carries_the_budget_and_the_quiet_schedule():
 @pytest.mark.parametrize("active, n, factor", [(0.0101, 10, 0.85), (0.01003, 10, 1.0), (0.01001, 10, 1.1),
                                                (0.0101, 4, 1.0)])
 def test_the_budget_steps_on_the_step_tax(active, n, factor):
-    """Tax 1 % -> x0.85, 0.3 % -> stays, 0.1 % -> x1.1; four windows are not enough to judge. A change is a new
-    quota epoch, its quota whole 4 MiB units of the new budget x the step."""
+    """Tax 1 % -> x0.85 (above 0.4 %), 0.3 % -> stays, 0.1 % -> x1.1 (under 0.2 %); four windows are not enough to
+    judge. A change is a new quota epoch, its quota whole 4 MiB units of the new budget x the step."""
     p = Pool()
     handed(p)
     p.plan("r1", step_s=0.036, step_windows=windows(0, n, active))
@@ -331,10 +331,11 @@ def test_the_budget_steps_on_the_step_tax(active, n, factor):
     assert p.d._state("g")["tax"] == (None if n < 5 else pytest.approx(active / 0.010 - 1))
 
 
-@pytest.mark.parametrize("p99, factor", [(0.03, 0.85), (0.015, 1.0), (0.005, 1.1), (None, 1.1)])
+@pytest.mark.parametrize("p99, factor", [(0.03, 0.85), (0.01, 1.0), (0.005, 1.1), (None, 1.1)])
 def test_the_p99_tax_holds_the_budget_back_too(p99, factor):
     """The median tax is 0.1 % (alone: x1.1). A pooled p99 tax of 3 % (the median over ranks of active / quiet
-    p99 - 1) steps B down; 1.5 % keeps it (up only while both are under half their limits); 0.5 % or none lets it up."""
+    p99 - 1) steps B down (above 1.5 %); 1 % keeps it (up only while both are under half their limits); 0.5 % or none
+    lets it up."""
     p = Pool()
     handed(p)
     pooled = None if p99 is None else {"active_p99_s": 0.013 * (1 + p99), "quiet_p99_s": 0.013, "active_n": 5600,
@@ -367,7 +368,7 @@ def test_the_adaptive_loop_settles_under_a_step_model(k):
     """Two ranks write at the budget they were answered; their active step is base x (1 + k x rate) with k per GiB/s
     (0.4 %: 1 % at the starting 2.5 GiB/s, M0c's scale; 0.05 %: 0.125 %), their quiet step is base, each window's
     medians within +-0.02 %. Every 30 s each rank reports its last window with its plan. Within 40 minutes the budget
-    settles -- unchanged over the last 10 -- with the tax at most 0.5 % (and at least 0.25 % unless at 8 GiB/s)."""
+    settles -- unchanged over the last 20 -- with the tax at most 0.4 % (and at least 0.2 % unless at 8 GiB/s)."""
     rnd = random.Random(7)
     p = Pool()
     for r in (0, 1):
@@ -384,9 +385,9 @@ def test_the_adaptive_loop_settles_under_a_step_model(k):
         history.append(p.d._state("g")["B"])
     final = history[-1]
     assert history[-20:] == [final] * 20 and final != 2.5 * GIB
-    assert k * final / GIB <= 0.005 and (k * final / GIB >= 0.0025 or final == pytest.approx(8 * GIB))
-    assert p.d._state("g")["tax"] <= 0.005
-    assert p.d.counts["budget_down" if k * 2.5 > 0.005 else "budget_up"] >= 1
+    assert k * final / GIB <= kd.TAX_HIGH and (k * final / GIB >= kd.TAX_LOW or final == pytest.approx(8 * GIB))
+    assert p.d._state("g")["tax"] <= kd.TAX_HIGH
+    assert p.d.counts["budget_down" if k * 2.5 > kd.TAX_HIGH else "budget_up"] >= 1
 
 
 # ---------------------------------------------------------------------------------------------------------------

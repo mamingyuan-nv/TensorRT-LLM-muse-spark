@@ -57,7 +57,9 @@ class Pool:
     """A directory with a ctx machine m0 (ctx0, its mover) and a gen machine m1 (gen0, gen1 of instance g, its
     mover), and helpers that play each side of one request."""
 
-    def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, **options):
+    def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, pullers=(), **options):
+        """`pullers`: the machines whose movers land pulls from gen HBM in their arena (their export says
+        `writeback`: the M1b write-back, gen_writeback "pull")."""
         self.t = 100.0
         options.setdefault("segment_blocks", SB)
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
@@ -67,7 +69,7 @@ class Pool:
         self._seq = itertools.count(1)
         for m in ("m0", "m1"):
             self.ask({"op": "hello", "peer": f"mv:{m}", "role": "mover", "machine": m, "fingerprint": FP,
-                      "export": export(m, segments, gps)})
+                      "export": dict(export(m, segments, gps), writeback=m in pullers)})
         self.ask({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP})
         for r in (0, 1):
             self.ask({"op": "hello", "peer": f"gen{r}", "role": "gen", "machine": "m1", "instance": "g", "rank": r,
