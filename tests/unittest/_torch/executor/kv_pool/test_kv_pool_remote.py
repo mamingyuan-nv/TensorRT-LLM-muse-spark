@@ -149,6 +149,27 @@ def test_at_most_max_inflight_batches_are_queued_on_the_stream():
     assert st.pending == []
 
 
+def test_a_callback_may_submit_on_the_same_copier_even_from_inside_a_submit():
+    """A load's `then` issues its read-back on the same stream. With max_inflight 1 the next submit waits for the
+    load's batch, so the callback runs on the submitting thread: it must not deadlock."""
+    st = StreamOrderedCopies()
+    c = copier(st, max_inflight=1)
+    host, pages, check, sink = Buf(BATCH * PAGE), Buf(BATCH * PAGE), Buf(BATCH * PAGE), Buf(BATCH * PAGE)
+    ctypes.memmove(host.base, b"\x42" * (BATCH * PAGE), BATCH * PAGE)
+    readbacks = []
+
+    def read_back(ticket):
+        readbacks.append(c.submit(*one_batch(check, pages)))
+
+    c.submit(*one_batch(pages, host), then=read_back)
+    other = c.submit(*one_batch(sink, host))  # waits for the load's batch: read_back runs in here
+    assert len(readbacks) == 1
+    c.wait(readbacks[0])
+    c.wait(other)
+    assert check.read(0, BATCH * PAGE) == sink.read(0, BATCH * PAGE) == b"\x42" * (BATCH * PAGE)
+    assert st.violations == []
+
+
 def test_a_submit_that_fails_part_way_leaves_nothing_queued_and_runs_no_callback():
     st = StreamOrderedCopies(fail_on_call=3)
     c = copier(st, batch_pages=BATCH, max_inflight=100)
@@ -195,6 +216,11 @@ def test_copies_of_a_remote_source_are_paced_batch_by_batch_and_local_ones_are_n
     local = c.submit(*copies, source=None)
     assert len(clock.slept) == 3 and local.rate_wait_s == 0
     c.drain()
+
+
+def test_the_default_engine_is_l1_peer_copy_engine():
+    c = kr.BatchCopier(7, events=StreamOrderedCopies())
+    assert type(c._engine).__name__ == "CopyEngine" and type(c._engine).__module__.endswith("l1_peer.fabric")
 
 
 def test_region_pool_hands_out_free_regions_only():

@@ -91,6 +91,7 @@ __all__ = [
     "MoverLink",
     "MoverServer",
     "PagePlan",
+    "RESULT_OPS",
     "TASK_KINDS",
     "TaskRing",
     "bench",
@@ -103,6 +104,9 @@ __all__ = [
 ]
 
 TASK_KINDS = ("sign", "land", "readback")
+#: The answers, protocol messages all (protocol.MESSAGES): sign -> sig (full attention) / win_landed (a window
+#: group), land -> landed, readback -> verified.
+RESULT_OPS = ("sig", "win_landed", "landed", "verified")
 CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
 _U64 = (1 << 64) - 1

@@ -42,7 +42,7 @@ load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
-from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, MESSAGES, Grains  # noqa: E402
 
 MIB = 1 << 20
 SEG = 16 * MIB  # 32 grains per segment here
@@ -136,6 +136,10 @@ def test_bf16_read_as_e4m3_shows_false_nans_which_the_layout_widths_never_do():
     assert plan.regions == ((0, E4M3_BYTES, "e4m3"), (E4M3_BYTES, BF16_BYTES, "bf16"))
     with pytest.raises(ValueError):
         muse_layout(draft="e4m3").check_muse_spark()  # the start-up assertion refuses the wrong width too
+
+
+def test_every_answer_is_a_protocol_message():
+    assert set(km.RESULT_OPS) <= set(MESSAGES) and "copied" in MESSAGES
 
 
 def test_a_layout_whose_region_would_cut_elements_is_refused():

@@ -375,8 +375,9 @@ class BatchCopier:
 
     `engine`: has `copy(dsts, srcs, sizes, stream)` (l1_peer CopyEngine, the default); `events`: has
     `record(stream) -> event`, `wait(event)`, `query(event) -> bool`, `release(event)` (CudaEvents, the default).
-    Waits, queries and releases happen under one lock (no event is released while another thread waits on it); a
-    submit runs under another (a ticket's batches stay contiguous on the stream). A ticket is `done` once none of its
+    Waits, queries and releases happen under one lock (no event is released while another thread waits on it);
+    submits under another, re-entrant: a `then` callback may run on a submitting thread (the in-flight bound made it
+    wait for an older batch) and may itself submit, e.g. a load's read-back. A ticket is `done` once none of its
     copies is queued; a failed one is done too, with `error` set and its `then` callbacks dropped."""
 
     def __init__(self, stream: int, *, engine=None, events=None, limits: Optional[SourceLimits] = None,
@@ -398,7 +399,7 @@ class BatchCopier:
         self._sleep = sleep
         self._lock = threading.Lock()  # _open and the tickets' fields
         self._event_lock = threading.Lock()  # every events.wait / query / release
-        self._submit_lock = threading.Lock()
+        self._submit_lock = threading.RLock()
         self._open: Deque[_Batch] = deque()
         self._ids = 0
         self.stats = {"submits": 0, "batches": 0, "copies": 0, "bytes": 0, "inflight_waits": 0, "guard_waits": 0,
