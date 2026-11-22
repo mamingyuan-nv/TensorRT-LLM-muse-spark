@@ -645,6 +645,7 @@ class GenPool:
         self._reported = now
         self.timer: Dict[str, List[float]] = {k: [0, 0.0, 0.0] for k in ("on_received", "take", "release_ready")}
         self.counts: Dict[str, int] = {}  # what happened, by name (`report_line`, the tests)
+        self._count_lock = threading.Lock()  # every thread counts; taken after `_lock`, never before it
         self._pool_thread: Optional[threading.Thread] = None
         self._copy_thread: Optional[threading.Thread] = None
         if threads:
@@ -662,8 +663,9 @@ class GenPool:
     # ---- small helpers ----
 
     def _count(self, key: str, n: int = 1) -> int:
-        self.counts[key] = self.counts.get(key, 0) + n
-        return self.counts[key]
+        with self._count_lock:
+            value = self.counts[key] = self.counts.get(key, 0) + n
+        return value
 
     def _time(self, name: str, started: float) -> None:
         us = (time.perf_counter() - started) * 1e6
@@ -1463,8 +1465,10 @@ class GenPool:
         """Registered requests not freed yet and the free-path counters (tests, reports)."""
         with self._lock:
             watching = sum(1 for st in self._reqs.values() if st.state == "live")
-            return {"watching": watching, **{k: v for k, v in self.counts.items() if v and (
-                k.startswith("free_") or k in ("freed_untaken", "audit_violations", "closed_untaken", "closed_held"))}}
+        with self._count_lock:
+            counts = dict(self.counts)
+        return {"watching": watching, **{k: v for k, v in counts.items() if v and (
+            k.startswith("free_") or k in ("freed_untaken", "audit_violations", "closed_untaken", "closed_held"))}}
 
     # ---- life cycle ----
 
@@ -1523,7 +1527,8 @@ class GenPool:
         calls = ", ".join(f"{k} {v[1] / max(1, v[0]):.0f} us mean / {v[2]:.0f} max over {int(v[0])}"
                           for k, v in self.timer.items())
         self.timer = {k: [0, 0.0, 0.0] for k in self.timer}
-        counts = " ".join(f"{k} {v}" for k, v in sorted(self.counts.items()) if v)
+        with self._count_lock:
+            counts = " ".join(f"{k} {v}" for k, v in sorted(self.counts.items()) if v)
         return (f"rank {self.gen[1]}: {counts or 'idle'}; held now {len(self._held)} ({self._held_blocks} pages, p99 "
                 f"{p99} over {len(samples)} steps); quota {self._quota_bps / (1 << 30):.2f} GiB/s = "
                 f"{self._step_pages} pages per {self.tun.step_s * 1e3:.0f} ms step; decode model step "
