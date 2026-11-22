@@ -300,6 +300,42 @@ def test_request_reset_gives_back_the_reads_and_pins_naming_its_path(store_confi
         w.close()
 
 
+def test_a_claim_reset_to_run_again_keeps_its_answer_and_its_next_bind_hands_off(store_config, monkeypatch):
+    """release_unused_connector_reservations frees a claimed first chunk that did not fit the pass and rewinds it: it
+    runs again, so its answer stays (no second lookup, no deferral) while what its bind held goes back."""
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args())
+        scheduler._worker = PoolWorker(w.pool)
+        tokens = list(range(13 * TPB + 2))
+        hashes = hashes_of(tokens)
+        store(w, hashes, 10, (6, 7, 8, 9))
+        request = make_request(1, tokens, urid=501)
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        windows = [BAD] * 6 + [30 + b for b in range(6, 14)]
+        load = PrefixLoad(7, 1, 0, 10 * TPB, True, [windows, list(range(14))], tokens, None)
+        assert scheduler.reserve_prefix(request, 0, 7)[0] == 10 * TPB
+        scheduler.build_connector_meta(SchedulerOutput(prefix_loads=[load]))
+        w.pump()
+        scheduler.request_reset(request)  # still CONTEXT_INIT: it runs again
+        w.pump()
+        assert [f["reason"] for f in w.directory.ops("load_done") if f["final"]] == ["restart"]
+        assert w.directory.held() == {} and w.pool.answer(1) is not None
+        assert scheduler.pool_pending_answers([request]) == [] and len(w.directory.ops("lookup")) == 1
+        assert scheduler.reserve_prefix(request, 0, 8)[0] == 10 * TPB
+        load = PrefixLoad(8, 1, 0, 10 * TPB, True, [windows, list(range(14))], tokens, None)
+        scheduler.build_connector_meta(SchedulerOutput(prefix_loads=[load]))
+        w.pump()
+        pages = [(FA, hashes[b], b) for b in range(10)] + [(WIN, hashes[b], 30 + b) for b in range(6, 10)]
+        assert w.pool.load(1, pages, w.load_copier).ok
+        assert w.pool.handoff(1, [("gen0", 1, 501)])
+        w.pump()
+        assert [h["bind"] for h in w.directory.handoffs] == [2] and not w.directory.void_handoffs
+    finally:
+        w.close()
+
+
 def test_the_pool_window_rule_is_the_workers_over_random_stored_sets():
     """resume_point (the directory's answer) against MooncakeStoreConnectorWorker._find_prefix_hit (the store's
     probes) on the same stored windows: same hit, outcome, full-attention end and end window; the pool's

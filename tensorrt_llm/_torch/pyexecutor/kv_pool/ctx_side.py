@@ -68,7 +68,7 @@ from typing import Any, Callable, Deque, Dict, FrozenSet, List, Mapping, Optiona
 from . import settings as pool_settings
 from .layout import PoolLayout
 from .mover import pack_sigs
-from .protocol import GRAIN_BYTES, SEGMENT_BLOCKS, Grains, grains_for
+from .protocol import GRAIN_BYTES, HASH_BYTES, SEGMENT_BLOCKS, Grains, grains_for
 from .remote import NotReady, plan_copies
 
 __all__ = [
@@ -123,7 +123,7 @@ class CtxTunables:
     arena_wait_s: float = 5.0  # another machine's arena not imported yet
     check_take_s: float = 30.0  # a free slice of the check area
     check_region_bytes: int = 64 << 20
-    max_requests: int = 65536
+    max_requests: int = 8192  # request states kept at most (oldest released first, counted)
     tombstones: int = 65536
 
     @classmethod
@@ -551,7 +551,7 @@ def active() -> Optional["CtxPool"]:
 class _Req:
     rid: int
     urid: Optional[int]
-    hashes: Tuple[bytes, ...]
+    chain: bytes  # the prompt's chain hashes, HASH_BYTES each, from block 0 (the lookup's payload)
     index: Optional[Dict[bytes, int]] = None
     answer: Optional[LookupAnswer] = None
     queued: bool = False  # a lookup is queued or in flight
@@ -575,9 +575,14 @@ class _Req:
     resume_block: Optional[int] = None
     end_reason: str = ""
 
+    @property
+    def blocks(self) -> int:
+        return len(self.chain) // HASH_BYTES
+
     def ordinal(self, block_hash: bytes) -> Optional[int]:
         if self.index is None:
-            self.index = {h: i for i, h in enumerate(self.hashes)}
+            c, n = self.chain, HASH_BYTES
+            self.index = {c[i * n:(i + 1) * n]: i for i in range(len(c) // n)}
         return self.index.get(bytes(block_hash))
 
 
@@ -684,7 +689,7 @@ class CtxPool:
         return self._req.get(int(rid))
 
     def _new_state(self, rid: int, urid: Optional[int], hashes: Sequence[bytes]) -> _Req:
-        st = _Req(int(rid), None if urid is None else int(urid), tuple(bytes(h) for h in hashes))
+        st = _Req(int(rid), None if urid is None else int(urid), b"".join(bytes(h) for h in hashes))
         self._req[st.rid] = st
         self._tombstones.pop(st.rid, None)  # a new incarnation (a restarted request) is no longer released
         while len(self._req) > self.tun.max_requests:
@@ -732,7 +737,7 @@ class CtxPool:
             if st is None:
                 self.lookup_ahead(rid, urid, hashes())
             else:
-                self.lookup_ahead(rid, urid, st.hashes)
+                self.lookup_ahead(rid, urid, ())
             waiting.append(int(rid))
         if not waiting:
             return set()
@@ -765,7 +770,7 @@ class CtxPool:
         if st is None:
             return None
         if st.answer is None:
-            self.pending([(st.rid, st.urid, lambda: st.hashes)])
+            self.pending([(st.rid, st.urid, lambda: ())])
         with self._lock:
             if st.answer is None:
                 self.counts["admit_unanswered"] += 1
@@ -791,10 +796,10 @@ class CtxPool:
                 st = self._state(rid)
                 if st is None or not st.queued:
                     continue
-                hashes, urid = st.hashes, st.urid
+                chain, urid = st.chain, st.urid
             self.counts["lookups"] += 1
             reply, _ = self.directory.request(
-                "lookup", b"".join(hashes), rid=rid, urid=urid, blocks=len(hashes), tpb=self.tokens_per_block,
+                "lookup", chain, rid=rid, urid=urid, blocks=len(chain) // HASH_BYTES, tpb=self.tokens_per_block,
                 segment_blocks=SEGMENT_BLOCKS, lease_free=self.lease.free_grains())
             sent += 1
             status = reply.get("status")
@@ -1370,23 +1375,37 @@ class CtxPool:
             if st is not None and not st.end_reason:
                 st.end_reason = str(reason)
 
-    def release(self, rid: int, reason: str = "") -> bool:
+    def release(self, rid: int, reason: str = "", keep: bool = False) -> bool:
         """The request's pages are being freed (the connector's request_reset): any path that frees them before the
         hand-off -- load failure restart, send failure, cancel, error, timeout (2.7). In M1 the host copy is pinned
         to the hand-off, so the directory loses nothing: the read counts and pins go back with a final load_done.
-        After a hand-off there is nothing to do. Returns whether a final load_done was queued."""
+        After a hand-off there is nothing to do. `keep`: the request runs again (a claim that did not fit the pass, a
+        failed load's restart) -- its bind is over but its lookup answer stays (a failed load dropped it already),
+        and it is not tombstoned. Returns whether a final load_done was queued."""
         with self._lock:
-            st = self._req.pop(int(rid), None)
+            st = self._state(rid)
             if st is None:
                 return False
             self.counts["released"] += 1
-            self._tombstone_locked(st.rid)
             # A reason noted by who saw the failure (the coordinator: send_failed, timeout) beats the request's own.
-            return self._release_locked(st, st.end_reason or reason or "freed")
+            sent = self._final_locked(st, st.end_reason or reason or "freed")
+            st.bind_event.set()
+            if keep:
+                self.counts["kept"] = self.counts.get("kept", 0) + 1
+                st.bind_id, st.bind_answer, st.bind_pages, st.bind_job = 0, None, {}, None
+                st.loaded, st.verdict, st.readbacks, st.lost_sent, st.end_reason = False, None, 0, False, ""
+                st.index = None
+                return sent
+            del self._req[st.rid]
+            st.queued = False
+            self._tombstone_locked(st.rid)
+            return sent
 
     def _release_locked(self, st: _Req, reason: str) -> bool:
+        """Under self._lock: an evicted state (see `_new_state`)."""
         st.queued = False
         st.bind_event.set()
+        self._tombstone_locked(st.rid)
         return self._final_locked(st, reason)
 
     def _final_locked(self, st: _Req, reason: str) -> bool:

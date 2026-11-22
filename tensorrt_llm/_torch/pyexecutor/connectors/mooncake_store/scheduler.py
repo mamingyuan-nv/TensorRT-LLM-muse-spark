@@ -1456,8 +1456,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             l1x.release(request.request_id)
         if getattr(self, "_kv_pool", None) is not None:
             # Every path that frees a request's pages before its hand-off ends here (spec 2.7): the read counts and
-            # pins its bind holds go back; in M1 the host copy is pinned to the hand-off, so nothing is lost.
-            self._pool().release(request.request_id, _end_reason(request))
+            # pins its bind holds go back; in M1 the host copy is pinned to the hand-off, so nothing is lost. A request
+            # that runs again (a claim that did not fit the pass, a failed load's restart) keeps its lookup answer.
+            reason = _end_reason(request)
+            self._pool().release(request.request_id, reason, keep=reason == "restart")
 
     def _maybe_report_lookups(self) -> None:
         """Once per LOOKUP_REPORT_INTERVAL_S: the lookup cache's counters and the claim lookup's part timers."""
