@@ -89,12 +89,19 @@ def snapshot_blocks(end: int) -> List[int]:
     return list(range(max(0, end - WINDOW_BLOCKS), end))
 
 
-def fake_cumem_export(machine: str, segments: int, role: str = "gen", numas: int = 1) -> dict:
+def fake_cumem_export(machine: str, segments: int, role: str = "gen", numas: int = 1,
+                      devices_by_numa: Optional[Mapping[int, Sequence[int]]] = None) -> dict:
     """Another machine's export as its mover sends it: a cuMem arena of `segments` segments on each of `numas` NUMA
     nodes (RemoteArenas imports it with the test's importer; the directory reads its shape), and the machine's role
-    (ctx_side.ReaderLimits)."""
+    (ctx_side.ReaderLimits). With `devices_by_numa`, each segment row names its forwarding GPU as a real arena's
+    does (arena.CuMemArena.create: a node's GPUs in turn), which remote.slot_numa reads."""
+
+    def row(n: int, s: int) -> dict:
+        cards = list((devices_by_numa or {}).get(n, ()))
+        return {"seg": s, "forward": int(cards[s % len(cards)])} if cards else {"seg": s}
+
     return {"kind": "cumem", "machine": machine, "pid": 1, "segment_bytes": SEG, "grain_bytes": GRAIN_BYTES,
-            "numa": {str(n): [{"seg": s} for s in range(segments)] for n in range(numas)}, "machine_role": role}
+            "numa": {str(n): [row(n, s) for s in range(segments)] for n in range(numas)}, "machine_role": role}
 
 
 def mover_config(ring_grains: int = RING_GRAINS, check_grains: int = CHECK_GRAINS, slots: int = 1,

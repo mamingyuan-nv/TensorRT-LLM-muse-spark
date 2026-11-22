@@ -22,17 +22,18 @@ call flushes its own link first (it never overtakes what its sender sent before)
 
 Topologies: G1 (two context machines of four DEP ranks, one generation machine of four) and DEP16 (the same context
 side, one generation instance of sixteen ranks on four machines); a generation machine's arena has two NUMA nodes,
-its four GPUs split 2 + 2 over them, each rank saying its GPU's node at hello. Traffic: sessions of turns sharing a
-system prompt, sub-agent forks at random blocks, short and long decodes; a session's next turn may come as soon as
-the decode ended, while the generation rank still holds the chain (read from its HBM then: the bind's gen_reads,
-under read counts, I16); the arenas are small enough to evict. Every block's KV bytes are a function of its chain
-hash (any writer of a block writes the same bytes), so every page any rank loads and every page the host owns is
-checked against the truth. Faults, each at least twice a seed (a plan) and at random besides: a context request
-cancelled, failing its send or timing out before its hand-off, a load copy that fails (the request runs again), a
-host page one bit off, a NaN in a new block, a generation request cancelled or never receiving its KV while the
-context's hand-off is late, a pre-copy that fails and still writes later, a landing check that finds a bit off or
-answers after the directory gave it up, lookups the directory does not answer for a while, slow movers; the
-generation ranks' steps differ a little.
+its four GPUs split 2 + 2 over them (GPUs 0, 1 and 2, 3; every other DEP16 machine 0, 2 and 1, 3), which its
+export's segment rows name as their forwarding GPUs, each rank's hello naming its GPU's node by them
+(gen_side.gen_hello). Traffic: sessions of turns sharing a system prompt, sub-agent forks at random blocks, short
+and long decodes; a session's next turn may come as soon as the decode ended, while the generation rank still holds
+the chain (read from its HBM then: the bind's gen_reads, under read counts, I16); the arenas are small enough to
+evict. Every block's KV bytes are a function of its chain hash (any writer of a block writes the same bytes), so
+every page any rank loads and every page the host owns is checked against the truth. Faults, each at least twice a
+seed (a plan) and at random besides: a context request cancelled, failing its send or timing out before its
+hand-off, a load copy that fails (the request runs again), a host page one bit off, a NaN in a new block, a
+generation request cancelled or never receiving its KV while the context's hand-off is late, a pre-copy that fails
+and still writes later, a landing check that finds a bit off or answers after the directory gave it up, lookups the
+directory does not answer for a while, slow movers; the generation ranks' steps differ a little.
 
 Checked every few steps, from the bytes and the tables, independently of the components' own reasoning:
   bytes     every host-owned page is the truth of its block (I1, I3, I11, I12)
@@ -109,7 +110,7 @@ H = kp.HASH_BYTES
 STEP = 0.01
 PAGE = 64 << 10
 SEGMENTS = 2  # a generation machine's arena per NUMA node; a context machine's has CTX_SEGMENTS (one node)
-GEN_NUMAS = 2  # a generation machine's host NUMA nodes, its four GPUs split 2 + 2
+GEN_NUMAS = 2  # a generation machine's host NUMA nodes, its four GPUs split 2 + 2 (gen_gpus)
 CTX_SEGMENTS = 6
 PAD_GRAINS = 8  # a context rank's landing pad: two pulls of four pages in flight
 SYS_BLOCKS = 3
@@ -442,17 +443,20 @@ class Readable:
 
 class GenRank:
     """A generation rank: its GenPool (threads off, the world's clock), device pages, KV cache manager, copy stream;
-    `numa`, the host NUMA node of its GPU (a machine's GPUs split 2 + 2 over its two nodes), said at hello: its
-    pre-copies land there."""
+    GPU `gpu` of its machine's `gpus`, whose host NUMA node is `numa` (the world's truth: its pre-copies must land
+    there). Its hello is gen_side.gen_hello's, from its machine's export."""
 
-    def __init__(self, world: "World", machine: str, rank: int, numa: int):
+    def __init__(self, world: "World", machine: str, rank: int, gpu: int, gpus: int, numa: int):
         self.w, self.machine, self.rank, self.numa = world, machine, rank, int(numa)
         self.peer = f"gen:{machine}:{rank}"
         self.device = Device(GEN_SLOTS)
         self.stream = StreamOrderedCopies()
-        hello = dict(numa=self.numa) if world.gen_hello_numa else {}
-        self.client = Client(world, self.peer, "gen", machine, instance="g", rank=rank, fingerprint=world.fp,
-                             layout=world.doc, name=self.peer, gen_source={"kind": "fake", "name": self.peer}, **hello)
+        hello = gs.gen_hello(instance="g", rank=rank, fingerprint=world.fp, layout=world.doc,
+                             export=world.exports[machine], device=gpu, slots=gpus)
+        if not world.gen_hello_numa:
+            del hello["numa"]
+        hello.update(name=self.peer, gen_source={"kind": "fake", "name": self.peer})
+        self.client = Client(world, self.peer, "gen", machine, **hello)
         world.gen_source.hbm[("g", rank)] = self.device  # what the context machines' movers pull
         link = gs.GenDirectory(self.client, timeout_s=0.05)
         self.client.on_message = link.pushed
@@ -516,7 +520,11 @@ class World:
         self.slow: Dict[Tuple[str, str], int] = {}
         ctx_side, gen_side = TOPOLOGIES[topology]
         self.arenas = {}
-        exports = {}
+        self.exports = exports = {}
+        #: each generation machine's GPUs by host NUMA node: 0, 1 and 2, 3 as on a GB300 tray; every other DEP16
+        #: machine 0, 2 and 1, 3 -- a node's GPUs as its export's rows name them, not by the order of the GPUs
+        self.gen_gpus = {m: {n: [j for j in range(ranks) if (j % GEN_NUMAS if i % 2 else j * GEN_NUMAS // ranks) == n]
+                             for n in range(GEN_NUMAS)} for i, (m, ranks) in enumerate(gen_side)}
         for machine, ranks in ctx_side:
             a = self.arenas[machine] = ka.AnonArena.create(machine, {0: CTX_SEGMENTS * SEG}, segment_bytes=SEG,
                                                            lock=False)
@@ -525,7 +533,8 @@ class World:
         for machine, _ranks in gen_side:
             self.arenas[machine] = ka.AnonArena.create(machine, {n: SEGMENTS * SEG for n in range(GEN_NUMAS)},
                                                        segment_bytes=SEG, lock=False)
-            exports[machine] = fake_cumem_export(machine, SEGMENTS, role="gen", numas=GEN_NUMAS)
+            exports[machine] = fake_cumem_export(machine, SEGMENTS, role="gen", numas=GEN_NUMAS,
+                                                 devices_by_numa=self.gen_gpus[machine])
         ctx_machines = {m for m, _ in ctx_side}
         self.gen_machines = {m for m, _ in gen_side}
         self.movers = {m: MoverSim(self, a, self.layout, self.gen_source if m in ctx_machines else None,
@@ -536,8 +545,9 @@ class World:
         self.ctx = [CtxRank(self, m, s, 8 * i + s) for i, (m, ranks) in enumerate(ctx_side) for s in range(ranks)]
         self.gen: List[GenRank] = []
         for m, ranks in gen_side:
-            for j in range(ranks):  # the machine's GPUs, half on each NUMA node
-                self.gen.append(GenRank(self, m, len(self.gen), numa=j * GEN_NUMAS // ranks))
+            for j in range(ranks):
+                numa, = [n for n, gpus in self.gen_gpus[m].items() if j in gpus]
+                self.gen.append(GenRank(self, m, len(self.gen), gpu=j, gpus=ranks, numa=numa))
         self.gen_by_peer = {g.peer: g for g in self.gen}
         self.sessions: List[Session] = []
         self.sys = self._chain(b"sys", SYS_BLOCKS)
@@ -1358,6 +1368,15 @@ def test_a_generation_rank_whose_hello_drops_its_numa_is_caught(tmp_path, monkey
         assert v.check == "numa", v
     else:  # the hello's answer: refused, saying why
         assert f"'status': '{kp.REFUSED}'" in str(v) and "numa" in str(v).lower(), v
+
+
+def test_a_generation_hello_that_ignores_the_export_s_forwarding_gpus_is_caught(tmp_path, monkeypatch):
+    """A generation rank naming its node by the order of the GPUs alone (the even spread, not its export's forwarding
+    GPUs): on the DEP16 machines whose GPUs are 0, 2 and 1, 3 by node, GPUs 1 and 2 name the other node (numa)."""
+    monkeypatch.setenv(TRACE_DIR_ENV, str(tmp_path))  # the failing world's trace
+    monkeypatch.setattr(gs, "slot_numa", lambda export, slot, slots: int(slot) * len(export["numa"]) // int(slots))
+    with pytest.raises(Violation, match=r"^\[numa\]"):
+        World(0, topology="dep16").run()
 
 
 def test_a_failing_world_leaves_a_trace_its_directory_replays_through(tmp_path, monkeypatch):
