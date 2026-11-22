@@ -593,7 +593,7 @@ def start_mover(tmp_path, cfg, name="mover"):
                                  "--no-directory"], stdout=out, stderr=subprocess.STDOUT)
 
 
-def test_the_mover_by_path_plans_only_once_its_engines_attached_or_the_attach_timeout_passed(tmp_path):
+def test_the_mover_by_path_plans_only_once_its_engines_attached_and_refuses_them_after_the_attach_timeout(tmp_path):
     layout = muse_layout()
     base = {"machine": "m0", "arena": "anon", "numa_bytes": {"0": 2 * SEG}, "segment_bytes": SEG,
             "layout": km.layout_doc(layout), "threads": 1}
@@ -614,6 +614,7 @@ def test_the_mover_by_path_plans_only_once_its_engines_attached_or_the_attach_ti
         assert not [e for _, errors, _ in engines for e in errors.values()]
         attach = started["attach"]
         assert attach["attached"] == 2 and not attach["timed_out"] and sorted(attach["ranks"]) == [0, 1]
+        assert started["rss_gib"]["VmRSS"] > 0 and "RssAnon" in started["rss_gib"]  # the mover's own memory
     finally:
         for links, _, _ in engines:
             for link in links.values():
@@ -621,23 +622,17 @@ def test_the_mover_by_path_plans_only_once_its_engines_attached_or_the_attach_ti
         proc.send_signal(signal.SIGINT)
         rc = proc.wait(timeout=60)
     assert rc == 0 and not os.path.exists(path)
-    # two expected, one comes: after attach_timeout_s the mover plans with it, says so loudly, and answers it
+    # two expected, one comes: after attach_timeout_s the mover refuses it, loudly, plans nothing and exits 2
     path = short_socket_path("late")
     proc = start_mover(tmp_path, dict(base, socket=path, engines=2, attach_timeout_s=2.0), name="late")
     links, errors, threads = engines_attaching(path, layout, (7, ), role="ctx")
-    try:
-        late, started, serving = rows_with(tmp_path / "late.out", ("attach_timeout", "selftest", "serving"),
-                                           proc=proc)
-        threads[0].join(30)
-        assert not errors and list(links) == [7] and serving["answered"] == 1
-        assert late["attach_timeout"]["ranks"] == [7] and started["attach"]["timed_out"]
-        assert "ATTACH TIMEOUT: 1 of 2 engines attached" in (tmp_path / "late.out").read_text()
-    finally:
-        for link in links.values():
-            link.close()
-        proc.send_signal(signal.SIGINT)
-        rc = proc.wait(timeout=60)
-    assert rc == 0
+    threads[0].join(60)
+    rc = proc.wait(timeout=60)
+    late, error = rows_with(tmp_path / "late.out", ("attach_timeout", "error"))
+    assert rc == 2 and not links and "attach timeout: 1 of 2 engines attached" in str(errors[7])
+    assert late["attach_timeout"]["ranks"] == [7] and error["refused"] == 1 and not os.path.exists(path)
+    assert "ATTACH TIMEOUT: 1 of 2 engines attached" in (tmp_path / "late.out").read_text()
+    assert not [r for r in json_rows(tmp_path / "late.out") if "selftest" in r]  # nothing planned, nothing made
 
 
 def test_a_mover_by_path_whose_plan_leaves_no_arena_refuses_its_engines_and_exits_2(tmp_path):

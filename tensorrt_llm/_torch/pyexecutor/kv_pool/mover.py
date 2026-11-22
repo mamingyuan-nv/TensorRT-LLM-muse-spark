@@ -45,9 +45,10 @@ its arena export, the POSIX FDs of a cuMem arena passed as SCM_RIGHTS, and the F
 their tasks come back on the socket. Every result also goes to the directory (`directory=` callable).
 
 Attach, then plan (`serve`): the mover listens at once but sizes its arena only once the `engines` its config expects
-attached -- each after its model, KV cache and warmup -- or `attach_timeout_s` passed: `numa_plan` then sees the
-node's memory with the engines loaded, as mainline's donors do. Until then every attach is held and its engine blocks
-in MoverLink; a mover that cannot start (no plan, an arena it cannot have whole, a failed selftest) refuses them.
+attached -- each after its model, KV cache and warmup: `numa_plan` then sees the node's memory with the engines
+loaded, as mainline's donors do. Until then every attach is held and its engine blocks in MoverLink; a mover that
+cannot start (an engine missing after `attach_timeout_s`, no plan, an arena it cannot have whole, a failed selftest)
+refuses them all with the reason and exits 2.
 
 Run by path, without importing tensorrt_llm (the package is loaded from this directory):
     python3 mover.py --config mover.json          serve (needs the directory client, or --no-directory)
@@ -1144,9 +1145,22 @@ def _tensorrt_llm_imported() -> bool:
     return any(name.split(".")[0] == "tensorrt_llm" for name in sys.modules)
 
 
-#: How long a mover waits for the engines it expects before it plans with those that attached (config
-#: `attach_timeout_s`); an engine attaches after its model, KV cache and warmup.
+#: How long a mover waits for the engines it expects (config `attach_timeout_s`); an engine attaches after its model,
+#: KV cache and warmup. One still missing then: the mover refuses them all (an instance short of an engine is broken,
+#: and a plan without its memory would lend on a guess).
 ATTACH_TIMEOUT_S = 1800.0
+
+
+def rss_gib() -> dict:
+    """This process's resident memory, GiB (/proc/self/status: VmRSS and its anonymous, file and shmem parts)."""
+    out = {}
+    with contextlib.suppress(OSError):
+        with open("/proc/self/status") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("VmRSS", "RssAnon", "RssFile", "RssShmem"):
+                    out[key] = round(int(rest.split()[0]) / (1 << 20), 3)
+    return out
 
 
 def _log(machine: str, text: str) -> None:
@@ -1202,10 +1216,10 @@ def _mover_of(arena: pool_arena.HostArena, layout: PoolLayout, cfg: Mapping) -> 
 
 def serve(cfg: Mapping, *, directory: bool = True) -> int:
     """Attach, then plan. Listen at once and hold the attaches of this machine's engines -- each attaches after its
-    model, KV cache and warmup, and blocks in MoverLink -- until the `engines` the config expects came, or
-    `attach_timeout_s` passed (then plan with those that came, said loudly). Then size the arena from the node's
-    memory as it is with the engines loaded (`numa_plan`), make it whole, selftest it, say hello to the directory
-    with its export and rank areas, and answer the held engines. Anything failing before that refuses them: rc 2."""
+    model, KV cache and warmup, and blocks in MoverLink -- until the `engines` the config expects came. Then size the
+    arena from the node's memory as it is with the engines loaded (`numa_plan`), make it whole, selftest it, say hello
+    to the directory with its export and rank areas, and answer the held engines. Anything failing before that -- an
+    engine still missing after `attach_timeout_s` too -- refuses them all, loudly, with the reason: rc 2."""
     machine = str(cfg["machine"])
     layout = layout_from_doc(cfg["layout"])
     engines = int(cfg.get("engines", 0))
@@ -1223,14 +1237,16 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
                   "roles": [a.get("role") for a in attached], "pids": [a.get("pid") for a in attached]}
         if timed_out:
             _log(machine, f"ATTACH TIMEOUT: {len(attached)} of {engines} engines attached in {timeout_s:.0f} s "
-                 f"(ranks {waited['ranks']}); planning the arena with those -- memory the others still take is "
-                 "not in the plan")
+                 f"(ranks {waited['ranks']}): refusing them -- an instance short of an engine is broken, and a plan "
+                 "without its memory would lend on a guess")
             print(json.dumps({"mover": machine, "attach_timeout": waited}), flush=True)
+            raise MoverError(f"attach timeout: {len(attached)} of {engines} engines attached in {timeout_s:.0f} s "
+                             f"(ranks {waited['ranks']})")
         arena, plan_report = _arena_from_config(cfg, machine)
         report = arena.selftest(strict=False)
         print(json.dumps({"mover": machine, "pid": os.getpid(), "tensorrt_llm": _tensorrt_llm_imported(),
-                          "attach": waited, "plan": plan_report, "arena": arena.describe(), "selftest": report},
-                         default=str), flush=True)
+                          "attach": waited, "plan": plan_report, "arena": arena.describe(), "selftest": report,
+                          "rss_gib": rss_gib()}, default=str), flush=True)
         if not report["ok"]:
             raise MoverError(f"the arena failed its selftest: {report}")
         if arena.kind in ("anon", "mooncake"):
@@ -1246,7 +1262,8 @@ def serve(cfg: Mapping, *, directory: bool = True) -> int:
                           "rank_areas": cfg.get("rank_areas")}), flush=True)
         while True:
             time.sleep(60.0)
-            print(json.dumps({"mover": machine, "stats": mover.stats(), "server": server.counts}), flush=True)
+            print(json.dumps({"mover": machine, "stats": mover.stats(), "server": server.counts,
+                              "rss_gib": rss_gib()}), flush=True)
     except KeyboardInterrupt:
         return 0
     except Exception as exc:  # noqa: BLE001 - every waiting engine hears why, then the mover exits non-zero
