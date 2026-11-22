@@ -376,8 +376,8 @@ class DirectoryLink:
     - load_done {rid, grant}; lost {rid, why, side ctx, drained}; copied {rid, tasks | failed | drained} (copy-mode
       FA writes, a window write given up -- failed first, drained in a message of its own: the directory reads
       drained before failed); verified {rid, ok false, error, meta {grants}} (a read-back that failed here: every
-      object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded, copy,
-      max_new}.
+      object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded, max_new}
+      (whether the chain stays inclusive is the directory's: its bind prediction).
     The mover's `sig` / `win_landed` / `verified` reach the directory from the mover itself."""
 
     def __init__(self, link, *, timeout_s: float = 1.0, hello: Optional[Mapping[str, Any]] = None):
@@ -2347,7 +2347,7 @@ class CtxPool:
             self._return_grants_locked(st)
             name, rank, peer_rid = peers[0] if peers else ("", -1, "")
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
-                      "loaded": st.loaded_end if st.loaded else 0, "copy": False}
+                      "loaded": st.loaded_end if st.loaded else 0}
             if max_new is not None:
                 fields["max_new"] = int(max_new)
             self.counts["handoffs"] += 1
