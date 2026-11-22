@@ -204,20 +204,26 @@ FIELDS: Dict[str, Dict[str, str]] = {
                             "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
     "handoff": {"->dir": "rid, gen [instance, rank, unique_rid], blocks (the prompt's full blocks), loaded (blocks "
                          "[0, loaded) loaded and used; default the granted hit), copy (true: no move, keep the host "
-                         "copies -- the write-back budget valve), want_drop (M3), max_new (the "
-                         "request's maximum new tokens: with the gen's measured step EMA the directory times the "
-                         "pre-copy and decides 'too short a decode to pre-copy' at the hand-off, spec 2.2 rule 5)"},
+                         "copies -- the write-back budget valve), want_drop (M3), max_new (the request's maximum new "
+                         "tokens: the expected decode is max_new / tok_per_step x step_s of the gen's instance, as "
+                         "in phase 1; with it the directory times the pre-copy and decides 'too short a decode to "
+                         "pre-copy' at the hand-off, spec 2.2 rule 5)"},
     "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
     "precopy_plan": {
         "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all), step_s "
-                 "(the gen's measured decode-step EMA in seconds); asked by the "
-                 "generation rank when its pre-copy is due (grains are reserved only from then), again after its "
-                 "copies ran while `left` > 0, and after a `retry`",
+                 "(the gen's measured decode-step EMA in seconds), tok_per_step (its measured tokens-per-step EMA: "
+                 "with MTP one step makes more than one token); asked by the generation rank when its pre-copy is "
+                 "due (grains are reserved only from then), again after its copies ran while `left` > 0, and "
+                 "after a `retry`",
         "answer": "status (ok; wait: the hand-off is not registered yet or there is no room, ask after wait_s; gone), "
-                  "rid, quota_bps (per-step pre-copy budget: the same for every rank of a "
-                  "generation instance, I9), due_s, left (pages not planned yet), tasks [[task, version, first, "
-                  "count, machine, numa, runs], ...] (first / count in prompt blocks; runs cover the task's pages "
-                  "back to back)",
+                  "rid, quota_bps (the pre-copy rate of every rank of the instance in bytes/s: the schedule and the "
+                  "short-decode check only), quota_bytes and quota_epoch (what one decode step of every rank of the "
+                  "instance may pre-copy, I9: computed only here, quota_bps x the shortest step_s the instance's "
+                  "ranks reported in the last 10 s, in whole 16 MiB units; a new epoch only when that moves down "
+                  "by one unit or up by two; a rank keeps the highest epoch it was answered and computes none of "
+                  "its own; 0 / 0 on wait and gone), due_s, left (pages not planned yet), tasks [[task, version, "
+                  "first, count, machine, numa, runs], ...] (first / count in prompt blocks; runs cover the "
+                  "task's pages back to back)",
     },
     "copied": {
         "->dir": "rid, tasks [task, ...] (their copies ran), failed [task, ...] (their copies failed: grains "
