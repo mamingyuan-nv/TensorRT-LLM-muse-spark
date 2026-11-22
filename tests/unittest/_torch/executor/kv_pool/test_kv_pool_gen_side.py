@@ -177,6 +177,27 @@ def test_a_page_is_freed_only_after_its_landing(world, guarded, monkeypatch):
         assert w.kvms[0].early and not landed_all(w, 12)
 
 
+def test_a_task_left_unretired_when_its_request_goes_is_reported_drained(world):
+    """A backstop (the integrated DEP16 world): the directory gave every block of a planned task up with tid-0 rows
+    instead of the task's own -- those rows only mark the blocks done, the task is never retired. When the request
+    goes (all its blocks done: freed at its end) its unretired tasks are reported drained, so their grains are not
+    quarantined to this rank for good; nothing of them can still write."""
+    w = world(pages_per_step=1, lead_s=0.0, task_pages=4)
+    req = w.request(99, blocks=8, max_new=1)
+    w.receive(req)
+    w.pool.pump()  # planned and built: queued, nothing issued yet
+    st = w.pool._reqs[99]
+    tids = sorted(st.tasks)
+    assert tids and all(t.state in ("planned", "queued") for t in st.tasks.values())
+    w.pool.on_directory_message({"op": "landed", "rid": "99", "tasks": [[0, 0, 8, False, False]]})  # tid 0
+    assert not st.pending() and all(t.state in ("planned", "queued") for t in st.tasks.values())
+    assert w.terminate(req)  # every block done: freed at its end
+    w.pool.pump()
+    drained = [f for f in w.clients[0].ops("copied") if f.get("rid") == "99" and "drained" in f]
+    assert drained == [{"rid": "99", "drained": tids}] and w.pool.counts["drained_at_forget"] == len(tids)
+    assert not any(t.state in ("planned", "queued") for t in st.tasks.values())
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # holds: only `landed` ends them
 

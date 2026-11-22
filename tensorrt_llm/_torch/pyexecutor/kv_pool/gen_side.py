@@ -1464,6 +1464,16 @@ class GenPool:
             self._forget_locked(st)
 
     def _forget_locked(self, st: _Req) -> None:
+        """The request leaves this rank (released, freed at its end, lost, shut down). Its tasks that were never
+        retired -- planned and never issued, partly issued, copied and never landed (e.g. every block given up by
+        tid-0 rows: the directory would time such a task out and quarantine its grains to this rank for good) --
+        are reported drained: nothing of them can still write (no batch reads the request's pages any more). A lost
+        request's `lost` carries its drained already."""
+        if st.state != "lost":
+            undrained = [t.tid for t in st.tasks.values() if t.state not in ("done", "dead")]
+            if undrained:
+                self._outbox.append(("copied", {"rid": st.urid, "drained": undrained}))
+                self._count("drained_at_forget", len(undrained))
         if self._held.pop(st.rid, None) is not None:
             self._held_blocks -= st.held_now
             st.held_now = 0
