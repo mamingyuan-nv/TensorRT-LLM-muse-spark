@@ -910,7 +910,12 @@ class _LoadStats:
 
 
 class _SaveStats:
-    """The save thread's running totals, reported once per `LOAD_STATS_INTERVAL`."""
+    """The save thread's running totals, reported once per `LOAD_STATS_INTERVAL`.
+
+    Copy-on-save items also split the time from their hand-over to their landing (the time their ring range is held)
+    into: until their copy was done (the host's lead over the GPU), from then until the save thread took them up (a
+    real backlog behind earlier items), and the put. The plain queue wait mixes the first two.
+    """
 
     def __init__(self):
         self._reset(time.monotonic())
@@ -919,15 +924,20 @@ class _SaveStats:
         self.since = now
         self.batches = self.written = self.present = self.written_bytes = 0
         self.busy = self.waited = self.max_wait = self.cpu = 0.0
+        self.split: List[Tuple[float, float, float]] = []
 
     def add(
-        self, written: int, present: int, written_bytes: int, wait: float, busy: float, cpu: float = 0.0
+        self, written: int, present: int, written_bytes: int, wait: float, busy: float, cpu: float = 0.0,
+        split: Optional[Tuple[float, float, float]] = None,
     ) -> Optional[str]:
         """Count one queued save; past the interval, return the report and start a new one.
 
         `cpu` is the save thread's own CPU time for the save (time.thread_time): an upper bound of the time it held
-        the GIL, which is what can delay the executor thread's launches.
+        the GIL, which is what can delay the executor thread's launches. `split`: a copy-on-save item's (until its
+        copy was done, backlog, put) seconds.
         """
+        if split is not None:
+            self.split.append(split)
         self.cpu += cpu
         self.batches += 1
         self.written += written
@@ -945,6 +955,14 @@ class _SaveStats:
             f"{self.present} already stored, in {elapsed:.0f}s ({self.busy:.1f}s busy, {self.cpu:.1f}s thread cpu); "
             f"queue wait mean {self.waited / self.batches:.3f}s max {self.max_wait:.3f}s"
         )
+        if self.split:
+            ready, backlog, put = (sorted(column) for column in zip(*self.split))
+            n = len(self.split)
+            report += (
+                f"; per copy-on-save item ({n}): copy done after {sum(ready) / n:.3f}s (max {ready[-1]:.3f}s), "
+                f"backlog {sum(backlog) / n:.3f}s (max {backlog[-1]:.3f}s, {sum(b > 0.5 for b in backlog)} over 0.5s, "
+                f"{sum(b > 1.0 for b in backlog)} over 1s), put {sum(put) / n:.3f}s (max {put[-1]:.3f}s)"
+            )
         self._reset(now)
         return report
 
@@ -3123,6 +3141,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     def _drain_saves(self, index: int = 0, started: Optional[threading.Event] = None) -> None:
         staging = self._save_stagings[index] if index < len(self._save_stagings) else None
         stream: Optional[torch.cuda.Stream] = None
+        probe: Optional[torch.cuda.Stream] = None
         try:
             # A new thread starts on device 0, so adopt the device captured on
             # the executor thread. Otherwise the stream below belongs to
@@ -3136,6 +3155,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 stream = torch.cuda.Stream()
                 if index == 0:
                     self._save_stream = stream
+            if self._copy_on_save and torch.cuda.is_available():
+                # Idle: an event recorded here completes at once, so it timestamps "now" on the GPU clock (_SaveStats).
+                probe = torch.cuda.Stream()
         except Exception as exc:
             # Fatal, unlike a failure in the transfer loop below: a thread that
             # died here leaves every later save outstanding against nothing, so
@@ -3166,8 +3188,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             began_cpu = time.thread_time()
             written = present = written_bytes = 0
             landed = False
+            done_at = None
+            timed = probe is not None and snapshot is not None and snapshot.finished is not None
             try:
+                if timed:
+                    done_at = self._copy_done_at(snapshot.finished, probe)
                 event.synchronize()
+                if timed and done_at is None:
+                    done_at = time.monotonic()  # it was still running: it just completed
                 if snapshot is not None:
                     if snapshot.checksums is not None:
                         if self._receipts:
@@ -3216,14 +3244,33 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 ends = [entry for entry in transfers if getattr(entry, "end_block", None) is not None]
                 if ends:
                     self._log_end_saves(ends, transfers, landed, written, present, removals, stored)
+            ended = time.monotonic()
+            split = None
+            if done_at is not None:
+                split = (max(0.0, done_at - queued_at), max(0.0, began - done_at), ended - max(began, done_at))
             report = stats.add(
-                written, present, written_bytes, began - queued_at, time.monotonic() - began,
-                time.thread_time() - began_cpu,
+                written, present, written_bytes, began - queued_at, ended - began, time.thread_time() - began_cpu, split
             )
             if report:
                 logger.info(
                     f"mooncake-store rank {self._rank} {label}: {report}, {self._save_queue.qsize()} queued"
                 )
+
+    @staticmethod
+    def _copy_done_at(finished: torch.cuda.Event, probe: torch.cuda.Stream) -> Optional[float]:
+        """When (time.monotonic) a copy-on-save copy that has already completed did, from its timing event and one
+        recorded now on the idle `probe` stream; None while it is still running, or if it cannot be told (stats only:
+        never fails the save)."""
+        try:
+            if not finished.query():
+                return None
+            mark = torch.cuda.Event(enable_timing=True)
+            now = time.monotonic()
+            mark.record(probe)
+            mark.synchronize()
+            return now - finished.elapsed_time(mark) / 1e3
+        except Exception:  # noqa: BLE001 - a diagnostic
+            return None
 
     def _put(
         self,

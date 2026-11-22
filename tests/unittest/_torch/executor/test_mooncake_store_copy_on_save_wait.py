@@ -20,7 +20,8 @@ thread gives room back, then goes out whole (no page dropped, the stored bytes a
 drops its tail at once, as before; a pass larger than the whole ring, or a wait that sees no room within the timeout,
 still drops what does not fit; the ring's wait returns only once its oldest ranges are back. With the blocking-wait
 switch the event the save thread waits on is a blocking-sync one, and the thread sleeps rather than spins while the
-copy waits behind the GPU's queued work.
+copy waits behind the GPU's queued work. The save thread's stats split an item's time into waiting for its copy (the
+GPU), backlog behind earlier items, and the put.
 
 The ring tests run on the CPU. The worker tests need a GPU: the KV pool is a device tensor, the copies are the real
 device-to-host copies on the worker's copy stream, and the store is an in-process fake that keeps the bytes it is
@@ -31,6 +32,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -369,3 +371,55 @@ def test_with_the_switch_the_save_thread_sleeps_while_the_copy_waits_for_the_gpu
         assert wall >= 0.3  # the copy did wait for the queued work
         if blocking:
             assert cpu < 0.3 * wall
+
+
+SPLIT = re.compile(r"per copy-on-save item \((\d+)\): copy done after ([\d.]+)s .*backlog ([\d.]+)s .*put ([\d.]+)s")
+
+
+def save_reports(monkeypatch):
+    """Every save item reports at once; the save thread's report lines, in order."""
+    lines = []
+    monkeypatch.setattr(W, "LOAD_STATS_INTERVAL", 0.0)
+    real = W.logger.info
+
+    def info(msg, *args, **kwargs):
+        if " saves: " in str(msg):
+            lines.append(str(msg))
+        return real(msg, *args, **kwargs)
+
+    monkeypatch.setattr(W.logger, "info", info)
+    return lines
+
+
+@cuda
+def test_an_item_held_behind_another_put_is_backlog_not_waiting_for_the_gpu(store, monkeypatch):
+    set_ring(monkeypatch, 4)
+    lines = save_reports(monkeypatch)
+    pages = device_pages()
+    with make_worker(store, pages) as worker:
+        store.gate.clear()
+        save_pass(worker, 1, [0, 1])  # the save thread holds it in its put
+        save_pass(worker, 2, [2, 3])  # its copy is done at once; it waits behind pass 1
+        time.sleep(0.5)
+        store.gate.set()
+        wait_until(lambda: None not in stored(worker, store, 2, [2, 3]).values())
+        wait_until(lambda: len(lines) >= 2)
+    first, second = SPLIT.search(lines[0]), SPLIT.search(lines[1])
+    assert first and second and first[1] == second[1] == "1"
+    assert float(first[4]) >= 0.4  # pass 1: its put was held
+    assert float(second[2]) < 0.2 and float(second[3]) >= 0.4  # pass 2: copy done at once, then backlog
+
+
+@cuda
+def test_an_item_whose_copy_waits_for_queued_gpu_work_is_waiting_for_the_gpu(store, monkeypatch):
+    set_ring(monkeypatch, 4)
+    lines = save_reports(monkeypatch)
+    pages = device_pages()
+    with make_worker(store, pages) as worker:
+        torch.cuda.synchronize()
+        torch.cuda._sleep(int(2e9))  # ~1 s of queued GPU work ahead of the pass
+        save_pass(worker, 1, [0, 1])
+        wait_until(lambda: None not in stored(worker, store, 1, [0, 1]).values())
+        wait_until(lambda: len(lines) >= 1)
+    first = SPLIT.search(lines[0])
+    assert first and float(first[2]) >= 0.3 and float(first[3]) < 0.05
