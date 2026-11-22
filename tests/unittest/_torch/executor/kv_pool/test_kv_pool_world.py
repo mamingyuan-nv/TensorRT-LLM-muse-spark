@@ -1352,6 +1352,29 @@ def test_a_context_rank_that_saves_another_page_than_its_block_is_caught():
             World(0).run()
 
 
+def test_a_signing_ring_range_reused_before_the_mover_read_it_is_caught():
+    """The copy-on-save's staging -- the signing ring -- given back when the sign task is posted instead of when the
+    mover answered: the next pass copies into the range while the mover still has to read it -- the copy check
+    catches the mover's read of bytes a queued copy writes."""
+    real_done = kc.CtxPool._sign_done
+    early = set()
+
+    def posted(self, task):
+        if task.ring:  # back at once: no event says the mover read it
+            real_done(self, task, True)
+            early.add(id(task))
+
+    def done(self, task, ok):
+        if id(task) not in early:
+            real_done(self, task, ok)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(kc.CtxPool, "_sign_posted", posted)
+        mp.setattr(kc.CtxPool, "_sign_done", done)
+        with pytest.raises(Violation, match=r"^\[copy\]"):
+            World(0).run()
+
+
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
     strict=False, reason="not caught on every seed yet: the directory fix, then more exposure"))
                                  for i in kd.INVARIANTS])
