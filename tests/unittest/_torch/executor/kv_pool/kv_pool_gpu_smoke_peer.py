@@ -18,9 +18,11 @@ B is an engine "of another machine": it maps this machine's arena by its FABRIC 
 remote.RemoteArenas maps every other machine's, never by the POSIX FDs the mover hands to local engines. It copies the
 pages process A wrote back into its own device memory, checks them against the writer's signatures, writes them into
 a check area through the same mapping and has the mover verify that, and reads windows at the high offsets A wrote.
-It loads the kv_pool package from its directory, as the mover does (no tensorrt_llm import).
+With a `device_arena` section it maps A's device arena (A's HBM) by FABRIC instead and reads its pages. It loads the
+kv_pool package from its directory, as the mover does (no tensorrt_llm import).
 
     python3 kv_pool_gpu_smoke_peer.py SPEC.json OUT.json
+    python3 kv_pool_gpu_smoke_peer.py --cpu-probe SPEC.json OUT.json   (no CUDA context: can the CPU read HBM?)
 
 Importing this module has no side effects (the test takes the shapes and the grain plan from it).
 """
@@ -123,7 +125,42 @@ def _wait_result(link, header: dict, payload: bytes, timeout: float = 120.0):
     return got[0]
 
 
+def read_device_arena(spec: Dict) -> Dict:
+    """Map a device arena (another process's HBM) by FABRIC on this GPU, copy its pages here, hash them."""
+    arena, gen_side, _mover, protocol, _remote = load_pool(spec["kv_pool_dir"])
+    import torch
+    import xxhash
+
+    dev, part = int(spec["device"]), spec["device_arena"]
+    torch.cuda.set_device(dev)
+    stream = torch.cuda.Stream(device=dev)
+    engine = gen_side.DriverBatchCopy()
+    started = time.perf_counter()
+    mapped = arena.import_export(part["export"], device=dev)
+    out = {"import_ms": round(1e3 * (time.perf_counter() - started), 2), "kind": type(mapped).__name__,
+           "import_by": mapped.import_handle_kind}
+    try:
+        n = len(part["pages"])
+        local = torch.empty(n * FA_PAGE, dtype=torch.uint8, device=f"cuda:{dev}")
+        srcs = np.asarray([mapped.address(protocol.Grains(part["export"]["machine"], *r)) for r in part["pages"]],
+                          np.int64)
+        dsts = int(local.data_ptr()) + np.arange(n, dtype=np.int64) * FA_PAGE
+        t0 = time.perf_counter()
+        engine.copy(dsts, srcs, np.full(n, FA_PAGE, np.int64), int(stream.cuda_stream))
+        stream.synchronize()
+        out["gbps"] = round(n * FA_PAGE / (time.perf_counter() - t0) / 1e9, 2)
+        host = local.cpu().numpy()
+        got = [xxhash.xxh3_64_intdigest(host[i * FA_PAGE:(i + 1) * FA_PAGE]) for i in range(n)]
+        out["mismatch"] = [i for i, (a, b) in enumerate(zip(got, part["sigs"])) if a != int(b, 16)]
+        out["ok"] = not out["mismatch"] and out["import_by"] == "fabric"
+        return out
+    finally:
+        mapped.close()
+
+
 def run(spec: Dict) -> Dict:
+    if "device_arena" in spec:
+        return read_device_arena(spec)
     arena, gen_side, mover, protocol, remote = load_pool(spec["kv_pool_dir"])
     import torch
     import xxhash
@@ -221,12 +258,33 @@ def run(spec: Dict) -> Dict:
         mapped.close()
 
 
+def cpu_probe(spec: Dict) -> Dict:
+    """Map a device arena with CPU access only, in a process without any CUDA context (as the mover runs), and read
+    one page by CPU. Whether that works decides who can check a device arena's landings: the mover itself, or the
+    writer through a read-back into its host check area."""
+    arena, _gen_side, _mover, protocol, _remote = load_pool(spec["kv_pool_dir"])
+    import ctypes
+
+    import xxhash
+
+    out: Dict = {"mapped": False, "equal": None}
+    mapped = arena.import_export(spec["export"], cpu_access=True)  # device None: no context is made
+    try:
+        out["mapped"] = True
+        address = mapped.address(protocol.Grains(spec["export"]["machine"], *spec["page"]))
+        out["equal"] = xxhash.xxh3_64_intdigest(ctypes.string_at(address, int(spec["bytes"]))) == int(spec["sig"], 16)
+        return out
+    finally:
+        mapped.close()
+
+
 def main(argv: Sequence[str]) -> int:
-    spec_path, out_path = argv[1], argv[2]
+    probe = argv[1] == "--cpu-probe"
+    spec_path, out_path = argv[2:4] if probe else argv[1:3]
     with open(spec_path) as f:
         spec = json.load(f)
     try:
-        result = run(spec)
+        result = cpu_probe(spec) if probe else run(spec)
     except Exception:  # noqa: BLE001 - reported to the test, which fails on it
         result = {"ok": False, "error": traceback.format_exc()}
     with open(out_path, "w") as f:
