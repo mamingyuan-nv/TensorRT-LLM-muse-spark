@@ -34,6 +34,7 @@ longest full-attention hit. Full-attention groups are saved block by block.
 import os
 import time
 import dataclasses
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -361,6 +362,7 @@ class _RequestState:
         "peer_tokens",
         "peer_donor",
         "pool_noted",
+        "bind_at",
     )
 
     def __init__(self, chain: BlockHashChain, request: LlmRequest, prompt_blocks: int):
@@ -430,6 +432,8 @@ class _RequestState:
         self.peer_donor = -1
         #: TRTLLM_KV_POOL: whether the pool knows the request's new end unit and its window snapshot (`note_unit`).
         self.pool_noted = False
+        #: (monotonic s, pass) when its prefix load was confirmed: `bind_to_start_ms` once it computes a later pass.
+        self.bind_at: Optional[Tuple[float, int]] = None
 
 
 class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
@@ -754,6 +758,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 return None
         hit, present, outcome, fa_end, end_window = self._pool_hit(answer, first_block, last_block)
         state.found = PrefixHit(hit, dict(present), outcome=outcome, fa_end=fa_end, end_window=end_window)
+        end = max(first_block + hit, first_block)
+        if fa_end > end:  # owned blocks it computes anyway, by why (G1b): no end unit there, a late landing, the rule
+            resume = min(int(answer.resume), last_block)
+            if end < resume:
+                reason = "landing_late" if outcome != "window_miss" else "window_rule"
+                pool.note_recomputed(resume - end, reason, answer.on_gen(end, resume))
+            pool.note_recomputed(fa_end - max(end, resume), "no_end_unit", 0)
         # Owned from block 0: the save dedupe leaves out every block the pool owns, the local prefix's included.
         state.fa_stored = (0, min(int(answer.fa_blocks), len(state.chain.hashes)))
         state.fa_end_exact = True
@@ -1242,6 +1253,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> MooncakeStoreMetadata:
         """Turn this iteration's scheduled requests into load and save lists."""
+        self._passes = getattr(self, "_passes", 0) + 1
         metadata = MooncakeStoreMetadata()
         self._last_output, self._last_meta = scheduler_output, metadata
         self._last_listed = frozenset(
@@ -1490,9 +1502,20 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             reason = _end_reason(request)
             self._pool().release(request.request_id, reason, keep=reason == "restart")
 
+    def bind_to_start_p50_ms(self) -> Optional[float]:
+        """G1b-8, both arms: the median time from a prefix load's confirmation to its request's first pass (the last
+        4096 such loads), None before any."""
+        samples = sorted(getattr(self, "bind_to_start_ms", None) or ())
+        return round(samples[len(samples) // 2], 3) if samples else None
+
     def _maybe_report_lookups(self) -> None:
         """Once per LOOKUP_REPORT_INTERVAL_S: the lookup cache's counters and the claim lookup's part timers."""
         parts = self.lookup_parts
+        p50 = self.bind_to_start_p50_ms()
+        if p50 is not None and time.monotonic() - getattr(self, "_bind_reported", 0.0) >= LOOKUP_REPORT_INTERVAL_S:
+            self._bind_reported = time.monotonic()
+            logger.info(f"mooncake-store rank lookups: bind_to_start_p50_ms {p50} over "
+                        f"{len(self.bind_to_start_ms)} prefix loads")
         if not self._lookup_cache_on and parts is None:
             return
         now = time.monotonic()
@@ -1643,6 +1666,8 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             )
         # The store already has what it supplies, so none of it is written back.
         state.saved_upto = max(state.saved_upto, end)
+        if end > first and state.bind_at is None:
+            state.bind_at = (time.monotonic(), getattr(self, "_passes", 0))  # G1b-8: from here to its first pass
         l1x = self._l1x()
         if l1x is not None and load.is_async and end > first and l1x.covers(state.chain):
             # L1-exclusive: once the load lands, the end it read lives in this rank's KV cache (evictor demotion).
@@ -1748,6 +1773,13 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """This pass's saves; `ordinals`, when given, receives each page's block ordinal."""
         transfers = RequestTransfers(request_data.request_id)
         windowed = self._windowed_groups()
+        if state.bind_at is not None and getattr(self, "_passes", 0) > state.bind_at[1]:
+            # G1b-8, both arms: a confirmed prefix load's request computes its first pass now.
+            started = getattr(self, "bind_to_start_ms", None)
+            if started is None:
+                started = self.bind_to_start_ms = deque(maxlen=4096)
+            started.append((time.monotonic() - state.bind_at[0]) * 1e3)
+            state.bind_at = None
         if getattr(self, "_kv_pool", None) is not None:
             # The request's new end unit and its window snapshot; one without a load binds for the window's write
             # target. The directory retires the end it resumed from itself (I13).

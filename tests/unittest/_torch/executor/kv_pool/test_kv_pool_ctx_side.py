@@ -154,6 +154,11 @@ def test_a_later_turn_loads_the_bytes_an_earlier_turn_wrote_from_both_machines_a
     assert checks and all(f["ok"] for _h, f, _p in checks) and sum(f["pages"] for _h, f, _p in checks) == 14
     assert all(h["meta"] == {"grants": list(bound.grants)} and h["rid"] == "501" for h, _f, _p in checks)
     assert w.pool.counts["lost"] == 0 and w.d.counts.get("verified_bad", 0) == 0
+    stats = w.pool.stats()  # the G1 readouts
+    assert stats["load_blocks"]["le_32"] == 1 and stats["loads_over_992_blocks"] == 0
+    assert stats["lookup_p99_ms"] is not None and stats["load_copy_ms"]["n"] == 1
+    assert stats["load_readback_ms"]["n"] == 1 and stats["load_check_ms"]["n"] == 1
+    assert stats["recomputed_owned_blocks"] == 0 and stats["recomputed_on_gen_blocks"] == 0
 
 
 @pytest.mark.parametrize("share,expected", [(1.0, 14), (0.5, 7), (0.0, 0)])
@@ -1385,7 +1390,7 @@ def test_a_load_reads_the_blocks_a_generation_rank_holds_checked_in_the_pad_befo
         pads = [(h, f) for h, f, _p in w.mover.ops("verified") if h["meta"].get("stage") == "pad"]
         assert len(pads) == 4 and all(f["ok"] for _h, f in pads)
         c = w.pool.counts
-        assert (c["gen_read_pieces"], c["gen_read_pages"], c["gen_read_mismatch"]) == (4, 8, 0)
+        assert (c["gen_read_pieces"], c["gen_read_pages"], c["gen_read_bad"], c["gen_read_loads"]) == (4, 8, 0, 1)
         assert w.pool.pad.in_use() == 0 and w.pool.verdict(1).ok
         w.pump()
         assert [f["grant"] for f in w.sent("load_done") if f["rid"] == "501"] == list(w.pool._state(1).grants)
@@ -1407,7 +1412,7 @@ def test_a_gen_read_that_does_not_match_its_writer_is_never_copied_h2d_and_the_r
         result, _placed = second_turn(w, 2, hashes, 12, urid=502, window=False)
         assert not result.ok and not result.reoffer and "gen_read_mismatch" in result.reason
         assert all(w.device.read(FA, b) == b"\x33" * len(data[(FA, b)]) for b in (4, 5))  # never H2D
-        assert w.pool.counts["gen_read_mismatch"] == 1 and w.pool.pad.in_use() == 0
+        assert w.pool.counts["gen_read_bad"] == 1 and w.pool.pad.in_use() == 0
         w.pump()
         suspect, = w.sent("verified")
         assert suspect["error"].startswith("context gen read") and suspect["meta"]["grants"]

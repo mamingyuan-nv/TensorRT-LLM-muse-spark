@@ -181,6 +181,29 @@ def _log(level: str, text: str) -> None:
         print(f"[kv-pool ctx] {text}", file=sys.stderr, flush=True)
 
 
+class Samples:
+    """The last `cap` values of one latency (ms), for its p50 / p99 in the stats -- O(1) per value."""
+
+    def __init__(self, cap: int = 4096):
+        self._values: Deque[float] = deque(maxlen=int(cap))
+        self.count = 0
+
+    def add(self, ms: float) -> None:
+        self._values.append(float(ms))
+        self.count += 1
+
+    def quantiles(self) -> Dict[str, float]:
+        values = sorted(self._values)
+        if not values:
+            return {"n": 0}
+        pick = lambda q: values[min(len(values) - 1, int(q * len(values)))]  # noqa: E731
+        return {"n": self.count, "p50": round(pick(0.5), 3), "p99": round(pick(0.99), 3), "max": round(values[-1], 3)}
+
+
+#: A load's full-attention blocks, bucketed (G1a-6: the loads past 992 blocks above all).
+LOAD_BUCKETS = (32, 128, 512, 992)
+
+
 def _warn(counter: int, text: str) -> None:
     """A warning, rate-limited by its counter (the first LOG_FIRST, then every LOG_EVERY-th)."""
     if counter <= LOG_FIRST or counter % LOG_EVERY == 0:
@@ -202,6 +225,11 @@ class LookupAnswer:
     wait_s: float = 0.0  # until resume's landing parts are due (0 when ready == resume)
     status: str = OK  # ok; gone / refused: the directory's definitive "nothing for this request id"
     at: float = 0.0  # when it arrived (this process's monotonic clock)
+    segs: Tuple[Tuple[int, int, str], ...] = ()  # (first, count, kind host | gen | ctx) up to resume
+
+    def on_gen(self, lo: int, hi: int) -> int:
+        """Blocks of [lo, hi) the answer places on a generation rank (its HBM)."""
+        return sum(max(0, min(hi, f + c) - max(lo, f)) for f, c, kind in self.segs if kind == "gen")
 
 
 def pool_resume(answer: LookupAnswer, last_block: int, *, rewind_blocks: int, fallback: bool = True,
@@ -432,9 +460,10 @@ class DirectoryLink:
 
     @staticmethod
     def parse_lookup(reply: Mapping[str, Any], now: float) -> LookupAnswer:
+        segs = tuple((int(x[0]), int(x[1]), str(x[2])) for x in reply.get("segs") or ())
         return LookupAnswer(max(0, int(reply.get("fa") or 0)), max(0, int(reply.get("host") or 0)),
                             max(0, int(reply.get("resume") or 0)), max(0, int(reply.get("ready") or 0)),
-                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now)
+                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs)
 
     @staticmethod
     def parse_bind(reply: Mapping[str, Any], payload: bytes, groups: Tuple[int, int],
@@ -613,12 +642,14 @@ def _pair(dst: Sequence[Tuple[int, int]], src: Sequence[Tuple[int, int]]) -> Lis
 class NixlGenSource(GenSource):
     """The NIC pull (the lead's decision 11-22, after pool-infra): a CPU-side NIXL agent reads the generation rank's
     registered KV pool straight into the landing pad -- RDMA registration of the pad only, no mapping. A generation
-    rank's source: {"kind": "nixl", "name" (its agent), "desc" (hex AgentDesc), "device", "regions" [[base, size,
-    stride], ...] (its full-attention pool, page p's region r at base_r + p * stride_r)}. The transport needs UCX rc
+    rank's source, as its hello publishes it (gen side 98004f328c): {"kind": "nixl", "name" (its agent), "desc" (hex
+    agent description), "spans" [[base, bytes, device], ...] (what it registered), "regions" {fa group: [[base,
+    stride, size], ...]} (page p of region r at base + stride * p), "page_bytes"}. The transport needs UCX rc
     without CUDA transports (UCX_TLS=rc,self): the process's environment must say so before the agent is made
     (dep_kvcm/05_tests/gpu/m0c_tax/m0c_nicg_reader.py is the measured reader)."""
 
-    def __init__(self, name: str, pad_spans: Sequence[Tuple[int, int]], *, rank: int, world_size: int):
+    def __init__(self, name: str, pad_spans: Sequence[Tuple[int, int]], *, rank: int, world_size: int,
+                 fa_group: int = 1):
         from tensorrt_llm import tensorrt_llm_transfer_agent_binding as b
 
         self._b = b
@@ -627,6 +658,7 @@ class NixlGenSource(GenSource):
             backend_params={"num_threads": "4", "ucx_error_handling_mode": "none"}, rank=int(rank),
             world_size=int(world_size)))
         self.agent.register_memory(b.MemoryDescs(b.MemoryType.DRAM, [(int(a), int(n), 0) for a, n in pad_spans]))
+        self.fa_group = int(fa_group)
         self.peers: Dict[str, Mapping[str, Any]] = {}
 
     def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
@@ -642,12 +674,20 @@ class NixlGenSource(GenSource):
         src = self.peers.get(f"{instance}/{int(rank)}")
         if src is None:
             raise LookupError(f"no NIXL source of generation rank {instance}/{rank}")
+        regions = (src.get("regions") or {}).get(str(self.fa_group)) or []
+
+        def device_of(address: int) -> int:
+            for base, nbytes, device in src.get("spans") or ():
+                if int(base) <= address < int(base) + int(nbytes):
+                    return int(device)
+            raise LookupError(f"{instance}/{rank} registered no span holding address {address:#x}")
+
         local, remote = [], []
         for page, spans in zip(pages, dsts):
-            pieces = [(int(base) + int(page) * int(stride), int(size)) for base, size, stride in src["regions"]]
+            pieces = [(int(base) + int(stride) * int(page), int(size)) for base, stride, size in regions]
             for da, sa, n in _pair(spans, pieces):
                 local.append((da, n, 0))
-                remote.append((sa, n, int(src["device"])))
+                remote.append((sa, n, device_of(sa)))
         status = self.agent.submit_transfer_requests(b.TransferRequest(
             b.TransferOp.READ, b.MemoryDescs(b.MemoryType.DRAM, local), b.MemoryDescs(b.MemoryType.VRAM, remote),
             src["name"], None))
@@ -847,6 +887,7 @@ class _Req:
     loaded_end: int = 0  # the hand-off's `loaded`: blocks [0, loaded_end) loaded and used
     readbacks: int = 0  # posted and unanswered
     readback_posting: bool = False  # the loader is still posting this load's read-backs
+    readback_at: float = 0.0  # when its read-back started (perf_counter), until its verdict
     verify_deadline: float = 0.0
     verdict: Optional[Verdict] = None
     # where the new end's window snapshot and (copy mode) new full-attention blocks go, and how far they are
@@ -1027,9 +1068,15 @@ class CtxPool:
             "write_waits", "write_mismatch", "fa_write_pages", "fa_write_missing", "fa_tasks_copied",
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
             "kept", "kept_dropped", "evicted_states", "over_cap", "end_mismatch", "remote_task_refused",
-            "targets_returned", "gen_read_pages", "gen_read_bytes", "gen_read_pieces", "gen_read_mismatch",
-            "gen_read_errors", "gen_reads_unreadable", "lookup_errors", "directory_errors", "save_errors"), 0)
+            "targets_returned", "gen_read_loads", "gen_read_pages", "gen_read_bytes", "gen_read_pieces",
+            "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "lookup_errors", "directory_errors",
+            "save_errors"), 0)
         self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_check": 0.0}
+        #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
+        self.ms = {k: Samples() for k in ("lookup", "load_copy", "load_readback", "load_verdict")}
+        self.load_blocks = dict.fromkeys([f"le_{b}" for b in LOAD_BUCKETS] + [f"over_{LOAD_BUCKETS[-1]}"], 0)
+        self.recomputed_owned: Dict[str, int] = {}  # by reason
+        self.recomputed_on_gen = 0
         self._reported = clock()
         self._threads: List[threading.Thread] = []
         if threads:
@@ -1188,7 +1235,9 @@ class CtxPool:
                     continue
                 chain, drid, max_end = st.chain, st.drid, st.max_end
             self.counts["lookups"] += 1
+            started = time.perf_counter()
             reply, _ = self.directory.request("lookup", chain, rid=drid, max_end=max_end)
+            self.ms["lookup"].add((time.perf_counter() - started) * 1e3)
             sent += 1
             status = reply.get("status")
             with self._lock:
@@ -1591,6 +1640,7 @@ class CtxPool:
         except Exception as exc:  # noqa: BLE001 - an arena that cannot be reached: the request restarts
             return self._load_failed(st, f"{type(exc).__name__}: {exc}", reoffer=True)
         failure = None
+        copy_started = time.perf_counter()
         try:
             if wait_ready is not None:
                 wait_ready()  # the copies go after the pages' previous owner released them
@@ -1608,14 +1658,23 @@ class CtxPool:
                     self._send_locked(st.rid, "verified", rid=st.drid, ok=False, error=f"context gen read: {reason}",
                                       meta={"grants": sorted(suspect)}, mismatch=[], mismatch_pages=0)
             return self._load_failed(st, reason, reoffer=reoffer)
+        self.ms["load_copy"].add((time.perf_counter() - copy_started) * 1e3)
+        fa_blocks = sum(1 for g, _i, _b in loaded if g == self.fa_group)
+        bucket = next((f"le_{b}" for b in LOAD_BUCKETS if fa_blocks <= b), f"over_{LOAD_BUCKETS[-1]}")
         with self._lock:
             st.loaded = True
             st.loaded_end = int(st.bind_job["hit"]) if st.bind_job is not None else 0
             self.counts["load_pages"] += len(loaded)
             self.counts["load_bytes"] += nbytes
             self.counts["load_moved_pages"] += sum(1 for _g, _i, bound in loaded if bound.move)
+            self.load_blocks[bucket] += 1
             self._return_grants_locked(st)  # the copies reading the grains ran: the read counts go back (I3)
+        readback_started = time.perf_counter()
         posted = self._read_back(st, loaded, copier)
+        self.ms["load_readback"].add((time.perf_counter() - readback_started) * 1e3)
+        with self._lock:
+            st.readback_at = readback_started
+            self._settle_locked(st)
         self._maybe_report()
         return LoadResult(True, pages=len(loaded), nbytes=nbytes, readback_pages=posted)
 
@@ -1627,6 +1686,7 @@ class CtxPool:
         copied. A slice the mover still reads is never reused (a check without an answer keeps it until one comes)."""
         if not items:
             return [], None
+        self.counts["gen_read_loads"] += 1
         if self.gen_source is None or not self._pad_rows:
             self.counts["gen_reads_unreadable"] += 1
             return [], ("no generation-HBM source or landing pad on this rank", False, ())
@@ -1665,7 +1725,7 @@ class CtxPool:
             fields = p["fields"]
             if not fields.get("ok"):
                 free(p)
-                self.counts["gen_read_mismatch"] += int(bool(fields.get("mismatch_pages")))
+                self.counts["gen_read_bad"] += int(bool(fields.get("mismatch_pages")))
                 self.counts["gen_read_errors"] += int(not fields.get("mismatch_pages"))
                 why = "gen_read_mismatch" if fields.get("mismatch_pages") else "gen read check refused"
                 return f"{why}: {fields.get('first') or fields.get('error') or fields}", False, \
@@ -1761,8 +1821,21 @@ class CtxPool:
         for ticket in tickets:
             copier.wait(ticket)
 
+    def note_recomputed(self, blocks: int, reason: str, on_gen: int = 0) -> None:
+        """Blocks the pool owned (host grains, or a generation rank's HBM: on gen and not landed counts) that a request
+        computes anyway, and why -- the G1b readout's `recomputed_owned_blocks` by reason; `on_gen` of them were in a
+        generation rank's HBM (`recomputed_on_gen_blocks`: G1b fails if any)."""
+        if blocks > 0:
+            with self._lock:
+                self.recomputed_owned[reason] = self.recomputed_owned.get(reason, 0) + int(blocks)
+                self.recomputed_on_gen += int(on_gen)
+
     def _load_failed(self, st: Optional[_Req], reason: str, reoffer: bool) -> LoadResult:
         self.counts["load_failed"] += 1
+        if st is not None and st.bind_job is not None:
+            hit = int(st.bind_job["hit"])
+            gen = st.answer.on_gen(0, hit) if st.answer is not None else 0
+            self.note_recomputed(hit, "load_failed:" + reason.split(":")[0].split(" (")[0][:40], gen)
         _warn(self.counts["load_failed"], f"request {None if st is None else st.drid}: load failed ({reason}); the "
               "request restarts" + (" with a fresh lookup" if reoffer else " without the pool's prefix"))
         if st is not None:
@@ -1917,6 +1990,9 @@ class CtxPool:
     def _settle_locked(self, st: _Req) -> None:
         if st.verdict is None and st.loaded and not st.readback_posting and st.readbacks <= 0:
             st.verdict = Verdict(True, "read back")
+        if st.verdict is not None and st.readback_at:
+            self.ms["load_verdict"].add((time.perf_counter() - st.readback_at) * 1e3)
+            st.readback_at = 0.0
         self._lock.notify_all()
 
     # ---- the send gate's question ----
@@ -2347,9 +2423,19 @@ class CtxPool:
     def stats(self) -> dict:
         with self._lock:
             live = len(self._req)
+        ms = {k: v.quantiles() for k, v in self.ms.items()}
         return {"counts": dict(self.counts), "wait_s": {k: round(v, 3) for k, v in self.wait_s.items()},
                 "requests": live, "ring_free": self.ring.free_grains(), "check_out": self.check.in_use(),
-                "directory": dict(self.directory.counts)}
+                "directory": dict(self.directory.counts), "ms": ms,
+                "lookup_p99_ms": ms["lookup"].get("p99"), "load_blocks": dict(self.load_blocks),
+                "loads_over_992_blocks": self.load_blocks[f"over_{LOAD_BUCKETS[-1]}"],
+                "load_copy_ms": ms["load_copy"], "load_readback_ms": ms["load_readback"],
+                "load_check_ms": ms["load_verdict"], "gen_read_bytes": self.counts["gen_read_bytes"],
+                "gen_read_pad_s": round(self.wait_s["gen_read"], 3), "gen_read_bad": self.counts["gen_read_bad"],
+                "gen_read_loads": self.counts["gen_read_loads"],
+                "recomputed_owned_blocks": sum(self.recomputed_owned.values()),
+                "recomputed_owned_by_reason": dict(self.recomputed_owned),
+                "recomputed_on_gen_blocks": self.recomputed_on_gen}
 
     def _maybe_report(self) -> None:
         now = self._clock()
@@ -2515,7 +2601,8 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     if kind == "nixl" and pad:
         try:
             spans = local.spans([Grains(machine, *(int(x) for x in r)) for r in pad])
-            gen_source = NixlGenSource(f"kvpool-ctx-{machine}-{rank}", spans, rank=10000 + int(rank), world_size=20000)
+            gen_source = NixlGenSource(f"kvpool-ctx-{machine}-{rank}", spans, rank=10000 + int(rank), world_size=20000,
+                                       fa_group=layout.fa_groups[0])
         except Exception as exc:  # noqa: BLE001 - without it a gen-held prefix is recomputed, never wrong
             _log("error", f"rank {rank}: no NIXL agent for reads of generation HBM ({type(exc).__name__}: {exc}): "
                  "such prefixes are recomputed")

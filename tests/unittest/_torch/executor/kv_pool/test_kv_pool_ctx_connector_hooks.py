@@ -213,6 +213,7 @@ def test_a_request_goes_gate_reservation_bind_load_saves_without_a_store_probe(s
         win, = [(h["meta"], len(h["pages"])) for h, f, _p in w.mover.ops("win_landed") if h["rid"] == "501"]
         assert win == ({"task": write.task}, 4) and write.first == 13  # the new end's snapshot, whole
         assert not scheduler.request_finished(request, [])  # nothing pinned for a save
+        assert scheduler.bind_to_start_p50_ms() is not None  # its load confirmed, a later pass computed it
         assert w.pool.handoff(1, [("gen0", 1, 501)])
         scheduler.request_reset(request)
         w.pump()
@@ -643,3 +644,25 @@ def test_an_assembled_worker_answers_reoffer_with_the_pool_off():
     worker._peer_failed = set()
     assert worker.reoffer_after_failed_load(5) is False
     assert worker.kv_pool is None and worker._kv_pool_mode is None
+
+
+def test_owned_blocks_a_request_computes_anyway_are_counted_by_why(store_config, monkeypatch):
+    """The directory owns 12 blocks; its deepest end unit is at 8, whose blocks 4-7 are still in a generation rank's
+    HBM landing too late for the bind to wait, so the reservation resumes at the end at 4: blocks 4-7 recomputed for
+    the late landing (on gen: G1b's recomputed_on_gen_blocks), 8-11 for want of an end unit."""
+    w = pool_world(monkeypatch)
+    try:
+        scheduler = MooncakeStoreConnectorScheduler(llm_args())
+        scheduler._worker = PoolWorker(w.pool)
+        tokens = list(range(13 * TPB + 2))
+        request = make_request(1, tokens, urid=601)
+        scheduler.pool_pending_answers([request])
+        w.pump()
+        st = w.pool._state(1)
+        st.answer = kc.LookupAnswer(12, 4, 8, 4, 5.0, segs=((0, 4, "host"), (4, 4, "gen")), at=st.answer.at)
+        assert scheduler.reserve_prefix(request, 0, 7)[0] == 4 * TPB
+        stats = w.pool.stats()
+        assert stats["recomputed_owned_by_reason"] == {"landing_late": 4, "no_end_unit": 4}
+        assert (stats["recomputed_owned_blocks"], stats["recomputed_on_gen_blocks"]) == (8, 4)
+    finally:
+        w.close()
