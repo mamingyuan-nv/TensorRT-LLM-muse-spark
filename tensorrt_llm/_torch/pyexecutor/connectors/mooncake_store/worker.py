@@ -923,6 +923,69 @@ class _LostClaim(Exception):
 #: Seconds between the landing gate watchdog's scans (`set_landing_gate`).
 LANDING_WATCHDOG_TICK_S = 0.02
 
+#: Set to 1 for the allocator diagnostics of the load path (default off; decision-neutral). Every MEM_DIAG_INTERVAL_S
+#: the rank logs the deltas of the four torch.cuda.memory_stats() counters whose events can stall a stream or the whole
+#: device (device frees, all-stream syncs, allocation retries, OOMs), and how many loads saw any of them change while
+#: they ran: an in-pass load from its claim to its landing -- the window in which a device-synchronizing call would wait
+#: for the very release the load enables -- and a parked load from its first copy to its verification.
+MEM_DIAG_ENV = "TRTLLM_MOONCAKE_STORE_MEM_DIAG"
+MEM_DIAG_INTERVAL_S = 30.0
+_MEM_DIAG_KEYS = ("num_device_free", "num_sync_all_streams", "num_alloc_retries", "num_ooms")
+
+
+def _memory_counters(device_index: Optional[int]) -> Tuple[int, ...]:
+    """The MEM_DIAG_ENV counters of the caching allocator on `device_index` (None: the current device; host-side
+    bookkeeping, no device call)."""
+    stats = torch.cuda.memory_stats(device_index)
+    return tuple(int(stats.get(key, 0)) for key in _MEM_DIAG_KEYS)
+
+
+class _MemDiag:
+    """MEM_DIAG_ENV: the loads' windows (loader threads) and the periodic line (the executor thread)."""
+
+    KINDS = ("in-pass", "parked")
+
+    def __init__(self, interval_s: float = MEM_DIAG_INTERVAL_S):
+        self._lock = threading.Lock()
+        self._interval = interval_s
+        self._since: Optional[Tuple[float, Tuple[int, ...]]] = None
+        self._loads = self._empty()
+
+    @staticmethod
+    def _empty():
+        return {kind: [0, 0, [0] * len(_MEM_DIAG_KEYS)] for kind in _MemDiag.KINDS}
+
+    def window(self, kind: str, before: Tuple[int, ...], after: Tuple[int, ...]) -> None:
+        delta = [b - a for a, b in zip(before, after)]
+        with self._lock:
+            entry = self._loads[kind]
+            entry[0] += 1
+            if any(delta):
+                entry[1] += 1
+                entry[2] = [x + d for x, d in zip(entry[2], delta)]
+
+    def report(self, device_index: int, now: float) -> Optional[str]:
+        if self._since is not None and now - self._since[0] < self._interval:
+            return None
+        counters = _memory_counters(device_index)
+        if self._since is None:
+            self._since = (now, counters)
+            return None
+        began, before = self._since
+        self._since = (now, counters)
+        with self._lock:
+            loads, self._loads = self._loads, self._empty()
+        delta = [b - a for a, b in zip(before, counters)]
+
+        def part(kind):
+            n, hit, d = loads[kind]
+            return f"{kind} {hit} of {n} saw any (frees +{d[0]}, syncs +{d[1]}, retries +{d[2]}, OOMs +{d[3]})"
+
+        return (
+            f"memory over {now - began:.0f} s: device frees +{delta[0]}, all-stream syncs +{delta[1]}, alloc retries "
+            f"+{delta[2]}, OOMs +{delta[3]}; inside loads: {part('in-pass')}, {part('parked')}"
+        )
+
 
 class _LandingFirstQueue(Queue):
     """The loader threads' queue: first in, first out, except that a load its pass computes over in flight (a
@@ -1417,6 +1480,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._landing_by_request: Dict[int, object] = {}
         #: Saves dropped because their request's in-pass load failed: [items, pages, requests] (under `_save_lock`).
         self._landing_dropped = [0, 0, 0]
+        #: MEM_DIAG_ENV: the allocator diagnostics of the load path, or None.
+        self._mem_diag: Optional[_MemDiag] = _MemDiag() if os.environ.get(MEM_DIAG_ENV, "0") == "1" else None
         self._window_fallback = os.environ.get(WINDOW_FALLBACK_ENV, "1") != "0"
         self._lookup_stats = _LookupStats()
         self._probe_chunk = int(os.environ.get(PROBE_CHUNK_ENV, DEFAULT_PROBE_CHUNK))
@@ -2466,6 +2531,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._poll_l1_peer()
         self._maybe_report_scans()
         tickets, self._landing_tickets = self._landing_tickets, {}
+        if self._mem_diag is not None:
+            line = self._mem_diag.report(self._device_index, time.monotonic())
+            if line:
+                logger.info(f"mooncake-store rank {self._rank} {line}")
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         if metadata is None:
             self._abandon_landings(tickets, "no connector metadata was bound for its pass")
@@ -2766,6 +2835,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             began = time.monotonic()
             cpu_began = time.thread_time()
             gate = self._landing_gate if ticket is not None else None
+            diag = self._mem_diag
+            window = [None]  # MEM_DIAG_ENV: the counters when the load's window opened
+
+            def claim(gate=gate, ticket=ticket, diag=diag, window=window):
+                owned = gate.claim(ticket)
+                if owned and diag is not None:
+                    window[0] = _memory_counters(self._device_index)
+                return owned
+
             page_wait = isinstance(ready, _PageWaits)
             split = {"stream": stream, "get_s": 0.0, "h2d": []} if want_split else None
             if split is not None:
@@ -2788,13 +2866,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     er = torch.cuda.Event(enable_timing=True)
                     er.record(stream)
                 trailers: list = []
+                if diag is not None and gate is None:
+                    window[0] = _memory_counters(self._device_index)
                 loaded_bytes = self._load_pages(
                     [transfers],
                     staging,
                     handle,
                     split,
                     trailers=trailers,
-                    claim=(lambda: gate.claim(ticket)) if gate is not None else None,
+                    claim=claim if gate is not None else None,
                 )
                 bad = self._scan_load([transfers], stream, trailers=trailers if self._checksum else None)
                 if bad:
@@ -2805,6 +2885,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 if gate is not None:
                     gate.landed_after(ticket, stream)
                     stats.landed += 1
+                if window[0] is not None:
+                    diag.window("in-pass" if gate is not None else "parked", window[0],
+                                _memory_counters(self._device_index))
             except _LostClaim:
                 # The watchdog released this load (and reported it failed) before its first copy: nothing to undo.
                 self._release([transfers], "load")
@@ -2816,6 +2899,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     # Whatever this load enqueued has finished before its pass is released without it.
                     _sync_stream(handle)
                     gate.loader_failed(ticket)
+                if window[0] is not None:
+                    diag.window("in-pass" if gate is not None else "parked", window[0],
+                                _memory_counters(self._device_index))
                 self._release([transfers], "load")
                 self._l1_load_ended(transfers, False)
                 # Thread boundary: the executor thread raises it on its next

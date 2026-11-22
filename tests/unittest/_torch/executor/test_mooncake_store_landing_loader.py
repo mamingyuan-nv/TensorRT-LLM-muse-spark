@@ -218,3 +218,45 @@ def test_the_loader_report_has_its_cpu_time_and_the_landings(tmp_path, monkeypat
     report = [line for line in lines if " loader 0: " in line][-1]
     assert "loader CPU per load mean" in report and "landing gate: 1 landed in flight, 0 lost" in report, report
     assert NUM_SLOTS  # the harness's pool, imported for its geometry
+
+
+def test_the_memory_diagnostics_count_the_loads_whose_window_saw_an_allocator_event(tmp_path, monkeypatch):
+    """TRTLLM_MOONCAKE_STORE_MEM_DIAG: an in-pass load's window runs from its claim to its landing, a parked load's
+    from its first copy to its verification; a load whose window saw any of the four counters move is counted."""
+    monkeypatch.setenv(worker_module.MEM_DIAG_ENV, "1")
+    # In-pass load: claim (0), landing (1 device free in between); parked load: (5) and (5), nothing in between.
+    values = iter([(0, 0, 0, 0), (1, 0, 0, 0), (5, 0, 0, 0), (5, 0, 0, 0)])
+    monkeypatch.setattr(worker_module, "_memory_counters", lambda device_index: next(values))
+    with make_harness(tmp_path, monkeypatch, wait_pages=False) as h:
+        gate, words, release = gated(h)
+        try:
+            number = gate.begin_pass()
+            ticket = gate.add_load(number, 11)
+            gate.close_pass(number)
+            queue_load(h, landing=ticket)
+            wait_landed(h.worker, 11)
+            queue_load(h, reservation_id=12, page=PAGE + 1)
+            wait_landed(h.worker, 12)
+            release.drain()
+            loads = h.worker._mem_diag._loads
+            assert loads["in-pass"] == [1, 1, [1, 0, 0, 0]]
+            assert loads["parked"] == [1, 0, [0, 0, 0, 0]]
+        finally:
+            release.close()
+
+
+def test_the_memory_line_every_interval(monkeypatch):
+    """The per-rank line ctx_req_cost.py --fill reads: the four counters' deltas over the interval, and the loads whose
+    own window saw any of them, by kind."""
+    samples = iter([(0, 0, 0, 0), (2, 1, 0, 0)])
+    monkeypatch.setattr(worker_module, "_memory_counters", lambda device_index: next(samples))
+    diag = worker_module._MemDiag(interval_s=30.0)
+    assert diag.report(0, 100.0) is None  # the first sample
+    diag.window("in-pass", (0, 0, 0, 0), (1, 0, 0, 0))
+    diag.window("parked", (3, 0, 0, 0), (3, 0, 0, 0))
+    assert diag.report(0, 110.0) is None  # inside the interval: not even sampled
+    assert diag.report(0, 131.0) == (
+        "memory over 31 s: device frees +2, all-stream syncs +1, alloc retries +0, OOMs +0; inside loads: in-pass 1 of "
+        "1 saw any (frees +1, syncs +0, retries +0, OOMs +0), parked 0 of 1 saw any (frees +0, syncs +0, retries +0, "
+        "OOMs +0)"
+    )
