@@ -1336,9 +1336,10 @@ def test_the_random_worlds_caught_a_bad_page_by_its_read_back():
 
 
 def gen_held(w, monkeypatch, source, data, blocks, *, instance="g", rank=0, generation=7):
-    """The directory boundary while the directory does not answer gen_reads yet: a bind answer's `reads` rows of the
-    segments holding any of `blocks` become `gen_reads` rows -- those blocks in generation rank (instance, rank)'s
-    HBM at fresh page indices, their bytes the truth (`data`), their writers' signatures moved after the window's."""
+    """A gen-held chain made at the directory boundary (the integrated world has the directory's own): a bind
+    answer's `reads` rows of the segments holding any of `blocks` become `gen_reads` rows -- those blocks in
+    generation rank (instance, rank)'s HBM at fresh page indices ({FA group: pages}, as gen_end names them), their
+    bytes the truth (`data`), their writers' signatures moved after the window's."""
     handle = w.d.handle
     source.hbm.setdefault((instance, rank), Device(64))
     pages = iter(range(64))
@@ -1355,7 +1356,7 @@ def gen_held(w, monkeypatch, source, data, blocks, *, instance="g", rank=0, gene
                         idx = [next(pages) for _ in range(count)]
                         for k, page in enumerate(idx):
                             source.hbm[(instance, rank)].write(FA, page, data[(FA, first + k)])
-                        gens.append([first, count, instance, rank, generation, idx])
+                        gens.append([first, count, instance, rank, generation, {str(FA): idx}])
                         gsigs += mine
                     else:
                         reads.append(row)

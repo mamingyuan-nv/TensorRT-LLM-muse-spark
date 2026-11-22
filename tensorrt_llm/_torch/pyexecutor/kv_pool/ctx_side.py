@@ -463,9 +463,10 @@ class DirectoryLink:
         """The bind answer: per full-attention block its BoundPage (`reads` [[first, count, machine, numa, move,
         runs], ...], the runs covering the segment's pages back to back), the window snapshot's pages (`win` [end,
         machine, numa, pages, runs]), the blocks a generation rank's HBM holds (`gen_reads` [[first, count, instance,
-        rank, generation, pages], ...]), the signatures payload (8 B per granted FA block in `reads` order, then one
-        per window page, then one per FA block in `gen_reads` order), the write targets. `groups` /
-        `grains_per_page`: (full attention, window). Raises ValueError on an answer that does not add up."""
+        rank, generation, pages], ...], pages {group: page indices} as its gen_end named them: the full-attention
+        group's are read), the signatures payload (8 B per granted FA block in `reads` order, then one per window
+        page, then one per FA block in `gen_reads` order), the write targets. `groups` / `grains_per_page`: (full
+        attention, window). Raises ValueError on an answer that does not add up."""
         (fa_group, win_group), (fa_gpp, win_gpp) = groups, grains_per_page
         sigs = unpack_u64(payload)
         fa: Dict[int, BoundPage] = {}
@@ -483,10 +484,11 @@ class DirectoryLink:
             i += int(pages)
         gen = []
         grant = int(reply.get("grant") or 0)
-        for first, count, instance, rank, generation, pages in reply.get("gen_reads") or ():
+        for first, count, instance, rank, generation, by_group in reply.get("gen_reads") or ():
             first, count = int(first), int(count)
+            pages = (by_group or {}).get(str(fa_group)) or ()
             if len(pages) != count:
-                raise ValueError(f"a gen_reads row of {count} blocks names {len(pages)} pages")
+                raise ValueError(f"a gen_reads row of {count} blocks names {len(pages)} full-attention pages")
             gen.append(GenRead(first, count, str(instance), int(rank), int(generation),
                                tuple(int(x) for x in pages), tuple(sigs[i:i + count]), grant))
             i += count
