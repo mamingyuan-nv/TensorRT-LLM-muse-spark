@@ -29,8 +29,12 @@ Identifiers
 - Every object has a **version**, bumped at every owner change; a report naming an older version is void (I1).
 
 Owners (`Owner.kind`): HOST (an arena grain run), GEN (a generation instance + rank + unique request id: its pages),
-CTX (a context rank's pages, M4 only). Other copies are registered as WORKING (a context load target), CLEAN (an
-identical copy that may go at once) or IN_FLIGHT; there are no unregistered shadows.
+CTX (a context rank writing the request's new blocks into its own machine's arena -- copy mode, and a chain the bind
+predicts inclusive (`fa_write`) -- from the bind until the write lands and HOST takes over; a ctx `lost` voids it).
+Copies besides the owner are not registered: a context rank's prefix tree is its own cache, and a generation rank
+holding host-owned blocks of a request while it decodes (an inclusive chain, or an exclusive one's shared prefix and
+what landed mid-decode) is a duplicate -- the directory reports it (`dup_gen_inclusive_bytes`,
+`dup_gen_exclusive_bytes` on its stats line) and `unique_bytes` counts each block once, by its owner.
 
 Conventions of every message (the field catalog is `FIELDS`)
 - `rid`: the request id the context and the generation side share (the disaggregated request id), a string.
@@ -167,8 +171,10 @@ MOVER_RESULT = ("task", "rid", "version", "group", "pages", "mover", "meta", "by
                 "bad_pages", "regions", "busy_s", "elapsed_s", "mismatch", "mismatch_pages", "first", "error")
 FIELDS: Dict[str, Dict[str, str]] = {
     "hello": {
-        "->dir": "role (ctx|gen|mover), machine, numa (a rank's NUMA node), instance, rank (ranks), fingerprint "
-                 "(layout.PoolLayout.fingerprint), layout (optional: the fingerprint document {tpb, groups}), "
+        "->dir": "role (ctx|gen|mover), machine, numa (a ctx or gen rank's GPU NUMA node, remote.slot_numa: "
+                 "required, and a node of its machine's arena export, else the hello is refused -- I21), "
+                 "instance, rank (ranks), fingerprint (layout.PoolLayout.fingerprint), layout (optional: the "
+                 "fingerprint document {tpb, groups}), "
                  "export (mover: its arena export; free lists = per NUMA len(numa rows) segments of "
                  "segment_bytes // grain_bytes grains; optional `reserved` runs are never handed out; "
                  "machine_role ctx|gen from the mover's config: a reader caps its reads from a gen machine at "
@@ -234,8 +240,7 @@ FIELDS: Dict[str, Dict[str, str]] = {
     "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "
                             "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
     "handoff": {"->dir": "rid, gen [instance, rank, unique_rid], blocks (the prompt's full blocks), loaded (blocks "
-                         "[0, loaded) loaded and used; default the granted hit), copy (true: inclusive whatever the "
-                         "score -- the context side's write-back budget valve), want_drop (M3), max_new (the "
+                         "[0, loaded) loaded and used; default the granted hit), want_drop (M3), max_new (the "
                          "request's maximum new tokens). The directory decides here, selective exclusivity (the "
                          "default; M0c 2122981: the gen's only push is D2H into its own machine's arena, about "
                          "2.5-3 GiB/s per GPU within a +0.5 % step tax): expected decode = max_new / tok_per_step x "
