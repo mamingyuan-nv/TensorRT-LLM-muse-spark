@@ -752,3 +752,109 @@ class np_bytes:
 
     def tobytes(self):
         return self.raw
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the G1b readouts: the GPU pools per pool group, the requests holding KV, first chunks waiting for room
+
+
+class FakeKvManager:
+    """KVCacheManagerV2's two statistics calls as note_iteration makes them: pool group 0 full attention, pool group
+    1 a window; `pages` {pool group: (unavailable, evictable, free)} as the next call reports them."""
+
+    LEVEL = object()
+
+    def __init__(self, slot_sizes=((1 << 20, 1 << 20), (1 << 19, ))):
+        self.slot_sizes = slot_sizes
+        self.pages = {0: (0, 0, 64), 1: (0, 0, 32)}
+        self.levels = []
+
+    def _stats_life_cycle_metadata(self):
+        return {0: (0, None, "attention"), 1: (1, 128, "attention"), 2: (0, None, "attention")}
+
+    def _get_storage_statistics(self, level):
+        self.levels.append(level)
+        return [SimpleNamespace(unavailable=u, evictable=e, free=f, slot_sizes=list(self.slot_sizes[pg]))
+                for pg, (u, e, f) in sorted(self.pages.items())]
+
+
+def test_the_gpu_pool_readout_keeps_every_iterations_peak_per_pool_group(monkeypatch):
+    """Per pool group (fa: 2 MiB a page, window: 0.5 MiB) the GiB of the last iteration and the peak over every
+    iteration since the last line -- a one-iteration spike of a prefill chunk's window pages included -- and the
+    requests holding KV; the line resets the window's peaks, never the all-time ones; the manager is only read."""
+    t = [100.0]
+    w = World(clock=lambda: t[0])
+    try:
+        kv = FakeKvManager()
+        for unavailable, window, holding in ((100, 40, 3), (512, 300, 9), (200, 60, 4)):  # the middle: a chunk's spike
+            kv.pages = {0: (unavailable, 10, 1024 - unavailable - 10), 1: (window, 2, 512 - window - 2)}
+            w.pool.note_iteration(kv, kv.LEVEL, holding)
+        assert kv.levels == [kv.LEVEL] * 3
+        line = w.pool.stats()["kv_pools"]
+        fa, win = line["pools"]["fa"], line["pools"]["window"]
+        assert (fa["unavailable_gib"], fa["evictable_gib"], fa["free_gib"]) == (0.391, 0.02, 1.59)
+        assert (fa["peak_unavailable_gib"], fa["unavailable_max_gib"]) == (1.0, 1.0)
+        assert (win["unavailable_gib"], win["peak_unavailable_gib"]) == (0.029, 0.146)
+        assert (line["holding_kv"], line["holding_kv_peak"], line["iterations"]) == (4, 9, 3)
+        t[0] += kc.REPORT_INTERVAL_S  # the next iteration writes the line and starts a new window
+        kv.pages = {0: (50, 0, 974), 1: (8, 0, 504)}
+        w.pool.note_iteration(kv, kv.LEVEL, 2)
+        after = w.pool.stats()["kv_pools"]
+        assert after["pools"]["fa"]["peak_unavailable_gib"] == 0.098 and after["holding_kv_peak"] == 2
+        assert after["pools"]["fa"]["peak_unavailable_all_gib"] == 1.0 and after["holding_kv_peak_all"] == 9
+        broken = SimpleNamespace(_stats_life_cycle_metadata=kv._stats_life_cycle_metadata,
+                                 _get_storage_statistics=lambda level: [])
+        w.pool.note_iteration(broken, kv.LEVEL, 1)  # a manager that cannot answer: counted, never raised
+        assert w.pool.counts["kv_readout_errors"] == 1 and w.pool.stats()["kv_pools"]["iterations"] == 4
+    finally:
+        w.close()
+
+
+def test_a_first_chunk_held_for_full_attention_room_counts_its_stall_until_admitted():
+    t = [100.0]
+    w = World(clock=lambda: t[0])
+    try:
+        pool = w.pool
+        pool.note_admission([1, 2], [])
+        t[0] += 2.0
+        pool.note_admission([2], [1, 7])  # 1 waited 2 s; 7 was never held
+        t[0] += 3.0
+        pool.note_admission([3], [2])  # 2 waited 5 s
+        assert pool.release(3, "cancelled") is False  # 3 ends unadmitted: not a stall that ended in admission
+        pool.note_admission([], [3])
+        line = pool.stats()["kv_pools"]
+        assert (line["admission_stall_fa_full"], line["admission_stall_fa_full_s"]) == (2, 7.0)
+        assert line["admission_stall_fa_full_p99_s"] == 5.0 and line["admission_stall_fa_full_waiting"] == 0
+    finally:
+        w.close()
+
+
+def test_the_executor_and_the_v2_scheduler_feed_the_readouts_only_with_the_pool_on(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import GPU_LEVEL
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    py_executor = pytest.importorskip("tensorrt_llm._torch.pyexecutor.py_executor")
+    seen = []
+    pool = SimpleNamespace(note_iteration=lambda kv, level, holding: seen.append(("iteration", kv, level, holding)),
+                           note_admission=lambda held, admitted: seen.append(("admission", held, admitted)))
+    transfers = SimpleNamespace(requests_in_transfer=lambda: {11: None, 12: None})
+    executor = SimpleNamespace(kv_cache_manager="kv", active_requests=[1, 2, 3], async_transfer_manager=transfers)
+    monkeypatch.setattr(kc, "_ACTIVE", pool)
+    monkeypatch.setenv("TRTLLM_KV_POOL", "off")
+    py_executor.PyExecutor._kv_pool_note_iteration(executor)
+    assert seen == [] and executor._kv_pool_readout is False  # decided once: off
+    executor = SimpleNamespace(kv_cache_manager="kv", active_requests=[1, 2, 3], async_transfer_manager=transfers)
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    py_executor.PyExecutor._kv_pool_note_iteration(executor)
+    assert seen == [("iteration", "kv", GPU_LEVEL, 5)]  # 3 active + 2 in transfer
+    KVCacheV2Scheduler._kv_pool_note_admission({4: "page_refused", 5: "started_bound", 6: "page_refused"},
+                                               [SimpleNamespace(py_request_id=9)])
+    assert seen[-1] == ("admission", [4, 6], [9])
+    monkeypatch.setattr(kc, "_ACTIVE", None)
+    py_executor.PyExecutor._kv_pool_note_iteration(executor)
+    KVCacheV2Scheduler._kv_pool_note_admission({4: "page_refused"}, [])
+    assert len(seen) == 2  # no context pool in this process: nothing
+    import tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 as sv2
+
+    assert 'if getattr(self, "_kv_pool_gate", False):\n            self._kv_pool_note_admission(' in open(
+        sv2.__file__).read()

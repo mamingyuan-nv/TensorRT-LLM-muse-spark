@@ -957,14 +957,29 @@ class CtxPool:
             "targets_returned", "gen_read_loads", "gen_read_pages", "gen_read_bytes", "gen_read_pieces",
             "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "pad_retired", "reference_compared",
             "reference_bad",
-            "reference_missing", "lookup_errors", "directory_errors", "save_errors"), 0)
-        self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_pull": 0.0}
+            "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
+            "admission_stall_fa_full", "admission_stall_dropped"), 0)
+        self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_pull": 0.0,
+                       "admission_stall_fa_full": 0.0}
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
         self.ms = {k: Samples() for k in ("lookup", "load_copy", "load_readback", "load_verdict")}
         self.load_blocks = dict.fromkeys([f"le_{b}" for b in LOAD_BUCKETS] + [f"over_{LOAD_BUCKETS[-1]}"], 0)
         self.recomputed_owned: Dict[str, int] = {}  # by reason
         self.recomputed_on_gen = 0
         self._reported = clock()
+        #: G1b readouts of the GPU pools (note_iteration, note_admission): per pool group page counts and peaks, the
+        #: requests holding KV, and the requests whose first chunk waited for room in the full-attention pool.
+        self._kv_groups: Optional[Dict[int, str]] = None  # pool group -> fa | window | pg<k>
+        self._kv_now: Dict[str, Dict[str, float]] = {}
+        self._kv_peak: Dict[str, float] = {}  # unavailable GiB, max over the iterations since the last line
+        self._kv_peak_all: Dict[str, float] = {}
+        self._kv_used: Dict[str, Samples] = {}  # unavailable GiB per iteration (the last 4096): p99 / max
+        self._holding = {"now": 0, "peak": 0, "peak_all": 0}
+        self._holding_samples = Samples()
+        self._kv_iterations = 0
+        self._kv_line_at = clock()
+        self._stalled: "OrderedDict[int, float]" = OrderedDict()  # request -> first pass that held it
+        self._stall_waits = Samples()
         self._threads: List[threading.Thread] = []
         if threads:
             for name, target in (("lookup", self._lookup_loop), ("directory", self._outbox_loop),
@@ -1739,6 +1754,100 @@ class CtxPool:
                 self.recomputed_owned[reason] = self.recomputed_owned.get(reason, 0) + int(blocks)
                 self.recomputed_on_gen += int(on_gen)
 
+    # ---- G1b readouts: the GPU pools, read-only ----
+
+    @staticmethod
+    def _kv_group_names(metadata: Mapping[Any, Any]) -> Dict[int, str]:
+        """{pool group: name} from the KV cache manager's {life cycle: (pool group, window, kind)}: "fa" for the
+        group whose attention has no window, "window" for the one with a window (pg<k> when a name would repeat)."""
+        windows: Dict[int, Set[Optional[int]]] = {}
+        for pool_group, window, _kind in metadata.values():
+            windows.setdefault(int(pool_group), set()).add(None if window is None else int(window))
+        kinds = {pg: "fa" if ws == {None} else "window" for pg, ws in windows.items()}
+        repeated = {k for k in kinds.values() if list(kinds.values()).count(k) > 1}
+        return {pg: (f"pg{pg}" if kind in repeated else kind) for pg, kind in sorted(kinds.items())}
+
+    def note_iteration(self, kv_cache_manager, level, holding: int) -> None:
+        """One executor iteration once scheduling allocated its pages (PyExecutor._prepare_and_schedule_batch): each
+        GPU pool group's unavailable / evictable / free pages (`kv_cache_manager._get_storage_statistics(level)`,
+        times the group's slot bytes, in GiB) and `holding`, the requests holding KV (active plus in transfer). The
+        peaks are the max over every iteration since the last line -- a prefill chunk's transient window pages
+        included, held at this point. Read-only: nothing is drained from the manager; a failure is counted, never
+        raised."""
+        try:
+            if self._kv_groups is None:
+                self._kv_groups = self._kv_group_names(kv_cache_manager._stats_life_cycle_metadata())
+            stats = kv_cache_manager._get_storage_statistics(level)
+            now = {}
+            for pg, name in self._kv_groups.items():
+                st = stats[pg]
+                gib = sum(int(x) for x in st.slot_sizes) / float(1 << 30)
+                now[name] = {"unavailable_gib": int(st.unavailable) * gib, "evictable_gib": int(st.evictable) * gib,
+                             "free_gib": int(st.free) * gib}
+        except Exception as exc:  # noqa: BLE001 - a readout must never cost the executor
+            self.counts["kv_readout_errors"] += 1
+            _warn(self.counts["kv_readout_errors"], f"rank {self.rank}: the GPU pool readout failed: {exc!r}")
+            return
+        line = None
+        with self._lock:
+            self._kv_iterations += 1
+            self._kv_now = now
+            for name, values in now.items():
+                used = values["unavailable_gib"]
+                self._kv_peak[name] = max(self._kv_peak.get(name, 0.0), used)
+                self._kv_peak_all[name] = max(self._kv_peak_all.get(name, 0.0), used)
+                self._kv_used.setdefault(name, Samples()).add(used)
+            h = self._holding
+            h["now"] = int(holding)
+            h["peak"], h["peak_all"] = max(h["peak"], h["now"]), max(h["peak_all"], h["now"])
+            self._holding_samples.add(h["now"])
+            clock = self._clock()
+            if clock - self._kv_line_at >= REPORT_INTERVAL_S:
+                line = self._kv_stats_locked()
+                self._kv_line_at = clock
+                self._kv_peak = {}
+                h["peak"] = h["now"]
+        if line is not None:
+            _log("info", f"rank {self.rank}: kv_pools {line}")
+
+    def note_admission(self, held: Sequence[int], admitted: Sequence[int]) -> None:
+        """The V2 scheduler's pass (`_schedule_loop`): `held`, the first chunks it held because the GPU pool of
+        prompt-length KV -- the full-attention pool -- had no room for them ("page_refused"); `admitted`, the context
+        requests it scheduled. A request's stall runs from the first pass that held it to the pass that admitted it:
+        admission_stall_fa_full (requests), its _s (their waits summed) and _p99_s (per request)."""
+        now = self._clock()
+        with self._lock:
+            for rid in held:
+                if int(rid) not in self._stalled:
+                    self._stalled[int(rid)] = now
+                    while len(self._stalled) > self.tun.max_requests:
+                        self._stalled.popitem(last=False)
+                        self.counts["admission_stall_dropped"] += 1
+            for rid in admitted:
+                since = self._stalled.pop(int(rid), None)
+                if since is not None:
+                    self.counts["admission_stall_fa_full"] += 1
+                    self.wait_s["admission_stall_fa_full"] += now - since
+                    self._stall_waits.add(now - since)
+
+    def _kv_stats_locked(self) -> dict:
+        r = lambda x: round(float(x), 3)  # noqa: E731
+        pools = {}
+        for name, values in self._kv_now.items():
+            used = self._kv_used[name].quantiles()
+            pools[name] = {k: r(v) for k, v in values.items()}
+            pools[name].update(peak_unavailable_gib=r(self._kv_peak.get(name, values["unavailable_gib"])),
+                               peak_unavailable_all_gib=r(self._kv_peak_all.get(name, 0.0)),
+                               unavailable_p99_gib=used.get("p99"), unavailable_max_gib=used.get("max"))
+        waits = self._stall_waits.quantiles()
+        return {"pools": pools, "iterations": self._kv_iterations, "holding_kv": self._holding["now"],
+                "holding_kv_peak": self._holding["peak"], "holding_kv_peak_all": self._holding["peak_all"],
+                "holding_kv_p99": self._holding_samples.quantiles().get("p99"),
+                "admission_stall_fa_full": self.counts["admission_stall_fa_full"],
+                "admission_stall_fa_full_s": r(self.wait_s["admission_stall_fa_full"]),
+                "admission_stall_fa_full_p99_s": waits.get("p99"),
+                "admission_stall_fa_full_waiting": len(self._stalled)}
+
     def _load_failed(self, st: Optional[_Req], reason: str, reoffer: bool) -> LoadResult:
         self.counts["load_failed"] += 1
         if st is not None and st.bind_job is not None:
@@ -2266,6 +2375,8 @@ class CtxPool:
         restart): only its grants go back, its write target and lookup answer stay (a failed load dropped the answer
         already), and it is not tombstoned. Returns whether the request was known here."""
         with self._lock:
+            if not keep:
+                self._stalled.pop(int(rid), None)  # never admitted: its stall is not a wait for room any more
             st = self._state(rid)
             if st is None:
                 return False
@@ -2332,6 +2443,7 @@ class CtxPool:
     def stats(self) -> dict:
         with self._lock:
             live = len(self._req)
+            kv_pools = self._kv_stats_locked()
         ms = {k: v.quantiles() for k, v in self.ms.items()}
         return {"counts": dict(self.counts), "wait_s": {k: round(v, 3) for k, v in self.wait_s.items()},
                 "requests": live, "ring_free": self.ring.free_grains(), "check_out": self.check.in_use(),
@@ -2345,7 +2457,7 @@ class CtxPool:
                 "reference_compared": self.counts["reference_compared"], "reference_bad": self.counts["reference_bad"],
                 "recomputed_owned_blocks": sum(self.recomputed_owned.values()),
                 "recomputed_owned_by_reason": dict(self.recomputed_owned),
-                "recomputed_on_gen_blocks": self.recomputed_on_gen}
+                "recomputed_on_gen_blocks": self.recomputed_on_gen, "kv_pools": kv_pools}
 
     def _maybe_report(self) -> None:
         now = self._clock()
