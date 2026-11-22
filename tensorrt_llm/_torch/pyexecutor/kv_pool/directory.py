@@ -418,15 +418,24 @@ class Directory:
         if not self._notes:
             return
         notes, self._notes = self._notes, {}
-        for rid, rows in notes.items():
-            req = self.reqs.get(rid)
-            dest = req.gen_peer if req is not None else None
-            if dest is None and req is not None and req.gen is not None:
-                dest = self.gen_peers.get((str(req.gen[0]), int(req.gen[1])))
+        for (dest, rid), rows in notes.items():
             self._send(dest, {"op": "landed", "rid": rid, "tasks": rows})
 
+    def _gen_dest(self, rid: str) -> Optional[str]:
+        req = self.reqs.get(rid)
+        if req is None:
+            return None
+        if req.gen_peer is None and req.gen is not None:
+            req.gen_peer = self.gen_peers.get((str(req.gen[0]), int(req.gen[1])))
+        return req.gen_peer
+
     def _note(self, rid: str, tid: int, first: int, count: int, ok: bool, retry: bool) -> None:
-        self._notes.setdefault(rid, []).append([tid, first, count, bool(ok), bool(retry)])
+        """Addressed now: the request may be tombstoned before the call ends, its rank must still hear it."""
+        dest = self._gen_dest(rid)
+        if dest is None:
+            self._count("note_without_rank")
+            return
+        self._notes.setdefault((dest, rid), []).append([tid, first, count, bool(ok), bool(retry)])
 
     # ---- hosts ----
 
@@ -530,10 +539,38 @@ class Directory:
     def _arenas_of(self, machine: str) -> List[GrainArena]:
         return [a for (m, _), a in sorted(self.arenas.items()) if m == machine]
 
-    def _alloc(self, cands: List[Tuple[GrainArena, float]], pages: int, gpp: int):
+    def _alloc(self, cands: List[Tuple[GrainArena, float]], pages: int, gpp: int, valve: Optional[str] = None):
         """(arena, runs) for an object of `pages` pages: the best-weighted candidate with room; else evict the
         oldest unit of the whole pool and look again; after `global_tries`, the oldest unit that has grains in the
-        best candidate (the local fallback, counted, I7). None when nothing more can be evicted."""
+        best candidate (the local fallback, counted, I7). With `valve` (a pre-copy of that request), when nothing is
+        evictable either, the oldest unit still landing is given up for room (counted). None: no room."""
+        got = self._alloc_once(cands, pages, gpp)
+        while got is None and valve is not None and self._void_for_room(valve):
+            got = self._alloc_once(cands, pages, gpp)
+        return got
+
+    def _void_for_room(self, rid: str) -> bool:
+        """Every grain is held by units that are still landing, so nothing is evictable and their last parts cannot
+        land: give up the oldest such leaf unit nobody reads (another request's first). Its landed parts go back to
+        the free list, its generation rank is told to release the rest."""
+        best = None
+        for u in self.units.values():
+            if not u.live or u.kids or not u.pending or (u.win.host is not None and u.win.host.readers):
+                continue
+            own = self._own(u)
+            if any(x.move_by is not None or (x.host is not None and x.host.readers) for x in own):
+                continue
+            if not any(x.host is not None for x in own) and u.win.host is None:
+                continue  # nothing of it in the host: giving it up frees nothing
+            key = (u.rid == rid, u.last_use, u.uid)
+            if best is None or key < best[0]:
+                best = (key, u)
+        if best is None:
+            return False
+        self._void(best[1], "room")
+        return True
+
+    def _alloc_once(self, cands: List[Tuple[GrainArena, float]], pages: int, gpp: int):
         need = pages * gpp
         if not cands:
             return None
@@ -734,12 +771,16 @@ class Directory:
     def _set_owned(self, s: _Seg) -> None:
         if s.state != OWNED:
             s.state = OWNED
+            done = []
             for uid in s.units:
                 u = self.units.get(uid)
                 if u is not None:
                     u.pending -= 1
                     if u.pending == 0:
-                        self._complete(u)
+                        done.append(u)
+            for u in done:  # completing one may delete its predecessor, which uses this segment too
+                if u.live:
+                    self._complete(u)
 
     def _set_landing(self, s: _Seg) -> None:
         if s.state == OWNED:
@@ -953,28 +994,12 @@ class Directory:
             w, req.win = req.win, None
             t = w.task
             if t is not None and t.tid in self.tasks:
-                self._retire(t)
-                for _, h in t.parts:
-                    if drained:
-                        self._landed_io(h)
-                        self._let_go(h)
-                    else:
-                        self._quarantine(h, t.writer)  # its D2H or its signing may still touch them
+                self._settle(t, drained, writer)
                 w.task = None
                 w.host = None
             self._drop_win(w)
         for t in list(req.tasks.values()):
-            self._retire(t)
-            for o, h in t.parts + [(None, x) for x in t.dropped]:
-                if o is not None:
-                    o.task = None
-                if t.state == "checking":
-                    self._quarantine(h, t.checker)  # the mover still reads them: free at its answer
-                elif t.state == "planned" and not drained:
-                    self._quarantine(h, t.writer)  # the writer's copy may still land
-                else:
-                    self._landed_io(h)
-                    self._let_go(h)
+            self._settle(t, drained, writer)
         req.tasks = {}
         for s in self._gen_owned(req):
             self._lose(s, "lost")
@@ -992,6 +1017,22 @@ class Directory:
         self.tasks[t.tid] = t
         req.tasks[t.tid] = t
         return t
+
+    def _settle(self, t: _Task, drained: bool, sender: str) -> None:
+        """`t`'s request is gone: its grains are free once nothing can touch them. A check in flight keeps them
+        quarantined to the mover until its answer; a planned copy to its writer until that writer drains (its
+        `drained` covers its own copies only, never another rank's)."""
+        self._retire(t)
+        for o, h in t.parts + [(None, x) for x in t.dropped]:
+            if o is not None:
+                o.task = None
+            if t.state == "checking":
+                self._quarantine(h, t.checker)
+            elif t.state == "planned" and not (drained and t.writer == sender):
+                self._quarantine(h, t.writer)
+            else:
+                self._landed_io(h)
+                self._let_go(h)
 
     def _retire(self, t: _Task) -> None:
         self.tasks.pop(t.tid, None)
@@ -1028,6 +1069,11 @@ class Directory:
     def _check(self, t: _Task) -> None:
         """Send a written task to its machine's mover with the writer's signatures, or wait for them."""
         parts = [(o, h) for o, h in t.parts if self._current(t, o)]
+        if not t.parts:  # every part left while it was copied: nothing to check, its grains are free now
+            for h in t.dropped:
+                self._landed_io(h)
+            self._retire(t)
+            return
         if any(not o.full() for o, _ in parts if isinstance(o, _Seg)):
             if t.state != "sigwait":
                 t.state = "sigwait"
@@ -1581,9 +1627,8 @@ class Directory:
         if t is None or t.kind != "win":
             self._count("stale_win_landed")
             rt = self.retired.get(tid)
-            if rt is not None:
-                for _, h in rt.parts + [(None, h) for h in rt.dropped]:
-                    self._landed_io(h)
+            if rt is not None:  # its D2H and its signing both ran: nothing more touches those grains
+                self._unquarantine(rt.writer, [h for _, h in rt.parts] + rt.dropped)
             return
         w, h = t.parts[0] if t.parts else (None, None)
         verdict = self._verdict(msg, int(msg.get("group", self.win_group)))
@@ -1729,16 +1774,24 @@ class Directory:
         todo = [s for s in self._gen_owned(req) if s.task is None]
         made: List[_Task] = []
         cur = None
+        def mine(x: _Seg) -> bool:  # the room valve may give up some of these while they are being planned
+            return self.segs.get(x.key) is x and x.owner == GEN and x.rid == rid and x.task is None
+
         for s in todo:
+            if not mine(s):
+                continue
             if made and budget < s.n:
                 break
             if cur is not None and cur.arena.free >= s.n * self.fa_grains and cur.count + s.n <= self.task_pages:
                 arena, runs = cur.arena, cur.arena.alloc(s.n, self.fa_grains)  # one task fills one arena first
             else:
-                got = self._alloc(cands, s.n, self.fa_grains)
+                got = self._alloc(cands, s.n, self.fa_grains, valve=None if made else rid)
                 if got is None:
                     break
                 arena, runs = got
+            if not mine(s):
+                arena.release(runs)
+                continue
             h = self._new_host(arena, runs, s.n, self.fa_grains, peer)
             h.obj = s
             if (cur is None or cur.arena is not arena or cur.count + s.n > self.task_pages
@@ -1749,7 +1802,7 @@ class Directory:
             cur.count += s.n
             s.task = cur
             budget -= s.n
-        left = sum(s.n for s in todo if s.task is None)
+        left = sum(s.n for s in todo if mine(s))
         quota = self.precopy_gibps * (1 << 30)
         if "I9" in self.ablate:
             quota *= 1.0 + len(todo) / 8.0  # a "smart" per-rank quota: the lock-step ranks diverge
