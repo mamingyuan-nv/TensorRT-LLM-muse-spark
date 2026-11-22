@@ -110,6 +110,18 @@ LOAD_STATS_INTERVAL = 30.0
 #: events around the stream wait), the store reads (host time in batch_get) and the host-to-device copies (GPU events
 #: around each batch's unstage), reported as per-load means in the loader's periodic INFO line.
 LOAD_SPLIT_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_SPLIT"
+#: Opt-in (default off): an asynchronous store load waits only for the previous users of the pages it writes, not
+#: for the executor's whole stream. Today the loader waits for an event recorded on the executor's stream when the
+#: load is queued, so it waits for the step in flight (0.35-0.45 s of a 0.56-0.65 s load in GL13 / GL15, where the
+#: bytes need ~0.16 s); the load then misses the same iteration's landing check and its first chunk computes two
+#: steps after bind. With the knob, the executor hands the worker (`set_page_ready_source`) a per-request view of
+#: KVCacheManagerV2's page-storage snapshots: each page's ready event completes when its previous users are done
+#: (a newly allocated slot carries the finish event its last owner recorded at release, on the stream the forwards
+#: run on), and the loader queues those events on its own stream before it writes. The snapshots are taken on the
+#: executor thread; the waits are issued on the loader thread. A load falls back to the stream event when the source
+#: is missing, the request is unknown, or a page it writes is not in its snapshot (counted, by reason, in the
+#: loader's report). Store loads with host staging only; peer loads keep the stream event.
+LOAD_WAIT_PAGES_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES"
 
 #: Asynchronous prefix-load threads per loading rank, each with a staging pool
 #: and stream of its own.
@@ -900,6 +912,34 @@ class _Retired:
         pass
 
 
+class _PageWaits:
+    """What one asynchronous load waits for under LOAD_WAIT_PAGES_ENV: the ready events of the pages it writes.
+
+    KVCacheManagerV2 page-storage snapshots, taken on the executor thread when the load is queued. A snapshot is an
+    independent copy (its events are shared payloads, not the request's live state), so another thread may queue its
+    waits; each page's event completes when the page's previous users are done. The snapshot covers every page of
+    the request's layer group, a superset of the pages the load writes, so a wait is never missing.
+    """
+
+    __slots__ = ("snapshots",)
+
+    def __init__(self, snapshots) -> None:
+        self.snapshots = list(snapshots)
+
+    def queue_on(self, cuda_stream: int) -> None:
+        """Make the work queued on `cuda_stream` after this call wait for the pages' previous users (no CPU block)."""
+        for snapshot in self.snapshots:
+            snapshot.wait_ready(cuda_stream)
+
+    def event_on(self, stream: "torch.cuda.Stream") -> "torch.cuda.Event":
+        """An event on `stream` that completes once the pages' previous users are done, for a consumer that takes an
+        event (a peer or pool loader)."""
+        self.queue_on(int(stream.cuda_stream))
+        event = torch.cuda.Event()
+        event.record(stream)
+        return event
+
+
 def _batched(items: Sequence, size: int):
     for start in range(0, len(items), size):
         yield items[start : start + size]
@@ -928,13 +968,21 @@ class _LoadStats:
         self.busy = self.waited = self.max_wait = 0.0
         self.split_n = 0
         self.ready_ms = self.get_ms = self.h2d_ms = 0.0
+        # LOAD_WAIT_PAGES_ENV: loads that waited for their pages only; of those split, how many still found a previous
+        # user of one of their pages running (ready-wait > 1 ms) and the longest such wait.
+        self.page_waits = self.page_split_n = self.page_waited = 0
+        self.page_ready_max_ms = 0.0
 
-    def add_split(self, ready_ms: float, get_ms: float, h2d_ms: float) -> None:
+    def add_split(self, ready_ms: float, get_ms: float, h2d_ms: float, page_wait: bool = False) -> None:
         """Count one load's split (LOAD_SPLIT_ENV); reported with the next interval's line."""
         self.split_n += 1
         self.ready_ms += ready_ms
         self.get_ms += get_ms
         self.h2d_ms += h2d_ms
+        if page_wait:
+            self.page_split_n += 1
+            self.page_waited += int(ready_ms > 1.0)
+            self.page_ready_max_ms = max(self.page_ready_max_ms, ready_ms)
 
     def add(self, pages: int, loaded_bytes: int, wait: float, busy: float) -> Optional[str]:
         """Count one load; past the interval, return the report and start a new one."""
@@ -960,6 +1008,13 @@ class _LoadStats:
                 f"; split over {n} loads (per load, ms): ready-wait {self.ready_ms / n:.1f}, get {self.get_ms / n:.1f}, "
                 f"H2D {self.h2d_ms / n:.1f}, busy {1000.0 * self.busy / max(self.loads, 1):.1f}"
             )
+        if self.page_waits:
+            report += f"; {self.page_waits} waited for their pages only"
+            if self.page_split_n:
+                report += (
+                    f" ({self.page_waited} of {self.page_split_n} split found a previous page user still running, "
+                    f"longest {self.page_ready_max_ms:.1f} ms)"
+                )
         self._reset(now)
         return report
 
@@ -1292,10 +1347,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Asynchronous prefix loads run on threads of their own, each with its
         # own staging slots and stream, while their requests wait outside the
         # batch. The threads share one queue.
-        self._load_queue: "Queue[Optional[Tuple[int, RequestTransfers, Optional[torch.cuda.Event], float]]]" = Queue()
+        #: (reservation, transfers, what the scatters wait for -- an executor-stream event, or the pages' own events
+        #: under LOAD_WAIT_PAGES_ENV -- and the time queued).
+        self._load_queue: "Queue[Optional[Tuple[int, RequestTransfers, object, float]]]" = Queue()
         self._load_threads: List[threading.Thread] = []
         self._load_startup_error: Optional[BaseException] = None
         self._async_load_stagings: List[HostStagingPool] = []
+        self._load_wait_pages = os.environ.get(LOAD_WAIT_PAGES_ENV, "0") == "1"
+        #: LOAD_WAIT_PAGES_ENV: (request id, layer group ids) -> {layer group id: page-storage snapshot} or None.
+        self._page_ready_source: Optional[Callable[[int, Sequence[int]], Optional[Dict[int, object]]]] = None
+        #: Loads that fell back to the executor-stream event under the knob, by reason (under `_load_lock`).
+        self._page_wait_fallbacks: Dict[str, int] = defaultdict(int)
         self._window_fallback = os.environ.get(WINDOW_FALLBACK_ENV, "1") != "0"
         self._lookup_stats = _LookupStats()
         self._probe_chunk = int(os.environ.get(PROBE_CHUNK_ENV, DEFAULT_PROBE_CHUNK))
@@ -2389,14 +2451,81 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             failed, self._failed_prefix_loads = self._failed_prefix_loads, []
         return failed
 
+    def set_page_ready_source(
+        self, source: Optional[Callable[[int, Sequence[int]], Optional[Dict[int, object]]]]
+    ) -> None:
+        """LOAD_WAIT_PAGES_ENV: how a store load finds its pages' ready events.
+
+        `source(request_id, layer_group_ids)` returns {layer group id: KVCacheManagerV2 PageStorageSnapshot} of an
+        active request, or None. The executor sets it; it is called on the executor thread when a load is queued.
+        """
+        self._page_ready_source = source
+        if self._load_wait_pages and source is not None and self._rank == 0:
+            logger.info(
+                f"{LOAD_WAIT_PAGES_ENV}=1: an asynchronous store load waits for its pages' previous users "
+                "(KVCacheManagerV2 page ready events), not the executor stream; fallbacks are counted in the "
+                "loader report"
+            )
+
+    def _page_waits(self, transfers: RequestTransfers) -> Optional[_PageWaits]:
+        """The page waits of one store load, or None: fall back to the executor-stream event (reason counted).
+
+        Every page the load writes must be in its request's snapshot of that layer group, so that its ready event is
+        among those waited for; a snapshot of an inactive request lists no pages, so it never passes.
+        """
+        reason = None
+        snapshots = None
+        targets: Dict[int, Set[int]] = defaultdict(set)
+        if not self._async_load_stagings:
+            reason = "no_staging"
+        elif self._page_ready_source is None:
+            reason = "no_source"
+        else:
+            for page in transfers.pages:
+                targets[page.layer_group_id].add(page.page_index)
+            try:
+                snapshots = self._page_ready_source(transfers.request_id, sorted(targets))
+            except Exception as exc:
+                reason = "source_error"
+                logger.warning_once(
+                    f"mooncake-store rank {self._rank}: {LOAD_WAIT_PAGES_ENV}: the page-storage snapshot failed "
+                    f"({type(exc).__name__}: {exc}); this load waits for the executor stream",
+                    key="mooncake_store_page_waits_source_error",
+                )
+            if reason is None and snapshots is None:
+                reason = "unknown_request"
+            if reason is None:
+                for group, pages in targets.items():
+                    snapshot = snapshots.get(group)
+                    if snapshot is None or not pages.issubset(snapshot.base_page_indices):
+                        reason = "page_not_in_snapshot"
+                        break
+        if reason is not None:
+            with self._load_lock:
+                self._page_wait_fallbacks[reason] += 1
+            return None
+        return _PageWaits(snapshots[group] for group in sorted(targets))
+
+    def _page_wait_fallback_report(self) -> str:
+        """The loads that fell back to the stream event under LOAD_WAIT_PAGES_ENV since the last call."""
+        with self._load_lock:
+            counts, self._page_wait_fallbacks = self._page_wait_fallbacks, defaultdict(int)
+        if not counts:
+            return ""
+        return "; waited for the executor stream instead: " + ", ".join(
+            f"{reason} {count}" for reason, count in sorted(counts.items())
+        )
+
     def _queue_async_load(self, prefix_load: PrefixLoadTransfers, stream) -> None:
         """Hand a parked request's pages to the loader thread.
 
         The pages were just allocated, and their previous owner's last forward
         may still be queued on the executor's stream, so the loader waits for
-        an event recorded there before it writes them. A peer load
-        (TRTLLM_KV_L1_PEER) goes to the shared L1's own loader with the same
-        event, so waiting for a donor's grant never holds up the store loads.
+        an event recorded there before it writes them -- or, under
+        LOAD_WAIT_PAGES_ENV, only for the pages' own ready events. A peer load
+        (TRTLLM_KV_L1_PEER) goes to the shared L1's own loader with the
+        stream event, so waiting for a donor's grant never holds up the store
+        loads.
         """
         peer = getattr(prefix_load, "peer", None)
         if peer is not None:
@@ -2417,8 +2546,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return
         ready = None
         if torch.cuda.is_available():
-            ready = torch.cuda.Event()
-            ready.record(stream)
+            if self._load_wait_pages:
+                ready = self._page_waits(prefix_load.transfers)
+            if ready is None:
+                ready = torch.cuda.Event()
+                ready.record(stream)
         self._claim([prefix_load.transfers], "load")
         self._load_queue.put(
             (prefix_load.reservation_id, prefix_load.transfers, ready, time.monotonic())
@@ -2468,12 +2600,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 return
             reservation_id, transfers, ready, queued_at = item
             began = time.monotonic()
+            page_wait = isinstance(ready, _PageWaits)
             split = {"stream": stream, "get_s": 0.0, "h2d": []} if want_split else None
             if split is not None:
                 e0 = torch.cuda.Event(enable_timing=True)
                 e0.record(stream)
             try:
-                if ready is not None:
+                if page_wait:
+                    # LOAD_WAIT_PAGES_ENV: only the previous users of the request's pages, on this stream (a load
+                    # with page waits always has staging, so a stream); the store may still run ahead.
+                    ready.queue_on(handle)
+                    stats.page_waits += 1
+                elif ready is not None:
                     if stream is not None:
                         # The store fills host slots and may run ahead; only
                         # the scatters onto the pages wait for their release.
@@ -2515,15 +2653,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if split is not None:
                 # Every event completed: _load_pages synchronized the stream after the last batch.
                 stats.add_split(
-                    e0.elapsed_time(er), 1000.0 * split["get_s"], sum(a.elapsed_time(b) for a, b in split["h2d"])
+                    e0.elapsed_time(er),
+                    1000.0 * split["get_s"],
+                    sum(a.elapsed_time(b) for a, b in split["h2d"]),
+                    page_wait=page_wait,
                 )
             report = stats.add(
                 len(transfers.pages), loaded_bytes, began - queued_at, time.monotonic() - began
             )
             if report:
+                fallbacks = self._page_wait_fallback_report() if self._load_wait_pages and index == 0 else ""
                 logger.info(
                     f"mooncake-store rank {self._rank} loader {index}: {report}, "
-                    f"{self._load_queue.qsize()} queued"
+                    f"{self._load_queue.qsize()} queued{fallbacks}"
                 )
 
     def _peer_load_done(self, reservation_id: int, peer_load: PeerLoad, error: Optional[BaseException]) -> None:

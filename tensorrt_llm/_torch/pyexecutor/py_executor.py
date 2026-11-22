@@ -1522,6 +1522,37 @@ class PyExecutor:
                             self.kv_connector_manager.layer_post_hook)
 
             self.kv_connector_manager.wait_for_initialization()
+            self._offer_connector_page_ready_source()
+
+    def _offer_connector_page_ready_source(self) -> None:
+        """Offer a connector worker that takes it (``set_page_ready_source``) the requests' page-storage snapshots.
+
+        With TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES=1 the Mooncake store worker makes an asynchronous load wait only
+        for the previous users of the pages it writes (each page's ready event in KVCacheManagerV2) instead of the
+        executor's stream; the knob is the worker's, and it falls back to the stream event for any load this source
+        cannot cover. Not offered for another KV cache manager, or with SWA scratch reuse (scratch slots have no page
+        events). Decision-neutral otherwise: the source only reads snapshots, on the executor thread.
+        """
+        worker = getattr(self.kv_connector_manager, "worker", None)
+        set_source = getattr(worker, "set_page_ready_source", None)
+        if set_source is None:
+            return
+        manager = self.kv_cache_manager
+        kv_caches = getattr(manager, "kv_cache_map", None)
+        if not isinstance(kv_caches, dict) or getattr(
+                manager, "enable_swa_scratch_reuse", False):
+            return
+
+        def source(request_id, layer_group_ids):
+            kv_cache = kv_caches.get(request_id)
+            if kv_cache is None:
+                return None
+            return {
+                group: kv_cache.get_page_storage_snapshot(group)
+                for group in layer_group_ids
+            }
+
+        set_source(source)
 
     @staticmethod
     def _reject_connector_prefix_without_block_reuse(kv_cache_manager) -> None:
