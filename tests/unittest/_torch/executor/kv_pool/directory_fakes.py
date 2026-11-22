@@ -29,6 +29,8 @@ from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
 WIN, FA = 0, 1
 SB = 4  # blocks per segment in these tests (32 in the pool)
 FP = "f" * 32
+GEN_SOURCE = {"kind": "nixl", "name": "gen", "desc": "00", "spans": [], "regions": {"1": [[0, 1 << 20, 1 << 20]]},
+              "page_bytes": 1 << 20}  # a readable KV pool (protocol.FIELDS hello gen_source)
 
 
 def chain(name: str, n: int, base: bytes = b"") -> bytes:
@@ -58,7 +60,6 @@ class Pool:
     def __init__(self, ablate=(), segments: int = 2, gps: int = 64, debug: bool = True, **options):
         self.t = 100.0
         options.setdefault("segment_blocks", SB)
-        options.setdefault("precopy_lead_s", 0.0)  # with handoff's max_new 1: every chain here may move (feasible)
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
                               **options)
         self.box: List[Tuple[str, dict, bytes]] = []
@@ -70,7 +71,7 @@ class Pool:
         self.ask({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP})
         for r in (0, 1):
             self.ask({"op": "hello", "peer": f"gen{r}", "role": "gen", "machine": "m1", "instance": "g", "rank": r,
-                      "fingerprint": FP})
+                      "fingerprint": FP, "gen_source": GEN_SOURCE})
 
     def send(self, msg: dict, payload: bytes = b"") -> List[Tuple[str, dict, bytes]]:
         t0 = time.perf_counter()
@@ -116,8 +117,8 @@ class Pool:
                    "bad_pages": int(bool(nonfinite)), "regions": regions}, kp.pack_u64(list(range(1, pages + 1))))
 
     def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0, **fields) -> None:
-        """`fields`: max_new (default 1: one 50 ms step, which drains 134 MB at the 2.5 GiB/s budget with the
-        fixture's lead of 0, so a private chain of these tests moves; None sends none), copy."""
+        """`fields`: max_new (default 1: scored, so with the threshold at 0 a private chain moves; None sends none),
+        copy."""
         fields.setdefault("max_new", 1)
         if fields["max_new"] is None:
             del fields["max_new"]
@@ -150,8 +151,10 @@ class Pool:
                           "nonfinite": nonfinite, "bad_pages": int(bool(nonfinite)), "mismatch_pages": mismatch,
                           "mismatch": list(range(mismatch))}, payload)
 
-    def gen_end(self, rid: str, gen: int = 0) -> dict:
-        return self.ask({"op": "gen_end", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"]})[0]
+    def gen_end(self, rid: str, gen: int = 0, **fields) -> dict:
+        """`fields`: generation and pages {group: [page of block k, ...]} (the first one of an ended request)."""
+        return self.ask({"op": "gen_end", "peer": f"gen{gen}", "rid": rid, "gen": ["g", gen, f"u-{rid}"],
+                         **fields})[0]
 
     def lost(self, rid: str, side: str = "gen", drained: bool = True, peer: str = "gen0") -> None:
         self.send({"op": "lost", "peer": peer, "rid": rid, "why": "test", "side": side, "drained": drained})

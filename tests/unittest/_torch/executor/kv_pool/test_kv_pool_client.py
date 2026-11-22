@@ -104,6 +104,14 @@ class FakeDirectory:
         self.conn.sendall(kp.pack_frame(msg, payload))
 
     def close(self):
+        """Close the link the way a dying peer does: a FIN now. close() alone, from this thread while the serving
+        thread sits in recv() on the socket, sends nothing until that recv returns -- under load the client then
+        waited out its 10 s for a link that looked alive (the flake)."""
+        if self.conn is not None:
+            try:
+                self.conn.shutdown(socket.SHUT_RDWR)  # wakes the serving thread's recv() too
+            except OSError:
+                pass
         for s in (self.conn, self.sock):
             if s is not None:
                 s.close()
@@ -174,9 +182,9 @@ def test_a_late_bind_grant_is_returned_at_once_and_a_late_plan_reported_drained(
 
 @pytest.mark.parametrize("split", [True, False])
 def test_a_late_plan_returned_by_the_client_gives_its_grains_back_to_the_free_list(split):
-    """The real directory reads a `copied`'s drained before its failed: the client's two messages (failed, then
-    drained) put a late plan's grains back on the free list; one message with both (`split` False, what the client
-    sent before) leaves them quarantined until the link closes."""
+    """A late plan the client returns goes back to the free list at once: its two messages (failed, then drained) do
+    it, and so does one message with both (`split` False): the directory reads a `copied`'s failed before its
+    drained."""
     from directory_fakes import Pool
 
     pool = Pool()
@@ -200,10 +208,7 @@ def test_a_late_plan_returned_by_the_client_gives_its_grains_back_to_the_free_li
         sent = [{"rid": "q1", "failed": sent[0]["failed"], "drained": sent[1]["drained"]}]
     for fields in sent:
         pool.send({"op": "copied", "peer": "gen0", **fields})
-    if split:
-        assert sum(a.free for a in pool.d.arenas.values()) == free and not pool.d.quarantine.get("gen0")
-    else:
-        assert sum(a.free for a in pool.d.arenas.values()) < free and pool.d.quarantine.get("gen0")
+    assert sum(a.free for a in pool.d.arenas.values()) == free and not pool.d.quarantine.get("gen0")
     client.close()
     fake.close()
 
