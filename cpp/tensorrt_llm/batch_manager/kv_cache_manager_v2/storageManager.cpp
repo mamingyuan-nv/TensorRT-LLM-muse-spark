@@ -29,8 +29,10 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <set>
@@ -112,17 +114,44 @@ CacheLevelManager::CacheLevelManager(TypedVec<LifeCycleId, PoolGroupIndex> const
     storage = createCacheLevelStorage(tierConfig, slotDescList, slotCountList, gpuPhysMemAllocator);
 }
 
+size_t gpuPhysMemSize(size_t quota, int maxExponent) noexcept
+{
+    constexpr size_t kPageSize = 2ULL << 20;
+    // Guard std::log2(0): below 1 GiB the integer ratio is 0 and the piece is one 2 MiB page.
+    size_t const ratio = quota / (kPageSize * 512);
+    int const exponent = ratio == 0 ? 0 : std::min(maxExponent, static_cast<int>(std::log2(ratio)));
+    return kPageSize << exponent;
+}
+
+int gpuPhysMemMaxExponent()
+{
+    static int const exponent = []()
+    {
+        char const* value = std::getenv("TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB");
+        if (value == nullptr || value[0] == '\0')
+        {
+            return 4; // 32 MiB
+        }
+        char* end = nullptr;
+        long const mib = std::strtol(value, &end, 10);
+        bool const digits = std::isdigit(static_cast<unsigned char>(value[0])) != 0 && *end == '\0';
+        TLLM_CHECK_WITH_INFO(digits && mib >= 2 && mib <= 512 && (mib & (mib - 1)) == 0,
+            "TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB must be a power of two from 2 to 512, got \"%s\"", value);
+        int e = 0;
+        while ((2L << e) < mib)
+        {
+            ++e;
+        }
+        return e;
+    }();
+    return exponent;
+}
+
 size_t CacheLevelManager::cacheTierGranularity(CacheTier tier, size_t quota)
 {
     switch (tier)
     {
-    case CacheTier::GPU_MEM:
-    {
-        constexpr size_t kPageSize = 2ULL << 20;
-        size_t const ratio = quota / (kPageSize * 512);
-        int const exponent = ratio == 0 ? 0 : std::min(4, static_cast<int>(std::log2(ratio)));
-        return kPageSize << exponent;
-    }
+    case CacheTier::GPU_MEM: return gpuPhysMemSize(quota, gpuPhysMemMaxExponent());
     case CacheTier::HOST_MEM: return HostMem::kAlignment; // 4 KiB
     case CacheTier::DISK: return size_t{2} << 20;         // DiskCacheLevelStorage::POOL_SIZE_GRANULARITY
     default: throw std::invalid_argument("Invalid cache tier");

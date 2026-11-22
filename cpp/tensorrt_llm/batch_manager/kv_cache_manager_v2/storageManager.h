@@ -92,6 +92,22 @@ struct StorageStatistics
 };
 
 // ---------------------------------------------------------------------------
+// GPU physical piece size
+// ---------------------------------------------------------------------------
+
+// Size of one physical piece of a GPU tier with the given quota: 2 MiB, doubled once for every doubling of the quota
+// past 1 GiB, at most 2 MiB << maxExponent. A piece is what another process imports and maps when it reads or writes
+// this memory directly over NVLink: one mapping per piece in every such process, kept while that process runs.
+[[nodiscard]] size_t gpuPhysMemSize(size_t quota, int maxExponent) noexcept;
+
+// The cap's exponent: TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB (read once; a power of two from 2 to 512 MiB, default
+// 32, i.e. exponent 4). A node accepts 2^19 live GPU memory mappings over all of its processes, and past that every new
+// mapping fails with "out of memory" although memory is free (GB300, measured). With 512, a GPU has 512 to 1023 pieces
+// for quotas of 1 GiB to 512 GiB, so every GPU of an 11-12 node rack can map every other GPU's pool. Throws on any
+// other value.
+[[nodiscard]] int gpuPhysMemMaxExponent();
+
+// ---------------------------------------------------------------------------
 // CacheLevelManager — one storage level (GPU/Host/Disk) + its eviction controller.
 // ---------------------------------------------------------------------------
 class CacheLevelManager

@@ -1106,16 +1106,36 @@ def _derive_request_windows_from_layer_types(
     return normalized
 
 
+def _gpu_piece_max_exponent() -> int:
+    """Exponent of the largest GPU physical piece (2 MiB << exponent).
+
+    Mirrors ``gpuPhysMemMaxExponent`` (storageManager.cpp):
+    ``TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB`` is a power of two from 2 to
+    512 (MiB), default 32. Any other value is an error. The C++ side reads it
+    once per process; set it before the process starts.
+    """
+    value = os.environ.get("TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB", "")
+    if value == "":
+        return 4
+    mib = int(value) if value.isascii() and value.isdigit() else 0
+    if not (2 <= mib <= 512 and mib & (mib - 1) == 0):
+        raise ValueError(
+            "TLLM_KV_CACHE_MANAGER_V2_GPU_PIECE_MAX_MIB must be a power of two from 2 to 512, "
+            f"got {value!r}"
+        )
+    return mib.bit_length() - 2
+
+
 def _gpu_alloc_granularity(quota: int) -> int:
     """GPU pool allocation granularity for a given quota.
 
-    Mirrors ``CacheLevelManager::cacheTierGranularity`` (storageManager.cpp):
-    2 MiB physical chunks, doubled up to 32 MiB as the quota grows past
-    multiples of 1 GiB.
+    Mirrors ``gpuPhysMemSize`` (storageManager.cpp): 2 MiB physical pieces,
+    doubled as the quota grows past multiples of 1 GiB, up to the cap of
+    ``_gpu_piece_max_exponent`` (32 MiB by default).
     """
     page = 2 << 20
     ratio = quota // (page * 512)
-    exponent = 0 if ratio == 0 else min(4, int(math.log2(ratio)))
+    exponent = 0 if ratio == 0 else min(_gpu_piece_max_exponent(), int(math.log2(ratio)))
     return page << exponent
 
 
