@@ -49,6 +49,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -353,8 +354,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 0 if ok else 1
 
 
+FINALIZE_WATCHDOG_S = 15.0
+
+
+def _finalize_mpi(code: int) -> None:
+    """MPI_Finalize if tensorrt_llm brought MPI up (its PMIx client, under srun): an exit without it makes slurmstepd
+    log a PMIx error and kill the step (2139132), though the step's status stays COMPLETED. A watchdog ends the process
+    with the verdict's status if the call has not returned in FINALIZE_WATCHDOG_S (with NIXL / UCX endpoints still open
+    it may hang)."""
+    mpi4py = sys.modules.get("mpi4py.MPI")
+    if mpi4py is None:
+        return
+
+    def give_up() -> None:
+        log(f"MPI_Finalize did not return in {FINALIZE_WATCHDOG_S:g} s: exiting without it")
+        sys.stderr.flush()
+        os._exit(code)
+
+    watchdog = threading.Timer(FINALIZE_WATCHDOG_S, give_up)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        if mpi4py.Is_initialized() and not mpi4py.Is_finalized():
+            mpi4py.Finalize()
+    except Exception as exc:  # noqa: BLE001 - the verdict is already out
+        log(f"MPI_Finalize failed: {type(exc).__name__}: {exc}")
+    finally:
+        watchdog.cancel()
+
+
 if __name__ == "__main__":
     code = main()
     sys.stdout.flush()
     sys.stderr.flush()
+    _finalize_mpi(code)
     os._exit(code)  # the verdict is out: no NIXL / UCX / CUDA teardown may hang or change the status
