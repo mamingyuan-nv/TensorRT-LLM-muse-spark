@@ -183,11 +183,46 @@ class FakeMover:
 
 
 class FakeKvCache:
+    """A request's KV cache as gen16-main has it: page indices per layer group, no partial release."""
+
+    BAD = -1
+
     def __init__(self, pages: Dict[int, List[int]]):
         self.pages = {g: list(v) for g, v in pages.items()}
+        self.closed = False
 
     def get_base_page_indices(self, group: int):
         return np.asarray(self.pages[group], dtype=np.int32)
+
+
+class ReleasingKvCache(FakeKvCache):
+    """With the M1 C++ image's `release_block_pages(layer_group_id, begin, end) -> pages`: the full-attention pages
+    of blocks [begin, end) go back to the manager (the next owner writes over them at once) and their indices become
+    BAD; it refuses window groups and a closed cache, and here also a call before the request's decode ended (after
+    the first call a cache may only be closed). Every call is recorded (group, begin, end, pages)."""
+
+    def __init__(self, pages: Dict[int, List[int]], manager: "FakeKvManager", rid: int):
+        super().__init__(pages)
+        self.manager, self.rid = manager, rid
+        self.calls: List[Tuple[int, int, int, int]] = []
+
+    def release_block_pages(self, group: int, begin: int, end: int) -> int:
+        if self.closed:
+            raise AssertionError(f"release_block_pages on request {self.rid}'s closed cache")
+        if self.rid not in self.manager.world.ended:
+            raise AssertionError(f"release_block_pages on request {self.rid} before its decode ended")
+        if group != FA:
+            raise ValueError("release_block_pages refuses window (SWA) groups")
+        n = 0
+        for block in range(begin, end):
+            slot = self.pages[FA][block]
+            if slot == self.BAD:
+                continue
+            self.manager.give_back(self.rid, block, slot)
+            self.pages[FA][block] = self.BAD
+            n += 1
+        self.calls.append((group, begin, end, n))
+        return n
 
 
 class FakeKvManager:
@@ -206,18 +241,25 @@ class FakeKvManager:
 
     def admit(self, rid: int, pages: int) -> FakeKvCache:
         slots = [self._free_slots.popleft() for _ in range(pages)]
-        cache = self.kv_cache_map[rid] = FakeKvCache({FA: slots, WIN: [0] * pages})
+        groups = {FA: slots, WIN: [0] * pages}
+        cache = ReleasingKvCache(groups, self, rid) if self.world.partial_release else FakeKvCache(groups)
+        self.kv_cache_map[rid] = cache
         return cache
+
+    def give_back(self, rid: int, block: int, slot: int, urid: Optional[str] = None) -> None:
+        """One page freed: early if the directory still needs it from this rank; the next owner writes over it."""
+        self.freed.append((rid, block))
+        if self.world.needed(str(rid) if urid is None else urid, block):
+            self.early.append((rid, block))
+        self.device.write(FA, slot, b"\xee" * PAGE)
+        self._free_slots.append(slot)
 
     def free(self, rid: int, urid: Optional[str] = None) -> None:
         cache = self.kv_cache_map.pop(rid)
-        urid = str(rid) if urid is None else urid
+        cache.closed = True
         for block, slot in enumerate(cache.pages[FA]):
-            self.freed.append((rid, block))
-            if self.world.needed(urid, block):
-                self.early.append((rid, block))
-            self.device.write(FA, slot, b"\xee" * PAGE)  # the next owner writes over it
-            self._free_slots.append(slot)
+            if slot != FakeKvCache.BAD:  # released while held: gone already
+                self.give_back(rid, block, slot, urid)
 
 
 class GenWorld:
@@ -228,8 +270,10 @@ class GenWorld:
     machines) -- held to that here while its planner still places globally."""
 
     def __init__(self, *, ranks: int = 1, pages_per_step: int = 4, lead_s: float = 0.1, task_pages: int = 4,
-                 strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None, **directory_options):
+                 strict: bool = False, segments: int = 4, slots: int = 64, clock_scales=None,
+                 partial_release: bool = False, **directory_options):
         self.t = 100.0
+        self.partial_release = partial_release  # the KV caches have release_block_pages (the M1 C++ image)
         self.layout = small_layout()
         self.fp = self.layout.fingerprint()
         doc = km.layout_doc(self.layout)

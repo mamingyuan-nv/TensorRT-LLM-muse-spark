@@ -588,6 +588,79 @@ def test_an_inclusive_hand_off_leaves_this_rank_only_the_blocks_computed_for_thi
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# partial release while held (the M1 C++ image's release_block_pages)
+
+
+def test_a_held_request_releases_each_landed_range_and_keeps_only_its_tail_and_its_windows(world):
+    """With release_block_pages on the KV cache: nothing is called while a request decodes, even when all of it
+    landed meanwhile (it is then freed whole at its end); once a request is held after its decode, each landed range
+    of its full-attention blocks is released at the next step -- one call per range, never a window group -- while the
+    not-landed tail stays; the last range goes with the request's close, and nothing is called after it. Held pages
+    fall as the ranges land; no page is released while the directory still needs it."""
+    w = world(pages_per_step=4, lead_s=0.0, task_pages=4, partial_release=True)
+    early = w.request(51, blocks=8, max_new=2)  # a short decode: all of it lands while it still decodes
+    w.receive(early)
+    cache = w.kvms[0].kv_cache_map[51]
+    w.until(lambda: not w.pool._reqs[51].pending())
+    assert cache.calls == [] and w.terminate(early) and cache.calls == [] and cache.closed
+
+    req = w.request(52, blocks=12, max_new=1000)  # a long decode: nothing is copied before it ends
+    w.receive(req)
+    w.step(2)
+    cache = w.kvms[0].kv_cache_map[52]
+    assert cache.calls == [] and not w.terminate(req)  # held from here: 12 pages
+    held = [w.pool._held_blocks]
+    while w.freed_rids[-1:] != [52]:
+        w.step()
+        held.append(w.pool._held_blocks)
+        assert len(held) < 40
+    assert cache.calls == [(FA, 0, 4, 4), (FA, 4, 8, 4)]  # the last range [8, 12) went with the close
+    assert held[0] == 12 and 4 in held and held[-1] == 0 and held == sorted(held, reverse=True)
+    assert cache.closed and w.kvms[0].early == [] and landed_all(w, 52)
+    assert w.pool.counts["partial_release_calls"] == 2 and w.pool.counts["partial_release_pages"] == 8
+    w.pool.on_directory_message({"op": "landed", "rid": "52", "tasks": [[1, 0, 4, True, False]]})  # after its close
+    w.step(2)
+    assert len(cache.calls) == 2  # nothing after the close (the fake cache raises on one)
+
+
+def test_partial_release_waits_for_copies_in_flight_releases_what_is_not_this_rank_s_and_never_after_shutdown(world):
+    """A held request whose pages a batch still reads waits a step; an inclusive hand-off's resumed blocks (never this
+    rank's) go at its end at once; after the pool's close nothing is released any more."""
+    w = world(pages_per_step=4, lead_s=0.0, task_pages=4, partial_release=True)
+    first = w.request(53, blocks=8, max_new=1, session="p")
+    w.receive(first)
+    w.until(lambda: landed_all(w, 53))
+    assert w.terminate(first)
+    w.pool.pump()
+    turn = w.request(54, blocks=12, max_new=1000, session="p", copy=True)  # inclusive: [0, 8) stay on the host
+    w.receive(turn)
+    w.step(1)  # its plan names [8, 12) only: the rest is not this rank's
+    cache = w.kvms[0].kv_cache_map[54]
+    assert not w.terminate(turn)
+    st = w.pool._held[54]
+    st.inflight += 1  # as if a batch still read its pages
+    w.step(1)
+    assert cache.calls == []  # waits
+    st.inflight -= 1
+    w.pool.release_ready()
+    assert cache.calls[:1] == [(FA, 0, 8, 8)]  # the resumed blocks were never this rank's
+    later = w.request(55, blocks=8, max_new=1000)
+    w.receive(later)
+    w.step(1)
+    late_cache = w.kvms[0].kv_cache_map[55]
+    assert not w.terminate(later)
+    for m in w.movers.values():
+        m.hold = True  # its landings come only after the shutdown
+    w.step(2)
+    w.pool.close()
+    for m in w.movers.values():
+        m.hold = False
+        m.release()
+    w.pool.release_ready()
+    assert late_cache.calls == [] and w.kvms[0].early == []
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # admission: the deficit reorders the held tails and drops none
 
 

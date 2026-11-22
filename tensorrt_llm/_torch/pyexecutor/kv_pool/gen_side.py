@@ -89,8 +89,14 @@ the audit within a second, reports `lost` and counts `freed_untaken`; dummies (a
 the pad reserve) are never registered; speculative rollback only touches pages past the prompt's full blocks;
 shutdown reports what did not land as `lost`.
 
-Partial release: gen16-main's KV cache has no `release_block_pages` (the phase-1 C++ hook), so a held request keeps
-all of its pages until its last block landed.
+Partial release (the M1 C++ image's `KvCache.release_block_pages(layer_group_id, begin, end) -> pages`, phase 1's
+3c5be70495; detected per cache with hasattr -- without it, as on gen16-main, a held request keeps all of its pages
+until its last block landed): while a request is held after its decode ended, the full-attention pages of its blocks
+the pool no longer needs -- landed, given up, or never this rank's (inclusive) -- are released as they come, one call
+per contiguous range on the executor thread, at most MAX_RELEASES calls a step, never while a batch reading the
+request's pages is in flight; only the not-landed blocks and the window groups stay held (the binding refuses window
+groups). Never before the decode ended or after the request's close: after the first call a cache may only be closed
+(never resumed, suspended or grown). The binding takes the manager's exclusive lock and releases the GIL.
 
 The data path is a seam (`D2HPush`, the only one written): `prepare` a planned task, `submit` a step's pieces,
 `report` what is in place, `pump`, `close`, and the pool's callbacks when a batch ran, failed or was never issued.
@@ -157,6 +163,7 @@ MAX_PIECES = 8  # task slices one step's batch is cut from: bounded executor wor
 MAX_STALE_POPS = 64  # outdated heap entries dropped per step at most
 RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this far apart
 MAX_WINDOWS = 64  # completed step windows kept for the next `precopy_plan` at most (the directory uses the last 10)
+MAX_RELEASES = 8  # release_block_pages calls one step makes at most (one per landed range)
 LOG_FIRST = 20
 LOG_EVERY = 1000
 # block states: whether the pool needs this rank to keep a block's pages
@@ -734,6 +741,10 @@ class _Req:
     alarmed: bool = False
     owe_drained: List[int] = dataclasses.field(default_factory=list)  # lost with copies in flight: tasks to drain
     lost_sent: bool = False
+    held_now: int = 0  # its pages counted as held (its blocks, less those released while held)
+    released: Optional[np.ndarray] = None  # blocks whose pages were released while held (release_block_pages)
+    release_queued: bool = False
+    release_failed: bool = False
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -806,6 +817,8 @@ class GenPool:
         self._outbox: Deque[Tuple[str, dict]] = deque()
         self._batch_open = False  # a step's batch is with the copy thread and has not run yet
         self._held_blocks = 0
+        self._release_q: Deque[_Req] = deque()  # held requests with blocks the pool no longer needs (under the lock)
+        self._partial_ok = True  # until a cache without release_block_pages is seen
         self._held_samples: Deque[int] = deque(maxlen=8192)
         self._deficit_step = 0
         self._deficit_streak = 0
@@ -975,8 +988,10 @@ class GenPool:
                 self._forget_locked(st)
                 return False
             self._held[rid] = st
+            st.held_now = st.blocks
             self._held_blocks += st.blocks
             self._count("held")
+            self._queue_release_locked(st)  # what landed during the decode goes at once
             return True
 
     def release_ready(self) -> List[Any]:
@@ -985,6 +1000,8 @@ class GenPool:
         started = time.perf_counter()
         now = self._clock()
         self._tick(now)
+        if self._release_q:
+            self._partial_releases()
         out = []
         pieces = None
         with self._lock:
@@ -1116,7 +1133,8 @@ class GenPool:
 
     def _forget_locked(self, st: _Req) -> None:
         if self._held.pop(st.rid, None) is not None:
-            self._held_blocks -= st.blocks
+            self._held_blocks -= st.held_now
+            st.held_now = 0
         if self._reqs.get(st.rid) is st:
             del self._reqs[st.rid]
         if self._by_urid.get(st.urid) is st:
@@ -1151,6 +1169,68 @@ class GenPool:
                 self._lost_sent.popitem(last=False)
             self._inbox.append(("lost", urid, why, True))
             self._cv.notify_all()
+
+    # ---- partial release of a held request's pages (the executor thread) ----
+
+    def _queue_release_locked(self, st: _Req) -> None:
+        if (self._partial_ok and st.state == "held" and not st.queued_release and not st.release_queued
+                and not st.release_failed):
+            st.release_queued = True
+            self._release_q.append(st)
+
+    def _partial_releases(self) -> None:
+        """Release the full-attention pages of held requests' blocks the pool no longer needs (see the module doc):
+        at most MAX_RELEASES calls; a request with copies in flight waits for the next step."""
+        calls, later = 0, []
+        while calls < MAX_RELEASES:
+            with self._lock:
+                if self._closed or not self._release_q:
+                    break
+                st = self._release_q.popleft()
+                st.release_queued = False
+                if st.state != "held" or st.queued_release or st.release_failed or self._held.get(st.rid) is not st:
+                    continue  # released, lost or going whole now
+                if st.inflight:
+                    later.append(st)  # a batch still reads its pages
+                    continue
+                if st.released is None:
+                    st.released = np.zeros(st.blocks, dtype=bool)
+                todo = (st.blocks_state == DONE) & ~st.released
+                if not todo.any():
+                    continue
+                edges = np.flatnonzero(np.diff(np.concatenate(([0], todo.astype(np.int8), [0]))))
+                ranges = list(zip(edges[0::2].tolist(), edges[1::2].tolist()))[:MAX_RELEASES - calls]
+                if len(ranges) < len(edges) // 2:
+                    later.append(st)  # the rest next step
+            release = getattr(st.cache, "release_block_pages", None)
+            if release is None:
+                self._partial_ok = False
+                self._count("partial_release_unsupported")
+                _log("info", f"rank {self.gen[1]}: the KV cache has no release_block_pages: a held request keeps "
+                     "all of its pages until its last block landed")
+                break
+            for lo, hi in ranges:
+                calls += 1
+                try:
+                    pages = int(release(self.fa_group, lo, hi))
+                except Exception as exc:  # noqa: BLE001 - its pages stay held until its close, counted
+                    n = self._count("partial_release_errors")
+                    _warn(n, f"rank {self.gen[1]}: release_block_pages({self.fa_group}, {lo}, {hi}) of request "
+                          f"{st.rid} failed: {type(exc).__name__}: {exc}")
+                    with self._lock:
+                        st.release_failed = True
+                    break
+                self._count("partial_release_calls")
+                self._count("partial_release_pages", pages)
+                with self._lock:
+                    st.released[lo:hi] = True
+                    if self._held.get(st.rid) is st:
+                        st.held_now -= hi - lo
+                        self._held_blocks -= hi - lo
+        if later:
+            with self._lock:
+                for st in later:
+                    self._queue_release_locked(st)
 
     # ---- the copy queue (under the lock) ----
 
@@ -1333,6 +1413,7 @@ class GenPool:
                 self._count("replans")
                 self._schedule_locked(self._clock(), "ask", st)
             self._settle_locked(st)
+            self._queue_release_locked(st)
             self._cv.notify_all()
 
     # ---- the pool thread ----
