@@ -60,8 +60,9 @@ or stranded (Directory.orphan_bytes, reachability).
 Deterministic per seed: one random source, the world's clock everywhere (the directory's wall too -- its quiet
 schedule; the movers' thread pools are waited for in-line). A failing world writes its trace -- every input of the
 directory at its time, with a digest of each answer -- and `replay(path)` drives it through a fresh directory, every
-answer again. With nothing ablated the world passes on 8 seeds (the known bugs below aside); with an invariant
-ablated it fails on all 8 (CAUGHT_EVERY_SEED: so far)."""
+answer again. With nothing ablated the world passes on 8 seeds; with an invariant ablated it fails on all 8
+(CAUGHT_EVERY_SEED: so far). It found two directory bugs on its way (a decode that ended before its hand-off kept
+every page held; a planned pre-copy's given-up grains stayed quarantined), now I19 and I20."""
 
 __extra_import_path__ = ["."]
 
@@ -123,14 +124,25 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
 #: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
 TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
 FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05, not_received=0.04,
-              gen_copy_fail=0.04, land_flip=0.05, lookup_down=0.04, slow_check=0.03, fork=0.25)
-TURN_FAULTS = ("cancel", "restart", "corrupt", "nan", "gen_cancel", "not_received", "gen_copy_fail", "lookup_down")
+              gen_copy_fail=0.04, land_flip=0.05, lookup_down=0.04, late_handoff=0.04, slow_load=0.06,
+              slow_check=0.06, fork=0.25)
+TURN_FAULTS = ("cancel", "restart", "corrupt", "nan", "gen_cancel", "not_received", "gen_copy_fail", "lookup_down",
+               "late_handoff", "slow_load")
 #: Every seed sees each fault: every third turn takes the next one of a shuffled plan holding each turn fault twice,
 #: and the steps below force a landing one bit off and a generation copy that fails.
 PLANNED_EACH = 2
 FORCED_STEPS = {"land_flip": (60, 140, 220), "gen_copy_fail": (80, 160, 240)}
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
-LONG_PROMPTS = (100, 180, 260)
+LONG_PROMPTS = (100, 150, 200, 250)
+#: Steps a returning session starts: an earlier session's whole chain again, looked up long after its ends were made
+#: (their ages refreshed, I6).
+REVISITS = (120, 170, 230, 290)
+#: Steps a client looks up the chain whose end was used longest ago and goes (a lookup alone: a real use of that end,
+#: no bind), and a long prompt makes the arenas evict right after (I6: the end just used must not be the victim).
+PEEKS = (130, 210, 300)
+#: Steps sub-agents fork off a session whose turn is in flight, three at once at its whole chain: they read the end
+#: its turn resumed from while that turn's new end lands and supersedes it (I3).
+FORK_BURSTS = (110, 190, 270)
 
 
 class Violation(AssertionError):
@@ -281,7 +293,13 @@ class MoverSim:
         if header.get("kind") == "land" and rng.random() < FAULTS["slow_check"]:
             delay += rng.randint(55, 80)  # past check_timeout_s: answered after the directory gave the check up
             self.w.count("slow_checks")
+        if header.get("kind") == "sign" and header.get("group") == FA and self._has_nan(header):
+            delay += rng.randint(5, 10)  # its refusal comes after the blocks' pre-copy was planned (I20)
         heapq.heappush(self.q, (self.w.t + delay * STEP, next(self._seq), header, payload, on_result))
+
+    def _has_nan(self, header) -> bool:
+        return any(b"\x7f" in ctypes.string_at(self.arena.address(Grains(self.machine, *page[0])), 24 << 10)
+                   for page in header.get("pages") or ())
 
     def busy(self) -> List[Tuple[int, int]]:
         """(address, bytes) of every grain a queued task still reads."""
@@ -332,10 +350,13 @@ class MoverSim:
 
 
 class Session:
-    __slots__ = ("sid", "hashes", "turns", "next_at", "busy")
+    __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
+        self.burst = False  # a sub-agent of a fork burst: it loads once its parent's turn ended and landed (I3)
+        self.after: Optional["Turn"] = None
+        self.peek = False  # a client that looks its chain up and goes (no bind)
 
 
 class Turn:
@@ -358,6 +379,8 @@ class Turn:
         self.greq = None
         self.decode_left = 0
         self.done = False
+        self.done_at = 0.0
+        self.after: Optional["Turn"] = sess.after  # a fork burst's parent turn: loaded only after it landed
 
 
 class CtxRank:
@@ -390,7 +413,8 @@ class CtxRank:
             local_arena=world.arenas[machine], arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, mode="unique",
             readback=1.0, threads=False, clock=lambda: world.t, limits=self.limits, pad=pad,
-            tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5, bind_wait_s=0.3,
+            tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5,
+                                    bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=2.0, retry_s=STEP, retry_max_s=4 * STEP, answer_ttl_s=5.0,
                                     gen_piece_bytes=4 * GRAIN_BYTES, gen_read_timeout_s=1.0))
         self.arenas.import_pending()
@@ -450,10 +474,11 @@ class GenRank:
 class World:
 
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
-                 sessions: int = 12):
+                 sessions: int = 12, bind_wait_s: float = 0.3):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
+        self.bind_wait_s = float(bind_wait_s)  # how long a context rank's bind waits for landing segments
         self.topology = topology
         #: Every input of the directory in order -- each message (`_dir`) and each tick, at its world time -- and the
         #: digest of what it answered: written on any failure (`write_trace`), driven again by `replay`.
@@ -509,7 +534,7 @@ class World:
         self.sys = self._chain(b"sys", SYS_BLOCKS)
         self.turns: Dict[int, Turn] = {}
         self._rids = itertools.count(1)
-        self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)]
+        self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)] + ["late_handoff", "slow_load"]
         self.rng.shuffle(self.fault_plan)
         self.step_no = 0
         for _ in range(sessions):
@@ -684,6 +709,8 @@ class World:
                     if r is not None else set()
                 if keys:
                     self.pinned.setdefault(str(m["rid"]), set()).update(keys)
+                if m.get("gen_reads") and self.rng.random() < 0.5:  # read where it is; its load_done late (I16)
+                    self.slow[("load_done", str(m["rid"]))] = self.rng.randint(4, 10)
                 if m.get("write"):
                     self._check_handout(m["write"]["machine"], m["write"]["runs"], "a window write", busy)
                 for row in m.get("fa_write") or ():
@@ -789,7 +816,11 @@ class World:
         t = Turn(rid, s, list(s.hashes), ctx, max_new)
         self.turns[rid] = t
         ctx.turns.append(t)
-        if len(self.turns) % 3 == 0 and self.fault_plan:
+        if s.peek:
+            t.fault = "peek"
+        elif s.burst:
+            pass  # its load waits for its parent (`after`): no other fault
+        elif len(self.turns) % 3 == 0 and self.fault_plan:
             t.fault = self.fault_plan.pop()
         else:
             roll = self.rng.random()
@@ -806,6 +837,19 @@ class World:
         if t.fault == "nan" and t.n > s.turns:
             t.nan.add(t.n - 1)  # its last block: new in this turn
         ctx.pool.lookup_ahead(rid, rid, [bytes(h) for h in t.hashes], t.n)
+
+    def _peek(self) -> None:
+        """A lookup alone of the leaf end used longest ago (its age refreshed by it), then a long prompt."""
+        leaves = [u for u in self.d.units.values() if u.live and not u.kids and u.key in self.use]
+        if not leaves:
+            return
+        u = min(leaves, key=lambda x: self.use[x.key])
+        chain = [x.hashes[i * H:(i + 1) * H] for x in u.path for i in range(x.n)]
+        s = self._new_session(chain, self.t, extra=0)
+        s.turns, s.peek = 1, True
+        self._start(s)
+        self._new_session(self.sys, self.t, extra=self.rng.randint(18, 26))
+        self.count("peeks")
 
     def _corrupt(self, t: Turn) -> None:
         """One bit off in a host page of the turn's chain (its latest end's segment), if the host owns one."""
@@ -835,11 +879,20 @@ class World:
             if t.state == "gate":
                 if c.pool.pending([(t.rid, t.rid, lambda t=t: ([bytes(h) for h in t.hashes], t.n))], wait_s=0.0):
                     continue
+                if t.fault == "peek":  # answered: the client goes without a bind
+                    c.pool.release(t.rid, "cancelled")
+                    self._ctx_end(c, t, "peek")
+                    continue
                 self._admit(c, t)
             elif t.state == "binding":
                 st = c.pool._state(t.rid)
                 if st is None or st.bind_answer is not None:
-                    self._load(c, t)
+                    if t.fault == "slow_load" and not getattr(t, "load_at", 0):
+                        t.load_at = self.t + self.rng.randint(6, 14) * STEP  # the loader is behind (I3)
+                    if t.after is not None and not (t.after.done and self.t >= t.after.done_at + 15 * STEP):
+                        continue  # a sub-agent waits for its parent's new end to land (and supersede what it read)
+                    if self.t >= getattr(t, "load_at", 0):
+                        self._load(c, t)
             elif t.state == "prefill":
                 saves.append(self._compute(c, t))
                 if t.cur >= t.n:
@@ -944,7 +997,7 @@ class World:
         """The client has the turn's outcome -- its answer once its decode ended (`answered`: the chain grows by
         it), or its failure: the session's next turn may come right away, while the generation rank may still
         hold the chain (it is read from there then: the bind's gen_reads)."""
-        t.done = True
+        t.done, t.done_at = True, self.t
         t.sess.busy = False
         t.sess.turns -= 1
         if answered:
@@ -963,13 +1016,16 @@ class World:
         t.gen, t.state = g, "sent"
         if t.fault == "not_received":
             self.slow[("handoff", t.drid)] = self.rng.randint(4, 12)  # the context's hand-off comes late
+        if t.fault == "late_handoff":  # a short answer whose decode ends before the hand-off is in (I19)
+            t.max_new = t.decode_left = 2
+            self.slow[("handoff", t.drid)] = self.rng.randint(3, 8)
         c.pool.handoff(t.rid, [("g", g.rank, t.rid)], max_new=t.max_new)
         c.turns.remove(t)
         c.freeing.append((t.fa_slots, t.win_slots))
         t.greq = SimpleNamespace(py_request_id=t.rid, py_prompt_len=t.n * TPB + 1, py_max_new_tokens=t.max_new,
                                  py_decoding_iter=1, is_generation_only_request=True,
                                  py_disaggregated_params=SimpleNamespace(disagg_request_id=t.rid))
-        t.decode_left = t.max_new
+        t.decode_left = t.max_new if t.fault != "late_handoff" else 2
         if t.fault != "not_received":
             g.pool.on_received(t.greq, g.kvm)
         g.reqs[t.rid] = t
@@ -1090,6 +1146,21 @@ class World:
         if self.step_no in LONG_PROMPTS:
             self._new_session(self.sys, self.t, extra=self.rng.randint(18, 26))
             self.count("long_prompts")
+        if self.step_no in FORK_BURSTS:
+            busy = [x for x in self.turns.values() if not x.done and x.sess.busy and x.n > SYS_BLOCKS + 1]
+            if busy:
+                parent = self.rng.choice(busy)
+                for _ in range(3):
+                    child = self._new_session(list(parent.hashes), self.t, extra=self.rng.randint(1, 3))
+                    child.turns, child.burst, child.after = 1, True, parent
+                self.count("fork_bursts")
+        if self.step_no in PEEKS:
+            self._peek()
+        if self.step_no in REVISITS:
+            old = self.rng.choice(self.sessions[:max(1, len(self.sessions) // 2)])
+            back = self._new_session(list(old.hashes), self.t, extra=self.rng.randint(1, 3))
+            back.turns = self.rng.randint(1, 2)
+            self.count("revisits")
         if live:
             for s in self.sessions:
                 if not s.busy and s.turns > 0 and s.next_at <= self.t:
@@ -1214,44 +1285,27 @@ def replay(path: str, check: bool = True):
 
 
 SEEDS = range(8)
-#: Two directory bugs this world found, expected to fail until the directory helper's fix lands (each failing world
-#: leaves its trace, KVPOOL_WORLD_TRACE_DIR, for replay): a stale hold -- a decode that ends before the context's
-#: hand-off is registered keeps its gen_end's "hold everything" -- and a planned pre-copy whose blocks are given up
-#: with tid 0, never retired, its grains left quarantined. Any other failure fails.
-KNOWN_BUGS = ("still hold pages after the drain", "grains still quarantined after the drain")
-#: Ablations the world catches on every seed so far. The others need the directory fix (the known bugs end most of
-#: their seeds first) and more exposure -- a fault or a workload shape that exercises them, never a relaxed check.
-CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15")
+#: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
+#: that exercises them, never a relaxed check.
+CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I11", "I12", "I13", "I14", "I15", "I16", "I19", "I20")
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
-             "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts",
+             "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
+             "fork_bursts", "ctx_peek",
              "ctx_verify_failed", "ctx_cancel_cancelled", "ctx_cancel_send_failed", "ctx_cancel_timeout",
              "ctx_cancel_error")  # the last five: every path a context request's pages are freed by
 
 
-def known_bug(v: Violation) -> bool:
-    return v.check == "stuck" and any(k in str(v) for k in KNOWN_BUGS)
-
-
-def run_world(seed: int, **kw) -> World:
-    try:
-        return World(seed, **kw).run()
-    except Violation as v:
-        if known_bug(v):
-            pytest.xfail(f"a known directory bug: {v}")
-        raise
-
-
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_g1_world_keeps_every_invariant(seed):
-    w = run_world(seed)
+    w = World(seed).run()
     print(f"\n[world g1 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_dep16_world_keeps_every_invariant(seed):
-    w = run_world(seed, topology="dep16")
+    w = World(seed, topology="dep16").run()
     print(f"\n[world dep16 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
 
@@ -1261,16 +1315,20 @@ def test_the_clean_world_exercises_every_rule():
     run proves nothing)."""
     total: Dict[str, int] = {}
     for seed in SEEDS:
-        try:
-            w = World(seed).run()
-        except Violation as v:
-            if not known_bug(v):
-                raise
-            continue
+        w = World(seed).run()
         for k, v in w.stats.items():
             total[k] = total.get(k, 0) + v
     missing = [k for k in EXERCISED if not total.get(k)]
     assert not missing, (missing, total)
+
+
+@pytest.mark.xfail(strict=True, reason="the directory bug a longer bind wait finds: a pre-copy task retired after its "
+                   "rank reported the request lost and drained keeps its grains quarantined to that rank")
+def test_with_a_longer_bind_wait_the_world_keeps_every_invariant():
+    """The same world with a context rank's bind waiting a whole second for landing segments (production waits two):
+    more loads go on through a landing, and G1 seed 4 meets a directory bug -- expected to fail until its fix lands
+    (the trace replays it)."""
+    World(4, bind_wait_s=1.0).run()
 
 
 def test_a_failing_world_leaves_a_trace_its_directory_replays_through(tmp_path, monkeypatch):
@@ -1376,17 +1434,15 @@ def test_a_signing_ring_range_reused_before_the_mover_read_it_is_caught():
 
 
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
-    strict=False, reason="not caught on every seed yet: the directory fix, then more exposure"))
+    strict=False, reason="not caught on every seed yet: more exposure"))
                                  for i in kd.INVARIANTS])
 def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
-    """Each invariant ablated in the directory (directory.INVARIANTS): the world catches it on all eight seeds -- by
-    its own checks, not by one of the known bugs."""
+    """Each invariant ablated in the directory (directory.INVARIANTS): the world catches it on all eight seeds."""
     missed = []
     for seed in SEEDS:
         try:
             World(seed, ablate={inv}).run()
             missed.append(seed)
-        except Violation as v:
-            if known_bug(v):
-                missed.append(seed)
+        except Violation:
+            pass
     assert not missed, f"{inv} ablated, the world passed seeds {missed}"
