@@ -21,9 +21,12 @@ recorded -- and the execution stream then waits on those recorded events (cudaSt
 the last copies with the launch of the forward; the host never waits for the bytes themselves
 (gen_dep16_opt/04_impl/CTX_RUNTIME.md section 9.5).
 
-Every dependency is one CUDA sees. The first version made the execution stream wait on the GPU (cuStreamWaitValue32)
+Every dependency is one CUDA sees. The first version made the execution stream wait on the GPU (a stream memory wait)
 for a counter that only the loader's later CUDA work released; CUDA cannot see that dependency, and PW2b 2135940 hung
-two ranks at their first in-pass loads (the loader's own CUDA work could be held behind the wait it was to release).
+two ranks at their first in-pass loads. On GB300 an unsatisfied stream memory wait with kernels queued behind it stops
+every other stream of the process -- the loader's copies and the release among them -- so once the GPU reached the wait
+before the load landed, nothing could ever release it (2138665 / 2139056 micro-tests; never use one here:
+tests/unittest/_torch/executor/test_no_gpu_stream_memory_waits.py).
 
 Rules, each one a hazard a test makes visible when it is taken out:
   * The execution stream waits only on recorded events: a cudaStreamWaitEvent on an event not recorded yet waits for

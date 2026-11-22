@@ -32,6 +32,7 @@ And the hazard that hung PW2b 2135940: a loader that makes a device-synchronizin
 GPU-side counter wait (run in a subprocess with a deadline).
 """
 
+import importlib
 import os
 import subprocess
 import sys
@@ -57,6 +58,31 @@ SETTLE_S = 0.5
 #: in a failed compare rather than a hung job.
 MAX_ITERS = 20_000
 TIMEOUT = 30.0
+
+
+@pytest.fixture
+def no_stream_memory_ops(monkeypatch):
+    """The in-pass path must never issue a stream memory operation (test_stream_memory_wait_hazard.py: on this
+    platform such a wait with kernels behind it stalls every other stream): each one fails the test if called."""
+    calls = []
+
+    def forbidden(name):
+        def call(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError(f"{name} called on the in-pass path")
+        return call
+
+    for module_name in ("cuda.bindings.driver", "cuda.cuda"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        for name in ("cuStreamWaitValue32", "cuStreamWaitValue64", "cuStreamWriteValue32", "cuStreamWriteValue64",
+                     "cuStreamBatchMemOp"):
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, forbidden(name))
+    yield calls
+    assert not calls, f"stream memory operations on the in-pass path: {calls}"
 
 
 # ---- the guards, each taken out ----
@@ -372,7 +398,7 @@ def run(case, gate_cls, captured):
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
-def test_window_pages_landing_last_are_read_after_the_wait(captured):
+def test_window_pages_landing_last_are_read_after_the_wait(captured, no_stream_memory_ops):
     assert run(window_pages_land_last, Hooks, captured), (
         "with the wait at the first decoder layer layer 0 read stale bytes"
     )
@@ -384,7 +410,7 @@ def test_window_pages_landing_last_are_read_after_the_wait(captured):
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
 @pytest.mark.parametrize("case, broken", CASES, ids=[c.__name__ for c, _ in CASES])
-def test_the_compute_reads_its_load_and_the_test_sees_the_missing_guard(case, broken, captured):
+def test_the_compute_reads_its_load_and_the_test_sees_the_missing_guard(case, broken, captured, no_stream_memory_ops):
     assert run(case, LG.LandingGate, captured), "with the gate as written the pass read bytes that were not its load's"
     assert not run(case, broken, captured), f"with {broken.__name__} the pass still read its load's bytes"
 
