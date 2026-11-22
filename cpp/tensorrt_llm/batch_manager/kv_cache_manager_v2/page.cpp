@@ -152,6 +152,26 @@ CommittedPage::~CommittedPage()
 }
 
 // ---------------------------------------------------------------------------
+// ExternalPage
+// ---------------------------------------------------------------------------
+
+ExternalPage::ExternalPage(StorageManager* mgr, LifeCycleId lc, Priority prio, uint64_t externalTag)
+    : Page(mgr, lc, kHotLevel, prio)
+    , tag(externalTag)
+{
+}
+
+ExternalPage::~ExternalPage()
+{
+    // Destroyed still owning its slot without the owner having given it back: the eviction list
+    // dropped it to meet an allocation (revoked). Page::~Page() releases the slot.
+    if (!released && hasValidSlot())
+    {
+        KVCM2_POISON_ON_EXCEPT([this]() { manager->recordRevokedExternal(tag, lifeCycle, slotId()); });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // UncommittedPage
 // ---------------------------------------------------------------------------
 

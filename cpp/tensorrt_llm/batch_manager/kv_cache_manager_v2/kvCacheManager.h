@@ -143,6 +143,20 @@ public:
     CommittedDropCounts dropCommittedBlocks(
         ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges);
 
+    // External pages: GPU slots lent to an owner outside the radix tree and the KvCaches (ExternalPage in page.h,
+    // StorageManager::borrowExternal and friends). Each takes the exclusive API lock. No other path calls them.
+    std::vector<uint64_t> borrowExternalPages(
+        LifeCycleId lifeCycle, int count, Priority priority, Priority floor, CudaStream stream);
+    std::vector<bool> holdExternalPages(std::vector<uint64_t> const& tags);
+    int unholdExternalPages(std::vector<uint64_t> const& tags, Priority priority, CudaStream stream);
+    int releaseExternalPages(std::vector<uint64_t> const& tags, CudaStream stream);
+    std::vector<uint64_t> takeRevokedExternalPages();
+    std::vector<int64_t> externalPageSlotIds(std::vector<uint64_t> const& tags);
+    int numExternalPages() const;
+    // The generation words of the slots of the hot pool group of `lifeCycle` (StorageManager::externalGenerations):
+    // (host address, number of slots).
+    std::pair<uintptr_t, int64_t> externalPageGenerations(LifeCycleId lifeCycle);
+
     // ---- KvCache creation -------------------------------------------------
 
     // Create a new KvCache. Returned cache is SUSPENDED; call resume() with a stream.

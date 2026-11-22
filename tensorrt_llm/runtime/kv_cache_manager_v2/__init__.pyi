@@ -767,6 +767,21 @@ class KVCacheManager:
     ) -> dict[str, int]:
         """Drop the committed pages of blocks [beg, end) (pairs in ``block_ranges``) along the full-block
         token path of ``input_tokens`` from the reuse tree, unless a request holds them."""
+    def borrow_external_pages(
+        self, life_cycle: int, count: int, priority: int, floor: int, stream: int
+    ) -> list[int]:
+        """Lend ``count`` GPU slots of the pool group of ``life_cycle`` (HELD) as tags; empty unless all
+        fit in free slots plus pages queued below ``floor``."""
+    def hold_external_pages(self, tags: Sequence[int]) -> list[bool]: ...
+    def unhold_external_pages(self, tags: Sequence[int], priority: int, stream: int = 0) -> int: ...
+    def release_external_pages(self, tags: Sequence[int], stream: int = 0) -> int: ...
+    def take_revoked_external_pages(self) -> list[int]: ...
+    def external_page_slot_ids(self, tags: Sequence[int]) -> list[int]: ...
+    @property
+    def num_external_pages(self) -> int: ...
+    def external_page_generations(self, life_cycle: int) -> tuple[int, int]:
+        """(host address, number of slots) of the pool group's generation words: one uint64 per slot,
+        +1 whenever a lent slot is revoked or given back, before the slot is reused."""
     def is_sparse(self, layer_id: LayerId, data_role: DataRole) -> bool:
         """Whether the named buffer uses sparse attention. Rejects unknown buffers."""
     def get_mem_pool_base_address(

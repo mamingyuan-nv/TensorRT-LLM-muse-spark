@@ -29,6 +29,7 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -42,6 +43,40 @@
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
+
+// The lent slots (see borrowExternal). While HELD, `holder` owns the page; queued for eviction, the
+// eviction list owns it and `page` only watches it, so an eviction destroys it (~ExternalPage then
+// records the tag in `revoked`).
+struct StorageManager::ExternalTable
+{
+    struct Entry
+    {
+        WeakPtr<ExternalPage> page;
+        SharedPtr<PageHolder> holder;
+        LifeCycleId lifeCycle;
+    };
+
+    std::unordered_map<uint64_t, Entry> entries;
+    std::vector<uint64_t> revoked;
+    uint64_t nextTag{1};
+    // Generation words per pool group (externalGenerations): one per slot.
+    struct Generations
+    {
+        std::unique_ptr<std::atomic<uint64_t>[]> words;
+        int64_t count{0};
+    };
+
+    std::unordered_map<int, Generations> generations;
+
+    void bump(PoolGroupIndex pgIdx, SlotId slot)
+    {
+        auto it = generations.find(pgIdx.value());
+        if (it != generations.end() && slot.value() >= 0 && static_cast<int64_t>(slot.value()) < it->second.count)
+        {
+            it->second.words[slot.value()].fetch_add(1, std::memory_order_release);
+        }
+    }
+};
 
 // ---------------------------------------------------------------------------
 // LifeCyclePoolGroupMapping
@@ -493,6 +528,10 @@ StorageManager::~StorageManager()
 
 void StorageManager::destroy()
 {
+    if (mExternal && !mLevels.empty())
+    {
+        releaseAllExternal();
+    }
     for (auto& lvl : mLevels)
     {
         TLLM_CHECK_DEBUG(lvl.storage);
@@ -773,7 +812,8 @@ bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> lev
 {
     PageStatus s = page.status();
     CacheLevel lvl = level.value_or(page.cacheLevel);
-    return (s == PageStatus::DROPPABLE && page.isCommitted()) || (s == PageStatus::HELD && lvl < numCacheLevels() - 1);
+    return (s == PageStatus::DROPPABLE && (page.isCommitted() || page.isExternal()))
+        || (s == PageStatus::HELD && lvl < numCacheLevels() - 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +830,267 @@ void StorageManager::excludeFromEviction(Page& page)
 {
     TLLM_CHECK_DEBUG(page.nodeRef.has_value());
     mLevels.at(page.cacheLevel).controller.remove(*page.nodeRef);
+}
+
+// ---------------------------------------------------------------------------
+// External pages
+// ---------------------------------------------------------------------------
+
+std::vector<uint64_t> StorageManager::borrowExternal(
+    LifeCycleId lc, SlotCount count, Priority priority, Priority floor, CudaStream stream)
+{
+    if (numCacheLevels() != CacheLevel{1})
+    {
+        throw LogicError("borrowExternal: external pages need a single (GPU-only) cache level");
+    }
+    if (priority < kPriorityMin || priority > kPriorityMax)
+    {
+        throw LogicError("borrowExternal: priority out of range");
+    }
+    if (count <= 0)
+    {
+        return {};
+    }
+    if (!mExternal)
+    {
+        mExternal = std::make_unique<ExternalTable>();
+    }
+    auto& lvl = mLevels.at(kHotLevel);
+    PoolGroupIndex const pgIdx = getPoolGroupIndex(kHotLevel, lc);
+    SlotCount const room = lvl.storage->numFreeSlots(pgIdx) + lvl.controller.numEvictablePagesBelow(pgIdx, floor);
+    if (room < count)
+    {
+        return {};
+    }
+    // prepareFreeSlots evicts the shortage lowest priority first, so only pages below `floor` go.
+    std::vector<Slot> slots = newSlotsForPoolGroup(kHotLevel, pgIdx, count);
+    std::vector<CUevent> previousUsers;
+    previousUsers.reserve(slots.size());
+    std::vector<uint64_t> tags;
+    tags.reserve(slots.size());
+    for (auto& slot : slots)
+    {
+        uint64_t const tag = mExternal->nextTag++;
+        previousUsers.push_back(slot.readyEvent.handle());
+        auto page = makeShared<ExternalPage>(this, lc, priority, tag);
+        page->setSlot(slot);
+        auto holder = page->hold();
+        mExternal->entries.emplace(tag, ExternalTable::Entry{page, std::move(holder), lc});
+        tags.push_back(tag);
+    }
+    if (stream != 0)
+    {
+        streamWaitEvents(stream, std::move(previousUsers));
+    }
+    return tags;
+}
+
+std::vector<bool> StorageManager::holdExternal(std::vector<uint64_t> const& tags)
+{
+    std::vector<bool> lent(tags.size(), false);
+    if (!mExternal)
+    {
+        return lent;
+    }
+    for (size_t i = 0; i < tags.size(); ++i)
+    {
+        auto it = mExternal->entries.find(tags[i]);
+        if (it == mExternal->entries.end())
+        {
+            continue;
+        }
+        auto& entry = it->second;
+        if (entry.holder)
+        {
+            lent[i] = true;
+            continue;
+        }
+        auto page = entry.page.lock();
+        if (!page)
+        {
+            continue; // revoked: the tag waits in `revoked`
+        }
+        entry.holder = page->hold(); // leaves the eviction queue
+        lent[i] = true;
+    }
+    return lent;
+}
+
+SlotCount StorageManager::unholdExternal(std::vector<uint64_t> const& tags, Priority priority, CudaStream stream)
+{
+    if (!mExternal || tags.empty())
+    {
+        return 0;
+    }
+    if (priority < kPriorityMin || priority > kPriorityMax)
+    {
+        throw LogicError("unholdExternal: priority out of range");
+    }
+    std::optional<CachedCudaEvent> lastUse;
+    if (stream != 0)
+    {
+        lastUse.emplace(stream);
+    }
+    SlotCount moved = 0;
+    for (uint64_t tag : tags)
+    {
+        auto it = mExternal->entries.find(tag);
+        if (it == mExternal->entries.end() || !it->second.holder)
+        {
+            continue;
+        }
+        auto& entry = it->second;
+        auto old = entry.page.lock();
+        TLLM_CHECK_DEBUG(old && old->hasValidSlot());
+        // Page priorities are immutable (the eviction queue finds a page's sub-queue by it): the slot
+        // moves to a fresh page queued at `priority`; the old one goes without a revocation record.
+        auto fresh = makeShared<ExternalPage>(this, entry.lifeCycle, priority, tag);
+        fresh->setSlot(*old);
+        if (lastUse)
+        {
+            std::vector<CachedCudaEvent> events{fresh->readyEvent, *lastUse};
+            fresh->readyEvent = mergeEvents(events);
+        }
+        old->released = true;
+        entry.page = fresh;
+        entry.holder.reset();
+        scheduleForEviction(*fresh);
+        ++moved;
+    }
+    return moved;
+}
+
+SlotCount StorageManager::releaseExternal(std::vector<uint64_t> const& tags, CudaStream stream)
+{
+    if (!mExternal || tags.empty())
+    {
+        return 0;
+    }
+    std::optional<CachedCudaEvent> lastUse;
+    if (stream != 0)
+    {
+        lastUse.emplace(stream);
+    }
+    SlotCount released = 0;
+    for (uint64_t tag : tags)
+    {
+        auto it = mExternal->entries.find(tag);
+        if (it == mExternal->entries.end())
+        {
+            continue;
+        }
+        auto page = it->second.page.lock();
+        if (page && page->hasValidSlot())
+        {
+            if (page->scheduledForEviction())
+            {
+                excludeFromEviction(*page); // `page` keeps it alive past the queue's reference
+            }
+            Slot slot;
+            slot.setSlot(*page);
+            if (lastUse)
+            {
+                std::vector<CachedCudaEvent> events{slot.readyEvent, *lastUse};
+                slot.readyEvent = mergeEvents(events);
+            }
+            page->released = true;
+            mExternal->bump(getPoolGroupIndex(kHotLevel, it->second.lifeCycle), slot.slotId());
+            releaseSlot(it->second.lifeCycle, kHotLevel, std::move(slot));
+            ++released;
+        }
+        it->second.holder.reset();
+        mExternal->entries.erase(it);
+    }
+    return released;
+}
+
+std::vector<uint64_t> StorageManager::takeRevokedExternal()
+{
+    if (!mExternal)
+    {
+        return {};
+    }
+    std::vector<uint64_t> revoked;
+    revoked.swap(mExternal->revoked);
+    for (uint64_t tag : revoked)
+    {
+        mExternal->entries.erase(tag);
+    }
+    return revoked;
+}
+
+std::vector<int64_t> StorageManager::externalSlotIds(std::vector<uint64_t> const& tags) const
+{
+    std::vector<int64_t> ids(tags.size(), -1);
+    if (!mExternal)
+    {
+        return ids;
+    }
+    for (size_t i = 0; i < tags.size(); ++i)
+    {
+        auto it = mExternal->entries.find(tags[i]);
+        if (it == mExternal->entries.end())
+        {
+            continue;
+        }
+        auto page = it->second.page.lock();
+        if (page && page->hasValidSlot())
+        {
+            ids[i] = static_cast<int64_t>(page->slotId().value());
+        }
+    }
+    return ids;
+}
+
+SlotCount StorageManager::numExternalPages() const noexcept
+{
+    return mExternal ? static_cast<SlotCount>(mExternal->entries.size()) : 0;
+}
+
+void StorageManager::releaseAllExternal()
+{
+    if (!mExternal)
+    {
+        return;
+    }
+    std::vector<uint64_t> tags;
+    tags.reserve(mExternal->entries.size());
+    for (auto const& item : mExternal->entries)
+    {
+        tags.push_back(item.first);
+    }
+    releaseExternal(tags, 0);
+    mExternal->entries.clear();
+    mExternal->revoked.clear();
+}
+
+void StorageManager::recordRevokedExternal(uint64_t tag, LifeCycleId lc, SlotId slot)
+{
+    if (mExternal)
+    {
+        mExternal->bump(getPoolGroupIndex(kHotLevel, lc), slot);
+        mExternal->revoked.push_back(tag);
+    }
+}
+
+std::pair<uintptr_t, int64_t> StorageManager::externalGenerations(LifeCycleId lc)
+{
+    if (!mExternal)
+    {
+        mExternal = std::make_unique<ExternalTable>();
+    }
+    PoolGroupIndex const pgIdx = getPoolGroupIndex(kHotLevel, lc);
+    auto& gens = mExternal->generations[pgIdx.value()];
+    if (!gens.words)
+    {
+        gens.count = static_cast<int64_t>(numSlots(pgIdx, kHotLevel));
+        gens.words = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(gens.count));
+        for (int64_t i = 0; i < gens.count; ++i)
+        {
+            gens.words[i].store(0, std::memory_order_relaxed);
+        }
+    }
+    return {reinterpret_cast<uintptr_t>(gens.words.get()), gens.count};
 }
 
 [[nodiscard]] auto StorageManager::makeEvictionRollbackGuard(

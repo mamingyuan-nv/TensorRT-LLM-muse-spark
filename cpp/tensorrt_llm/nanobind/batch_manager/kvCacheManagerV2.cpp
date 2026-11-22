@@ -2646,6 +2646,39 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "full-block token path of input_tokens from the reuse tree, unless a request holds them. Returns counts "
             "(matched_blocks, dropped, held, unqueued).")
         .def(
+            "borrow_external_pages",
+            [](kv::KvCacheManager& self, int lifeCycle, int count, int priority, int floor, uintptr_t stream)
+            { return self.borrowExternalPages(kv::LifeCycleId{lifeCycle}, count, priority, floor, stream); },
+            nb::arg("life_cycle"), nb::arg("count"), nb::arg("priority"), nb::arg("floor"), nb::arg("stream"),
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Lend `count` GPU slots of the pool group of life cycle (layer group) `life_cycle`, HELD, as tags; "
+            "empty unless all fit in free slots plus pages queued below `floor`. `stream` waits for the slots' "
+            "previous users.")
+        .def("hold_external_pages", &kv::KvCacheManager::holdExternalPages, nb::arg("tags"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "unhold_external_pages",
+            [](kv::KvCacheManager& self, std::vector<uint64_t> const& tags, int priority, uintptr_t stream)
+            { return self.unholdExternalPages(tags, priority, stream); },
+            nb::arg("tags"), nb::arg("priority"), nb::arg("stream") = 0, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "release_external_pages",
+            [](kv::KvCacheManager& self, std::vector<uint64_t> const& tags, uintptr_t stream)
+            { return self.releaseExternalPages(tags, stream); },
+            nb::arg("tags"), nb::arg("stream") = 0, nb::call_guard<nb::gil_scoped_release>())
+        .def("take_revoked_external_pages", &kv::KvCacheManager::takeRevokedExternalPages,
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("external_page_slot_ids", &kv::KvCacheManager::externalPageSlotIds, nb::arg("tags"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("num_external_pages", &kv::KvCacheManager::numExternalPages)
+        .def(
+            "external_page_generations",
+            [](kv::KvCacheManager& self, int lifeCycle)
+            { return self.externalPageGenerations(kv::LifeCycleId{lifeCycle}); },
+            nb::arg("life_cycle"), nb::call_guard<nb::gil_scoped_release>(),
+            "(host address, number of slots) of the generation words of the pool group of `life_cycle`: one "
+            "uint64 per slot, +1 whenever a lent slot is revoked or given back, before the slot is reused.")
+        .def(
             "create_kv_cache",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
                 std::optional<kv::RequestIdType> id, nb::object customPriorityCallback,
