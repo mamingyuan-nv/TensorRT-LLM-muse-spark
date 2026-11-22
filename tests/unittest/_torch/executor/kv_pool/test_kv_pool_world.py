@@ -56,6 +56,9 @@ Checked at the moment it happens:
   supersede an end is deleted for its successor only once that one has landed whole (I13)
   quota     every rank of a generation instance gets the same per-step pre-copy quota for an epoch (I9)
   numa      every pre-copy lands on the NUMA node of its generation rank's GPU
+  unsigned  a generation rank pre-copies as its request's own no block its writer did not give its mover to sign
+            -- one it loaded, its save dedupe left out or found no ring grains for -- unless it moved there with
+            its signatures; every block from a hand-off's signed_from on is one its writer signs (I22)
 At the end (a drain without new turns): no request is stuck on either side, no generation rank holds pages,
 nothing is quarantined, every landing pad slice is back, no grain is orphaned, nothing the host holds is unreachable
 or stranded (Directory.orphan_bytes, reachability).
@@ -64,9 +67,11 @@ Deterministic per seed: one random source, the world's clock everywhere (the dir
 schedule; the movers' thread pools are waited for in-line). A failing world writes its trace -- every input of the
 directory at its time, with a digest of each answer -- and `replay(path)` drives it through a fresh directory, every
 answer again. With nothing ablated the world passes on 8 seeds, at a bind wait of 1 s and of 0.3 s; with an invariant
-ablated it fails on all 8 (CAUGHT_EVERY_SEED: so far). It found three directory bugs on its way (a decode that ended
+ablated it fails on all 8 (CAUGHT_EVERY_SEED: so far). It found four directory bugs on its way (a decode that ended
 before its hand-off kept every page held; a planned pre-copy's given-up grains stayed quarantined -- now I19 and I20;
-a request answered `gone` while it still owed its rank a drain)."""
+a request answered `gone` while it still owed its rank a drain; a hand-off that made rows its writer never signs its
+request's own -- blocks its save dedupe left out as owned at its lookup, whose rows went before the hand-off -- so
+their pre-copies waited for signatures that never came, and every end built on them meanwhile went with them: I22)."""
 
 __extra_import_path__ = ["."]
 
@@ -132,9 +137,12 @@ FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05
               slow_check=0.06, fork=0.25)
 TURN_FAULTS = ("cancel", "restart", "corrupt", "nan", "gen_cancel", "not_received", "gen_copy_fail", "lookup_down",
                "late_handoff", "slow_load")
-#: Every seed sees each fault: every third turn takes the next one of a shuffled plan holding each turn fault twice,
-#: and the steps below force a landing one bit off and a generation copy that fails.
+#: Every seed sees each fault: every third turn takes the next one of a shuffled plan holding each turn fault twice
+#: (and PLANNED_EXTRA), and the steps below force a landing one bit off and a generation copy that fails.
 PLANNED_EACH = 2
+#: And these once more: an early decode end before a late hand-off (I19), a NaN refused after its blocks' pre-copy was
+#: planned (I20), a load behind its landing (I3).
+PLANNED_EXTRA = ("late_handoff", "late_handoff", "slow_load", "nan", "nan")
 FORCED_STEPS = {"land_flip": (60, 140, 220), "gen_copy_fail": (80, 160, 240)}
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
@@ -147,6 +155,9 @@ PEEKS = (130, 210, 300)
 #: Steps sub-agents fork off a session whose turn is in flight, three at once at its whole chain: they read the end
 #: its turn resumed from while that turn's new end lands and supersedes it (I3).
 FORK_BURSTS = (110, 190, 270)
+#: How long a sub-agent bound at its parent's end waits for that parent: past it, it loads all the same (its parent
+#: may wait for the device pages its sub-agents hold on its context rank, in its gate or after a restart).
+FORK_WAIT_S = 1.5
 
 
 class Violation(AssertionError):
@@ -275,6 +286,9 @@ class MoverSim:
     def post(self, header, payload=b"", on_result=None, timeout=5.0):
         tid = next(self._ids)
         header = dict(header, task=tid, machine=self.machine)
+        if header.get("kind") == "sign" and header.get("group") == FA:  # what this request's writer signs
+            first = int(header["meta"]["first"])
+            self.w.signed.setdefault(str(header["rid"]), set()).update(range(first, first + len(header["pages"])))
         if header.get("kind") in ("readback", "pull"):  # answered at once: a loader waits for them in-line
             self._run(header, payload, on_result)
         else:
@@ -375,7 +389,7 @@ class Turn:
         self.fa_slots: List[int] = []
         self.win_slots: List[int] = []
         self.cur = 0
-        self.fa_known = 0
+        self.fa_known = 0  # its lookup's owned blocks: its save dedupe leaves them out (never signed by its writer)
         self.wrong_load = ""  # what the load brought that is not the truth (decided at the verdict)
         self.nan: set = set()  # blocks this turn computes with a NaN
         self.fault = ""
@@ -509,6 +523,8 @@ class World:
         self.pinned: Dict[str, set] = {}
         self.lost_seen: set = set()
         self.handed: set = set()  # requests whose hand-off the directory took
+        self.moved: Dict[str, set] = {}  # blocks of segments that moved to a request at its hand-off (with their sigs)
+        self.signed: Dict[str, set] = {}  # blocks each request's writer gave its mover to sign (the movers' sign tasks)
         self.lease_check = True  # the release check; off, a pull's check in the landing pad is the only line left
         self.quotas: Dict[int, int] = {}
         self.ended: set = set()  # generation request ids whose decode ended (FakeKvManager's ReleasingKvCache)
@@ -553,7 +569,7 @@ class World:
         self.sys = self._chain(b"sys", SYS_BLOCKS)
         self.turns: Dict[int, Turn] = {}
         self._rids = itertools.count(1)
-        self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)] + ["late_handoff", "slow_load", "nan"]
+        self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)] + list(PLANNED_EXTRA)
         self.rng.shuffle(self.fault_plan)
         self.step_no = 0
         for _ in range(sessions):
@@ -660,6 +676,11 @@ class World:
         out = self.d.handle(msg, payload)
         e["out"] = out_digest(out)
         self.trace.append(e)
+        if r is not None and op == "handoff":
+            never = [b for b in range(int(msg.get("signed_from", -1)), r.n) if b not in self.signed.get(rid, ())]
+            if never:
+                self.fail("unsigned", f"{rid}'s hand-off says signed_from {msg.get('signed_from')}, its writer never "
+                                      f"signs blocks {never[:4]}")
         if r is not None and not tomb:
             self._note_use(r, op, msg)
             if op == "handoff":
@@ -741,8 +762,15 @@ class World:
                     if seen != int(quota):
                         self.fail("quota", f"epoch {epoch}: quota {quota} and {seen} on ranks of one instance")
                 g = self.gen_by_peer.get(dest)
+                signed = self.signed.get(r.drid, set()) | self.moved.get(r.drid, set()) if r is not None else None
                 for t in m["tasks"]:
                     self._check_handout(t[4], t[6], f"pre-copy task {t[0]}", busy)
+                    unsigned = [b for b in range(int(t[2]), int(t[2]) + int(t[3])) if signed is not None and
+                                b not in signed]
+                    if unsigned:
+                        self.fail("unsigned", f"pre-copy task {t[0]} of {r.drid} (blocks {t[2]}+{t[3]}) holds blocks "
+                                              f"{unsigned[:4]} its writer never signs and that did not move to it: "
+                                              "their check would wait for signatures that never come")
                     if g is not None and int(t[5]) != g.numa:
                         self.fail("numa", f"pre-copy task {t[0]} of {dest} lands on NUMA {t[5]}: its GPU's node is "
                                           f"{g.numa}")
@@ -766,6 +794,7 @@ class World:
         elif kind == "move":
             if not e["private"]:
                 self.fail("move", f"{e['rid']} moved a segment another end uses too")
+            self.moved.setdefault(str(e["rid"]), set()).update(range(e["start"], e["start"] + e["n"]))
             self.count("moves")
 
     def _oracle(self, chain: bytes, n: int, max_end: int) -> Tuple[int, int]:
@@ -914,7 +943,11 @@ class World:
                     if t.fault == "slow_load" and not getattr(t, "load_at", 0):
                         t.load_at = self.t + self.rng.randint(6, 14) * STEP  # the loader is behind (I3)
                     if t.after is not None and not (t.after.done and self.t >= t.after.done_at + 15 * STEP):
-                        continue  # a sub-agent waits for its parent's new end to land (and supersede what it read)
+                        t.waits_from = getattr(t, "waits_from", self.t)
+                        if self.t < t.waits_from + FORK_WAIT_S:
+                            continue  # a sub-agent waits for its parent's new end to land (and supersede what it read)
+                        t.after = None
+                        self.count("fork_waits_given_up")
                     if self.t >= getattr(t, "load_at", 0):
                         self._load(c, t)
             elif t.state == "prefill":
@@ -1312,8 +1345,8 @@ def replay(path: str, check: bool = True):
 SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
-CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16", "I19",
-                     "I20", "I21")
+CAUGHT_EVERY_SEED = ("I1", "I2", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16",
+                     "I17", "I18", "I19", "I21", "I22")
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",

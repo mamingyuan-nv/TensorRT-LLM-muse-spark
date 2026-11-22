@@ -70,6 +70,8 @@ Checked at the moment it happens:
             pull (M1b, odd seeds) leaves at least half of the burst for the reads
   quiet     no pull of a gen GPU's HBM is granted in its instance's quiet part (the write-back pauses; reads go on)
   pace      a gen GPU's pulls stay within the instance's budget P x window + a pull task
+  unsigned  a generation rank is planned a pre-copy of no block of its request that the request's writer did not
+            sign -- one it loaded, or whose save it dropped -- unless it moved there with its signatures (I22)
   pull      a pull order carries its blocks' writer signatures; no block is planned a pre-copy while a live pull of
             it writes (never both)
   leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17)
@@ -135,6 +137,9 @@ NUMAS = {"c0": 1, "c1": 1, "g0": 2}
 ROOMY_SEGMENTS = {"c0": 8, "c1": 8, "g0": 30}
 #: ... and its paced sessions (`Session.probe`), PROBE_WAIT steps at most for an end to land
 PROBES = ("land", "fast", "land", "fast", "fast", "fast")
+#: ... and the small world's: two turning once their end landed whole, so every seed supersedes an end there too (a turn
+#: whose prefix rows went since its lookup registers no end, I22: fewer of the others' do)
+SMALL_PROBES = ("land", "land")
 PROBE_WAIT = 300
 MACHINES = ("c0", "c1", "g0")
 CTX_PEERS = {"c0": "ctx:c0", "c1": "ctx:c1"}
@@ -242,6 +247,7 @@ class Req:
         self.loads_pending = 0
         self.bound = False
         self.loaded = {}  # block -> bytes / ("win", page) -> bytes: what the loads brought
+        self.signed = set()  # blocks its writer gave its mover to sign (not a dropped save's)
         self.fa = {}
         self.write = None
         self.d2h_pending = 0
@@ -307,6 +313,7 @@ class World:
         self.hbm_gone = {}  # (rank, page) -> "dir" (released as the directory said) | "lost" (its request was lost)
         self.egress = {}  # rank -> [bytes banked, at]: its GPU's egress as the world counts what bind grants
         self.pulling = {}  # (rid, block) -> the pull task that last wrote it
+        self.moved = {}  # rid -> blocks of the segments that moved to it at its hand-off (with their signatures)
         self.paced = {}  # rank -> [bytes banked, at]: its pulls at the instance's budget P, as the world counts them
         self._pid = 0
         self._generation = {}
@@ -335,8 +342,8 @@ class World:
                              "rank": r, "numa": GEN_NUMA[r], "fingerprint": FP, "gen_source": source})
         for _ in range(sessions):
             self._new_session(sys_chain, 0.0)
-        for i, kind in enumerate(PROBES if roomy else ()):  # chains of their own: nobody else lands their rows
-            self._new_session(b"", (50 + 100 * i) * STEP, probe=kind)
+        for i, kind in enumerate(PROBES if roomy else SMALL_PROBES):  # chains of their own: nobody else lands
+            self._new_session(b"", (50 + 100 * i) * STEP, probe=kind)  # their rows
 
     # ---- plumbing ----
 
@@ -527,6 +534,11 @@ class World:
                     for t in m["tasks"]:
                         if r is not None:
                             self._written(r, "gen", range(t[2], t[2] + t[3]))
+                            never = [b for b in range(t[2], t[2] + t[3])
+                                     if b not in r.signed and b not in self.moved.get(r.rid, ())]
+                            if never:
+                                self.fail("unsigned", f"pre-copy task {t[0]} of {r.rid} holds blocks {never[:4]} its "
+                                                      "writer never signed and that did not move to it")
                         self._check_handout(t[4], t[6], f"pre-copy task {t[0]}")
                         if (t[4], t[5]) != ("g0", GEN_NUMA[GEN_PEERS.index(dest)]):
                             self.fail("local", f"pre-copy task {t[0]} of {dest} (NUMA {GEN_NUMA[GEN_PEERS.index(dest)]}"
@@ -623,6 +635,7 @@ class World:
         elif kind == "move":
             if not e["private"]:
                 self.fail("move", f"{e['rid']} moved a segment another end uses too")
+            self.moved.setdefault(e["rid"], set()).update(range(e["start"], e["start"] + e["n"]))
             self.count("moves")
 
     def _gi(self, m: str, numa: int, seg: int, off: int) -> int:
@@ -860,6 +873,7 @@ class World:
                     if roll < FAULTS["sig_dropped"]:  # its save was dropped for lack of ring grains: never signed
                         self.count("sig_dropped")
                         continue
+                    r.signed.update(range(lo, hi))
                     late = self.rng.randint(40, 75) if roll < FAULTS["sig_dropped"] + FAULTS["late_sig"] else 0
                     self.later(self.rng.randint(1, 3) + late, self._mover_sign_fa, r, lo,
                                [r.fa[b] for b in range(lo, hi)])
@@ -973,8 +987,10 @@ class World:
         r.handed = True
         rank = self.rng.randrange(len(GEN_PEERS)) if r.sess.probe != "fast" else 0  # (rank 0: always a gen source)
         r.gen = GEN_PEERS[rank]
+        # its writer signs every block it computed from signed_from on: above what it loaded and its dropped saves
+        signed_from = next(b for b in range(r.n, -1, -1) if b == 0 or b - 1 < r.hit or b - 1 not in r.signed)
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
-               "loaded": r.hit, "max_new": r.max_new}
+               "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new}
         if self.rng.random() < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True

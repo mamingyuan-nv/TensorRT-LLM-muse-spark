@@ -373,7 +373,7 @@ class GenWorld:
         if copy:
             st["theta"] = float("inf")
         self.router.post({"op": "handoff", "peer": "ctx0", "rid": urid, "gen": ["g", rank, int(urid)], "blocks": n,
-                          "loaded": loaded, "max_new": int(max_new)})
+                          "loaded": loaded, "signed_from": loaded, "max_new": int(max_new)})
         st["theta"] = theta
 
     # ---- a generation rank's requests ----

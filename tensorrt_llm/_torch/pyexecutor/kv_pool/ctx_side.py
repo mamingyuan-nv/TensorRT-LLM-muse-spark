@@ -376,8 +376,10 @@ class DirectoryLink:
     - load_done {rid, grant}; lost {rid, why, side ctx, drained}; copied {rid, tasks | failed | drained} (copy-mode
       FA writes, a window write given up -- failed first, drained in a message of its own: the directory reads
       drained before failed); verified {rid, ok false, error, meta {grants}} (a read-back that failed here: every
-      object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded, max_new}
-      (whether the chain stays inclusive is the directory's: its bind prediction).
+      object of those grants is suspect); handoff {rid, gen [instance, rank, unique_rid], blocks, loaded, signed_from,
+      max_new} (whether the chain stays inclusive is the directory's: its bind prediction; `signed_from`, the block
+      from which this writer signs every block: what it loaded, what its save dedupe left out and a save that found
+      no ring grains are below it).
     The mover's `sig` / `win_landed` / `verified` reach the directory from the mover itself."""
 
     def __init__(self, link, *, timeout_s: float = 1.0, hello: Optional[Mapping[str, Any]] = None):
@@ -788,6 +790,11 @@ class _Req:
     end_reason: str = ""
     lost_sent: bool = False
     handed: bool = False
+    #: the lowest full-attention block a pass of this request gave this writer to sign (None: none) -- what its
+    #: save dedupe left out (owned at its lookup) and what it loaded are below it -- and the highest one whose save
+    #: found no ring grains this run (never signed): the hand-off's `signed_from` is above both
+    signed_low: Optional[int] = None
+    unsigned_top: Optional[int] = None
 
     @property
     def blocks(self) -> int:
@@ -2100,6 +2107,7 @@ class CtxPool:
             st.writes_inflight += 1  # nothing of this pass may land unseen past a `lost` (drained)
             step.holders.append(st)
         ring: List[Tuple[int, Tuple[Grains, ...]]] = []
+        dropped: List[int] = []
         win_pages: Set[int] = set()
         fa_pages: Dict[int, Set[int]] = {}
         try:
@@ -2115,6 +2123,7 @@ class CtxPool:
                         self.counts["save_dropped"] += 1
                         _warn(self.counts["save_dropped"], f"no ring grains for block {block} of request {st.drid}: "
                               "not signed")
+                        dropped.append(block)
                         continue
                     taken.append(runs)
                     rows.append((device, self.local_arena.spans(runs)))
@@ -2153,6 +2162,10 @@ class CtxPool:
             if win_pages or fa_pages:
                 step.touched.append((st, sorted(fa_pages)))
             with self._lock:
+                if ring and (st.signed_low is None or ring[0][0] < st.signed_low):
+                    st.signed_low = ring[0][0]
+                if dropped and (st.unsigned_top is None or max(dropped) > st.unsigned_top):
+                    st.unsigned_top = max(dropped)
                 if win_pages and not st.win_done:
                     st.win_written |= win_pages
                     self.counts["win_pages"] += len(win_pages)
@@ -2219,6 +2232,10 @@ class CtxPool:
         if step.poisoned:
             for task in step.signs:
                 self.ring.give_back([g for runs in task.pages for g in runs])
+                with self._lock:  # never signed: the hand-off's signed_from goes above them
+                    top = int(task.meta["first"]) + len(task.pages) - 1
+                    if task.st.unsigned_top is None or top > task.st.unsigned_top:
+                        task.st.unsigned_top = top
             step.signs, step.windows, step.fa_tasks = [], [], []
             with self._lock:
                 self._abandon_locked(step, "the save pass's ordering failed")
@@ -2346,8 +2363,11 @@ class CtxPool:
             st.handed = True
             self._return_grants_locked(st)
             name, rank, peer_rid = peers[0] if peers else ("", -1, "")
+            loaded = st.loaded_end if st.loaded else 0
+            signed = max(st.blocks if st.signed_low is None else st.signed_low,
+                         0 if st.unsigned_top is None else st.unsigned_top + 1)  # every block from it on is signed
             fields = {"rid": st.drid, "gen": [str(name), int(rank), str(peer_rid)], "blocks": st.blocks,
-                      "loaded": st.loaded_end if st.loaded else 0}
+                      "loaded": loaded, "signed_from": max(loaded, signed)}
             if max_new is not None:
                 fields["max_new"] = int(max_new)
             self.counts["handoffs"] += 1
@@ -2389,6 +2409,7 @@ class CtxPool:
             st.grants, st.grants_done = [], set()
             st.load_started = st.loaded = False
             st.loaded_end, st.verdict, st.readbacks, st.end_reason = 0, None, 0, ""
+            st.unsigned_top = None  # the run again saves what it computes again (what it signed stays signed)
             if st.win_given_up:  # the directory dropped that target: the run again binds for a new one
                 st.write, st.write_final, st.win_done, st.win_given_up = None, False, False, False
                 st.write_event.clear()

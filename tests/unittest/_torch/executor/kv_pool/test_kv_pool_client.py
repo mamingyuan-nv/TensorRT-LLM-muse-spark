@@ -251,7 +251,7 @@ def test_a_whole_request_through_the_real_server(server):
     assert mv.send("sig", kp.pack_u64(sigs), rid="q1", group=FA, pages=6, meta={"first": 0}, ok=True, nonfinite=0)
     assert mv.send("win_landed", kp.pack_u64([1, 2]), rid="q1", group=WIN, pages=2,
                    meta={"task": b["write"]["task"]}, ok=True, nonfinite=0)
-    assert ctx.send("handoff", rid="q1", gen=["g", 0, "u1"], blocks=6, loaded=0)
+    assert ctx.send("handoff", rid="q1", gen=["g", 0, "u1"], blocks=6, loaded=0, signed_from=0)
     p = gen.request("precopy_plan", rid="q1", gen=["g", 0, "u1"])
     assert p["status"] == "ok" and p["tasks"] and p["quota_bps"] > 0
     for t in p["tasks"]:

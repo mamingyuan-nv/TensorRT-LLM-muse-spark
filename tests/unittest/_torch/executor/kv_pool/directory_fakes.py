@@ -120,8 +120,11 @@ class Pool:
 
     def handoff(self, rid: str, c: bytes, loaded: int, gen: int = 0, **fields) -> None:
         """`fields`: max_new (default 1: scored, so with the threshold at 0 a private chain moves; None sends none:
-        inclusive)."""
+        inclusive); signed_from (default `loaded`: this writer signs every block it computed; None sends none)."""
         fields.setdefault("max_new", 1)
+        fields.setdefault("signed_from", loaded)
+        if fields["signed_from"] is None:
+            del fields["signed_from"]
         if fields["max_new"] is None:
             del fields["max_new"]
         self.send({"op": "handoff", "peer": "ctx0", "rid": rid, "gen": ["g", gen, f"u-{rid}"],

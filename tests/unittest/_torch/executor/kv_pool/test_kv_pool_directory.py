@@ -397,6 +397,53 @@ def test_non_finite_or_wrong_width_pages_are_never_owned(ablate):
 # the generation side
 
 
+def test_a_hand_off_without_its_writers_signed_range_is_refused():
+    """`signed_from` is required (I22), never guessed: a hand-off without it is not taken -- the request goes
+    (tombstoned, its window with it), counted on the stats line; its generation rank is told the request is gone."""
+    p = Pool()
+    c = chain("a", 8)
+    p.prefill("ra", c)
+    p.handoff("ra", c, 0, signed_from=None)
+    assert p.d.counts.get("handoff_refused") == 1 and p.d.counts.get("lost_req_handoff_refused") == 1
+    assert "ra" in p.d.tombs and p.unit(c, 8) is None and not p.d.counts.get("handoffs")
+    assert p.d.stats()["handoff_refused"] == 1
+    assert p.plan("ra")["status"] == kp.GONE
+
+
+@pytest.mark.parametrize("ablate", [(), ("I22", )])
+def test_a_hand_off_never_makes_rows_its_writer_does_not_sign_its_own(ablate):
+    """A request's lookup finds [0, 8) owned -- another request's rows, still landing on its generation rank -- so
+    its writer's save dedupe signs only its new blocks [8, 12) (signed_from 8). Those rows go before its hand-off
+    (their request's generation rank lost them): the walk ends at 0, below signed_from. No new end, counted
+    (handoff_unsigned_prefix, requests and blocks). Ablated (I22): [0, 8) become this request's rows, its generation
+    rank pre-copies them, and their check waits for signatures that never come until it gives up -- the end goes
+    (tail_sig_timeout), with every end built on those rows meanwhile."""
+    p = Pool(ablate)
+    base = chain("sys", 8)
+    p.prefill("r0", base)
+    p.handoff("r0", base, 0)  # exclusive: [0, 8) are r0's generation rank's, landing
+    c = chain("b", 12, base)
+    assert p.lookup("rb", c)["fa"] == 8  # owned: its writer's save dedupe leaves them out
+    bind, _ = p.bind("rb", 0)
+    p.sign("rb", c, 8, 4)
+    p.win("rb", bind["write"])
+    p.lost("r0", side="gen")  # r0's generation rank lost its KV: its rows of [0, 8) go
+    assert p.seg(c, 0) is None
+    p.handoff("rb", c, 0, signed_from=8)
+    tasks = p.plan("rb")["tasks"]
+    if not ablate:
+        assert p.unit(c, 12) is None and tasks == [] and p.seg(c, 0) is None
+        assert (p.d.counts.get("handoff_unsigned_prefix"), p.d.counts.get("handoff_unsigned_prefix_blocks")) == (1, 8)
+        assert p.d.stats()["handoff_unsigned_prefix"] == {"requests": 1, "blocks": 8}
+        return
+    assert p.unit(c, 12) is not None and p.seg(c, 0).rid == "rb" and p.seg(c, 0).known == 0
+    assert {t[2] for t in tasks} >= {0}
+    for t in tasks:
+        p.copied("rb", [t[0]])
+    p.tick(kd.DEFAULTS["sig_wait_s"] + 1)
+    assert p.d.counts.get("void_tail_sig_timeout") == 1 and p.unit(c, 12) is None
+
+
 @pytest.mark.parametrize("ablate", [(), ("I4", )])
 def test_gen_end_holds_what_has_not_landed(ablate):
     p = Pool(ablate)

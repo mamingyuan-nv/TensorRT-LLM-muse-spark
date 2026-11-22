@@ -109,10 +109,10 @@ inclusive, whose new blocks the context rank writes; landing segments answered "
 window) -> `load_done` (copy reads end; a move stays pinned until the hand-off, I14) ->
 `sig` / `win_landed` (writer signatures; never registered unless the mover passed them) -> `handoff` (an exclusive
 chain's moved segments and the request's new blocks become the generation rank's, an inclusive chain's new blocks
-only; the new end unit is registered) -> `precopy_plan` (asked by the generation rank when its pre-copy is due:
-grains of its own machine) -> `copied` -> the slot machine's mover -> `landed` (the host becomes the owner; the
-generation rank may release those pages, I2) -> `gen_end` (what it must hold) -> tombstone (I8). When the new end has
-landed whole, the end it continued is deleted (I13).
+only -- never a row below its writer's `signed_from`, I22; the new end unit is registered) -> `precopy_plan` (asked
+by the generation rank when its pre-copy is due: grains of its own machine) -> `copied` -> the slot machine's mover
+-> `landed` (the host becomes the owner; the generation rank may release those pages, I2) -> `gen_end` (what it
+must hold) -> tombstone (I8). When the new end has landed whole, the end it continued is deleted (I13).
 
 `ablate` (tests only) names invariants whose enforcement is switched off, to prove the tests see each one:
   I1 stale reports (retired tasks, newer versions) applied     I8 no tombstones: a late hand-off finds the request
@@ -130,6 +130,9 @@ landed whole, the end it continued is deleted (I13).
   I19 a gen_end before its hand-off ("hold everything") is never corrected: the rank keeps blocks not its own
   I20 a segment dropped from a planned pre-copy is given up in a task-0 row (its task never named, never drained)
   I21 a rank's hello `numa` not required: its GPU's NUMA node taken as 0 (pre-copies land on another node)
+  I22 a hand-off registers rows below its `signed_from` as the request's new rows (blocks its writer loaded, its
+      save dedupe left out or never signed: their signatures never come, and every end built on them goes when
+      they time out)
 """
 
 import gc
@@ -166,7 +169,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in range(1, 22))
+INVARIANTS = tuple(f"I{i}" for i in range(1, 23))
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -1706,7 +1709,7 @@ class Directory:
         is registered; I3: back to the free list once its readers left)."""
         if self.record_events:
             src = req.resume.uid if req.resume is not None else None
-            self._event("move", key=s.key, rid=req.rid, private=s.units == {src})
+            self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n)
         h = s.host
         s.owner, s.rid, s.gen, s.host, s.task, s.attempt = GEN, req.rid, req.gen, None, None, 0
         s.gencopy, s.since = None, self.clock()
@@ -2702,6 +2705,12 @@ class Directory:
             self._count("handoff_unverified")
             self._kill(req, "unverified", True, req.peer)
             return
+        try:  # from it on its writer signs every block: what it loaded or deduped or never signed is below (I22)
+            signed_from = int(msg["signed_from"])
+        except (KeyError, TypeError, ValueError):
+            self._count("handoff_refused")  # never guessed: a hand-off without it is not taken
+            self._kill(req, "handoff_refused", True, req.peer)
+            return
         now = self.clock()
         gen = msg.get("gen") or ["", -1, ""]
         req.gen = (str(gen[0]), int(gen[1]), str(gen[2]) if len(gen) > 2 else "")
@@ -2724,6 +2733,14 @@ class Directory:
         walk = self._walk(req.chain, n) if req.mode != "copy" else []
         start = walk[-1][0].start + walk[-1][1] if walk else 0
         news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
+        if news and start < signed_from and "I22" not in self.ablate:
+            # Rows of [start, signed_from) went since its lookup, and its writer does not sign those blocks (it loaded
+            # them, its save dedupe left them out as owned then, or a save of them was dropped): as this request's
+            # rows they would wait for signatures that never come, and every end built on them meanwhile would go
+            # with them. No new end.
+            self._count("handoff_unsigned_prefix")
+            self._count("handoff_unsigned_prefix_blocks", signed_from - start)
+            news = False
         exclusive = self._selective(req, list(moving), (n - start) * self.fa_page_bytes if news else 0, expected,
                                     copy_mode, now)
         req.inclusive = not exclusive
@@ -3397,6 +3414,9 @@ class Directory:
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
                 "lost_resume_points": counts.get("lost_resume_points", 0),
+                "handoff_unsigned_prefix": {"requests": counts.get("handoff_unsigned_prefix", 0),
+                                            "blocks": counts.get("handoff_unsigned_prefix_blocks", 0)},
+                "handoff_refused": counts.get("handoff_refused", 0),
                 "evict_age_s": {"p50": round(ages[len(ages) // 2], 3), "p10": round(ages[len(ages) // 10], 3)}
                 if ages else None, "evicted_young": counts.get("evicted_young", 0),
                 "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),

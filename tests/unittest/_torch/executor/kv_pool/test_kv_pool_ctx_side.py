@@ -938,6 +938,27 @@ def test_every_page_freeing_path_gives_back_its_grants_and_frees_nothing_the_dir
         w.close()
 
 
+@pytest.mark.parametrize("saved,signed_from", [(range(3, 8), 3), ((), 8)], ids=["dedupe", "nothing"])
+def test_a_hand_off_says_the_first_block_its_writer_signs(world, saved, signed_from):
+    """`signed_from`: the lowest full-attention block a save pass gave this writer to sign (what its save dedupe left
+    out as owned, and what it loaded, are below), the prompt's blocks when it signed none -- the directory never
+    makes rows below it this request's (I22). A first turn of 8 blocks (no load) whose dedupe left out [0, 3)."""
+    w = world
+    hashes = chain(8, 30)
+    w.pool.lookup_ahead(30, 130, hashes, 7)
+    w.pump()
+    w.pool.note_unit(30, 8, snapshot_blocks(8))
+    w.pump()
+    if saved:
+        save_pass(w, 30, hashes, saved, seed=31)
+    save_pass(w, 30, hashes, snapshot_blocks(8), seed=32, group=WIN, base=32)
+    w.pool.complete_saves()
+    assert w.pool.handoff(30, [("g", 0, 130)], max_new=8)
+    w.pump()
+    handoff, = [f for f in w.sent("handoff") if f["rid"] == "130"]
+    assert (handoff["loaded"], handoff["signed_from"]) == (0, signed_from)
+
+
 def test_a_hand_off_registers_the_new_end_and_a_later_release_sends_nothing(world):
     w = world
     hashes = chain(12, 10)
@@ -950,7 +971,8 @@ def test_a_hand_off_registers_the_new_end_and_a_later_release_sends_nothing(worl
     assert not w.pool.release(10, "freed")
     w.pump()
     handoff, = [f for f in w.sent("handoff") if f["rid"] == "110"]
-    assert handoff == {"rid": "110", "gen": ["g", 0, "110"], "blocks": 12, "loaded": 6, "max_new": 32}
+    assert handoff == {"rid": "110", "gen": ["g", 0, "110"], "blocks": 12, "loaded": 6, "signed_from": 6,
+                       "max_new": 32}
     assert not [f for f in w.sent("lost") if f["rid"] == "110"]
     w.gen.land("110", {**{b: data[(FA, b)] for b in range(6)}, **new})
     unit = w.unit(hashes, 12)
