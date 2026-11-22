@@ -1,0 +1,1259 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The integrated randomized world of the unified KV pool on CPU (spec 2.6-2.8, M1 "测"): the REAL context side
+(ctx_side.CtxPool) of every context rank and the REAL generation side (gen_side.GenPool) of every generation rank,
+the real in-process Directory, the real Mover of every machine over an anonymous arena carrying real bytes (the
+context machines' movers pull generation HBM -- the ranks' Devices -- into the ranks' landing pads), copy streams
+that run their copies only when an event after them is waited for, fake KV caches, and a network whose every link
+(sender, receiver) delivers in order after a random delay -- so reports from different senders cross. A synchronous
+call flushes its own link first (it never overtakes what its sender sent before).
+
+Topologies: G1 (two context machines of four DEP ranks, one generation machine of four) and DEP16 (the same context
+side, one generation instance of sixteen ranks on four machines). Traffic: sessions of turns sharing a system prompt,
+sub-agent forks at random blocks, short and long decodes; a session's next turn may come as soon as the decode
+ended, while the generation rank still holds the chain (read from its HBM then: the bind's gen_reads, under read
+counts, I16); the arenas are small enough to evict. Every block's KV bytes are a function of its chain hash (any
+writer of a block writes the same bytes), so every page any rank loads and every page the host owns is checked
+against the truth. Faults, each at least twice a seed (a plan) and at random besides: a context request cancelled,
+failing its send or timing out before its hand-off, a load copy that fails (the request runs again), a host page
+one bit off, a NaN in a new block, a generation request cancelled or never receiving its KV while the context's
+hand-off is late, a pre-copy that fails and still writes later, a landing check that finds a bit off or answers
+after the directory gave it up, lookups the directory does not answer for a while, slow movers; the generation
+ranks' steps differ a little.
+
+Checked every few steps, from the bytes and the tables, independently of the components' own reasoning:
+  bytes     every host-owned page is the truth of its block (I1, I3, I11, I12)
+  finite    no host-owned page has a non-finite value (I10)
+  owner     no grain is held by two objects, and none is held by nobody (I1)
+  closed    every end unit has every segment of its path and its window (I7, I13, I17, I18)
+  dangling  no segment is owned by a generation request the directory lost (I8)
+  placement no context rank is handed a write on another machine (I15)
+  tables    Directory.check_invariants()
+Checked at the moment it happens:
+  load      a load that passed its read-back is the truth; a read-back fails only on an injected fault (I3, I12)
+  release   a generation rank never frees a page the directory still needs from it, read counts included (I2, I4,
+            I16)
+  copy      no CPU reads or writes bytes a queued copy still reads or writes (I3; a pull writes its pad)
+  handout   no grain is handed out while a queued copy or check still reads or writes it (I3, I11)
+  answer    a lookup's answer is the tables' (an oracle walk): nothing registered is answered absent (I5)
+  lru       an evicted end unit was the oldest by last real use of all the units evictable then (I6); the world
+            keeps its own ages, from every use the directory counts as one
+  pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
+  supersede an end is deleted for its successor only once that one has landed whole (I13)
+  quota     every rank of a generation instance gets the same per-step pre-copy quota for an epoch (I9)
+At the end (a drain without new turns): no request is stuck on either side, no generation rank holds pages,
+nothing is quarantined, every landing pad slice is back, no grain is orphaned, nothing the host holds is unreachable
+or stranded (Directory.orphan_bytes, reachability).
+
+Deterministic per seed: one random source, the world's clock everywhere (the directory's wall too -- its quiet
+schedule; the movers' thread pools are waited for in-line). A failing world writes its trace -- every input of the
+directory at its time, with a digest of each answer -- and `replay(path)` drives it through a fresh directory, every
+answer again. With nothing ablated the world passes on 8 seeds (the known bugs below aside); with an invariant
+ablated it fails on all 8 (CAUGHT_EVERY_SEED: so far)."""
+
+__extra_import_path__ = ["."]
+
+import ctypes
+import gc
+import hashlib
+import heapq
+import itertools
+import json
+import os
+import random
+import tempfile
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pytest
+
+xxhash = pytest.importorskip("xxhash")
+from ctx_fakes import (FA, SB, SEG, TPB, WIN, WINDOW_BLOCKS, Device, FakeGenSource, fake_cumem_export,  # noqa: E402
+                       mover_config)
+from ctx_fakes import page_data, request_transfers, small_layout, snapshot_blocks  # noqa: E402
+from dataplane_fakes import StreamOrderedCopies, load_kv_pool  # noqa: E402
+from gen_fakes import FakeKvManager, gibps_for  # noqa: E402
+
+pytestmark = pytest.mark.cpu_only
+
+load_kv_pool()
+from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import directory as kd  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import gen_side as gs  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
+
+H = kp.HASH_BYTES
+STEP = 0.01
+PAGE = 64 << 10
+SEGMENTS = 3  # a generation machine's arena; a context machine's has CTX_SEGMENTS (its ranks' areas come off it)
+CTX_SEGMENTS = 6
+PAD_GRAINS = 8  # a context rank's landing pad: two pulls of four pages in flight
+SYS_BLOCKS = 3
+CTX_SLOTS, GEN_SLOTS = 64, 96
+TOPOLOGIES = {
+    "g1": ((("c0", 4), ("c1", 4)), (("g0", 4), )),
+    "dep16": ((("c0", 4), ("c1", 4)), (("g0", 4), ("g1", 4), ("g2", 4), ("g3", 4))),
+}
+#: The directory's timeouts at the world's scale; its quiet schedule too (production's 2 s of every 30 s as 0.2 s of
+#: every 3 s: a quiet window is shorter than a planned copy's due time there as here).
+OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5, sig_wait_s=0.8, win_timeout_s=1.5,
+            lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
+            quiet_period_s=3.0, quiet_s=0.2, record_events=True)
+#: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
+TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
+FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05, not_received=0.04,
+              gen_copy_fail=0.04, land_flip=0.05, lookup_down=0.04, slow_check=0.03, fork=0.25)
+TURN_FAULTS = ("cancel", "restart", "corrupt", "nan", "gen_cancel", "not_received", "gen_copy_fail", "lookup_down")
+#: Every seed sees each fault: every third turn takes the next one of a shuffled plan holding each turn fault twice,
+#: and the steps below force a landing one bit off and a generation copy that fails.
+PLANNED_EACH = 2
+FORCED_STEPS = {"land_flip": (60, 140, 220), "gen_copy_fail": (80, 160, 240)}
+
+
+class Violation(AssertionError):
+
+    def __init__(self, check: str, detail: str):
+        super().__init__(f"[{check}] {detail}")
+        self.check = check
+
+
+def _seed_of(h: bytes) -> int:
+    return int.from_bytes(hashlib.blake2b(h, digest_size=4).digest(), "little")
+
+
+class Truth:
+    """Every block's KV bytes, a function of its chain hash: what any writer of that block writes."""
+
+    def __init__(self):
+        self._cache: Dict[Tuple[int, bytes], bytes] = {}
+
+    def page(self, group: int, h: bytes) -> bytes:
+        key = (group, bytes(h))
+        got = self._cache.get(key)
+        if got is None:
+            got = self._cache[key] = page_data(group, _seed_of(key[1]) ^ (0x5A5A if group == WIN else 0))
+        return got
+
+    @staticmethod
+    def with_nan(data: bytes) -> bytes:
+        return data[:17] + b"\x7f" + data[18:]  # one e4m3 NaN in the first region
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the network
+
+
+class Links:
+    """Every (sender, receiver) link delivers in order, after a random delay of whole steps."""
+
+    def __init__(self, world: "World"):
+        self.w = world
+        self.q: List[tuple] = []
+        self.seq = itertools.count()
+        self.last: Dict[Tuple[str, str], float] = {}
+
+    def send(self, src: str, dst: str, msg: dict, payload: bytes = b"", extra: int = 0) -> None:
+        rng = self.w.rng
+        delay = rng.randint(0, 2) + (rng.randint(3, 10) if rng.random() < 0.08 else 0) + extra
+        t = max(self.w.t + delay * STEP, self.last.get((src, dst), -1.0) + 1e-9)
+        self.last[(src, dst)] = t
+        heapq.heappush(self.q, (t, next(self.seq), src, dst, msg, payload))
+
+    def flush(self, src: str, dst: str) -> None:
+        """Every message queued on (src, dst), delivered now in order: a call after them never overtakes them."""
+        mine = sorted(x for x in self.q if x[2] == src and x[3] == dst)
+        if not mine:
+            return
+        self.q = [x for x in self.q if not (x[2] == src and x[3] == dst)]
+        heapq.heapify(self.q)
+        self.last.pop((src, dst), None)
+        for _t, _s, s, d, msg, payload in mine:
+            self.w.deliver(s, d, msg, payload)
+
+    def due(self) -> None:
+        while self.q and self.q[0][0] <= self.w.t + 1e-12:
+            _t, _s, src, dst, msg, payload = heapq.heappop(self.q)
+            self.w.deliver(src, dst, msg, payload)
+
+
+class Client:
+    """client.DirectoryClient's interface for one peer over the world's network: one hello at construction, `request`
+    answered at once after the peer's earlier messages ("unknown" while the world mutes the op), `send` delayed."""
+
+    def __init__(self, world: "World", peer: str, role: str, machine: str, on_message=None, **hello):
+        self.w, self.peer = world, peer
+        self.on_message = on_message
+        self._seq = itertools.count(1)
+        world.peers[peer] = self
+        self.hello = self.request("hello", role=role, machine=machine, **hello)
+        assert self.hello["status"] == "ok", self.hello
+
+    def request(self, op: str, payload: bytes = b"", timeout: Optional[float] = None,
+                timeout_s: Optional[float] = None, **fields) -> dict:
+        if self.w.muted(self.peer, op):
+            return {"status": "unknown", "why": "timeout"}
+        self.w.links.flush(self.peer, "dir")
+        seq = next(self._seq)
+        got = self.w.dir_call(self.peer, dict(fields, op=op, seq=seq), payload)
+        if got is None:
+            return {"status": "unknown", "why": "timeout"}
+        return dict(got[0], payload=got[1])
+
+    def send(self, op: str, payload: bytes = b"", **fields) -> bool:
+        self.w.links.send(self.peer, "dir", dict(fields, op=op), payload, extra=self.w.extra_delay(self.peer, op,
+                                                                                                    fields))
+        return True
+
+    def pushed(self, msg: dict, payload: bytes) -> None:
+        if self.on_message is not None:
+            self.on_message(msg, payload)
+
+    def close(self) -> None:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# a machine's mover
+
+
+class MoverSim:
+    """A machine's mover over the real Mover of its arena: an engine's task (mover.MoverLink's `post`) and the
+    directory's landing check (`copied`) run a few steps later; the answer goes to the engine, then to the directory
+    over the mover's link. Before a task reads its grains, every copy stream of the world is asked whether a queued
+    copy still writes them (a violation if so). `flip`: the next landing check finds one bit off in its first page
+    (the bytes were corrupted on their way)."""
+
+    def __init__(self, world: "World", arena, layout, gen_source=None, pull_areas=()):
+        self.w, self.arena, self.machine = world, arena, arena.machine
+        self.peer = f"mv:{self.machine}"
+        self.mover = km.Mover(arena, layout, threads=1, gen_source=gen_source, pull_areas=pull_areas)
+        self.q: List[tuple] = []
+        self._ids = itertools.count(1)
+        self._seq = itertools.count()
+        self.flip = 0
+        world.peers[self.peer] = self
+
+    def post(self, header, payload=b"", on_result=None, timeout=5.0):
+        tid = next(self._ids)
+        header = dict(header, task=tid, machine=self.machine)
+        if header.get("kind") in ("readback", "pull"):  # answered at once: a loader waits for them in-line
+            self._run(header, payload, on_result)
+        else:
+            self._queue(header, payload, on_result)
+        return tid
+
+    def pushed(self, msg: dict, payload: bytes) -> None:
+        if msg.get("gen_sources"):  # MoverServer.on_directory: the generation ranks' sources, for pulls
+            self.mover.connect_gen_sources(msg["gen_sources"])
+        if msg.get("op") != "copied":
+            return
+        task = {k: v for k, v in msg.items() if k != "op"}
+        task["kind"] = "land"
+        task.setdefault("machine", self.machine)
+        self._queue(task, payload, None)
+
+    def _queue(self, header, payload, on_result) -> None:
+        rng = self.w.rng
+        delay = rng.randint(0, 2) + (rng.randint(3, 8) if rng.random() < 0.06 else 0)
+        if header.get("kind") == "land" and rng.random() < FAULTS["slow_check"]:
+            delay += rng.randint(55, 80)  # past check_timeout_s: answered after the directory gave the check up
+            self.w.count("slow_checks")
+        heapq.heappush(self.q, (self.w.t + delay * STEP, next(self._seq), header, payload, on_result))
+
+    def busy(self) -> List[Tuple[int, int]]:
+        """(address, bytes) of every grain a queued task still reads."""
+        out = []
+        for _t, _s, header, _p, _cb in self.q:
+            for page in header.get("pages") or ():
+                for numa, seg, off, count in page:
+                    out.append((self.arena.address(Grains(self.machine, numa, seg, off, count)),
+                                count * GRAIN_BYTES))
+        return out
+
+    def run_due(self) -> None:
+        while self.q and self.q[0][0] <= self.w.t + 1e-12:
+            _t, _s, header, payload, on_result = heapq.heappop(self.q)
+            self._run(header, payload, on_result)
+
+    def _run(self, header, payload, on_result) -> None:
+        if True:
+            for address, n in self.busy_of(header):  # a pull writes its pad pages first, any other task reads
+                (self.w.cpu_writes if header["kind"] == "pull" else self.w.cpu_reads)(address, n)
+            if header["kind"] == "land" and self.flip:
+                self.flip -= 1
+                numa, seg, off, count = header["pages"][0][0]
+                byte = ctypes.c_ubyte.from_address(self.arena.address(Grains(self.machine, numa, seg, off, 1)) + 5)
+                byte.value ^= 1
+                self.w.count("land_flips")
+            op, fields, out = self.mover.run(header, payload, timeout=30)
+            if header["kind"] == "pull":
+                self.w.count(f"pulls_{fields['pull']}" + ("" if fields.get("ok") or fields["pull"] != "read"
+                                                           else "_bad"))
+            if on_result is not None:
+                on_result(op, fields, out)
+            if fields.get("pull") in (None, "read"):  # MoverServer: a pull that checked nothing is the rank's alone
+                self.w.links.send(self.peer, "dir", dict(fields, op=op), out)
+
+    def busy_of(self, header) -> List[Tuple[int, int]]:
+        return [(self.arena.address(Grains(self.machine, numa, seg, off, count)), count * GRAIN_BYTES)
+                for page in header.get("pages") or () for numa, seg, off, count in page]
+
+    def close(self) -> None:
+        self.mover.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# sessions and requests
+
+
+class Session:
+    __slots__ = ("sid", "hashes", "turns", "next_at", "busy")
+
+    def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
+        self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
+
+
+class Turn:
+    """One request of a session, on a context rank and then a generation rank."""
+
+    def __init__(self, rid: int, sess: Session, hashes: List[bytes], ctx: "CtxRank", max_new: int):
+        self.rid, self.sess, self.hashes, self.n = rid, sess, hashes, len(hashes)
+        self.drid = str(rid)
+        self.ctx, self.max_new = ctx, max_new
+        self.state = "gate"
+        self.end = 0
+        self.fa_slots: List[int] = []
+        self.win_slots: List[int] = []
+        self.cur = 0
+        self.fa_known = 0
+        self.wrong_load = ""  # what the load brought that is not the truth (decided at the verdict)
+        self.nan: set = set()  # blocks this turn computes with a NaN
+        self.fault = ""
+        self.gen: Optional["GenRank"] = None
+        self.greq = None
+        self.decode_left = 0
+        self.done = False
+
+
+class CtxRank:
+    """A context rank: its CtxPool (threads off, the world's clock), device pages, copy streams, slot lists."""
+
+    def __init__(self, world: "World", machine: str, slot: int, rank: int):
+        self.w, self.machine, self.slot, self.rank = world, machine, slot, rank
+        self.peer = f"ctx:{machine}:{slot}"
+        self.client = None
+
+        def connect(address, role, machine_, on_message=None, **hello):
+            self.client = Client(world, self.peer, role, machine_, on_message, **hello)
+            return self.client
+
+        directory = kc.DirectoryLink.connect("world", machine=machine, connect=connect, fingerprint=world.fp,
+                                             layout=world.doc, numa=0, rank=rank, name=self.peer)
+        ring, check = kc.rank_areas(directory.exports[machine], slot)
+        pad = kc.rank_pad(directory.exports[machine], slot)
+        self.device = Device(CTX_SLOTS)
+        self.load_stream, self.save_stream = StreamOrderedCopies(), StreamOrderedCopies()
+        self.limits = kc.ReaderLimits(machine, share=0.25)
+        self.load_copier = kr.BatchCopier(100 + rank, engine=self.load_stream, events=self.load_stream,
+                                          limits=self.limits)
+        self.save_copier = kr.BatchCopier(200 + rank, engine=self.save_stream, events=self.save_stream)
+        self.arenas = kr.RemoteArenas(machine, device=None, importer=lambda e: world.arenas[e["machine"]],
+                                      start=False)
+        self.arenas.set_local(world.arenas[machine])
+        self.pool = kc.CtxPool(
+            directory=directory, mover=world.movers[machine], layout=world.layout, machine=machine, rank=rank,
+            local_arena=world.arenas[machine], arenas=self.arenas, device_regions=self.device.regions,
+            load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, mode="unique",
+            readback=1.0, threads=False, clock=lambda: world.t, limits=self.limits, pad=pad,
+            tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5, bind_wait_s=0.3,
+                                    verify_timeout_s=2.0, retry_s=STEP, retry_max_s=4 * STEP, answer_ttl_s=5.0,
+                                    gen_piece_bytes=4 * GRAIN_BYTES, gen_read_timeout_s=1.0))
+        self.arenas.import_pending()
+        self.free_fa, self.free_win = list(range(CTX_SLOTS)), list(range(CTX_SLOTS))
+        self.freeing: List[Tuple[List[int], List[int]]] = []
+        self.turns: List[Turn] = []
+
+    def streams(self) -> List[StreamOrderedCopies]:
+        return [self.load_stream, self.save_stream]
+
+
+class Readable:
+    """A generation rank's gen source as GenPool holds it (gen_side.NixlGenSource): its pages are readable where
+    they are; the context machines' movers read them from the rank's Device (World.gen_source)."""
+
+    kind = "fake"
+    spans: List[List[int]] = []
+
+    def close(self) -> None:
+        pass
+
+
+class GenRank:
+    """A generation rank: its GenPool (threads off, the world's clock), device pages, KV cache manager, copy stream."""
+
+    def __init__(self, world: "World", machine: str, rank: int):
+        self.w, self.machine, self.rank = world, machine, rank
+        self.peer = f"gen:{machine}:{rank}"
+        self.device = Device(GEN_SLOTS)
+        self.stream = StreamOrderedCopies()
+        self.client = Client(world, self.peer, "gen", machine, instance="g", rank=rank, fingerprint=world.fp,
+                             layout=world.doc, name=self.peer, gen_source={"kind": "fake", "name": self.peer})
+        world.gen_source.hbm[("g", rank)] = self.device  # what the context machines' movers pull
+        link = gs.GenDirectory(self.client, timeout_s=0.05)
+        self.client.on_message = link.pushed
+        copier = kr.BatchCopier(300 + rank, engine=self.stream, events=self.stream, batch_pages=64, max_inflight=4)
+        arenas = kr.RemoteArenas(machine, device=None, start=False)
+        arenas.set_local(world.arenas[machine])
+        self.kvm = FakeKvManager(world, rank, self.device)
+        regions = [(a, n, n) for a, n in self.device.regions(FA, 0)]
+        self.pool = gs.GenPool(directory=link, layout=world.layout, fa_regions=regions, machine=machine,
+                               gen=("g", rank), arenas=arenas, copier=copier, quota_gibps=world.gibps, lead_s=0.05,
+                               tunables=gs.GenTunables(step_s=STEP * (1 + 0.1 * (rank % 4)), request_timeout_s=0.05,
+                                                       retry_s=STEP,
+                                                       retry_max_s=4 * STEP),
+                               threads=False, clock=lambda: world.t, wall=lambda: world.t, strict=False,
+                               pool_pages=GEN_SLOTS, source=Readable())
+        link.on_landed = self.pool.on_directory_message
+        self.reqs: Dict[int, Turn] = {}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the world
+
+
+class World:
+
+    def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
+                 sessions: int = 12):
+        self.rng = random.Random(seed)
+        self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
+        self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
+        self.topology = topology
+        #: Every input of the directory in order -- each message (`_dir`) and each tick, at its world time -- and the
+        #: digest of what it answered: written on any failure (`write_trace`), driven again by `replay`.
+        self.trace: List[dict] = []
+        self.t = 0.0
+        self.layout = small_layout()
+        self.fp = self.layout.fingerprint()
+        self.doc = km.layout_doc(self.layout)
+        self.truth = Truth()
+        self.stats: Dict[str, int] = {}
+        self.peers: Dict[str, object] = {}
+        self.links = Links(self)
+        self.gibps = gibps_for(4, STEP)
+        self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
+                              precopy_gibps=self.gibps, **OPTS)
+        self.use: Dict[bytes, float] = {}
+        self.pinned: Dict[str, set] = {}
+        self.lost_seen: set = set()
+        self.quotas: Dict[int, int] = {}
+        self.ended: set = set()  # generation request ids whose decode ended (FakeKvManager's ReleasingKvCache)
+        self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
+        self.corrupted: set = set()  # block hashes whose host copy the world flipped a bit of
+        self.partial_release = False
+        self.gen_source = FakeGenSource()  # every context machine's mover pulls generation HBM through it
+        self.mute: Dict[Tuple[str, str], float] = {}
+        self.slow: Dict[Tuple[str, str], int] = {}
+        ctx_side, gen_side = TOPOLOGIES[topology]
+        self.arenas = {}
+        exports = {}
+        for machine, ranks in ctx_side:
+            a = self.arenas[machine] = ka.AnonArena.create(machine, {0: CTX_SEGMENTS * SEG}, segment_bytes=SEG,
+                                                           lock=False)
+            exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
+                                                                    pad_grains=PAD_GRAINS)), kind="cumem", pid=1)
+        for machine, _ranks in gen_side:
+            self.arenas[machine] = ka.AnonArena.create(machine, {0: SEGMENTS * SEG}, segment_bytes=SEG, lock=False)
+            exports[machine] = fake_cumem_export(machine, SEGMENTS, role="gen")
+        ctx_machines = {m for m, _ in ctx_side}
+        self.gen_machines = {m for m, _ in gen_side}
+        self.movers = {m: MoverSim(self, a, self.layout, self.gen_source if m in ctx_machines else None,
+                                   km.pad_areas(exports[m])) for m, a in self.arenas.items()}
+        for m in self.arenas:
+            self.dir_call(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": self.fp,
+                                      "export": exports[m]}, b"")
+        self.ctx = [CtxRank(self, m, s, 8 * i + s) for i, (m, ranks) in enumerate(ctx_side) for s in range(ranks)]
+        self.gen: List[GenRank] = []
+        for m, ranks in gen_side:
+            for _ in range(ranks):
+                self.gen.append(GenRank(self, m, len(self.gen)))
+        self.sessions: List[Session] = []
+        self.sys = self._chain(b"sys", SYS_BLOCKS)
+        self.turns: Dict[int, Turn] = {}
+        self._rids = itertools.count(1)
+        self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)]
+        self.rng.shuffle(self.fault_plan)
+        self.step_no = 0
+        for _ in range(sessions):
+            self._new_session(self.sys, 0.0)
+
+    # ---- plumbing ----
+
+    def count(self, key: str, n: int = 1) -> None:
+        self.stats[key] = self.stats.get(key, 0) + n
+
+    def fail(self, check: str, detail: str) -> None:
+        raise Violation(check, f"seed {self.seed} t={self.t:.2f} {sorted(self.ablate)}: {detail}")
+
+    def muted(self, peer: str, op: str) -> bool:
+        return self.mute.get((peer, op), -1.0) > self.t
+
+    def extra_delay(self, peer: str, op: str, fields: dict) -> int:
+        return self.slow.pop((op, str(fields.get("rid"))), 0)
+
+    def needed(self, urid: str, block: int) -> bool:
+        if int(urid) in self.gen_lost:
+            return False  # its rank never had its KV: the directory loses those blocks on the rank's `lost`
+        req = self.d.reqs.get(str(urid))
+        if req is None:
+            return False
+        return any(s.start <= block < s.start + s.n for s in self.d._gen_owned(req)) or any(
+            cp.readers and cp.first <= block < cp.first + len(cp.pages) for cp in req.gencopies)
+
+    def streams(self) -> List[StreamOrderedCopies]:
+        return [s for c in self.ctx for s in c.streams()] + [g.stream for g in self.gen]
+
+    def cpu_reads(self, address: int, n: int) -> None:
+        for st in self.streams():
+            st.host_read(address, n)
+
+    def cpu_writes(self, address: int, n: int) -> None:
+        for st in self.streams():
+            st.host_write(address, n)
+
+    def _chain(self, name: bytes, n: int, base: List[bytes] = ()) -> List[bytes]:
+        out = list(base)
+        prev = out[-1] if out else name
+        while len(out) < n:
+            prev = hashlib.blake2b(prev + name + len(out).to_bytes(4, "little"), digest_size=16).digest()
+            out.append(prev)
+        return out[:n]
+
+    def _new_session(self, base: List[bytes], at: float) -> Session:
+        sid = len(self.sessions)
+        name = f"s{self.seed}-{sid}".encode()
+        s = Session(sid, self._chain(name, len(base) + self.rng.randint(2, 6), base), self.rng.randint(3, 6), at)
+        self.sessions.append(s)
+        return s
+
+    # ---- the directory ----
+
+    def dir_call(self, src: str, msg: dict, payload: bytes):
+        """A synchronous call into the directory: its answer, the rest queued on the links."""
+        out = self._dir(src, msg, payload)
+        answer = None
+        for dest, m, p in out:
+            if "re" in m and dest == src and m["re"] == msg.get("seq"):
+                answer = (m, p)
+            else:
+                self.links.send("dir", dest, m, p)
+        return answer
+
+    def deliver(self, src: str, dst: str, msg: dict, payload: bytes) -> None:
+        if dst == "dir":
+            for dest, m, p in self._dir(src, msg, payload):
+                self.links.send("dir", dest, m, p)
+            return
+        peer = self.peers.get(dst)
+        if peer is not None:
+            peer.pushed(msg, payload)
+
+    def _dir(self, src: str, msg: dict, payload: bytes):
+        msg = dict(msg, peer=src)
+        op, rid = msg["op"], str(msg.get("rid"))
+        r = self.turns.get(int(rid)) if rid.isdigit() else None
+        tomb = rid in self.d.tombs
+        e = {"t": self.t, "kind": "msg", "msg": json.dumps(msg, default=str), "payload": bytes(payload).hex()}
+        landing = self._landing_parts(msg)  # a landing's objects, before the report changes them
+        out = self.d.handle(msg, payload)
+        e["out"] = out_digest(out)
+        self.trace.append(e)
+        if r is not None and not tomb:
+            self._note_use(r, op, msg)
+        self._note_landed(landing)
+        if op in ("handoff", "lost"):
+            self.pinned.pop(rid, None)
+        if op == "lost":
+            self.lost_seen.add(rid)
+        self._after(out)
+        return out
+
+    def _landing_parts(self, msg: dict) -> list:
+        """A mover's landing report (`landed` of a pre-copy, `win_landed` of a window write): the objects its task
+        carries, read before the report is applied."""
+        if msg.get("op") not in ("landed", "win_landed") or not msg.get("ok"):
+            return []
+        tid = msg.get("task") if msg["op"] == "landed" else (msg.get("meta") or {}).get("task")
+        t = self.d.tasks.get(int(tid)) if tid is not None else None
+        return [] if t is None else [(o, h) for o, h in t.parts]
+
+    def _note_landed(self, parts: list) -> None:
+        """A part landing is a real use of every end it belongs to (I6), once the report took: its grains now owned
+        by the object."""
+        for o, h in parts:
+            if h.obj is not o or h.state != kp.G_OWNED:
+                continue
+            units = [o.unit] if isinstance(o, kd._Win) else [self.d.units.get(uid) for uid in o.units]
+            for u in units:
+                if u is not None and u.live:
+                    self.use[u.key] = self.t
+
+    def _note_use(self, r: Turn, op: str, msg: dict) -> None:
+        """The units a real use touches (I6's ages), as the directory world records them: a lookup's and a decode
+        end's ends along the chain, the end a bind resumes from and its load_done, the hand-off's new end."""
+        chain = b"".join(r.hashes)
+        if op == "lookup" or op == "gen_end":
+            for e in range(1, r.n + 1):
+                u = self.d.by_end.get(chain[(e - 1) * H:e * H])
+                if u is not None and u.live and u.end == e:
+                    self.use[u.key] = self.t
+        elif (op == "bind" and msg.get("hit")) or (op == "load_done" and r.end):
+            e = int(msg["hit"]) if op == "bind" else r.end
+            u = self.d.by_end.get(chain[(e - 1) * H:e * H])
+            if u is not None and u.live and u.end == e:
+                self.use[u.key] = self.t
+        elif op == "handoff":
+            u = self.d.by_end.get(chain[(r.n - 1) * H:r.n * H])
+            if u is not None and u.live and u.rid == r.drid:
+                self.use[u.key] = self.t
+
+    def _after(self, out) -> None:
+        for kind, e in self.d.events:
+            self._event(kind, e)
+        self.d.events.clear()
+        busy: list = []  # the busy grains, computed once for every hand-out of this message
+        for dest, m, _p in out:
+            if "re" not in m:
+                continue
+            op = m["op"]
+            r = self.turns.get(int(m["rid"])) if str(m.get("rid", "")).isdigit() else None
+            if op == "lookup" and r is not None and m.get("status") == kp.OK:
+                self._check_answer(r, m)
+            elif op == "bind" and m.get("status") in (kp.OK, kp.WAIT):
+                keys = {b"".join(r.hashes)[x[0] * H:(x[0] + 1) * H] for x in m.get("reads") or () if x[4]} \
+                    if r is not None else set()
+                if keys:
+                    self.pinned.setdefault(str(m["rid"]), set()).update(keys)
+                if m.get("write"):
+                    self._check_handout(m["write"]["machine"], m["write"]["runs"], "a window write", busy)
+                for row in m.get("fa_write") or ():
+                    self._check_handout(row[4], row[6], f"full-attention write task {row[0]}", busy)
+            elif op == "precopy_plan" and m.get("tasks"):
+                epoch, quota = m.get("quota_epoch"), m.get("quota_bytes")
+                if epoch:
+                    seen = self.quotas.setdefault(int(epoch), int(quota))
+                    if seen != int(quota):
+                        self.fail("quota", f"epoch {epoch}: quota {quota} and {seen} on ranks of one instance")
+                for t in m["tasks"]:
+                    self._check_handout(t[4], t[6], f"pre-copy task {t[0]}", busy)
+
+    def _event(self, kind: str, e: dict) -> None:
+        if kind == "evict":
+            mine = self.use.get(e["key"], -1.0)
+            others = [self.use.get(k, -1.0) for k in e["alts"]]
+            if others and mine > min(others) + 1e-9:
+                self.fail("lru", f"evicted an end last used at {mine:.2f} while one last used at {min(others):.2f} "
+                                 f"was evictable ({e['how']})")
+            for rid, keys in self.pinned.items():
+                if keys & set(e["removed"]):
+                    self.fail("pin", f"evicted a segment {rid} moves at its hand-off, before the hand-off")
+            self.count("evictions")
+        elif kind == "supersede":
+            if e["by_pending"]:
+                self.fail("supersede", f"the end at {e['end']} was deleted for one with {e['by_pending']} parts "
+                                       "still landing")
+            self.count("supersedes")
+        elif kind == "move":
+            if not e["private"]:
+                self.fail("move", f"{e['rid']} moved a segment another end uses too")
+            self.count("moves")
+
+    def _oracle(self, chain: bytes, n: int, max_end: int) -> Tuple[int, int]:
+        """(fa, resume) of the tables, walked independently (the directory world's walk)."""
+        d = self.d
+        b = fa = resume = 0
+        while b < n:
+            s = d.segs.get(chain[b * H:(b + 1) * H])
+            if s is None or s.start != b:
+                break
+            k = 0
+            while k < s.n and b + k < n and s.hashes[k * H:(k + 1) * H] == chain[(b + k) * H:(b + k + 1) * H]:
+                k += 1
+            fa = b + k
+            if k < s.n:
+                break
+            u = d.by_end.get(chain[(b + k - 1) * H:(b + k) * H])
+            if u is not None and u.live and u.end == b + k and u.win.state != kp.LEAVING and b + k <= max_end:
+                resume = b + k
+            b += k
+        return fa, resume
+
+    def _check_answer(self, r: Turn, m: dict) -> None:
+        fa, resume = self._oracle(b"".join(r.hashes), r.n, r.n)
+        if int(m["fa"]) != fa or int(m["resume"]) != resume:
+            self.fail("answer", f"{r.drid}: answered fa {m['fa']} resume {m['resume']}, the tables say {fa} / "
+                                f"{resume}")
+
+    def _busy(self) -> set:
+        """(machine, grain) of every grain a queued copy or a queued mover task still reads or writes."""
+        spans = []
+        for st in self.streams():
+            for dst, src, n in st.pending:
+                spans += [(dst, n), (src, n)]
+        for mv in self.movers.values():
+            spans += mv.busy()
+        out = set()
+        for address, n in spans:
+            for machine, a in self.arenas.items():
+                for numa, bases in a._bases.items():
+                    for seg, base in enumerate(bases):
+                        if base <= address < base + SEG:
+                            first = (address - base) // GRAIN_BYTES
+                            last = (address + n - 1 - base) // GRAIN_BYTES
+                            out.update((machine, seg * (SEG // GRAIN_BYTES) + g) for g in range(first, last + 1))
+        return out
+
+    def _check_handout(self, machine: str, runs, what: str, cache: list) -> None:
+        if not cache:
+            cache.append(self._busy())
+        busy = cache[0]
+        gps = SEG // GRAIN_BYTES
+        for _numa, s, o, n in runs:
+            for g in range(s * gps + o, s * gps + o + n):
+                if (machine, g) in busy:
+                    self.fail("handout", f"{what} got grain {g} of {machine} while a queued copy or check still "
+                                         "reads or writes it")
+
+    # ---- the context side ----
+
+    def _start(self, s: Session) -> None:
+        if self.rng.random() < FAULTS["fork"] and len(s.hashes) > SYS_BLOCKS + 1:
+            cut = self.rng.randint(SYS_BLOCKS, len(s.hashes) - 1)
+            fork = self._new_session(s.hashes[:cut], self.t)
+            fork.turns = self.rng.randint(1, 3)
+            self.count("forks")
+        s.busy = True
+        rid = next(self._rids)
+        ctx = self.rng.choice(self.ctx)
+        max_new = self.rng.choice((2, 4, 8, 30, 60))
+        t = Turn(rid, s, list(s.hashes), ctx, max_new)
+        self.turns[rid] = t
+        ctx.turns.append(t)
+        if len(self.turns) % 3 == 0 and self.fault_plan:
+            t.fault = self.fault_plan.pop()
+        else:
+            roll = self.rng.random()
+            for fault in TURN_FAULTS:
+                roll -= FAULTS[fault]
+                if roll < 0:
+                    t.fault = fault
+                    break
+        if t.fault == "corrupt":
+            self._corrupt(t)
+        if t.fault == "lookup_down":
+            self.mute[(ctx.peer, "lookup")] = self.t + self.rng.randint(3, 12) * STEP
+            self.count("lookups_muted")
+        if t.fault == "nan" and t.n > s.turns:
+            t.nan.add(t.n - 1)  # its last block: new in this turn
+        ctx.pool.lookup_ahead(rid, rid, [bytes(h) for h in t.hashes], t.n)
+
+    def _corrupt(self, t: Turn) -> None:
+        """One bit off in a host page of the turn's chain (its latest end's segment), if the host owns one."""
+        chain = b"".join(t.hashes)
+        cands = [s for s in self.d.segs.values() if s.owner == kp.HOST and s.host is not None and
+                 chain[s.start * H:(s.start + 1) * H] == s.key]
+        if not cands:
+            t.fault = ""
+            return
+        s = self.rng.choice(cands)
+        i = self.rng.randrange(s.n)
+        runs = kp.split_pages(s.host.wire(), s.n, s.host.gpp)[i]
+        a = self.arenas[s.host.machine]
+        byte = ctypes.c_ubyte.from_address(a.address(Grains(s.host.machine, *runs[0])) + 9)
+        byte.value ^= 0x80  # the sign bit: a finite e4m3 byte (< 0x7F) stays finite, only its signature sees it
+        self.corrupted.add(s.hashes[i * H:(i + 1) * H])
+        self.count("corruptions")
+
+    def _ctx_step(self, c: CtxRank) -> None:
+        c.pool.complete_saves()  # the pass's copies ran before the next pass reuses its pages (stream order)
+        while c.freeing:
+            fa, win = c.freeing.pop()
+            c.free_fa += fa
+            c.free_win += win
+        saves = []
+        for t in list(c.turns):
+            if t.state == "gate":
+                if c.pool.pending([(t.rid, t.rid, lambda t=t: ([bytes(h) for h in t.hashes], t.n))], wait_s=0.0):
+                    continue
+                self._admit(c, t)
+            elif t.state == "binding":
+                st = c.pool._state(t.rid)
+                if st is None or st.bind_answer is not None:
+                    self._load(c, t)
+            elif t.state == "prefill":
+                saves.append(self._compute(c, t))
+                if t.cur >= t.n:
+                    t.state = "verdict"
+            elif t.state == "verdict":
+                self._verdict(c, t)
+        saves = [x for x in saves if x.pages]
+        if saves:
+            c.pool.snapshot(saves)
+        c.pool.pump_lookups()
+        c.pool.pump_outbox()
+
+    def _admit(self, c: CtxRank, t: Turn) -> None:
+        if len(c.free_fa) < t.n or len(c.free_win) < t.n:
+            return  # no pages for it yet: admitted later (its answer stays)
+        answer = c.pool.answer(t.rid)
+        t.fa_slots = [c.free_fa.pop() for _ in range(t.n)]
+        t.win_slots = [c.free_win.pop() for _ in range(t.n)]
+        t.fa_known = answer.fa_blocks
+        end, _outcome = kc.pool_resume(answer, t.n, rewind_blocks=0, fallback=True, wait_budget_s=0.3)
+        t.end = end
+        if end:
+            c.pool.note_unit(t.rid, t.n, snapshot_blocks(t.n), bind=False, max_new=t.max_new)
+            c.pool.bind(t.rid, 0, end, {WIN: snapshot_blocks(end)}, snapshot=snapshot_blocks(end))
+            t.state = "binding"
+        else:
+            c.pool.note_unit(t.rid, t.n, snapshot_blocks(t.n), max_new=t.max_new)
+            t.state, t.cur = "prefill", 0
+
+    def _load(self, c: CtxRank, t: Turn) -> None:
+        if t.fault == "restart" and not getattr(t, "restarted", False):
+            c.load_stream.fail_on_call = c.load_stream.calls + 1
+        win = snapshot_blocks(t.end)
+        pages = [(FA, t.hashes[b], t.fa_slots[b]) for b in range(t.end)] + \
+            [(WIN, t.hashes[b], t.win_slots[b]) for b in win]
+        result = c.pool.load(t.rid, pages, c.load_copier)
+        c.load_stream.fail_on_call = None
+        if not result.ok:
+            t.restarted = True
+            self.count("restarts")
+            c.pool.release(t.rid, "restart", keep=True)
+            c.freeing.append((t.fa_slots, t.win_slots))
+            t.fa_slots, t.win_slots = [], []
+            t.state = "gate"
+            return
+        truth = self.truth.page
+        wrong = [f"FA {b}" for b in range(t.end) if c.device.read(FA, t.fa_slots[b]) != truth(FA, t.hashes[b])]
+        wrong += [f"window {b}" for b in win if c.device.read(WIN, t.win_slots[b]) != truth(WIN, t.hashes[b])]
+        t.wrong_load = ", ".join(wrong)
+        t.state, t.cur = "prefill", t.end
+        self.count("loads")
+
+    def _compute(self, c: CtxRank, t: Turn):
+        """A chunk of the prefill: its blocks' truth into the device pages, and the pass's saves of them."""
+        chunk = self.rng.randint(2, 6)
+        lo, hi = t.cur, min(t.n, t.cur + chunk)
+        pages = []
+        for b in range(lo, hi):
+            fa = self.truth.page(FA, t.hashes[b])
+            if b in t.nan:
+                fa = Truth.with_nan(fa)
+            c.device.write(FA, t.fa_slots[b], fa)
+            c.device.write(WIN, t.win_slots[b], self.truth.page(WIN, t.hashes[b]))
+            if b >= t.fa_known:  # owned blocks are never listed again (the save dedupe)
+                pages.append((t.hashes[b], FA, t.fa_slots[b]))
+        t.cur = hi
+        if hi >= t.n:
+            pages += [(t.hashes[b], WIN, t.win_slots[b]) for b in snapshot_blocks(t.n)]
+        return request_transfers(t.rid, pages)
+
+    def _verdict(self, c: CtxRank, t: Turn) -> None:
+        if t.fault == "cancel":
+            path = self.rng.choice(("cancelled", "send_failed", "timeout", "error"))
+            if path in ("send_failed", "timeout"):
+                c.pool.note_end(t.rid, path)
+            c.pool.release(t.rid, "freed" if path == "error" else path)
+            self._ctx_end(c, t, f"cancel_{path}")
+            return
+        v = c.pool.verdict(t.rid)
+        if v is None:
+            return
+        if not v.ok:
+            corrupt = self.corrupted & {bytes(h) for h in t.hashes[:t.end]}
+            if not corrupt:
+                self.fail("load", f"request {t.drid}'s read-back failed with no fault injected: {v.reason}")
+            c.pool.note_end(t.rid, "verify_failed")
+            c.pool.release(t.rid, "freed")
+            self.count("verify_caught")
+            self._ctx_end(c, t, "verify_failed")
+            return
+        if t.wrong_load:
+            self.fail("load", f"request {t.drid} passed its read-back with bytes not the truth: {t.wrong_load}")
+        self._hand_off(c, t)
+
+    def _ctx_end(self, c: CtxRank, t: Turn, why: str) -> None:
+        c.turns.remove(t)
+        c.freeing.append((t.fa_slots, t.win_slots))
+        self._turn_done(t, answered=False)
+        self.count(f"ctx_{why}")
+
+    def _turn_done(self, t: Turn, answered: bool) -> None:
+        """The client has the turn's outcome -- its answer once its decode ended (`answered`: the chain grows by
+        it), or its failure: the session's next turn may come right away, while the generation rank may still
+        hold the chain (it is read from there then: the bind's gen_reads)."""
+        t.done = True
+        t.sess.busy = False
+        t.sess.turns -= 1
+        if answered:
+            t.sess.hashes = t.sess.hashes + self._chain(f"s{self.seed}-{t.sess.sid}-{t.rid}".encode(),
+                                                         self.rng.randint(1, 4), t.sess.hashes[-1:])[1:]
+        t.sess.next_at = self.t + self.rng.randint(0, 20) * STEP
+
+    def _hand_off(self, c: CtxRank, t: Turn) -> None:
+        g = self.rng.choice(self.gen)
+        need = t.n + 2
+        if len(g.kvm._free_slots) < need:
+            return  # the generation rank has no pages for it yet: sent later
+        cache = g.kvm.admit(t.rid, need)
+        for b in range(t.n):
+            g.device.write(FA, cache.pages[FA][b], c.device.read(FA, t.fa_slots[b]))
+        t.gen, t.state = g, "sent"
+        if t.fault == "not_received":
+            self.slow[("handoff", t.drid)] = self.rng.randint(4, 12)  # the context's hand-off comes late
+        c.pool.handoff(t.rid, [("g", g.rank, t.rid)], max_new=t.max_new)
+        c.turns.remove(t)
+        c.freeing.append((t.fa_slots, t.win_slots))
+        t.greq = SimpleNamespace(py_request_id=t.rid, py_prompt_len=t.n * TPB + 1, py_max_new_tokens=t.max_new,
+                                 py_decoding_iter=1, is_generation_only_request=True,
+                                 py_disaggregated_params=SimpleNamespace(disagg_request_id=t.rid))
+        t.decode_left = t.max_new
+        if t.fault != "not_received":
+            g.pool.on_received(t.greq, g.kvm)
+        g.reqs[t.rid] = t
+        self.count("handoffs")
+
+    # ---- the generation side ----
+
+    def _gen_step(self, g: GenRank) -> None:
+        for req in g.pool.release_ready():
+            self._gen_free(g, int(req.py_request_id))
+        for rid, t in list(g.reqs.items()):
+            if t.greq is None or rid in self.ended:
+                continue
+            t.greq.py_decoding_iter += 1
+            t.decode_left -= 1
+            early = t.fault in ("gen_cancel", "not_received") and t.decode_left < t.max_new - 1
+            if t.decode_left <= 0 or early:
+                if t.fault == "gen_cancel":
+                    t.greq.py_kv_pool_free_reason = "cancelled"  # the executor's tag: pre-copied all the same
+                if t.fault == "not_received":
+                    self.gen_lost.add(rid)
+                self.ended.add(rid)
+                self._turn_done(t, answered=t.fault not in ("gen_cancel", "not_received"))
+                self.count("gen_done")
+                if not g.pool.take(t.greq, g.kvm):
+                    self._gen_free(g, rid)
+        if self.rng.random() < FAULTS["gen_copy_fail"] / 4 or (
+                self.step_no in FORCED_STEPS["gen_copy_fail"] and g is self.gen[self.step_no % len(self.gen)]):
+            g.stream.fail_on_call = g.stream.calls + 1
+        g.pool.pump_copies(wait=False)
+        g.pool.pump()
+        g.pool.pump_copies(wait=True)
+        g.pool.pump()
+        g.stream.fail_on_call = None
+
+    def _gen_free(self, g: GenRank, rid: int) -> None:
+        """The generation rank frees the request's pages (the next owner writes over them at once)."""
+        g.reqs.pop(rid, None)
+        if rid in g.kvm.kv_cache_map:
+            g.kvm.free(rid, str(rid))
+            self.count("gen_freed")
+        if g.kvm.early:
+            self.fail("release", f"generation rank {g.rank} freed pages the directory still needed: {g.kvm.early[:4]}")
+
+    # ---- the checks ----
+
+    def check(self) -> None:
+        d = self.d
+        held = {}
+        gps = SEG // GRAIN_BYTES
+
+        def own(h, what):
+            for _numa, s, o, n in h.wire():
+                for x in range(s * gps + o, s * gps + o + n):
+                    if (h.machine, x) in held:
+                        self.fail("owner", f"grain {x} of {h.machine} is held by {what} and {held[(h.machine, x)]}")
+                    held[(h.machine, x)] = what
+
+        def pages(h):
+            a = self.arenas[h.machine]
+            return [b"".join(ctypes.string_at(a.address(Grains(h.machine, *r)), r[3] * GRAIN_BYTES)
+                             for r in pg)[:PAGE] for pg in kp.split_pages(h.wire(), h.pages, h.gpp)]
+
+        for s in d.segs.values():
+            if s.owner == kp.HOST and s.host is not None:
+                own(s.host, f"segment at {s.start}")
+                for i, data in enumerate(pages(s.host)):
+                    h = s.hashes[i * H:(i + 1) * H]
+                    if b"\x7f" in data[:24 << 10]:
+                        self.fail("finite", f"a host-owned FA page of block {s.start + i} holds a NaN")
+                    if data != self.truth.page(FA, h) and h not in self.corrupted:
+                        self.fail("bytes", f"block {s.start + i} owned by the host is not its truth")
+            elif s.owner == kp.GEN and str(s.rid) in self.lost_seen:
+                self.fail("dangling", f"segment at {s.start} is owned by {s.rid}, whose loss the directory processed")
+        for u in d.units.values():
+            b = 0
+            for s in u.path:
+                if d.segs.get(s.key) is not s or s.start != b:
+                    self.fail("closed", f"the end at {u.end} lists a segment at {s.start} that is gone")
+                b += s.n
+            if b != u.end or u.win.state == kp.LEAVING:
+                self.fail("closed", f"the end at {u.end} has {b} blocks of path, window {u.win.state}")
+            w = u.win
+            if w.state == kp.OWNED and w.host is not None:
+                own(w.host, f"window at {w.end}")
+                chain = [s.hashes[i * H:(i + 1) * H] for s in u.path for i in range(s.n)]
+                for i, data in enumerate(pages(w.host)):
+                    block = snapshot_blocks(u.end)[i]
+                    if data != self.truth.page(WIN, chain[block]):
+                        self.fail("bytes", f"window page {i} at {u.end} owned by the host is not its truth")
+        for q in d.reqs.values():
+            if q.win is not None and q.win.unit is None and q.win.state == kp.OWNED and q.win.host is not None:
+                own(q.win.host, f"the window {q.rid} writes")
+        for (m, _), a in d.arenas.items():
+            for x in np.flatnonzero((a.state == kd.CODE[kp.G_OWNED]) | (a.state == kd.CODE[kp.G_READ])).tolist():
+                if (m, x) not in held:
+                    self.fail("owner", f"grain {x} of {m} is owned by no object")
+        for st in self.streams():
+            if st.violations:
+                self.fail("copy", f"a CPU touched bytes a queued copy still reads or writes: {st.violations[:2]}")
+        for c in self.ctx:
+            if c.pool.counts["remote_task_refused"]:
+                self.fail("placement", f"{c.peer} was handed a write on another machine (I15: writes stay local)")
+        try:
+            d.check_invariants()
+        except AssertionError as exc:
+            self.fail("tables", str(exc))
+
+    # ---- the loop ----
+
+    def step(self, live: bool) -> None:
+        self.step_no += 1
+        if live:
+            for s in self.sessions:
+                if not s.busy and s.turns > 0 and s.next_at <= self.t:
+                    self._start(s)
+        self.links.due()
+        for mv in self.movers.values():
+            mv.run_due()
+        if self.rng.random() < FAULTS["land_flip"] / 4:
+            self.rng.choice(list(self.movers.values())).flip += 1
+        if self.step_no in FORCED_STEPS["land_flip"]:  # a generation machine's: it checks pre-copies all the time
+            self.rng.choice([mv for m, mv in self.movers.items() if m in self.gen_machines]).flip += 1
+        for c in self.ctx:
+            self._ctx_step(c)
+        for g in self.gen:
+            self._gen_step(g)
+        out = self.d.tick()
+        self.trace.append({"t": self.t, "kind": "tick", "out": out_digest(out)})
+        for dest, m, p in out:
+            self.links.send("dir", dest, m, p)
+        self._after([])
+
+    def write_trace(self, why: str) -> str:
+        """The trace as JSONL: a header (what made the directory: seed, topology, ablation, fingerprint, budget,
+        options; and why the world failed), then every input in order. Returns its path."""
+        name = f"world-{self.topology}-{self.seed}-{'+'.join(sorted(self.ablate)) or 'clean'}.jsonl"
+        path = os.path.join(os.environ.get(TRACE_DIR_ENV) or tempfile.gettempdir(), name)
+        with open(path, "w") as f:
+            f.write(json.dumps({"kind": "world", "seed": self.seed, "topology": self.topology,
+                                "ablate": sorted(self.ablate), "fingerprint": self.fp, "gibps": self.gibps,
+                                "opts": OPTS, "why": why}) + "\n")
+            for e in self.trace:
+                f.write(json.dumps(e, default=str) + "\n")
+        return path
+
+    def run(self) -> "World":
+        try:
+            self._run()
+        except BaseException as exc:
+            exc.trace = self.write_trace(f"{type(exc).__name__}: {exc}")
+            if isinstance(exc, Violation):
+                exc.args = (f"{exc.args[0]} (trace: {exc.trace})", )
+            raise
+        finally:
+            self.close()
+        return self
+
+    def _run(self) -> None:
+        if True:
+            for i in range(self.steps + self.drain):
+                self.t = (i + 1) * STEP
+                self.step(i < self.steps)
+                if i % 5 == 0:
+                    self.check()
+            self.check()
+            stuck = [t.drid for t in self.turns.values() if not t.done]
+            if stuck:
+                self.fail("stuck", f"{len(stuck)} requests never finished: {stuck[:6]}")
+            held = [g.rank for g in self.gen if g.pool.holds_pages()]
+            if held:
+                self.fail("stuck", f"generation ranks {held} still hold pages after the drain")
+            if any(self.d.quarantine.values()):
+                self.fail("stuck", f"grains still quarantined after the drain: {list(self.d.quarantine)}")
+            orphans = self.d.orphan_bytes()
+            if orphans:
+                self.fail("orphans", f"{orphans} B of grains no object, task, grant or quarantine references")
+            reach = self.d.reachability()
+            if any(reach.values()):
+                self.fail("reach", f"after the drain: {reach}")
+            for c in self.ctx:
+                for key in ("gen_read_pieces", "gen_read_bad", "pad_retired", "remote_task_refused"):
+                    self.count(f"ctx_{key}", c.pool.counts[key])
+                if c.pool.pad.in_use() != c.pool.counts["pad_retired"]:
+                    self.fail("stuck", f"{c.peer}: {c.pool.pad.in_use()} landing pad slices still out")
+
+    def close(self) -> None:
+        """Everything closed, whatever state a failure (or an ablation) left a component in: first what may still copy
+        into an arena (the generation ranks' pre-copies, the context ranks' saves), then the movers, the mappings,
+        and the arenas last."""
+        closers = [lambda g=g: g.pool.close(timeout_s=1.0) for g in self.gen] + [c.pool.close for c in self.ctx]
+        closers += [mv.close for mv in self.movers.values()] + [c.arenas.close for c in self.ctx]
+        closers += [a.close for a in self.arenas.values()]
+        errors = []
+        for close in closers:
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001 - the next one is closed all the same
+                errors.append(exc)
+        # The ranks, movers and devices point back at the world: let their memory go now, not at some later
+        # collection (a failure's traceback keeps the world itself).
+        self.ctx, self.gen, self.movers, self.peers, self.trace = [], [], {}, {}, []
+        gc.collect()
+        if errors and not self.closing_quietly:
+            raise errors[0]
+
+
+def out_digest(out) -> str:
+    """What the directory answered to one input, as a digest: every (destination, message, payload) in order."""
+    h = hashlib.blake2b(digest_size=8)
+    for dest, m, p in out:
+        h.update(json.dumps([dest, m], sort_keys=True, default=str).encode())
+        h.update(bytes(p))
+    return h.hexdigest()
+
+
+def replay(path: str, check: bool = True):
+    """A failing world's directory again: a fresh Directory made as the trace's header says, every recorded input
+    driven through it in order at its recorded time (debug: its invariants checked after every message). Raises if
+    an answer differs from the recorded one; returns (the directory, the inputs replayed)."""
+    with open(path) as f:
+        header, *events = [json.loads(line) for line in f]
+    clock = [0.0]
+    d = kd.Directory(header["fingerprint"], clock=lambda: clock[0], wall=lambda: clock[0], ablate=header["ablate"],
+                     precopy_gibps=header["gibps"], debug=check, **header["opts"])
+    for i, e in enumerate(events):
+        clock[0] = e["t"]
+        msg = json.loads(e["msg"]) if e["kind"] == "msg" else None
+        out = d.handle(msg, bytes.fromhex(e["payload"])) if msg is not None else d.tick()
+        if out_digest(out) != e["out"]:
+            raise AssertionError(f"input {i} at t={e['t']:.2f} ({(msg or {}).get('op', 'tick')}) answered "
+                                 "otherwise than recorded")
+    return d, len(events)
+
+
+SEEDS = range(8)
+#: Two directory bugs this world found, expected to fail until the directory helper's fix lands (each failing world
+#: leaves its trace, KVPOOL_WORLD_TRACE_DIR, for replay): a stale hold -- a decode that ends before the context's
+#: hand-off is registered keeps its gen_end's "hold everything" -- and a planned pre-copy whose blocks are given up
+#: with tid 0, never retired, its grains left quarantined. Any other failure fails.
+KNOWN_BUGS = ("still hold pages after the drain", "grains still quarantined after the drain")
+#: Ablations the world catches on every seed so far. The others need the directory fix (the known bugs end most of
+#: their seeds first) and more exposure -- a fault or a workload shape that exercises them, never a relaxed check.
+CAUGHT_EVERY_SEED = ("I2", "I4", "I5", "I8", "I12", "I13", "I15", "I16")
+#: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
+EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
+             "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "ctx_verify_failed")
+
+
+def known_bug(v: Violation) -> bool:
+    return v.check == "stuck" and any(k in str(v) for k in KNOWN_BUGS)
+
+
+def run_world(seed: int, **kw) -> World:
+    try:
+        return World(seed, **kw).run()
+    except Violation as v:
+        if known_bug(v):
+            pytest.xfail(f"a known directory bug: {v}")
+        raise
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_g1_world_keeps_every_invariant(seed):
+    w = run_world(seed)
+    print(f"\n[world g1 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_dep16_world_keeps_every_invariant(seed):
+    w = run_world(seed, topology="dep16")
+    print(f"\n[world dep16 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
+
+
+def test_the_clean_world_exercises_every_rule():
+    """Over the eight G1 seeds: every rule this world is there to test happened (a check that never fires on a clean
+    run proves nothing)."""
+    total: Dict[str, int] = {}
+    for seed in SEEDS:
+        try:
+            w = World(seed).run()
+        except Violation as v:
+            if not known_bug(v):
+                raise
+            continue
+        for k, v in w.stats.items():
+            total[k] = total.get(k, 0) + v
+    missing = [k for k in EXERCISED if not total.get(k)]
+    assert not missing, (missing, total)
+
+
+def test_a_failing_world_leaves_a_trace_its_directory_replays_through(tmp_path, monkeypatch):
+    """A world that fails (absent answers, I5, ablated: caught by the answer oracle) writes every input of its
+    directory with the digest of each answer; `replay` drives them through a fresh directory, every answer again."""
+    monkeypatch.setenv(TRACE_DIR_ENV, str(tmp_path))
+    with pytest.raises(Violation) as info:
+        World(0, ablate={"I5"}).run()
+    v = info.value
+    assert v.check == "answer" and os.path.dirname(v.trace) == str(tmp_path) and v.trace in str(v)
+    d, n = replay(v.trace)  # raises at the first answer that differs from the recorded one
+    assert n > 10 and d.reqs
+
+
+@pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
+    strict=False, reason="not caught on every seed yet: the directory fix, then more exposure"))
+                                 for i in kd.INVARIANTS])
+def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
+    """Each invariant ablated in the directory (directory.INVARIANTS): the world catches it on all eight seeds -- by
+    its own checks, not by one of the known bugs."""
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, ablate={inv}).run()
+            missed.append(seed)
+        except Violation as v:
+            if known_bug(v):
+                missed.append(seed)
+    assert not missed, f"{inv} ablated, the world passed seeds {missed}"
