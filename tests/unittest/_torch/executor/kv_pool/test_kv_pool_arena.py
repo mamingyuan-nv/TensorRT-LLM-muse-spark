@@ -477,3 +477,17 @@ def test_device_arenas_are_sized_by_the_lenders_rule_from_free_memory_after_warm
     assert not ka.is_device_location(1) and ka.location_device(ka.device_location(7)) == 7
     with pytest.raises(ka.ArenaError):
         ka.location_device(1)
+
+
+def test_an_anonymous_arena_that_cannot_be_pre_faulted_is_refused_whole_never_shrunk(monkeypatch):
+    real = ka._libc.madvise
+
+    def madvise(address, length, advice):
+        if advice == ka.MADV_POPULATE_WRITE:
+            ctypes.set_errno(12)  # ENOMEM: the node has no room for it
+            return -1
+        return real(address, length, advice)
+
+    monkeypatch.setattr(ka._libc, "madvise", madvise)
+    with pytest.raises(ka.ArenaError, match="pre-faulting .* failed: Cannot allocate memory"):
+        ka.AnonArena.create("m0", {0: 2 * SEG}, segment_bytes=SEG, lock=False)
