@@ -37,6 +37,7 @@ __extra_import_path__ = ["."]
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
@@ -272,15 +273,13 @@ def test_a_plan_that_leaves_pages_is_asked_again_once_its_copies_ran(world):
 
 def test_the_per_step_quota_is_the_same_on_every_rank_whatever_its_load(world):
     w = world(ranks=16, pages_per_step=4, lead_s=0.0, segments=16)
-    batches = {r: [] for r in range(16)}
-    for r, copier in enumerate(w.copiers):
-        submit = copier.submit
+    batches = {r: [] for r in range(16)}  # pages of each step's batch, as the data path is handed them
+    for r, pool in enumerate(w.pools):
+        def counting(pieces, r=r, submit=pool.path.submit):
+            batches[r].append(sum(hi - lo for _, lo, hi in pieces))
+            return submit(pieces)
 
-        def counting(dsts, srcs, sizes, *, page_ends=None, source=None, then=None, r=r, submit=submit):
-            batches[r].append(len(page_ends))
-            return submit(dsts, srcs, sizes, page_ends=page_ends, source=source, then=then)
-
-        copier.submit = counting
+        pool.path.submit = counting
     rid = 100
     for r in range(16):  # different loads: 1-4 requests, 24-32 pages a rank, some ended (held tails)
         for k in range(1 + r % 4):
@@ -726,6 +725,7 @@ def test_the_first_gen_end_names_the_unit_s_generation_and_the_pages_it_still_ho
     generation and this rank's page of every prompt block it still holds (-1: landed already, not readable here); it
     is sent again until an answer heard it, never after. A request freed at its end names nothing readable."""
     w = world(pages_per_step=2, lead_s=0.0, task_pages=2)
+    w.pool.readable = True  # as with a gen source whose registration the hello described
     done = w.request(70, blocks=4, max_new=2)  # lands during its decode: freed at its end
     w.receive(done)
     w.until(lambda: not w.pool._reqs[70].pending())
@@ -750,6 +750,13 @@ def test_the_first_gen_end_names_the_unit_s_generation_and_the_pages_it_still_ho
     w.pool._send_end(st, w.t)  # asked once more after it was heard: nothing named
     assert w.clients[0].ops("gen_end")[-1] == {"rid": "71", "gen": ["g", 0, 71]}
     assert w.pool.counts["gen_end_named_pages"] == 4 * len(named)
+    w.pool.readable = False  # no gen source (or its pieces changed): nothing is named readable
+    unread = w.request(72, blocks=4, max_new=1000)
+    w.receive(unread)
+    w.step(1)
+    assert not w.terminate(unread)
+    w.pool.pump()
+    assert [f["pages"] for f in w.clients[0].ops("gen_end") if f["rid"] == "72"][0] == {}
 
 
 def test_past_the_decode_end_the_pre_copy_keeps_the_strict_quota_ended_chains_first_then_by_due_time(world):
@@ -905,6 +912,107 @@ def test_the_step_log_has_a_line_per_step_with_pre_copy_work_with_its_burst_its_
     iters = [int(b["iter"]) for b in body]
     assert iters == sorted(iters) and len(iters) == len(set(iters))
     assert w.pool.stats()["step_log"] == {"path": log.path, "lines": log.lines, "dropped": 0}
+
+
+def test_the_driver_batch_copy_releases_the_gil_in_its_call():
+    """2127844: ~20k copies a step cost +1.0 % with the GIL released in the call, +21.5 % (p99 +70 %) held. The batch
+    call comes from ctypes.CDLL, whose calls release it: a Python thread runs on while it does. Here the call is
+    libc's nanosleep -- it reads the destinations array as its timespec (0 s, 200 ms) -- and a PyDLL function, which
+    would hold the GIL, is refused."""
+    import ctypes
+    import threading
+    import time
+
+    def progress_during(call):
+        n, stop = [0], threading.Event()
+
+        def spin():
+            while not stop.is_set():
+                n[0] += 1
+
+        t = threading.Thread(target=spin)
+        t.start()
+        time.sleep(0.02)
+        before = n[0]
+        call()
+        after = n[0]
+        stop.set()
+        t.join()
+        return after - before
+
+    engine = gs.DriverBatchCopy(fn=ctypes.CDLL(None).nanosleep)
+    released = progress_during(lambda: engine.copy([0, 200_000_000], [0, 0], [1, 1], 0))
+    held = ctypes.PyDLL(None).nanosleep
+    with pytest.raises(ValueError, match="GIL"):
+        gs.DriverBatchCopy(fn=held)
+    held.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    req = (ctypes.c_long * 2)(0, 200_000_000)
+    blocked = progress_during(lambda: held(req, None))  # the same sleep with the GIL held: the thread stops
+    assert released > 10 * blocked, (released, blocked)  # held: at most a switch interval of the 200 ms
+
+
+def test_copies_follow_on_both_sides_merge_and_a_step_stays_within_the_copy_cap(world, monkeypatch):
+    """Fewer driver copies: pieces of a page that follow each other on the device (same stride) and in the grain are
+    one copy (the template), and so are the step's copies of consecutive pages whose bytes follow on both sides; a
+    step never takes more pages than MAX_STEP_COPIES copies need -- the rest waits for the next step, counted
+    (copies_capped) -- and every batch stays within it."""
+    tpl = gs.CopyTemplate.of([(1 << 30, 64 << 10, 16 << 10), ((1 << 30) + (16 << 10), 64 << 10, 48 << 10)])
+    assert tpl.copies_per_page == 1  # region 1 follows region 0 on the device for every slot
+    apart = gs.CopyTemplate.of([(1 << 30, 16 << 10, 16 << 10), (2 << 30, 48 << 10, 48 << 10)])
+    assert apart.copies_per_page == 2  # two pools: a copy each
+    one = gs.CopyTemplate.of([(1 << 30, 64 << 10, 64 << 10)])
+    d, src, z = one.plan(np.asarray([5, 6, 7, 9]), np.asarray([3 << 20, (3 << 20) + (64 << 10),
+                                                                (3 << 20) + (128 << 10), 9 << 20]))
+    md, ms, mz = gs.merge_copies(d, src, z)
+    assert mz.tolist() == [192 << 10, 64 << 10] and md.tolist() == [3 << 20, 9 << 20]  # slots 5-7 into 3 grains
+    monkeypatch.setattr(gs, "MAX_STEP_COPIES", 8)  # 4 pages of this layout's 2 copies
+    w = world(pages_per_step=8, lead_s=0.0, task_pages=4)
+    sizes = []
+    submit = w.copiers[0].submit
+
+    def counting(dsts, srcs, sizes_, *, page_ends=None, source=None, then=None):
+        sizes.append(len(sizes_))
+        return submit(dsts, srcs, sizes_, page_ends=page_ends, source=source, then=then)
+
+    w.copiers[0].submit = counting
+    req = w.request(97, blocks=16, max_new=1)
+    w.receive(req)
+    assert not w.terminate(req)
+    w.until(lambda: w.freed_rids == [97])
+    assert sizes and max(sizes) <= 8 and w.pool.counts["copies_capped"] >= 3 and landed_all(w, 97)
+    assert w.pool.stats()["copies"]["max"] <= 8 and w.kvms[0].early == []
+
+
+def test_a_change_of_the_pool_s_pieces_after_the_nic_registration_makes_this_rank_s_pages_unreadable(world):
+    """Rule a: a KV cache manager v2 pool's pieces are pinned for its life (only adjust(), with
+    enable_kv_pool_rebalance, re-maps them, and then the source is refused). The audit compares the piece map with the
+    registered one once a second: a change is loud (gen_source_remapped, a violation) and nothing is named readable
+    from then on; a failed registration counts gen_source_failed and names nothing either."""
+    spans = [[1 << 30, 4 << 20, 0]]
+    now = {"spans": [list(sp) for sp in spans]}
+    w = world(pages_per_step=4, lead_s=0.0)
+    w.pool.source = SimpleNamespace(kind="nixl", spans=spans, register_s=0.5, error=None, close=lambda: None)
+    w.pool.readable, w.pool._spans_now = True, lambda: now["spans"]
+    w.step(int(gs.AUDIT_PERIOD_S / 0.05) + 1)
+    assert w.pool.readable and "gen_source_remapped" not in w.pool.counts
+    now["spans"] = [[1 << 30, 2 << 20, 0]]  # shrunk: pieces unmapped at its end
+    w.step(int(gs.AUDIT_PERIOD_S / 0.05) + 1)
+    assert not w.pool.readable and w.pool.counts["gen_source_remapped"] == 1
+    assert w.pool.counts["audit_violations"] == 1 and w.pool.stats()["gen_source"]["readable"] is False
+    req = w.request(98, blocks=4, max_new=1000)
+    w.receive(req)
+    w.step(1)
+    assert not w.terminate(req)
+    w.pool.pump()
+    assert [f["pages"] for f in w.clients[0].ops("gen_end") if f["rid"] == "98"][0] == {}
+    assert gs.gen_source_refusal(SimpleNamespace(enable_kv_pool_rebalance=True)) is not None
+    assert gs.gen_source_refusal(SimpleNamespace(enable_kv_pool_rebalance=False)) is None
+    failed = gs.GenPool(directory=w.pool.directory, layout=w.layout, fa_regions=[(a, n, n) for a, n in
+                                                                               w.devices[0].regions(FA, 0)],
+                        machine="m1", gen=("g", 9), arenas=w.arenas, copier=w.copiers[0], tunables=w.tun,
+                        threads=False, source_error="the registration did not finish in 300 s")
+    assert not failed.readable and failed.counts["gen_source_failed"] == 1
+    assert failed.stats()["gen_source"]["error"] == "the registration did not finish in 300 s"
 
 
 # ---------------------------------------------------------------------------------------------------------------
