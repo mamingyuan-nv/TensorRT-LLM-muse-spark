@@ -379,3 +379,53 @@ def test_the_nixl_pull_source_reads_a_generation_ranks_pages_through_a_real_agen
         assert pad.tobytes() == want and src.counts["reads"] == 1 and src.counts["read_errors"] == 0
     finally:
         src.close()
+
+
+def test_the_mover_by_path_serves_pulls_through_its_own_nixl_agent(tmp_path, monkeypatch):
+    """mover.py run by path (serve(), attach then plan, no directory) with a gen_source: its NIXL agent is made and
+    its pads registered before it serves (`pulls`, `pad_runs` on its serving line), still without tensorrt_llm; a
+    pull from a generation rank it has no source of is answered `failed` -- never refused, never checked."""
+    import json
+    import signal
+    import subprocess
+
+    _real_nixl()
+    extra = os.environ.get("KVPOOL_TEST_NIXL_PATH", "").strip()
+    env = dict(os.environ)
+    if extra:
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (env.get("PYTHONPATH", ""), extra) if p)
+    layout = small_layout()
+    sock = f"/tmp/kvpm-{os.getpid()}-pull.sock"  # AF_UNIX paths are short; the file itself is empty
+    cfg = dict(mover_config(2, 2, pad_grains=4), machine="m0", arena="anon", numa_bytes={"0": 4 * SEG},
+               segment_bytes=SEG, layout=km.layout_doc(layout), socket=sock, threads=1,
+               gen_source={"kind": "nixl", "ucx_tls": os.environ.get("KVPOOL_TEST_UCX_TLS", "tcp,sm,self")})
+    (tmp_path / "mover.json").write_text(json.dumps(cfg))
+    script = os.path.join(os.path.dirname(km.__file__), "mover.py")
+    with open(tmp_path / "mover.out", "w") as out:
+        proc = subprocess.Popen([sys.executable, "-B", script, "--config", str(tmp_path / "mover.json"),
+                                 "--no-directory"], stdout=out, stderr=subprocess.STDOUT, env=env)
+    try:
+        deadline, serving = time.monotonic() + 60, None
+        while serving is None and proc.poll() is None and time.monotonic() < deadline:
+            for line in (tmp_path / "mover.out").read_text().splitlines():
+                if line.startswith("{") and '"serving"' in line:
+                    serving = json.loads(line)
+            time.sleep(0.05)
+        assert serving is not None, (tmp_path / "mover.out").read_text()[-3000:]
+        assert serving["pulls"] == "nixl" and serving["pad_runs"] >= 1 and serving["tensorrt_llm"] is False
+        twin = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
+        export = km.hello_export(twin, mover_config(2, 2, pad_grains=4))  # the same carve as the mover's
+        twin.close()
+        link = km.MoverLink(sock, fingerprint=layout.fingerprint(), rank=0, role="ctx")
+        try:
+            got, done = [], threading.Event()
+            link.post(pull(export, [1]), km.pack_sigs([7]),
+                      on_result=lambda op, fields, payload: (got.append(fields), done.set()))
+            assert done.wait(30)
+            assert got[0]["pull"] == "failed" and "no NIXL source of generation rank g/0" in got[0]["error"]
+        finally:
+            link.close()
+    finally:
+        proc.send_signal(signal.SIGINT)
+        rc = proc.wait(timeout=60)
+    assert rc == 0, (tmp_path / "mover.out").read_text()[-3000:]
