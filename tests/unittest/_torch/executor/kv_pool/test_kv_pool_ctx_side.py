@@ -415,6 +415,25 @@ def test_a_window_without_its_write_target_is_given_up_failed_then_drained():
         w.close()
 
 
+def test_a_pass_waits_for_write_targets_not_in_yet_once_not_per_request():
+    """Ten requests whose write binds the directory does not answer, their windows in one pass: the executor thread
+    waits the write-wait budget once for the pass, then gives every one of those windows up."""
+    w = World(tunables=tun(write_wait_s=0.05))
+    try:
+        w.client.hold.add("bind")
+        hashes = {rid: chain(8, 30 + rid) for rid in range(10)}
+        for rid, h in hashes.items():
+            w.pool.lookup_ahead(rid, 700 + rid, h, 7)
+            w.pool.note_unit(rid, 8, snapshot_blocks(8))
+        w.pump()
+        saves = [request_transfers(rid, [(h[b], WIN, 32 + b) for b in snapshot_blocks(8)]) for rid, h in hashes.items()]
+        started = time.monotonic()
+        w.pool.snapshot(saves)
+        assert time.monotonic() - started < 0.3 and w.pool.counts["win_given_up"] == 10
+    finally:
+        w.close()
+
+
 def test_a_lost_request_reports_its_writes_in_flight_drained_once_they_ran():
     """`lost` while the window's copies are still queued says drained false: the directory keeps the grains
     quarantined to this rank until `copied` drained comes, after the copies ran."""
@@ -545,6 +564,12 @@ def test_a_released_request_id_is_the_directorys_definitive_no_and_never_retried
     answer = w.pool.answer(12)
     assert answer.status == "gone" and answer.resume == 0 and w.pool.counts["lookup_gone"] == 1
     assert len([f for f in w.sent("lookup") if f["rid"] == "112"]) == 1
+    w.pool.note_unit(12, 10, snapshot_blocks(10))  # it runs without the pool: no bind, nothing signed under its id
+    save_pass(w, 12, hashes, range(4), seed=1)
+    w.pool.complete_saves()
+    w.pump()
+    assert not [f for f in w.sent("bind") if f["rid"] == "112"] and not [h for h, _f, _p in w.mover.ops("sig")
+                                                                          if h["rid"] == "112"]
 
 
 def test_a_directory_timeout_at_bind_is_retried_then_fails_the_load_softly():

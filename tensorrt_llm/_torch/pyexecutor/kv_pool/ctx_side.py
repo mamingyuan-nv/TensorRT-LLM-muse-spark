@@ -715,6 +715,7 @@ class _Pass:
     windows: List[_Req]  # requests whose window snapshot is whole with this pass: it is signed next
     fa_tasks: List[Tuple[_Req, int]]  # copy mode: (request, fa_write task) whose pages are all in with this pass
     touched: List[Tuple[_Req, List[int]]]  # (request, its fa_write tasks) the pass wrote window or FA pages of
+    write_deadline: Optional[float] = None  # until when the pass waits for write targets not in yet
 
 
 class CtxPool:
@@ -1010,8 +1011,15 @@ class CtxPool:
                     self.counts["end_mismatch"] += 1
                     _warn(self.counts["end_mismatch"], f"request {st.drid}: its prompt ends at block {end_block}, its "
                           f"chain at {st.blocks}: no window is saved")
-            if bind and not st.bind_id and st.write is None and not st.write_final and not st.lost_sent:
+            if bind and not st.bind_id and st.write is None and not st.write_final and not st.lost_sent and \
+                    not self._refused_locked(st):
                 self._queue_bind_locked(st, 0)
+
+    @staticmethod
+    def _refused_locked(st: _Req) -> bool:
+        """The directory answered the request's lookup gone or refused: a released id, or this id bound to another
+        chain. Nothing of it is bound or signed (a signature under this id would land on that other chain)."""
+        return st.answer is not None and st.answer.status != OK
 
     def bind(self, rid: int, first: int, end: int, windows: Optional[Mapping[int, Sequence[int]]] = None, *,
              snapshot: Sequence[int] = ()) -> int:
@@ -1489,14 +1497,17 @@ class CtxPool:
 
     # ---- 4. saves (the executor thread's wait_for_save; the save completer) ----
 
-    def _write_for(self, st: _Req) -> Optional[WriteTarget]:
-        """The request's window write target; not in yet, waited for a bounded moment (executor thread, no lock)."""
+    def _write_for(self, st: _Req, step: "_Pass") -> Optional[WriteTarget]:
+        """The request's window write target; not in yet, waited for within the pass's one write-wait budget
+        (executor thread, no lock: a slow directory delays a pass by that budget at most, however many requests)."""
         if st.write is not None or st.write_final:
             return st.write
-        started = self._clock()
+        now = time.monotonic()
+        if step.write_deadline is None:
+            step.write_deadline = now + self.tun.write_wait_s
         self.counts["write_waits"] += 1
-        st.write_event.wait(self.tun.write_wait_s)
-        self.wait_s["write"] += self._clock() - started
+        st.write_event.wait(max(0.0, step.write_deadline - now))
+        self.wait_s["write"] += time.monotonic() - now
         return st.write
 
     def snapshot(self, saves: Sequence[Any], *, order_after: Optional[Callable[[], None]] = None,
@@ -1514,7 +1525,7 @@ class CtxPool:
                 st = self._state(entry.request_id)
                 if st is None:
                     continue  # not in the pool (it bypassed the lookup): nothing of it is signed
-                if st.lost_sent:
+                if st.lost_sent or self._refused_locked(st):
                     self.counts["save_after_lost"] += len(entry.pages)
                     continue
                 st.writes_inflight += 1  # nothing of this pass may land unseen past a `lost` (drained)
@@ -1551,7 +1562,7 @@ class CtxPool:
                     if slot is None or st.win_done:
                         self.counts["win_unlisted"] += int(slot is None)
                         continue
-                    write = self._write_for(st)
+                    write = self._write_for(st, step)
                     try:
                         if write is None:
                             raise LookupError("no window write target")
