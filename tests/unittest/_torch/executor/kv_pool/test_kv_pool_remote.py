@@ -218,25 +218,6 @@ def test_copies_of_a_remote_source_are_paced_batch_by_batch_and_local_ones_are_n
     c.drain()
 
 
-def test_take_books_only_what_fits_now_and_defers_the_rest():
-    """The non-blocking admission (the generation pre-copy's writes into other machines' arenas): a card's and its
-    machine's buckets both must have room now, else nothing is booked and the bytes are counted deferred; the room
-    comes back with time; this machine's arena is never limited."""
-    clock = FakeClock()
-    lim = kr.SourceLimits("m0", card_bps=25e9, machine_bps=60e9, burst_s=0.001, clock=clock)
-    assert lim.take(None, 10**12) and lim.take(("m0", 1), 10**12) and lim.room(("m0", 1)) == float("inf")
-    assert lim.room(("m1", 0)) == pytest.approx(25e6)
-    assert lim.take(("m1", 0), 20 * 10**6) and not lim.take(("m1", 0), 10 * 10**6)  # card 0 has 5 MB left
-    assert lim.stats["deferred"] == 1 and lim.stats["deferred_bytes"] == 10 * 10**6
-    assert lim.take(("m1", 1), 25 * 10**6)  # another card of that machine: its own 25 MB
-    assert not lim.take(("m1", 2), 25 * 10**6) and lim.room(("m1", 2)) == pytest.approx(15e6)  # the machine binds
-    clock.t += 0.001
-    assert lim.take(("m1", 0), 10 * 10**6) and lim.take(("m1", 2), 15 * 10**6)
-    assert lim.stats["limited_bytes"] == (20 + 25 + 10 + 15) * 10**6 and lim.stats["waits"] == 0
-    half = kr.SourceLimits("m0", share=0.5, burst_s=0.001, clock=clock)
-    assert half.room(("m1", 0)) == pytest.approx(12.5e6)
-
-
 def test_an_engine_that_takes_arrays_gets_each_batch_as_numpy_arrays():
     """No Python object per copy: an engine declaring `takes_arrays` gets the batch's int64 arrays as they are (the
     generation pre-copy's driver batch call); the default engine keeps getting lists."""

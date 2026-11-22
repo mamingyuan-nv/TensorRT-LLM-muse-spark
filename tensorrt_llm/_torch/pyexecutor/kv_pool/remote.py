@@ -28,13 +28,12 @@ copies with an event per batch, and the source token buckets.
   every queued copy reading or writing a range before the CPU touches it, `RegionPool` frees a reusable host region
   only through `guard`, and an error part way through a submit drains the stream before it raises (phase 1's staging
   reuse, 2113356, and 024ff7715a).
-- `SourceLimits`: one token bucket per forwarding card (`CARD_BPS`, 25 GB/s) and one per machine (`MACHINE_BPS`,
-  60 GB/s) of the host memory on another machine a copy reads or writes, each times `share`, this process's part of
-  that card's / machine's budget; copies of this machine's own arena are not limited (I9: a load is paced by its
-  sources only, never per step). A submit's bytes reserve their buckets batch by batch (`reserve`: it may sleep), and
-  at most `max_inflight` batches are queued on the stream, so the pacing holds on the wire, not just at issue. A
-  caller that must never sleep -- the generation pre-copy's step batch, writing into other machines' arenas through
-  the same cards the loads read -- books with `take` / `room` instead and defers what does not fit.
+- `SourceLimits`: one token bucket per source forwarding card (`CARD_BPS`, 25 GB/s) and one per source machine
+  (`MACHINE_BPS`, 60 GB/s), each times `share`, this process's part of a source's budget; copies of this machine's
+  own arena are not limited (I9: a load is paced by its sources only, never per step). A submit's bytes reserve
+  their source's buckets batch by batch, and at most `max_inflight` batches are queued on the stream, so the pacing
+  holds on the wire, not just at issue. No write crosses machines (M0c 2122981: the writer's own arena only), so the
+  buckets pace reads.
 - `page_copies` / `plan_copies`: the copies of a page between its device regions and its grain runs (a region may
   straddle two runs when the free list is fragmented).
 CUDA (the runtime's events, l1_peer's CopyEngine) is imported lazily, when no stand-in is given.
@@ -262,13 +261,6 @@ class TokenBucket:
             self._tat = tat + float(nbytes) / self.rate
         return wait
 
-    def room(self, now: float) -> float:
-        """The bytes that may go at `now` without any wait: what is left of the burst allowance (inf: no limit)."""
-        if self.rate <= 0:
-            return float("inf")
-        with self._lock:
-            return max(0.0, (now + self._ahead_s - max(self._tat, now)) * self.rate)
-
 
 class SourceLimits:
     """The buckets of the sources this process copies from or to on other machines (see the module doc)."""
@@ -284,48 +276,7 @@ class SourceLimits:
         self._lock = threading.Lock()
         self._cards: Dict[Tuple[str, int], TokenBucket] = {}
         self._machines: Dict[str, TokenBucket] = {}
-        self.stats = {"limited_bytes": 0, "local_bytes": 0, "waits": 0, "wait_s": 0.0, "deferred": 0,
-                      "deferred_bytes": 0}
-
-    def _buckets(self, machine: str, card: int) -> Tuple[TokenBucket, TokenBucket]:
-        """(card's, machine's) buckets, made on first use; under self._lock."""
-        c = self._cards.get((machine, card))
-        if c is None:
-            c = self._cards[(machine, card)] = TokenBucket(self.card_bps, self.card_bps * self._burst_s)
-        m = self._machines.get(machine)
-        if m is None:
-            m = self._machines[machine] = TokenBucket(self.machine_bps, self.machine_bps * self._burst_s)
-        return c, m
-
-    def take(self, source: Source, nbytes: int) -> bool:
-        """Book `nbytes` to / from `source` only if its card's and its machine's buckets both have room for them now
-        (never a wait); else book nothing and count them deferred. This machine's own arena: always."""
-        if source is None or source[0] == self.local_machine:
-            with self._lock:
-                self.stats["local_bytes"] += int(nbytes)
-            return True
-        machine, card = str(source[0]), int(source[1])
-        with self._lock:
-            c, m = self._buckets(machine, card)
-            now = self._clock()
-            if min(c.room(now), m.room(now)) < nbytes:
-                self.stats["deferred"] += 1
-                self.stats["deferred_bytes"] += int(nbytes)
-                return False
-            c.reserve(nbytes, now)  # within the room: no wait
-            m.reserve(nbytes, now)
-            self.stats["limited_bytes"] += int(nbytes)
-        return True
-
-    def room(self, source: Source) -> float:
-        """The bytes `take` admits for `source` now (inf on this machine)."""
-        if source is None or source[0] == self.local_machine:
-            return float("inf")
-        machine, card = str(source[0]), int(source[1])
-        with self._lock:
-            c, m = self._buckets(machine, card)
-            now = self._clock()
-            return min(c.room(now), m.room(now))
+        self.stats = {"limited_bytes": 0, "local_bytes": 0, "waits": 0, "wait_s": 0.0}
 
     def reserve(self, source: Source, nbytes: int) -> float:
         """Book `nbytes` from / to `source`; the seconds to wait before issuing them."""
@@ -335,7 +286,12 @@ class SourceLimits:
             return 0.0
         machine, card = str(source[0]), int(source[1])
         with self._lock:
-            c, m = self._buckets(machine, card)
+            c = self._cards.get((machine, card))
+            if c is None:
+                c = self._cards[(machine, card)] = TokenBucket(self.card_bps, self.card_bps * self._burst_s)
+            m = self._machines.get(machine)
+            if m is None:
+                m = self._machines[machine] = TokenBucket(self.machine_bps, self.machine_bps * self._burst_s)
         now = self._clock()
         wait = max(c.reserve(nbytes, now), m.reserve(nbytes, now))
         with self._lock:
