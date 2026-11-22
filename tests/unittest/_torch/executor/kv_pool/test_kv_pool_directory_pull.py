@@ -111,11 +111,17 @@ def test_a_pull_that_did_not_read_is_pulled_again(how):
         p.tick(p.d.plan_due_s + 0.1)  # no answer: as unsafe
     else:
         landed(p, m, how=how, ok=False)
-    held = p.d.quarantine.get("mv:m0")
-    assert bool(held) == (how in ("unsafe", "timeout")) and p.d.counts[f"pull_{how}"] == (2 if how == "timeout" else 1)
+    held = len(p.d.quarantine.get("mv:m0", ()))  # (a timeout: both pulls; unsafe: the one answered)
+    assert held == {"unsafe": 1, "timeout": 2}.get(how, 0)
+    assert p.d.counts[f"pull_{how}"] == (2 if how == "timeout" else 1)
     assert p.seg(c, 0).owner == "gen" and p.d.orphan_bytes() == 0
     again = [x for x, _ in pulls(p) if x["source"]["pages"][0] == 50]
     assert again and again[0]["task"] != m["task"]  # pulled again (on the tick, or the answer, that freed it)
+    if held:  # the mover's last word on it once its read really ended (cdbda98f95): failed, with an error
+        p.send({"op": "landed", "peer": "mv:m0", "task": m["task"], "rid": "r1", "version": m["version"],
+                "group": m["group"], "pages": len(m["pages"]), "mover": "m0", "pull": "failed", "land": True,
+                "ok": False, "error": "pull: the read answered unsafe has ended; nothing writes its grains now"})
+        assert len(p.d.quarantine.get("mv:m0", ())) == held - 1 and p.d.counts["stale_landed"] >= 1
 
 
 def test_a_late_unsafe_answer_keeps_the_grains_quarantined_until_the_movers_last_word():
