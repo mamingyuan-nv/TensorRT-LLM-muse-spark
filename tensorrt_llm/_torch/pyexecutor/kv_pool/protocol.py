@@ -203,27 +203,38 @@ FIELDS: Dict[str, Dict[str, str]] = {
     "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "
                             "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
     "handoff": {"->dir": "rid, gen [instance, rank, unique_rid], blocks (the prompt's full blocks), loaded (blocks "
-                         "[0, loaded) loaded and used; default the granted hit), copy (true: no move, keep the host "
-                         "copies -- the write-back budget valve), want_drop (M3), max_new (the request's maximum new "
-                         "tokens: the expected decode is max_new / tok_per_step x step_s of the gen's instance, as "
-                         "in phase 1; with it the directory times the pre-copy and decides 'too short a decode to "
-                         "pre-copy' at the hand-off, spec 2.2 rule 5)"},
+                         "[0, loaded) loaded and used; default the granted hit), copy (true: inclusive whatever the "
+                         "score -- the context side's write-back budget valve), want_drop (M3), max_new (the "
+                         "request's maximum new tokens). The directory decides here, selective exclusivity (the "
+                         "default; M0c 2122981: the gen's only push is D2H into its own machine's arena, about "
+                         "2.5-3 GiB/s per GPU within a +0.5 % step tax): expected decode = max_new / tok_per_step x "
+                         "step_s of the gen's instance (phase 1); score = the chain's private bytes x expected "
+                         "decode; exclusive (the host copies go, the gen owns the chain and pre-copies it) only when "
+                         "score >= the instance's threshold and the gen rank's pre-copy backlog plus these bytes "
+                         "drain at the instance's budget before the decode ends less the lead; else inclusive (the "
+                         "host copies stay, the gen owns only the delta: its new blocks and window pages)"},
     "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
     "precopy_plan": {
         "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all), step_s "
                  "(the gen's measured decode-step EMA in seconds), tok_per_step (its measured tokens-per-step EMA: "
-                 "with MTP one step makes more than one token); asked by the generation rank when its pre-copy is "
-                 "due (grains are reserved only from then), again after its copies ran while `left` > 0, and "
-                 "after a `retry`",
+                 "with MTP one step makes more than one token), step_windows [[window, active_median_s, active_n, "
+                 "quiet_median_s, quiet_n], ...] (the step medians of the quiet windows completed since its last "
+                 "report); asked by the generation rank when its pre-copy is due (grains are reserved only from "
+                 "then), again after its copies ran while `left` > 0, and after a `retry`",
         "answer": "status (ok; wait: the hand-off is not registered yet or there is no room, ask after wait_s; gone), "
-                  "rid, quota_bps (the pre-copy rate of every rank of the instance in bytes/s: the schedule and the "
-                  "short-decode check only), quota_bytes and quota_epoch (what one decode step of every rank of the "
-                  "instance may pre-copy, I9: computed only here, quota_bps x the shortest step_s the instance's "
+                  "rid, quota_bps (the instance's pre-copy budget per rank in bytes/s, adaptive on the measured "
+                  "gen step: from TRTLLM_KV_POOL_PRECOPY_GIBPS, x0.85 while the tax -- active over quiet step "
+                  "medians of the last 10 windows -- is above 0.5 %, x1.1 below 0.25 %, within [0.5, 8] GiB/s), "
+                  "quiet [period_s, quiet_s, t0] (every rank's step quota is 0 while (time.time() - t0) mod "
+                  "period_s < quiet_s: the tax's baseline), quota_bytes and quota_epoch (what one decode step of "
+                  "every rank of the instance may pre-copy, I9: computed only here, quota_bps x the shortest "
+                  "step_s the instance's "
                   "ranks reported in the last 10 s, in whole 16 MiB units; a new epoch only when that moves down "
                   "by one unit or up by two; a rank keeps the highest epoch it was answered and computes none of "
-                  "its own; 0 / 0 on wait and gone), due_s, left (pages not planned yet), tasks [[task, version, "
-                  "first, count, machine, numa, runs], ...] (first / count in prompt blocks; runs cover the "
-                  "task's pages back to back)",
+                  "its own; 0 / 0 on wait and gone; a new budget or quiet schedule is a new epoch), due_s, left "
+                  "(pages not planned yet), tasks [[task, version, first, count, machine, numa, runs], ...] (first "
+                  "/ count in prompt blocks; runs cover the task's pages back to back; machine is always the "
+                  "generation rank's own: no write crosses machines, readers pull)",
     },
     "copied": {
         "->dir": "rid, tasks [task, ...] (their copies ran), failed [task, ...] (their copies failed: grains "
