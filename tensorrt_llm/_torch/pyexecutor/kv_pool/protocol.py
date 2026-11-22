@@ -103,6 +103,11 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
     "lost": ("anyone -> directory", "cancelled, failed, a check that did not match: the whole end unit is void (I13)"),
     "pull": ("directory -> a writeback mover", "M1b (TRTLLM_KV_POOL_GEN_WRITEBACK=pull): read a gen rank's blocks over "
              "the NIC into this machine's grains, check them against the writer signatures, answer landed"),
+    "room": ("gen -> directory", "pull_lazy only (TRTLLM_KV_POOL_GEN_WRITEBACK=pull_lazy: a finished chain stays on "
+             "its gen rank as the one copy until that rank needs the room): the rank's GPU pool groups -- full "
+             "attention and window -- their free pages, what refused admissions needed free, what its held finished "
+             "requests keep; while a group is below its need the directory pulls the rank's oldest held finished "
+             "chains whole"),
 }
 
 
@@ -324,6 +329,23 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "mover whose hello export says writeback, planned here from free space, paced at the "
                       "instance's pull budget P and drawn from the gen rank's egress bucket only while it stays "
                       "at least half full (reads first)"},
+    "room": {"->dir": "a generation rank's push in pull_lazy only, never answered (instance and rank: its hello). "
+                      "total_pages, free_pages: its full-attention pool group's pages (one per block: the "
+                      "directory's page unit) and those an allocation can take now (the KV cache manager's "
+                      "`available`); need_pages: the free pages a refused admission needed in all -- free at the "
+                      "refusal plus its shortfall, the colleague's keep.py `need` -- the largest since the last report "
+                      "in full, else the largest one halved every 10 s (refusals: the gen-init headroom gate's, "
+                      "TRTLLM_SCHED_GEN_GROWTH_RESERVE_TOKENS, and an allocation that failed); held_finished_pages: "
+                      "the pages its held finished requests keep allocated, prompt blocks not released yet and their "
+                      "decode's own pages (what releasing all of them frees); win_total_pages, win_free_pages, "
+                      "win_need_pages, win_held_finished_pages: the same for its window pool group in that group's "
+                      "pages, all 0 without one (a held finished request keeps its window pages until it is released "
+                      "whole -- on Muse Spark this group binds first -- unless its rank gave them back at the decode's "
+                      "end, TRTLLM_KV_POOL_GEN_RELEASE_WINDOW with a release_block_pages that takes window groups: "
+                      "they are never the pool's, the next turn's window is the context rank's bind write); "
+                      "held_finished: its finished requests held now. "
+                      "Sent when a group's free share or need moved by >= 1 % of its total, or a group's shortness "
+                      "(free < need) flipped, since the last report; at least every 1 s; never two within 0.1 s"},
 }
 
 
