@@ -361,6 +361,7 @@ class Directory:
         self._out: List[Tuple[str, dict, bytes]] = []
         self._notes: Dict[str, List[list]] = {}
         self.events: List[Tuple[str, dict]] = []
+        self._by: Optional[str] = None  # the request whose loss is being processed (events only)
         self.counts: Dict[str, int] = {}
         self.cpu: Dict[str, List[float]] = {}
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
@@ -601,7 +602,7 @@ class Directory:
                     best = u
             if best is None:
                 return False
-            self._evict(best, "local", arena.machine)
+            self._evict(best, "local", arena.machine, arena)
             return True
         skipped = []
         found = None
@@ -622,9 +623,14 @@ class Directory:
         self._evict(found, "global", "")
         return True
 
-    def _evict(self, u: _Unit, how: str, machine: str) -> None:
-        grains = sum(n for _, _, n in u.win.host.runs) + sum(n for s in self._own(u) for _, _, n in s.host.runs)
-        self._event("evict", key=u.key, end=u.end, how=how, machine=machine, last_use=u.last_use, uid=u.uid)
+    def _evict(self, u: _Unit, how: str, machine: str, arena: Optional[GrainArena] = None) -> None:
+        own = self._own(u)
+        grains = sum(n for _, _, n in u.win.host.runs) + sum(n for s in own for _, _, n in s.host.runs)
+        if self.record_events:
+            alts = [x.key for x in self.units.values()
+                    if x is not u and self._evictable(x) and (arena is None or self._touches(x, arena))]
+            self._event("evict", key=u.key, end=u.end, how=how, machine=machine, last_use=u.last_use, uid=u.uid,
+                        alts=alts, removed=[s.key for s in own])
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
         self._void(u, "evicted")
@@ -676,7 +682,7 @@ class Directory:
                     parent.kids.add(kid)
         u.kids = set()
         if cause != "evicted":
-            self._event("void", key=u.key, end=u.end, cause=cause, rid=u.rid, uid=u.uid)
+            self._event("void", key=u.key, end=u.end, cause=cause, rid=u.rid, uid=u.uid, by=self._by)
             self._count(f"void_{cause}")
 
     def _drop_win(self, w: Optional[_Win]) -> None:
@@ -877,6 +883,9 @@ class Directory:
     def _to_gen(self, s: _Seg, req: _Req) -> None:
         """The moved segment's owner is the generation rank now; its host copy is released (I2: after the new owner
         is registered; I3: back to the free list once its readers left)."""
+        if self.record_events:
+            src = req.resume.uid if req.resume is not None else None
+            self._event("move", key=s.key, rid=req.rid, private=s.units == {src})
         h = s.host
         s.owner, s.rid, s.gen, s.host, s.task, s.attempt = GEN, req.rid, req.gen, None, None, 0
         self._bump(s)
@@ -919,6 +928,13 @@ class Directory:
 
     def _kill(self, req: _Req, why: str, drained: bool, writer: str) -> None:
         """The request is gone (cancelled, failed, its generation rank lost its KV): what only it held is lost."""
+        self._by = req.rid
+        try:
+            self._kill_req(req, why, drained, writer)
+        finally:
+            self._by = None
+
+    def _kill_req(self, req: _Req, why: str, drained: bool, writer: str) -> None:
         self._count(f"lost_req_{why}")
         if "I8" in self.ablate and not req.handed:
             # without a tombstone nothing records that this id was released: it stays bound for a late hand-off
@@ -943,20 +959,22 @@ class Directory:
                         self._landed_io(h)
                         self._let_go(h)
                     else:
-                        self._quarantine(h, writer or req.peer)
+                        self._quarantine(h, t.writer)  # its D2H or its signing may still touch them
                 w.task = None
                 w.host = None
             self._drop_win(w)
         for t in list(req.tasks.values()):
             self._retire(t)
-            for o, h in t.parts:
-                o.task = None
-                if drained:
+            for o, h in t.parts + [(None, x) for x in t.dropped]:
+                if o is not None:
+                    o.task = None
+                if t.state == "checking":
+                    self._quarantine(h, t.checker)  # the mover still reads them: free at its answer
+                elif t.state == "planned" and not drained:
+                    self._quarantine(h, t.writer)  # the writer's copy may still land
+                else:
                     self._landed_io(h)
                     self._let_go(h)
-                else:
-                    self._quarantine(h, t.writer)
-            t.parts = []
         req.tasks = {}
         for s in self._gen_owned(req):
             self._lose(s, "lost")
@@ -1336,6 +1354,9 @@ class Directory:
                 reads.append([s.start, s.n, h.machine, h.arena.numa, int(move), h.wire()])
                 sigs.append(s.sigs)
                 pages.append((s, s.n))
+                if s.full():
+                    req.sigs[s.start * SIG_BYTES:(s.start + s.n) * SIG_BYTES] = s.sigs
+                    req.known[s.start:s.start + s.n] = b"\x01" * s.n
             win = None
             if frm <= want and wait is None and hit == want:
                 w = unit.win
