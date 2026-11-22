@@ -16,9 +16,9 @@
 CPU: a finished chain stays held here as the pool's one copy until this rank needs the room, and the rank says when.
 - the switch: d2h unless it says pull or pull_lazy;
 - `room` (protocol.FIELDS room; Room, as the colleague's keep.py): a report on a 1 % move of a group's free share or
-  need, or a flip of its shortness, at least every 1 s, never two within 0.1 s; a refused admission's need (free plus
-  missing) in full until the next report, then halved every 10 s; the window row is the window pool group that binds
-  most, zeros without one;
+  need, a flip of its shortness or another number of held finished requests, at least every 1 s, never two within
+  0.1 s; a refused admission's need (free plus missing) in full until the next report, then halved every 10 s; the
+  window row is the window pool group that binds most, zeros without one;
 - the pool groups from the KV cache manager's life cycles (drafter window groups too), never a hard-coded id;
 - a lazy pool's reports name both groups and what its held finished requests keep (their decode's pages and their
   window pages besides their prompt blocks); an admission refused while those would cover it waits and is counted
@@ -110,6 +110,7 @@ def test_a_room_report_goes_on_a_1_percent_move_or_a_flip_at_least_every_second_
     assert room.report(2.0, same, {}, 0)["need_pages"] == 489  # a need of 48.9 %: a move
     room.need(FA_PG, 491, 2.05)  # 0.2 % more, but now free (490) < need: the shortness flipped
     assert room.report(2.2, same, {}, 0)["need_pages"] == 491
+    assert room.report(2.35, same, {FA_PG: 5}, 1)["held_finished"] == 1  # one more held: the directory's averages
 
 
 def test_a_need_counts_in_full_until_the_next_report_then_halves_every_10_s_per_group():

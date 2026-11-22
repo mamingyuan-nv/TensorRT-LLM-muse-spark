@@ -412,13 +412,15 @@ class Room:
     counts in full until the next report and, as the largest one seen, halved every NEED_HALF_LIFE_S after that, so
     the directory keeps free >= need and a request that waits is not starved by a need that faded below its
     shortfall. Each report names the full-attention group and the window group that binds most (the largest need over
-    free, as a share of its total). Executor thread only."""
+    free, as a share of its total). Besides FIELDS' cadence a report also goes when the number of held finished
+    requests changed (within the 0.1 s gap): the directory counts a chain at its rank's average per held request.
+    Executor thread only."""
 
     def __init__(self, groups: PoolGroups):
         self.groups = groups
         self._need: Dict[int, Tuple[float, float]] = {}  # pool group -> (pages, when): the largest need, decaying
         self._live: Dict[int, int] = {}  # pool group -> the largest need since the last report
-        self._sent: Optional[Tuple[float, Dict[str, Tuple[float, float, bool]]]] = None
+        self._sent: Optional[Tuple[float, Dict[str, Tuple[float, float, bool]], int]] = None
         self.last: Optional[dict] = None  # the last report's fields
 
     def need(self, pool_group: int, pages: int, now: float) -> None:
@@ -458,12 +460,13 @@ class Room:
         shares = {k: (free / max(1, total), need / max(1, total), free < need)
                   for k, (total, free, need, _) in rows.items()}
         if self._sent is not None:
-            age, before = now - self._sent[0], self._sent[1]
-            changed = any(abs(a[0] - before[k][0]) >= ROOM_STEP or abs(a[1] - before[k][1]) >= ROOM_STEP
-                          or a[2] != before[k][2] for k, a in shares.items())
+            age, before, finished = now - self._sent[0], self._sent[1], self._sent[2]
+            changed = int(held_finished) != finished or any(
+                abs(a[0] - before[k][0]) >= ROOM_STEP or abs(a[1] - before[k][1]) >= ROOM_STEP or a[2] != before[k][2]
+                for k, a in shares.items())
             if age < ROOM_GAP_S or (age < ROOM_EVERY_S and not changed):
                 return None
-        self._sent = (now, shares)
+        self._sent = (now, shares, int(held_finished))
         self._live.clear()
         (total, free, need, held_fa), (wtotal, wfree, wneed, held_win) = rows["fa"], rows["win"]
         self.last = {"total_pages": total, "free_pages": free, "need_pages": need, "held_finished_pages": held_fa,
