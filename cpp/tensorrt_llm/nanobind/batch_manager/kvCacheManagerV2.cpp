@@ -2615,6 +2615,29 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "clear_reusable_blocks", &kv::KvCacheManager::clearReusableBlocks, nb::call_guard<nb::gil_scoped_release>())
         .def(
+            "drop_committed_blocks",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                std::vector<int> blockRanges)
+            {
+                kv::ReuseScope const reuseScope = castReuseScope(std::move(reuseScopeObj));
+                auto const counts = withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->dropCommittedBlocks(reuseScope, view, knownNoDigest, blockRanges);
+                    });
+                nb::dict out;
+                out["matched_blocks"] = nb::cast(counts.matchedBlocks);
+                out["dropped"] = nb::cast(counts.dropped);
+                out["held"] = nb::cast(counts.held);
+                out["unqueued"] = nb::cast(counts.unqueued);
+                return out;
+            },
+            nb::arg("reuse_scope").none(), nb::arg("input_tokens"), nb::arg("block_ranges"),
+            "Drop the committed pages of blocks [beg, end) (block_ranges = beg0, end0, beg1, end1, ...) along the "
+            "full-block token path of input_tokens from the reuse tree, unless a request holds them. Returns counts "
+            "(matched_blocks, dropped, held, unqueued).")
+        .def(
             "create_kv_cache",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
                 std::optional<kv::RequestIdType> id, nb::object customPriorityCallback,

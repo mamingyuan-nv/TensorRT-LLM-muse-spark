@@ -125,6 +125,24 @@ public:
     // Clear all reusable (committed) blocks from the radix tree.
     void clearReusableBlocks();
 
+    // A handed-off chain leaves the reuse tree (no existing path calls this). For the blocks in
+    // [beg, end) of each range (`blockRanges` = beg0, end0, beg1, end1, ...) along the full-block
+    // token path of `tokens` under `reuseScope`, every life cycle's committed page that no request
+    // holds is dropped now: its slot goes back to the pool and the tree is pruned as on eviction.
+    // Dropping a full-attention (or sink) page removes its block's whole subtree, so every chain
+    // below that block leaves the tree too; a caller that keeps a shared prefix starts its ranges
+    // after it. A page a request holds stays with the request (counted `held`).
+    struct CommittedDropCounts
+    {
+        int matchedBlocks{0};
+        int dropped{0};
+        int held{0};
+        int unqueued{0};
+    };
+
+    CommittedDropCounts dropCommittedBlocks(
+        ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges);
+
     // ---- KvCache creation -------------------------------------------------
 
     // Create a new KvCache. Returned cache is SUSPENDED; call resume() with a stream.

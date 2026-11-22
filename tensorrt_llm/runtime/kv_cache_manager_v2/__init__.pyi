@@ -756,6 +756,14 @@ class KVCacheManager:
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
     def clear_reusable_blocks(self) -> None: ...
+    def drop_committed_blocks(
+        self,
+        reuse_scope: ReuseScope | None,
+        input_tokens: Sequence[int],
+        block_ranges: Sequence[int],
+    ) -> dict[str, int]:
+        """Drop the committed pages of blocks [beg, end) (pairs in ``block_ranges``) along the full-block
+        token path of ``input_tokens`` from the reuse tree, unless a request holds them."""
     def is_sparse(self, layer_id: LayerId, data_role: DataRole) -> bool:
         """Whether the named buffer uses sparse attention. Rejects unknown buffers."""
     def get_mem_pool_base_address(

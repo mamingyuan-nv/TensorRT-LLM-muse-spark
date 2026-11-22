@@ -183,6 +183,62 @@ void KvCacheManager::clearReusableBlocks()
     mRadixTree->clear();
 }
 
+KvCacheManager::CommittedDropCounts KvCacheManager::dropCommittedBlocks(
+    ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    if (blockRanges.size() % 2 != 0)
+    {
+        throw std::invalid_argument("dropCommittedBlocks: block ranges come in (begin, end) pairs");
+    }
+    CommittedDropCounts counts{};
+    std::vector<Block*> const blocks = mRadixTree->walkFullBlocks(reuseScope, tokens, knownNoDigest);
+    counts.matchedBlocks = static_cast<int>(blocks.size());
+    // Strong references first: dropping one page can detach the rest of its subtree (whose blocks
+    // then release their pages), so no Block* is read after the first drop.
+    std::vector<SharedPtr<CommittedPage>> pages;
+    for (size_t r = 0; r < blockRanges.size(); r += 2)
+    {
+        int const lo = std::max(blockRanges[r], 0);
+        int const hi = std::min(blockRanges[r + 1], counts.matchedBlocks);
+        for (int b = lo; b < hi; ++b)
+        {
+            Block* const blk = blocks[static_cast<size_t>(b)];
+            for (LifeCycleId lc{0}; lc < mRadixTree->numLifeCycles(); ++lc)
+            {
+                CommittedPage* const page = blk->getPage(lc);
+                if (page != nullptr)
+                {
+                    pages.push_back(dynamicPointerCast<CommittedPage>(page->sharedFromThis()));
+                }
+            }
+        }
+    }
+    for (auto const& page : pages)
+    {
+        if (!page)
+        {
+            continue;
+        }
+        if (page->status() != PageStatus::DROPPABLE)
+        {
+            ++counts.held;
+        }
+        else if (!page->scheduledForEviction())
+        {
+            ++counts.unqueued;
+        }
+        else
+        {
+            page->manager->excludeFromEviction(*page);
+            ++counts.dropped;
+        }
+    }
+    pages.clear(); // the drops take effect here: pages unlink from the tree, slots go back to the pool
+    return counts;
+}
+
 std::shared_ptr<KvCache> KvCacheManager::createKvCache(ReuseScope reuseScope, TokenSpan inputTokens,
     std::optional<RequestIdType> id, KvCache::PriorityCb priorityCb, std::optional<int> expectedPromptLength,
     std::optional<bool> textOnly, bool enableRequestStats)
