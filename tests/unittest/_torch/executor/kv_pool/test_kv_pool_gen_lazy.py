@@ -28,7 +28,8 @@ CPU: a finished chain stays held here as the pool's one copy until this rank nee
   commits stopped first, never a full-attention group's; a binding that refuses window groups turns it off once;
 - a held request's IndexMapper slot goes back at its hold (release_index_slot): the next admissions take its row
   while it is held, its first gen_end named the pages readers read, and its free later does not give the row twice;
-- the V2 scheduler: a failed generation-init allocation reports its missing pages, in pull_lazy only.
+- the V2 scheduler: a failed generation-init allocation reports its missing pages, in pull_lazy only;
+- pull_lazy refuses to start beside a separate draft KV cache manager (its caches of held requests would stay held).
 The directory's side of pull_lazy (its pulls of held chains) is test_kv_pool_gen_lazy_world.py's; here the directory
 pre-copies as in d2h and the landing checks are held, so what ends stays held."""
 
@@ -356,3 +357,41 @@ def test_a_failed_generation_init_allocation_reports_its_missing_pages_in_pull_l
     mgr.prepare_disagg_gen_init.side_effect = lambda req: True
     sched.schedule_request([h.incoming(10)], set())
     assert heard == []  # admitted: nothing to report
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the start
+
+
+def test_pull_lazy_refuses_to_start_beside_a_separate_draft_kv_cache_manager(monkeypatch):
+    """A held request is held in the target KV cache manager only: a separate draft manager's cache of it would keep
+    its pages and its IndexMapper slot for as long as it is held, unseen by the room. pull_lazy refuses that loudly at
+    the start; d2h and pull, and one manager with the drafter's layers in it, go on (here into the layout read)."""
+    import sys
+    import types
+
+    def past(manager):
+        raise RuntimeError("past the refusal")
+
+    module = types.ModuleType("tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout")
+    module.build_kv_cache_layout_v2 = past
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setenv("TRTLLM_KV_POOL", "unique")
+    monkeypatch.setenv("TRTLLM_KV_POOL_DIRECTORY", "/nonexistent/address")
+    monkeypatch.delenv("TRTLLM_MOONCAKE_STORE_GEN_RELAY", raising=False)
+    target = SimpleNamespace(kv_cache_map={})
+    executor = SimpleNamespace(dist=SimpleNamespace(rank=0, world_size=1), kv_connector_manager=None,
+                               kv_cache_manager=target, kv_cache_transceiver=SimpleNamespace(_instance_name="g"),
+                               draft_kv_cache_manager=SimpleNamespace(kv_cache_map={}))
+    assert "separate draft KV cache manager" in gs.lazy_refusal(executor)
+    for mode, refused in (("pull_lazy", True), ("pull", False), ("d2h", False)):
+        monkeypatch.setenv(gs.WRITEBACK_ENV, mode)
+        with pytest.raises((ValueError, RuntimeError)) as got:
+            gs.create_for_executor(executor)
+        assert ("separate draft KV cache manager" in str(got.value)) is refused, (mode, got.value)
+    monkeypatch.setenv(gs.WRITEBACK_ENV, "pull_lazy")
+    for draft in (target, None):  # one manager (the drafter's layers in the target's), or no drafter
+        executor.draft_kv_cache_manager = draft
+        assert gs.lazy_refusal(executor) is None
+        with pytest.raises(RuntimeError, match="past the refusal"):
+            gs.create_for_executor(executor)

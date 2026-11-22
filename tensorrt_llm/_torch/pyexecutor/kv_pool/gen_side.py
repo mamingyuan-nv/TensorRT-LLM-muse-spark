@@ -147,7 +147,10 @@ chains do not fill the mapper (2 x max_num_sequences rows in disaggregated servi
 TRTLLM_KV_POOL_GEN_RELEASE_WINDOW=1 (coordinator 11-22, way (a); off by default) its window layer groups' pages --
 the layout's window groups, target and drafter, never a full-attention group's -- go back too, its commits stopped
 first, through a release_block_pages that takes window groups: they are never the pool's, the next turn's window is
-the context rank's bind write. The first refusal turns it off for the process.
+the context rank's bind write. The first refusal turns it off for the process. A separate draft KV cache manager is
+not supported (a held request is held in the target manager only: its draft cache would keep its pages and its slot
+unaccounted while it is held): the pool refuses to start with one (`lazy_refusal`); Muse Spark's drafter layers are
+in the target's manager.
 
 Two seams keep how bytes move apart from the schedule, the quota, the holds and the landings:
 - the push (`D2HPush`, the only one written): `prepare` a planned task, `submit` a step's pieces, `report` what is in
@@ -212,6 +215,7 @@ __all__ = [
     "create_for_executor",
     "free_reason",
     "is_dummy",
+    "lazy_refusal",
     "pool_groups",
     "pool_rid",
     "precopy_start",
@@ -2733,6 +2737,9 @@ def create_for_executor(executor) -> Optional[GenPool]:
 
     tun = GenTunables.from_env()
     writeback = writeback_mode()
+    refusal = lazy_refusal(executor) if writeback == "pull_lazy" else None
+    if refusal is not None:
+        raise ValueError(f"{WRITEBACK_ENV}=pull_lazy: {refusal}")
     kv_layout = build_kv_cache_layout_v2(kv_cache_manager)
     layout = from_kv_layout(kv_layout)
     groups = pool_groups(kv_cache_manager, layout.fa_groups[0]) if writeback == "pull_lazy" else None
@@ -2825,6 +2832,20 @@ def gen_hello(*, instance: str, rank: int, fingerprint: str, layout: Mapping[str
     that node's arena only, so a missing one would put every GPU of the machine on node 0's (and across the socket)."""
     return {"instance": str(instance), "rank": int(rank), "numa": slot_numa(export, int(device), int(slots)),
             "fingerprint": fingerprint, "layout": dict(layout), "name": f"gen:{instance}:{rank}"}
+
+
+def lazy_refusal(executor) -> Optional[str]:
+    """Why pull_lazy cannot run on this executor, else None: a separate draft KV cache manager
+    (ResourceManagerType.DRAFT_KV_CACHE_MANAGER) is unsupported -- a held request is held in the target manager only,
+    so its draft cache would keep its pages and its IndexMapper slot uncounted by the room for as long as it is held
+    (minutes). Muse Spark keeps its drafter's layers in the target's manager (one manager, its drafter groups among
+    the layer groups)."""
+    draft = getattr(executor, "draft_kv_cache_manager", None)
+    if draft is not None and draft is not getattr(executor, "kv_cache_manager", None):
+        return ("a separate draft KV cache manager would keep every held request's draft pages and IndexMapper slot "
+                "unaccounted for as long as it is held; keep the drafter's layers in the target's KV cache manager, "
+                "or use write-back d2h or pull")
+    return None
 
 
 def gen_source_refusal(executor) -> Optional[str]:
