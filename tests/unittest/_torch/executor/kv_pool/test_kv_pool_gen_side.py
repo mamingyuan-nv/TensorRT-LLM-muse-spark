@@ -38,7 +38,7 @@ import pytest
 
 xxhash = pytest.importorskip("xxhash")
 from ctx_fakes import FA  # noqa: E402
-from gen_fakes import PAGE, GenWorld, gs  # noqa: E402
+from gen_fakes import CTX_MACHINE, GEN_MACHINE, PAGE, STEP_S, GenWorld, gs, kr  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -342,6 +342,86 @@ def test_the_executor_does_bounded_work_per_step_counted_by_calls(world, monkeyp
         assert all(p is None or len(p) <= gs.MAX_PIECES for p in pieces)
     assert per_step[1][0] == per_step[40][0] == {"directory": 0, "per_request": 0}
     assert per_step[1][1] <= 10 and per_step[40][1] <= 10  # at most one batch a step
+
+
+def test_the_measured_step_goes_with_every_plan_and_never_sizes_the_quota(world):
+    """`step_s` (the nominal until a step was measured) and `tok_per_step` go with every `precopy_plan`; they time the
+    schedule only. Without an epoch from the directory the step quota stays the fallback, whatever the steps."""
+    w = world(pages_per_step=4, lead_s=0.0)
+    w.receive(w.request(91, blocks=4, max_new=1))
+    w.step(1, dt=STEP_S / 2)  # the first tick only starts the clock
+    first = w.clients[0].ops("precopy_plan")[0]
+    assert first["step_s"] == pytest.approx(STEP_S) and first["tok_per_step"] == pytest.approx(1.0)
+    w.step(20, dt=STEP_S / 2)  # steps half as long as the nominal one
+    w.receive(w.request(92, blocks=4, max_new=1))
+    w.step(1, dt=STEP_S / 2)
+    later = w.clients[0].ops("precopy_plan")[-1]
+    assert later["rid"] == "92" and later["step_s"] == pytest.approx(STEP_S / 2)
+    assert w.pool.quota_epoch == 0 and w.pool.step_pages_now == 4  # not half: the rank derives no quota
+
+
+def test_every_rank_takes_the_directory_s_step_quota_by_epoch_and_an_older_one_never_reverts_it(world):
+    """I9 with the directory's epochs: 16 ranks whose steps measure 0-15 % apart report different `step_s`; the
+    answers bring the instance's quota epochs out of order (each rank its own order). A rank applies the highest epoch
+    it was answered, at its next tick and never within a step; an older or equal epoch answered later changes
+    nothing; once every rank holds the same epoch, every rank's pages per step are the same."""
+    ranks = 16
+    w = world(ranks=ranks, pages_per_step=4, lead_s=0.0, segments=16, clock_scales=[1 + 0.01 * r for r in range(ranks)])
+    quota = {1: 2 * PAGE, 2: 6 * PAGE, 3: 3 * PAGE}  # the directory's per-step bytes by epoch: up, then down
+    orders = [[2, 1, 3, 2] if r % 2 else [1, 3, 2, 1] for r in range(ranks)]
+    answered = {r: [] for r in range(ranks)}
+    for r, client in enumerate(w.clients):
+        def hook(op, answer, r=r, left=list(orders[r])):
+            if op == "precopy_plan" and answer.get("status") == "ok" and left:
+                epoch = left.pop(0)
+                answered[r].append(epoch)
+                answer = dict(answer, quota_epoch=epoch, quota_bytes=quota[epoch])
+            return answer
+
+        client.answer_hook = hook
+    w.step(25)  # every rank has measured its steps
+    rid = 300
+    for _ in range(4):  # a round: one short request on every rank, one answer each
+        before = {r: (p.quota_epoch, p.step_pages_now) for r, p in enumerate(w.pools)}
+        for r in range(ranks):
+            rid += 1
+            w.receive(w.request(rid, blocks=2, rank=r, max_new=1), r)
+            w.pools[r].pump()  # the answer is in: nothing changes within this step
+            assert (w.pools[r].quota_epoch, w.pools[r].step_pages_now) == before[r]
+        w.step(1)  # the next tick applies the highest epoch answered so far
+        for r, pool in enumerate(w.pools):
+            assert pool.quota_epoch == max(answered[r]) and pool.step_pages_now == quota[max(answered[r])] // PAGE
+    assert all(answered[r] == orders[r] for r in range(ranks))
+    assert {p.quota_epoch for p in w.pools} == {3} and {p.step_pages_now for p in w.pools} == {3}
+    assert all(p.counts["quota_stale_answers"] == 2 for p in w.pools[1::2])  # 1 after 2, 2 after 3: no revert
+    assert all(p.counts["quota_stale_answers"] == 2 for p in w.pools[0::2])  # 2 after 3, 1 after 3
+    sent = {round(c.ops("precopy_plan")[-1]["step_s"], 6) for c in w.clients}
+    assert len(sent) == ranks  # every rank reported its own step; the quota is the instance's
+
+
+def test_a_burst_aimed_at_one_card_is_deferred_by_its_bucket_and_every_hold_counted(world, monkeypatch):
+    """The directory's placement is the first line; here it puts every task behind one forwarding card of the context
+    machine. That card's bucket (this rank's share: two pages a step) lets each step carry two pages there; the rest
+    of the step's quota waits for later steps -- never a sleep -- and every hold is counted; everything lands and no
+    page is freed while still needed."""
+    w = world(pages_per_step=8, lead_s=0.0, task_pages=4, limits=lambda w, r: kr.SourceLimits(
+        GEN_MACHINE, card_bps=2 * PAGE / STEP_S, machine_bps=1e12, burst_s=STEP_S, clock=lambda: w.t))
+    monkeypatch.setattr(w.d, "_precopy_cands",
+                        lambda gen_machine: [(a, 1.0) for (m, _), a in w.d.arenas.items() if m == CTX_MACHINE])
+    batches = []
+    submit = w.copiers[0].submit
+
+    def counting(dsts, srcs, sizes, *, page_ends=None, source=None, then=None):
+        batches.append(len(page_ends))
+        return submit(dsts, srcs, sizes, page_ends=page_ends, source=source, then=then)
+
+    w.copiers[0].submit = counting
+    req = w.request(95, blocks=12, max_new=1)
+    w.receive(req)
+    w.until(lambda: landed_all(w, 95))
+    assert batches and max(batches) <= 2 and sum(batches) == 12  # never more than the card's share in a step
+    assert w.pool.counts["write_bucket_waits"] >= 4 and w.pool.limits.stats["waits"] == 0  # deferred, never slept
+    assert w.terminate(req) and w.kvms[0].early == []
 
 
 # ---------------------------------------------------------------------------------------------------------------

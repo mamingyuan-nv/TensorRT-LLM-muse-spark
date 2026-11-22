@@ -267,7 +267,7 @@ class GenWorld:
             scale = 1.0 if clock_scales is None else float(clock_scales[r])  # a rank whose steps measure longer
             pool = gs.GenPool(directory=link, layout=self.layout, fa_regions=regions, machine=GEN_MACHINE,
                               gen=("g", r), arenas=self.arenas, copier=copier,
-                              limits=None if limits is None else limits(r), quota_gibps=gibps, lead_s=lead_s,
+                              limits=None if limits is None else limits(self, r), quota_gibps=gibps, lead_s=lead_s,
                               tunables=self.tun, threads=False, clock=lambda scale=scale: self.t * scale,
                               strict=strict)
             link.on_landed = pool.on_directory_message
