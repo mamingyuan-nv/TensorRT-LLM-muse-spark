@@ -523,8 +523,9 @@ def test_throughput_of_the_mover_pass_on_this_cpu(rig):
         for line in done.stdout.splitlines():
             if line.startswith("{"):
                 record(rig, "mover_bench", **json.loads(line))
+    # threads per NUMA node: 3 and 6 are the gen and ctx movers' core budgets (6 and 12 a machine), 8 the M1b ctx one
     done = subprocess.run([sys.executable, "-B", mover_py, "--bench-path", "--pages", "1024", "--threads",
-                           "1,4,8,12"], capture_output=True, text=True, timeout=1800)
+                           "1,3,4,6,8,12"], capture_output=True, text=True, timeout=1800)
     assert done.returncode == 0, done.stderr[-4000:]
     for line in done.stdout.splitlines():
         if line.startswith("{"):
