@@ -291,7 +291,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "mismatch_pages, error; for a pull also pull (read | refused | failed | unsafe): read and ok -> "
                  "the host owns the blocks; read and not ok -> the source is void; refused or failed -> the grains "
                  "are freed and the pull retried; unsafe or no answer -> the grains stay quarantined to that mover "
-                 "(a late unsafe for a retired pull keeps them until that mover's next answer on the task)",
+                 "(an unsafe answer keeps them until that mover's next answer on the same task -- it sends one "
+                 "more landed, pull failed, once the read really ended -- or until its link closes)",
         "dir->": "to the generation rank: rid, tasks [[task, first, count, ok, retry], ...]: ok -> the host owns "
                  "these blocks, release their pages (sent only once no reader holds them: a gen_reads read count "
                  "delays it); not ok, retry -> refused, keep the pages and ask for a new "
