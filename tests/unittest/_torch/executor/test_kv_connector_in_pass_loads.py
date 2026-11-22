@@ -504,3 +504,36 @@ def test_a_dropped_request_still_alive_restarts_once_its_load_ended(setup):
     t.manager.get_finished()
     assert t.manager.take_landing_restarts() == [req] and not t.manager.has_pending_load(req)
     assert req.py_landing_ticket is None and t.worker.forgotten == [7]
+
+
+def test_the_trace_names_each_settled_in_pass_request_for_a_client_join(monkeypatch):
+    """IN_PASS_TRACE_ENV: one line per in-pass request once its load is settled (landed, failed or dropped), with the
+    fields a readout matches a client's requests on (request id, prompt length) and the epoch time."""
+    import re
+
+    monkeypatch.setenv(connector.IN_PASS_TRACE_ENV, "1")
+    t = build(monkeypatch, connector.KvCacheConnectorManager)
+    lines = []
+    monkeypatch.setattr(connector.logger, "info", lambda message, *a, **k: lines.append(message))
+    landed, failed = bound(t.manager, 7), bound(t.manager, 8)
+    landed.prompt_len, failed.prompt_len = 4000, 5000
+    for req in (landed, failed):
+        assert t.manager.keep_prefix_load_in_pass(req)
+    batch_start(t, batch_of(landed, failed))
+    t.manager._landing_waited = True
+    t.manager.end_landing_pass()
+    land(t, landed)
+    t.gate.loader_failed(failed.py_landing_ticket)
+    dropped = bound(t.manager, 9)  # bound (and its load accepted) in a later pass, as the scheduler does
+    dropped.prompt_len = 6000
+    assert t.manager.keep_prefix_load_in_pass(dropped)
+    batch_start(t, batch_of(dropped))
+    t.manager.drop_landings([dropped])
+    t.gate.loader_failed(dropped.py_landing_ticket)
+    t.manager.settle_landings([landed, failed])
+    t.manager.get_finished()
+    trace = re.compile(r"in-pass load: request (\d+) prompt (\d+) prefix \[(\d+), (\d+)\) pass (\d+) (\w+) at ([\d.]+)")
+    got = [trace.search(line).groups() for line in lines if line.startswith("in-pass load: ")]
+    assert [(g[0], g[1], g[2], g[3], g[5]) for g in got] == [
+        ("7", "4000", "32", "96", "landed"), ("8", "5000", "32", "96", "failed"), ("9", "6000", "32", "96", "dropped")]
+    assert all(abs(float(g[6]) - __import__("time").time()) < 60 for g in got)

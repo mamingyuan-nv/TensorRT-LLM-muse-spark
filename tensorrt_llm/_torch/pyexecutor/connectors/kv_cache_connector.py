@@ -67,6 +67,11 @@ if TYPE_CHECKING:
 #: Rank-local under attention DP (a rank's reservations are its own; the tracker exchanges nothing). Counts per
 #: collection point are logged once per PREFIX_LANDING_LOG_S.
 PREFIX_LANDING_POLL_ENV = "TRTLLM_KV_CONNECTOR_PREFIX_LANDING_POLL"
+#: In-pass prefix loads (connectors/landing_gate.py): set to 1 for one INFO line per in-pass request once its load is
+#: settled -- its request id (the router's disaggregated request id), prompt length, loaded prefix range, pass, outcome
+#: (landed / failed / dropped) and the epoch time -- so a client's requests can be matched to the in-pass loads they
+#: had (default off; decision-neutral).
+IN_PASS_TRACE_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_TRACE"
 PREFIX_LANDING_LOG_S = 60.0
 
 
@@ -903,6 +908,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: they have an outcome (`_finish_dropped_landings`); the still-alive requests among them, to restart.
         self._landing_dropped: Dict[int, Tuple[LlmRequest, object, int]] = {}
         self._landing_restarts: List[LlmRequest] = []
+        self._in_pass_trace = os.environ.get(IN_PASS_TRACE_ENV, "0") == "1"
 
     @staticmethod
     def validate_attention_dp(worker_cls: type, scheduler_cls: type) -> None:
@@ -2051,10 +2057,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
 
     def _finish_dropped_landings(self) -> None:
         gate = self._landing_gate
-        for request_id, (request, ticket, _) in list(self._landing_dropped.items()):
+        for request_id, (request, ticket, number) in list(self._landing_dropped.items()):
             if gate.outcome(ticket) is None:
                 continue  # its load may still be writing its pages
             del self._landing_dropped[request_id]
+            if self._in_pass_trace:
+                self._trace_landing(request, ticket, number, "dropped")
             self._retire_landing_load(request, ticket.reservation_id, failed=True)
             gate.forget(ticket.reservation_id)
             request.py_landing_ticket = None
@@ -2108,6 +2116,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     f"{request.request_id} has no outcome after its pass completed; the request restarts"
                 )
                 outcome = False
+            if self._in_pass_trace:
+                self._trace_landing(request, ticket, number, "landed" if outcome else "failed")
             self._retire_landing_load(request, ticket.reservation_id, failed=not outcome)
             gate.forget(ticket.reservation_id)
             request.py_landing_ticket = None
@@ -2128,6 +2138,15 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 self._landing_stall_ms.append(waits[0].elapsed_time(waits[1]))
         self._log_landings()
         return landed, failed, dropped
+
+    def _trace_landing(self, request: LlmRequest, ticket, number: int, outcome: str) -> None:
+        """IN_PASS_TRACE_ENV: the settled in-pass load of `request` (before its load's bookkeeping is retired)."""
+        load = self._prefix_loads.get(ticket.reservation_id)
+        span = f"[{load.start}, {load.end})" if load is not None else "[-1, -1)"
+        logger.info(
+            f"in-pass load: request {request.request_id} prompt {getattr(request, 'prompt_len', -1)} prefix {span} "
+            f"pass {number} {outcome} at {time.time():.3f} (rank {mpi_rank()})"
+        )
 
     def _retire_landing_load(self, request: LlmRequest, reservation_id: int, failed: bool) -> None:
         """`finish_prefix_loads`'s bookkeeping for an in-pass load, without returning its request to the context
