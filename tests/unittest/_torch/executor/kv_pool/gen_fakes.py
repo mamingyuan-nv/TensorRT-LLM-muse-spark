@@ -278,10 +278,12 @@ class GenWorld:
         self.fp = self.layout.fingerprint()
         doc = km.layout_doc(self.layout)
         gibps = gibps_for(pages_per_step)
-        # the directory's per-step quota in whole pages of this small layout (4 MiB units are for 1 MiB pages)
+        # the directory's per-step quota in whole pages of this small layout (4 MiB units are for 1 MiB pages); its
+        # quiet schedule on the ranks' wall clock (the fake one), off unless a test asks for it
         directory_options.setdefault("quota_unit", PAGE)
-        self.d = kd.Directory(self.fp, clock=lambda: self.t, debug=True, segment_blocks=SB, task_pages=task_pages,
-                              precopy_gibps=gibps, **directory_options)
+        directory_options.setdefault("quiet_s", 0.0)
+        self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t, debug=True, segment_blocks=SB,
+                              task_pages=task_pages, precopy_gibps=gibps, **directory_options)
         if hasattr(self.d, "_precopy_cands") and hasattr(self.d, "_arenas_of"):
             self.d._precopy_cands = lambda gen_machine: [(a, 1.0) for a in self.d._arenas_of(gen_machine)] \
                 if gen_machine is not None else []

@@ -312,6 +312,9 @@ def test_every_plan_answer_carries_the_budget_and_the_quiet_schedule():
     assert a["quiet"] == [30.0, 2.0, 5000.0] and a["quota_bps"] == int(2.5 * GIB) and a["quota_epoch"] == 1
     w, _ = p.ask({"op": "precopy_plan", "peer": "gen0", "rid": "nobody", "gen": ["g", 0, "x"]})
     assert w["status"] == "gone" and w["quiet"] == [30.0, 2.0, 5000.0]
+    q = Pool(quiet_s=0.0)  # no quiet windows: no schedule
+    handed(q)
+    assert q.plan("r1")["quiet"] is None
 
 
 @pytest.mark.parametrize("active, n, factor", [(0.0101, 10, 0.85), (0.01003, 10, 1.0), (0.01001, 10, 1.1),

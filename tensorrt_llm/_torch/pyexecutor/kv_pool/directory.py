@@ -730,9 +730,11 @@ class Directory:
             self._count("quota_epochs")
         return cur[0] * self.quota_unit, cur[1]
 
-    def _quiet(self, instance: str) -> List[float]:
+    def _quiet(self, instance: str) -> Optional[List[float]]:
         """The instance's quiet schedule [period_s, quiet_s, t0]: every rank's step quota is 0 while (time.time() -
-        t0) mod period_s < quiet_s -- the tax's baseline."""
+        t0) mod period_s < quiet_s -- the tax's baseline. None with `quiet_s` 0: no quiet windows (and no tax)."""
+        if self.quiet_s <= 0:
+            return None
         return [self.quiet_period_s, self.quiet_s, self._state(instance)["t0"]]
 
     def _windows_in(self, instance: str, rank: int, rows) -> None:
