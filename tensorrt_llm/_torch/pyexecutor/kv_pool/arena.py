@@ -23,12 +23,13 @@ A run never crosses a segment (segments are separate allocations).
 Backends (`create_arena`, chosen by `settings().arena` = TRTLLM_KV_POOL_ARENA):
 - `cumem` (`CuMemArena`, the default; option 2): one cuMemCreate(location HOST_NUMA, handles FABRIC + POSIX FD) per
   segment, all segments of a node mapped back to back in one VA reservation, CPU access granted with
-  cuMemSetAccess(HOST_NUMA). Engines of this machine import it by POSIX FD (the mover sends the FDs over its UNIX
-  socket, SCM_RIGHTS, see mover.py); engines of other machines import the FABRIC handles (remote.py) and copy straight
-  from / to it with their copy engines over NVLink. A segment's export goes through one GPU of its node, its
-  forwarding card (`forward_device`); segments alternate between the node's GPUs (spec 2.5: the export spread over
-  the 4 cards). If the driver refuses FABRIC + POSIX FD together, the segments carry FABRIC only and this machine's
-  engines import that (`posix_fd` False in the export).
+  cuMemSetAccess(HOST_NUMA). The mover makes it without any CUDA context (M0b 2122173: none is needed, so it takes no
+  GPU memory). Engines of this machine import it by POSIX FD (the mover sends the FDs over its UNIX socket,
+  SCM_RIGHTS, see mover.py); engines of other machines import the FABRIC handles (remote.py) and copy straight from /
+  to it with their copy engines over NVLink. Each segment names a forwarding card (`forward_device`), the node's GPUs
+  in turn (spec 2.5: the export spread over the 4 cards): the token buckets' key; which GPU really forwards other
+  machines' traffic is the fabric's choice (M0c measures it). If the driver refuses FABRIC + POSIX FD together, the
+  segments carry FABRIC only and this machine's engines import that (`posix_fd` False in the export).
 - `anon` (`AnonArena`; option 3, the fallback): private anonymous memory of the mover, as phase 1's HostRing
   (dep_kvcm_extent.py:785-845): NUMA preferred before the first touch, huge pages where the kernel gives them,
   excluded from children, pre-faulted, mlocked. Pinned private pages are skipped by compaction at their first check.
@@ -46,7 +47,8 @@ Shared-memory files (option 1) are not offered: pinned shared pages kept kcompac
 
 Start-up `selftest()` writes patterns at the byte offsets 2^32, 2^33 and 2^34 of every node's arena (a window around
 each), reads them back by CPU, reads and writes them by copy engine, and checks that nothing landed at the offset
-modulo 2^32 (the wrap of 2014982 / 2030614).
+modulo 2^32 (the wrap of 2014982 / 2030614). The mover runs the CPU half; the copy-engine half needs a CUDA context,
+so an engine that imports the arena with a device and CPU access runs it.
 
 CUDA (cuda.bindings.driver) and Mooncake are imported lazily, inside the backends that need them: this module imports
 on a CPU-only machine and in the mover process, which loads this package by path without importing tensorrt_llm.
@@ -462,9 +464,12 @@ class CuMemDriver:
         self._ck(self.cu.cuMemRelease(int(handle)), "cuMemRelease")
 
     def set_access(self, va: int, size: int, devices: Sequence[int], host_numa: Optional[int]) -> None:
-        """Read-write access for each device and, with `host_numa`, for the CPU (HOST_NUMA location; HOST if the
-        driver refuses that)."""
+        """Read-write access for each device and, with `host_numa`, for the CPU: one call when the driver takes the
+        devices and the HOST_NUMA location together; else the devices alone, then the CPU alone (HOST_NUMA, or HOST
+        if the driver refuses that). M0b set device access in the engines and HOST_NUMA access in the mover, never
+        both in one call."""
         cu = self.cu
+        types = cu.CUmemLocationType
 
         def desc(kind, ident):
             location = cu.CUmemLocation()
@@ -475,16 +480,30 @@ class CuMemDriver:
             d.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
             return d
 
-        descs = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, d) for d in devices]
+        def call(descs, what):
+            self._ck(cu.cuMemSetAccess(int(va), int(size), descs, len(descs)), what)
+
+        gpus = [desc(types.CU_MEM_LOCATION_TYPE_DEVICE, d) for d in devices]
         if host_numa is None:
-            self._ck(cu.cuMemSetAccess(int(va), int(size), descs, len(descs)), "cuMemSetAccess")
+            call(gpus, "cuMemSetAccess(devices)")
             return
+        numa = desc(types.CU_MEM_LOCATION_TYPE_HOST_NUMA, host_numa)
         try:
-            host = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA, host_numa)]
-            self._ck(cu.cuMemSetAccess(int(va), int(size), descs + host, len(descs) + 1), "cuMemSetAccess(HOST_NUMA)")
-        except ArenaError:
-            host = [desc(cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0)]
-            self._ck(cu.cuMemSetAccess(int(va), int(size), descs + host, len(descs) + 1), "cuMemSetAccess(HOST)")
+            call(gpus + [numa], "cuMemSetAccess(devices + HOST_NUMA)" if gpus else "cuMemSetAccess(HOST_NUMA)")
+            return
+        except ArenaError as exc:
+            first = exc
+        if gpus:
+            call(gpus, "cuMemSetAccess(devices)")
+            try:
+                call([numa], "cuMemSetAccess(HOST_NUMA)")
+                return
+            except ArenaError as exc:
+                first = exc
+        try:
+            call([desc(types.CU_MEM_LOCATION_TYPE_HOST, 0)], "cuMemSetAccess(HOST)")
+        except ArenaError as last:
+            raise ArenaError(f"CPU access refused: {first}; {last}") from last
 
     def export(self, handle: int, kind: str):
         """FABRIC handle bytes, or a POSIX file descriptor (int, valid in this process)."""
@@ -544,18 +563,27 @@ class CuMemArena(HostArena):
         self._vas: List[Tuple[int, int]] = []  # (va, size) reserved
         self._exports: Dict[int, List[dict]] = {}  # owner: per node, per segment {"fabric": hex, "fd": int}
         self._scratch = 0
+        self.context_device: Optional[int] = None  # owner: the GPU whose context a driver wanted, if any
 
     @classmethod
     def create(cls, machine: str, numa_bytes: Mapping[int, int], *, devices_by_numa: Mapping[int, Sequence[int]],
-               segment_bytes: int = SEGMENT_BYTES, driver=None, cpu_access: bool = True,
-               posix_fd: bool = True) -> "CuMemArena":
-        """Allocate `numa_bytes[n] // segment_bytes` segments on each node n, alternating the node's GPUs
-        (`devices_by_numa[n]`) as their forwarding cards; map them for every listed GPU (the selftest copies with
-        the first) and, with `cpu_access`, for this CPU."""
+               segment_bytes: int = SEGMENT_BYTES, driver=None, cpu_access: bool = True, posix_fd: bool = True,
+               device_access: bool = False) -> "CuMemArena":
+        """Allocate `numa_bytes[n] // segment_bytes` segments on each node n and map them for this CPU (`cpu_access`)
+        and, with `device_access`, for every GPU of `devices_by_numa`. A node's GPUs (`devices_by_numa[n]`) alternate
+        as its segments' forwarding cards, the token buckets' keys.
+
+        Without `device_access` -- the mover -- no CUDA context is made: M0b (2122173) allocated, exported, mapped and
+        opened CPU access with none, so the mover takes no GPU memory and the copy-engine half of the selftest runs in
+        an engine that imports the arena with a device and CPU access. Should a driver refuse one of these calls
+        without a context (CUDA_ERROR_INVALID_CONTEXT), the node's first GPU's primary context is made current once
+        and the call repeated (`context_device`)."""
+        if not (cpu_access or device_access):
+            raise ArenaError("an arena mapped for neither this CPU nor a GPU")
         drv = driver if driver is not None else CuMemDriver()
         devices = sorted({int(d) for ds in devices_by_numa.values() for d in ds})
-        arena = cls(machine, segment_bytes, drv, owner=True, cpu_access=cpu_access, device_access=True,
-                    devices=devices)
+        arena = cls(machine, segment_bytes, drv, owner=True, cpu_access=cpu_access, device_access=device_access,
+                    devices=devices if device_access else ())
         types = HANDLE_FABRIC | (HANDLE_POSIX_FD if posix_fd else 0)
         try:
             for numa, nbytes in sorted((int(k), int(v)) for k, v in numa_bytes.items()):
@@ -565,20 +593,25 @@ class CuMemArena(HostArena):
                     raise ArenaError(f"NUMA {numa}: {nbytes} B is less than one {segment_bytes} B segment")
                 if not cards:
                     raise ArenaError(f"NUMA {numa}: no GPU of this node to export its arena through")
-                drv.use(cards[0])
-                types = arena._granularity(numa, types)
-                va = drv.reserve(count * segment_bytes, arena.align)
+                if device_access:
+                    drv.use(cards[0])
+                types = arena._granularity(numa, types, cards[0])
+                va = arena._call(cards[0], drv.reserve, count * segment_bytes, arena.align)
                 arena._vas.append((va, count * segment_bytes))
                 rows = arena._exports.setdefault(numa, [])
                 for s in range(count):
-                    drv.use(cards[s % len(cards)])
-                    handle, types = arena._create_segment(numa, types)
-                    rows.append({"fabric": drv.export(handle, "fabric").hex(),
-                                 "fd": drv.export(handle, "posix_fd") if types & HANDLE_POSIX_FD else None})
-                    drv.map(va + s * segment_bytes, segment_bytes, handle)
+                    if device_access:
+                        drv.use(cards[s % len(cards)])
+                    handle, types = arena._create_segment(numa, types, cards[0])
+                    rows.append({"fabric": arena._call(cards[0], drv.export, handle, "fabric").hex(),
+                                 "fd": arena._call(cards[0], drv.export, handle, "posix_fd")
+                                 if types & HANDLE_POSIX_FD else None})
+                    arena._call(cards[0], drv.map, va + s * segment_bytes, segment_bytes, handle)
                     arena._maps.append((va + s * segment_bytes, segment_bytes))
-                drv.use(cards[0])
-                drv.set_access(va, count * segment_bytes, devices, numa if cpu_access else None)
+                if device_access:
+                    drv.use(cards[0])
+                arena._call(cards[0], drv.set_access, va, count * segment_bytes, devices if device_access else [],
+                            numa if cpu_access else None)
                 arena._bases[numa] = [va + s * segment_bytes for s in range(count)]
                 arena._forward[numa] = [cards[s % len(cards)] for s in range(count)]
             arena.posix_fd = all(r["fd"] is not None for rows in arena._exports.values() for r in rows)
@@ -587,29 +620,40 @@ class CuMemArena(HostArena):
             raise
         return arena
 
-    def _granularity(self, numa: int, types: int) -> int:
+    def _call(self, card: int, fn, *args):
+        """One driver call of the owner; repeated once in `card`'s primary context if the driver wants one."""
+        try:
+            return fn(*args)
+        except ArenaError as exc:
+            if "INVALID_CONTEXT" not in str(exc) or self.context_device is not None:
+                raise
+            self._driver.use(card)
+            self.context_device = int(card)
+            return fn(*args)
+
+    def _granularity(self, numa: int, types: int, card: int) -> int:
         """Set self.align for `types`; FABRIC only if the driver refuses FABRIC + POSIX FD. Returns the types used."""
         try:
-            gran = self._driver.granularity(numa, types)
+            gran = self._call(card, self._driver.granularity, numa, types)
         except ArenaError:
             if types == HANDLE_FABRIC:
                 raise
             types = HANDLE_FABRIC
-            gran = self._driver.granularity(numa, types)
+            gran = self._call(card, self._driver.granularity, numa, types)
         if self.segment_bytes % gran:
             raise ArenaError(f"a {self.segment_bytes} B segment is not a multiple of the {gran} B granularity")
         self.align = max(self.align, int(gran))
         return types
 
-    def _create_segment(self, numa: int, types: int) -> Tuple[int, int]:
+    def _create_segment(self, numa: int, types: int, card: int) -> Tuple[int, int]:
         """(handle, handle types used): FABRIC only from the first segment on if the driver refuses both types."""
         try:
-            handle = self._driver.create(self.segment_bytes, numa, types)
+            handle = self._call(card, self._driver.create, self.segment_bytes, numa, types)
         except ArenaError:
             if not types & HANDLE_POSIX_FD or self._handles:
                 raise
             types = HANDLE_FABRIC
-            handle = self._driver.create(self.segment_bytes, numa, types)
+            handle = self._call(card, self._driver.create, self.segment_bytes, numa, types)
         self._handles.append(handle)
         return handle, types
 
@@ -707,7 +751,7 @@ class CuMemArena(HostArena):
     def describe(self) -> dict:
         out = super().describe()
         out.update(posix_fd=self.posix_fd, align=self.align, import_by=self.import_handle_kind or None,
-                   forward={n: list(v) for n, v in self._forward.items()})
+                   context_device=self.context_device, forward={n: list(v) for n, v in self._forward.items()})
         return out
 
 

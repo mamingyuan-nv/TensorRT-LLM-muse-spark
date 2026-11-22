@@ -21,6 +21,7 @@ __extra_import_path__ = ["."]
 import copy
 import ctypes
 import os
+from types import SimpleNamespace
 
 import pytest
 from dataplane_fakes import FakeCuMemDriver, FakeTransferEngine, load_kv_pool
@@ -82,19 +83,20 @@ def test_grains_address_whole_runs_inside_one_segment():
         ka.AnonArena.create("m0", {0: SEG}, segment_bytes=GRAIN_BYTES + 1)
 
 
-def test_cumem_create_allocates_host_numa_segments_for_the_node_gpus_and_the_cpu():
+def test_cumem_create_allocates_host_numa_segments_for_the_cpu_without_a_cuda_context():
+    """The mover's arena (M0b 2122173: no context is needed to allocate, export, map and open CPU access)."""
     drv = FakeCuMemDriver(gran=MIB)
     a = cumem(drv)
     try:
         creates = [c for c in drv.calls if c[0] == "create"]
         assert [(c[2], c[3]) for c in creates] == [(0, FAB_FD)] * 2 + [(1, FAB_FD)] * 3
-        assert [c[4] for c in creates] == [0, 1, 2, 3, 2]  # each node's segments alternate its GPUs
-        assert [a.forward_device(0, s) for s in range(2)] == [0, 1]
+        assert not [c for c in drv.calls if c[0] == "use"] and {c[4] for c in creates} == {None}  # no context
+        assert [a.forward_device(0, s) for s in range(2)] == [0, 1]  # each node's segments name its GPUs in turn
         assert [a.forward_device(1, s) for s in range(3)] == [2, 3, 2]
         assert a.base(0, 1) == a.base(0, 0) + SEG and a.base(1, 2) == a.base(1, 0) + 2 * SEG  # back to back
-        assert sorted((acc[1], acc[2], acc[3]) for acc in drv.access) == [
-            (2 * SEG, (0, 1, 2, 3), 0), (3 * SEG, (0, 1, 2, 3), 1)]  # every GPU, and the CPU via HOST_NUMA
-        assert a.owner and a.cpu_access and a.device_access and a.posix_fd
+        assert sorted((acc[1], acc[2], acc[3]) for acc in drv.access) == [(2 * SEG, (), 0), (3 * SEG, (), 1)]
+        assert a.owner and a.cpu_access and not a.device_access and a.posix_fd and a.context_device is None
+        assert a.selftest_copier() == (None, 0)  # no copy engine without a context: an engine runs that half
         g = Grains("m0", 1, 1, 7, 1)
         a.view(g)[-3:] = b"xyz"
         assert ctypes.string_at(a.address(g) + GRAIN_BYTES - 3, 3) == b"xyz"
@@ -107,6 +109,34 @@ def test_cumem_create_allocates_host_numa_segments_for_the_node_gpus_and_the_cpu
     finally:
         a.close()
     assert drv.live() == {"handles": 0, "maps": 0, "vas": 0, "device_buffers": 0}
+
+
+def test_cumem_create_with_device_access_maps_it_for_every_gpu_in_their_contexts():
+    drv = FakeCuMemDriver()
+    a = cumem(drv, device_access=True)
+    try:
+        assert [c[4] for c in drv.calls if c[0] == "create"] == [0, 1, 2, 3, 2]  # each card's context in turn
+        assert sorted((acc[2], acc[3]) for acc in drv.access) == [((0, 1, 2, 3), 0), ((0, 1, 2, 3), 1)]
+        assert a.device_access and a.selftest_copier()[0] is not None
+    finally:
+        a.close()
+    assert drv.live()["device_buffers"] == 0
+
+
+def test_a_driver_that_wants_a_context_gets_the_node_first_gpu_once():
+    class NeedsContext(FakeCuMemDriver):
+        def create(self, size, numa, handle_types):
+            if self.current is None:
+                raise ka.ArenaError("cuMemCreate(HOST_NUMA 0) failed: CUDA_ERROR_INVALID_CONTEXT")
+            return super().create(size, numa, handle_types)
+
+    drv = NeedsContext()
+    a = cumem(drv)
+    try:
+        assert a.context_device == 0 and [c for c in drv.calls if c[0] == "use"] == [("use", 0)]
+        assert a.segments(0) == 2 and a.segments(1) == 3 and not a.device_access
+    finally:
+        a.close()
 
 
 def test_cumem_import_by_posix_fd_aliases_the_owner_bytes_and_closes_the_received_fds():
@@ -191,6 +221,8 @@ def test_cumem_refusals_and_a_failure_part_way_release_everything():
         owner.close()
     with pytest.raises(ka.ArenaError):
         ka.CuMemArena.create("m0", {0: SEG}, devices_by_numa={}, segment_bytes=SEG, driver=FakeCuMemDriver())
+    with pytest.raises(ka.ArenaError, match="neither"):
+        cumem(FakeCuMemDriver(), cpu_access=False)
 
     class FailingMap(FakeCuMemDriver):
         def map(self, va, size, handle):
@@ -222,16 +254,21 @@ def test_selftest_reads_and_writes_by_cpu_and_copy_engine_and_skips_offsets_past
     assert ka.SELFTEST_OFFSETS == (1 << 32, 1 << 33, 1 << 34) and ka.SELFTEST_WRAP == 1 << 32
 
 
-def test_selftest_of_a_cumem_arena_uses_its_copy_engine_and_catches_a_wrapping_copy():
+def test_selftest_of_a_cumem_arena_by_an_engine_uses_its_copy_engine_and_catches_a_wrapping_copy():
+    """The mover (no context) runs the CPU half; an engine that imported the arena with its GPU and the CPU runs the
+    copy-engine half through its own mapping."""
+    owner = cumem(FakeCuMemDriver())
     drv = FakeCuMemDriver()
-    a = cumem(drv)
+    eng = ka.import_export(received(owner.export()), device=0, cpu_access=True, driver=drv)
     try:
-        report = a.selftest(**SMALL)
+        mover_half = owner.selftest(**SMALL)
+        assert mover_half["ok"] and not mover_half["copy_engine"]
+        report = eng.selftest(**SMALL)
         assert report["ok"] and report["copy_engine"] and drv.copies > 0
         assert [(p["numa"], p["offset"]) for p in report["probes"]] == [(n, o) for n in (0, 1)
                                                                       for o in SMALL["offsets"]]
-        drv.wrap = (a.base(0, 0), MIB, 2 * SEG)  # node 0's copy-engine path wraps every MiB
-        bad = a.selftest(strict=False, **SMALL)
+        drv.wrap = (eng.base(0, 0), MIB, 2 * SEG)  # node 0's copy-engine path wraps every MiB
+        bad = eng.selftest(strict=False, **SMALL)
         assert not bad["ok"]
         node0 = [p for p in bad["probes"] if p["numa"] == 0]
         assert len(node0) == 3 and all(p["cpu"] for p in node0)  # the CPU path is fine: only the copy engine wraps
@@ -239,10 +276,11 @@ def test_selftest_of_a_cumem_arena_uses_its_copy_engine_and_catches_a_wrapping_c
         assert all(p["wrap"] is False for p in node0)  # the wrapped writes landed at the offset modulo the wrap
         assert all(p["copy_read"] and p["copy_write"] and p["wrap"] for p in bad["probes"] if p["numa"] == 1)
         with pytest.raises(ka.ArenaError, match="selftest failed"):
-            a.selftest(**SMALL)
+            eng.selftest(**SMALL)
     finally:
-        a.close()
-    assert drv.live()["device_buffers"] == 0  # the selftest's device scratch went with the arena
+        eng.close()
+        owner.close()
+    assert drv.live()["device_buffers"] == 0  # the selftest's device scratch went with the mapping
 
 
 def test_mooncake_backend_allocates_each_segment_from_the_transfer_engine(monkeypatch):
@@ -324,3 +362,33 @@ def test_create_arena_takes_the_backend_from_the_switch(monkeypatch):
     monkeypatch.setenv("TRTLLM_KV_POOL_ARENA", "shm")
     with pytest.raises(ValueError):
         ka.create_arena("m0", {0: SEG})
+
+
+@pytest.mark.parametrize("refused, devices, want", [
+    ((), (0, ), [("dev", "numa")]),
+    ((("dev", "numa"), ), (0, ), [("dev", "numa"), ("dev", ), ("numa", )]),
+    ((("dev", "numa"), ("numa", )), (0, ), [("dev", "numa"), ("dev", ), ("numa", ), ("host", )]),
+    ((("numa", ), ), (), [("numa", ), ("host", )]),
+])
+def test_the_driver_wrapper_grants_cpu_access_apart_when_a_driver_refuses_it_with_the_devices(refused, devices, want):
+    calls = []
+
+    def set_access(va, size, descs, n):
+        kinds = tuple(d.location.type for d in descs)
+        calls.append(kinds)
+        return (1 if kinds in refused else 0, )
+
+    fake = SimpleNamespace(
+        CUresult=SimpleNamespace(CUDA_SUCCESS=0), cuGetErrorName=lambda err: (0, b"CUDA_ERROR_INVALID_VALUE"),
+        CUmemLocationType=SimpleNamespace(CU_MEM_LOCATION_TYPE_DEVICE="dev", CU_MEM_LOCATION_TYPE_HOST_NUMA="numa",
+                                          CU_MEM_LOCATION_TYPE_HOST="host"),
+        CUmemLocation=SimpleNamespace, CUmemAccessDesc=SimpleNamespace,
+        CUmemAccess_flags=SimpleNamespace(CU_MEM_ACCESS_FLAGS_PROT_READWRITE=3), cuMemSetAccess=set_access)
+    drv = object.__new__(ka.CuMemDriver)  # the real wrapper's logic over a stand-in for cuda-python
+    drv.cu = fake
+    drv.set_access(0x1000, 1 << 20, devices, 1)
+    assert calls == want
+    calls.clear()
+    refused = (("dev", "numa"), ("numa", ), ("host", ))
+    with pytest.raises(ka.ArenaError, match="CPU access refused"):
+        drv.set_access(0x1000, 1 << 20, (0, ), 1)
