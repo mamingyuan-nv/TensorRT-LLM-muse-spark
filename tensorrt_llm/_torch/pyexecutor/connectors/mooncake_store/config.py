@@ -267,11 +267,17 @@ def provisioned_config_path(run_dir: Optional[str]) -> Optional[str]:
 
 #: Seconds `MooncakeStoreConnectorConfig.from_file` waits for a ``file:`` master address to appear.
 MASTER_ADDRESS_WAIT_ENV = "TRTLLM_MOONCAKE_STORE_MASTER_ADDRESS_WAIT_S"
+_POOL_ONLY_LOGGED = False  # whether `from_file` said once that pool-only mode leaves the master address unread
 
 
 def _resolve_indirect_address(value: str) -> str:
-    """``host:port`` from a literal, ``file:<path>`` (first line, waited for) or ``env:<NAME>``."""
+    """``host:port`` from a literal, ``file:<path>`` (first line, waited for) or ``env:<NAME>``; every read of a file
+    or the environment is counted (kv_pool.MOONCAKE_USE: pool-only mode reads none)."""
     value = value.strip()
+    if value.startswith(("env:", "file:")):
+        from ...kv_pool import MOONCAKE_USE
+
+        MOONCAKE_USE["master_address_reads"] += 1
     if value.startswith("env:"):
         name = value[len("env:") :]
         resolved = os.environ.get(name, "").strip()
@@ -372,9 +378,21 @@ class MooncakeStoreConnectorConfig:
         with open(path) as handle:
             raw = json.load(handle)
         raw = dict(raw)
-        raw["master_server_address"] = _resolve_indirect_address(
-            str(raw.get("master_server_address", "") or "")
-        )
+        address = str(raw.get("master_server_address", "") or "")
+        from ...kv_pool import pool_only
+
+        if pool_only():
+            # The pool on without the reference arm: no master runs and nothing opens a store, so a "file:" address
+            # would be waited for in vain (MASTER_ADDRESS_WAIT_ENV, then raise). Left as it is, unread.
+            global _POOL_ONLY_LOGGED
+            if not _POOL_ONLY_LOGGED:
+                _POOL_ONLY_LOGGED = True
+                logger.warning(
+                    f"mooncake-store: the unified KV pool is on without its reference arm: no Mooncake client is "
+                    f"made and master_server_address {address!r} is left unresolved (no master runs)"
+                )
+        else:
+            raw["master_server_address"] = _resolve_indirect_address(address)
         if str(raw.get("device_name", "")).strip().lower() == "auto":
             from .master import resolve_device_name
 

@@ -824,6 +824,9 @@ def _open_store(config: MooncakeStoreConnectorConfig):
             "and does not provide MooncakeDistributedStore."
         ) from exc
 
+    from ...kv_pool import MOONCAKE_USE
+
+    MOONCAKE_USE["store_clients"] += 1  # pool-only mode makes none (kv_pool.check_pool_only)
     store = MooncakeDistributedStore()
     hostname = config.local_hostname or local_address(config.master_server_address)
     setup_kwargs = {}

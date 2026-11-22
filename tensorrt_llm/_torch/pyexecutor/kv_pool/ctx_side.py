@@ -81,6 +81,7 @@ import weakref
 from collections import OrderedDict, deque
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from . import check_pool_only
 from . import settings as pool_settings
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
@@ -2603,6 +2604,9 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     s = pool_settings()
     if not s.on:
         raise RuntimeError("start_ctx_pool with TRTLLM_KV_POOL=off")
+    pool_only = check_pool_only("ctx", rank)  # pool-only: no Mooncake client made, no master address read; or raises
+    if pool_only:
+        _log("warning", pool_only)
     tun = CtxTunables.from_env()
     layout = from_kv_layout(kv_layout)
     socket_path = os.environ.get(MOVER_SOCKET_ENV, "").strip()

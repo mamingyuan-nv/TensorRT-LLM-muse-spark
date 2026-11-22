@@ -195,6 +195,7 @@ from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence
 
 import numpy as np
 
+from . import check_pool_only
 from . import settings as pool_settings
 from .arena import ArenaError
 from .ctx_side import MOVER_SOCKET_ENV, REQUEST_TIMEOUT_S_ENV
@@ -2727,6 +2728,9 @@ def create_for_executor(executor) -> Optional[GenPool]:
     instance = getattr(transceiver, "_instance_name", None)  # what RecvReqInfo carries to the context side
     if not instance:
         raise ValueError(f"TRTLLM_KV_POOL={s.mode}: the KV cache transceiver has no instance name to register under")
+    pool_only = check_pool_only("gen", rank)  # pool-only: no Mooncake client made, no master address read; or raises
+    if pool_only:
+        _log("warning", pool_only)
 
     import torch
 
