@@ -25,12 +25,13 @@ import ctypes
 import gc
 import os
 import threading
+import time
 
 import numpy as np
 import pytest
 from ctx_fakes import FA, SEG, Device, FakeGenSource, mover_config, page_data, small_layout, xxh3
 from dataplane_fakes import load_kv_pool
-from test_kv_pool_mover_pull import _real_nixl, agent_desc, ucx_unset
+from test_kv_pool_mover_pull import _real_nixl, agent_desc, fake_nixl, gen_published, ucx_unset
 
 pytest.importorskip("xxhash")
 pytestmark = pytest.mark.cpu_only
@@ -238,3 +239,66 @@ def test_a_land_pull_through_a_real_nixl_agent_reads_into_a_registered_segment_a
         del src, holder
         gc.collect()  # the agents (and their registrations) go before the memory they registered
         arena.close()
+
+
+class EndingGenSource(FakeGenSource):
+    """FakeGenSource whose unsafe read really ends `after_s` later (its PadUnsafe carries the Event a source sets)."""
+
+    def __init__(self, after_s=0.2):
+        super().__init__()
+        self.after_s = after_s
+
+    def read(self, instance, rank, generation, pages, dsts, timeout_s):
+        if self.unsafe:
+            self.unsafe -= 1
+            self.reads.append((instance, int(rank), int(generation), list(pages)))
+            ended = threading.Event()
+            threading.Timer(self.after_s, ended.set).start()
+            raise km.PadUnsafe("an injected read that could not be stopped", ended=ended)
+        return super().read(instance, rank, generation, pages, dsts, timeout_s)
+
+
+def test_once_an_unsafe_land_pull_really_ended_the_directory_hears_it_failed(tmp_path):
+    """The directory quarantines the grains of an unsafe pull until the mover's next landed on that task."""
+    source = EndingGenSource()
+    arena, export, mover = rig(source)
+    told, done = [], threading.Semaphore(0)
+    server = km.MoverServer(mover, str(tmp_path / "mover.sock"),
+                            directory=lambda op, f, p: (told.append((op, dict(f))), done.release()))
+    try:
+        _data, sigs = held(source, (1, 2))
+        source.unsafe = 1
+        msg = {k: v for k, v in writeback([1, 2], task=30).items() if k != "kind"}
+        server.on_directory(dict(msg, op="pull"), sigs)
+        assert done.acquire(timeout=10) and done.acquire(timeout=10)  # the unsafe answer, then the follow-up
+        (op1, first), (op2, then) = told
+        assert (op1, first["pull"], first["ok"]) == ("landed", "unsafe", False)
+        assert (op2, then["task"], then["pull"], then["ok"], then["land"]) == ("landed", 30, "failed", False, True)
+        assert "has ended" in then["error"] and mover.stats()["pulls"]["land"]["ended"] == 1
+        # a pad pull that was unsafe: the rank retires its slice; nothing follows, nothing to the directory
+        source.unsafe = 1
+        pad = km.pad_areas(export)[0]
+        _, fields, _ = mover.run(dict(writeback([1], runs=[[[pad[0], pad[1], pad[2], 1]]], task=31), land=False),
+                                 sigs[:8], timeout=10)
+        assert fields["pull"] == "unsafe" and not fields.get("land")
+        time.sleep(0.5)
+        assert len(told) == 2 and mover.stats()["pulls"]["land"]["ended"] == 1
+    finally:
+        server.close()
+        mover.close()
+        arena.close()
+
+
+def test_a_nixl_read_given_up_as_unsafe_is_watched_until_it_really_ended():
+    for states, release_fails, ends in ((("PROC", ) * 60 + ("DONE", ), False, True), (("PROC", ), False, False),
+                                        (("ERR", ), True, False)):
+        mod, box = fake_nixl(states=states, release_fails=release_fails)
+        src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05)
+        src.connect({"g/0": gen_published([[1 << 40, PAGE, PAGE]], [[1 << 40, 1 << 20, 0]])})
+        with pytest.raises(km.PadUnsafe) as caught:
+            src.read("g", 0, 1, [0], [[(0x1000, PAGE)]], 0.01)
+        ended = caught.value.ended
+        assert ended is not None
+        assert ended.wait(10 if ends else 0.5) is ends, (states, release_fails)
+        assert src.counts.get("unsafe_ended", 0) == int(ends)
+        src.close()  # stops a watcher still waiting: its destination stays given up
