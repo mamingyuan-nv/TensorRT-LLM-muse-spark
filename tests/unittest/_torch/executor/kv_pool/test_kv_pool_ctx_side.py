@@ -950,7 +950,7 @@ def test_a_hand_off_registers_the_new_end_and_a_later_release_sends_nothing(worl
     assert not w.pool.release(10, "freed")
     w.pump()
     handoff, = [f for f in w.sent("handoff") if f["rid"] == "110"]
-    assert handoff == {"rid": "110", "gen": ["g", 0, "110"], "blocks": 12, "loaded": 6, "copy": False, "max_new": 32}
+    assert handoff == {"rid": "110", "gen": ["g", 0, "110"], "blocks": 12, "loaded": 6, "max_new": 32}
     assert not [f for f in w.sent("lost") if f["rid"] == "110"]
     w.gen.land("110", {**{b: data[(FA, b)] for b in range(6)}, **new})
     unit = w.unit(hashes, 12)
