@@ -44,8 +44,8 @@ from types import SimpleNamespace
 import pytest
 
 xxhash = pytest.importorskip("xxhash")
-from ctx_fakes import (CHECK_GRAINS, FA, RING_GRAINS, SEG, WIN, World, chain, page_data, read_runs,  # noqa: E402
-                       request_transfers, snapshot_blocks, xxh3)
+from ctx_fakes import (CHECK_GRAINS, FA, RING_GRAINS, SEG, WIN, Device, FakeGenSource, World, chain,  # noqa: E402
+                       page_data, read_runs, request_transfers, snapshot_blocks, xxh3)
 from dataplane_fakes import FakeClock, load_kv_pool  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -53,6 +53,7 @@ pytestmark = pytest.mark.cpu_only
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
 
 
@@ -1135,7 +1136,7 @@ def test_the_movers_hello_export_names_its_machine_role_and_carves_its_ranks_are
     m = ka.AnonArena.create("m7", {0: 2 * SEG, 1: 2 * SEG}, segment_bytes=SEG, lock=False)
     try:
         export = km.hello_export(m, {"machine_role": "ctx", "rank_areas": {"slots": 4, "ring_mib": 2,
-                                                                          "check_mib": 1.5}})
+                                                                          "check_mib": 1.5, "pad_mib": 0}})
         assert export["machine_role"] == "ctx" and export["numa"] == m.export()["numa"]
         assert [kc.rank_areas(export, slot) for slot in range(4)] == [
             ([[0, 1, 28, 4]], [[0, 1, 25, 3]]), ([[0, 1, 21, 4]], [[0, 1, 18, 3]]),
@@ -1322,3 +1323,140 @@ def test_the_random_worlds_caught_a_bad_page_by_its_read_back():
         pytest.skip("the random worlds did not run in this process")
     assert {f for f, _ in _SEEN} >= {"corrupt", "copy_fail", "cancel", "lookup_down"}
     assert ("corrupt", "caught") in _SEEN
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# reads of a generation rank's HBM (bind gen_reads): into the landing pad, checked there, only then H2D
+
+
+def gen_held(w, monkeypatch, source, data, blocks, *, instance="g", rank=0, generation=7):
+    """The directory boundary while the directory does not answer gen_reads yet: a bind answer's `reads` rows of the
+    segments holding any of `blocks` become `gen_reads` rows -- those blocks in generation rank (instance, rank)'s
+    HBM at fresh page indices, their bytes the truth (`data`), their writers' signatures moved after the window's."""
+    handle = w.d.handle
+    source.hbm.setdefault((instance, rank), Device(64))
+    pages = iter(range(64))
+
+    def inject(msg, payload=b""):
+        out = []
+        for dest, m, p in handle(msg, payload):
+            if msg.get("op") == "bind" and "re" in m and m.get("reads"):
+                sigs, i, reads, rsigs, gens, gsigs = kp.unpack_u64(p), 0, [], [], [], []
+                for row in m["reads"]:
+                    first, count = int(row[0]), int(row[1])
+                    mine, i = sigs[i:i + count], i + count
+                    if any(first <= b < first + count for b in blocks):
+                        idx = [next(pages) for _ in range(count)]
+                        for k, page in enumerate(idx):
+                            source.hbm[(instance, rank)].write(FA, page, data[(FA, first + k)])
+                        gens.append([first, count, instance, rank, generation, idx])
+                        gsigs += mine
+                    else:
+                        reads.append(row)
+                        rsigs += mine
+                m, p = dict(m, reads=reads, gen_reads=gens), kp.pack_u64(rsigs + sigs[i:] + gsigs)
+            out.append((dest, m, p))
+        return out
+
+    monkeypatch.setattr(w.d, "handle", inject)
+
+
+def test_a_load_reads_the_blocks_a_generation_rank_holds_checked_in_the_pad_before_h2d(monkeypatch):
+    """Blocks 4-11 in a generation rank's HBM: read into the landing pad two pages a piece, each piece checked by the
+    mover against its writers' signatures while the next one is read, and copied H2D only once checked. The loaded
+    pages are the writer's bytes, the read count goes back with load_done, every pad slice comes back."""
+    source = FakeGenSource()
+    w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
+    try:
+        hashes = chain(14, 31)
+        data = w.store(hashes, 12)
+        w.mover.delay_s = 0.02  # checks answered late, from another thread: the next piece is read meanwhile
+        gen_held(w, monkeypatch, source, data, range(4, 12))
+        log = []
+        read, run = source.read, w.mover._run
+        source.read = lambda *a: (log.append(("read", list(a[3]))), read(*a))[1]
+        w.mover._run = lambda h, p, cb: (run(h, p, cb), log.append(("check", h["meta"].get("stage"))))[0]
+        result, placed = second_turn(w, 1, hashes, 12, urid=501, window=False)
+        w.mover.join()
+        assert result.ok and all(landed(w, data, placed)), result
+        assert [x for x in log if x[0] == "read"] == [("read", [0, 1]), ("read", [2, 3]), ("read", [4, 5]),
+                                                      ("read", [6, 7])]
+        assert log.index(("read", [2, 3])) < log.index(("check", "pad"))  # the next piece read while one is checked
+        pads = [(h, f) for h, f, _p in w.mover.ops("verified") if h["meta"].get("stage") == "pad"]
+        assert len(pads) == 4 and all(f["ok"] for _h, f in pads)
+        c = w.pool.counts
+        assert (c["gen_read_pieces"], c["gen_read_pages"], c["gen_read_mismatch"]) == (4, 8, 0)
+        assert w.pool.pad.in_use() == 0 and w.pool.verdict(1).ok
+        w.pump()
+        assert [f["grant"] for f in w.sent("load_done") if f["rid"] == "501"] == list(w.pool._state(1).grants)
+        assert w.reads_held() == 0
+    finally:
+        w.close()
+
+
+def test_a_gen_read_that_does_not_match_its_writer_is_never_copied_h2d_and_the_request_recomputes(monkeypatch):
+    source = FakeGenSource()
+    w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
+    try:
+        hashes = chain(14, 32)
+        data = w.store(hashes, 12)
+        gen_held(w, monkeypatch, source, data, range(4, 8))
+        for b in range(4, 8):
+            w.device.write(FA, b, b"\x33" * len(data[(FA, b)]))  # what the pages hold before the load
+        source.flip = 1  # the first piece's bytes broke on their way
+        result, _placed = second_turn(w, 2, hashes, 12, urid=502, window=False)
+        assert not result.ok and not result.reoffer and "gen_read_mismatch" in result.reason
+        assert all(w.device.read(FA, b) == b"\x33" * len(data[(FA, b)]) for b in (4, 5))  # never H2D
+        assert w.pool.counts["gen_read_mismatch"] == 1 and w.pool.pad.in_use() == 0
+        w.pump()
+        suspect, = w.sent("verified")
+        assert suspect["error"].startswith("context gen read") and suspect["meta"]["grants"]
+        assert w.sent("load_done") and w.reads_held() == 0 and not w.sent("lost")  # it runs again, recomputed
+    finally:
+        w.close()
+
+
+def test_a_gen_read_that_fails_gives_its_grant_back_and_is_offered_again(monkeypatch):
+    source = FakeGenSource()
+    w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))
+    try:
+        hashes = chain(14, 33)
+        data = w.store(hashes, 12)
+        gen_held(w, monkeypatch, source, data, range(8, 12))
+        source.fail = 1
+        result, _placed = second_turn(w, 3, hashes, 12, urid=503, window=False)
+        assert not result.ok and result.reoffer and "failed" in result.reason
+        assert w.pool.counts["gen_read_errors"] == 1 and w.pool.pad.in_use() == 0
+        w.pump()
+        assert w.sent("load_done") and w.reads_held() == 0 and not w.sent("verified")
+    finally:
+        w.close()
+
+
+def test_without_a_gen_source_a_gen_held_prefix_is_recomputed(monkeypatch):
+    w = World(pad_grains=4)
+    try:
+        hashes = chain(14, 34)
+        data = w.store(hashes, 8)
+        gen_held(w, monkeypatch, FakeGenSource(), data, range(0, 4))
+        result, _placed = second_turn(w, 4, hashes, 8, urid=504, window=False)
+        assert not result.ok and not result.reoffer and w.pool.counts["gen_reads_unreadable"] == 1
+        w.pump()
+        assert w.reads_held() == 0
+    finally:
+        w.close()
+
+
+def test_the_landing_pad_is_carved_reserved_and_may_span_segments():
+    export = {"machine": "m9", "segment_bytes": 8 * GRAIN_BYTES, "numa": {"0": [[0, 0]] * 3}}
+    carve = kc.carve_rank_areas(export, slots=1, ring_grains=2, check_grains=2, pad_grains=10)
+    full = dict(export, **carve)
+    assert kc.rank_areas(full, 0) == ([[0, 2, 6, 2]], [[0, 2, 4, 2]])
+    assert kc.rank_pad(full, 0) == [[0, 2, 0, 4], [0, 1, 2, 6]]  # the rest of segment 2, then segment 1
+    assert kc.rank_pad(dict(export, **kc.carve_rank_areas(export, slots=1, ring_grains=2, check_grains=2)), 0) == []
+    w = World(pad_grains=6)
+    try:
+        assert sum(r[3] for r in w.pad) == 6 and w.d.arenas[("m0", 0)].free == w.d.arenas[("m0", 0)].total - (
+            RING_GRAINS + CHECK_GRAINS + 6)
+    finally:
+        w.close()

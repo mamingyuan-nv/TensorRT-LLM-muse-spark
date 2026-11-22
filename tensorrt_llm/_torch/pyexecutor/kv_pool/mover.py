@@ -909,9 +909,9 @@ def hello_export(arena: pool_arena.HostArena, cfg: Mapping) -> dict:
     """The arena export this machine's mover sends the directory at hello (protocol.FIELDS["hello"]): the arena's
     own export, its machine's role (`machine_role` ctx | gen from the config: a reader caps its reads from a
     generation machine), and on a context machine the rank areas the mover carves for its ranks (`rank_areas`
-    {slots, ring_mib, check_mib} from the config: per slot -- a rank's device index -- a staging ring and a check
-    area at the top of a NUMA node's last segments, ctx_side.carve_rank_areas), listed in `reserved` so the
-    directory never hands them out."""
+    {slots, ring_mib, check_mib, pad_mib (1024)} from the config: per slot -- a rank's device index -- a staging
+    ring, a check area and a landing pad for reads of generation HBM at the top of a NUMA node's last segments,
+    ctx_side.carve_rank_areas), listed in `reserved` so the directory never hands them out."""
     role = str(cfg.get("machine_role", "")).strip()
     if role not in MACHINE_ROLES:
         raise MoverError(f"machine_role {role!r} in the mover's config: one of {MACHINE_ROLES} (readers cap their "
@@ -919,14 +919,15 @@ def hello_export(arena: pool_arena.HostArena, cfg: Mapping) -> dict:
     export = dict(arena.export(), machine_role=role)
     areas = cfg.get("rank_areas")
     if role == "ctx" and not areas:
-        raise MoverError("a context machine's mover needs rank_areas {slots, ring_mib, check_mib} in its config: "
-                         "each context rank's staging ring and check area")
+        raise MoverError("a context machine's mover needs rank_areas {slots, ring_mib, check_mib[, pad_mib]} in its "
+                         "config: each context rank's staging ring, check area and landing pad")
     if areas:
         from .ctx_side import carve_rank_areas  # nothing of tensorrt_llm: the package's own modules only
 
         grains = lambda mib: int(float(mib) * (1 << 20)) // GRAIN_BYTES  # noqa: E731
         export.update(carve_rank_areas(export, slots=int(areas["slots"]), ring_grains=grains(areas["ring_mib"]),
-                                       check_grains=grains(areas["check_mib"])))
+                                       check_grains=grains(areas["check_mib"]),
+                                       pad_grains=grains(areas.get("pad_mib", 1024))))
     return export
 
 

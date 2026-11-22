@@ -96,11 +96,47 @@ def fake_cumem_export(machine: str, segments: int, role: str = "gen") -> dict:
             "numa": {"0": [{"seg": s} for s in range(segments)]}, "machine_role": role}
 
 
-def mover_config(ring_grains: int = RING_GRAINS, check_grains: int = CHECK_GRAINS, slots: int = 1) -> dict:
+def mover_config(ring_grains: int = RING_GRAINS, check_grains: int = CHECK_GRAINS, slots: int = 1,
+                 pad_grains: int = 0) -> dict:
     """The part of a context machine's mover config hello_export reads: its role and its ranks' areas."""
     mib = GRAIN_BYTES / (1 << 20)
     return {"machine_role": "ctx", "rank_areas": {"slots": slots, "ring_mib": ring_grains * mib,
-                                                  "check_mib": check_grains * mib}}
+                                                  "check_mib": check_grains * mib, "pad_mib": pad_grains * mib}}
+
+
+class FakeGenSource:
+    """ctx_side.GenSource over fake generation HBM: per (instance, rank) a Device whose full-attention page p is
+    what that rank holds at page index p. `flip`: the next read finds one bit off in its first page (its bytes broke
+    on the way); `fail`: the next read raises. `reads`: (instance, rank, generation, pages) of every read."""
+
+    def __init__(self):
+        self.hbm: Dict[Tuple[str, int], Device] = {}
+        self.flip = 0
+        self.fail = 0
+        self.reads: List[tuple] = []
+        self.connected: Dict[str, dict] = {}
+
+    def connect(self, sources):
+        self.connected.update(sources)
+
+    def read(self, instance, rank, generation, pages, dsts, timeout_s):
+        self.reads.append((instance, int(rank), int(generation), list(pages)))
+        if self.fail:
+            self.fail -= 1
+            raise RuntimeError("an injected NIC read failure")
+        device = self.hbm[(instance, int(rank))]
+        for i, (page, spans) in enumerate(zip(pages, dsts)):
+            data = bytearray(device.read(FA, int(page)))
+            if i == 0 and self.flip:
+                self.flip -= 1
+                data[7] ^= 0x01
+            done = 0
+            for address, n in spans:
+                ctypes.memmove(address, bytes(data[done:done + n]), n)
+                done += n
+
+    def close(self):
+        pass
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -353,7 +389,7 @@ class World:
 
     def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64, max_inflight=64,
                  clock=None, threads=False, ring_grains=RING_GRAINS, check_grains=CHECK_GRAINS, segments=4,
-                 **directory_options):
+                 pad_grains=0, gen_source=None, **directory_options):
         from gen_fakes import Router  # gen_fakes imports this module: taken when a World is made
 
         self.t = 100.0
@@ -371,7 +407,7 @@ class World:
         self.load_stream = StreamOrderedCopies()
         self.save_stream = StreamOrderedCopies()
         self.streams = [self.load_stream, self.save_stream]
-        self.export = km.hello_export(self.m0, mover_config(ring_grains, check_grains))  # what its mover sends
+        self.export = km.hello_export(self.m0, mover_config(ring_grains, check_grains, pad_grains=pad_grains))
         self.mover = Mover(self, self.m0, self.layout, self.streams, delay_s=mover_delay_s)
         self.gen_mover = Mover(self, self.m1, self.layout, self.streams)
         self.post({"op": "hello", "peer": self.mover.peer, "role": "mover", "machine": CTX_MACHINE,
@@ -386,6 +422,8 @@ class World:
                                                   connect=self.connect, fingerprint=self.fp, layout=self.doc, numa=0,
                                                   rank=0, name="ctx:m0:0")
         self.ring, self.check = kc.rank_areas(self.directory.exports[CTX_MACHINE], 0)
+        self.pad = kc.rank_pad(self.directory.exports[CTX_MACHINE], 0)
+        self.gen_source = gen_source
         self.device = Device(slots)
         self.limits = kc.ReaderLimits(CTX_MACHINE)
         self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=self.load_stream,
@@ -397,6 +435,7 @@ class World:
             local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=self.ring, check=self.check,
             mode=mode, readback=readback, threads=threads, clock=clock or time.monotonic, limits=self.limits,
+            pad=self.pad, gen_source=gen_source,
             tunables=tunables or kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.01))
         self.arenas.import_pending()
 

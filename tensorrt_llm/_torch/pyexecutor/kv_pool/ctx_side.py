@@ -106,6 +106,7 @@ __all__ = [
     "handoff_table",
     "pool_resume",
     "rank_areas",
+    "rank_pad",
     "slot_numa",
 ]
 
@@ -119,6 +120,8 @@ VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, 
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
 MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
+GEN_SOURCE_ENV = "TRTLLM_KV_POOL_GEN_SOURCE"  # nixl | off: how a bind's gen_reads (a gen rank's HBM) are read
+GEN_PIECE_MIB_ENV = "TRTLLM_KV_POOL_GEN_PIECE_MIB"  # one read of a gen rank's HBM into the landing pad (32 MiB)
 #: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
 #: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
 GEN_READ_BPS = 24e9
@@ -149,6 +152,8 @@ class CtxTunables:
     arena_wait_s: float = 5.0  # another machine's arena not imported yet
     check_take_s: float = 30.0  # a free slice of the check area
     check_region_bytes: int = 64 << 20
+    gen_piece_bytes: int = 32 << 20  # one read of a gen rank's HBM: p99 <= 20 ms at 10.7 GB/s per GPU (lead 11-22)
+    gen_read_timeout_s: float = 10.0
     max_requests: int = 8192  # request states kept at most (oldest released first, counted)
     max_kept: int = 1024  # states kept for a request that runs again (`release(keep=True)`), oldest dropped first
     tombstones: int = 65536
@@ -162,7 +167,8 @@ class CtxTunables:
                    bind_wait_s=_env_float(BIND_WAIT_S_ENV, 2.0),
                    verify_timeout_s=_env_float(VERIFY_TIMEOUT_S_ENV, 30.0),
                    write_wait_s=_env_float(WRITE_WAIT_MS_ENV, 20.0) / 1e3,
-                   check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)))
+                   check_region_bytes=int(_env_float(CHECK_REGION_MIB_ENV, 64.0) * (1 << 20)),
+                   gen_piece_bytes=int(_env_float(GEN_PIECE_MIB_ENV, 32.0) * (1 << 20)))
 
 
 def _log(level: str, text: str) -> None:
@@ -230,6 +236,23 @@ class BoundPage:
 
 
 @dataclasses.dataclass(frozen=True)
+class GenRead:
+    """One `gen_reads` row of a bind answer: blocks [first, first + count) where the generation rank (instance, rank)
+    holds them in its HBM, as its gen_end named them -- page index `pages[k]` of its full-attention pool for block
+    first + k, of `generation` -- with their writers' signatures, under the bind's `grant` (a read count holds the
+    pages until load_done)."""
+
+    first: int
+    count: int
+    instance: str
+    rank: int
+    generation: int
+    pages: Tuple[int, ...]
+    sigs: Tuple[int, ...]
+    grant: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
 class WriteTarget:
     """Where something new of the request goes (the bind answer's `write` / `fa_write`): the directory's task and
     version, the end (window) or first block (full attention), and per page its grains."""
@@ -273,6 +296,7 @@ class BindAnswer:
     grants: Tuple[int, ...] = ()
     detail: str = ""
     waited_s: float = 0.0
+    gen: Dict[int, Tuple[GenRead, int]] = dataclasses.field(default_factory=dict)  # block -> (its row, k)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -300,6 +324,7 @@ class _BindReply:
     wait: Optional[Tuple[int, float]]
     write: Optional[WriteTarget]
     fa_write: Tuple[WriteTarget, ...]
+    gen: Tuple[GenRead, ...] = ()
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -313,8 +338,10 @@ class DirectoryLink:
     sends or reads is here; protocol.FIELDS is the contract.
 
     - hello (one, at connect): role ctx, machine, numa, rank, fingerprint, layout (mover.layout_doc), name. Answer:
-      exports {machine: arena export} (this machine's carries the rank areas, `rank_areas`), fa_group, win_group,
-      fa_grains, win_grains. Pushed later: hello with the exports of a mover that joined.
+      exports {machine: arena export} (this machine's carries the rank areas, `rank_areas`), gen_sources {"instance/
+      rank": a generation rank's gen_source} (what a GenSource connects to), fa_group, win_group, fa_grains,
+      win_grains. Pushed later: hello with the exports of a mover, or the gen_source of a generation rank, that
+      joined.
     - lookup: rid, max_end; payload the chain. Answer: fa, host, resume, ready, wait_s (`parse_lookup`).
     - bind: rid, hit, from, win_pages, mode, blocks, max_new; payload the chain only when the directory forgot the
       request.
@@ -332,6 +359,8 @@ class DirectoryLink:
         self.hello: Dict[str, Any] = dict(hello if hello is not None else (getattr(link, "hello", None) or {}))
         self.exports: Dict[str, dict] = {}
         self.on_exports: Optional[Callable[[Mapping[str, dict]], None]] = None
+        self.gen_sources: Dict[str, dict] = {}  # "instance/rank" -> a generation rank's published gen_source
+        self.on_gen_sources: Optional[Callable[[Mapping[str, dict]], None]] = None
         self.counts = dict.fromkeys(("requests", UNKNOWN, WAIT, GONE, REFUSED, "sent", "send_failed", "pushed"), 0)
         self._take_exports(self.hello)
 
@@ -371,6 +400,11 @@ class DirectoryLink:
             self.exports.update(exports)
             if self.on_exports is not None:
                 self.on_exports(exports)
+        sources = {str(k): v for k, v in (msg.get("gen_sources") or {}).items() if v}
+        if sources:
+            self.gen_sources.update(sources)
+            if self.on_gen_sources is not None:
+                self.on_gen_sources(sources)
 
     def pushed(self, msg: Mapping[str, Any], payload: bytes = b"") -> None:
         """A message the directory sent on its own: only the exports of a mover that joined are read."""
@@ -407,9 +441,10 @@ class DirectoryLink:
                    grains_per_page: Tuple[int, int]) -> _BindReply:
         """The bind answer: per full-attention block its BoundPage (`reads` [[first, count, machine, numa, move,
         runs], ...], the runs covering the segment's pages back to back), the window snapshot's pages (`win` [end,
-        machine, numa, pages, runs]), the signatures payload (8 B per granted FA block in `reads` order, then one per
-        window page), the write targets. `groups` / `grains_per_page`: (full attention, window). Raises ValueError on
-        an answer that does not add up."""
+        machine, numa, pages, runs]), the blocks a generation rank's HBM holds (`gen_reads` [[first, count, instance,
+        rank, generation, pages], ...]), the signatures payload (8 B per granted FA block in `reads` order, then one
+        per window page, then one per FA block in `gen_reads` order), the write targets. `groups` /
+        `grains_per_page`: (full attention, window). Raises ValueError on an answer that does not add up."""
         (fa_group, win_group), (fa_gpp, win_gpp) = groups, grains_per_page
         sigs = unpack_u64(payload)
         fa: Dict[int, BoundPage] = {}
@@ -425,26 +460,37 @@ class DirectoryLink:
             win = tuple(BoundPage(win_group, k, page, sigs[i + k]) for k, page in
                         enumerate(_pages(str(machine), runs, int(pages), win_gpp)))
             i += int(pages)
+        gen = []
+        grant = int(reply.get("grant") or 0)
+        for first, count, instance, rank, generation, pages in reply.get("gen_reads") or ():
+            first, count = int(first), int(count)
+            if len(pages) != count:
+                raise ValueError(f"a gen_reads row of {count} blocks names {len(pages)} pages")
+            gen.append(GenRead(first, count, str(instance), int(rank), int(generation),
+                               tuple(int(x) for x in pages), tuple(sigs[i:i + count]), grant))
+            i += count
         if i != len(sigs):
             raise ValueError(f"{len(sigs)} signatures for {i} granted pages")
         wait = reply.get("wait")
         write = WriteTarget.of_window(reply["write"], win_gpp) if reply.get("write") else None
         fa_write = tuple(WriteTarget.of_blocks(row, fa_gpp) for row in reply.get("fa_write") or ())
-        return _BindReply(int(reply.get("grant") or 0), int(reply.get("hit") or 0), fa, win,
-                          (int(wait[0]), float(wait[1])) if wait else None, write, fa_write)
+        return _BindReply(grant, int(reply.get("hit") or 0), fa, win, (int(wait[0]), float(wait[1])) if wait else None,
+                          write, fa_write, tuple(gen))
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # a rank's own grains: its signing ring and read-back check area (the mover's carve-out)
 
 
-def carve_rank_areas(export: Mapping[str, Any], *, slots: int, ring_grains: int, check_grains: int) -> dict:
-    """The carve-out proposed for the mover's export: per local rank slot (the rank's device index on its machine) a
-    signing ring and a read-back check area at the top of a NUMA node's last segments -- slot s on node
-    nodes[s * len(nodes) // slots], ring then check, each run inside one segment. Returns {"reserved": runs,
-    "rank_areas": {str(slot): {"ring": runs, "check": runs}}} ([numa, segment, offset, count] runs) to merge into the
-    export the mover sends at hello: the directory keeps `reserved` out of its free lists, and each rank finds its
-    own areas in its machine's export (`rank_areas`)."""
+def carve_rank_areas(export: Mapping[str, Any], *, slots: int, ring_grains: int, check_grains: int,
+                     pad_grains: int = 0) -> dict:
+    """The carve-out of the mover's export (mover.hello_export): per local rank slot (the rank's device index on its
+    machine) a signing ring, a read-back check area and, with `pad_grains`, a landing pad for reads of a generation
+    rank's HBM -- at the top of a NUMA node's last segments, slot s on node nodes[s * len(nodes) // slots]; the ring
+    and the check area each inside one segment, the pad over as many as it takes. Returns {"reserved": runs,
+    "rank_areas": {str(slot): {"ring": runs, "check": runs, "pad": runs}}} ([numa, segment, offset, count] runs) to
+    merge into the export the mover sends at hello: the directory keeps `reserved` out of its free lists, and each
+    rank finds its own areas in its machine's export (`rank_areas`, `rank_pad`)."""
     nodes = sorted(int(n) for n in export["numa"])
     gps = int(export["segment_bytes"]) // GRAIN_BYTES
     for name, count in (("ring", ring_grains), ("check", check_grains)):
@@ -453,40 +499,57 @@ def carve_rank_areas(export: Mapping[str, Any], *, slots: int, ring_grains: int,
     top = {n: (len(export["numa"][str(n)]) - 1, gps) for n in nodes}  # (segment, first grain above the free part)
     reserved: List[List[int]] = []
     areas: Dict[str, Dict[str, List[List[int]]]] = {}
+
+    def take(node: int, count: int, whole: bool, what: str) -> List[List[int]]:
+        runs, left = [], count
+        while left:
+            seg, high = top[node]
+            if high == 0 or (whole and high < left):
+                seg, high = seg - 1, gps
+            if seg < 0:
+                raise ValueError(f"NUMA node {node} has no room for {what} of {count} grains")
+            n = min(left, high)
+            runs.append([node, seg, high - n, n])
+            top[node] = (seg, high - n)
+            left -= n
+        return runs
+
     for slot in range(int(slots)):
         node = nodes[slot * len(nodes) // int(slots)]
         mine: Dict[str, List[List[int]]] = {}
-        for name, count in (("ring", int(ring_grains)), ("check", int(check_grains))):
-            seg, high = top[node]
-            if high < count:
-                seg, high = seg - 1, gps
-            if seg < 0:
-                raise ValueError(f"NUMA node {node} has no room for slot {slot}'s {name} of {count} grains")
-            run = [node, seg, high - count, count]
-            top[node] = (seg, high - count)
-            mine[name] = [run]
-            reserved.append(run)
+        for name, count, whole in (("ring", int(ring_grains), True), ("check", int(check_grains), True),
+                                   ("pad", int(pad_grains), False)):
+            if count:
+                mine[name] = take(node, count, whole, f"slot {slot}'s {name}")
+                reserved += mine[name]
         areas[str(slot)] = mine
     return {"reserved": reserved, "rank_areas": areas}
 
 
-def rank_areas(export: Mapping[str, Any], slot: int) -> Tuple[List[List[int]], List[List[int]]]:
-    """(ring runs, check runs) of local slot `slot`: `rank_areas[str(slot)]` of its machine's arena export, every run
-    inside one of the export's `reserved` runs (the grains the directory never hands out, I1)."""
+def _slot_runs(export: Mapping[str, Any], slot: int, name: str) -> List[List[int]]:
     areas = (export.get("rank_areas") or {}).get(str(int(slot)))
     if not areas:
         raise ValueError(f"the arena export of {export.get('machine')} names no rank areas for slot {slot}: the "
                          "mover's export needs its carve-out (ctx_side.carve_rank_areas)")
     reserved = [[int(x) for x in r] for r in export.get("reserved") or ()]
-    out = []
-    for name in ("ring", "check"):
-        runs = [[int(x) for x in r] for r in areas.get(name) or ()]
-        for numa, seg, off, count in runs:
-            if not any(n == numa and s == seg and o <= off and off + count <= o + c for n, s, o, c in reserved):
-                raise ValueError(f"slot {slot}'s {name} run {[numa, seg, off, count]} is not reserved: the directory "
-                                 "could hand those grains to another writer")
-        out.append(runs)
-    return out[0], out[1]
+    runs = [[int(x) for x in r] for r in areas.get(name) or ()]
+    for numa, seg, off, count in runs:
+        if not any(n == numa and s == seg and o <= off and off + count <= o + c for n, s, o, c in reserved):
+            raise ValueError(f"slot {slot}'s {name} run {[numa, seg, off, count]} is not reserved: the directory "
+                             "could hand those grains to another writer")
+    return runs
+
+
+def rank_areas(export: Mapping[str, Any], slot: int) -> Tuple[List[List[int]], List[List[int]]]:
+    """(ring runs, check runs) of local slot `slot`: `rank_areas[str(slot)]` of its machine's arena export, every run
+    inside one of the export's `reserved` runs (the grains the directory never hands out, I1)."""
+    return _slot_runs(export, slot, "ring"), _slot_runs(export, slot, "check")
+
+
+def rank_pad(export: Mapping[str, Any], slot: int) -> List[List[int]]:
+    """The landing pad runs of local slot `slot` (where reads of a generation rank's HBM land before the mover checks
+    them); [] when the mover carved none."""
+    return _slot_runs(export, slot, "pad")
 
 
 def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
@@ -498,6 +561,98 @@ def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
             return int(run[0])
     nodes = sorted(int(n) for n in (export.get("numa") or {}))
     return nodes[int(slot) * len(nodes) // max(1, int(slots))] if nodes else 0
+
+
+class GenSource:
+    """How a context rank reads a generation rank's HBM pages (a bind's gen_reads) into host memory of this machine --
+    the landing pad, where the mover checks them against their writers' signatures before anything goes H2D. One
+    small interface, so either transport drops in without rework: `NixlGenSource` (NIC GPU-direct reads of the gen's
+    registered KV pool by a CPU-side NIXL agent, wired first) or a copy engine over NVLink from FABRIC-imported KVCM v2
+    pieces (behind this seam, not enabled: its cost on the gen, over the DEP16 all-to-all links, is unmeasured). CPU
+    tests use a fake.
+
+    `connect(sources)`: the generation ranks' published sources, {"instance/rank": source} (their hello's
+    gen_source, as the directory hands them out), connected ahead: a first request to a new peer costs 310-360 ms.
+    `read(instance, rank, generation, pages, dsts, timeout_s)`: page `pages[i]` of that rank's full-attention pool into
+    the host spans `dsts[i]` ((address, bytes) in region order), returning once every byte landed; raises on any
+    failure -- nothing of that read is used then. It never reads outside a live grant: the read count the bind took
+    and its generation keep the pages from being reused."""
+
+    def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
+        pass
+
+    def read(self, instance: str, rank: int, generation: int, pages: Sequence[int],
+             dsts: Sequence[Sequence[Tuple[int, int]]], timeout_s: float) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+def _pair(dst: Sequence[Tuple[int, int]], src: Sequence[Tuple[int, int]]) -> List[Tuple[int, int, int]]:
+    """(dst address, src address, bytes) copying the concatenation of `src` onto the concatenation of `dst`, cut
+    wherever a piece of either side ends."""
+    out, i, j = [], 0, 0
+    da, dn = dst[0] if dst else (0, 0)
+    sa, sn = src[0] if src else (0, 0)
+    while i < len(dst) and j < len(src):
+        n = min(dn, sn)
+        out.append((da, sa, n))
+        da, dn, sa, sn = da + n, dn - n, sa + n, sn - n
+        if dn == 0:
+            i += 1
+            if i < len(dst):
+                da, dn = dst[i]
+        if sn == 0:
+            j += 1
+            if j < len(src):
+                sa, sn = src[j]
+    return out
+
+
+class NixlGenSource(GenSource):
+    """The NIC pull (the lead's decision 11-22, after pool-infra): a CPU-side NIXL agent reads the generation rank's
+    registered KV pool straight into the landing pad -- RDMA registration of the pad only, no mapping. A generation
+    rank's source: {"kind": "nixl", "name" (its agent), "desc" (hex AgentDesc), "device", "regions" [[base, size,
+    stride], ...] (its full-attention pool, page p's region r at base_r + p * stride_r)}. The transport needs UCX rc
+    without CUDA transports (UCX_TLS=rc,self): the process's environment must say so before the agent is made
+    (dep_kvcm/05_tests/gpu/m0c_tax/m0c_nicg_reader.py is the measured reader)."""
+
+    def __init__(self, name: str, pad_spans: Sequence[Tuple[int, int]], *, rank: int, world_size: int):
+        from tensorrt_llm import tensorrt_llm_transfer_agent_binding as b
+
+        self._b = b
+        self.agent = b.NixlTransferAgent(b.BaseAgentConfig(
+            name, True, multi_thread=False, use_listen_thread=False, enable_telemetry=False,
+            backend_params={"num_threads": "4", "ucx_error_handling_mode": "none"}, rank=int(rank),
+            world_size=int(world_size)))
+        self.agent.register_memory(b.MemoryDescs(b.MemoryType.DRAM, [(int(a), int(n), 0) for a, n in pad_spans]))
+        self.peers: Dict[str, Mapping[str, Any]] = {}
+
+    def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
+        for key, src in sources.items():
+            if key in self.peers or (src or {}).get("kind") != "nixl":
+                continue
+            self.agent.load_remote_agent(src["name"], self._b.AgentDesc.deserialize(bytes.fromhex(src["desc"])))
+            self.peers[key] = src
+
+    def read(self, instance: str, rank: int, generation: int, pages: Sequence[int],
+             dsts: Sequence[Sequence[Tuple[int, int]]], timeout_s: float) -> None:
+        b = self._b
+        src = self.peers.get(f"{instance}/{int(rank)}")
+        if src is None:
+            raise LookupError(f"no NIXL source of generation rank {instance}/{rank}")
+        local, remote = [], []
+        for page, spans in zip(pages, dsts):
+            pieces = [(int(base) + int(page) * int(stride), int(size)) for base, size, stride in src["regions"]]
+            for da, sa, n in _pair(spans, pieces):
+                local.append((da, n, 0))
+                remote.append((sa, n, int(src["device"])))
+        status = self.agent.submit_transfer_requests(b.TransferRequest(
+            b.TransferOp.READ, b.MemoryDescs(b.MemoryType.DRAM, local), b.MemoryDescs(b.MemoryType.VRAM, remote),
+            src["name"], None))
+        if status.wait(int(float(timeout_s) * 1000)) != b.TransferState.SUCCESS:
+            raise RuntimeError(f"a NIXL read of {len(pages)} pages of {instance}/{rank} did not complete")
 
 
 class ReaderLimits(SourceLimits):
@@ -682,6 +837,7 @@ class _Req:
     bind_started: float = 0.0
     fa_pages: Dict[int, BoundPage] = dataclasses.field(default_factory=dict)
     win_pages: Tuple[BoundPage, ...] = ()
+    gen_reads: List[GenRead] = dataclasses.field(default_factory=list)
     snapshot: Tuple[int, ...] = ()  # the resumed end's window snapshot blocks, in snapshot order
     snapshot_slot: Dict[int, int] = dataclasses.field(default_factory=dict)
     grants: List[int] = dataclasses.field(default_factory=list)  # each goes back once, with load_done
@@ -761,14 +917,17 @@ class CtxPool:
     maps it (copy-engine access); `arenas`: `remote.RemoteArenas` (this machine's set_local). `mover`: has
     `post(header, payload, on_result)` (`mover.MoverLink`). `load_copiers`: one `remote.BatchCopier` per loader
     thread; `save_copier`: the copy-on-save stream's. `ring` / `check`: this rank's grain runs of this machine
-    (`rank_areas`). `limits`: the load copiers' ReaderLimits (told each machine's role from its export), if any."""
+    (`rank_areas`). `limits`: the load copiers' ReaderLimits (told each machine's role from its export), if any.
+    `pad`: this rank's landing pad runs (`rank_pad`) and `gen_source` the GenSource that reads a generation rank's
+    HBM into it (a bind's gen_reads); without either, such a load fails and the request recomputes."""
 
     def __init__(self, *, directory: DirectoryLink, mover, layout: PoolLayout, machine: str, rank: int,
                  local_arena, arenas, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]],
                  load_copiers: Sequence[Any], save_copier, ring: Sequence[Sequence[int]] = (),
                  check: Sequence[Sequence[int]] = (), mode: str = "unique", readback: float = 1.0,
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
-                 clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None):
+                 clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
+                 pad: Sequence[Sequence[int]] = (), gen_source: Optional[GenSource] = None):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -796,6 +955,7 @@ class CtxPool:
         self.fa_group = int(layout.fa_groups[0])
         self.win_group = int(layout.window_groups[0])
         self._gpp = {g.group_id: grains_for(g.page_bytes) for g in layout.groups}
+        self._page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
         hello = directory.hello
         theirs = (hello.get("fa_group", self.fa_group), hello.get("win_group", self.win_group),
                   hello.get("fa_grains", self._gpp[self.fa_group]), hello.get("win_grains", self._gpp[self.win_group]))
@@ -808,6 +968,9 @@ class CtxPool:
         self._remote_logged = False
         directory.on_exports = self._on_exports
         self._on_exports(dict(directory.exports))
+        if gen_source is not None:
+            directory.on_gen_sources = gen_source.connect
+            gen_source.connect(dict(directory.gen_sources))
         self._check_rows: Dict[int, Tuple[int, int, int]] = {}  # region index -> (numa, segment, first grain)
         regions = []
         page_grains = max(self._gpp.values())  # a slice holds at least one page of every group
@@ -825,6 +988,21 @@ class CtxPool:
         if self.readback > 0 and not regions:
             raise ValueError(f"read-back share {self.readback} with no check area slice of {page_grains} grains")
         self.check = RegionPool(regions, self.load_copiers)
+        # the landing pad: reads of a gen rank's HBM land in slices of one piece each, checked there before any H2D
+        self.gen_source = gen_source
+        self._pad_rows: Dict[int, Tuple[int, int, int]] = {}
+        pad_regions = []
+        fa_gpp = self._gpp[self.fa_group]
+        per = max(fa_gpp, int(self.tun.gen_piece_bytes) // GRAIN_BYTES)
+        for numa, seg, off, count in pad:
+            for first in range(int(off), int(off) + int(count), per):
+                n = min(per, int(off) + int(count) - first)
+                if n >= fa_gpp:
+                    self._pad_rows[len(pad_regions)] = (int(numa), int(seg), first)
+                    pad_regions.append((local_arena.address(Grains(self.machine, int(numa), int(seg), first, n)),
+                                        n * GRAIN_BYTES))
+        self.pad = RegionPool(pad_regions, self.load_copiers)
+        self._pad_fits = min((n for _a, n in pad_regions), default=0) // (fa_gpp * GRAIN_BYTES)
         self._lock = threading.Condition()
         self._req: "OrderedDict[int, _Req]" = OrderedDict()
         self._tombstones: "OrderedDict[int, None]" = OrderedDict()
@@ -849,8 +1027,9 @@ class CtxPool:
             "write_waits", "write_mismatch", "fa_write_pages", "fa_write_missing", "fa_tasks_copied",
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
             "kept", "kept_dropped", "evicted_states", "over_cap", "end_mismatch", "remote_task_refused",
-            "targets_returned", "lookup_errors", "directory_errors", "save_errors"), 0)
-        self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0}
+            "targets_returned", "gen_read_pages", "gen_read_bytes", "gen_read_pieces", "gen_read_mismatch",
+            "gen_read_errors", "gen_reads_unreadable", "lookup_errors", "directory_errors", "save_errors"), 0)
+        self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_check": 0.0}
         self._reported = clock()
         self._threads: List[threading.Thread] = []
         if threads:
@@ -1106,7 +1285,7 @@ class CtxPool:
         st.bind_load = hit > 0
         st.bind_answer = None
         st.bind_event.clear()
-        st.fa_pages, st.win_pages = {}, ()
+        st.fa_pages, st.win_pages, st.gen_reads = {}, (), []
         st.load_started = st.loaded = False
         st.loaded_end, st.verdict, st.readbacks = 0, None, 0
         st.bind_started = self._clock()
@@ -1200,6 +1379,7 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 st.fa_pages.update(got.fa)
+                st.gen_reads.extend(got.gen)
                 if got.win:
                     st.win_pages = got.win
                 if got.hit < job["hit"]:
@@ -1302,8 +1482,9 @@ class CtxPool:
 
     def _finish_bind_locked(self, st: _Req, status: str, detail: str = "") -> None:
         """Under self._lock: the bind's answer is final (the loader's, and the write target's)."""
+        gen = {row.first + k: (row, k) for row in st.gen_reads for k in range(row.count)}
         st.bind_answer = BindAnswer(st.bind_id, status, dict(st.fa_pages), tuple(st.win_pages), tuple(st.grants),
-                                    detail, self._clock() - st.bind_started)
+                                    detail, self._clock() - st.bind_started, gen)
         st.bind_event.set()
         if st.write is None:
             st.write_final = True
@@ -1379,6 +1560,7 @@ class CtxPool:
                                      f"{len(st.snapshot)} (another rewind tail?)", reoffer=False)
         planned: Dict[Any, List[Tuple[Sequence[Tuple[int, int]], List[Tuple[int, int]]]]] = {}
         loaded: List[Tuple[int, int, BoundPage]] = []  # (group, page index, bound page)
+        gen_items: List[Tuple[GenRead, int, List[Tuple[int, int]]]] = []  # (row, k, device regions)
         nbytes = 0
         try:
             for group, block_hash, page_index in pages:
@@ -1387,6 +1569,13 @@ class CtxPool:
                 bound = None
                 if block is not None and group == self.fa_group:
                     bound = answer.fa.get(block)
+                    if bound is None and block in answer.gen:  # in a generation rank's HBM: read, checked, then H2D
+                        row, k = answer.gen[block]
+                        regions = [(int(a), int(n)) for a, n in self.device_regions(group, int(page_index))]
+                        gen_items.append((row, k, regions))
+                        loaded.append((group, int(page_index), BoundPage(group, block, (), row.sigs[k])))
+                        nbytes += sum(n for _, n in regions)
+                        continue
                 elif block is not None and group == self.win_group:
                     slot = st.snapshot_slot.get(block)
                     bound = answer.win[slot] if slot is not None and slot < len(answer.win) else None
@@ -1401,14 +1590,24 @@ class CtxPool:
                 nbytes += sum(n for _, n in regions)
         except Exception as exc:  # noqa: BLE001 - an arena that cannot be reached: the request restarts
             return self._load_failed(st, f"{type(exc).__name__}: {exc}", reoffer=True)
+        failure = None
         try:
             if wait_ready is not None:
                 wait_ready()  # the copies go after the pages' previous owner released them
             tickets = [self._submit(copier, plan_copies(rows, to_host=False), source=source)
                        for source, rows in planned.items()]
-            self._wait_copies(copier, tickets)
+            gen_tickets, failure = self._gen_load(st, gen_items, copier)
+            self._wait_copies(copier, tickets + gen_tickets)
         except Exception as exc:  # noqa: BLE001 - the copier drained the stream before it raised (I3)
             return self._load_failed(st, f"copy failed: {type(exc).__name__}: {exc}", reoffer=True)
+        if failure is not None:  # nothing it read from the generation rank went H2D unless checked
+            reason, reoffer, suspect = failure
+            if suspect:
+                with self._lock:
+                    self.counts["suspect_grants"] += len(suspect)
+                    self._send_locked(st.rid, "verified", rid=st.drid, ok=False, error=f"context gen read: {reason}",
+                                      meta={"grants": sorted(suspect)}, mismatch=[], mismatch_pages=0)
+            return self._load_failed(st, reason, reoffer=reoffer)
         with self._lock:
             st.loaded = True
             st.loaded_end = int(st.bind_job["hit"]) if st.bind_job is not None else 0
@@ -1419,6 +1618,142 @@ class CtxPool:
         posted = self._read_back(st, loaded, copier)
         self._maybe_report()
         return LoadResult(True, pages=len(loaded), nbytes=nbytes, readback_pages=posted)
+
+    def _gen_load(self, st: _Req, items: List[Tuple[GenRead, int, List[Tuple[int, int]]]], copier):
+        """A load's pages held in generation ranks' HBM: read into slices of the landing pad, a piece of at most
+        gen_piece_bytes at a time, the next piece read while the mover checks the one before against the writers'
+        signatures; only a checked piece is copied H2D into its pages, its slice free again once those copies ran.
+        Returns (the H2D tickets, None) or (the tickets, (reason, reoffer, grants to void)) -- nothing unchecked was
+        copied. A slice the mover still reads is never reused (a check without an answer keeps it until one comes)."""
+        if not items:
+            return [], None
+        if self.gen_source is None or not self._pad_rows:
+            self.counts["gen_reads_unreadable"] += 1
+            return [], ("no generation-HBM source or landing pad on this rank", False, ())
+        gpp, page_bytes = self._gpp[self.fa_group], self._page_bytes[self.fa_group]
+        fits = max(1, self._pad_fits)
+        pieces: List[Tuple[Tuple[str, int, int], list]] = []
+        for item in items:  # one generation rank per piece, at most a slice's pages
+            row = item[0]
+            key = (row.instance, row.rank, row.generation)
+            if pieces and pieces[-1][0] == key and len(pieces[-1][1]) < fits:
+                pieces[-1][1].append(item)
+            else:
+                pieces.append((key, [item]))
+        tickets: List[Any] = []
+        unseen: Deque[Any] = deque()  # H2D tickets nobody waited for yet: their slices come back once seen done
+        pending: Deque[dict] = deque()
+        failure = None
+
+        def free(p: dict, abandon: bool = False) -> None:
+            """The piece's slice back, once: now if the mover answered, else (`abandon`) with its late answer."""
+            with p["lock"]:
+                if abandon and not p["done"].is_set():
+                    p["abandoned"] = True
+                    return
+                if not p["freed"]:
+                    p["freed"] = True
+                    self.pad.release(p["region"])
+
+        def finish(p: dict) -> Optional[tuple]:
+            started = self._clock()
+            answered = p["done"].wait(self.tun.verify_timeout_s)
+            self.wait_s["gen_check"] += self._clock() - started
+            if not answered:
+                free(p, abandon=True)  # the mover may still read the slice: freed by its late answer
+                return "the mover did not check a gen read in time", True, ()
+            fields = p["fields"]
+            if not fields.get("ok"):
+                free(p)
+                self.counts["gen_read_mismatch"] += int(bool(fields.get("mismatch_pages")))
+                self.counts["gen_read_errors"] += int(not fields.get("mismatch_pages"))
+                why = "gen_read_mismatch" if fields.get("mismatch_pages") else "gen read check refused"
+                return f"{why}: {fields.get('first') or fields.get('error') or fields}", False, \
+                    {row.grant for row, _k, _r in p["piece"]}
+            region = p["region"]
+            copies = [(regions, [(region.address + j * gpp * GRAIN_BYTES, page_bytes)])
+                      for j, (_row, _k, regions) in enumerate(p["piece"])]
+            with p["lock"]:
+                p["freed"] = True  # by the H2D copies' end, below
+            ticket = self._submit(copier, plan_copies(copies, to_host=False),
+                                  then=lambda _t, r=region: self.pad.release(r))
+            tickets.append(ticket)
+            unseen.append(ticket)
+            return None
+
+        def slice_free():
+            """A free pad slice: this loader's own oldest piece first (its check, then its H2D copies), only then a
+            bounded wait on another loader's."""
+            nonlocal failure
+            while True:
+                region = self.pad.take(timeout=0)
+                if region is not None or failure is not None:
+                    return region
+                if pending:
+                    failure = finish(pending.popleft())
+                elif unseen:
+                    copier.wait(unseen.popleft())
+                else:
+                    return self.pad.take(timeout=self.tun.check_take_s)
+
+        try:
+            for key, piece in pieces:
+                region = slice_free()
+                if failure is not None:
+                    if region is not None:
+                        self.pad.release(region)
+                    break
+                if region is None:
+                    failure = ("no free landing pad slice", True, ())
+                    break
+                numa, seg, first = self._pad_rows[region.index]
+                dsts = [[(region.address + j * gpp * GRAIN_BYTES, page_bytes)] for j in range(len(piece))]
+                started = self._clock()
+                try:
+                    self.gen_source.read(key[0], key[1], key[2], [row.pages[k] for row, k, _r in piece], dsts,
+                                         self.tun.gen_read_timeout_s)
+                except Exception as exc:  # noqa: BLE001 - a read that failed: nothing of it is used
+                    self.pad.release(region)
+                    self.counts["gen_read_errors"] += 1
+                    failure = (f"a read of {key[0]}/{key[1]}'s HBM failed: {type(exc).__name__}: {exc}", True, ())
+                    break
+                self.wait_s["gen_read"] += self._clock() - started
+                self.counts["gen_read_pieces"] += 1
+                self.counts["gen_read_pages"] += len(piece)
+                self.counts["gen_read_bytes"] += len(piece) * page_bytes
+                p = {"piece": piece, "region": region, "done": threading.Event(), "fields": None, "abandoned": False,
+                     "freed": False, "lock": threading.Lock()}
+
+                def on_result(op, fields, _payload, p=p):
+                    with p["lock"]:
+                        p["fields"] = fields
+                        p["done"].set()
+                        late = p["abandoned"] and not p["freed"]
+                        p["freed"] = p["freed"] or late
+                    if late:
+                        self.pad.release(p["region"])
+
+                header = {"kind": "readback", "group": self.fa_group, "rid": st.drid, "version": 0,
+                          "pages": [[[numa, seg, first + j * gpp, gpp]] for j in range(len(piece))],
+                          "meta": {"grants": sorted({row.grant for row, _k, _r in piece}), "stage": "pad"}}
+                try:
+                    self.mover.post(header, pack_u64([row.sigs[k] for row, k, _r in piece]), on_result)
+                except Exception as exc:  # noqa: BLE001 - unchecked: never used
+                    self.pad.release(region)
+                    failure = (f"the gen read's check could not be posted: {exc}", True, ())
+                    break
+                pending.append(p)
+                if len(pending) > 1:  # one piece checked while the next one is read
+                    failure = finish(pending.popleft())
+                    if failure is not None:
+                        break
+            while pending and failure is None:
+                failure = finish(pending.popleft())
+        finally:
+            for p in pending:  # after a failure: the slices still being checked come back with their answers
+                p["done"].wait(self.tun.verify_timeout_s)
+                free(p, abandon=True)
+        return tickets, failure
 
     @staticmethod
     def _wait_copies(copier, tickets) -> None:
@@ -1961,7 +2296,7 @@ class CtxPool:
             self.counts["kept"] += 1
             self._return_grants_locked(st)
             st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
-            st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot = {}, (), (), {}
+            st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot, st.gen_reads = {}, (), (), {}, []
             st.grants, st.grants_done = [], set()
             st.load_started = st.loaded = False
             st.loaded_end, st.verdict, st.readbacks, st.end_reason = 0, None, 0, ""
@@ -2172,12 +2507,25 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     if not export:
         raise RuntimeError(f"the directory has no arena export of {machine}: its mover said hello without one")
     ring, check = rank_areas(export, slot)
+    pad = rank_pad(export, slot)
+    gen_source = None
+    kind = os.environ.get(GEN_SOURCE_ENV, "nixl").strip().lower() or "nixl"
+    if kind not in ("nixl", "off"):
+        raise ValueError(f"{GEN_SOURCE_ENV}={kind!r}: nixl | off")
+    if kind == "nixl" and pad:
+        try:
+            spans = local.spans([Grains(machine, *(int(x) for x in r)) for r in pad])
+            gen_source = NixlGenSource(f"kvpool-ctx-{machine}-{rank}", spans, rank=10000 + int(rank), world_size=20000)
+        except Exception as exc:  # noqa: BLE001 - without it a gen-held prefix is recomputed, never wrong
+            _log("error", f"rank {rank}: no NIXL agent for reads of generation HBM ({type(exc).__name__}: {exc}): "
+                 "such prefixes are recomputed")
     limits = ReaderLimits(machine, share=1.0 / slots)
     load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits) for st in load_streams]
     save_copier = BatchCopier(int(save_stream.cuda_stream), max_inflight=64)
     pool = CtxPool(directory=directory, mover=mover, layout=layout, machine=machine, rank=rank, local_arena=local,
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
-                   ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits)
+                   ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits,
+                   pad=pad, gen_source=gen_source)
     _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
          f"{len(load_copiers)} loaders")
