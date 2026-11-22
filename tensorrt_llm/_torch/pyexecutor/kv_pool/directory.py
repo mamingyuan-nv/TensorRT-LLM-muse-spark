@@ -147,7 +147,8 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
   I22 a hand-off registers rows below its `signed_from` as the request's new rows (blocks its writer loaded, its
       save dedupe left out or never signed: their signatures never come, and every end built on them goes when
       they time out)
-  I23 pull_lazy pulls a finished chain at its gen_end (eagerly, as pull), whatever its rank's room
+  I23 pull_lazy writes a finished chain back at once, as pull (pulled at its gen_end, its rank pre-copying a
+      segment whose sig is late), whatever its rank's room
   I24 pull_lazy has a held finished chain's pages released at its gen_end, before any pull landed
   I25 pull_lazy drops a rank's oldest held chain when the rank stays short longer than a plan's due time
   I26 pull_lazy selects a short rank's newest held chains first
@@ -2925,7 +2926,7 @@ class Directory:
             due, deadline = self.plan_due_s, now + self.plan_due_s
         else:  # the copies are due when the decode is expected to end; the timeout counts from then
             due, deadline = max(0.0, req.expected_end - now), max(now, req.expected_end) + self.plan_due_s
-        todo = [s for s in self._gen_owned(req) if s.task is None and not self._pull_only(s)]
+        todo = [s for s in self._gen_owned(req) if s.task is None and not self._pull_only(s, True)]
         made: List[_Task] = []
 
         def mine(x: _Seg) -> bool:  # the room valve may give up some of these while they are being planned
@@ -2979,7 +2980,7 @@ class Directory:
         left = sum(s.n for s in todo if mine(s))
         # The rank releases, at a plan with nothing left, every block no task of its covers: its blocks the movers
         # pull or will pull (M1b) count too -- it asks again, after the decode's expected end, until they landed.
-        pulled = sum(s.n for s in self._gen_owned(req) if s.task is None and self._pull_only(s)
+        pulled = sum(s.n for s in self._gen_owned(req) if s.task is None and self._pull_only(s, True)
                      or s.task is not None and s.task.kind == "pull")
         wait_s = self.plan_wait_s if left or not pulled else max(self.plan_eta_s, 0.0 if req.ended else due)
         if pulled and not left and req.ended and self.gen_writeback == "pull_lazy":
@@ -3144,10 +3145,14 @@ class Directory:
         return {i["machine"]: p for p, i in self.peers.items() if i["role"] == "mover" and i.get("writeback")
                 and self.movers.get(i["machine"]) == p and self._arenas_of(i["machine"])}
 
-    def _pull_only(self, s: _Seg) -> bool:
+    def _pull_only(self, s: _Seg, held: bool = False) -> bool:
         """In pull mode a gen-owned segment of a rank with a gen source is the movers' to pull while some mover
-        pulls -- never the rank's to push as well -- unless its pulls kept failing (then it is pre-copied)."""
-        if self.gen_writeback not in PULL_MODES or s.gen is None or s.attempt >= self.max_attempts or not s.full():
+        pulls -- never the rank's to push as well -- unless its pulls kept failing (then it is pre-copied). `held`
+        (pull_lazy's plans): so is one whose writer sig is not in yet while its chain is not selected -- held on its
+        rank with the rest of the chain, the one copy; selected and still unsigned, it is pre-copied as in pull."""
+        if self.gen_writeback not in PULL_MODES or s.gen is None or s.attempt >= self.max_attempts:
+            return False
+        if not s.full() and not (held and self.gen_writeback == "pull_lazy" and not self._pull_wanted(s)):
             return False  # (unsigned: the pull could not be checked -- the rank's own pre-copy waits for its sig)
         if not self.peers.get(self.gen_peers.get((str(s.gen[0]), int(s.gen[1]))), {}).get("gen_source"):
             return False
@@ -3318,8 +3323,8 @@ class Directory:
         """pull_lazy: the request's decode ended, its rank keeps what has not landed -- a held finished chain, the one
         copy, readable there (gen_reads) until its rank is short of room (`_lazy_check`)."""
         owned = self._gen_owned(req)
-        if not owned:
-            return
+        if not any(self._pull_only(s, True) for s in owned):
+            return  # nothing of it the movers could pull (no gen source, no puller): its rank pre-copies it, as d2h
         self._lazy_held.setdefault(key, {}).setdefault(req.rid, req.ended_at if req.ended_at is not None else
                                                        self.clock())
         if "I24" in self.ablate:  # its pages released at once, the rows kept

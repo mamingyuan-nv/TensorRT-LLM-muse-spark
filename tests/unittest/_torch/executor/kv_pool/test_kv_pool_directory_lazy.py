@@ -16,7 +16,8 @@
 mechanism): a finished chain stays on its generation rank as the one copy -- held, readable through gen_reads --
 until the rank needs the room, then M1b's pull machinery takes it.
 
-- No pull at gen_end; a held request asks for a plan every lazy_recheck_s.
+- No pull at gen_end, nor a pre-copy (a segment whose sig is late is held too); a held request asks for a plan every
+  lazy_recheck_s.
 - A rank's `room` per pool group (full attention, window): short while free < max(lazy_low, need) x total; its oldest
   held finished chains (by gen_end) are selected whole until every short group would be at its high mark
   (lazy_band above), counting the chains selected already, each at the rank's average per held request; their
@@ -121,6 +122,32 @@ def test_need_raises_the_low_mark_and_the_window_group_binds_too():
     room(r, free=5, held=1, held_pages=8, win=(40, 2, 0, 3))
     assert r.d.counts["lazy_pull_binding_both"] == 1 and r.d.stats()["lazy_pull_binding"] == {"fa": 0, "win": 0,
                                                                                               "both": 1}
+
+
+@pytest.mark.parametrize("sig", ("late", "never"))
+def test_a_segment_whose_sig_is_late_is_held_with_its_chain(sig):
+    """No pre-copy of a held chain either: a segment whose writer sig is not in yet is held with the rest (counted in
+    `left`, no task), and once signed waits for its chain's selection like the rest. Selected and still unsigned --
+    its pull could not be checked -- it is pre-copied by its rank, as in pull (the copy waits for the sig)."""
+    p = pool()
+    c = chain("r1", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0)
+    p.sign("r1", c, 0, 4)  # blocks 4-7: the sig is late
+    if b.get("write"):
+        p.win("r1", b["write"])
+    p.handoff("r1", c, 0)
+    p.gen_end("r1", 0, generation=1, pages={"1": list(range(8))})
+    plan = p.plan("r1")
+    assert (plan["tasks"], plan["left"], plan["wait_s"]) == ([], 8, p.d.lazy_recheck_s) and pulls(p) == []
+    if sig == "late":
+        p.sign("r1", c, 4, 4)
+        assert pulls(p) == []  # signed now, still held: its rank has room
+    room(p, free=5, held=1, held_pages=8)
+    assert [m["source"]["pages"] for m in pulls(p)] == ([[0, 1, 2, 3], [4, 5, 6, 7]] if sig == "late" else
+                                                        [[0, 1, 2, 3]])
+    tasks = p.plan("r1")["tasks"]
+    assert [t[2:4] for t in tasks] == ([] if sig == "late" else [[4, 4]])
 
 
 def test_a_held_chain_is_never_given_up_for_room():

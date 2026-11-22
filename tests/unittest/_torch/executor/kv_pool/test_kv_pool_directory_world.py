@@ -83,8 +83,9 @@ Checked at the moment it happens:
   leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17)
   stranded  no window without its end's rows, no end without its window, no row no end reaches (I18)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
-  lazy_eager pull_lazy: a chain is pulled only once selected, and selected only while its rank's room as the directory
-            heard it is short in a pool group: under max(lazy_low, need / total) x total free pages (I23)
+  lazy_eager pull_lazy: a chain is pulled -- or pre-copied by a rank with a gen source -- only once selected, and
+            selected only while its rank's room as the directory heard it is short in a pool group: under
+            max(lazy_low, need / total) x total free pages (I23)
   lazy_order pull_lazy: no chain is selected while an older held finished chain of its rank (by gen_end) is not (I26)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
@@ -153,7 +154,7 @@ ROOMY_SEGMENTS = {"c0": 8, "c1": 8, "g0": 30}
 #: ranks -- each with LAZY_FA pages of full attention and LAZY_WIN of window, a request taking its blocks + 1 and
 #: LAZY_WIN_REQ window pages until it is released whole (the window group binds first, as on Muse Spark)
 LAZY_SEGMENTS = {"c0": 6, "c1": 6, "g0": 12}
-LAZY_FA, LAZY_WIN, LAZY_WIN_REQ = 360, 20, 2
+LAZY_FA, LAZY_WIN, LAZY_WIN_REQ = 320, 20, 2
 LAZY_NEED_HALF_LIFE_S = 1.0  # a refused admission's need halves this often (the pool's 10 s, scaled)
 #: ... and its paced sessions (`Session.probe`), PROBE_WAIT steps at most for an end to land
 PROBES = ("land", "fast", "land", "fast", "fast", "fast")
@@ -368,9 +369,11 @@ class World:
                                                  writeback=m in CTX_PEERS)})
         for m, peer in CTX_PEERS.items():
             self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
+        self.sourced = []  # per rank: whether its hello names a gen source (pulls and gen reads need one)
         for r, peer in enumerate(GEN_PEERS):
             source = None if (r == 1 and seed % 4 == 3) else {"kind": "nixl", "name": peer, "desc": "00", "spans": [],
                                                          "regions": {str(FA): [[0, FA_W, FA_W]]}, "page_bytes": FA_W}
+            self.sourced.append(source is not None)
             self._dir(peer, {"op": "hello", "seq": 0, "role": "gen", "machine": "g0", "instance": GEN_INSTANCE,
                              "rank": r, "numa": GEN_NUMA[r], "fingerprint": FP, "gen_source": source})
         for _ in range(sessions):
@@ -563,6 +566,10 @@ class World:
                             self.fail("pull", f"{m['rid']}'s rank was planned a pre-copy of blocks pull {live[0]} "
                                               "writes")
                     self._check_quota(dest, m)
+                    if self.lazy and m["tasks"] and r is not None and r.rid not in self.selected and \
+                            self.sourced[GEN_PEERS.index(dest)]:
+                        self.fail("lazy_eager", f"{r.rid}'s rank was planned a pre-copy {m['tasks'][0][:4]} before "
+                                                "its chain was selected: pull_lazy holds it there, the one copy")
                     if m["tasks"] and r is not None and r.fa_write:
                         self.fail("predicted", f"{r.rid} was predicted inclusive at its bind and its generation "
                                                f"rank got a plan: {m['tasks']}")
