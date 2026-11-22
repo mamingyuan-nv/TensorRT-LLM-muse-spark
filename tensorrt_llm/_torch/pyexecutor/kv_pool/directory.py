@@ -28,9 +28,12 @@ Tables
   two where a chain forks inside it or a unit ends inside it, so every unit's path is whole segments.
 - Window rows (`_Win`, keyed by the end block's chain hash): the window snapshot's pages (rewind tail included), their
   signatures and grains (7 per page), state, version.
-- End units (`_Unit`): a window plus the path of segments [0, end); parent, children, LRU time, `pending` (parts not
-  owned by the host yet). Segments used by one unit only are its own. Eviction takes whole leaf units that nobody
-  reads and nothing lands into, oldest in the pool first (I7).
+- End units (`_Unit`): a window plus the path of segments [0, end); parent, children (every end registered below it
+  on its chain, whenever it registered), age (its last touch: registration, a part or its window landing, lookup,
+  bind, load_done, decode end), `pending` (parts not owned by the host yet). Segments used by one unit only are its
+  own. Eviction takes whole leaf units that nobody reads and nothing lands into, oldest first, ties tail-first (I7):
+  a unit with an end below it is never a victim and a victim takes only its own rows (I17), its window and its rows
+  go together (I18) -- nothing becomes unreachable or stranded (`reachability`).
 - Grain arenas (`GrainArena`): per (machine, NUMA) a free list of 0.5 MiB grains: free extents that never cross an
   arena segment, in power-of-two bins; an object gets one contiguous run when one is free, else contiguous pages (2
   grains a FA page, 7 a window page), else single grains. Every grain has a state (free / writing / owned / read /
@@ -95,6 +98,8 @@ landed whole, the end it continued is deleted (I13).
   I14 every granted segment moves; the pin ends at load_done        leaves its unit standing (no whole-unit void)
   I15 writes placed on any machine (global placement by free grains, evictions anywhere)
   I16 a gen copy's release goes out at its landing whatever reads it (and hold lists leave read pages out)
+  I17 eviction by age whatever descends from a unit: its whole path goes, shared head included (ties in touch order)
+  I18 windows evicted on their own age (the end's FA stays behind, stranded)
 """
 
 import gc
@@ -131,7 +136,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in range(1, 17))
+INVARIANTS = tuple(f"I{i}" for i in range(1, 19))
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -148,6 +153,10 @@ QUOTA_UNIT_BYTES = 4 << 20
 QUIET_PERIOD_S, QUIET_S = 30.0, 2.0
 TAX_EVERY_S, TAX_MIN_WINDOWS, TAX_WINDOWS = 30.0, 5, 10
 TAX_HIGH, TAX_LOW = 0.005, 0.0025
+#: ... and the p99 tax (the M1 p99 gate: P1CAL's gen p99 was +9 % at 2.7 GiB/s per GPU): the median over the ranks of
+#: their pooled active p99 / pooled quiet p99 - 1 above TAX_P99_HIGH steps B down too; B steps up only while both
+#: taxes are under half their limits.
+TAX_P99_HIGH = 0.02
 BUDGET_DOWN, BUDGET_UP = 0.85, 1.1
 BUDGET_MIN, BUDGET_MAX = 0.5 * (1 << 30), 8.0 * (1 << 30)
 #: Selective exclusivity's threshold per instance, in bytes x seconds: every THETA_EVERY_S, from the pre-copy demand per
@@ -758,7 +767,8 @@ class Directory:
         st = self._inst.get(instance)
         if st is None:
             st = self._inst[instance] = {
-                "B": self.precopy_gibps * (1 << 30), "t0": self.wall(), "windows": {}, "tax": None,
+                "B": self.precopy_gibps * (1 << 30), "t0": self.wall(), "windows": {}, "tax": None, "tax_p99": None,
+                "p99": {},
                 "tax_at": self.clock(), "theta": 0.0, "theta_at": self.clock(), "demand": deque(), "backlog": {}}
         return st
 
@@ -800,10 +810,12 @@ class Directory:
             return None
         return [self.quiet_period_s, self.quiet_s, self._state(instance)["t0"]]
 
-    def _windows_in(self, instance: str, rank: int, rows) -> None:
+    def _windows_in(self, instance: str, rank: int, rows, pooled=None) -> None:
         """A rank's step medians of the quiet windows it completed: [[window, active median, active n, quiet
-        median, quiet n], ...]."""
-        windows = self._state(instance)["windows"]
+        median, quiet n], ...]; and `pooled` {quiet_p99_s, active_p99_s, ...}: its p99s over all steps of its last
+        10 completed windows (one window's ~55 quiet steps alone are noise), the latest kept per rank."""
+        st = self._state(instance)
+        windows = st["windows"]
         for row in rows or ():
             try:
                 w, active, an, quiet, qn = int(row[0]), float(row[1]), int(row[2]), float(row[3]), int(row[4])
@@ -814,6 +826,20 @@ class Directory:
                 windows.setdefault(w, {})[rank] = (active, quiet)
         for w in sorted(windows)[:-4 * TAX_WINDOWS]:  # keep the recent ones
             del windows[w]
+        if isinstance(pooled, dict):
+            try:
+                a99, q99 = float(pooled.get("active_p99_s") or 0), float(pooled.get("quiet_p99_s") or 0)
+            except (TypeError, ValueError):
+                a99 = q99 = 0.0
+            if a99 > 0 and q99 > 0:
+                st["p99"][rank] = (a99, q99)
+            else:
+                self._count("bad_pooled_p99")
+
+    def _tax_p99(self, instance: str) -> Optional[float]:
+        """The p99 tax: the median over the ranks of (their latest pooled active p99 / pooled quiet p99) - 1."""
+        rows = self._state(instance)["p99"].values()
+        return _median([a / q - 1.0 for a, q in rows]) if rows else None
 
     def _tax(self, instance: str) -> Optional[float]:
         """The step tax: the median over the last TAX_WINDOWS windows of (the window's active median over the ranks
@@ -829,20 +855,21 @@ class Directory:
         return _median(ratios) - 1.0
 
     def _adapt(self, now: float) -> None:
-        """Every `tax_every_s`: the budget B of each instance on its step tax (above TAX_HIGH x BUDGET_DOWN, below
-        TAX_LOW x BUDGET_UP, within [budget_min_gibps, budget_max_gibps]); every change is a new quota epoch."""
+        """Every `tax_every_s`: the budget B of each instance on its step taxes (the median's above TAX_HIGH or the
+        p99's above TAX_P99_HIGH: x BUDGET_DOWN; both under half of those: x BUDGET_UP; within [budget_min_gibps,
+        budget_max_gibps]); every change is a new quota epoch."""
         for instance, st in self._inst.items():
             if now - st["tax_at"] < self.tax_every_s:
                 continue
             st["tax_at"] = now
-            tax = self._tax(instance)
-            st["tax"] = tax
+            tax, p99 = self._tax(instance), self._tax_p99(instance)
+            st["tax"], st["tax_p99"] = tax, p99
             if tax is None:
                 continue
             b = st["B"]
-            if tax > TAX_HIGH:
+            if tax > TAX_HIGH or (p99 is not None and p99 > TAX_P99_HIGH):
                 b *= BUDGET_DOWN
-            elif tax < TAX_LOW:
+            elif tax < TAX_LOW and (p99 is None or p99 < TAX_P99_HIGH / 2):
                 b *= BUDGET_UP
             b = min(self.budget_max_gibps * (1 << 30), max(self.budget_min_gibps * (1 << 30), b))
             if abs(b - st["B"]) > 1e-6 * st["B"]:
@@ -970,7 +997,7 @@ class Directory:
         out = {}
         for inst, st in sorted(self._inst.items()):
             q = self._quota.get(inst)
-            out[inst] = {"budget_gibps": round(st["B"] / (1 << 30), 4), "tax": st["tax"],
+            out[inst] = {"budget_gibps": round(st["B"] / (1 << 30), 4), "tax": st["tax"], "tax_p99": st["tax_p99"],
                          "theta_gib_s": round(st["theta"] / (1 << 30), 3), "step_s": round(self._inst_step(inst), 6),
                          "tok_per_step": round(self._inst_tok(inst), 3), "quiet": self._quiet(inst),
                          "quota": [q[0] * self.quota_unit, q[1]] if q else None,
@@ -1020,6 +1047,28 @@ class Directory:
         for key, a in self.arenas.items():
             n += int(((a.state != 0) & (a.state != RESERVED) & ~ref[key]).sum())
         return n * GRAIN_BYTES
+
+    def reachability(self) -> dict:
+        """G1b: bytes the host holds that no end can reach (an ancestor row is missing, or no end and no live request
+        uses them), windows whose end lacks a path row (stranded windows), and ends without their window or rows no
+        end and no live request uses (stranded FA heads). All three are about 0."""
+        reach, stranded_w = set(), 0
+        for u in self.units.values():
+            whole = all(self.segs.get(x.key) is x for x in u.path)
+            if whole:
+                reach.update(id(x) for x in u.path)
+            elif u.win.state == OWNED:
+                stranded_w += 1
+        heads = sum(1 for u in self.units.values() if u.win.state == LEAVING or u.win.host is None)
+        unreachable = 0
+        for x in self.segs.values():
+            pending = not x.units and x.rid in self.reqs and not self.reqs[x.rid].dead
+            if id(x) not in reach and not pending:
+                if x.owner == HOST:
+                    unreachable += x.n * self.fa_page_bytes
+                if not x.units:
+                    heads += 1
+        return {"unreachable_bytes": unreachable, "stranded_windows": stranded_w, "stranded_fa_heads": heads}
 
     def unique_bytes(self) -> dict:
         """What the pool holds once, per card: host arenas (machine/numa: owned segments and windows), generation
@@ -1073,14 +1122,15 @@ class Directory:
             keys = {x.host.arena.key for x in u.path if x.host is not None}
             if u.win.host is not None:
                 keys.add(u.win.host.arena.key)
-        item = (u.last_use, u.seq, u.uid)
+        # equal ages (a lookup touches every end of a chain at once; exclusive mode writes one whole): its tail first
+        item = (u.last_use, 0 if "I17" in self.ablate else -u.end, u.seq, u.uid)
         for k in keys:
             heapq.heappush(self._heaps.setdefault(k, []), item)
         self._entries += len(keys)
         if self._entries > self._entries_cap:
             n = 0
             for k, heap in self._heaps.items():
-                live = [x for x in heap if x[2] in self.units and self.units[x[2]].seq == x[1]]
+                live = [x for x in heap if x[3] in self.units and self.units[x[3]].seq == x[2]]
                 heapq.heapify(live)
                 self._heaps[k] = live
                 n += len(live)
@@ -1090,7 +1140,10 @@ class Directory:
         return [s for s in u.path if len(s.units) == 1 and u.uid in s.units]
 
     def _evictable(self, u: _Unit) -> bool:
-        if not u.live or u.kids or u.pending or u.win.host is None or u.win.host.readers:
+        """A whole leaf unit (I17: nothing registered descends from it on its chain) nobody reads and nothing lands
+        into."""
+        if not u.live or (u.kids and "I17" not in self.ablate) or u.pending or u.win.host is None or \
+                u.win.host.readers:
             return False
         for s in self._own(u):
             if s.host is None or s.host.readers or s.move_by is not None or s.state != OWNED:
@@ -1102,7 +1155,8 @@ class Directory:
             s.host is not None and s.host.arena is arena for s in self._own(u))
 
     def _evict_one(self, arena: GrainArena) -> bool:
-        """The oldest whole leaf unit with grains in `arena` that nobody reads and nothing lands into goes (I7)."""
+        """The oldest whole leaf unit with grains in `arena` that nobody reads and nothing lands into goes (I7, I17),
+        its window with its FA (I18): nothing of an end is ever stranded."""
         if "I7" in self.ablate:
             return self._evict_object(arena)
         heap = self._heaps.get(arena.key)
@@ -1110,8 +1164,8 @@ class Directory:
         found = None
         while heap:
             item = heapq.heappop(heap)
-            u = self.units.get(item[2])
-            if u is None or u.seq != item[1]:
+            u = self.units.get(item[3])
+            if u is None or u.seq != item[2]:
                 self._entries -= 1
                 continue
             if self._evictable(u) and self._touches(u, arena):
@@ -1127,6 +1181,10 @@ class Directory:
             heapq.heappush(heap, item)
         if found is None:
             return False
+        if "I18" in self.ablate:  # the window on its own age: the end's FA stays behind
+            self._count("evicted_windows_alone")
+            self._drop_win(found.win)
+            return True
         self._evict(found, "local", arena.machine, arena)
         return True
 
@@ -1137,9 +1195,13 @@ class Directory:
             alts = [x.key for x in self.units.values()
                     if x is not u and self._evictable(x) and (arena is None or self._touches(x, arena))]
             self._event("evict", key=u.key, end=u.end, how=how, machine=machine, last_use=u.last_use, uid=u.uid,
-                        alts=alts, removed=[s.key for s in own])
+                        alts=alts, removed=[s.key for s in own], rows=own)
         self._count(f"evicted_{how}")
         self._count("evicted_grains", grains)
+        if "I17" in self.ablate:  # regardless of what descends from it: its whole path goes, the chain's head too
+            for x in u.path:
+                if self.segs.get(x.key) is x and x.owner == HOST:
+                    self._drop_seg(x, "evicted")
         age = self.clock() - u.last_use
         self._evict_ages.append(age)
         if age < self.min_age_s:
@@ -1631,9 +1693,10 @@ class Directory:
                            "pages": pages, "machine": t.arena.machine}, b"".join(sigs))
 
     def _apply(self, t: _Task, resign: bytes = b"") -> None:
-        """A passed landing: the host owns every current part now."""
+        """A passed landing: the host owns every current part now; their units were touched (once each)."""
         now = self.clock()
         off = 0
+        touched = set()
         for o, h in t.parts:
             n = h.pages
             if not self._current(t, o):
@@ -1654,7 +1717,7 @@ class Directory:
             for uid in o.units:
                 if uid in self.units:
                     self._push(self.units[uid], h.arena)
-                    self._touch(self.units[uid], now)  # landed: not old
+                    touched.add(uid)
             h.obj = o
             h.state = G_OWNED
             h.inflight = 0
@@ -1662,6 +1725,9 @@ class Directory:
             self._bump(o)
             self._release(o, t.tid, True)
             self._set_owned(o)
+        for uid in touched:  # landed: not old
+            if uid in self.units:
+                self._touch(self.units[uid], now)
         self._count("landed_tasks")
         for h in t.dropped:
             self._landed_io(h)
@@ -2488,6 +2554,13 @@ class Directory:
                 u.parent = p
         if u.parent is not None:
             u.parent.kids.add(u.uid)
+        for uid in path[-1].units:  # ends registered before it on its chain hang from it now (leaf-first eviction)
+            x = self.units.get(uid)
+            if x is not None and x.live and x.end > u.end and (x.parent is None or x.parent.end < u.end):
+                if x.parent is not None:
+                    x.parent.kids.discard(x.uid)
+                x.parent = u
+                u.kids.add(x.uid)
         for s in path:
             s.units.add(u.uid)
         u.pending = sum(1 for s in path if s.state != OWNED) + (0 if u.win.state == OWNED else 1)
@@ -2513,8 +2586,8 @@ class Directory:
         step, tok = float(msg.get("step_s") or 0.0), float(msg.get("tok_per_step") or 0.0)
         if step > 0:  # this rank's measured decode step (and tokens per step): the instance's clock
             self._reports.setdefault(inst, {})[rank] = (step, tok if tok > 0 else 1.0, self.clock())
-        if msg.get("step_windows"):
-            self._windows_in(inst, rank, msg["step_windows"])
+        if msg.get("step_windows") or msg.get("pooled"):
+            self._windows_in(inst, rank, msg.get("step_windows"), msg.get("pooled"))
         st = self._state(inst)
         quiet = self._quiet(inst)
         if self._tombstoned(rid) or req is None or not req.handed:
@@ -2843,7 +2916,7 @@ class Directory:
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0,
-                "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(),
+                "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(), **self.reachability(),
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
                 "lost_resume_points": counts.get("lost_resume_points", 0),

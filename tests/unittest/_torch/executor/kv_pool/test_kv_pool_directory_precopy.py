@@ -28,8 +28,9 @@ M0c 2122981: a generation GPU's only push is D2H into its own machine's arena; r
    what the ranks will copy exceeds 0.9 of the budget, and falls (/1.25, 0 under theta_min) below 0.8. The stats
    line shows each rank's backlog and its oldest segment not landed.
 3. The adaptive budget: every plan answer carries the budget and the quiet schedule; from the ranks' step_windows the
-   tax is the median over the last 10 windows of (active / quiet step medians over the ranks) - 1; above 0.5 % the
-   budget is x0.85, below 0.25 % x1.1, within [0.5, 8] GiB/s, each change a new quota epoch. Under the step model step
+   tax is the median over the last 10 windows of (active / quiet step medians over the ranks) - 1, from their pooled
+   p99s the p99 tax the median over the ranks of (active / quiet p99) - 1; above 0.5 % or 2 % the budget is x0.85,
+   with both under half of that x1.1, within [0.5, 8] GiB/s, each change a new quota epoch. Under the step model step
    = base x (1 + k x rate) the loop settles with the tax at most 0.5 %."""
 
 __extra_import_path__ = ["."]
@@ -328,6 +329,25 @@ def test_the_budget_steps_on_the_step_tax(active, n, factor):
     assert a["quota_bps"] == int(b) and a["quota_epoch"] == (1 if factor == 1.0 else 2)
     assert a["quota_bytes"] == int(b * 0.036 / (4 * MIB) + 1e-9) * 4 * MIB
     assert p.d._state("g")["tax"] == (None if n < 5 else pytest.approx(active / 0.010 - 1))
+
+
+@pytest.mark.parametrize("p99, factor", [(0.03, 0.85), (0.015, 1.0), (0.005, 1.1), (None, 1.1)])
+def test_the_p99_tax_holds_the_budget_back_too(p99, factor):
+    """The median tax is 0.1 % (alone: x1.1). A pooled p99 tax of 3 % (the median over ranks of active / quiet
+    p99 - 1) steps B down; 1.5 % keeps it (up only while both are under half their limits); 0.5 % or none lets it up."""
+    p = Pool()
+    handed(p)
+    pooled = None if p99 is None else {"active_p99_s": 0.013 * (1 + p99), "quiet_p99_s": 0.013, "active_n": 5600,
+                                       "quiet_n": 400, "windows": 10}
+    for rank, rid in ((0, "r1"), (1, "nobody")):
+        p.ask(dict({"op": "precopy_plan", "peer": f"gen{rank}", "rid": rid, "gen": ["g", rank, "x"],
+                    "step_windows": windows(0, 10, 0.01001)}, **({} if pooled is None else {"pooled": pooled})))
+    p.t += 30.0
+    p.tick(0.0)
+    st = p.d._state("g")
+    assert st["B"] == pytest.approx(2.5 * GIB * factor)
+    assert st["tax_p99"] == (None if p99 is None else pytest.approx(p99))
+    assert p.d.precopy_stats()["g"]["tax_p99"] == st["tax_p99"]
 
 
 def test_the_budget_stays_within_half_and_eight_gib_per_second():

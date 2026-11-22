@@ -58,6 +58,8 @@ Checked at the moment it happens:
             nothing a reader still read (I16; only a lost request's pages go under their readers)
   gensig    every gen read comes with its block's writer signature (a late sig makes the bind wait, never read)
   orphan    no allocated grain without an owner -- row, window, task, grant or quarantine entry -- at any check
+  leaf      an evicted end has no end registered below it on its chain: a chain goes tail first (I17)
+  stranded  no window without its end's rows, no end without its window, no row no end reaches (I18)
   load      a load that passed its read-back is the writer's bytes; a check fails only on an injected fault (I3, I12)
 At the end (after a drain without new turns): no request is stuck, and in a clean run every rule was exercised and
 the adaptive budget settled: each rank's active step is base x (1 + STEP_TAX x its budget in GiB/s), its quiet step
@@ -73,7 +75,7 @@ What the directory alone cannot exercise, and what is tested instead:
 - I4 is about every page-release path of the generation and context ranks (gen-side audit net). The directory's part
   is what it tells the generation rank to hold at its end (`gen_end`), checked by `release` and `dangling`.
 
-With nothing ablated the world must pass on 8 seeds; with any one of I1..I16 ablated it must fail on all 8.
+With nothing ablated the world must pass on 8 seeds; with any one of I1..I18 ablated it must fail on all 8.
 """
 
 __extra_import_path__ = ["."]
@@ -101,7 +103,7 @@ STEP = 0.01
 GPS = 64
 #: Arena segments per machine: the context machines hold the windows (their own writes), the generation machine every
 #: pre-copy of its ranks (I15).
-SEGMENTS = {"c0": 4, "c1": 4, "g0": 12}
+SEGMENTS = {"c0": 2, "c1": 2, "g0": 10}
 MACHINES = ("c0", "c1", "g0")
 CTX_PEERS = {"c0": "ctx:c0", "c1": "ctx:c1"}
 GEN_PEERS = ("gen:g0:0", "gen:g0:1")
@@ -117,6 +119,7 @@ SYS_BLOCKS = 6
 STEPS_S = (0.010, 0.0067)
 QUOTA_UNIT = 64 << 10
 STEP_TAX = 0.02
+STEP_TAX_P99 = 0.06  # its p99 tax is three times its median's
 OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5, sig_wait_s=0.8, win_timeout_s=1.5,
             lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
             record_events=True, precopy_gibps=0.3, budget_min_gibps=0.02, quota_unit=QUOTA_UNIT,
@@ -237,7 +240,7 @@ class Req:
 
 class World:
 
-    def __init__(self, seed: int, ablate=(), steps: int = 1400, drain: int = 700, sessions: int = 9,
+    def __init__(self, seed: int, ablate=(), steps: int = 1400, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True):
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
@@ -267,7 +270,8 @@ class World:
         self.rate = {}  # rank -> the budget it was answered last (bytes/s): what it writes at, its step model's input
         self.windows = {}  # rank -> the last quiet window it reported
         self.quiet = None  # the instance's quiet schedule [period_s, quiet_s, t0], from the plan answers
-        self.pinned = {}
+        self.pinned = {}  # rid -> the segment rows its binds move at its hand-off (rows, not keys: a row given up
+        # under a pin -- its unit void -- may come back under its key as another's)
         self.lost_seen = set()
         self.handoff_seen = set()
         self.ask_seq = 0
@@ -444,9 +448,9 @@ class World:
                         if x[4] != r.cm:
                             self.fail("local", f"the FA write of {r.rid} on {r.cm} goes to {x[4]}")
                         self._written(r, "ctx", range(x[2], x[2] + x[3]))
-                    keys = {r.chain[x[0] * H:(x[0] + 1) * H] for x in m.get("reads") or () if x[4]}
-                    if keys:
-                        self.pinned.setdefault(r.rid, set()).update(keys)
+                    rows = [self.d.segs.get(r.chain[x[0] * H:(x[0] + 1) * H]) for x in m.get("reads") or () if x[4]]
+                    if rows:
+                        self.pinned.setdefault(r.rid, []).extend(x for x in rows if x is not None)
                     blocks = [b for row in m.get("gen_reads") or () for b in range(row[0], row[0] + row[1])]
                     if blocks:  # every gen read comes with its block's writer signature, checked before use
                         got = kp.unpack_u64(p)[-len(blocks):]
@@ -492,13 +496,19 @@ class World:
 
     def _event(self, kind: str, e: dict) -> None:
         if kind == "evict":
+            for x in self.d.units.values():  # I17: nothing registered descends from it on its chain
+                if x.live and x.end > e["end"]:
+                    seg = next((s for s in x.path if s.start < e["end"] <= s.start + s.n), None)
+                    i = e["end"] - 1 - seg.start if seg is not None else -1
+                    if seg is not None and seg.hashes[i * H:(i + 1) * H] == e["key"]:
+                        self.fail("leaf", f"evicted the end at {e['end']} while the end at {x.end} descends from it")
             mine = self.use.get(e["key"], -1.0)
             others = [self.use.get(k, -1.0) for k in e["alts"]]
             if others and mine > min(others) + 1e-9:
                 self.fail("lru", f"evicted an end last used at {mine:.2f} while one last used at {min(others):.2f} "
                                  f"was evictable ({e['how']})")
-            for rid, keys in self.pinned.items():
-                if keys & set(e["removed"]):
+            for rid, rows in self.pinned.items():
+                if any(x is y for x in rows for y in e["rows"]):
                     self.fail("pin", f"evicted a segment {rid} moves at its hand-off, before the hand-off")
             self.count("evictions")
         elif kind == "supersede":
@@ -889,10 +899,14 @@ class World:
         r.planning = True
         regime = STEPS_S[0] if self.t < self.steps * STEP / 2 else STEPS_S[1]  # a regime shift half way
         rank = GEN_PEERS.index(r.gen)
+        rows = self._step_windows(rank, regime)
+        rate = self.rate.get(rank, OPTS["precopy_gibps"] * GIB) / GIB
+        pooled = {"active_p99_s": regime * 1.3 * (1 + STEP_TAX_P99 * rate), "quiet_p99_s": regime * 1.3,
+                  "active_n": 280, "quiet_n": 20, "windows": 10}  # its p99s over its last 10 windows
         self.send(r.gen, "dir", {"op": "precopy_plan", "seq": self._ask(), "rid": r.rid,
                                  "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "pages": 8,
                                  "step_s": regime * self.rng.uniform(0.98, 1.02), "tok_per_step": 1.0,
-                                 "step_windows": self._step_windows(rank, regime)})
+                                 "step_windows": rows, "pooled": pooled})
 
     def _step_windows(self, rank: int, base: float):
         """The step model: the quiet windows this rank completed since its last report, its active step median base x
@@ -1175,6 +1189,12 @@ class World:
                 if missing and r.gen is not None:
                     self.fail("dangling", f"segment at {s.start} is owned by {s.rid}, which released blocks "
                                           f"{missing}")
+        reach = d.reachability()  # the G1b metrics first: unreachable bytes, stranded windows and FA heads
+        if any(reach.values()):
+            self.fail("stranded", f"an end left behind part of it: {reach}")
+        orphans = d.orphan_bytes()
+        if orphans:
+            self.fail("orphan", f"{orphans} B of allocated grains have no owner")
         wins = [(u.win, u.key) for u in d.units.values()]
         wins += [(q.win, q.chain[(q.n - 1) * H:q.n * H]) for q in d.reqs.values()
                  if q.win is not None and q.win.unit is None]
@@ -1198,9 +1218,6 @@ class World:
             for x in np.flatnonzero((a.state == kd.CODE[kp.G_OWNED]) | (a.state == kd.CODE[kp.G_READ])).tolist():
                 if (m, x) not in held:
                     self.fail("owner", f"grain {x} of {m} is owned by no object")
-        orphans = d.orphan_bytes()
-        if orphans:
-            self.fail("orphan", f"{orphans} B of allocated grains have no owner")
         try:
             d.check_invariants()
         except AssertionError as exc:
@@ -1263,6 +1280,7 @@ def test_randomized_world_keeps_every_invariant(seed):
     assert w.stats.get("exclusive_chains", 0)
     budget = w.d._inst[GEN_INSTANCE]["B"]
     assert STEP_TAX * budget / GIB <= 0.005 + 1e-9, f"seed {seed}: the budget ended at {budget / GIB:.3f} GiB/s"
+    assert STEP_TAX_P99 * budget / GIB <= 0.02 + 1e-9 and w.d._inst[GEN_INSTANCE]["tax_p99"] is not None
 
 
 def test_without_the_bind_prediction_a_tight_budget_makes_late_deltas():

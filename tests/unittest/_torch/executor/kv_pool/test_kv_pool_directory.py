@@ -508,6 +508,53 @@ def test_a_branch_point_is_not_evicted_while_an_end_hangs_from_it():
     assert all(p.unit(c, 8).parent is parent for c in kids.values())
 
 
+def test_an_end_registered_after_one_below_it_adopts_it_leaf_first():
+    """I17: the end at 12 registers first, the end at 8 of its chain later (a shorter request): the end at 12 hangs
+    from it now, so the end at 8 is no victim while the end at 12 lives."""
+    p = Pool()
+    long = chain("l", 12)
+    p.turn("r12", long)
+    p.turn("r8", long[:8 * H])
+    end8, end12 = p.unit(long, 8), p.unit(long, 12)
+    assert end8 is not None and end12.parent is end8 and end12.uid in end8.kids and not p.d._evictable(end8)
+
+
+@pytest.mark.parametrize("ablate", [(), ("I17", ), ("I18", )])
+def test_nothing_of_an_end_is_left_behind_by_an_eviction(ablate):
+    """The G1b metrics after an eviction: an end goes with its window and only the rows nothing else uses (I17, I18).
+    I17 ablated: the victim's whole path goes, the shared head too -- the other end's rows are unreachable; I18
+    ablated: its window alone goes -- its rows stay behind, stranded."""
+    p = Pool(ablate, segments=1, gps=32, debug=not ablate)
+    base = chain("sys", 4)
+    p.turn("r0", base)
+    p.t += 10
+    p.turn("ra", chain("a", 8, base))
+    p.t += 10
+    p.turn("rb", chain("b", 8, base))
+    p.t += 10
+    p.turn("rc", chain("c", 8, base))  # needs room: the oldest leaf goes
+    reach = p.d.reachability()
+    if not ablate:
+        assert reach == {"unreachable_bytes": 0, "stranded_windows": 0, "stranded_fa_heads": 0}
+        assert p.d.counts["evicted_local"] >= 1
+    elif ablate == ("I17", ):
+        assert reach["unreachable_bytes"] > 0
+    else:
+        assert reach["stranded_fa_heads"] > 0 and p.d.counts["evicted_windows_alone"] >= 1
+
+
+def test_a_young_eviction_is_counted_with_its_age():
+    p = Pool(segments=1, gps=32)
+    a, b = chain("a", 8), chain("b", 8)
+    p.turn("ra", a)
+    p.t += 3.0
+    p.turn("rb", b)
+    p.t += 3.0
+    p.turn("rc", chain("c", 8))  # evicts a's end, last touched 6 s ago
+    st = p.d.stats()
+    assert st["evicted_young"] >= 1 and st["evicted_young_hist_s"]["5-30"] >= 1 and st["evict_age_s"]["p50"] < 30
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # the spec's directory-side fault injections
 
