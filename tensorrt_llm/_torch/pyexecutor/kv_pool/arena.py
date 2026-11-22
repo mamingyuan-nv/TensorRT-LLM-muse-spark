@@ -77,9 +77,11 @@ __all__ = [
     "SEGMENT_BYTES",
     "SELFTEST_OFFSETS",
     "allow_readers",
+    "clip_pieces",
     "create_arena",
     "import_export",
     "node_cpus",
+    "pair_pieces",
 ]
 
 SEGMENT_BYTES = 16 << 30
@@ -295,10 +297,10 @@ class HostArena(abc.ABC):
     def _copy_through(copy: CopyFn, scratch: int, dst: List[Tuple[int, int]], src: List[Tuple[int, int]]) -> None:
         if scratch:
             nbytes = sum(n for _, n in src)
-            copy(*_pair_pieces([(int(scratch), nbytes)], src))
-            copy(*_pair_pieces(dst, [(int(scratch), nbytes)]))
+            copy(*pair_pieces([(int(scratch), nbytes)], src))
+            copy(*pair_pieces(dst, [(int(scratch), nbytes)]))
         else:
-            copy(*_pair_pieces(dst, src))
+            copy(*pair_pieces(dst, src))
 
 
 def _pattern(seed: int, nbytes: int) -> np.ndarray:
@@ -336,8 +338,22 @@ def _free_slot(size: int, nbytes: int, taken: Sequence[Tuple[int, int]]) -> Opti
     return None
 
 
-def _pair_pieces(dst: Sequence[Tuple[int, int]], src: Sequence[Tuple[int, int]]):
-    """(dsts, srcs, sizes) copying the concatenation of `src` pieces onto the concatenation of `dst` pieces."""
+def clip_pieces(pieces: Sequence[Tuple[int, int]], nbytes: int) -> List[Tuple[int, int]]:
+    """The (address, bytes) pieces holding the first `nbytes` bytes of the concatenation of `pieces`."""
+    out, left = [], int(nbytes)
+    for address, n in pieces:
+        if left <= 0:
+            break
+        out.append((int(address), min(int(n), left)))
+        left -= out[-1][1]
+    if left > 0:
+        raise ArenaError(f"{sum(n for _, n in pieces)} B of pieces hold less than {nbytes} B")
+    return out
+
+
+def pair_pieces(dst: Sequence[Tuple[int, int]], src: Sequence[Tuple[int, int]]):
+    """(dsts, srcs, sizes) copying the concatenation of `src` pieces onto the concatenation of `dst` pieces (equal
+    totals), split wherever a piece of either side ends."""
     dsts, srcs, sizes = [], [], []
     i = j = 0
     da, dn = dst[0]
