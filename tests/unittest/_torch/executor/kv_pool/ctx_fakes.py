@@ -89,11 +89,11 @@ def snapshot_blocks(end: int) -> List[int]:
     return list(range(max(0, end - WINDOW_BLOCKS), end))
 
 
-def fake_cumem_export(machine: str, segments: int) -> dict:
+def fake_cumem_export(machine: str, segments: int, role: str = "gen") -> dict:
     """Another machine's export as its mover sends it: a cuMem arena of `segments` segments (RemoteArenas imports it
-    with the test's importer; the directory reads its shape)."""
+    with the test's importer; the directory reads its shape), and the machine's role (ctx_side.ReaderLimits)."""
     return {"kind": "cumem", "machine": machine, "pid": 1, "segment_bytes": SEG, "grain_bytes": GRAIN_BYTES,
-            "numa": {"0": [{"seg": s} for s in range(segments)]}}
+            "numa": {"0": [{"seg": s} for s in range(segments)]}, "role": role}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -364,7 +364,7 @@ class World:
         self.load_stream = StreamOrderedCopies()
         self.save_stream = StreamOrderedCopies()
         self.streams = [self.load_stream, self.save_stream]
-        base = self.m0.export()
+        base = dict(self.m0.export(), role="ctx")
         self.export = dict(base, **kc.carve_rank_areas(base, slots=1, ring_grains=ring_grains,
                                                        check_grains=check_grains))
         self.mover = Mover(self, self.m0, self.layout, self.streams, delay_s=mover_delay_s)
@@ -382,15 +382,16 @@ class World:
                                                   rank=0, name="ctx:m0:0")
         self.ring, self.check = kc.rank_areas(self.directory.exports[CTX_MACHINE], 0)
         self.device = Device(slots)
+        self.limits = kc.ReaderLimits(CTX_MACHINE)
         self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=self.load_stream,
-                                          max_inflight=max_inflight)
+                                          max_inflight=max_inflight, limits=self.limits)
         self.save_copier = kr.BatchCopier(2, engine=self.save_stream, events=self.save_stream,
                                           max_inflight=max_inflight)
         self.pool = kc.CtxPool(
             directory=self.directory, mover=self.mover, layout=self.layout, machine=CTX_MACHINE, rank=0,
             local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=self.ring, check=self.check,
-            mode=mode, readback=readback, threads=threads, clock=clock or time.monotonic,
+            mode=mode, readback=readback, threads=threads, clock=clock or time.monotonic, limits=self.limits,
             tunables=tunables or kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.01))
         self.arenas.import_pending()
 

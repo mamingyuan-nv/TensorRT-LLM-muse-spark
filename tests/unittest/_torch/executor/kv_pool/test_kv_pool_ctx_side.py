@@ -415,6 +415,57 @@ def test_a_window_without_its_write_target_is_given_up_failed_then_drained():
         w.close()
 
 
+@pytest.mark.parametrize("mode,refused", [("unique", 1), ("copy", 3)])
+def test_a_write_target_on_another_machine_is_refused_failed_then_drained(mode, refused, monkeypatch):
+    """No write leaves this machine (M0c): a window write -- and in copy mode an FA write -- the directory placed on
+    the generation machine is refused, counted, logged once, failed and drained in two messages, its grains free
+    again; the window is given up without a wait and nothing is written anywhere."""
+    w = World(mode=mode, tunables=tun(write_wait_s=5.0))
+    try:
+        hashes = chain(8, 18)
+        free = sum(a.free for a in w.d.arenas.values())
+        real = w.d._arenas_of
+        monkeypatch.setattr(w.d, "_arenas_of", lambda m: real("m1") if m == "m0" else real(m))
+        w.pool.lookup_ahead(18, 1018, hashes, 7)
+        w.pump()
+        w.pool.note_unit(18, 8, snapshot_blocks(8))
+        w.pump()
+        monkeypatch.setattr(w.d, "_arenas_of", real)
+        st = w.pool._state(18)
+        assert w.pool.counts["remote_task_refused"] == refused and w.pool._remote_logged
+        assert st.write is None and st.write_final and st.fa_writes == ()
+        copied = [f for f in w.sent("copied") if f["rid"] == "1018"]
+        assert [sorted(f) for f in copied] == [["failed", "rid"], ["drained", "rid"]] * refused
+        assert all(copied[i]["failed"] == copied[i + 1]["drained"] for i in range(0, len(copied), 2))
+        assert sum(a.free for a in w.d.arenas.values()) == free and not w.d.quarantine.get("ctx0")
+        started = time.monotonic()
+        save_pass(w, 18, hashes, range(8), seed=1)
+        save_pass(w, 18, hashes, snapshot_blocks(8), seed=2, group=WIN, base=32)
+        w.pool.complete_saves()
+        assert time.monotonic() - started < 1.0 and w.pool.counts["win_given_up"] == 1  # no wait for a target
+        assert not w.mover.ops("win_landed") and w.pool.counts["fa_write_pages"] == 0
+    finally:
+        w.close()
+
+
+def test_reads_from_a_generation_machine_are_capped_at_its_own_rate():
+    """M0c: a generation machine's arena is read at most GEN_READ_BPS (24 GB/s) times this process's share; another
+    machine's at the default budget. A bucket made before the machine's role was known is made again."""
+    clock = FakeClock()
+    limits = kc.ReaderLimits("m0", share=0.5, clock=clock)
+    limits.reserve(("m1", 0), 1 << 20)
+    assert limits._machines["m1"].rate == 60e9 * 0.5  # its role not known yet: the default
+    limits.note_exports({"m1": {"role": "gen"}, "m2": {"role": "ctx"}, "m0": {"role": "gen"}})
+    assert limits.gen_machines == {"m1"}  # this machine's own arena is never limited
+    for source in (("m1", 0), ("m2", 0)):  # a first burst goes at once (GCRA): the next waits for it
+        assert limits.reserve(source, 240_000_000) == 0.0
+    gen, other = limits.reserve(("m1", 0), 1), limits.reserve(("m2", 0), 1)
+    assert limits._machines["m1"].rate == kc.GEN_READ_BPS * 0.5 and limits._machines["m2"].rate == 60e9 * 0.5
+    assert abs(gen - (240e6 / (kc.GEN_READ_BPS * 0.5) - 0.002)) < 1e-6  # 24 GB/s x 0.5, less the 2 ms burst
+    assert abs(other - (240e6 / (25e9 * 0.5) - 0.002)) < 1e-6  # the other machine: its card's 25 GB/s binds
+    assert limits.reserve(("m0", 0), 240_000_000) == 0.0 and limits.stats["local_bytes"] == 240_000_000
+
+
 def test_a_pass_waits_for_write_targets_not_in_yet_once_not_per_request():
     """Ten requests whose write binds the directory does not answer, their windows in one pass: the executor thread
     waits the write-wait budget once for the pass, then gives every one of those windows up."""

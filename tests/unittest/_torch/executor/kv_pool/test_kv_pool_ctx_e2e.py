@@ -103,9 +103,9 @@ class Stack:
         self.server_thread.start()
         self.m0 = ka.AnonArena.create("m0", {0: SEGMENTS * SEG}, segment_bytes=SEG, lock=False)
         self.m1 = ka.AnonArena.create("m1", {0: SEGMENTS * SEG}, segment_bytes=SEG, lock=False)
-        base = self.m0.export()
+        base = dict(self.m0.export(), role="ctx")
         exports = {"m0": dict(base, **kc.carve_rank_areas(base, slots=1, ring_grains=16, check_grains=16)),
-                   "m1": fake_cumem_export("m1", SEGMENTS)}
+                   "m1": fake_cumem_export("m1", SEGMENTS, role="gen")}
         self.movers, self.servers = {}, {}
         for arena in (self.m0, self.m1):
             machine = arena.machine
@@ -126,12 +126,13 @@ class Stack:
         self.arenas.set_local(self.m0)
         self.device = Device(64)
         self.load_stream, self.save_stream = StreamOrderedCopies(), StreamOrderedCopies()
-        self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=self.load_stream)
+        self.limits = kc.ReaderLimits("m0")
+        self.load_copier = kr.BatchCopier(1, engine=self.load_stream, events=self.load_stream, limits=self.limits)
         self.save_copier = kr.BatchCopier(2, engine=self.save_stream, events=self.save_stream)
         self.pool = kc.CtxPool(
             directory=self.directory, mover=self.mover_link, layout=self.layout, machine="m0", rank=0,
             local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
-            load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check,
+            load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, limits=self.limits,
             tunables=kc.CtxTunables(admit_wait_s=1.0, request_timeout_s=0.2, write_wait_s=1.0, retry_s=0.01,
                                     retry_max_s=0.05, check_region_bytes=8 * kp.GRAIN_BYTES))
         self.arenas.import_pending()
@@ -273,6 +274,9 @@ def test_a_first_turn_lands_and_a_second_turn_loads_it_back_byte_for_byte(stack)
     st = s.pool._state(2)
     assert {p.runs[0].machine for p in st.bind_answer.fa.values()} == {"m1"}  # pre-copied on the gen machine
     assert {p.runs[0].machine for p in st.bind_answer.win} == {"m0"}  # the window this machine wrote
+    # the reads from the generation machine went through its 24 GB/s bucket (its export says role gen)
+    assert s.limits.gen_machines == {"m1"} and s.limits._machines["m1"].rate == kc.GEN_READ_BPS
+    assert s.limits.stats["limited_bytes"] == 12 * (64 << 10)
     assert wait_for(lambda: [f["grant"] for f in s.recorder.ops("load_done")] == list(st.grants))
     verified = s.recorder.ops("verified")
     assert verified and all(f["ok"] for f in verified) and sum(f["pages"] for f in verified) == 16

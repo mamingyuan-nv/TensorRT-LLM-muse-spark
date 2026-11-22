@@ -38,15 +38,17 @@ A request, stage by stage (spec 2.6):
    it (2.2 rule 3), the resumed end's window snapshot, the writers' signatures. A segment still landing is waited for
    (`wait`: bound again from its first block, bounded, counted), never "absent"; a granted end below the asked one is
    the load-failure path. The copy engine copies straight from arena addresses -- this machine's arena over C2C,
-   another machine's imported arena over NVLink (`remote.RemoteArenas`) -- into the request's pages, after the
-   pages' release event, in batches with an event each. Once those copies ran: `load_done` per grant (I3). Then the
+   another machine's imported arena over NVLink (`remote.RemoteArenas`; a generation machine's read at most
+   GEN_READ_BPS, `ReaderLimits`) -- into the request's pages, after the pages' release event, in batches with an
+   event each. Once those copies ran: `load_done` per grant (I3). Then the
    loaded pages (all, or TRTLLM_KV_POOL_READBACK's share) are copied into this rank's check area and, once those
    copies ran, `readback` tasks go to the mover with the writers' signatures (I12); its `verified` goes to the
    directory as well.
 4. Prefill (`snapshot`, the executor thread's `wait_for_save`). A pass's pages are copied, in the pass, into this
    machine's arena: full-attention pages into the rank's signing ring (signed, the ring range reused once the mover
    answered, I3; in copy mode also into their `fa_write` grains, reported `copied` once a task's pages all ran), and
-   window pages into their place in the request's `write` target. Once the copies ran, `sign` tasks go to the mover:
+   window pages into their place in the request's `write` target. No write leaves this machine: a write target the
+   directory placed elsewhere is refused (failed, then drained). Once the copies ran, `sign` tasks go to the mover:
    one per contiguous full-attention block range (`sig`, meta first) and one for the whole window snapshot when its
    last page is in (`win_landed`, meta task). The mover answers the directory and this rank.
 5. Hand-off. `send_completed_context` holds a request until its read-back verdict (`SendGate`, `verdict`); a bad
@@ -79,7 +81,7 @@ from . import settings as pool_settings
 from .layout import PoolLayout
 from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
                        split_pages, unpack_u64)
-from .remote import NotReady, plan_copies
+from .remote import NotReady, SourceLimits, TokenBucket, plan_copies
 
 __all__ = [
     "BindAnswer",
@@ -91,6 +93,7 @@ __all__ = [
     "HandoffTable",
     "LoadResult",
     "LookupAnswer",
+    "ReaderLimits",
     "SendGate",
     "Verdict",
     "WriteTarget",
@@ -113,6 +116,9 @@ VERIFY_TIMEOUT_S_ENV = "TRTLLM_KV_POOL_VERIFY_TIMEOUT_S"  # read-back verdicts, 
 WRITE_WAIT_MS_ENV = "TRTLLM_KV_POOL_WRITE_WAIT_MS"  # a window page whose write target is not in yet (20 ms)
 CHECK_REGION_MIB_ENV = "TRTLLM_KV_POOL_CHECK_REGION_MIB"  # one read-back task's slice of the check area (64 MiB)
 MOVER_SOCKET_ENV = "TRTLLM_KV_POOL_MOVER_SOCKET"  # this machine's mover socket (attached before the hello)
+#: M0c (2122981): the next turn's pull from a generation node's arena over NVLink cost the generation step -0.03 /
+#: +0.10 / +0.21 % at 6 / 12 / 24 GB/s per node; reads from a generation machine are capped at the top of that range.
+GEN_READ_BPS = 24e9
 REPORT_INTERVAL_S = 60.0
 LOG_FIRST = 20  # rate-limited warnings: the first ones, then every LOG_EVERY-th
 LOG_EVERY = 1000
@@ -490,6 +496,29 @@ def slot_numa(export: Mapping[str, Any], slot: int, slots: int) -> int:
     return nodes[int(slot) * len(nodes) // max(1, int(slots))] if nodes else 0
 
 
+class ReaderLimits(SourceLimits):
+    """remote.SourceLimits for a context rank's loads: a generation machine's arena is read at most `gen_bps`
+    (GEN_READ_BPS) times this process's share, any other machine's at the default machine budget. A machine is a
+    generation machine when its arena export says role "gen" (`note_exports`, fed with the hello reply's exports and
+    the directory's later pushes -- always before anything is read from that machine)."""
+
+    def __init__(self, local_machine: str, *, gen_bps: float = GEN_READ_BPS, share: float = 1.0, **kw):
+        super().__init__(local_machine, share=share, **kw)
+        self.gen_bps = float(gen_bps) * float(share)
+        self.gen_machines: Set[str] = set()
+
+    def note_exports(self, exports: Mapping[str, Mapping[str, Any]]) -> None:
+        """A generation machine's bucket is put in place at its rate (`reserve` makes only the buckets that are
+        missing, at the default), replacing one made before its role was known."""
+        with self._lock:
+            for machine, export in exports.items():
+                machine = str(machine)
+                if machine != self.local_machine and (export or {}).get("role") == "gen" and \
+                        machine not in self.gen_machines:
+                    self.gen_machines.add(machine)
+                    self._machines[machine] = TokenBucket(self.gen_bps, self.gen_bps * self._burst_s)
+
+
 class GrainAllocator:
     """Grains of this machine's arena a rank writes on its own: its signing ring. `take(count)` prefers one
     contiguous run (2 grains for a full-attention page) and cuts a page across runs only when none is long enough;
@@ -729,14 +758,14 @@ class CtxPool:
     maps it (copy-engine access); `arenas`: `remote.RemoteArenas` (this machine's set_local). `mover`: has
     `post(header, payload, on_result)` (`mover.MoverLink`). `load_copiers`: one `remote.BatchCopier` per loader
     thread; `save_copier`: the copy-on-save stream's. `ring` / `check`: this rank's grain runs of this machine
-    (`rank_areas`)."""
+    (`rank_areas`). `limits`: the load copiers' ReaderLimits (told each machine's role from its export), if any."""
 
     def __init__(self, *, directory: DirectoryLink, mover, layout: PoolLayout, machine: str, rank: int,
                  local_arena, arenas, device_regions: Callable[[int, int], Sequence[Tuple[int, int]]],
                  load_copiers: Sequence[Any], save_copier, ring: Sequence[Sequence[int]] = (),
                  check: Sequence[Sequence[int]] = (), mode: str = "unique", readback: float = 1.0,
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -772,8 +801,10 @@ class CtxPool:
             raise ValueError(f"the directory's (fa group, window group, fa grains, window grains) {theirs} are not "
                              f"this layout's {ours}")
         self.ring = GrainAllocator(self.machine, ring)
-        directory.on_exports = arenas.offer
-        arenas.offer(dict(directory.exports))
+        self.limits = limits
+        self._remote_logged = False
+        directory.on_exports = self._on_exports
+        self._on_exports(dict(directory.exports))
         self._check_rows: Dict[int, Tuple[int, int, int]] = {}  # region index -> (numa, segment, first grain)
         regions = []
         page_grains = max(self._gpp.values())  # a slice holds at least one page of every group
@@ -814,8 +845,8 @@ class CtxPool:
             "sign_tasks", "sign_refused", "win_pages", "win_signed", "win_refused", "win_given_up", "win_unlisted",
             "write_waits", "write_mismatch", "fa_write_pages", "fa_write_missing", "fa_tasks_copied",
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
-            "kept", "kept_dropped", "evicted_states", "end_mismatch", "lookup_errors", "directory_errors",
-            "save_errors"), 0)
+            "kept", "kept_dropped", "evicted_states", "end_mismatch", "remote_task_refused", "lookup_errors",
+            "directory_errors", "save_errors"), 0)
         self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0}
         self._reported = clock()
         self._threads: List[threading.Thread] = []
@@ -825,6 +856,12 @@ class CtxPool:
                 t = threading.Thread(target=target, name=f"kvpool-ctx-{name}-{rank}", daemon=True)
                 t.start()
                 self._threads.append(t)
+
+    def _on_exports(self, exports: Mapping[str, dict]) -> None:
+        """Machines' arena exports (the hello reply, the directory's pushes): their roles first, then their arenas."""
+        if self.limits is not None:
+            self.limits.note_exports(exports)
+        self.arenas.offer(exports)
 
     # ---- request state ----
 
@@ -1176,7 +1213,10 @@ class CtxPool:
         """Under self._lock: the write targets of any of the request's bind answers (they are the request's, not the
         bind's: a bind asked again returns the same ones)."""
         if got.write is not None and st.write is None and not st.lost_sent:
-            if got.write.first != st.blocks or len(got.write.pages) != len(st.win_blocks):
+            if got.write.machine != self.machine:
+                self._refuse_remote_locked(st, got.write, "window write")
+                st.write_final = True
+            elif got.write.first != st.blocks or len(got.write.pages) != len(st.win_blocks):
                 self.counts["write_mismatch"] += 1
                 _warn(self.counts["write_mismatch"], f"request {st.drid}: a window write for end {got.write.first} of "
                       f"{len(got.write.pages)} pages, this rank's is end {st.blocks} of {len(st.win_blocks)}")
@@ -1187,11 +1227,30 @@ class CtxPool:
                 if st.win_given_up:  # given up before its target came: the directory hears it now
                     self._fail_window_locked(st)
         if got.fa_write and not st.fa_writes:
-            st.fa_writes = got.fa_write
-            st.fa_slot = {t.first + k: (i, k) for i, t in enumerate(got.fa_write) for k in range(len(t.pages))}
+            local = []
+            for target in got.fa_write:
+                if target.machine == self.machine:
+                    local.append(target)
+                else:
+                    self._refuse_remote_locked(st, target, "full-attention write")
+            st.fa_writes = tuple(local)
+            st.fa_slot = {t.first + k: (i, k) for i, t in enumerate(st.fa_writes) for k in range(len(t.pages))}
         if st.write is not None or (job["from"] == 0 and job["win_pages"] > 0):
             st.write_final = st.write is None  # a first-round answer without one: the directory had no room
             st.write_event.set()
+
+    def _refuse_remote_locked(self, st: _Req, target: WriteTarget, what: str) -> None:
+        """Under self._lock: a write target on another machine is refused -- no write leaves this machine (M0c; the
+        directory places every write task on its writer's machine, this is the second line). Its task fails at once
+        and is drained in a message of its own: nothing of this rank ever wrote its grains."""
+        self.counts["remote_task_refused"] += 1
+        if not self._remote_logged:
+            self._remote_logged = True
+            _log("error", f"request {st.drid}: the directory placed its {what} (task {target.task}) on "
+                 f"{target.machine}, not on this machine {self.machine}: refused, no write leaves a machine "
+                 "(counted remote_task_refused; logged once)")
+        self._send_locked(st.rid, "copied", rid=st.drid, failed=[target.task])
+        self._send_locked(st.rid, "copied", rid=st.drid, drained=[target.task])
 
     def _finish_bind_locked(self, st: _Req, status: str, detail: str = "") -> None:
         """Under self._lock: the bind's answer is final (the loader's, and the write target's)."""
@@ -1985,7 +2044,7 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     copy-on-save one."""
     from .layout import from_kv_layout
     from .mover import MoverLink, layout_doc
-    from .remote import BatchCopier, RemoteArenas, SourceLimits
+    from .remote import BatchCopier, RemoteArenas
 
     s = pool_settings()
     if not s.on:
@@ -2019,12 +2078,12 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     if not export:
         raise RuntimeError(f"the directory has no arena export of {machine}: its mover said hello without one")
     ring, check = rank_areas(export, slot)
-    limits = SourceLimits(machine, share=1.0 / slots)
+    limits = ReaderLimits(machine, share=1.0 / slots)
     load_copiers = [BatchCopier(int(st.cuda_stream), limits=limits) for st in load_streams]
     save_copier = BatchCopier(int(save_stream.cuda_stream), max_inflight=64)
     pool = CtxPool(directory=directory, mover=mover, layout=layout, machine=machine, rank=rank, local_arena=local,
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
-                   ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun)
+                   ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits)
     _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
          f"{len(load_copiers)} loaders")
