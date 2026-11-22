@@ -61,6 +61,7 @@ class DecodeEndRefresher:
         self.dropped = 0
         self.unresolved = 0
         self.unnamed = 0
+        self._error_logged = False
         self._report_at = time.monotonic() + REPORT_S
 
     @staticmethod
@@ -109,8 +110,7 @@ class DecodeEndRefresher:
         socket.setsockopt(zmq.SNDHWM, SEND_HWM)
         socket.setsockopt(zmq.LINGER, 0)
         socket.connect(f"tcp://{address}")
-        self._socket, self.address = socket, address
-        self._again, self._noblock = zmq.Again, zmq.NOBLOCK
+        self._socket, self.address, self._noblock = socket, address, zmq.NOBLOCK
         logger.info(f"decode-end refresh: sending to the pool evictor at {address}")
         return True
 
@@ -128,15 +128,19 @@ class DecodeEndRefresher:
         self.send(int(request_id))
 
     def send(self, request_id: int) -> None:
-        if not self._connected():
-            self.unresolved += 1
-        else:
-            frames = [REFRESH_MAGIC, json.dumps({"ids": [int(request_id)]}, separators=(",", ":")).encode(), b""]
-            try:
+        try:
+            if not self._connected():
+                self.unresolved += 1
+            else:
+                frames = [REFRESH_MAGIC, json.dumps({"ids": [int(request_id)]}, separators=(",", ":")).encode(), b""]
                 self._socket.send_multipart(frames, flags=self._noblock)
                 self.sent += 1
-            except self._again:
-                self.dropped += 1
+        except Exception as exc:  # noqa: BLE001 - zmq.Again (the evictor cannot take more) or a socket error
+            # A refresh is advisory: a finish never fails on it.
+            self.dropped += 1
+            if type(exc).__name__ != "Again" and not self._error_logged:
+                self._error_logged = True
+                logger.warning(f"decode-end refresh: send failed: {type(exc).__name__}: {exc}")
         now = time.monotonic()
         if now >= self._report_at:
             self._report_at = now + REPORT_S

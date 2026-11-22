@@ -853,3 +853,26 @@ def test_the_scheduler_holds_nothing_without_the_evictor(rules_env):
     scheduler = _scheduler(worker)
     scheduler.get_num_new_matched_tokens(_request(3, tokens(0, 8)), 0)
     assert not worker.endpoint_publisher.holds
+
+
+def test_a_socket_error_fails_neither_a_lookup_nor_a_finish(rules_env):
+    """The evictor is advisory: a hold or a refresh that cannot be sent is logged and counted, never raised."""
+    rules_env.setenv(inflight.INFLIGHT_HOLD_ENV, "1")
+    worker = _Worker()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("socket closed")
+
+    worker.endpoint_publisher.hold = broken
+    worker.endpoint_publisher.release = broken
+    scheduler = _scheduler(worker)
+    request = _request(4, tokens(0, 8))
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    scheduler.request_finished(request, [])  # no end listed: the release fails quietly too
+    from tensorrt_llm.serve import decode_end_refresh as frontend
+
+    refresher = frontend.DecodeEndRefresher("127.0.0.1:1")
+    refresher._socket = SimpleNamespace(send_multipart=broken)
+    refresher._noblock = 0
+    refresher.send(5)
+    assert refresher.dropped == 1 and refresher.sent == 0

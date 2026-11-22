@@ -1234,8 +1234,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         if state is not None and state.held and not state.saved_window:
             # No end was listed, so no endpoint will end its hold (inflight.py).
             publisher = getattr(self._worker, "endpoint_publisher", None)
-            if publisher is not None:
-                publisher.release(self._request_id(state, request.request_id))
+            try:
+                if publisher is not None:
+                    publisher.release(self._request_id(state, request.request_id))
+            except Exception as exc:  # noqa: BLE001 - the hold then expires (--hold-ttl-s)
+                logger.warning(f"mooncake-store: in-flight hold release not sent: {type(exc).__name__}: {exc}")
         if self._copy_on_save:
             # Copy-on-save: every page a save reads was copied in its pass, before the pass committed, and anything that
             # reuses a page is ordered after that copy on the GPU. So no page waits for a put: finishing and preemption
@@ -1667,8 +1670,11 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         stop = found.fa_end if found is not None and state.fa_end_exact and 0 <= found.fa_end < min(last, end) else -1
         write_from = state.fa_stored[1] if state.fa_stored is not None else state.local_tokens // tokens_per_block
         state.held = True
-        publisher.hold(self._request_id(state, request.request_id), state.chain.hashes, end, min(write_from, end),
-                       stop)
+        try:
+            publisher.hold(self._request_id(state, request.request_id), state.chain.hashes, end,
+                           min(write_from, end), stop)
+        except Exception as exc:  # noqa: BLE001 - the evictor is advisory: a lookup must not fail on it
+            logger.warning(f"mooncake-store: in-flight hold not sent: {type(exc).__name__}: {exc}")
 
     def _lease_for(self, state: _RequestState, request_id: int, end: int) -> Optional[Tuple[int, int]]:
         """Gen relay: (lease id, first leasable block) for a context-only request's prompt end, or None.
