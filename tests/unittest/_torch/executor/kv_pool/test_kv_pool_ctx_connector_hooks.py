@@ -575,3 +575,17 @@ def test_start_ctx_pool_attaches_says_hello_and_registers_the_pool(monkeypatch):
             pool.close()
             pool.arenas.close()
         w.close()
+
+
+def test_requests_held_for_their_verdict_are_pages_on_their_way_back_to_the_deadlock_detector():
+    s, _ = v2_scheduler(set())
+    s._kv_pool_gate = True
+    assert not s._kv_pool_holds_pages()
+    held = SimpleNamespace(request_id=1, py_request_id=1, state="done")
+    pool = SimpleNamespace(verdict=lambda rid: None)
+    gate = kc.SendGate(lambda: pool, finished=lambda r: True, hold=lambda r: r.state, unhold=lambda r, st: None,
+                       fail=lambda r, why: None)
+    assert gate.admit([held]) == [] and s._kv_pool_holds_pages()
+    s._kv_pool_gate = False
+    assert not s._kv_pool_holds_pages()  # the pool off: the detector as before
+    gate.forget(1)

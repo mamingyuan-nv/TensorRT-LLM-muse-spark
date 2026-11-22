@@ -1090,6 +1090,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._kv_pool_deferred += len(pending)
         return [r for r in requests if id(r) not in pending]
 
+    def _kv_pool_holds_pages(self) -> bool:
+        """TRTLLM_KV_POOL: finished context-only requests the coordinator's send gate holds for their read-back verdict
+        keep their pages until it comes (bounded by the pool's verify timeout), out of every schedulable state: a pass
+        that cannot allocate meanwhile is not a deadlock. False with the pool off."""
+        if not getattr(self, "_kv_pool_gate", False):
+            return False
+        from ..kv_pool.ctx_side import gates_holding
+
+        return gates_holding() > 0
+
     def _schedule_loop(self, active_requests, inflight_request_ids):
         if getattr(self, "_kv_pool_gate", False):
             active_requests = self._without_pending_pool_answers(active_requests)
@@ -4146,7 +4156,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ) or (
             self._async_transfer_manager is not None
             and self._async_transfer_manager.has_any_inflight_requests()
-        ) or (self._page_holder is not None and self._page_holder())
+        ) or (self._page_holder is not None and self._page_holder()) or self._kv_pool_holds_pages()
         if transfer_holding:
             if self._stalled_schedules:
                 logger.debug(

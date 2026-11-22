@@ -62,6 +62,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict, deque
 from typing import Any, Callable, Deque, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -84,6 +85,7 @@ __all__ = [
     "SendGate",
     "Verdict",
     "active",
+    "gates_holding",
     "handoff_table",
     "resume_point",
 ]
@@ -531,6 +533,7 @@ class HandoffTable:
 
 _HANDOFF = HandoffTable()
 _ACTIVE: Optional["CtxPool"] = None
+_GATES: "weakref.WeakSet" = weakref.WeakSet()
 
 
 def handoff_table() -> HandoffTable:
@@ -541,6 +544,12 @@ def handoff_table() -> HandoffTable:
 def active() -> Optional["CtxPool"]:
     """This process's context pool once its worker registered the layout, else None."""
     return _ACTIVE
+
+
+def gates_holding() -> int:
+    """Requests this process's send gates hold for their verdict: their pages come back when it does (bounded by
+    the verify timeout), which the V2 scheduler's deadlock detector counts as pages on their way back."""
+    return sum(gate.holding() for gate in list(_GATES))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1485,6 +1494,7 @@ class SendGate:
         self._held: "OrderedDict[int, Tuple[Any, Any]]" = OrderedDict()  # key -> (request, what unhold restores)
         self._failing: Set[int] = set()  # held, handed to `fail`, waiting for the error pass
         self.counts = {"held": 0, "released": 0, "failed": 0, "passed": 0, "rounds_held": 0}
+        _GATES.add(self)
 
     def admit(self, requests: Sequence[Any]) -> List[Any]:
         """The requests to send now: held ones whose verdict came in ok, then `requests` minus those held now."""
