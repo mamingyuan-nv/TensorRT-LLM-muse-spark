@@ -454,6 +454,25 @@ def test_rows_about_a_named_task_after_the_first_are_task_0():
     assert not p.d.quarantine
 
 
+def test_a_request_is_done_only_once_its_rank_drained_what_it_owes():
+    """I20 (the integrated world's G1 seed 4 with a 1 s bind wait): a rank answered `gone` past its decode drops the
+    request's tasks without a word. So a request whose unplanned pre-copies still wait for its rank's drain is not
+    done: the rank's next plan is answered ok, nothing left, and the drain the named rows bring makes it done."""
+    p = Pool(plan_due_s=1.0)
+    c = chain("s", 8)
+    p.lookup("r1", c)
+    answer, _ = p.bind("r1", 0, 2)
+    p.sign("r1", c, 0, 4)
+    p.win("r1", answer["write"])
+    p.handoff("r1", c, 0)
+    p.gen_end("r1")  # its decode ended
+    (t1, ), (t2, ) = p.plan("r1", pages=4)["tasks"], p.plan("r1", pages=4)["tasks"]
+    p.sign("r1", c, 4, 4, nonfinite=1)  # the new end is void: nothing left of it but what the rank owes
+    assert "r1" not in p.d.tombs and (lambda a: (a["status"], a["tasks"], a["left"]))(p.plan("r1")) == ("ok", [], 0)
+    p.copied("r1", [], drained=[t1[0], t2[0]])
+    assert "r1" in p.d.tombs and not p.d.quarantine and p.plan("r1")["status"] == "gone"
+
+
 @pytest.mark.parametrize("ablate", [(), ("I20", )])
 def test_a_lost_that_says_drained_frees_what_its_tasks_left_quarantined(ablate):
     """A pre-copy that timed out is quarantined to its rank until it drains that task; a `lost` whose `drained` says

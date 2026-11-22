@@ -250,6 +250,7 @@ class Req:
         self.tasks = {}  # its rank's live tasks: tid -> [first, count, planned | issued | copied]
         self.running = set()  # tasks whose write runs
         self.owe = set()  # tasks retired while their write ran: drained once it ran
+        self.owe_lost = []  # lost with writes running: every task of it, drained once none runs
         self.plans_seen = {}
         self.page_ids = {}  # block -> its page in the generation rank's HBM
         self.generation = 0
@@ -1030,9 +1031,9 @@ class World:
             wait = max(1, int(round(float(m.get("wait_s") or 0.05) / STEP)))
             if m["status"] == "wait":
                 self.later(wait, self._gen_plan, r)
-            elif m["status"] == "gone":
+            elif m["status"] == "gone":  # nothing to keep: past its decode it is lost, its tasks dead, undrained
                 self._gen_release(r, sorted(r.held), check=False)
-                self._gen_finish(r)
+                self._gen_finish(r, drain=not r.ended)
             else:
                 for t in m["tasks"]:
                     r.tasks[t[0]] = [t[2], t[3], "planned"]
@@ -1080,9 +1081,9 @@ class World:
             self._gen_maybe_finish(r)
         elif op == "gen_end":
             r.pages_heard = True
-            if m["status"] != "ok":
+            if m["status"] != "ok":  # gone: lost, its tasks dead, undrained
                 self._gen_release(r, sorted(r.held), check=False)
-                return self._gen_finish(r)
+                return self._gen_finish(r, drain=False)
             want = {b for first, count in m["hold"] for b in range(first, first + count)} & r.held
             tasked = self._in_task(r)
             self._gen_release(r, sorted(r.held - want - tasked - r.need))
@@ -1158,7 +1159,11 @@ class World:
             self._hold(machine, gr, -1, f"pre-copy {tid} {r.rid}")
         r.running.discard(tid)
         t = r.tasks.get(tid)
-        if how == "late" or r.gen_dead or tid in r.owe:  # a failed copy's, a lost request's, a retired task's write
+        if r.gen_dead:  # lost: every task of it drained at once when its last copy ran
+            if not r.running and r.owe_lost:
+                self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": r.owe_lost})
+                r.owe_lost = []
+        elif how == "late" or tid in r.owe:  # a failed copy's, a retired task's write ended
             r.owe.discard(tid)
             self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": [tid]})
         elif t is not None and t[2] == "issued":
@@ -1219,10 +1224,12 @@ class World:
         if not (r.gen_dead or r.done_gen or not r.ended or r.running or r.held):
             self._gen_finish(r)
 
-    def _gen_finish(self, r: Req) -> None:
+    def _gen_finish(self, r: Req, drain: bool = True) -> None:
+        """Released (gen_side's `_forget`): its tasks never retired are reported drained -- unless it is lost (a
+        `gone` past its decode: the rank drops them, dead, with no word)."""
         if not r.done_gen:
             r.done_gen = True
-            if r.tasks:  # never retired (never issued, or copied and never landed): nothing of them writes now
+            if r.tasks and drain:  # never retired (never issued, or copied and never landed): nothing writes now
                 self.send(r.gen, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "drained": sorted(r.tasks)})
                 self.count("drained_at_forget", len(r.tasks))
             r.tasks = {}
@@ -1236,6 +1243,8 @@ class World:
         self._gen_release(r, sorted(r.held), check=False, by_dir=False)
         self.send(r.gen, "dir", {"op": "lost", "rid": r.rid, "why": "cancelled", "side": "gen",
                                  "drained": not r.running})
+        if r.running:  # its tasks, all of them, drained once no copy of it runs
+            r.owe_lost = sorted(set(r.tasks) | r.running)
         r.done_gen = True
         self._session_next(r)
 
