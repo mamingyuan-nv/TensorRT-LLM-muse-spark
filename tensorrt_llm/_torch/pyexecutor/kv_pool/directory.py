@@ -667,7 +667,10 @@ class Directory:
         self._count("alloc_no_room")
         return None
 
+
     def _local_weight(self, local: List[GrainArena], remote: List[GrainArena]) -> float:
+        """Spec 2.5's global placement: the generation machine's own arena competes for pre-copies by its free grains
+        times this weight (its capacity share unless `local_weight` >= 0); other machines' only within their caps."""
         w = self.local_weight
         if w < 0:
             total = sum(a.total for a in local + remote) or 1
@@ -1976,22 +1979,22 @@ class Directory:
 
     def _on_precopy_plan(self, msg: dict, payload: bytes) -> None:
         rid, peer = str(msg.get("rid")), msg.get("peer")
+        req = self.reqs.get(rid)
+        gen = msg.get("gen") or (req.gen if req is not None and req.gen else None) or ("", -1)
+        inst = str(gen[0]) if gen and gen[0] != "" else self._instance(peer)
+        rank = int(gen[1]) if len(gen) > 1 else -1
+        step, tok = float(msg.get("step_s") or 0.0), float(msg.get("tok_per_step") or 0.0)
+        if step > 0:  # this rank's measured decode step (and tokens per step): the instance's clock
+            self._reports.setdefault(inst, {})[rank] = (step, tok if tok > 0 else 1.0, self.clock())
         if self._tombstoned(rid):
             self._reply(msg, GONE, rid=rid, tasks=[], left=0, quota_bps=0, quota_bytes=0, quota_epoch=0, due_s=0)
             return
-        req = self.reqs.get(rid)
         if req is None or not req.handed:
             self._reply(msg, WAIT if req is not None else GONE, rid=rid, tasks=[], left=0, quota_bps=0,
                         quota_bytes=0, quota_epoch=0, due_s=0, wait_s=self.plan_wait_s)
             return
         req.gen_peer = peer
         now = self.clock()
-        gen = msg.get("gen") or req.gen or ("", -1)
-        inst = str(gen[0]) if gen and gen[0] != "" else self._instance(peer)
-        rank = int(gen[1]) if len(gen) > 1 else -1
-        step, tok = float(msg.get("step_s") or 0.0), float(msg.get("tok_per_step") or 0.0)
-        if step > 0:  # this rank's measured decode step (and tokens per step): the instance's clock
-            self._reports.setdefault(inst, {})[rank] = (step, tok if tok > 0 else 1.0, now)
         quota_bytes, epoch = self._quota_now(inst)
         if "I9" in self.ablate:  # the asking rank's own step, no instance minimum, no hysteresis: ranks diverge
             quota_bytes = self._units(step if step > 0 else self._inst_step(inst)) * self.quota_unit
