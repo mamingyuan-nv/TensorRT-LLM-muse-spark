@@ -40,6 +40,8 @@ Checked every few steps, from the bytes and the tables, independently of the com
   bytes     every host-owned page is the truth of its block (I1, I3, I11, I12)
   finite    no host-owned page has a non-finite value (I10)
   owner     no grain is held by two objects, and none is held by nobody (I1)
+  freed     no grain is on the free list while a queued copy, a mover's queued task or a load its bind granted (until
+            its load_done) still reads or writes it (I3, I11)
   closed    every end unit has every segment of its path and its window (I7, I13, I17, I18)
   dangling  no segment is owned by a generation request the directory lost (I8)
   placement no context rank is handed a write on another machine (I15)
@@ -681,6 +683,8 @@ class World:
         self.pinned: Dict[str, set] = {}
         self.lost_seen: set = set()
         self.hold_nan: set = set()  # requests whose NaN refusal waits for their pre-copy to be planned (I20)
+        #: (rid, grant) -> the host grains a bind gave a context rank to read, until its load_done (or its lost)
+        self.reading: Dict[Tuple[str, int], set] = {}
         self.handed: set = set()  # requests whose hand-off the directory took
         self.moved: Dict[str, set] = {}  # blocks of segments that moved to a request at its hand-off (with their sigs)
         self.signed: Dict[str, set] = {}  # blocks each request's writer gave its mover to sign (the movers' sign tasks)
@@ -855,6 +859,10 @@ class World:
             self.pinned.pop(rid, None)
         if op == "lost":
             self.lost_seen.add(rid)
+            for key in [k for k in self.reading if k[0] == rid]:
+                del self.reading[key]
+        if op == "load_done":
+            self.reading.pop((rid, int(msg.get("grant") or 0)), None)
         if self.lazy and op == "gen_end":
             self.lazy_ended.setdefault(rid, self.t)
         self._after(out)
@@ -914,6 +922,11 @@ class World:
             if op == "lookup" and r is not None and m.get("status") == kp.OK:
                 self._check_answer(r, m)
             elif op == "bind" and m.get("status") in (kp.OK, kp.WAIT):
+                if m.get("grant") and m.get("reads"):  # read until its load_done: never on the free list meanwhile
+                    gps = SEG // GRAIN_BYTES
+                    self.reading[(str(m["rid"]), int(m["grant"]))] = {
+                        (row[2], int(numa), sg * gps + o + i) for row in m["reads"] for numa, sg, o, n in row[5]
+                        for i in range(n)}
                 keys = {b"".join(r.hashes)[x[0] * H:(x[0] + 1) * H] for x in m.get("reads") or () if x[4]} \
                     if r is not None else set()
                 if keys:
@@ -1398,6 +1411,12 @@ class World:
         d = self.d
         held = {}
         gps = SEG // GRAIN_BYTES
+        free = kd.CODE[kp.G_FREE]
+        for m, numa, x in self._busy() | {g for grains in self.reading.values() for g in grains}:
+            a = d.arenas.get((m, int(numa)))
+            if a is not None and int(a.state[x]) == free:
+                self.fail("freed", f"grain {x} of {m} NUMA {numa} is on the free list while a queued copy, a mover's "
+                                   "task or an unfinished load still reads or writes it")
 
         def own(h, what):
             for numa, s, o, n in h.wire():
@@ -1625,8 +1644,8 @@ def replay(path: str, check: bool = True):
 SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
-CAUGHT_EVERY_SEED = ("I1", "I2", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15", "I16",
-                     "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS  # (pull_lazy's in the pull_lazy arm)
+CAUGHT_EVERY_SEED = ("I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15",
+                     "I16", "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS  # (pull_lazy's in its arm)
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
