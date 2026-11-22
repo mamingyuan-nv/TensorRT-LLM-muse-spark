@@ -23,12 +23,13 @@ until the rank needs the room, then M1b's pull machinery takes it.
   segments pulled chain after chain. The binding group of every chain selected is counted (fa / win / both).
 - Never a drop: the room valve never takes a held unit; a chain goes by landing (task-0 releases) or for its own
   reasons. Latency (shortness began -> landed), lazy_held_bytes, lazy_reads on the stats line.
+- Every hello answer names the mode (gen_writeback): a generation rank set otherwise refuses to start.
 - The ablations I23 (eager), I24 (released before landing), I25 (dropped when pulls lag), I26 (newest first)."""
 
 __extra_import_path__ = ["."]
 
 import pytest
-from directory_fakes import Pool, chain
+from directory_fakes import FP, Pool, chain
 
 pytestmark = pytest.mark.cpu_only
 
@@ -140,6 +141,17 @@ def test_a_next_turn_read_from_a_held_chain_counts_as_a_lazy_read():
     b, _ = p.bind("r2", 8)
     assert b["gen_reads"] and p.d.counts["lazy_read_blocks"] == 8
     assert p.d.stats()["lazy_reads"] == {"blocks": 8, "bytes": 8 * PAGE}
+
+
+@pytest.mark.parametrize("mode", ("d2h", "pull", "pull_lazy"))
+def test_every_hello_answer_names_the_write_back_mode(mode):
+    """A generation rank whose own TRTLLM_KV_POOL_GEN_WRITEBACK differs refuses to start (gen_side): a pull_lazy
+    directory would never hear a d2h rank's room, and never pull from it."""
+    p = Pool(gen_writeback=mode)
+    for role, machine in (("gen", "m1"), ("ctx", "m0")):
+        a, _ = p.ask({"op": "hello", "peer": f"{role}7", "role": role, "machine": machine, "instance": "g", "rank": 7,
+                      "numa": 0, "fingerprint": FP})
+        assert (a["status"], a["gen_writeback"]) == ("ok", mode)
 
 
 @pytest.mark.parametrize("ablate", [("I23", ), ("I24", ), ("I25", ), ("I26", )])

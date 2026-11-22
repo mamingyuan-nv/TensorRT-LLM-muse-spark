@@ -198,7 +198,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "voided when the owner leaves; the mover cannot CPU-check its grains, a landing there is checked "
                   "by the writer's read-back), gen_sources {'instance/rank': gen_source} of every readable gen "
                   "rank (to context ranks and movers: the NIC pull runs in the reading machine's mover), fa_group, "
-                  "win_group, fa_grains, win_grains, segment_blocks, version",
+                  "win_group, fa_grains, win_grains, segment_blocks, version, gen_writeback (the directory's "
+                  "TRTLLM_KV_POOL_GEN_WRITEBACK, d2h|pull|pull_lazy: a generation rank whose own differs refuses "
+                  "to start -- a pull_lazy directory never hears a d2h rank's room, and never pulls from it; an "
+                  "answer without it is not checked)",
         "dir->": "pushed to every rank and mover when an arena or a gen source joins or leaves later: exports, "
                  "gen_sources",
     },

@@ -272,7 +272,7 @@ DEFAULTS = {
     "gen_egress_burst": float(256 << 20),  # ... banked at most (a few 64 MiB pieces)
     "gen_writeback": "d2h",  # d2h: the gen pre-copies (push); pull: movers pull from gen HBM (M1b); pull_lazy:
     #                          ... only when a rank is short of room (the env's TRTLLM_KV_POOL_GEN_WRITEBACK at the
-    #                          start)
+    #                          start; named in every hello answer)
     "pull_task_bytes": 32 << 20,  # a pull task's most bytes (at most 64 MiB): a longer segment is cut
     "pull_inflight_bytes": 1 << 30,  # pull bytes in flight per destination machine at most (its NIC ingress)
     "lazy_low": 0.10,  # pull_lazy: a rank's free share in a pool group under max(this, its need) is short ...
@@ -2146,7 +2146,7 @@ class Directory:
         self.peers[peer] = info
         self._reply(msg, OK, peer=peer, exports=self.exports, fa_group=self.fa_group, win_group=self.win_group,
                     fa_grains=self.fa_grains, win_grains=self.win_grains, segment_blocks=self.segment_blocks,
-                    version=self._v, gen_sources=self._gen_sources())
+                    version=self._v, gen_sources=self._gen_sources(), gen_writeback=self.gen_writeback)
 
     def _announce(self, field: str, value: dict, but: str = "", roles: Sequence[str] = ROLES) -> None:
         """Pushed to every rank and mover of `roles` (but `but`): new or gone exports, gen sources (None: gone)."""
