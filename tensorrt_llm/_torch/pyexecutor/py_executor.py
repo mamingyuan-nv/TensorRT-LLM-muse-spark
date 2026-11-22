@@ -101,6 +101,7 @@ from .hang_detector import (HangDetector, all_ranks_crashed,
                             hard_kill_on_rank_crash, propagate_hard_kill,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
+from . import hang_dump as _hang_dump
 from . import host_phase_timer as _host_phase_timer
 from . import host_stall_sampler as _host_stall_sampler
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -1118,6 +1119,13 @@ class PyExecutor:
          ) = create_executor_hang_diagnostics(self.global_rank,
                                               self.hang_detector,
                                               torch.cuda.Event)
+        #: TLLM_HANG_DUMP_S (hang_dump.py, default off): every thread's Python and native stack and the registered
+        #: state once the HangDetector has gone that many seconds without a checkpoint (it is disarmed while the
+        #: loop waits for requests), before anything aborts. None when off.
+        self._hang_dump = _hang_dump.from_env(
+            self.global_rank, self.hang_detector.seconds_since_checkpoint)
+        if self._hang_dump is not None:
+            self._hang_dump.add_provider("executor", self._hang_dump_status)
 
         # request fetcher initialization
         self._set_global_steady_clock_offset()
@@ -1325,6 +1333,14 @@ class PyExecutor:
         self._parked_load_dispatch_logged = False
         # In-pass prefix loads (TRTLLM_KV_CONNECTOR_IN_PASS_LOADS, default off): see _init_in_pass_loads.
         self._init_in_pass_loads()
+        connector_worker = getattr(kv_connector_manager, "worker", None)
+        if self._hang_dump is not None and hasattr(connector_worker,
+                                                   "loader_state"):
+            # Host state first, then the CUDA queries (each provider gets its own deadline).
+            self._hang_dump.add_provider("connector loads",
+                                         connector_worker.loader_state)
+            self._hang_dump.add_provider("connector streams",
+                                         connector_worker.loader_streams)
 
         self.dwdp_manager = dwdp_manager
 
@@ -1783,6 +1799,12 @@ class PyExecutor:
                 f"to stderr after {seconds:g} s without an iteration "
                 f"({NATIVE_WATCHDOG_ENV}; first use, rank {self.dist.rank})")
         faulthandler.dump_traceback_later(seconds, repeat=False, exit=False)
+
+    def _hang_dump_status(self) -> str:
+        """TLLM_HANG_DUMP_S: the executor's side of a hang dump (its helper thread; the stream query may block)."""
+        stream = self.execution_stream
+        return (f"iter {self.iter_counter}, active requests {len(self.active_requests)}, execution stream "
+                f"{stream.cuda_stream:#x} idle {stream.query()}")
 
     def _disarm_native_watchdog(self) -> None:
         if getattr(self, "_native_watchdog_armed", False):

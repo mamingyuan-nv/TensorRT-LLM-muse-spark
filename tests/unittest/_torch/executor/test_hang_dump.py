@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The executor's hang dump (hang_dump.py): once per stall, nothing while the HangDetector is disarmed, every thread's
+stack plus each provider's state, a provider stuck past its deadline reported as stuck instead of stalling the dump."""
+
+import threading
+import time
+
+from tensorrt_llm._torch.pyexecutor import hang_dump as HD
+from tensorrt_llm._torch.pyexecutor.hang_detector import HangDetector
+
+
+class Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+def make(idle, **kwargs):
+    clock = Clock()
+    box = {"idle": idle}
+    dump = HD.HangDump(0, 10.0, lambda: box["idle"], clock=clock, start=False, **kwargs)
+    return dump, box, clock
+
+
+def test_dumps_once_per_stall_and_never_while_disarmed(capfd):
+    dump, box, clock = make(None)
+    calls = []
+    dump.add_provider("state", lambda: calls.append(1) or "gate: pass 7, 1 ticket claimed")
+    assert not dump.check()  # disarmed (the loop waits for requests)
+    box["idle"] = 9.0
+    assert not dump.check()
+    box["idle"] = 12.0
+    assert dump.check()
+    out = capfd.readouterr().err
+    assert "HANG DUMP rank 0" in out and "no executor checkpoint for 12 s" in out
+    assert "Current thread" in out or "Thread 0x" in out  # faulthandler: every thread's stack
+    assert "---- state ----\ngate: pass 7, 1 ticket claimed" in out
+    clock.now += 5.0
+    box["idle"] = 17.0  # the same stall, 5 s later
+    assert not dump.check()
+    box["idle"] = 0.5  # progress, then a new stall
+    assert not dump.check()
+    clock.now += 30.0
+    box["idle"] = 11.0
+    assert dump.check()
+    assert calls == [1, 1] and dump.dumps == 2
+
+
+def test_a_stuck_provider_costs_its_deadline(capfd, monkeypatch):
+    monkeypatch.setattr(HD, "PROVIDER_DEADLINE_S", 0.2)
+    dump, box, _ = make(20.0)
+    release = threading.Event()
+    dump.add_provider("cuda queries", lambda: release.wait(5.0) and "late")
+    dump.add_provider("host state", lambda: "loader 2: stream sync for 3.0 s")
+    began = time.monotonic()
+    assert dump.check()
+    assert time.monotonic() - began < 2.0
+    release.set()
+    out = capfd.readouterr().err
+    assert "---- cuda queries (STUCK) ----" in out
+    assert "loader 2: stream sync for 3.0 s" in out  # the next provider still ran
+
+
+def test_missing_pyspy_is_reported(capfd):
+    dump, _, _ = make(20.0, pyspy="/nonexistent/py-spy")
+    assert dump.check()
+    assert "py-spy: /nonexistent/py-spy not found" in capfd.readouterr().err
+
+
+def test_from_env_off_by_default(monkeypatch):
+    monkeypatch.delenv(HD.HANG_DUMP_ENV, raising=False)
+    assert HD.from_env(0, lambda: None) is None
+
+
+def test_hang_detector_idle_seconds():
+    detector = HangDetector(timeout=300)
+    assert detector.seconds_since_checkpoint() is None  # not started
+    detector.start()
+    try:
+        assert detector.seconds_since_checkpoint() is None  # started, not armed yet
+        detector.checkpoint()
+        idle = detector.seconds_since_checkpoint()
+        assert idle is not None and 0.0 <= idle < 5.0
+        with detector.pause():
+            assert detector.seconds_since_checkpoint() is None
+        assert detector.seconds_since_checkpoint() is not None
+    finally:
+        detector.stop()
+    assert detector.seconds_since_checkpoint() is None

@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 NONE, LOADER, WATCHDOG = 0, 1, 2
+_OWNERS = ("none", "loader", "watchdog")
 
 #: Set to 1 for in-pass prefix loads (default off): under attention DP with bind-time prefetch
 #: (TRTLLM_SCHED_BIND_PREFETCH) and page waits (TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES), a request bound to a rank that
@@ -303,6 +304,44 @@ class LandingGate:
             if released:
                 self._release_ready()
         return released
+
+    # ---- the hang dump (hang_dump.py) ----
+
+    def snapshot(self) -> str:
+        """The passes and their tickets (host state; the gate lock for at most 1 s, no CUDA call)."""
+        if not self._lock.acquire(timeout=1.0):
+            return "landing gate: its lock has been held for over 1 s"
+        try:
+            now = self._clock()
+            lines = [f"landing gate: next pass {self._next_pass}, next release {self._next_release}, {self.stats}"]
+            for number, entry in sorted(self._passes.items()):
+                lines.append(f"  pass {number}: closed {entry.closed}, {entry.pending} pending")
+                for ticket in entry.tickets:
+                    recorded = ticket.event is not None and ticket.event.recorded
+                    lines.append(
+                        f"    reservation {ticket.reservation_id}: owner {_OWNERS[ticket.owner]}, done {ticket.done}, "
+                        f"issued {now - ticket.issued_at:.1f} s ago, completion event "
+                        f"{'recorded' if recorded else 'none'}"
+                    )
+            return "\n".join(lines)
+        finally:
+            self._lock.release()
+
+    def query_device(self) -> str:
+        """G, the release stream and the tickets' completion events, queried (CUDA calls, outside the lock)."""
+        if not self._lock.acquire(timeout=1.0):
+            return "landing gate: its lock has been held for over 1 s"
+        try:
+            events = [(t.reservation_id, t.event) for entry in self._passes.values() for t in entry.tickets
+                      if t.event is not None]
+        finally:
+            self._lock.release()
+        lines = [f"landing gate release stream {int(self._release.cuda_stream):#x} idle {self._release.query()}"]
+        counter = getattr(self, "_counter", None)
+        if counter is not None:
+            lines.append(f"landing gate counter G = {int(counter.cpu().item())}")
+        lines += [f"reservation {rid}: completion event done {event.raw.query()}" for rid, event in events]
+        return "\n".join(lines)
 
     # ---- the sequencer (under the lock) ----
 

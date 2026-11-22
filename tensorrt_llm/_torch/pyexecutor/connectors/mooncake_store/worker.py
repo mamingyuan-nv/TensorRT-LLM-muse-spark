@@ -1468,6 +1468,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._page_ready_source: Optional[Callable[[int, Sequence[int]], Optional[Dict[int, object]]]] = None
         #: Loads that fell back to the executor-stream event under the knob, by reason (under `_load_lock`).
         self._page_wait_fallbacks: Dict[str, int] = defaultdict(int)
+        #: The hang dump's view of the loader threads (`loader_state`, `loader_streams`): each one's stream and its last
+        #: step (step, since, reservation, landing pass), by loader index; plain assignments, read without a lock.
+        self._loader_streams: Dict[int, torch.cuda.Stream] = {}
+        self._loader_steps: Dict[int, Tuple[str, float, Optional[int], Optional[int]]] = {}
         #: The executor's landing gate (`set_landing_gate`) and its watchdog thread.
         self._landing_gate = None
         self._landing_watchdog: Optional[threading.Thread] = None
@@ -2626,6 +2630,32 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             failed, self._failed_prefix_loads = self._failed_prefix_loads, []
         return failed
 
+    def loader_state(self) -> str:
+        """The hang dump's host-side view of this worker's loads (hang_dump.py): each loader's last step and the
+        landing gate's tickets. No CUDA call (`loader_streams` makes those)."""
+        now = time.monotonic()
+        lines = [f"mooncake-store rank {self._rank}: {self._load_queue.qsize()} loads queued"]
+        for index, (name, since, reservation_id, pass_no) in sorted(dict(self._loader_steps).items()):
+            stream = self._loader_streams.get(index)
+            lines.append(
+                f"loader {index}: {name} for {now - since:.1f} s (reservation {reservation_id}, landing pass {pass_no}), "
+                f"stream {_stream_handle(stream):#x}"
+            )
+        gate = self._landing_gate
+        if gate is not None:
+            lines.append(gate.snapshot())
+        return "\n".join(lines)
+
+    def loader_streams(self) -> str:
+        """The hang dump's CUDA view: whether each loader stream and the gate's streams and events are idle (queries,
+        which block if the driver is stuck: the dump gives them a deadline)."""
+        lines = [f"loader {index} stream {_stream_handle(stream):#x} idle {stream.query()}"
+                 for index, stream in sorted(dict(self._loader_streams).items())]
+        gate = self._landing_gate
+        if gate is not None:
+            lines.append(gate.query_device())
+        return "\n".join(lines)
+
     def set_landing_gate(self, gate) -> None:
         """The executor's landing gate (connectors/landing_gate.py) for loads their pass computes over in flight
         (`PrefixLoadTransfers.landing`), and the thread that times their loads out: a load the watchdog releases is
@@ -2814,6 +2844,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 torch.cuda.Stream() if staging is not None and torch.cuda.is_available() else None
             )
             handle = _stream_handle(stream)
+            if stream is not None:
+                self._loader_streams[index] = stream
+                logger.info(f"mooncake-store rank {self._rank} loader {index}: stream {handle:#x}")
         except Exception as exc:
             logger.error(
                 f"mooncake-store load thread failed to start on rank {self._rank}: "
@@ -2828,11 +2861,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         stats = _LoadStats()
         want_split = stream is not None and os.environ.get(LOAD_SPLIT_ENV, "0") == "1"
         while True:
+            self._loader_steps[index] = ("idle", time.monotonic(), None, None)
             item = self._load_queue.get()
             if item is None:
                 return
             reservation_id, transfers, ready, queued_at, ticket = item
             began = time.monotonic()
+            pass_no = getattr(ticket, "pass_no", None)
+
+            def step(name, reservation_id=reservation_id, pass_no=pass_no):
+                self._loader_steps[index] = (name, time.monotonic(), reservation_id, pass_no)
+
+            step("page waits")
             cpu_began = time.thread_time()
             gate = self._landing_gate if ticket is not None else None
             diag = self._mem_diag
@@ -2875,8 +2915,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     split,
                     trailers=trailers,
                     claim=claim if gate is not None else None,
+                    step=step,
                 )
+                step("scan")
                 bad = self._scan_load([transfers], stream, trailers=trailers if self._checksum else None)
+                step("landing")
                 if bad:
                     raise RuntimeError(
                         f"the loaded pages failed verification ({bad} non-finite elements + checksum-mismatched "
@@ -2920,6 +2963,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     elif self._load_error is None:
                         self._load_error = exc
                 continue
+            step("landed")
             self._release([transfers], "load")
             self._l1_load_ended(transfers, True)
             with self._load_lock:
@@ -2984,6 +3028,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         split: Optional[dict] = None,
         trailers: Optional[list] = None,
         claim: Optional[Callable[[], bool]] = None,
+        step: Optional[Callable[[str], None]] = None,
     ) -> int:
         """Fetch pages batch by batch and land them on the device before returning.
 
@@ -3013,6 +3058,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             ),
         ):
             batch_keys, batch_addresses, batch_sizes = batch
+            if step is not None:
+                step(f"get, batch at page {start} of {len(keys)}")
             trailer = self._trailer_bytes
             if staging is None:
                 if trailer:
@@ -3094,6 +3141,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     if not claim():
                         raise _LostClaim()
                     claim = None
+                if step is not None:
+                    step(f"host-to-device, batch at page {start} of {len(keys)}")
                 if split is not None:
                     h0 = torch.cuda.Event(enable_timing=True)
                     h0.record(split["stream"])
@@ -3104,6 +3153,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     split["h2d"].append((h0, h1))
                 # The next batch reuses the slots and the forward pass reads
                 # these pages, so the scatter has to complete before either.
+                if step is not None:
+                    step(f"stream sync, batch at page {start} of {len(keys)}")
                 _sync_stream(handle)
             if picked:
                 self._dg2_device(
