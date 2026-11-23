@@ -94,6 +94,11 @@ M4_SIZES = (256, 1024)
 #: thread (measured 11-22: see the test)
 TIMELINE_OPS_EXTRA = 300
 TIMELINE_PASS_EXTRA = 150
+#: Increment 2's tree sample (ctx_side.CtxPool.after_launch): operations a gap after a launch costs the executor thread
+#: at most -- outside a window (one clock read) and inside one (one chain's walk, the C++ call stood in for, and the
+#: window's last queueing its question for the directory thread), whatever the chains' lengths (measured 11-22)
+DUP_IDLE_OPS = 40
+DUP_GAP_OPS = 400
 
 
 class Ops:
@@ -632,3 +637,40 @@ def test_the_request_timeline_adds_a_constant_to_every_executor_thread_hook(stor
     for (blocks, hook), v in extra.items():  # O(1): the same at 4k blocks as at 1k (a few operations of noise)
         if blocks == 4096:
             assert v <= extra[(1024, hook)] + 50, extra
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# increment 2's tree sample: one chain walked a gap, constant work on the executor thread
+
+
+def test_the_tree_sample_costs_a_gap_a_constant_and_never_asks_the_directory_on_the_executor_thread(store_config):
+    """A window's DUP_CHAINS walks, one a gap (the C++ drop_committed_blocks stood in for by a constant answer): each
+    gap's operations stay under DUP_GAP_OPS whether the chains are 64 or 4096 blocks long; a gap outside a window
+    costs at most DUP_IDLE_OPS; the directory is asked only from the directory thread (pump_outbox)."""
+    per_gap = {}
+    for blocks in (64, 4096):
+        w = world_for(64)
+        try:
+            asked = []
+            real = w.directory.request
+            w.directory.request = lambda op, payload=b"", **f: (asked.append(op), real(op, payload, **f))[1]
+            for i in range(kc.DUP_CHAINS):
+                w.pool._dup_ring.append(("scope", [i] * blocks, blocks, bytes([i % 251]) * 16 * blocks))
+            kvm = SimpleNamespace(drop_committed_blocks=lambda scope, tokens, ranges: {"matched_blocks": blocks})
+            idle = Ops(count=True)
+            idle.run("gap", w.pool.after_launch, kvm, None)
+            assert idle.ops["gap"] <= DUP_IDLE_OPS, idle.ops
+            w.pool._dup_at -= kc.DUP_EVERY_S
+            gaps = []
+            for _ in range(kc.DUP_CHAINS):
+                ops = Ops(count=True)
+                ops.run("gap", w.pool.after_launch, kvm, None)
+                gaps.append(ops.ops["gap"])
+            assert "host_prefix" not in asked  # queued, not asked: the executor thread never waits on the directory
+            w.pump()
+            assert "host_prefix" in asked
+            per_gap[blocks] = max(gaps)
+        finally:
+            w.close()
+    print(f"\nTREE SAMPLE operations a gap {per_gap}")
+    assert all(v <= DUP_GAP_OPS for v in per_gap.values()), per_gap
