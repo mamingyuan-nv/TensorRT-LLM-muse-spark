@@ -91,7 +91,6 @@ class FakeCuMemDriver:
         self.host_room: Optional[int] = None
         self.reclaim_frees: List[int] = []
         self.reclaims: List[Tuple[int, int]] = []
-        self.model_dirs: List[Optional[str]] = []
         self.free_bytes = 0  # mem_info's free device memory
         self.wrap: Optional[Tuple[int, int, int]] = None
         self.calls: List[tuple] = []
@@ -140,12 +139,10 @@ class FakeCuMemDriver:
         os.ftruncate(fd, size)
         return self._handle(fd, size, numa=numa, types=handle_types, device=self.current)
 
-    def reclaim(self, numa, nbytes, model_dir=None):
-        """arena.reclaim_node's stand-in: recorded (`model_dirs` the checkpoints it was to drop); frees what
-        `reclaim_frees` says next (host creates)."""
+    def reclaim(self, numa, nbytes):
+        """arena.reclaim_node's stand-in: recorded; frees what `reclaim_frees` says next (host creates)."""
         self.calls.append(("reclaim", int(numa), int(nbytes)))
         self.reclaims.append((int(numa), int(nbytes)))
-        self.model_dirs.append(model_dir)
         freed = self.reclaim_frees.pop(0) if self.reclaim_frees else 0
         if self.host_room is not None:
             self.host_room += freed

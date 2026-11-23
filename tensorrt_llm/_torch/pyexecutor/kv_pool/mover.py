@@ -2109,24 +2109,37 @@ def plan_slices(numa_bytes: Mapping[int, int], here: Sequence[Mapping], segment_
 
 
 def reclaim_text(p: Mapping) -> str:
-    """One reclaim pass (arena.reclaim_node: the checkpoint drop, then numa_reclaim) in a few words."""
-    gib = lambda b: "?" if b is None else f"{b / (1 << 30):.1f}"  # noqa: E731
-    drop = p.get("drop")
-    text = ("" if drop is None else
-            f"checkpoint drop {drop['skipped']}; " if "skipped" in drop else
-            f"checkpoint drop {drop['files']} files, {gib(drop['bytes'])} GiB in {drop['s']:.1f} s; ")
-    facts = p.get("facts") or {}
-    node = str(p.get("node"))
-    if facts.get("after_drop"):
-        free = [((facts.get(k) or {}).get("nodes") or {}).get(node, {}).get("MemFree")
-                for k in ("before", "after_drop")]
-        text += f"node MemFree {gib(free[0])} -> {gib(free[1])} GiB by the drop; "
-    text += (f"anonymous pass {p.get('s', 0):.1f} s, touched {gib(p.get('touched_bytes', 0))} GiB, MemFree "
-             f"{gib(p.get('memfree_before'))} -> {gib(p.get('memfree_after'))} GiB")
+    """One reclaim pass (arena.numa_reclaim: reclaim, then compaction) in a few words."""
+    text = pool_arena.passes_text([p])
     for key in ("skipped", "short_bytes"):
-        if p.get(key):
-            text += f", {key.replace('_', ' ')} {p[key] if key == 'skipped' else gib(p[key]) + ' GiB'}"
+        for part in (p, p.get("reclaim") or {}, p.get("compaction") or {}):
+            if part.get(key):
+                text += f", {key.replace('_', ' ')} {part[key]}"
     return text
+
+
+def checkpoint_drop_note(model_dir: str, pids: Sequence[int]) -> str:
+    """Why the mover drops no page cache of the checkpoint: posix_fadvise DONTNEED leaves alone the pages a process
+    maps, and the engines map the checkpoint's files (2139929: 140 files, 496 GiB advised, MemFree unchanged). The
+    evidence: how many files under `model_dir` the engines `pids` map (/proc/<pid>/maps, as their containers mount
+    the checkpoint at the same path as the mover's)."""
+    root = os.path.realpath(model_dir)
+    files = set()
+    for dirpath, _, names in os.walk(root):
+        files.update(os.path.join(dirpath, n) for n in names)
+    mapped, unreadable = set(), 0
+    for pid in pids:
+        try:
+            with open(f"/proc/{int(pid)}/maps") as f:
+                for line in f:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6 and parts[5].strip().startswith(root + os.sep):
+                        mapped.add(parts[5].strip())
+        except OSError:
+            unreadable += 1
+    return (f"checkpoint drop: not applicable (files mapped: {len(mapped)} of {len(files)} files under {model_dir} "
+            f"mapped by {len(pids) - unreadable} engines" + (f"; {unreadable} engines' maps unreadable" if unreadable
+                                                               else "") + ")")
 
 
 def numa_made(arena: pool_arena.HostArena, numa_bytes: Mapping[int, int], segment_bytes: int) -> Dict[int, dict]:
@@ -2158,8 +2171,7 @@ def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], 
     # the node's page cache reclaimed once for all its slices, before its engines' creates (each slice's create
     # passes again only if its node is still short): cuMemCreate(HOST_NUMA) does not reclaim it (2138206)
     driver = pool_arena.CuMemDriver()
-    model = {"model_dir": options["model_dir"]} if options.get("model_dir") else {}
-    passes = {n: [dict(driver.reclaim(n, sum(c for _, m, c, _ in requests if m == n) * seg, **model), by="mover")]
+    passes = {n: [dict(driver.reclaim(n, sum(c for _, m, c, _ in requests if m == n) * seg), by="mover")]
               for n in sorted({m for _, m, _, _ in requests})}
     exports = server.slices([(i, {"machine": machine, "numa": n, "segments": c, "segment_bytes": seg})
                              for i, n, c, _ in requests], timeout_s)
@@ -2171,7 +2183,7 @@ def _arena_of_slices(cfg: Mapping, machine: str, numa_bytes: Mapping[int, int], 
                  f"{sum(own.values()) / (1 << 30):.0f} GiB itself, forwarded by each node's first GPU only")
             mine = pool_arena.CuMemArena.create(machine, own, devices_by_numa=options["devices_by_numa"],
                                                 segment_bytes=seg, device_access=bool(options.get("device_access")),
-                                                model_dir=options.get("model_dir"), on_event=options.get("on_event"))
+                                                on_event=options.get("on_event"))
             export = mine.export()
             for rows in export["numa"].values():
                 for row in rows:
@@ -2215,9 +2227,9 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
     -- and below that the arena is refused. `arena.made` gives every node's planned_bytes, created_bytes,
     created_share, shrunk and reclaim passes (the start line's `numa`); the mover reports, a readout judges (a
     scored run's parity wants nearly all of the plan). `model_dir` (the checkpoint, /model in the mover's container):
-    its page cache is dropped before every node's creates. The node's memory is logged at the plan and at every
-    out-of-memory (log_memory_facts, with the engines `pids`). With `engine_slices` (off by default) and the server
-    holding the engines, the engines make it, a slice each (_arena_of_slices)."""
+    the start line says why its page cache is not dropped (checkpoint_drop_note). The node's memory is logged at the
+    plan, after each node and at every out-of-memory (log_memory_facts, with the engines `pids`). With `engine_slices`
+    (off by default) and the server holding the engines, the engines make it, a slice each (_arena_of_slices)."""
     kind = cfg.get("arena")
     options = {"segment_bytes": int(cfg.get("segment_bytes", pool_arena.SEGMENT_BYTES))}
     plan_report = None
@@ -2229,10 +2241,14 @@ def _arena_from_config(cfg: Mapping, machine: str, server: Optional["MoverServer
     else:
         numa_bytes = {int(k): int(v) for k, v in cfg["numa_bytes"].items()}
     log_memory_facts(machine, "plan", sorted(int(n) for n in numa_bytes), pids)
+    if cfg.get("model_dir"):
+        note = checkpoint_drop_note(str(cfg["model_dir"]), pids)
+        _log(machine, note)
+        if plan_report is not None:
+            plan_report["checkpoint_drop"] = note
     if (kind or "cumem") == "cumem":
         options["devices_by_numa"] = {int(k): [int(d) for d in v] for k, v in cfg["devices_by_numa"].items()}
         options["device_access"] = bool(cfg.get("device_access", False))  # default: no CUDA context (M0b)
-        options["model_dir"] = cfg.get("model_dir") or None
         nodes = sorted(int(n) for n in numa_bytes)
         options["on_event"] = lambda event, numa, made, count, exc: log_memory_facts(
             machine, event, nodes, pids, numa=numa, segments_made=made, segments=count,
