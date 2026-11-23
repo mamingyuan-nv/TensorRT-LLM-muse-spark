@@ -134,6 +134,10 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
                     "with a page among them is void"),
     "victim_free": ("directory -> lender rank", "these lent pages hold nothing the pool needs any more (their rows left "
                     "the tables): give them back (release_external_pages)"),
+    "ctx_source": ("ctx rank -> directory", "increment 8 (TRTLLM_KV_POOL_CTX_COPY): the readers' source of this "
+                   "rank's hand-off copies, once registered before serving (the victim lender's when it lends)"),
+    "copy_done": ("directory -> ctx rank", "increment 8: a hand-off's copy is no longer read (the chain landed, the "
+                  "copy stopped mattering, or ctx_copy_s passed): its pages go back to the tree's priority"),
 }
 
 #: at most this many chains in one host_prefix
@@ -316,7 +320,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                          "(the request's maximum new tokens), short_tail (its new end's window was given up because "
                          "the snapshot lacked the bottom of its rewind tail: its new blocks are not registered, "
                          "counted short_tail_ends / short_tail_blocks, and a later turn recomputing them "
-                         "miss_short_tail). The directory decides here, selective exclusivity (the "
+                         "miss_short_tail), copy (TRTLLM_KV_POOL_CTX_COPY, increment 8: {blocks: n} -- the payload "
+                         "is n int32 base pages of the FA group for blocks [0, n), -1 where none, then n u64 "
+                         "generation words as they were at the hand-off: the ctx rank's pages of the chain stay "
+                         "readable over its ctx_source until copy_done). The directory decides here, selective "
+                         "exclusivity (the "
                          "default; M0c 2122981: the gen's only push is D2H into its own machine's arena, about "
                          "2.5-3 GiB/s per GPU within a +0.5 % step tax): expected decode = max_new / tok_per_step x "
                          "step_s of the gen's instance (phase 1); score = the chain's private bytes x expected "
@@ -460,6 +468,13 @@ FIELDS: Dict[str, Dict[str, str]] = {
                               "chain ends there: an upper bound), inflight (such an end's window still landing), "
                               "none)"},
     "lend_source": {"->dir": "victim_source (as in hello): the rank becomes a lender (victim_lender.py)"},
+    "ctx_source": {"->dir": "ctx_source, shaped as victim_source: kind nixl, name, desc (hex), spans [[base, bytes, "
+                            "device]], regions {fa group: [[base, stride, size]]} (page p of region r at base + "
+                            "stride x p), page_bytes {group: bytes}, register_s, gens {fa group: [host address, "
+                            "slots]} (a page's word at address + 8 x page, registered as DRAM with the same agent); "
+                            "no answer. A rank that never sends it has no readable copies"},
+    "copy_done": {"dir->": "rid: lower that hand-off's copy (reprioritize its blocks to the tree's 35); no answer "
+                           "(the ctx rank lowers it on its own ctx_copy_s after the hand-off too)"},
     "lend_offer": {"->dir": "pages {group: count} the rank can lend now (free pages above its admission reserve, "
                             "minus what it lends already), total {group: pages} and inflight_p99 {group: pages} (the "
                             "p99 of its own in-flight pages: the directory never lends more than total - "

@@ -1570,6 +1570,11 @@ class PyExecutor:
                     # readers' source now, before serving (kv_pool/victim_lender).
                     from .kv_pool.ctx_side import start_victim_lender
                     start_victim_lender(self.kv_cache_manager)
+                if os.environ.get("TRTLLM_KV_POOL_CTX_COPY", "").strip() == "1":
+                    # Increment 8: the readable ctx copy's source (the
+                    # lender's when it lends), registered before serving.
+                    from .kv_pool.ctx_side import start_ctx_copy
+                    start_ctx_copy(self.kv_cache_manager)
                 from .connectors.l1_peer import l1_peer_enabled
                 if l1_peer_enabled():
                     # TRTLLM_KV_L1_PEER: export this rank's KV pools to the

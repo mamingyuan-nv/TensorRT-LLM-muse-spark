@@ -616,14 +616,14 @@ class World:
 
     def store(self, hashes: Sequence[bytes], end: int, *, seed: int = 1, rid: Optional[int] = None,
               slot_base: int = 40, land: bool = True, first: int = 0, chain_key=None,
-              win: Optional[Sequence[int]] = None) -> Dict[Tuple[int, int], bytes]:
+              win: Optional[Sequence[int]] = None, copy=None) -> Dict[Tuple[int, int], bytes]:
         """A turn of `end` blocks of `hashes` through the pool that loads nothing -- lookup, the write bind, chunks of
         FA pages as large as the ring, the window snapshot in the last, the signing, the hand-off -- and the
         generation rank's landing: the end unit at `end` is registered with real bytes. FA blocks below `first` are
         the pool's already (an earlier turn's: never signed again). Device pages slot_base + block. `chain_key`: the
         hand-off's chain key builder (increment 2's tree sample); `win`: the end's window snapshot blocks (default
-        its window alone, `snapshot_blocks`; with a rewind tail, the tail below it too). Returns {(group, block):
-        bytes} of what it wrote."""
+        its window alone, `snapshot_blocks`; with a rewind tail, the tail below it too); `copy`: the hand-off's copy
+        key builder (increment 8). Returns {(group, block): bytes} of what it wrote."""
         rid = 900 + seed if rid is None else rid
         urid = 9000 + seed
         blocks = [bytes(h) for h in hashes[:end]]
@@ -646,7 +646,8 @@ class World:
             self.pool.complete_saves()
         self.pump()
         assert self.pool.handoff(rid, [("g", 0, urid)], max_new=64,
-                                 **({"chain_key": chain_key} if chain_key is not None else {}))
+                                 **({"chain_key": chain_key} if chain_key is not None else {}),
+                                 **({"copy": copy} if copy is not None else {}))
         self.pump()
         if land:
             self.gen.land(str(urid), {b: data[(FA, b)] for b in range(first, end)})

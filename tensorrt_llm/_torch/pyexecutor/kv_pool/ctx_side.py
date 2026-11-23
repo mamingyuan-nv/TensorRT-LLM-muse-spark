@@ -104,6 +104,7 @@ CUDA is never imported here: the worker passes the stream orderings (`order_afte
 callables.
 """
 
+import ctypes
 import dataclasses
 import functools
 import heapq
@@ -117,7 +118,9 @@ import weakref
 from collections import OrderedDict, deque
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from . import LANDED_AFTER_H2D_ENV, REWIND_TAIL_ENV, TIMELINE_ENV, check_pool_only
+import numpy as np
+
+from . import CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, REWIND_TAIL_ENV, TIMELINE_ENV, check_pool_only
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
@@ -174,6 +177,12 @@ REPORT_INTERVAL_S = 60.0
 #: window, from about DUP_CHAINS hand-offs before it at the last window's rate.
 DUP_EVERY_S = 60.0
 DUP_CHAINS = 32
+#: CTX_COPY_ENV (increment 8): the reuse-tree priority of a hand-off's FA pages while they are a readable copy (above
+#: the victim pages' 80 and the tree's 35: evicted last), the tree's own one they go back to, and how long at most
+CTX_COPY_HIGH, CTX_COPY_LOW = 90, 35
+CTX_COPY_S = 20.0  # the directory's ctx_copy_s: a copy is lowered at its copy_done, or this long after its hand-off
+CTX_COPY_PER_GAP = 16  # copies lowered in one gap after a launch at most (one manager call each)
+CTX_COPY_OPEN = 256  # copies raised at once at most (each keeps its chain's tokens): past it the oldest goes early
 #: The rewind's resumes on the stats line (rollback_depth): how many blocks below the deeper end whose window they
 #: read, bucketed (0: at that end's own block, e.g. a prompt whose end is stored resumed one block short)
 ROLLBACK_BUCKETS = (0, 2, 4, 8, 12, 16, 20)
@@ -509,6 +518,8 @@ class DirectoryLink:
         self.on_exports: Optional[Callable[[Mapping[str, dict]], None]] = None
         #: victim pages (TRTLLM_KV_POOL_VICTIM): the lender's messages, victim_move / victim_free (VictimLender.pushed)
         self.on_victim: Optional[Callable[[Mapping[str, Any]], bool]] = None
+        #: CTX_COPY_ENV: the directory's `copy_done` (CtxPool._on_copy_done)
+        self.on_copy_done: Optional[Callable[[Mapping[str, Any]], None]] = None
         self.counts = dict.fromkeys(("requests", UNKNOWN, WAIT, GONE, REFUSED, "sent", "send_failed", "pushed"), 0)
         self._take_exports(self.hello)
 
@@ -554,6 +565,9 @@ class DirectoryLink:
         lender's victim_move / victim_free."""
         self.counts["pushed"] += 1
         if self.on_victim is not None and self.on_victim(msg):
+            return
+        if msg.get("op") == "copy_done" and self.on_copy_done is not None:
+            self.on_copy_done(msg)
             return
         self._take_exports(msg)
 
@@ -895,6 +909,22 @@ def chain_key(kv_cache_manager, request) -> Optional[Tuple[Any, Any, int]]:
                       salt=salt(getattr(request, "cache_salt", None))), tokens, blocks
 
 
+def copy_key(kv_cache_manager, request, fa_group: int) -> Optional[Tuple[Any, Any, int, Any]]:
+    """CTX_COPY_ENV (increment 8), at the hand-off on the executor thread: (reuse scope, prompt tokens, full blocks,
+    the FA group's base pages of those blocks -- a copy, -1 where a block has none) of a context request's chain,
+    what the readable copy's payload and its reuse-tree priority need; None as `chain_key`, or once the request's
+    cache is gone. A base page is the slot of the FA pool group's generation words."""
+    key = chain_key(kv_cache_manager, request)
+    if key is None:
+        return None
+    kv_cache_map = getattr(kv_cache_manager, "kv_cache_map", None)
+    cache = kv_cache_map.get(request.py_request_id) if kv_cache_map is not None else None
+    if cache is None:
+        return None
+    pages = np.array(cache.get_base_page_indices(int(fa_group)), dtype=np.int64)[:key[2]]
+    return key[0], key[1], key[2], pages
+
+
 def active() -> Optional["CtxPool"]:
     """This process's context pool once its worker registered the layout, else None."""
     return _ACTIVE
@@ -1104,7 +1134,7 @@ class CtxPool:
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
                  pad: Sequence[Sequence[int]] = (), load_is_move: bool = False, timeline: bool = False, lender=None,
-                 landed_after_h2d: Optional[bool] = None):
+                 landed_after_h2d: Optional[bool] = None, ctx_copy: Optional[bool] = None):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -1136,6 +1166,17 @@ class CtxPool:
         self._good_verdicts: List[int] = []
         self._parked: Set[int] = set()  # requests whose deferred publication waits for its landing's outcome
         self._timeout_scan_at = 0.0  # take_bad_verdicts' next look for read-backs past the verify timeout
+        #: CTX_COPY_ENV (increment 8): the hand-off's readable copy -- "new" until `start_copy` published its source,
+        #: then "on" (or "off": no source, no copy); see `start_copy`
+        self.ctx_copy = (os.environ.get(CTX_COPY_ENV, "0").strip() == "1" if ctx_copy is None else bool(ctx_copy))
+        self.copy_state = "new" if self.ctx_copy else "off"
+        self.copy_source: Optional[dict] = None
+        self.copy_source_factory: Optional[Callable[..., Any]] = None  # start_ctx_pool's (a NixlGenSource)
+        self._copy_manager = None
+        self._copy_words = None  # the FA pool group's generation words (a numpy view of the manager's)
+        #: rid -> (lower at, reuse scope, tokens, blocks): copies raised to CTX_COPY_HIGH, not lowered yet
+        self._copies: "OrderedDict[int, Tuple[float, Any, Any, int]]" = OrderedDict()
+        self._copy_done: Deque[str] = deque()  # the directory's copy_done rids (its thread), for the executor's gap
         #: the rewind tail its lookups carry and the window below a point (blocks; `set_rewind_tail`, from the
         #: connector), 0 with REWIND_TAIL_ENV=0; binds of a point inside a deeper end's tail, by how far below that end
         self.rewind_tail = self.rewind_window = self._connector_tail = 0
@@ -1234,6 +1275,12 @@ class CtxPool:
             self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
                                deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
                                good_verdicts=0, gate_bad_verdict_restarts=0)
+        if self.ctx_copy:  # CTX_COPY_ENV: its counters only with it
+            self.counts.update(copy_handoffs=0, copy_blocks=0, copy_absent_pages=0, copy_no_key=0, copy_raised=0,
+                               copy_lowered_done=0, copy_lowered_timeout=0, copy_lowered_early=0,
+                               copy_lowered_gone=0, copy_done_unknown=0,
+                               copy_prio_errors=0, copy_source_errors=0)
+            directory.on_copy_done = self._on_copy_done
         if self.timeline:
             self.counts.update(timelines=0, timeline_errors=0)
             self._tl_page_bytes = {g.group_id: int(g.page_bytes) for g in layout.groups}
@@ -3227,14 +3274,28 @@ class CtxPool:
     @_hook("handoff")
     def handoff(self, rid: int, peers: Sequence[Tuple[str, int, int]], max_new: Optional[int] = None,
                 isl: Optional[int] = None,
-                chain_key: Optional[Callable[[], Optional[Tuple[Any, Any, int]]]] = None) -> bool:
+                chain_key: Optional[Callable[[], Optional[Tuple[Any, Any, int]]]] = None,
+                copy: Optional[Callable[[], Optional[Tuple[Any, Any, int, Any]]]] = None) -> bool:
         """`release_transfer` succeeded (executor thread): the generation rank owns the request's blocks. Void after the
         request was released or lost (I8): nothing is sent. `max_new`: the request's maximum new tokens (the
         directory's short-decode valve, 2.2 rule 5); `isl`: its prompt tokens (the timeline's). `chain_key`: what
         builds the request's chain key (module `chain_key`, while its tokens are still there): the chain joins
         increment 2's tree sample -- called (its tokens copied) only while the coming window still needs a key.
-        Returns whether it was sent."""
+        `copy` (CTX_COPY_ENV, increment 8): what builds the readable copy's key -- (reuse scope, tokens, blocks, the
+        FA group's base pages: module `copy_key`) -- called only with the copy on: the hand-off then carries `copy`
+        {blocks: n} and a payload of n int32 pages (-1: no page) and n u64 generation words read now, and the n
+        blocks are raised to CTX_COPY_HIGH in the reuse tree until `copy_done` (or CTX_COPY_S). Returns whether it
+        was sent."""
         key = None
+        made = None
+        if copy is not None and self.copy_state == "on":
+            try:
+                made = copy()
+            except Exception as exc:  # noqa: BLE001 - no copy for this hand-off, counted
+                _warn(self.counts["copy_no_key"] + 1, f"rank {self.rank}: the readable copy's key failed: {exc!r}")
+            if made is None:
+                self.counts["copy_no_key"] += 1
+        raised = None
         self._dup_handoffs += 1
         if chain_key is not None and len(self._dup_keys) < DUP_CHAINS and self._clock() >= self._dup_from:
             try:
@@ -3277,15 +3338,141 @@ class CtxPool:
                       "loaded": loaded, "signed_from": max(loaded, signed), **({"short_tail": True} if short else {})}
             if max_new is not None:
                 fields["max_new"] = int(max_new)
+            payload = b""
+            if made is not None:
+                payload, raised = self._copy_payload_locked(st, made)
+                if raised is not None:
+                    fields["copy"] = {"blocks": raised[2]}
             self.counts["handoffs"] += 1
-            self._send_locked(st.rid, "handoff", **fields)
+            self._send_locked(st.rid, "handoff", payload, **fields)
             if st.tl is not None:  # its line goes right behind the hand-off, from the directory thread
                 st.tl.mark("handoff", self._clock())
                 st.tl.end, st.tl.isl = "handoff", None if isl is None else int(isl)
                 self._outbox.append(("timeline", st.rid, {"st": st}, b""))
             if key is not None and len(self._dup_keys) < DUP_CHAINS:
                 self._dup_keys.append((key[0], key[1], int(key[2]), st.chain))
+        if raised is not None:  # (executor thread, the manager's lock: after the hand-off went to the outbox)
+            self._reprioritize(raised[0], raised[1], raised[2], CTX_COPY_HIGH, "copy_raised")
         return True
+
+    # ---- increment 8: the readable ctx copy (CTX_COPY_ENV) ----
+
+    def start_copy(self, kv_cache_manager, timeout_s: float = 600.0) -> None:
+        """CTX_COPY_ENV, PyExecutor at the pool's start, after the victim lender's and before serving
+        (`start_ctx_copy`): the FA pool group's generation words (the manager's `external_page_generations`: from here
+        on a slot's word moves before the slot holds anything else) and this rank's source for the readers of its
+        copies -- the victim lender's when it lends (one NIXL agent, one registration: the KV pool's spans, both groups'
+        slot regions and words), else one of the same shape (`copy_source_factory`) -- told the directory once
+        (`ctx_source`). Never raises: a failure turns the copy off on this rank (its hand-offs carry none)."""
+        if self.copy_state != "new":
+            return
+        try:
+            impl = getattr(kv_cache_manager, "impl", kv_cache_manager)
+            address, count = (int(x) for x in impl.external_page_generations(self.fa_group))
+            self._copy_words = np.ctypeslib.as_array((ctypes.c_uint64 * count).from_address(address))
+            lent = getattr(self.lender, "source", None) if self.lender is not None else None
+            source = dict(lent) if lent is not None else self._own_copy_source(kv_cache_manager, address, count,
+                                                                              timeout_s)
+            if str(self.fa_group) not in (source.get("gens") or {}) or str(self.fa_group) not in source["regions"]:
+                raise ValueError(f"the source has no words or regions of layer group {self.fa_group}")
+        except Exception as exc:  # noqa: BLE001 - the copy is optional: the rank serves without it
+            self.copy_state = "off"
+            self.counts["copy_source_errors"] += 1
+            _log("error", f"rank {self.rank}: the readable copy's source failed ({type(exc).__name__}: {exc}); "
+                 "its hand-offs carry no copy")
+            return
+        self._copy_manager, self.copy_source, self.copy_state = kv_cache_manager, source, "on"
+        with self._lock:
+            self._send_locked(None, "ctx_source", ctx_source=source)
+        _log("info", f"rank {self.rank}: hand-offs carry a readable copy (FA pages at priority {CTX_COPY_HIGH} until "
+             f"copy_done or {CTX_COPY_S:g} s); source {'the victim lender' if lent is not None else 'its own'}, "
+             f"{len(source.get('spans') or ())} spans, {count} words")
+
+    def _own_copy_source(self, kv_cache_manager, address: int, count: int, timeout_s: float) -> dict:
+        """The copy's source without a lender: `copy_source_factory` (start_ctx_pool's NixlGenSource) over the KV
+        pool's spans with the FA words as DRAM, registered now; its description with the FA slot regions (page p of
+        region r at base + stride x p), page bytes and words, keyed by layer group as the lender's victim_source."""
+        if self.copy_source_factory is None:
+            raise RuntimeError("no source factory (start_ctx_pool makes it)")
+        fa = self.fa_group
+        first, second = list(self.device_regions(fa, 0)), list(self.device_regions(fa, 1))
+        regions = {str(fa): [[int(a0), int(a1) - int(a0), int(n)] for (a0, n), (a1, _) in zip(first, second)]}
+        if any(stride < n for _, stride, n in regions[str(fa)]):
+            raise ValueError(f"layer group {fa}: slot regions {regions[str(fa)]} overlap from one slot to the next")
+        made = self.copy_source_factory(kv_cache_manager, regions=regions, dram=[(address, 8 * count)])
+        deadline = time.monotonic() + float(timeout_s)
+        while not made.ready():
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"the source was not registered in {float(timeout_s):g} s")
+            time.sleep(0.05)
+        desc = made.describe(0.0)
+        if desc is None:
+            raise RuntimeError(f"its registration failed: {getattr(made, 'error', None)}")
+        self._copy_agent = made  # its agent (and the registrations) live with the pool
+        return dict(desc, regions=regions, page_bytes={str(fa): self._page_bytes[fa]}, gens={str(fa): [address, count]})
+
+    def _copy_payload_locked(self, st: _Req, made) -> Tuple[bytes, Optional[Tuple[Any, Any, int]]]:
+        """Under self._lock, at the hand-off: the copy's payload -- blocks [0, n) of the request's chain (n: its
+        blocks, as far as the key and its pages reach): n int32 base pages (-1: none) then n u64 generation words
+        as they are now (0 where no page) -- and (scope, tokens, n) to raise, tracked until it is lowered."""
+        scope, tokens, blocks, pages = made
+        pages = np.asarray(pages, dtype=np.int64).ravel()
+        n = min(int(st.blocks), int(blocks), int(pages.size))
+        if n <= 0:
+            self.counts["copy_no_key"] += 1
+            return b"", None
+        pages = pages[:n]
+        present = (pages >= 0) & (pages < self._copy_words.size)
+        words = np.zeros(n, dtype=np.uint64)
+        words[present] = self._copy_words[pages[present]]
+        pages = np.where(present, pages, -1).astype(np.int32)
+        self.counts["copy_handoffs"] += 1
+        self.counts["copy_blocks"] += n
+        self.counts["copy_absent_pages"] += int(n - int(present.sum()))
+        self._copies.pop(st.drid, None)
+        self._copies[st.drid] = (self._clock() + CTX_COPY_S, scope, tokens, n)
+        return pages.tobytes() + words.tobytes(), (scope, tokens, n)
+
+    def _on_copy_done(self, msg: Mapping[str, Any]) -> None:
+        """The directory's `copy_done` {rid} (its thread): lowered in the executor's next gap (`_copy_step`)."""
+        self._copy_done.append(str(msg.get("rid")))
+
+    def _copy_step(self) -> None:
+        """The gap after a launch (CTX_COPY_ENV): copies the directory is done with (`copy_done`), then those past
+        CTX_COPY_S (or the oldest while more than CTX_COPY_OPEN are open), go back to the tree's priority --
+        CTX_COPY_PER_GAP at most a gap, oldest first."""
+        todo = []
+        while self._copy_done and len(todo) < CTX_COPY_PER_GAP:
+            drid = self._copy_done.popleft()
+            entry = self._copies.pop(drid, None)
+            if entry is None:  # lowered already (past CTX_COPY_S), or not this rank's
+                self.counts["copy_done_unknown"] += 1
+                continue
+            todo.append((entry, "copy_lowered_done"))
+        now = self._clock()
+        while self._copies and len(todo) < CTX_COPY_PER_GAP:
+            drid, entry = next(iter(self._copies.items()))
+            if entry[0] > now and len(self._copies) <= CTX_COPY_OPEN:
+                break
+            del self._copies[drid]
+            todo.append((entry, "copy_lowered_timeout" if entry[0] <= now else "copy_lowered_early"))
+        for (_at, scope, tokens, n), counter in todo:
+            self._reprioritize(scope, tokens, n, CTX_COPY_LOW, counter)
+
+    def _reprioritize(self, scope, tokens, n: int, priority: int, counter: str) -> None:
+        """Executor thread: the committed FA pages of blocks [0, n) along the chain's tokens at `priority` (the
+        manager's reprioritize_committed_blocks: queued ones requeued, held ones keep it for their release); none
+        of them in the tree any more is counted copy_lowered_gone. Never raises."""
+        impl = getattr(self._copy_manager, "impl", self._copy_manager)
+        try:
+            got = impl.reprioritize_committed_blocks(scope, tokens, [0, int(n)], int(priority))
+        except Exception as exc:  # noqa: BLE001 - its pages keep the priority they had, counted
+            self.counts["copy_prio_errors"] += 1
+            _warn(self.counts["copy_prio_errors"], f"rank {self.rank}: reprioritize to {priority} failed: {exc!r}")
+            return
+        self.counts[counter] += 1
+        if priority == CTX_COPY_LOW and not int((got or {}).get("matched_blocks", 1)):
+            self.counts["copy_lowered_gone"] += 1
 
     # ---- increment 2: the reuse tree's bytes the host holds too ----
 
@@ -3293,7 +3480,10 @@ class CtxPool:
         """The gap after a launch (PyExecutor._kv_pool_after_launch, executor thread): every DUP_EVERY_S, increment 2's
         tree sample -- the keys the window took, one chain walked a gap (`_dup_step`); nothing otherwise. A window's
         start sets when the next one's keys start to be taken: about DUP_CHAINS hand-offs before it, at this
-        window's hand-off rate (every hand-off before that copies nothing)."""
+        window's hand-off rate (every hand-off before that copies nothing). With CTX_COPY_ENV, first the readable
+        copies to lower (`_copy_step`)."""
+        if self.copy_state == "on" and (self._copy_done or self._copies):
+            self._copy_step()
         if not self._dup_walk:
             now = self._clock()
             if now - self._dup_at < DUP_EVERY_S:
@@ -3571,6 +3761,7 @@ class CtxPool:
                 "rollback_on": self._rewind_tail_on, "rollback_tail_blocks": self.rewind_tail,
                 "rollback_window_blocks": self.rewind_window, "rollback_depth": dict(self._rollback_depth),
                 **self._dup_fields(),
+                **({"ctx_copy": self.copy_state, "copies_open": len(self._copies)} if self.ctx_copy else {}),
                 **({"victim_lender": self.lender.stats()} if self.lender is not None else {})}
 
     def _event_counts(self) -> dict:
@@ -3806,6 +3997,9 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
                    pad=pad, load_is_move=s.load_is_move, timeline=s.timeline, lender=lender)
     if lender is not None:
         lender.host_spans = lambda runs: pool._spans([Grains(machine, *(int(x) for x in r)) for r in runs])
+    if pool.ctx_copy and lender is None:  # with a lender its source is the copy's too (CtxPool.start_copy)
+        pool.copy_source_factory = _copy_source_factory(machine, rank, slot, slots,
+                                                        pool._page_bytes[pool.fa_group])
     if at_start:  # every arena this rank reads, mapped here, before it serves; the pool does not start otherwise
         try:
             summary = arenas.import_at_start(
@@ -3835,6 +4029,30 @@ def start_victim_lender(kv_cache_manager) -> None:
     pool = active()
     if pool is not None and pool.lender is not None:
         pool.lender.start(kv_cache_manager)
+
+
+def start_ctx_copy(kv_cache_manager) -> None:
+    """PyExecutor, after `start_victim_lender` and before serving (CTX_COPY_ENV): the readable copy's source made,
+    registered and told the directory (CtxPool.start_copy). Nothing without the switch."""
+    pool = active()
+    if pool is not None and pool.ctx_copy:
+        pool.start_copy(kv_cache_manager)
+
+
+def _copy_source_factory(machine: str, rank: int, slot: int, slots: int, page_bytes: int):
+    """CTX_COPY_ENV without a victim lender: what makes the copy's own source at CtxPool.start_copy -- a
+    NixlGenSource over this rank's KV pool spans, the FA words as DRAM, registered on the calling thread (before
+    serving), on the NIC's rails as the gen and lender sources."""
+    from .gen_side import GEN_SOURCE_DEVICES_ENV, GEN_SOURCE_GID_ENV, VF_RAILS, NixlGenSource, pool_spans
+
+    def source(kv_cache_manager, *, regions, dram):
+        return NixlGenSource(
+            name=f"kvpool-copy-{machine}-{rank}", rank=rank, world=max(slots, rank + 1),
+            spans=pool_spans(kv_cache_manager, slot), regions=regions, page_bytes=page_bytes, dram=dram,
+            threads=False, net_devices=os.environ.get(GEN_SOURCE_DEVICES_ENV, "").strip() or VF_RAILS,
+            gid_index=os.environ.get(GEN_SOURCE_GID_ENV, "").strip() or "3")
+
+    return source
 
 
 def _make_lender(directory: DirectoryLink, layout: PoolLayout, machine: str, rank: int, slot: int, slots: int,
