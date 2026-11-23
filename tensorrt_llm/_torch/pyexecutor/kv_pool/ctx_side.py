@@ -3559,8 +3559,8 @@ class CtxPool:
     @staticmethod
     def _empty_dup() -> dict:
         return {"chains": 0, "tree_blocks": 0, "dup_blocks": 0, "gen_blocks": 0, "victim_blocks": 0,
-                "inflight_blocks": 0, "none_blocks": 0, "gen_ranks": {}, "win_chains": 0, "win_blocks": 0,
-                "win_host_blocks": 0, "win_gen_blocks": 0, "win_victim_blocks": 0, "win_inflight_blocks": 0,
+                "inflight_blocks": 0, "none_blocks": 0, "none_by": {}, "gen_ranks": {}, "win_chains": 0,
+                "win_blocks": 0, "win_host_blocks": 0, "win_gen_blocks": 0, "win_victim_blocks": 0, "win_inflight_blocks": 0,
                 "win_none_blocks": 0}
 
     def _run_host_prefix(self, job: dict) -> None:
@@ -3586,10 +3586,14 @@ class CtxPool:
                 for count, kind, where in rows:
                     if kind in ("gen", "victim", "inflight", "none"):
                         res[f"{kind}_blocks"] += int(count)
+                    if kind == "none":  # why the tables do not hold it (a newer directory's `where`)
+                        why = str(where) or "unknown"
+                        res["none_by"][why] = res["none_by"].get(why, 0) + int(count)
                     if kind == "gen":
                         res["gen_ranks"][str(where)] = res["gen_ranks"].get(str(where), 0) + int(count)
         else:  # an older directory: the host split alone
-            res.update(gen_blocks=None, victim_blocks=None, inflight_blocks=None, none_blocks=None, gen_ranks=None)
+            res.update(gen_blocks=None, victim_blocks=None, inflight_blocks=None, none_blocks=None, gen_ranks=None,
+                       none_by=None)
         if isinstance(win, list) and len(win) == len(lengths):
             for kind, point in zip(win, windows):
                 blocks = min(self._win_reach, point) if point else 0
@@ -3609,8 +3613,11 @@ class CtxPool:
         (the GPU pool groups' evictable pages at the last note_iteration); of the full-attention tree, the share the
         last sample found a host arena also holds (tree_host_dup_bytes), a generation rank owns (tree_gen_dup_bytes),
         a victim lender holds in lent pages (tree_victim_dup_bytes), held only in this rank's HBM
-        (tree_private_only_bytes: the one real loss, ~0) or on its way to the host (tree_inflight_bytes) -- the five
-        add up to tree_bytes; of the window tree -- the windows at the deepest points
+        (tree_private_only_bytes, ~0; tree_private_only_by_reason: why the pool's tables do not hold them --
+        `pool_eviction` / `stale_delete`, the pool let go of rows the tree still holds; `not_landed` / `failed_load` /
+        `other_unsigned` / `other`, lost on the way; `unregistered`, never registered and not remembered gone;
+        `leaving`, on their way out) or on its way to the host (tree_inflight_bytes) -- the five add up to
+        tree_bytes; of the window tree -- the windows at the deepest points
         its sampled chains reuse -- the same split (tree_win_*); each times its tree's bytes (None before a sample, or
         when the directory cannot say), and the sample behind them."""
         with self._lock:
@@ -3633,6 +3640,9 @@ class CtxPool:
                 "tree_gen_dup_bytes": share("gen_blocks", "tree_blocks", tree),
                 "tree_victim_dup_bytes": share("victim_blocks", "tree_blocks", tree),
                 "tree_private_only_bytes": share("none_blocks", "tree_blocks", tree),
+                "tree_private_only_by_reason": (None if res is None or res.get("none_by") is None or tree is None else
+                                                {why: int(tree * n / res["tree_blocks"]) if res["tree_blocks"] else 0
+                                                 for why, n in sorted(res["none_by"].items())}),
                 "tree_inflight_bytes": share("inflight_blocks", "tree_blocks", tree),
                 "tree_win_host_dup_bytes": share("win_host_blocks", "win_blocks", tree_win),
                 "tree_win_gen_dup_bytes": share("win_gen_blocks", "win_blocks", tree_win),

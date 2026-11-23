@@ -182,6 +182,8 @@ def test_the_real_directory_splits_the_tree_by_who_else_holds_each_block():
         assert sample["gen_ranks"] == {"g/0": 6}
         third = line["tree_bytes"] // 3
         assert line["tree_host_dup_bytes"] == line["tree_gen_dup_bytes"] == line["tree_private_only_bytes"] == third
+        assert sample["none_by"] == {"pool_eviction": 6}  # why: the pool evicted d's rows (a newer directory says)
+        assert line["tree_private_only_by_reason"] == {"pool_eviction": third}
         assert line["tree_inflight_bytes"] == line["tree_win_inflight_bytes"] == line["tree_victim_dup_bytes"] == 0
         win = w.pool._win_reach
         assert (sample["win_chains"], sample["win_blocks"]) == (3, 3 * win)

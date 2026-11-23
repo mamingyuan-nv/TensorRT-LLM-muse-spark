@@ -274,7 +274,7 @@ import socket
 import sys
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -349,6 +349,9 @@ DEMAND_HIGH, DEMAND_LOW = 0.9, 0.8
 #: computed fewer blocks than the tail past its resume point; the hand-off's `short_tail`).
 MISS_REASONS = ("not_landed", "backlog_drop", "pool_eviction", "window_loss", "failed_load", "stale_delete", "other",
                 "short_tail")
+#: Why a host segment a bind read stays on the host while its request is in flight (load-is-move: dup_ctx_inflight's
+#: `by_reason`, and the bind's `bind_keep_<reason>_blocks`): see Directory._keep_reason
+KEEP_REASONS = ("moving", "copy_mode", "inclusive", "tail_bind", "moving_other", "ancestor", "shared", "private")
 #: How a generation rank's segments get to the host: it pre-copies them (d2h, its D2H push), or the movers pull them
 #: from its HBM through its gen source (pull, M1b) -- planned here, charged to its GPU's egress, yielding to reads.
 GEN_WRITEBACKS = ("d2h", "pull", "pull_lazy")
@@ -1948,31 +1951,66 @@ class Directory:
         held = [self.units[uid] for uid in olds if uid in self.units and self.units[uid].win.host is not None]
         return {"bytes": sum(u.win.pages for u in held) * self.win_grains * GRAIN_BYTES, "ends": len(held)}
 
-    def dup_ctx_inflight_bytes(self) -> Dict[str, int]:
+    def dup_ctx_inflight_bytes(self) -> Dict[str, Any]:
         """Host-owned blocks a request's binds served (its loaded prefix) and the host window of the end it resumed,
-        while the request is not handed off: its context rank holds them too. Per context rank, and `total` with a
-        block or window two requests loaded counted once."""
-        out: Dict[str, int] = {}
-        fa: Dict[int, int] = {}  # id(segment) -> the most of it any request loaded
+        while the request is not handed off: its context rank holds them too. Per context rank, `total` with a
+        block or window two requests loaded counted once, and `by_reason` (the same once-counted bytes): why each is
+        still on the host -- the window (`win`: load-is-move moves no window), or the segment's KEEP_REASONS
+        (`_keep_reason`: `moving` until the request's `moved`, else why it never moves)."""
+        out: Dict[str, Any] = {}
+        fa: Dict[int, Tuple[int, str]] = {}  # id(segment) -> (the most of it any request loaded, why it stays)
         wins: Dict[int, int] = {}  # id(unit) -> its window's bytes
         win_bytes = self.win_grains * GRAIN_BYTES
         for req in self.reqs.values():
             if req.handed or req.dead or not req.granted:
                 continue
             n = 0
+            unit = req.resume
             for s, k in self._walk(req.chain, min(req.granted, req.n)):
                 if s.owner == HOST and s.state == OWNED:
                     n += k * self.fa_page_bytes
-                    fa[id(s)] = max(fa.get(id(s), 0), k)
-            u = req.resume
-            if u is not None and u.live and u.win.host is not None:
-                n += u.win.pages * win_bytes
-                wins[u.uid] = u.win.pages * win_bytes
+                    why = self._keep_reason(req, unit, s, bool(req.inclusive), bool(req.tail_resume))
+                    if k > fa.get(id(s), (0, ""))[0]:
+                        fa[id(s)] = (k, why)
+            if unit is not None and unit.live and unit.win.host is not None:
+                n += unit.win.pages * win_bytes
+                wins[unit.uid] = unit.win.pages * win_bytes
             if n:
                 out[str(req.peer)] = out.get(str(req.peer), 0) + n
         out = dict(sorted(out.items()))
-        out["total"] = sum(fa.values()) * self.fa_page_bytes + sum(wins.values())
+        out["total"] = sum(k for k, _ in fa.values()) * self.fa_page_bytes + sum(wins.values())
+        by = dict.fromkeys(KEEP_REASONS + ("win",), 0)
+        for k, why in fa.values():
+            by[why] += k * self.fa_page_bytes
+        by["win"] = sum(wins.values())
+        out["by_reason"] = by
         return out
+
+    def _keep_reason(self, req: _Req, unit: Optional[_Unit], s: _Seg, inclusive: bool, tail_bind: bool) -> str:
+        """Why a host segment a request's bind read is not (yet) moved by load-is-move -- KEEP_REASONS: `moving` (this
+        request moves it, at its `moved`: once its verdict is good and its first pass ran), `copy_mode`,
+        `inclusive` (selective exclusivity kept the chain on the host), `tail_bind` (a resume inside a deeper end's
+        rewind tail never moves), `moving_other` (another request moves it), `ancestor` (its other users are all the
+        continued end's own predecessors -- ends its successor supersedes once it landed whole), `shared` (another
+        end off this chain uses it too), `private` (none of those: it should have moved)."""
+        if s.move_by == req.rid:
+            return "moving"
+        if req.mode == "copy":
+            return "copy_mode"
+        if inclusive:
+            return "inclusive"
+        if tail_bind:
+            return "tail_bind"
+        if s.move_by is not None:
+            return "moving_other"
+        others = s.units - ({unit.uid} if unit is not None else set())
+        if not others:
+            return "private"
+        ancestors, p = set(), unit.parent if unit is not None else None
+        while p is not None and len(ancestors) < 4096:
+            ancestors.add(p.uid)
+            p = p.parent
+        return "ancestor" if others <= ancestors else "shared"
 
     def read_rates(self) -> dict:
         """Bytes per second granted to readers since the last call, per machine and per forwarding card."""
@@ -3519,6 +3557,8 @@ class Directory:
                 self._count("load_host_blocks", s.n)  # (beside gen_read_blocks: the share of loads served from gen)
                 s.last_use = now
                 move = not inclusive and not tail_bind and self._moves(req, unit, s)  # a tail bind never moves
+                if not move and self.load_is_move:  # why it stays on the host to the hand-off (dup_ctx_inflight)
+                    self._count(f"bind_keep_{self._keep_reason(req, unit, s, inclusive, tail_bind)}_blocks", s.n)
                 if move:
                     s.move_by = rid
                     g.moves.append((s, h))
@@ -5402,9 +5442,11 @@ class Directory:
             elif s.owner == HOST and s.state == LANDING:
                 add(k, "inflight", s.host.machine if s.host is not None else "")
             else:
-                add(k, "none")
+                add(k, "none", "leaving")
             b += k
-        add(n - b, "none")
+        if n > b:  # the tables stop holding the chain here: why its next block left them, if remembered
+            gone = self._gone.get(chain[b * HB:(b + 1) * HB])
+            add(n - b, "none", gone[0] if gone is not None else "unregistered")
         return rows
 
     def _window_holder(self, chain: bytes, point: int, tail: int, decoding: Optional[Dict[bytes, _Req]]) -> str:
@@ -5563,9 +5605,10 @@ class Directory:
             not landed yet): two gen HBM copies of one block.
           - dup_old_end_win_bytes {bytes, ends}: windows on the host of ends a registered successor continues while it
             still lands -- each goes once its successor landed whole (I13); meanwhile the chain has two windows.
-          - dup_ctx_inflight_bytes {context rank, total}: host-owned blocks a request's binds served (and the window
-            of the end it resumed) while it is not handed off yet -- its context rank's HBM holds them too; `total`
-            counts a block two requests loaded once.
+          - dup_ctx_inflight_bytes {context rank, total, by_reason}: host-owned blocks a request's binds served (and
+            the window of the end it resumed) while it is not handed off yet -- its context rank's HBM holds them
+            too; `total` counts a block two requests loaded once, `by_reason` splits it (KEEP_REASONS and `win`);
+            with load-is-move, counts.bind_keep_<reason>_blocks: the host blocks binds read and did not move.
           - (a context rank's own line: tree_host_dup_bytes, its reuse tree's blocks the pool holds too, from
             `host_prefix`.)"""
         free = sum(a.free for a in self.arenas.values())

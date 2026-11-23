@@ -22,6 +22,8 @@ The randomized directory world checks both rules on every seed (its LRU world)."
 
 __extra_import_path__ = ["."]
 
+from types import SimpleNamespace
+
 import pytest
 from directory_fakes import FP, Pool, chain, kd, kp
 
@@ -256,23 +258,72 @@ def test_an_arena_cap_reserves_what_is_past_it():
 # 4. what the pool holds twice
 
 
+def inflight(p):
+    """dup_ctx_inflight_bytes without its by_reason (checked: it adds up to the total)."""
+    out = dict(p.d.dup_ctx_inflight_bytes())
+    by = out.pop("by_reason")
+    assert set(by) == set(kd.KEEP_REASONS) | {"win"} and sum(by.values()) == out["total"], by
+    return out
+
+
 def test_a_bound_request_counts_the_host_blocks_it_loaded_until_its_hand_off():
     p = Pool()
     c = chain("s", 8)
     p.turn("r1", c)
-    assert p.d.dup_ctx_inflight_bytes() == {"total": 0}
+    assert inflight(p) == {"total": 0}
     c2 = chain("s", 12, c)
     p.lookup("r2", c2)
     b, _ = p.bind("r2", 8)
     win = p.unit(c, 8).win.pages * p.d.win_grains * kp.GRAIN_BYTES
     want = 8 * p.d.fa_page_bytes + win
-    assert p.d.dup_ctx_inflight_bytes() == {"ctx0": want, "total": want}
+    assert inflight(p) == {"ctx0": want, "total": want}
+    by = p.d.dup_ctx_inflight_bytes()["by_reason"]
+    assert (by["moving"], by["win"]) == (8 * p.d.fa_page_bytes, win)  # private to the end it continues: it moves
     p.load_done("r2", b["grant"])
-    assert p.d.dup_ctx_inflight_bytes()["total"] == want  # its HBM still holds them: until its hand-off
+    assert inflight(p)["total"] == want  # its HBM still holds them: until its hand-off
     p.sign("r2", c2, 8, 4)
     p.win("r2", b["write"])
     p.handoff("r2", c2, 8)
-    assert p.d.dup_ctx_inflight_bytes() == {"total": 0}
+    assert inflight(p) == {"total": 0}
+
+
+def test_why_a_loaded_host_segment_stays_on_the_host_while_its_request_is_in_flight():
+    """Directory._keep_reason, the split of dup_ctx_inflight (and the bind's bind_keep_<reason>_blocks): the request
+    moving it, copy mode, the chain kept inclusive, a tail bind, another request moving it, users that are all the
+    continued end's predecessors (its successor supersedes them once it landed), another end's use, none (private)."""
+    d = Pool().d
+    e1 = SimpleNamespace(uid=1, parent=None)
+    e2 = SimpleNamespace(uid=2, parent=e1)  # the end the request continues, e1 its predecessor
+    req = SimpleNamespace(rid="r3", mode="unique")
+    seg = SimpleNamespace(move_by=None, units={2})
+    reason = lambda **kw: d._keep_reason(req, e2, seg, kw.get("inclusive", False), kw.get("tail", False))  # noqa
+    assert reason() == "private"
+    seg.move_by = "r3"
+    assert reason() == "moving"
+    seg.move_by = "r9"
+    assert reason() == "moving_other" and reason(inclusive=True) == "inclusive" and reason(tail=True) == "tail_bind"
+    seg.move_by, seg.units = None, {1, 2}
+    assert reason() == "ancestor"
+    seg.units = {1, 2, 7}  # another end, off the continued end's line, uses it too
+    assert reason() == "shared"
+    req.mode = "copy"
+    assert reason() == "copy_mode"
+    assert set(kd.KEEP_REASONS) == {"moving", "copy_mode", "inclusive", "tail_bind", "moving_other", "ancestor",
+                                    "shared", "private"}
+
+
+def test_a_load_is_move_bind_counts_the_host_blocks_it_does_not_move_by_reason():
+    p = Pool(load_is_move=True)
+    c = chain("s", 8)
+    p.turn("r1", c)
+    c2 = chain("s", 12, c)
+    p.lookup("r2", c2)
+    p.bind("r2", 8)
+    assert not any(k.startswith("bind_keep_") for k in p.d.counts)  # it moves: private to the end it continues
+    c3 = chain("s", 12, c)
+    p.lookup("r3", c3)  # a second request on the same end, while r2 moves its rows
+    p.bind("r3", 8)
+    assert p.d.counts["bind_keep_moving_other_blocks"] == 8
 
 
 def test_an_old_ends_window_counts_while_its_successor_lands():
@@ -383,13 +434,16 @@ def test_host_prefix_names_who_else_holds_each_block_and_each_point_s_window():
     a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8, 12, 8], "windows": [8, 12, 8]}, c + c2 + g)
     assert a["status"] == "ok" and a["host"] == [8, 8, 0]
     # (the pre-copies landed on the generation machine, m1)
-    assert a["owners"] == [[[8, "host", "m1"]], [[8, "host", "m1"], [4, "none", ""]], [[8, "gen", "g/0"]]]
+    assert a["owners"] == [[[8, "host", "m1"]], [[8, "host", "m1"], [4, "none", "unregistered"]], [[8, "gen", "g/0"]]]
     assert a["win"] == ["host", "none", "gen"]
     p.gen_end("r2")  # its decode ended: the gen rank keeps no window -- its end's window is still on its way
     a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [8]}, g)
     assert a["owners"] == [[[8, "gen", "g/0"]]] and a["win"] == ["inflight"]
     a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [4], "windows": [4]}, chain("z", 4))
-    assert a["owners"] == [[[4, "none", ""]]] and a["win"] == ["none"]  # held by no one else
+    assert a["owners"] == [[[4, "none", "unregistered"]]] and a["win"] == ["none"]  # held by no one else
+    p.d._void(p.unit(c, 8), "evicted")  # the pool lets c's rows go: no one else holds them, and why is remembered
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [0]}, c)
+    assert a["owners"] == [[[8, "none", "pool_eviction"]]]
     a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [9]}, c)  # a point past the chain
     assert a["status"] == "refused"
 
