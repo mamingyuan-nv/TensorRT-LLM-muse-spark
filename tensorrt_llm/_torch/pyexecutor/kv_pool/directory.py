@@ -91,9 +91,12 @@ sig_wait_s after the decode ended (sig_timeout), a rank without a gen source (un
 prefix on the host), a page its gen_end did not name (unheld), no mover that lands pulls (no_puller). Once the first
 gen_end named the pages, a `pull` order {task, rid, version, group, machine, land, pages, source {instance, rank,
 generation, pages}, timeout_s} goes to such a mover -- of a machine with less than `pull_inflight_bytes` in flight,
-by the room rule below, its source rank's own machine last (NIC loopback costs the gen GPU more than a read from
-another machine: it takes the chain only when no other machine can, even by evicting, and never while another is
-only busy; counted pull_source_fallback; with `pull_near` on, no such rule) -- the writer signatures as payload, at most
+by the room rule below, its source rank's own machine last among those with free room for the chain, ahead of any
+eviction (NIC loopback costs the gen GPU more than a read from another machine; never while a busy machine has free
+room for it; counted pull_source_fallback); when none has room, the pool's one LRU over all of them, the source's too
+(blocker #8: the stage-1 gate's one generation machine held a third of the host pool and stayed empty all run;
+`pull_source_rule` evict, the old rule: the source only when no other machine can take the chain, even by evicting,
+never while another is only busy; with `pull_near` on, neither) -- the writer signatures as payload, at most
 `pull_task_bytes` a task, round-robin
 over the gen ranks, at most the instance's budget P per GPU (a bucket of `pull_task_bytes`), never in the instance's
 quiet part, and only while the gen GPU's egress bucket stays at least half full (reads first). The pull holds
@@ -227,7 +230,7 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
   I40 no room in any candidate: the one first by weight and key evicts until it fits, then the next (as before the
       pool's one LRU) -- that arena churns while the others' older units go stale
   I41 a pull's destinations by free grains alone: its source rank's machine (NIC loopback, the costlier gen tax)
-      taken like any other, not only when no other machine can take the chain
+      taken like any other, not only once no other machine has free room for the chain
 """
 
 import atexit
@@ -373,6 +376,12 @@ DEFAULTS = {
     "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
     #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
+    "pull_source_rule": "room",  # off pull_near, a pull's source rank's own machine (NIC loopback): "room" -- last
+    #                              among the machines with free room for its chain, ahead of any eviction; when none
+    #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
+    #                              stage-1 gate's one generation machine held a third of the host pool, empty all run);
+    #                              "evict" -- the old rule: only when no other machine can take it, even by evicting,
+    #                              never while another is only busy (TRTLLM_KV_POOL_PULL_SOURCE_RULE)
     "pull_near": False,  # own tray first: a pull lands near its source rank -- free grains weighted 4 on its own
     #                      machine (NIC loopback), 2 in its NVLink domain (`domains`; unknown: never), 1 elsewhere
     #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line).
@@ -741,6 +750,8 @@ class Directory:
         if self.gen_writeback not in GEN_WRITEBACKS:
             raise ValueError(f"gen_writeback {self.gen_writeback!r}: one of {GEN_WRITEBACKS}")
         self.pull_task_bytes = min(int(self.pull_task_bytes), 64 << 20)
+        if self.pull_source_rule not in ("room", "evict"):
+            raise ValueError(f"pull_source_rule {self.pull_source_rule!r}: room or evict")
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
@@ -814,6 +825,7 @@ class Directory:
         self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
         self._revoking: Dict[Tuple[str, int], str] = {}  # lever D: device arenas given back -> their owner
         self._pull_landed_by: Dict[str, List[int]] = {}  # destination machine -> [verified pull landings, bytes]
+        self._pull_loop: Dict[str, int] = {}  # destination machine -> pull bytes ordered from its own gen ranks
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
         self._room: Dict[str, dict] = {}  # pull_lazy: gen "instance/rank" -> its last `room`
@@ -1076,10 +1088,11 @@ class Directory:
     def _alloc(self, cands: Sequence[Tuple[GrainArena, float]], pages: int, gpp: int, valve: Optional[str] = None,
                last: Sequence[Tuple[GrainArena, float]] = (), kind: str = "write"):
         """(arena, runs) for an object of `pages` pages. `cands`: (arena, weight) -- the writer's own arenas (I15), or
-        a pull's destinations; `last`: candidates taken only when none of `cands` can, even by evicting (a pull's
-        source machine). Each tier by `_alloc_once` (room, else the pool's oldest first). With `valve` (a pre-copy or
-        a pull of that request), when nothing is evictable either, the oldest unit still landing in a candidate is
-        given up for room (counted). None: no room."""
+        a pull's destinations; `last`: a pull's source machine -- pull_source_rule room: taken when none of `cands`
+        has free room, before any eviction, which is the pool's one LRU over both; evict: only when none of `cands`
+        can, even by evicting. Each tier by `_alloc_once` (room, else the pool's oldest first). With `valve` (a
+        pre-copy or a pull of that request), when nothing is evictable either, the oldest unit still landing in a
+        candidate is given up for room (counted). None: no room."""
         got = self._alloc_tiers(cands, last, pages, gpp, kind)
         while got is None and valve is not None and self._void_for_room(valve, [a for a, _ in [*cands, *last]]):
             got = self._alloc_tiers(cands, last, pages, gpp, kind)
@@ -1088,6 +1101,15 @@ class Directory:
         return got
 
     def _alloc_tiers(self, cands, last, pages: int, gpp: int, kind: str):
+        if last and kind == "pull" and self.pull_source_rule == "room":
+            # free room first -- the other machines', then the source's --, then the pool's one LRU over all of them
+            need = pages * gpp
+            a = self._fit(cands, need) if cands else None
+            a = a if a is not None else self._fit(last, need)
+            if a is not None:
+                self._inflow[a.key] = self._inflow.get(a.key, 0) + need * GRAIN_BYTES
+                return a, a.alloc(pages, gpp)
+            return self._alloc_once([*cands, *last], pages, gpp, kind)
         got = self._alloc_once(cands, pages, gpp, kind) if cands else None
         if got is None and last:
             got = self._alloc_once(last, pages, gpp, kind)
@@ -1903,8 +1925,9 @@ class Directory:
                     self._drop_seg(x, "evicted")
         age = self.clock() - u.last_use
         self._evict_ages.append(age)
-        if arena is not None:
-            self._evict_age_by.setdefault(arena.key, deque(maxlen=4096)).append(age)
+        if arena is not None:  # every arena the eviction frees grains in (its window's, its own rows'): the age of
+            for key in {h.arena.key for h in [u.win.host] + [s.host for s in own] if h is not None} | {arena.key}:
+                self._evict_age_by.setdefault(key, deque(maxlen=4096)).append(age)  # what leaves that arena
         if age < self.min_age_s:
             self._count("evicted_young")
         self._void(u, "evicted")
@@ -4079,14 +4102,15 @@ class Directory:
                 offered = [m for m in sorted(pullers) if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes]
                 cands = [(a, near.get(m, 1.0) if near else 1.0) for m in offered
                          for a in self._arenas_of(m) if a.owner is None]
-                # its source rank's machine last (I41): only when no other can take the chain, even by evicting --
-                # and not while another is only busy (its pulls in flight at the cap: it may take it next round)
-                held_back = src is not None and any(m != src and m not in offered for m in pullers)
+                # its source rank's machine last (I41): room -- after the others' free room, before any eviction;
+                # evict -- only when no other can take the chain, even by evicting. Either way not while another is
+                # only busy (its pulls in flight at the cap: it may take it next round) -- room: with free room
                 if near or "I41" in self.ablate or src is None:
-                    dests, last = cands, []
+                    dests, own, full = cands, [], []
                 else:
                     dests = [c for c in cands if c[0].machine != src]
-                    last = [] if held_back else [c for c in cands if c[0].machine == src]
+                    own = [c for c in cands if c[0].machine == src]
+                    full = [m for m in pullers if m != src and m not in offered]  # (at their cap)
                 resv = self._resv.get(s.rid)
                 if resv is not None and (resv.arena.machine not in pullers or resv.pages < s.n):
                     self._resv_free(s.rid)  # its mover left, or an unsafe pull's grains are quarantined: anew
@@ -4099,14 +4123,15 @@ class Directory:
                 else:
                     # no room after evicting there: the room valve (ends still landing fill the destinations, and
                     # only these pulls would land them) -- else wait
-                    got = self._place_chain(s, dests, last, src, cands, held_back) if dests or last else None
+                    got, held_back = self._place_chain(s, dests, own, src, cands, full) if dests or own else \
+                        (None, False)
                     if got is None:
                         if held_back and not dests:
                             self._count("pull_source_waits")  # only its source machine is free to take it now
                         waits = waiting.setdefault(key, set())
                         waits.add(s.rid)
                         behind = [x for x in q if x.rid not in waits]
-                        if not (dests or last) or not behind:
+                        if not (dests or own) or not behind:
                             busy.add(key)
                             continue
                         q.rotate(-q.index(behind[0]))  # no head-of-line block: a chain that fits, or that has
@@ -4124,6 +4149,8 @@ class Directory:
                     self._count(f"pull_near_{tier}")
                 if src is not None:  # every pull task: on its source rank's own machine (NIC loopback), or not
                     self._count("pull_on_source" if arena.machine == src else "pull_off_source")
+                    if arena.machine == src:
+                        self._pull_loop[src] = self._pull_loop.get(src, 0) + nbytes
                 self._pull_in[arena.machine] = self._pull_in.get(arena.machine, 0) + nbytes
                 self._pull_task(s, arena, runs, pullers[arena.machine], now)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
@@ -4167,38 +4194,57 @@ class Directory:
             return 0
         return sum(x.n for x in self._gen_owned(req) if x.task is None and self._pull_only(x, unsigned=True))
 
-    def _place_chain(self, s: _Seg, dests, last=(), src: Optional[str] = None, cands=(), held_back: bool = False):
-        """(arena, runs) for the pull of `s`, the first of its chain's (or one its reservation no longer covers): room
-        for all of the chain still to pull in one destination arena -- the rest reserved for its later segments --,
-        in `dests`, else in `last` (its source machine's), else None: the chain waits whole (pull_chain_waits) and
-        nothing of it lands meanwhile. A chain larger than every destination arena goes segment by segment
-        (pull_chain_oversize). I31 ablated: room for `s` alone. `src`, `cands` (every destination offered) and
-        `held_back` only feed the event the tests check I41 by."""
+    def _place_chain(self, s: _Seg, dests, own=(), src: Optional[str] = None, cands=(), busy=()):
+        """((arena, runs), held back) for the pull of `s`, the first of its chain's (or one its reservation no longer
+        covers): room for all of the chain still to pull in one destination arena -- the rest reserved for its later
+        segments --, in `dests`, else in `own` (its source machine's, I41: pull_source_rule room -- when no
+        destination has free room, before any eviction, the pool's one LRU over both; evict -- only when none of
+        `dests` can, even by evicting), else None: the chain waits whole (pull_chain_waits) and nothing of it lands
+        meanwhile. `own` is held back while one of `busy` (other machines at their in-flight cap) could take the
+        chain next round -- room: one with free room for it; evict: any. A chain larger than every destination arena
+        goes segment by segment (pull_chain_oversize). I31 ablated: room for `s` alone. `src` and `cands` (every
+        destination offered) only feed the event the tests check I41 by."""
         need = max(s.n, self._chain_rest(s.rid))
+        if self.pull_source_rule == "evict":
+            held_back = bool(busy)
+        else:
+            whole = "I31" not in self.ablate and s.rid not in self._by_segment and \
+                need * self.fa_grains <= max(a.usable for a, _ in [*dests, *own])
+            held_back = any(a.free >= (need if whole else s.n) * self.fa_grains for m in busy
+                            for a in self._arenas_of(m) if a.owner is None)
+        last = [] if held_back else list(own)
+        if not dests and not last:
+            return None, held_back
         whole = "I31" not in self.ablate and s.rid not in self._by_segment and \
             need * self.fa_grains <= max(a.usable for a, _ in [*dests, *last])
         if "I31" not in self.ablate and not whole and s.rid not in self._by_segment:
             self._count("pull_chain_oversize")
             self._by_segment.add(s.rid)  # (and stays so: its first segments may land before the rest would fit)
         pages = need if whole else s.n
-        others = [{"arena": list(a.key), "room": a.free + self._evictable_grains(a)} for a, _ in cands
-                  if a.machine != src] if self.record_events and src is not None else None
+        others = busy_free = None
+        if self.record_events and src is not None:
+            others = [{"arena": list(a.key), "room": a.free + self._evictable_grains(a), "free": a.free}
+                      for a, _ in cands if a.machine != src]
+            busy_free = max([a.free for m in busy for a in self._arenas_of(m) if a.owner is None], default=0)
+        src_free = max([a.free for a, _ in own], default=0)
+        evicted0 = self.counts.get("evicted_local", 0)
         got = self._alloc(dests, pages, self.fa_grains, valve=s.rid, last=last, kind="pull")
         if got is None:
             self._count("pull_chain_waits" if whole else "pull_no_room")
             self._event("pull_no_room", rid=s.rid, start=s.start, n=s.n, chain=need if whole else 0,
                         oversize="I31" not in self.ablate and not whole)
             self._resv_wait_t0.setdefault(s.rid, self.clock())  # (the stats line's pull_resv_wait_s)
-            return None
+            return None, held_back
         t0 = self._resv_wait_t0.pop(s.rid, None)
         if t0 is not None:  # it waited for room
             self._resv_waits.append(self.clock() - t0)
         arena, runs = got
         if last and dests and arena.machine == src:
-            self._count("pull_source_fallback")  # other machines were offered, none could take it, even by evicting
+            self._count("pull_source_fallback")  # other machines were offered, none could take it (room: had room)
         if others is not None:
             self._event("pull_place", rid=s.rid, start=s.start, need=pages * self.fa_grains, dest=arena.machine,
-                        source=src, held_back=held_back, others=others)
+                        source=src, held_back=held_back, others=others, busy_free=busy_free, src_free=src_free,
+                        evicted=self.counts.get("evicted_local", 0) - evicted0, rule=self.pull_source_rule)
         if whole and need > s.n:
             mine, rest = self._split_runs(runs, s.n * self.fa_grains)
             self._resv[s.rid] = _Host(arena, rest, need - s.n, self.fa_grains, G_WRITING,
@@ -4206,7 +4252,7 @@ class Directory:
             arena.set_state(rest, CODE[G_WRITING])
             self._count("pull_chains_reserved")
             runs = mine
-        return arena, runs
+        return (arena, runs), held_back
 
     @staticmethod
     def _split_runs(runs, grains: int):
@@ -4834,9 +4880,13 @@ class Directory:
           every `stats_audit_every`-th line, with `full` (the last line) and on every line with `debug`; the lines
           between repeat its last values, audit_age_s old (0 on a line that computed them).
         - arenas {"<machine>/<numa>" or a device arena's id: {free, total, reserved (grains), fill (used share of what
-          is not reserved), evict_p10_s / evict_p50_s (the ages of the last 4096 units evicted for room there: the
-          pool's one LRU keeps them close across arenas), inflow_Bps (bytes allocated there per second since the last
-          line: every object)}}; pull_inflow_Bps {machine: pull bytes ordered into it per second since then};
+          is not reserved), evict_p10_s / evict_p50_s (the ages of the last 4096 units evicted for room with grains
+          there -- their window or own rows: the pool's one LRU keeps them close across arenas), inflow_Bps (bytes
+          allocated there per second since the last line: every object), inflow_bytes (since the start)}};
+          pull_inflow_Bps {machine: pull bytes ordered into
+          it per second since then}; machines {machine: {fill (its host arenas'), inflow_bytes, pull_bytes (pulls
+          ordered into it), loopback_bytes (... from its own gen ranks: NIC loopback), loopback_share}} and
+          pull_loopback_share (all machines: the share of pulled bytes whose destination is their source machine);
           counts pull_on_source / pull_off_source (pull tasks on their source rank's own machine, NIC loopback, or
           not), pull_source_fallback (chains no other machine could take), pull_source_waits.
         - The hold valve (pull mode, `hold_valve`): hold {"instance/rank": {held_bytes (ended decodes' pages the
@@ -4878,19 +4928,31 @@ class Directory:
         t0, inflow0, pull0 = self._inflow_at
         dt = max(now - t0, 1e-9)
         self._inflow_at = (now, dict(self._inflow), dict(self._pull_in))
+        machines: Dict[str, Dict[str, float]] = {}
         fill: Dict[str, Dict[str, int]] = {}  # grains per arena -- "<machine>/<numa>", or "<machine>/gpu<d>" for a
         for a in self.arenas.values():  # device arena: the readout's minimum fill over arenas
             f = fill.setdefault(a.arena_id if a.owner is not None else f"{a.machine}/{a.numa}",
-                                {"free": 0, "total": 0, "reserved": 0, "inflow_Bps": 0})
+                                {"free": 0, "total": 0, "reserved": 0, "inflow_Bps": 0, "inflow_bytes": 0})
             f["free"] += a.free
             f["total"] += a.total
             f["reserved"] += int(np.count_nonzero(a.state == RESERVED))
             f["inflow_Bps"] += round((self._inflow.get(a.key, 0) - inflow0.get(a.key, 0)) / dt)
+            f["inflow_bytes"] += self._inflow.get(a.key, 0)
+            if a.owner is None:  # per machine (host arenas): fill, inflow, pulls and their loopback share
+                mf = machines.setdefault(a.machine, {"free": 0, "usable": 0, "inflow_bytes": 0})
+                mf["free"] += a.free
+                mf["usable"] += a.total - int(np.count_nonzero(a.state == RESERVED))
+                mf["inflow_bytes"] += self._inflow.get(a.key, 0)
             f["fill"] = round(1 - f["free"] / max(1, f["total"] - f["reserved"]), 4)
             evicted = sorted(self._evict_age_by.get(a.key) or ())
             f["evict_p10_s"] = round(evicted[len(evicted) // 10], 3) if evicted else None
             f["evict_p50_s"] = round(evicted[len(evicted) // 2], 3) if evicted else None
         pull_in = {m: round((n - pull0.get(m, 0)) / dt) for m, n in sorted(self._pull_in.items())}
+        for m, mf in machines.items():
+            pulled, loop = self._pull_in.get(m, 0), self._pull_loop.get(m, 0)
+            mf.update(fill=round(1 - mf.pop("free") / max(1, mf.pop("usable")), 4), pull_bytes=pulled,
+                      loopback_bytes=loop, loopback_share=round(loop / pulled, 4) if pulled else None)
+        pulled = sum(self._pull_in.values())
         dup = self.dup_gen_bytes()
         every = max(1, int(self.stats_audit_every))
         if full or self.debug or self._stats_n % every == 0 or self._audit[0] is None:
@@ -4907,6 +4969,8 @@ class Directory:
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
                 "dup_gen_gen_bytes": self.dup_gen_gen_bytes(), "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
                 "dup_ctx_inflight_bytes": self.dup_ctx_inflight_bytes(), "pull_inflow_Bps": pull_in,
+                "machines": dict(sorted(machines.items())),
+                "pull_loopback_share": round(sum(self._pull_loop.values()) / pulled, 4) if pulled else None,
                 **self.hold_stats(),
                 **audit,
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
@@ -5265,6 +5329,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["debug"] = True
     if os.environ.get("TRTLLM_KV_POOL_PULL_NEAR", "").strip() == "1" and "pull_near" not in options:
         options["pull_near"] = True  # read once at the start
+    rule = os.environ.get("TRTLLM_KV_POOL_PULL_SOURCE_RULE", "").strip()
+    if rule and "pull_source_rule" not in options:
+        options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm), read once
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
     fixed = os.environ.get("TRTLLM_KV_POOL_PULL_GIBPS_FIXED", "").strip()

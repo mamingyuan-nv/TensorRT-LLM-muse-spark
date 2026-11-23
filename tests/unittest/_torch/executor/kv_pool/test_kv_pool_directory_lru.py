@@ -14,8 +14,10 @@
 # limitations under the License.
 """The pool's one LRU (kv_pool/directory.py, increment 2 of 60_FINAL_CAPACITY_ARCH.md): with no room in any candidate
 arena the pool's oldest evictable unit goes, whichever candidate it is in (I40); a pull lands on its source rank's
-own machine only when no other machine can take it (I41); the stats line's per-arena eviction ages and inflow, the
-per-machine pull inflow, the duplicate counters; the smoke's arena cap; the context ranks' host_prefix question.
+own machine only when no other machine has free room for it, before any eviction -- the old rule, pull_source_rule
+evict: only when no other machine can take it, even by evicting (I41); the stats line's per-arena eviction ages and
+inflow, the per-machine pull inflow, the duplicate counters; the smoke's arena cap; the context ranks' host_prefix
+question.
 The randomized directory world checks both rules on every seed (its LRU world)."""
 
 __extra_import_path__ = ["."]
@@ -165,6 +167,36 @@ def test_a_chain_no_other_machine_can_take_lands_on_its_source_machine():
     p.gen_end("r2", gen=1, generation=3, pages={"1": list(range(200, 208))})
     assert {m["machine"] for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1")} == {"m1"}
     assert p.d.counts["pull_source_fallback"] == 1 and p.d.counts["pull_on_source"] == 2
+
+
+@pytest.mark.parametrize("rule", ["room", "evict"])
+def test_a_pull_takes_its_source_machines_free_room_before_any_eviction(rule):
+    """Blocker #8 (stage 1: the one generation machine's arena stayed empty all run while the context machines evicted
+    at 3 GiB/s): m0 has 8 free grains and an evictable end, m1 -- the source rank's machine -- is empty. room: the
+    chain lands on m1, nothing is evicted (pull_source_fallback); evict (the old rule): m0 evicts its end for it."""
+    p = pool(pullers=("m0", "m1"), pull_source_rule=rule)
+    handed(p, "r1", n=46)  # (m0: 128 grains, its window 14 and its chain 92 of them)
+    p.gen_end("r1", generation=3, pages={"1": list(range(100, 146))})
+    for _ in range(3):  # (its pulls at P: a tick or two for the rest)
+        for m, _ in pulls(p, "mv:m0"):
+            landed(p, m, "mv:m0")
+        p.box.clear()
+        p.tick(0.1)
+    assert p.unit(chain("r1", 46), 46).pending == 0
+    handed(p, "r2", n=8, gen=1)  # (its window takes 14 of m0's 22 free grains; its chain needs 16)
+    p.gen_end("r2", gen=1, generation=3, pages={"1": list(range(200, 208))})
+    dest = {m["machine"] for m, _ in pulls(p, "mv:m0") + pulls(p, "mv:m1")}
+    counts = p.d.counts
+    if rule == "room":
+        assert dest == {"m1"} and not counts.get("evicted_local") and counts["pull_source_fallback"] == 1
+        st = p.d.stats()
+        assert st["machines"]["m1"]["loopback_bytes"] == st["machines"]["m1"]["pull_bytes"] == 16 * kp.GRAIN_BYTES
+        assert st["machines"]["m1"]["loopback_share"] == 1.0 and st["machines"]["m0"]["loopback_share"] == 0.0
+        assert st["pull_loopback_share"] == pytest.approx(8 / (46 + 8), abs=1e-4)
+    else:
+        assert dest == {"m0"} and counts["evicted_local"] == 1 and not counts.get("pull_source_fallback")
+    with pytest.raises(ValueError):
+        pool(pull_source_rule="nearest")
 
 
 def test_a_pull_waits_for_a_busy_machine_rather_than_land_on_its_source():

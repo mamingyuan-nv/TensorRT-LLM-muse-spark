@@ -56,8 +56,10 @@ Checked at the moment it happens:
   answer    a lookup's answer is the tables' (an oracle walk): nothing registered is answered absent (I5)
   lru       an evicted end unit's age was its last touch, and it was the oldest by last touch of all the units
             evictable then in every arena the allocation could use -- the pool's one LRU (I6, I7, I40)
-  source    no chain lands on its source rank's machine while another machine could take it, even by evicting, or
-            was only busy: that machine only when no other can (I41)
+  source    no chain lands on its source rank's machine while another machine has free room for it, offered or
+            only busy, and no pull evicts while an offered machine -- its source's too -- has free room for it: that
+            machine last among those with room, before any eviction (I41; pull_source_rule evict, the old rule: no
+            chain lands there while another machine could take it, even by evicting, or was only busy)
   pin       a segment a bound request moves at its hand-off is never evicted before it (I14)
   move      a moved segment was private to the end the request continued (I14, 2.2 rule 3)
   supersede an end is deleted for its successor only once that one has landed whole (I13)
@@ -752,16 +754,26 @@ class World:
             #                                                             arena goes segment by segment)
             self.fail("halfland", f"{e['rid']}'s chain began landing and has no room for blocks [{e['start']}, "
                                   f"{e['start'] + e['n']}): its landed parts and its held rest wait for each other")
-        if kind == "pull_place" and e["dest"] == e["source"] and not self.d.pull_near:
+        if kind == "pull_place" and not self.d.pull_near and e["rule"] == "evict":
             room = [o for o in e["others"] if o["room"] >= e["need"]]
-            if e["held_back"] or room:  # its source rank's own machine only when no other can take the chain (I41)
+            if e["dest"] == e["source"] and (e["held_back"] or room):  # the old rule (I41): its source rank's own
                 why = (f"{room[0]['arena']} could take it ({room[0]['room']} free and evictable grains of the "
-                       f"{e['need']} it needs)" if room else "another machine was only busy")
+                       f"{e['need']} it needs)" if room else "another machine was only busy")  # machine only when no
+                self.fail("source", f"{e['rid']}'s chain from block {e['start']} landed on {e['source']}, its source "
+                                    f"rank's machine, though {why}")  # other can take the chain, even by evicting
+        elif kind == "pull_place" and not self.d.pull_near:  # (I41) its source rank's own machine only when no
+            free = [o for o in e["others"] if o["free"] >= e["need"]]  # other has free room for the chain, offered
+            if e["dest"] == e["source"] and (e["held_back"] or free or e["busy_free"] >= e["need"]):  # or busy
+                why = (f"{free[0]['arena']} had {free[0]['free']} free grains of the {e['need']} it needs" if free
+                       else "a busy machine had free room for it")
                 self.fail("source", f"{e['rid']}'s chain from block {e['start']} landed on {e['source']}, its source "
                                     f"rank's machine, though {why}")
-            self.count("pulls_on_source")
-        elif kind == "pull_place":
-            self.count("pulls_off_source")
+            if e["evicted"] and (free or (not e["held_back"] and e["src_free"] >= e["need"])):  # ... and nothing is
+                why = (f"{free[0]['arena']}" if free else f"its source machine {e['source']}")  # evicted while an
+                self.fail("source", f"{e['rid']}'s pull evicted {e['evicted']} ends though {why} had free room for "
+                                    f"its chain ({e['need']} grains)")  # offered machine has free room for it
+        if kind == "pull_place":
+            self.count("pulls_on_source" if e["dest"] == e["source"] else "pulls_off_source")
         if kind == "lazy_drop" and any(x in e["cause"] for x in ("room", "evicted", "lazy_lag")):
             self.fail("lazy_drop", f"{e['rid']}'s held finished chain lost blocks [{e['start']}, "
                                    f"{e['start'] + e['n']}) for {e['cause']}: never dropped while held")
