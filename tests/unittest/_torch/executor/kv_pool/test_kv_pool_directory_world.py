@@ -2512,6 +2512,41 @@ def test_a_landing_index_that_misses_a_landing_unit_changes_seen(monkeypatch):
     assert caught
 
 
+def _decisions(**world):
+    """A world run's directory, with every message it sent as (destination, op, rid, task, status): what it decided,
+    without where in an arena its grains are."""
+    w = World(**world)
+    out = []
+    handle, tick, gone = w.d.handle, w.d.tick, w.d.peer_gone
+
+    def keep(got):
+        out.extend((dest, m.get("op"), m.get("rid"), m.get("task"), m.get("status")) for dest, m, _ in got)
+        return got
+
+    w.d.handle = lambda msg, payload=b"": keep(handle(msg, payload))
+    w.d.tick = lambda now=None: keep(tick(now))
+    w.d.peer_gone = lambda peer: keep(gone(peer))
+    w.run()
+    return out, w.d
+
+
+@pytest.mark.parametrize("kind", ["world", "pull_every_event"])
+def test_alloc_extents_decides_as_page_by_page_its_grains_aside(kind):
+    """alloc_extents (a multi-page object that no free extent fits gets its pages carved from whole extents) against
+    page by page: on all 8 seeds the very same decisions -- every message's destination, op, request, task and
+    status, in order --, counters and tables (the debug invariants hold on both: every grain's code), other grains;
+    and it carved (the paged / fragmented shapes ran)."""
+    world, carved = PLAN_WORLDS[kind], 0
+    for seed in SEEDS:
+        base, d0 = _decisions(seed=seed, **dict(world, options=dict(world.get("options", {}), alloc_extents=False)))
+        got, d1 = _decisions(seed=seed, **dict(world, options=dict(world.get("options", {}), alloc_extents=True)))
+        first = next((i for i, (a, b) in enumerate(zip(base, got)) if a != b), min(len(base), len(got)))
+        assert base == got, f"{kind} seed {seed}: {len(base)} / {len(got)} messages, the first differing {first}"
+        assert d0.counts == d1.counts and d0.digest() == d1.digest()
+        carved += sum(a.shape["paged"] + a.shape["fragmented"] for a in d1.arenas.values())
+    assert carved > 0
+
+
 def test_a_chain_rest_cache_that_misses_its_rows_changes_seen(monkeypatch):
     """The gate has teeth: with a segment's changes never forgetting its chain's cached rest (no watched field), the
     cached planner's messages differ from full replanning's on some seed of the pulling world."""

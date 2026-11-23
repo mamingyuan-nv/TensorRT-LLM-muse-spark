@@ -1373,7 +1373,8 @@ class CtxPool:
                        "admission_stall_fa_full": 0.0, "save": 0.0}
         self._unmappable_seen: Set[Tuple[str, int]] = set()  # arenas a load could never map (logged once each)
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
-        self.ms = {k: Samples() for k in ("lookup", "load_copy", "load_readback", "load_verdict", "save_pass")}
+        self.ms = {k: Samples() for k in ("lookup", "bind", "load_copy", "load_readback", "load_verdict",
+                                          "save_pass")}  # (lookup, bind: a request's round trip, queueing included)
         self.hook_ms = {k: Samples() for k in HOOKS}  # executor-thread time per hook call
         self._final_logged = False
         self.load_blocks = dict.fromkeys([f"le_{b}" for b in LOAD_BUCKETS] + [f"over_{LOAD_BUCKETS[-1]}"], 0)
@@ -1802,7 +1803,9 @@ class CtxPool:
             fields["unit"] = job["unit"]
         if job.get("win_tail") is not None and job["win_pages"]:
             fields["win_tail"] = job["win_tail"]
+        started = time.perf_counter()
         reply, body = self.directory.request("bind", payload, **fields)
+        self.ms["bind"].add((time.perf_counter() - started) * 1e3)  # (send to answer: G1b-7b's bind round trip)
         status = reply.get("status")
         now = self._clock()
         got, unreadable = None, ""
@@ -3946,7 +3949,8 @@ class CtxPool:
         return {"counts": dict(self.counts), "wait_s": {k: round(v, 3) for k, v in self.wait_s.items()},
                 "requests": live, "ring_free": self.ring.free_grains(), "check_out": self.check.in_use(),
                 "directory": dict(self.directory.counts), "ms": ms,
-                "lookup_p99_ms": ms["lookup"].get("p99"), "load_blocks": dict(self.load_blocks),
+                "lookup_p99_ms": ms["lookup"].get("p99"), "bind_p99_ms": ms["bind"].get("p99"),
+                "load_blocks": dict(self.load_blocks),
                 "loads_over_992_blocks": self.load_blocks[f"over_{LOAD_BUCKETS[-1]}"],
                 "load_copy_ms": ms["load_copy"], "load_readback_ms": ms["load_readback"],
                 "load_check_ms": ms["load_verdict"], "gen_read_bytes": self.counts["gen_read_bytes"],

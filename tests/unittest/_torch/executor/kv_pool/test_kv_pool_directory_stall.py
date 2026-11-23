@@ -21,6 +21,7 @@ heap top instead of rescanning; the stats line shows per message type p99 / max 
 __extra_import_path__ = ["."]
 
 import gc
+import socket
 
 import pytest
 from directory_fakes import FA, FP, Pool, chain, export, kd, kp
@@ -463,6 +464,102 @@ def test_a_stats_line_on_its_way_never_holds_an_input_back():
         assert d._lat["stats"][0] and len(d._lat["stats"][0]) == 3
     finally:
         server.close()
+
+
+class _OrderDirectory:
+    """A directory that notes the order it handles frames in (the server's priority_inputs scheduling)."""
+
+    def __init__(self):
+        self.seen, self.stats_sliced, self.stats_every_s, self._line = [], False, 60.0, None
+
+    def handle(self, msg, payload=b""):
+        self.seen.append((msg["peer"], msg["op"], msg.get("n")))
+        return []
+
+    def peer_gone(self, peer):
+        self.seen.append((peer, "gone", None))
+        return []
+
+
+def test_priority_inputs_handle_lookups_and_binds_first_and_each_links_frames_in_order():
+    """priority_inputs (env TRTLLM_KV_POOL_DIR_PRIORITY=1; off by default): the frames read are queued per link; a
+    link whose next frame is not bulk (landed, verified, precopy_plan) goes first, the bulk after in arrival order,
+    each link's own frames in their order -- a mover's 200 landings never hold a context rank's lookup or bind back
+    (2175988: lookup p99 8.4 ms round trip, 0.48 ms of it in the directory). A link that closes goes once its frames
+    are handled."""
+    d = _OrderDirectory()
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True,
+                                bulk_slice_s=10.0)
+    try:
+        mover, ctx, gen = (kd._Conn(socket.socketpair()[0], p) for p in ("mv", "ctx", "gen"))
+        for c in (mover, ctx, gen):
+            server._conns[c.peer] = c
+        for i in range(200):
+            server._enqueue(mover, {"op": "landed", "peer": "mv", "n": i}, b"")
+        server._enqueue(gen, {"op": "precopy_plan", "peer": "gen", "n": 0}, b"")
+        server._enqueue(gen, {"op": "gen_end", "peer": "gen", "n": 1}, b"")
+        server._enqueue(ctx, {"op": "lookup", "peer": "ctx", "n": 0}, b"")
+        server._enqueue(ctx, {"op": "copied", "peer": "ctx", "n": 1}, b"")
+        server._enqueue(ctx, {"op": "bind", "peer": "ctx", "n": 2}, b"")
+        ctx.eof = True  # (its link closed after these: it goes once they are handled)
+        server._dispatch()
+        assert d.seen[0] == ("ctx", "lookup", 0)  # (ahead of 200 landings that came first)
+        assert [x for x in d.seen if x[0] == "ctx"] == [("ctx", "lookup", 0), ("ctx", "copied", 1),
+                                                      ("ctx", "bind", 2), ("ctx", "gone", None)]
+        assert [x[2] for x in d.seen if x[0] == "mv"] == list(range(200))
+        assert [x[1] for x in d.seen if x[0] == "gen"] == ["precopy_plan", "gen_end"]
+        assert d.seen.index(("ctx", "bind", 2)) < d.seen.index(("mv", "landed", 199))
+        assert "ctx" not in server._conns and not server._urgent and not server._bulk
+    finally:
+        server.close()
+
+
+def test_priority_inputs_give_the_links_a_read_after_bulk_slice_s():
+    """The rest goes at most bulk_slice_s at a time: then the server reads its links again (a lookup that came
+    meanwhile goes next), the frames left stay queued in order."""
+    d = _OrderDirectory()
+    server = kd.DirectoryServer(d, "127.0.0.1", 0, log=lambda line: None, stats_s=60.0, priority_inputs=True,
+                                bulk_slice_s=0.0)
+    try:
+        mover = kd._Conn(socket.socketpair()[0], "mv")
+        server._conns["mv"] = mover
+        for i in range(5):
+            server._enqueue(mover, {"op": "landed", "peer": "mv", "n": i}, b"")
+        server._dispatch()
+        assert [x[2] for x in d.seen] == [0] and server._waiting()  # (one, then back to the links)
+        server._dispatch()
+        assert [x[2] for x in d.seen] == [0, 1]
+    finally:
+        server.close()
+
+
+def test_alloc_extents_takes_the_same_grains_count_in_whole_pages_from_free_extents():
+    """A near-full, fragmented arena (objects of 1-64 two-grain pages, a random share freed): a whole chain's 1,300
+    pages carved from whole extents take as many grains as page by page, only free ones, each page's grains in one
+    run, every run inside a segment -- and in fewer runs."""
+    import copy
+    import random
+    for seed in range(4):
+        rng = random.Random(seed)
+        a = kd.GrainArena("m0", 0, 16, 4096)
+        held = []
+        while a.free > 64:
+            r = a.alloc(min(rng.randint(1, 64), a.free // 2), 2)
+            if r is None:
+                break
+            held.append(r)
+        rng.shuffle(held)
+        while a.free < (0.02 + 0.03 * seed) * a.total and held:
+            a.release(held.pop())
+        free_before = {(st // a.gps, st % a.gps, n) for st, n in a.extents()}
+        page, carved = copy.deepcopy(a), copy.deepcopy(a)
+        carved.extents_first = True
+        pages = min(1300, a.free // 2 - 1)
+        r0, r1 = page.alloc(pages, 2), carved.alloc(pages, 2)
+        assert page.free == carved.free and sum(n for _, _, n in r1) == pages * 2
+        assert all(n % 2 == 0 and 0 <= off and off + n <= a.gps for _, off, n in r1)
+        assert all(any(s == seg and o <= off and off + n <= o + m for s, o, m in free_before) for seg, off, n in r1)
+        assert len(r1) <= len(r0)
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():

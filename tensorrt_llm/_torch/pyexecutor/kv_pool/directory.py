@@ -516,6 +516,10 @@ DEFAULTS = {
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
+    "alloc_extents": False,  # a multi-page object that no one free extent fits gets its pages carved from whole
+    #                          extents, smallest first -- a run an extent, not a take a page (GrainArena.alloc): the
+    #                          same grains free and taken, the same evictions, other grains (env
+    #                          TRTLLM_KV_POOL_ALLOC_EXTENTS=1); False: page by page, as before
     "void_index": True,  # the room valve (`_void_for_room`) looks among the units still landing (`_landing`), not all
     #                      (2b-pull's Grace replay: 520k calls, each a pass over every unit); False: over all, as before
     "stats_sliced": False,  # the server's stats line in parts of at most stats_slice_ms between inputs (yielding to a
@@ -609,6 +613,7 @@ class GrainArena:
         self.owner: Optional[str] = None  # a device arena's rank (its objects go when it leaves)
         self.arena_id = self.machine  # the export's key: the machine, or "<machine>/gpu<d>" for a device arena
         self.reserved = 0  # grains never on the free lists (the export's rings and check areas, a cap)
+        self.extents_first = False  # alloc_extents: a multi-page object's pages carved from whole extents
         for s in range(self.segments):
             self._insert(s * self.gps, self.gps)
         for seg, off, count in reserved:
@@ -708,6 +713,11 @@ class GrainArena:
         if s >= 0:
             runs.append([s, need])
             self.shape["one_run"] += 1
+        elif self.extents_first:
+            left = self._carve_pages(runs, pages, gpp)
+            for _ in range(left * gpp):
+                self._add(runs, self.take(1), 1)
+            self.shape["fragmented" if left else "paged"] += 1
         else:
             split = False
             for _ in range(pages):
@@ -731,6 +741,27 @@ class GrainArena:
             a = seg * self.gps + off
             self.state[a:a + n] = 0
             self.give(a, n)
+
+    def _carve_pages(self, runs: List[List[int]], pages: int, gpp: int) -> int:
+        """alloc_extents: whole pages carved from whole free extents, the smallest bin first (as the page-by-page
+        takes drain them) -- a run an extent, not a take a page (a whole chain's reservation on a near-full,
+        fragmented arena: 1,300 pages in 0.04-0.08 ms, not 0.62, x86; 2179793's gen_end tail spent 5.03 ms in
+        _alloc on Grace). The pages it could not place whole (no extent of gpp left), returned."""
+        left = pages
+        for i in range(gpp.bit_length() - 1, len(self._bins)):
+            while left and self._bins[i]:
+                s = next((x for x in self._bins[i] if self._len[x] >= gpp), -1)
+                if s < 0:
+                    break
+                length = self._remove(s)
+                k = min(length // gpp, left)
+                if length > k * gpp:
+                    self._insert(s + k * gpp, length - k * gpp)
+                self._add(runs, s, k * gpp)
+                left -= k
+            if not left:
+                break
+        return left
 
     def extents(self) -> List[Tuple[int, int]]:
         return sorted(self._len.items())
@@ -1394,6 +1425,7 @@ class Directory:
             if (machine, numa) not in self.arenas and segments > 0:
                 a = self.arenas[(machine, numa)] = GrainArena(machine, numa, segments, seg_bytes // grain,
                                                               reserved.get(numa, ()))
+                a.extents_first = bool(self.alloc_extents)
                 a.forward = (forward.get(numa, []) + [-1] * segments)[:segments]
                 if self.arena_cap_gib > 0:  # a smoke's pressure: what is past the cap is never handed out
                     capped = a.cap(int(self.arena_cap_gib * (1 << 30)) // grain)
@@ -6842,10 +6874,19 @@ def replay(path: str, profile: Optional[str] = None, top: int = 40, stats_s: Opt
 
 
 class _Conn:
-    __slots__ = ("sock", "peer", "inbuf", "out", "closed")
+    __slots__ = ("sock", "peer", "inbuf", "out", "closed", "queue", "eof", "queued")
 
     def __init__(self, sock: socket.socket, peer: str):
         self.sock, self.peer, self.inbuf, self.out, self.closed = sock, peer, bytearray(), deque(), False
+        self.queue: Deque[Tuple[int, dict, bytes]] = deque()  # (arrival, msg, payload): priority_inputs' frames
+        self.eof = False  # (its link closed while frames of it wait: closed once they are handled)
+        self.queued = False  # (its head is in one of the server's heaps)
+
+
+#: The bulk inputs (the movers' pull and check results, the generation ranks' pre-copy plans): with priority_inputs,
+#: a connection whose next frame is not one of these -- a context rank's lookup or bind above all, which its
+#: prefill waits on -- goes first, these after, in arrival order.
+BULK_OPS = frozenset(("landed", "verified", "precopy_plan"))
 
 
 class DirectoryServer:
@@ -6854,13 +6895,24 @@ class DirectoryServer:
 
     def __init__(self, directory: Directory, host: str = "0.0.0.0", port: int = 0, address_file: str = "",
                  tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
-                 freeze_s: float = 2.0, record: Optional["_Recorder"] = None):
+                 freeze_s: float = 2.0, record: Optional["_Recorder"] = None, priority_inputs: bool = False,
+                 bulk_slice_s: float = 0.002):
         self.directory = directory
         self.record = record  # every input to a file (`_Recorder`), off unless given
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
         self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
         self._line_at = 0.0  # when the stats line on its way began (stats_sliced)
+        # priority_inputs (off by default; env TRTLLM_KV_POOL_DIR_PRIORITY=1): the frames read are queued per link and
+        # handled the bulk ones (BULK_OPS: landed, verified, precopy_plan) last -- a link whose next frame is not bulk
+        # first, the bulk in arrival order, each link's own frames in their order; at most bulk_slice_s of bulk
+        # before the links are read again (2175988: a ctx rank's lookup p99 8.4 ms round trip, 0.48 ms of it in
+        # the directory). The directory decides as ever: on the inputs in the order handled -- recorded so, a
+        # replay is exact.
+        self.priority_inputs, self.bulk_slice_s = bool(priority_inputs), float(bulk_slice_s)
+        self._urgent: List[Tuple[int, str]] = []  # heaps of (arrival of a link's head frame, link)
+        self._bulk: List[Tuple[int, str]] = []
+        self._arrival = itertools.count()
         self._logger = None if log else _LineWriter(sys.stderr)  # (a line is its writer thread's to write)
         if self._logger is not None:
             atexit.register(self._logger.flush, 5.0)  # (a death's last lines too)
@@ -6893,7 +6945,9 @@ class DirectoryServer:
         next_stats = time.monotonic() + self.stats_s
         next_freeze = time.monotonic() + self.freeze_s
         while not self._stop:
-            events = self._sel.select(timeout=max(0.0, min(next_tick - time.monotonic(), self.tick_s)))
+            waiting = bool(self._urgent or self._bulk)
+            events = self._sel.select(timeout=0.0 if waiting else
+                                      max(0.0, min(next_tick - time.monotonic(), self.tick_s)))
             for key, mask in events:
                 if key.data is None:
                     self._accept()
@@ -6903,6 +6957,9 @@ class DirectoryServer:
                     self._read(c)
                 if mask & selectors.EVENT_WRITE and not c.closed:
                     self._write(c)
+            if self._urgent or self._bulk:
+                self._dispatch()
+            busy = bool(events) or bool(self._urgent or self._bulk)
             now = time.monotonic()
             if now >= next_tick:
                 next_tick = now + self.tick_s
@@ -6920,7 +6977,7 @@ class DirectoryServer:
                     self.log(self.directory.stats_line())
                 self.directory._took("stats", time.perf_counter() - t0)  # (on this one thread, as long as a message)
             if getattr(self.directory, "_line", None) is not None:
-                self._stats_parts(idle=not events, now=now)
+                self._stats_parts(idle=not busy, now=now)
             if now >= next_freeze:  # what survived since: out of every pass (the tables hold no cycles -- nothing
                 next_freeze = now + self.freeze_s  # frozen is garbage the reference counts would not free)
                 gc.freeze()
@@ -6939,8 +6996,9 @@ class DirectoryServer:
             self.log(line)
 
     def _waiting(self) -> bool:
-        """An input waits: a frame, a connection, a departure (or output to write)."""
-        return bool(self._sel.select(0))
+        """An input waits: a frame queued (priority_inputs) or on a link, a connection, a departure (or output to
+        write)."""
+        return bool(self._urgent or self._bulk) or bool(self._sel.select(0))
 
     def _accept(self) -> None:
         try:
@@ -6962,6 +7020,13 @@ class DirectoryServer:
         except OSError:
             data = b""
         if not data:
+            if c.queue:
+                c.eof = True  # (what it sent before goes first)
+                try:
+                    self._sel.unregister(c.sock)
+                except (KeyError, ValueError):
+                    pass
+                return
             self._close(c)
             return
         c.inbuf += data
@@ -6983,15 +7048,54 @@ class DirectoryServer:
             del c.inbuf[:end]
             self.counts["frames_in"] += 1
             msg["peer"] = c.peer
-            at = (time.monotonic(), time.time())  # (the time it is handled at, and recorded with)
-            if self.record is not None:
-                self.record.put({"k": "msg", "t": at[0], "w": at[1], "msg": msg}, payload)
-            try:
-                out = self._at(at, self.directory.handle, msg, payload)
-            except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
-                self.log(f"[kv-pool directory] {c.peer} {msg.get('op')}: {type(exc).__name__}: {exc}")
-                raise
-            self._route(out)
+            if self.priority_inputs:
+                self._enqueue(c, msg, payload)
+                continue
+            self._handle_frame(c, msg, payload)
+
+    def _enqueue(self, c: _Conn, msg: dict, payload: bytes) -> None:
+        c.queue.append((next(self._arrival), msg, payload))
+        if not c.queued:
+            self._push_head(c)
+
+    def _push_head(self, c: _Conn) -> None:
+        arrival, msg, _ = c.queue[0]
+        heapq.heappush(self._bulk if msg.get("op") in BULK_OPS else self._urgent, (arrival, c.peer))
+        c.queued = True
+
+    def _dispatch(self) -> None:
+        """priority_inputs: the queued frames -- every frame at a link's head that is not bulk first, the bulk by
+        arrival for at most bulk_slice_s (one at least; then the links are read again), each link's frames in
+        their order."""
+        deadline, bulk = time.perf_counter() + self.bulk_slice_s, False
+        while self._urgent or self._bulk:
+            urgent = bool(self._urgent)
+            if not urgent and bulk and time.perf_counter() >= deadline:
+                return  # (one of the rest at least a call: they always move)
+            bulk = bulk or not urgent
+            _, peer = heapq.heappop(self._urgent if urgent else self._bulk)
+            c = self._conns.get(peer)
+            if c is None or not c.queue:
+                continue
+            c.queued = False
+            _, msg, payload = c.queue.popleft()
+            if not c.closed:
+                self._handle_frame(c, msg, payload)
+            if c.queue:
+                self._push_head(c)
+            elif c.eof:
+                self._close(c)
+
+    def _handle_frame(self, c: _Conn, msg: dict, payload: bytes) -> None:
+        at = (time.monotonic(), time.time())  # (the time it is handled at, and recorded with)
+        if self.record is not None:
+            self.record.put({"k": "msg", "t": at[0], "w": at[1], "msg": msg}, payload)
+        try:
+            out = self._at(at, self.directory.handle, msg, payload)
+        except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
+            self.log(f"[kv-pool directory] {c.peer} {msg.get('op')}: {type(exc).__name__}: {exc}")
+            raise
+        self._route(out)
 
     def _at(self, at: Tuple[float, float], fn, *args):
         """`fn(*args)` -- the directory's handle, tick or peer_gone (or a test's wrapper of one) -- with its clocks
@@ -7153,6 +7257,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["move_used_only"] = False  # A/B only: moves take the whole grant again (I60's hole)
     if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
+    if os.environ.get("TRTLLM_KV_POOL_ALLOC_EXTENTS", "").strip() == "1" and "alloc_extents" not in options:
+        options["alloc_extents"] = True  # a multi-page object's pages carved from whole extents (off: page by page)
     if os.environ.get("TRTLLM_KV_POOL_STATS_SLICED", "").strip() == "1" and "stats_sliced" not in options:
         options["stats_sliced"] = True  # the stats line in parts between inputs (off: at once, as before)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
@@ -7184,7 +7290,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     record = _Recorder(args.record, {"fingerprint": args.fingerprint, "arenas": arenas, "options": options,
                                      "code": code_digest()},
                        int(args.record_gib * (1 << 30))) if args.record else None
-    server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record)
+    server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record,
+                             priority_inputs=os.environ.get("TRTLLM_KV_POOL_DIR_PRIORITY", "").strip() == "1")
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
     gc_probe()

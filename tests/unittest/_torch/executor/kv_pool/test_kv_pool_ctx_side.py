@@ -159,6 +159,7 @@ def test_a_later_turn_loads_the_bytes_an_earlier_turn_wrote_from_both_machines_a
     stats = w.pool.stats()  # the G1 readouts
     assert stats["load_blocks"]["le_32"] == 1 and stats["loads_over_992_blocks"] == 0
     assert stats["lookup_p99_ms"] is not None and stats["load_copy_ms"]["n"] == 1
+    assert stats["bind_p99_ms"] is not None and stats["ms"]["bind"]["n"] >= 1  # (G1b-7b: the bind round trip)
     assert stats["load_readback_ms"]["n"] == 1 and stats["load_check_ms"]["n"] == 1
     assert stats["recomputed_owned_blocks"] == 0 and stats["recomputed_on_gen_blocks"] == 0
 
