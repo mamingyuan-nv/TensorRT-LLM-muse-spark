@@ -507,6 +507,10 @@ DEFAULTS = {
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
+    "alloc_extents": False,  # a multi-page object that no one free extent fits gets its pages carved from whole
+    #                          extents, smallest first -- a run an extent, not a take a page (GrainArena.alloc): the
+    #                          same grains free and taken, the same evictions, other grains (env
+    #                          TRTLLM_KV_POOL_ALLOC_EXTENTS=1); False: page by page, as before
     "void_index": True,  # the room valve (`_void_for_room`) looks among the units still landing (`_landing`), not all
     #                      (2b-pull's Grace replay: 520k calls, each a pass over every unit); False: over all, as before
     "stats_sliced": False,  # the server's stats line in parts of at most stats_slice_ms between inputs (yielding to a
@@ -600,6 +604,7 @@ class GrainArena:
         self.owner: Optional[str] = None  # a device arena's rank (its objects go when it leaves)
         self.arena_id = self.machine  # the export's key: the machine, or "<machine>/gpu<d>" for a device arena
         self.reserved = 0  # grains never on the free lists (the export's rings and check areas, a cap)
+        self.extents_first = False  # alloc_extents: a multi-page object's pages carved from whole extents
         for s in range(self.segments):
             self._insert(s * self.gps, self.gps)
         for seg, off, count in reserved:
@@ -699,6 +704,11 @@ class GrainArena:
         if s >= 0:
             runs.append([s, need])
             self.shape["one_run"] += 1
+        elif self.extents_first:
+            left = self._carve_pages(runs, pages, gpp)
+            for _ in range(left * gpp):
+                self._add(runs, self.take(1), 1)
+            self.shape["fragmented" if left else "paged"] += 1
         else:
             split = False
             for _ in range(pages):
@@ -722,6 +732,27 @@ class GrainArena:
             a = seg * self.gps + off
             self.state[a:a + n] = 0
             self.give(a, n)
+
+    def _carve_pages(self, runs: List[List[int]], pages: int, gpp: int) -> int:
+        """alloc_extents: whole pages carved from whole free extents, the smallest bin first (as the page-by-page
+        takes drain them) -- a run an extent, not a take a page (a whole chain's reservation on a near-full,
+        fragmented arena: 1,300 pages in 0.04-0.08 ms, not 0.62, x86; 2179793's gen_end tail spent 5.03 ms in
+        _alloc on Grace). The pages it could not place whole (no extent of gpp left), returned."""
+        left = pages
+        for i in range(gpp.bit_length() - 1, len(self._bins)):
+            while left and self._bins[i]:
+                s = next((x for x in self._bins[i] if self._len[x] >= gpp), -1)
+                if s < 0:
+                    break
+                length = self._remove(s)
+                k = min(length // gpp, left)
+                if length > k * gpp:
+                    self._insert(s + k * gpp, length - k * gpp)
+                self._add(runs, s, k * gpp)
+                left -= k
+            if not left:
+                break
+        return left
 
     def extents(self) -> List[Tuple[int, int]]:
         return sorted(self._len.items())
@@ -1384,6 +1415,7 @@ class Directory:
             if (machine, numa) not in self.arenas and segments > 0:
                 a = self.arenas[(machine, numa)] = GrainArena(machine, numa, segments, seg_bytes // grain,
                                                               reserved.get(numa, ()))
+                a.extents_first = bool(self.alloc_extents)
                 a.forward = (forward.get(numa, []) + [-1] * segments)[:segments]
                 if self.arena_cap_gib > 0:  # a smoke's pressure: what is past the cap is never handed out
                     capped = a.cap(int(self.arena_cap_gib * (1 << 30)) // grain)
@@ -7109,6 +7141,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         #                                     NIC loopback pull), read once
     if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
+    if os.environ.get("TRTLLM_KV_POOL_ALLOC_EXTENTS", "").strip() == "1" and "alloc_extents" not in options:
+        options["alloc_extents"] = True  # a multi-page object's pages carved from whole extents (off: page by page)
     if os.environ.get("TRTLLM_KV_POOL_STATS_SLICED", "").strip() == "1" and "stats_sliced" not in options:
         options["stats_sliced"] = True  # the stats line in parts between inputs (off: at once, as before)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:

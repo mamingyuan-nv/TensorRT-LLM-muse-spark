@@ -533,6 +533,35 @@ def test_priority_inputs_give_the_links_a_read_after_bulk_slice_s():
         server.close()
 
 
+def test_alloc_extents_takes_the_same_grains_count_in_whole_pages_from_free_extents():
+    """A near-full, fragmented arena (objects of 1-64 two-grain pages, a random share freed): a whole chain's 1,300
+    pages carved from whole extents take as many grains as page by page, only free ones, each page's grains in one
+    run, every run inside a segment -- and in fewer runs."""
+    import copy
+    import random
+    for seed in range(4):
+        rng = random.Random(seed)
+        a = kd.GrainArena("m0", 0, 16, 4096)
+        held = []
+        while a.free > 64:
+            r = a.alloc(min(rng.randint(1, 64), a.free // 2), 2)
+            if r is None:
+                break
+            held.append(r)
+        rng.shuffle(held)
+        while a.free < (0.02 + 0.03 * seed) * a.total and held:
+            a.release(held.pop())
+        free_before = {(st // a.gps, st % a.gps, n) for st, n in a.extents()}
+        page, carved = copy.deepcopy(a), copy.deepcopy(a)
+        carved.extents_first = True
+        pages = min(1300, a.free // 2 - 1)
+        r0, r1 = page.alloc(pages, 2), carved.alloc(pages, 2)
+        assert page.free == carved.free and sum(n for _, _, n in r1) == pages * 2
+        assert all(n % 2 == 0 and 0 <= off and off + n <= a.gps for _, off, n in r1)
+        assert all(any(s == seg and o <= off and off + n <= o + m for s, o, m in free_before) for seg, off, n in r1)
+        assert len(r1) <= len(r0)
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:
