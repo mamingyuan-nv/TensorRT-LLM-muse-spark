@@ -457,7 +457,21 @@ def _join_pending_page_reads(executor, requests) -> None:
         return
     stream = (getattr(getattr(executor, "kv_cache_manager", None), "_stream", None)
               or getattr(executor, "execution_stream", None))
-    join([request.py_request_id for request in requests], stream)
+    joined = join([request.py_request_id for request in requests], stream)
+    if isinstance(joined, int) and joined > 0:  # guard 5 at work: the stream waits for that many read-backs
+        _note_pool_executor("page_read_joins", joined)
+
+
+def _note_pool_executor(key: str, n: int = 1, pool=None) -> None:
+    """The unified KV pool's landed-after-H2D guards, the executor's half, counted on the context pool's stats line
+    (CtxPool.note_executor: guard_commit_unheld, verdict_restarts, page_read_joins) for stage 2b's readout. Only ever
+    called in that mode; nothing for a pool without the counters."""
+    if pool is None:
+        from .kv_pool.ctx_side import active
+        pool = active()
+    note = getattr(pool, "note_executor", None)
+    if note is not None:
+        note(key, n)
 
 
 #: The image whose KVCacheManagerV2 wrapper (kv_cache_manager_v2.py: built into the image, never overlaid) has the
@@ -4816,16 +4830,23 @@ class PyExecutor:
         if good:
             wanted = set(good)
             for request in self.active_requests:
-                if request.py_request_id in wanted and _release_commit_hold(request, VERDICT_HOLD):
+                if request.py_request_id not in wanted:
+                    continue
+                if _release_commit_hold(request, VERDICT_HOLD):
                     # Guard 3: what it computed so far reaches the reuse tree now (nothing while another holder,
                     # an unsettled in-pass landing, remains: its settle commits then).
                     self.kv_cache_manager.commit_held_context(request)
+                else:  # its verdict came with no hold on its commits: its blocks may have reached the tree first
+                    _note_pool_executor("guard_commit_unheld", pool=pool)
         bad = take()
         if bad:
             wanted = set(bad)
             for request in self.active_requests:
                 if request.py_request_id in wanted and not isinstance(getattr(request, "py_restart_pending", None),
                                                                       str):
+                    holds = getattr(request, "py_commit_holds", None)
+                    if not (isinstance(holds, set) and VERDICT_HOLD in holds):
+                        _note_pool_executor("guard_commit_unheld", pool=pool)
                     request.py_restart_pending = "its pool load's read-back verdict was bad"
                     pending[request.py_request_id] = request
         if not pending:
@@ -4868,6 +4889,7 @@ class PyExecutor:
             pending.pop(request.py_request_id, None)
         why = request.py_restart_pending
         request.py_restart_pending = None
+        _note_pool_executor("verdict_restarts")  # (take_bad_verdicts' and the send gate's alike)
         self._restart_failed_landings([request], why)
 
     def _kv_pool_after_launch(self) -> None:

@@ -24,7 +24,10 @@ while `commit_held`: an unsettled landing ticket or any commit hold). The rules:
 verdict is pending; every request that is not cancelled ends with its blocks in the reuse tree; none is left holding.
 Ablations, each caught in every seed: the hold never taken at dispatch (commits before the verdict); the removal
 skipped on a failure path -- the connector's failed-load restart, the release every restart and cancellation goes
-through -- (those requests' recomputed blocks never reach the tree); a good verdict that does not let go.
+through -- (those requests' recomputed blocks never reach the tree); a good verdict that does not let go. And the
+executor's guard counters for stage 2b's readout (CtxPool.note_executor): guard_commit_unheld stays 0 and, without the
+hold, counts every verdict; verdict_restarts counts every bad verdict's restart; page_read_joins the read-backs a join
+made the stream wait for.
 """
 
 import random
@@ -72,9 +75,16 @@ class Connector:
 
 class Pool:
     landed_after_h2d = True
+    EXECUTOR_KEYS = ("guard_commit_unheld", "verdict_restarts", "page_read_joins")
 
     def __init__(self):
         self.good, self.bad = [], []
+        self.counts = dict.fromkeys(self.EXECUTOR_KEYS, 0)
+
+    def note_executor(self, key, n=1):  # CtxPool.note_executor: only its three keys
+        if key not in self.counts:
+            raise KeyError(key)
+        self.counts[key] += n
 
     def take_good_verdicts(self):
         out, self.good = self.good, []
@@ -221,15 +231,24 @@ def run_world(monkeypatch, seed):
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_no_block_reaches_the_tree_before_its_verdict_and_every_one_does_after(monkeypatch, seed):
-    early, not_in_tree, holding = run_world(monkeypatch, seed)
+    world = World(monkeypatch, random.Random(seed))
+    early, not_in_tree, holding = world.run()
     assert (early, not_in_tree, holding) == ([], [], [])
+    # The guard counters on the context pool's stats line: no verdict met an unheld request; one restart per bad
+    # verdict, the executor's and the send gate's alike.
+    restarts = sum(1 for kind in world.kind.values() if kind in ("bad", "gate"))
+    assert world.pool.counts == {"guard_commit_unheld": 0, "verdict_restarts": restarts, "page_read_joins": 0}
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_ablation_the_hold_never_taken_at_dispatch_is_caught(monkeypatch, seed):
+    """Caught twice: blocks committed before their verdict, and guard_commit_unheld on the stats line (every good and
+    bad verdict finds its request unheld)."""
     monkeypatch.setattr(PyExecutor, "_kv_pool_hold_verdicts", lambda self: None)
-    early, _not_in_tree, _holding = run_world(monkeypatch, seed)
-    assert early != []
+    world = World(monkeypatch, random.Random(seed))
+    early, _not_in_tree, _holding = world.run()
+    verdicts = sum(1 for kind in world.kind.values() if kind in ("good", "bad"))
+    assert early != [] and world.pool.counts["guard_commit_unheld"] == verdicts
 
 
 @pytest.mark.parametrize("path", ["_restart_failed_connector_loads", "_free_request_resources"])
@@ -261,3 +280,20 @@ def test_without_the_mode_nothing_is_held():
     assert not getattr(ex.active_requests[0], "py_commit_holds", None)
     ex.kv_connector_manager.worker = SimpleNamespace()  # a worker without the hook
     PyExecutor._kv_pool_hold_verdicts(ex)
+
+
+@pytest.mark.parametrize("joined", [0, 2])
+def test_the_joins_that_made_the_stream_wait_are_counted(monkeypatch, joined):
+    """page_read_joins: the read-backs a context update or a release actually made the KV cache manager's stream wait
+    for (guard 5 at work); a join with nothing pending adds nothing."""
+    pool = Pool()
+    ctx_side = SimpleNamespace(active=lambda: pool)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.pyexecutor.kv_pool.ctx_side", ctx_side)
+    import tensorrt_llm._torch.pyexecutor.kv_pool as kv_pool_package
+
+    monkeypatch.setattr(kv_pool_package, "ctx_side", ctx_side, raising=False)
+    worker = SimpleNamespace(join_pending_page_reads=lambda ids, stream: joined)
+    ex = SimpleNamespace(kv_connector_manager=SimpleNamespace(worker=worker),
+                         kv_cache_manager=SimpleNamespace(_stream="kv-stream"))
+    pe._join_pending_page_reads(ex, [Request(1)])
+    assert pool.counts["page_read_joins"] == joined
