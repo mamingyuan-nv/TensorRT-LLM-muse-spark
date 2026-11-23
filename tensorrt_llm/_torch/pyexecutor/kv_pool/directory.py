@@ -5137,8 +5137,10 @@ class Directory:
                     busy.update(keys)
                     break
                 q = self._pull_queue.get(key)
-                while q and not self._pullable(q[0]):
-                    q.popleft()
+                while q and not (self._pullable(q[0]) and self._pull_wanted(q[0])):
+                    if self._pullable(q[0]):  # pull_lazy: its chain is not selected (any more) -- a queued segment
+                        self._count("pull_queue_unwanted")  # that a gen move gave to another request, say: queued
+                    q.popleft()  # again when its chain is selected (`_lazy_check`)
                 if not q:
                     busy.add(key)
                     continue
