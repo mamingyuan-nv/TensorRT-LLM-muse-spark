@@ -16,11 +16,12 @@
 
 The M1x3 prep agent's sample of GL16-11 (job 2116487; its superseded_ends/export_sample.py), committed compacted
 (data/kv_pool_rollback_sample.jsonl.gz: each query's block ids as runs of consecutive ids, tree ids anonymized; the
-original, with `hashes` lists, is read just as well through KVPOOL_ROLLBACK_SAMPLE): 11 whole session trees, 2,112
-requests in event order -- each request's query at its start (its prompt's 64-token block ids) and its insert once its
-prompt is saved -- with the resume a mainline-like lookup gives it: `resume_r10` (an end at most 10 blocks of 64
-tokens -- 640 tokens, mainline's TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL_TOKENS -- below the request's match point
-holds its window, so it resumes at the match point; else the deepest end on its path).
+original, with `hashes` lists, is read just as well through KVPOOL_ROLLBACK_SAMPLE; KVPOOL_ROLLBACK_FULL=1: the whole
+run's, FULL_ENV): 11 whole session trees, 2,112 requests in event order -- each request's query at its start (its
+prompt's 64-token block ids) and its insert once its prompt is saved -- with the resume a mainline-like lookup gives
+it: `resume_r10` (an end at most 10 blocks of 64 tokens -- 640 tokens, mainline's
+TRTLLM_MOONCAKE_STORE_WINDOW_REWIND_TAIL_TOKENS -- below the request's match point holds its window, so it resumes at
+the match point; else the deepest end on its path).
 
 The replay: one real Directory a tree (the client's cache-bust marker: trees share nothing), each 64-token block two
 pool blocks of 32 tokens (chain hashes over the block ids), each insert a whole turn through the directory's protocol
@@ -48,8 +49,15 @@ from tensorrt_llm._torch.pyexecutor.kv_pool.ctx_side import end_tail  # noqa: E4
 pytestmark = pytest.mark.cpu_only
 
 SAMPLE_ENV = "KVPOOL_ROLLBACK_SAMPLE"  # another sample of the same format (`hashes` lists or `runs`)
-SAMPLE = os.environ.get(SAMPLE_ENV) or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data",
-                                                    "kv_pool_rollback_sample.jsonl.gz")
+#: The whole run (blocker #7's parity, off unless 1): GL16-11's every tree and request -- 1,821 trees, 112,062
+#: requests (data/kv_pool_rollback_full.jsonl.gz, the same export over every tree, compacted alike) -- instead of the
+#: 11-tree sample; the report adds the scored window apart (phase "profiling"). Minutes, not seconds: the jhb CPU
+#: runner's, not the laptop's suite.
+FULL_ENV = "KVPOOL_ROLLBACK_FULL"
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+SAMPLE = os.environ.get(SAMPLE_ENV) or os.path.join(
+    DATA, "kv_pool_rollback_full.jsonl.gz" if os.environ.get(FULL_ENV, "").strip() == "1" else
+    "kv_pool_rollback_sample.jsonl.gz")
 TAIL = 20  # pool blocks: 640 tokens of 32-token blocks (mainline's WINDOW_REWIND_TAIL_TOKENS=640)
 SPLIT = 2  # pool blocks per 64-token dataset block
 
@@ -89,7 +97,7 @@ def register(pool: Pool, rid: str, c: bytes, tail=None) -> None:
 
 def replay(path: str, tail: int):
     """Every tree of the sample through its own Directory; per query (pool resume, expected, no-tail expected), and
-    the own tail every end registered with."""
+    per insert (with the tail) its own tail and whether its end registered whole."""
     rows, trees, tails = [], {}, []
     with gzip.open(path, "rt") as f:
         events = [json.loads(line) for line in f]
@@ -109,32 +117,51 @@ def replay(path: str, tail: int):
                 want = min(SPLIT * int(e["resume_r10"]), n - 1)
                 plain = min(SPLIT * int(e["end_on_path"]), n - 1)
                 rows.append(dict(idx=e["idx"], n=n, got=int(got["resume"]), want=want, plain=plain,
-                                 tail_unit=got.get("unit"), rollback=int(e.get("rollback_r10") or 0)))
+                                 tail_unit=got.get("unit"), rollback=int(e.get("rollback_r10") or 0),
+                                 phase=e.get("phase")))
                 resumed[rid] = int(got["resume"])
             elif e["ev"] == "insert" and rid in chains:
                 n = len(chains[rid]) // 16
                 own = end_tail(TAIL, n, resumed[rid]) if tail else None  # what its turn computed, at most 20
                 register(pool, rid, chains[rid], own)
                 if own is not None:
-                    tails.append(own)
+                    tails.append((own, pool.unit(chains[rid], n) is not None))
         trees[tree] = dict(pool.d.counts)
     return rows, trees, tails
 
 
+POOL_BLOCK_TOKENS = 32
+
+
 def report(rows):
+    """The share of resumes that differ from mainline's, the rewind requests served, and what the differences cost:
+    blocks (and tokens, 32 a pool block) the pool resumes short of mainline (recomputed) or past it; with phases in
+    the sample (the whole run's), the same for the scored ones."""
     diff = [r for r in rows if r["got"] != r["want"]]
     rolled = [r for r in rows if r["want"] != r["plain"]]
-    return {"queries": len(rows), "differ": len(diff), "differ_share": round(len(diff) / max(1, len(rows)), 5),
-            "rollback_queries": len(rolled), "rollback_got": sum(1 for r in rolled if r["got"] == r["want"]),
-            "tail_resumes": sum(1 for r in rows if r["tail_unit"] is not None),
-            "examples": [{k: r[k] for k in ("idx", "n", "got", "want", "plain")} for r in diff[:8]]}
+    short = sum(r["want"] - r["got"] for r in diff if r["got"] < r["want"])
+    out = {"queries": len(rows), "differ": len(diff), "differ_share": round(len(diff) / max(1, len(rows)), 5),
+           "rollback_queries": len(rolled), "rollback_got": sum(1 for r in rolled if r["got"] == r["want"]),
+           "tail_resumes": sum(1 for r in rows if r["tail_unit"] is not None),
+           "short_blocks": short, "short_tokens": short * POOL_BLOCK_TOKENS,
+           "past_blocks": sum(r["got"] - r["want"] for r in diff if r["got"] > r["want"]),
+           "mainline_tokens": sum(r["want"] for r in rows) * POOL_BLOCK_TOKENS,
+           "examples": [{k: r[k] for k in ("idx", "n", "got", "want", "plain")} for r in diff[:8]]}
+    phases = {r["phase"] for r in rows if r.get("phase")}
+    if "profiling" in phases:  # the whole run's sample: the scored window apart
+        scored = [r for r in rows if r.get("phase") == "profiling"]
+        out["scored"] = {k: v for k, v in report([dict(r, phase=None) for r in scored]).items() if k != "examples"}
+    return out
 
 
 def test_the_pool_lookup_resumes_where_mainline_does_on_the_recorded_sequence():
     """With every end's own tail (the short turns' ends hold less than 20 blocks): the resumes still are mainline's."""
-    rows, _, tails = replay(SAMPLE, TAIL)
+    rows, trees, ends = replay(SAMPLE, TAIL)
+    tails = [t for t, _ in ends]
     out = dict(report(rows), ends=len(tails), short_tail_ends=sum(1 for t in tails if t < TAIL),
                short_tail_share=round(sum(1 for t in tails if t < TAIL) / max(1, len(tails)), 5),
+               short_tail_registered=sum(1 for t, whole in ends if t < TAIL and whole),
+               short_tail_given_up=sum(c.get("short_tail_ends", 0) for c in trees.values()),
                short_tail_hist={f"le_{b}": sum(1 for t in tails if t < TAIL and t <= b and t > b - 4)
                                 for b in (3, 7, 11, 15, 19)})
     print("\nROLLBACK PARITY", json.dumps(out))
