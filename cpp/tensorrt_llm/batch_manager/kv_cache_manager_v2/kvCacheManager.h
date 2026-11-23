@@ -143,6 +143,22 @@ public:
     CommittedDropCounts dropCommittedBlocks(
         ReuseScope const& reuseScope, TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges);
 
+    // For blocks [beg, end) of blockRanges along the same path, every life cycle's committed page takes priority
+    // `priority`: a queued page is requeued under it (its LRU place among that priority's pages: now), a page a
+    // request holds keeps it for when it is released. A block whose page is gone (evicted, or its slot borrowed)
+    // is only counted among matched blocks. Counts: matched_blocks, requeued, held, unqueued, unchanged.
+    struct CommittedPriorityCounts
+    {
+        int matchedBlocks{0};
+        int requeued{0};
+        int held{0};
+        int unqueued{0};
+        int unchanged{0};
+    };
+
+    CommittedPriorityCounts reprioritizeCommittedBlocks(ReuseScope const& reuseScope, TokenSpan tokens,
+        bool knownNoDigest, std::vector<int> const& blockRanges, Priority priority);
+
     // External pages: GPU slots lent to an owner outside the radix tree and the KvCaches (ExternalPage in page.h,
     // StorageManager::borrowExternal and friends). Each takes the exclusive API lock. No other path calls them.
     std::vector<uint64_t> borrowExternalPages(

@@ -769,6 +769,15 @@ class KVCacheManager:
     ) -> dict[str, int]:
         """Drop the committed pages of blocks [beg, end) (pairs in ``block_ranges``) along the full-block
         token path of ``input_tokens`` from the reuse tree, unless a request holds them."""
+    def reprioritize_committed_blocks(
+        self,
+        reuse_scope: ReuseScope | None,
+        input_tokens: Sequence[int],
+        block_ranges: Sequence[int],
+        priority: int,
+    ) -> dict[str, int]:
+        """Give the committed pages of blocks [beg, end) along the path ``priority``: queued ones requeued under it,
+        held ones keep it for their release."""
     def borrow_external_pages(
         self, life_cycle: int, count: int, priority: int, floor: int, stream: int
     ) -> list[int]:

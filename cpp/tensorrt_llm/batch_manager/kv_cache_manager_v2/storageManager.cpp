@@ -801,6 +801,13 @@ CacheTier StorageManager::cacheTier(CacheLevel level) const
 void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot)
 {
     PoolGroupIndex pg = getPoolGroupIndex(level, lc);
+    if (mExternal && level == kHotLevel)
+    {
+        // Whatever the slot held -- a tree page evicted or dropped, a request's page, a lent page given back -- it
+        // stops holding it here, before the slot can be handed out again: a reader that copied the slot on its own
+        // (a readable copy, a lent page) sees the word move (externalGenerations).
+        mExternal->bump(pg, slot.slotId());
+    }
     mLevels.at(level).storage->release(pg, std::move(slot));
 }
 

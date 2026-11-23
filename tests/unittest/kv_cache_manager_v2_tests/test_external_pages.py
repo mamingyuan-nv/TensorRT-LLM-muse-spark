@@ -171,6 +171,133 @@ def test_evictable_pages_below_a_priority_are_what_a_borrow_at_that_floor_may_ta
         manager.shutdown()
 
 
+def _matched(manager: KVCacheManager, tokens, stream) -> int:
+    """Committed tokens the reuse tree still holds along `tokens` (a cache made, resumed, read and closed)."""
+    cache = manager.create_kv_cache(None, tokens)
+    assert cache.resume(stream)
+    try:
+        return cache.num_committed_tokens
+    finally:
+        cache.suspend()
+        cache.close()
+
+
+def _fill(manager: KVCacheManager, stream, extra: int):
+    """An allocation of every free slot plus `extra` pages (evicting the lowest priority first)."""
+    cache = manager.create_kv_cache(None, None)
+    assert cache.resume(stream)
+    assert cache.resize((_stats(manager).free + extra) * TPB)
+    return cache
+
+
+def test_a_hot_slot_release_moves_its_generation_word():
+    """A slot stops holding a tree page -- dropped, or evicted to meet an allocation -- and its word moves before the
+    slot is handed out again: a reader of a readable copy sees it. A page a request holds is not released."""
+    manager = _manager(quota=4 << 20)
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    lc = int(manager.get_layer_group_id(0))
+    try:
+        words, count = _words(manager, lc)
+        a, b = list(range(100, 100 + 8 * TPB)), list(range(500, 500 + 8 * TPB))
+        _commit_chain(manager, a, stream)
+        _commit_chain(manager, b, stream)
+        before = sum(words[i] for i in range(count))
+        assert manager.drop_committed_blocks(None, a, [0, 8])["dropped"] == 8
+        assert sum(words[i] for i in range(count)) == before + 8
+        held = manager.create_kv_cache(None, b)  # a request holds b's pages now
+        assert held.resume(stream) and held.num_committed_tokens == 8 * TPB
+        mid = sum(words[i] for i in range(count))
+        assert manager.drop_committed_blocks(None, b, [0, 8])["held"] == 8
+        assert sum(words[i] for i in range(count)) == mid  # held: not released, no word moved
+        held.suspend()
+        held.close()
+        cache = _fill(manager, stream, 8)  # the free slots, then b's 8 pages evicted
+        assert sum(words[i] for i in range(count)) == mid + 8
+        cache.suspend()
+        cache.close()
+    finally:
+        manager.shutdown()
+
+
+def test_reprioritize_then_evict_follows_the_new_priority():
+    manager = _manager(quota=4 << 20)
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    try:
+        a, b, c = (list(range(o, o + 8 * TPB)) for o in (100, 500, 900))
+        _commit_chain(manager, a, stream)
+        _commit_chain(manager, b, stream)
+        got = manager.reprioritize_committed_blocks(None, a, [0, 8], 90)
+        assert got == {"matched_blocks": 8, "requeued": 8, "held": 0, "unqueued": 0, "unchanged": 0}, got
+        assert manager.reprioritize_committed_blocks(None, a, [0, 8], 90)["unchanged"] == 8
+        cache = _fill(manager, stream, 8)
+        assert _matched(manager, a, stream) == 8 * TPB and _matched(manager, b, stream) == 0  # b (35) went, a (90) stayed
+        cache.suspend()
+        cache.close()
+        _commit_chain(manager, c, stream)
+        assert manager.reprioritize_committed_blocks(None, a, [0, 8], 10)["requeued"] == 8
+        cache = _fill(manager, stream, 8)
+        assert _matched(manager, a, stream) == 0 and _matched(manager, c, stream) == 8 * TPB  # a (10) went before c (35)
+        cache.suspend()
+        cache.close()
+        with pytest.raises(Exception):
+            manager.reprioritize_committed_blocks(None, c, [0], 50)  # ranges come in pairs
+        with pytest.raises(Exception):
+            manager.reprioritize_committed_blocks(None, c, [0, 8], 101)
+    finally:
+        manager.shutdown()
+
+
+def test_reprioritize_a_held_a_borrowed_and_a_racing_page():
+    """A page a request holds keeps the new priority for its release; a page whose slot a borrow took (evicted at the
+    floor) is gone and only counted as not matched; reprioritize racing allocations that evict (two threads, the API
+    lock between them) leaves the manager consistent."""
+    manager = _manager(quota=4 << 20)
+    stream = CudaStream(torch.cuda.Stream().cuda_stream)
+    lc = int(manager.get_layer_group_id(0))
+    try:
+        a, b = list(range(100, 100 + 8 * TPB)), list(range(500, 500 + 8 * TPB))
+        _commit_chain(manager, a, stream)
+        _commit_chain(manager, b, stream)
+        held = manager.create_kv_cache(None, a)
+        assert held.resume(stream) and held.num_committed_tokens == 8 * TPB
+        assert manager.reprioritize_committed_blocks(None, a, [0, 8], 10)["held"] == 8
+        held.suspend()
+        held.close()  # a's pages queue now, at 10
+        cache = _fill(manager, stream, 8)
+        assert _matched(manager, a, stream) == 0 and _matched(manager, b, stream) == 8 * TPB  # a (10, from the hold) went first
+        cache.suspend()
+        cache.close()
+        lent = manager.borrow_external_pages(lc, _stats(manager).free + 8, 80, 80, int(stream))  # b's slots taken
+        assert lent and _matched(manager, b, stream) == 0
+        assert manager.reprioritize_committed_blocks(None, b, [0, 8], 90) == {
+            "matched_blocks": 0, "requeued": 0, "held": 0, "unqueued": 0, "unchanged": 0}
+        manager.release_external_pages(lent, int(stream))
+        stop, errors = threading.Event(), []
+
+        def churn():
+            try:
+                while not stop.is_set():
+                    cache = _fill(manager, stream, 4)
+                    cache.suspend()
+                    cache.close()
+                    _commit_chain(manager, a, stream)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        _commit_chain(manager, a, stream)
+        t = threading.Thread(target=churn)
+        t.start()
+        for i in range(200):
+            manager.reprioritize_committed_blocks(None, a, [0, 8], 90 if i % 2 else 10)
+        stop.set()
+        t.join()
+        assert not errors, errors
+        st = _stats(manager)
+        assert st.free + st.evictable + st.unavailable == st.total
+    finally:
+        manager.shutdown()
+
+
 def test_level_adjustment_refuses_while_external_pages_are_lent():
     manager = _manager()
     stream = CudaStream(torch.cuda.Stream().cuda_stream)

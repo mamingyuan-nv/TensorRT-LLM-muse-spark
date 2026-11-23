@@ -222,10 +222,11 @@ public:
     // ~ExternalPage: the eviction list destroyed a lent page (revocation); bumps the slot's generation.
     void recordRevokedExternal(uint64_t tag, LifeCycleId lc, SlotId slot);
     // The generation words of the hot pool group of `lc`: one uint64 per slot, in slot-id order, in host memory
-    // this manager owns until destroy(). A word grows by one whenever a lent slot stops holding its owner's
-    // bytes -- revoked to meet an allocation (before the slot is handed out again) or given back -- so a
-    // reader that copies a lent slot on its own reads the word before and after and keeps the copy only if
-    // both equal the value the owner published. Created on the first call: (address, number of slots).
+    // this manager owns until destroy(). A word grows whenever its slot stops holding what it held -- a lent slot
+    // revoked or given back, and (releaseSlot) any hot-level slot released: a tree page evicted or dropped, a
+    // request's page freed -- before the slot is handed out again, so a reader that copies a slot on its own
+    // reads the word before and after and keeps the copy only if both equal the value it was told. Created on the
+    // first call (words of a pool group exist from then on): (address, number of slots).
     std::pair<uintptr_t, int64_t> externalGenerations(LifeCycleId lc);
 
     // Ensure the requested free slots exist at this level (evicting pages as needed).

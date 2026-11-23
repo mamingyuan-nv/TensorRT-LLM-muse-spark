@@ -240,6 +240,66 @@ KvCacheManager::CommittedDropCounts KvCacheManager::dropCommittedBlocks(
     return counts;
 }
 
+KvCacheManager::CommittedPriorityCounts KvCacheManager::reprioritizeCommittedBlocks(ReuseScope const& reuseScope,
+    TokenSpan tokens, bool knownNoDigest, std::vector<int> const& blockRanges, Priority priority)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    if (blockRanges.size() % 2 != 0)
+    {
+        throw std::invalid_argument("reprioritizeCommittedBlocks: block ranges come in (begin, end) pairs");
+    }
+    if (priority < kPriorityMin || priority > kPriorityMax)
+    {
+        throw std::invalid_argument("reprioritizeCommittedBlocks: priority out of range");
+    }
+    CommittedPriorityCounts counts{};
+    std::vector<Block*> const blocks = mRadixTree->walkFullBlocks(reuseScope, tokens, knownNoDigest);
+    counts.matchedBlocks = static_cast<int>(blocks.size());
+    for (size_t r = 0; r < blockRanges.size(); r += 2)
+    {
+        int const lo = std::max(blockRanges[r], 0);
+        int const hi = std::min(blockRanges[r + 1], counts.matchedBlocks);
+        for (int b = lo; b < hi; ++b)
+        {
+            Block* const blk = blocks[static_cast<size_t>(b)];
+            for (LifeCycleId lc{0}; lc < mRadixTree->numLifeCycles(); ++lc)
+            {
+                CommittedPage* const page = blk->getPage(lc);
+                if (page == nullptr)
+                {
+                    continue;
+                }
+                if (page->priority == priority)
+                {
+                    ++counts.unchanged;
+                }
+                else if (page->status() != PageStatus::DROPPABLE)
+                {
+                    page->priority = priority; // scheduled under it when the request releases it
+                    ++counts.held;
+                }
+                else if (!page->scheduledForEviction())
+                {
+                    page->priority = priority;
+                    ++counts.unqueued;
+                }
+                else
+                {
+                    // Out of the queue and back in under the new priority, a strong reference across: the queue's
+                    // is the page's only owner, and nothing may drop it in between.
+                    SharedPtr<Page> const keep = page->sharedFromThis();
+                    page->manager->excludeFromEviction(*page);
+                    page->priority = priority;
+                    page->manager->scheduleForEviction(*page);
+                    ++counts.requeued;
+                }
+            }
+        }
+    }
+    return counts;
+}
+
 std::vector<uint64_t> KvCacheManager::borrowExternalPages(
     LifeCycleId lifeCycle, int count, Priority priority, Priority floor, CudaStream stream)
 {

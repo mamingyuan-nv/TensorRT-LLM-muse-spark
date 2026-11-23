@@ -2648,6 +2648,30 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "full-block token path of input_tokens from the reuse tree, unless a request holds them. Returns counts "
             "(matched_blocks, dropped, held, unqueued).")
         .def(
+            "reprioritize_committed_blocks",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                std::vector<int> blockRanges, int priority)
+            {
+                kv::ReuseScope const reuseScope = castReuseScope(std::move(reuseScopeObj));
+                auto const counts = withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        return self->reprioritizeCommittedBlocks(reuseScope, view, knownNoDigest, blockRanges, priority);
+                    });
+                nb::dict out;
+                out["matched_blocks"] = nb::cast(counts.matchedBlocks);
+                out["requeued"] = nb::cast(counts.requeued);
+                out["held"] = nb::cast(counts.held);
+                out["unqueued"] = nb::cast(counts.unqueued);
+                out["unchanged"] = nb::cast(counts.unchanged);
+                return out;
+            },
+            nb::arg("reuse_scope").none(), nb::arg("input_tokens"), nb::arg("block_ranges"), nb::arg("priority"),
+            "Give the committed pages of blocks [beg, end) (block_ranges pairs) along the full-block token path of "
+            "input_tokens priority `priority`: a queued page is requeued under it, a page a request holds keeps it "
+            "for its release. Returns counts (matched_blocks, requeued, held, unqueued, unchanged).")
+        .def(
             "borrow_external_pages",
             [](kv::KvCacheManager& self, int lifeCycle, int count, int priority, int floor, uintptr_t stream)
             { return self.borrowExternalPages(kv::LifeCycleId{lifeCycle}, count, priority, floor, stream); },
