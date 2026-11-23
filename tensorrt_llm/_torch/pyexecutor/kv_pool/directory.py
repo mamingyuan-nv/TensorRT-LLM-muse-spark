@@ -1802,13 +1802,15 @@ class Directory:
             self._backlog_add(s, n)
         return s
 
-    def _to_gen(self, s: _Seg, req: _Req) -> None:
+    def _to_gen(self, s: _Seg, req: _Req, load_moved: bool = False) -> None:
         """The moved segment's owner is the generation rank now; its host copy is released (I2: after the new owner
-        is registered; I3: back to the free list once its readers left). A load-is-move segment (the request's
-        already, `_to_ctx`) has none left."""
+        is registered; I3: back to the free list once its readers left). A load-is-move segment (`load_moved`: the
+        request's already, `_to_ctx`, decided while it was private) has none left: a fork may have registered an end
+        on it since, which then waits for it to land like any end on a generation rank's blocks."""
         if self.record_events:
             src = req.resume.uid if req.resume is not None else None
-            self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n)
+            self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n,
+                        load_move=load_moved)
         h = s.host
         s.owner, s.rid, s.gen, s.host, s.task, s.attempt = GEN, req.rid, req.gen, None, None, 0
         s.gencopy, s.since = None, self.clock()
@@ -2948,7 +2950,7 @@ class Directory:
             if s.start + s.n <= loaded:
                 self._move_bytes -= s.n * self.fa_page_bytes
                 s.move_by = None
-                self._to_gen(s, req)
+                self._to_gen(s, req, load_moved=True)
                 self._count("load_move_handed_blocks", s.n)
             else:  # the context rank did not use (and so may have computed again) what it loaded there
                 self._count("load_move_lost_blocks", s.n)

@@ -88,6 +88,20 @@ every admission needs every page: every held chain is pulled. Checked besides, a
   release   (as above) a held chain's pages are never freed before its pull landed (I24)
 and at the end, nothing held, nothing reserved.
 
+The load-is-move arm (World(load_is_move=True), M4: both topologies, both write-backs): a continuing request's
+context pages become the one copy of the private segments it moves once its load passed every read-back and a pass
+of it ran (its CtxPool's `moved`), the host copies freed; the hand-off gives them to the generation rank. Each page-
+freeing path of 2.7 is injected besides on requests owning what they moved (CANCEL_PATHS, twice each a seed).
+Checked besides:
+  m4_order  (at the moment) a host copy goes only once every read-back of the request's load passed -- as the
+            movers answered them -- and a prefill pass of it ran (I32)
+  m4_dangling (at the moment) once the directory heard a context rank's lost or hand-off, nothing stays owned by
+            that request's pages (I33)
+  m4_freed  (before reuse) a context rank reusing pages that are the one copy of what their request moved has said
+            lost or handoff for it
+  m4_owner, m4_bytes (every few steps) every segment a context request owns is in pages its rank still holds, and
+            they hold its truth
+
 Deterministic per seed: one random source, the world's clock everywhere (the directory's wall too -- its quiet
 schedule; the movers' thread pools are waited for in-line). A failing world writes its trace -- every input of the
 directory at its time, with a digest of each answer -- and `replay(path)` drives it through a fresh directory, every
@@ -170,6 +184,10 @@ LAZY_NIC_FAULT = 0.02
 #: pull_lazy's invariants: nothing of them runs in the d2h world, the lazy arm catches them (and runs I31, the
 #: whole-chain reservation: its destinations roomy here, the directory world's tight one catches it on every seed)
 LAZY_INVARIANTS = ("I23", "I24", "I25", "I26", "I30")
+#: The page-freeing paths of a context request before its hand-off a "cancel" fault takes (spec 2.7; the failed load's
+#: restart is the "restart" fault), at random; the M4 arm also takes each twice on requests owning what they moved.
+CANCEL_PATHS = ("cancelled", "send_failed", "timeout", "error")
+M4_INVARIANTS = ("I32", "I33")
 #: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
 TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
 FAULTS = dict(cancel=0.06, restart=0.05, corrupt=0.07, nan=0.04, gen_cancel=0.05, not_received=0.04,
@@ -298,6 +316,8 @@ class Client:
         return dict(got[0], payload=got[1])
 
     def send(self, op: str, payload: bytes = b"", **fields) -> bool:
+        if op in ("lost", "handoff") and self.peer.startswith("ctx:"):
+            self.w.ctx_said.setdefault(str(fields.get("rid")), set()).add(op)
         self.w.links.send(self.peer, "dir", dict(fields, op=op), payload, extra=self.w.extra_delay(self.peer, op,
                                                                                                     fields))
         return True
@@ -438,6 +458,8 @@ class MoverSim:
                                                int(header["task"])))
             else:
                 op, fields, out = self.mover.run(header, payload, timeout=30)
+            if header["kind"] == "readback":
+                self.w.readbacks.setdefault(str(header.get("rid")), []).append(bool(fields.get("ok")))
             if header["kind"] == "sign" and fields.get("ok") is not None:
                 self.w.check_scan(self, header, fields)
             if header["kind"] == "pull":
@@ -517,6 +539,7 @@ class Turn:
         self.done = False
         self.done_at = 0.0
         self.after: Optional["Turn"] = sess.after  # a fork burst's parent turn: loaded only after it landed
+        self.passes = 0  # prefill passes it ran (M4: what it moved is its own only after the first)
 
 
 class CtxRank:
@@ -549,6 +572,7 @@ class CtxRank:
             local_arena=world.arenas[machine], arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=ring, check=check, mode="unique",
             readback=1.0, threads=False, clock=lambda: world.t, limits=self.limits, pad=pad,
+            load_is_move=world.m4,
             tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5,
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=2.0, retry_s=STEP, retry_max_s=4 * STEP, answer_ttl_s=5.0,
@@ -556,6 +580,7 @@ class CtxRank:
         self.arenas.import_pending()
         self.free_fa, self.free_win = list(range(CTX_SLOTS)), list(range(CTX_SLOTS))
         self.freeing: List[Tuple[List[int], List[int]]] = []
+        self.freed: List[str] = []  # the requests whose pages `freeing` gives back (the M4 check, before their reuse)
         self.turns: List[Turn] = []
 
     def streams(self) -> List[StreamOrderedCopies]:
@@ -651,10 +676,12 @@ class GenRank:
 class World:
 
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
-                 sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h"):
+                 sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
+                 load_is_move: bool = False):
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
+        self.m4 = bool(load_is_move)  # M4: a continuing request's verified pages are its moved segments' one copy
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
@@ -674,7 +701,12 @@ class World:
         self.links = Links(self)
         self.gibps = gibps_for(4, STEP)
         self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
-                              precopy_gibps=self.gibps, **OPTS, **(LAZY_OPTS if self.lazy else {}))
+                              precopy_gibps=self.gibps, load_is_move=self.m4, **OPTS,
+                              **(LAZY_OPTS if self.lazy else {}))
+        self.readbacks: Dict[str, List[bool]] = {}  # rid -> its read-backs' verdicts, as the movers answered them
+        self.ctx_said: Dict[str, set] = {}  # rid -> what its context rank sent of lost / handoff (M4's checks)
+        #: the M4 arm: each page-freeing path twice more, on requests whose pages are the one copy of what they moved
+        self.m4_cancels = [p for p in CANCEL_PATHS for _ in range(2)] if self.m4 else []
         self.lazy_selected: set = set()  # pull_lazy: the chains (directory rids) the directory selected to pull
         self.land_pulled: set = set()  # rids a land pull was ordered for (their chains began landing)
         self.unsafe_rids: set = set()  # rids an unsafe land pull of which left its reservation short (quarantine)
@@ -742,6 +774,7 @@ class World:
         self._rids = itertools.count(1)
         self.fault_plan = [f for f in TURN_FAULTS for _ in range(PLANNED_EACH)] + list(PLANNED_EXTRA)
         self.rng.shuffle(self.fault_plan)
+        self.rng.shuffle(self.m4_cancels)
         self.step_no = 0
         for _ in range(sessions):
             self._new_session(self.sys, 0.0)
@@ -857,6 +890,10 @@ class World:
             if op == "handoff":
                 self.handed.add(rid)
         self._note_landed(landing)
+        if self.m4 and op in ("handoff", "lost") and src.startswith("ctx:") and self._moved_own(rid):
+            scope = f" ({msg.get('scope')})" if msg.get("scope") else ""
+            self.fail("m4_dangling", f"after {rid}'s {op}{scope} the directory still has its pages own blocks "
+                                     f"{self._moved_own(rid)[:4]}: the context rank frees them")
         if op in ("handoff", "lost"):
             self.pinned.pop(rid, None)
         if op == "lost":
@@ -979,10 +1016,12 @@ class World:
                                        "still landing")
             self.count("supersedes")
         elif kind == "move":
-            if not e["private"]:
+            if not e["private"] and not e.get("load_move"):  # (M4's decision was taken while it was private)
                 self.fail("move", f"{e['rid']} moved a segment another end uses too")
             self.moved.setdefault(str(e["rid"]), set()).update(range(e["start"], e["start"] + e["n"]))
             self.count("moves")
+        elif kind == "load_move":
+            self._load_moved(e)
         elif kind == "lazy_select":
             self._lazy_selected(e)
         elif kind == "pull_no_room" and str(e["rid"]) in self.land_pulled and str(e["rid"]) not in self.unsafe_rids \
@@ -993,6 +1032,24 @@ class World:
             self.fail("lazy_drop", f"{e['rid']}'s held finished chain lost blocks [{e['start']}, "
                                    f"{e['start'] + e['n']}) for {e['cause']}: never dropped while held -- a pull "
                                    "waits for room instead")
+
+    def _moved_own(self, rid: str) -> List[int]:
+        """M4: the blocks of `rid`'s segments its `moved` made its own -- their one copy its context pages -- as the
+        directory's tables say now."""
+        return sorted(b for x in self.d.segs.values() if x.owner == "ctx" and x.task is None and x.rid == str(rid)
+                      for b in range(x.start, x.start + x.n))
+
+    def _load_moved(self, e: dict) -> None:
+        """M4 (I32, I14): a host copy goes for a request's move only once every read-back of its load passed -- as the
+        movers answered them -- and a prefill pass of it ran; never at its bind, never for a load still waiting."""
+        rid = str(e["rid"])
+        r = self.turns.get(int(rid)) if rid.isdigit() else None
+        checks = self.readbacks.get(rid, [])
+        if r is None or not checks or not all(checks) or r.passes < 1:
+            self.fail("m4_order", f"{rid}'s host copy of blocks [{e['start']}, {e['start'] + e['n']}) went before its "
+                                  f"load was verified ({len(checks)} read-backs, {sum(checks)} ok) and it computed "
+                                  f"({r.passes if r is not None else '-'} passes): its pages were not the one copy")
+        self.count("load_moves")
 
     def _lazy_selected(self, e: dict) -> None:
         """pull_lazy: a chain is selected only while its rank's room as the directory heard it is short in a pool
@@ -1184,6 +1241,11 @@ class World:
 
     def _ctx_step(self, c: CtxRank) -> None:
         c.pool.complete_saves()  # the pass's copies ran before the next pass reuses its pages (stream order)
+        while c.freed:  # M4: pages about to be reused that are the one copy of what their request moved
+            rid = c.freed.pop()
+            if self._moved_own(rid) and not self.ctx_said.get(rid):
+                self.fail("m4_freed", f"context rank {c.peer} reuses the pages of {rid}, the one copy of blocks "
+                                      f"{self._moved_own(rid)[:4]} it moved, and said neither lost nor handoff")
         while c.freeing:
             fa, win = c.freeing.pop()
             c.free_fa += fa
@@ -1253,6 +1315,7 @@ class World:
             self.count("restarts")
             c.pool.release(t.rid, "restart", keep=True)
             c.freeing.append((t.fa_slots, t.win_slots))
+            c.freed.append(t.drid)
             t.fa_slots, t.win_slots = [], []
             t.state = "gate"
             return
@@ -1265,6 +1328,7 @@ class World:
 
     def _compute(self, c: CtxRank, t: Turn):
         """A chunk of the prefill: its blocks' truth into the device pages, and the pass's saves of them."""
+        t.passes += 1
         chunk = self.rng.randint(2, 6)
         lo, hi = t.cur, min(t.n, t.cur + chunk)
         pages = []
@@ -1282,10 +1346,15 @@ class World:
         return request_transfers(t.rid, pages)
 
     def _verdict(self, c: CtxRank, t: Turn) -> None:
+        path = None
+        if self.m4 and not t.fault and self.m4_cancels and self._moved_own(t.drid):
+            t.fault, path = "cancel", self.m4_cancels.pop()  # its pages are the one copy of what it moved (2.7)
         if t.fault == "cancel":
-            path = self.rng.choice(("cancelled", "send_failed", "timeout", "error"))
+            path = path or self.rng.choice(CANCEL_PATHS)
             if path in ("send_failed", "timeout"):
                 c.pool.note_end(t.rid, path)
+            if self.m4 and self._moved_own(t.drid):
+                self.count(f"m4_freed_{path}")  # the one copy of what it moved goes: its units must go too
             c.pool.release(t.rid, "freed" if path == "error" else path)
             self._ctx_end(c, t, f"cancel_{path}")
             return
@@ -1308,6 +1377,7 @@ class World:
     def _ctx_end(self, c: CtxRank, t: Turn, why: str) -> None:
         c.turns.remove(t)
         c.freeing.append((t.fa_slots, t.win_slots))
+        c.freed.append(t.drid)
         self._turn_done(t, answered=False)
         self.count(f"ctx_{why}")
 
@@ -1348,6 +1418,7 @@ class World:
         c.pool.handoff(t.rid, [("g", g.rank, t.rid)], max_new=t.max_new)
         c.turns.remove(t)
         c.freeing.append((t.fa_slots, t.win_slots))
+        c.freed.append(t.drid)
         t.greq = SimpleNamespace(py_request_id=t.rid, py_prompt_len=t.n * TPB + 1, py_max_new_tokens=t.max_new,
                                  py_decoding_iter=1, is_generation_only_request=True,
                                  py_disaggregated_params=SimpleNamespace(disagg_request_id=t.rid))
@@ -1450,6 +1521,20 @@ class World:
                         self.fail("bytes", f"block {s.start + i} owned by the host is not its truth")
             elif s.owner == kp.GEN and str(s.rid) in self.lost_seen:
                 self.fail("dangling", f"segment at {s.start} is owned by {s.rid}, whose loss the directory processed")
+            elif s.owner == kp.CTX and s.task is None and self.m4:  # M4: the context pages are its one copy
+                r = self.turns.get(int(s.rid)) if str(s.rid).isdigit() else None
+                if r is None or r not in r.ctx.turns:
+                    if r is None or not self.ctx_said.get(str(s.rid)):
+                        self.fail("m4_owner", f"segment at {s.start} is owned by {s.rid}'s context pages, which its "
+                                              "rank gave up without a word")
+                elif len(r.fa_slots) < s.start + s.n:
+                    self.fail("m4_owner", f"segment at {s.start} is owned by {s.rid}'s context pages, which it no "
+                                          "longer holds")
+                else:
+                    for b in range(s.start, s.start + s.n):
+                        if r.ctx.device.read(FA, r.fa_slots[b]) != self.truth.page(FA, r.hashes[b]):
+                            self.fail("m4_bytes", f"block {b} of {s.rid}, its one copy in its context pages, is not "
+                                                  "its truth")
         for u in d.units.values():
             b = 0
             for s in u.path:
@@ -1655,7 +1740,7 @@ SEEDS = range(8)
 #: Ablations the world catches on every seed so far; the others need more exposure -- a fault or a workload shape
 #: that exercises them, never a relaxed check.
 CAUGHT_EVERY_SEED = ("I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8", "I9", "I10", "I11", "I12", "I13", "I14", "I15",
-                     "I16", "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS  # (pull_lazy's in its arm)
+                     "I16", "I17", "I18", "I19", "I20", "I21", "I22") + LAZY_INVARIANTS + M4_INVARIANTS  # (their arms)
 #: What a clean run of the eight seeds exercises, at least once in all of them together (stats of the world).
 EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes", "restarts", "forks", "evictions",
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
@@ -1707,6 +1792,50 @@ def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
     missing = [k for k in LAZY_EXERCISED if not w.d.counts.get(k)]
     assert not missing, f"{topology} seed {seed} did not exercise {missing}: {w.d.counts}"
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "admission_waits")), w.stats
+
+
+#: What the load-is-move arm exercises on every seed (the world's and the directory's counters).
+M4_EXERCISED = ("load_moves", "load_move_handed_blocks", "loads", "handoffs", "gen_done")
+
+
+@pytest.mark.parametrize("writeback", ("d2h", "pull_lazy"))
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_load_is_move_world_keeps_every_invariant(seed, topology, writeback):
+    """M4 on both topologies and both write-backs: every check holds -- a host copy goes only once its request's load
+    passed every read-back and a pass of it ran (m4_order), its context pages hold the truth while they are the one
+    copy (m4_bytes), a context rank that frees them has said lost or handoff (m4_freed, m4_owner), and once the
+    directory heard it nothing stays theirs (m4_dangling) --, continuing requests move what they load, and the hand-off
+    gives it to the generation rank."""
+    w = World(seed, topology=topology, gen_writeback=writeback, load_is_move=True).run()
+    c = w.d.counts
+    print(f"\n[world {topology} {writeback} m4 {seed}] {w.stats}\n[directory] {dict(sorted(c.items()))}")
+    assert w.d.stats()["load_move"]["bytes_now"] == 0  # nothing a context request owns after the drain
+    if writeback == "d2h":  # (pull_lazy's next turns mostly read held chains on their generation ranks: no move)
+        missing = [k for k in M4_EXERCISED if not (w.stats.get(k) or c.get(k))]
+        assert not missing, f"{topology} {writeback} seed {seed} did not exercise {missing}"
+        assert w.d.stats()["load_move"]["bytes_peak"] > 0
+
+
+def test_the_load_is_move_world_frees_moved_pages_on_every_path():
+    """Over the eight G1 seeds: each page-freeing path of spec 2.7 (a cancel fault's four, the M4 arm taking each
+    twice a seed on requests owning what they moved) freed a request whose pages were the one copy of what it moved,
+    and the directory voided what it held -- the lost blocks counted by cause; none of it is ever served stale (the
+    world's bytes checks); and pull_lazy's arm moves too, over its seeds."""
+    freed: Dict[str, int] = {}
+    lost: Dict[str, int] = {}
+    for seed in SEEDS:
+        w = World(seed, load_is_move=True).run()
+        for path in CANCEL_PATHS:
+            freed[path] = freed.get(path, 0) + w.stats.get(f"m4_freed_{path}", 0)
+        for k, v in w.d.counts.items():
+            if k.startswith("load_move_lost_blocks_"):
+                lost[k] = lost.get(k, 0) + v
+    assert all(freed.values()), freed
+    assert {"load_move_lost_blocks_" + ("freed" if p == "error" else p) for p in CANCEL_PATHS} <= set(lost), lost
+    lazy = sum(World(seed, gen_writeback="pull_lazy", load_is_move=True).run().stats.get("load_moves", 0)
+               for seed in SEEDS)
+    assert lazy > 0, "pull_lazy's arm never moved over its eight seeds"
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1858,8 +1987,8 @@ def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
     missed = []
     for seed in SEEDS:
         try:
-            World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) else {})
-                  ).run()
+            World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) else {}),
+                  **({"load_is_move": True} if inv in M4_INVARIANTS else {})).run()
             missed.append(seed)
         except Violation:
             pass
