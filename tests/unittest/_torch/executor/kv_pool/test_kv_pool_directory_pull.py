@@ -39,7 +39,7 @@ __extra_import_path__ = ["."]
 import time
 
 import pytest
-from directory_fakes import FP, Pool, chain, kp, sig_of
+from directory_fakes import FP, Pool, chain, export, kp, sig_of
 
 pytestmark = pytest.mark.cpu_only
 
@@ -521,3 +521,38 @@ def test_in_pull_modes_no_rank_is_ever_planned_a_write(mode, cause):
         lost = "lazy_sig_timeout"  # (its held chains: `_lazy_check`)
     assert p.d.counts.get(lost), p.d.counts
     assert p.unit(c, 8) is None  # its end is void: the next turn recomputes what was lost
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# item 7 (note 81): a pull task of several segments, a verdict per part
+
+
+@pytest.mark.parametrize("parts", [True, False])
+def test_a_multi_part_pull_lands_each_part_on_its_own_verdict(parts):
+    """pull_parts on and m0's mover saying pull_parts: r1's 3 segments go in one pull order, `parts` naming each
+    ([first, count]), its pages, source pages and signatures back to back, its timeout grown by its bytes. The
+    landed's verdict per part: the first and the last read and ok -> the host's; the middle one refused -> pulled
+    again alone. A mover that does not say pull_parts gets a segment a task, as before."""
+    p = pool(pull_parts=True)
+    p.ask({"op": "hello", "peer": "mv:m0", "role": "mover", "machine": "m0", "fingerprint": FP,
+           "export": dict(export("m0", 2, 64), writeback=True, pull_parts=parts)})
+    c = handed(p, "r1", n=12)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 62))})
+    orders = pulls(p)
+    if not parts:
+        assert len(orders) == 3 and not any("parts" in m for m, _ in orders)
+        return
+    (m, payload), = orders
+    assert m["parts"] == [[0, 4], [4, 4], [8, 4]] and len(m["pages"]) == 12
+    assert m["source"]["pages"] == list(range(50, 62)) and kp.unpack_u64(payload) == [
+        sig_of(c[i * H:(i + 1) * H]) for i in range(12)]
+    assert m["timeout_s"] > p.d._pull_timeout_s() and p.d.counts["pull_parts_segments"] == 3
+    p.box.clear()
+    p.send({"op": "landed", "peer": "mv:m0", "task": m["task"], "rid": "r1", "version": m["version"],
+            "group": m["group"], "pages": 12, "pull": "refused", "ok": False, "mismatch": [], "mismatch_pages": 0,
+            "bad": [], "bad_pages": 0, "nonfinite": 0, "regions": [["e4m3", 0]], "read_s": 0.01, "mover": "m0",
+            "parts": [[0, 4, "read", True, 0], [4, 4, "refused", False, 0], [8, 4, "read", True, 0]]})
+    assert p.seg(c, 0).owner == "host" and p.seg(c, 4).owner == "gen" and p.seg(c, 8).owner == "host"
+    assert p.d.counts["pull_part_refused"] == 1 and p.d.counts["pull_landed"] == 1
+    again = [x for x, _ in pulls(p)]
+    assert [x["source"]["pages"] for x in again] == [[54, 55, 56, 57]] and p.d.orphan_bytes() == 0
