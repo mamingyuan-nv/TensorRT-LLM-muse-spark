@@ -327,8 +327,10 @@ def test_the_source_is_registered_at_start_then_lend_source_and_offers_with_the_
                           str(WIN): [ctypes.addressof(r.kvcm.words[WIN]), 32]}
     assert vs["page_bytes"] == {str(FA): PAGE_BYTES[FA], str(WIN): PAGE_BYTES[WIN]} and vs["register_s"] == 0.5
     # free above the 2 % reserve; total; the rank's own in-flight p99 (a quarter of each group): the cap 48 / 24
+    # (and the rank's pace: no step time before 8 steps, the step budget)
     assert offer == {"pages": {str(FA): 48 - 1, str(WIN): 24}, "total": {str(FA): 64, str(WIN): 32},
-                     "inflight_p99": {str(FA): 16, str(WIN): 8}}
+                     "inflight_p99": {str(FA): 16, str(WIN): 8}, "step_s": None,
+                     "step_bytes": vl.DEFAULTS["step_bytes"]}
 
 
 def test_between_offers_a_tick_only_samples_its_in_flight_pages(monkeypatch):
@@ -502,21 +504,62 @@ def test_a_step_calls_the_manager_per_object_and_per_submission_never_per_page_a
 
 
 @pytest.mark.parametrize("whole", [False, True])
-def test_a_move_larger_than_a_step_and_one_that_waited_past_half_its_timeout(whole):
+def test_a_move_larger_than_a_step_and_one_whose_deadline_passed_in_the_queue(whole):
     """A move larger than the step's budget: a page a step by default, alone in its step with whole_moves -- never
-    starved by its size; one that waited past half its timeout is answered unread."""
+    starved by its size; one still queued past its deadline (timeout_s after it came) is answered unread, and one
+    queued past half of it is still copied (2155028: the directory's deadline already covers the queue)."""
     r = lending(step_bytes=PAGE_BYTES[FA], whole_moves=whole)
     r.move(1, [("big", FA, 3, 0)])
     r.move(2, [("late", FA, 1, 40)], timeout_s=1.0)
+    r.move(3, [("half", FA, 1, 50)], timeout_s=2.0)
     r.tick()
     assert r.copier.submits == ([(6, 3 * PAGE_BYTES[FA])] if whole else [(2, PAGE_BYTES[FA])])
-    r.t += 0.6
-    r.tick(3)
+    r.t += 1.1
+    r.tick(4)
     late, = [f for f in r.ops("victim_landed") if f["task"] == 2]
-    assert not late["ok"] and "half its timeout" in late["error"] and r.lender.stats()["expired"] == 1
-    assert len(r.copier.submits) == (1 if whole else 3)
-    big, = [f for f in r.ops("victim_landed") if f["task"] == 1]
-    assert big["ok"] and len(big["objects"][0]["slots"]) == 3
+    assert not late["ok"] and "deadline passed" in late["error"]
+    assert r.lender.stats()["victim_move_expired_dropped"] == 1 and r.lender.stats().get("copy_failed", 0) == 0
+    big, half = ([f for f in r.ops("victim_landed") if f["task"] == t][0] for t in (1, 3))
+    assert big["ok"] and len(big["objects"][0]["slots"]) == 3 and half["ok"]
+    assert len(r.copier.submits) == (2 if whole else 4)  # (big's pages, then half's; late's never)
+
+
+def test_a_move_begun_whose_deadline_passes_stops_and_gives_every_slot_back():
+    """A move begun -- its slots HELD, some of its chunks copied -- whose deadline passes: no more of it is copied,
+    and once its copies in flight ran its slots go back and it answers ok false; not a copy failure."""
+    r = lending(step_bytes=2 * PAGE_BYTES[FA], latency=1)
+    r.move(1, [("slow", FA, 10, 0)], timeout_s=3.0)
+    r.tick(2)  # two chunks of 2 pages submitted
+    assert len(r.copier.submits) == 2 and r.kvcm.state[FA].count("held") == 10
+    r.t += 3.5
+    r.tick(3)
+    out, = r.ops("victim_landed")
+    assert not out["ok"] and "deadline passed" in out["error"]
+    assert len(r.copier.submits) == 2  # nothing more of it went after its deadline
+    st = r.lender.stats()
+    assert st["victim_move_expired_dropped"] == 1 and st.get("copy_failed", 0) == 0
+    assert not r.lender.lent and not r.lender.held and not r.lender.active
+    assert r.kvcm.state[FA].count("held") == 0 and r.kvcm.state[FA].count("queued") == 0
+
+
+def test_the_offer_carries_the_ranks_step_time_and_its_step_budget():
+    """The directory sets a move's deadline by the lender's pace: every offer says the p90 of the interval between
+    ticks (none before 8 of them) and step_bytes."""
+    r = lending(p99_min=1, offer_max_s=0.0)
+    r.tick()
+    first = r.ops("lend_offer")[-1]
+    assert first["step_s"] is None and first["step_bytes"] == vl.DEFAULTS["step_bytes"]
+    for k in range(20):
+        r.t += 2.0 if k % 10 == 9 else 0.8  # every tenth step a long one
+        r.tick()
+    offer = r.ops("lend_offer")[-1]
+    assert offer["step_s"] == pytest.approx(0.8)  # the p90 of 20 intervals, 2 of them 2 s
+    r.t += 2.0
+    r.tick()
+    for _ in range(3):
+        r.t += 2.0
+        r.tick()
+    assert r.ops("lend_offer")[-1]["step_s"] == pytest.approx(2.0)
 
 
 def test_a_12500_page_move_takes_a_step_budget_at_a_time_and_lands_only_after_its_last_chunk():
