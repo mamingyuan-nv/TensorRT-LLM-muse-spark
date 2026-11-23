@@ -2555,6 +2555,32 @@ def test_without_source_last_an_lru_world_lands_chains_on_their_source():
     assert set(_caught("I41", **LRU).values()) == {"source"}
 
 
+#: The valve's world (pull seeds): budgets of P x 0.2 s, held bytes sampled every 0.02 s
+VALVE = {"hold_valve": True, "hold_s": 0.2, "hold_sample_s": 0.02, "hold_committed": True}
+
+
+@pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
+def test_the_committed_trigger_keeps_held_bytes_near_their_budget(seed):
+    """hold_committed: binds go inclusive by what is committed -- every rank's pages not landed and the candidates
+    bound, not handed off --, so the ranks' held bytes stay within 1.5 x the sum of their budgets at p99 (the M1x3
+    report bound), and the trigger worked (sel_hold_committed_chains)."""
+    w = World(seed, options=VALVE).run()
+    ht = w.d.stats()["hold_total"]
+    assert ht["p99"] is not None and ht["p99"] <= 1.5 * ht["budget_bytes"], ht
+    assert w.d.counts.get("sel_hold_committed_chains"), w.d.counts
+
+
+def test_held_alone_lets_held_bytes_overshoot_their_budget():
+    """hold_committed off -- binds go inclusive only once the ranks hold past the budget --: the decodes bound
+    meanwhile end on top of it, past 1.5 x at p99 on some pull seed."""
+    over = []
+    for seed in [s for s in SEEDS if s % 2 == 1]:
+        ht = World(seed, options=dict(VALVE, hold_committed=False)).run().d.stats()["hold_total"]
+        over.append(round((ht["p99"] or 0) / ht["budget_bytes"], 2))
+    print(f"\n[valve] held alone: p99 / budget {over}")
+    assert max(over) > 1.5, over
+
+
 @pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
 def test_a_world_with_the_hold_valve_keeps_every_invariant(seed):
     """The hold valve on, its budget a few pages (pull seeds: P x 0.05 s): every check holds -- among them `hold`, no

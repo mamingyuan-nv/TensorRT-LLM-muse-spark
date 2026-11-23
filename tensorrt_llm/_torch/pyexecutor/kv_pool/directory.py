@@ -510,6 +510,11 @@ DEFAULTS = {
     #                      not landed -- gets its next hand-offs inclusive (nothing moves), and while the ranks
     #                      together hold past the sum of their budgets every bind is (the context rank writes the
     #                      host copy, the rank frees at decode end) (TRTLLM_KV_POOL_HOLD_VALVE=0: off)
+    "hold_committed": False,  # ... and at a bind (pull mode) by what is committed too: every gen rank's pages not
+    #                           landed (held, or still decoding) plus the private bytes of candidates bound and not
+    #                           handed off yet -- this bind's own included --, against the sum of the budgets: what
+    #                           held alone sees only at the decode ends. Off by default (it changes which chains go
+    #                           inclusive: a run decides); TRTLLM_KV_POOL_HOLD_COMMITTED=1 on
     "hold_share": 0.10,  # ... the budget: min(this share of the rank's FA pool -- its hello's fa_pool_pages --,
     "hold_s": 2.0,  # ... its pull rate P x this many seconds)
     "hold_sample_s": 1.0,  # ... its held bytes sampled this often (the stats line's p50 / p99)
@@ -968,7 +973,7 @@ class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
-                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at")
+                 "tail_resume", "book", "gen_moves", "gone_why", "handed_at", "committed")
 
     def __setattr__(self, name: str, value) -> None:
         if name in _REQ_REST_FIELDS:
@@ -1103,6 +1108,8 @@ class Directory:
         self._over: set = set()  # ... the ranks holding past their budget (the hold valve; kept on every change)
         self._held_total = 0  # ... all of them together (a bind's valve: it does not know its rank)
         self._hold_budget_total = 0.0  # ... against the sum of their budgets (`_hold_budget_sum`)
+        self._backlog_pages = 0  # every gen rank's pages not landed (held or still decoding): `hold_committed`
+        self._bound_private = 0  # ... and the predicted private bytes of candidates bound, not handed off
         self._hold_budget_key = None  # ... computed for these ranks and Ps
         self._gen_v = 0  # the generation ranks' hellos and departures so far
         self._held_total_series: deque = deque(maxlen=600)  # ... sampled with theirs (bytes)
@@ -1810,6 +1817,7 @@ class Directory:
         key = (str(s.gen[0]), int(s.gen[1]))
         backlog = self._state(key[0])["backlog"]
         backlog[key[1]] = backlog.get(key[1], 0) + pages
+        self._backlog_pages += pages
         if pages > 0:
             req = self.reqs.get(s.rid)
             if req is not None and req.ended and not s.held:  # (owned after its decode ended: a late hand-off)
@@ -1849,6 +1857,21 @@ class Directory:
         does not know its rank, and one hot rank alone must not make every chain a duplicate."""
         return self.hold_valve and self.gen_writeback == "pull" and self._held_total > 0 and \
             self._held_total * self.fa_page_bytes > self._hold_budget_sum()
+
+    def _committed(self) -> int:
+        """`hold_committed`: what the generation ranks will hold once the decodes in flight end -- their pages not
+        landed, held or still decoding, and the private bytes of the candidates bound, not handed off yet."""
+        return self._backlog_pages * self.fa_page_bytes + self._bound_private
+
+    def _hold_committed_over(self, extra: int = 0) -> bool:
+        """A bind's valve by what is committed (`hold_committed`, pull mode) -- with `extra`, the bound candidate's
+        own private bytes, in flight from its bind on: past the sum of the budgets."""
+        return self.hold_valve and self.hold_committed and self.gen_writeback == "pull" and \
+            self._committed() + extra > self._hold_budget_sum() > 0
+
+    def _uncommit(self, req: _Req) -> None:
+        self._bound_private -= req.committed
+        req.committed = 0
 
     def _hold_budget(self, key: Tuple[str, int]) -> float:
         """A generation rank's hold budget, bytes: min(hold_share of its FA pool -- its hello's fa_pool_pages, when
@@ -1900,13 +1923,22 @@ class Directory:
             if worst is None or private * expect - theta < worst[0]:
                 worst = (private * expect - theta, inst, expect, theta)
         margin, inst, expect, theta = worst
-        # the hold valve: the ranks together holding past their budgets (a bind does not know its rank yet)
-        held = private > 0 and self._hold_global_over()
+        # the hold valve: the ranks together holding past their budgets (a bind does not know its rank yet) -- or,
+        # with hold_committed, what they will hold once the decodes in flight end
+        over = private > 0 and self._hold_global_over()
+        committed = private > 0 and not over and self._hold_committed_over(private)
+        held = over or committed
         side = "inclusive" if margin < 0 or held else "candidate"
         self._count(f"sel_predicted_{side}_chains")
         self._count(f"sel_predicted_{side}_bytes", private)
         if held and margin >= 0:
             self._count("sel_hold_predicted_chains")  # inclusive for the hold budget alone
+            if committed:
+                self._count("sel_hold_committed_chains")  # ... by what is committed, held alone under it
+                self._count("sel_hold_committed_bytes", private)
+        if side == "candidate":
+            req.committed = private
+            self._bound_private += private
         self._event("predict", rid=req.rid, instance=inst, side=side, private=private, expect_s=expect, theta=theta,
                     new=max(0, req.n - end), held=held)
         return side
@@ -2201,7 +2233,8 @@ class Directory:
         waiting = [now - t0 for t0 in self._resv_wait_t0.values()]
         v = sorted(self._held_total_series)
         total = {"held_bytes": self._held_total * self.fa_page_bytes, "budget_bytes": int(self._hold_budget_sum()),
-                 "over": self._hold_global_over(), "p50": pct(v, 0.5), "p99": pct(v, 0.99)}
+                 "over": self._hold_global_over(), "p50": pct(v, 0.5), "p99": pct(v, 0.99),
+                 "committed_bytes": self._committed(), "committed_over": self._hold_committed_over()}
         c = self.counts
         inclusive = c.get("sel_predicted_inclusive_chains", 0) + c.get("sel_inclusive_chains", 0)
         chains = inclusive + c.get("sel_release_chains", 0)
@@ -3127,6 +3160,7 @@ class Directory:
         req = self.reqs.pop(rid, None)
         if req is not None:
             req.dead = True
+            self._uncommit(req)
         self._resv_free(rid)  # nothing of it is pulled any more
         self._by_segment.discard(rid)
         self._pull_wait_t0.pop(rid, None)
@@ -3150,6 +3184,7 @@ class Directory:
         r.gen_moves = []  # its bind's gen moves (`gen_move`): segments another rank holds that it takes along
         r.gone_why = ""  # what of its writes went before its hand-off: win_no_room, fa_no_room, win_failed, win_refused
         r.handed_at = None  # when it handed off
+        r.committed = 0  # a candidate bound and not handed off: its predicted private bytes (`hold_committed`)
         self.reqs[rid] = r
         return r
 
@@ -4641,6 +4676,7 @@ class Directory:
             return
         now = self.clock()
         self._writes_due(req, now)
+        self._uncommit(req)  # (its private bytes are the rank's backlog now, or nobody's: inclusive)
         gen = msg.get("gen") or ["", -1, ""]
         req.gen = (str(gen[0]), int(gen[1]), str(gen[2]) if len(gen) > 2 else "")
         req.gen_peer = req.gen_peer or self.gen_peers.get((req.gen[0], req.gen[1]))
@@ -6789,6 +6825,11 @@ class Directory:
             budgets = sum(self._hold_budget(k) for k in self.gen_peers)
             assert math.isclose(self._hold_budget_sum(), budgets, rel_tol=1e-9, abs_tol=1.0), \
                 f"hold budgets {self._hold_budget_total} != {budgets}"
+            backlog = sum(n for st in self._inst.values() for n in st["backlog"].values())
+            assert self._backlog_pages == backlog, f"backlog in all {self._backlog_pages} != {backlog}"
+            bound = sum(r.committed for r in self.reqs.values())
+            assert self._bound_private == bound and all(r.committed == 0 for r in self.reqs.values() if r.handed), \
+                f"bound private {self._bound_private} != {bound} (or a handed request still committed)"
         if self.victims is not None:
             bad = self.victims.check()
             assert not bad, f"victim pages: {bad}"
@@ -7414,6 +7455,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["early_demote"] = True  # an end readable whole demotes the one it continued (I53)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
+    if os.environ.get("TRTLLM_KV_POOL_HOLD_COMMITTED", "").strip() == "1" and "hold_committed" not in options:
+        options["hold_committed"] = True  # a bind's valve by what is committed too
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
     if os.environ.get("TRTLLM_KV_POOL_GEN_MOVE", "").strip() == "0" and "gen_move" not in options:
