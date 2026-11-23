@@ -32,7 +32,11 @@ The budget, per request, counted rather than only timed (deterministic: one thre
   time        the pool's own hook timers (CtxPool.hook_ms): HOOK_BUDGET_MS per constant-size hook and per pass, with
               WALL_SLACK for a loaded CPU
 Each regression the 11-22 stall was suspected of -- a directory message per block, a synchronous copy per page, an
-index rebuilt per block, a busy-poll per page -- is put back in turn and must break the budget.
+index rebuilt per block, a busy-poll per page -- is put back in turn and must break the budget. The whole budget holds
+with M4 load-is-move on (TRTLLM_KV_POOL_LOAD_IS_MOVE) as off; and a continuing request's `moved` -- one a bind, on the
+scheduler's admission note or its first pass -- adds at most M4_OPS_EXTRA operations to either hook, whether its load
+moved M4_SIZES' 256 or 1k blocks (O(1): what a bind moves is counted on the directory thread; the stored chain lands in
+real arena grains, half a MiB a page here, so the sizes stay below the others').
 
 `profile_request` is the same request under cProfile (a stall's first suspect list)."""
 
@@ -53,7 +57,7 @@ import pytest
 
 xxhash = pytest.importorskip("xxhash")
 import ctx_fakes  # noqa: E402
-from ctx_fakes import TPB, WIN, WINDOW_BLOCKS, World  # noqa: E402
+from ctx_fakes import FA, TPB, WIN, WINDOW_BLOCKS, World, chain, page_data, request_transfers  # noqa: E402
 from dataplane_fakes import load_kv_pool  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
@@ -77,6 +81,8 @@ MOVER_POSTS_PER_PASS = 2  # the pass's full-attention range, the window snapshot
 HOOK_BUDGET_MS = 2.0  # per constant-size hook call, and per pass of CHUNK_BLOCKS blocks (measured ~2 ms a pass)
 WALL_SLACK = 4.0  # a shared or slower CPU: the counts above are the strict part of the budget
 EXECUTOR_HOOKS = ("gate", "reserve", "pass", "handoff", "release")
+M4_OPS_EXTRA = 400  # operations M4's `moved` adds to the admission note or a pass at most, whatever the blocks moved
+M4_SIZES = (256, 1024)
 
 
 class Ops:
@@ -213,14 +219,14 @@ class CheapStream:
         pass
 
 
-def world_for(blocks: int) -> World:
+def world_for(blocks: int, load_is_move: bool = False, segments: int = 2) -> World:
     """A context rank whose ring holds a pass of CHUNK_BLOCKS full-attention pages (arena segments of BIG_SEG, which
     World and fake_cumem_export read at call time), whose device holds the request's pages and whose save copier
-    runs on a CheapStream."""
+    runs on a CheapStream; `load_is_move`: M4 on (the pool and the directory)."""
     saved = ctx_fakes.SEG
     ctx_fakes.SEG = BIG_SEG
     try:
-        w = World(slots=blocks + 8, ring_grains=CHUNK_BLOCKS + 8, segments=2,
+        w = World(slots=blocks + 8, ring_grains=CHUNK_BLOCKS + 8, segments=segments, load_is_move=load_is_move,
                   tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0))
     finally:
         ctx_fakes.SEG = saved
@@ -306,8 +312,8 @@ def drive(w: World, scheduler, ops: Ops, blocks: int, *, rid: int = 1, hand_off:
     w.pump()
 
 
-def _request(blocks: int, hand_off: bool, count: bool) -> SimpleNamespace:
-    w = world_for(blocks)
+def _request(blocks: int, hand_off: bool, count: bool, load_is_move: bool = False) -> SimpleNamespace:
+    w = world_for(blocks, load_is_move)
     gc.collect()
     gc.disable()  # the timed run times the pool, not a collection of the worlds before it
     try:
@@ -331,10 +337,11 @@ def _request(blocks: int, hand_off: bool, count: bool) -> SimpleNamespace:
         gc.collect()  # a 4k-block world's device and arenas before the next one
 
 
-def measure(blocks: int, hand_off: bool = True) -> SimpleNamespace:
+def measure(blocks: int, hand_off: bool = True, load_is_move: bool = False) -> SimpleNamespace:
     """One request of `blocks` blocks (`drive`) twice: its operations counted, then timed (the rank's counters and
     the pool's hook timers from the timed run)."""
-    counted, timed = _request(blocks, hand_off, True), _request(blocks, hand_off, False)
+    counted = _request(blocks, hand_off, True, load_is_move)
+    timed = _request(blocks, hand_off, False, load_is_move)
     timed.blocks, timed.ops_by_hook, timed.pass_ops = blocks, dict(counted.ops.ops), list(counted.ops.pass_ops)
     timed.copy_waits = counted.ops.copy_waits + timed.ops.copy_waits
     return timed
@@ -405,9 +412,10 @@ def profile_request(blocks: int, top: int = 25) -> str:
 # ---------------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("load_is_move", [False, True], ids=["m4_off", "m4_on"])
 @pytest.mark.parametrize("hand_off", [True, False], ids=["handed_off", "released"])
-def test_every_executor_thread_hook_stays_inside_its_budget_at_1k_and_4k_blocks(store_config, hand_off):
-    small, large = measure(1024, hand_off), measure(4096, hand_off)
+def test_every_executor_thread_hook_stays_inside_its_budget_at_1k_and_4k_blocks(store_config, hand_off, load_is_move):
+    small, large = measure(1024, hand_off, load_is_move), measure(4096, hand_off, load_is_move)
     print(f"\nHOT PATH {'hand-off' if hand_off else 'release'}: ops 1k {small.ops_by_hook} 4k {large.ops_by_hook}, "
           f"per pass {max(small.pass_ops)} / {max(large.pass_ops)}; ms 1k "
           f"{({k: round(v * 1e3, 2) for k, v in small.ops.wall.items()})} 4k "
@@ -497,3 +505,51 @@ def test_each_regression_the_stall_was_suspected_of_breaks_its_part_of_the_budge
     regression(monkeypatch)
     with pytest.raises(AssertionError, match=broken):
         check(measure(1024), measure(4096))
+
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# M4 load-is-move: one `moved` a bind, O(1) on the executor thread
+
+
+def _continued(blocks: int, load_is_move: bool):
+    """A stored chain of `blocks` blocks continued by the next turn (its load moves them all, read back whole), then
+    the scheduler's admission note and its first pass (eight new blocks), counted: (operations by hook, `moved` sent,
+    blocks they name as moved)."""
+    from test_kv_pool_ctx_side import second_turn
+
+    w = world_for(blocks, load_is_move, segments=4)
+    try:
+        hashes = chain(blocks + 8, 77)
+        w.store(hashes, blocks, slot_base=0)
+        result, _placed = second_turn(w, 9, hashes, blocks, urid=909)
+        assert result.ok, result
+        w.pump()
+        assert w.pool.verdict(9).ok
+        ops = Ops(count=True)
+        ops.run("admission", w.pool.note_admission, [], [9])
+        for b in range(blocks, blocks + 8):
+            w.device.write(FA, b, page_data(FA, 7700 + b))
+        saves = [request_transfers(9, [(hashes[b], FA, b) for b in range(blocks, blocks + 8)])]
+        ops.run("pass", w.pool.snapshot, saves)
+        w.pool.complete_saves()
+        w.pump()
+        return dict(ops.ops), len(w.sent("moved")), w.pool.counts["moved_blocks"]
+    finally:
+        w.close()
+
+
+def test_load_is_move_adds_one_moved_a_bind_and_constant_executor_thread_work():
+    on = {b: _continued(b, True) for b in M4_SIZES}
+    off = {b: _continued(b, False) for b in M4_SIZES}
+    extra = {}
+    for b in M4_SIZES:
+        (ops_on, moved_on, blocks_on), (ops_off, moved_off, _) = on[b], off[b]
+        assert (moved_on, moved_off, blocks_on) == (1, 0, b), (b, on[b][1:], off[b][1:])
+        for hook in ("admission", "pass"):
+            extra[(b, hook)] = ops_on[hook] - ops_off[hook]
+            assert extra[(b, hook)] <= M4_OPS_EXTRA, f"M4 adds {extra[(b, hook)]} operations to {hook} at {b} blocks"
+    print(f"\nM4 extra operations {extra}")
+    for hook in ("admission", "pass"):  # O(1): what it adds does not grow with the blocks its load moved (a loop over
+        # them would add at least 768 more at 1k than at 256; a few dozen operations either way are the noise)
+        assert extra[(M4_SIZES[-1], hook)] <= extra[(M4_SIZES[0], hook)] + 200, extra
