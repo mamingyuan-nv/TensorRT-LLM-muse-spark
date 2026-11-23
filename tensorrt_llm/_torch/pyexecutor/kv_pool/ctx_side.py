@@ -2975,7 +2975,8 @@ class CtxPool:
     def _empty_dup() -> dict:
         return {"chains": 0, "tree_blocks": 0, "dup_blocks": 0, "gen_blocks": 0, "victim_blocks": 0,
                 "inflight_blocks": 0, "none_blocks": 0, "gen_ranks": {}, "win_chains": 0, "win_blocks": 0,
-                "win_host_blocks": 0, "win_gen_blocks": 0, "win_inflight_blocks": 0, "win_none_blocks": 0}
+                "win_host_blocks": 0, "win_gen_blocks": 0, "win_victim_blocks": 0, "win_inflight_blocks": 0,
+                "win_none_blocks": 0}
 
     def _run_host_prefix(self, job: dict) -> None:
         """The directory thread: who else holds the sample's tree blocks (`host_prefix`): per block the host, a
@@ -3010,10 +3011,10 @@ class CtxPool:
                 if blocks:
                     res["win_chains"] += 1
                     res["win_blocks"] += blocks
-                    res[f"win_{kind if kind in ('host', 'gen', 'inflight') else 'none'}_blocks"] += blocks
+                    res[f"win_{kind if kind in ('host', 'gen', 'victim', 'inflight') else 'none'}_blocks"] += blocks
         else:
             res.update(win_chains=None, win_blocks=None, win_host_blocks=None, win_gen_blocks=None,
-                       win_inflight_blocks=None, win_none_blocks=None)
+                       win_victim_blocks=None, win_inflight_blocks=None, win_none_blocks=None)
         with self._lock:
             self._dup_result = dict(res, at=self._clock())
             self.counts["dup_samples"] += 1
@@ -3050,6 +3051,7 @@ class CtxPool:
                 "tree_inflight_bytes": share("inflight_blocks", "tree_blocks", tree),
                 "tree_win_host_dup_bytes": share("win_host_blocks", "win_blocks", tree_win),
                 "tree_win_gen_dup_bytes": share("win_gen_blocks", "win_blocks", tree_win),
+                "tree_win_victim_dup_bytes": share("win_victim_blocks", "win_blocks", tree_win),
                 "tree_win_private_only_bytes": share("win_none_blocks", "win_blocks", tree_win),
                 "tree_win_inflight_bytes": share("win_inflight_blocks", "win_blocks", tree_win),
                 "tree_host_dup_sample": sample}

@@ -392,8 +392,13 @@ def test_the_readout_names_the_pool_groups_by_layer_group_even_when_both_carry_a
         w.store(a, 6, seed=9, chain_key=keyed(a, 6))
         tree.commit([bytes(h) for h in a[:6]])
         w.pool.note_iteration(tree, tree.LEVEL, 1)
-        assert w.pool._kv_groups == {tree.FA_PG: "fa", tree.WIN_PG: "window"}
+        # Muse Spark's shape: the layout's full-attention layer group (FA, window None) is pool group 0, the big pool
+        # of 1 MiB pages; its window layer group (WIN) pool group 1. "fa" lands on pool group 0, whose bytes are its
+        # pages x the FA page size -- never on the window pool (tree_bytes would measure the window tree then).
+        assert w.layout.group(FA).window is None and w.layout.group(WIN).window is not None
+        assert w.pool._kv_groups == {tree.FA_PG: "fa", tree.WIN_PG: "window"} and tree.FA_PG == 0
         line = w.pool.stats()
+        assert w.pool._kv_now["fa"]["evictable_gib"] * (1 << 30) == 6 * tree.slot_bytes[tree.FA_PG]
         assert (line["tree_bytes"], line["tree_win_bytes"]) == (6 * MIB, 3 * MIB)
         t[0] += kc.DUP_EVERY_S
         w.pool.after_launch(tree, tree.LEVEL)

@@ -449,7 +449,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                               "rank's pages own them -- copy-mode writes, load-is-move -- or the host's grains "
                               "still land), none (no one else: not in the tables, or leaving)], win (with windows: "
                               "per chain who holds that point's window -- host (an end whose own tail holds the "
-                              "point, its window owned), gen (a generation rank still decodes the request whose "
+                              "point, its window owned in a host arena), victim (that window in a victim lender's "
+                              "lent pages), gen (a generation rank still decodes the request whose "
                               "chain ends there: an upper bound), inflight (such an end's window still landing), "
                               "none)"},
     "lend_source": {"->dir": "victim_source (as in hello): the rank becomes a lender (victim_lender.py)"},

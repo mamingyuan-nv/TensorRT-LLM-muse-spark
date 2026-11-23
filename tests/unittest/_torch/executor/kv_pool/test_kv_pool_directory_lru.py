@@ -323,3 +323,33 @@ def test_host_prefix_names_who_else_holds_each_block_and_each_point_s_window():
     assert a["owners"] == [[[4, "none", ""]]] and a["win"] == ["none"]  # held by no one else
     a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [9]}, c)  # a point past the chain
     assert a["status"] == "refused"
+
+
+
+def test_host_prefix_names_a_window_a_victim_lender_holds_victim_not_host():
+    """An end whose window moved into a victim lender's lent pages (its host copy released: OWNED, no host) is held
+    by that lender, not by a host arena: `win` says victim."""
+    p = Pool()
+    c = chain("s", 8)
+    p.turn("r1", c)
+    u = p.unit(c, 8)
+    h, u.win.host = u.win.host, None  # as victim_landed leaves it: its host copy let go
+    p.d._bump(u.win)
+    p.d._let_go(h)
+
+    class Lent:
+        @staticmethod
+        def held(key):
+            return object() if key == u.win.key else None
+
+        @staticmethod
+        def where(key):
+            return ""
+
+        @staticmethod
+        def check():  # the directory's debug invariants: nothing of the lender's own is wrong
+            return []
+
+    p.d.victims = Lent()
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [8]}, c)
+    assert a["status"] == "ok" and a["win"] == ["victim"]

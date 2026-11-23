@@ -4785,10 +4785,10 @@ class Directory:
 
     def _window_holder(self, chain: bytes, point: int, tail: int, decoding: Optional[Dict[bytes, _Req]]) -> str:
         """Who else holds the window of a resume at `point` of the chain (host_prefix's `win`): host (an end at the
-        point, or one whose own tail holds it, its window owned), gen (a request whose chain ends there still
-        decodes on its generation rank: `decoding`, by chain end), inflight (such an end's window still landing),
-        none."""
-        landing = False
+        point, or one whose own tail holds it, its window owned in a host arena), victim (that window in a victim
+        lender's lent pages), gen (a request whose chain ends there still decodes on its generation rank:
+        `decoding`, by chain end), inflight (such an end's window still landing), none."""
+        landing = lent = False
         walk = self._walk(chain, point)
         if walk and walk[-1][0].start + walk[-1][1] == point:  # the tables hold the chain up to the point
             s, k = walk[-1]
@@ -4798,9 +4798,15 @@ class Directory:
             if seg is not None:
                 ends.append(self._tail_end(seg, point, tail)[0])
             for u in ends:
-                if u is not None and u.win.state == OWNED:
+                if u is None:
+                    continue
+                if u.win.state == OWNED and u.win.host is not None:
                     return HOST
-                landing = landing or (u is not None and u.win.state == LANDING)
+                lent = lent or (u.win.state == OWNED and self.victims is not None and
+                                self.victims.held(u.win.key) is not None)
+                landing = landing or u.win.state == LANDING
+        if lent:
+            return VICTIM
         req = (decoding or {}).get(chain[(point - 1) * HB:point * HB])
         if req is not None and req.n == point and req.chain[:point * HB] == chain[:point * HB]:
             return GEN
