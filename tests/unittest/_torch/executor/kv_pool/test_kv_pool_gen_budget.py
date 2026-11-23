@@ -35,6 +35,7 @@ run: a planted O(n^2) in a hook, or a per-block round trip, fails it."""
 
 __extra_import_path__ = ["."]
 
+import ctypes
 import json
 import statistics
 import time
@@ -46,7 +47,8 @@ import pytest
 
 pytest.importorskip("xxhash")
 from ctx_fakes import FA, FA_REGIONS, TPB, WIN, small_layout  # noqa: E402
-from gen_fakes import gs  # noqa: E402
+from dataplane_fakes import FakeCudart, StreamOrderedCopies  # noqa: E402
+from gen_fakes import gs, kr  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -298,3 +300,64 @@ def test_a_planted_per_block_round_trip_breaks_the_budget(monkeypatch):
     monkeypatch.setattr(gs.GenPool, "_send_end", per_block)
     with pytest.raises(AssertionError, match="gen_end|round trips"):
         check("d2h")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the pre-copy path's CUDA events (2141328: a context engine destroyed one per batch at seconds a call)
+
+STEPS = 300
+STEP_PAGES = 64
+
+
+def pre_copy_events(steps: int = STEPS) -> tuple:
+    """The pre-copy path as create_for_executor builds it -- D2HPush over a BatchCopier whose events are
+    remote.CudaEvents (on FakeCudart here), max_inflight 2 -- for `steps` steps of one batch each: its copy thread's
+    issue and wait (`pump`). Returns (events.stats(), FakeCudart)."""
+    stream = StreamOrderedCopies()
+    rt = FakeCudart(stream, not_ready=1)
+    events = kr.CudaEvents(runtime=rt, sleep=lambda s: None)
+    copier = kr.BatchCopier(7, engine=stream, events=events, batch_pages=STEP_PAGES, max_inflight=2)
+    path = gs.D2HPush(copier, None, SimpleNamespace(copies_per_page=1), threads=False)
+    ran = []
+    path.start(SimpleNamespace(_pieces_ran=ran.append, _pieces_failed=lambda pieces, exc: None,
+                               _pieces_unissued=lambda pieces: None))
+    page = 4096
+    src, dst = (ctypes.c_ubyte * (STEP_PAGES * page))(), (ctypes.c_ubyte * (STEP_PAGES * page))()
+    offsets = np.arange(STEP_PAGES, dtype=np.int64) * page
+    task = SimpleNamespace(dsts=ctypes.addressof(dst) + offsets, srcs=ctypes.addressof(src) + offsets,
+                           sizes=np.full(STEP_PAGES, page, dtype=np.int64))
+    for _ in range(steps):
+        path.submit([(task, 0, STEP_PAGES)])
+        path.pump(wait=True)
+    assert len(ran) == steps, f"{len(ran)} of {steps} steps' batches ran"
+    return events.stats(), rt
+
+
+def check_events(stats: dict, rt: FakeCudart, steps: int) -> None:
+    """Per step: no event created once the batches in flight have theirs (max_inflight + 1 at most, ever), none
+    destroyed; every event DisableTiming without BlockingSync, waits polled."""
+    assert stats["created"] <= 3, f"{stats['created']} events created over {steps} steps"
+    assert stats["destroyed"] == 0 and rt.calls.get("destroy", 0) == 0, f"{stats['destroyed']} events destroyed"
+    assert set(rt.created_flags) == {rt.cudaEventDisableTiming} and rt.calls.get("synchronize", 0) == 0
+
+
+def test_the_pre_copy_path_makes_no_cuda_event_per_step():
+    stats, rt = pre_copy_events()
+    check_events(stats, rt, STEPS)
+    assert stats["reused"] >= STEPS - 3 and stats["waits"] == STEPS
+
+
+def test_the_gen_stats_line_carries_the_pre_copy_copier_s_events():
+    events = kr.CudaEvents(runtime=FakeCudart(StreamOrderedCopies()))
+    events.release(events.record(7))
+    line = gs.GenPool._event_counts(SimpleNamespace(path=SimpleNamespace(copier=SimpleNamespace(_events=events))))
+    assert line == {"flags": "disable_timing", "created": 1, "reused": 0, "destroyed": 0, "waits": 0, "polls": 0,
+                    "free": 1}
+    assert gs.GenPool._event_counts(SimpleNamespace(path=Path())) is None  # a stand-in path: nothing to report
+
+
+def test_with_an_event_made_per_batch_put_back_the_event_check_fails(monkeypatch):
+    monkeypatch.setattr(kr.CudaEvents, "release", lambda self, event: self._rt.cudaEventDestroy(event))
+    stats, rt = pre_copy_events()
+    with pytest.raises(AssertionError, match="created|destroyed"):
+        check_events(stats, rt, STEPS)

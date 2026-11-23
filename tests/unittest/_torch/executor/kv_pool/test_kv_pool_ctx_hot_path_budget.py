@@ -25,6 +25,8 @@ The budget, per request, counted rather than only timed (deterministic: one thre
               blocks either way: O(blocks) a request, never O(blocks) a pass)
   messages    what the rank sends the directory for the request: at most MESSAGES_PER_REQUEST, whatever its length
   mover       sign tasks posted to the mover: at most MOVER_POSTS_PER_PASS a pass (one per contiguous block range)
+  events      the save copier's CUDA events (remote.CudaEvents over FakeCudart): created only for the batches of one
+              pass in flight, never destroyed while serving, DisableTiming without BlockingSync
   copies      one copier submit a pass, all on the save copier's own stream, at most two copies per page region
               (its ring range; under copy, its FA write too), its batches cut every batch_pages pages, and no wait for
               a copy on the executor thread (ctx_side never imports CUDA: no .item(), .cpu() or synchronize of its
@@ -58,7 +60,7 @@ import pytest
 xxhash = pytest.importorskip("xxhash")
 import ctx_fakes  # noqa: E402
 from ctx_fakes import FA, TPB, WIN, WINDOW_BLOCKS, World, chain, page_data, request_transfers  # noqa: E402
-from dataplane_fakes import load_kv_pool  # noqa: E402
+from dataplane_fakes import FakeCudart, load_kv_pool  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -68,6 +70,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import (
     MooncakeStoreConnectorScheduler,
 )
 from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState  # noqa: E402
 
@@ -235,7 +238,8 @@ def world_for(blocks: int, load_is_move: bool = False, segments: int = 2) -> Wor
                                   w.m0.address(Grains(w.m0.machine, int(numa), seg, 0, gps)) + BIG_SEG)
                                  for numa, rows in w.export["numa"].items() for seg in range(len(rows))])
     w.streams = [w.load_stream]
-    w.save_copier._engine = w.save_copier._events = w.save_stream
+    w.save_copier._engine = w.save_stream
+    w.save_copier._events = kr.CudaEvents(runtime=FakeCudart(w.save_stream, not_ready=1), sleep=lambda s: None)
     return w
 
 
@@ -326,7 +330,9 @@ def _request(blocks: int, hand_off: bool, count: bool, load_is_move: bool = Fals
             ops=ops, messages=w.directory.counts["requests"] + w.directory.counts["sent"],
             mover_posts=w.pool.counts["sign_tasks"], submits=copier["submits"], batches=copier["batches"],
             copies=copier["copies"], streams=set(ops.streams), save_stream=w.save_copier.stream,
-            staged=w.save_stream.staged,
+            staged=w.save_stream.staged, events=w.save_copier._events.stats(),
+            event_calls=dict(w.save_copier._events._rt.calls),  # the runtime's own count, not CudaEvents'
+            event_flags=set(w.save_copier._events._rt.created_flags),
             regions=max(len(w.device.regions(g.group_id, 0)) for g in w.layout.groups),
             batch_pages=w.save_copier.batch_pages, inflight_waits=copier["inflight_waits"] + copier["guard_waits"],
             hook_ms={k: v.quantiles() for k, v in w.pool.hook_ms.items()}, slow_hooks=w.pool.counts["slow_hooks"])
@@ -377,8 +383,13 @@ def check(small, large) -> None:
         need(m.copies <= 2 * m.regions * (m.blocks + m.ops.passes * (WINDOW_BLOCKS + 1)), f"{m.copies} copies for a "
              f"request of {m.blocks} blocks")
         need(m.staged == 0, f"{m.staged} B of saves copied into memory outside the arena (a staging buffer)")
-        most = m.ops.passes * (math.ceil((CHUNK_BLOCKS + WINDOW_BLOCKS + 1) / m.batch_pages) + 1)
-        need(m.batches <= most, f"{m.batches} copy batches in {m.ops.passes} passes")
+        per_pass = math.ceil((CHUNK_BLOCKS + WINDOW_BLOCKS + 1) / m.batch_pages) + 1
+        need(m.batches <= m.ops.passes * per_pass, f"{m.batches} copy batches in {m.ops.passes} passes")
+        destroyed, created = m.event_calls.get("destroy", 0), m.event_calls.get("create", 0)
+        need(destroyed == 0, f"{destroyed} CUDA events destroyed while serving")
+        need(created <= per_pass, f"{created} CUDA events created in {m.ops.passes} passes: more than one pass's "
+             "batches have")
+        need(m.event_flags <= {FakeCudart.cudaEventDisableTiming}, f"CUDA events made with flags {m.event_flags}")
         need(m.copy_waits == 0 and m.inflight_waits == 0, f"the executor thread waited for copies: "
              f"{m.copy_waits} waits, {m.inflight_waits} in-flight waits")
         need(m.ops.pass_wall_max <= budget_s, f"a pass took {m.ops.pass_wall_max * 1e3:.1f} ms")
@@ -467,6 +478,10 @@ def _staged_through_host(monkeypatch):
     monkeypatch.setattr(kc.CtxPool, "_snapshot_entry", staged)
 
 
+def _event_per_batch(monkeypatch):
+    monkeypatch.setattr(kr.CudaEvents, "release", lambda self, event: self._rt.cudaEventDestroy(event))
+
+
 def _index_per_block(monkeypatch):
     ordinal = kc._Req.ordinal
 
@@ -494,10 +509,13 @@ def _busy_poll_per_page(monkeypatch):
     (_copy_sync_per_page, "copier submits in"),
     (_copy_sync_per_page, "the executor thread waited for copies"),
     (_staged_through_host, "outside the arena"),
+    (_event_per_batch, "CUDA events destroyed while serving"),
+    (_event_per_batch, "CUDA events created in"),
     (_index_per_block, "a pass grows with the chain"),
     (_index_per_block, "more than linear in the chain"),
     (_busy_poll_per_page, "ops for a request of"),
 ], ids=["message_per_block", "copy_sync_per_page-submits", "copy_sync_per_page-waits", "staged_through_host",
+        "event_per_batch-destroys", "event_per_batch-creates",
         "index_per_block-pass",
         "index_per_block-request", "busy_poll_per_page"])
 def test_each_regression_the_stall_was_suspected_of_breaks_its_part_of_the_budget(store_config, monkeypatch,
