@@ -379,6 +379,30 @@ def test_the_stats_line_counts_evictions_by_age_since_the_start():
                                                 "600+": 1}
 
 
+def test_gen_ends_pages_are_checked_at_c_speed_and_judged_as_one_page_at_a_time():
+    """gen_end's full-attention page list (~1000 pages): each page's type checked at C speed, then its least page;
+    the same verdict as a check of each page in turn (an int or a bool, at least -1), on JSON's every kind of value."""
+    import random
+
+    def one_at_a_time(row):
+        return row if isinstance(row, list) and all(isinstance(x, int) and x >= -1 for x in row) else None
+
+    d = Pool(debug=False).d
+    rng = random.Random(3)
+    kinds = (lambda: rng.randint(-1, 5000), lambda: -1, lambda: -2, lambda: True, lambda: False, lambda: 1.0,
+             lambda: "7", lambda: None, lambda: [1], lambda: {"a": 1})
+    for _ in range(3000):
+        n = rng.choice((0, 1, 3, 50, 1000))
+        odd = rng.random() < 0.5
+        row = [kinds[0]() for _ in range(n)]
+        if odd and row:
+            row[rng.randrange(n)] = rng.choice(kinds)()
+        for pages in ({str(FA): row}, {FA: row}, {str(FA): tuple(row)}, {}):
+            want = one_at_a_time(pages.get(str(FA), pages.get(FA, [])))
+            assert d._fa_pages(pages) == want
+    assert d._fa_pages([1, 2]) is None and d._fa_pages({str(FA): "x"}) is None
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:

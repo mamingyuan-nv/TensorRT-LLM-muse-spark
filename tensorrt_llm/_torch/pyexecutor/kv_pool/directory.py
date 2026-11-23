@@ -831,6 +831,7 @@ class _Book(dict):
 #: the request's cached rest (`book`, the directory's cache, when the planner's caches are on).
 _REST_FIELDS = frozenset(("owner", "rid", "gen", "task", "attempt", "gencopy"))
 _REQ_REST_FIELDS = frozenset(("dead", "gen_pages"))
+_INT_TYPES = frozenset((int, bool))  # what JSON gives that isinstance(x, int) takes (`_fa_pages`)
 
 
 class _Host:
@@ -4704,9 +4705,11 @@ class Directory:
         if not isinstance(pages, dict):
             return None
         row = pages.get(str(self.fa_group), pages.get(self.fa_group, []))
-        if not isinstance(row, list) or not all(isinstance(x, int) and x >= -1 for x in row):
+        if not isinstance(row, list):
             return None
-        return row
+        if set(map(type, row)) <= _INT_TYPES:  # (each page's type at C speed: ~1000 pages a gen_end, a genexpr's
+            return row if min(row, default=0) >= -1 else None  # 0.28 of gen_end's 1.1 s in the M1x3 replay)
+        return row if all(isinstance(x, int) and x >= -1 for x in row) else None
 
     def _attach_gen(self, req: _Req) -> None:
         """Once the request's first gen_end named where its blocks are in the rank's HBM (and the hand-off made them
