@@ -71,6 +71,13 @@ class Pool:
         `writeback`: the M1b write-back, gen_writeback "pull")."""
         self.t = 100.0
         options.setdefault("segment_blocks", SB)
+        # (the hand-driven protocol tests: pulls planned at every landing, hand-off and gen_end, a bucket of one pull
+        # task, no cap on a plan's tasks, a held request's plan every plan_eta_s -- the planner's pacing has tests of
+        # its own)
+        options.setdefault("pull_plan_gap_s", 0.0)
+        options.setdefault("pull_burst_s", 0.0)
+        options.setdefault("pull_recheck_s", 0.0)
+        options.setdefault("pull_plan_max_tasks", 0)
         self.d = kd.Directory(FP, clock=lambda: self.t, ablate=frozenset(ablate), debug=debug, record_events=True,
                               **options)
         self.box: List[Tuple[str, dict, bytes]] = []

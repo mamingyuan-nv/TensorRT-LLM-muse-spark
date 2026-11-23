@@ -98,8 +98,16 @@ room for it; counted pull_source_fallback); when none has room, the pool's one L
 `pull_source_rule` evict, the old rule: the source only when no other machine can take the chain, even by evicting,
 never while another is only busy; with `pull_near` on, neither) -- the writer signatures as payload, at most
 `pull_task_bytes` a task, round-robin
-over the gen ranks, at most the instance's budget P per GPU (a bucket of `pull_task_bytes`), never in the instance's
-quiet part, and only while the gen GPU's egress bucket stays at least half full (reads first). The pull holds
+over the gen ranks, at most the instance's budget P per GPU (a bucket of max(a task, P x `pull_burst_s`), plus what
+the last quiet part held back: P on average over the quiet schedule), never in the instance's quiet part, and only
+while the gen GPU's egress bucket stays at least half full (reads first). Pulls are planned at every tick and, from a
+landing, a hand-off, a gen_end or a room, at most every `pull_plan_gap_s` (blocker #2: a plan at every one of them,
+270 a second at stage 1, each replanning every rank and reservation, was 75 % of the directory's time; with a plan
+only every 0.1 s tick the egress bucket's half -- 128 MiB a plan -- would cap a GPU's pulls near 1.3 GB/s). The
+planner's caches (`pull_plan_cache`) keep the pulling movers, each machine's arenas, each chain's rest to pull and
+each machine's bytes in flight between plans; off, every one is recomputed at each use -- the plans are the same
+(the world tests hold them to it). A plan of an ended request whose blocks the movers pull is asked again every
+`pull_recheck_s` only: its rank releases on the landings' task-0 rows. The pull holds
 the copy's read count (I16); its timeout_s is shorter than its deadline. Its `landed` (`pull`): read and ok -> the
 host owns the blocks and the rank releases them on a task-0 row (the task is not the rank's); read and not ok -> the
 source is void; refused / failed -> the grains are free at once; unsafe, or no answer by the deadline -> they stay
@@ -377,6 +385,22 @@ DEFAULTS = {
     #                          start; named in every hello answer)
     "pull_task_bytes": 32 << 20,  # a pull task's most bytes (at most 64 MiB): a longer segment is cut
     "pull_inflight_bytes": 1 << 30,  # pull bytes in flight per destination machine at most (its NIC ingress)
+    "pull_plan_cache": True,  # the pull planner's caches (blocker #2): the pulling movers and each machine's arenas
+    #                           (kept until a hello, a departure or an arena changes them), each chain's rest to pull
+    #                           (kept until one of its rows or its request changes), each machine's pull bytes in
+    #                           flight (counted as tasks come and go). False: recomputed at every use, as before --
+    #                           the reference the tests hold the caches to (identical plans)
+    "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
+    #                           only once this long after the last plan (0: at every one of those, as before -- 270
+    #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "pull_plan_max_tasks": 16,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing,
+    #                             hand-off or gen_end then makes at once (the M1x3 microbench: a tick's plan that
+    #                             issued 25 tasks took 2 ms, its p99); 0: no cap
+    "pull_burst_s": 0.25,  # a gen GPU's pull bucket holds max(a pull task, P x this) -- plus what its instance's quiet
+    #                        part held back, at most P x quiet_s, so the pulls average P over the quiet schedule (0:
+    #                        one pull task, as before: stage 1 lost the budget of every gap over 7.8 ms between plans)
+    "pull_recheck_s": 5.0,  # pull mode: an ended request whose blocks the movers pull asks for a plan this often (a
+    #                         safety ask: its rank releases on the landings' task-0 rows; 0: plan_eta_s, as before)
     "lazy_low": 0.10,  # pull_lazy: a rank's free share in a pool group under max(this, its need) is short ...
     "lazy_band": 0.10,  # ... until this much above that (the colleague's keep.py: 10 % / 20 %)
     "lazy_recheck_s": 5.0,  # pull_lazy: a held finished request asks for a plan this often (its pulls may give way)
@@ -670,6 +694,63 @@ class GenEgress:
 # rows
 
 
+class _Book(dict):
+    """A table that counts its changes (`v`: the planner's caches key on it) and, with `on_drop`, says which entry
+    was replaced or removed (the chain-rest cache forgets that entry's request)."""
+    __slots__ = ("v", "on_drop")
+
+    def __init__(self, on_drop: Optional[Callable] = None):
+        super().__init__()
+        self.v, self.on_drop = 0, on_drop
+
+    def __setitem__(self, k, val) -> None:
+        old = dict.get(self, k)
+        dict.__setitem__(self, k, val)
+        self.v += 1
+        if old is not None and old is not val and self.on_drop is not None:
+            self.on_drop(old)
+
+    def __delitem__(self, k) -> None:
+        old = dict.pop(self, k)
+        self.v += 1
+        if self.on_drop is not None:
+            self.on_drop(old)
+
+    def pop(self, k, *default):
+        if k not in self:
+            if default:
+                return default[0]
+            raise KeyError(k)
+        old = dict.pop(self, k)
+        self.v += 1
+        if self.on_drop is not None:
+            self.on_drop(old)
+        return old
+
+    def setdefault(self, k, default=None):
+        if k not in self:
+            self[k] = default
+        return dict.__getitem__(self, k)
+
+    def update(self, *args, **kw) -> None:
+        for k, val in dict(*args, **kw).items():
+            self[k] = val
+
+    def popitem(self):
+        k = next(reversed(self.keys()))
+        return k, self.pop(k)
+
+    def clear(self) -> None:
+        for k in list(self):
+            del self[k]
+
+
+#: The fields of a segment (and of a request) a chain's rest to pull depends on (`_chain_rest`): setting one forgets
+#: the request's cached rest (`book`, the directory's cache, when the planner's caches are on).
+_REST_FIELDS = frozenset(("owner", "rid", "gen", "task", "attempt", "gencopy"))
+_REQ_REST_FIELDS = frozenset(("dead", "gen_pages"))
+
+
 class _Host:
     __slots__ = ("arena", "runs", "pages", "gpp", "state", "readers", "inflight", "writer", "obj", "qrid")
 
@@ -688,7 +769,16 @@ class _Host:
 
 class _Seg:
     __slots__ = ("key", "start", "n", "hashes", "sigs", "known", "owner", "rid", "gen", "state", "version", "host",
-                 "units", "last_use", "task", "move_by", "attempt", "gencopy", "since", "held")
+                 "units", "last_use", "task", "move_by", "attempt", "gencopy", "since", "held", "book")
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in _REST_FIELDS:
+            book = getattr(self, "book", None)
+            if book is not None:
+                book.pop(getattr(self, "rid", None), None)
+                if name == "rid":
+                    book.pop(value, None)
+        object.__setattr__(self, name, value)
 
     def full(self) -> bool:
         return self.known == (1 << self.n) - 1
@@ -700,14 +790,22 @@ class _Win:
 
 class _Unit:
     __slots__ = ("uid", "key", "end", "path", "win", "parent", "kids", "last_use", "seq", "pending", "source", "rid",
-                 "live", "order")  # order: its place in the pool's LRU -- last_use, demote_small_s less if small
+                 "live", "order", "client")  # order: its place in the pool's LRU -- last_use, demote_small_s less if
+#                                 small; client: its last use by a client -- a lookup, bind, load_done or decode end
 
 
 class _Req:
     __slots__ = ("rid", "chain", "n", "peer", "at", "mode", "grants", "loads", "resume", "win", "sigs", "known",
                  "sig_bad", "gen", "gen_peer", "handed", "unit", "owned", "tasks", "ended", "verify_bad", "dead",
                  "expected_end", "predicted", "gen_pages", "gencopies", "miss", "granted", "inclusive", "ended_at",
-                 "tail_resume")
+                 "tail_resume", "book")
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in _REQ_REST_FIELDS:
+            book = getattr(self, "book", None)
+            if book is not None:
+                book.pop(getattr(self, "rid", None), None)
+        object.__setattr__(self, name, value)
 
 
 class _Grant:
@@ -764,19 +862,29 @@ class Directory:
         self.regions: Dict[int, List[str]] = {}
         self.clock = clock
         self.wall = wall  # the ranks' clock (time.time): the quiet schedule's t0 is in it
-        self.peers: Dict[str, dict] = {}
-        self.movers: Dict[str, str] = {}
+        # the planner's caches (pull_plan_cache): what each chain may still pull (`_chain_rest`), forgotten when one
+        # of its rows or its request changes (`book`), all of it when a peer, a mover or an arena does
+        self._rest: Optional[Dict[str, Tuple[int, int]]] = {} if self.pull_plan_cache else None
+        self._rest_key = None
+        self._pullers_c: Tuple = (None, {})  # (the tables' versions, `_pullers`)
+        self._arenas_c: Tuple = (None, {})  # (the arenas' version, machine -> its arenas by key)
+        self._inflight_m: Dict[str, int] = {}  # machine -> pull bytes in flight into it (pull_plan_cache)
+        self._inflight_t: Dict[int, Tuple[str, int]] = {}  # pull task -> (its machine, its bytes)
+        self._plan_at = -math.inf  # the last pull plan (pull_plan_gap_s)
+        forget = (lambda old: self._rest.pop(old.rid, None)) if self._rest is not None else None
+        self.peers: Dict[str, dict] = _Book()
+        self.movers: Dict[str, str] = _Book()
         self.exports: Dict[str, dict] = {}
-        self.arenas: Dict[Tuple[str, int], GrainArena] = {}
+        self.arenas: Dict[Tuple[str, int], GrainArena] = _Book()
         self.ctx_machines: set = set()
         self.gen_machines: set = set()
         self.gen_peers: Dict[Tuple[str, int], str] = {}
-        self.segs: Dict[bytes, _Seg] = {}
+        self.segs: Dict[bytes, _Seg] = _Book(forget)
         self.units: Dict[int, _Unit] = {}
         self.by_end: Dict[bytes, _Unit] = {}
-        self.reqs: Dict[str, _Req] = {}
+        self.reqs: Dict[str, _Req] = _Book(forget)
         self.grants: Dict[int, _Grant] = {}
-        self.tasks: Dict[int, _Task] = {}
+        self.tasks: Dict[int, _Task] = _Book(self._task_gone if self.pull_plan_cache else None)
         self.retired: Dict[int, _Task] = {}
         self._retired_q: deque = deque()
         self._clean_q: deque = deque()  # (retired at, tid): a clean retired task goes after retired_clean_s
@@ -803,6 +911,7 @@ class Directory:
         self._gone_end: Dict[bytes, str] = {}  # a lost end's key -> miss reason
         self._evict_ages: deque = deque(maxlen=4096)  # seconds since the last real use of evicted units
         self._evict_age_by: Dict[Tuple[str, int], deque] = {}  # arena -> the same, of the units evicted for room there
+        self._evict_end_by: Dict[Tuple[str, int], deque] = {}  # ... their ages by the client's clock (`_touch` client)
         self._inflow: Dict[Tuple[str, int], int] = {}  # arena -> bytes allocated there so far (every object)
         self._pull_in: Dict[str, int] = {}  # machine -> pull bytes ordered into it so far
         self._inflow_at: Tuple[float, Dict, Dict] = (self.clock(), {}, {})  # the stats line's last (t, inflow, pull)
@@ -1089,8 +1198,24 @@ class Directory:
                     if capped:
                         self._count("arena_capped_grains", capped)
 
-    def _arenas_of(self, machine: str) -> List[GrainArena]:
-        return [a for (m, _), a in sorted(self.arenas.items()) if m == machine]
+    def _arenas_of(self, machine: str) -> Sequence[GrainArena]:
+        """`machine`'s arenas by key (pull_plan_cache: kept until the arenas change)."""
+        if not self.pull_plan_cache:
+            return [a for (m, _), a in sorted(self.arenas.items()) if m == machine]
+        v, by = self._arenas_c
+        if v != self.arenas.v:
+            by = {}
+            for (m, _), a in sorted(self.arenas.items()):
+                by.setdefault(m, []).append(a)
+            by = {m: tuple(v) for m, v in by.items()}
+            self._arenas_c = (self.arenas.v, by)
+        return by.get(machine, ())
+
+    def _task_gone(self, t: "_Task") -> None:
+        """A task left the tables (pull_plan_cache): a pull's bytes are no longer in flight into its machine."""
+        m = self._inflight_t.pop(t.tid, None)
+        if m is not None:
+            self._inflight_m[m[0]] -= m[1]
 
     def _alloc(self, cands: Sequence[Tuple[GrainArena, float]], pages: int, gpp: int, valve: Optional[str] = None,
                last: Sequence[Tuple[GrainArena, float]] = (), kind: str = "write"):
@@ -1796,12 +1921,16 @@ class Directory:
 
     # ---- units, ages, eviction ----
 
-    def _touch(self, u: _Unit, now: float, force: bool = False, reused: bool = False) -> None:
+    def _touch(self, u: _Unit, now: float, force: bool = False, reused: bool = False, client: bool = False) -> None:
         """A real use of `u` (I6) -- its age is its last touch: registration (the hand-off), a part landing, a
         lookup, a bind and its load_done, its decode's end (P1CAL: 39 % of LRU victims had landed < 30 s before).
-        `reused` (a bind resumes it): counted if it was demoted (demoted_reused)."""
+        `reused` (a bind resumes it): counted if it was demoted (demoted_reused). `client` (a lookup, bind, load_done
+        or its decode's end, not a landing): its age by the client's clock (the stats' evict_end_*: the M1x3 target,
+        every arena's p10 >= 305 s by the decode-end clock), registration's too."""
         if reused and getattr(u, "order", None) is not None and u.order < u.last_use:
             self._count("demoted_reused")
+        if client or force:
+            u.client = now
         if "I6" in self.ablate and not force:
             return
         u.last_use = now
@@ -1945,8 +2074,10 @@ class Directory:
         age = self.clock() - u.last_use
         self._evict_ages.append(age)
         if arena is not None:  # every arena the eviction frees grains in (its window's, its own rows'): the age of
+            end_age = self.clock() - getattr(u, "client", u.last_use)  # (... and by the client's clock)
             for key in {h.arena.key for h in [u.win.host] + [s.host for s in own] if h is not None} | {arena.key}:
                 self._evict_age_by.setdefault(key, deque(maxlen=4096)).append(age)  # what leaves that arena
+                self._evict_end_by.setdefault(key, deque(maxlen=4096)).append(end_age)
         if age < self.min_age_s and not demoted:
             self._count("evicted_young")
         self._void(u, "evicted")
@@ -2208,6 +2339,7 @@ class Directory:
         cut leaves whole (its blocks' sigs in, the tail's not) is queued for its pull: no sig of it will come."""
         was_full = s.full()
         t = _Seg()
+        t.book = self._rest
         t.key = s.hashes[k * HB:(k + 1) * HB]
         t.start, t.n = s.start + k, s.n - k
         t.hashes, s.hashes = s.hashes[k * HB:], s.hashes[:k * HB]
@@ -2306,6 +2438,7 @@ class Directory:
 
     def _new_seg(self, chain: bytes, start: int, n: int, owner: str, req: _Req, now: float) -> _Seg:
         s = _Seg()
+        s.book = self._rest  # (first: its owner and request forget their chain's cached rest)
         s.key = chain[start * HB:(start + 1) * HB]
         s.start, s.n = start, n
         s.hashes = chain[start * HB:(start + n) * HB]
@@ -2406,6 +2539,7 @@ class Directory:
 
     def _new_req(self, rid: str, chain: bytes, peer: str) -> _Req:
         r = _Req()
+        r.book = self._rest
         r.rid, r.chain, r.n, r.peer, r.at = rid, chain, len(chain) // HB, peer, self.clock()
         r.mode, r.grants, r.loads, r.resume, r.win = "unique", {}, {}, None, None
         r.sigs, r.known, r.sig_bad = bytearray(r.n * SIG_BYTES), bytearray(r.n), False
@@ -2593,7 +2727,8 @@ class Directory:
             o.owner, o.host, o.task, o.gen, o.attempt, o.last_use = HOST, h, None, None, 0, now
             for uid in o.units:
                 if uid in self.units:
-                    self._push(self.units[uid], h.arena)
+                    if "I6" in self.ablate:  # (else its touch below pushes it into every arena it has grains in,
+                        self._push(self.units[uid], h.arena)  # this one too: a push here was a stale entry more)
                     touched.add(uid)
             h.obj = o
             h.state = G_OWNED
@@ -2913,7 +3048,7 @@ class Directory:
             u = self.by_end.get(s.hashes[-HB:])
             if u is None or not u.live or u.end != fa:
                 continue
-            self._touch(u, now)
+            self._touch(u, now, client=True)  # (a lookup)
             if fa > max_end or u.win.state == LEAVING:
                 continue
             win_owned = u.win.state == OWNED
@@ -2931,7 +3066,7 @@ class Directory:
             # the request resumes at that point (`unit`: the end whose window it reads), not at an end further back.
             u, deeper = self._tail_end(seg, point, tail)
             if u is not None:
-                self._touch(u, now)
+                self._touch(u, now, client=True)
                 win_owned = u.win.state == OWNED
                 resume, keep, resume_unit, resume_tail = point, len(segs), u, u.win.tail
                 wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
@@ -3068,7 +3203,7 @@ class Directory:
         hit = 0
         if unit is not None:
             req.resume = unit
-            self._touch(unit, now, reused=True)
+            self._touch(unit, now, reused=True, client=True)
             hit = want
             for s, k in walk:
                 if s.start >= want:
@@ -3091,7 +3226,7 @@ class Directory:
                         if wait_s > 0:  # its GPU's egress is spent: wait (or, landed by then, read the host)
                             self._count("gen_egress_waits")
                             self._count("gen_egress_wait_us", int(wait_s * 1e6))
-                            wait = [s.start, round(wait_s, 6)]
+                            wait, why = [s.start, round(wait_s, 6)], "gen_egress"
                             break
                         if self._in_quiet(str(s.gencopy.gen[0])):  # reads go on in quiet: part of the baseline
                             self._count("gen_reads_in_quiet_bytes", s.n * self.fa_page_bytes)
@@ -3109,9 +3244,9 @@ class Directory:
                         continue
                     if gen == "unsigned":  # its writer's sig is not in yet (the mover's own connection): wait
                         self._count("gen_read_wait_sig")
-                        wait = [s.start, self.sig_eta_s]
+                        wait, why = [s.start, self.sig_eta_s], "gen_unsigned"
                     elif s.state == LANDING and "I5" not in self.ablate:
-                        wait = [s.start, round(self._eta(s), 3)]
+                        wait, why = [s.start, round(self._eta(s), 3)], f"landing_{s.owner}"
                     else:
                         hit = s.start  # gone since the lookup: shorter (the load-failure path)
                     break
@@ -3148,7 +3283,7 @@ class Directory:
                     vwin = self.victims.win_read(want, w, g)
                     vpages.append((w, w.pages))
                 elif "I5" not in self.ablate:
-                    wait = [want, self.win_eta_s]
+                    wait, why = [want, self.win_eta_s], "window"
                 else:
                     hit = 0
         else:
@@ -3183,6 +3318,7 @@ class Directory:
         self._count("bind_copies", len(g.reads))
         if wait is not None:
             self._count("bind_wait")
+            self._count(f"bind_wait_{why}")  # (bind_wait_by on the stats line: what it waited for, by owner)
         vwin_sigs = [unit.win.sigs] if vwin is not None else []
         extra = {"victim_reads": vreads, "victim_win": vwin} if self.victims is not None else {}
         self._reply(msg, status, b"".join(sigs + gsigs + vsigs + vwin_sigs), rid=rid, grant=g.gid, version=self._v,
@@ -3353,7 +3489,7 @@ class Directory:
             self.victims.unread(g)
         req = self.reqs.get(g.rid)
         if req is not None and req.resume is not None and req.resume.live:
-            self._touch(req.resume, self.clock())  # read: not old
+            self._touch(req.resume, self.clock(), client=True)  # read: not old
         if g.handed or g.dead or "I14" in self.ablate:
             self._unpin(g)
         self._close_grant(g)
@@ -3676,7 +3812,7 @@ class Directory:
             if msg.get("short_tail"):
                 self._short_tail_lost(req, n)
         self._attach_gen(req)  # its gen_end came first
-        self._plan_pulls(now)
+        self._plan_soon(now)
         if req.ended:
             self._unhold(req)
         self._count_misses(req, loaded)
@@ -3867,6 +4003,8 @@ class Directory:
         wait_s = self.plan_wait_s if left or not pulled else max(self.plan_eta_s, 0.0 if req.ended else due)
         if pulled and not left and req.ended and self.gen_writeback == "pull_lazy":
             wait_s = self.lazy_recheck_s  # held until its rank needs the room
+        elif pulled and not left and req.ended and self.gen_writeback == "pull" and self.pull_recheck_s > 0:
+            wait_s = self.pull_recheck_s  # a safety ask: its rank releases on the landings' task-0 rows
         left += pulled
         tasks = [[t.tid, t.stamp, t.first, t.count, t.arena.machine, t.arena.numa,
                   [r for _, h in t.parts for r in h.wire()]] for t in made]
@@ -3941,7 +4079,7 @@ class Directory:
             return
         if t.kind == "pull" and t.state == "pulling":
             self._pull_done(t, msg)
-            self._plan_pulls(self.clock())
+            self._plan_soon(self.clock())
             return
         if t.state != "checking":
             self._count("landed_unexpected")
@@ -3980,7 +4118,7 @@ class Directory:
             else:
                 req.gen_pages = (msg.get("generation"), pages)
                 self._attach_gen(req)
-                self._plan_pulls(now)
+                self._plan_soon(now)
         if not req.handed:
             hold = [[0, req.n]]  # the hand-off is on its way: hold everything until it is registered
         else:
@@ -3988,7 +4126,7 @@ class Directory:
             for s, k in self._walk(req.chain, req.n):
                 u = self.by_end.get(s.hashes[-HB:])
                 if k == s.n and u is not None and u.live and u.end == s.start + s.n:
-                    self._touch(u, now)
+                    self._touch(u, now, client=True)
         if "I4" in self.ablate:
             hold = []
         self._reply(msg, OK, rid=rid, hold=hold)
@@ -4050,8 +4188,14 @@ class Directory:
         are on."""
         if self.gen_writeback not in PULL_MODES:
             return {}
-        return {i["machine"]: p for p, i in self.peers.items() if i["role"] == "mover" and i.get("writeback")
-                and self.movers.get(i["machine"]) == p and self._arenas_of(i["machine"])}
+        key = (self.peers.v, self.movers.v, self.arenas.v) if self.pull_plan_cache else None
+        if key is not None and self._pullers_c[0] == key:
+            return self._pullers_c[1]
+        out = {i["machine"]: p for p, i in self.peers.items() if i["role"] == "mover" and i.get("writeback")
+               and self.movers.get(i["machine"]) == p and self._arenas_of(i["machine"])}
+        if key is not None:
+            self._pullers_c = (key, out)
+        return out
 
     def _pull_only(self, s: _Seg, held: bool = False, unsigned: bool = False) -> bool:
         """In pull mode a gen-owned segment of a rank with a gen source is the movers' to pull while some mover
@@ -4076,6 +4220,7 @@ class Directory:
         ranks: into the pulling mover's own machine (I15) with the most free grains and less than
         `pull_inflight_bytes` in flight; each takes its bytes from its gen GPU's egress only if the bucket stays at
         least half full (a gen_reads grant, the next turn's first token, never waits for a pull)."""
+        self._plan_at = now
         self._resv_trim()
         for rid in sorted(self._resv_grow_q):
             self._resv_grow(rid)
@@ -4083,19 +4228,28 @@ class Directory:
         pullers = self._pullers()
         if not pullers or not self._pull_queue:
             return
-        inflight: Dict[str, int] = {}
-        for t in self.tasks.values():
-            if t.kind == "pull":
-                inflight[t.arena.machine] = inflight.get(t.arena.machine, 0) + t.count * self.fa_page_bytes
+        if self.pull_plan_cache:  # (counted as pull tasks come and go)
+            inflight = {m: n for m, n in self._inflight_m.items() if n}
+        else:
+            inflight = {}
+            for t in self.tasks.values():
+                if t.kind == "pull":
+                    inflight[t.arena.machine] = inflight.get(t.arena.machine, 0) + t.count * self.fa_page_bytes
         keys = sorted(self._pull_queue)
         self._pull_rr = (self._pull_rr + 1) % len(keys)
         keys = keys[self._pull_rr:] + keys[:self._pull_rr]
         busy = set()
         waiting: Dict[str, set] = {}  # gen -> chains that wait whole now (the ones behind them go first)
+        issued, cap = 0, int(self.pull_plan_max_tasks) or math.inf
         while len(busy) < len(keys):
             for key in keys:
                 if key in busy:
                     continue
+                if issued >= cap:  # (the rest at the next plan: the next landing, hand-off or gen_end plans at once)
+                    self._plan_at = -math.inf
+                    self._count("pull_plan_capped")
+                    busy.update(keys)
+                    break
                 q = self._pull_queue.get(key)
                 while q and not self._pullable(q[0]):
                     q.popleft()
@@ -4175,14 +4329,37 @@ class Directory:
                 self._pull_in[arena.machine] = self._pull_in.get(arena.machine, 0) + nbytes
                 self._pull_task(s, arena, runs, pullers[arena.machine], now)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
+                issued += 1
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
 
+    def _plan_soon(self, now: float) -> None:
+        """A landing, a hand-off, a gen_end or a room may let pulls go: planned now if the last plan is at least
+        `pull_plan_gap_s` old, else at the next of these after that or the next tick (0: now, as before)."""
+        if self.pull_plan_gap_s <= 0 or now - self._plan_at >= self.pull_plan_gap_s:
+            self._plan_pulls(now)
+
     def _pull_level(self, key: str, instance: str, now: float) -> float:
-        """The bytes gen `key`'s pulls may take now: a bucket of `pull_task_bytes` at the instance's budget P."""
+        """The bytes gen `key`'s pulls may take now: a bucket at the instance's budget P holding max(a pull task,
+        P x pull_burst_s), plus what the instance's last quiet part held back since the bucket's last take (P x its
+        overlap, at most P x quiet_s: the pulls average P over the quiet schedule); never below what it held.
+        pull_burst_s 0: a bucket of `pull_task_bytes`."""
         b = self._pull_b.get(key)
+        P = self._state(instance)["B"]
+        if self.pull_burst_s <= 0:
+            if b is None:
+                return float(self.pull_task_bytes)
+            return min(float(self.pull_task_bytes), b[0] + max(0.0, now - b[1]) * P)
+        cap = max(float(self.pull_task_bytes), P * self.pull_burst_s)
         if b is None:
-            return float(self.pull_task_bytes)
-        return min(float(self.pull_task_bytes), b[0] + max(0.0, now - b[1]) * self._state(instance)["B"])
+            return cap
+        dt = max(0.0, now - b[1])
+        q = self._quiet(instance)
+        if q is not None and dt > 0:  # the last quiet part's overlap with [b's take, now] (the ranks' wall clock)
+            period, quiet, t0 = q
+            w = self.wall()
+            start = w - (w - t0) % period  # (the last quiet part began then)
+            cap += P * max(0.0, min(w, start + quiet) - max(start, w - dt))
+        return min(max(cap, b[0]), b[0] + dt * P)
 
     def _pull_source(self, s: _Seg) -> Optional[str]:
         """The machine of the rank whose HBM a pull of `s` reads (its gen copy's), None if unknown."""
@@ -4210,10 +4387,23 @@ class Directory:
     def _chain_rest(self, rid: str) -> int:
         """The pages of `rid`'s chain the movers may still pull: its gen-owned segments without a task, whatever
         their sig (one that comes is pulled; one pre-copied instead takes a task and leaves the count)."""
+        if self._rest is not None:
+            key = (self.peers.v, self.movers.v, self.arenas.v)  # (whose gen sources, pullers and arenas count)
+            if key != self._rest_key:
+                self._rest.clear()
+                self._rest_key = key
+            req = self.reqs.get(rid)
+            got = self._rest.get(rid)  # (n, its request's rows then: one appended since is a change too)
+            if got is not None and got[1] == (len(req.owned) if req is not None else -1):
+                return got[0]
         req = self.reqs.get(rid)
         if req is None or req.dead:
-            return 0
-        return sum(x.n for x in self._gen_owned(req) if x.task is None and self._pull_only(x, unsigned=True))
+            n = 0
+        else:
+            n = sum(x.n for x in self._gen_owned(req) if x.task is None and self._pull_only(x, unsigned=True))
+        if self._rest is not None:
+            self._rest[rid] = (n, len(req.owned) if req is not None else -1)
+        return n
 
     def _place_chain(self, s: _Seg, dests, own=(), src: Optional[str] = None, cands=(), busy=()):
         """((arena, runs), held back) for the pull of `s`, the first of its chain's (or one its reservation no longer
@@ -4343,6 +4533,9 @@ class Directory:
         t = self._new_task("pull", req, mover, arena, s.start, now + self.plan_due_s)
         t.parts.append((s, h))
         t.count, t.state, t.checker = s.n, "pulling", mover
+        if self.pull_plan_cache:
+            self._inflight_t[t.tid] = (arena.machine, t.count * self.fa_page_bytes)
+            self._inflight_m[arena.machine] = self._inflight_m.get(arena.machine, 0) + t.count * self.fa_page_bytes
         s.task = t
         cp = s.gencopy
         cp.readers += 1  # the pull reads the rank's pages: they stay until its answer (I16)
@@ -4484,7 +4677,7 @@ class Directory:
         self._count("room_reports")
         if self.gen_writeback == "pull_lazy":
             self._lazy_check(key, now)
-            self._plan_pulls(now)
+            self._plan_soon(now)
 
     def _lazy_check(self, key: str, now: float) -> None:
         """pull_lazy, one rank: while it is short of room in a pool group -- its free share there under its low mark
@@ -4983,7 +5176,9 @@ class Directory:
           between repeat its last values, audit_age_s old (0 on a line that computed them).
         - arenas {"<machine>/<numa>" or a device arena's id: {free, total, reserved (grains), fill (used share of what
           is not reserved), evict_p10_s / evict_p50_s (the ages of the last 4096 units evicted for room with grains
-          there -- their window or own rows: the pool's one LRU keeps them close across arenas), inflow_Bps (bytes
+          there -- their window or own rows: the pool's one LRU keeps them close across arenas), evict_end_p10_s /
+          evict_end_p50_s (the same by the client's clock: since the unit's last lookup, bind, load_done or decode
+          end -- landings left out; the M1x3 target is every arena's p10 >= 305 s), inflow_Bps (bytes
           allocated there per second since the last line: every object), inflow_bytes (since the start)}};
           pull_inflow_Bps {machine: pull bytes ordered into
           it per second since then}; machines {machine: {fill (its host arenas'), inflow_bytes, pull_bytes (pulls
@@ -5049,6 +5244,9 @@ class Directory:
             evicted = sorted(self._evict_age_by.get(a.key) or ())
             f["evict_p10_s"] = round(evicted[len(evicted) // 10], 3) if evicted else None
             f["evict_p50_s"] = round(evicted[len(evicted) // 2], 3) if evicted else None
+            ends = sorted(self._evict_end_by.get(a.key) or ())  # (by the client's clock: since its last lookup, bind,
+            f["evict_end_p10_s"] = round(ends[len(ends) // 10], 3) if ends else None  # load_done or decode end)
+            f["evict_end_p50_s"] = round(ends[len(ends) // 2], 3) if ends else None
         pull_in = {m: round((n - pull0.get(m, 0)) / dt) for m, n in sorted(self._pull_in.items())}
         for m, mf in machines.items():
             pulled, loop = self._pull_in.get(m, 0), self._pull_loop.get(m, 0)
@@ -5081,6 +5279,12 @@ class Directory:
                 "handoff_unsigned_prefix": {"requests": counts.get("handoff_unsigned_prefix", 0),
                                             "blocks": counts.get("handoff_unsigned_prefix_blocks", 0)},
                 "handoff_refused": counts.get("handoff_refused", 0),
+                "bind_wait_by": {k[len("bind_wait_"):]: v for k, v in sorted(counts.items())
+                                 if k.startswith("bind_wait_") and k != "bind_wait_s"},
+                "demotion": {"evicted_demoted": counts.get("evicted_demoted", 0),
+                             "demoted_reused": counts.get("demoted_reused", 0),
+                             "small_tokens": self.demote_small_tokens if self.tokens_per_block else 0,
+                             "small_s": self.demote_small_s},
                 "evict_age_s": {"p50": round(ages[len(ages) // 2], 3), "p10": round(ages[len(ages) // 10], 3)}
                 if ages else None, "evicted_young": counts.get("evicted_young", 0),
                 "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),

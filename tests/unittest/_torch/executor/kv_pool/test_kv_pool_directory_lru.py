@@ -422,3 +422,37 @@ def test_host_prefix_names_a_window_a_victim_lender_holds_victim_not_host():
     p.d.victims = Lent()
     a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8], "windows": [8]}, c)
     assert a["status"] == "ok" and a["win"] == ["victim"]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 6. the readout's counters (gap audit #7)
+
+
+def test_eviction_ages_by_the_clients_clock_leave_the_landings_out():
+    """r1's decode ends at 100 s, its pulls land at 105 s (a landing touches its end), and r2 evicts it for room at
+    110 s: its age is 5 s by its last touch (evict_p50_s), 10 s by the client's clock (evict_end_p50_s: since its
+    last lookup, bind, load_done or decode end -- the M1x3 readout's 305 s target)."""
+    p = pool(pullers=("m0", ), segments=1, gps=64)
+    handed(p, "r1", n=12)
+    p.gen_end("r1", generation=3, pages={"1": list(range(100, 112))})
+    p.t = 105.0
+    for m, _ in pulls(p, "mv:m0"):
+        landed(p, m, "mv:m0")
+    p.t = 110.0
+    handed(p, "r2", n=12, gen=1)
+    p.gen_end("r2", gen=1, generation=3, pages={"1": list(range(200, 212))})
+    a = p.d.stats()["arenas"]["m0/0"]
+    assert p.d.counts["evicted_local"] == 1 and a["evict_p50_s"] == 5.0 and a["evict_end_p50_s"] == 10.0, a
+
+
+def test_a_bind_that_waits_is_counted_by_what_it_waits_for():
+    """r2 continues r1, whose blocks moved to its generation rank and are not readable yet (no gen_end named its
+    pages): the bind waits for a landing gen-owned row (bind_wait_by landing_gen)."""
+    p = pool(pullers=("m0", ))
+    c1 = handed(p, "r1", n=8)
+    c2 = chain("r2", 12, c1)
+    p.lookup("r2", c2)
+    answer, _ = p.bind("r2", 8)
+    st = p.d.stats()
+    assert answer["wait"] is not None and st["bind_wait_by"] == {"landing_gen": 1}, (answer, st["bind_wait_by"])
+    assert st["demotion"] == {"evicted_demoted": 0, "demoted_reused": 0, "small_tokens": 0, "small_s": 300.0}
