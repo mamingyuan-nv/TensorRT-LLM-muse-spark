@@ -67,9 +67,10 @@ nothing is quarantined, every landing pad slice is back, no grain is orphaned, n
 or stranded (Directory.orphan_bytes, reachability).
 
 The pull_lazy arm (World(gen_writeback="pull_lazy"), both topologies): a finished chain stays on its generation rank
-as the one copy -- the next turn reads it there -- until the rank is short of room; then the context machines'
-movers (their exports say writeback) pull its oldest held chains whole into their arenas (land pulls, the real
-Mover through the NIC source), the rank releasing a chain once its pull landed. Each rank's KV cache manager has a
+as the one copy -- the next turn reads it there -- until the rank is short of room; then the movers -- every
+machine's, the generation machines' too, as the gate starts them (their exports say writeback) -- pull its oldest
+held chains whole into their arenas (land pulls, the real Mover through the NIC source; a chain's room reserved whole
+at its first pull), the rank releasing a chain once its pull landed. Each rank's KV cache manager has a
 window pool group (LAZY_WIN_SLOTS) beside the full-attention one, its admission waits until both have its pages --
 the headroom gate's refusal reported to its GenPool as need (report_deficit) --, and the real GenPool sends its
 room. The write-back's NIC reads fail, cannot be stopped -- their late bytes go into grains the directory keeps
@@ -80,10 +81,12 @@ every admission needs every page: every held chain is pulled. Checked besides, a
   lazy_order no chain selected before an older held finished chain of its rank (by its first gen_end, I26)
   lazy_count under one room report no more chains selected than it asks for, whatever landed since (I30)
   lazy_drop a held finished chain never loses a block for room, an eviction or a lagging pull (I25)
+  halfland  a chain that began landing never waits for room for the rest of it (I31; but a chain larger than every
+            destination arena, or one an unsafe pull left short)
   sigwait   (every few steps) no held segment waits for its writer's signature longer than a pre-copy's check would:
             sig_wait_s after its decode ended -- one whose sig was refused, a shared prefix, would hold every reader
   release   (as above) a held chain's pages are never freed before its pull landed (I24)
-and at the end, nothing held.
+and at the end, nothing held, nothing reserved.
 
 Deterministic per seed: one random source, the world's clock everywhere (the directory's wall too -- its quiet
 schedule; the movers' thread pools are waited for in-line). A failing world writes its trace -- every input of the
@@ -162,16 +165,10 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
 #: the window group binds when the requests are short, the full-attention one when they are long.
 LAZY_OPTS = dict(gen_writeback="pull_lazy", lazy_recheck_s=0.1, lazy_series_s=0.1)
 LAZY_WIN_SLOTS = 12
-#: ... and its context machines' arenas, where every pull lands (only the context machines' movers pull: the
-#: generation machines' arenas stay empty). The write-back must find room there by eviction, and a held chain's window
-#: and a chain half landed are not evictable (the room valve never takes a held chain): arenas as small as the d2h
-#: world's fill with them in the drain -- every held chain selected at once -- and the pulls wait for ever. Twice the
-#: d2h world's for G1, and four times for DEP16 (sixteen ranks over this world's two context machines, a quarter of
-#: production's ratio, ctx8 x DEP4 for one DEP16).
-LAZY_CTX_SEGMENTS = {"g1": 2 * CTX_SEGMENTS, "dep16": 4 * CTX_SEGMENTS}
 #: ... and the chance a step makes the next land pull's NIC read fail, unstoppable, or one bit off (each)
 LAZY_NIC_FAULT = 0.02
-#: pull_lazy's invariants: nothing of them runs in the d2h world, the lazy arm catches them
+#: pull_lazy's invariants: nothing of them runs in the d2h world, the lazy arm catches them (and runs I31, the
+#: whole-chain reservation: its destinations roomy here, the directory world's tight one catches it on every seed)
 LAZY_INVARIANTS = ("I23", "I24", "I25", "I26", "I30")
 #: Where a failing world writes its trace (world-<topology>-<seed>-<ablated>.jsonl; default: the temp directory).
 TRACE_DIR_ENV = "KVPOOL_WORLD_TRACE_DIR"
@@ -433,6 +430,8 @@ class MoverSim:
                 finally:
                     self.w.gen_source.land = False
                 op, fields, out = task.answer
+                if fields.get("pull") == "unsafe":
+                    self.w.unsafe_rids.add(str(header.get("rid")))
                 if fields.get("pull") == "unsafe" and self.w.unsafe_reads:  # it really ends a few steps later
                     ended, dsts = self.w.unsafe_reads.pop()
                     self.w.unsafe_ends.append((self.w.t + self.w.rng.randint(2, 12) * STEP, ended, dsts, self,
@@ -677,6 +676,8 @@ class World:
         self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
                               precopy_gibps=self.gibps, **OPTS, **(LAZY_OPTS if self.lazy else {}))
         self.lazy_selected: set = set()  # pull_lazy: the chains (directory rids) the directory selected to pull
+        self.land_pulled: set = set()  # rids a land pull was ordered for (their chains began landing)
+        self.unsafe_rids: set = set()  # rids an unsafe land pull of which left its reservation short (quarantine)
         self.lazy_ended: Dict[str, float] = {}  # pull_lazy: rid -> when the directory took its first gen_end
         self.lazy_under: Dict[str, tuple] = {}  # pull_lazy: gen "g/<rank>" -> (its room in hand, selections since)
         self.use: Dict[bytes, float] = {}
@@ -707,9 +708,8 @@ class World:
         #: machine 0, 2 and 1, 3 -- a node's GPUs as its export's rows name them, not by the order of the GPUs
         self.gen_gpus = {m: {n: [j for j in range(ranks) if (j % GEN_NUMAS if i % 2 else j * GEN_NUMAS // ranks) == n]
                              for n in range(GEN_NUMAS)} for i, (m, ranks) in enumerate(gen_side)}
-        ctx_segments = LAZY_CTX_SEGMENTS[topology] if self.lazy else CTX_SEGMENTS
         for machine, ranks in ctx_side:
-            a = self.arenas[machine] = ka.AnonArena.create(machine, {0: ctx_segments * SEG}, segment_bytes=SEG,
+            a = self.arenas[machine] = ka.AnonArena.create(machine, {0: CTX_SEGMENTS * SEG}, segment_bytes=SEG,
                                                            lock=False)
             exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
                                                                     pad_grains=PAD_GRAINS)), kind="cumem", pid=1)
@@ -720,9 +720,11 @@ class World:
                                                        segment_bytes=SEG, lock=False)
             exports[machine] = fake_cumem_export(machine, SEGMENTS, role="gen", numas=GEN_NUMAS,
                                                  devices_by_numa=self.gen_gpus[machine])
+            if self.lazy:  # ... and here: every mover the gate starts reads generation HBM (g1_node.py --gen-source)
+                exports[machine]["writeback"] = True
         ctx_machines = {m for m, _ in ctx_side}
         self.gen_machines = {m for m, _ in gen_side}
-        self.movers = {m: MoverSim(self, a, self.layout, self.gen_source if m in ctx_machines else None,
+        self.movers = {m: MoverSim(self, a, self.layout, self.gen_source if m in ctx_machines or self.lazy else None,
                                    km.pad_areas(exports[m])) for m, a in self.arenas.items()}
         for m in self.arenas:
             self.dir_call(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": self.fp,
@@ -983,6 +985,10 @@ class World:
             self.count("moves")
         elif kind == "lazy_select":
             self._lazy_selected(e)
+        elif kind == "pull_no_room" and str(e["rid"]) in self.land_pulled and str(e["rid"]) not in self.unsafe_rids \
+                and not e["oversize"]:
+            self.fail("halfland", f"{e['rid']}'s chain began landing and has no room for blocks [{e['start']}, "
+                                  f"{e['start'] + e['n']}): its landed parts and its held rest wait for each other")
         elif kind == "lazy_drop" and any(x in str(e["cause"]) for x in ("room", "evicted", "lazy_lag")):
             self.fail("lazy_drop", f"{e['rid']}'s held finished chain lost blocks [{e['start']}, "
                                    f"{e['start'] + e['n']}) for {e['cause']}: never dropped while held -- a pull "
@@ -1041,6 +1047,8 @@ class World:
     def _check_pulls(self, out) -> None:
         """pull_lazy: the directory orders a land pull of a chain only once it selected it (lazy_eager)."""
         for _dest, m, _p in out:
+            if m.get("op") == "pull" and "re" not in m and m.get("land", True):
+                self.land_pulled.add(str(m.get("rid")))
             if m.get("op") == "pull" and "re" not in m and m.get("land", True) and \
                     str(m.get("rid")) not in self.lazy_selected:
                 self.fail("lazy_eager", f"a pull of {m.get('rid')}, a chain never selected: pull_lazy pulls only a "
@@ -1576,6 +1584,8 @@ class World:
             held = [g.rank for g in self.gen if g.pool.holds_pages()]
             if held:
                 self.fail("stuck", f"generation ranks {held} still hold pages after the drain")
+            if self.d._resv:
+                self.fail("stuck", f"pull reservations left after the drain: {sorted(self.d._resv)[:5]}")
             if self.lazy and self.d.lazy_held_bytes():
                 self.fail("stuck", f"held finished chains after the drain: {self.d.lazy_held_bytes()}")
             if any(self.d.quarantine.values()):
@@ -1832,8 +1842,13 @@ def test_a_signing_ring_range_reused_before_the_mover_read_it_is_caught():
             World(0).run()
 
 
+#: Why an ablation this world does not catch on every seed is expected to pass some (the default: more exposure).
+NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every mover pulls): chains seldom half land; the "
+                         "directory world's tight world catches it on every seed"}
+
+
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
-    strict=False, reason="not caught on every seed yet: more exposure"))
+    strict=False, reason=NOT_EVERY_SEED.get(i, "not caught on every seed yet: more exposure")))
                                  for i in kd.INVARIANTS])
 def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
     """Each invariant ablated in the directory (directory.INVARIANTS): the world catches it on all eight seeds --
@@ -1841,7 +1856,8 @@ def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
     missed = []
     for seed in SEEDS:
         try:
-            World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS else {})).run()
+            World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) else {})
+                  ).run()
             missed.append(seed)
         except Violation:
             pass
