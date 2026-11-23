@@ -151,13 +151,16 @@ def test_the_real_directory_answers_the_tree_sample_s_question():
         w.close()
 
 
-def test_the_real_directory_splits_the_tree_by_who_else_holds_each_block():
+@pytest.mark.parametrize("cap", [None, 8], ids=["one_query", "a_query_a_chain"])
+def test_the_real_directory_splits_the_tree_by_who_else_holds_each_block(monkeypatch, cap):
     """The ledger's owner split, end to end: a landed (the host holds its blocks and its end's window), b not landed
     (its generation rank holds its blocks; its window the host owns), d whose pool rows went while the tree kept it
     (no one else holds it: the one real loss) -- tree_host / gen / private_only bytes each a third of the tree, the
     window tree's windows at a's and b's ends held by the host, d's by no one; nothing in flight."""
     if "host_prefix" not in kp.MESSAGES:
         pytest.skip("this directory has no host_prefix")
+    if cap is not None:  # the context rank's queries hold at most `cap` blocks each (the directory's cap stays)
+        monkeypatch.setattr(kc, "HOST_PREFIX_BLOCKS", cap)
     t = [100.0]
     w = World(clock=lambda: t[0])
     try:
@@ -177,6 +180,7 @@ def test_the_real_directory_splits_the_tree_by_who_else_holds_each_block():
         w.pump()
         line = w.pool.stats()
         sample = line["tree_host_dup_sample"]
+        assert w.pool.counts["dup_queries"] == (1 if cap is None else 3)  # (8 blocks a query: one 6-block chain each)
         assert (sample["chains"], sample["tree_blocks"], sample["dup_blocks"], sample["gen_blocks"],
                 sample["victim_blocks"], sample["inflight_blocks"], sample["none_blocks"]) == (3, 18, 6, 6, 0, 0, 6)
         assert sample["gen_ranks"] == {"g/0": 6}
@@ -409,3 +413,13 @@ def test_the_readout_names_the_pool_groups_by_layer_group_even_when_both_carry_a
         assert line["tree_host_dup_bytes"] == 6 * MIB and line["tree_private_only_bytes"] == 0
     finally:
         w.close()
+
+
+def test_the_sample_goes_to_the_directory_in_bounded_queries():
+    """host_prefix_batches: in order, at most HOST_PREFIX_CHAINS chains and HOST_PREFIX_BLOCKS blocks a query."""
+    cap = kp.HOST_PREFIX_BLOCKS
+    assert kc.host_prefix_batches([]) == []
+    assert kc.host_prefix_batches([cap // 2, cap // 2, 1]) == [[0, 1], [2]]
+    assert kc.host_prefix_batches([cap, 1, cap - 1]) == [[0], [1, 2]]
+    assert kc.host_prefix_batches([1] * (kp.HOST_PREFIX_CHAINS + 1)) == [list(range(kp.HOST_PREFIX_CHAINS)),
+                                                                          [kp.HOST_PREFIX_CHAINS]]

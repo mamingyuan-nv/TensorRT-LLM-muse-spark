@@ -292,8 +292,8 @@ if __package__ in (None, ""):  # run by path (as mover.py): this directory is th
     __package__ = "kv_pool"
 
 from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QUARANTINED, G_READ,  # noqa: E402
-                       G_RELEASED, G_WRITING, HASH_BYTES, HOST, HOST_PREFIX_CHAINS, LANDING, LEAVING, MAX_HEADER,
-                       MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, VICTIM, WAIT,
+                       G_RELEASED, G_WRITING, HASH_BYTES, HOST, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, LANDING,
+                       LEAVING, MAX_HEADER, MAX_PAYLOAD, MESSAGES, OK, OWNED, REFUSED, ROLES, SEGMENT_BLOCKS, SIG_BYTES, VICTIM, WAIT,
                        grains_for, pack_frame, pack_u64, split_pages)
 from .victim import INVARIANTS as VICTIM_INVARIANTS  # noqa: E402
 from .victim import OPTIONS as VICTIM_OPTIONS  # noqa: E402
@@ -3391,6 +3391,19 @@ class Directory:
                     segs=segs[:keep], **extra)
 
     @staticmethod
+    def _walk_to(walk: List[Tuple["_Seg", int]], point: int) -> List[Tuple["_Seg", int]]:
+        """A chain's walk cut at `point` blocks: what `_walk(chain, point)` gives (matching is block by block from the
+        chain's start, so a longer walk's first `point` blocks are the shorter one's)."""
+        out, b = [], 0
+        for s, k in walk:
+            if b >= point:
+                break
+            k = min(k, point - b)
+            out.append((s, k))
+            b += k
+        return out
+
+    @staticmethod
     def _seg_at(walk: List[Tuple["_Seg", int]], point: int) -> Optional["_Seg"]:
         """The segment of a chain's walk that holds the chain's block `point - 1` (every end on its path shares the
         chain's blocks up to `point`), or None."""
@@ -5401,10 +5414,11 @@ class Directory:
             not all(isinstance(w, int) and isinstance(n, int) and 0 <= w <= n for w, n in zip(windows, lengths)))
         if not isinstance(lengths, list) or len(lengths) > HOST_PREFIX_CHAINS or \
                 not all(isinstance(n, int) and n >= 0 for n in lengths) or sum(lengths) * HB != len(payload) or \
-                bad_windows:
+                sum(lengths) > HOST_PREFIX_BLOCKS or bad_windows:
             self._count("host_prefix_refused")
-            self._reply(msg, REFUSED, error=f"host_prefix: at most {HOST_PREFIX_CHAINS} chains, lengths [blocks] "
-                                            "summing to the payload's hashes, windows a point within each")
+            self._reply(msg, REFUSED, error=f"host_prefix: at most {HOST_PREFIX_CHAINS} chains of {HOST_PREFIX_BLOCKS} "
+                                            "blocks together, lengths [blocks] summing to the payload's hashes, "
+                                            "windows a point within each")
             return
         tail = max(0, int(msg.get("tail", 0) or 0))
         decoding = None  # the requests still decoding on a generation rank, by their chain's last block
@@ -5415,18 +5429,20 @@ class Directory:
         for i, n in enumerate(lengths):
             chain = payload[off:off + n * HB]
             off += n * HB
-            rows = self._owner_rows(chain, n)
+            walk = self._walk(chain, n)  # once a chain: its owner rows and its window's holder read it
+            rows = self._owner_rows(chain, n, walk)
             owners.append(rows)
             host.append(rows[0][0] if rows and rows[0][1] == HOST else 0)
             if windows is not None:
-                win.append(self._window_holder(chain, int(windows[i]), tail, decoding) if windows[i] else "none")
+                win.append(self._window_holder(chain, int(windows[i]), tail, decoding, walk) if windows[i] else
+                           "none")
         self._count("host_prefix_queries")
         self._count("host_prefix_chains", len(lengths))
         self._reply(msg, OK, host=host, owners=owners, **({"win": win} if windows is not None else {}))
 
-    def _owner_rows(self, chain: bytes, n: int) -> List[list]:
+    def _owner_rows(self, chain: bytes, n: int, walk: Optional[List[Tuple[_Seg, int]]] = None) -> List[list]:
         """Run-length rows [count, kind, where] of who else holds each of the chain's n blocks: host_prefix's
-        `owners`."""
+        `owners`. `walk`: the chain's `_walk` to n, if made already."""
         rows: List[list] = []
 
         def add(count: int, kind: str, where: str = "") -> None:
@@ -5438,7 +5454,7 @@ class Directory:
                 rows.append([count, kind, where])
 
         b = 0
-        for s, k in self._walk(chain, n):
+        for s, k in (self._walk(chain, n) if walk is None else walk):
             if s.owner == HOST and s.state == OWNED and s.host is not None:
                 add(k, HOST, s.host.machine)
             elif s.owner == GEN and s.state != LEAVING:
@@ -5459,13 +5475,15 @@ class Directory:
             add(n - b, "none", gone[0] if gone is not None else "unregistered")
         return rows
 
-    def _window_holder(self, chain: bytes, point: int, tail: int, decoding: Optional[Dict[bytes, _Req]]) -> str:
+    def _window_holder(self, chain: bytes, point: int, tail: int, decoding: Optional[Dict[bytes, _Req]],
+                       full: Optional[List[Tuple[_Seg, int]]] = None) -> str:
         """Who else holds the window of a resume at `point` of the chain (host_prefix's `win`): host (an end at the
         point, or one whose own tail holds it, its window owned in a host arena), victim (that window in a victim
         lender's lent pages), gen (a request whose chain ends there still decodes on its generation rank:
-        `decoding`, by chain end), inflight (such an end's window still landing), none."""
+        `decoding`, by chain end), inflight (such an end's window still landing), none. `full`: the chain's walk to
+        a point at or past `point`, if made already (cut at `point`: the same as the walk to it)."""
         landing = lent = False
-        walk = self._walk(chain, point)
+        walk = self._walk(chain, point) if full is None else self._walk_to(full, point)
         if walk and walk[-1][0].start + walk[-1][1] == point:  # the tables hold the chain up to the point
             s, k = walk[-1]
             exact = self.by_end.get(chain[(point - 1) * HB:point * HB]) if k == s.n else None

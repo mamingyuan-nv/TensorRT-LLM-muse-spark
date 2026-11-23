@@ -125,8 +125,8 @@ from . import (CTX_COPY_ENV, LANDED_AFTER_H2D_ENV, PAD_INFLIGHT_ENV, REWIND_TAIL
 from . import settings as pool_settings
 from .arena import ArenaError, cumem_calls, cumem_since
 from .layout import PoolLayout
-from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, OK, REFUSED, UNKNOWN, WAIT, Grains, grains_for, pack_u64,
-                       split_pages, unpack_u64)
+from .protocol import (GONE, GRAIN_BYTES, HASH_BYTES, HOST_PREFIX_BLOCKS, HOST_PREFIX_CHAINS, OK, REFUSED, UNKNOWN,
+                       WAIT, Grains, grains_for, pack_u64, split_pages, unpack_u64)
 from . import victim_lender
 from .remote import NotReady, SourceLimits, check_slot, cuda_uuid, fabric_of, plan_copies, slot_numa
 
@@ -933,6 +933,21 @@ def chain_key(kv_cache_manager, request) -> Optional[Tuple[Any, Any, int]]:
                       salt=salt(getattr(request, "cache_salt", None))), tokens, blocks
 
 
+def host_prefix_batches(lengths: Sequence[int]) -> List[List[int]]:
+    """The sample's chains (their lengths, each at most HOST_PREFIX_BLOCKS) as host_prefix queries, in order: indices
+    of at most HOST_PREFIX_CHAINS chains and HOST_PREFIX_BLOCKS blocks together each -- the directory answers each on
+    its one serving thread, so a query's walk stays bounded (2a: one query of ~45k blocks took 2.7 ms there)."""
+    out: List[List[int]] = []
+    blocks = 0
+    for i, n in enumerate(lengths):
+        if not out or len(out[-1]) >= HOST_PREFIX_CHAINS or blocks + n > HOST_PREFIX_BLOCKS:
+            out.append([])
+            blocks = 0
+        out[-1].append(i)
+        blocks += n
+    return out
+
+
 def copy_key(kv_cache_manager, request, fa_group: int) -> Optional[Tuple[Any, Any, int, Any]]:
     """CTX_COPY_ENV (increment 8), at the hand-off on the executor thread: (reuse scope, prompt tokens, full blocks,
     the FA group's base pages of those blocks -- a copy, -1 where a block has none) of a context request's chain,
@@ -1294,7 +1309,8 @@ class CtxPool:
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
             "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable",
             "rollback_resumes", "rollback_blocks",
-            "dup_samples", "dup_key_errors", "dup_walk_errors", "dup_query_failed", "dup_unsupported"), 0)
+            "dup_samples", "dup_queries", "dup_key_errors", "dup_walk_errors", "dup_query_failed",
+            "dup_unsupported"), 0)
         if self.landed_after_h2d:  # LANDED_AFTER_H2D_ENV: its counters only with it
             self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
                                deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
@@ -3601,27 +3617,36 @@ class CtxPool:
     def _empty_dup() -> dict:
         return {"chains": 0, "tree_blocks": 0, "dup_blocks": 0, "gen_blocks": 0, "victim_blocks": 0,
                 "inflight_blocks": 0, "none_blocks": 0, "none_by": {}, "gen_ranks": {}, "win_chains": 0,
-                "win_blocks": 0, "win_host_blocks": 0, "win_gen_blocks": 0, "win_victim_blocks": 0, "win_inflight_blocks": 0,
-                "win_none_blocks": 0}
+                "win_blocks": 0, "win_host_blocks": 0, "win_gen_blocks": 0, "win_victim_blocks": 0,
+                "win_inflight_blocks": 0, "win_none_blocks": 0}
 
     def _run_host_prefix(self, job: dict) -> None:
         """The directory thread: who else holds the sample's tree blocks (`host_prefix`): per block the host, a
         generation rank, something on its way to the host (in flight) or no one -- and who holds the window at the
         deepest point the tree holds one; its result. A directory that answers only `host` (no owners) gives the
         host split alone."""
-        got = job["got"]
+        got = [(c[:min(n, HOST_PREFIX_BLOCKS) * HASH_BYTES], min(n, HOST_PREFIX_BLOCKS), min(w, HOST_PREFIX_BLOCKS))
+               for c, n, w in job["got"]]  # (a chain past one query's blocks: its first HOST_PREFIX_BLOCKS)
         lengths, windows = [n for _, n, _ in got], [w for _, _, w in got]
-        reply, _ = self.directory.request("host_prefix", b"".join(c for c, _, _ in got), lengths=lengths,
-                                          windows=windows, **({"tail": self.rewind_tail} if self.rewind_tail else {}))
-        host = reply.get("host") if reply.get("status") == OK else None
-        if not isinstance(host, list) or len(host) != len(lengths):
-            self.counts["dup_query_failed"] += 1
-            _warn(self.counts["dup_query_failed"], f"rank {self.rank}: host_prefix answered "
-                  f"{reply.get('status')} {reply.get('error', '')}: no tree duplicate sample this window")
-            return
+        host, owners, win = [], [], []
+        for batch in host_prefix_batches(lengths):  # each one query: the directory walks HOST_PREFIX_BLOCKS at most
+            part = [got[i] for i in batch]
+            reply, _ = self.directory.request(
+                "host_prefix", b"".join(c for c, _, _ in part), lengths=[n for _, n, _ in part],
+                windows=[w for _, _, w in part], **({"tail": self.rewind_tail} if self.rewind_tail else {}))
+            h = reply.get("host") if reply.get("status") == OK else None
+            if not isinstance(h, list) or len(h) != len(part):
+                self.counts["dup_query_failed"] += 1
+                _warn(self.counts["dup_query_failed"], f"rank {self.rank}: host_prefix answered "
+                      f"{reply.get('status')} {reply.get('error', '')}: no tree duplicate sample this window")
+                return
+            self.counts["dup_queries"] += 1
+            host += h
+            o, x = reply.get("owners"), reply.get("win")
+            owners = owners + o if owners is not None and isinstance(o, list) and len(o) == len(part) else None
+            win = win + x if win is not None and isinstance(x, list) and len(x) == len(part) else None
         res = dict(self._empty_dup(), chains=len(lengths), tree_blocks=sum(lengths))
         res["dup_blocks"] = sum(min(max(int(h), 0), n) for h, n in zip(host, lengths))
-        owners, win = reply.get("owners"), reply.get("win")
         if isinstance(owners, list) and len(owners) == len(lengths):
             for rows in owners:
                 for count, kind, where in rows:

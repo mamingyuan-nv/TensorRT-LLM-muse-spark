@@ -142,6 +142,9 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
 
 #: at most this many chains in one host_prefix
 HOST_PREFIX_CHAINS = 64
+#: at most this many blocks, all its chains together, in one host_prefix: its walk on the directory's one serving
+#: thread stays well under a millisecond (2a, 2159715: ~45k blocks a query took 2.7 ms on average, 5.2 ms p99 on Grace)
+HOST_PREFIX_BLOCKS = 16384
 
 
 @dataclasses.dataclass(frozen=True)
@@ -449,7 +452,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                                "`revoked`. A rank that leaves meanwhile takes the arena with it (as any owner)"},
     "revoked": {"dir->": "arena_id: nothing references its grains -- no row, write, read or quarantine: the owner may "
                          "unmap it (the exports' push names it gone)"},
-    "host_prefix": {"->dir": "lengths [blocks per chain], at most HOST_PREFIX_CHAINS; windows (optional, per chain "
+    "host_prefix": {"->dir": "lengths [blocks per chain], at most HOST_PREFIX_CHAINS chains and HOST_PREFIX_BLOCKS "
+                             "blocks together; windows (optional, per chain "
                              "a point within it: the deepest one whose window the rank's tree holds; 0: none); tail "
                              "(optional: the rank's rewind tail, blocks); payload: the chains' block hashes "
                              "(HASH_BYTES each) back to back, sum(lengths) of them. No state changes, no age is "

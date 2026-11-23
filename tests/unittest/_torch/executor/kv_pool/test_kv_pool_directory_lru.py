@@ -533,3 +533,47 @@ def test_a_bind_that_waits_is_counted_by_what_it_waits_for():
     st = p.d.stats()
     assert answer["wait"] is not None and st["bind_wait_by"] == {"landing_gen": 1}, (answer, st["bind_wait_by"])
     assert st["demotion"] == {"evicted_demoted": 0, "demoted_reused": 0, "small_tokens": 0, "small_s": 300.0}
+
+
+def test_host_prefix_walks_each_chain_once_and_refuses_more_blocks_than_one_query_holds(monkeypatch):
+    """Its cost on the directory's one serving thread: one walk a chain (the owner rows and the window holder share
+    it), and no query past HOST_PREFIX_BLOCKS blocks."""
+    p = Pool()
+    c = chain("s", 8)
+    p.turn("r1", c)
+    walks = []
+    real = p.d._walk
+    monkeypatch.setattr(p.d, "_walk", lambda chain_, n: (walks.append(n), real(chain_, n))[1])
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [8, 8], "windows": [8, 4]}, c + c)
+    assert a["status"] == "ok" and a["win"] == ["host", "none"] and walks == [8, 8]
+    big = kp.HOST_PREFIX_BLOCKS + 1
+    a, _ = p.ask({"op": "host_prefix", "peer": "ctx0", "lengths": [big]}, b"\x01" * (big * kp.HASH_BYTES))
+    assert a["status"] == "refused" and p.d.counts["host_prefix_refused"] == 1
+
+
+def test_a_full_host_prefix_query_costs_the_directory_a_fraction_of_a_millisecond():
+    """A query of HOST_PREFIX_BLOCKS blocks -- one chain of 12,544 blocks (a 400k-token prompt) and the rest in
+    shorter ones -- timed on this CPU (HOST PREFIX line; Grace was ~1.5x the laptop on the directory's paths): well
+    under the directory's per-message budget, one walk a chain."""
+    import time
+
+    p = Pool(debug=False, segments=64, gps=8192, fa_grains=1, win_grains=1, segment_blocks=32)
+    long = chain("L", 12544)
+    p.turn("r1", long)
+    rest = [chain(f"s{i}", 1280) for i in range(3)]
+    for i, c in enumerate(rest):
+        p.turn(f"r{i + 2}", c)
+    chains = [long] + rest
+    lengths = [len(c) // kp.HASH_BYTES for c in chains]
+    assert sum(lengths) <= kp.HOST_PREFIX_BLOCKS
+    msg = {"op": "host_prefix", "peer": "ctx0", "lengths": lengths, "windows": lengths, "tail": 20}
+    took = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        a, _ = p.ask(dict(msg), b"".join(chains))
+        took.append(time.perf_counter() - t0)
+    assert a["status"] == "ok" and a["host"] == lengths
+    took.sort()
+    print(f"\nHOST PREFIX {sum(lengths)} blocks in {len(chains)} chains: p50 {took[10] * 1e3:.3f} ms, "
+          f"max {took[-1] * 1e3:.3f} ms")
+    assert took[10] < 5e-3
