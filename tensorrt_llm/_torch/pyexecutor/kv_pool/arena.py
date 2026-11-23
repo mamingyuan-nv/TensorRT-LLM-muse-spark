@@ -67,6 +67,7 @@ import re
 import resource
 import socket
 import sys
+import threading
 import time
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -729,7 +730,9 @@ class CuMemArena(HostArena):
         return reclaim(numa, nbytes) if reclaim is not None else {"node": int(numa), "skipped": "no reclaim here"}
 
     def _call(self, card: int, fn, *args):
-        """One driver call of the owner; repeated once in `card`'s primary context if the driver wants one."""
+        """One driver call of the owner (counted, `tally`); repeated once in `card`'s primary context if the driver
+        wants one."""
+        tally(getattr(fn, "__name__", ""))
         try:
             return fn(*args)
         except ArenaError as exc:
@@ -737,6 +740,7 @@ class CuMemArena(HostArena):
                 raise
             self._driver.use(card)
             self.context_device = int(card)
+            tally(getattr(fn, "__name__", ""))
             return fn(*args)
 
     def _granularity(self, numa: int, types: int, card: int) -> int:
@@ -771,7 +775,9 @@ class CuMemArena(HostArena):
                       cpu_access: bool = False, driver=None, close_fds: bool = True) -> "CuMemArena":
         """Map another process's cuMem arena: by POSIX FD (this machine: `export` holds FDs valid in THIS process,
         received over the mover's socket; closed once imported) or by FABRIC handle (any machine of the rack).
-        Access for `device` (its copy engine) and / or this CPU."""
+        Access for `device` (its copy engine) and / or this CPU: one reservation and one set-access per NUMA node, one
+        import and one map per segment (a segment is one allocation of its owner's: the fewest maps there can be),
+        each counted (`tally`) and timed (`import_cost`)."""
         if export.get("kind") != cls.kind:
             raise ArenaError(f"not a cuMem arena export: {export.get('kind')!r}")
         if handle not in ("posix_fd", "fabric"):
@@ -785,29 +791,46 @@ class CuMemArena(HostArena):
         arena = cls(export["machine"], seg, drv, owner=False, cpu_access=cpu_access, device_access=device is not None,
                     devices=() if device is None else (int(device), ))
         arena.align = int(export.get("align") or seg)
+        reserve_align = max(arena.align, min(IMPORT_ALIGN_BYTES, 1 << (seg.bit_length() - 1)))
+        cost = dict(segments=0, bytes=0, nodes=0, reserve_s=0.0, import_s=0.0, map_s=0.0, access_s=0.0)
+        started = time.perf_counter()
         fds, kinds = [], set()
+
+        def timed(what: str, kind: str, fn, *args):
+            t0 = time.perf_counter()
+            tally(kind)
+            out = fn(*args)
+            cost[what] += time.perf_counter() - t0
+            return out
+
         try:
             for key, rows in sorted(export["numa"].items(), key=lambda kv: int(kv[0])):
                 numa = int(key)
-                va = drv.reserve(len(rows) * seg, arena.align)
+                va = timed("reserve_s", "reserve", drv.reserve, len(rows) * seg, reserve_align)
                 arena._vas.append((va, len(rows) * seg))
                 for s, row in enumerate(rows):
                     # A segment without an FD (the owner's driver refused POSIX FDs) comes in by FABRIC here too.
                     if handle == "posix_fd" and row.get("fd") is not None:
                         fds.append(int(row["fd"]))
-                        h = drv.import_handle(int(row["fd"]), "posix_fd")
+                        h = timed("import_s", "import_handle", drv.import_handle, int(row["fd"]), "posix_fd")
                         kinds.add("posix_fd")
                     else:
-                        h = drv.import_handle(bytes.fromhex(row["fabric"]), "fabric")
+                        h = timed("import_s", "import_handle", drv.import_handle, bytes.fromhex(row["fabric"]),
+                                  "fabric")
                         kinds.add("fabric")
                     arena._handles.append(h)
-                    drv.map(va + s * seg, seg, h)
+                    timed("map_s", "map", drv.map, va + s * seg, seg, h)
                     arena._maps.append((va + s * seg, seg))
-                drv.set_access(va, len(rows) * seg, [] if device is None else [int(device)],
-                               numa if cpu_access else None)
+                    cost["segments"] += 1
+                    cost["bytes"] += seg
+                timed("access_s", "set_access", drv.set_access, va, len(rows) * seg,
+                      [] if device is None else [int(device)], numa if cpu_access else None)
+                cost["nodes"] += 1
                 arena._bases[numa] = [va + s * seg for s in range(len(rows))]
                 arena._forward[numa] = [int(row.get("forward", -1)) for row in rows]
             arena.import_handle_kind = "+".join(sorted(kinds))
+            cost["total_s"] = time.perf_counter() - started
+            arena.import_cost = cost
         except BaseException:
             arena.close()
             raise
@@ -844,6 +867,7 @@ class CuMemArena(HostArena):
                 [(self._driver.unmap, m) for m in reversed(self._maps)] + \
                 [(self._driver.release, (h, )) for h in reversed(self._handles)] + \
                 [(self._driver.free_va, v) for v in reversed(self._vas)]:
+            tally(getattr(call, "__name__", ""))
             try:
                 call(*args)
             except Exception as exc:  # noqa: BLE001 - keep tearing down, report once
@@ -918,6 +942,36 @@ class CuMemArena(HostArena):
 DEVICE_LOCATION_BASE = 1 << 16
 DEVICE_ALIGN_BYTES = 2 << 20
 
+#: Every cuMem call this process made through an arena -- made, imported or closed --, by driver method: the counters
+#: the engines' stats lines carry (with TRTLLM_KV_POOL_IMPORT_AT_START an engine maps nothing once it serves).
+CUMEM_CALLS = ("create", "import_handle", "reserve", "map", "set_access", "unmap", "release", "free_va")
+_cumem_calls = dict.fromkeys(CUMEM_CALLS, 0)
+_cumem_lock = threading.Lock()
+#: An importer's address reservation is aligned to at least this (up to its segment size): room for the driver's
+#: largest GPU page sizes over the mapping, whatever the allocation's own granularity.
+IMPORT_ALIGN_BYTES = 1 << 30
+
+
+def tally(kind: str, n: int = 1) -> None:
+    """One more cuMem call of `kind` (CUMEM_CALLS) by this process."""
+    if kind in _cumem_calls:
+        with _cumem_lock:
+            _cumem_calls[kind] += int(n)
+
+
+def cumem_calls() -> Dict[str, int]:
+    """This process's cuMem calls through its arenas so far, by driver method (`tally`)."""
+    with _cumem_lock:
+        return dict(_cumem_calls)
+
+
+def cumem_since(start: Optional[Mapping[str, int]]) -> Optional[Dict[str, int]]:
+    """This process's cuMem calls since `start` (an earlier `cumem_calls`), by driver method; None without one."""
+    if start is None:
+        return None
+    now = cumem_calls()
+    return {k: now[k] - int(start.get(k, 0)) for k in now}
+
 
 def device_location(device: int) -> int:
     return DEVICE_LOCATION_BASE + int(device)
@@ -987,15 +1041,19 @@ class CuMemDeviceArena(CuMemArena):
         arena.device, arena.location, arena.owner_name = int(device), device_location(device), str(owner_name)
         arena.align = max(gran, DEVICE_ALIGN_BYTES)
         try:
+            tally("reserve")
             va = drv.reserve(count * seg, arena.align)
             arena._vas.append((va, count * seg))
             rows = arena._exports.setdefault(arena.location, [])
             for s in range(count):
+                tally("create")
                 handle = drv.create(seg, 0, HANDLE_FABRIC, device=int(device))
                 arena._handles.append(handle)
                 rows.append({"fabric": drv.export(handle, "fabric").hex(), "fd": None})
+                tally("map")
                 drv.map(va + s * seg, seg, handle)
                 arena._maps.append((va + s * seg, seg))
+            tally("set_access")
             drv.set_access(va, count * seg, [int(device)], None)
             arena._bases[arena.location] = [va + s * seg for s in range(count)]
             arena._forward[arena.location] = [int(device)] * count

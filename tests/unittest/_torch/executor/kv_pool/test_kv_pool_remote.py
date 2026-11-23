@@ -332,6 +332,110 @@ def test_the_background_thread_imports_and_retries():
         m1.close()
 
 
+def importing(drv: FakeCuMemDriver, device: int = 0):
+    return kr.RemoteArenas("m0", device=device, start=False,
+                           importer=lambda e: ka.import_export(e, handle="fabric", device=device, driver=drv))
+
+
+def test_import_at_start_maps_every_expected_arena_on_the_calling_thread_and_never_after():
+    """TRTLLM_KV_POOL_IMPORT_AT_START: the engine waits for the machines' exports (one comes while it waits), checks
+    the machine's mappings, maps them all on its own thread -- counted and timed per phase --, then seals: an export
+    offered later is never mapped, and nothing more is counted."""
+    import threading
+
+    m1, m2, m3 = (owner_arena(m, FakeCuMemDriver()) for m in ("m1", "m2", "m3"))
+    drv = FakeCuMemDriver()
+    remote = importing(drv)
+    local = ka.AnonArena.create("m0", {0: SEG}, segment_bytes=SEG, lock=False)
+    try:
+        remote.set_local(local)
+        assert remote.offer({"m0": {"kind": "cumem"}, "m1": m1.export()}) == 1
+        late = threading.Timer(0.05, lambda: remote.offer({"m2": m2.export()}))
+        late.start()
+        before = ka.cumem_calls()
+        summary = remote.import_at_start(3, timeout_s=10, slots=4, local_segments=2)
+        late.join()
+        after = ka.cumem_calls()
+        assert {k: after[k] - before[k] for k in ("import_handle", "map", "set_access", "reserve")} == \
+            {"import_handle": 6, "map": 6, "set_access": 4, "reserve": 4}  # 3 segments, 2 nodes per arena
+        assert summary["arenas"] == 2 and summary["segments"] == 6 and summary["gib"] == round(6 * SEG / 2**30, 1)
+        assert (summary["mappings"], summary["machine_mappings"], summary["limit"]) == (8, 32, 1 << 18)
+        assert set(summary["per_arena"]) == {"m1", "m2"} and remote.sealed
+        for cost in summary["per_arena"].values():
+            assert (cost["segments"], cost["nodes"], cost["bytes"]) == (3, 2, 3 * SEG)
+            assert all(cost[k] >= 0 for k in ("import_s", "map_s", "access_s", "reserve_s", "wall_s"))
+        assert summary["map_ms_per_segment"] >= 0 and summary["import_ms_per_segment"] >= 0
+        g = Grains("m2", 1, 0, 1, 1)
+        m2.view(g)[:2] = b"ok"
+        assert ctypes.string_at(remote.address(g), 2) == b"ok"
+        assert remote.offer({"m3": m3.export()}) == 0  # sealed: offered after the start, never imported
+        assert "m3" in remote.late and "never mapped" in remote.failed["m3"]
+        assert remote.import_pending() == 0 and ka.cumem_calls() == after  # serving maps nothing
+        with pytest.raises(ka.ArenaError, match="never mapped"):
+            remote.address(Grains("m3", 0, 0, 0, 1))
+        assert remote.describe()["sealed"] and remote.describe()["late"] == ["m3"]
+    finally:
+        remote.close()
+        local.close()
+        for a in (m1, m2, m3):
+            a.close()
+    assert drv.live()["maps"] == 0
+
+
+@pytest.mark.parametrize("why", ["machine_mappings", "timeout", "import_failed"])
+def test_import_at_start_refuses_to_start_and_never_half_maps(why):
+    """Over the pool's share of the machine's GPU mappings it maps nothing; a machine whose export never comes, or
+    an import that fails, and the pool does not start -- never a pool that maps once it serves."""
+    m1, m2 = owner_arena("m1", FakeCuMemDriver()), owner_arena("m2", FakeCuMemDriver())
+    drv = FakeCuMemDriver()
+    remote = importing(drv)
+    if why == "import_failed":
+        def failing(export):
+            if export["machine"] == "m2":
+                raise ka.ArenaError("cuMemImportFromShareableHandle(FABRIC) failed: CUDA_ERROR_INVALID_VALUE")
+            return ka.import_export(export, handle="fabric", device=0, driver=drv)
+
+        remote = kr.RemoteArenas("m0", device=0, start=False, importer=failing, retries=1)
+    try:
+        remote.offer({"m1": m1.export(), **({} if why == "timeout" else {"m2": m2.export()})})
+        before = ka.cumem_calls()
+        expect, kw = 2, {}
+        if why == "machine_mappings":  # 6 segments here and 2 of the own machine's, 4 engines: 32 > 31
+            kw = dict(slots=4, local_segments=2, limit=31)
+        elif why == "timeout":
+            expect, kw = 3, dict(timeout_s=0.05)
+        match = {"machine_mappings": "over the pool's 31", "timeout": "1 of the 3 host arenas",
+                 "import_failed": "imports at the pool's start failed"}[why]
+        with pytest.raises(ka.ArenaError, match=match):
+            remote.import_at_start(expect, **kw)
+        if why == "machine_mappings":
+            assert ka.cumem_calls() == before and drv.live()["maps"] == 0  # nothing mapped
+        if why == "timeout":
+            assert not remote.sealed and ka.cumem_calls() == before
+    finally:
+        remote.close()
+        m1.close()
+        m2.close()
+
+
+def test_an_import_reserves_its_addresses_aligned_for_large_gpu_pages():
+    """import_export reserves each node's addresses aligned to the segment size up to 1 GiB, whatever the exporter's
+    allocation granularity: room for the driver's largest page sizes over the mapping."""
+    class Recording(FakeCuMemDriver):
+        def reserve(self, size, align):
+            self.aligns = getattr(self, "aligns", []) + [align]
+            return super().reserve(size, align)
+
+    m1 = owner_arena("m1", FakeCuMemDriver())
+    drv = Recording()
+    try:
+        arena = ka.import_export(m1.export(), handle="fabric", device=0, driver=drv)
+        assert drv.aligns == [SEG, SEG] and arena.import_cost["nodes"] == 2
+        arena.close()
+    finally:
+        m1.close()
+
+
 def test_a_window_page_whose_regions_straddle_two_grain_runs_takes_one_copy_per_piece():
     e4m3, bf16 = 3014656, 655360  # the Muse Spark window page: 2.875 MiB e4m3 + 0.625 MiB BF16 = 7 grains
     regions = [(0x10000000, e4m3), (0x20000000, bf16)]
