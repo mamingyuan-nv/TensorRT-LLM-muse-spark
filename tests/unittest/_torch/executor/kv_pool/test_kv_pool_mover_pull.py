@@ -94,6 +94,42 @@ def test_a_pull_is_read_into_the_pad_then_checked_and_answered_verified():
         arena.close()
 
 
+def test_the_stats_line_carries_each_pulls_latency_and_queue_time():
+    """pulls.latency_ms (pads; pulls.land's for the write-back): a cumulative histogram on LATENCY_EDGES_MS of each
+    pull's arrival-to-answer time, its run p50 / p99 / max, and queue_s, the time pulls waited for a pull thread --
+    what a readout differences between two lines for a window's numbers."""
+    source = FakeGenSource()
+    arena, export, mover = rig(source)
+    try:
+        _data, sigs = held(source, (3, 5))
+        for _ in range(3):
+            assert mover.run(pull(export, [3, 5]), sigs, timeout=10)[1]["ok"]
+        stats = mover.stats()["pulls"]
+        lat = stats["latency_ms"]
+        assert lat["n"] == 3 and sum(lat["buckets"]) == 3 and len(lat["buckets"]) == len(km.LATENCY_EDGES_MS) + 1
+        assert 0 < lat["max"] <= lat["sum"] and lat["p50"] is not None and lat["p50"] <= lat["p99"]
+        assert stats["queue_s"] >= 0 and stats["land"]["latency_ms"]["n"] == 0
+        assert stats["land"]["latency_ms"]["p99"] is None  # no land pull yet
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_latency_histograms_quantiles_are_its_buckets_upper_edges_at_most_its_max():
+    lat = km.Latency()
+    for ms in [0.1] * 50 + [3.0] * 49 + [10_000.0]:
+        lat.add(ms)
+    edges = km.LATENCY_EDGES_MS
+    assert edges[0] == 0.25 and edges[-1] > 100_000  # 0.25 ms .. past 100 s, x 1.25 each
+    assert lat.quantile(0.5) == 0.25  # 0.1 ms: the first bucket
+    assert lat.quantile(0.99) == min(e for e in edges if e >= 3.0)
+    assert lat.quantile(1.0) == 10_000.0  # its bucket's edge is above it: never more than the max
+    lat.add(1e9)  # past the last edge: the last bucket, reported as the max
+    assert lat.buckets[-1] == 1 and lat.quantile(1.0) == 1e9
+    assert km.Latency().stats() == {"n": 0, "sum": 0.0, "max": 0.0, "p50": None, "p99": None,
+                                    "buckets": [0] * (len(edges) + 1)}
+
+
 def test_a_pulled_page_that_differs_from_its_writer_is_a_mismatch_of_the_pull():
     source = FakeGenSource()
     arena, export, mover = rig(source)
@@ -291,6 +327,33 @@ def test_a_nixl_read_names_every_region_of_a_page_and_never_crosses_a_vmm_chunk(
         src.read("g", 1, 9, [1], [[(0x1000, PAGE)]], 5.0)  # a rank that published no NIXL source
     src.connect({"g/0": gen_published([[base0, 24 << 10, 24 << 10]], [[base0, 1 << 20, 4]], name="g0-again")})
     assert src.peers["g/0"].name == "g0-again" and ("removed", "kvpool-gen-g-0") in agent.remotes
+
+
+def test_a_read_counts_how_long_it_waited_for_the_agents_lock_and_held_it():
+    """The agent's calls are serialized (one lock): gen_source's lock_wait_s / lock_wait_max_ms / lock_held_s on the
+    stats line say what that costs the reads -- here one waits for another thread's 50 ms hold."""
+    base, chunk = 1 << 40, 1 << 20
+    mod, box = fake_nixl()
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod)
+    src.connect({"g/0": gen_published([[base, PAGE, PAGE]], [[base, 1 << 20, 4]], [(base, 1 << 20, chunk)])})
+    src.read("g", 0, 9, [1], [[(0x1000, PAGE)]], 5.0)
+    first = dict(src.counts)
+    assert first["lock_held_s"] > 0 and first["lock_wait_s"] >= 0 and first["lock_wait_max_ms"] >= 0
+    holding, go = threading.Event(), threading.Event()
+
+    def hold():
+        with src._lock:
+            holding.set()
+            go.wait(5)
+            time.sleep(0.05)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    holding.wait(5)
+    go.set()
+    src.read("g", 0, 9, [2], [[(0x1000, PAGE)]], 5.0)
+    t.join()
+    assert src.counts["lock_wait_s"] - first["lock_wait_s"] >= 0.04 and src.counts["lock_wait_max_ms"] >= 40
 
 
 @pytest.mark.parametrize("states,release_fails,error", [
