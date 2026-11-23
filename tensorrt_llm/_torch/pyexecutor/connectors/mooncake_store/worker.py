@@ -2104,11 +2104,17 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if item is None:
                 return
             reservation_id, transfers, ready, queued_at, ticket = item
-            if ticket is not None:  # never: in_pass_load_refusals() refuses in-pass loads in pool mode
-                self._abandon_landings({reservation_id: ticket}, "the pool loader does not take in-pass loads")
-                with self._load_lock:
-                    self._failed_prefix_loads.append(reservation_id)
-                continue
+            gate = self._landing_gate if ticket is not None else None
+            refused = [False]  # the gate failed the ticket before this load's first write (its watchdog)
+
+            def claim(gate=gate, ticket=ticket, refused=refused):
+                owned = gate.claim(ticket)
+                refused[0] = not owned
+                return owned
+
+            def issued(gate=gate, ticket=ticket, stream=stream):
+                # Every copy is queued: the event the in-pass forward waits for goes after them on this stream.
+                gate.issued_after(ticket, stream)
 
             def wait_ready(ready=ready, stream=stream):
                 # The pages were just allocated: their previous owner's last forward may still be queued on the
@@ -2121,20 +2127,35 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
             pages = [(page.layer_group_id, page.block_hash, page.page_index) for page in transfers.pages]
             result = self.kv_pool.load(transfers.request_id, pages, copier, wait_ready=wait_ready, stamps=stamps,
-                                       queued_at=queued_at)
+                                       queued_at=queued_at, claim=claim if gate is not None else None,
+                                       issued=issued if gate is not None else None)
             if result.ok and getattr(self, "_reference_arm", False):
                 try:
                     self._reference_compare(transfers, index)
                 except Exception as exc:  # noqa: BLE001 - a comparison that could not run says nothing of the load
                     logger.error(f"mooncake-store rank {self._rank}: a reference comparison failed: {exc!r}")
             self._release([transfers], "load")
-            with self._load_lock:
-                if result.ok:
-                    self._finished_prefix_loads.append(reservation_id)
-                else:
-                    self._failed_prefix_loads.append(reservation_id)
-                    if result.reoffer:
-                        self._pool_reoffer.add(reservation_id)
+            self._pool_load_ended(reservation_id, result, gate, ticket, refused[0])
+
+    def _pool_load_ended(self, reservation_id: int, result, gate, ticket, refused: bool) -> None:
+        """A pool load has ended -- its copies ran, or none was queued: settle its landing ticket (an in-pass load) and
+        report it, once. Before its issue the forward went on without it, after it the forward ran over it: a failed
+        in-pass load restarts its request either way. A ticket the gate failed before the load's first write (its
+        watchdog, or the waiting executor) was reported by the gate's side: nothing more of it here."""
+        if refused:
+            return
+        if gate is not None:
+            if result.ok:
+                gate.landed(ticket)
+            else:
+                gate.loader_failed(ticket)
+        with self._load_lock:
+            if result.ok:
+                self._finished_prefix_loads.append(reservation_id)
+            else:
+                self._failed_prefix_loads.append(reservation_id)
+                if result.reoffer:
+                    self._pool_reoffer.add(reservation_id)
 
     def _run_selftest(self, addressing: PageAddressing) -> None:
         """SELFTEST_ENV (store_health.py): after this rank's segments are mounted, write patterned objects of this
@@ -2914,12 +2935,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             reasons.append("the worker does not load")
         if not self._load_wait_pages:
             reasons.append(f"{LOAD_WAIT_PAGES_ENV}=1 is required (a load must not wait for the stream its pass is on)")
-        if self._num_load_threads <= 0 or not self._async_load_stagings:
+        if self._kv_pool_mode is not None:
+            if self._num_load_threads <= 0:
+                reasons.append("no pool loader threads")
+            if not getattr(self.kv_pool, "landed_after_h2d", False):
+                # Its forward computes over the loaded pages before their read-back verdict: only safe behind the
+                # landed-after-H2D guards (the hand-off, the pass's saves, the reuse tree and M4 wait for the
+                # verdict; a bad one recomputes).
+                reasons.append("the unified KV pool needs TRTLLM_KV_POOL_LANDED_AFTER_H2D=1 (its verdict guards)")
+        elif self._num_load_threads <= 0 or not self._async_load_stagings:
             reasons.append("no asynchronous loader threads with staging")
         if self._l1_peer is not None:
             reasons.append("the shared L1 (TRTLLM_KV_L1_PEER) serves loads outside the landing gate")
-        if self._kv_pool_mode is not None:
-            reasons.append("the unified KV pool's loader does not implement the landing contract")
         return reasons
 
     def _abandon_landings(self, tickets: Dict[int, object], why: str) -> None:
@@ -2990,7 +3017,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._landing_gate = gate
         if gate is None or self._landing_watchdog is not None:
             return
-        self._warm_landing_kernels()
+        if self._kv_pool_mode is None:  # the pool's loads run no scan kernel on this card (spec I9)
+            self._warm_landing_kernels()
         self._landing_watchdog_stop = threading.Event()
 
         def watch():
@@ -3711,7 +3739,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         the whole ring goes out in pieces (`_queue_in_pieces`).
         """
         if getattr(self, "kv_pool", None) is not None:
-            self._snapshot_to_pool(saves, stream)
+            self._snapshot_to_pool(saves, stream, **({"landing": landing} if landing else {}))
             if not getattr(self, "_reference_arm", False):
                 return
             # The reference arm: the same pages go through the store as well (the copy-on-save ring below).
@@ -3792,12 +3820,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"{self._snapshot_stats.report(ring.take_peak(), ring.capacity)}"
             )
 
-    def _snapshot_to_pool(self, saves: List[RequestTransfers], stream: torch.cuda.Stream) -> None:
+    def _snapshot_to_pool(self, saves: List[RequestTransfers], stream: torch.cuda.Stream, landing=None) -> None:
         """Pool mode's copy-on-save: the pass's pages go into the arena -- full attention into this rank's signing
         ring (and, under copy, into the grains the directory gave the request's new blocks), window snapshot and
         rewind tail pages into the request's window write target -- on the copy stream after `stream`, and `stream`
         after the copies (kv_pool/ctx_side.CtxPool.snapshot); the mover signs them once the copies ran. Nothing is
-        put anywhere."""
+        put anywhere. `landing`: {request id: landing ticket} of the pass's requests that computed over their in-pass
+        load (only behind the pool's landed-after-H2D guards, `in_pass_load_refusals`): the pool keeps their saves
+        invisible until the ticket landed and their read-back verdict is good, and drops them otherwise."""
         copy_stream = self._snapshot_stream
 
         def order_after():
@@ -3808,7 +3838,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             event.record(copy_stream)
             stream.wait_event(event)
 
-        self.kv_pool.snapshot(saves, order_after=order_after, order_before=order_before)
+        kwargs = {"landing": landing} if landing else {}
+        self.kv_pool.snapshot(saves, order_after=order_after, order_before=order_before, **kwargs)
 
     def _queue_snapshot(
         self, entries, keys, addresses, sizes, totals, meta, stream, removals, pieces=None, landing=None
