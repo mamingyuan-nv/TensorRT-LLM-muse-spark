@@ -500,6 +500,7 @@ def test_a_hand_off_never_makes_rows_its_writer_does_not_sign_its_own(ablate):
         assert p.unit(c, 12) is None and tasks == [] and p.seg(c, 0) is None
         assert (p.d.counts.get("handoff_unsigned_prefix"), p.d.counts.get("handoff_unsigned_prefix_blocks")) == (1, 8)
         assert p.d.stats()["handoff_unsigned_prefix"] == {"requests": 1, "blocks": 8}
+        assert p.d.counts.get("handoff_no_end_unsigned_prefix") == 1 and not p.d.counts.get("handoff_no_end_repeat")
         return
     assert p.unit(c, 12) is not None and p.seg(c, 0).rid == "rb" and p.seg(c, 0).known == 0
     assert {t[2] for t in tasks} >= {0}
@@ -507,6 +508,116 @@ def test_a_hand_off_never_makes_rows_its_writer_does_not_sign_its_own(ablate):
         p.copied("rb", [t[0]])
     p.tick(kd.DEFAULTS["sig_wait_s"] + 1)
     assert p.d.counts.get("void_tail_sig_timeout") == 1 and p.unit(c, 12) is None
+
+
+def _no_end_no_window(p):
+    c = chain("a", 8)
+    p.lookup("ra", c)
+    p.bind("ra", 0, win_pages=0)
+    p.sign("ra", c, 0, 8)
+    p.handoff("ra", c, 0)
+
+
+def _no_end_win_failed(p):
+    c = chain("a", 8)
+    p.lookup("ra", c)
+    b, _ = p.bind("ra", 0)
+    p.sign("ra", c, 0, 8)
+    p.send({"op": "copied", "peer": "ctx0", "rid": "ra", "failed": [b["write"]["task"]]})
+    p.handoff("ra", c, 0)
+
+
+def _no_end_win_refused(p):
+    c = chain("a", 8)
+    p.lookup("ra", c)
+    b, _ = p.bind("ra", 0)
+    p.sign("ra", c, 0, 8)
+    p.win("ra", b["write"], nonfinite=1)
+    p.handoff("ra", c, 0)
+
+
+def _no_end_sig_bad(p):
+    c = chain("a", 8)
+    p.lookup("ra", c)
+    b, _ = p.bind("ra", 0)
+    p.sign("ra", c, 0, 8, nonfinite=1)
+    p.win("ra", b["write"])
+    p.handoff("ra", c, 0)
+
+
+def _no_end_duplicate(p):
+    c = chain("a", 8)
+    p.turn("r0", c)
+    p.prefill("ra", c, hit=0)
+    p.handoff("ra", c, 0)
+
+
+def _no_end_after_tomb_expired(p):
+    c = chain("a", 8)
+    p.lookup("ra", c)
+    p.tick(p.d.lookup_ttl_s + 1.0)
+    p.handoff("ra", c, 0)
+
+
+def _no_end_unknown(p):
+    p.handoff("ra", chain("a", 8), 0)
+
+
+def _no_end_refused(p):
+    c = chain("a", 8)
+    p.prefill("ra", c)
+    p.handoff("ra", c, 0, signed_from=None)
+
+
+NO_END = {"no_window": _no_end_no_window, "win_failed": _no_end_win_failed, "win_refused": _no_end_win_refused,
+          "sig_bad": _no_end_sig_bad, "duplicate": _no_end_duplicate, "after_tomb_expired": _no_end_after_tomb_expired,
+          "unknown": _no_end_unknown, "refused": _no_end_refused}
+
+
+@pytest.mark.parametrize("reason", sorted(NO_END))
+def test_a_hand_off_that_registers_no_end_is_counted_by_why(reason):
+    """Every hand-off without a new end counts under one reason (handoff_no_end_<reason>, its blocks: the 8 a next
+    turn misses), on the stats line (handoff_no_end) -- readouts only."""
+    p = Pool()
+    NO_END[reason](p)
+    assert p.unit(chain("a", 8), 8) is None or reason == "duplicate"
+    got = {k: v for k, v in p.d.counts.items() if k.startswith("handoff_no_end_") and not k.endswith("_blocks")}
+    assert got == {f"handoff_no_end_{reason}": 1}, p.d.counts
+    assert p.d.counts[f"handoff_no_end_{reason}_blocks"] == 8 and p.d.counts["handoff_no_end"] == 1
+    assert p.d.stats()["handoff_no_end"] == {"total": [1, 8], reason: [1, 8]}
+
+
+def test_a_conversation_whose_prefix_only_its_context_tree_holds_misses_every_turn():
+    """The repeat (GL16 2159715's two 400k conversations: 14 turns, none pooled): a turn registers no end, so its
+    blocks live only in its context rank's tree; the next turn reuses them there -- its writer signs only its new
+    blocks (signed_from 8) -- and the pool holds none of them: no new end (unsigned_prefix), counted as a repeat
+    of the turn before (handoff_no_end_repeat), and so on every turn while the tree keeps them."""
+    p = Pool()
+    c1 = chain("conv", 8)
+    _no_end_no_window_on(p, "t1", c1)
+    c2 = chain("conv", 12, c1)
+    p.lookup("t2", c2)
+    b, _ = p.bind("t2", 0)
+    p.sign("t2", c2, 8, 4)
+    p.win("t2", b["write"])
+    p.handoff("t2", c2, 0, signed_from=8)
+    c3 = chain("conv", 16, c2)
+    p.lookup("t3", c3)
+    b, _ = p.bind("t3", 0)
+    p.sign("t3", c3, 12, 4)
+    p.win("t3", b["write"])
+    p.handoff("t3", c3, 0, signed_from=12)
+    assert p.unit(c2, 12) is None and p.unit(c3, 16) is None
+    assert p.d.counts.get("handoff_no_end_unsigned_prefix") == 2 and p.d.counts.get("handoff_no_end_repeat") == 2
+    assert p.d.counts.get("handoff_no_end_repeat_unsigned_prefix") == 2
+    assert p.d.stats()["handoff_no_end"]["repeat"] == [2, 12 + 16]
+
+
+def _no_end_no_window_on(p, rid, c):
+    p.lookup(rid, c)
+    p.bind(rid, 0, win_pages=0)
+    p.sign(rid, c, 0, len(c) // kp.HASH_BYTES)
+    p.handoff(rid, c, 0)
 
 
 @pytest.mark.parametrize("ablate", [(), ("I4", )])

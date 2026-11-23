@@ -3059,7 +3059,9 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                   "I52": "no prefill here outlasts the write deadline: the directory world's long-prefill world "
                          "catches it on every seed",
                   "I54": "no device arena here: the unit test and the device arm's cancel-during-read-back cases "
-                         "catch it"}
+                         "catch it",
+                  "I56": "this world has no check of its own for a context rank's write that found no room: the "
+                         "directory world's ctxroom catches it on every seed"}
 
 
 def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_seed():
