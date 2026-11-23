@@ -2061,7 +2061,9 @@ class Directory:
         return out
 
     def _split(self, s: _Seg, k: int) -> _Seg:
-        """Cut `s` after its first `k` blocks; the tail is a row of its own with every reference `s` had."""
+        """Cut `s` after its first `k` blocks; the tail is a row of its own with every reference `s` had. A head the
+        cut leaves whole (its blocks' sigs in, the tail's not) is queued for its pull: no sig of it will come."""
+        was_full = s.full()
         t = _Seg()
         t.key = s.hashes[k * HB:(k + 1) * HB]
         t.start, t.n = s.start + k, s.n - k
@@ -2128,6 +2130,8 @@ class Directory:
                         pages[i] = (s, k)
                         pages.insert(i + 1, (t, n - k))
                         break
+        if not was_full and s.full():
+            self._repull(s)  # its blocks' last sig came before the cut, while the row was not whole
         self._count("splits")
         return t
 

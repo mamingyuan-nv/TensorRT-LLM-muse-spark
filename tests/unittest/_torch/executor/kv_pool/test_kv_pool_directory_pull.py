@@ -401,3 +401,28 @@ def test_pull_near_weighs_the_source_ranks_nvlink_domain_over_elsewhere():
     assert p.d._pull_near(s) == {}  # no gen copy yet: no source rank, nothing is near
     p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
     assert p.d._pull_near(s) == {"m0": 2.0, "m1": 4.0}  # (m2: another domain -- 1)
+
+
+def test_a_cut_that_completes_a_segments_signatures_queues_its_pull():
+    """r1's [4, 8) has only block 4's sig when its decode ends: not pullable, out of the pull queue. r2 shares
+    [0, 5) and its hand-off cuts r1's row at 5: the head [4, 5) is whole now, though no sig of it will come -- the cut
+    queues its pull (a pull_lazy world held a rank's pages for good: such a head was never pulled)."""
+    p = Pool(gen_writeback="pull", pullers=("m0", ), quiet_s=0.0)
+    c1 = chain("a", 8)
+    p.lookup("r1", c1)
+    b, _ = p.bind("r1", 0)
+    p.sign("r1", c1, 0, 5)  # blocks 5-7: later
+    p.win("r1", b["write"])
+    p.handoff("r1", c1, 0)
+    p.gen_end("r1", 0, generation=1, pages={"1": list(range(8))})
+    assert sorted(m["source"]["pages"][0] for m, _ in pulls(p)) == [0]
+    c2 = chain("b", 8, c1[:5 * kp.HASH_BYTES])
+    p.prefill("r2", c2, hit=0)
+    p.handoff("r2", c2, 0, gen=1)
+    head = p.seg(c1, 4)
+    assert head.n == 1 and head.full() and p.seg(c1, 5).n == 3
+    p.tick(0.1)
+    assert sorted(m["source"]["pages"][0] for m, _ in pulls(p)) == [0, 4]
+    p.sign("r1", c1, 5, 3)
+    p.tick(0.1)
+    assert sorted(m["source"]["pages"][0] for m, _ in pulls(p)) == [0, 4, 5]
