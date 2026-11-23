@@ -157,10 +157,18 @@ from ctx_fakes import FA, SB, SEG, TPB, WIN, Device, FakeGenSource, fake_cumem_e
 from ctx_fakes import FA_REGIONS as FA_REGIONS_TRUE  # noqa: E402
 from ctx_fakes import WIN_REGIONS as WIN_REGIONS_TRUE  # noqa: E402
 from ctx_fakes import WINDOW_BLOCKS, page_data, request_transfers, small_layout, snapshot_blocks  # noqa: E402
-from dataplane_fakes import StreamOrderedCopies, load_kv_pool  # noqa: E402
+from dataplane_fakes import StreamOrderedCopies, _libc, load_kv_pool  # noqa: E402
 from gen_fakes import FA_PG, WIN_PG, FakeKvManager, gibps_for  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
+
+#: The worlds start and stop thousands of pool threads, and glibc gives each new thread a malloc arena of its own (64
+#: MiB of address space, up to eight per core, never given back): under the suite's address-space cap (prlimit --as,
+#: 6 GiB) late worlds found no room left for a thread's stack (RuntimeError: can't start new thread; VmSize 4.7 GiB
+#: by lever D's dep16 worlds, 1.4 with few arenas). At most this many arenas in the test process (mallopt
+#: M_ARENA_MAX, from collection on).
+MALLOC_ARENAS = 4
+_libc.mallopt(-8, MALLOC_ARENAS)  # M_ARENA_MAX
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import REWIND_TAIL_ENV  # noqa: E402
