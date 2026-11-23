@@ -101,6 +101,9 @@ class StackProtocol:
         #: r25a (gen lever a2a_dispatch_lean): the token-grid dispatch's LEAN instantiation -- the same writes and
         #: values, the receive / histogram polls issued per group of sources (needs ``token_grid``).
         self.lean = False
+        #: Task 2 item 3.2 (gen lever a2a_finalize_lean): the finalize push from ``fin2_lean_kernel`` -- the same
+        #: values, pushes and resets as ``fin2_kernel`` at 4 CTAs per SM on a persistent grid.
+        self.finalize_lean = False
         #: gen16w5 (gen lever cute_fc1): this layer's ``cute_fc1.CuteFc1Call``; a round it takes runs the CuTe FC1
         #: + TRTLLM-Gen FC2 on the same metadata. None: the served experts on every round.
         self.cute_fc1 = None
@@ -247,7 +250,7 @@ class StackProtocol:
             )
         finalize_push(
             gemm2, sizes[2], meta["e2p"], scales, moe.post_expert_norm_weight, moe.post_expert_norm_eps, None,
-            state.lx, state.hy, comm.ep_rank, comm.ep_size, rmax, par, True, pdl=self.pdl,
+            state.lx, state.hy, comm.ep_rank, comm.ep_size, rmax, par, True, pdl=self.pdl, lean=self.finalize_lean,
         )
         return comm.get_combine_payload_tensor_in_workspace(rmax, moe.expert_hidden_size, torch.bfloat16).view(
             rows, moe.expert_hidden_size

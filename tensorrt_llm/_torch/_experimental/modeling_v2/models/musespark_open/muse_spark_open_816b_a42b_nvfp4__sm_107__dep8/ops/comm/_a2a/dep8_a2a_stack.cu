@@ -151,6 +151,26 @@ EXPORT int dep8_a2a_stack_finalize(FinArgs const* a, int push, int pdl, cudaStre
     return push ? launch(fin2_kernel<1>, grid, block, s, pdl, *a) : launch(fin2_kernel<0>, grid, block, s, pdl, *a);
 }
 
+// The lean finalize (fin2_lean_kernel, gen lever a2a_finalize_lean): fin2's values, pushes and resets at 4 CTAs per SM
+// on a persistent grid of min(ep * rmax, SMs x kFinLeanCtasPerSm) CTAs of 128. Same envelope checks and arguments.
+EXPORT int dep8_a2a_stack_finalize_lean(FinArgs const* a, int push, int pdl, cudaStream_t s)
+{
+    if (a->rmax < 1 || a->rmax > kLXMaxTok || a->ep < 1 || a->ep > 16 || a->g2_rows < 0)
+        return -1;
+    if (a->par < 0 || a->par > 1 || a->trig_mode < 0 || a->trig_mode > 1 || (push != 0 && push != 1))
+        return -2;
+    if (push == 0 && a->out == nullptr)
+        return -3;
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess
+        || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms < 1)
+        return -4;
+    int const rows = a->ep * a->rmax;
+    dim3 const grid(rows < sms * kFinLeanCtasPerSm ? rows : sms * kFinLeanCtasPerSm), block(128);
+    return push ? launch(fin2_lean_kernel<1>, grid, block, s, pdl, *a)
+                : launch(fin2_lean_kernel<0>, grid, block, s, pdl, *a);
+}
+
 // The combine (shc_combine_kernel, griddepcontrol.wait at its end): polls this rank's tokens' <= 8 contributions in
 // its combine-in buffer and reduces them with the production tree. grid max(L, 1) * split CTAs.
 EXPORT int dep8_a2a_stack_combine(dep8a2a::V2CombineArgs const* a, int pdl, cudaStream_t s)
