@@ -183,6 +183,15 @@ DUP_CHAINS = 32
 #: CTX_COPY_ENV (increment 8): the reuse-tree priority of a hand-off's FA pages while they are a readable copy (above
 #: the victim pages' 80 and the tree's 35: evicted last), the tree's own one they go back to, and how long at most
 CTX_COPY_HIGH, CTX_COPY_LOW = 90, 35
+#: LANDED_AFTER_H2D_ENV: the verdict guards' violation counters, 0 unless a guard let one through -- a publication of
+#: a request whose verdict (or in-pass landing) is pending (guard 1), a block commit of a request without its verdict
+#: hold (the executor's, guard 2), `moved` before a good verdict (guard 3), a hand-off of a request whose load's
+#: verdict is pending or bad (guard 4) -- and the executor's restarts for a bad verdict and its joins of a read-back
+#: still running before it frees or slides pages (activity: the page-reuse guard, 5, working)
+GUARD_COUNTERS = ("guard_published_before_verdict", "guard_commit_unheld", "guard_moved_before_verdict",
+                  "guard_handoff_before_verdict", "verdict_restarts", "page_read_joins")
+#: what the executor may add to (note_executor)
+EXECUTOR_COUNTERS = ("guard_commit_unheld", "verdict_restarts", "page_read_joins")
 CTX_COPY_S = 20.0  # the directory's ctx_copy_s: a copy is lowered at its copy_done, or this long after its hand-off
 CTX_COPY_PER_GAP = 16  # copies lowered in one gap after a launch at most (one manager call each)
 CTX_COPY_OPEN = 256  # copies raised at once at most (each keeps its chain's tokens): past it the oldest goes early
@@ -1289,7 +1298,10 @@ class CtxPool:
         if self.landed_after_h2d:  # LANDED_AFTER_H2D_ENV: its counters only with it
             self.counts.update(landed_early=0, landed_slice_waits=0, readback_cancelled=0, landing_hook_errors=0,
                                deferred_publications=0, deferred_released=0, deferred_dropped=0, bad_verdicts=0,
-                               good_verdicts=0, gate_bad_verdict_restarts=0)
+                               good_verdicts=0, gate_bad_verdict_restarts=0, readback_mismatch=0)
+            #: the guards' tripwires (stage 2b judges each 0): what a guard would have let through -- ctx's own, and
+            #: the executor's (note_executor: guard_commit_unheld, verdict_restarts, page_read_joins)
+            self.counts.update({k: 0 for k in GUARD_COUNTERS})
         if self.ctx_copy:  # CTX_COPY_ENV: its counters only with it
             self.counts.update(copy_handoffs=0, copy_blocks=0, copy_absent_pages=0, copy_no_key=0, copy_raised=0,
                                copy_lowered_done=0, copy_lowered_timeout=0, copy_lowered_early=0,
@@ -1399,6 +1411,10 @@ class CtxPool:
 
     def _send_locked(self, key: Optional[int], op: str, payload: bytes = b"", **fields) -> None:
         """Under self._lock: a fire-and-forget message behind the same request's earlier ones (`key`: its rid)."""
+        if op == "moved" and self.landed_after_h2d:  # guard 3's tripwire: host copies freed before a good verdict
+            st = self._state(key) if key is not None else None
+            if st is not None and (st.verdict is None or not st.verdict.ok):
+                self.counts["guard_moved_before_verdict"] += 1
         self._outbox.append(("send", key, dict(fields, op=op), payload))
         self._lock.notify_all()
 
@@ -2710,6 +2726,8 @@ class CtxPool:
                 self._settle_locked(st)
             if bad:
                 self.counts["readback_bad"] += 1
+                if why == "readback_mismatch" and self.landed_after_h2d:  # (guard 5's end-to-end signal)
+                    self.counts["readback_mismatch"] += 1
                 _warn(self.counts["readback_bad"], f"request {st.drid}: {why}; the objects of its grants "
                       f"{list(grants)} are given up")
                 if grants and why != "readback_refused":
@@ -3148,6 +3166,8 @@ class CtxPool:
             step.signs, step.windows, step.fa_tasks = [], [], []
             with self._lock:
                 self._abandon_locked(step, "the save pass's ordering failed")
+        if self.landed_after_h2d:
+            self._check_published(step)
         for task in step.signs:
             if task.st.lost_sent:  # nothing of the request is registered any more: the ring range is free again
                 self.ring.give_back([g for runs in task.pages for g in runs])
@@ -3172,6 +3192,25 @@ class CtxPool:
                 st.writes_inflight -= 1
                 self._drained_locked(st)
         return posted
+
+    def _check_published(self, step: _Pass) -> None:
+        """LANDED_AFTER_H2D_ENV, guard 1's tripwire: what `step` is about to publish whose request's verdict (or
+        in-pass landing) is still pending -- 0 unless the hold-back let it through (guard_published_before_verdict)."""
+        with self._lock:
+            early = sum(1 for st in ([t.st for t in step.signs] + list(step.windows) + [x[0] for x in step.fa_tasks])
+                        if not st.lost_sent and self._publish_state_locked(st) == "hold")
+            if early:
+                self.counts["guard_published_before_verdict"] += early
+
+    def note_executor(self, key: str, n: int = 1) -> None:
+        """LANDED_AFTER_H2D_ENV: the executor's part of the guards' counters on this rank's stats line
+        (EXECUTOR_COUNTERS: guard_commit_unheld, verdict_restarts, page_read_joins). Any thread."""
+        if key not in EXECUTOR_COUNTERS:
+            raise KeyError(f"{key!r}: not an executor counter ({', '.join(EXECUTOR_COUNTERS)})")
+        if not self.landed_after_h2d or not n:
+            return
+        with self._lock:
+            self.counts[key] += int(n)
 
     def _hold_back(self, step: _Pass) -> None:
         """LANDED_AFTER_H2D_ENV: the step keeps only what may be published now; a request's held part goes on its
@@ -3366,6 +3405,8 @@ class CtxPool:
                 if raised is not None:
                     fields["copy"] = {"blocks": raised[2]}
             self.counts["handoffs"] += 1
+            if self.landed_after_h2d and st.bind_load and st.loaded and (st.verdict is None or not st.verdict.ok):
+                self.counts["guard_handoff_before_verdict"] += 1  # guard 4's tripwire (the send gate holds them)
             self._send_locked(st.rid, "handoff", payload, **fields)
             if st.tl is not None:  # its line goes right behind the hand-off, from the directory thread
                 st.tl.mark("handoff", self._clock())
