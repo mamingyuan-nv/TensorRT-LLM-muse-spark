@@ -257,6 +257,30 @@ def test_gen_init_holds_are_counted_with_the_held_pages_they_waited_on(world):
     assert pool.stats()["held"]["requests"] == 1 and pool.stats()["held"]["requests_peak"] == 1
 
 
+@pytest.mark.parametrize("value, pull, pull_lazy, d2h", [(None, True, True, False), ("0", False, False, False),
+                                                         ("1", True, True, True)])
+def test_window_release_is_on_by_default_in_pull_and_pull_lazy_and_off_in_d2h(monkeypatch, value, pull, pull_lazy,
+                                                                              d2h):
+    """Coordinator 11-22 22:4x: RELEASE_WINDOW_ENV defaults on with the pull write-backs, 0 turns it off; d2h stays
+    off unless 1 (and its holds release no window either way: GenPool gives d2h no post-hold release)."""
+    if value is None:
+        monkeypatch.delenv(gs.RELEASE_WINDOW_ENV, raising=False)
+    else:
+        monkeypatch.setenv(gs.RELEASE_WINDOW_ENV, value)
+    assert [gs.release_window_on(mode) for mode in ("pull", "pull_lazy", "d2h")] == [pull, pull_lazy, d2h]
+
+
+def test_with_the_pool_off_no_generation_pool_is_made_whatever_the_window_switch(monkeypatch):
+    """Pool off: create_for_executor returns before reading anything of the pool's (the executor as without it)."""
+    monkeypatch.setenv("TRTLLM_KV_POOL", "off")
+    for value in (None, "0", "1"):
+        if value is None:
+            monkeypatch.delenv(gs.RELEASE_WINDOW_ENV, raising=False)
+        else:
+            monkeypatch.setenv(gs.RELEASE_WINDOW_ENV, value)
+        assert gs.create_for_executor(SimpleNamespace()) is None
+
+
 def test_the_gen_hello_carries_the_full_attention_pool_s_pages():
     """The directory's hold budget (10 % of the rank's full-attention pool): `fa_pool_pages` in the hello, the pages of
     that pool group -- one a block, as gen_end's lists count them."""

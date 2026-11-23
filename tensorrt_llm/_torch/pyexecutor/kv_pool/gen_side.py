@@ -296,11 +296,12 @@ WRITEBACKS = ("d2h", "pull", "pull_lazy")
 #: (and, with RELEASE_WINDOW_ENV, its window pages); the executor frees every other resource of it then too
 #: (py_executor._free_held_request_extras). Only the full-attention pages the directory's hold list names stay.
 HOLDING_WRITEBACKS = ("pull", "pull_lazy")
-#: pull and pull_lazy, off unless 1 (coordinator 11-22, way (a); pull too since 2144819): when a finished request is
-#: held, its window layer groups' pages go back through release_block_pages -- they are never the pool's (a pull lands
-#: only the prompt chain's full-attention blocks; the next turn's window is the context rank's bind write) -- while
-#: its full-attention pages stay held. Needs a KV cache whose release_block_pages takes window groups; the first
-#: refusal turns it off for the process (counted, logged once).
+#: pull and pull_lazy, on unless 0 (coordinator 11-22 22:4x; way (a) of 11-22, pull too since 2144819): when a finished
+#: request is held, its window layer groups' pages go back through release_block_pages -- they are never the pool's (a
+#: pull lands only the prompt chain's full-attention blocks; the next turn's window is the context rank's bind write,
+#: and this client never reuses a decode tail) -- while its full-attention pages stay held. d2h never releases them.
+#: Needs a KV cache whose release_block_pages takes window groups; the first refusal turns it off for the process
+#: (counted, logged once).
 RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
@@ -400,6 +401,13 @@ def writeback_mode() -> str:
     if value not in WRITEBACKS:
         raise ValueError(f"{WRITEBACK_ENV}={value!r}: one of {' | '.join(WRITEBACKS)}")
     return value
+
+
+def release_window_on(writeback: str) -> bool:
+    """RELEASE_WINDOW_ENV for `writeback`: on unless 0 in pull and pull_lazy (HOLDING_WRITEBACKS), off unless 1 in d2h
+    (which never releases a window at a hold anyway)."""
+    default = "1" if writeback in HOLDING_WRITEBACKS else "0"
+    return os.environ.get(RELEASE_WINDOW_ENV, default).strip() == "1"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -3110,7 +3118,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     kv_layout = build_kv_cache_layout_v2(kv_cache_manager)
     layout = from_kv_layout(kv_layout)
     groups = pool_groups(kv_cache_manager, layout.fa_groups[0]) if writeback in HOLDING_WRITEBACKS else None
-    release_window = os.environ.get(RELEASE_WINDOW_ENV, "0").strip() == "1"
+    release_window = release_window_on(writeback)
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
              f"{writeback}")
