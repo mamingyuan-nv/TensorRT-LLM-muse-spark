@@ -199,7 +199,7 @@ CTX_COPY_HIGH, CTX_COPY_LOW = 90, 35
 #: verdict is pending or bad (guard 4) -- and the executor's restarts for a bad verdict and its joins of a read-back
 #: still running before it frees or slides pages (activity: the page-reuse guard, 5, working)
 GUARD_COUNTERS = ("guard_published_before_verdict", "guard_commit_unheld", "guard_moved_before_verdict",
-                  "guard_handoff_before_verdict", "verdict_restarts", "page_read_joins")
+                  "guard_handoff_before_verdict", "verdict_restarts", "page_read_joins", "guard_poisoned_signs")
 #: what the executor may add to (note_executor)
 EXECUTOR_COUNTERS = ("guard_commit_unheld", "verdict_restarts", "page_read_joins")
 CTX_COPY_S = 20.0  # the directory's ctx_copy_s: a copy is lowered at its copy_done, or this long after its hand-off
@@ -1157,6 +1157,9 @@ class _Req:
     #: (the hand-off's `local` is then left out)
     local_first: Optional[int] = None
     computed_from: Optional[int] = None
+    #: LANDED_AFTER_H2D_ENV: what its passes published while its verdict was pending (guard 1's tripwire, per request):
+    #: a bad verdict after it makes them guard_poisoned_signs -- computed over pages that were not the truth, signed
+    early_published: int = 0
     tl: Optional[Timeline] = None  # TIMELINE_ENV: its timeline (None while off)
 
     @property
@@ -2960,6 +2963,8 @@ class CtxPool:
         st.verdict_told = True
         (self._good_verdicts if st.verdict.ok else self._bad_verdicts).append(st.rid)
         self.counts["good_verdicts" if st.verdict.ok else "bad_verdicts"] += 1
+        if not st.verdict.ok and st.early_published:  # published over this load before its bad verdict (guard 1)
+            self.counts["guard_poisoned_signs"] += st.early_published
         self._deferred_locked(st)
 
     def _settle_deferred_locked(self, st: _Req, why: str) -> None:
@@ -3354,10 +3359,18 @@ class CtxPool:
         """LANDED_AFTER_H2D_ENV, guard 1's tripwire: what `step` is about to publish whose request's verdict (or
         in-pass landing) is still pending -- 0 unless the hold-back let it through (guard_published_before_verdict)."""
         with self._lock:
-            early = sum(1 for st in ([t.st for t in step.signs] + list(step.windows) + [x[0] for x in step.fa_tasks])
-                        if not st.lost_sent and self._publish_state_locked(st) == "hold")
+            early = poisoned = 0
+            for st in [t.st for t in step.signs] + list(step.windows) + [x[0] for x in step.fa_tasks]:
+                state = "drop" if st.lost_sent else self._publish_state_locked(st)
+                if state == "hold":
+                    early += 1
+                    st.early_published += 1  # (poisoned if its verdict turns bad: _verdict_final_locked)
+                elif state == "drop" and not st.lost_sent and st.verdict is not None and not st.verdict.ok:
+                    poisoned += 1  # published after its verdict turned bad
             if early:
                 self.counts["guard_published_before_verdict"] += early
+            if poisoned:
+                self.counts["guard_poisoned_signs"] += poisoned
 
     def note_executor(self, key: str, n: int = 1) -> None:
         """LANDED_AFTER_H2D_ENV: the executor's part of the guards' counters on this rank's stats line
@@ -3904,6 +3917,7 @@ class CtxPool:
                                   drained=st.writes_inflight <= 0 and st.signs_inflight <= 0, scope="moved")
             st.move_blocks, st.computed, st.moved_sent = 0, False, False
             st.used_pass, st.used, st.local_first, st.computed_from = (), (), None, None
+            st.early_published = 0
             st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
             st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot, st.gen_reads = {}, (), (), {}, []
             st.vwin = None

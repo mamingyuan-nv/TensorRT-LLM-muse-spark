@@ -3756,7 +3756,10 @@ def test_the_landed_after_h2d_world_keeps_every_invariant(seed, arm):
     w = World(seed, landed_early=True, **EARLY_ARMS[arm])
     ctx = list(w.ctx)
     w.run()
-    got = {k: sum(c.pool.counts.get(k, 0) for c in ctx) for k in ("landed_early", "bad_verdicts", "good_verdicts")}
+    got = {k: sum(c.pool.counts.get(k, 0) for c in ctx) for k in ("landed_early", "bad_verdicts", "good_verdicts",
+                                                                  "guard_poisoned_signs",
+                                                                  "guard_published_before_verdict")}
     print(f"\n[world landed-early {arm} {seed}] {got} {w.stats}")
     assert got["landed_early"] > 0 and w.stats.get("landed_early", 0) == got["landed_early"], (got, w.stats)
+    assert got["guard_poisoned_signs"] == 0 == got["guard_published_before_verdict"], got  # (M1x3's hard zeros)
     assert w.stats.get("readback_marks", 0) > 0, w.stats
