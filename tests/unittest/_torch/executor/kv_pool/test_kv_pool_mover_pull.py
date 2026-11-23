@@ -294,20 +294,99 @@ def test_a_nixl_read_names_every_region_of_a_page_and_never_crosses_a_vmm_chunk(
 
 
 @pytest.mark.parametrize("states,release_fails,error", [
-    (("PROC", ) * 6 + ("DONE", ), False, TimeoutError),  # late: waited for until it ended, then failed
+    (("PROC", ) * 6 + ("DONE", ), False, TimeoutError),  # late: waited for until it completed, then failed
     (("PROC", ), False, km.PadUnsafe),  # never ends: it may still write
-    (("ERR", ), False, RuntimeError),
+    (("ERR", ), False, km.PadUnsafe),  # an error: other requests of it may still be in flight
     (("ERR", ), True, km.PadUnsafe),  # NIXL keeps its handle
 ], ids=["late", "hung", "error", "kept"])
 def test_a_nixl_read_that_does_not_finish_in_time_is_never_left_writing_unannounced(states, release_fails, error):
+    """Only a read NIXL says completed is "failed" (nothing of it writes any more); one that ended in an error or
+    still runs may still write: PadUnsafe."""
     mod, box = fake_nixl(states=states, release_fails=release_fails)
-    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05)
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05,
+                            flush_s=0.0)
     src.connect({"g/0": gen_published([[1 << 40, PAGE, PAGE]], [[1 << 40, 1 << 20, 0]])})
     with pytest.raises(error):
         src.read("g", 0, 1, [0], [[(0x1000, PAGE)]], 0.0005)
     if error is TimeoutError:
         assert box[0].states == ["DONE"] and box[0].released == 1  # polled on past the timeout until it ended
     assert src.counts["unsafe"] == int(error is km.PadUnsafe)
+    src.close()
+
+
+class LoggedAgent(FakeAgent):
+    """FakeAgent, the order of its endpoint closes, adds and releases kept (`log`)."""
+
+    def __init__(self, name, config, **kw):
+        super().__init__(name, config, **kw)
+        self.log = []
+
+    def add_remote_agent(self, blob):
+        self.log.append(("add", blob.decode()))
+        return super().add_remote_agent(blob)
+
+    def remove_remote_agent(self, name):
+        self.log.append(("remove", name))
+        super().remove_remote_agent(name)
+
+    def release_xfer_handle(self, handle):
+        super().release_xfer_handle(handle)
+        self.log.append(("release", handle.name))
+
+
+def logged_nixl(**agent):
+    box = []
+
+    def make(name, config):
+        box.append(LoggedAgent(name, config, **agent))
+        return box[-1]
+
+    return SimpleNamespace(nixl_agent=make, nixl_agent_config=lambda **kw: kw), box
+
+
+def test_a_read_that_failed_in_flight_ends_only_once_its_peers_endpoints_were_closed_after_it():
+    """NIXL says ERR while other requests of the read may still be in flight: unsafe, and its Event is set only
+    after the endpoints to that rank were closed (remove_remote_agent: UCX flushes their queue pairs), FLUSH_S more
+    and the transfer let go -- the rank added back for later reads. A second read posted to the same endpoints is
+    covered by that one close; one posted to the new ones gets its own."""
+    mod, box = logged_nixl(states=("ERR", ))
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05,
+                            flush_s=0.01)
+    src.connect({"g/0": gen_published([[1 << 40, PAGE, PAGE]], [[1 << 40, 1 << 20, 0]])})
+    agent, first_peer = box[0], src.peers["g/0"]
+    posted, reset = threading.Event(), src._reset
+    src._reset = lambda key, peer: posted.wait(10) and reset(key, peer)  # both reads posted before any close
+    caught = []
+    for _ in range(2):  # both posted to the endpoints there are now
+        with pytest.raises(km.PadUnsafe) as e:
+            src.read("g", 0, 1, [0], [[(0x1000, PAGE)]], 0.01)
+        caught.append(e.value)
+    assert not any(c.ended.is_set() for c in caught)  # nothing said before the close
+    posted.set()
+    assert all(c.ended.wait(10) for c in caught)
+    assert agent.log[:2] == [("add", "kvpool-gen-g-0"), ("remove", "kvpool-gen-g-0")]
+    assert agent.log[2] == ("add", "kvpool-gen-g-0") and agent.log.count(("release", "kvpool-gen-g-0")) == 2
+    assert agent.log.index(("remove", "kvpool-gen-g-0")) < agent.log.index(("release", "kvpool-gen-g-0"))
+    assert src.counts["endpoint_resets"] == 1 and src.counts["unsafe_ended"] == 2 and src.counts["unsafe"] == 2
+    assert src.peers["g/0"] is not first_peer and src.peers["g/0"].name == "kvpool-gen-g-0"  # readable again
+    with pytest.raises(km.PadUnsafe) as e:
+        src.read("g", 0, 1, [0], [[(0x1000, PAGE)]], 0.01)  # on the new endpoints: closed again for it
+    assert e.value.ended.wait(10) and src.counts["endpoint_resets"] == 2
+    src.close()
+
+
+def test_with_errors_classed_as_drained_again_a_read_in_flight_is_answered_failed(monkeypatch):
+    """The 11-22 classification (only a read still running may write) put back: an ERR read whose handle NIXL lets go
+    is answered failed -- nothing would hold its destination while the rest of it lands. The test above fails then."""
+    monkeypatch.setattr(km, "read_may_still_write", lambda state: state == "PROC")
+    mod, _box = logged_nixl(states=("ERR", ))
+    src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05,
+                            flush_s=0.0)
+    src.connect({"g/0": gen_published([[1 << 40, PAGE, PAGE]], [[1 << 40, 1 << 20, 0]])})
+    with pytest.raises(RuntimeError) as e:
+        src.read("g", 0, 1, [0], [[(0x1000, PAGE)]], 0.01)
+    assert not isinstance(e.value, km.PadUnsafe) and src.counts["endpoint_resets"] == 0
+    src.close()
 
 
 def ucx_unset(monkeypatch) -> None:

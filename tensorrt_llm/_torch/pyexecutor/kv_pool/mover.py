@@ -33,6 +33,12 @@ Four task kinds, each over whole pages given as grain runs of this machine's are
   generation rank's finished blocks into arena grains the directory reserved for them -- never a rank area -- and
   is answered `landed` to the directory for every outcome: only `ok` lets the owner change, "unsafe" grains are
   quarantined. This mover is the writer of those grains, so writes stay machine-local (I15).
+  A read is "failed" only when nothing of it can write any more: it was never posted, or NIXL says it completed
+  (`read_may_still_write`). One that ended in an error, or still runs, may have requests in flight -- NIXL says ERR
+  once any of a transfer's requests failed, and letting go of its handle stops no RDMA READ the NIC posted -- so it is
+  "unsafe": its destination stays quarantined until the mover closed the endpoints to that generation rank (UCX
+  flushes their queue pairs: nothing of them writes after that) and let go of the transfer, then says so (the land
+  pull's follow-up `landed` pull "failed"; a pad slice stays retired).
 One pass per page: each piece is hashed and then scanned while it is still in cache -- in C, a job's pages in one
 call with the interpreter lock released (fastpass: python-xxhash's own XXH3, bit-exact), or by numpy when the C pass
 cannot be had (said; it checks the same, slower). The scan reads every
@@ -344,10 +350,22 @@ def layout_doc(layout: PoolLayout) -> dict:
 # pulls: reads of a generation rank's HBM into a context rank's landing pad
 
 
+#: After the endpoints of an unsafe read's peer are closed, this long more before its destination is said free (the
+#: close flushes their queue pairs; a margin for a reply already on the wire).
+FLUSH_S = 1.0
+
+
+def read_may_still_write(state: str) -> bool:
+    """Whether a posted NIXL read that left its poll in `state` may still write its destination: always but DONE.
+    ERR comes once any of the transfer's requests failed while others may still be in flight (UCX lanes, NIXL's
+    threads), and releasing the handle does not stop an RDMA READ the NIC has posted; PROC is still running."""
+    return state != "DONE"
+
+
 class PadUnsafe(RuntimeError):
     """A read that ended without every byte and may still write its destination later (it could not be stopped).
-    `ended`: an Event set once the read has really ended -- its transfer no longer in progress and let go -- when the
-    source watches it (NixlPullSource does); None when nothing will say."""
+    `ended`: an Event set once nothing of the read can write any more -- NixlPullSource: the endpoints to its peer
+    closed after it and its transfer let go --; None when nothing will say."""
 
     def __init__(self, message: str = "", ended: Optional[threading.Event] = None):
         super().__init__(message)
@@ -486,24 +504,29 @@ class NixlPullSource(GenSource):
     of region r at base + stride * p), "page_bytes"}. No request crosses a VMM chunk. The process's UCX has no CUDA
     transport (UCX_TLS=rc,self, set by main before the agent is made): the mover never touches a GPU. `remote_mem`:
     the sources' memory type (VRAM; DRAM in CPU tests). The agent's calls are serialized here; a read polls its
-    transfer, a timed-out one on until it ended (one still running after `hard_s` is PadUnsafe)."""
+    transfer, a timed-out one on until it ended. One that did not complete -- an error, or still running after
+    `hard_s` -- may still write (`read_may_still_write`): PadUnsafe, ended once the endpoints to its peer were closed
+    after it (`_reset`: remove_remote_agent, the peer added back for later reads; counted `endpoint_resets`), FLUSH_S
+    more, and its handle let go."""
 
     kind = "nixl"
 
     def __init__(self, name: str, pads: Sequence[Tuple[int, int]], *, fa_group: int, threads: int = 4, nixl=None,
-                 remote_mem: str = "VRAM", hard_s: float = 30.0):
+                 remote_mem: str = "VRAM", hard_s: float = 30.0, flush_s: float = FLUSH_S):
         mod = nixl if nixl is not None else _nixl_module()
         self.name = str(name)
         self.fa_group = int(fa_group)
         self.remote_mem = str(remote_mem)
         self.hard_s = float(hard_s)
+        self.flush_s = float(flush_s)
         self._lock = threading.Lock()
         self.agent = mod.nixl_agent(self.name, mod.nixl_agent_config(enable_prog_thread=True, backends=["UCX"],
                                                                      num_threads=int(threads)))
         if pads:
             self.agent.register_memory([(int(a), int(n), 0, "") for a, n in pads], "DRAM")
         self.peers: Dict[str, _Peer] = {}
-        self.counts = {"connected": 0, "connect_errors": 0, "reads": 0, "read_errors": 0, "timeouts": 0, "unsafe": 0}
+        self.counts = {"connected": 0, "connect_errors": 0, "reads": 0, "read_errors": 0, "timeouts": 0, "unsafe": 0,
+                       "endpoint_resets": 0}
 
     def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
         for key, src in sources.items():
@@ -548,7 +571,10 @@ class NixlPullSource(GenSource):
         with self._lock:
             handle = self.agent.initialize_xfer("READ", self.agent.get_xfer_descs(local, "DRAM"),
                                                 self.agent.get_xfer_descs(remote, self.remote_mem), peer.name)
-            state = self.agent.transfer(handle)
+            try:
+                state = self.agent.transfer(handle)
+            except Exception:  # noqa: BLE001 - posted in part or not at all: as an error, which may still write
+                state = "ERR"
         self.counts["reads"] += 1
         started = time.monotonic()
         state = self._poll(handle, state, started + float(timeout_s))
@@ -558,26 +584,32 @@ class NixlPullSource(GenSource):
         if state == "PROC":  # timed out: never cancelled under the NIC's feet -- waited for until it ended
             self.counts["timeouts"] += 1
             state = self._poll(handle, state, started + max(self.hard_s, float(timeout_s)))
-            if state == "PROC" or not self._release(handle):
-                self.counts["unsafe"] += 1
-                raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} still runs after "
-                                f"{time.monotonic() - started:.1f} s", ended=self._watch(handle))
-            raise TimeoutError(f"a NIXL read of {len(pages)} pages of {key} took over {float(timeout_s):g} s")
-        self.counts["read_errors"] += 1
-        if not self._release(handle):
-            self.counts["unsafe"] += 1
-            raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} failed ({state}) and kept its handle",
-                            ended=self._watch(handle))
-        raise RuntimeError(f"a NIXL read of {len(pages)} pages of {key} failed ({state})")
+        else:
+            self.counts["read_errors"] += 1
+        if not read_may_still_write(state) and self._release(handle):  # nothing of it writes any more
+            if state == "DONE":  # it completed late: every byte is in
+                raise TimeoutError(f"a NIXL read of {len(pages)} pages of {key} took over {float(timeout_s):g} s")
+            raise RuntimeError(f"a NIXL read of {len(pages)} pages of {key} failed ({state})")
+        self.counts["unsafe"] += 1
+        raise PadUnsafe(f"a NIXL read of {len(pages)} pages of {key} "
+                        + (f"still runs after {time.monotonic() - started:.1f} s" if state == "PROC" else
+                           f"failed ({state}) and may still write")
+                        + ": its peer's endpoints are closed before its destination is free again",
+                        ended=self._watch(handle, key, peer))
 
-    def _watch(self, handle, limit_s: float = 3600.0, every_s: float = 0.05) -> threading.Event:
-        """An unsafe read, watched on a thread of its own until it has really ended: its transfer no longer in
-        progress and its handle let go. The Event is set then; never if that does not happen in `limit_s` (or the
-        source is closed): its destination stays given up."""
+    def _watch(self, handle, key: str, posted: "_Peer", limit_s: float = 3600.0,
+               every_s: float = 0.05) -> threading.Event:
+        """An unsafe read, ended on a thread of its own: the endpoints to its peer closed after it (`_reset`, unless
+        one since it was posted did that already), FLUSH_S more, then -- once NIXL no longer says it runs -- its handle
+        let go (tried on within `limit_s`). The Event is set then -- nothing of the read can write any more --; never
+        if that does not happen (or the source is closed): its destination stays given up."""
         ended = threading.Event()
 
         def watch() -> None:
             deadline = time.monotonic() + float(limit_s)
+            if not self._reset(key, posted):
+                return
+            time.sleep(self.flush_s)
             while time.monotonic() < deadline and self.agent is not None:
                 try:
                     with self._lock:
@@ -593,13 +625,44 @@ class NixlPullSource(GenSource):
         threading.Thread(target=watch, name="kvpool-mover-unsafe", daemon=True).start()
         return ended
 
+    def _reset(self, key: str, posted: "_Peer") -> bool:
+        """Close every endpoint to generation rank `key` (remove_remote_agent: UCX closes them, flushing their queue
+        pairs: no RDMA READ of theirs writes after that) unless they are closed already -- the peer the read was
+        posted to is gone: a reset since, or a new registration of that rank (`connect`) -- and add the rank back
+        for later reads (new endpoints). True once the read's endpoints are closed; False if they could not be."""
+        with self._lock:
+            if self.agent is None:
+                return False
+            if self.peers.get(key) is not posted:
+                return True
+            try:
+                self.agent.remove_remote_agent(posted.name)
+            except Exception as exc:  # noqa: BLE001 - not closed: the destination stays given up
+                print(f"[kv-pool mover] closing the endpoints to {key} failed: {exc!r}", file=sys.stderr, flush=True)
+                return False
+            self.counts["endpoint_resets"] += 1
+            self.peers.pop(key, None)
+            try:
+                blob, _chunks = parse_agent_desc(bytes.fromhex(posted.desc))
+                name = self.agent.add_remote_agent(blob)
+                with contextlib.suppress(Exception):
+                    self.agent.make_connection(name)
+                self.peers[key] = _Peer(name, posted.desc, posted.regions, posted.spans, posted.chunks)
+            except Exception as exc:  # noqa: BLE001 - not readable here until it is published again
+                self.counts["connect_errors"] += 1
+                print(f"[kv-pool mover] adding gen source {key} back failed: {exc!r}", file=sys.stderr, flush=True)
+            return True
+
     def _poll(self, handle, state: str, deadline: float) -> str:
         delay = 0.0001
         while state == "PROC" and time.monotonic() < deadline:
             time.sleep(delay)
             delay = min(delay * 2, 0.005)
-            with self._lock:
-                state = self.agent.check_xfer_state(handle)
+            try:
+                with self._lock:
+                    state = self.agent.check_xfer_state(handle)
+            except Exception:  # noqa: BLE001 - a state NIXL cannot give: as an error, which may still write
+                state = "ERR"
         return state
 
     def _release(self, handle) -> bool:

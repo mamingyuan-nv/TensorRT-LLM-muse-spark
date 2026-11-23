@@ -321,15 +321,19 @@ def test_once_an_unsafe_land_pull_really_ended_the_directory_hears_it_failed(tmp
 
 
 def test_a_nixl_read_given_up_as_unsafe_is_watched_until_it_really_ended():
+    """An unsafe read ends once the endpoints to its peer were closed after it, NIXL no longer says it runs and it
+    let go of its transfer; never while NIXL says it runs or keeps the handle."""
     for states, release_fails, ends in ((("PROC", ) * 60 + ("DONE", ), False, True), (("PROC", ), False, False),
                                         (("ERR", ), True, False)):
         mod, box = fake_nixl(states=states, release_fails=release_fails)
-        src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05)
+        src = km.NixlPullSource("kvpool-mover-m0", [(0x1000, 1 << 20)], fa_group=FA, nixl=mod, hard_s=0.05,
+                                flush_s=0.01)
         src.connect({"g/0": gen_published([[1 << 40, PAGE, PAGE]], [[1 << 40, 1 << 20, 0]])})
         with pytest.raises(km.PadUnsafe) as caught:
             src.read("g", 0, 1, [0], [[(0x1000, PAGE)]], 0.01)
         ended = caught.value.ended
         assert ended is not None
         assert ended.wait(10 if ends else 0.5) is ends, (states, release_fails)
-        assert src.counts.get("unsafe_ended", 0) == int(ends)
+        assert src.counts.get("unsafe_ended", 0) == int(ends) and src.counts["endpoint_resets"] == 1
+        assert ("removed", "kvpool-gen-g-0") in box[0].remotes
         src.close()  # stops a watcher still waiting: its destination stays given up

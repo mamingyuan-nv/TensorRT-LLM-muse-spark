@@ -75,8 +75,11 @@ at its first pull), the rank releasing a chain once its pull landed. Each rank's
 window pool group (LAZY_WIN_SLOTS) beside the full-attention one, its admission waits until both have its pages --
 the headroom gate's refusal reported to its GenPool as need (report_deficit) --, and the real GenPool sends its
 room. The write-back's NIC reads fail, cannot be stopped -- their late bytes go into grains the directory keeps
-quarantined until the mover says the read ended --, or break on their way now and then (LAZY_NIC_FAULT). In the drain
-every admission needs every page: every held chain is pulled. Checked besides, at the moment it happens:
+quarantined until the mover says the read ended --, end in an error while a request of theirs is still in flight
+(the first land pull's at least, NicSource.err_in_flight: its late bytes land a few steps after its answer, which must
+say unsafe -- mover.read_may_still_write -- for the directory to hold the grains), or break on their way now and then
+(LAZY_NIC_FAULT). In the drain every admission needs every page: every held chain is pulled. Checked besides, at the
+moment it happens:
   lazy_eager a land pull, or a rank's pre-copy, only of a chain the directory selected, and a chain selected only
             while its rank's room as the directory heard it is short in a pool group (I23)
   lazy_order no chain selected before an older held finished chain of its rank (by its first gen_end, I26)
@@ -470,10 +473,10 @@ class MoverSim:
                 op, fields, out = task.answer
                 if fields.get("pull") == "unsafe":
                     self.w.unsafe_rids.add(str(header.get("rid")))
-                if fields.get("pull") == "unsafe" and self.w.unsafe_reads:  # it really ends a few steps later
+                if self.w.unsafe_reads:  # its read really ends -- its late bytes land -- a few steps later
                     ended, dsts = self.w.unsafe_reads.pop()
                     self.w.unsafe_ends.append((self.w.t + self.w.rng.randint(2, 12) * STEP, ended, dsts, self,
-                                               int(header["task"])))
+                                               int(header["task"]), fields.get("pull") == "unsafe"))
             else:
                 op, fields, out = self.mover.run(header, payload, timeout=30)
             if header["kind"] == "readback":
@@ -615,13 +618,16 @@ class NicSource(FakeGenSource):
     a next turn's reads into its landing pad are the context side's business --: one fails, one breaks a bit on its
     way, one cannot be stopped -- its PadUnsafe carries the Event a source sets once the read has really ended
     (mover.PadUnsafe.ended); the world writes its late bytes over the read's destination and then sets it, a few
-    steps later (World.unsafe_ends)."""
+    steps later (World.unsafe_ends) --, and one ends in NIXL's ERR while a request of it is still in flight
+    (`err_in_flight`): its late bytes land a few steps later whatever its answer, which comes from the mover's own
+    classification (mover.read_may_still_write, NixlPullSource's): unsafe, or -- that classified as drained --
+    failed, while the bytes are still to come."""
 
     def __init__(self, world: "World"):
         super().__init__()
         self.w = world
         self.land = False
-        self.land_faults = {"fail": 0, "unsafe": 0, "flip": 0}
+        self.land_faults = {"fail": 0, "unsafe": 0, "flip": 0, "err_in_flight": 1}  # the first land pull's: an error
 
     def read(self, instance, rank, generation, pages, dsts, timeout_s):
         fault = next((f for f, n in self.land_faults.items() if n), None) if self.land else None
@@ -636,6 +642,13 @@ class NicSource(FakeGenSource):
             ended = threading.Event()
             self.w.unsafe_reads.append((ended, [list(spans) for spans in dsts]))
             raise km.PadUnsafe("an injected NIC read that could not be stopped", ended=ended)
+        if fault == "err_in_flight":
+            self.reads.append((instance, int(rank), int(generation), list(pages)))
+            ended = threading.Event()
+            self.w.unsafe_reads.append((ended, [list(spans) for spans in dsts]))  # it lands later all the same
+            if km.read_may_still_write("ERR"):
+                raise km.PadUnsafe("an injected NIXL error, a request of the read still in flight", ended=ended)
+            raise RuntimeError("an injected NIXL error (a request of the read still in flight)")
         if fault == "flip":
             self.flip += 1
         return super().read(instance, rank, generation, pages, dsts, timeout_s)
@@ -756,7 +769,8 @@ class World:
         self.gen_source = NicSource(self) if self.lazy else FakeGenSource()  # every context machine's mover pulls
         #                                                                    generation HBM through it
         self.unsafe_reads: List[tuple] = []  # pull_lazy: (ended, destination spans) of the unstoppable read just made
-        self.unsafe_ends: List[tuple] = []  # ... (when it really ends, ended, spans, its mover, its land pull)
+        self.unsafe_ends: List[tuple] = []  # ... (when it really ends, ended, spans, its mover, its land pull, whether
+        #                                      its answer was unsafe: a follow-up comes then)
         self.mute: Dict[Tuple[str, str], float] = {}
         self.slow: Dict[Tuple[str, str], int] = {}
         ctx_side, gen_side = TOPOLOGIES[topology]
@@ -1141,17 +1155,24 @@ class World:
         self.count("lazy_selected")
 
     def _unsafe_ended(self) -> None:
-        """pull_lazy: an unstoppable NIC read whose end is due writes its late bytes over its destination -- grains
-        the directory keeps quarantined until the mover says it ended -- then ends; its mover's follow-up goes."""
+        """pull_lazy: a NIC read whose end is due -- unstoppable, or in flight when NIXL said ERR -- and whose answer
+        the directory has heard writes its late bytes over its destination -- grains the directory keeps quarantined
+        until the mover says it ended (until then they count as busy: check's `freed`) -- then ends; after an unsafe
+        answer its mover's follow-up goes."""
         for item in [x for x in self.unsafe_ends if x[0] <= self.t + 1e-12]:
+            _due, ended, dsts, mv, tid, follow = item
+            t = self.d.tasks.get(int(tid))
+            if t is not None and t.kind == "pull":  # its answer not heard yet: the rest lands after it (the hazard)
+                continue
             self.unsafe_ends.remove(item)
-            _due, ended, dsts, mv, tid = item
+            self._check_late_landing(dsts)
             for spans in dsts:
                 for address, n in spans:
                     self.cpu_writes(address, n)  # no queued copy may read or write them now
                     ctypes.memset(address, 0xDD, n)
             ended.set()
-            mv.follow_up(tid)
+            if follow:
+                mv.follow_up(tid)
 
     def _check_pulls(self, out) -> None:
         """pull_lazy: the directory orders a land pull of a chain only once it selected it (lazy_eager)."""
@@ -1189,14 +1210,32 @@ class World:
             self.fail("answer", f"{r.drid}: answered fa {m['fa']} resume {m['resume']}, the tables say {fa} / "
                                 f"{resume}")
 
+    def _check_late_landing(self, dsts) -> None:
+        """A NIC read's late bytes, landing after the directory heard its answer, land only in grains it still holds
+        quarantined for the read (I11 for pulls): a grain of the destination in any other state was given back -- to
+        the free list, or to its chain's reservation -- while the read could still write it."""
+        quarantined = kd.CODE[kp.G_QUARANTINED]
+        for machine, numa, x in sorted(self._grains_of([(int(a), int(n)) for page in dsts for a, n in page])):
+            a = self.d.arenas.get((machine, int(numa)))
+            if a is not None and int(a.state[x]) != quarantined:
+                self.fail("late_landing", f"a NIC read's late bytes land in grain {x} of {machine} NUMA {numa} "
+                                          f"(state {int(a.state[x])}): given back while the read could still write it")
+
     def _busy(self) -> set:
-        """(machine, grain) of every grain a queued copy or a queued mover task still reads or writes."""
+        """(machine, grain) of every grain a queued copy, a queued mover task or a NIC read still in flight (its late
+        bytes still to come) reads or writes."""
         spans = []
         for st in self.streams():
             for dst, src, n in st.pending:
                 spans += [(dst, n), (src, n)]
         for mv in self.movers.values():
             spans += mv.busy()
+        for _due, _ended, dsts, *_rest in self.unsafe_ends:
+            spans += [(int(a), int(n)) for page in dsts for a, n in page]
+        return self._grains_of(spans)
+
+    def _grains_of(self, spans) -> set:
+        """(machine, NUMA node, grain) of every grain the (address, bytes) spans touch, in any arena."""
         out = set()
         for address, n in spans:
             for machine, a in self.arenas.items():
@@ -1615,7 +1654,7 @@ class World:
             a = d.arenas.get((m, int(numa)))
             if a is not None and int(a.state[x]) == free:
                 self.fail("freed", f"grain {x} of {m} NUMA {numa} is on the free list while a queued copy, a mover's "
-                                   "task or an unfinished load still reads or writes it")
+                                   "task, a NIC read in flight or an unfinished load still reads or writes it")
 
         def own(h, what):
             for numa, s, o, n in h.wire():
@@ -1923,8 +1962,25 @@ def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
     print(f"\n[world {topology} pull_lazy {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     missing = [k for k in LAZY_EXERCISED if not w.d.counts.get(k)]
     assert not missing, f"{topology} seed {seed} did not exercise {missing}: {w.d.counts}"
-    exercised = ("loads", "handoffs", "gen_done", "admission_waits", "lazy_burst_waits")  # (the last: LAZY_BURST_STEP)
+    exercised = ("loads", "handoffs", "gen_done", "admission_waits", "lazy_burst_waits",  # (LAZY_BURST_STEP)
+                 "nic_err_in_flight", "unsafe_follow_ups")  # (NicSource.err_in_flight: the first land pull's)
     assert all(w.stats.get(k) for k in exercised), w.stats
+
+
+def test_with_an_errored_pull_answered_drained_while_its_read_is_in_flight_the_world_fails_on_every_seed(monkeypatch):
+    """The mover's 11-22 classification of NIXL's ERR put back (mover.read_may_still_write: only a still-running read
+    may write): a land pull whose read errored with a request still in flight is answered failed, the directory gives
+    its grains back -- to the free list or its chain's reservation -- and the late bytes land in them (`late_landing`,
+    `freed`) -- the pull_lazy arm, on every seed (the first land pull's read, NicSource.err_in_flight)."""
+    monkeypatch.setattr(km, "read_may_still_write", lambda state: state == "PROC")
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, gen_writeback="pull_lazy").run()
+            missed.append(seed)
+        except Violation:
+            pass
+    assert not missed, f"an errored pull answered drained, the world passed seeds {missed}"
 
 
 #: What the load-is-move arm exercises on every seed (the world's and the directory's counters).
