@@ -191,16 +191,46 @@ def test_pool_mode_refuses_in_pass_loads_without_the_landed_after_h2d_guards(tmp
         assert not any("POOL" in why for why in r.worker.in_pass_load_refusals())
 
 
-def test_pool_saves_carry_the_pass_landings_only_when_there_are_some(tmp_path, monkeypatch):
-    """The pass's saves go to the pool with the landing tickets of its in-pass requests (the pool holds those saves
-    until the ticket landed and the verdict is good); a pass without one calls the pool exactly as before."""
+def test_pool_saves_carry_the_pass_landings_as_outcomes_only_when_there_are_some(tmp_path, monkeypatch):
+    """The pass's saves go to the pool with the landing outcome of each of its in-pass requests -- a callable, the
+    gate's `outcome` of its ticket: None pending, True landed, False failed (the pool holds those saves until it is True
+    and the verdict is good); a pass without one calls the pool exactly as before."""
     with pool_rank(tmp_path, monkeypatch) as r:
+        gate = lg.LandingGate(event_factory=FakeCudaEvent, cap_per_pass=2, watchdog_s=5.0, hard_s=10.0)
+        r.worker.set_landing_gate(gate)
         calls = []
         r.pool.snapshot = lambda saves, order_after, order_before, **kw: calls.append((len(saves), kw))
         r.worker._snapshot_and_queue([object()], FakeStream(), None)
-        ticket = object()
-        r.worker._snapshot_and_queue([object()], FakeStream(), None, landing={7: ticket})
-        assert calls == [(1, {}), (1, {"landing": {7: ticket}})]
+        number = gate.begin_pass()
+        landing, failing = gate.add_load(number, 100), gate.add_load(number, 101)
+        gate.close_pass(number)
+        r.worker._snapshot_and_queue([object()], FakeStream(), None, landing={7: landing, 8: failing})
+        assert [(n, sorted(kw)) for n, kw in calls] == [(1, []), (1, ["landing"])]
+        outcomes = calls[1][1]["landing"]
+        assert sorted(outcomes) == [7, 8] and outcomes[7]() is None and outcomes[8]() is None  # both pending
+        stream = FakeStream()
+        assert gate.claim(landing) and gate.claim(failing)
+        gate.issued_after(landing, stream)
+        gate.landed(landing)
+        gate.loader_failed(failing)
+        assert outcomes[7]() is True and outcomes[8]() is False
+
+
+def test_the_worker_names_its_pool_loads_for_their_verdicts_only_with_the_landed_after_h2d_mode(tmp_path, monkeypatch):
+    """take_verdict_loads (the executor's verdict commit hold): the requests whose pool load was queued since the last
+    call -- none with the mode off, none for a load with no pages (it has no read-back, so no verdict)."""
+    with pool_rank(tmp_path, monkeypatch) as r:
+        queue_load(r, 1, [0, 1], 100)
+        assert r.worker.take_verdict_loads() == []
+        r.pool.landed_after_h2d = True
+        queue_load(r, 2, [2, 3], 101)
+        queue_load(r, 3, [], 102)
+        queue_load(r, 4, [4], 103)
+        assert r.worker.take_verdict_loads() == [2, 4]
+        assert r.worker.take_verdict_loads() == []
+        deadline = time.monotonic() + 5.0
+        while r.pool.ended < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
 
 
 def fetch_at_bind_world(tmp_path, monkeypatch, seed, attach=True):

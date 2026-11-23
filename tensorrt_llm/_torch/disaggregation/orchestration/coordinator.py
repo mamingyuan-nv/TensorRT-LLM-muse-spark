@@ -187,7 +187,9 @@ class DisaggTransferCoordinator:
     def _make_kv_pool_gate(self):
         """The gate of `send_completed_context`: a finished context-only request whose prefix load is not verified
         yet is held -- DISAGG_CONTEXT_WAIT_SCHEDULER, out of the batch and of the response pass -- and offered again
-        every round; a bad verdict fails it through the rank-synchronized error path (spec 2.8)."""
+        every round; a bad verdict fails it through the rank-synchronized error path (spec 2.8), or, in the pool's
+        landed-after-H2D mode, restarts it: it recomputes from its prompt (the executor's
+        `restart_for_bad_verdict`, an effect)."""
         from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side
 
         if getattr(self._transceiver, "pipeline_transfer_enabled", False) is True:
@@ -233,6 +235,7 @@ class DisaggTransferCoordinator:
             fail=fail,
             rid_of=lambda req: req.request_id,
             key_of=lambda req: req.py_request_id,
+            restart=self._effects.restart_for_bad_verdict,
         )
 
     def _kv_pool_transfer_ended(self, request: LlmRequest, succeeded: bool) -> None:
