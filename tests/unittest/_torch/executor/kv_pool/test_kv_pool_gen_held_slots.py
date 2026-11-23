@@ -26,6 +26,7 @@
 
 __extra_import_path__ = ["."]
 
+import __future__
 import ast
 import ctypes
 import enum
@@ -50,16 +51,27 @@ pytestmark = pytest.mark.cpu_only
 
 def real_classes(module: str, names, **names_in):
     """The named top-level classes of pyexecutor/<module>.py, the real source compiled on its own (the CPU harness's
-    modules of those names are stand-ins); `names_in`: what their bodies read besides each other."""
+    modules of those names are stand-ins); `names_in`: what their bodies read besides each other. Compiled with
+    postponed annotations: Python 3.12 evaluates a class body's and a def's annotations as they run, and a stand-in
+    such as `Optional=object` then raises (`Optional[...]`: "type 'object' is not subscriptable"; the jhb CPU runner,
+    pool-infra 11-23); 3.14 defers them, so each class's and method's annotations are read here once, as 3.12 would
+    evaluate them -- strings, with the flag."""
     path = os.path.join(os.path.dirname(os.path.dirname(gs.__file__)), f"{module}.py")
     with open(path) as f:
         src = f.read()
     ns = dict(names_in)
     for node in ast.parse(src).body:
         if isinstance(node, ast.ClassDef) and node.name in names:
-            exec(compile(textwrap.dedent(ast.get_source_segment(src, node)), path, "exec"), ns)  # noqa: S102
+            code = compile(textwrap.dedent(ast.get_source_segment(src, node)), path, "exec",
+                           flags=__future__.annotations.compiler_flag, dont_inherit=True)
+            exec(code, ns)  # noqa: S102
     missing = [n for n in names if n not in ns]
     assert not missing, missing
+    for name in names:
+        cls = ns[name]
+        getattr(cls, "__annotations__", None)
+        for member in vars(cls).values():
+            getattr(member, "__annotations__", None)
     return [ns[n] for n in names]
 
 

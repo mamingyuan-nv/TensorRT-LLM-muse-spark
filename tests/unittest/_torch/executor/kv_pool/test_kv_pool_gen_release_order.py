@@ -30,6 +30,7 @@ the pool's `update_batch`, which leaves out a request some of whose pages went b
 
 __extra_import_path__ = ["."]
 
+import __future__
 import ast
 import os
 import textwrap
@@ -59,7 +60,12 @@ def real_update_resources():
 
     ns = {"LlmRequestState": LlmRequestState, "logger": logger, "ScheduledRequests": object,
           "_update_kv_cache_draft_token_location": lambda *a, **k: None}
-    exec(compile(textwrap.dedent(ast.get_source_segment(src, fn)), path, "exec"), ns)  # noqa: S102
+    # Postponed annotations: Python 3.12 evaluates a def's annotations as it runs (stand-ins may not be subscriptable);
+    # 3.14 defers them -- read once here, as 3.12 would.
+    code = compile(textwrap.dedent(ast.get_source_segment(src, fn)), path, "exec",
+                   flags=__future__.annotations.compiler_flag, dont_inherit=True)
+    exec(code, ns)  # noqa: S102
+    getattr(ns["update_resources"], "__annotations__", None)
     return ns["update_resources"]
 
 RELEASED = "resize: this cache's window pages were released (releaseBlockPages); it may only be closed"
