@@ -279,6 +279,35 @@ def test_the_stats_walks_start_a_pass_at_most_every_stats_pass_s():
     assert q.d._sliced is not one  # (back to back)
 
 
+def test_a_landing_keeps_its_chains_cached_rest_a_new_pull_task_forgets_it():
+    """The rest a chain may still pull (`_chain_rest`, the planner's cache) counts its gen-owned segments without a
+    task: a change of a segment that counts neither before nor after -- a landing's owner, task, gen, attempt --
+    leaves it as it was, and the cache keeps it (I31's _resv_trim at every plan recomputed every landed chain);
+    one that counts before or after forgets it."""
+    p = Pool(debug=False)
+    p.turn("r1", chain("a", 8))
+    s = next(iter(p.d.segs.values()))
+    book = p.d._rest
+    book["r1"] = (5, 0)
+    s.rid = "r1"
+    assert "r1" not in book  # (a rid: both chains forget)
+    book["r1"] = (5, 0)
+    s.owner, s.task = kd.HOST, None
+    s.gen, s.attempt = None, 0
+    assert book["r1"] == (5, 0)  # counts neither before nor after
+    s.task = object()
+    s.owner = kd.GEN
+    assert book["r1"] == (5, 0)  # gen-owned with a task: does not count either
+    s.task = None
+    assert "r1" not in book  # counts now
+    book["r1"] = (5, 0)
+    s.attempt = 1
+    assert "r1" not in book  # counts before (and after)
+    book["r1"] = (5, 0)
+    s.owner = kd.HOST
+    assert "r1" not in book
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:

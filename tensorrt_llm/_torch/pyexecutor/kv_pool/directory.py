@@ -854,10 +854,20 @@ class _Seg:
         if name in _REST_FIELDS:
             book = getattr(self, "book", None)
             if book is not None:
-                book.pop(getattr(self, "rid", None), None)
                 if name == "rid":
+                    book.pop(getattr(self, "rid", None), None)
                     book.pop(value, None)
-        object.__setattr__(self, name, value)
+                elif self._counts() or (value == GEN if name == "owner" else
+                                        value is None if name == "task" else False) and self._counts(name, value):
+                    book.pop(getattr(self, "rid", None), None)  # (one that counts neither before nor after: its
+        object.__setattr__(self, name, value)  # chain's rest is as it was -- a landing's fields, a pull's own)
+
+    def _counts(self, name: str = "", value=None) -> bool:
+        """Whether this segment may count in its chain's rest (`_chain_rest`: a gen-owned one without a task) -- with
+        `name` set to `value`."""
+        owner = value if name == "owner" else getattr(self, "owner", None)
+        task = value if name == "task" else getattr(self, "task", None)
+        return owner == GEN and task is None
 
     def full(self) -> bool:
         return self.known == (1 << self.n) - 1
