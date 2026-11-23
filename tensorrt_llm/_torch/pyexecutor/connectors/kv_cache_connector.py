@@ -1797,6 +1797,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             return 0
         if self.scheduler is None:
             return 0
+        if request.request_id in self._no_offer_request_ids and getattr(self.scheduler, "_kv_pool", None) is not None:
+            # TRTLLM_KV_POOL: a request restarting from its prompt is offered nothing, so it is never priced by a
+            # prefix it will not load (its lookup answer may still be held for it).
+            return 0
         estimate = getattr(self.scheduler, "estimate_prefix_tokens", None)
         if estimate is None:
             return 0

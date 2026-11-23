@@ -781,6 +781,11 @@ class ShortestPrefillFirstOrder:
                 )
             self._first_chunk_aged_admissions += len(admitted)
 
+    def forget(self, request_id: int) -> None:
+        """Retake the request's uncached-prompt estimate at its next ordering (the memo is otherwise kept while the
+        request stays in the context state, and kept too while it waits outside it when it never waited inside)."""
+        self._uncached_estimate.pop(request_id, None)
+
     def take_first_chunk_aged_admissions(self) -> int:
         """First chunks admitted from the first-chunk tier since the last call."""
         count, self._first_chunk_aged_admissions = self._first_chunk_aged_admissions, 0
@@ -985,6 +990,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # out of the pass; see _without_pending_pool_answers.
         self._kv_pool_gate = os.environ.get("TRTLLM_KV_POOL", "off").strip() not in ("", "off")
         self._kv_pool_deferred = 0
+        #: TRTLLM_KV_POOL: requests seen waiting outside the context state for a connector load, whose memoized
+        #: uncached-prompt estimate is retaken once they are back (`_kv_pool_forget_landed`).
+        self._kv_pool_away: set[int] = set()
         # Opt-in (default off) host-time accounting of context admission.
         self._admission_diag = None
         if os.environ.get("TRTLLM_SCHED_ADMISSION_DIAG", "0") == "1":
@@ -1135,9 +1143,52 @@ class KVCacheV2Scheduler(RequestScheduler):
                 reasons=reasons,
             )
 
+    def forget_pool_context_estimate(self, request_id: int) -> None:
+        """TRTLLM_KV_POOL (the executor, when a request restarts from its prompt after a failed pool load, a bad
+        read-back verdict or a failed in-pass load): its memoized uncached-prompt estimate -- shortest-prefill-first's,
+        or the started bound's -- is retaken at its next ordering, which prices the whole prompt again (the connector
+        offers it nothing). Nothing with the pool off."""
+        if not getattr(self, "_kv_pool_gate", False):
+            return
+        if self._shortest_prefill_first is not None:
+            self._shortest_prefill_first.forget(request_id)
+        self._started_bound_uncached.pop(request_id, None)
+        self._kv_pool_away.discard(request_id)
+
+    def _kv_pool_forget_landed(self, active_requests: RequestList) -> None:
+        """TRTLLM_KV_POOL: a request back in the context state after waiting outside it for a connector load (its pool
+        load landed) has its memoized uncached-prompt estimate retaken, so it is priced by what is left to compute.
+
+        The estimate is memoized at a request's first sight -- the executor's ``estimate_pass_ctx_fill`` runs before
+        the pass's gate for the directory's answers, so the pool's estimate is 0 then (the lookup is only queued) and
+        the memo is the whole prompt -- and it survives the request's bind and park in that same pass: it never waited
+        in the context state, so shortest-prefill-first never drops it. Landed, it would sort as a cold prompt behind
+        the started-context bound until the aged-first rescue (2a: 29% of the landed requests held exactly
+        TRTLLM_SCHED_CTX_AGED_FIRST_PASSES passes). Retaken, the pool's estimate is the prefix the load placed (its
+        answer stays with the bound request). A request is marked away when bind-time prefetch starts its load or
+        when the scheduler sees it waiting for one. O(active requests); nothing with the pool off."""
+        ctx_state = self._context_init_state_value
+        connector = getattr(self.kv_cache_manager, "kv_connector_manager", None)
+        pending = getattr(connector, "has_pending_load", None)
+        away = self._kv_pool_away
+        live = set()
+        for r in active_requests:
+            rid = r.py_request_id
+            live.add(rid)
+            if r.state_value == ctx_state:
+                if rid in away:
+                    away.discard(rid)
+                    if self._shortest_prefill_first is not None:
+                        self._shortest_prefill_first.forget(rid)
+                    self._started_bound_uncached.pop(rid, None)
+            elif pending is not None and pending(r) is True:
+                away.add(rid)
+        away &= live
+
     def _schedule_loop(self, active_requests, inflight_request_ids):
         if getattr(self, "_kv_pool_gate", False):
             active_requests = self._without_pending_pool_answers(active_requests)
+            self._kv_pool_forget_landed(active_requests)  # (the gate leaves out only unbound first chunks)
         if self._bind_prefetch:
             # Before any budget of the pass exists: a prefetch is never charged to a pass (see _init_bind_prefetch).
             self._run_bind_prefetch(active_requests, inflight_request_ids)
@@ -2841,6 +2892,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 continue
             r.py_bind_prefetch = True
             self._prefetch_tracked[r.py_request_id] = [now, None, self._prefetch_pass]
+            if getattr(self, "_kv_pool_gate", False):
+                # Its first-sight estimate predates its directory answer: retaken once it is back (it may land
+                # before the scheduler ever sees it parked).
+                self._kv_pool_away.add(r.py_request_id)
             stats["started"] += 1
             page_left -= need
             if in_pass and r.state_value == self._context_init_state_value:
@@ -2943,6 +2998,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         interval policy are not modelled, and a first chunk's depth is its reusable-prefix estimate (the
         memoized probe of ``_uncached_prompt_tokens``).
         """
+        if getattr(self, "_kv_pool_gate", False):
+            self._kv_pool_forget_landed(active_requests)
         budget_cost = self._ctx_cost_budget
         tokens_left = self.max_num_tokens
         started, fresh = [], []
