@@ -2613,6 +2613,9 @@ class EarlyWatchdog:
         self._memory = memory or _available_and_free
         self._clock = clock
         self._looks: Deque[Tuple[float, float]] = deque()  # (t, available + what was given back by then), GiB
+        self.lowest: Optional[float] = None  # the least memory available any look saw, GiB
+        self.looked = 0
+        self.fastest = 0.0  # the fastest fall seen, GiB/s
         self.total = int(arena.nbytes())
         self.released: Dict[int, int] = {}
         self.events: List[dict] = []
@@ -2638,6 +2641,9 @@ class EarlyWatchdog:
                 return 0
             available, free = self._memory()
             rate = self.rate(available)
+            self.looked += 1
+            self.lowest = available if self.lowest is None else min(self.lowest, available)
+            self.fastest = max(self.fastest, rate)
             lead = rate * self.lead_s
             if available >= self.floor + self.low + lead:
                 return 0
@@ -2688,7 +2694,12 @@ class EarlyWatchdog:
             pass
 
     def report(self) -> dict:
-        return {"released_bytes": dict(self.released), "gave_up": self.gave_up, "events": self.events[-16:]}
+        """What it gave back (by node, its last 16 events of `give_backs`), whether it gave up, and what its `looks`
+        saw: the least memory available (`lowest_available_gib`, against its `floor_gib`) and the fastest fall."""
+        return {"released_bytes": dict(self.released), "gave_up": self.gave_up, "give_backs": len(self.events),
+                "events": self.events[-16:], "looks": self.looked, "floor_gib": self.floor,
+                "lowest_available_gib": None if self.lowest is None else round(self.lowest, 1),
+                "fastest_fall_gibps": round(self.fastest, 1)}
 
 
 def early_arena(cfg: Mapping, machine: str) -> Tuple[pool_arena.HostArena, dict]:

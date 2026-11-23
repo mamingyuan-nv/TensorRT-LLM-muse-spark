@@ -266,6 +266,9 @@ def test_the_watchdog_gives_back_ahead_of_a_fast_fall_by_its_rate_in_one_call_a_
         assert dog.check() == 0
         state.update(available=4.0, t=0.5)
         assert dog.check() == 3 * SEG and calls == [(0, 3)] and dog.events[-1]["falling_gibps"] == 12.0
+        r = dog.report()  # what the readout's Plan B lines take: the least seen against the floor, the fall
+        assert (r["looks"], r["lowest_available_gib"], r["floor_gib"], r["fastest_fall_gibps"], r["give_backs"]) == \
+            (3, 4.0, 1.0, 12.0, 1)
         calm = km.EarlyWatchdog(arena, "m0", 1.0, low_gib=0.5, high_gib=0.75, lead_s=0.0, memory=lambda: (4.0, {}))
         assert calm.check() == 0  # without the lead, 4 GiB is far above the floor + low: it would have waited
     finally:
