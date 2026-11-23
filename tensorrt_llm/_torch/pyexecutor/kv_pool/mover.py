@@ -178,6 +178,13 @@ PULL_STATES = ("read", "refused", "failed", "unsafe", "void")
 VICTIM_MAX_SLOTS = 1024
 VICTIM_WORD_BLOCKS = 16
 PULL_TIMEOUT_S = 10.0  # a pull whose header names no timeout_s
+#: A land pull of one chain in `parts` (81_PULL_PER_CHAIN_NOTE, audit #2 item 7; the directory sends them to movers
+#: whose hello says pull_parts): each part -- [first_block, count], a former one-segment task -- read in NIXL reads
+#: of at most PULL_READ_BYTES (never two parts in one), checked on its own, and the task answered with one `landed`
+#: whose `parts` give each part's verdict [first_block, count, how, ok, mismatch_pages]; the top-level fields stay
+#: an old directory's: `pull` the worst part's (PULL_WORST), ok only if every part is.
+PULL_READ_BYTES = 64 << 20
+PULL_WORST = ("read", "refused", "failed", "unsafe")  # worst last
 #: M1b: generation blocks go to the host by the destination mover's pull ("pull") or the gen's own D2H ("d2h", the
 #: default). With "pull" the mover registers its arena's segments with its NIXL agent and takes land pulls.
 GEN_WRITEBACK_ENV = "TRTLLM_KV_POOL_GEN_WRITEBACK"
@@ -920,6 +927,13 @@ class _Task:
     read_s: float = 0.0
     trusted: bool = False  # submitted by the directory (a land pull is taken from it alone)
     ends: bool = False  # a pad pull answered unsafe whose read says when it ended: a `pull_ended` follows
+    #: a land pull's parts (PULL_READ_BYTES): (first_block, count, first page, end page) and each one's read outcome
+    #: (a PULL_WORST state) and error
+    parts: Optional[List[Tuple[int, int, int, int]]] = None
+    part_how: List[str] = field(default_factory=list)
+    part_error: List[str] = field(default_factory=list)
+    reads: int = 0  # the NIXL reads it took
+    ended: Optional[threading.Event] = None  # its reads that may still write: set once they all ended
 
 
 class Mover:
@@ -1064,10 +1078,13 @@ class Mover:
                                   f"answered generation {slots[i][1]}, read {before[i]} before / {after[i]} after)")
                 else:
                     task.pull = "read"
+            elif task.parts is not None:  # one chain's parts, each its own reads and verdict
+                ended = self._read_parts(task, timeout)
             else:
                 instance, rank, generation, pages = task.source
                 self.gen_source.read(instance, rank, generation, pages, task.pieces, timeout)
                 task.pull = "read"
+                task.reads = 1
         except Exception as exc:  # noqa: BLE001 - a read that failed: answered, never checked
             task.pull = self._pull_state(exc)
             task.error = f"pull: {exc}" if task.pull == "unsafe" else f"pull: {type(exc).__name__}: {exc}"
@@ -1076,19 +1093,27 @@ class Mover:
         with self._lock:
             counts = self._pull_counts(task)
             counts[task.pull] = counts.get(task.pull, 0) + 1  # "void" only once a victim pull was void
-            if task.pull == "unsafe":
+            if task.pull == "unsafe":  # (a chain's parts: each unsafe part)
                 path = "land" if task.header.get("land") else "victim" if task.source[0] == "victim" else "pad"
-                self._unsafe[path] += 1
+                self._unsafe[path] += task.part_how.count("unsafe") if task.parts is not None else 1
             counts["read_s"] += task.read_s
             counts["queue_s"] += queued_s
-            if task.pull == "read":
+            if task.parts is not None:
+                read = [i for i, how in enumerate(task.part_how) if how == "read"]
+                counts["bytes"] += sum(task.parts[i][3] - task.parts[i][2] for i in read) * task.plan.page_bytes
+                by = counts.setdefault("parts", dict.fromkeys(PULL_WORST, 0))
+                for how in task.part_how:
+                    by[how] += 1
+                counts["part_tasks"] = counts.get("part_tasks", 0) + 1
+                counts["part_reads"] = counts.get("part_reads", 0) + task.reads
+            elif task.pull == "read":
                 counts["bytes"] += len(task.pieces) * task.plan.page_bytes
-        if task.pull != "read":
-            land = bool(task.header.get("land"))
-            task.ends = ended is not None and not land
+        task.ended = ended
+        task.ends = ended is not None and not task.header.get("land")
+        if task.parts is not None and "read" in task.part_how:  # the parts that read are checked, the rest answered
+            jobs = self._part_jobs(task, jobs)
+        elif task.pull != "read":
             self._finish(task)
-            if ended is not None and (task.trusted or not land):
-                self._after_unsafe(task, ended)  # after its unsafe answer went out, never before
             return
         try:
             self._start(task, jobs)
@@ -1104,6 +1129,73 @@ class Mover:
         mover says it ended; "failed" only when nothing of it writes any more. The CPU world's ablation patches this:
         every error "failed"."""
         return "unsafe" if isinstance(exc, PadUnsafe) else "failed"
+
+    @staticmethod
+    def _parts(parts: Sequence[Sequence[int]], pages: int) -> List[Tuple[int, int, int, int]]:
+        """A land pull's `parts` [[first_block, count], ...] as (first_block, count, first page, end page): every
+        page in exactly one part, in order."""
+        out, at = [], 0
+        for part in parts:
+            first, count = int(part[0]), int(part[1])
+            if count <= 0:
+                raise MoverError(f"a part of {count} blocks")
+            out.append((first, count, at, at + count))
+            at += count
+        if at != pages:
+            raise MoverError(f"parts of {at} blocks for {pages} pages")
+        return out
+
+    def _read_parts(self, task: _Task, timeout_s: float) -> Optional[threading.Event]:
+        """A chain's land pull, part by part: each part's pages in NIXL reads of at most PULL_READ_BYTES, its outcome
+        its own (a read that fails or may still write ends that part's reads, never another part's), within the
+        task's `timeout_s` all told. task.pull is the worst part's; returns the Event of the parts' reads that may
+        still write (set once all have ended), None if none may."""
+        instance, rank, generation, pages = task.source
+        per = max(1, PULL_READ_BYTES // task.plan.page_bytes)
+        deadline = time.monotonic() + float(timeout_s)
+        unsafe: List[threading.Event] = []
+        for first, count, lo, hi in task.parts:
+            how, error = "read", ""
+            for a in range(lo, hi, per):
+                b = min(hi, a + per)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    how, error = "failed", f"pull: the task's {timeout_s:g} s were over before this part was read"
+                    break
+                try:
+                    task.reads += 1
+                    self.gen_source.read(instance, rank, generation, pages[a:b], task.pieces[a:b], left)
+                except Exception as exc:  # noqa: BLE001 - this part's read failed: answered, never checked
+                    how = self._pull_state(exc)
+                    error = f"pull: {exc}" if how == "unsafe" else f"pull: {type(exc).__name__}: {exc}"
+                    if how == "unsafe" and getattr(exc, "ended", None) is not None:
+                        unsafe.append(exc.ended)
+                    break
+            task.part_how.append(how)
+            task.part_error.append(error)
+        task.pull = max(task.part_how, key=PULL_WORST.index)
+        if "read" not in task.part_how:  # nothing to check: answered at once (some read: the parts' errors go along)
+            task.error = next(e for e in task.part_error if e)
+        if not unsafe:
+            return None
+        ended = threading.Event()
+
+        def all_ended() -> None:
+            for e in unsafe:
+                e.wait()
+            ended.set()
+
+        threading.Thread(target=all_ended, name="kvpool-mover-parts-ended", daemon=True).start()
+        return ended
+
+    def _part_jobs(self, task: _Task, jobs: List[Tuple[int, List[int]]]) -> List[Tuple[int, List[int]]]:
+        """The check jobs of the parts that read (the others' pages are never checked)."""
+        keep = set()
+        for (_first, _count, lo, hi), how in zip(task.parts, task.part_how):
+            if how == "read":
+                keep.update(range(lo, hi))
+        out = [(numa, [i for i in pages if i in keep]) for numa, pages in jobs]
+        return [(numa, pages) for numa, pages in out if pages]
 
     def _after_unsafe(self, task: _Task, ended: threading.Event, limit_s: float = 3600.0) -> None:
         """A pull answered unsafe, once its read has really ended (`ended`; given up at `limit_s` or the mover's
@@ -1128,6 +1220,9 @@ class Mover:
                 op = "landed"
                 fields.update(pull="failed", land=True,
                               error="pull: the read answered unsafe has ended; nothing writes its grains now")
+                if task.parts is not None:  # the parts that were unsafe have ended: failed now
+                    fields["parts"] = [[first, count, "failed", False, 0] for (first, count, _lo, _hi), how
+                                       in zip(task.parts, task.part_how) if how == "unsafe"]
             else:
                 op = "pull_ended"
                 fields.update(pull="unsafe", ended=True,
@@ -1221,6 +1316,10 @@ class Mover:
                     raise MoverError("a land pull is the directory's alone (not an engine's)")
                 if any(self._in_rank_area(runs) for runs in pages):
                     raise MoverError("a land pull never writes a rank area (ring, check area or pad)")
+                if h.get("parts"):
+                    task.parts = self._parts(h["parts"], len(pages))
+            elif h.get("parts"):
+                raise MoverError("parts are a land pull's (one chain into its reservation), never a pad pull's")
             elif not all(self._in_pads(runs) for runs in pages):
                 raise MoverError("a pull writes only into a rank's landing pad")
             task.source = (str(src["instance"]), int(src["rank"]), int(src.get("generation", 0)), gen_pages)
@@ -1273,26 +1372,41 @@ class Mover:
                 fields["land"] = bool(task.trusted)
             if task.ends:  # (MoverLink keeps the rank's callback for the follow-up)
                 fields["ends"] = True
+        mismatch: List[int] = []
+        bad: List[int] = []
         if task.error:
             fields.update(ok=False, error=task.error)
-        else:
-            sigs = [r[0] for r in task.results]
-            bad = [i for i, r in enumerate(task.results) if any(r[1])]
-            per_region = [sum(r[1][k] for r in task.results) for k in range(len(task.plan.regions))]
-            fields.update(bytes=n * task.plan.page_bytes, nonfinite=sum(per_region), bad=bad[:LIST_CAP],
+        else:  # (a part that did not read has no results: neither checked nor counted)
+            done = [i for i, r in enumerate(task.results) if r is not None]
+            sigs = [r[0] if r is not None else None for r in task.results]
+            bad = [i for i in done if any(task.results[i][1])]
+            per_region = [sum(task.results[i][1][k] for i in done) for k in range(len(task.plan.regions))]
+            fields.update(bytes=len(done) * task.plan.page_bytes, nonfinite=sum(per_region), bad=bad[:LIST_CAP],
                           bad_pages=len(bad), regions=[[el, c] for (_, _, el), c in zip(task.plan.regions,
                                                                                          per_region)])
             ok = not bad
             if task.kind == "sign":
                 payload = pack_sigs(sigs)
             else:
-                mismatch = [i for i, (got, want) in enumerate(zip(sigs, task.want)) if got != want]
+                mismatch = [i for i in done if sigs[i] != task.want[i]]
                 fields.update(mismatch=mismatch[:LIST_CAP], mismatch_pages=len(mismatch),
                               first=[[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:4]])
                 if mismatch and task.kind == "pull":
                     fields.update(self.mismatch_evidence(task, sigs, mismatch))
                 ok = ok and not mismatch
             fields["ok"] = ok
+        if task.parts is not None:  # one verdict a part: [first_block, count, how, ok, mismatch_pages]
+            wrong, broken = set(mismatch), set(bad)
+            verdicts = []
+            for (first, count, lo, hi), how in zip(task.parts, task.part_how or ["refused"] * len(task.parts)):
+                m = sum(1 for i in range(lo, hi) if i in wrong)
+                verdicts.append([first, count, how, how == "read" and not m and
+                                 not any(i in broken for i in range(lo, hi)), m])
+            fields["parts"] = verdicts
+            fields["ok"] = bool(fields.get("ok")) and all(v[3] for v in verdicts)
+            failed = next((e for e in task.part_error if e), "")
+            if failed and "error" not in fields:
+                fields["error"] = failed
         elapsed = time.perf_counter() - task.started
         fields.update(busy_s=round(task.busy_s, 6), elapsed_s=round(elapsed, 6))
         with self._lock:
@@ -1312,6 +1426,8 @@ class Mover:
                 reply(op, fields, payload)
             except Exception as exc:  # noqa: BLE001 - one broken receiver must not keep the answer from the others
                 print(f"[kv-pool mover] reply of task {h.get('task')} failed: {exc!r}", file=sys.stderr, flush=True)
+        if task.ended is not None and (task.trusted or not h.get("land")):
+            self._after_unsafe(task, task.ended)  # after its unsafe answer went out, never before
 
     def mismatch_evidence(self, task: _Task, sigs: Sequence[int], mismatch: Sequence[int]) -> dict:
         """A pull's pages that are not their signatures, what the mover can tell of them (counted, `pull_mismatch` on
@@ -2254,7 +2370,8 @@ def hello_export(arena: pool_arena.HostArena, cfg: Mapping) -> dict:
     {slots, ring_mib, check_mib, pad_mib (1024)} from the config: per slot -- a rank's device index -- a staging
     ring, a check area and a landing pad for reads of generation HBM at the top of a NUMA node's last segments,
     ctx_side.carve_rank_areas), listed in `reserved` so the directory never hands them out; with a `gen_source` in
-    the config, `pulls` names its kind (this machine's mover reads generation HBM for its ranks' loads)."""
+    the config, `pulls` names its kind (this machine's mover reads generation HBM for its ranks' loads) and
+    `pull_parts` says it takes a land pull of one chain in parts (PULL_READ_BYTES)."""
     role = str(cfg.get("machine_role", "")).strip()
     if role not in MACHINE_ROLES:
         raise MoverError(f"machine_role {role!r} in the mover's config: one of {MACHINE_ROLES} (readers cap their "
@@ -2263,6 +2380,7 @@ def hello_export(arena: pool_arena.HostArena, cfg: Mapping) -> dict:
     if (cfg.get("gen_source") or {}).get("kind"):
         export["pulls"] = str(cfg["gen_source"]["kind"])
         export["writeback"] = gen_writeback()  # its arena registered: the directory may order land pulls here
+        export["pull_parts"] = True  # a land pull of one chain in parts, a verdict a part (PULL_READ_BYTES)
     areas = cfg.get("rank_areas")
     if role == "ctx" and not areas:
         raise MoverError("a context machine's mover needs rank_areas {slots, ring_mib, check_mib[, pad_mib]} in its "
