@@ -1379,7 +1379,8 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 st.fa_pages.update(got.fa)
-                st.move_blocks += sum(1 for p in got.fa.values() if p.move)
+                if self.load_is_move:  # (off: nothing of M4 runs, not even this count)
+                    st.move_blocks += sum(1 for p in got.fa.values() if p.move)
                 st.gen_reads.extend(got.gen)
                 if got.win:
                     st.win_pages = got.win
