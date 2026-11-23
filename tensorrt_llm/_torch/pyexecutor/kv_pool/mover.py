@@ -110,6 +110,7 @@ if __package__ in (None, ""):  # run by path: this directory is the package; ten
     _SPEC.loader.exec_module(_PKG)
     __package__ = "kv_pool"
 
+from . import PAD_INFLIGHT_ENV  # noqa: E402
 from . import arena as pool_arena  # noqa: E402
 from . import fastpass  # noqa: E402
 from .layout import GroupSpec, PoolLayout, RegionSpec  # noqa: E402
@@ -481,6 +482,35 @@ def _chunks(address: int, nbytes: int, regions: Sequence[Tuple[int, int, int]]) 
     return [(address, nbytes)]
 
 
+def _merged(local: Sequence[Tuple[int, int, int]], remote: Sequence[Tuple[int, int, int]],
+            regions: Sequence[Tuple[int, int, int]]) -> Tuple[list, list]:
+    """One transfer's descriptor lists, (address, bytes, device) each side, with neighbours merged: one descriptor
+    where both sides continue the one before on the same device and the remote bytes stay inside one VMM chunk of one
+    registration (`regions`, as `_chunks`: a request may not cross one; an address no registration holds is never
+    merged). The bytes moved, and where, are the same."""
+    def chunk_of(address: int):
+        for base, total, chunk in regions:
+            if base <= address < base + total:
+                return base, (address - base) // chunk if 0 < chunk < total else 0
+        return None
+
+    out_l: list = []
+    out_r: list = []
+    last = None
+    for (la, ln, ld), (ra, rn, rd) in zip(local, remote):
+        where = chunk_of(ra)
+        if out_l and where is not None and where == last:
+            pa, pn, pd = out_l[-1]
+            qa, qn, qd = out_r[-1]
+            if pa + pn == la and qa + qn == ra and pd == ld and qd == rd:
+                out_l[-1], out_r[-1] = (pa, pn + ln, pd), (qa, qn + rn, qd)
+                continue
+        out_l.append((la, ln, ld))
+        out_r.append((ra, rn, rd))
+        last = where
+    return out_l, out_r
+
+
 def _nixl_module():
     """NIXL's Python package (nixl-cu13, nixl-cu12 or the nixl meta-package): no tensorrt_llm, no torch."""
     for name in ("nixl_cu13", "nixl_cu12", "nixl"):
@@ -521,14 +551,16 @@ class NixlPullSource(GenSource):
     transfer, a timed-out one on until it ended. One that did not complete -- an error, or still running after
     `hard_s` -- may still write (`read_may_still_write`): PadUnsafe, ended once the endpoints to its peer were closed
     after it (`_reset`: remove_remote_agent, the peer added back for later reads; counted `endpoint_resets`), FLUSH_S
-    more, and its handle let go."""
+    more, and its handle let go. `merge` (PAD_INFLIGHT_ENV in the mover's environment): a read's neighbouring
+    descriptors -- pages that follow each other on both sides -- go as one (`_merged`), fewer for the NIC to walk."""
 
     kind = "nixl"
 
     def __init__(self, name: str, pads: Sequence[Tuple[int, int]], *, fa_group: int, threads: int = 4, nixl=None,
-                 remote_mem: str = "VRAM", hard_s: float = 30.0, flush_s: float = FLUSH_S):
+                 remote_mem: str = "VRAM", hard_s: float = 30.0, flush_s: float = FLUSH_S, merge: bool = False):
         mod = nixl if nixl is not None else _nixl_module()
         self.name = str(name)
+        self.merge = bool(merge)
         self.fa_group = int(fa_group)
         self.remote_mem = str(remote_mem)
         self.hard_s = float(hard_s)
@@ -582,7 +614,7 @@ class NixlPullSource(GenSource):
             raise LookupError(f"no NIXL source of generation rank {key} (not published or not connected)")
         if not peer.regions:
             raise LookupError(f"generation rank {key} published no regions of layer group {self.fa_group}")
-        local, remote = self._page_descs(peer, peer.regions, pages, dsts)
+        local, remote = self._page_descs(peer, peer.regions, pages, dsts, self.merge)
         self._transfer(key, peer, local, remote, self.remote_mem, f"a NIXL read of {len(pages)} pages of {key}",
                        time.monotonic() + float(timeout_s), float(timeout_s))
 
@@ -623,7 +655,7 @@ class NixlPullSource(GenSource):
             try:
                 self._transfer(key, peer, [(base + 8 * i, 8, 0) for i in range(n)], remote_words, "DRAM",
                                what + " (generation words before)", deadline, float(timeout_s))
-                local, remote = self._page_descs(peer, regions, slots, dsts)
+                local, remote = self._page_descs(peer, regions, slots, dsts, self.merge)
                 self._transfer(key, peer, local, remote, self.remote_mem, what, deadline, float(timeout_s))
                 self._transfer(key, peer, [(base + 8 * (n + i), 8, 0) for i in range(n)], remote_words, "DRAM",
                                what + " (generation words after)", deadline, float(timeout_s))
@@ -640,7 +672,7 @@ class NixlPullSource(GenSource):
 
     @staticmethod
     def _page_descs(peer: _Peer, regions: Sequence[Tuple[int, int, int]], pages: Sequence[int],
-                    dsts: Sequence[Sequence[Tuple[int, int]]]):
+                    dsts: Sequence[Sequence[Tuple[int, int]]], merge: bool = False):
         local, remote = [], []
         for page, spans in zip(pages, dsts):
             pieces = [(base + stride * int(page), size) for base, stride, size in regions]
@@ -648,7 +680,7 @@ class NixlPullSource(GenSource):
                 for address, m in _chunks(sa, n, peer.chunks):
                     local.append((da + address - sa, m, 0))
                     remote.append((address, m, peer.device_of(address)))
-        return local, remote
+        return _merged(local, remote, peer.chunks) if merge else (local, remote)
 
     def _transfer(self, key: str, peer: _Peer, local, remote, remote_mem: str, what: str, deadline: float,
                   timeout_s: float) -> None:
@@ -2246,7 +2278,8 @@ def make_gen_source(cfg: Mapping[str, Any], arena: pool_arena.HostArena, pads: S
     else:
         spans = arena.spans([Grains(arena.machine, *(int(x) for x in run)) for run in pads])
     return NixlPullSource(name, spans, fa_group=fa_group, threads=int(cfg.get("threads", 4)), nixl=nixl,
-                          remote_mem=str(cfg.get("remote_mem", "VRAM")))
+                          remote_mem=str(cfg.get("remote_mem", "VRAM")),
+                          merge=bool(os.environ.get(PAD_INFLIGHT_ENV, "").strip()))
 
 
 def _tensorrt_llm_imported() -> bool:

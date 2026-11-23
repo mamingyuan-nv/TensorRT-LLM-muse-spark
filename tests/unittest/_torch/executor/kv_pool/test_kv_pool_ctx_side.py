@@ -1523,6 +1523,58 @@ def test_a_load_pulls_the_blocks_a_generation_rank_holds_and_copies_them_h2d_onl
         w.close()
 
 
+def test_with_more_pad_pieces_in_flight_a_load_keeps_that_many_pulls_out_and_still_copies_only_checked_ones(
+        monkeypatch):
+    """TRTLLM_KV_POOL_PAD_INFLIGHT=4 (tunable pad_inflight): the same eight blocks in four pieces, all four pulls out
+    before the first answer is looked at (a pad of four slices); each still copied H2D only once its check passed,
+    the loaded pages the writer's bytes, every slice back."""
+    source = FakeGenSource()
+    w = World(pad_grains=8, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES, pad_inflight=4))
+    try:
+        hashes = chain(14, 33)
+        data = w.store(hashes, 12)
+        w.mover.delay_s = 0.02  # answered late, from another thread
+        gen_held(w, monkeypatch, source, data, range(4, 12))
+        flight, lock = {"now": 0, "most": 0}, threading.Lock()
+        post = w.mover.post
+
+        def counted(header, payload=b"", on_result=None, timeout=5.0):
+            if header.get("kind") != "pull":
+                return post(header, payload, on_result, timeout)
+
+            def answered(op, fields, out):
+                with lock:
+                    flight["now"] -= 1
+                on_result(op, fields, out)
+
+            with lock:
+                flight["now"] += 1
+                flight["most"] = max(flight["most"], flight["now"])
+            return post(header, payload, answered, timeout)
+
+        w.mover.post = counted
+        result, placed = second_turn(w, 1, hashes, 12, urid=503, window=False)
+        w.mover.join()
+        assert result.ok and all(landed(w, data, placed)), result
+        assert flight["most"] == 4  # every piece out at once
+        c = w.pool.counts
+        assert (c["gen_read_pieces"], c["gen_read_pages"], c["gen_read_bad"]) == (4, 8, 0)
+        assert w.pool.pad.in_use() == 0 and w.pool.verdict(1).ok
+    finally:
+        w.close()
+
+
+def test_the_pad_pieces_in_flight_come_from_the_environment_two_unless_set(monkeypatch):
+    monkeypatch.delenv(kc.PAD_INFLIGHT_ENV, raising=False)
+    assert kc.pad_inflight() == 2 and kc.CtxTunables.from_env().pad_inflight == 2
+    monkeypatch.setenv(kc.PAD_INFLIGHT_ENV, "6")
+    assert kc.pad_inflight() == 6 and kc.CtxTunables.from_env().pad_inflight == 6
+    for bad in ("1", "65", "four", "-3"):
+        monkeypatch.setenv(kc.PAD_INFLIGHT_ENV, bad)
+        with pytest.raises(ValueError, match="TRTLLM_KV_POOL_PAD_INFLIGHT"):
+            kc.pad_inflight()
+
+
 def test_a_gen_read_that_does_not_match_its_writer_is_never_copied_h2d_and_the_request_recomputes(monkeypatch):
     source = FakeGenSource()
     w = World(pad_grains=4, gen_source=source, tunables=tun(gen_piece_bytes=2 * GRAIN_BYTES))

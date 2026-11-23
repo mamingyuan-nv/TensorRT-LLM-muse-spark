@@ -52,6 +52,8 @@ Checked at the moment it happens:
   release   a generation rank never frees a page the directory still needs from it, read counts included (I2, I4,
             I16)
   copy      no CPU reads or writes bytes a queued copy still reads or writes (I3; a pull writes its pad)
+  pad       no copy reads a landing pad page before its pull's check passed: a pad's bytes reach a KV page only
+            after their verdict (the pad arms, pad_flips: PAD_FLIP_STEPS' pulls fail their check)
   handout   no grain is handed out while a queued copy or check still reads or writes it (I3, I11)
   answer    a lookup's answer is the tables' (an oracle walk): nothing registered is answered absent (I5)
   lru       an evicted end unit was the oldest by last real use of all the units evictable then (I6); the world
@@ -189,6 +191,10 @@ SEGMENTS = 2  # a generation machine's arena per NUMA node; a context machine's 
 GEN_NUMAS = 2  # a generation machine's host NUMA nodes, its four GPUs split 2 + 2 (gen_gpus)
 CTX_SEGMENTS = 6
 PAD_GRAINS = 8  # a context rank's landing pad: two pulls of four pages in flight
+#: The pad arms (World pad_flips): the first landing-pad pull after each of these steps finds one bit off on its way
+#: (FakeGenSource.flip): its check fails, and nothing of it may reach a KV page (the `pad` check) -- on every seed, by
+#: construction. Off elsewhere: a failed pull restarts its load and would move every other arm's trajectory.
+PAD_FLIP_STEPS = (30, 130, 230)
 SYS_BLOCKS = 3
 CTX_SLOTS, GEN_SLOTS = 64, 96
 TOPOLOGIES = {
@@ -505,6 +511,14 @@ class MoverSim:
             heapq.heappush(self.q, item)
 
     def _run(self, header, payload, on_result) -> None:
+        pad = header["kind"] == "pull" and not header.get("land")  # a context rank's pull into its landing pad
+        if pad:
+            for address, n in self.busy_of(header):
+                self.w.pad_pages[address] = (n, "pending")
+            if self.w.pad_flip_due and self.w.step_no >= self.w.pad_flip_due[0]:
+                self.w.pad_flip_due.pop(0)
+                self.w.gen_source.flip = 1  # this pull's first page breaks a bit on its way: its check fails
+                self.w.count("pad_flips")
         if True:
             for address, n in self.busy_of(header):  # a pull writes its pad pages first, any other task reads
                 (self.w.cpu_writes if header["kind"] == "pull" else self.w.cpu_reads)(address, n)
@@ -531,6 +545,10 @@ class MoverSim:
                                                int(header["task"]), fields.get("pull") == "unsafe"))
             else:
                 op, fields, out = self.mover.run(header, payload, timeout=30)
+            if pad:
+                state = "passed" if fields.get("ok") and fields.get("pull") == "read" else "refused"
+                for address, n in self.busy_of(header):
+                    self.w.pad_pages[address] = (n, state)
             if header["kind"] == "readback":
                 self.w.readbacks.setdefault(str(header.get("rid")), []).append(bool(fields.get("ok")))
             if header["kind"] == "sign" and fields.get("ok") is not None:
@@ -627,6 +645,19 @@ class Turn:
         self.own_tail: Optional[int] = None
 
 
+class PadCheckedCopies(StreamOrderedCopies):
+    """A context rank's load stream: a copy that reads a landing pad page fails the world's `pad` check unless that
+    page's pull passed its check (MoverSim records each pad pull's pages and verdict)."""
+
+    def __init__(self, world: "World"):
+        super().__init__()
+        self.w = world
+
+    def copy(self, dsts, srcs, sizes, stream):
+        self.w.check_pad_reads(srcs, sizes)
+        return super().copy(dsts, srcs, sizes, stream)
+
+
 class CtxRank:
     """A context rank: its CtxPool (threads off, the world's clock), device pages, copy streams, slot lists."""
 
@@ -644,7 +675,7 @@ class CtxRank:
         ring, check = kc.rank_areas(directory.exports[machine], slot)
         pad = kc.rank_pad(directory.exports[machine], slot)
         self.device = Device(CTX_SLOTS)
-        self.load_stream, self.save_stream = StreamOrderedCopies(), StreamOrderedCopies()
+        self.load_stream, self.save_stream = PadCheckedCopies(world), StreamOrderedCopies()
         self.limits = kc.ReaderLimits(machine, share=0.25)
         self.load_copier = kr.BatchCopier(100 + rank, engine=self.load_stream, events=self.load_stream,
                                           limits=self.limits)
@@ -661,7 +692,8 @@ class CtxRank:
             tunables=kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.0, bind_timeout_s=0.5,
                                     bind_wait_s=world.bind_wait_s,
                                     verify_timeout_s=2.0, retry_s=STEP, retry_max_s=4 * STEP, answer_ttl_s=5.0,
-                                    gen_piece_bytes=4 * GRAIN_BYTES, gen_read_timeout_s=1.0))
+                                    gen_piece_bytes=4 * GRAIN_BYTES, gen_read_timeout_s=1.0,
+                                    pad_inflight=world.pad_inflight))
         if world.tail:  # the rollback arm: its lookups carry the tail (TRTLLM_KV_POOL_REWIND_TAIL=0 leaves it out)
             self.pool.set_rewind_tail(world.tail, WINDOW_BLOCKS)
         self.arenas.import_pending()
@@ -809,12 +841,18 @@ class World:
 
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
-                 load_is_move: bool = False, tail: int = 0):
+                 load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False):
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
         self.m4 = bool(load_is_move)  # M4: a continuing request's verified pages are its moved segments' one copy
         self.tail = int(tail)  # the rollback arm: the rewind tail of every end's window snapshot (blocks)
+        self.pad_inflight = int(pad_inflight)  # a load's landing pad pieces in flight (TRTLLM_KV_POOL_PAD_INFLIGHT)
+        #: every landing pad page a pull wrote: its first byte's address -> (bytes, its pull's state: "pending" until
+        #: the mover answered, then "passed" or "refused"), and the steps whose next pull breaks a bit (the `pad` check)
+        self.pad_pages: Dict[int, Tuple[int, str]] = {}
+        self.pad_flip_due = list(PAD_FLIP_STEPS) if pad_flips else []
+        self.pad_violation: Optional[str] = None  # a `pad` failure seen inside a copy, raised at the step's start
         self.rewrite_plan = list(ROLLBACK_PLAN) if self.tail else []
         self.end_tails: Dict[bytes, int] = {}  # the rollback arm: each registered end's own tail, as its writer was told
         self.rng = random.Random(seed)
@@ -887,7 +925,8 @@ class World:
             a = self.arenas[machine] = ka.AnonArena.create(machine, {0: CTX_SEGMENTS * SEG}, segment_bytes=SEG,
                                                            lock=False)
             exports[machine] = dict(km.hello_export(a, mover_config(ring_grains=16, check_grains=8, slots=ranks,
-                                                                    pad_grains=PAD_GRAINS)), kind="cumem", pid=1)
+                                                                    pad_grains=PAD_GRAINS * self.pad_inflight // 2)),
+                                     kind="cumem", pid=1)
             if self.lazy:  # its arena registered for the write-back: the directory's land pulls go here
                 exports[machine]["writeback"] = True
         for machine, _ranks in gen_side:
@@ -970,6 +1009,20 @@ class World:
         if int(fields.get("nonfinite") or 0) != want:
             self.fail("scan", f"a sign of {len(header['pages'])} group {group} pages found {fields.get('nonfinite')} "
                               f"non-finite elements, the true widths {want}")
+
+    def check_pad_reads(self, srcs, sizes) -> None:
+        """The `pad` check: a copy out of a landing pad page only once that page's pull passed its check. Seen here,
+        inside the copier's submit (whose callers count an exception as a failed load), and raised by the next step."""
+        for src, n in zip(srcs, sizes):
+            src = int(src)
+            for start, (length, state) in self.pad_pages.items():
+                if start <= src < start + length:
+                    if state != "passed" and self.pad_violation is None:
+                        self.pad_violation = (f"t={self.t:.2f}: a copy of {int(n)} B reads landing pad page "
+                                              f"{start:#x}, whose pull is {state}: a pad's bytes reach a KV page "
+                                              "before their check passed")
+                    self.count("pad_h2d")
+                    break
 
     def cpu_writes(self, address: int, n: int) -> None:
         for st in self.streams():
@@ -1990,6 +2043,8 @@ class World:
     # ---- the loop ----
 
     def step(self, live: bool) -> None:
+        if self.pad_violation is not None:
+            self.fail("pad", self.pad_violation)
         self.step_no += 1
         if self.step_no in LONG_PROMPTS:
             self._new_session(self.sys, self.t, extra=self.rng.randint(18, 26))
@@ -2087,6 +2142,8 @@ class World:
                     self.check()
                     if self.lazy:
                         self._check_lazy_sigs()
+            if self.pad_violation is not None:
+                self.fail("pad", self.pad_violation)
             self.check()
             stuck = [t.drid for t in self.turns.values() if not t.done]
             if stuck:
@@ -2173,7 +2230,8 @@ EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes
              "corruptions", "verify_caught", "land_flips", "slow_checks", "lookups_muted", "long_prompts", "revisits",
              "fork_bursts", "ctx_peek", "nan_refused_planned",
              "ctx_verify_failed", "ctx_cancel_cancelled", "ctx_cancel_send_failed", "ctx_cancel_timeout",
-             "ctx_cancel_error")  # the last five: every path a context request's pages are freed by
+             "ctx_cancel_error",  # the last five: every path a context request's pages are freed by
+             "pad_h2d")
 
 
 def nan_after_plan_hit(w: "World") -> bool:
@@ -2197,6 +2255,31 @@ def test_the_dep16_world_keeps_every_invariant(seed):
     print(f"\n[world dep16 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
     assert nan_after_plan_hit(w), w.stats
+
+
+@pytest.mark.parametrize("topology,inflight", (("g1", 2), ("g1", 4), ("dep16", 4)))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_with_failed_pad_pulls_the_world_keeps_every_invariant(seed, topology, inflight):
+    """The pad arms: PAD_FLIP_STEPS' pulls fail their check, two pieces in flight (as before) and
+    TRTLLM_KV_POOL_PAD_INFLIGHT=4 (each loader keeps four pulls out, its pad twice as big): every check holds -- the
+    `pad` check too, the failed pulls among the pieces in flight."""
+    w = World(seed, topology=topology, pad_inflight=inflight, pad_flips=True).run()
+    print(f"\n[world {topology} pad x{inflight} {seed}] {w.stats}")
+    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read", "pad_h2d", "pad_flips")), w.stats
+
+
+def test_a_pad_piece_copied_whatever_its_check_said_is_caught_on_every_seed(monkeypatch):
+    """The ablation (ctx_side.CtxPool._pad_checked: every answered pull counts as checked -- the H2D does not wait for
+    the verdict): PAD_FLIP_STEPS' broken pieces reach KV pages, and the `pad` check catches it on all eight seeds."""
+    monkeypatch.setattr(kc.CtxPool, "_pad_checked", staticmethod(lambda fields: True))
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, pad_flips=True).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check == "pad", v
+    assert not missed, f"a pad piece copied before its verdict went uncaught on seeds {missed}"
 
 
 def test_the_clean_world_exercises_every_rule():

@@ -70,6 +70,11 @@ LANDED_AFTER_H2D_ENV = "TRTLLM_KV_POOL_LANDED_AFTER_H2D"
 #: lender's when it lends), the hand-off's `copy` (each block's page and generation word), the pages raised to
 #: priority 90 in the reuse tree and lowered to its 35 at `copy_done` or after CTX_COPY_S (ctx_side.CtxPool).
 CTX_COPY_ENV = "TRTLLM_KV_POOL_CTX_COPY"
+#: The landing pad's pieces in flight per load, off (two) unless set: a context rank's loaders keep that many pulls of
+#: a generation rank's or a lender's HBM out at once, and a mover whose environment has it merges each read's
+#: neighbouring descriptors (ctx_side.pad_inflight, mover.NixlPullSource). Checks are unchanged: a piece is copied
+#: H2D only once its check passed.
+PAD_INFLIGHT_ENV = "TRTLLM_KV_POOL_PAD_INFLIGHT"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")
