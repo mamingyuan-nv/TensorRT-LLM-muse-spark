@@ -354,6 +354,33 @@ def test_a_revoke_by_another_rank_is_refused_and_a_revoked_arena_takes_no_write(
     assert all(x[5] != 65539 for x in b["fa_write"])  # only what fits m0's host arena
 
 
+def test_a_revoke_frees_another_writers_copied_write_at_once_and_a_copying_one_at_its_late_copied():
+    """ctx0 writes two requests' FA rows into ctx1's device arena. r1's copies ran (ctx0 said copied), its rows wait
+    for their signatures; r2's still run. ctx1 gives the arena back: r1's write is given up and its grains free at
+    once -- ctx0 never says more about that task, so a quarantine would hold them for good (the data world's drain,
+    7 of 16 seeds) --; r2's stay quarantined until ctx0's late copied, and only then does ctx1 hear `revoked`."""
+    p = Pool(gps=8, device_fa=True)
+    aid = lent(p)
+    tids = {}
+    for rid in ("r1", "r2"):
+        p.lookup(rid, chain(rid, 8))
+        b, _ = p.bind(rid, 0, win_pages=1, mode="copy")
+        tids[rid] = [x[0] for x in b["fa_write"] if x[5] == 65539]
+        assert tids[rid], b["fa_write"]
+    p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "tasks": tids["r1"]})
+    assert {p.d.tasks[t].state for t in tids["r1"]} == {"sigwait"} and {
+        p.d.tasks[t].state for t in tids["r2"]} == {"planned"}
+    p.box.clear()
+    p.ask({"op": "arena_revoke", "peer": "ctx1", "arena_id": aid})
+    held = [h for h in p.d.quarantine.get("ctx0", []) if h.arena.arena_id == aid]
+    assert len(held) == len(tids["r2"]) and p.d.counts["refused_arena_revoked"] == len(tids["r1"])
+    assert not [m for d, m, _ in p.box if m["op"] == "revoked"] and ("m0", 65539) in p.d.arenas
+    p.send({"op": "copied", "peer": "ctx0", "rid": "r2", "tasks": tids["r2"]})  # its late end: nothing more lands
+    assert p.d.counts["stale_copied"] == len(tids["r2"]) and not p.d.quarantine.get("ctx0")
+    assert [m for d, m, _ in p.box if m["op"] == "revoked"] == [{"op": "revoked", "arena_id": aid}]
+    assert ("m0", 65539) not in p.d.arenas and p.d.orphan_bytes() == 0
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # 5. the miss buckets and the stats line
 
