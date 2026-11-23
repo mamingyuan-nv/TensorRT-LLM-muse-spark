@@ -726,6 +726,7 @@ class RealLender:
         self.landed_rows = {}
         self.violations = []
         self.offered, self.asked, self.given_back, self.offer_at = {}, {}, {}, 0
+        self.tag_of = {}  # (group, slot, generation at landing) -> the tag it was lent under
         self.seen = 0
         assert p.ask({"op": "hello", "peer": peer, "role": "ctx", "machine": "m0", "numa": 0,
                       "fingerprint": FP})[0]["status"] == "ok"
@@ -748,6 +749,8 @@ class RealLender:
         elif op == "victim_landed" and fields.get("ok"):
             for o in fields["objects"]:
                 self.landed_rows[o["key"]] = [(s[0], s[1]) for s in o["slots"]]
+                for slot, gen, tag in o["slots"]:
+                    self.tag_of[(self.kvcm.tags[tag][0], slot, gen)] = tag
         self.p.send({"op": op, "peer": self.peer, **fields})
         if op == "lend_offer":
             self.offer_at = len(self.p.box)  # the directory plans against this offer from here on
@@ -842,12 +845,20 @@ def test_the_randomized_victim_world_with_the_real_lender(seed):
     assert s["state"] == "lending" and s["landed"] and s["revoked"] and s["submissions"] <= s["moves"], s
 
 
+@pytest.mark.parametrize("seed", range(8))
+def test_the_randomized_victim_world_with_the_real_lender_and_loads_held_open(seed):
+    """I55's world unablated with the real lender: drops under readers wait for the last unread."""
+    w = dv.World(seed, lender=RealLender, hold=dv.HOLD).run()
+    c = w.p.d.counts
+    assert w.held_reads and c.get("victim_drop_deferred") and c.get("victim_units_lost"), (w.held_reads, dict(c))
+
+
 @pytest.mark.parametrize("inv", sorted(kv.INVARIANTS))
 def test_the_randomized_victim_world_with_the_real_lender_fails_with_each_invariant_ablated(inv):
     caught = 0
     for seed in range(8):
         try:
-            dv.World(seed, ablate=(inv, ), lender=RealLender).run()
+            dv.World(seed, ablate=(inv, ), lender=RealLender, **dv.WORLD.get(inv, {})).run()
         except AssertionError:
             caught += 1
     assert caught == 8, f"{inv} ablated was caught on {caught} of 8 seeds"

@@ -53,6 +53,7 @@ class Lender:
         self.offered = {}  # group -> pages of the latest offer
         self.asked = {}  # group -> pages the directory asked for since that offer
         self.given_back = {}  # group -> pages it gave back since that offer (the directory may count them again)
+        self.tag_of = {}  # (group, slot, generation at landing) -> the tag it was lent under
         self.violations = []
         answer = p.ask({"op": "hello", "peer": peer, "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP,
                         "victim_source": dict(SRC, name=peer)})[0]
@@ -116,6 +117,7 @@ class Lender:
                         self.lent[self.tag] = (g, slot)
                         self.data[(g, slot)] = (o["key"], page)
                         slots.append([slot, self.gen.get((g, slot), 0), self.tag])
+                        self.tag_of[(g, slot, self.gen.get((g, slot), 0))] = self.tag
                     objs.append({"key": o["key"], "version": o["version"], "slots": slots})
                     self.landed_rows[o["key"]] = [(s[0], s[1]) for s in slots]
                 if not ok:  # nothing lent: give back what this answer took
@@ -593,6 +595,15 @@ def test_the_readers_rule():
 #: (I27 / I28 / I29) failed the world on 16 of 16 seeds, with this file's lender and with the real one
 #: (test_kv_pool_victim_lender), and every unablated world passed having moved, lost and read victims.
 BRANCH, PROBE = 0.5, 1.0
+#: The world an invariant's ablation needs besides: I55's turns keep their load open for HOLD steps (a load takes
+#: time while the other turns, reclaims and the directory's own drops go on), so a row the directory drops while a
+#: grant reads it is given back -- a victim_free the directory sent between the bind and the read for a tag the read
+#: reads, whether or not the lender ran it yet (a lender's take-back meanwhile is no violation: the read is only void).
+#: Most of the drops under readers come with the reader's own load_done (before its unread: no read is left to break),
+#: so the hold must be long for a drop to land inside an open load on every seed: 8 steps caught it on 8 of 8 seeds
+#: with both lenders (2, 3, 4 and 6: 4-8 of 8), the unablated world passing with drops deferred on all of them.
+HOLD = 8
+WORLD = {"I55": {"hold": HOLD}}
 
 
 class World:
@@ -602,11 +613,13 @@ class World:
     the victim's own bytes."""
 
     def __init__(self, seed: int, ablate=(), steps: int = 300, lender=None, branch: float = BRANCH,
-                 probe: float = PROBE):
+                 probe: float = PROBE, hold: int = 0):
         """`lender`: the lender's class (Lender here; test_kv_pool_victim_lender plays the real one through it);
         `branch`: the share of turns that continue an older end of their session (a retried or branched turn: the
         old ends are what the host evicts first, so these read victims); `probe`: the share of victim reads that race
-        one reclaim of a slot they read (I29's probe), drawn from an RNG of its own."""
+        one reclaim of a slot they read (I29's probe), drawn from an RNG of its own; `hold`: steps a turn's load stays
+        open after its bind (0: the turn ends in the step it began) -- its victim reads run at the end of it, and a
+        slot of theirs the directory gave back meanwhile breaks I55."""
         self.rng = random.Random(seed)
         self.probe_rng = random.Random(seed + 7919)
         self.p = pool(ablate=set(ablate))
@@ -618,22 +631,44 @@ class World:
         self.history = {}  # session -> every end it reached
         self.n = 0
         self.violations = []
+        self.hold = int(hold)
+        self.k = 0  # steps taken
+        self.open = []  # turns whose load is open: (due step, sid, rid, chain, bind answer, the clock at the bind)
+        self.busy = set()  # their sessions (a session's next turn waits for this one)
+        self.held_reads = 0  # victim reads that ran at the end of a held load
 
-    def read_check(self, b: dict, chain_: bytes):
-        """Reads the answered slots as the reader does: the word before, the bytes, the word after."""
+    @staticmethod
+    def rows_of(b: dict) -> list:
         rows = [(r[0], x) for r in b.get("victim_reads") or [] for x in r[4]]
         if b.get("victim_win"):
             rows += [(-1, x) for x in b["victim_win"][3]]
-        race = rows and self.probe_rng.random() < self.probe
-        reclaim_at = self.probe_rng.randrange(len(rows)) if race else -1  # this read races one reclaim (I29's probe)
-        for i, (first, (slot, published)) in enumerate(rows):
+        return rows
+
+    def answer_check(self, b: dict):
+        """At the bind: the directory's answer is the landing's generation (I28)."""
+        for first, (slot, published) in self.rows_of(b):
             g = FA if first >= 0 else WIN
             held = self.lend.data.get((g, slot))
-            if held is not None and held[0] != "reused":  # the directory's answer is the landing's generation (I28)
+            if held is not None and held[0] != "reused":
                 landed = dict(self.lend.landed_rows.get(held[0], []))
                 if landed.get(slot) != published:
                     self.violations.append(f"I28: slot {slot} answered at generation {published}, landed at "
                                            f"{landed.get(slot)}")
+
+    def read_check(self, b: dict, chain_: bytes, since: int):
+        """Reads the answered slots as the reader does: the word before, the bytes, the word after; and the directory
+        gave none of the read's tags back (victim_free) from the bind on (`since`: its box before the bind) while this
+        grant reads them (I55)."""
+        rows = self.rows_of(b)
+        tags = {self.lend.tag_of.get((FA if first >= 0 else WIN, slot, published)) for first, (slot, published) in rows}
+        freed = {t for dest, m, _ in self.p.box[since:] if dest == self.lend.peer and m.get("op") == "victim_free"
+                 for t in m["tags"]}
+        for t in sorted((tags - {None}) & freed):
+            self.violations.append(f"I55: tag {t} given back (victim_free) while the grant bound before it reads it")
+        race = rows and self.probe_rng.random() < self.probe
+        reclaim_at = self.probe_rng.randrange(len(rows)) if race else -1  # this read races one reclaim (I29's probe)
+        for i, (first, (slot, published)) in enumerate(rows):
+            g = FA if first >= 0 else WIN
             before = self.lend.gen.get((g, slot), 0)
             if i == reclaim_at and (g, slot) in self.lend.lent.values():
                 self.lend.reclaim(1, only=(g, slot))  # an allocation on the lender while this read is in flight
@@ -645,11 +680,40 @@ class World:
             if kv.read_usable(published, before, after, sigs_ok, self.ablate) and (data is None or data[0] == "reused"):
                 self.violations.append(f"I29: a read of slot {slot} kept bytes that are not the victim's")
 
+    def finish(self, sid: int, rid: str, c: bytes, b: dict, since: int):
+        """The rest of a turn once its load ran: the reads, load_done, its writes, the hand-off."""
+        p = self.p
+        self.read_check(b, c, since)
+        if b.get("grant"):
+            p.load_done(rid, b["grant"])
+        n = len(c) // kp.HASH_BYTES
+        p.sign(rid, c, b["hit"], n - b["hit"])
+        if b.get("write"):
+            p.win(rid, b["write"])
+        for t in b.get("fa_write") or ():
+            p.copied(rid, [t[0]], gen=0)
+            if [x for x in p.box if x[1].get("op") == "copied" and x[1].get("task") == t[0]]:
+                p.land(t[0])  # no check: the task's rows left meanwhile (a revoked prefix voided them)
+        p.handoff(rid, c, b["hit"])
+        p.gen_end(rid)
+        self.sessions[sid] = c
+        self.history.setdefault(sid, []).append(c)
+        self.busy.discard(sid)
+
     def step(self):
         p, rng = self.p, self.rng
+        self.k += 1
+        for t in [t for t in self.open if t[0] <= self.k]:
+            self.open.remove(t)
+            self.held_reads += bool(self.rows_of(t[4]))
+            self.finish(*t[1:])
         r = rng.random()
         if r < 0.45 or not self.sessions:
             sid = rng.randrange(6)
+            if sid in self.busy:  # its last turn's load is still open
+                p.tick(0.05)
+                self.lend.serve(refuse=rng.random() < 0.05)
+                return
             base = self.sessions.get(sid)
             older = self.history.get(sid, [])[:-1]
             if self.branch and older and rng.random() < self.branch:
@@ -660,25 +724,17 @@ class World:
             rid = f"r{self.n}"
             look = p.lookup(rid, c)
             hit = look["ready"] if look["ready"] == look["resume"] else 0
+            since = len(p.box)  # (the bind's own messages too: a drop it makes of a row it answers from)
             b, _ = p.bind(rid, hit, mode="copy")
             if b.get("status") != "ok":
                 p.lost(rid, side="ctx", drained=True, peer="ctx0")
                 return
-            self.read_check(b, c)
-            if b.get("grant"):
-                p.load_done(rid, b["grant"])
-            n = len(c) // kp.HASH_BYTES
-            p.sign(rid, c, b["hit"], n - b["hit"])
-            if b.get("write"):
-                p.win(rid, b["write"])
-            for t in b.get("fa_write") or ():
-                p.copied(rid, [t[0]], gen=0)
-                if [x for x in p.box if x[1].get("op") == "copied" and x[1].get("task") == t[0]]:
-                    p.land(t[0])  # no check: the task's rows left meanwhile (a revoked prefix voided them)
-            p.handoff(rid, c, b["hit"])
-            p.gen_end(rid)
-            self.sessions[sid] = c
-            self.history.setdefault(sid, []).append(c)
+            self.answer_check(b)
+            if self.hold:
+                self.open.append((self.k + self.hold, sid, rid, c, b, since))
+                self.busy.add(sid)
+            else:
+                self.finish(sid, rid, c, b, since)
         elif r < 0.6:
             self.lend.reclaim(rng.randint(1, 6))
         elif r < 0.7:
@@ -702,12 +758,21 @@ def test_randomized_victim_world(seed):
     assert c.get("victim_units_in") and c.get("victim_units_lost") and c.get("victim_read_blocks"), dict(c)
 
 
+@pytest.mark.parametrize("seed", range(8))
+def test_randomized_victim_world_with_loads_held_open(seed):
+    """I55's world unablated: loads open over HOLD steps, rows the directory drops under their readers wait for the
+    last unread (victim_drop_deferred), and no read is voided by the directory's own give-back."""
+    w = World(seed, hold=HOLD).run()
+    c = w.p.d.counts
+    assert w.held_reads and c.get("victim_drop_deferred") and c.get("victim_units_lost"), (w.held_reads, dict(c))
+
+
 @pytest.mark.parametrize("inv", sorted(kv.INVARIANTS))
 def test_randomized_victim_world_fails_with_each_invariant_ablated(inv):
     caught = 0
     for seed in range(8):
         try:
-            World(seed, ablate=(inv, )).run()
+            World(seed, ablate=(inv, ), **WORLD.get(inv, {})).run()
         except AssertionError:
             caught += 1
     assert caught == 8, f"{inv} ablated was caught on {caught} of 8 seeds"

@@ -78,6 +78,8 @@ INVARIANTS = {
     "I27": "a victim move ordered beyond the lender's offer or its cap (total - in-flight p99)",
     "I28": "a victim read answered with a stale generation",
     "I29": "a victim read used without the generation word read again after the pages (the reader)",
+    "I55": "a victim row given back (victim_free) while a grant still reads it: a drop under readers waits for the "
+           "last unread",
 }
 
 
@@ -443,7 +445,7 @@ class VictimBook:
         lender = self.lenders.get(row.peer)
         if lender is not None:
             lender["keys"].discard(key)
-        if row.readers > 0:
+        if row.readers > 0 and "I55" not in self.d.ablate:
             row.dropped = True
             self.draining.append(row)
             self.d._count("victim_drop_deferred")
