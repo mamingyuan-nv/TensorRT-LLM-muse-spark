@@ -702,7 +702,8 @@ def test_a_held_request_releases_each_landed_range_and_keeps_only_its_tail_and_i
 
 def test_partial_release_waits_for_copies_in_flight_releases_what_is_not_this_rank_s_and_never_after_shutdown(world):
     """A held request whose pages a batch still reads waits a step; an inclusive hand-off's resumed blocks (never this
-    rank's) go at its end at once; after the pool's close nothing is released any more."""
+    rank's) go once its cache's last resize is past (RELEASE_AFTER_TICKS ticks after its end: the overlap executor
+    resizes a request it just ended); after the pool's close nothing is released any more."""
     w = world(pages_per_step=4, lead_s=0.0, task_pages=4, partial_release=True)
     first = w.request(53, blocks=8, max_new=1, session="p")
     w.receive(first)
@@ -716,11 +717,16 @@ def test_partial_release_waits_for_copies_in_flight_releases_what_is_not_this_ra
     assert not w.terminate(turn)
     st = w.pool._held[54]
     st.inflight += 1  # as if a batch still read its pages
-    w.step(1)
+    for m in w.movers.values():
+        m.hold = True  # (its own blocks [8, 12) do not land meanwhile)
+    w.step(gs.RELEASE_AFTER_TICKS + 1)
     assert cache.calls == []  # waits
     st.inflight -= 1
     w.pool.release_ready()
     assert cache.calls[:1] == [(FA, 0, 8, 8)]  # the resumed blocks were never this rank's
+    for m in w.movers.values():
+        m.hold = False
+        m.release()
     later = w.request(55, blocks=8, max_new=1000)
     w.receive(later)
     w.step(1)

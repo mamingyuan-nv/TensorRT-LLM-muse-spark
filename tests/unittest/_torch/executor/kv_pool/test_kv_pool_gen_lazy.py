@@ -193,7 +193,7 @@ def test_room_reports_name_both_groups_and_what_the_held_finished_requests_keep(
 def test_a_held_request_s_index_slot_goes_back_and_its_named_pages_are_what_readers_read(world):
     w = world(index_rows=2, readable=True)
     a, b = ended(w, 1, 3), ended(w, 2, 4)
-    w.step()  # (the second one's gen_end goes out)
+    w.step(gs.RELEASE_AFTER_TICKS)  # (the second one's gen_end goes out; the slots go once their last resize is past)
     kvm = w.kvms[0]
     assert kvm.slots_released == [1, 2] and not kvm.index_rows  # both rows back while both are held
     named = {int(f["rid"]): f["pages"] for f in w.clients[0].ops("gen_end") if f.get("pages")}
@@ -269,7 +269,9 @@ def test_with_its_switch_every_window_group_of_a_held_request_goes_back_never_a_
     w = world(partial_release=True, window_release=True, release_window=True, win_pages=2, win_slots=8)
     ended(w, 1, 4, extra_pages=1)
     cache = w.kvms[0].kv_cache_map[1]
-    assert cache.calls == [(WIN, 0, 5, 2)]  # its window group's pages, at the hold; no full-attention call
+    assert cache.calls == []  # not in the step it ended: the executor still resizes it once or twice (smoke 2140506)
+    w.step(gs.RELEASE_AFTER_TICKS)
+    assert cache.calls == [(WIN, 0, 5, 2)]  # its window group's pages, after the hold; no full-attention call
     assert not cache.committing  # stopped first (the binding refuses a window release before)
     w.step(int(1.2 / STEP_S))
     room = w.rooms()[-1]
@@ -289,6 +291,7 @@ def test_a_cache_that_cannot_give_window_pages_back_turns_the_switch_off_once(wo
     w = world(partial_release=cache == "refusing", window_release=False, release_window=True, win_pages=2)
     for rid in (1, 2):
         ended(w, rid, 3)
+    w.step(gs.RELEASE_AFTER_TICKS)
     assert w.pool.counts["window_release_refused"] == 1  # the first try only; logged once
     assert "window_release_pages" not in w.pool.counts
     if cache == "refusing":

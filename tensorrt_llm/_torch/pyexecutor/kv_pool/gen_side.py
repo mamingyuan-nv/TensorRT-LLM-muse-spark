@@ -111,7 +111,12 @@ the pool no longer needs -- landed, given up, or never this rank's (inclusive) -
 per contiguous range on the executor thread, at most MAX_RELEASES calls a step, never while a batch reading the
 request's pages is in flight; only the not-landed blocks and the window groups stay held (the binding refuses window
 groups). Never before the decode ended or after the request's close: after the first call a cache may only be closed
-(never resumed, suspended or grown). The binding takes the manager's exclusive lock and releases the GIL.
+(never resumed, suspended or grown) -- so never before its last resize either: the overlap executor ends a request
+inside `_process_previous_batch`, before that batch's update_resources resizes it (finished requests too), and the
+batch launched meanwhile may hold it once more; every release of a held request waits RELEASE_AFTER_TICKS of the
+pool's ticks after its `take` (smoke 2140506: a window release at `take` killed every executor), and
+KVCacheManagerV2.update_resources skips, counted, a resize that meets a released cache anyway. The binding takes the
+manager's exclusive lock and releases the GIL.
 
 Reads from this rank's HBM (protocol 3d1bb3c9ae / ed6f85a013; P1CAL 2125845: the inter-turn gap p50 was 2.5 s and
 17.5 % of the pre-copied bytes had not landed at decode end, so next turns recomputed KV that was intact here). A
@@ -140,8 +145,9 @@ pages are not free: nothing is dropped, and no path frees a held page without a 
 that no reader holds, or the chain given up) or a `gone`. The steps it waited while the held finished requests' pages
 would have covered it are counted (lazy_admission_held_steps; per streak lazy_admission_waits and the seconds,
 lazy_admission_wait_s); the hold alarm is such a wait past TRTLLM_KV_POOL_GEN_HOLD_ALARM_S, and until it rings every
-held request counts as pages coming back (`holds_pages`). A held request gives its IndexMapper slot back at once
-(KVCacheManagerV2.release_index_slot, counted held_index_slots_released): it is never scheduled again, and its readers
+held request counts as pages coming back (`holds_pages`). A held request gives its IndexMapper slot back once its
+last resize is past (RELEASE_AFTER_TICKS ticks after its `take`; KVCacheManagerV2.release_index_slot, counted
+held_index_slots_released): it is never scheduled again, and its readers
 -- gen_reads, pulls -- take the pages its first gen_end named, not that row of the batched page table, so many held
 chains do not fill the mapper (2 x max_num_sequences rows in disaggregated serving). With
 TRTLLM_KV_POOL_GEN_RELEASE_WINDOW=1 (coordinator 11-22, way (a); off by default) its window layer groups' pages --
@@ -240,6 +246,13 @@ MAX_STALE_POPS = 64  # outdated heap entries dropped per step at most
 RECHECK_S = 0.25  # a live request's pre-copy start is re-checked at least this far apart
 MAX_WINDOWS = 64  # completed step windows kept for the next `precopy_plan` at most (the directory uses the last 10)
 MAX_RELEASES = 8  # release_block_pages calls one step makes at most (one per landed range)
+#: A held request's pages and slot go back (partial releases, its window pages, its IndexMapper slot) at the earliest
+#: this many of the pool's ticks (executor iterations) after its `take`. The overlap executor ends a request inside
+#: `_process_previous_batch`, BEFORE that batch's update_resources resizes its cache (KVCacheManagerV2 resizes
+#: finished generation requests too), and the batch launched meanwhile may hold it as well: one more update_resources
+#: the next iteration. release_block_pages leaves a cache that may only be closed -- a resize after it raises
+#: (smoke 2140506: every generation rank's executor died) -- and a detached slot has no row for those resizes.
+RELEASE_AFTER_TICKS = 3
 POOLED_WINDOWS = 10  # completed step windows whose steps the pooled p99s cover
 #: At most this many copies in one step's driver batch call (2127844: ~5k copies a step cost +0.08 % with the GIL
 #: released in the call, ~20k +1.0 %): a step whose quota would need more takes fewer pages, the rest waits.
@@ -1153,6 +1166,7 @@ class _Req:
     inflight: int = 0  # batch pieces reading its pages, not run yet
     taken: bool = False
     ended_at: Optional[float] = None
+    ended_tick: int = -1  # the pool's tick count at its `take` (RELEASE_AFTER_TICKS)
     reason: str = ""
     queued_release: bool = False
     alarmed: bool = False
@@ -1170,6 +1184,7 @@ class _Req:
     #: pull_lazy, while held: {pool group: pages} its cache keeps besides its prompt blocks (its decode's own
     #: full-attention pages, its window pages unless given back): they all go only when it is released whole
     extra: Optional[Dict[int, int]] = None
+    windows: Optional[List[Tuple[int, int, int]]] = None  # pull_lazy: its window groups to give back (post hold)
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -1298,6 +1313,7 @@ class GenPool:
         self.release_window = bool(release_window) and self.lazy
         self._window_release_ok = self.release_window
         self._window_released: Dict[int, int] = {}  # layer group -> pages given back at holds
+        self._post_hold: Deque[_Req] = deque()  # held, their window pages and slot not given back yet (oldest first)
         # what RELEASE_WINDOW_ENV releases: the layout's window groups (target and drafter), each one the KV cache
         # manager's life cycles call a window too -- never a full-attention group
         self._window_layers: Tuple[int, ...] = ()
@@ -1470,6 +1486,7 @@ class GenPool:
         with self._lock:
             st.taken = True
             st.ended_at = self._clock()
+            st.ended_tick = self._ticks
             st.landed_at_end = st.landed if lost is None else -1
             st.generation = next(self._generations)
             self._count("taken")
@@ -1517,16 +1534,39 @@ class GenPool:
                 extra[pg] = extra.get(pg, 0) + pages
                 if lg in self._window_layers:
                     windows.append((lg, pg, int(view.shape[0])))
-        if windows and self._window_release_ok:
-            self._release_windows(st, windows, extra)
-        self._release_slot(st)
         with self._lock:
             if self._held.get(st.rid) is not st:
                 return
             st.extra = extra
+            st.windows = windows
             for pg, n in extra.items():
                 self._held_extra[pg] = self._held_extra.get(pg, 0) + n
             self._held_win_max = max(self._held_win_max, sum(self._held_extra.get(pg, 0) for pg in self.groups.win))
+            self._post_hold.append(st)  # its window pages and its slot, once its cache's last resize is past
+
+    def _post_hold_releases(self) -> None:
+        """pull_lazy, every step (executor thread): the held requests whose take is RELEASE_AFTER_TICKS ticks old --
+        their caches' last update_resources is past -- give back their window pages (RELEASE_WINDOW_ENV) and their
+        IndexMapper slot, oldest first, at most MAX_RELEASES requests a step."""
+        done = 0
+        while done < MAX_RELEASES:
+            with self._lock:
+                if not self._post_hold or self._ticks - self._post_hold[0].ended_tick < RELEASE_AFTER_TICKS:
+                    return
+                st = self._post_hold.popleft()
+                if self._held.get(st.rid) is not st or st.state != "held":
+                    continue  # released or lost meanwhile: its cache is closed, or about to be
+                windows, st.windows = st.windows, None
+            done += 1
+            extra = dict(st.extra or {})
+            if windows and self._window_release_ok:
+                self._release_windows(st, windows, extra)
+            self._release_slot(st)
+            with self._lock:
+                if self._held.get(st.rid) is st and st.extra is not None:
+                    for pg, n in st.extra.items():
+                        self._held_extra[pg] = self._held_extra.get(pg, 0) - n + extra.get(pg, 0)
+                    st.extra = extra
 
     def _release_windows(self, st: _Req, windows: List[Tuple[int, int, int]], extra: Dict[int, int]) -> None:
         """RELEASE_WINDOW_ENV: release_block_pages(window layer group, 0, its blocks) for each of `windows` ((layer
@@ -1590,6 +1630,8 @@ class GenPool:
         self._tick(now)
         if self._release_q:
             self._partial_releases()
+        if self._post_hold:
+            self._post_hold_releases()
         if self.lazy and now - self._room_at >= ROOM_GAP_S:
             self._room_at = now
             self._room_tick(now)
@@ -1921,8 +1963,8 @@ class GenPool:
                 st.release_queued = False
                 if st.state != "held" or st.queued_release or st.release_failed or self._held.get(st.rid) is not st:
                     continue  # released, lost or going whole now
-                if st.inflight:
-                    later.append(st)  # a batch still reads its pages
+                if st.inflight or self._ticks - st.ended_tick < RELEASE_AFTER_TICKS:
+                    later.append(st)  # a batch still reads its pages, or its cache's last resize is not past yet
                     continue
                 if st.released is None:
                     st.released = np.zeros(st.blocks, dtype=bool)
