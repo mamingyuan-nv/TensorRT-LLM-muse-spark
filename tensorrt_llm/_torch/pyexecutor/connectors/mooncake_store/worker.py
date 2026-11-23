@@ -588,6 +588,19 @@ def scan_nonfinite(
         )
 
 
+#: Opt-in (default off): an asynchronous store load waits only for the previous users of the pages it writes, not
+#: for the executor's whole stream. Today the loader waits for an event recorded on the executor's stream when the
+#: load is queued, so it waits for the step in flight (0.35-0.45 s of a 0.56-0.65 s load in GL13 / GL15, where the
+#: bytes need ~0.16 s); the load then misses the same iteration's landing check and its first chunk computes two
+#: steps after bind. With the knob, the executor hands the worker (`set_page_ready_source`) a per-request view of
+#: KVCacheManagerV2's page-storage snapshots: each page's ready event completes when its previous users are done
+#: (a newly allocated slot carries the finish event its last owner recorded at release, on the stream the forwards
+#: run on), and the loader queues those events on its own stream before it writes. The snapshots are taken on the
+#: executor thread; the waits are issued on the loader thread. A load falls back to the stream event when the source
+#: is missing, the request is unknown, or a page it writes is not in its snapshot (counted, by reason, in the
+#: loader's report). Store loads with host staging only; peer loads keep the stream event.
+LOAD_WAIT_PAGES_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES"
+
 #: (Placed after the non-finite scan kernel on purpose: Triton's cache key holds each kernel's starting line, so the
 #: kernel keeps gen16-main's line and a gen16-main TRITON_CACHE_DIR stays warm for it -- triton_line_check.py.)
 #: The unified KV pool (tensorrt_llm/_torch/pyexecutor/kv_pool, spec v6 M1): off | copy | unique, off by default. With
@@ -685,13 +698,16 @@ class _PassPieces:
         self._pending = 0
         self.landed = self.stored = True
         self.written = self.present = 0
+        #: Requests whose pages a piece dropped because their in-pass load failed: their removals are withheld.
+        self.doomed: Set[int] = set()
 
     def queued(self) -> None:
         with self._done:
             self._pending += 1
 
-    def piece_done(self, landed: bool, stored: bool, written: int, present: int) -> None:
+    def piece_done(self, landed: bool, stored: bool, written: int, present: int, doomed=()) -> None:
         with self._done:
+            self.doomed.update(doomed)
             self._pending -= 1
             self.landed = self.landed and landed
             self.stored = self.stored and stored
@@ -929,6 +945,131 @@ class _Retired:
         pass
 
 
+class _LostClaim(Exception):
+    """A load whose landing-gate ticket the watchdog took before its first copy: the loader copies nothing (its request
+    restarts; the watchdog already reported it failed)."""
+
+
+#: Seconds between the landing gate watchdog's scans (`set_landing_gate`).
+LANDING_WATCHDOG_TICK_S = 0.02
+#: A save of an in-pass request waits this long for its load's host-side judgment (its scan, checked after the issue)
+#: before it is dropped as unjudged.
+LANDING_SAVE_WAIT_S = 5.0
+
+#: Set to 1 for the allocator diagnostics of the load path (default off; decision-neutral). Every MEM_DIAG_INTERVAL_S
+#: the rank logs the deltas of the four torch.cuda.memory_stats() counters whose events can stall a stream or the whole
+#: device (device frees, all-stream syncs, allocation retries, OOMs), and how many loads saw any of them change while
+#: they ran: an in-pass load from its claim to its landing -- the window in which a device-synchronizing call would wait
+#: for the very release the load enables -- and a parked load from its first copy to its verification.
+MEM_DIAG_ENV = "TRTLLM_MOONCAKE_STORE_MEM_DIAG"
+MEM_DIAG_INTERVAL_S = 30.0
+_MEM_DIAG_KEYS = ("num_device_free", "num_sync_all_streams", "num_alloc_retries", "num_ooms")
+
+
+def _memory_counters(device_index: Optional[int]) -> Tuple[int, ...]:
+    """The MEM_DIAG_ENV counters of the caching allocator on `device_index` (None: the current device; host-side
+    bookkeeping, no device call)."""
+    stats = torch.cuda.memory_stats(device_index)
+    return tuple(int(stats.get(key, 0)) for key in _MEM_DIAG_KEYS)
+
+
+class _MemDiag:
+    """MEM_DIAG_ENV: the loads' windows (loader threads) and the periodic line (the executor thread)."""
+
+    KINDS = ("in-pass", "parked")
+
+    def __init__(self, interval_s: float = MEM_DIAG_INTERVAL_S):
+        self._lock = threading.Lock()
+        self._interval = interval_s
+        self._since: Optional[Tuple[float, Tuple[int, ...]]] = None
+        self._loads = self._empty()
+
+    @staticmethod
+    def _empty():
+        return {kind: [0, 0, [0] * len(_MEM_DIAG_KEYS)] for kind in _MemDiag.KINDS}
+
+    def window(self, kind: str, before: Tuple[int, ...], after: Tuple[int, ...]) -> None:
+        delta = [b - a for a, b in zip(before, after)]
+        with self._lock:
+            entry = self._loads[kind]
+            entry[0] += 1
+            if any(delta):
+                entry[1] += 1
+                entry[2] = [x + d for x, d in zip(entry[2], delta)]
+
+    def report(self, device_index: int, now: float) -> Optional[str]:
+        if self._since is not None and now - self._since[0] < self._interval:
+            return None
+        counters = _memory_counters(device_index)
+        if self._since is None:
+            self._since = (now, counters)
+            return None
+        began, before = self._since
+        self._since = (now, counters)
+        with self._lock:
+            loads, self._loads = self._loads, self._empty()
+        delta = [b - a for a, b in zip(before, counters)]
+
+        def part(kind):
+            n, hit, d = loads[kind]
+            return f"{kind} {hit} of {n} saw any (frees +{d[0]}, syncs +{d[1]}, retries +{d[2]}, OOMs +{d[3]})"
+
+        return (
+            f"memory over {now - began:.0f} s: device frees +{delta[0]}, all-stream syncs +{delta[1]}, alloc retries "
+            f"+{delta[2]}, OOMs +{delta[3]}; inside loads: {part('in-pass')}, {part('parked')}"
+        )
+
+
+class _LandingFirstQueue(Queue):
+    """The loader threads' queue: first in, first out, except that a load its pass computes over in flight (a
+    landing-gate ticket, the item's fifth field) goes ahead of every parked load. A rank's lockstep forward waits for
+    it, while a parked load's request only waits outside the batch."""
+
+    def _init(self, maxsize):
+        super()._init(maxsize)
+        self._ahead = 0  # ticketed items at the head of the deque
+
+    def _put(self, item):
+        if item is not None and len(item) > 4 and item[4] is not None:
+            self.queue.insert(self._ahead, item)
+            self._ahead += 1
+        else:
+            self.queue.append(item)
+
+    def _get(self):
+        if self._ahead:
+            self._ahead -= 1
+        return self.queue.popleft()
+
+
+class _PageWaits:
+    """What one asynchronous load waits for under LOAD_WAIT_PAGES_ENV: the ready events of the pages it writes.
+
+    KVCacheManagerV2 page-storage snapshots, taken on the executor thread when the load is queued. A snapshot is an
+    independent copy (its events are shared payloads, not the request's live state), so another thread may queue its
+    waits; each page's event completes when the page's previous users are done. The snapshot covers every page of
+    the request's layer group, a superset of the pages the load writes, so a wait is never missing.
+    """
+
+    __slots__ = ("snapshots",)
+
+    def __init__(self, snapshots) -> None:
+        self.snapshots = list(snapshots)
+
+    def queue_on(self, cuda_stream: int) -> None:
+        """Make the work queued on `cuda_stream` after this call wait for the pages' previous users (no CPU block)."""
+        for snapshot in self.snapshots:
+            snapshot.wait_ready(cuda_stream)
+
+    def event_on(self, stream: "torch.cuda.Stream") -> "torch.cuda.Event":
+        """An event on `stream` that completes once the pages' previous users are done, for a consumer that takes an
+        event (a peer or pool loader)."""
+        self.queue_on(int(stream.cuda_stream))
+        event = torch.cuda.Event()
+        event.record(stream)
+        return event
+
+
 def _batched(items: Sequence, size: int):
     for start in range(0, len(items), size):
         yield items[start : start + size]
@@ -957,13 +1098,25 @@ class _LoadStats:
         self.busy = self.waited = self.max_wait = 0.0
         self.split_n = 0
         self.ready_ms = self.get_ms = self.h2d_ms = 0.0
+        # LOAD_WAIT_PAGES_ENV: loads that waited for their pages only; of those split, how many still found a previous
+        # user of one of their pages running (ready-wait > 1 ms) and the longest such wait.
+        self.page_waits = self.page_split_n = self.page_waited = 0
+        self.page_ready_max_ms = 0.0
+        # The loader thread's own CPU time per load (time.thread_time): the host work that competes with the executor
+        # thread for the interpreter while it runs.
+        self.cpu_s = self.cpu_max_s = 0.0
+        self.landed = self.lost_claims = 0
 
-    def add_split(self, ready_ms: float, get_ms: float, h2d_ms: float) -> None:
+    def add_split(self, ready_ms: float, get_ms: float, h2d_ms: float, page_wait: bool = False) -> None:
         """Count one load's split (LOAD_SPLIT_ENV); reported with the next interval's line."""
         self.split_n += 1
         self.ready_ms += ready_ms
         self.get_ms += get_ms
         self.h2d_ms += h2d_ms
+        if page_wait:
+            self.page_split_n += 1
+            self.page_waited += int(ready_ms > 1.0)
+            self.page_ready_max_ms = max(self.page_ready_max_ms, ready_ms)
 
     def add(self, pages: int, loaded_bytes: int, wait: float, busy: float) -> Optional[str]:
         """Count one load; past the interval, return the report and start a new one."""
@@ -989,6 +1142,20 @@ class _LoadStats:
                 f"; split over {n} loads (per load, ms): ready-wait {self.ready_ms / n:.1f}, get {self.get_ms / n:.1f}, "
                 f"H2D {self.h2d_ms / n:.1f}, busy {1000.0 * self.busy / max(self.loads, 1):.1f}"
             )
+        report += (
+            f"; loader CPU per load mean {1000.0 * self.cpu_s / max(self.loads, 1):.1f} ms, max "
+            f"{1000.0 * self.cpu_max_s:.1f} ms"
+        )
+        if self.landed or self.lost_claims:
+            report += (f"; landing gate: {self.landed} landed in flight, {self.lost_claims} lost to the watchdog or "
+                       "the waiting executor")
+        if self.page_waits:
+            report += f"; {self.page_waits} waited for their pages only"
+            if self.page_split_n:
+                report += (
+                    f" ({self.page_waited} of {self.page_split_n} split found a previous page user still running, "
+                    f"longest {self.page_ready_max_ms:.1f} ms)"
+                )
         self._reset(now)
         return report
 
@@ -1391,10 +1558,38 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Asynchronous prefix loads run on threads of their own, each with its
         # own staging slots and stream, while their requests wait outside the
         # batch. The threads share one queue.
-        self._load_queue: "Queue[Optional[Tuple[int, RequestTransfers, Optional[torch.cuda.Event], float]]]" = Queue()
+        #: (reservation, transfers, what the scatters wait for -- an executor-stream event, or the pages' own events
+        #: under LOAD_WAIT_PAGES_ENV --, the time queued, and the load's landing-gate ticket or None); ticketed loads
+        #: first (`_LandingFirstQueue`).
+        self._load_queue: "Queue[Optional[Tuple[int, RequestTransfers, object, float, object]]]" = (
+            _LandingFirstQueue()
+        )
         self._load_threads: List[threading.Thread] = []
         self._load_startup_error: Optional[BaseException] = None
         self._async_load_stagings: List[HostStagingPool] = []
+        self._load_wait_pages = os.environ.get(LOAD_WAIT_PAGES_ENV, "0") == "1"
+        #: LOAD_WAIT_PAGES_ENV: (request id, layer group ids) -> {layer group id: page-storage snapshot} or None.
+        self._page_ready_source: Optional[Callable[[int, Sequence[int]], Optional[Dict[int, object]]]] = None
+        #: Loads that fell back to the executor-stream event under the knob, by reason (under `_load_lock`).
+        self._page_wait_fallbacks: Dict[str, int] = defaultdict(int)
+        #: The hang dump's view of the loader threads (`loader_state`, `loader_streams`): each one's stream and its last
+        #: step (step, since, reservation, landing pass), by loader index; plain assignments, read without a lock.
+        self._loader_streams: Dict[int, torch.cuda.Stream] = {}
+        self._loader_steps: Dict[int, Tuple[str, float, Optional[int], Optional[int]]] = {}
+        #: The executor's landing gate (`set_landing_gate`) and its watchdog thread.
+        self._landing_gate = None
+        self._landing_watchdog: Optional[threading.Thread] = None
+        self._landing_watchdog_stop: Optional[threading.Event] = None
+        #: In-pass loads (executor thread): the tickets the connector manager issued for the next `start_load_kv`, by
+        #: reservation, and the ticket of each request whose load its passes compute over, by request, until the
+        #: manager settles it (`forget_landing`). A save queued for such a request carries its ticket, and the save
+        #: thread drops the save if that load failed (`_landing_doomed`).
+        self._landing_tickets: Dict[int, object] = {}
+        self._landing_by_request: Dict[int, object] = {}
+        #: Saves dropped because their request's in-pass load failed: [items, pages, requests] (under `_save_lock`).
+        self._landing_dropped = [0, 0, 0]
+        #: MEM_DIAG_ENV: the allocator diagnostics of the load path, or None.
+        self._mem_diag: Optional[_MemDiag] = _MemDiag() if os.environ.get(MEM_DIAG_ENV, "0") == "1" else None
         self._window_fallback = os.environ.get(WINDOW_FALLBACK_ENV, "1") != "0"
         self._lookup_stats = _LookupStats()
         self._probe_chunk = int(os.environ.get(PROBE_CHUNK_ENV, DEFAULT_PROBE_CHUNK))
@@ -1891,7 +2086,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             item = self._load_queue.get()
             if item is None:
                 return
-            reservation_id, transfers, ready, queued_at = item
+            reservation_id, transfers, ready, queued_at, ticket = item
+            if ticket is not None:  # never: in_pass_load_refusals() refuses in-pass loads in pool mode
+                self._abandon_landings({reservation_id: ticket}, "the pool loader does not take in-pass loads")
+                with self._load_lock:
+                    self._failed_prefix_loads.append(reservation_id)
+                continue
 
             def wait_ready(ready=ready, stream=stream):
                 # The pages were just allocated: their previous owner's last forward may still be queued on the
@@ -2629,14 +2829,27 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             presaver.after_schedule(stream)
         self._poll_l1_peer()
         self._maybe_report_scans()
+        tickets, self._landing_tickets = self._landing_tickets, {}
+        if self._mem_diag is not None:
+            line = self._mem_diag.report(self._device_index, time.monotonic())
+            if line:
+                logger.info(f"mooncake-store rank {self._rank} {line}")
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
         if metadata is None:
+            self._abandon_landings(tickets, "no connector metadata was bound for its pass")
             return
         self._raise_load_error()
 
         now: List[RequestTransfers] = list(metadata.loads)
         finished: List[int] = []
         for prefix_load in getattr(metadata, "prefix_loads", ()):
+            ticket = tickets.pop(prefix_load.reservation_id, None)
+            if ticket is not None:
+                if not prefix_load.is_async or getattr(prefix_load, "peer", None) is not None:
+                    self._abandon_landings({prefix_load.reservation_id: ticket}, "it is not an asynchronous store load")
+                else:
+                    prefix_load.landing = ticket
+                    self._landing_by_request[prefix_load.transfers.request_id] = ticket
             if prefix_load.is_async or getattr(prefix_load, "peer", None) is not None:
                 self._queue_async_load(prefix_load, stream)
             else:
@@ -2660,6 +2873,46 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if finished:
             with self._load_lock:
                 self._finished_prefix_loads.extend(finished)
+        self._abandon_landings(tickets, "its pass's metadata did not carry its load")
+
+    def set_landing_tickets(self, tickets: Dict[int, object]) -> None:
+        """In-pass loads (executor thread, right before `start_load_kv`): the landing-gate tickets of this pass's loads
+        that its forward computes over, by reservation id (the connector manager's `issue_landing_tickets`)."""
+        self._landing_tickets = dict(tickets)
+
+    def forget_landing(self, request_id: int) -> None:
+        """The executor settled the request's in-pass load (it landed, or the request restarts): saves queued from
+        now on are its own again (executor thread; a save already queued keeps the ticket it was queued with)."""
+        self._landing_by_request.pop(request_id, None)
+
+    def in_pass_load_refusals(self) -> List[str]:
+        """Why this worker cannot serve in-pass loads (empty: it can)."""
+        reasons = []
+        if not torch.cuda.is_available():
+            reasons.append("no CUDA device")
+        if not self._config.role.loads:
+            reasons.append("the worker does not load")
+        if not self._load_wait_pages:
+            reasons.append(f"{LOAD_WAIT_PAGES_ENV}=1 is required (a load must not wait for the stream its pass is on)")
+        if self._num_load_threads <= 0 or not self._async_load_stagings:
+            reasons.append("no asynchronous loader threads with staging")
+        if self._l1_peer is not None:
+            reasons.append("the shared L1 (TRTLLM_KV_L1_PEER) serves loads outside the landing gate")
+        if self._kv_pool_mode is not None:
+            reasons.append("the unified KV pool's loader does not implement the landing contract")
+        return reasons
+
+    def _abandon_landings(self, tickets: Dict[int, object], why: str) -> None:
+        """Release tickets whose loads will never run on this pass: failed, so their requests restart."""
+        gate = self._landing_gate
+        if not tickets or gate is None:
+            return
+        for ticket in tickets.values():
+            gate.loader_failed(ticket)
+        logger.error(
+            f"mooncake-store rank {self._rank}: {len(tickets)} in-pass load(s) (reservations "
+            f"{sorted(tickets)[:4]}) released failed because {why}; their requests restart"
+        )
 
     def get_finished_prefix_loads(self) -> List[int]:
         """Reservations whose pages are on this rank's device since the last call."""
@@ -2674,14 +2927,159 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             failed, self._failed_prefix_loads = self._failed_prefix_loads, []
         return failed
 
+    def loader_state(self) -> str:
+        """The hang dump's host-side view of this worker's loads (hang_dump.py): each loader's last step and the
+        landing gate's tickets. No CUDA call (`loader_streams` makes those)."""
+        now = time.monotonic()
+        lines = [f"mooncake-store rank {self._rank}: {self._load_queue.qsize()} loads queued"]
+        for index, (name, since, reservation_id, pass_no) in sorted(dict(self._loader_steps).items()):
+            stream = self._loader_streams.get(index)
+            lines.append(
+                f"loader {index}: {name} for {now - since:.1f} s (reservation {reservation_id}, landing pass {pass_no}), "
+                f"stream {_stream_handle(stream):#x}"
+            )
+        gate = self._landing_gate
+        if gate is not None:
+            lines.append(gate.snapshot())
+        return "\n".join(lines)
+
+    def loader_streams(self) -> str:
+        """The hang dump's CUDA view: whether each loader stream and the gate's streams and events are idle (queries,
+        which block if the driver is stuck: the dump gives them a deadline)."""
+        lines = [f"loader {index} stream {_stream_handle(stream):#x} idle {stream.query()}"
+                 for index, stream in sorted(dict(self._loader_streams).items())]
+        gate = self._landing_gate
+        if gate is not None:
+            lines.append(gate.query_device())
+        return "\n".join(lines)
+
+    def report_landing_failures(self, reservations: Sequence[int], why: str) -> None:
+        """In-pass loads failed before any copy (the watchdog thread or the waiting executor won their claim): reported
+        failed once, so the runtime restarts their requests."""
+        logger.warning(
+            f"mooncake-store rank {self._rank}: {len(reservations)} in-pass load(s) failed because {why} "
+            f"(reservations {list(reservations)[:4]}); their requests restart"
+        )
+        with self._load_lock:
+            self._failed_prefix_loads.extend(reservations)
+
+    def set_landing_gate(self, gate) -> None:
+        """The executor's landing gate (connectors/landing_gate.py) for loads their pass computes over in flight
+        (`PrefixLoadTransfers.landing`), and the thread that times their loads out: a load the watchdog releases is
+        reported failed here, once, so the runtime restarts its request."""
+        self._landing_gate = gate
+        if gate is None or self._landing_watchdog is not None:
+            return
+        self._warm_landing_kernels()
+        self._landing_watchdog_stop = threading.Event()
+
+        def watch():
+            while not self._landing_watchdog_stop.wait(LANDING_WATCHDOG_TICK_S):
+                released = gate.scan()
+                if released:
+                    self.report_landing_failures(released, "no loader claimed it in time (the watchdog)")
+
+        self._landing_watchdog = threading.Thread(
+            target=watch, daemon=True, name=f"mooncake-store-landing-watchdog-{self._rank}"
+        )
+        self._landing_watchdog.start()
+
+    def _warm_landing_kernels(self) -> None:
+        """In-pass loads: the post-load scan's kernel (`_scan_load`, the same variant a copy-on-save snapshot runs) is
+        compiled and loaded on its first call, which may be a rank's first load, before it ever saved: load it now, so
+        no load pays the compile."""
+        if self._device_index is None or not torch.cuda.is_available() or not (self._nonfinite_scan or self._checksum):
+            return
+        device = torch.device("cuda", self._device_index)
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            scratch = torch.zeros(4096, dtype=torch.uint8, device=device)
+            counts = torch.zeros(2, dtype=torch.int64, device=device)
+            per = torch.zeros(1, dtype=torch.int32, device=device)
+            sums = (
+                torch.zeros(max(1, self._trailer_regions), dtype=torch.int64, device=device) if self._checksum else None
+            )
+            scan_nonfinite(
+                [(scratch.data_ptr(), scratch.numel(), self._kv_element_size, 0, 0)],
+                counts, self._kv_element_size, stream, per, sums=sums, scan=self._nonfinite_scan,
+            )
+        stream.synchronize()
+
+    def set_page_ready_source(
+        self, source: Optional[Callable[[int, Sequence[int]], Optional[Dict[int, object]]]]
+    ) -> None:
+        """LOAD_WAIT_PAGES_ENV: how a store load finds its pages' ready events.
+
+        `source(request_id, layer_group_ids)` returns {layer group id: KVCacheManagerV2 PageStorageSnapshot} of an
+        active request, or None. The executor sets it; it is called on the executor thread when a load is queued.
+        """
+        self._page_ready_source = source
+        if self._load_wait_pages and source is not None and self._rank == 0:
+            logger.info(
+                f"{LOAD_WAIT_PAGES_ENV}=1: an asynchronous store load waits for its pages' previous users "
+                "(KVCacheManagerV2 page ready events), not the executor stream; fallbacks are counted in the "
+                "loader report"
+            )
+
+    def _page_waits(self, transfers: RequestTransfers) -> Optional[_PageWaits]:
+        """The page waits of one store load, or None: fall back to the executor-stream event (reason counted).
+
+        Every page the load writes must be in its request's snapshot of that layer group, so that its ready event is
+        among those waited for; a snapshot of an inactive request lists no pages, so it never passes.
+        """
+        reason = None
+        snapshots = None
+        targets: Dict[int, Set[int]] = defaultdict(set)
+        if not self._async_load_stagings:
+            reason = "no_staging"
+        elif self._page_ready_source is None:
+            reason = "no_source"
+        else:
+            for page in transfers.pages:
+                targets[page.layer_group_id].add(page.page_index)
+            try:
+                snapshots = self._page_ready_source(transfers.request_id, sorted(targets))
+            except Exception as exc:
+                reason = "source_error"
+                logger.warning_once(
+                    f"mooncake-store rank {self._rank}: {LOAD_WAIT_PAGES_ENV}: the page-storage snapshot failed "
+                    f"({type(exc).__name__}: {exc}); this load waits for the executor stream",
+                    key="mooncake_store_page_waits_source_error",
+                )
+            if reason is None and snapshots is None:
+                reason = "unknown_request"
+            if reason is None:
+                for group, pages in targets.items():
+                    snapshot = snapshots.get(group)
+                    if snapshot is None or not pages.issubset(snapshot.base_page_indices):
+                        reason = "page_not_in_snapshot"
+                        break
+        if reason is not None:
+            with self._load_lock:
+                self._page_wait_fallbacks[reason] += 1
+            return None
+        return _PageWaits(snapshots[group] for group in sorted(targets))
+
+    def _page_wait_fallback_report(self) -> str:
+        """The loads that fell back to the stream event under LOAD_WAIT_PAGES_ENV since the last call."""
+        with self._load_lock:
+            counts, self._page_wait_fallbacks = self._page_wait_fallbacks, defaultdict(int)
+        if not counts:
+            return ""
+        return "; waited for the executor stream instead: " + ", ".join(
+            f"{reason} {count}" for reason, count in sorted(counts.items())
+        )
+
     def _queue_async_load(self, prefix_load: PrefixLoadTransfers, stream) -> None:
         """Hand a parked request's pages to the loader thread.
 
         The pages were just allocated, and their previous owner's last forward
         may still be queued on the executor's stream, so the loader waits for
-        an event recorded there before it writes them. A peer load
-        (TRTLLM_KV_L1_PEER) goes to the shared L1's own loader with the same
-        event, so waiting for a donor's grant never holds up the store loads.
+        an event recorded there before it writes them -- or, under
+        LOAD_WAIT_PAGES_ENV, only for the pages' own ready events. A peer load
+        (TRTLLM_KV_L1_PEER) goes to the shared L1's own loader with the
+        stream event, so waiting for a donor's grant never holds up the store
+        loads.
         """
         peer = getattr(prefix_load, "peer", None)
         if peer is not None:
@@ -2697,16 +3095,30 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             service.submit(peer, ready, lambda error: self._peer_load_done(reservation_id, peer, error))
             return
         if not prefix_load.transfers.pages:
+            ticket = getattr(prefix_load, "landing", None)
+            if ticket is not None and self._landing_gate is not None and self._landing_gate.claim(ticket):
+                # Nothing to copy: issued and landed with its pass's prior work.
+                self._landing_gate.issued_after(ticket, stream)
+                self._landing_gate.landed(ticket)
             with self._load_lock:
                 self._finished_prefix_loads.append(prefix_load.reservation_id)
             return
         ready = None
         if torch.cuda.is_available():
-            ready = torch.cuda.Event()
-            ready.record(stream)
+            if self._load_wait_pages:
+                ready = self._page_waits(prefix_load.transfers)
+            if ready is None:
+                ready = torch.cuda.Event()
+                ready.record(stream)
         self._claim([prefix_load.transfers], "load")
         self._load_queue.put(
-            (prefix_load.reservation_id, prefix_load.transfers, ready, time.monotonic())
+            (
+                prefix_load.reservation_id,
+                prefix_load.transfers,
+                ready,
+                time.monotonic(),
+                getattr(prefix_load, "landing", None),
+            )
         )
 
     def _raise_load_error(self) -> None:
@@ -2734,6 +3146,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 torch.cuda.Stream() if staging is not None and torch.cuda.is_available() else None
             )
             handle = _stream_handle(stream)
+            if stream is not None:
+                self._loader_streams[index] = stream
+                logger.info(f"mooncake-store rank {self._rank} loader {index}: stream {handle:#x}")
         except Exception as exc:
             logger.error(
                 f"mooncake-store load thread failed to start on rank {self._rank}: "
@@ -2748,17 +3163,41 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         stats = _LoadStats()
         want_split = stream is not None and os.environ.get(LOAD_SPLIT_ENV, "0") == "1"
         while True:
+            self._loader_steps[index] = ("idle", time.monotonic(), None, None)
             item = self._load_queue.get()
             if item is None:
                 return
-            reservation_id, transfers, ready, queued_at = item
+            reservation_id, transfers, ready, queued_at, ticket = item
             began = time.monotonic()
+            pass_no = getattr(ticket, "pass_no", None)
+
+            def step(name, reservation_id=reservation_id, pass_no=pass_no):
+                self._loader_steps[index] = (name, time.monotonic(), reservation_id, pass_no)
+
+            step("page waits")
+            cpu_began = time.thread_time()
+            gate = self._landing_gate if ticket is not None else None
+            diag = self._mem_diag
+            window = [None]  # MEM_DIAG_ENV: the counters when the load's window opened
+
+            def claim(gate=gate, ticket=ticket, diag=diag, window=window):
+                owned = gate.claim(ticket)
+                if owned and diag is not None:
+                    window[0] = _memory_counters(self._device_index)
+                return owned
+
+            page_wait = isinstance(ready, _PageWaits)
             split = {"stream": stream, "get_s": 0.0, "h2d": []} if want_split else None
             if split is not None:
                 e0 = torch.cuda.Event(enable_timing=True)
                 e0.record(stream)
             try:
-                if ready is not None:
+                if page_wait:
+                    # LOAD_WAIT_PAGES_ENV: only the previous users of the request's pages, on this stream (a load
+                    # with page waits always has staging, so a stream); the store may still run ahead.
+                    ready.queue_on(handle)
+                    stats.page_waits += 1
+                elif ready is not None:
                     if stream is not None:
                         # The store fills host slots and may run ahead; only
                         # the scatters onto the pages wait for their release.
@@ -2769,14 +3208,53 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     er = torch.cuda.Event(enable_timing=True)
                     er.record(stream)
                 trailers: list = []
-                loaded_bytes = self._load_pages([transfers], staging, handle, split, trailers=trailers)
+                if diag is not None and gate is None:
+                    window[0] = _memory_counters(self._device_index)
+                loaded_bytes = self._load_pages(
+                    [transfers],
+                    staging,
+                    handle,
+                    split,
+                    trailers=trailers,
+                    claim=claim if gate is not None else None,
+                    step=step,
+                    sync_last=gate is None,
+                )
+                if gate is not None:
+                    # In-pass: every copy is enqueued -- record the completion event after them and let the forward
+                    # go (its stream waits on that event); the last copies overlap its launch. Then this thread waits
+                    # for its own stream only, which waits for nothing of the forward's.
+                    step("issued")
+                    gate.issued_after(ticket, stream)
+                    _sync_stream(handle)
+                step("scan")
                 bad = self._scan_load([transfers], stream, trailers=trailers if self._checksum else None)
                 if bad:
                     raise RuntimeError(
                         f"the loaded pages failed verification ({bad} non-finite elements + checksum-mismatched "
                         f"(no receipt) + unverified pages; {NONFINITE_SCAN_ENV} / {CHECKSUM_ENV})"
                     )
+                if gate is not None:
+                    gate.landed(ticket)
+                    stats.landed += 1
+                if window[0] is not None:
+                    diag.window("in-pass" if gate is not None else "parked", window[0],
+                                _memory_counters(self._device_index))
+            except _LostClaim:
+                # The watchdog or the waiting executor failed this load before its first copy: nothing to undo.
+                self._release([transfers], "load")
+                self._l1_load_ended(transfers, False)
+                stats.lost_claims += 1
+                continue
             except Exception as exc:
+                if gate is not None:
+                    # Whatever this load enqueued has finished before it is reported failed: before its issue the
+                    # forward goes on without it, after it the forward ran over it; either way its request restarts.
+                    _sync_stream(handle)
+                    gate.loader_failed(ticket)
+                if window[0] is not None:
+                    diag.window("in-pass" if gate is not None else "parked", window[0],
+                                _memory_counters(self._device_index))
                 self._release([transfers], "load")
                 self._l1_load_ended(transfers, False)
                 # Thread boundary: the executor thread raises it on its next
@@ -2786,29 +3264,39 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     f"of reservation {reservation_id}: {type(exc).__name__}: {exc}"
                 )
                 with self._load_lock:
-                    if self._restart_failed_loads:
+                    if self._restart_failed_loads or ticket is not None:
                         # The load has ended (nothing of it is still in flight),
-                        # so the runtime may drop the pages and recompute.
+                        # so the runtime may drop the pages and recompute (an
+                        # in-pass load's request always restarts: its forward
+                        # computed without its bytes).
                         self._failed_prefix_loads.append(reservation_id)
                     elif self._load_error is None:
                         self._load_error = exc
                 continue
+            step("landed")
             self._release([transfers], "load")
             self._l1_load_ended(transfers, True)
             with self._load_lock:
                 self._finished_prefix_loads.append(reservation_id)
             if split is not None:
-                # Every event completed: _load_pages synchronized the stream after the last batch.
+                # Every event completed: the stream was synchronized after the last batch (here or in _load_pages).
                 stats.add_split(
-                    e0.elapsed_time(er), 1000.0 * split["get_s"], sum(a.elapsed_time(b) for a, b in split["h2d"])
+                    e0.elapsed_time(er),
+                    1000.0 * split["get_s"],
+                    sum(a.elapsed_time(b) for a, b in split["h2d"]),
+                    page_wait=page_wait,
                 )
+            cpu = time.thread_time() - cpu_began
+            stats.cpu_s += cpu
+            stats.cpu_max_s = max(stats.cpu_max_s, cpu)
             report = stats.add(
                 len(transfers.pages), loaded_bytes, began - queued_at, time.monotonic() - began
             )
             if report:
+                fallbacks = self._page_wait_fallback_report() if self._load_wait_pages and index == 0 else ""
                 logger.info(
                     f"mooncake-store rank {self._rank} loader {index}: {report}, "
-                    f"{self._load_queue.qsize()} queued"
+                    f"{self._load_queue.qsize()} queued{fallbacks}"
                 )
 
     def _peer_load_done(self, reservation_id: int, peer_load: PeerLoad, error: Optional[BaseException]) -> None:
@@ -2849,8 +3337,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         handle: int,
         split: Optional[dict] = None,
         trailers: Optional[list] = None,
+        claim: Optional[Callable[[], bool]] = None,
+        step: Optional[Callable[[str], None]] = None,
+        sync_last: bool = True,
     ) -> int:
         """Fetch pages batch by batch and land them on the device before returning.
+
+        `claim` (a landing-gate load): asked once, right before the first write to a device page; False (the
+        watchdog or the waiting executor failed the load) raises `_LostClaim` with nothing written. Without
+        `sync_last` the last batch's copies are only enqueued (an in-pass load: its completion event orders them).
 
         Shared by the executor thread (synchronous loads, on its stream) and the
         loader thread (on its own stream and staging pool).
@@ -2879,12 +3374,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             ),
         ):
             batch_keys, batch_addresses, batch_sizes = batch
+            if step is not None:
+                step(f"get, batch at page {start} of {len(keys)}")
             trailer = self._trailer_bytes
             if staging is None:
                 if trailer:
                     raise RuntimeError(
                         f"{CHECKSUM_ENV}: a load without host staging cannot receive the page trailers"
                     )
+                if claim is not None:  # the store writes the device pages itself
+                    if not claim():
+                        raise _LostClaim()
+                    claim = None
                 target_addresses, target_sizes = list(batch_addresses), list(batch_sizes)
             else:
                 # With the checksum each object is the page plus its trailer; the trailer stays in the slot.
@@ -2952,6 +3453,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             if staging is not None:
                 # Only reached once every page in the batch landed, so no slot
                 # holding a failed read is copied over a device page.
+                if claim is not None:  # the first write to a device page
+                    if not claim():
+                        raise _LostClaim()
+                    claim = None
+                if step is not None:
+                    step(f"host-to-device, batch at page {start} of {len(keys)}")
                 if split is not None:
                     h0 = torch.cuda.Event(enable_timing=True)
                     h0.record(split["stream"])
@@ -2961,8 +3468,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     h1.record(split["stream"])
                     split["h2d"].append((h0, h1))
                 # The next batch reuses the slots and the forward pass reads
-                # these pages, so the scatter has to complete before either.
-                _sync_stream(handle)
+                # these pages, so the scatter has to complete before either
+                # (an in-pass load's forward waits on its completion event).
+                if sync_last or meta is not None or start + len(batch_keys) < len(keys):
+                    if step is not None:
+                        step(f"stream sync, batch at page {start} of {len(keys)}")
+                    _sync_stream(handle)
             if picked:
                 self._dg2_device(
                     "LD",
@@ -3127,8 +3638,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return
         if not saves:
             return
+        # In-pass loads: a save of a request whose passes computed over a load still in flight carries that load's
+        # ticket; the save thread drops it if the load failed (its bytes were never on the pages it read).
+        landing = {
+            entry.request_id: self._landing_by_request[entry.request_id]
+            for entry in saves
+            if entry.request_id in self._landing_by_request
+        } or None
         if self._copy_on_save:
-            self._snapshot_and_queue(saves, stream, held_removals)
+            self._snapshot_and_queue(saves, stream, held_removals, landing)
             return
 
         # The pages are written by kernels still queued on this stream, so the
@@ -3141,7 +3659,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             for transfers in saves:
                 self._outstanding_saves[transfers.request_id] += 1
         self._claim(saves, "save")
-        self._save_queue.put((event, saves, time.monotonic(), held_removals))
+        self._save_queue.put((event, saves, time.monotonic(), held_removals, None, None, landing))
 
     @property
     def requires_execution_stream_wait(self) -> bool:
@@ -3152,7 +3670,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """
         return self._copy_on_save
 
-    def _snapshot_and_queue(self, saves: List[RequestTransfers], stream: torch.cuda.Stream, held_removals) -> None:
+    def _snapshot_and_queue(
+        self, saves: List[RequestTransfers], stream: torch.cuda.Stream, held_removals, landing=None
+    ) -> None:
         """Copy-on-save: copy this pass's pages into the ring now, ordered on `stream`, and queue their put.
 
         `stream` follows the pass's forward, so the copy reads the pages as the pass left them; it is issued on a stream
@@ -3178,7 +3698,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         waited = 0.0
         if self._copy_on_save_wait and keys:
             if self._copy_on_save_split and sum(totals) + trailer * len(totals) > ring.capacity:
-                self._queue_in_pieces(saves, keys, addresses, sizes, totals, meta, stream, held_removals, began)
+                self._queue_in_pieces(
+                    saves, keys, addresses, sizes, totals, meta, stream, held_removals, began, landing
+                )
                 return
             waited = self._wait_for_ring_room(ring, sum(totals) + trailer * len(totals))
         room = ring.largest()
@@ -3235,7 +3757,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             trimmed = saves
         need = self._queue_snapshot(
             trimmed, keys[:kept], addresses[:kept], sizes[:kept], totals[:kept],
-            meta[:kept] if meta is not None else None, stream, held_removals,
+            meta[:kept] if meta is not None else None, stream, held_removals, landing=landing,
         )
         if self._snapshot_stats.add(kept, need, dropped, dropped_bytes, time.monotonic() - began, waited):
             logger.info(
@@ -3261,7 +3783,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
         self.kv_pool.snapshot(saves, order_after=order_after, order_before=order_before)
 
-    def _queue_snapshot(self, entries, keys, addresses, sizes, totals, meta, stream, removals, pieces=None) -> int:
+    def _queue_snapshot(
+        self, entries, keys, addresses, sizes, totals, meta, stream, removals, pieces=None, landing=None
+    ) -> int:
         """Copy-on-save: copy `keys`' pages -- exactly the pages of `entries`, in order -- into one ring range, on the
         worker's copy stream after `stream` (and `stream` after the copy), and queue their put with `removals`; the ring
         bytes taken (0 with no pages). The caller has seen the range fit the ring's largest free one. `pieces`: the
@@ -3353,6 +3877,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 snapshot.page_requests = tuple(page_requests)
                 snapshot.fork_indices = tuple(fork_indices)
                 snapshot.fork_owners = tuple(fork_owners)
+            if landing and not snapshot.page_requests:
+                # In-pass loads: the save thread drops the pages of a request whose load failed (`_without_requests`).
+                snapshot.page_requests = tuple(entry.request_id for entry in entries for _ in entry.pages)[:kept]
             picked = (
                 [i for i in range(kept) if self._dg2_selected(meta[i][1], keys[i])] if meta is not None else []
             )
@@ -3375,11 +3902,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._release(entries, "save")
         if pieces is not None:
             pieces.queued()
-        self._save_queue.put((event, entries, time.monotonic(), removals, snapshot, pieces))
+        self._save_queue.put((event, entries, time.monotonic(), removals, snapshot, pieces, landing))
         return need if kept else 0
 
     def _queue_in_pieces(
-        self, saves, keys, addresses, sizes, totals, meta, stream, held_removals, began: float
+        self, saves, keys, addresses, sizes, totals, meta, stream, held_removals, began: float, landing=None
     ) -> None:
         """COPY_ON_SAVE_SPLIT_ENV: a pass larger than the whole ring goes out in pieces of whole pages, each at most
         1 / COPY_ON_SAVE_PIECE_SHARE of the ring, in page order. Each piece waits for its room like a pass and is a save
@@ -3408,6 +3935,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             taken += self._queue_snapshot(
                 self._slice_entries(saves, start, stop), keys[start:stop], addresses[start:stop], sizes[start:stop],
                 totals[start:stop], meta[start:stop] if meta is not None else None, stream, None, pieces,
+                landing=landing,
             )
             sent = stop
         dropped = len(keys) - sent
@@ -3648,6 +4176,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             removals = item[3] if len(item) > 3 else None
             snapshot: Optional[_Snapshot] = item[4] if len(item) > 4 else None
             pieces: Optional[_PassPieces] = item[5] if len(item) > 5 else None
+            landing: Optional[Dict[int, object]] = item[6] if len(item) > 6 else None
+            doomed: Set[int] = set()
+            all_transfers = transfers
             if transfers is None:
                 try:
                     self._finish_pieces(pieces)
@@ -3669,6 +4200,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 event.synchronize()
                 if timed and done_at is None:
                     done_at = time.monotonic()  # it was still running: it just completed
+                if landing:
+                    # The pass these pages came from has completed, so each in-pass load it computed over has its
+                    # outcome: a request whose load failed computed over pages its prefix never reached.
+                    doomed = self._landing_doomed(landing)
+                    if doomed:
+                        transfers = [entry for entry in all_transfers if entry.request_id not in doomed]
+                        if removals:
+                            # Their new windows are not stored: their old ones stay.
+                            removals = [r for r in removals if getattr(r, "request_id", None) not in doomed] or None
+                        if snapshot is None:
+                            self._note_landing_drop(sum(len(e.pages) for e in all_transfers) - sum(
+                                len(e.pages) for e in transfers), doomed)
                 if snapshot is not None:
                     if snapshot.checksums is not None:
                         if self._receipts:
@@ -3679,6 +4222,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         snapshot = snapshot.verify(snapshot)
                     if snapshot.scan_counts is not None:
                         snapshot = self._refuse_nonfinite(snapshot)
+                    if doomed:
+                        # Last, once trailers / receipts are in the ring and the other refusals are done.
+                        snapshot = self._without_requests(snapshot, doomed)
                     written, present, written_bytes = self._put_snapshot(snapshot)
                 else:
                     written, present, written_bytes = self._put(transfers, staging, handle)
@@ -3699,14 +4245,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     if snapshot.on_put is not None:
                         snapshot.on_put(landed, written, present, written_bytes)
                 self._retire_save_item(transfers, landed, written, present)
+                if doomed:
+                    # Retired unclean: nothing of theirs was stored.
+                    self._retire_save_item(
+                        [entry for entry in all_transfers if entry.request_id in doomed], False, 0, 0
+                    )
                 if snapshot is None:
                     # (Copy-on-save released its claims when the copy was ordered.)
-                    self._release(transfers, "save")
+                    self._release(all_transfers, "save")
             # Copy-on-save: every page the snapshot carried is either written or found present, else a put failed.
             stored = landed and (snapshot is None or written + present >= len(snapshot.keys))
             if pieces is not None:
                 # Its pass's removals and ends' ledger lines wait for the pass's last item (`_finish_pieces`).
-                pieces.piece_done(landed, stored, written, present)
+                pieces.piece_done(landed, stored, written, present, doomed)
             if removals and stored:
                 # Lease-aware GC: the delay runs from now, when the windows that
                 # supersede these are in the pool. A pass whose saves were
@@ -3739,6 +4290,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         would have done."""
         pieces.wait()
         removals = pieces.removals
+        if removals and pieces.doomed:
+            # Their new windows are not stored: their old ones stay.
+            removals = [r for r in removals if getattr(r, "request_id", None) not in pieces.doomed] or None
         if removals and pieces.stored:
             self._queue_window_removals(removals)
         elif removals:
@@ -3955,6 +4509,74 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             return self._put_snapshot(snapshot)
         finally:
             self._snapshot_ring.give_back(offset)
+
+    def _landing_doomed(self, landing: Dict[int, object]) -> Set[int]:
+        """Save thread, after the pass's event: the requests among `landing` (request id -> in-pass load ticket, as
+        queued) whose load failed, or has no outcome yet once its loader had LANDING_SAVE_WAIT_S to judge its scan
+        (the forward's wait covers the copies, not that host-side judgment). Their pages of this item are not stored
+        (counted, and logged)."""
+        gate = self._landing_gate
+        doomed = set()
+        for request_id, ticket in landing.items():
+            outcome = gate.wait_outcome(ticket, LANDING_SAVE_WAIT_S) if gate is not None else None
+            if outcome is not True:
+                doomed.add(request_id)
+                if outcome is None:
+                    logger.error(
+                        f"mooncake-store rank {self._rank}: a save of request {request_id} reached the save thread "
+                        f"before its in-pass load was judged ({LANDING_SAVE_WAIT_S:g} s); it is not stored"
+                    )
+        return doomed
+
+    def _note_landing_drop(self, pages: int, doomed: Set[int]) -> None:
+        with self._save_lock:
+            self._landing_dropped[0] += 1
+            self._landing_dropped[1] += pages
+            self._landing_dropped[2] += len(doomed)
+        logger.warning(
+            f"mooncake-store rank {self._rank}: {pages} pages of a pass are not stored: their requests "
+            f"{sorted(doomed)[:4]} computed over an in-pass load that failed"
+        )
+
+    def _without_requests(self, snapshot: _Snapshot, doomed: Set[int]) -> _Snapshot:
+        """Copy-on-save, right before the put: `snapshot` without the pages of the requests in `doomed`
+        (`page_requests` names each page's request; `_queue_snapshot` fills it for every item that carries in-pass
+        tickets, and the earlier refusals keep it aligned)."""
+        owners = snapshot.page_requests
+        if len(owners) != len(snapshot.keys):
+            raise RuntimeError(
+                f"mooncake-store rank {self._rank}: a copy-on-save item names the requests of {len(owners)} of its "
+                f"{len(snapshot.keys)} pages; none of it is stored (requests {sorted(doomed)[:4]} must not be)"
+            )
+        drop = {i for i, owner in enumerate(owners) if owner in doomed}
+        self._note_landing_drop(len(drop), doomed)
+        if not drop:
+            return snapshot
+        keep = [i for i in range(len(snapshot.keys)) if i not in drop]
+        moved = {old: new for new, old in enumerate(keep)}
+
+        def pick(values):
+            return tuple(values[i] for i in keep if i < len(values))
+
+        return replace(
+            snapshot,
+            keys=[snapshot.keys[i] for i in keep],
+            addresses=[snapshot.addresses[i] for i in keep],
+            sizes=[snapshot.sizes[i] for i in keep],
+            meta=[snapshot.meta[i] for i in keep] if snapshot.meta else snapshot.meta,
+            before={moved[i]: t for i, t in snapshot.before.items() if i in moved},
+            after={moved[i]: t for i, t in snapshot.after.items() if i in moved},
+            scan_pages=(),
+            scan_counts=None,
+            page_requests=pick(owners),
+            fork_indices=tuple(moved[i] for i in snapshot.fork_indices if i in moved),
+            payload=pick(snapshot.payload),
+            region_sizes=pick(snapshot.region_sizes),
+            checksums=None,  # the trailers / receipt sources are already in the ring
+            folds=pick(snapshot.folds),
+            page_ids=pick(snapshot.page_ids),
+            page_sums=pick(snapshot.page_sums),
+        )
 
     def _refuse_nonfinite(self, snapshot: _Snapshot) -> _Snapshot:
         """Save thread, after the copy completed: never store a page that held a non-finite KV byte right before its
@@ -5033,6 +5655,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 self._gc_cond.notify()
             self._gc_thread.join(timeout=SAVE_DRAIN_TIMEOUT)
             self._gc_thread = None
+        watchdog = getattr(self, "_landing_watchdog", None)
+        if watchdog is not None:
+            self._landing_watchdog_stop.set()
+            watchdog.join(timeout=SAVE_DRAIN_TIMEOUT)
+            self._landing_watchdog = None
         threads = [("save thread", thread, self._save_queue) for thread in self._save_threads]
         threads += [("load thread", thread, self._load_queue) for thread in self._load_threads]
         # One sentinel per thread: a loader stops at the first one it takes,

@@ -35,6 +35,7 @@ To implement a custom KV connector, you need to implement both the scheduler and
 """
 
 import os
+import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -58,6 +59,23 @@ from .prefix_load_completion import PrefixLoadCompletionTracker
 if TYPE_CHECKING:
     from ..resource_manager import KVCacheManager
     from .kv_cache_layout import KvCacheLayout
+
+#: Opt-in (default off; attention DP): the completion step that runs right before an iteration schedules
+#: (`apply_local_prefix_load_completions`) first collects the prefix loads the worker finished since the last
+#: iteration's tail. Today a load is taken up only at the tail (`get_finished`), which runs right after the previous
+#: step's results come back; one that lands after it waits a whole iteration before its first chunk can be scheduled.
+#: Rank-local under attention DP (a rank's reservations are its own; the tracker exchanges nothing). Counts per
+#: collection point are logged once per PREFIX_LANDING_LOG_S.
+PREFIX_LANDING_POLL_ENV = "TRTLLM_KV_CONNECTOR_PREFIX_LANDING_POLL"
+#: In-pass prefix loads (connectors/landing_gate.py): set to 1 for one INFO line per in-pass request once its load is
+#: settled -- its request id (the router's disaggregated request id), prompt length, loaded prefix range, pass, outcome
+#: (landed / failed / dropped) and the epoch time -- so a client's requests can be matched to the in-pass loads they
+#: had (default off; decision-neutral).
+IN_PASS_TRACE_ENV = "TRTLLM_KV_CONNECTOR_IN_PASS_TRACE"
+PREFIX_LANDING_LOG_S = 60.0
+#: Once a pass that computed over in-pass loads completed on the GPU, how long settling gives a load's host-side
+#: judgment (its loader checks the post-load scan after the issue) before the load counts as failed.
+LANDING_JUDGE_WAIT_S = 5.0
 
 
 # `logger.warning_once` key for the KVCacheManagerV2 retention diagnostic
@@ -848,6 +866,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._bound_prefix_load_ids: Set[int] = set()
         self._dispatched_prefix_load_ids: Set[int] = set()
         self._local_finished_prefix_load_ids: Set[int] = set()
+        #: PREFIX_LANDING_POLL_ENV: whether the pre-scheduling completion step also collects landed loads, and how
+        #: many landed loads each collection point took up (logged once per PREFIX_LANDING_LOG_S).
+        self._landing_poll = os.environ.get(PREFIX_LANDING_POLL_ENV, "0") == "1"
+        self._landing_counts: Dict[str, int] = defaultdict(int)
+        self._landing_log_t: Optional[float] = None
         self._prefix_completion_tracker: PrefixLoadCompletionTracker | None = None
         self._deferred_load_terminations: Dict[int, LlmRequest] = {}
         self._finished_load_terminations: List[LlmRequest] = []
@@ -864,6 +887,35 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._reoffer_request_ids: Set[int] = set()
         #: Requests whose prefix load failed, for the executor to restart.
         self._failed_load_requests: List[LlmRequest] = []
+        #: In-pass prefix loads (connectors/landing_gate.py IN_PASS_LOADS_ENV; off until the executor sets a gate):
+        #: requests the scheduler kept in their bind pass over an asynchronous load (`keep_prefix_load_in_pass`), and
+        #: once their forward is issued, request id -> (request, ticket, pass), until `settle_landings`.
+        self._landing_gate = None
+        self._in_pass_request_ids: Set[int] = set()
+        #: The kept requests of the batch just reported that will get a ticket (`_select_in_pass`).
+        self._in_pass_selected: List[int] = []
+        self._landing_requests: Dict[int, Tuple[LlmRequest, object, int]] = {}
+        #: The pass being issued (batch start to `close_landing_pass`), the pass whose forward is being enqueued
+        #: (`close_landing_pass` to `end_landing_pass`) and whether that forward's wait went in; per pass with loads,
+        #: the GPU timing events around its stream's wait, the path (eager / captured) and the host's wait for the
+        #: issue (ms), and the passes whose forward never waited (their requests restart).
+        self._landing_issuing: Optional[int] = None
+        self._landing_open: Optional[int] = None
+        self._landing_waited = False
+        self._landing_waits: Dict[int, Tuple[object, object, str, float]] = {}
+        self._landing_unwaited: Set[int] = set()
+        self._landing_stats: Dict[str, int] = defaultdict(int)
+        self._landing_stall_ms: List[float] = []
+        self._landing_host_ms: List[float] = []
+        #: Tickets of passes vetoed after their batch start (`revert_unforwarded_landing`): their loads go on for their
+        #: requests, parked; forgotten once they have an outcome (`_finish_dropped_landings`).
+        self._landing_orphans: Dict[int, object] = {}
+        self._in_pass_log_t: Optional[float] = None
+        #: In-pass loads of batches the executor dropped without processing them (their forward raised): retired once
+        #: they have an outcome (`_finish_dropped_landings`); the still-alive requests among them, to restart.
+        self._landing_dropped: Dict[int, Tuple[LlmRequest, object, int]] = {}
+        self._landing_restarts: List[LlmRequest] = []
+        self._in_pass_trace = os.environ.get(IN_PASS_TRACE_ENV, "0") == "1"
 
     @staticmethod
     def validate_attention_dp(worker_cls: type, scheduler_cls: type) -> None:
@@ -1364,6 +1416,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             # which on a generation server is inter-token latency.
             # `handle_metadata` returns early when none was built.
             return
+        # In-pass loads: the requests that compute in this forward over their loads are reported like any computing
+        # request (their saves are listed -- and dropped by the worker if their load fails); the ones that will get a
+        # ticket are chosen here, once, for `issue_landing_tickets`.
+        computing = self._select_in_pass(scheduled_batch)
         async_requests = AsyncRequests(
             {},
             {
@@ -1371,7 +1427,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 **{
                     load.request_id: self._prefix_load_requests[load.request_id]
                     for load in self._prefix_loads.values()
-                    if load.is_async
+                    if load.is_async and load.request_id not in computing
                 },
             },
         )
@@ -1428,6 +1484,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         for key in ["context_requests_chunking", "context_requests_last_chunk"]:
             allowed_context_requests = []
             for req in getattr(scheduled_requests, key):
+                if req.request_id in self._landing_requests:
+                    # In-pass load: it computes over its load in flight (or landed); its forward waits for it.
+                    allowed_context_requests.append(req)
+                    continue
                 # If this request is being loaded asynchronously, in
                 # addition to removing it from the list of scheduled
                 # requests, we also need to update its state.
@@ -1443,6 +1503,19 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 else:
                     allowed_context_requests.append(req)
             setattr(scheduled_requests, key, allowed_context_requests)
+        self.park_kept_prefix_loads()
+
+    def park_kept_prefix_loads(self) -> None:
+        """A request kept in its bind pass that its batch did not take (or that got no ticket), or whose batch start did
+        not run (the load then goes out at the top of the next iteration), waits outside the batch like any bind-time
+        prefetch: its load goes out without a ticket."""
+        for request_id in list(self._in_pass_request_ids):
+            request = self._prefix_load_requests.get(request_id)
+            if request is not None:
+                request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            self._landing_stats["kept_parked"] += 1
+        self._in_pass_request_ids.clear()
+        self._in_pass_selected = []
 
     def count_scheduled_requests_pending_load(self, scheduled_requests: ScheduledRequests) -> int:
         """How many context requests `take_scheduled_requests_pending_load` will take out of this batch, known before
@@ -1460,6 +1533,8 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         count = 0
         for key in ("context_requests_chunking", "context_requests_last_chunk"):  # the lists the take walks
             for req in getattr(scheduled_requests, key):
+                if req.request_id in self._landing_requests or req.request_id in self._in_pass_request_ids:
+                    continue  # in-pass load: computes in this forward
                 if req.request_id in loading:
                     count += 1
                     continue
@@ -1641,32 +1716,62 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._finish_load(req, is_async=True)
 
         if self.prefix_reservations_enabled:
-            finished = (
-                set(self.worker.get_finished_prefix_loads())
-                & self._dispatched_prefix_load_ids - self._local_finished_prefix_load_ids
-            )
-            # A worker that restarts failed loads reports them separately; such a
-            # load has ended here (nothing is still writing its pages) but its
-            # pages are not to be trusted. Reported negated; see the tracker.
-            failed_report = getattr(self.worker, "get_failed_prefix_loads", None)
-            failed = (
-                set(failed_report()) & self._dispatched_prefix_load_ids
-                - self._local_finished_prefix_load_ids
-                if failed_report is not None
-                else set()
-            )
-            finished -= failed
-            reoffer = getattr(self.worker, "reoffer_after_failed_load", None)
-            if failed and reoffer is not None:
-                self._reoffer_prefix_load_ids.update(rid for rid in failed if reoffer(rid))
-            self._local_finished_prefix_load_ids.update(finished | failed)
-            self._local_failed_prefix_load_ids.update(failed)
-            self._prefix_completion_tracker.report(finished | {-rid for rid in failed})
-            self._prefix_completion_tracker.poll()
+            self._collect_landed_prefix_loads("tail")
+        if self._landing_dropped or self._landing_orphans:
+            self._finish_dropped_landings()
 
         # Return the requests that have finished saving.
         # The execution loop will call _terminate_request on these requests.
         return list(all_finished.saving.values())
+
+    def _collect_landed_prefix_loads(self, where: str) -> None:
+        """Report the prefix loads the worker finished, or failed, since the last call to the completion tracker.
+
+        Called from `get_finished` at every iteration's tail and, with PREFIX_LANDING_POLL_ENV under attention DP,
+        once more right before the iteration schedules (`apply_local_prefix_load_completions`).
+        """
+        finished = (
+            set(self.worker.get_finished_prefix_loads())
+            & self._dispatched_prefix_load_ids - self._local_finished_prefix_load_ids
+        )
+        # A worker that restarts failed loads reports them separately; such a
+        # load has ended here (nothing is still writing its pages) but its
+        # pages are not to be trusted. Reported negated; see the tracker.
+        failed_report = getattr(self.worker, "get_failed_prefix_loads", None)
+        failed = (
+            set(failed_report()) & self._dispatched_prefix_load_ids
+            - self._local_finished_prefix_load_ids
+            if failed_report is not None
+            else set()
+        )
+        finished -= failed
+        reoffer = getattr(self.worker, "reoffer_after_failed_load", None)
+        if failed and reoffer is not None:
+            self._reoffer_prefix_load_ids.update(rid for rid in failed if reoffer(rid))
+        self._local_finished_prefix_load_ids.update(finished | failed)
+        self._local_failed_prefix_load_ids.update(failed)
+        self._prefix_completion_tracker.report(finished | {-rid for rid in failed})
+        self._prefix_completion_tracker.poll()
+        if self._landing_poll:
+            self._note_landings(where, len(finished) + len(failed))
+
+    def _note_landings(self, where: str, count: int) -> None:
+        """PREFIX_LANDING_POLL_ENV: count landed loads per collection point; one INFO line per PREFIX_LANDING_LOG_S."""
+        self._landing_counts[where] += count
+        now = time.monotonic()
+        if self._landing_log_t is None:
+            self._landing_log_t = now
+            return
+        elapsed = now - self._landing_log_t
+        if elapsed < PREFIX_LANDING_LOG_S:
+            return
+        counts = self._landing_counts
+        logger.info(
+            f"prefix landing poll: over {elapsed:.0f} s, landed loads taken up at the iteration tail "
+            f"{counts['tail']}, right before scheduling {counts['before_schedule']} (rank {mpi_rank()})"
+        )
+        self._landing_counts = defaultdict(int)
+        self._landing_log_t = now
 
     def estimate_prefix_tokens(self, request: LlmRequest, local_end: int) -> int:
         """Tokens the connector could serve beyond ``local_end``, without reserving them.
@@ -1697,9 +1802,16 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         Under attention DP a reservation belongs to one rank, so that rank
         applies its own completions; rank 0 must not broadcast its ids (they
         name nothing on the other ranks). Returns how many were applied.
+
+        With PREFIX_LANDING_POLL_ENV it first collects the loads that landed since
+        the last iteration's tail, so a load that lands between the tail and this
+        pass computes in this pass rather than the next one (rank-local here: the
+        tracker of a rank's own reservations exchanges nothing).
         """
         if not self.enable_attention_dp or not self.prefix_reservations_enabled:
             return 0
+        if self._landing_poll and self.worker is not None:
+            self._collect_landed_prefix_loads("before_schedule")
         completed = self.take_finished_prefix_loads()
         if completed:
             self.finish_prefix_loads(completed)
@@ -1724,6 +1836,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             failed = decision < 0
             load = self._prefix_loads.get(reservation_id)
             if load is None:
+                continue
+            if load.request_id in self._landing_requests:
+                # In-pass load: its request is in a batch; `settle_landings` retires it once its pass completed.
                 continue
             if reservation_id not in self._local_finished_prefix_load_ids:
                 raise RuntimeError(f"Prefix load {reservation_id} has not finished locally")
@@ -1770,6 +1885,344 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             return
         self._no_offer_request_ids.add(request.request_id)
 
+    # ---- In-pass prefix loads (connectors/landing_gate.py IN_PASS_LOADS_ENV; CTX_RUNTIME.md section 9.5) ----
+
+    def set_landing_gate(self, gate) -> None:
+        """Turn in-pass prefix loads on (the executor, once it checked they apply; rank-local, attention DP only)."""
+        self._landing_gate = gate
+
+    @property
+    def in_pass_loads_enabled(self) -> bool:
+        return self._landing_gate is not None
+
+    def keep_prefix_load_in_pass(self, request: LlmRequest) -> bool:
+        """`park_early_prefix_load`'s in-pass counterpart (bind-time prefetch): `request`, whose asynchronous prefix
+        load was just accepted, stays a schedulable first chunk and computes in this pass over its load in flight. If
+        the pass's batch does not take it, the batch start parks it like any prefetch. False (nothing changed) when
+        in-pass loads are off or no asynchronous load of it exists."""
+        if self._landing_gate is None or not any(
+            load.request_id == request.request_id and load.is_async for load in self._prefix_loads.values()
+        ):
+            return False
+        self._prefix_load_requests[request.request_id] = request
+        self._in_pass_request_ids.add(request.request_id)
+        self._landing_stats["kept"] += 1
+        return True
+
+    def _select_in_pass(self, scheduled_requests: ScheduledRequests) -> Set[int]:
+        """The requests of this batch that compute over in-pass loads: the unsettled ones from earlier passes, and the
+        first `cap_per_pass` requests kept in this bind pass (recorded for `issue_landing_tickets`; the rest of the kept
+        ones are parked at the batch start)."""
+        if self._landing_gate is None:
+            return set()
+        if not scheduled_requests.context_requests:
+            return set()  # an empty build (a parked-load dispatch, a mini-batch) keeps this pass's selection
+        computing = set()
+        selected: List[int] = []
+        cap = self._landing_gate._cap
+        for key in ("context_requests_chunking", "context_requests_last_chunk"):
+            for req in getattr(scheduled_requests, key):
+                if req.request_id in self._landing_requests:
+                    computing.add(req.request_id)
+                elif req.request_id in self._in_pass_request_ids and len(selected) < cap:
+                    selected.append(req.request_id)
+        self._in_pass_selected = selected
+        return computing | set(selected)
+
+    def issue_landing_tickets(self, scheduled_requests: ScheduledRequests) -> None:
+        """Batch start, before `take_scheduled_requests_pending_load`: if this forward's batch carries requests kept in
+        their bind pass, open a landing-gate pass for it and give each one's load a ticket, which the worker attaches in
+        `start_load_kv`. A kept request the batch did not take, or over the pass's cap, gets none and is parked."""
+        self._landing_issuing = None
+        if self._landing_open is not None:
+            self.end_landing_pass()  # the previous forward never reached `end_landing_pass` (it raised)
+        gate = self._landing_gate
+        selected, self._in_pass_selected = set(self._in_pass_selected), []
+        if gate is None or not selected:
+            return
+        kept = [
+            req
+            for key in ("context_requests_chunking", "context_requests_last_chunk")
+            for req in getattr(scheduled_requests, key)
+            if req.request_id in selected and req.request_id in self._in_pass_request_ids
+        ]
+        if len(kept) != len(selected):
+            raise RuntimeError(
+                f"KV connector rank {mpi_rank()}: {len(selected)} in-pass load(s) were reported to the connector for "
+                f"this forward but {len(kept)} are in its batch at the batch start"
+            )
+        number = gate.begin_pass()
+        tickets = {}
+        try:
+            for req in kept:
+                reservation_id = next(
+                    (
+                        rid
+                        for rid, load in self._prefix_loads.items()
+                        if load.request_id == req.request_id
+                        and load.is_async
+                        and rid not in self._dispatched_prefix_load_ids
+                    ),
+                    None,
+                )
+                ticket = gate.add_load(number, reservation_id) if reservation_id is not None else None
+                if ticket is None:
+                    continue
+                req.py_landing_ticket = ticket
+                tickets[reservation_id] = ticket
+                self._landing_requests[req.request_id] = (req, ticket, number)
+                self._in_pass_request_ids.discard(req.request_id)
+        finally:
+            # Closed now, before anything of the batch start or the forward can raise: no load joins it later. Each of
+            # its loads gets an outcome -- landed, failed, or failed unclaimed by the watchdog (a ticket whose load
+            # never went out) -- whatever becomes of its forward.
+            gate.close_pass(number)
+        self._landing_issuing = number
+        self._landing_stats["passes"] += 1
+        self._landing_stats["loads"] += len(tickets)
+        self.worker.set_landing_tickets(tickets)
+
+    def close_landing_pass(self) -> None:
+        """Batch start, after `start_load_kv`: the pass's loads are out. Its forward, enqueued next, waits for them
+        before its first decoder layer (eager) or before its graph launch (captured): the host until each is issued,
+        then the stream for their completion events."""
+        number, self._landing_issuing = self._landing_issuing, None
+        if number is None:
+            return
+        if self._landing_gate.has_loads(number):
+            self._landing_open = number
+            self._landing_waited = False
+
+    def before_graph_replay(self) -> None:
+        """Breakable prefill CUDA graphs: right before a captured forward is launched (its decoder layers' pre-hooks do
+        not run on replay)."""
+        if self._landing_open is not None:
+            self._wait_for_landing("captured")
+
+    def _wait_for_landing(self, path: str) -> None:
+        """The host waits until every load of the open pass is issued (its copies and scan enqueued, its completion
+        event recorded; a load nobody claimed in time is failed, a claimed one never issued aborts), then the stream
+        waits on those recorded events: dependencies CUDA sees, so no work of the loader can queue behind the wait."""
+        if self._landing_waited:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return  # never into a graph: the events change every forward
+        number = self._landing_open
+        stream = torch.cuda.current_stream()
+        t0 = time.monotonic()
+        events, unclaimed = self._landing_gate.wait_issued(number)
+        host_ms = (time.monotonic() - t0) * 1000.0
+        if unclaimed:
+            self.worker.report_landing_failures(unclaimed, "no loader claimed it in time (the waiting executor)")
+        began = torch.cuda.Event(enable_timing=True)
+        ended = torch.cuda.Event(enable_timing=True)
+        began.record(stream)
+        for event in events:
+            stream.wait_event(event.raw)
+        ended.record(stream)
+        self._landing_waited = True
+        self._landing_waits[number] = (began, ended, path, host_ms)
+        self._landing_stats["waits_" + path] += 1
+
+    def end_landing_pass(self) -> None:
+        """After the forward is enqueued: a forward that computed over in-flight loads without waiting for them (no
+        decoder-layer pre-hook ran and no graph replay was announced) read pages its loads may not have reached; its
+        requests are settled as failed (they restart)."""
+        number, self._landing_open = self._landing_open, None
+        if number is None or self._landing_waited:
+            return
+        self._landing_unwaited.add(number)
+        self._landing_stats["unwaited"] += 1
+        logger.error(
+            f"KV connector rank {mpi_rank()}: the forward of landing pass {number} never waited for its in-pass loads "
+            "(no decoder-layer pre-hook or graph-replay hook ran); its requests restart"
+        )
+
+    def revert_unforwarded_landing(self) -> None:
+        """The forward of the pass just issued was vetoed after its batch start: its in-pass requests did not compute,
+        so they wait outside the batch for their loads like any prefetch (the tickets still resolve; nothing waits)."""
+        number, self._landing_open = self._landing_open, None
+        if number is None:
+            return
+        for request_id, (request, ticket, issued) in list(self._landing_requests.items()):
+            if issued != number:
+                continue
+            del self._landing_requests[request_id]
+            self._landing_orphans[ticket.reservation_id] = ticket
+            request.py_landing_ticket = None
+            request.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+            self.worker.forget_landing(request_id)
+            self._landing_stats["vetoed"] += 1
+
+    def drop_landings(self, requests) -> None:
+        """The executor dropped the batches of `requests` without processing them (their forward raised, and
+        `_handle_errors` failed every active request): their passes are never settled. Each in-pass load among them is
+        retired once it has an outcome -- until then its pages are its load's (`_finish_dropped_landings`, also at every
+        iteration tail). Nothing of such a request is committed or handed off (its batch's outputs are never read), a
+        save of it is dropped by the worker unless its load landed (the pass's saves exist only if its whole forward
+        was enqueued), a termination that waited for the load completes, and a request still alive restarts."""
+        self._landing_open = None
+        for request in requests:
+            entry = self._landing_requests.pop(request.request_id, None)
+            if entry is None:
+                continue
+            self._landing_dropped[request.request_id] = entry
+            self._landing_stats["dropped"] += 1
+            number = entry[2]
+            if not any(other[2] == number for other in self._landing_requests.values()):
+                self._landing_waits.pop(number, None)
+                self._landing_unwaited.discard(number)
+        self._finish_dropped_landings()
+
+    def _finish_dropped_landings(self) -> None:
+        gate = self._landing_gate
+        for reservation_id, ticket in list(self._landing_orphans.items()):
+            if gate.outcome(ticket) is not None:
+                del self._landing_orphans[reservation_id]
+                gate.forget(reservation_id)
+        for request_id, (request, ticket, number) in list(self._landing_dropped.items()):
+            if gate.outcome(ticket) is None:
+                continue  # its load may still be writing its pages
+            del self._landing_dropped[request_id]
+            if self._in_pass_trace:
+                self._trace_landing(request, ticket, number, "dropped")
+            self._retire_landing_load(request, ticket.reservation_id, failed=True)
+            gate.forget(ticket.reservation_id)
+            request.py_landing_ticket = None
+            self.worker.forget_landing(request_id)
+            if request_id in self._deferred_load_terminations:
+                self._finished_load_terminations.append(self._deferred_load_terminations.pop(request_id))
+            elif request.state != LlmRequestState.GENERATION_COMPLETE:
+                self._landing_restarts.append(request)
+
+    def take_landing_restarts(self) -> List[LlmRequest]:
+        """Requests of a dropped batch still alive once their in-pass load was retired: the executor restarts them."""
+        restarts, self._landing_restarts = self._landing_restarts, []
+        return restarts
+
+    def landing_settled_ok(self, request: LlmRequest) -> bool:
+        """Whether `request` may be scheduled again: it has no unsettled in-pass load, or that load landed and its
+        pass's forward waited for it (its next chunk's forward then follows the bytes on the GPU)."""
+        entry = self._landing_requests.get(request.request_id)
+        if entry is None:
+            return True
+        _, ticket, number = entry
+        return number not in self._landing_unwaited and self._landing_gate.outcome(ticket) is True
+
+    def settle_landings(self, requests) -> Tuple[List[LlmRequest], List[LlmRequest], List[LlmRequest]]:
+        """Once the pass that computed over in-flight loads has completed on the GPU (its sampler event synchronized):
+        each such request among `requests` has its load's outcome. Retire those loads here (rank-local) and return
+        (landed, failed, dropped): a landed request's KV stands; a failed one computed over pages its prefix never
+        reached -- nothing of it may be stored, handed off or committed, and it restarts (the executor); a dropped one
+        failed too, but its termination was waiting for the load (it was cancelled): it leaves the batch like a failed
+        one and is handed to the termination path instead of restarting. A landed request whose termination was
+        waiting is handed to the termination path as well and stays in its batch."""
+        gate = self._landing_gate
+        landed: List[LlmRequest] = []
+        failed: List[LlmRequest] = []
+        dropped: List[LlmRequest] = []
+        if gate is None or not self._landing_requests:
+            return landed, failed, dropped
+        passes = set()
+        for request in requests:
+            entry = self._landing_requests.pop(request.request_id, None)
+            if entry is None:
+                continue
+            _, ticket, number = entry
+            passes.add(number)
+            outcome = gate.wait_outcome(ticket, LANDING_JUDGE_WAIT_S)
+            if number in self._landing_unwaited:
+                outcome = False
+            elif outcome is None:
+                logger.error(
+                    f"KV connector rank {mpi_rank()}: in-pass load {ticket.reservation_id} of request "
+                    f"{request.request_id} has no outcome after its pass completed; the request restarts"
+                )
+                outcome = False
+            if self._in_pass_trace:
+                self._trace_landing(request, ticket, number, "landed" if outcome else "failed")
+            self._retire_landing_load(request, ticket.reservation_id, failed=not outcome)
+            gate.forget(ticket.reservation_id)
+            request.py_landing_ticket = None
+            self.worker.forget_landing(request.request_id)
+            self._landing_stats["landed" if outcome else "failed"] += 1
+            if request.request_id in self._deferred_load_terminations:
+                self._finished_load_terminations.append(self._deferred_load_terminations.pop(request.request_id))
+                if not outcome:
+                    dropped.append(request)
+                continue
+            (landed if outcome else failed).append(request)
+        for number in passes:
+            if any(entry[2] == number for entry in self._landing_requests.values()):
+                continue
+            self._landing_unwaited.discard(number)
+            waits = self._landing_waits.pop(number, None)
+            if waits is not None:
+                self._landing_stall_ms.append(waits[0].elapsed_time(waits[1]))
+                self._landing_host_ms.append(waits[3])
+        self._log_landings()
+        return landed, failed, dropped
+
+    def _trace_landing(self, request: LlmRequest, ticket, number: int, outcome: str) -> None:
+        """IN_PASS_TRACE_ENV: the settled in-pass load of `request` (before its load's bookkeeping is retired)."""
+        load = self._prefix_loads.get(ticket.reservation_id)
+        span = f"[{load.start}, {load.end})" if load is not None else "[-1, -1)"
+        logger.info(
+            f"in-pass load: request {request.request_id} prompt {getattr(request, 'prompt_len', -1)} prefix {span} "
+            f"pass {number} {outcome} at {time.time():.3f} (rank {mpi_rank()})"
+        )
+
+    def _retire_landing_load(self, request: LlmRequest, reservation_id: int, failed: bool) -> None:
+        """`finish_prefix_loads`'s bookkeeping for an in-pass load, without returning its request to the context
+        state (it computed already)."""
+        load = self._prefix_loads.pop(reservation_id, None)
+        if load is not None:
+            self._release_prefix_range(request, load, load.start, load.end)
+            self._prefix_completion_tracker.forget(reservation_id)
+        self._prefix_load_requests.pop(request.request_id, None)
+        self._dispatched_prefix_load_ids.discard(reservation_id)
+        self._bound_prefix_load_ids.discard(reservation_id)
+        self._local_finished_prefix_load_ids.discard(reservation_id)
+        self._local_failed_prefix_load_ids.discard(reservation_id)
+        reoffer = reservation_id in self._reoffer_prefix_load_ids
+        self._reoffer_prefix_load_ids.discard(reservation_id)
+        if failed and reoffer:
+            self._reoffer_request_ids.add(request.request_id)
+
+    def _log_landings(self) -> None:
+        """One INFO line per PREFIX_LANDING_LOG_S: in-pass loads issued, landed, failed; waits; host and GPU wait
+        percentiles."""
+        now = time.monotonic()
+        if self._in_pass_log_t is None:
+            self._in_pass_log_t = now
+            return
+        elapsed = now - self._in_pass_log_t
+        if elapsed < PREFIX_LANDING_LOG_S:
+            return
+        stats = self._landing_stats
+
+        def percentiles(values):
+            v = sorted(values)
+            if not v:
+                return "none"
+            return (f"p50 {v[len(v) // 2]:.2f} ms, p90 {v[min(len(v) - 1, 9 * len(v) // 10)]:.2f} ms, "
+                    f"p99 {v[min(len(v) - 1, 99 * len(v) // 100)]:.2f} ms, max {v[-1]:.2f} ms")
+
+        stall = percentiles(self._landing_stall_ms)
+        host = percentiles(self._landing_host_ms)
+        logger.info(
+            f"in-pass loads (rank {mpi_rank()}): over {elapsed:.0f} s, kept {stats['kept']} (parked after all "
+            f"{stats['kept_parked']}), passes {stats['passes']} with {stats['loads']} loads, landed {stats['landed']}, "
+            f"failed {stats['failed']}, vetoed {stats['vetoed']}, dropped {stats['dropped']}, waits eager "
+            f"{stats['waits_eager']} / captured "
+            f"{stats['waits_captured']}, never waited {stats['unwaited']}; host wait for the issue per pass {host}; "
+            f"GPU wait per pass {stall}"
+        )
+        self._landing_stats = defaultdict(int)
+        self._landing_stall_ms = []
+        self._landing_host_ms = []
+        self._in_pass_log_t = now
+
     def shutdown(self) -> None:
         try:
             self.worker.shutdown()
@@ -1812,6 +2265,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = scheduler_output
 
     def layer_pre_hook(self, module, *args):
+        if self._landing_open is not None:
+            # In-pass loads: the first decoder layer of the forward waits for the pass's loads (layer 0 is a
+            # sliding-window layer that reads the loaded window pages: the wait cannot move to a later layer).
+            self._wait_for_landing("eager")
         self.worker.wait_for_layer_load(module.layer_idx, torch.cuda.current_stream())
 
     def layer_post_hook(self, module, *args):

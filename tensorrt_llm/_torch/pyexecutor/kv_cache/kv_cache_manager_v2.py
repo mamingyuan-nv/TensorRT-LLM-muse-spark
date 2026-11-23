@@ -5514,7 +5514,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self.kv_connector_manager.update_state_after_alloc(req, flat, by_group)
         req.py_connector_allocation_reported = True
 
-    def try_admit_early_prefix_load(self, req: LlmRequest, max_inflight: int) -> bool:
+    def try_admit_early_prefix_load(self, req: LlmRequest, max_inflight: int, in_pass: bool = False) -> bool:
         """Bind-time prefetch (scheduler TRTLLM_SCHED_BIND_PREFETCH): accept and park ``req`` now if its first chunk
         was just claimed with an asynchronous connector prefix reservation, instead of charging it to the forward and
         parking it after the batch is built. Called by the scheduler before the pass for a first chunk the rank sees
@@ -5527,6 +5527,10 @@ class KVCacheManagerV2(BaseResourceManager):
         completion returns it to CONTEXT_INIT holding the allocation, as for a load parked from the batch. Returns
         whether the request was parked; an accepted reservation that produced no asynchronous load (the trim left
         nothing) returns False and the request continues as an ordinary scheduled request (already reported).
+
+        ``in_pass`` (in-pass prefix loads, connectors/landing_gate.py IN_PASS_LOADS_ENV): the connector keeps the
+        request in this pass instead (``keep_prefix_load_in_pass``: it stays CONTEXT_INIT and computes over its load in
+        flight); parked as above if the connector refuses. True either way; the request's state tells which.
         """
         if (
             not self._connector_reservations_enabled()
@@ -5546,6 +5550,8 @@ class KVCacheManagerV2(BaseResourceManager):
         if not self._reserved_prefix_allocated(req, reservation):
             return False
         self._accept_connector_prefix_reservation(req, reservation)
+        if in_pass and manager.keep_prefix_load_in_pass(req):
+            return True
         return manager.park_early_prefix_load(req)
 
     def _connector_may_serve(self, req: LlmRequest) -> bool:
@@ -7672,8 +7678,10 @@ class KVCacheManagerV2(BaseResourceManager):
 
             if should_resize:
                 self._resize_context_history(req, kv_cache, req.context_current_position)
-            if should_commit:
+            if should_commit and not self.commit_held(req):
                 self.try_commit_blocks(req)
+            # Held (commit_held): its blocks are not offered for reuse until every holder let go and called
+            # commit_held_context; a failed load or a bad read-back verdict never does.
             if req.context_remaining_length == 0:
                 if self.conversation_manager is not None:
                     self.conversation_manager.save_drop_plan(req, kv_cache)
@@ -7681,6 +7689,26 @@ class KVCacheManagerV2(BaseResourceManager):
                 # the context/generation boundary so generation uses normal KV
                 # pages before the first generation allocation.
                 kv_cache.enable_swa_scratch_reuse = False
+
+    @staticmethod
+    def commit_held(req: LlmRequest) -> bool:
+        """Whether ``update_context_resources`` holds back ``req``'s block commits: its in-pass prefix load has not
+        settled (``py_landing_ticket``, connectors/landing_gate.py), or a holder named in ``py_commit_holds`` (a set
+        of reasons; e.g. the unified pool's read-back verdict, still pending under TRTLLM_KV_POOL_LANDED_AFTER_H2D)
+        has not let go. Neither attribute is set unless one of those switches is on."""
+        return getattr(req, "py_landing_ticket", None) is not None or bool(getattr(req, "py_commit_holds", None))
+
+    def commit_held_context(self, req: LlmRequest) -> None:
+        """The commit ``update_context_resources`` held back, once its last holder let go (the executor's settle of
+        an in-pass load, the pool's good verdict): what the request computed so far, as that call would have
+        committed it; nothing while another holder remains, or once the request's cache is gone."""
+        if self.commit_held(req):
+            return
+        kv_cache = self.kv_cache_map.get(req.py_request_id)
+        if kv_cache is None or not kv_cache.is_active:
+            return
+        if self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE or req.context_remaining_length == 0:
+            self.try_commit_blocks(req)
 
     def _resize_context_history(self, req: LlmRequest, kv_cache, history_length: int) -> None:
         """Advance a context cache's history marker, or raise."""

@@ -318,6 +318,28 @@ def test_the_periodic_info_line(penv):
     assert lines[0].endswith("first sight: candidate 1"), lines[0]
 
 
+def test_the_periodic_info_line_reports_the_leads_in_passes_and_seconds(penv):
+    """Bind at pass 1, landed when pass 2 looks, first chunk scheduled in pass 2: both leads are one pass. The line is
+    written as a pass starts, so pass 2's line carries the landing and pass 3's the first schedule."""
+    t = setup(penv, {})
+    a = req(t, 1, 20000, offer=16000)
+    t.s.schedule_request([a], set())
+    land(t, a)
+    t.s._lockstep_log_s = 0.0
+    with patch.object(sv2, "logger") as log:
+        out = t.s.schedule_request([a], set())
+        assert 1 in chunks(out)
+        advance(out)
+        t.s.schedule_request([a], set())
+    head = "[V2Scheduler] bind-time prefetch: over"
+    lines = [c.args[0] for c in log.info.call_args_list if c.args[0].startswith(head)]
+    assert len(lines) == 2, lines
+    assert "; bind -> land passes 1:1, p50 " in lines[0] and "bind -> first schedule passes" not in lines[0], lines[0]
+    assert "; bind -> first schedule passes 1:1, p50 " in lines[1] and "bind -> land passes" not in lines[1], lines[1]
+    # the census stays last, so readers of its tail are unaffected
+    assert all(line.rsplit("; ", 1)[-1].startswith("first sight:") for line in lines), lines
+
+
 # ---- liveness under a burst of binds (page accounting on the stand-in) ----
 
 

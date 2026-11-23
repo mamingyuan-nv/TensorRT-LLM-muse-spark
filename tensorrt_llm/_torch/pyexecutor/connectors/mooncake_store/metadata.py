@@ -125,6 +125,9 @@ class PrefixLoadTransfers:
     #: A load from another rank of this worker over NVLink instead of the store (`l1_peer.protocol.PeerLoad`,
     #: TRTLLM_KV_L1_PEER); `transfers` is then empty. None for every store load.
     peer: Optional[object] = None
+    #: The landing-gate ticket (`connectors.landing_gate.LoadTicket`) of a load whose pass computes over it while it is
+    #: in flight: the loader claims it before its first copy and reports it landed or failed. None for a parked load.
+    landing: Optional[object] = None
 
 
 @dataclass
