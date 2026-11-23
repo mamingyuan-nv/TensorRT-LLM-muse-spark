@@ -108,6 +108,11 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
              "attention and window -- their free pages, what refused admissions needed free, what its held finished "
              "requests keep; while a group is below its need the directory pulls the rank's oldest held finished "
              "chains whole"),
+    "arena_revoke": ("rank -> directory", "lever D: the owner of a device arena gives it back (its clean shutdown, its "
+                     "own writes into it stopped); answered at once, then `revoked` once nothing references its "
+                     "grains"),
+    "revoked": ("directory -> rank", "lever D: the device arena given back -- nothing references its grains any more: "
+                "its owner may unmap it"),
 }
 
 
@@ -354,6 +359,14 @@ FIELDS: Dict[str, Dict[str, str]] = {
                       "Sent when a group's free share or need moved by >= 1 % of its total, a group's shortness "
                       "(free < need) flipped, or held_finished changed, since the last report; at least every 1 s; "
                       "never two within 0.1 s"},
+    "arena_revoke": {"->dir": "arena_id: the sender's own device arena ('<machine>/gpu<d>'), its own writes into it "
+                              "stopped. No write goes there any more; the writes into it fail (the owner's at once, "
+                              "another writer's grains quarantined until it drains); its rows go, their units void "
+                              "(a row a load still reads goes at its load_done)",
+                     "answer": "status ok | refused (not a device arena of the sender), arena_id; later the push "
+                               "`revoked`. A rank that leaves meanwhile takes the arena with it (as any owner)"},
+    "revoked": {"dir->": "arena_id: nothing references its grains -- no row, write, read or quarantine: the owner may "
+                         "unmap it (the exports' push names it gone)"},
 }
 
 

@@ -93,6 +93,10 @@ Checked at the moment it happens:
             its short groups' high marks over its pages per held finished request -- whatever landed since (a
             chain that left the rank counts until a report shows its pages free, I30; LAZY_ROOM_MUTE: a rank's
             reports held back a while, its chains landing meanwhile)
+  device    lever D (World(device=True)): no window write, pre-copy or pull lands in a device arena -- only a
+            context rank's FA writes do (device_fa)
+  revoked   lever D: a device arena's grains are never used once its owner unmapped it at `revoked` -- no row left
+            there, read or written (I37)
   halfland  a chain that began landing by pull never waits for room for the rest of it: its room was reserved whole
             at its first pull (I31; but a chain larger than every destination arena, or one an unsafe pull left
             short: its quarantined grains)
@@ -135,7 +139,7 @@ from collections import deque
 
 import numpy as np
 import pytest
-from directory_fakes import FA, FP, WIN, export, kd, kp
+from directory_fakes import FA, FP, WIN, device_export, export, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -171,6 +175,10 @@ LAZY_RELEASE_STEPS = 2  # a released request's pages are free this many steps la
 #: the directory's hand older than every one of those landings
 LAZY_ROOM_MUTE = (range(100, 2000, 200), range(200, 2000, 200))
 LAZY_ROOM_MUTE_STEPS = 40
+#: Lever D (World(device=True)): a device arena's grains carry location DEVICE_LOCATION + its GPU
+#: (arena.DEVICE_LOCATION_BASE), and the step each context rank gives its device arena back (its clean shutdown)
+DEVICE_LOCATION = 1 << 16
+DEVICE_REVOKE = {"ctx:c0": 900, "ctx:c1": 1400}
 #: ... and its paced sessions (`Session.probe`), PROBE_WAIT steps at most for an end to land
 PROBES = ("land", "fast", "land", "fast", "fast", "fast")
 #: ... and the small world's: two turning once their end landed whole, so every seed supersedes an end there too (a turn
@@ -324,22 +332,30 @@ class World:
 
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
-                 pullers: str = "all", segments=None, every_source: bool = False):
+                 pullers: str = "all", segments=None, every_source: bool = False, device: bool = False):
         self.rng = random.Random(seed)
+        self.device = device  # lever D: each context rank lends its GPU's spare HBM (device_fa), and gives it back
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
         self.t = 0.0
         self.lazy = lazy  # pull_lazy: finished chains held on their ranks until a rank is short of room
         self.pull = lazy or seed % 2 == 1  # odd seeds: M1b -- the context machines' movers pull from gen HBM
         mode = "pull_lazy" if lazy else "pull" if self.pull else "d2h"
         self.d = kd.Directory(FP, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
-                              **dict(OPTS, gen_writeback=mode, **{**(LAZY_OPTS if lazy else {}), **(options or {})}))
+                              **dict(OPTS, gen_writeback=mode, **{**(LAZY_OPTS if lazy else {}),
+                                                                   **({"device_fa": True} if device else {}),
+                                                                   **(options or {})}))
         if not predict:  # every unique chain a candidate at its bind (the counter check)
             self.d._predict = lambda *args, **kw: "candidate"
         self.d.regions = {WIN: ["e4m3", "bf16"], FA: ["e4m3"]}
         self.segments = dict(ROOMY_SEGMENTS if roomy else LAZY_SEGMENTS if lazy else SEGMENTS, **(segments or {}))
         self.per = {m: self.segments[m] // NUMAS[m] for m in MACHINES}  # segments per NUMA node
-        self.arena = {m: np.zeros(self.segments[m] * GPS * GW, np.uint8) for m in MACHINES}
-        self.busy = {m: np.zeros(self.segments[m] * GPS, np.int32) for m in MACHINES}
+        # (lever D: a context machine's device arena -- its rank's GPU -- after its host nodes, a node's size)
+        lent = {m: self.per[m] if device and m in CTX_PEERS else 0 for m in MACHINES}
+        self.arena = {m: np.zeros((self.segments[m] + lent[m]) * GPS * GW, np.uint8) for m in MACHINES}
+        self.busy = {m: np.zeros((self.segments[m] + lent[m]) * GPS, np.int32) for m in MACHINES}
+        self.unmapped = set()  # lever D: (machine, location) of device arenas their owners unmapped
+        self.revoking = {}  # lever D: ctx peer -> the device arena it gives back once its writes into it ended
+        self.stopped = set()  # lever D: (machine, location) of device arenas their owners write into no more
         self.ops = {}  # (machine, grain) -> {what: count}: the copies and checks in flight on it
         self.corrupt = {m: set() for m in MACHINES}
         self._q = []  # (t, seq, kind, args): messages and timers, in time order
@@ -388,7 +404,9 @@ class World:
                                                  writeback=pullers == "all" or (m in CTX_PEERS) == (
                                                      pullers == "ctx"))})
         for m, peer in CTX_PEERS.items():
-            self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP})
+            lend = {"export": device_export(m, 0, self.per[m], GPS)} if device else {}
+            self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP,
+                             **lend})
         self.sourced = []  # per rank: whether its hello names a gen source (pulls and gen reads need one)
         for r, peer in enumerate(GEN_PEERS):
             sourced = every_source or lazy or not (r == 1 and seed % 2 == 1)  # (pull seeds: rank 1 never read)
@@ -560,10 +578,14 @@ class World:
                 elif op == "bind" and r is not None:
                     if m.get("write"):
                         self._check_handout(m["write"]["machine"], m["write"]["runs"], "a window write")
+                        if m["write"]["numa"] >= DEVICE_LOCATION:
+                            self.fail("device", f"the window write of {r.rid} goes to a device arena")
                         if m["write"]["machine"] != r.cm:
                             self.fail("local", f"the window write of {r.rid} on {r.cm} goes to {m['write']['machine']}")
                     for x in m.get("fa_write") or ():
                         self._check_handout(x[4], x[6], "a predicted-inclusive FA write")
+                        if x[5] >= DEVICE_LOCATION:
+                            self.count("device_fa_writes")
                         if x[4] != r.cm:
                             self.fail("local", f"the FA write of {r.rid} on {r.cm} goes to {x[4]}")
                         self._written(r, "ctx", range(x[2], x[2] + x[3]))
@@ -611,6 +633,8 @@ class World:
                     self.fail("lazy_eager", f"a pull of {m['rid']}, a chain never selected: pull_lazy pulls only a "
                                             "short rank's held chains")
                 self.pulled.add(m["rid"])
+                if any(run[0] >= DEVICE_LOCATION for page in m["pages"] for run in page):
+                    self.fail("device", f"a pull of {m['rid']} lands in a device arena")
                 rank, nbytes = int(m["source"]["rank"]), len(m["pages"]) * PAGE_BYTES
                 self._egress(rank, nbytes, pull=True)
                 self._pace(rank, nbytes)
@@ -757,8 +781,12 @@ class World:
         return want
 
     def _gi(self, m: str, numa: int, seg: int, off: int) -> int:
-        """A grain's index in machine `m`'s arrays: its NUMA nodes one after the other."""
-        return (int(numa) * self.per[m] + int(seg)) * GPS + int(off)
+        """A grain's index in machine `m`'s arrays: its NUMA nodes one after the other, then its device arena (lever
+        D: location 65536 + its GPU)."""
+        node = int(numa) if int(numa) < DEVICE_LOCATION else NUMAS[m] + int(numa) - DEVICE_LOCATION
+        if (m, int(numa)) in self.unmapped:
+            self.fail("revoked", f"grains of {m}'s device arena {numa} in use after its owner unmapped it")
+        return (node * self.per[m] + int(seg)) * GPS + int(off)
 
     def _page_grains(self, m: str, runs, pages: int, gpp: int):
         """Per page, the grain indices of its runs ([numa, segment, offset, count]) in `m`'s arrays."""
@@ -829,6 +857,10 @@ class World:
         return self.ask_seq
 
     def on_ctx(self, peer: str, m: dict, p: bytes) -> None:
+        if m["op"] == "copied" and "re" not in m:  # lever D: a landing in its device arena, its writer's read-back
+            return self.on_mover(peer, m, p)
+        if m["op"] == "revoked":
+            return self._unmap(peer, m)
         r = self.reqs.get(m.get("rid"))
         if r is None or r.done_ctx:
             if m["op"] == "bind" and m.get("grant"):  # an answer nobody waits for: give the grant back
@@ -998,6 +1030,11 @@ class World:
                     self.later(self.rng.randint(1, 3) + late, self._mover_sign_fa, r, lo,
                                [r.fa[b] for b in range(lo, hi)])
         for t in r.fa_write or ():  # predicted inclusive: this context rank's D2H of the new blocks
+            if (t[4], t[5]) in self.stopped:  # its device arena, given back: it writes there no more -- given up
+                self.count("device_writes_given_up")
+                self.send(r.ctx, "dir", {"op": "copied", "rid": r.rid, "tasks": [], "failed": [t[0]],
+                                         "drained": [t[0]]})
+                continue
             grs = self._page_grains(t[4], t[6], t[3], FA_GPP)
             for gr in grs:
                 self._hold(t[4], gr, 1, f"FA D2H {r.rid}")
@@ -1620,6 +1657,32 @@ class World:
                                 "regions": [["e4m3", nonfinite]], "mismatch": mismatch[:64],
                                 "mismatch_pages": len(mismatch)}, kp.pack_u64(got))
 
+    # ---- lever D: device arenas given back ----
+
+    def _revoke_tick(self, step: int) -> None:
+        """A context rank gives its device arena back (its clean shutdown) at its DEVICE_REVOKE step, once its own
+        writes into it ended: `arena_revoke`, then -- at `revoked` -- it unmaps the memory (`_unmap`)."""
+        for peer, at in DEVICE_REVOKE.items():
+            if step == at:  # it stops writing there; once its writes into it ended it gives it back
+                self.revoking[peer] = f"{peer.split(':')[1]}/gpu0"
+                self.stopped.add((peer.split(":")[1], DEVICE_LOCATION))
+        for peer, aid in list(self.revoking.items()):
+            m = aid.split("/")[0]
+            lo = self._gi(m, DEVICE_LOCATION, 0, 0)
+            if self.busy[m][lo:lo + self.per[m] * GPS].any():
+                continue  # one of its writes still runs there
+            del self.revoking[peer]
+            self.count("revokes")
+            self.send(peer, "dir", {"op": "arena_revoke", "seq": self._ask(), "arena_id": aid})
+
+    def _unmap(self, peer: str, m: dict) -> None:
+        """`revoked`: the owner unmaps its device arena -- its bytes gone; any later use of its grains is a fault."""
+        machine = m["arena_id"].split("/")[0]
+        lo = self._gi(machine, DEVICE_LOCATION, 0, 0)
+        self.arena[machine][lo * GW:(lo + self.per[machine] * GPS) * GW] = 0xEE
+        self.unmapped.add((machine, DEVICE_LOCATION))
+        self.count("revoked")
+
     # ---- sessions ----
 
     def _session_next(self, r: Req) -> None:
@@ -1748,6 +1811,8 @@ class World:
             if self.lazy:
                 self._admit_waiting()
                 self._room_tick()
+            if self.device:
+                self._revoke_tick(step)
             if step < self.steps:
                 self._probe_poll()
                 for s in self.sessions:
@@ -1896,9 +1961,25 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-@pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY and i != "I31"])
+@pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY and i not in ("I31", "I37")])
 def test_randomized_world_fails_with_each_invariant_ablated(invariant):
     _caught(invariant)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_device_world_lends_and_gives_back_device_arenas(seed):
+    """Lever D (device=True, device_fa): each context rank lends its GPU's spare HBM; its FA writes land there, its
+    loads read them, and at its DEVICE_REVOKE step it gives the arena back -- `revoked` once nothing references the
+    grains, then the memory is unmapped: never used again (revoked), no window, pre-copy or pull in it (device)."""
+    w = World(seed, device=True).run()
+    assert w.stats.get("device_fa_writes") and w.stats.get("revokes") == 2 and w.stats.get("revoked") == 2, w.stats
+    assert w.d.counts.get("arena_revoked") == 2 and not w.d._revoking
+
+
+def test_without_the_revoke_a_device_world_uses_memory_its_owner_unmapped():
+    """I37 ablated -- `revoked` at once, the arena as it was --: its rows are read, checked or written after their
+    owner unmapped them, on every seed (revoked)."""
+    assert set(_caught("I37", device=True).values()) == {"revoked"}
 
 
 @pytest.mark.parametrize("seed", SEEDS)

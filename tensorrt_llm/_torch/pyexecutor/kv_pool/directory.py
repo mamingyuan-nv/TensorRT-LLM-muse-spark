@@ -161,6 +161,8 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
       predates its release: every tick takes one more chain per landing
   I31 pulls placed segment by segment: a chain's pulls begin without room for all of it, and a full arena leaves it
       half landed (its landed parts and its held rest wait for each other)
+  I37 a revoked device arena is answered `revoked` at once, as it was: its rows still read, its writes running, new
+      ones still placed there -- in memory its owner then unmaps
 """
 
 import gc
@@ -197,7 +199,8 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31))  # (I27-I29: pool-infra's victim pages)
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 37))  # (I27-I29: pool-infra's C; I32-I33: M4's;
+#                                                                     I34-I36: M3's; I37-I39: lever D's)
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -291,6 +294,8 @@ DEFAULTS = {
     "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
     #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
+    "device_fa": False,  # lever D: a context rank's FA writes (fa_write) may go to its machine's device arenas, its
+    #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
     "debug": False,  # check_invariants() after every message and tick
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
@@ -621,6 +626,7 @@ class Directory:
         self._pull_reads: Dict[int, List[_GenCopy]] = {}  # a pull task -> the gen copies it reads
         self._resv: Dict[str, _Host] = {}  # rid -> the room reserved for the rest of its chain's pulls (I31)
         self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
+        self._revoking: Dict[Tuple[str, int], str] = {}  # lever D: device arenas given back -> their owner
         self._pull_landed_by: Dict[str, List[int]] = {}  # destination machine -> [verified pull landings, bytes]
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
@@ -680,6 +686,7 @@ class Directory:
                     raise
                 self._count("bad_message")  # a malformed message is refused; the tables are left as they were
                 self._reply(msg, REFUSED, error=f"{type(exc).__name__}: {exc}")
+        self._revoke_done()
         self._flush_notes()
         if self.debug:
             self.check_invariants()
@@ -911,17 +918,23 @@ class Directory:
         self._count("alloc_no_room")
         return None
 
-    def _writer_arenas(self, peer: Optional[str], numa_only: bool = False) -> List[Tuple[GrainArena, float]]:
-        """Where a writer's objects may go (I15: never another machine): its own machine's arenas, the NUMA node of
-        its GPU first; with `numa_only` (a pre-copy) that node's arena alone when it has one."""
+    def _writer_arenas(self, peer: Optional[str], numa_only: bool = False,
+                       device: bool = False) -> List[Tuple[GrainArena, float]]:
+        """Where a writer's objects may go (I15: never another machine): its own machine's host arenas, the NUMA node
+        of its GPU first; with `numa_only` (a pre-copy) that node's arena alone when it has one. With `device` (lever
+        D, `device_fa`: a context rank's FA writes) its machine's device arenas too: free grains weighted 3 for its
+        own GPU's (D2D), 2 for its node's host arena, 1 for the rest (another GPU's over NVLink, another node's)."""
         info = self.peers.get(peer, {})
         if "I15" in self.ablate:  # global placement by free grains: every machine with an arena
-            return [(a, 1.0) for a in self.arenas.values()]
-        mine = self._arenas_of(info.get("machine", ""))
+            return [(a, 1.0) for a in self.arenas.values() if (device or a.owner is None) and
+                    a.key not in self._revoking]
+        mine = [a for a in self._arenas_of(info.get("machine", "")) if (device or a.owner is None) and
+                a.key not in self._revoking]  # (a revoked device arena takes nothing new)
         numa = int(info.get("numa", 0))
         if numa_only and any(a.numa == numa for a in mine):
             return [(a, 1.0) for a in mine if a.numa == numa]
-        return [(a, 2.0 if a.numa == numa else 1.0) for a in mine]
+        own = info.get("arena")
+        return [(a, 3.0 if own is not None and a.arena_id == own else 2.0 if a.numa == numa else 1.0) for a in mine]
 
     # ---- the generation instances: step, quota, budget, quiet schedule, threshold ----
 
@@ -2536,7 +2549,7 @@ class Directory:
         if walk and walk[-1][1] < walk[-1][0].n:
             self._split(walk[-1][0], walk[-1][1])
         start = walk[-1][0].start + walk[-1][1] if walk else 0
-        cands = self._writer_arenas(peer)
+        cands = self._writer_arenas(peer, device=self.device_fa)  # lever D: device arenas too
         out = []
         fresh = self._new_run(req, start, CTX, now)
         for i, s in enumerate(fresh):
@@ -3696,6 +3709,7 @@ class Directory:
                 self._lazy_check(key, now)
             self._lazy_sample()
         self._plan_pulls(now)
+        self._revoke_done()
         self._flush_notes()
         if self.debug:
             self.check_invariants()
@@ -3760,8 +3774,60 @@ class Directory:
                 self._drop_win(w)
         self.arenas.pop(a.key, None)
         self._heaps.pop(a.key, None)
+        self._revoking.pop(a.key, None)
         self.exports.pop(a.arena_id, None)
         self._announce("exports", {a.arena_id: None})
+
+    def _on_arena_revoke(self, msg: dict, payload: bytes) -> None:
+        """Lever D: the owner of a device arena gives it back (its clean shutdown, its own writes into it stopped):
+        nothing new goes there; the writes into it fail -- the owner's grains free at once, another writer's
+        quarantined until it drains --; its rows go, their units void (a row a load still reads at its load_done).
+        Once nothing references its grains its owner hears `revoked` (`_revoke_done`) and may unmap it. I37 ablated:
+        `revoked` at once, the arena as it was."""
+        peer, aid = msg.get("peer"), str(msg.get("arena_id", ""))
+        a = next((x for x in self.arenas.values() if x.arena_id == aid and x.owner is not None), None)
+        if a is None or a.owner != peer:
+            self._count("refused_revoke")
+            self._reply(msg, REFUSED, error=f"{aid!r} is no device arena of {peer}")
+            return
+        self._reply(msg, OK, arena_id=aid)
+        if "I37" in self.ablate:
+            self._send(peer, {"op": "revoked", "arena_id": aid})
+            return
+        if a.key in self._revoking:
+            return
+        self._revoking[a.key] = peer
+        self._count("arena_revokes")
+        writes = [t for t in self.tasks.values() if t.arena is a]
+        checked = {id(h) for t in writes if t.state == "checking"  # a read-back still runs on them
+                   for h in [h for _, h in t.parts] + t.dropped}
+        for t in writes:
+            if self.tasks.get(t.tid) is t:  # (not failed meanwhile with a unit another one's void took)
+                self._fail(t, "arena_revoked", t.writer)
+        # its own writes stopped before it gave the arena back -- nothing lands in their grains any more; one whose
+        # read-back still runs stays quarantined until the answer (stale_landed)
+        self._unquarantine(peer, [h for h in self.quarantine.get(peer, []) if h.arena is a and id(h) not in checked])
+        for x in [x for x in self.segs.values() if x.host is not None and x.host.arena is a]:
+            if self.segs.get(x.key) is x:
+                self._lose(x, "arena_revoked")
+
+    def _revoke_done(self) -> None:
+        """Revoked device arenas nothing references any more -- no row, write, read or quarantine: their owners hear
+        `revoked`, and they leave the tables (the exports' push names them gone)."""
+        for key, owner in list(self._revoking.items()):
+            a = self.arenas.get(key)
+            if a is None:
+                del self._revoking[key]
+                continue
+            if int(((a.state != 0) & (a.state != RESERVED)).sum()):
+                continue
+            del self._revoking[key]
+            self.arenas.pop(key, None)
+            self._heaps.pop(key, None)
+            self.exports.pop(a.arena_id, None)
+            self._count("arena_revoked")
+            self._send(owner, {"op": "revoked", "arena_id": a.arena_id})
+            self._announce("exports", {a.arena_id: None})
 
     # ---- reports ----
 
@@ -4092,6 +4158,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True
+    if os.environ.get("TRTLLM_KV_POOL_DEVICE_FA", "").strip() == "1" and "device_fa" not in options:
+        options["device_fa"] = True  # lever D, read once at the start
     writeback = os.environ.get("TRTLLM_KV_POOL_GEN_WRITEBACK", "").strip()  # mover.GEN_WRITEBACK_ENV, the same
     if writeback and "gen_writeback" not in options:  # switch on every machine
         options["gen_writeback"] = writeback  # d2h | pull (M1b) | pull_lazy, read once at the start
