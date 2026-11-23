@@ -41,6 +41,17 @@ copies with an event per batch, and the source token buckets.
   their source's buckets batch by batch, and at most `max_inflight` batches are queued on the stream, so the pacing
   holds on the wire, not just at issue. No write crosses machines (M0c 2122981: the writer's own arena only), so the
   buckets pace reads.
+- `DeviceGuard`: the GPU a CudaEvents and its BatchCopier belong to, for every thread that calls them. The engine
+  thread makes them, so its current device -- the rank's GPU -- is theirs (or a `device` given). A pool thread (save
+  completer, loader, directory link, a copy thread) starts on device 0: its first runtime call there would make a
+  primary context on another rank's GPU, or fail for its memory (2143404: a gen copy thread's first
+  cudaEventCreateWithFlags ran out of memory on GPU 0, then 709s and 719). So every CudaEvents call and every submit
+  binds the calling thread first: once a thread, cudaGetDevice and, on another device, cudaSetDevice (counted as
+  `thread_binds` with the events' counts, on the stats lines; logged once a thread); after that one thread-local
+  read, no runtime call. The pool's other threads with CUDA calls bind already: RemoteArenas' import thread through
+  arena.import_export (CuMemDriver.use: its GPU's primary context made current before the first import), the
+  worker's loader threads (set_device), gen's NIXL registration thread (its on_thread); the mover's threads make no
+  runtime call (its arena's cuMem calls, the early watchdog's give-backs included, need no context).
 - `page_copies` / `plan_copies`: the copies of a page between its device regions and its grain runs (a region may
   straddle two runs when the free list is fragmented).
 - `slot_numa` / `check_slot`: a rank's NUMA node by its machine's arena export (what its hello names), and the same
@@ -49,6 +60,7 @@ CUDA (the runtime's events, l1_peer's CopyEngine) is imported lazily, when no st
 """
 
 import json
+import sys
 import threading
 import time
 from collections import deque
@@ -65,6 +77,7 @@ __all__ = [
     "BatchCopier",
     "CARD_BPS",
     "CudaEvents",
+    "DeviceGuard",
     "MACHINE_BPS",
     "MIN_BATCH_PAGES",
     "NotReady",
@@ -591,6 +604,71 @@ class SourceLimits:
 # batched copies
 
 
+def _log(level: str, text: str) -> None:
+    try:
+        from tensorrt_llm.logger import logger
+
+        getattr(logger, level)(f"[kv-pool remote] {text}")
+    except Exception:  # noqa: BLE001 - loaded by path (the mover, the GPU checks): no tensorrt_llm logger there
+        print(f"[kv-pool remote] {text}", file=sys.stderr, flush=True)
+
+
+def _ck_runtime(runtime, ret, what: str):
+    """A runtime call's value; raises on its error."""
+    err = ret[0] if isinstance(ret, tuple) else ret
+    if err != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"{what} failed: {err}")
+    return ret[1] if isinstance(ret, tuple) and len(ret) > 1 else None
+
+
+#: The (runtime, device) each thread's CUDA calls were last bound to by a DeviceGuard: one bind a thread and device
+#: (the runtime object itself, not its id: a stand-in's id may come back for another one in the tests).
+_THREAD_BOUND = threading.local()
+_BINDS_LOGGED: set = set()  # (thread name, device) already logged
+_BINDS_LOCK = threading.Lock()
+
+
+class DeviceGuard:
+    """The GPU a pool object's CUDA runtime calls go to, whichever thread makes them (module doc). `bind()` before a
+    call: a thread's first one reads its current device (cudaGetDevice) and, if it is not `device`, sets it
+    (cudaSetDevice; `on_bind()` counts it, the thread's name is logged once); after that a thread-local read decides,
+    no runtime call -- until the thread binds to another device, which binds it back on its next call here. `device`
+    None: the creating thread's current device (the engine thread's: the rank's GPU). `make` gives None for a runtime
+    stand-in without cudaGetDevice / cudaSetDevice (the CPU tests' minimal ones): nothing is bound there."""
+
+    def __init__(self, runtime, device: Optional[int] = None, on_bind: Optional[Callable[[], None]] = None):
+        self._rt = runtime
+        self.device = int(device) if device is not None else self._current()
+        self._on_bind = on_bind
+
+    @classmethod
+    def make(cls, runtime, device: Optional[int] = None,
+             on_bind: Optional[Callable[[], None]] = None) -> Optional["DeviceGuard"]:
+        if not (hasattr(runtime, "cudaGetDevice") and hasattr(runtime, "cudaSetDevice")):
+            return None
+        return cls(runtime, device, on_bind)
+
+    def _current(self) -> int:
+        return int(_ck_runtime(self._rt, self._rt.cudaGetDevice(), "cudaGetDevice"))
+
+    def bind(self) -> None:
+        bound = getattr(_THREAD_BOUND, "to", None)
+        if bound is not None and bound[0] is self._rt and bound[1] == self.device:
+            return
+        current = self._current()
+        if current != self.device:
+            _ck_runtime(self._rt, self._rt.cudaSetDevice(self.device), f"cudaSetDevice({self.device})")
+            if self._on_bind is not None:
+                self._on_bind()
+            name = threading.current_thread().name
+            with _BINDS_LOCK:
+                first = (name, self.device) not in _BINDS_LOGGED
+                _BINDS_LOGGED.add((name, self.device))
+            if first:
+                _log("info", f"thread {name}: its CUDA calls go to GPU {self.device} (it was on GPU {current})")
+        _THREAD_BOUND.to = (self._rt, self.device)
+
+
 #: CudaEvents.wait without BlockingSync: polls cudaEventQuery, sleeping POLL_FIRST_S, then twice as long each poll up
 #: to POLL_MAX_S.
 POLL_FIRST_S = 50e-6
@@ -614,11 +692,14 @@ class CudaEvents:
     because BatchCopier never touches a mark after `_complete_through` released it: a released batch is complete, so no
     wait, query or guard reads its mark again, and an event is re-recorded only once nothing waits on its last record.
 
-    `flags` names the set; `counts`: created / reused / destroyed events, waits and their polls. `runtime`, `sleep`:
-    stand-ins (tests)."""
+    Every call binds its thread to this instance's GPU first (`guard`, a DeviceGuard: `device`, else the creating
+    thread's current device), so a pool thread's first event call never lands on another rank's GPU.
+
+    `flags` names the set; `counts`: created / reused / destroyed events, waits and their polls, and the threads bound
+    to the GPU (thread_binds). `runtime`, `sleep`: stand-ins (tests)."""
 
     def __init__(self, blocking: bool = False, keep: int = KEEP_EVENTS, runtime=None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep, device: Optional[int] = None):
         if runtime is None:
             try:
                 from cuda.bindings import runtime as runtime
@@ -632,15 +713,22 @@ class CudaEvents:
         self._sleep = sleep
         self._lock = threading.Lock()
         self._free: List[Any] = []
-        self.counts = dict.fromkeys(("created", "reused", "destroyed", "waits", "polls"), 0)
+        self.counts = dict.fromkeys(("created", "reused", "destroyed", "waits", "polls", "thread_binds"), 0)
+        self.guard = DeviceGuard.make(runtime, device, on_bind=self._count_bind)
+
+    def _count_bind(self) -> None:
+        with self._lock:
+            self.counts["thread_binds"] += 1
+
+    def _bind(self) -> None:
+        if self.guard is not None:
+            self.guard.bind()
 
     def _ck(self, ret, what: str):
-        err = ret[0] if isinstance(ret, tuple) else ret
-        if err != self._rt.cudaError_t.cudaSuccess:
-            raise RuntimeError(f"{what} failed: {err}")
-        return ret[1] if isinstance(ret, tuple) and len(ret) > 1 else None
+        return _ck_runtime(self._rt, ret, what)
 
     def record(self, stream: int):
+        self._bind()
         with self._lock:
             event = self._free.pop() if self._free else None
             self.counts["created" if event is None else "reused"] += 1
@@ -650,6 +738,7 @@ class CudaEvents:
         return event
 
     def wait(self, event) -> None:
+        self._bind()
         with self._lock:
             self.counts["waits"] += 1
         if self.blocking:
@@ -665,6 +754,7 @@ class CudaEvents:
                 self.counts["polls"] += polls
 
     def query(self, event) -> bool:
+        self._bind()
         ret = self._rt.cudaEventQuery(event)
         err = ret[0] if isinstance(ret, tuple) else ret
         if err == self._rt.cudaError_t.cudaErrorNotReady:
@@ -675,6 +765,7 @@ class CudaEvents:
     def release(self, event) -> None:
         """`event`'s last record ran and nothing reads it any more: kept for the next `record` (destroyed past
         `keep`)."""
+        self._bind()
         with self._lock:
             if len(self._free) < self.keep:
                 self._free.append(event)
@@ -684,6 +775,7 @@ class CudaEvents:
 
     def close(self) -> None:
         """Destroy the free events (an event still out is its holder's to release first)."""
+        self._bind()
         with self._lock:
             events, self._free = self._free, []
             self.counts["destroyed"] += len(events)
@@ -732,10 +824,13 @@ class BatchCopier:
     Waits, queries and releases happen under one lock (no event is released while another thread waits on it);
     submits under another, re-entrant: a `then` callback may run on a submitting thread (the in-flight bound made it
     wait for an older batch) and may itself submit, e.g. a load's read-back. A ticket is `done` once none of its
-    copies is queued; a failed one is done too, with `error` set and its `then` callbacks dropped."""
+    copies is queued; a failed one is done too, with `error` set and its `then` callbacks dropped. A submit binds its
+    thread to the events' GPU (their DeviceGuard) before the engine's first copy: the copies of a pool thread go to
+    the rank's GPU too. `device`: the GPU of the default CudaEvents (else the creating thread's current device)."""
 
     def __init__(self, stream: int, *, engine=None, events=None, limits: Optional[SourceLimits] = None,
-                 batch_pages: int = 64, max_inflight: int = 4, sleep: Callable[[float], None] = time.sleep):
+                 batch_pages: int = 64, max_inflight: int = 4, sleep: Callable[[float], None] = time.sleep,
+                 device: Optional[int] = None):
         if int(batch_pages) < MIN_BATCH_PAGES:
             raise ValueError(f"batch_pages {batch_pages}: at least {MIN_BATCH_PAGES} pages per batch")
         if int(max_inflight) < 1:
@@ -746,7 +841,8 @@ class BatchCopier:
             engine = CopyEngine(batched=True)
         self.stream = int(stream)
         self._engine = engine
-        self._events = events if events is not None else CudaEvents()
+        self._events = events if events is not None else CudaEvents(device=device)
+        self._guard = getattr(self._events, "guard", None)  # (a stand-in's events have none: nothing bound)
         self.limits = limits
         self.batch_pages = int(batch_pages)
         self.max_inflight = int(max_inflight)
@@ -778,6 +874,8 @@ class BatchCopier:
         ends = np.arange(1, n + 1, dtype=np.int64) if page_ends is None else np.asarray(page_ends, np.int64).ravel()
         if n and (ends.size == 0 or ends[-1] != n or np.any(np.diff(ends) <= 0) or ends[0] <= 0):
             raise ValueError("page_ends must rise strictly to the number of copies")
+        if self._guard is not None:
+            self._guard.bind()
         with self._lock:
             self._ids += 1
             ticket = Ticket(self._ids, int(ends.size) if n else 0, int(z.sum()), source)

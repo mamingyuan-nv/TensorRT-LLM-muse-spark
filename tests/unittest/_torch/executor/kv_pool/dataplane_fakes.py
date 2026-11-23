@@ -23,6 +23,7 @@ import importlib.machinery
 import itertools
 import os
 import sys
+import threading
 from typing import Dict, List, Optional, Tuple
 
 PKG = "tensorrt_llm._torch.pyexecutor.kv_pool"
@@ -322,7 +323,10 @@ class FakeCudart:
     last record is a mark of that stream. cudaEventSynchronize runs the stream to the mark; cudaEventQuery answers
     NotReady `not_ready` times after each record, then runs the stream to the mark and answers success (the GPU got
     there). `calls` counts every call by name; `created_flags` the flags of every event created; `live` the events
-    created and not destroyed."""
+    created and not destroyed. Each thread has a current device, 0 until its cudaSetDevice (as the runtime's);
+    `on_device` is the (call, thread name, device) of every event call, `device()` the calling thread's device, and
+    `contexts` counts by device every call that makes that GPU's primary context or makes it current: each event call
+    (on the thread's device) and each cudaSetDevice (on its device); cudaGetDevice makes none."""
 
     cudaEventDisableTiming = 0x2
     cudaEventBlockingSync = 0x1
@@ -337,11 +341,33 @@ class FakeCudart:
         self.calls: Dict[str, int] = {}
         self.created_flags: Dict[int, int] = {}
         self.live: set = set()
+        self.on_device: List[Tuple[str, str, int]] = []
+        self.contexts: Dict[int, int] = {}
         self._marks: Dict[int, Tuple[Optional[int], int]] = {}
         self._ids = itertools.count(1)
+        self._thread = threading.local()
+
+    def device(self) -> int:
+        return getattr(self._thread, "device", 0)
 
     def _call(self, name: str) -> None:
         self.calls[name] = self.calls.get(name, 0) + 1
+        if name not in ("get_device", "set_device"):
+            self.on_device.append((name, threading.current_thread().name, self.device()))
+            self._context(self.device())
+
+    def _context(self, device: int) -> None:
+        self.contexts[device] = self.contexts.get(device, 0) + 1
+
+    def cudaGetDevice(self):
+        self._call("get_device")
+        return self.cudaError_t.cudaSuccess, self.device()
+
+    def cudaSetDevice(self, device):
+        self._call("set_device")
+        self._thread.device = int(device)
+        self._context(int(device))
+        return (self.cudaError_t.cudaSuccess, )
 
     def cudaEventCreateWithFlags(self, flags):
         self._call("create")

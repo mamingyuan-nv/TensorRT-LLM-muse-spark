@@ -55,6 +55,7 @@ load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import ctx_side as kc  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import mover as km  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool import protocol as kp  # noqa: E402
+from tensorrt_llm._torch.pyexecutor.kv_pool import remote as kr  # noqa: E402
 from tensorrt_llm._torch.pyexecutor.kv_pool.protocol import GRAIN_BYTES, Grains  # noqa: E402
 
 
@@ -1289,6 +1290,54 @@ def test_the_pools_own_threads_drive_lookup_bind_load_and_signing():
         assert w.reads_held() == 0 and w.violations() == []
     finally:
         w.close()
+
+
+@pytest.mark.parametrize("ablated", [False, True], ids=["guard", "ablated"])
+def test_the_pools_own_threads_and_a_loader_thread_touch_only_the_ranks_gpu(monkeypatch, ablated):
+    """threads=True, the copiers' events CUDA events made by the engine thread on GPU 2 (remote.DeviceGuard): a load
+    from a loader thread that starts on device 0, the save completer, the directory link -- every CUDA call of every
+    thread runs on GPU 2, and no other GPU ever gets a context. With the guard ablated the loader's and the pool
+    threads' calls land on GPU 0 (2143404's gen copy thread, out of memory on rank 0's GPU)."""
+    if ablated:
+        monkeypatch.setattr(kr.DeviceGuard, "bind", lambda self: None)
+    w = World(threads=True, cuda_device=2, tunables=tun(admit_wait_s=2.0, write_wait_s=2.0))
+    out = {}
+    try:
+        hashes = chain(12, 19)
+        data = w.store(hashes, 6)
+        assert w.pool.pending([(1, 1001, lambda: (hashes, 11))]) == set()
+        w.pool.note_unit(1, 12, snapshot_blocks(12), bind=False)
+        w.pool.bind(1, 0, 6, {WIN: snapshot_blocks(6)}, snapshot=snapshot_blocks(6))
+        placed = [(FA, b, b) for b in range(6)] + [(WIN, b, b) for b in snapshot_blocks(6)]
+
+        def loader():  # a worker loader thread, its device not set
+            out["device"] = w.cudart["load"].device()
+            out["result"] = w.pool.load(1, [(g, hashes[b], i) for g, b, i in placed], w.load_copier)
+
+        t = threading.Thread(target=loader, name="kvpool-loader-0")
+        t.start()
+        t.join(10)
+        assert out["device"] == 0 and out["result"].ok and all(landed(w, data, placed))
+        new = save_pass(w, 1, hashes, range(6, 12), seed=3, base=20)
+        assert wait_for(lambda: all(signatures(w).get(b) for b in new))
+    finally:
+        w.close()
+    calls = [c for rt in w.cudart.values() for c in rt.on_device]
+    threads = {name for _call, name, _device in calls}
+    assert "kvpool-loader-0" in threads and "kvpool-ctx-save-0" in threads, threads  # those threads made CUDA calls
+
+    def owner_only():
+        for name, rt in w.cudart.items():
+            others = sorted(set(rt.contexts) - {2})
+            assert not others, f"{name} copier: contexts on GPUs {others}: {[c for c in rt.on_device if c[2] != 2][:4]}"
+
+    if ablated:
+        with pytest.raises(AssertionError):
+            owner_only()
+    else:
+        owner_only()
+        binds = sum(c._events.counts["thread_binds"] for c in (w.load_copier, w.save_copier))
+        assert binds >= 2 and w.pool.stats()["events"]["disable_timing"]["thread_binds"] == binds
 
 
 @pytest.mark.parametrize("seed", range(8))
