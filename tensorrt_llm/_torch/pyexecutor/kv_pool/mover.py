@@ -1180,9 +1180,11 @@ class Mover:
             return None
         ended = threading.Event()
 
-        def all_ended() -> None:
+        def all_ended() -> None:  # (a closing mover waits no more: its follow-up gives up too, counted there)
             for e in unsafe:
-                e.wait()
+                while not e.wait(AFTER_UNSAFE_POLL_S):
+                    if self._closing.is_set():
+                        return
             ended.set()
 
         threading.Thread(target=all_ended, name="kvpool-mover-parts-ended", daemon=True).start()

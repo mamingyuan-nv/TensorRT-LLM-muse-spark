@@ -426,6 +426,28 @@ def test_an_unsafe_part_is_answered_unsafe_and_its_end_followed_up_for_that_part
         arena.close()
 
 
+def test_a_closing_mover_lets_an_unsafe_parts_wait_go_and_gives_its_follow_up_up():
+    """A part's read that never says it ended keeps no thread past the mover's close: the parts' waiter and the
+    follow-up's both go, the follow-up given up (pulls.land abandoned), nothing more said."""
+    source = PartSource(unsafe_at={1})
+    arena, _export, mover = rig(source)
+    heard = []
+    try:
+        _data, sigs = held(source, range(4))
+        task = mover.submit(chain_pull(list(range(4)), [[0, 2], [2, 2]]), sigs, trusted=True,
+                            replies=[lambda op, f, p: heard.append(dict(f))])
+        assert task.done.wait(10) and heard[0]["pull"] == "unsafe"
+    finally:
+        mover.close()  # its read never ended
+        arena.close()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (any(t.name == "kvpool-mover-parts-ended" for t in threading.enumerate())
+                                           or not mover.stats()["pulls"]["land"]["abandoned"]):
+        time.sleep(0.01)
+    assert not any(t.name == "kvpool-mover-parts-ended" for t in threading.enumerate())
+    assert mover.stats()["pulls"]["land"]["abandoned"] == 1 and len(heard) == 1
+
+
 def test_a_chain_pull_out_of_time_fails_its_parts_unread_and_parts_are_checked_as_given():
     source = PartSource()
     arena, _export, mover = rig(source)
