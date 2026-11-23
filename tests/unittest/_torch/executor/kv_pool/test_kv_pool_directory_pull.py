@@ -29,7 +29,10 @@ and a mover whose hello export said `writeback` executes them (here a fake one: 
 - Pulls yield to reads: a pull takes its bytes only while the gen GPU's bucket stays at least half full; at most
   pull_inflight_bytes per destination; round-robin over the gen ranks; a mover that leaves gives its pulls back.
 - The budget loop sets the pull rate: at most P (the instance's budget, kept under the egress ceiling) per gen GPU,
-  none in the instance's quiet part -- while reads go on there, counted (`gen_reads_in_quiet_bytes`)."""
+  none in the instance's quiet part -- while reads go on there, counted (`gen_reads_in_quiet_bytes`).
+- A chain's first pull reserves room for all of it (I31): its later pulls take their grains there, a failed one gives
+  them back, a chain no arena takes whole waits whole (nothing of it lands), and a chain that went keeps nothing.
+  Verified landings are counted per destination machine."""
 
 __extra_import_path__ = ["."]
 
@@ -312,3 +315,51 @@ def test_the_stats_line_shows_the_time_and_every_arenas_fill():
     assert st["arenas"]["m0/0"] == {"free": 128, "total": 128, "reserved": 0}
     handed(p)
     assert p.d.stats()["arenas"]["m0/0"]["free"] < 128  # the window
+
+
+def reserved(p: Pool) -> int:
+    return p.d.stats()["pull_reserved_pages"]
+
+
+def test_a_chains_first_pull_reserves_room_for_all_of_it():
+    """One pull in flight a destination (4 MiB): the chain's second segment waits for it, but its room is the chain's
+    since the first pull -- reserved, nobody else's --; it is pulled into it, and nothing stays reserved."""
+    p = pool(pull_inflight_bytes=4 * MIB)
+    handed(p)
+    free = p.d.arenas[("m0", 0)].free
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    first = pulls(p)
+    assert len(first) == 1 and reserved(p) == 4 and p.d.counts["pull_chains_reserved"] == 1
+    assert p.d.arenas[("m0", 0)].free == free - 16 and p.d.orphan_bytes() == 0  # both segments' grains, taken
+    landed(p, first[0][0])
+    second = pulls(p)[1][0]
+    assert reserved(p) == 0 and p.d.arenas[("m0", 0)].free == free - 16  # into the reserved grains
+    landed(p, second)
+    assert p.d.stats()["pull_landed_by"] == {"m0": {"tasks": 2, "bytes": 8 * PAGE}}
+
+
+def test_a_failed_pull_gives_its_grains_back_to_its_chains_reservation():
+    p = pool(pull_inflight_bytes=4 * MIB)
+    handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    free = p.d.arenas[("m0", 0)].free
+    m, _ = pulls(p)[0]
+    p.box.clear()
+    landed(p, m, how="failed", ok=False)
+    (second, _), = pulls(p)  # the next in the queue, from the reservation; the failed one's grains back in it
+    assert second["source"]["pages"] == [54, 55, 56, 57] and reserved(p) == 4
+    assert p.d.arenas[("m0", 0)].free == free and p.d.orphan_bytes() == 0
+    landed(p, second)
+    (again, _), = [x for x in pulls(p) if x[0]["task"] != second["task"]]
+    assert again["source"]["pages"] == [50, 51, 52, 53] and reserved(p) == 0  # pulled again into its own grains
+    assert p.d.arenas[("m0", 0)].free == free
+
+
+def test_a_chain_that_went_keeps_nothing_reserved():
+    p = pool(pull_inflight_bytes=4 * MIB)
+    handed(p)
+    p.gen_end("r1", generation=3, pages={"1": list(range(50, 58))})
+    assert reserved(p) == 4
+    p.lost("r1")
+    p.tick(0.0)
+    assert reserved(p) == 0 and p.d.orphan_bytes() == 0

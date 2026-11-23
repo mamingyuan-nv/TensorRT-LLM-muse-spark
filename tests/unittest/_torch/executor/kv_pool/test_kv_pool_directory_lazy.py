@@ -205,6 +205,21 @@ def test_a_held_segment_whose_sig_never_comes_is_given_up_as_a_pre_copy_check_wo
     assert p.seg(c, 0) is None and p.plan("r1")["left"] == 0 and pulls(p) == []
 
 
+@pytest.mark.parametrize("ablate", [(), ("I31", )])
+def test_a_chain_no_arena_takes_whole_waits_whole(ablate):
+    """28 blocks (56 grains) for m0's 64, the window holding 14 of them, and nothing evictable (a held chain is never
+    given up): nothing of it is pulled -- it waits, held, counted --, where one segment at a time (I31 ablated) lands
+    the first six and leaves it half landed, the rest with nowhere to go."""
+    p = Pool(ablate, gen_writeback="pull_lazy", pullers=("m0", ), quiet_s=0.0, segments=1, gps=64)
+    finished(p, "r1", n=28)
+    room(p, free=5, held=1, held_pages=28)
+    if ablate:
+        assert len(pulls(p)) == 6 and p.d.counts.get("pull_no_room") and not p.d.counts.get("pull_chains_reserved")
+    else:
+        assert pulls(p) == [] and p.d.counts["pull_chain_waits"] >= 1 and p.d.stats()["pull_reserved_pages"] == 0
+        assert p.seg(chain("r1", 28), 0).owner == "gen" and p.d.counts["lazy_pull_chains"] == 1
+
+
 def test_a_held_chain_is_never_given_up_for_room():
     """The room valve takes the oldest unit still landing -- never one whose parts its rank holds in pull_lazy: no
     "no room" path drops held pages (a pull waits for host eviction instead)."""

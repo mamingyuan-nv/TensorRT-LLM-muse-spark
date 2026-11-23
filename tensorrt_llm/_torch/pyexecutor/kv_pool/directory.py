@@ -95,7 +95,12 @@ host owns the blocks and the rank releases them on a task-0 row (the task is not
 source is void; refused / failed -> the grains are free at once; unsafe, or no answer by the deadline -> they stay
 quarantined to that mover until its last word on the task or its link closes. Pulled again, and after `max_attempts`
 pre-copied by the rank. A plan counts the blocks being pulled in `left`: the rank holds them and asks again, after
-the decode's expected end, until they landed.
+the decode's expected end, until they landed. A chain's first pull reserves room for all of the chain still to pull
+in one destination arena (`_resv`; after evicting there, the room valve as for any pull): its segments' pulls take
+their grains from that reservation, and a failed one gives them back -- so a chain never ends half landed, its landed
+parts unevictable (their end is not whole) and its rest with nowhere to go (I31). A chain no arena takes whole waits
+(held, or pending), counted (pull_chain_waits); one larger than every destination arena goes segment by segment
+(pull_chain_oversize). Verified landings are counted per destination machine (pull_landed_by).
 
 Lazy write-back (`gen_writeback` pull_lazy; the coordinator 11-22, the colleague's measured mechanism). A finished
 chain stays on its generation rank as the one copy -- held there, readable through gen_reads -- until the rank needs
@@ -154,6 +159,8 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
   I26 pull_lazy selects a short rank's newest held chains first
   I30 pull_lazy's selection forgets a chain once it left its rank (landed, voided), though the room report in hand
       predates its release: every tick takes one more chain per landing
+  I31 pulls placed segment by segment: a chain's pulls begin without room for all of it, and a full arena leaves it
+      half landed (its landed parts and its held rest wait for each other)
 """
 
 import gc
@@ -190,7 +197,7 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30))  # (I27-I29: pool-infra's victim pages)
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31))  # (I27-I29: pool-infra's victim pages)
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -612,6 +619,9 @@ class Directory:
         self.egress = GenEgress(self.gen_egress_bps, self.gen_egress_burst, clock)  # per gen GPU, all readers
         self._pull_queue: Dict[str, deque] = {}  # gen "instance/rank" -> its segments waiting for a pull (M1b)
         self._pull_reads: Dict[int, List[_GenCopy]] = {}  # a pull task -> the gen copies it reads
+        self._resv: Dict[str, _Host] = {}  # rid -> the room reserved for the rest of its chain's pulls (I31)
+        self._by_segment: set = set()  # rids whose chain is larger than every destination arena: segment by segment
+        self._pull_landed_by: Dict[str, List[int]] = {}  # destination machine -> [verified pull landings, bytes]
         self._pull_rr = 0
         self._pull_b: Dict[str, List[float]] = {}  # gen "instance/rank" -> [tokens, at]: its pulls at the budget P
         self._room: Dict[str, dict] = {}  # pull_lazy: gen "instance/rank" -> its last `room`
@@ -872,8 +882,9 @@ class Directory:
             own = self._own(u)
             if any(x.move_by is not None or (x.host is not None and x.host.readers) for x in own):
                 continue
-            if self.gen_writeback == "pull_lazy" and any(x.owner == GEN for x in own):
-                continue  # held on its rank, the one copy: never given up for room (pulls wait for eviction)
+            if self.gen_writeback == "pull_lazy" and any(x.owner == GEN and self._pull_only(x, held=True, unsigned=True)
+                                                         for x in own):
+                continue  # held on its rank (or to be), the one copy: never given up for room (pulls wait for room)
             if not any(x.host is not None for x in own) and u.win.host is None:
                 continue  # nothing of it in the host: giving it up frees nothing
             if arenas and not any(self._touches(u, a) for a in arenas):
@@ -1208,6 +1219,8 @@ class Directory:
         for hosts in self.quarantine.values():
             for h in hosts:
                 mark(h)
+        for h in self._resv.values():
+            mark(h)
         return ref
 
     def orphan_bytes(self) -> int:
@@ -1488,8 +1501,9 @@ class Directory:
         """`s` leaves the tables (`why`: its miss reason's cause, remembered for the lookups that will miss it)."""
         if self.gen_writeback == "pull_lazy" and s.owner == GEN and s.rid is not None and self.segs.get(s.key) is s:
             q = self.reqs.get(s.rid)
-            if q is not None and q.ended:  # a held finished chain's: the world checks why
-                self._event("lazy_drop", rid=s.rid, start=s.start, n=s.n, cause=why)
+            if q is not None and q.ended and self._pull_only(s, held=True, unsigned=True):
+                self._event("lazy_drop", rid=s.rid, start=s.start, n=s.n, cause=why)  # a held chain's: the world
+                #                                                                       checks why
         if s.owner == GEN and s.state != LEAVING:
             self._backlog_add(s, -s.n)
         if self.segs.get(s.key) is s:
@@ -1776,6 +1790,8 @@ class Directory:
         req = self.reqs.pop(rid, None)
         if req is not None:
             req.dead = True
+        self._resv_free(rid)  # nothing of it is pulled any more
+        self._by_segment.discard(rid)
         if "I8" in self.ablate:
             return
         self.tombs[rid] = (now, why)
@@ -3150,14 +3166,16 @@ class Directory:
         return {i["machine"]: p for p, i in self.peers.items() if i["role"] == "mover" and i.get("writeback")
                 and self.movers.get(i["machine"]) == p and self._arenas_of(i["machine"])}
 
-    def _pull_only(self, s: _Seg, held: bool = False) -> bool:
+    def _pull_only(self, s: _Seg, held: bool = False, unsigned: bool = False) -> bool:
         """In pull mode a gen-owned segment of a rank with a gen source is the movers' to pull while some mover
         pulls -- never the rank's to push as well -- unless its pulls kept failing (then it is pre-copied). `held`
         (pull_lazy's plans): so is one whose writer sig is not in yet while its chain is not selected -- held on its
-        rank with the rest of the chain, the one copy; selected and still unsigned, it is pre-copied as in pull."""
+        rank with the rest of the chain, the one copy; selected and still unsigned, it is pre-copied as in pull.
+        `unsigned` (a reservation's size, `_chain_rest`): whatever its sig -- one that comes takes its room there."""
         if self.gen_writeback not in PULL_MODES or s.gen is None or s.attempt >= self.max_attempts:
             return False
-        if not s.full() and not (held and self.gen_writeback == "pull_lazy" and not self._pull_wanted(s)):
+        if not s.full() and not unsigned and not (held and self.gen_writeback == "pull_lazy" and
+                                                  not self._pull_wanted(s)):
             return False  # (unsigned: the pull could not be checked -- the rank's own pre-copy waits for its sig)
         if not self.peers.get(self.gen_peers.get((str(s.gen[0]), int(s.gen[1]))), {}).get("gen_source"):
             return False
@@ -3171,6 +3189,7 @@ class Directory:
         ranks: into the pulling mover's own machine (I15) with the most free grains and less than
         `pull_inflight_bytes` in flight; each takes its bytes from its gen GPU's egress only if the bucket stays at
         least half full (a gen_reads grant, the next turn's first token, never waits for a pull)."""
+        self._resv_trim()
         pullers = self._pullers()
         if not pullers or not self._pull_queue:
             return
@@ -3182,6 +3201,7 @@ class Directory:
         self._pull_rr = (self._pull_rr + 1) % len(keys)
         keys = keys[self._pull_rr:] + keys[:self._pull_rr]
         busy = set()
+        waiting: Dict[str, set] = {}  # gen -> chains that wait whole now (the ones behind them go first)
         while len(busy) < len(keys):
             for key in keys:
                 if key in busy:
@@ -3210,16 +3230,33 @@ class Directory:
                     continue
                 dests = [(a, 1.0) for m in sorted(pullers) if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes
                          for a in self._arenas_of(m) if a.owner is None]
-                # no room after evicting there: the room valve (ends still landing fill the destinations, and only
-                # these pulls would land them) -- else wait
-                got = self._alloc(dests, s.n, self.fa_grains, valve=s.rid) if dests else None
-                if got is None:
-                    busy.add(key)
-                    continue
-                arena, runs = got
-                if not self._pullable(s):  # the valve gave up its own end meanwhile
-                    arena.release(runs)
-                    continue
+                resv = self._resv.get(s.rid)
+                if resv is not None and (resv.arena.machine not in pullers or resv.pages < s.n):
+                    self._resv_free(s.rid)  # its mover left, or an unsafe pull's grains are quarantined: anew
+                    resv = None
+                if resv is not None:  # its part of the room its chain's first pull reserved
+                    if inflight.get(resv.arena.machine, 0) + nbytes > self.pull_inflight_bytes:
+                        busy.add(key)
+                        continue
+                    arena, runs = resv.arena, self._resv_take(s.rid, s.n)
+                else:
+                    # no room after evicting there: the room valve (ends still landing fill the destinations, and
+                    # only these pulls would land them) -- else wait
+                    got = self._place_chain(s, dests) if dests else None
+                    if got is None:
+                        waits = waiting.setdefault(key, set())
+                        waits.add(s.rid)
+                        behind = [x for x in q if x.rid not in waits]
+                        if not dests or not behind:
+                            busy.add(key)
+                            continue
+                        q.rotate(-q.index(behind[0]))  # no head-of-line block: a chain that fits, or that has
+                        continue  # its room reserved, goes while this one waits whole
+                    arena, runs = got
+                    if not self._pullable(s):  # the valve gave up its own end meanwhile
+                        self._resv_free(s.rid)
+                        arena.release(runs)
+                        continue
                 q.popleft()
                 self._pull_b[key] = [self._pull_level(key, inst, now) - nbytes, now]
                 self.egress.take(key, nbytes, now)
@@ -3237,6 +3274,101 @@ class Directory:
     def _pullable(self, s: _Seg) -> bool:
         return (self.segs.get(s.key) is s and s.owner == GEN and s.task is None and s.gencopy is not None
                 and s.gencopy.live and s.attempt < self.max_attempts and s.full())
+
+    # ---- a chain's room, reserved whole at its first pull (I31) ----
+
+    def _chain_rest(self, rid: str) -> int:
+        """The pages of `rid`'s chain the movers may still pull: its gen-owned segments without a task, whatever
+        their sig (one that comes is pulled; one pre-copied instead takes a task and leaves the count)."""
+        req = self.reqs.get(rid)
+        if req is None or req.dead:
+            return 0
+        return sum(x.n for x in self._gen_owned(req) if x.task is None and self._pull_only(x, unsigned=True))
+
+    def _place_chain(self, s: _Seg, dests):
+        """(arena, runs) for the pull of `s`, the first of its chain's (or one its reservation no longer covers): room
+        for all of the chain still to pull in one destination arena -- the rest reserved for its later segments --,
+        else None: the chain waits whole (pull_chain_waits) and nothing of it lands meanwhile. A chain larger than
+        every destination arena goes segment by segment (pull_chain_oversize). I31 ablated: room for `s` alone."""
+        need = max(s.n, self._chain_rest(s.rid))
+        whole = "I31" not in self.ablate and s.rid not in self._by_segment and \
+            need * self.fa_grains <= max(a.total for a, _ in dests)
+        if "I31" not in self.ablate and not whole and s.rid not in self._by_segment:
+            self._count("pull_chain_oversize")
+            self._by_segment.add(s.rid)  # (and stays so: its first segments may land before the rest would fit)
+        got = self._alloc(dests, need if whole else s.n, self.fa_grains, valve=s.rid)
+        if got is None:
+            self._count("pull_chain_waits" if whole else "pull_no_room")
+            self._event("pull_no_room", rid=s.rid, start=s.start, n=s.n, chain=need if whole else 0,
+                        oversize="I31" not in self.ablate and not whole)
+            return None
+        arena, runs = got
+        if whole and need > s.n:
+            mine, rest = self._split_runs(runs, s.n * self.fa_grains)
+            self._resv[s.rid] = _Host(arena, rest, need - s.n, self.fa_grains, G_WRITING,
+                                      self._pullers().get(arena.machine, ""))
+            arena.set_state(rest, CODE[G_WRITING])
+            self._count("pull_chains_reserved")
+            runs = mine
+        return arena, runs
+
+    @staticmethod
+    def _split_runs(runs, grains: int):
+        """(the first `grains` grains of `runs`, the rest), runs cut where needed."""
+        mine, rest, left = [], [], int(grains)
+        for seg, off, n in runs:
+            if left >= n:
+                mine.append((seg, off, n))
+                left -= n
+            elif left > 0:
+                mine.append((seg, off, left))
+                rest.append((seg, off + left, n - left))
+                left = 0
+            else:
+                rest.append((seg, off, n))
+        return mine, rest
+
+    def _resv_take(self, rid: str, pages: int):
+        """`pages` pages of `rid`'s reservation, for a pull of its chain (the entry goes when empty)."""
+        h = self._resv[rid]
+        mine, h.runs = self._split_runs(h.runs, pages * h.gpp)
+        h.pages -= pages
+        if h.pages <= 0:
+            del self._resv[rid]
+        return mine
+
+    def _resv_free(self, rid: str) -> None:
+        h = self._resv.pop(rid, None)
+        if h is not None and h.runs:
+            h.arena.release(h.runs)
+
+    def _resv_give(self, rid: str, h: _Host) -> bool:
+        """A failed pull's grains (nothing writes them: refused or failed) back to its chain's reservation -- its retry
+        takes them there --, if it still has one in their arena or none. False: let go as usual."""
+        if "I31" in self.ablate or h.state != G_WRITING or h.readers or h.inflight or self._chain_rest(rid) <= 0:
+            return False
+        r = self._resv.get(rid)
+        if r is None:
+            self._resv[rid] = _Host(h.arena, list(h.runs), h.pages, h.gpp, G_WRITING, h.writer)
+        elif r.arena is h.arena:
+            r.runs, r.pages = r.runs + list(h.runs), r.pages + h.pages
+        else:
+            return False
+        h.state, h.obj = G_FREE, None  # (its grains stay written-for: the reservation's now)
+        return True
+
+    def _resv_trim(self) -> None:
+        """Reservations no bigger than what their chains may still pull: the rest back to the free list (a chain that
+        landed, gave way, or went for its own reasons keeps nothing)."""
+        for rid in list(self._resv):
+            h = self._resv[rid]
+            extra = h.pages - self._chain_rest(rid)
+            if extra >= h.pages:
+                self._resv_free(rid)
+            elif extra > 0:
+                rest, h.runs = self._split_runs(h.runs, extra * h.gpp)
+                h.pages -= extra
+                h.arena.release(rest)
 
     def _pull_task(self, s: _Seg, arena: GrainArena, runs, mover: str, now: float) -> None:
         req = self.reqs[s.rid]
@@ -3277,6 +3409,9 @@ class Directory:
         cps = self._pull_reads.pop(t.tid, [])  # its read of the rank's pages is over (or its bytes are not used)
         if how == "read" and verdict == "accept":
             self._count("pull_landed")
+            by = self._pull_landed_by.setdefault(t.arena.machine, [0, 0])
+            by[0] += 1
+            by[1] += t.count * self.fa_page_bytes
             gen = next((o.gen for o, _ in t.parts if o.gen is not None), None)
             self._apply(t)
             for cp in cps:
@@ -3293,7 +3428,8 @@ class Directory:
                 self._quarantine(h, t.writer, t.rid)
             else:
                 self._landed_io(h)
-                self._let_go(h)
+                if how == "read" or not self._resv_give(t.rid, h):
+                    self._let_go(h)
         for o in current:
             if how == "read":
                 self._lose(o, "pull_bad")
@@ -3662,6 +3798,8 @@ class Directory:
                 "evicted_young_hist_s": self._young_hist(ages), "read_bps": self.read_rates(),
                 "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
                 "gen_egress": self.egress.stats(),
+                "pull_landed_by": {m: {"tasks": n, "bytes": b} for m, (n, b) in sorted(self._pull_landed_by.items())},
+                "pull_reserved_pages": sum(h.pages for h in self._resv.values()),
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
                 "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
                 "counts": dict(sorted(counts.items()))}
@@ -3749,6 +3887,9 @@ class Directory:
                 if id(h) not in seen:
                     assert h.state == G_QUARANTINED, f"quarantine of {to}: host {h.state}"
                     mark(h, f"quarantine of {to}")
+        for rid, h in self._resv.items():
+            assert h.state == G_WRITING and h.pages > 0 and rid in self.reqs, f"pull reservation of {rid}"
+            mark(h, f"pull reservation of {rid}")
         if not self.ablate:  # the generation ranks' backlog is their registered pages that did not land
             want: Dict[Tuple[str, int], int] = {}
             for x in self.segs.values():
