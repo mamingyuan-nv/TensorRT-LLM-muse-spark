@@ -27,8 +27,9 @@ Four task kinds, each over whole pages given as grain runs of this machine's are
 - `pull` (a context rank's load of pages a generation rank's HBM holds, a bind's gen_reads): the mover reads them
   into that rank's landing pad through its GenSource (`NixlPullSource`: the NIC, its own NIXL agent), then the same
   comparison; answer `verified` with `pull` "read" (the check's verdict is the answer's), "refused" (not attempted),
-  "failed" (nothing more is written) or "unsafe" (the read may still write the pad: the rank never reuses that
-  slice). Only the pads are ever written (`pull_areas`); only a checked piece is copied H2D by the rank.
+  "failed" (nothing more is written) or "unsafe" (the read may still write the pad: the rank keeps that slice out;
+  with `ends`, a `pull_ended` follows once the read has ended, and the slice goes back then). Only the pads are ever
+  written (`pull_areas`); only a checked piece is copied H2D by the rank.
   With `land` (M1b's write-back, TRTLLM_KV_POOL_GEN_WRITEBACK=pull; only the directory orders it) the pull reads a
   generation rank's finished blocks into arena grains the directory reserved for them -- never a rank area -- and
   is answered `landed` to the directory for every outcome: only `ok` lets the owner change, "unsafe" grains are
@@ -38,7 +39,7 @@ Four task kinds, each over whole pages given as grain runs of this machine's are
   once any of a transfer's requests failed, and letting go of its handle stops no RDMA READ the NIC posted -- so it is
   "unsafe": its destination stays quarantined until the mover closed the endpoints to that generation rank (UCX
   flushes their queue pairs: nothing of them writes after that) and let go of the transfer, then says so (the land
-  pull's follow-up `landed` pull "failed"; a pad slice stays retired).
+  pull's follow-up `landed` pull "failed"; the pad pull's `pull_ended`, to its rank alone).
 One pass per page: each piece is hashed and then scanned while it is still in cache -- in C, a job's pages in one
 call with the interpreter lock released (fastpass: python-xxhash's own XXH3, bit-exact), or by numpy when the C pass
 cannot be had (said; it checks the same, slower). The scan reads every
@@ -154,7 +155,7 @@ __all__ = [
 TASK_KINDS = ("sign", "land", "readback", "pull")
 #: The answers, protocol messages all (protocol.MESSAGES): sign -> sig (full attention) / win_landed (a window
 #: group), land -> landed, readback and pull -> verified.
-RESULT_OPS = ("sig", "win_landed", "landed", "verified")
+RESULT_OPS = ("sig", "win_landed", "landed", "verified", "pull_ended")
 CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
 PULL_MISMATCH_LOGS = 32  # pulls with pages not their signatures said in full on stderr, then every power of two
@@ -370,6 +371,8 @@ def layout_doc(layout: PoolLayout) -> dict:
 #: After the endpoints of an unsafe read's peer are closed, this long more before its destination is said free (the
 #: close flushes their queue pairs; a margin for a reply already on the wire).
 FLUSH_S = 1.0
+#: How often an unsafe read's follow-up (Mover._after_unsafe) looks whether the mover is closing while it waits.
+AFTER_UNSAFE_POLL_S = 0.5
 
 
 def read_may_still_write(state: str) -> bool:
@@ -914,6 +917,7 @@ class _Task:
     pull: str = "refused"  # a pull's PULL_STATES
     read_s: float = 0.0
     trusted: bool = False  # submitted by the directory (a land pull is taken from it alone)
+    ends: bool = False  # a pad pull answered unsafe whose read says when it ended: a `pull_ended` follows
 
 
 class Mover:
@@ -971,9 +975,12 @@ class Mover:
         self.reserved = [tuple(int(x) for x in run) for run in reserved]
         self._pulls = ThreadPoolExecutor(max_workers=max(1, int(pull_threads)), thread_name_prefix="kvpool-mover-pull")
         self._connects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvpool-mover-connect")
+        #: queue_s: waited for a pull thread, summed; ended: unsafe reads followed up once they ended; abandoned:
+        #: follow-ups given up -- the read never said it ended within the limit, or the mover closed first
         self._pull_stats = {"read": 0, "failed": 0, "unsafe": 0, "refused": 0, "bytes": 0, "read_s": 0.0,
-                            "queue_s": 0.0}  # queue_s: waited for a pull thread, summed
-        self._land_stats = dict(self._pull_stats, ended=0)  # the land pulls (write-back), apart from the pads'
+                            "queue_s": 0.0, "ended": 0, "abandoned": 0}
+        self._land_stats = dict(self._pull_stats)  # the land pulls (write-back), apart from the pads'
+        self._closing = threading.Event()  # close(): an unsafe read's follow-up waits no more
         self._latency = {False: Latency(), True: Latency()}  # by land: arrival to answer (LATENCY_EDGES_MS)
 
     def _pull_counts(self, task: "_Task") -> dict:
@@ -1075,8 +1082,10 @@ class Mover:
             if task.pull == "read":
                 counts["bytes"] += len(task.pieces) * task.plan.page_bytes
         if task.pull != "read":
+            land = bool(task.header.get("land"))
+            task.ends = ended is not None and not land
             self._finish(task)
-            if ended is not None and task.header.get("land") and task.trusted:
+            if ended is not None and (task.trusted or not land):
                 self._after_unsafe(task, ended)  # after its unsafe answer went out, never before
             return
         try:
@@ -1095,21 +1104,37 @@ class Mover:
         return "unsafe" if isinstance(exc, PadUnsafe) else "failed"
 
     def _after_unsafe(self, task: _Task, ended: threading.Event, limit_s: float = 3600.0) -> None:
-        """A land pull answered unsafe: once its read has really ended (`ended`), one more `landed` for the task --
-        pull "failed" -- so the directory frees the grains it quarantined (no read writes them any more)."""
+        """A pull answered unsafe, once its read has really ended (`ended`; given up at `limit_s` or the mover's
+        close): a land pull's one more `landed` for the task -- pull "failed" -- so the directory frees the grains it
+        quarantined; a pad pull's `pull_ended` -- pull still "unsafe", so the directory never hears it --, so its rank
+        gives the slice back. No read writes either any more."""
         h = task.header
+        land = bool(h.get("land"))
 
         def wait() -> None:
-            if not ended.wait(float(limit_s)):
-                return
+            deadline = time.monotonic() + float(limit_s)
+            while not self._closing.is_set() and time.monotonic() < deadline:
+                if ended.wait(AFTER_UNSAFE_POLL_S):
+                    break
+            if self._closing.is_set() or not ended.is_set():  # it never ended in time, or the mover closes
+                with self._lock:
+                    self._pull_counts(task)["abandoned"] += 1
+                return  # nothing is said: the grains / the slice stay out
             fields = {"task": h.get("task"), "rid": h.get("rid"), "version": h.get("version"), "group": h.get("group"),
-                      "pages": len(h.get("pages") or ()), "mover": self.machine, "pull": "failed", "land": True,
-                      "ok": False, "error": "pull: the read answered unsafe has ended; nothing writes its grains now"}
+                      "pages": len(h.get("pages") or ()), "mover": self.machine, "ok": False}
+            if land:
+                op = "landed"
+                fields.update(pull="failed", land=True,
+                              error="pull: the read answered unsafe has ended; nothing writes its grains now")
+            else:
+                op = "pull_ended"
+                fields.update(pull="unsafe", ended=True,
+                              error="pull: the read answered unsafe has ended; nothing writes its pad slice now")
             with self._lock:
-                self._land_stats["ended"] += 1
+                self._pull_counts(task)["ended"] += 1
             for reply in task.replies:
                 try:
-                    reply("landed", fields, b"")
+                    reply(op, fields, b"")
                 except Exception as exc:  # noqa: BLE001 - one broken receiver must not keep it from the others
                     print(f"[kv-pool mover] the follow-up of task {h.get('task')} failed: {exc!r}", file=sys.stderr,
                           flush=True)
@@ -1137,9 +1162,10 @@ class Mover:
         return any(n == int(r[0]) and s == int(r[1]) and int(r[2]) < o + c and o < int(r[2]) + int(r[3])
                    for n, s, o, c in self.reserved for r in runs)
 
-    def run(self, header: dict, payload: bytes = b"", timeout: Optional[float] = None) -> Tuple[str, dict, bytes]:
-        """`submit` and wait: the answer (op, fields, payload)."""
-        task = self.submit(header, payload)
+    def run(self, header: dict, payload: bytes = b"", timeout: Optional[float] = None,
+            replies: Sequence[Reply] = ()) -> Tuple[str, dict, bytes]:
+        """`submit` and wait: the answer (op, fields, payload); `replies` get it too, and any follow-up."""
+        task = self.submit(header, payload, replies)
         if not task.done.wait(timeout):
             raise MoverError(f"task {header.get('task')} did not finish in {timeout} s")
         return task.answer
@@ -1243,6 +1269,8 @@ class Mover:
             fields.update(pull=task.pull, read_s=round(task.read_s, 6))
             if h.get("land"):  # only the directory's land pulls are its business, whatever their outcome
                 fields["land"] = bool(task.trusted)
+            if task.ends:  # (MoverLink keeps the rank's callback for the follow-up)
+                fields["ends"] = True
         if task.error:
             fields.update(ok=False, error=task.error)
         else:
@@ -1364,6 +1392,7 @@ class Mover:
         return out
 
     def close(self) -> None:
+        self._closing.set()
         self._connects.shutdown(wait=True)
         self._pulls.shutdown(wait=True)
         for pool in self._pools.values():
@@ -1984,8 +2013,8 @@ class MoverLink:
                 return
             header, payload, _ = got
             op = header.pop("op")
-            with self._lock:
-                cb = self._waiting.pop(header.get("task"), None)
+            with self._lock:  # an answer with `ends` keeps its callback for the `pull_ended` that follows
+                cb = (self._waiting.get if header.get("ends") else self._waiting.pop)(header.get("task"), None)
             if cb is None:
                 self.unclaimed.append((op, header, payload))
             else:

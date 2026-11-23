@@ -87,6 +87,8 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
     "load_done": ("ctx loader (copy events complete) -> directory", "read count -1"),
     "verified": ("ctx mover -> ctx engine, directory", "the read-back verdict; a mismatch fails the request and voids "
                  "its unit"),
+    "pull_ended": ("ctx mover -> ctx engine", "a pad pull answered unsafe (with `ends`): its read has ended -- nothing "
+                   "of it writes the landing pad slice any more, the rank gives it back"),
     "sig": ("ctx mover -> directory", "writer-side signatures of newly computed FA blocks, per request"),
     "win_landed": ("ctx mover -> directory", "a window snapshot / rewind tail landed in this machine's arena, "
                    "signed and scanned"),
@@ -310,6 +312,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                           "gen_reads piece checked in the landing pad before any use -- a failure voids the SOURCE "
                           "unit's objects and counts gen_read_bad, never verify_bad on the reader's request), ok, "
                           "mismatch, mismatch_pages (page indices in grant order: FA pages, then window pages)"},
+    "pull_ended": {"->engine": "task (the pad pull's, answered `verified` pull unsafe with `ends`), rid, group, pages, "
+                             "mover, pull unsafe, ended, ok false, error; the directory never hears it"},
     "sig": {"->dir": "the mover's result of signing new FA blocks: rid, group, pages, meta {first: block ordinal of "
                      "the first page}, ok, nonfinite; payload: 8 B per page (never registered unless ok)"},
     "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "

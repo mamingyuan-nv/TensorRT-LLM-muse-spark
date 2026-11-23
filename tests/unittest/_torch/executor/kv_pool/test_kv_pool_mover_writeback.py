@@ -306,14 +306,14 @@ def test_once_an_unsafe_land_pull_really_ended_the_directory_hears_it_failed(tmp
         assert (op1, first["pull"], first["ok"]) == ("landed", "unsafe", False)
         assert (op2, then["task"], then["pull"], then["ok"], then["land"]) == ("landed", 30, "failed", False, True)
         assert "has ended" in then["error"] and mover.stats()["pulls"]["land"]["ended"] == 1
-        # a pad pull that was unsafe: the rank retires its slice; nothing follows, nothing to the directory
+        # a pad pull that was unsafe: its follow-up is the rank's alone (`pull_ended`), nothing to the directory
         source.unsafe = 1
         pad = km.pad_areas(export)[0]
         _, fields, _ = mover.run(dict(writeback([1], runs=[[[pad[0], pad[1], pad[2], 1]]], task=31), land=False),
                                  sigs[:8], timeout=10)
-        assert fields["pull"] == "unsafe" and not fields.get("land")
+        assert fields["pull"] == "unsafe" and not fields.get("land") and fields["ends"]
         time.sleep(0.5)
-        assert len(told) == 2 and mover.stats()["pulls"]["land"]["ended"] == 1
+        assert len(told) == 2 and mover.stats()["pulls"]["land"]["ended"] == 1 and mover.stats()["pulls"]["ended"] == 1
     finally:
         server.close()
         mover.close()

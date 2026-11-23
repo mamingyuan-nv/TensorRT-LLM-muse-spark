@@ -1303,8 +1303,8 @@ class CtxPool:
             "drained_late", "handoffs", "handoff_void", "handoff_no_peer", "handoff_extra_peers", "released",
             "kept", "kept_dropped", "evicted_states", "over_cap", "end_mismatch", "remote_task_refused",
             "targets_returned", "gen_read_loads", "gen_read_pages", "gen_read_bytes", "gen_read_pieces",
-            "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "pad_retired", "reference_compared",
-            "reference_bad",
+            "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "pad_retired", "pad_recovered",
+            "reference_compared", "reference_bad",
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
             "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
             "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart", "load_unmappable",
@@ -2197,7 +2197,7 @@ class CtxPool:
         the directory from the mover itself (its `verified`, meta stage "pad": the source's objects are voided there,
         this request's new end stays acceptable). A slice the mover may still write is never reused: one whose answer
         did not come in time is freed by its late answer, one whose read the mover could not stop (`pull` "unsafe")
-        is never freed (`pad_retired`)."""
+        is retired (`pad_retired`) until the mover's `pull_ended` says that read has ended (`pad_recovered`)."""
         if not items:
             return [], None
         self.counts["gen_read_loads"] += 1
@@ -2225,10 +2225,10 @@ class CtxPool:
         failure = None
 
         def free(p: dict, abandon: bool = False) -> None:
-            """The piece's slice back, once: now if the mover answered, else (`abandon`) with its late answer; never
-            when the answer says the read may still write it."""
+            """The piece's slice back, once: now if the mover answered, else (`abandon`) with its late answer; while
+            the answer says the read may still write it, retired -- back with the mover's `pull_ended`."""
             with p["lock"]:
-                hold = self._pad_may_still_write(p["done"].is_set(), p["fields"])
+                hold = self._pad_may_still_write(p["done"].is_set(), p["fields"], p["ended"])
                 if abandon and not p["done"].is_set() and hold:
                     p["abandoned"] = True
                     return
@@ -2236,13 +2236,23 @@ class CtxPool:
                     return
                 p["freed"] = True
                 unsafe = hold and p["done"].is_set()
+                p["retired"] = unsafe
             if unsafe:
                 with self._lock:
                     self.counts["pad_retired"] += 1
                 _warn(self.counts["pad_retired"], f"rank {self.rank}: a pull of {p['source']}'s HBM "
-                      "may still write its landing pad slice: that slice is retired")
+                      "may still write its landing pad slice: that slice is retired"
+                      + (" until the read has ended" if (p["fields"] or {}).get("ends") else ""))
             else:
                 self.pad.release(p["region"])
+
+        def ended(p: dict) -> None:
+            """The mover's `pull_ended`: the piece's read, answered unsafe, has ended -- a retired slice back."""
+            with p["lock"]:
+                p["ended"] = True
+                back, p["retired"] = p["retired"], False
+            if back:
+                self._pad_after_ended(p["region"])
 
         def finish(p: dict) -> Optional[tuple]:
             started = self._clock()
@@ -2323,9 +2333,13 @@ class CtxPool:
                 group = key[3] if victim else self.fa_group
                 source = f"{key[1]}/{key[2]}" if victim else f"{key[0]}/{key[1]}"
                 p = {"piece": piece, "key": key, "region": region, "done": threading.Event(), "fields": None,
-                     "abandoned": False, "freed": False, "lock": threading.Lock(), "group": group, "source": source}
+                     "abandoned": False, "freed": False, "retired": False, "ended": False, "lock": threading.Lock(),
+                     "group": group, "source": source}
 
                 def on_result(op, fields, _payload, p=p):
+                    if op == "pull_ended":  # after an answer with `ends`: its read has ended
+                        ended(p)
+                        return
                     with p["lock"]:
                         p["fields"] = fields
                         p["done"].set()
@@ -2364,11 +2378,19 @@ class CtxPool:
         return tickets, failure
 
     @staticmethod
-    def _pad_may_still_write(answered: bool, fields: Optional[Mapping[str, Any]]) -> bool:
+    def _pad_may_still_write(answered: bool, fields: Optional[Mapping[str, Any]], ended: bool = False) -> bool:
         """Whether the mover may still write a pull's pad slice: no answer yet (a loader that gave up waiting frees it
-        with the late answer), or an answer saying its read may still land (`pull` "unsafe": retired). The CPU world's
-        ablation patches this: such a slice goes back at once."""
-        return not answered or (fields or {}).get("pull") == "unsafe"
+        with the late answer), or an answer saying its read may still land (`pull` "unsafe": retired) and no
+        `pull_ended` since. The CPU world's ablation patches this: such a slice goes back at once."""
+        return not answered or ((fields or {}).get("pull") == "unsafe" and not ended)
+
+    def _pad_after_ended(self, region: Any) -> None:
+        """A slice retired for a read answered unsafe, back once the mover's `pull_ended` says that read has ended
+        (its endpoints closed, its transfer let go: nothing of it writes any more). Counted `pad_recovered`. The CPU
+        world's ablation patches this: the slice stays retired."""
+        self.pad.release(region)
+        with self._lock:
+            self.counts["pad_recovered"] += 1
 
     def _pad_after_h2d(self, region: Any) -> Callable[[Any], None]:
         """The `then` of a checked piece's H2D copies: its pad slice back once they ran. The CPU world's ablation
@@ -3877,6 +3899,7 @@ class CtxPool:
                 "load_check_ms": ms["load_verdict"], "gen_read_bytes": self.counts["gen_read_bytes"],
                 "gen_read_pad_s": round(self.wait_s["gen_read"], 3), "gen_read_bad": self.counts["gen_read_bad"],
                 "gen_read_loads": self.counts["gen_read_loads"], "pad_retired": self.counts["pad_retired"],
+                "pad_recovered": self.counts["pad_recovered"],
                 "reference_compared": self.counts["reference_compared"], "reference_bad": self.counts["reference_bad"],
                 "recomputed_owned_blocks": sum(self.recomputed_owned.values()),
                 "recomputed_owned_by_reason": dict(self.recomputed_owned),
