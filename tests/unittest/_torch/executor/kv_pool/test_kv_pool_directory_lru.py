@@ -69,9 +69,10 @@ class _Win:  # (no host copy: what an eviction of the stand-in frees is the test
     host = None
 
 
-class _Unit:  # (its place in the LRU, `order`, its last use: no small-end demotion without a layout)
+class _Unit:  # (its place in the LRU, `order`, its last use: no small-end demotion without a layout, not demoted)
     def __init__(self, last_use: float):
         self.last_use, self.order, self.win, self.path, self.uid = last_use, last_use, _Win(), [], id(self)
+        self.demoted = None
 
 
 @pytest.mark.parametrize("gap, near, first", [(5.0, False, "m0"), (5.0, True, "m1"), (20.0, True, "m0")])

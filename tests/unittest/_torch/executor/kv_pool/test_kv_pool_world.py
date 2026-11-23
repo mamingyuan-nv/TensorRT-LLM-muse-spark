@@ -1060,10 +1060,11 @@ class World:
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
                  load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False,
                  pad_h2d_fails: bool = False, pad_faults: bool = False, pull_parts: bool = False,
-                 gen_lost_ack: Optional[bool] = None, local_tree: bool = False):
+                 gen_lost_ack: Optional[bool] = None, local_tree: bool = False, early_demote: bool = False):
         """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
         several segments of one chain, the real Mover answering a verdict a part. `local_tree`: the local-tree arm
-        (the module doc)."""
+        (the module doc). `early_demote` (#4, off by default in the pool: its own arm -- it moves what the LRU takes,
+        and with it the other arms' exposure)."""
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
@@ -1117,7 +1118,8 @@ class World:
         self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t,
                               ablate=self.ablate - frozenset(WORLD_ABLATIONS),
                               precopy_gibps=self.gibps, load_is_move=self.m4, **OPTS,
-                              **(LAZY_OPTS if self.lazy else {}), **({"pull_parts": True} if self.pull_parts else {}))
+                              **(LAZY_OPTS if self.lazy else {}), **({"pull_parts": True} if self.pull_parts else {}),
+                              **({"early_demote": True} if early_demote else {}))
         self.readbacks: Dict[str, List[bool]] = {}  # rid -> its read-backs' verdicts, as the movers answered them
         self.ctx_said: Dict[str, set] = {}  # rid -> what its context rank sent of lost / handoff (M4's checks)
         #: the M4 arm: each page-freeing path twice more, on requests whose pages are the one copy of what they moved
@@ -1128,6 +1130,7 @@ class World:
         self.lazy_ended: Dict[str, float] = {}  # pull_lazy: rid -> when the directory took its first gen_end
         self.lazy_under: Dict[str, tuple] = {}  # pull_lazy: gen "g/<rank>" -> (its room in hand, selections since)
         self.use: Dict[bytes, float] = {}
+        self.demoted_keys = set()  # ends demoted (early_demote), as the events say: their LRU order is earlier
         #: rid -> the segments a bind of it marked to move at its hand-off (key -> (start, blocks, grant)), until its
         #: hand-off or lost -- or, for one its grant's load did not write (outside the load_done's `used`), that
         #: load_done (I60: its mark and pin let go there)
@@ -1606,19 +1609,27 @@ class World:
                         self.fail("numa", f"pre-copy task {t[0]} of {dest} lands on NUMA {t[5]}: its GPU's node is "
                                           f"{g.numa}")
 
+    def _lru_age(self, key: bytes) -> float:
+        """An end's place in the pool's LRU as this world sees it: its last use, demote_predecessor_s earlier while it
+        is an early-demoted predecessor (early_demote: the demote / restore events)."""
+        return self.use.get(key, -1.0) - (self.d.demote_predecessor_s if key in self.demoted_keys else 0.0)
+
     def _event(self, kind: str, e: dict) -> None:
-        if kind == "evict":
-            mine = self.use.get(e["key"], -1.0)
-            others = [self.use.get(k, -1.0) for k in e["alts"]]
+        if kind == "evict":  # (first: its place in the LRU is the one it had while it was evictable -- demoted or not)
+            mine = self._lru_age(e["key"])
+            others = [self._lru_age(k) for k in e["alts"]]
             if others and mine > min(others) + 1e-9:
                 self.fail("lru", f"evicted an end last used at {mine:.2f} while one last used at {min(others):.2f} "
                                  f"was evictable ({e['how']})")
+        if kind in ("demote", "restore", "void", "evict", "supersede"):  # (an end demoted, or not any more)
+            (self.demoted_keys.add if kind == "demote" else self.demoted_keys.discard)(e["key"])
+        if kind == "evict":
             for rid, keys in self.pinned.items():
                 if keys.keys() & set(e["removed"]):
                     self.fail("pin", f"evicted a segment {rid} moves at its hand-off, before the hand-off")
             self.count("evictions")
         elif kind == "supersede":
-            if e["by_pending"]:
+            if e["by_pending"] and "I53" not in self.ablate:  # (early_demote: demoted then, superseded once landed)
                 self.fail("supersede", f"the end at {e['end']} was deleted for one with {e['by_pending']} parts "
                                        "still landing")
             self.count("supersedes")
@@ -2800,6 +2811,21 @@ def lost_ack_hit(w: "World") -> bool:
             and w.stats.get("lost_answered", 0) >= 1 and not w.stats.get("gen_lost_held_timeout"))
 
 
+#: The early-demotion arms: d2h, and pull_lazy with M4 (its keepers' gen moves: the stale-queue case of 0080327c17)
+DEMOTE_ARMS = {"d2h": {}, "lazy-m4": {"gen_writeback": "pull_lazy", "load_is_move": True}}
+
+
+@pytest.mark.parametrize("arm", sorted(DEMOTE_ARMS))
+@pytest.mark.parametrize("topology", ("g1", "dep16"))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_early_demote_world_keeps_every_invariant(seed, topology, arm):
+    """Early demotion (#4) on, d2h and pull_lazy with M4: every check holds -- among them `lru` (a demoted
+    predecessor ordered demote_predecessor_s earlier, as the directory's demote / restore events say) and
+    `supersede` (an end goes only for a successor landed whole) --, and ends were demoted."""
+    w = World(seed, topology=topology, early_demote=True, **DEMOTE_ARMS[arm]).run()
+    assert w.d.counts.get("early_demoted"), dict(sorted(w.d.counts.items()))
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_g1_world_keeps_every_invariant(seed):
     w = World(seed).run()
@@ -3311,6 +3337,8 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                          "check of its own for it: the directory world's chase world catches it on every seed",
                   "I52": "no prefill here outlasts the write deadline: the directory world's long-prefill world "
                          "catches it on every seed",
+                  "I53": "this world has no check of its own for a lost successor's predecessor: the directory "
+                         "world's recover world catches it on every seed",
                   "I54": "no device arena here: the unit test and the device arm's cancel-during-read-back cases "
                          "catch it",
                   "I56": "this world has no check of its own for a context rank's write that found no room: the "
