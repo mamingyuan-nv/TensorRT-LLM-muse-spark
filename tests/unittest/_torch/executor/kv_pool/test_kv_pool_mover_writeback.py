@@ -337,3 +337,139 @@ def test_a_nixl_read_given_up_as_unsafe_is_watched_until_it_really_ended():
         assert src.counts.get("unsafe_ended", 0) == int(ends) and src.counts["endpoint_resets"] == 1
         assert ("removed", "kvpool-gen-g-0") in box[0].remotes
         src.close()  # stops a watcher still waiting: its destination stays given up
+
+
+class PartSource(FakeGenSource):
+    """FakeGenSource whose reads are counted: the k-th read raises if k is in `fail_at`, may still write (PadUnsafe,
+    its end the shared `read_end`) if in `unsafe_at`, and finds one bit off in its first page if in `flip_at`."""
+
+    def __init__(self, fail_at=(), unsafe_at=(), flip_at=()):
+        super().__init__()
+        self.n, self.fail_at, self.unsafe_at, self.flip_at = 0, set(fail_at), set(unsafe_at), set(flip_at)
+        self.read_end = threading.Event()
+
+    def read(self, instance, rank, generation, pages, dsts, timeout_s):
+        k, self.n = self.n, self.n + 1
+        if k in self.unsafe_at:
+            self.reads.append((instance, int(rank), int(generation), list(pages)))
+            raise km.PadUnsafe("an injected read that could not be stopped", ended=self.read_end)
+        self.fail += int(k in self.fail_at)
+        self.flip += int(k in self.flip_at)
+        return super().read(instance, rank, generation, pages, dsts, timeout_s)
+
+
+def chain_pull(gen_pages, parts, task=21, timeout_s=5.0):
+    """The directory's order of one chain in parts (81_PULL_PER_CHAIN_NOTE): blocks `gen_pages`, a grain each in
+    segment 0, `parts` [[first_block, count], ...] in order."""
+    return dict(writeback(gen_pages, task=task), parts=[list(p) for p in parts], timeout_s=timeout_s)
+
+
+def test_a_chains_land_pull_reads_part_by_part_and_answers_one_verdict_a_part(monkeypatch):
+    """Three parts (blocks 40-42, 43-44, 45), reads of at most two pages (PULL_READ_BYTES): part 0 in two reads,
+    none spanning two parts; one `landed` with every part's verdict, the top-level fields an old directory reads."""
+    monkeypatch.setattr(km, "PULL_READ_BYTES", 2 * PAGE)
+    source = PartSource()
+    arena, _export, mover = rig(source)
+    try:
+        data, sigs = held(source, range(6))
+        op, fields, _ = run_trusted(mover, chain_pull(list(range(6)), [[40, 3], [43, 2], [45, 1]]), sigs)
+        assert op == "landed" and fields["ok"] and fields["pull"] == "read" and fields["mismatch_pages"] == 0
+        assert fields["parts"] == [[40, 3, "read", True, 0], [43, 2, "read", True, 0], [45, 1, "read", True, 0]]
+        assert [r[3] for r in source.reads] == [[0, 1], [2], [3, 4], [5]]  # never across a part
+        assert [grain(arena, [0, 0, 2 * j, 1]) for j in range(6)] == [data[p] for p in range(6)]
+        land = mover.stats()["pulls"]["land"]
+        assert (land["read"], land["part_tasks"], land["part_reads"], land["parts"]["read"]) == (1, 1, 4, 3)
+        assert land["bytes"] == 6 * PAGE
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_one_bad_part_voids_only_itself():
+    """Part 1's read fails, part 2's first page breaks a bit on its way: part 0 lands ok, part 1 failed (never
+    checked), part 2 read but a mismatch -- each its own verdict; the task's top level: the worst (failed), not ok."""
+    source = PartSource(fail_at={1}, flip_at={2})
+    arena, _export, mover = rig(source)
+    try:
+        data, sigs = held(source, range(5))
+        _, fields, _ = run_trusted(mover, chain_pull(list(range(5)), [[0, 2], [2, 2], [4, 1]]), sigs)
+        assert fields["parts"] == [[0, 2, "read", True, 0], [2, 2, "failed", False, 0], [4, 1, "read", False, 1]]
+        assert fields["pull"] == "failed" and not fields["ok"] and fields["mismatch"] == [4] and fields["error"]
+        assert [grain(arena, [0, 0, 2 * j, 1]) for j in (0, 1)] == [data[0], data[1]]  # part 0 landed as read
+        assert fields["bytes"] == 3 * PAGE  # what was read and checked: parts 0 and 2
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_an_unsafe_part_is_answered_unsafe_and_its_end_followed_up_for_that_part_alone():
+    source = PartSource(unsafe_at={1})
+    arena, _export, mover = rig(source)
+    heard = []
+    try:
+        _data, sigs = held(source, range(4))
+        task = mover.submit(chain_pull(list(range(4)), [[0, 2], [2, 2]]), sigs, trusted=True,
+                            replies=[lambda op, f, p: heard.append(dict(f))])
+        assert task.done.wait(10)
+        first = heard[0]
+        assert first["pull"] == "unsafe" and first["parts"] == [[0, 2, "read", True, 0], [2, 2, "unsafe", False, 0]]
+        assert len(heard) == 1
+        source.read_end.set()  # the unstoppable read really ended
+        for _ in range(200):
+            if len(heard) == 2:
+                break
+            time.sleep(0.01)
+        assert heard[1]["pull"] == "failed" and heard[1]["parts"] == [[2, 2, "failed", False, 0]]
+        assert mover.stats()["unsafe"]["land"] == 1  # the unsafe part, counted on its path
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_closing_mover_lets_an_unsafe_parts_wait_go_and_gives_its_follow_up_up():
+    """A part's read that never says it ended keeps no thread past the mover's close: the parts' waiter and the
+    follow-up's both go, the follow-up given up (pulls.land abandoned), nothing more said."""
+    source = PartSource(unsafe_at={1})
+    arena, _export, mover = rig(source)
+    heard = []
+    try:
+        _data, sigs = held(source, range(4))
+        task = mover.submit(chain_pull(list(range(4)), [[0, 2], [2, 2]]), sigs, trusted=True,
+                            replies=[lambda op, f, p: heard.append(dict(f))])
+        assert task.done.wait(10) and heard[0]["pull"] == "unsafe"
+    finally:
+        mover.close()  # its read never ended
+        arena.close()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (any(t.name == "kvpool-mover-parts-ended" for t in threading.enumerate())
+                                           or not mover.stats()["pulls"]["land"]["abandoned"]):
+        time.sleep(0.01)
+    assert not any(t.name == "kvpool-mover-parts-ended" for t in threading.enumerate())
+    assert mover.stats()["pulls"]["land"]["abandoned"] == 1 and len(heard) == 1
+
+
+def test_a_chain_pull_out_of_time_fails_its_parts_unread_and_parts_are_checked_as_given():
+    source = PartSource()
+    arena, _export, mover = rig(source)
+    try:
+        _data, sigs = held(source, range(3))
+        _, fields, _ = run_trusted(mover, chain_pull(list(range(3)), [[0, 2], [2, 1]], timeout_s=1e-9), sigs)
+        assert fields["pull"] == "failed" and [p[2] for p in fields["parts"]] == ["failed", "failed"]
+        assert source.reads == [] and not fields["ok"]
+        _, bad, _ = run_trusted(mover, chain_pull(list(range(3)), [[0, 2]], task=22), sigs)  # 2 blocks of 3
+        assert bad["error"].startswith("refused") and bad["pull"] == "refused"
+        pad = dict(chain_pull(list(range(3)), [[0, 3]], task=23), land=False)  # parts are a land pull's
+        assert mover.run(pad, sigs, timeout=10)[1]["error"].startswith("refused")
+    finally:
+        mover.close()
+        arena.close()
+
+
+def test_a_mover_that_pulls_says_it_takes_chains_in_parts_at_hello():
+    arena = ka.AnonArena.create("m0", {0: 4 * SEG}, segment_bytes=SEG, lock=False)
+    try:
+        export = km.hello_export(arena, dict(mover_config(2, 2, pad_grains=4), gen_source={"kind": "nixl"}))
+        assert export["pull_parts"] is True
+        assert "pull_parts" not in km.hello_export(arena, mover_config(2, 2, pad_grains=4))
+    finally:
+        arena.close()

@@ -437,7 +437,8 @@ class World:
             self._dir(f"mv:{m}", {"op": "hello", "seq": 0, "role": "mover", "machine": m, "fingerprint": FP,
                                   "export": dict(export(m, self.per[m], GPS, numas=self.numas[m]),
                                                  writeback=pullers == "all" or (m in CTX_PEERS) == (
-                                                     pullers == "ctx"))})
+                                                     pullers == "ctx"),
+                                                 pull_parts=bool((options or {}).get("pull_parts")))})
         for m, peer in CTX_PEERS.items():
             lend = {"export": device_export(m, 0, self.per[m], GPS)} if device else {}
             self._dir(peer, {"op": "hello", "seq": 0, "role": "ctx", "machine": m, "numa": 0, "fingerprint": FP,
@@ -729,9 +730,9 @@ class World:
     def _egress(self, rank: int, nbytes: int, pull: bool = False) -> None:
         """The gen GPU's egress as the world counts it: within rate x window + burst, all readers together; a pull
         leaves at least half of the burst (reads first)."""
-        level, at = self.egress.get(rank, (OPTS["gen_egress_burst"], self.t))
-        level = min(OPTS["gen_egress_burst"], level + (self.t - at) * OPTS["gen_egress_bps"]) - nbytes
-        if level < (OPTS["gen_egress_burst"] / 2 if pull else 0) - 1e-6:
+        level, at = self.egress.get(rank, (self.d.egress.burst, self.t))
+        level = min(self.d.egress.burst, level + (self.t - at) * self.d.egress.rate) - nbytes
+        if level < (self.d.egress.burst / 2 if pull else 0) - 1e-6:
             self.fail("egress", f"gen rank {rank}'s {'pulls' if pull else 'reads'} exceed "
                                 f"{OPTS['gen_egress_bps']:.0f} B/s x the window + {OPTS['gen_egress_burst']:.0f} B "
                                 f"(level {level:.0f} B after)")
@@ -1765,11 +1766,19 @@ class World:
 
     @staticmethod
     def _pull_answer(m: dict, how: str, ok: bool, mismatch, datas) -> dict:
-        return {"op": "landed", "task": m["task"], "rid": m["rid"], "version": m["version"], "group": m["group"],
-                "pages": len(m["pages"]), "ok": ok, "pull": how, "mismatch": mismatch[:64],
-                "mismatch_pages": len(mismatch), "bad": [], "bad_pages": 0,
-                "nonfinite": sum(nan_fa(x) for x in datas), "regions": [["e4m3", 0]], "read_s": 0.01,
-                "mover": m["machine"]}
+        out = {"op": "landed", "task": m["task"], "rid": m["rid"], "version": m["version"], "group": m["group"],
+               "pages": len(m["pages"]), "ok": ok, "pull": how, "mismatch": mismatch[:64],
+               "mismatch_pages": len(mismatch), "bad": [], "bad_pages": 0,
+               "nonfinite": sum(nan_fa(x) for x in datas), "regions": [["e4m3", 0]], "read_s": 0.01,
+               "mover": m["machine"]}
+        if m.get("parts"):  # item 7: a verdict per part (a mismatching page fails its own part only)
+            rows, off = [], 0
+            for first, count in m["parts"]:
+                bad = sum(1 for i in mismatch if off <= i < off + count)
+                rows.append([first, count, how, ok or (how == "read" and not bad), bad])
+                off += count
+            out["parts"] = rows
+        return out
 
     def _mover_land(self, peer: str, m: dict, want, grs) -> None:
         machine = m["machine"]
@@ -2283,3 +2292,24 @@ def test_a_chain_rest_cache_that_misses_its_rows_changes_seen(monkeypatch):
     world = PLAN_WORLDS["pull_every_event"]
     cold = dict(world, options=dict(world["options"], pull_plan_cache=False))
     assert any(_plans(seed=seed, **cold) != _plans(seed=seed, **world) for seed in SEEDS)
+
+
+
+#: Item 7 (note 81): the pulling world with multi-part pulls (pull_parts; every mover says so), against a segment a
+#: task -- every check holds either way.
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_pull_world_with_multi_part_pulls_keeps_every_invariant_with_fewer_tasks(seed):
+    """Every seed pulling, multi-part pulls on: every check holds (a part's own verdict: a corrupted page voids its
+    part, the task's other parts land; a part a split cut since the order takes the verdict of the part it was in),
+    multi-part tasks go out, and each task carries at least 1.4x the blocks of a segment a task (fewer landed
+    messages for the same pulled blocks). Both arms with a 48 MiB egress burst: a task leaves half of it to reads."""
+    big = {"gen_egress_burst": float(48 << 20)}  # (a task leaves the bucket half full: 24 MiB, several segments)
+    on = World(seed, pull=True, options=dict(big, pull_parts=True)).run()
+    off = World(seed, pull=True, options=big).run()
+    c, d = on.d.counts, off.d.counts
+    assert c.get("pull_parts_tasks", 0) > 0 and not d.get("pull_parts_tasks"), c
+    per_on = c["pull_bytes"] / c["pull_tasks"]
+    per_off = d["pull_bytes"] / d["pull_tasks"]
+    print(f"\n[parts] seed {seed}: {c['pull_tasks']} tasks ({per_on / PAGE_BYTES:.2f} blocks each) on, "
+          f"{d['pull_tasks']} ({per_off / PAGE_BYTES:.2f}) off; parts {c.get('pull_parts_segments')}")
+    assert per_on > 1.4 * per_off

@@ -428,6 +428,13 @@ DEFAULTS = {
     "pull_plan_gap_s": 0.01,  # pulls are planned at every tick and, from a landing, a hand-off, a gen_end or a room,
     #                           only once this long after the last plan (0: at every one of those, as before -- 270
     #                           plans a second at stage 1, each one replanning every rank and reservation)
+    "pull_parts": False,  # item 7 (note 81): a pull task covers up to pull_parts_bytes of one chain -- consecutive
+    #                       segments of one source rank into its reservation -- for a mover whose hello export says
+    #                       pull_parts; it answers one landed with a verdict per part (TRTLLM_KV_POOL_PULL_PARTS=1).
+    #                       Off: a segment a task, as before
+    "pull_parts_bytes": 256 << 20,  # ... a task's most bytes (the P and egress buckets and the in-flight cap take it
+    #                                 whole)
+    "pull_parts_bps": 1e9,  # ... and its timeout and deadline grow by its bytes at this rate
     "pull_plan_max_tasks": 8,  # ... at most this many pull tasks a plan, the rest at the next one -- which a landing
     #                            or room then makes at once (the M1x3 microbench, x86: a plan that issued 25 tasks
     #                            took 2 ms; Grace runs the planner 2.6x slower: 8 keep a plan near 1.6 ms there);
@@ -2970,13 +2977,17 @@ class Directory:
         self._send(mover, {"op": "copied", "task": t.tid, "rid": t.rid, "version": t.stamp, "group": self.fa_group,
                            "pages": pages, "machine": t.arena.machine}, b"".join(sigs))
 
-    def _apply(self, t: _Task, resign: bytes = b"") -> None:
-        """A passed landing: the host owns every current part now; their units were touched (once each)."""
+    def _apply(self, t: _Task, resign: bytes = b"", only: Optional[set] = None) -> None:
+        """A passed landing: the host owns every current part now; their units were touched (once each). `only`
+        (ids of parts: a multi-part pull's accepted ones): those parts alone, the task left to its caller."""
         now = self.clock()
         off = 0
         touched = set()
         for o, h in t.parts:
             n = h.pages
+            if only is not None and id(o) not in only:
+                off += n
+                continue
             if not self._current(t, o):
                 self._landed_io(h)
                 self._let_go(h)
@@ -3012,6 +3023,8 @@ class Directory:
             if uid in self.units:
                 self._touch(self.units[uid], now)
         self._count("landed_tasks")
+        if only is not None:
+            return
         for h in t.dropped:
             self._landed_io(h)
         self._retire(t)
@@ -3263,7 +3276,8 @@ class Directory:
                 "instance": str(msg.get("instance", "")), "rank": int(msg.get("rank", -1) or 0),
                 "name": msg.get("name"), "gen_source": msg.get("gen_source") if role == "gen" else None,
                 "fa_pool_pages": int(msg.get("fa_pool_pages") or 0) if role == "gen" else 0,
-                "writeback": bool((msg.get("export") or {}).get("writeback")) if role == "mover" else False}
+                "writeback": bool((msg.get("export") or {}).get("writeback")) if role == "mover" else False,
+                "pull_parts": bool((msg.get("export") or {}).get("pull_parts")) if role == "mover" else False}
         if role == "mover":
             export = msg.get("export")
             if export is not None:
@@ -4541,7 +4555,12 @@ class Directory:
                     return
                 if rt.kind == "pull" and str(msg.get("pull") or "read") == "unsafe":
                     return  # its read may still write them: quarantined until the mover's last word, or its link
-                self._unquarantine(rt.checker, [h for _, h in rt.parts] + rt.dropped, check=True)  # (its answer)
+                hosts = [h for _, h in rt.parts] + rt.dropped
+                if rt.kind == "pull" and len(rt.parts) > 1 and isinstance(msg.get("parts"), list):
+                    rows = self._part_rows(msg)  # item 7: an unsafe part's last word frees its grains alone
+                    named = [h for o, h in rt.parts if any(a <= o.start < b for a, b, _ in rows)]
+                    hosts = named + (rt.dropped if len(named) == len(rt.parts) else [])
+                self._unquarantine(rt.checker, hosts, check=True)  # (its answer)
             return
         if t.kind == "pull" and t.state == "pulling":
             self._pull_done(t, msg)
@@ -4788,6 +4807,8 @@ class Directory:
                         arena.release(runs)
                         continue
                 q.popleft()
+                more = self._pull_more(key, inst, q, s, arena, pullers[arena.machine], now, nbytes, inflight)
+                nbytes += sum(x.n for x, _ in more) * self.fa_page_bytes
                 self._pull_b[key] = [self._pull_level(key, inst, now) - nbytes, now]
                 self.egress.take(key, nbytes, now)
                 if near:
@@ -4798,7 +4819,7 @@ class Directory:
                     if arena.machine == src:
                         self._pull_loop[src] = self._pull_loop.get(src, 0) + nbytes
                 self._pull_in[arena.machine] = self._pull_in.get(arena.machine, 0) + nbytes
-                self._pull_task(s, arena, runs, pullers[arena.machine], now)
+                self._pull_task(s, arena, runs, pullers[arena.machine], now, more)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
                 issued += 1
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
@@ -5001,32 +5022,81 @@ class Directory:
                 h.pages -= extra
                 h.arena.release(rest)
 
-    def _pull_task(self, s: _Seg, arena: GrainArena, runs, mover: str, now: float) -> None:
+    def _pull_more(self, key: str, inst: str, q: deque, s: _Seg, arena: GrainArena, mover: str, now: float,
+                   nbytes: int, inflight: Dict[str, int]) -> List[Tuple[_Seg, list]]:
+        """Item 7 (pull_parts, a mover whose hello said pull_parts): the segments after `s` in its rank's queue that
+        go in the same task -- the same chain, the next blocks, the same gen copy, the same destination arena's
+        reservation --, popped from the queue with their runs, while the task stays within pull_parts_bytes, the
+        rank's P bucket, the destination's in-flight cap and its egress bucket's half (reads first: a whole task
+        leaves the bucket half full -- with the pool's 256 MiB burst a task is at most 128 MiB, 4 segments)."""
+        if not self.pull_parts or not self.peers.get(mover, {}).get("pull_parts"):
+            return []
+        more: List[Tuple[_Seg, list]] = []
+        k = max(1, self.pull_task_bytes // self.fa_page_bytes)
+        last, total = s, nbytes
+        while q:
+            x = q[0]
+            r = self._resv.get(s.rid)
+            if x.rid != s.rid or x.start != last.start + last.n or not self._pullable(x) or r is None or \
+                    r.arena is not arena or x.gencopy.gen != s.gencopy.gen or \
+                    x.gencopy.generation != s.gencopy.generation:
+                break
+            if x.n > k:
+                self._split(x, k)
+            n = x.n * self.fa_page_bytes
+            if total + n > self.pull_parts_bytes or r.pages < x.n or self._pull_level(key, inst, now) < total + n or \
+                    inflight.get(arena.machine, 0) + total + n > self.pull_inflight_bytes or \
+                    (self.egress.rate > 0 and self.egress.level(key, now) - total - n < self.egress.burst / 2):
+                break
+            q.popleft()
+            more.append((x, self._resv_take(s.rid, x.n)))
+            last, total = x, total + n
+        return more
+
+    def _pull_task(self, s: _Seg, arena: GrainArena, runs, mover: str, now: float, more=()) -> None:
+        """A pull order for `s` and, with pull_parts, the `more` segments after it (one task, a part each: `parts`
+        [[first_block, count], ...], its timeout and deadline grown by its bytes at pull_parts_bps)."""
         req = self.reqs[s.rid]
         t0 = self._pull_wait_t0.pop(s.rid, None)
         if t0 is not None:  # its chain's first pull since its decode ended
             self._pull_waits.append(now - t0)
-        h = self._new_host(arena, runs, s.n, self.fa_grains, mover)
-        h.obj = s
-        t = self._new_task("pull", req, mover, arena, s.start, now + self.plan_due_s)
-        t.parts.append((s, h))
-        t.count, t.state, t.checker = s.n, "pulling", mover
+        parts = [(s, runs)] + list(more)
+        pages = sum(x.n for x, _ in parts)
+        grow = pages * self.fa_page_bytes / self.pull_parts_bps if more else 0.0
+        t = self._new_task("pull", req, mover, arena, s.start, now + self.plan_due_s + grow)
+        wire, src, cps, sigs = [], [], [], []
+        for x, rx in parts:
+            h = self._new_host(arena, rx, x.n, self.fa_grains, mover)
+            h.obj = x
+            t.parts.append((x, h))
+            x.task = t
+            cp = x.gencopy
+            cp.readers += 1  # the pull reads the rank's pages: they stay until its answer (I16)
+            cps.append(cp)
+            wire += split_pages(h.wire(), h.pages, h.gpp)
+            src += list(cp.pages)
+            sigs.append(x.sigs)
+        t.count, t.state, t.checker = pages, "pulling", mover
         if self.pull_plan_cache:
             self._inflight_t[t.tid] = (arena.machine, t.count * self.fa_page_bytes)
             self._inflight_m[arena.machine] = self._inflight_m.get(arena.machine, 0) + t.count * self.fa_page_bytes
-        s.task = t
-        cp = s.gencopy
-        cp.readers += 1  # the pull reads the rank's pages: they stay until its answer (I16)
-        self._pull_reads[t.tid] = [cp]
+        self._pull_reads[t.tid] = cps
         self._count("pull_tasks")
-        self._count("pull_bytes", s.n * self.fa_page_bytes)
+        self._count("pull_bytes", pages * self.fa_page_bytes)
+        if more:
+            self._count("pull_parts_tasks")
+            self._count("pull_parts_segments", len(parts))
         if self.gen_writeback == "pull_lazy":
             self._count("lazy_pulls")
-            self._count("lazy_pull_bytes", s.n * self.fa_page_bytes)
-        self._send(mover, {"op": "pull", "task": t.tid, "rid": t.rid, "version": t.stamp, "group": self.fa_group,
-                           "machine": arena.machine, "land": True, "pages": split_pages(h.wire(), h.pages, h.gpp),
-                           "source": {"instance": cp.gen[0], "rank": cp.gen[1], "generation": cp.generation,
-                                      "pages": list(cp.pages)}, "timeout_s": self._pull_timeout_s()}, s.sigs)
+            self._count("lazy_pull_bytes", pages * self.fa_page_bytes)
+        cp = s.gencopy
+        order = {"op": "pull", "task": t.tid, "rid": t.rid, "version": t.stamp, "group": self.fa_group,
+                 "machine": arena.machine, "land": True, "pages": wire,
+                 "source": {"instance": cp.gen[0], "rank": cp.gen[1], "generation": cp.generation, "pages": src},
+                 "timeout_s": round(self._pull_timeout_s() + grow, 6)}
+        if more:
+            order["parts"] = [[x.start, x.n] for x, _ in parts]
+        self._send(mover, order, b"".join(sigs))
 
     def _pull_timeout_s(self) -> float:
         """What a pull's NIXL read may take: less than its task's deadline (plan_due_s), which must also cover the
@@ -5042,6 +5112,8 @@ class Directory:
         failed -> the grains free at once, pulled again later; unsafe -> they stay quarantined to that mover until its
         link closes, pulled again later."""
         how = str(msg.get("pull") or "read")
+        if why is None and len(t.parts) > 1 and isinstance(msg.get("parts"), list):
+            return self._pull_done_parts(t, msg)
         verdict = self._verdict(msg, int(msg.get("group", self.fa_group)))
         cps = self._pull_reads.pop(t.tid, [])  # its read of the rank's pages is over (or its bytes are not used)
         if how == "read" and verdict == "accept":
@@ -5078,6 +5150,74 @@ class Directory:
         self._count(f"pull_{why or (how if how in ('refused', 'failed', 'unsafe') else 'bad')}")
         for cp in cps:
             self._gen_unread(cp)
+        req = self.reqs.get(t.rid)
+        if req is not None:
+            self._maybe_done(req)
+
+    @staticmethod
+    def _part_rows(msg: dict) -> List[Tuple[int, int, str]]:
+        """A multi-part pull's `landed` parts as (first block, end block, verdict: accept / bad / refused / failed /
+        unsafe)."""
+        out = []
+        for row in msg.get("parts") or ():
+            try:
+                first, count, how = int(row[0]), int(row[1]), str(row[2])
+                ok = bool(row[3]) if len(row) > 3 else False
+                bad = int(row[4] or 0) if len(row) > 4 else 0
+            except (TypeError, ValueError, IndexError):
+                continue
+            out.append((first, first + count, "accept" if how == "read" and ok and not bad else
+                        "bad" if how == "read" else how))
+        return out
+
+    def _pull_done_parts(self, t: _Task, msg: dict) -> None:
+        """Item 7: a multi-part pull's `landed` with a verdict per part (`parts` [[first_block, count, how, ok,
+        mismatch_pages], ...]): each part as a one-part task's answer -- read and ok: the host owns it; read and not
+        ok: its source is void; refused / failed: its grains back to the chain's reservation, pulled again; unsafe
+        (or a part the mover did not name): quarantined to the mover. The task's other books (in flight, the gen
+        copies' read counts) close once."""
+        top = str(msg.get("pull") or "read")
+        rows = self._part_rows(msg)
+
+        def of(o) -> str:  # (a part a split cut since the order: the verdict of the part it was in)
+            got = next((v for a, b, v in rows if a <= o.start < b), None)
+            return got if got in ("accept", "bad", "refused", "failed", "unsafe") else "unsafe"
+        cps = self._pull_reads.pop(t.tid, [])
+        acc = {id(o) for o, _ in t.parts if of(o) == "accept" and self._current(t, o)}
+        gen = next((o.gen for o, _ in t.parts if id(o) in acc and o.gen is not None), None)
+        if acc:
+            self._count("pull_landed")
+            by = self._pull_landed_by.setdefault(t.arena.machine, [0, 0])
+            by[0] += 1
+            by[1] += sum(o.n for o, _ in t.parts if id(o) in acc) * self.fa_page_bytes
+            self._apply(t, only=acc)
+        if any(of(o) == "bad" for o, _ in t.parts):
+            self._pull_bad_cause(t, msg, cps)
+        rest = [(o, h) for o, h in t.parts if id(o) not in acc]
+        current = [o for o, _ in rest if self._current(t, o)]
+        self._retire(t)
+        for o, h in rest + [(None, x) for x in t.dropped]:
+            how = of(o) if o is not None else top
+            if o is not None and o.task is t:
+                o.task = None
+            if how == "unsafe":
+                self._quarantine(h, t.writer, t.rid, check=True)  # (its read may still write: the mover's word)
+            else:
+                self._landed_io(h)
+                if how in ("bad", "accept") or not self._resv_give(t.rid, h):
+                    self._let_go(h)
+        for o in current:
+            how = of(o)
+            self._count(f"pull_part_{how}")
+            if how == "bad":
+                self._lose(o, "pull_bad")
+            else:
+                o.attempt += 1
+                self._requeue(o)
+        for cp in cps:
+            self._gen_unread(cp)
+        if self.gen_writeback == "pull_lazy" and gen is not None:
+            self._lazy_landed(t.rid, f"{gen[0]}/{gen[1]}")
         req = self.reqs.get(t.rid)
         if req is not None:
             self._maybe_done(req)
@@ -6304,6 +6444,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         v = os.environ.get(f"TRTLLM_KV_POOL_{key.upper()}", "").strip()
         if v and key not in options:
             options[key] = float(v) if key.endswith("_s") else int(v)
+    if os.environ.get("TRTLLM_KV_POOL_PULL_PARTS", "").strip() == "1" and "pull_parts" not in options:
+        options["pull_parts"] = True  # item 7: multi-part pulls to movers that say pull_parts (off by default)
     rule = os.environ.get("TRTLLM_KV_POOL_PULL_SOURCE_RULE", "").strip()
     if rule and "pull_source_rule" not in options:
         options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm) | never (no

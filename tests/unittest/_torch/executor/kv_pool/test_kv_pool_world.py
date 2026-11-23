@@ -484,7 +484,10 @@ class MoverSim:
         self.mover = km.Mover(arena, layout, threads=1, gen_source=gen_source, pull_areas=pull_areas)
         self.lock = threading.Lock()  # (the mover's threads reply: `_land_reply`)
         self.answered: set = set()  # land pulls whose answer came (from `_run`)
-        self.follow_ups: Dict[int, tuple] = {}  # land pull -> the mover's later `landed` (an unsafe one that ended)
+        self.follow_ups: Dict[int, list] = {}  # land pull -> the mover's later `landed`s (an unsafe one that ended;
+        #                                         a multi-part pull's, one naming each unsafe part or several)
+        self.unsafe_parts: Dict[int, set] = {}  # a multi-part land pull -> the first blocks of its unsafe parts
+        self.unsafe_events: Dict[int, list] = {}  # a land pull -> its reads' `ended` events (early_follow_up)
         self.q: List[tuple] = []
         self._ids = itertools.count(1)
         self._seq = itertools.count()
@@ -607,10 +610,21 @@ class MoverSim:
                 op, fields, out = task.answer
                 if fields.get("pull") == "unsafe":
                     self.w.unsafe_rids.add(str(header.get("rid")))
-                if self.w.unsafe_reads:  # its read really ends -- its late bytes land -- a few steps later
-                    ended, dsts = self.w.unsafe_reads.pop()
-                    self.w.unsafe_ends.append((self.w.t + self.w.rng.randint(2, 12) * STEP, ended, dsts, self,
-                                               int(header["task"]), fields.get("pull") == "unsafe"))
+                    with self.lock:  # (item 7: the parts whose follow-up the directory must hear)
+                        self.unsafe_parts[int(header["task"])] = {int(r[0]) for r in fields.get("parts") or ()
+                                                                  if str(r[2]) == "unsafe"}
+                if self.w.unsafe_reads:  # its reads really end -- their late bytes land -- a few steps later (a
+                    reads = []  # multi-part pull's every part's read that may still write, together)
+                    while self.w.unsafe_reads:
+                        reads.append(self.w.unsafe_reads.pop())
+                    events = [e for e, _ in reads]
+                    self.w.unsafe_ends.append((self.w.t + self.w.rng.randint(2, 12) * STEP, events,
+                                               [d for _, ds in reads for d in ds], self, int(header["task"]),
+                                               fields.get("pull") == "unsafe"))
+                    with self.lock:  # (a follow-up that came already, before its reads ended: early_follow_up)
+                        self.unsafe_events[int(header["task"])] = events
+                        if self.follow_ups.get(int(header["task"])) and not all(e.is_set() for e in events):
+                            self._early(int(header["task"]))
             else:
                 op, fields, out = self.mover.run(header, payload, timeout=30, replies=[self.w.pad_follow_up])
                 if pad and self.w.unsafe_reads:  # the pad pull's unstoppable read: its late bytes land later
@@ -639,23 +653,41 @@ class MoverSim:
         tid = int(fields.get("task") or 0)
         with self.lock:
             if tid in self.answered:
-                self.follow_ups[tid] = (op, dict(fields), payload)
+                self.follow_ups.setdefault(tid, []).append((op, dict(fields), payload))
+                events = self.unsafe_events.get(tid)
+                if events is not None and not all(e.is_set() for e in events):
+                    self._early(tid)
             else:
                 self.answered.add(tid)
+
+    def _early(self, tid: int) -> None:
+        """The mover's follow-up of unsafe land pull `tid` came while a read of it may still write: failed at the
+        world's next step (the directory would free grains a read still writes)."""
+        if self.w.pad_violation is None:
+            self.w.pad_violation = ("early_follow_up", f"t={self.w.t:.2f}: {self.peer} sent the follow-up of unsafe "
+                                    f"land pull {tid} before its reads ended")
 
     def follow_up(self, tid: int) -> None:
         """The mover's follow-up of unsafe land pull `tid`, whose read the world just let end: to the directory."""
         for _ in range(5000):
             with self.lock:
-                got = self.follow_ups.pop(tid, None)
-            if got is not None:
-                break
+                got = list(self.follow_ups.get(tid) or ())
+                want = self.unsafe_parts.get(tid) or set()
+                named = set()
+                for _op, f, _p in got:
+                    rows = f.get("parts")
+                    named |= {int(r[0]) for r in rows} if rows else set(want) | {None}
+                if got and named >= want:  # (every unsafe part's follow-up is in: a multi-part pull's may be several)
+                    self.follow_ups.pop(tid, None)
+                    self.unsafe_parts.pop(tid, None)
+                    self.unsafe_events.pop(tid, None)
+                    break
             time.sleep(0.001)
         else:
             self.w.fail("stuck", f"{self.peer}: no follow-up of unsafe land pull {tid} after its read ended")
-        op, fields, payload = got
-        self.w.count("unsafe_follow_ups")
-        self.w.links.send(self.peer, "dir", dict(fields, op=op), payload)
+        for op, fields, payload in got:
+            self.w.count("unsafe_follow_ups")
+            self.w.links.send(self.peer, "dir", dict(fields, op=op), payload)
 
     def busy_of(self, header) -> List[Tuple[int, int]]:
         return [(self.arena.address(Grains(self.machine, numa, seg, off, count)), count * GRAIN_BYTES)
@@ -933,10 +965,13 @@ class World:
     def __init__(self, seed: int, ablate=(), topology: str = "g1", steps: int = 320, drain: int = 400,
                  sessions: int = 12, bind_wait_s: float = 1.0, gen_hello_numa: bool = True, gen_writeback: str = "d2h",
                  load_is_move: bool = False, tail: int = 0, pad_inflight: int = 2, pad_flips: bool = False,
-                 pad_h2d_fails: bool = False, pad_faults: bool = False):
+                 pad_h2d_fails: bool = False, pad_faults: bool = False, pull_parts: bool = False):
+        """`pull_parts` (pull_lazy; item 7, note 81): every mover says pull_parts and the directory sends it pulls of
+        several segments of one chain, the real Mover answering a verdict a part."""
         if gen_writeback not in ("d2h", "pull_lazy"):
             raise ValueError(f"gen_writeback {gen_writeback!r}: d2h or pull_lazy")
         self.lazy = gen_writeback == "pull_lazy"  # finished chains held on their ranks, pulled when a rank is short
+        self.pull_parts = bool(pull_parts) and self.lazy
         self.m4 = bool(load_is_move)  # M4: a continuing request's verified pages are its moved segments' one copy
         self.tail = int(tail)  # the rollback arm: the rewind tail of every end's window snapshot (blocks)
         self.pad_inflight = int(pad_inflight)  # a load's landing pad pieces in flight (TRTLLM_KV_POOL_PAD_INFLIGHT)
@@ -980,7 +1015,7 @@ class World:
         self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t,
                               ablate=self.ablate - frozenset(WORLD_ABLATIONS),
                               precopy_gibps=self.gibps, load_is_move=self.m4, **OPTS,
-                              **(LAZY_OPTS if self.lazy else {}))
+                              **(LAZY_OPTS if self.lazy else {}), **({"pull_parts": True} if self.pull_parts else {}))
         self.readbacks: Dict[str, List[bool]] = {}  # rid -> its read-backs' verdicts, as the movers answered them
         self.ctx_said: Dict[str, set] = {}  # rid -> what its context rank sent of lost / handoff (M4's checks)
         #: the M4 arm: each page-freeing path twice more, on requests whose pages are the one copy of what they moved
@@ -1042,6 +1077,7 @@ class World:
                                      kind="cumem", pid=1)
             if self.lazy:  # its arena registered for the write-back: the directory's land pulls go here
                 exports[machine]["writeback"] = True
+                exports[machine]["pull_parts"] = self.pull_parts
         for machine, _ranks in gen_side:
             self.arenas[machine] = ka.AnonArena.create(machine, {n: SEGMENTS * SEG for n in range(GEN_NUMAS)},
                                                        segment_bytes=SEG, lock=False)
@@ -1049,6 +1085,7 @@ class World:
                                                  devices_by_numa=self.gen_gpus[machine])
             if self.lazy:  # ... and here: every mover the gate starts reads generation HBM (g1_node.py --gen-source)
                 exports[machine]["writeback"] = True
+                exports[machine]["pull_parts"] = self.pull_parts
         ctx_machines = {m for m, _ in ctx_side}
         self.gen_machines = {m for m, _ in gen_side}
         self.movers = {m: MoverSim(self, a, self.layout, self.gen_source if m in ctx_machines or self.lazy else None,
@@ -1553,6 +1590,7 @@ class World:
         answer its mover's follow-up goes."""
         for item in [x for x in self.unsafe_ends if x[0] <= self.t + 1e-12]:
             _due, ended, dsts, mv, tid, follow = item
+            ended = ended if isinstance(ended, list) else [ended]
             t = self.d.tasks.get(int(tid))
             if t is not None and t.kind == "pull":  # its answer not heard yet: the rest lands after it (the hazard)
                 continue
@@ -1562,7 +1600,8 @@ class World:
                 for address, n in spans:
                     self.cpu_writes(address, n)  # no queued copy may read or write them now
                     ctypes.memset(address, 0xDD, n)
-            ended.set()
+            for e in ended:
+                e.set()
             if follow:
                 mv.follow_up(tid)
 
@@ -2427,8 +2466,10 @@ class World:
         # the read (`_unsafe_ended`); a world that failed first never would, and the mover's follow-up waiter
         # (Mover._after_unsafe: a daemon thread waiting up to an hour on it) would go on holding the task's replies --
         # and through them this world, its devices, arenas and pools -- past its test.
-        for ended in [e for e, _dsts in self.unsafe_reads] + [item[1] for item in self.unsafe_ends]:
-            ended.set()
+        for ended in [e for e, _dsts in self.unsafe_reads] + [e for item in self.unsafe_ends
+                                                              for e in (item[1] if isinstance(item[1], list)
+                                                                        else [item[1]])]:
+            ended.set()  # (a land pull's item holds its reads' events: a multi-part pull's, several)
         closers = [lambda g=g: g.pool.close(timeout_s=1.0) for g in self.gen] + [c.pool.close for c in self.ctx]
         closers += [mv.close for mv in self.movers.values()] + [c.arenas.close for c in self.ctx]
         closers += [a.close for a in self.arenas.values()]
@@ -2652,6 +2693,45 @@ def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
     assert all(w.stats.get(k) for k in exercised), w.stats
     unsafe = w.stats.get("mover_unsafe_land", 0)  # every land read that may still write, answered so
     assert unsafe == w.stats.get("nic_unsafe", 0) + w.stats["nic_err_in_flight"], w.stats
+
+
+@pytest.mark.parametrize("topology", sorted(TOPOLOGIES))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_pull_lazy_world_with_multi_part_pulls_keeps_every_invariant(seed, topology):
+    """Item 7 (note 81): pull_lazy with every mover saying pull_parts -- the directory sends a chain's consecutive
+    segments in one land pull, the real Mover reads them part by part and answers a verdict a part (an unsafe part's
+    follow-up naming only it). Every check holds as in the pull_lazy world, multi-part pulls went out, and every land
+    read that may still write was answered so (per part)."""
+    w = World(seed, topology=topology, gen_writeback="pull_lazy", pull_parts=True).run()
+    print(f"\n[world {topology} pull_lazy parts {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
+    missing = [k for k in LAZY_EXERCISED if not w.d.counts.get(k)]
+    assert not missing, f"{topology} seed {seed} did not exercise {missing}: {w.d.counts}"
+    assert w.d.counts.get("pull_parts_tasks", 0) > 0, w.d.counts
+    unsafe = w.stats.get("mover_unsafe_land", 0)
+    assert unsafe == w.stats.get("nic_unsafe", 0) + w.stats.get("nic_err_in_flight", 0), w.stats
+
+
+@pytest.mark.parametrize("parts", [True, False])
+def test_with_a_follow_up_before_its_reads_ended_the_world_fails_on_every_seed(monkeypatch, parts):
+    """The mover's follow-up of an unsafe land pull frees its quarantined grains: it must wait until every read of the
+    pull that may still write has ended. Ablated -- `_after_unsafe` given an `ended` already set, so the follow-up goes
+    straight after the answer --, the world sees it come early on every seed (early_follow_up), with and without
+    multi-part pulls."""
+    real = km.Mover._after_unsafe
+
+    def early(self, task, ended, *args, **kwargs):
+        done = threading.Event()
+        done.set()
+        return real(self, task, done, *args, **kwargs)
+
+    monkeypatch.setattr(km.Mover, "_after_unsafe", early)
+    seen = {}
+    for seed in SEEDS:
+        try:
+            World(seed, gen_writeback="pull_lazy", pull_parts=parts).run()
+        except Violation as exc:
+            seen[seed] = exc.check
+    assert set(seen) == set(SEEDS) and set(seen.values()) == {"early_follow_up"}, seen
 
 
 def test_with_an_errored_pull_answered_drained_while_its_read_is_in_flight_the_world_fails_on_every_seed(monkeypatch):
