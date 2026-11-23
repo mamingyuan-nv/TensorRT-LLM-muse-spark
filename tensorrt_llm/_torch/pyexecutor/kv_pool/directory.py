@@ -311,6 +311,9 @@ DEFAULTS = {
     "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
     #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
+    "pull_near": False,  # own tray first: a pull lands near its source rank -- free grains weighted 4 on its own
+    #                      machine (NIC loopback), 2 in its NVLink domain (`domains`; unknown: never), 1 elsewhere
+    #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line)
     "device_fa": False,  # lever D: a context rank's FA writes (fa_write) may go to its machine's device arenas, its
     #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
     "load_is_move": False,  # M4: a moving segment's host copy goes once its load is verified and its request's first
@@ -3384,7 +3387,9 @@ class Directory:
                 if self.egress.rate > 0 and self.egress.level(key, now) - nbytes < self.egress.burst / 2:
                     busy.add(key)  # reads first: this rank's pulls wait for the bucket
                     continue
-                dests = [(a, 1.0) for m in sorted(pullers) if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes
+                near = self._pull_near(s) if self.pull_near else None
+                dests = [(a, near.get(m, 1.0) if near else 1.0) for m in sorted(pullers)
+                         if inflight.get(m, 0) + nbytes <= self.pull_inflight_bytes
                          for a in self._arenas_of(m) if a.owner is None]
                 resv = self._resv.get(s.rid)
                 if resv is not None and (resv.arena.machine not in pullers or resv.pages < s.n):
@@ -3416,6 +3421,9 @@ class Directory:
                 q.popleft()
                 self._pull_b[key] = [self._pull_level(key, inst, now) - nbytes, now]
                 self.egress.take(key, nbytes, now)
+                if near:
+                    tier = {4.0: "own", 2.0: "domain"}.get(near.get(arena.machine, 1.0), "elsewhere")
+                    self._count(f"pull_near_{tier}")
                 self._pull_task(s, arena, runs, pullers[arena.machine], now)
                 inflight[arena.machine] = inflight.get(arena.machine, 0) + nbytes
         self._pull_queue = {k: q for k, q in self._pull_queue.items() if q}
@@ -3426,6 +3434,19 @@ class Directory:
         if b is None:
             return float(self.pull_task_bytes)
         return min(float(self.pull_task_bytes), b[0] + max(0.0, now - b[1]) * self._state(instance)["B"])
+
+    def _pull_near(self, s: _Seg) -> Dict[str, float]:
+        """`pull_near`: a pull's destination weights by machine -- 4 for its source rank's own (the rank whose HBM it
+        reads, its gen copy's: NIC loopback), 2 for one in the same NVLink domain (known for both: `domains`), the
+        rest 1 (absent: unknown, never near)."""
+        cp = s.gencopy
+        src = self.peers.get(self.gen_peers.get(cp.gen), {}).get("machine") if cp is not None else None
+        if not src:
+            return {}
+        domain = self.domains.get(src)
+        out = {m: 2.0 for m, d in self.domains.items() if domain is not None and d == domain}
+        out[src] = 4.0
+        return out
 
     def _pullable(self, s: _Seg) -> bool:
         return (self.segs.get(s.key) is s and s.owner == GEN and s.task is None and s.gencopy is not None
@@ -4033,6 +4054,8 @@ class Directory:
                 "sel": {k[4:]: v for k, v in sorted(counts.items()) if k.startswith("sel_")},
                 "gen_egress": self.egress.stats(),
                 "domains": dict(sorted(self.domains.items())),
+                "pull_near": {t: counts.get(f"pull_near_{t}", 0) for t in ("own", "domain", "elsewhere")}
+                if self.pull_near else None,
                 "pull_landed_by": {m: {"tasks": n, "bytes": b} for m, (n, b) in sorted(self._pull_landed_by.items())},
                 "pull_reserved_pages": sum(h.pages for h in self._resv.values()),
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
@@ -4337,6 +4360,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True
+    if os.environ.get("TRTLLM_KV_POOL_PULL_NEAR", "").strip() == "1" and "pull_near" not in options:
+        options["pull_near"] = True  # read once at the start
     if os.environ.get("TRTLLM_KV_POOL_DEVICE_FA", "").strip() == "1" and "device_fa" not in options:
         options["device_fa"] = True  # lever D, read once at the start
     writeback = os.environ.get("TRTLLM_KV_POOL_GEN_WRITEBACK", "").strip()  # mover.GEN_WRITEBACK_ENV, the same
