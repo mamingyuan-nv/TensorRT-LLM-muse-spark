@@ -130,6 +130,8 @@ Checked at the moment it happens:
   sigcopy   a copy the directory hands over (a move: the request's copy the one copy) holds the bytes its stored
             signatures describe -- never a block the request served from its own tree instead of loading it (I61;
             I60: moves take only what the loads wrote, the `used` the context rank reports)
+  misses    a hand-off counts no more blocks as missed (G1b: the pool had them, the turn recomputed them) than its
+            context rank computed -- never one it served from its own tree (its `local`; GL 2175988's stale_delete)
   drop      M3: every hand-off asks to drop its chain (want_drop); drop_ok goes out only when that hand-off registered
             the request's end, live -- never for one that registered none (a refused or conflicting signature, its
             window gone, an unsigned prefix, a duplicate), whose context rank's copy may be the only one
@@ -360,6 +362,7 @@ class Req:
         self.fa = {}
         self.local_k = 0  # blocks [0, local_k) served from its rank's own tree, not loaded (`local_reuse`)
         self.local_rolled = False
+        self.computed = None  # blocks its context rank computed (set at its prefill)
         self.used = set()  # blocks its loads wrote from the pool (the `used` it reports)
         self.write = None
         self.d2h_pending = 0
@@ -400,18 +403,21 @@ class World:
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
                  pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
                  pull=None, numas=None, chase: int = 0, long_prefill=(), local_reuse: float = 0.0,
-                 forced_sig_drops: bool = False):
+                 local_field: bool = True, forced_sig_drops: bool = False):
         """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
         (NUMAS by default); `chase`: sessions of their own whose next turn starts at its last one's decode end, on
         the other generation rank (`Session.probe` "chase"); `long_prefill`: per value a session of its own whose
         turns prefill that many steps more -- their windows written that late, their hand-offs too (probe "long":
         no fault of the context side hits them, so each such turn must register its end); `local_reuse`: the share
         of bound turns that serve a prefix of their grant from their rank's own GPU tree -- bytes of another writer
-        (`local_fa`) -- and load only the rest from the pool, the `used` they report (I60's case, GL 2175988);
+        (`local_fa`) -- and load only the rest from the pool, the `used` they report (I60's case, GL 2175988) --,
+        and a quarter of that share of the turns the pool would resume serve all of it so, binding nothing;
+        `local_field`: hand-offs carry `local`, what their context rank served itself (False: as before the field);
         `forced_sig_drops`: FORCED_SIG_DROPS."""
         self.rng = random.Random(seed)
         self.local_reuse = float(local_reuse)
         self.local_rng = random.Random(seed * 7 + 1)  # (its own dice: the other faults fall as without it)
+        self.local_field = local_field
         self.numas = dict(NUMAS, **(numas or {}))
         self.device = device  # lever D: each context rank lends its GPU's spare HBM (device_fa), and gives it back
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
@@ -580,7 +586,14 @@ class World:
         parts = list(task.parts) if task is not None else []
         owners = [self.d.units[uid].key for o, _ in parts if isinstance(o, kd._Seg) for uid in o.units
                   if uid in self.d.units] + [o.unit.key for o, _ in parts if isinstance(o, kd._Win) and o.unit]
+        missed = self._missed() if op == "handoff" and r is not None and r.computed is not None else None
         out = self.d.handle(msg, payload)
+        if missed is not None and self._missed() - missed > r.computed:
+            self.fail("misses", f"{rid}'s hand-off counted {self._missed() - missed} blocks missed, its context rank "
+                                f"computed {r.computed} (loaded {r.hit}, local_k {r.local_k}, local "
+                                f"{msg.get('local', '-')})")
+        elif missed is not None:
+            self.count("misses_checked")
         if op == "load_done" and isinstance(msg.get("used"), list):
             self._pins_after_load(msg)
         if before is not None:
@@ -901,6 +914,10 @@ class World:
                 self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room on {sorted(keys)} while the end "
                                      f"at {u.end} (still landing, read by nobody) held landed grains there")
 
+    def _missed(self) -> int:
+        """G1b's recomputed blocks so far, every reason (other_unsigned is part of other)."""
+        return sum(self.d.counts.get(f"miss_{why}", 0) for why in kd.MISS_REASONS)
+
     def _pins_after_load(self, msg: dict) -> None:
         """(I60) After a load_done that says what its loads wrote: nothing of its grant stays marked or pinned to move
         that the loads did not write -- the pin would hold a host copy to the hand-off for a move that never comes."""
@@ -1191,6 +1208,9 @@ class World:
             if m["status"] != "ok":
                 self.fail("protocol", f"lookup of {r.rid}: {m}")
             r.want = m["resume"]
+            if self.local_reuse and r.want and not r.sess.probe and self.local_rng.random() < self.local_reuse / 4:
+                r.local_rolled, r.local_k, r.want = True, r.want, 0  # its rank's tree holds all the pool would serve:
+                self.count("local_full_turns")  # it binds for nothing (2175988: loaded 0, granted 0, the latest end)
             r.wait_until = self.t + 0.8
             self._bind(r, 0)
         elif op == "bind":
@@ -1349,19 +1369,21 @@ class World:
         forced = self.prefills in self.forced_sig_drops and not r.sess.probe  # (a probe's chain: its own checks)
         hit = 0 if r.fallback else r.want
         r.hit = hit
-        nan = self._roll(r) < FAULTS["nan"] and hit < r.n
+        own = 0 if r.fallback else max(hit, min(r.local_k, r.n))  # loaded, or served from its rank's own tree
+        r.computed = r.n - own
+        nan = self._roll(r) < FAULTS["nan"] and own < r.n
         for b in range(r.n):
-            if b < hit and b < r.local_k:  # served from its rank's own tree: its bytes, not the pool's
+            if b < own and b < r.local_k:  # served from its rank's own tree: its bytes, not the pool's
                 r.fa[b] = local_fa(r.chain[b * H:(b + 1) * H])
-            elif b < hit:
+            elif b < own:
                 r.fa[b] = r.loaded[("fa", b)]
             else:
                 data = bytearray(true_fa(r.chain[b * H:(b + 1) * H]))
                 if nan and b == r.n - 1:
                     data[3] = 0x7F
                 r.fa[b] = bytes(data)
-        if hit < r.n:
-            cuts = sorted({hit, r.n} | ({self.rng.randint(hit, r.n)} if r.n - hit > 2 else set()))
+        if own < r.n:
+            cuts = sorted({own, r.n} | ({self.rng.randint(own, r.n)} if r.n - own > 2 else set()))
             for lo, hi in zip(cuts, cuts[1:]):
                 if hi > lo:
                     roll = self._roll(r) if r.sess.probe != "fast" else FAULTS["sig_dropped"]  # (fast: late)
@@ -1496,6 +1518,8 @@ class World:
                "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new,
                "used": block_ranges(set() if r.fallback else r.used),  # (I60: what its loads wrote)
                "want_drop": True}  # (M3: it would drop its chain once the pool registered it -- `drop`)
+        if self.local_field:  # what it served from its own tree: neither loaded nor computed
+            msg["local"] = block_ranges(set() if r.fallback else set(range(min(r.local_k, r.n))))
         if self._roll(r) < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True
@@ -2443,27 +2467,42 @@ def test_without_the_ctx_write_valve_a_context_rank_loses_new_ends_it_had_room_f
 
 
 #: The local-reuse world (I60, I61; GL 2175988): most bound turns serve a prefix of their grant -- half of them all of
-#: it -- from their rank's own GPU tree (another writer's bytes) and report only the rest as `used`
+#: it -- from their rank's own GPU tree (another writer's bytes) and report only the rest as `used`; a fifth of the
+#: turns the pool would resume serve all of it so and bind for nothing (the hand-off's `local`: no misses)
 LOCAL = dict(local_reuse=0.8)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_a_local_reuse_world_moves_only_what_the_loads_wrote(seed):
-    """LOCAL: every check holds -- among them sigcopy, no copy handed over under signatures of other bytes --, turns
-    served prefixes locally, and moves left those segments the host's (move_unloaded_kept_blocks); no message without
-    `used`."""
+    """LOCAL: every check holds -- among them sigcopy, no copy handed over under signatures of other bytes, and
+    misses, no hand-off counting a block its context rank served itself --, turns served prefixes locally, and moves
+    left those segments the host's (move_unloaded_kept_blocks); no message without `used` or `local`."""
     w = World(seed, **LOCAL).run()
     c = w.d.counts
     assert w.stats.get("local_reuse_turns") and c.get("move_unloaded_kept_blocks") and w.stats.get("sigcopy_checked")
     assert c.get("move_marks_released_blocks") and w.stats.get("pins_checked"), c  # (their pins let go early)
+    assert w.stats.get("local_full_turns") and c.get("miss_local_excluded_blocks") and w.stats.get("misses_checked")
     assert not c.get("moved_without_used") and not c.get("handoff_moves_without_used")
-    assert not c.get("load_done_without_used"), c
+    assert not c.get("load_done_without_used") and not c.get("handoff_without_local"), c
 
 
 def test_without_moves_of_only_what_was_loaded_a_local_reuse_world_hands_over_other_bytes():
     """I60 ablated -- a move takes the whole grant --: a turn's locally served blocks become the one copy under the
     pool's signatures, on every seed (sigcopy)."""
     assert set(_caught("I60", **LOCAL).values()) == {"sigcopy"}
+
+
+def test_without_the_local_field_a_local_reuse_world_counts_what_its_context_ranks_served_as_misses():
+    """Hand-offs without `local` -- as before the field --: a turn that bound for nothing, its rank's tree holding
+    all the pool would resume, has those blocks counted as recomputed, more than its context rank computed, on every
+    seed (misses)."""
+    seen = {}
+    for seed in SEEDS:
+        try:
+            World(seed, local_field=False, **LOCAL).run()
+        except Violation as exc:
+            seen[seed] = exc.check
+    assert len(seen) == len(SEEDS) and set(seen.values()) == {"misses"}, seen
 
 
 def test_with_the_old_deadlines_a_long_prefill_registers_no_end():

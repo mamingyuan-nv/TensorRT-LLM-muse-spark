@@ -4796,7 +4796,10 @@ class Directory:
         self._plan_hand(now)
         if req.ended:
             self._unhold(req)
-        self._count_misses(req, loaded)
+        local = self._ranges(msg.get("local"))
+        if local is None:
+            self._count("handoff_without_local")  # (its misses count what its context rank served itself too)
+        self._count_misses(req, loaded, local)
         if msg.get("want_drop"):  # M3: the context rank may drop its chain once the pool registered it -- only then
             if req.unit is not None and req.unit.live:
                 self._send(req.peer, {"op": "drop_ok", "rid": rid})
@@ -4887,16 +4890,23 @@ class Directory:
                 self._count("unheld_blocks", first - b)
             b = max(b, first + count)
 
-    def _count_misses(self, req: _Req, loaded: int) -> None:
+    def _count_misses(self, req: _Req, loaded: int, local: Optional[List[Tuple[int, int]]] = None) -> None:
         """G1b, once per request at its hand-off: every block the pool had and this turn recomputed counts under one
         reason -- past what it loaded, what its bind could not serve (`_misses`), and what was granted but not used
-        (failed_load)."""
+        (failed_load). `local`: the blocks its context rank served from its own GPU tree (the hand-off's `local`) --
+        not recomputed, never a miss (miss_local_excluded_blocks; 2175988: 2,755,114 of its 2,761,926 stale_delete
+        blocks were these)."""
         rows, req.miss = req.miss or [], []
         failed = max(0, min(req.granted, req.n) - loaded)
         if failed:
             self._count("miss_failed_load", failed)
         for first, count, reason in rows:
-            n = first + count - max(first, loaded, req.granted)
+            lo, hi = max(first, loaded, req.granted), first + count
+            n = hi - lo
+            if n > 0 and local:
+                mine = sum(max(0, min(hi, b) - max(lo, a)) for a, b in local)
+                self._count("miss_local_excluded_blocks", mine)
+                n -= mine
             if n > 0:
                 if reason == "other_unsigned":
                     self._count("miss_other", n)
@@ -6451,7 +6461,9 @@ class Directory:
           move_used {kept_blocks (segments a move would have taken that the request's loads did not write: their
           host copy stays, I60), marks_released_blocks (... their mark and pin let go at the load_done, not at the
           hand-off), moved_without_used / handoff_moves_without_used / load_done_without_used (messages
-          without `used`: their moves fell back to [from, hit) of the bind -- 0 in a gated run)};
+          without `used`: their moves fell back to [from, hit) of the bind -- 0 in a gated run), handoff_without_local
+          (hand-offs without `local`: their misses count what the context rank served from its own tree) and
+          miss_local_excluded_blocks (blocks it did, never a miss)};
           ctx_write_room {voids (still-landing units a context rank's write gave up for room, I56), win_no_room,
           fa_no_room, fa_no_room_blocks}.
         - quarantined_now {grains, bytes, by_cause}: grains quarantined now (neither KV nor free), by why -- the
@@ -6597,7 +6609,9 @@ class Directory:
                               "marks_released_blocks": counts.get("move_marks_released_blocks", 0),
                               "moved_without_used": counts.get("moved_without_used", 0),
                               "handoff_moves_without_used": counts.get("handoff_moves_without_used", 0),
-                              "load_done_without_used": counts.get("load_done_without_used", 0)},
+                              "load_done_without_used": counts.get("load_done_without_used", 0),
+                              "handoff_without_local": counts.get("handoff_without_local", 0),
+                              "miss_local_excluded_blocks": counts.get("miss_local_excluded_blocks", 0)},
                 "ctx_write_room": {"voids": counts.get("ctx_write_room_voids", 0),
                                    "win_no_room": counts.get("win_no_room", 0),
                                    "fa_no_room": counts.get("fa_no_room", 0),

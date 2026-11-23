@@ -388,6 +388,28 @@ def test_a_load_done_lets_go_of_the_pins_of_what_it_did_not_load(ablate):
     assert p.d.counts.get("move_unloaded_kept_blocks") == 4  # (counted once, at the load_done)
 
 
+@pytest.mark.parametrize("local", [True, False])
+def test_blocks_its_context_rank_served_from_its_own_tree_are_no_misses(local):
+    """GL 2175988's stale_delete: a turn that continued the latest end from its rank's own GPU tree -- loaded 0,
+    granted 0 -- had the pool's rows [0, 8) counted as recomputed. With the hand-off's `local` they are not
+    (miss_local_excluded_blocks); without it, as before, counted (handoff_without_local)."""
+    p = Pool()
+    base = chain("s", 8)
+    p.turn("r0", base)
+    c = chain("s1", 12, base)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0)  # its tree holds [0, 8): it loads nothing
+    p.sign("r1", c, 8, 4)
+    p.win("r1", b["write"])
+    before = p.d.counts.get("handoff_without_local", 0)  # (r0's hand-off has none)
+    p.handoff("r1", c, 0, signed_from=8, used=[], **({"local": [[0, 8]]} if local else {}))
+    assert p.unit(c, 12) is not None
+    misses = sum(v for k, v in p.d.counts.items() if k.startswith("miss_") and k != "miss_local_excluded_blocks")
+    assert misses == (0 if local else 8), p.d.counts
+    st = p.d.stats()["move_used"]
+    assert (st["miss_local_excluded_blocks"], st["handoff_without_local"] - before) == ((8, 0) if local else (0, 1))
+
+
 def test_without_used_a_move_falls_back_to_the_binds_range_and_is_counted():
     """An old context side (no `used`): the grant's [from, hit) decides, as before -- counted on the stats line, a
     gated run's must be 0."""

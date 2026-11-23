@@ -323,7 +323,9 @@ FIELDS: Dict[str, Dict[str, str]] = {
     "win_landed": {"->dir": "the mover's result of signing a window write: rid, group, pages, meta {task: the "
                             "bind answer's write.task}, ok, nonfinite, regions; payload: 8 B per page"},
     "handoff": {"->dir": "rid, used (as moved's: the exclusive moves and gen moves take only segments wholly "
-                         "inside it, I60), gen [instance, rank, unique_rid], blocks (the prompt's full blocks), "
+                         "inside it, I60), local (the FA blocks it served from its own GPU tree -- never loaded, "
+                         "never computed -- as [[first_block, count], ...]: never counted as recomputed misses), "
+                         "gen [instance, rank, unique_rid], blocks (the prompt's full blocks), "
                          "loaded (blocks "
                          "[0, loaded) loaded and used; default the granted hit), signed_from (required: the block "
                          "from which its writer signs every block -- above what it loaded, what its save dedupe left "
