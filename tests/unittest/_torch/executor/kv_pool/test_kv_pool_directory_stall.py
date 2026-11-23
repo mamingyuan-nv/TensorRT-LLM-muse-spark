@@ -88,7 +88,8 @@ def test_the_stats_line_shows_per_message_p99_and_max_and_the_collectors_pauses(
     assert set(st["gc"]) == {"count", "total_ms", "max_ms", "by_generation"}
     assert st["gc_frozen"] == gc.get_freeze_count() and st["retired"] == len(p.d.retired)
     assert st["cpu_s"] == pytest.approx(sum(c[1] for c in p.d.cpu.values()), abs=1e-3)
-    assert st["cpu_ms_per_handoff"] == pytest.approx(st["cpu_s"] * 1e3, abs=1e-2)  # (one hand-off)
+    cpu_ms = sum(c[1] for c in p.d.cpu.values()) * 1e3  # (unrounded: cpu_s is rounded to the ms)
+    assert st["cpu_ms_per_handoff"] == pytest.approx(cpu_ms, abs=2e-3)  # (one hand-off)
 
 
 def test_the_stats_lines_full_table_audit_runs_every_tenth_line_and_the_last_and_the_server_times_each_line(
