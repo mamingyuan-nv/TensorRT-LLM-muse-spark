@@ -145,9 +145,11 @@ import json
 import math
 import os
 import random
+import sys
 import tempfile
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
@@ -171,6 +173,35 @@ pytestmark = pytest.mark.cpu_only
 #: M_ARENA_MAX, from collection on).
 MALLOC_ARENAS = 4
 _libc.mallopt(-8, MALLOC_ARENAS)  # M_ARENA_MAX
+
+#: Every world of this module, weakly: none may outlive its test (`no_world_outlives_its_test`).
+LIVE_WORLDS: "weakref.WeakSet[World]" = weakref.WeakSet()
+#: How long a test's end waits for its worlds to go (a mover thread that just let go of one may still be finishing).
+WORLD_GONE_S = 5.0
+
+
+@pytest.fixture(autouse=True)
+def no_world_outlives_its_test():
+    """A world is gone once its test ended. One that something outside it still keeps -- a daemon thread of one of
+    its movers, say -- keeps its devices, arenas and pools (100-300 MiB of address space) for the rest of the run,
+    until a later world's mmap fails with ENOMEM under the suite's address-space cap (prlimit --as, 6 GiB) and hides
+    what failed first (11-23: 22 rollback worlds, behind pull_lazy worlds failed before their unsafe reads ended). The
+    test that leaves one fails here instead, naming the threads still alive."""
+    yield
+    for name in ("last_type", "last_value", "last_traceback", "last_exc"):
+        if hasattr(sys, name):  # a failure's own frames keep its world (pytest drops them at the next test anyway)
+            delattr(sys, name)
+    deadline = time.monotonic() + WORLD_GONE_S
+    gc.collect()
+    while len(LIVE_WORLDS) and time.monotonic() < deadline:
+        time.sleep(0.05)
+        gc.collect()
+    left = [(w.seed, w.topology, sorted(w.ablate)) for w in list(LIVE_WORLDS)]
+    if left:
+        LIVE_WORLDS.clear()  # each reported once: a later test's check sees only its own
+        threads = sorted(t.name for t in threading.enumerate() if t is not threading.main_thread())
+        pytest.fail(f"{len(left)} world(s) outlived the test, kept by something outside it: {left} (threads alive: "
+                    f"{threads})", pytrace=False)
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import REWIND_TAIL_ENV  # noqa: E402
@@ -868,6 +899,7 @@ class World:
         self.end_tails: Dict[bytes, int] = {}  # the rollback arm: each registered end's own tail, as its writer was told
         self.rng = random.Random(seed)
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
+        LIVE_WORLDS.add(self)
         self.closing_quietly = bool(self.ablate)  # an ablated world may leave a component unable to close cleanly
         self.bind_wait_s = float(bind_wait_s)  # a context rank's bind waits this long for landing segments (prod: 2 s)
         self.gen_hello_numa = bool(gen_hello_numa)  # a generation rank says its GPU's NUMA node at hello
