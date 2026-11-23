@@ -102,6 +102,9 @@ Checked at the moment it happens:
             short: its quarantined grains)
   lazy_drop pull_lazy: a held finished chain never loses a block for room, an eviction or a lagging pull -- only for
             its own reasons (lost, superseded, a failed check) (I25)
+  drop      M3: every hand-off asks to drop its chain (want_drop); drop_ok goes out only when that hand-off registered
+            the request's end, live -- never for one that registered none (a refused or conflicting signature, its
+            window gone, an unsigned prefix, a duplicate), whose context rank's copy may be the only one
 At the end (after a drain without new turns):
   hold      no generation rank holds a block the directory does not list in its hold, nor anything at all (I19)
   quarantine no grain is still quarantined: every writer that may still have written drained (I11, I20)
@@ -628,6 +631,14 @@ class World:
                         if (t[4], t[5]) != ("g0", GEN_NUMA[GEN_PEERS.index(dest)]):
                             self.fail("local", f"pre-copy task {t[0]} of {dest} (NUMA {GEN_NUMA[GEN_PEERS.index(dest)]}"
                                                f") writes into {t[4]} NUMA {t[5]}")
+            elif op == "drop_ok":  # M3: the context rank drops its chain -- the pool must hold it, registered
+                r = self.reqs.get(m["rid"])
+                u = self.d.by_end.get(r.chain[(r.n - 1) * H:r.n * H]) if r is not None else None
+                if u is None or not u.live or u.rid != m["rid"]:
+                    self.fail("drop", f"drop_ok to {m['rid']}, whose hand-off registered no end: its context rank's "
+                                      "copy may be the only one")
+                self.count("drop_ok")
+                continue  # (checked here, never delivered: this world's context ranks keep their chains)
             elif op == "pull":
                 if self.lazy and m["rid"] not in self.selected:
                     self.fail("lazy_eager", f"a pull of {m['rid']}, a chain never selected: pull_lazy pulls only a "
@@ -1147,7 +1158,8 @@ class World:
         # its writer signs every block it computed from signed_from on: above what it loaded and its dropped saves
         signed_from = next(b for b in range(r.n, -1, -1) if b == 0 or b - 1 < r.hit or b - 1 not in r.signed)
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
-               "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new}
+               "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new,
+               "want_drop": True}  # (M3: it would drop its chain once the pool registered it -- `drop`)
         if self.rng.random() < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
             r.gen_dead = True
@@ -1868,7 +1880,7 @@ COVERAGE = ("stale_landed", "handoff_after_tomb", "quarantined_grains", "splits"
             "sig_refused", "win_refused", "verified_bad", "moved_segments", "quota_epochs", "sel_release_chains",
             "sel_predicted_inclusive_chains", "theta_up", "theta_down", "budget_down", "gen_copies",
             "gen_read_blocks", "release_held", "lost_resume_points", "miss_pool_eviction", "miss_not_landed",
-            "miss_other", "refused_sig_timeout", "unheld_blocks", "unplanned_tasks")
+            "miss_other", "refused_sig_timeout", "unheld_blocks", "unplanned_tasks", "drop_ok_withheld")
 #: what the roomy world must exercise on every seed, at least this often
 ROOMY_COVERAGE = {"superseded": 3, "gen_read_wait_sig": 3}
 #: and in each gen write-back mode (d2h: even seeds, the ranks' own copies failing and checked; pull: odd ones --
@@ -1898,7 +1910,7 @@ def test_randomized_world_keeps_every_invariant(seed):
     missing = [k for k in COVERAGE + COVERAGE_MODE[w.pull] if not w.d.counts.get(k)]
     assert not missing, f"seed {seed} did not exercise {missing}: {w.d.counts} {w.stats}"
     assert w.stats.get("evictions", 0) and w.stats.get("supersedes", 0) and w.stats.get("moves", 0)
-    assert w.stats.get("exclusive_chains", 0)
+    assert w.stats.get("exclusive_chains", 0) and w.stats.get("drop_ok", 0)
     budget = w.d._inst[GEN_INSTANCE]["B"]  # B (d2h) or P (pull): the step model is the same
     assert STEP_TAX * budget / GIB <= kd.TAX_HIGH + 1e-9, f"seed {seed}: the budget ended at {budget / GIB:.3f} GiB/s"
     assert STEP_TAX_P99 * budget / GIB <= kd.TAX_P99_HIGH + 1e-9 and w.d._inst[GEN_INSTANCE]["tax_p99"] is not None

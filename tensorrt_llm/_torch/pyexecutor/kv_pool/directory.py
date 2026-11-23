@@ -2989,8 +2989,11 @@ class Directory:
         if req.ended:
             self._unhold(req)
         self._count_misses(req, loaded)
-        if msg.get("want_drop"):
-            self._send(req.peer, {"op": "drop_ok", "rid": rid})
+        if msg.get("want_drop"):  # M3: the context rank may drop its chain once the pool registered it -- only then
+            if req.unit is not None and req.unit.live:
+                self._send(req.peer, {"op": "drop_ok", "rid": rid})
+            else:  # no end registered (a refused or conflicting signature, its window gone, an unsigned prefix, a
+                self._count("drop_ok_withheld")  # duplicate's): its copy may be the only one
         self._count("handoffs")
         self._maybe_done(req)
 

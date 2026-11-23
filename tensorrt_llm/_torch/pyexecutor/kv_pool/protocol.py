@@ -275,7 +275,11 @@ FIELDS: Dict[str, Dict[str, str]] = {
                          "host copies stay, the gen owns only the delta: the turn's new FA blocks, none when the bind "
                          "had them written through by the context rank; window pages are always the context rank's "
                          "bind write)"},
-    "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop"},
+    "drop_ok": {"dir->": "rid (M3: registered, the context rank may drop the chain); sent only on want_drop, and only "
+                         "when the hand-off registered the request's end (its unit live) -- never for one whose "
+                         "signature was refused or conflicted, whose window is gone, whose prefix is unsigned, or "
+                         "whose end another request registered first (drop_ok_withheld): its copy may be the only "
+                         "one"},
     "precopy_plan": {
         "->dir": "rid, gen [instance, rank, unique_rid], pages (most pages to plan now; default all), step_s "
                  "(the gen's measured decode-step EMA in seconds), tok_per_step (its measured tokens-per-step EMA: "
