@@ -182,6 +182,13 @@ LAZY_OPTS = dict(gen_writeback="pull_lazy", lazy_recheck_s=0.1, lazy_series_s=0.
 LAZY_WIN_SLOTS = 12
 #: ... and the chance a step makes the next land pull's NIC read fail, unstoppable, or one bit off (each)
 LAZY_NIC_FAULT = 0.02
+#: ... and at this drain step clients take a turn at once, one more than generation rank 0's window pool group has
+#: room for, each on a short chain of its own, no fault, every one handed off to rank 0 and decoding long enough that
+#: the last one's admission comes while the others still decode: it waits (`admission_waits`) on every seed of either
+#: topology, by construction (`_lazy_burst`).
+LAZY_BURST_STEP = 80
+LAZY_BURST_BLOCKS = 2
+LAZY_BURST_DECODE = 30
 #: pull_lazy's invariants: nothing of them runs in the d2h world, the lazy arm catches them (and runs I31, the
 #: whole-chain reservation: its destinations roomy here, the directory world's tight one catches it on every seed)
 LAZY_INVARIANTS = ("I23", "I24", "I25", "I26", "I30")
@@ -515,7 +522,8 @@ class MoverSim:
 
 
 class Session:
-    __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe")
+    __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe",
+                 "lazy_burst")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -524,6 +532,7 @@ class Session:
         self.peek = False  # a client that looks its chain up and goes (no bind)
         self.nan_planned = False  # NAN_AFTER_PLAN_STEP's client: a NaN refused once its pre-copy is planned (I20)
         self.m4_probe: Optional[List[bytes]] = None  # M4_PROBE_STEP's client: the chain its first turn computed
+        self.lazy_burst = False  # LAZY_BURST_STEP's clients: handed off to generation rank 0
 
 
 class Turn:
@@ -1232,6 +1241,8 @@ class World:
             pass  # its load waits for its parent (`after`): no other fault
         elif s.m4_probe is not None:
             t.max_new = 2 if s.turns > 1 else 60  # a short answer first; then a long decode: its chain exclusive
+        elif s.lazy_burst:
+            t.max_new = LAZY_BURST_DECODE
         elif len(self.turns) % 3 == 0 and self.fault_plan:
             t.fault = self.fault_plan.pop()
         else:
@@ -1258,6 +1269,15 @@ class World:
             s, self.nan_waiting = self.nan_waiting, None
             self._start(s, ctx=c)
             self.count("nan_after_plan")
+
+    def _lazy_burst(self) -> None:
+        """LAZY_BURST_STEP: as many clients as rank 0's window pool group has room for (two pages a request), and one
+        more, take a turn."""
+        for _ in range(LAZY_WIN_SLOTS // 2 + 1):
+            s = self._new_session([], self.t, extra=LAZY_BURST_BLOCKS)  # a chain nobody else writes
+            s.turns, s.lazy_burst = 1, True
+            self._start(s)
+        self.count("lazy_bursts")
 
     def _free_ctx(self, blocks: int) -> Optional["CtxRank"]:
         """A context rank with no request and a signing ring free for `blocks` new blocks (none of them unsigned)."""
@@ -1473,7 +1493,7 @@ class World:
         t.sess.next_at = self.t + self.rng.randint(0, 20) * STEP
 
     def _hand_off(self, c: CtxRank, t: Turn) -> None:
-        g = self.rng.choice(self.gen)
+        g = self.gen[0] if t.sess.lazy_burst else self.rng.choice(self.gen)
         need = t.n + 2
         if self.lazy:  # the headroom gate over both pool groups: its refusal's need goes into the rank's room
             short = g.kvm.fits(need)
@@ -1482,6 +1502,8 @@ class World:
                 want, free = short[pg]
                 g.pool.report_deficit(pg, want - free, None, free=free)
                 self.count("admission_waits")
+                if t.sess.lazy_burst:
+                    self.count("lazy_burst_waits")
                 return
         elif len(g.kvm._free_slots) < need:
             return  # the generation rank has no pages for it yet: sent later
@@ -1673,6 +1695,8 @@ class World:
             self._nan_after_plan_start()
         if self.m4 and not self.lazy:
             self._m4_probe_step()
+        if self.lazy and self.step_no == self.steps + LAZY_BURST_STEP:
+            self._lazy_burst()
         if self.step_no in REVISITS:
             old = self.rng.choice(self.sessions[:max(1, len(self.sessions) // 2)])
             back = self._new_session(list(old.hashes), self.t, extra=self.rng.randint(1, 3))
@@ -1880,7 +1904,8 @@ def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
     print(f"\n[world {topology} pull_lazy {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     missing = [k for k in LAZY_EXERCISED if not w.d.counts.get(k)]
     assert not missing, f"{topology} seed {seed} did not exercise {missing}: {w.d.counts}"
-    assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "admission_waits")), w.stats
+    exercised = ("loads", "handoffs", "gen_done", "admission_waits", "lazy_burst_waits")  # (the last: LAZY_BURST_STEP)
+    assert all(w.stats.get(k) for k in exercised), w.stats
 
 
 #: What the load-is-move arm exercises on every seed (the world's and the directory's counters).
