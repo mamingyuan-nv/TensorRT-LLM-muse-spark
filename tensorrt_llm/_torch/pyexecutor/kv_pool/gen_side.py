@@ -130,8 +130,10 @@ over a run), at the iteration's end: under DEP16 lockstep one rank's burst of th
 room-driven pull of many holds -- stalls all 16 ranks. With a budget, `release_ready` hands back the requests whose
 holds ended oldest first while their predicted close (the cache's blocks x this rank's close time a block) fits the
 step's budget with what the step's partial releases took, at least one a step; partial releases stop at the budget
-too (at least one call a step). What waits stays held -- its pages count as coming back -- and goes at a later step,
-counted (release_budget_deferred: request-steps; _requests, _steps). Budget on or off, the executor times how long
+too (a range is cut to what the budget still covers, at least PARTIAL_MIN_BLOCKS blocks; at least one call a step).
+What waits stays held -- its pages count as coming back -- and goes at a later step, counted
+(release_budget_deferred: request-steps; _requests, _steps; release_budget_partial_cut / _deferred). Budget on or
+off, the partial release calls are timed (the most a step, the time a page) and the executor times how long
 terminating what was handed back took (`note_close_work`): the most, the mean and a histogram of the ms a step on
 the stats line (`release_close`), and each step's time a block -- unless TRTLLM_KV_DEFER_CLOSE moved the closes past
 the next launch -- goes into the prediction (the median of the last CLOSE_SAMPLES steps). One request above the
@@ -324,6 +326,9 @@ RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
 RELEASE_BUDGET_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_BUDGET_MS"
 CLOSE_S_PER_BLOCK = 0.8e-6  # a close's time a block until this rank measured its own (the integrator's, on gen)
 CLOSE_SAMPLES = 16  # the measured steps whose median close time a block the budget predicts with
+#: With the close budget, a partial release call takes what the step's budget still covers of its range, at least this
+#: many blocks (or the whole range): a range the budget does not cover is cut, the rest goes at the next steps.
+PARTIAL_MIN_BLOCKS = 64
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
 #: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
@@ -1478,13 +1483,16 @@ class GenPool:
         # (0: off), the close time a block it predicts with (the median of the measured steps once there are some),
         # what this step's partial releases took, and the blocks the last `release_ready` handed back
         self.release_budget_s = max(0.0, float(release_budget_s))
-        self._close_s_per_block = float(close_s_per_block)
+        self._close_s_per_block = max(1e-9, float(close_s_per_block))  # (never 0: a partial release's fit divides)
         self._close_samples: Deque[float] = deque(maxlen=CLOSE_SAMPLES)
         self._step_spent_s = 0.0
         self._handed_blocks = 0
         self._close_ms_max = 0.0
         self._close_ms_sum = 0.0
         self._close_hist = np.zeros(65, dtype=np.int64)  # steps by their measured close ms (1 ms bins, 64: more)
+        self._partial_s = 0.0  # the partial release calls' time, and their pages, in all
+        self._partial_pages = 0
+        self._partial_ms_max = 0.0  # one step's partial release calls, the most
         self._perf = time.perf_counter  # what times the partial releases (a test's fake)
         self._held_samples: Deque[int] = deque(maxlen=8192)
         self._deficit_step = 0
@@ -1992,7 +2000,7 @@ class GenPool:
         if self.release_budget_s and seconds + self._step_spent_s > self.release_budget_s:
             self._count("release_close_over_budget")  # the step's closes and partial releases took more
         self._close_samples.append(seconds / blocks)
-        self._close_s_per_block = float(np.median(self._close_samples))
+        self._close_s_per_block = max(1e-9, float(np.median(self._close_samples)))
 
     def _tick(self, now: float) -> None:
         was_quiet = self._step_quiet  # the step that just ended
@@ -2302,9 +2310,9 @@ class GenPool:
 
     def _partial_releases(self) -> None:
         """Release the full-attention pages of held requests' blocks the pool no longer needs (see the module doc):
-        at most MAX_RELEASES calls, and with the close budget at least one and then only while the step's budget
-        covers the next range (predicted as a close of its blocks; each call's time is the step's); a request with
-        copies in flight waits for the next step."""
+        at most MAX_RELEASES calls; with the close budget at least one, each cut to what the step's budget still
+        covers (predicted as a close of its blocks, at least PARTIAL_MIN_BLOCKS or the whole range; each call's time
+        is the step's), the rest at the next steps; a request with copies in flight waits for the next step."""
         calls, later, spent_out = 0, [], False
         busy = self._busy_rids()
         budget = self.release_budget_s
@@ -2336,11 +2344,18 @@ class GenPool:
                      "all of its pages until its last block landed")
                 break
             for lo, hi in ranges:
-                if budget and calls and self._step_spent_s + (hi - lo) * self._close_s_per_block > budget:
-                    spent_out = True  # the step's budget is used: this range and the rest next step
-                    self._count("release_budget_partial_deferred")
-                    later.append(st)
-                    break
+                if budget:
+                    fit = int(max(0.0, budget - self._step_spent_s) / self._close_s_per_block)
+                    if calls and fit < min(hi - lo, PARTIAL_MIN_BLOCKS):
+                        spent_out = True  # the step's budget is used: this range and the rest next step
+                        self._count("release_budget_partial_deferred")
+                        later.append(st)
+                        break
+                    if hi - lo > max(fit, PARTIAL_MIN_BLOCKS):
+                        hi = lo + max(fit, PARTIAL_MIN_BLOCKS)  # what the budget covers now: the rest next step
+                        spent_out = True
+                        self._count("release_budget_partial_cut")
+                        later.append(st)
                 calls += 1
                 started = self._perf()
                 try:
@@ -2353,9 +2368,12 @@ class GenPool:
                         st.release_failed = True
                     break
                 finally:
-                    self._step_spent_s += self._perf() - started
+                    took = self._perf() - started
+                    self._step_spent_s += took
+                    self._partial_s += took
                 self._count("partial_release_calls")
                 self._count("partial_release_pages", pages)
+                self._partial_pages += pages
                 with self._lock:
                     self._released_rids.add(st.rid)
                     if not st.partial:
@@ -2365,6 +2383,10 @@ class GenPool:
                     if self._held.get(st.rid) is st:
                         st.held_now -= hi - lo
                         self._held_blocks -= hi - lo
+                if spent_out:
+                    break
+        if calls:
+            self._partial_ms_max = max(self._partial_ms_max, self._step_spent_s * 1e3)
         if later:
             with self._lock:
                 for st in later:
@@ -3081,7 +3103,10 @@ class GenPool:
                                   "ms_mean": round(self._close_ms_sum / max(1, closes), 3),
                                   "ms_hist": sparse(self._close_hist), "ready_now": ready_now,
                                   "deferred": counts.get("release_budget_deferred", 0),
-                                  "deferred_requests": counts.get("release_budget_deferred_requests", 0)},
+                                  "deferred_requests": counts.get("release_budget_deferred_requests", 0),
+                                  "partial_ms_max": round(self._partial_ms_max, 3),
+                                  "partial_us_per_page": round(self._partial_s * 1e6 / max(1, self._partial_pages),
+                                                               4)},
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "requests_peak": self._held_peak,
                          "permille_hist": sparse(self._held_hist)},

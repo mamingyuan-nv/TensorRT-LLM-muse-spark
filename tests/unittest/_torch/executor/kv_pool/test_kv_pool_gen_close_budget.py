@@ -19,8 +19,8 @@ pull mode over the in-process directory, every pull held by the movers and then 
 in one step, as before; with a budget it is spread over steps, oldest first, at least one a step, nothing lost and
 every request freed once. The executor's timing (`note_close_work`) drives the prediction (the median close time a
 block) and the stats line's most / mean / histogram; closes TRTLLM_KV_DEFER_CLOSE moved past the launch are not
-measured; partial releases share the budget; py_executor's `_gen_relay_release` times the terminations and says
-whether their closes were deferred."""
+measured; partial releases share the budget (a range it does not cover is cut); py_executor's `_gen_relay_release`
+times the terminations and says whether their closes were deferred."""
 
 __extra_import_path__ = ["."]
 
@@ -170,40 +170,68 @@ def bare_pool(budget_s: float, per_block: float, **state):
     pool = object.__new__(gs.GenPool)
     pool.__dict__.update(_lock=threading.Lock(), _count_lock=threading.Lock(), counts={}, _closed=False, _ticks=10,
                          _released_rids=set(), _partial_ok=True, fa_group=0, gen=("g", 0), _in_flight=None,
-                         release_budget_s=budget_s, _close_s_per_block=per_block, _step_spent_s=0.0, **state)
+                         release_budget_s=budget_s, _close_s_per_block=per_block, _step_spent_s=0.0,
+                         _partial_s=0.0, _partial_pages=0, _partial_ms_max=0.0, **state)
     return pool
+
+
+class TimedCache:
+    """A held request's cache whose release_block_pages takes one unit of the test's clock a block."""
+
+    def __init__(self, clock):
+        self.clock, self.calls = clock, []
+
+    def release_block_pages(self, group, begin, end):
+        self.calls.append((begin, end))
+        self.clock[0] += end - begin
+        return end - begin
+
+
+def held_for_partial(blocks: int, need=(), clock=None):
+    clock = [0.0] if clock is None else clock
+    st = SimpleNamespace(rid=7, state="held", queued_release=False, release_failed=False, inflight=0, ended_tick=0,
+                         released=None, blocks=blocks, cache=TimedCache(clock), partial=False, held_now=blocks,
+                         release_queued=True, blocks_state=np.full(blocks, gs.DONE, dtype=np.int8))
+    st.blocks_state[list(need)] = gs.NEED
+    return st, clock
+
+
+def partial_steps(pool, st, steps: int):
+    """The release_block_pages calls of each of `steps` steps (release_ready's new step: nothing spent yet)."""
+    out = []
+    for _ in range(steps):
+        pool._step_spent_s = 0.0
+        before = len(st.cache.calls)
+        pool._partial_releases()
+        out.append(st.cache.calls[before:])
+    return out
 
 
 def test_partial_releases_share_the_step_s_budget():
     """A held request's partial releases stop once the step's budget is used (at least one call a step), the rest
     goes at the next steps; each call's time is the step's."""
-    clock, calls = [0.0], []
-
-    class Cache:
-        def release_block_pages(self, group, begin, end):
-            calls.append((begin, end))
-            clock[0] += end - begin  # one unit a block
-            return end - begin
-
-    st = SimpleNamespace(rid=7, state="held", queued_release=False, release_failed=False, inflight=0, ended_tick=0,
-                         released=None, blocks=12, cache=Cache(), partial=False, held_now=12, release_queued=True,
-                         blocks_state=np.full(12, gs.DONE, dtype=np.int8))
-    st.blocks_state[[3, 7]] = gs.NEED  # three ranges the pool no longer needs: [0, 3), [4, 7), [8, 12)
+    st, clock = held_for_partial(12, need=(3, 7))  # three ranges the pool no longer needs: [0, 3), [4, 7), [8, 12)
     pool = bare_pool(4.5, 1.0, _held={7: st}, _held_blocks=12, _release_q=deque([st]), _perf=lambda: clock[0])
-    steps = []
-    for _ in range(4):
-        pool._step_spent_s = 0.0  # (release_ready's, at each step)
-        before = len(calls)
-        pool._partial_releases()
-        steps.append(calls[before:])
-    assert steps == [[(0, 3)], [(4, 7)], [(8, 12)], []]  # one range a step: the next one would pass the budget
+    assert partial_steps(pool, st, 4) == [[(0, 3)], [(4, 7)], [(8, 12)], []]  # the next range would pass the budget
     assert pool.counts["release_budget_partial_deferred"] == 2 and pool.counts["partial_release_pages"] == 10
     assert st.held_now == 2 and pool._held_blocks == 2
+    assert pool._partial_ms_max == pytest.approx(4e3) and pool._partial_s == pytest.approx(10.0)  # (units here)
     off = bare_pool(0.0, 1.0, _held={7: st}, _held_blocks=12, _release_q=deque([st]), _perf=lambda: clock[0])
     st.released, st.held_now, st.release_queued = None, 12, True
-    calls.clear()
-    off._partial_releases()
-    assert calls == [(0, 3), (4, 7), (8, 12)]  # off: every range in its step, as before
+    assert partial_steps(off, st, 1) == [[(0, 3), (4, 7), (8, 12)]]  # off: every range in its step, as before
+
+
+@pytest.mark.parametrize("budget, steps", [
+    (100.0, [[(0, 100)], [(100, 200)], [(200, 300)]]),  # cut to what the budget covers
+    (30.0, [[(0, 64)], [(64, 128)], [(128, 192)], [(192, 256)], [(256, 300)]]),  # never below PARTIAL_MIN_BLOCKS
+])
+def test_a_range_the_budget_does_not_cover_is_cut_and_the_rest_goes_at_the_next_steps(budget, steps):
+    assert gs.PARTIAL_MIN_BLOCKS == 64
+    st, clock = held_for_partial(300)  # one landed range of 300 blocks
+    pool = bare_pool(budget, 1.0, _held={7: st}, _held_blocks=300, _release_q=deque([st]), _perf=lambda: clock[0])
+    assert partial_steps(pool, st, len(steps) + 1) == steps + [[]]
+    assert st.released.all() and st.held_now == 0 and pool._held_blocks == 0
+    assert pool.counts["release_budget_partial_cut"] == len(steps) - 1
 
 
 def test_close_blocks_are_a_held_cache_s_blocks_else_the_prompt_s():
