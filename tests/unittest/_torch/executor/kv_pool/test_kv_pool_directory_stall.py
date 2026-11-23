@@ -308,6 +308,38 @@ def test_a_landing_keeps_its_chains_cached_rest_a_new_pull_task_forgets_it():
     assert "r1" not in book
 
 
+def _split_pages_one_grain_at_a_time(runs, pages, gpp):
+    """split_pages as it was (each page cut grain run by grain run): its fast path's reference."""
+    out, page, need = [], [], gpp
+    for numa, seg, off, count in runs:
+        while count > 0:
+            take = min(count, need)
+            page.append([int(numa), int(seg), int(off), int(take)])
+            off, count, need = off + take, count - take, need - take
+            if need == 0:
+                out.append(page)
+                page, need = [], gpp
+    assert not page and len(out) == pages
+    return out
+
+
+def test_split_pages_whole_pages_at_once_are_the_pages_cut_grain_by_grain():
+    """split_pages' fast path (a pull task's pages: 17 us of its 27 at the M1x3 shape) cuts the same pages."""
+    import random
+    rng = random.Random(7)
+    for _ in range(2000):
+        gpp = rng.choice((1, 2, 3, 4, 7))
+        pages = rng.randint(1, 70)
+        left, runs = pages * gpp, []
+        while left:
+            n = min(left, rng.choice((1, gpp, 2 * gpp + 1, rng.randint(1, 3 * gpp + 2), 64 * gpp)))
+            runs.append([rng.randint(0, 1), rng.randint(0, 31), rng.randint(0, 4096), n])
+            left -= n
+        assert kp.split_pages(runs, pages, gpp) == _split_pages_one_grain_at_a_time(runs, pages, gpp)
+    with pytest.raises(ValueError):
+        kp.split_pages([[0, 0, 0, 5]], 2, 2)
+
+
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
     thresholds = gc.get_threshold()
     try:

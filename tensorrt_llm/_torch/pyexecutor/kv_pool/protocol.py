@@ -517,6 +517,11 @@ def split_pages(runs: Sequence[Sequence[int]], pages: int, grains_per_page: int)
     page: List[List[int]] = []
     need = grains_per_page
     for numa, seg, off, count in runs:
+        numa, seg, off, count = int(numa), int(seg), int(off), int(count)
+        if need == grains_per_page and count >= need:  # its whole pages at once (a pull's 64: a run or two)
+            k = count // need
+            out.extend([[[numa, seg, o, need]] for o in range(off, off + k * need, need)])
+            off, count = off + k * need, count - k * need
         while count > 0:
             take = min(count, need)
             page.append([int(numa), int(seg), int(off), int(take)])
