@@ -117,6 +117,8 @@ Checked at the moment it happens:
   ctxroom   a context rank's window or FA write that finds no room on its machine finds no unit still landing there
             that it could give up -- one with landed grains there, a leaf nobody reads, nothing of it moving or held
             for pull_lazy, no end of the writer's own chain (I56: the valve gave every such unit up first)
+  pins      after a load_done with `used`, its grant marks and pins nothing to move that its loads did not write (I60:
+            a pin would hold that host copy to the hand-off for a move that never comes)
   sigcopy   a copy the directory hands over (a move: the request's copy the one copy) holds the bytes its stored
             signatures describe -- never a block the request served from its own tree instead of loading it (I61;
             I60: moves take only what the loads wrote, the `used` the context rank reports)
@@ -557,6 +559,8 @@ class World:
         owners = [self.d.units[uid].key for o, _ in parts if isinstance(o, kd._Seg) for uid in o.units
                   if uid in self.d.units] + [o.unit.key for o, _ in parts if isinstance(o, kd._Win) and o.unit]
         out = self.d.handle(msg, payload)
+        if op == "load_done" and isinstance(msg.get("used"), list):
+            self._pins_after_load(msg)
         if before is not None:
             self._check_exclusive(rid, before)
         now = self.t
@@ -832,6 +836,22 @@ class World:
             if any(h.inflight == 0 and h.arena.key in keys for h in hosts):
                 self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room on {sorted(keys)} while the end "
                                      f"at {u.end} (still landing, read by nobody) held landed grains there")
+
+    def _pins_after_load(self, msg: dict) -> None:
+        """(I60) After a load_done that says what its loads wrote: nothing of its grant stays marked or pinned to move
+        that the loads did not write -- the pin would hold a host copy to the hand-off for a move that never comes."""
+        g = self.d.grants.get(int(msg.get("grant") or 0))
+        used = [(a, a + n) for a, n in msg["used"]]
+        rows = self.pinned.get(msg.get("rid"))
+        if rows and self.d.move_used_only and "I60" not in self.ablate:  # (what will not move is no pin: `pin`)
+            self.pinned[msg["rid"]] = [x for x in rows if x.move_by == msg["rid"]]
+        if g is None or not self.d.move_used_only or "I14" in self.ablate or "I60" in self.ablate:
+            return
+        for s, _ in g.moves:
+            if s.move_by == g.rid and not any(lo <= s.start and s.start + s.n <= hi for lo, hi in used):
+                self.fail("pins", f"{g.rid}'s grant {g.gid} still pins [{s.start}, {s.start + s.n}) to move after a "
+                                  f"load_done that did not write it (used {msg['used'][:3]})")
+        self.count("pins_checked")
 
     def _sigcopy(self, e: dict) -> None:
         """(I61) A copy the directory hands over -- a move makes the request's copy the one copy -- holds the bytes
@@ -2333,6 +2353,7 @@ def test_a_local_reuse_world_moves_only_what_the_loads_wrote(seed):
     w = World(seed, **LOCAL).run()
     c = w.d.counts
     assert w.stats.get("local_reuse_turns") and c.get("move_unloaded_kept_blocks") and w.stats.get("sigcopy_checked")
+    assert c.get("move_marks_released_blocks") and w.stats.get("pins_checked"), c  # (their pins let go early)
     assert not c.get("moved_without_used") and not c.get("handoff_moves_without_used")
     assert not c.get("load_done_without_used"), c
 

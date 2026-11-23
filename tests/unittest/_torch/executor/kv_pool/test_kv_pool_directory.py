@@ -365,6 +365,29 @@ def test_an_exclusive_hand_off_moves_only_the_segments_the_load_wrote(ablate):
     assert p.d.counts.get("move_unloaded_kept_blocks", 0) == (0 if ablate else 4)
 
 
+@pytest.mark.parametrize("ablate", [(), ("I60", )])
+def test_a_load_done_lets_go_of_the_pins_of_what_it_did_not_load(ablate):
+    """The bind pinned both segments to move; r1's load wrote only [4, 8): at its load_done [0, 4) is unmarked and
+    unpinned -- the LRU's again, not held to the hand-off for a move that will not come (move_marks_released_blocks);
+    [4, 8) stays pinned. Ablated: both stay pinned to the hand-off."""
+    p = Pool(ablate=ablate)
+    c, b = continuing(p)
+    a, k = p.seg(c, 0), p.seg(c, 4)
+    assert a.host.readers == 1 and k.host.readers == 1
+    p.send({"op": "load_done", "peer": "ctx0", "rid": "r1", "grant": b["grant"], "used": [[4, 4]]})
+    assert k.move_by == "r1" and k.host.readers == 1
+    if ablate:
+        assert a.move_by == "r1" and a.host.readers == 1 and not p.d.counts.get("move_marks_released_blocks")
+        return
+    assert a.move_by is None and a.host.readers == 0 and p.d.counts.get("move_marks_released_blocks") == 4
+    assert p.d.stats()["move_used"]["marks_released_blocks"] == 4
+    p.sign("r1", c, 8, 4)
+    p.win("r1", b["write"])
+    p.handoff("r1", c, 8, used=[[4, 4]])
+    assert a.owner == "host" and k.owner == "gen" and a.host.readers == 0
+    assert p.d.counts.get("move_unloaded_kept_blocks") == 4  # (counted once, at the load_done)
+
+
 def test_without_used_a_move_falls_back_to_the_binds_range_and_is_counted():
     """An old context side (no `used`): the grant's [from, hit) decides, as before -- counted on the stats line, a
     gated run's must be 0."""

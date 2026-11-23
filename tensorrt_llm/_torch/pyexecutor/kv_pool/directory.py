@@ -4112,6 +4112,7 @@ class Directory:
             self._count("load_done_without_used")  # (its moves fall back to [from, hit) of its bind)
         else:
             g.used = used
+            self._unmark_unloaded(g)
         for h in g.reads:
             self._unread(h)
         g.reads = []
@@ -4228,6 +4229,35 @@ class Directory:
         if not self._inside(g.used if g.used is not None else [g.span], s):
             return False
         return used is None or self._inside(used, s)
+
+    def _unmark_unloaded(self, g: "_Grant") -> None:
+        """At its load_done: what the grant marked to move that its loads did not write (`used`) will never move
+        (I60), so its mark and its pin go now, not at the hand-off -- its host copy is the LRU's again (counted
+        move_marks_released_blocks)."""
+        if not self.move_used_only or "I60" in self.ablate or "I14" in self.ablate:
+            return
+        keep = []
+        for s, h in g.moves:
+            if id(h) in g.ctx or s.move_by != g.rid or self._move_ok(g, s, None):
+                keep.append((s, h))
+                continue
+            s.move_by = None
+            if g.pinned:
+                self._unread(h)
+            self._count("move_marks_released_blocks", s.n)
+            self._kept_unloaded(s)
+        g.moves = keep
+        req = self.reqs.get(g.rid)
+        if req is not None:
+            loaded = {id(o) for o, _ in req.loads.get(g.gid, [])}
+            for s in [x for x in req.gen_moves if id(x) in loaded and x.move_by == g.rid]:
+                if self._move_ok(g, s, None):
+                    continue
+                s.move_by = None
+                req.gen_moves.remove(s)
+                self._count("move_marks_released_blocks", s.n)
+                self._kept_unloaded(s)
+                self._pull_again(s)  # (it stays on its rank: pulled from there as any other)
 
     def _kept_unloaded(self, s: "_Seg") -> None:
         """A segment its request marked to move but did not load from the pool: it stays the host's (I60)."""
@@ -6191,7 +6221,8 @@ class Directory:
           (`_no_end_reason`, and the early ones: after_tomb_<why>, unknown, unverified, refused), with total and
           repeat (a chain through an earlier such hand-off's end: a conversation that keeps missing the pool);
           move_used {kept_blocks (segments a move would have taken that the request's loads did not write: their
-          host copy stays, I60), moved_without_used / handoff_moves_without_used / load_done_without_used (messages
+          host copy stays, I60), marks_released_blocks (... their mark and pin let go at the load_done, not at the
+          hand-off), moved_without_used / handoff_moves_without_used / load_done_without_used (messages
           without `used`: their moves fell back to [from, hit) of the bind -- 0 in a gated run)};
           ctx_write_room {voids (still-landing units a context rank's write gave up for room, I56), win_no_room,
           fa_no_room, fa_no_room_blocks}.
@@ -6319,6 +6350,7 @@ class Directory:
                                             "blocks": counts.get("handoff_unsigned_prefix_blocks", 0)},
                 "handoff_no_end": {k: list(v) for k, v in sorted(self._no_end_by.items())},
                 "move_used": {"kept_blocks": counts.get("move_unloaded_kept_blocks", 0),
+                              "marks_released_blocks": counts.get("move_marks_released_blocks", 0),
                               "moved_without_used": counts.get("moved_without_used", 0),
                               "handoff_moves_without_used": counts.get("handoff_moves_without_used", 0),
                               "load_done_without_used": counts.get("load_done_without_used", 0)},
