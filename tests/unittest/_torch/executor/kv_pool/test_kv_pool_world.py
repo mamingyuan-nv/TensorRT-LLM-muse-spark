@@ -934,7 +934,9 @@ class World:
         self.lease_check = True  # the release check; off, a pull's check in the landing pad is the only line left
         self.quotas: Dict[int, int] = {}
         self.ended: set = set()  # generation request ids whose decode ended (FakeKvManager's ReleasingKvCache)
-        self.gen_lost: set = set()  # requests a generation rank gave up (never received): nothing of them is held
+        #: requests a generation rank gave up at their receipt (never received; or not pooled, its copy path broken):
+        #: nothing of them is held
+        self.gen_lost: set = set()
         self.corrupted: set = set()  # block hashes whose host copy the world flipped a bit of
         self.partial_release = False
         self.gen_source = NicSource(self) if self.lazy else FakeGenSource()  # every context machine's mover pulls
@@ -1972,7 +1974,13 @@ class World:
                                  py_disaggregated_params=SimpleNamespace(disagg_request_id=t.rid))
         t.decode_left = t.max_new if t.fault != "late_handoff" else 2
         if t.fault != "not_received":
+            refused = g.pool.counts.get("not_pooled_copy_path_broken", 0)
             g.pool.on_received(t.greq, g.kvm)
+            if g.pool.counts.get("not_pooled_copy_path_broken", 0) > refused:
+                # its rank's copy path broke (`_break_probe_step`): given up at its receipt -- `lost`, its unit void
+                # -- and never held, as one never received
+                self.gen_lost.add(t.rid)
+                self.count("break_not_pooled")
         g.reqs[t.rid] = t
         self.count("handoffs")
 
