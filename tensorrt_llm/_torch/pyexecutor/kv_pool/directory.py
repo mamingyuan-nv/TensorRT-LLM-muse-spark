@@ -395,7 +395,12 @@ DEFAULTS = {
     #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
     "load_is_move": False,  # M4: a moving segment's host copy goes once its load is verified and its request's first
     #                         pass ran (`moved`), not at the hand-off (the env's TRTLLM_KV_POOL_LOAD_IS_MOVE=1)
-    "debug": False,  # check_invariants() after every message and tick
+    "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
+    "stats_audit_every": 10,  # the stats line's full-table audit -- orphan_bytes and reachability (unreachable_bytes,
+    #                           stranded_windows, stranded_fa_heads) -- on every this many lines (the first, the last
+    #                           at the end, every one with `debug`); the lines between repeat its last values
+    #                           (audit_age_s: how old): a full walk of every row on the directory's one thread (11
+    #                           nodes: about 150 ms), every 30 s, stalled every rank's lookups and binds
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
 }
@@ -827,6 +832,8 @@ class Directory:
         if self.victim:
             self.victims = VictimBook(self)
         self._last_stats = clock()
+        self._stats_n = 0  # stats lines so far (the audit's period: stats_audit_every)
+        self._audit: Tuple[Optional[float], dict] = (None, {})  # (when, its fields): the last full-table audit
         for machine, doc in (arenas or {}).items():
             self._add_arena(str(machine), doc)
 
@@ -4821,8 +4828,11 @@ class Directory:
                               "handed_blocks": c.get("load_move_handed_blocks", 0),
                               "kept_host": c.get("moved_kept_host", 0)}}
 
-    def stats(self) -> dict:
+    def stats(self, full: bool = False) -> dict:
         """The stats line (every `stats_every_s`, and at the end). Besides the tables' sizes and the counters:
+        - The full-table audit (orphan_bytes, unreachable_bytes, stranded_windows, stranded_fa_heads): computed on
+          every `stats_audit_every`-th line, with `full` (the last line) and on every line with `debug`; the lines
+          between repeat its last values, audit_age_s old (0 on a line that computed them).
         - arenas {"<machine>/<numa>" or a device arena's id: {free, total, reserved (grains), fill (used share of what
           is not reserved), evict_p10_s / evict_p50_s (the ages of the last 4096 units evicted for room there: the
           pool's one LRU keeps them close across arenas), inflow_Bps (bytes allocated there per second since the last
@@ -4841,8 +4851,9 @@ class Directory:
           hand-off), beside sel_release_chains (exclusive) and sel_inclusive_chains. P fixed (`pull_gibps_fixed`):
           precopy's budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have
           done).
-        - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, and
-          in `tick` ("tick"), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
+        - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, in
+          `tick` ("tick") and, in the server, in making and writing the stats line ("stats": the line before this
+          one's and earlier), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
           by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere);
           retired (the retired-task table: flat once clean tasks go after retired_clean_s) and gc_frozen
           (gc.get_freeze_count(): what the server froze out of the collector's passes), beside the table sizes.
@@ -4881,18 +4892,23 @@ class Directory:
             f["evict_p50_s"] = round(evicted[len(evicted) // 2], 3) if evicted else None
         pull_in = {m: round((n - pull0.get(m, 0)) / dt) for m, n in sorted(self._pull_in.items())}
         dup = self.dup_gen_bytes()
+        every = max(1, int(self.stats_audit_every))
+        if full or self.debug or self._stats_n % every == 0 or self._audit[0] is None:
+            self._audit = (now, {"orphan_bytes": self.orphan_bytes(), **self.reachability()})
+        self._stats_n += 1
+        audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3))
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
-                "orphan_bytes": self.orphan_bytes(), "unique_bytes": self.unique_bytes(),
+                "unique_bytes": self.unique_bytes(),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
                 "dup_gen_gen_bytes": self.dup_gen_gen_bytes(), "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
                 "dup_ctx_inflight_bytes": self.dup_ctx_inflight_bytes(), "pull_inflow_Bps": pull_in,
                 **self.hold_stats(),
-                **self.reachability(),
+                **audit,
                 "miss_blocks": dict({r: counts.get(f"miss_{r}", 0) for r in MISS_REASONS},
                                     other_unsigned=counts.get("miss_other_unsigned", 0)),
                 "lost_resume_points": counts.get("lost_resume_points", 0),
@@ -4936,8 +4952,8 @@ class Directory:
             lo = hi
         return out
 
-    def stats_line(self) -> str:
-        return "[kv-pool directory] " + json.dumps(self.stats(), separators=(",", ":"), default=str)
+    def stats_line(self, full: bool = False) -> str:
+        return "[kv-pool directory] " + json.dumps(self.stats(full), separators=(",", ":"), default=str)
 
     def check_invariants(self) -> None:
         """Debug mode: the tables agree with each other (structure only; policies are what the tests check)."""
@@ -5123,7 +5139,9 @@ class DirectoryServer:
                 self._route(self.directory.tick())
             if now >= next_stats:
                 next_stats = now + self.stats_s
+                t0 = time.perf_counter()
                 self.log(self.directory.stats_line())
+                self.directory._took("stats", time.perf_counter() - t0)  # (on this one thread, as long as a message)
             if now >= next_freeze:  # what survived since: out of every pass (the tables hold no cycles -- nothing
                 next_freeze = now + self.freeze_s  # frozen is garbage the reference counts would not free)
                 gc.freeze()
@@ -5279,7 +5297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        server.log(directory.stats_line())
+        server.log(directory.stats_line(full=True))
     return 0
 
 
