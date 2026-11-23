@@ -110,7 +110,9 @@ p99). What a generation rank holds for the pool alone -- the pages of its ended 
 is bounded per rank by min(hold_share of its FA pool -- its hello's fa_pool_pages, when named --, P x hold_s). While
 some rank holds past its budget, a bind's chain is predicted inclusive (its context rank writes the host copy; the
 generation rank owns nothing of it and frees at decode end): a bind does not know its rank yet. A candidate handed off
-to a rank past its budget is inclusive: nothing of its prefix moves, its delta is the rank's, late.
+to a rank past its budget is inclusive: nothing of its prefix moves, its delta is the rank's, late. P can be fixed
+(`pull_gibps_fixed`, TRTLLM_KV_POOL_PULL_GIBPS_FIXED; the gates' 4 GiB/s makes the budget min(10 % of the FA pool,
+8 GiB)): the tax loop then computes and shows its taxes and counts what it would have done, and P stays.
 
 Lazy write-back (`gen_writeback` pull_lazy; the coordinator 11-22, the colleague's measured mechanism). A finished
 chain stays on its generation rank as the one copy -- held there, readable through gen_reads -- until the rank needs
@@ -357,6 +359,8 @@ DEFAULTS = {
     "hold_s": 2.0,  # ... its pull rate P x this many seconds)
     "hold_sample_s": 1.0,  # ... its held bytes sampled this often (the stats line's p50 / p99)
     "pull_old_s": 10.0,  # the stats line counts pull tasks in flight longer than this, per source rank
+    "pull_gibps_fixed": 0.0,  # > 0, pull modes: every instance's P fixed at this many GiB/s per gen GPU -- the tax
+    #                           loop computes and logs its taxes, never changes P (TRTLLM_KV_POOL_PULL_GIBPS_FIXED)
     "lru_near_s": 10.0,  # the pool's one LRU: with pull_near, a pull's tier decides among the candidates whose oldest
     #                      evictable units are within this many seconds of the oldest one
     "arena_cap_gib": 0.0,  # > 0: each host arena (machine, NUMA node) holds at most this many GiB -- the grains past
@@ -1160,7 +1164,8 @@ class Directory:
         st = self._inst.get(instance)
         if st is None:
             st = self._inst[instance] = {
-                "B": self.precopy_gibps * (1 << 30), "t0": self.wall(), "windows": {}, "tax": None, "tax_p99": None,
+                "B": self._fixed_bps() or self.precopy_gibps * (1 << 30), "t0": self.wall(), "windows": {}, "tax": None,
+                "tax_p99": None,
                 "p99": {},
                 "tax_at": self.clock(), "theta": 0.0, "theta_at": self.clock(), "demand": deque(), "backlog": {}}
         return st
@@ -1252,11 +1257,16 @@ class Directory:
             ratios.append(_median([a for a, _ in rows]) / _median([q for _, q in rows]))
         return _median(ratios) - 1.0
 
+    def _fixed_bps(self) -> float:
+        """P fixed (`pull_gibps_fixed`, pull modes), bytes/s per gen GPU; 0.0: the tax loop sets it."""
+        return self.pull_gibps_fixed * (1 << 30) if self.gen_writeback in PULL_MODES else 0.0
+
     def _adapt(self, now: float) -> None:
         """Every `tax_every_s`: the write-back budget of each instance (B in d2h mode, P in pull mode) on its step
         taxes (the median's above TAX_HIGH or the p99's above TAX_P99_HIGH: x BUDGET_DOWN; both under half of those: x
         BUDGET_UP; within [budget_min_gibps, budget_max_gibps], P under the egress ceiling too); every change is a
-        new quota epoch."""
+        new quota epoch. P fixed (`pull_gibps_fixed`): the taxes are computed and shown, and what the loop would have
+        done is counted (budget_down_frozen / budget_up_frozen), but P stays."""
         for instance, st in self._inst.items():
             if now - st["tax_at"] < self.tax_every_s:
                 continue
@@ -1270,6 +1280,11 @@ class Directory:
                 b *= BUDGET_DOWN
             elif tax < TAX_LOW and (p99 is None or p99 < TAX_P99_HIGH / 2):
                 b *= BUDGET_UP
+            if self._fixed_bps():
+                if b != st["B"]:
+                    self._count("budget_down_frozen" if b < st["B"] else "budget_up_frozen")
+                    self._event("budget_frozen", instance=instance, tax=tax, tax_p99=p99, at=st["B"], would=b)
+                continue
             hi = self.budget_max_gibps * (1 << 30)
             if self.gen_writeback in PULL_MODES and self.egress.rate > 0:
                 hi = min(hi, self.egress.rate)  # P: never above the egress ceiling
@@ -1458,7 +1473,7 @@ class Directory:
         for inst, st in sorted(self._inst.items()):
             q = self._quota.get(inst)
             out[inst] = {"budget": "P" if self.gen_writeback in PULL_MODES else "B",
-                         "budget_gibps": round(st["B"] / (1 << 30), 4),
+                         "budget_gibps": round(st["B"] / (1 << 30), 4), "budget_fixed": bool(self._fixed_bps()),
                          "ceiling_gbps": round(self.egress.rate / 1e9, 3), "tax": st["tax"], "tax_p99": st["tax_p99"],
                          "theta_gib_s": round(st["theta"] / (1 << 30), 3), "step_s": round(self._inst_step(inst), 6),
                          "tok_per_step": round(self._inst_tok(inst), 3), "quiet": self._quiet(inst),
@@ -4584,7 +4599,8 @@ class Directory:
           from then to its first pull's placement, the last 4096 such chains; waiting now, and the longest of those);
           pull_old {"instance/rank": pull tasks in flight longer than pull_old_s}; counts sel_hold_predicted_chains
           (inclusive at the bind for the budget alone) and sel_hold_chains (at the hand-off), beside
-          sel_release_chains (exclusive) and sel_inclusive_chains.
+          sel_release_chains (exclusive) and sel_inclusive_chains. P fixed (`pull_gibps_fixed`): precopy's
+          budget_fixed true, counts budget_down_frozen / budget_up_frozen (what the tax loop would have done).
         - msg_us {op: {p99 (of its last 4096), max (since the start)}}: the time in `handle` per message type, and
           in `tick` ("tick"), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
           by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere).
@@ -4979,6 +4995,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         options["pull_near"] = True  # read once at the start
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
         options["hold_valve"] = False  # the hold valve off (pull mode: on by default)
+    fixed = os.environ.get("TRTLLM_KV_POOL_PULL_GIBPS_FIXED", "").strip()
+    if fixed and "pull_gibps_fixed" not in options:
+        options["pull_gibps_fixed"] = float(fixed)  # P fixed, GiB/s per gen GPU (pull modes; the gates: 4)
     cap = os.environ.get("TRTLLM_KV_POOL_ARENA_CAP_GIB", "").strip()
     if cap and "arena_cap_gib" not in options:
         options["arena_cap_gib"] = float(cap)  # a smoke's pressure: each host arena at most this many GiB

@@ -352,6 +352,28 @@ def test_the_p99_tax_holds_the_budget_back_too(p99, factor):
     assert p.d.precopy_stats()["g"]["tax_p99"] == st["tax_p99"]
 
 
+@pytest.mark.parametrize("mode", ["pull", "d2h"])
+def test_a_fixed_p_stays_while_the_tax_loop_computes_its_taxes(mode):
+    """pull_gibps_fixed (TRTLLM_KV_POOL_PULL_GIBPS_FIXED; the gates: 4): in pull mode P starts and stays there -- a 1 %
+    tax (x0.85 otherwise) is computed and shown and what the loop would have done counted, the hold budget is P x 2 s;
+    d2h mode has no P: its B adapts as ever."""
+    p = Pool(gen_writeback=mode, pull_gibps_fixed=4.0)
+    handed(p)
+    p.plan("r1", step_s=0.036, step_windows=windows(0, 10, 0.0101))
+    p.ask({"op": "precopy_plan", "peer": "gen1", "rid": "nobody", "gen": ["g", 1, "x"],
+           "step_windows": windows(0, 10, 0.0101)})
+    p.t += 30.0
+    p.tick(0.0)
+    st, pre = p.d._state("g"), p.d.precopy_stats()["g"]
+    assert st["tax"] == pytest.approx(0.01) and pre["tax"] == st["tax"]
+    if mode == "pull":
+        assert st["B"] == 4 * GIB and pre["budget_fixed"] and p.d.counts["budget_down_frozen"] == 1
+        assert not p.d.counts.get("budget_down") and p.d.stats()["hold"]["g/0"]["budget_bytes"] == 8 * GIB
+    else:
+        assert st["B"] == pytest.approx(2.5 * GIB * 0.85) and not pre["budget_fixed"]
+        assert not p.d.counts.get("budget_down_frozen")
+
+
 def test_the_budget_stays_within_half_and_eight_gib_per_second():
     p = Pool()
     handed(p)
