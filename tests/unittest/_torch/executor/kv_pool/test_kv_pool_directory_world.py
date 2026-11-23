@@ -2086,9 +2086,10 @@ def _caught(invariant: str, **world) -> dict:
 
 #: Not in this generic ablation: I31, I37, I40, I41 and I51 have worlds of their own here; load-is-move's I32 and I33
 #: (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real
-#: context side -- this world plays no context rank's read-back or passes.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51")  # (I43: gen moves of keepers,
-#                                         pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
+#: context side -- this world plays no context rank's read-back or passes; I54 (a writer that checks its own device
+#: arena write, cancelled meanwhile) by test_kv_pool_directory_genread.py and the device arm's cancel cases.
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I54")  # (I43: gen moves of keepers,
+#                                                pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
 #: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
 #: writes there), so these worlds are d2h on every seed
 D2H_ONLY = ("I2", "I12", "I20", "I21", "I22")

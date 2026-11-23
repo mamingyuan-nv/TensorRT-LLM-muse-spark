@@ -313,6 +313,43 @@ def device_row(p: Pool, rid: str = "r1"):
     return c
 
 
+@pytest.mark.parametrize("ablate", [False, True])
+@pytest.mark.parametrize("release", ["copied", "lost"])
+def test_a_writer_cancelled_during_its_own_read_back_keeps_its_grains_till_the_verdict(release, ablate):
+    """A device arena's FA write is checked by its writer's read-back (checker = writer). The request is cancelled
+    while that read-back runs: the grains are quarantined to the checker for the check, and no writer-side release --
+    its `copied` drained (no copy of its runs), its `lost` drained (I20) -- frees them: its read-back still reads
+    them; its verdict does. I54 ablated: the release frees them under the read-back (main before 11-23: the device
+    world's `freed`, 1 seed in 40)."""
+    p = Pool(gps=8, device_fa=True, ablate=("I54", ) if ablate else ())
+    p.ask({"op": "hello", "peer": "ctx1", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP,
+           "export": device_export("m0", 3)})
+    c = chain("w", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0, win_pages=1, mode="copy")
+    t = b["fa_write"][0]
+    assert t[5] == 65539  # (the device arena)
+    p.sign("r1", c, 0, 8)
+    p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "tasks": [t[0]]})
+    dest, order, _ = p.check_order(t[0])
+    assert dest == "ctx0" and p.d.retired.get(t[0]) is None  # checked by its writer's read-back, running
+    p.lost("r1", side="ctx", drained=False, peer="ctx0")  # cancelled meanwhile
+    assert p.d.quarantine.get("ctx0")
+    mine = [x[0] for x in b["fa_write"]] + [b["write"]["task"]]
+    if release == "copied":
+        p.send({"op": "copied", "peer": "ctx0", "rid": "r1", "tasks": [], "drained": mine})  # none of its copies runs
+        assert all(set(p.grain_codes(x[4], x[6])) == {kd.CODE[kp.G_FREE]} for x in b["fa_write"][1:])  # (not copied)
+    else:
+        p.lost("r1", side="ctx", drained=True, peer="ctx0")  # nothing of its writes runs (I20)
+    if ablate:
+        assert set(p.grain_codes(t[4], t[6])) == {kd.CODE[kp.G_FREE]}  # free under the read-back
+        return
+    assert set(p.grain_codes(t[4], t[6])) == {kd.CODE[kp.G_QUARANTINED]}
+    assert p.d.counts["unquarantine_kept_for_check"] >= 1
+    p.land(t[0])  # the read-back's verdict: nothing reads them now
+    assert set(p.grain_codes(t[4], t[6])) == {kd.CODE[kp.G_FREE]}
+
+
 @pytest.mark.parametrize("ablate", [(), ("I37", )])
 def test_a_revoked_device_arena_takes_nothing_new_and_is_answered_once_nothing_reads_it(ablate):
     """Its owner gives it back (lever D, a clean shutdown): no write goes there any more, its rows go -- ones a bound
