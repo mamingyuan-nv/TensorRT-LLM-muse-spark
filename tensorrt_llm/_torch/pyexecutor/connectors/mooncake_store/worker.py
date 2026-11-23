@@ -600,9 +600,10 @@ def scan_nonfinite(
 #: is missing, the request is unknown, or a page it writes is not in its snapshot (counted, by reason, in the
 #: loader's report). Store loads with host staging only; peer loads keep the stream event. In the unified KV pool's
 #: mode (KV_POOL_ENV) the same switch covers the pool's loads: its loader threads queue the same waits on their own
-#: streams before the pool's copies (the fallback counts go on the pool's stats line, page_wait_*), except while
-#: victim pages are on (VICTIM_PAGES_ENV): a revoked lent page's last users are not yet known to be in its ready
-#: event, so those loads keep the stream event (counted, lent_pages_unaudited).
+#: streams before the pool's copies (the fallback counts go on the pool's stats line, page_wait_*). Refused at start
+#: (`set_page_ready_source`: one WARNING line, a flag on the pool's stats line) where no load could take the waits --
+#: no snapshots offered, no loader with its own stream -- and while victim pages are on (VICTIM_PAGES_ENV): a
+#: revoked lent page's last users are not yet known to be in its ready event.
 LOAD_WAIT_PAGES_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES"
 #: The unified pool's victim pages (kv_pool/victim.py VICTIM_ENV, "1" = on): see LOAD_WAIT_PAGES_ENV.
 VICTIM_PAGES_ENV = "TRTLLM_KV_POOL_VICTIM"
@@ -3146,15 +3147,55 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """LOAD_WAIT_PAGES_ENV: how a store load finds its pages' ready events.
 
         `source(request_id, layer_group_ids)` returns {layer group id: KVCacheManagerV2 PageStorageSnapshot} of an
-        active request, or None. The executor sets it; it is called on the executor thread when a load is queued.
+        active request, or None. The executor sets it at start (None: it has none to offer); it is called on the
+        executor thread when a load is queued. Where no load could take the page waits the switch is refused here.
         """
         self._page_ready_source = source
-        if self._load_wait_pages and source is not None and self._rank == 0:
+        if not self._load_wait_pages:
+            return
+        if not self._config.role.loads:
+            self._load_wait_pages = False  # nothing loads here: nothing to wait for
+            return
+        reasons = self._page_wait_refusals(source)
+        if reasons:
+            self._load_wait_pages = False
+            self.note_refused_switch(LOAD_WAIT_PAGES_ENV, reasons, "every load waits for the executor stream as before")
+            return
+        if self._rank == 0:
             logger.info(
                 f"{LOAD_WAIT_PAGES_ENV}=1: an asynchronous {'pool' if self._kv_pool_mode else 'store'} load waits "
                 "for its pages' previous users (KVCacheManagerV2 page ready events), not the executor stream; "
                 f"fallbacks are counted in the {'pool stats line' if self._kv_pool_mode else 'loader report'}"
             )
+
+    def _page_wait_refusals(self, source) -> List[str]:
+        """Why LOAD_WAIT_PAGES_ENV cannot take effect on any of this rank's loads (empty: it can)."""
+        reasons = []
+        if source is None:
+            reasons.append(
+                "the executor offers no page-storage snapshots (a KV cache manager other than KVCacheManagerV2, or "
+                "SWA scratch reuse)"
+            )
+        if self._kv_pool_mode is not None:  # the pool's loader threads copy on streams of their own, no staging
+            if not getattr(self, "_pool_streams", None):
+                reasons.append("the pool has no loader streams")
+            if os.environ.get(VICTIM_PAGES_ENV, "").strip() == "1":
+                reasons.append(
+                    f"victim pages ({VICTIM_PAGES_ENV}=1): a revoked lent page's last users are not known to be in its "
+                    "ready event"
+                )
+        elif not self._async_load_stagings:
+            reasons.append("no asynchronous loader threads with staging")
+        return reasons
+
+    def note_refused_switch(self, env: str, reasons: Sequence[str], fallback: str) -> None:
+        """A switch set to 1 that cannot take effect on this rank (start time): one WARNING line and, in the unified
+        pool's mode, a flag on the context pool's stats line (`refused_<env>`: 1), so a readout sees the refusal."""
+        logger.warning(f"mooncake-store rank {self._rank}: {env}=1 refused ({'; '.join(reasons)}); {fallback}")
+        pool = self.kv_pool if self._kv_pool_mode is not None else None
+        counts = getattr(pool, "counts", None)
+        if isinstance(counts, dict):
+            counts[f"refused_{env}"] = 1
 
     def _page_waits(self, transfers: RequestTransfers) -> Optional[_PageWaits]:
         """The page waits of one store load, or None: fall back to the executor-stream event (reason counted).
@@ -3165,16 +3206,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         reason = None
         snapshots = None
         targets: Dict[int, Set[int]] = defaultdict(set)
-        if self._kv_pool_mode is not None:  # the pool's loader threads copy on streams of their own, no staging
-            if not getattr(self, "_pool_streams", None):
-                reason = "no_loader_stream"
-            elif os.environ.get(VICTIM_PAGES_ENV, "").strip() == "1":
-                reason = "lent_pages_unaudited"
-        elif not self._async_load_stagings:
-            reason = "no_staging"
-        if reason is None and self._page_ready_source is None:
-            reason = "no_source"
-        if reason is None:
+        if self._page_ready_source is None:
+            reason = "no_source"  # never offered (an offer of none refuses the switch at start)
+        else:
             for page in transfers.pages:
                 targets[page.layer_group_id].add(page.page_index)
             try:

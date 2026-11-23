@@ -20,8 +20,8 @@ using them is done (KVCacheManagerV2's slot ready event); a new request takes fr
 them through the worker's real pool loader thread. The rule: no load writes a page while that page's previous user
 still runs (a step sees only its own load's bytes, at its start and at its end), and with page waits a load does not
 wait for unrelated work on the executor's stream. Ablations: the loader skipping the page waits, and the coverage
-check passing a snapshot that misses the pages, each break the rule in every seed; victim pages on, every load keeps the
-stream event, counted.
+check passing a snapshot that misses the pages, each break the rule in every seed; victim pages on, the switch is
+refused at start (a flag on the pool's stats line) and every load keeps the stream event.
 """
 
 __extra_import_path__ = ["."]
@@ -182,11 +182,14 @@ def test_ablation_the_coverage_check_passing_a_short_snapshot_is_caught(tmp_path
         assert World(r, random.Random(seed), missing_page=True).run() != []
 
 
-def test_with_victim_pages_every_load_keeps_the_stream_event(tmp_path, monkeypatch):
+def test_with_victim_pages_the_switch_is_refused_at_start_and_every_load_keeps_the_stream_event(tmp_path, monkeypatch):
     with rank(tmp_path, monkeypatch, victims=True) as r:
-        assert World(r, random.Random(0)).run() == []
-        assert r.pool.counts.get("page_wait_fallback_lent_pages_unaudited", 0) == 3 + 2 * ROUNDS
+        world = World(r, random.Random(0))  # the executor's offer of the page-ready source: refused here
+        assert r.worker._load_wait_pages is False
+        assert r.pool.counts.get(f"refused_{worker_module.LOAD_WAIT_PAGES_ENV}") == 1
+        assert world.run() == []
         assert r.pool.counts.get("page_wait_loads", 0) == 0
+        assert not any(k.startswith("page_wait_fallback_") for k in r.pool.counts)
 
 
 @pytest.mark.parametrize("wait_pages", [True, False])

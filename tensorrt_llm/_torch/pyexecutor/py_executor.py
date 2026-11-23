@@ -460,6 +460,36 @@ def _join_pending_page_reads(executor, requests) -> None:
     join([request.py_request_id for request in requests], stream)
 
 
+#: The image whose KVCacheManagerV2 wrapper (kv_cache_manager_v2.py: built into the image, never overlaid) has the
+#: in-pass admission and the held block commits (minma/kvcm-lent-pages-inpass fbdc2a14a6).
+HELD_COMMITS_IMAGE = "b690cpp-fbdc2a14a6"
+
+
+def _kv_cache_manager_lacks(manager, needs) -> List[str]:
+    """Which of `needs` the KV cache manager's class lacks: "in_pass" (``try_admit_early_prefix_load(in_pass=)``) or a
+    method name (``commit_held``, ``commit_held_context``). Read off the class the image built in, at start."""
+    import inspect
+    cls = type(manager)
+    missing = []
+    for need in needs:
+        if need == "in_pass":
+            admit = getattr(cls, "try_admit_early_prefix_load", None)
+            try:
+                ok = admit is not None and "in_pass" in inspect.signature(admit).parameters
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                missing.append("try_admit_early_prefix_load(in_pass=)")
+        elif not callable(getattr(cls, need, None)):
+            missing.append(need)
+    return missing
+
+
+def _needs_held_commits_image(what: str, missing) -> str:
+    return (f"{what} needs the KVCacheManagerV2 wrapper of image {HELD_COMMITS_IMAGE} (kv_cache_manager_v2.py is built "
+            f"into the image and never overlaid), but this image's lacks {', '.join(missing)}; refusing to start")
+
+
 @dataclasses.dataclass
 class BatchState:
     scheduled_requests: ScheduledRequests
@@ -1366,6 +1396,8 @@ class PyExecutor:
         self._parked_load_dispatch_logged = False
         # In-pass prefix loads (TRTLLM_KV_CONNECTOR_IN_PASS_LOADS, default off): see _init_in_pass_loads.
         self._init_in_pass_loads()
+        # The unified pool's landed-after-H2D mode holds block commits only with the image that honours the hold.
+        self._check_pool_verdict_holds()
         connector_worker = getattr(kv_connector_manager, "worker", None)
         if self._hang_dump is not None and hasattr(connector_worker,
                                                    "loader_state"):
@@ -1588,8 +1620,9 @@ class PyExecutor:
         With TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES=1 the Mooncake store worker makes an asynchronous load wait only
         for the previous users of the pages it writes (each page's ready event in KVCacheManagerV2) instead of the
         executor's stream; the knob is the worker's, and it falls back to the stream event for any load this source
-        cannot cover. Not offered for another KV cache manager, or with SWA scratch reuse (scratch slots have no page
-        events). Decision-neutral otherwise: the source only reads snapshots, on the executor thread.
+        cannot cover. None is offered for another KV cache manager, or with SWA scratch reuse (scratch slots have no
+        page events): the worker then refuses the switch at start. Decision-neutral otherwise: the source only reads
+        snapshots, on the executor thread.
         """
         worker = getattr(self.kv_connector_manager, "worker", None)
         set_source = getattr(worker, "set_page_ready_source", None)
@@ -1599,6 +1632,7 @@ class PyExecutor:
         kv_caches = getattr(manager, "kv_cache_map", None)
         if not isinstance(kv_caches, dict) or getattr(
                 manager, "enable_swa_scratch_reuse", False):
+            set_source(None)  # none to offer: the worker refuses the switch at start
             return
 
         def source(request_id, layer_group_ids):
@@ -4820,12 +4854,16 @@ class PyExecutor:
         seconds dumps every thread's stack and the load state, then aborts (``_landing_hang``). Once the pass
         completed, each such request is settled (``_update_requests_settling_landings``): landed, its blocks are
         committed for reuse (held back until then); failed, nothing of it is stored, handed off or committed and it
-        restarts with no connector offer. Refused (WARNING, prefix loads park as before) unless: a prefix-reserving
-        connector, attention DP, bind-time prefetch accepted by the scheduler, PP 1, a worker with a landing gate that
-        accepts (Mooncake store: page waits on, loader threads, no shared L1), no torch.compile prefill.
+        restarts with no connector offer. Refused (one WARNING line and a flag on the context pool's stats line, prefix
+        loads park as before; ``_refuse_switch``) unless: a prefix-reserving connector, attention DP, bind-time
+        prefetch accepted by the scheduler, PP 1, a worker with a landing gate that accepts (Mooncake store: page waits
+        on, loader threads, no shared L1), no torch.compile prefill; the switches that work through it
+        (IN_PASS_WHEN_BUSY_ENV, FETCH_AT_BIND_ENV) are refused with it. On an image whose KVCacheManagerV2 wrapper
+        lacks the in-pass admission and the held commits (HELD_COMMITS_IMAGE has them) it refuses to start.
         """
         self._landing_gate = None
         if os.environ.get(IN_PASS_LOADS_ENV, "0") != "1":
+            self._refuse_in_pass_dependents(f"{IN_PASS_LOADS_ENV}=1 is not set")
             return
         connector = getattr(self, "kv_connector_manager", None)
         worker = getattr(connector, "worker", None)
@@ -4851,9 +4889,12 @@ class PyExecutor:
         if getattr(self.model_engine, "_torch_compile_enabled", False):
             reasons.append("torch.compile prefill (decoder-layer hooks may not run)")
         if reasons:
-            logger.warning(f"{IN_PASS_LOADS_ENV}=1 refused ({'; '.join(reasons)}); "
-                           "prefix loads park as before")
+            self._refuse_switch(IN_PASS_LOADS_ENV, reasons, "prefix loads park as before")
+            self._refuse_in_pass_dependents(f"{IN_PASS_LOADS_ENV}=1 was refused")
             return
+        missing = _kv_cache_manager_lacks(self.kv_cache_manager, ("in_pass", "commit_held", "commit_held_context"))
+        if missing:
+            raise RuntimeError(_needs_held_commits_image(f"{IN_PASS_LOADS_ENV}=1", missing))
         cap = int(os.environ.get(IN_PASS_MAX_ENV, "") or 2)
         watchdog_s = float(os.environ.get(IN_PASS_WATCHDOG_ENV, "") or 2.0)
         hard_s = float(os.environ.get(IN_PASS_HARD_ENV, "") or 60.0)
@@ -4879,6 +4920,39 @@ class PyExecutor:
             f"{' or its graph launch' if runner is not None else ''} the host waits until the loads are issued and the "
             f"stream waits on their completion events; a load nobody claimed within {watchdog_s:g} s fails and its "
             f"request restarts, one claimed but not issued within {hard_s:g} s dumps and aborts")
+
+    def _refuse_switch(self, env: str, reasons, fallback: str) -> None:
+        """A load-path switch set to 1 that cannot take effect on this rank: one WARNING line at start and, through the
+        connector worker (``note_refused_switch``), a flag on the context pool's stats line, so a readout can tell."""
+        worker = getattr(getattr(self, "kv_connector_manager", None), "worker", None)
+        note = getattr(worker, "note_refused_switch", None)
+        if note is not None:
+            note(env, list(reasons), fallback)
+        else:
+            logger.warning(f"{env}=1 refused ({'; '.join(reasons)}); {fallback}")
+
+    def _refuse_in_pass_dependents(self, why: str) -> None:
+        """IN_PASS_WHEN_BUSY_ENV and FETCH_AT_BIND_ENV work only through in-pass loads: set without them, refused."""
+        from .connectors.landing_gate import FETCH_AT_BIND_ENV, IN_PASS_WHEN_BUSY_ENV
+        for env in (IN_PASS_WHEN_BUSY_ENV, FETCH_AT_BIND_ENV):
+            if os.environ.get(env, "0").strip() == "1":
+                self._refuse_switch(env, [f"it works only through in-pass loads, and {why}"], "nothing of it runs")
+
+    def _check_pool_verdict_holds(self) -> None:
+        """The unified KV pool's landed-after-H2D mode (its CtxPool.landed_after_h2d) holds each in-pass request's
+        block commits until its load's read-back verdict (``py_commit_holds``); only the KVCacheManagerV2 wrapper of
+        HELD_COMMITS_IMAGE honours that hold -- elsewhere the blocks would reach the reuse tree before their verdict.
+        On such an image it refuses to start. Nothing with the pool off."""
+        from .kv_pool import POOL_ENV
+        if os.environ.get(POOL_ENV, "off").strip() in ("", "off"):
+            return
+        from .kv_pool.ctx_side import active
+        pool = active()
+        if pool is None or not getattr(pool, "landed_after_h2d", False):
+            return
+        missing = _kv_cache_manager_lacks(self.kv_cache_manager, ("commit_held", "commit_held_context"))
+        if missing:
+            raise RuntimeError(_needs_held_commits_image("the unified pool's landed-after-H2D mode", missing))
 
     def _landing_hang(self, text: str) -> None:
         """IN_PASS_HARD_ENV: a claimed in-pass load was not issued in time. Every thread's Python and native stack and

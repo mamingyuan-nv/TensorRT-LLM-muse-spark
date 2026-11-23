@@ -16,9 +16,9 @@
 
 What matters: a page whose previous user -- a step still running -- has not finished must not be written by the load
 until that user is done, with the switch exactly as without it; with the switch the load no longer waits for unrelated
-work queued on the executor's stream; and a load whose pages the executor's source cannot vouch for (no source, an
-unknown request, a page missing from the snapshot, a failing source) falls back to the stream event, counted by
-reason in the loader's report.
+work queued on the executor's stream; a load whose pages the executor's source cannot vouch for (no source ever
+offered, an unknown request, a page missing from the snapshot, a failing source) falls back to the stream event,
+counted by reason in the loader's report; and an offer of no source at all refuses the switch at start.
 
 These run on the CPU through the worker's real loader thread and staging path: CUDA streams and events are modelled
 by `FakeStream` (one thread per stream running its queued work in order; a queued wait holds every later item) and
@@ -364,10 +364,13 @@ def test_unrelated_work_on_the_executor_stream_holds_the_load_only_without_the_s
             assert took >= STEP_S * 0.9, took
 
 
+NEVER_OFFERED = object()
+
+
 @pytest.mark.parametrize(
     "source, reason",
     [
-        (None, "no_source"),
+        (NEVER_OFFERED, "no_source"),
         (lambda request_id, groups: None, "unknown_request"),
         (lambda request_id, groups: {g: FakeSnapshot([0, 1, 2], None, {}) for g in groups}, "page_not_in_snapshot"),
         (lambda request_id, groups: {}, "page_not_in_snapshot"),
@@ -378,13 +381,31 @@ def test_unrelated_work_on_the_executor_stream_holds_the_load_only_without_the_s
 def test_a_load_the_source_cannot_vouch_for_waits_for_the_stream(tmp_path, monkeypatch, source, reason):
     with make_harness(tmp_path, monkeypatch, wait_pages=True) as h:
         seen, done = start_step_reading_the_page(h)
-        h.worker.set_page_ready_source(source)
+        if source is not NEVER_OFFERED:
+            h.worker.set_page_ready_source(source)
         queue_load(h)
         wait_landed(h.worker, 11)
         done.wait(timeout=10)
         # Still safe: the fallback is the stream event, recorded behind the running step.
         assert seen["bytes"] == b"old"
         assert h.worker._page_wait_fallback_report() == f"; waited for the executor stream instead: {reason} 1"
+        assert h.worker._page_wait_fallback_report() == ""
+
+
+def test_an_offer_of_no_source_refuses_the_switch_at_start(tmp_path, monkeypatch):
+    """The executor has no page-storage snapshots to offer (another KV cache manager, SWA scratch reuse): one WARNING
+    line at start and the switch off -- every load waits for the stream event as before, none counted as a fallback."""
+    warnings = []
+    with make_harness(tmp_path, monkeypatch, wait_pages=True) as h:
+        monkeypatch.setattr(worker_module.logger, "warning", lambda message, *a, **k: warnings.append(message))
+        seen, done = start_step_reading_the_page(h)
+        h.worker.set_page_ready_source(None)
+        assert h.worker._load_wait_pages is False
+        assert [w for w in warnings if f"{worker_module.LOAD_WAIT_PAGES_ENV}=1 refused" in w and "no page-storage" in w]
+        queue_load(h)
+        wait_landed(h.worker, 11)
+        done.wait(timeout=10)
+        assert seen["bytes"] == b"old"
         assert h.worker._page_wait_fallback_report() == ""
 
 
