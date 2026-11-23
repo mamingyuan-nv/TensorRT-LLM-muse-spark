@@ -262,6 +262,7 @@ __all__ = [
     "create_for_executor",
     "fit_need_on",
     "free_reason",
+    "idle_reserve",
     "is_dummy",
     "lazy_refusal",
     "lost_ack_on",
@@ -388,6 +389,16 @@ UNRELEASED_SAMPLES = 4096
 #: them readable (a gen read may still read them); gen_lost_frees_before_ack: with LOST_ACK_ENV, a request given up is
 #: freed as before, without waiting for the directory's answer to its `lost` (still asked).
 GEN_ABLATIONS = ("admission_override_off", "room_deferred_held", "gen_break_frees_named", "gen_lost_frees_before_ack")
+#: The idle reserve's readout (pull and pull_lazy, readout only; M1 lead 11-23). A rank whose batch is empty runs the
+#: attention-DP pad dummy: 1 + the executor's max_total_draft_tokens tokens in every pool group (DFlash's device check
+#: aborts the generation server when the drafter's block falls outside its pages, P1 2097654: a rank its held pages had
+#: filled). The executor's pad reserve (TRTLLM_ADP_PAD_RESERVE: on by default where this pool holds pages) carries such
+#: a pad; this counts the takes that leave a rank without a live request while a pool group has fewer free pages (and
+#: pages back soon) than the dummy's -- ceil(tokens / tokens per block) + 1 full-attention pages,
+#: IDLE_RESERVE_WINDOW_PAGES a window group (idle_reserve_short) -- beside the executor's count of pads the reserve
+#: carried. Holding pages is never refused for it: in pull_lazy the pool runs at its limit by design.
+IDLE_RESERVE_TOKENS = 8
+IDLE_RESERVE_WINDOW_PAGES = 2
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
 #: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
@@ -500,6 +511,15 @@ def release_window_on(writeback: str) -> bool:
 def fit_need_on(writeback: str) -> bool:
     """FIT_NEED_ENV for `writeback`: on iff 1, and only in pull_lazy (pull pulls every keeper anyway)."""
     return writeback == "pull_lazy" and os.environ.get(FIT_NEED_ENV, "0").strip() == "1"
+
+
+def idle_reserve(groups: "PoolGroups", tokens_per_block: int, tokens: int) -> Dict[int, int]:
+    """The pad dummy's pages per pool group (the idle reserve's readout): its `tokens` in the full-attention group,
+    plus one; IDLE_RESERVE_WINDOW_PAGES in every window group."""
+    out = {int(groups.fa): -(-max(1, int(tokens)) // max(1, int(tokens_per_block))) + 1}
+    for pg in groups.win:
+        out[int(pg)] = IDLE_RESERVE_WINDOW_PAGES
+    return out
 
 
 def lost_ack_on() -> bool:
@@ -1500,7 +1520,8 @@ class GenPool:
                  in_flight: Optional[Callable[[], Any]] = None, copy_thread_init: Optional[Callable[[], None]] = None,
                  copy_sync: Optional[Callable[[], None]] = None, release_budget_s: float = 0.0,
                  close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = (), fit_need: bool = False,
-                 lost_ack: bool = False):
+                 lost_ack: bool = False, idle_reserve_tokens: int = IDLE_RESERVE_TOKENS,
+                 pad_takeovers: Optional[Callable[[], int]] = None):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1607,6 +1628,11 @@ class GenPool:
         self.ablate = frozenset(ablate)
         self.fit_need = bool(fit_need) and writeback == "pull_lazy"  # FIT_NEED_ENV: py_executor's `_kv_pool_fit_need`
         self.lost_ack = bool(lost_ack)  # LOST_ACK_ENV
+        #: the idle reserve's readout: the pad dummy's pages per pool group (pull and pull_lazy: none without groups),
+        #: and the executor's count of pads its pad reserve carried
+        self.idle_reserve: Dict[int, int] = {} if groups is None else idle_reserve(
+            groups, int(layout.tokens_per_block), int(idle_reserve_tokens))
+        self._pad_takeovers = pad_takeovers
         unknown = self.ablate - set(GEN_ABLATIONS)
         if unknown:
             raise ValueError(f"unknown gen ablations {sorted(unknown)}: {GEN_ABLATIONS}")
@@ -1860,6 +1886,8 @@ class GenPool:
                 lost = "pages_moved"  # what was copied from the old slots cannot be trusted to be this request's
             if reason == "finished":
                 self.model.note_finish(request)
+        if self.idle_reserve:
+            self._idle_reserve_check(st)
         with self._lock:
             st.taken = True
             st.ended_at = self._clock()
@@ -2355,6 +2383,29 @@ class GenPool:
             self._lazy_wait_s += now - self._lazy_since
             self._lazy_since = None
             self._lazy_alarmed = False
+
+    def _idle_reserve_check(self, st: _Req) -> None:
+        """The idle reserve's readout at `st`'s take: when no other live request is left on this rank, the pool groups
+        with fewer free pages (and pages back soon) than the pad dummy's (idle_reserve_short, per group too)."""
+        with self._lock:
+            if any(x is not st and x.state == "live" and not x.taken for x in self._reqs.values()):
+                return
+            soon, _ = self._ready_frees_locked()
+        try:
+            stats = self.groups.stats()
+        except Exception as exc:  # noqa: BLE001 - a readout never fails a take
+            n = self._count("idle_reserve_stats_errors")
+            _warn(n, f"rank {self.gen[1]}: the idle reserve's storage statistics failed: {type(exc).__name__}: {exc}")
+            return
+        short = [pg for pg, want in sorted(self.idle_reserve.items())
+                 if pg in stats and int(stats[pg][1]) + int(soon.get(pg, 0)) < want]
+        if short:
+            n = self._count("idle_reserve_short")
+            for pg in short:
+                self._count(f"idle_reserve_short_pg{pg}")
+            _warn(n, f"rank {self.gen[1]}: request {st.rid} was this rank's last live request and pool group(s) "
+                  f"{short} have fewer free pages than the pad dummy's {self.idle_reserve} (its pad reserve carries "
+                  "the pad)")
 
     def _room_tick(self, now: float) -> None:
         """pull_lazy, at most every ROOM_GAP_S (executor thread): this rank's room now (one native call), and a `room`
@@ -3569,6 +3620,10 @@ class GenPool:
             lazy = self._lazy_stats_locked() if self.lazy else None
             ready_now = sum(1 for st in self._ready if st.state != "released")
             lost_waiting = len(self._lost_wait)
+            try:
+                takeovers = None if self._pad_takeovers is None else int(self._pad_takeovers())
+            except Exception:  # noqa: BLE001 - a readout
+                takeovers = None
             lost_held = sum(1 for w in self._lost_wait.values() if w.request is not None)
             lag = self._lag_stats()
             u = sorted(self._unreleased_samples)
@@ -3580,6 +3635,8 @@ class GenPool:
                 "ticks": self._ticks, "writeback": self.writeback, "lazy": lazy,
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "copy_path_broken": self._copy_broken,
+                "idle_reserve": {"pages": {str(pg): n for pg, n in sorted(self.idle_reserve.items())},
+                                 "short": counts.get("idle_reserve_short", 0), "pad_reserve_takeovers": takeovers},
                 "lost_ack": {"on": self.lost_ack, "waiting": lost_waiting, "held": lost_held,
                              "asked": counts.get("lost_asked", 0), "answered": counts.get("lost_answered", 0),
                              "timeouts": counts.get("gen_lost_held_timeout", 0)},
@@ -3811,6 +3868,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     budget_s = release_budget_s()
     fit_need = fit_need_on(writeback)
     lost_ack = lost_ack_on()
+    idle_tokens = 1 + int(getattr(executor, "max_total_draft_tokens", 0) or 0)  # the pad dummy's (idle reserve)
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
              f"{writeback}")
@@ -3895,7 +3953,8 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
                    in_flight=in_flight, copy_thread_init=lambda: bind_thread_device(device_index),
                    copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s,
-                   fit_need=fit_need, lost_ack=lost_ack)
+                   fit_need=fit_need, lost_ack=lost_ack, idle_reserve_tokens=idle_tokens,
+                   pad_takeovers=lambda: int(getattr(executor, "_adp_pad_reserve_takeovers", 0) or 0))
     directory.on_landed = pool.on_directory_message
     budget = f"{budget_s * 1e3:g} ms a step" if budget_s else "off"
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "

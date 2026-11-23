@@ -597,7 +597,9 @@ class PendingEncoderStep:
 #: Below the KV manager's guard page id (``CUDA_GRAPH_DUMMY_REQUEST_ID - (1 << 20)``), outside the CUDA-graph dummy window.
 ADP_PAD_RESERVE_REQUEST_ID = (1 << 64) - 1 - (1 << 21)
 #: ``TRTLLM_ADP_PAD_RESERVE=1`` turns the reserve on (attention DP; default off: b690's pad). The Muse Spark DEP
-#: recipes set it.
+#: recipes set it. Unset, it is on where the KV pool's generation side holds pages (write-back pull or pull_lazy): held
+#: pages may fill a rank's pool, and a pad dummy short of its drafter block trips DFlash's device check (P1 2097654);
+#: ``0`` keeps it off there too.
 ADP_PAD_RESERVE_ENV = "TRTLLM_ADP_PAD_RESERVE"
 #: ROUND2 section 1: ``TLLM_ADP_PAD_PENDING_LOAD=1`` pads an attention-DP rank whose whole scheduled batch waits on
 #: asynchronous KV prefix loads. The connector takes those requests out of the batch after the fleet agreed to forward,
@@ -9045,10 +9047,16 @@ class PyExecutor:
     def _adp_pad_reserve_enabled(self) -> bool:
         on = getattr(self, "_adp_pad_reserve_on", None)
         if on is None:
-            on = (bool(getattr(self, "enable_attention_dp", False))
-                  and os.environ.get(ADP_PAD_RESERVE_ENV, "0").strip() == "1"
+            env = os.environ.get(ADP_PAD_RESERVE_ENV, "").strip()
+            pool = getattr(self, "_kv_pool_gen", None)
+            holding = pool is not None and getattr(pool, "writeback", None) in ("pull", "pull_lazy")
+            wanted = env == "1" or (env == "" and holding)
+            on = (bool(getattr(self, "enable_attention_dp", False)) and wanted
                   and PyExecutor._adp_pad_reserve_supported(self))
             self._adp_pad_reserve_on = on
+            if on and env == "":
+                logger.info(f"attention-DP pad reserve on: the KV pool's generation side holds pages (write-back "
+                            f"{pool.writeback}); {ADP_PAD_RESERVE_ENV}=0 keeps it off")
         return on
 
     def _adp_pad_reserve_supported(self) -> bool:

@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """F2: the attention-DP padding reserve of PyExecutor (attention DP and KVCacheManagerV2; on with
-TRTLLM_ADP_PAD_RESERVE=1, as the Muse Spark DEP recipes set it; unset it is off, b690's pad).
+TRTLLM_ADP_PAD_RESERVE=1, as the Muse Spark DEP recipes set it; unset it is off, b690's pad -- except where the KV
+pool's generation side holds pages, write-back pull or pull_lazy: on there unless 0).
 
 A rank whose pool cannot allocate its empty-batch padding dummy schedules an empty batch, and ``_can_queue`` then vetoes
 the forward on every attention-DP rank. Each rank therefore allocates that very dummy's KV cache once, under
@@ -265,3 +266,23 @@ def test_unset_the_reserve_is_off_as_in_b690(clean_env):
     stub = _rank()
     PyExecutor._acquire_adp_pad_reserve(stub)
     assert getattr(stub, "_adp_pad_reserve", None) is None
+
+
+@pytest.mark.parametrize("env,writeback,on", [
+    ("", "pull", True), ("", "pull_lazy", True),  # the KV pool's generation side holds pages: on by default
+    ("", "d2h", False), ("", None, False),  # it does not (or no pool): off, as in b690
+    ("0", "pull", False), ("0", "pull_lazy", False),  # 0 keeps it off there too
+    ("1", None, True), ("1", "d2h", True),  # 1: on, as before
+])
+def test_unset_the_reserve_is_on_where_the_kv_pool_holds_pages(clean_env, env, writeback, on):
+    """Held pages may fill a rank's pool (pull and pull_lazy hold finished requests' pages for their write-back), and
+    a pad dummy short of its drafter block trips DFlash's device check (P1 2097654): unset, the reserve is on there."""
+    if env:
+        clean_env.setenv(pe.ADP_PAD_RESERVE_ENV, env)
+    else:
+        clean_env.delenv(pe.ADP_PAD_RESERVE_ENV, raising=False)
+    stub = _rank()
+    stub._kv_pool_gen = None if writeback is None else types.SimpleNamespace(writeback=writeback)
+    assert PyExecutor._adp_pad_reserve_enabled(stub) is on
+    PyExecutor._acquire_adp_pad_reserve(stub)
+    assert (getattr(stub, "_adp_pad_reserve", None) is not None) is on
