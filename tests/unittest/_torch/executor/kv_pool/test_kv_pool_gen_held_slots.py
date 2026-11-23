@@ -236,6 +236,30 @@ def test_a_pull_hold_gives_back_its_windows_and_index_slot_and_keeps_its_listed_
     assert not (np.asarray(held.cache.get_base_page_indices(WIN)) >= 0).any()  # its window pages went back
 
 
+@pytest.mark.parametrize("writeback", ["pull", "pull_lazy"])
+def test_the_stats_line_says_whether_held_windows_go_back_in_every_mode(world, writeback):
+    w, req, held = held_world(world, 45, writeback=writeback, release_window=True)
+    line = w.pool.stats()["window_release"]
+    assert line["on"] is True and line["ok"] is True and sum(line["pages"].values()) > 0
+    off = world(pages_per_step=4, lead_s=0.0)  # d2h
+    assert off.pool.stats()["window_release"] == {"on": False, "ok": False, "pages": {}}
+
+
+@pytest.mark.parametrize("writeback", ["pull", "pull_lazy"])
+def test_in_pull_modes_a_rank_copies_only_what_a_plan_gave_it(world, writeback):
+    """Coordinator review (11-22): with pull and pull_lazy a generation rank starts no D2H of its own -- every task it
+    copies is one a precopy_plan answer gave it (GenPool makes tasks nowhere else). The movers pull here (held: their
+    pulls never land) and the rank asks, holds and copies exactly what the directory planned: nothing, while its
+    segments are the movers' to pull."""
+    w, req, held = held_world(world, 44, writeback=writeback)
+    w.step(60)
+    answers = [m for d, m in w.router.log if d == "gen0" and m.get("op") == "precopy_plan"]
+    planned = sum(len(m.get("tasks") or ()) for m in answers)
+    assert w.clients[0].ops("precopy_plan") and w.pool.counts.get("tasks", 0) == planned
+    if planned == 0:
+        assert w.copiers[0].stats["submits"] == 0 and w.pool.holds_pages()
+
+
 def test_a_d2h_hold_keeps_its_windows_and_slot_as_before(world):
     w = world(pages_per_step=4, lead_s=0.0, window_release=True, release_window=True, win_slots=8, win_pages=2)
     req = w.request(42, blocks=8, max_new=1)

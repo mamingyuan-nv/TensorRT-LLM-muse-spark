@@ -2945,6 +2945,8 @@ class GenPool:
                 "writeback": self.writeback, "lazy": lazy,
                 "resizes_skipped_after_release": counts.get("resizes_skipped_after_release", 0),
                 "copy_path_broken": self._copy_broken,
+                "window_release": {"on": self.release_window, "ok": self._window_release_ok,
+                                   "pages": {str(lg): n for lg, n in sorted(self._window_released.items())}},
                 "counts": counts, "pool_pages": self.pool_pages, "page_bytes": self.page_bytes,
                 "held": {"now_pages": held_now, "requests": held_reqs, "requests_peak": self._held_peak,
                          "permille_hist": sparse(self._held_hist)},
