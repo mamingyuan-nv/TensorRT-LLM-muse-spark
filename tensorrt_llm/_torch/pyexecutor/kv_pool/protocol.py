@@ -113,6 +113,9 @@ MESSAGES: Dict[str, Tuple[str, str]] = {
                      "grains"),
     "revoked": ("directory -> rank", "lever D: the device arena given back -- nothing references its grains any more: "
                 "its owner may unmap it"),
+    "moved": ("ctx -> directory", "M4 load-is-move (TRTLLM_KV_POOL_LOAD_IS_MOVE): these grants' loads passed their "
+              "whole read-back and the request's first prefill pass ran: the host copies of the private segments it "
+              "moves may go, its pages are the one copy until its hand-off (I14)"),
 }
 
 
@@ -338,7 +341,17 @@ FIELDS: Dict[str, Dict[str, str]] = {
     },
     "lost": {"->dir": "rid, why, side (ctx|gen), drained (bool: no copy or signing of THIS sender for the request "
                       "can still touch the arena; another rank's copies are not covered; drained frees that "
-                      "sender's quarantine for the request's tasks, also after the tombstone, I20)"},
+                      "sender's quarantine for the request's tasks, also after the tombstone, I20), scope "
+                      "(optional, ctx: `moved` -- only the segments its `moved` made its own are gone, the request "
+                      "runs again under the same id, e.g. a failed load's restart; absent: the whole request)"},
+    "moved": {"->dir": "a context rank's push in load-is-move only (M4), never answered: rid, grants [grant, ...] "
+                       "(binds of the request whose loads passed a read-back of every page -- every `verified` ok -- "
+                       "with its first prefill pass run, I14: never at bind, never for a load still waiting to "
+                       "compute). For each private segment those grants move that is still host-owned and bound to "
+                       "this request the directory makes the request (CTX) the owner and releases its host copy (I3: "
+                       "free once no reader holds it); at the hand-off every such segment becomes the generation "
+                       "rank's, whatever the exclusivity decision; a `lost` from then on loses it (its units are "
+                       "void, recomputed). Sent once per bind"},
     "pull": {"dir->": "task, rid, version, group, machine, land true, pages [per-block grain runs], source "
                       "{instance, rank, generation, pages}, timeout_s (shorter than the task's due time: the mover "
                       "still checks after the read); payload: the writer signatures, 8 B per page; sent only to a "
