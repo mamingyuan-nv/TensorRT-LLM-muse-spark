@@ -2106,8 +2106,10 @@ def test_an_lru_world_evicts_the_pools_oldest_and_lands_pulls_off_their_source(s
 
 def test_without_the_pools_one_lru_an_lru_world_evicts_younger_ends():
     """I40 ablated -- the candidate first by weight and key evicts until it fits --: an end goes while an older one
-    is evictable in another candidate arena, on every seed (lru)."""
-    assert set(_caught("I40", **LRU).values()) == {"lru"}
+    is evictable in another candidate arena, on every seed (lru). (Under the old source rule, pull_source_rule evict,
+    the world this ablation was sized for: with room, the generation machine's free room takes pulls before any
+    eviction, and the ablation shows on 6 of 8 seeds only; the `lru` check itself does not depend on the rule.)"""
+    assert set(_caught("I40", **dict(LRU, options={"pull_source_rule": "evict"})).values()) == {"lru"}
 
 
 def test_without_source_last_an_lru_world_lands_chains_on_their_source():
