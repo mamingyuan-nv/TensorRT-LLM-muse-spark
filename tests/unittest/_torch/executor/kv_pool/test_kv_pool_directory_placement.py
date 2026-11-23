@@ -245,6 +245,24 @@ def test_the_old_rule_at_the_m1x3_shape(seed):
     assert not below and ages <= 0.10 and not st["counts"].get("pull_on_source")
 
 
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("shape", ["stage1", "m1x3"])
+def test_with_rule_never_no_pull_lands_on_its_source_machine(shape, seed):
+    """pull_source_rule never (no NIC loopback pull: the stage-2a gate's mismatching pages were all loopback): no pull
+    lands on its source machine at either shape. At the stage-1 shape the one generation machine's arenas stay empty
+    (the capacity the 3-node gates give up); at the M1x3 shape every arena still fills and ages alike."""
+    st = PlacementWorld(STAGE1 if shape == "stage1" else M1X3, seed, pull_source_rule="never").run()
+    low, ages, below = spread(st)
+    print(f"\n[placement] {shape} seed {seed} never: lowest fill {low:.3f}, age p50 spread {ages:.3f}, below {below}, "
+          f"loopback {st['pull_loopback_share']}, excluded {st['counts'].get('pull_source_excluded')}")
+    assert not st["counts"].get("pull_on_source") and not st["pull_loopback_share"]
+    assert st["counts"].get("pull_off_source")
+    if shape == "stage1":
+        assert below == ["g0/0", "g0/1"] and st["machines"]["g0"]["fill"] == 0.0
+    else:
+        assert not below and ages <= 0.10
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # small-end demotion (gap audit #5: mainline's evictor, --demote-small-tokens 16384 --demote-small-s 300)
 

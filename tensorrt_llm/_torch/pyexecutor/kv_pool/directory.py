@@ -96,7 +96,9 @@ eviction (NIC loopback costs the gen GPU more than a read from another machine; 
 room for it; counted pull_source_fallback); when none has room, the pool's one LRU over all of them, the source's too
 (blocker #8: the stage-1 gate's one generation machine held a third of the host pool and stayed empty all run;
 `pull_source_rule` evict, the old rule: the source only when no other machine can take the chain, even by evicting,
-never while another is only busy; with `pull_near` on, neither) -- the writer signatures as payload, at most
+never while another is only busy; never: not the source at all -- no NIC loopback pull, the chain waits for another
+machine (counted pull_source_excluded), the stage-2a gate's 188 mismatching pages were all loopback pulls; with
+`pull_near` on, none of these) -- the writer signatures as payload, at most
 `pull_task_bytes` a task, round-robin
 over the gen ranks, at most the instance's budget P per GPU (a bucket of max(a task, P x `pull_burst_s`), plus what
 the last quiet part held back: P on average over the quiet schedule), never in the instance's quiet part, and only
@@ -445,7 +447,9 @@ DEFAULTS = {
     #                              has room, the pool's one LRU over all of them, the source's too (blocker #8: the
     #                              stage-1 gate's one generation machine held a third of the host pool, empty all run);
     #                              "evict" -- the old rule: only when no other machine can take it, even by evicting,
-    #                              never while another is only busy (TRTLLM_KV_POOL_PULL_SOURCE_RULE)
+    #                              never while another is only busy; "never" -- not at all: no NIC loopback pull
+    #                              (the stage-2a gate's mismatching pages were all loopback; correctness first,
+    #                              coordinator 11-23) (TRTLLM_KV_POOL_PULL_SOURCE_RULE)
     "pull_near": False,  # own tray first: a pull lands near its source rank -- free grains weighted 4 on its own
     #                      machine (NIC loopback), 2 in its NVLink domain (`domains`; unknown: never), 1 elsewhere
     #                      (TRTLLM_KV_POOL_PULL_NEAR=1); placements counted per tier (pull_near on the stats line).
@@ -896,8 +900,10 @@ class Directory:
         if self.gen_writeback not in GEN_WRITEBACKS:
             raise ValueError(f"gen_writeback {self.gen_writeback!r}: one of {GEN_WRITEBACKS}")
         self.pull_task_bytes = min(int(self.pull_task_bytes), 64 << 20)
-        if self.pull_source_rule not in ("room", "evict"):
-            raise ValueError(f"pull_source_rule {self.pull_source_rule!r}: room or evict")
+        if self.pull_source_rule not in ("room", "evict", "never"):
+            raise ValueError(f"pull_source_rule {self.pull_source_rule!r}: room, evict or never")
+        if self.pull_source_rule == "never" and self.pull_near:
+            raise ValueError("pull_source_rule never with pull_near: pull_near puts pulls on their source machine first")
         self.victims: Optional[VictimBook] = None  # created below, once the tables exist (victim pages, option victim)
         self.fingerprint = layout_fingerprint
         self.regions: Dict[int, List[str]] = {}
@@ -4649,6 +4655,10 @@ class Directory:
                 else:
                     dests = [c for c in cands if c[0].machine != src]
                     own = [c for c in cands if c[0].machine == src]
+                    if self.pull_source_rule == "never":  # no NIC loopback pull: the chain waits for another machine
+                        if own:
+                            self._count("pull_source_excluded")
+                        own = []
                     full = [m for m in pullers if m != src and m not in offered]  # (at their cap)
                 resv = self._resv.get(s.rid)
                 if resv is not None and (resv.arena.machine not in pullers or resv.pages < s.n):
@@ -6045,7 +6055,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             options[key] = float(v) if key.endswith("_s") else int(v)
     rule = os.environ.get("TRTLLM_KV_POOL_PULL_SOURCE_RULE", "").strip()
     if rule and "pull_source_rule" not in options:
-        options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm), read once
+        options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm) | never (no
+        #                                     NIC loopback pull), read once
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
         options["evict_stranded"] = False  # only leaves are the LRU's (stranded ends stay until the end below goes)
     if os.environ.get("TRTLLM_KV_POOL_HOLD_VALVE", "").strip() == "0" and "hold_valve" not in options:
