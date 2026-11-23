@@ -479,11 +479,15 @@ DEFAULTS = {
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
     "debug": False,  # check_invariants() after every message and tick (and the stats line's audit on every line)
-    "stats_audit_every": 10,  # the stats line's full-table audit -- orphan_bytes and reachability (unreachable_bytes,
+    "stats_slice_ms": 2.0,  # the stats line's table walks (unique_bytes, dup_*_bytes, the ranks' oldest segment not
+    #                         landed) run this long a tick, a pass over a few seconds, the line showing the last whole
+    #                         pass (walks_age_s); 0, debug, or the last line: all at once, as before
+    "stats_audit_every": 0,  # the stats line's full-table audit -- orphan_bytes and reachability (unreachable_bytes,
     #                           stranded_windows, stranded_fa_heads) -- on every this many lines (the first, the last
     #                           at the end, every one with `debug`); the lines between repeat its last values
     #                           (audit_age_s: how old): a full walk of every row on the directory's one thread (11
-    #                           nodes: about 150 ms), every 30 s, stalled every rank's lookups and binds
+    #                           nodes: 400 ms on x86), every 30 s, stalled every rank's lookups and binds. 0 (the
+    #                           default): the last line's only (and debug's) -- its fields absent until then
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
 }
@@ -1016,6 +1020,9 @@ class Directory:
             self.victims = VictimBook(self)
         self._last_stats = clock()
         self._stats_n = 0  # stats lines so far (the audit's period: stats_audit_every)
+        self._pass = None  # the stats line's table walks under way (`_stats_step`)
+        self._slice_rows, self._slice_reqs = 2048, 64  # ... a slice: this many rows / requests (each walks its chain)
+        self._sliced: Optional[dict] = None  # ... their last whole pass
         self._audit: Tuple[Optional[float], dict] = (None, {})  # (when, its fields): the last full-table audit
         for machine, doc in (arenas or {}).items():
             self._add_arena(str(machine), doc)
@@ -1758,17 +1765,51 @@ class Directory:
                     over=self.record_events and self._hold_over((inst, rank)))
         return exclusive
 
-    def precopy_stats(self) -> dict:
+    def _oldest_walk(self):
+        """Per generation rank, when its oldest segment not landed was registered (`precopy_stats`)."""
+        now = self.clock()
+        oldest: Dict[Tuple[str, int], float] = {}
+        for i, x in enumerate(list(self.segs.values())):
+            if i % self._slice_rows == self._slice_rows - 1:
+                yield
+            if self.segs.get(x.key) is x and x.owner == GEN and x.gen is not None:
+                k = (str(x.gen[0]), int(x.gen[1]))
+                oldest[k] = min(oldest.get(k, now), x.since)
+        return oldest
+
+    def _stats_pass(self):
+        """One pass of the stats line's table walks (unique_bytes, dup_gen_*_bytes, dup_ctx_inflight_bytes, the
+        ranks' oldest segment not landed), a slice at a time: `_stats_step` runs it for stats_slice_ms each tick."""
+        t0 = self.clock()
+        out = {"unique_bytes": (yield from self._unique_walk()), "dup_gen": (yield from self._dup_gen_walk()),
+               "dup_gen_gen": (yield from self._dup_gen_gen_walk()), "dup_ctx": (yield from self._dup_ctx_walk()),
+               "oldest": (yield from self._oldest_walk())}
+        out["t0"], out["t1"] = t0, self.clock()
+        return out
+
+    def _stats_step(self) -> None:
+        """At a tick: the stats line's table walks for at most stats_slice_ms (blocker #6, stage 2a 2159715: a line
+        that walked them all at once took 66 ms on average, 334 ms at most, on the directory's one thread)."""
+        if self.stats_slice_ms <= 0 or self.debug:
+            return
+        if self._pass is None:
+            self._pass = self._stats_pass()
+        deadline = time.perf_counter() + self.stats_slice_ms / 1e3
+        try:
+            next(self._pass)  # (a slice at least: a pass always ends)
+            while time.perf_counter() < deadline:
+                next(self._pass)
+        except StopIteration as done:
+            self._sliced, self._pass = done.value, None
+
+    def precopy_stats(self, oldest: Optional[Dict[Tuple[str, int], float]] = None) -> dict:
         """Per generation instance: its write-back budget (P: the pull rate per GPU in pull mode, else B: the
         pre-copy's; GiB/s), the egress ceiling (GB/s), both taxes, threshold (GiB x s), step, tokens per step, quota
         and epoch, quiet schedule, and per rank its backlog (pages and bytes not landed) and the age of its oldest
         segment not landed (s): what the stats line shows."""
         now = self.clock()
-        oldest: Dict[Tuple[str, int], float] = {}
-        for x in self.segs.values():
-            if x.owner == GEN and x.gen is not None:
-                k = (str(x.gen[0]), int(x.gen[1]))
-                oldest[k] = min(oldest.get(k, now), x.since)
+        if oldest is None:
+            oldest = self._drain(self._oldest_walk())
         out = {}
         for inst, st in sorted(self._inst.items()):
             q = self._quota.get(inst)
@@ -1850,17 +1891,34 @@ class Directory:
                     heads += 1
         return {"unreachable_bytes": unreachable, "stranded_windows": stranded_w, "stranded_fa_heads": heads}
 
+    @staticmethod
+    def _drain(walk):
+        """A table walk (a generator that yields between slices of rows) run to its end: its result."""
+        try:
+            while True:
+                next(walk)
+        except StopIteration as done:
+            return done.value
+
     def unique_bytes(self) -> dict:
         """What the pool holds once, per card: host arenas (machine/numa: owned segments and windows), generation
         ranks (instance/rank: the only copy of what has not landed), context ranks (their writes not landed). A
         decoding rank's copy of host-owned blocks is never in it: `dup_gen_bytes`."""
+        return self._drain(self._unique_walk())
+
+    def _unique_walk(self):
+        """`unique_bytes`, a slice of rows at a time (the rows as they are when their slice runs: `_stats_step`)."""
         out: Dict[str, Dict[str, int]] = {"host": {}, "gen": {}, "ctx": {}}
         win_bytes = self.win_grains * GRAIN_BYTES
 
         def add(side: str, key: str, n: int) -> None:
             out[side][key] = out[side].get(key, 0) + n
 
-        for x in self.segs.values():
+        for i, x in enumerate(list(self.segs.values())):
+            if i % self._slice_rows == self._slice_rows - 1:
+                yield
+            if self.segs.get(x.key) is not x:
+                continue  # (gone since the walk began)
             if x.owner == HOST and x.host is not None:
                 add("host", f"{x.host.machine}/{x.host.arena.numa}", x.n * self.fa_page_bytes)
             elif x.owner == GEN and x.gen is not None:
@@ -1868,8 +1926,10 @@ class Directory:
             elif x.owner == CTX:
                 q = self.reqs.get(x.rid)
                 add("ctx", str(q.peer if q is not None else ""), x.n * self.fa_page_bytes)
-        for u in self.units.values():
-            if u.win.host is not None:
+        for i, u in enumerate(list(self.units.values())):
+            if i % self._slice_rows == self._slice_rows - 1:
+                yield
+            if u.live and u.win.host is not None:
                 add("host", f"{u.win.host.machine}/{u.win.host.arena.numa}", u.win.pages * win_bytes)
         if self.victims is not None:
             out["victim"] = self.victims.unique_bytes()
@@ -1881,8 +1941,15 @@ class Directory:
         host-owned now. `inclusive`: of inclusive chains (their resumed prefix stays on the host); `exclusive`: of
         exclusive ones (a prefix other ends share, never moved, and what landed while it decodes). `unique_bytes`
         counts every block once, by its owner: never these."""
+        return self._drain(self._dup_gen_walk())
+
+    def _dup_gen_walk(self):
         out: Dict[str, Dict[str, int]] = {"inclusive": {}, "exclusive": {}}
-        for req in self.reqs.values():
+        for i, req in enumerate(list(self.reqs.values())):
+            if i % self._slice_reqs == self._slice_reqs - 1:
+                yield
+            if self.reqs.get(req.rid) is not req:
+                continue
             if not req.handed or req.ended or req.gen is None:
                 continue
             host = sum(min(k, s.n) for s, k in self._walk(req.chain, req.n) if s.owner == HOST)
@@ -1933,9 +2000,14 @@ class Directory:
     def dup_gen_gen_bytes(self) -> Dict[str, int]:
         """Blocks a decoding rank holds (its whole chain, from its hand-off to its gen_end) that another generation
         rank owns -- that rank's own copy, not landed yet --, per holding rank ("instance/rank")."""
+        return self._drain(self._dup_gen_gen_walk())
+
+    def _dup_gen_gen_walk(self):
         out: Dict[str, int] = {}
-        for req in self.reqs.values():
-            if not req.handed or req.ended or req.gen is None:
+        for i, req in enumerate(list(self.reqs.values())):
+            if i % self._slice_reqs == self._slice_reqs - 1:
+                yield
+            if self.reqs.get(req.rid) is not req or not req.handed or req.ended or req.gen is None:
                 continue
             mine = (str(req.gen[0]), int(req.gen[1]))
             n = 0
@@ -1963,12 +2035,17 @@ class Directory:
         block or window two requests loaded counted once, and `by_reason` (the same once-counted bytes): why each is
         still on the host -- the window (`win`: load-is-move moves no window), or the segment's KEEP_REASONS
         (`_keep_reason`: `moving` until the request's `moved`, else why it never moves)."""
+        return self._drain(self._dup_ctx_walk())
+
+    def _dup_ctx_walk(self):
         out: Dict[str, Any] = {}
         fa: Dict[int, Tuple[int, str]] = {}  # id(segment) -> (the most of it any request loaded, why it stays)
         wins: Dict[int, int] = {}  # id(unit) -> its window's bytes
         win_bytes = self.win_grains * GRAIN_BYTES
-        for req in self.reqs.values():
-            if req.handed or req.dead or not req.granted:
+        for i, req in enumerate(list(self.reqs.values())):
+            if i % self._slice_reqs == self._slice_reqs - 1:
+                yield
+            if self.reqs.get(req.rid) is not req or req.handed or req.dead or not req.granted:
                 continue
             n = 0
             unit = req.resume
@@ -5318,6 +5395,7 @@ class Directory:
             self._lazy_sample()
         self._plan_pulls(now)
         self._revoke_done()
+        self._stats_step()
         if self.victims is not None:
             self.victims.tick(now)
         self._flush_notes()
@@ -5676,24 +5754,29 @@ class Directory:
             mf.update(fill=round(1 - mf.pop("free") / max(1, mf.pop("usable")), 4), pull_bytes=pulled,
                       loopback_bytes=loop, loopback_share=round(loop / pulled, 4) if pulled else None)
         pulled = sum(self._pull_in.values())
-        dup = self.dup_gen_bytes()
-        every = max(1, int(self.stats_audit_every))
-        if full or self.debug or self._stats_n % every == 0 or self._audit[0] is None:
+        walks = None if (full or self.debug or self.stats_slice_ms <= 0) else self._sliced
+        if walks is None:  # (all at once: no pass is whole yet, or the last line, debug, or slicing off)
+            walks = {"unique_bytes": self.unique_bytes(), "dup_gen": self.dup_gen_bytes(),
+                     "dup_gen_gen": self.dup_gen_gen_bytes(), "dup_ctx": self.dup_ctx_inflight_bytes(),
+                     "oldest": self._drain(self._oldest_walk()), "t0": now, "t1": now}
+        dup = walks["dup_gen"]
+        every = int(self.stats_audit_every)
+        if full or self.debug or (every > 0 and (self._stats_n % every == 0 or self._audit[0] is None)):
             self._audit = (now, {"orphan_bytes": self.orphan_bytes(), **self.reachability(),
                                  "stranded_sources": self.stranded_sources(),
                                  "stranded_sources_by_reason": self.stranded_by_reason()})
         self._stats_n += 1
-        audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3))
+        audit = dict(self._audit[1], audit_age_s=round(now - self._audit[0], 3)) if self._audit[0] is not None else {}
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
                 "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
-                "unique_bytes": self.unique_bytes(),
+                "unique_bytes": walks["unique_bytes"], "walks_age_s": round(now - walks["t0"], 3),
                 "dup_gen_inclusive_bytes": dup["inclusive"], "dup_gen_exclusive_bytes": dup["exclusive"],
-                "dup_gen_gen_bytes": self.dup_gen_gen_bytes(), "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
-                "dup_ctx_inflight_bytes": self.dup_ctx_inflight_bytes(), "pull_inflow_Bps": pull_in,
+                "dup_gen_gen_bytes": walks["dup_gen_gen"], "dup_old_end_win_bytes": self.dup_old_end_win_bytes(),
+                "dup_ctx_inflight_bytes": walks["dup_ctx"], "pull_inflow_Bps": pull_in,
                 "machines": dict(sorted(machines.items())),
                 "pull_loopback_share": round(sum(self._pull_loop.values()) / pulled, 4) if pulled else None,
                 **self.hold_stats(),
@@ -5725,7 +5808,7 @@ class Directory:
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
                 **(self.load_move_stats() if self.load_is_move else {}),
                 **({"victims": self.victims.stats()} if self.victims is not None else {}),
-                "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
+                "version": self._v, "precopy": self.precopy_stats(walks["oldest"]), "us_per_msg": per_msg,
                 "msg_us": self.msg_stats(), "gc": dict(GC_PAUSES, total_ms=round(GC_PAUSES["total_ms"], 1),
                                                        max_ms=round(GC_PAUSES["max_ms"], 3)),
                 "counts": dict(sorted(counts.items()))}
@@ -5735,8 +5818,8 @@ class Directory:
         the start (the stall bounds: p99 <= 2 ms, max <= 50 ms)."""
         out = {}
         for op, (v, most) in sorted(self._lat.items()):
-            v = sorted(v)
-            out[op] = {"p99": round(v[int(0.99 * (len(v) - 1))] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
+            k = len(v) - int(0.99 * (len(v) - 1))  # (the p99 is the k-th largest: no sort of all 4096)
+            out[op] = {"p99": round(heapq.nlargest(k, v)[-1] * 1e6, 1) if v else None, "max": round(most * 1e6, 1)}
         return out
 
     def _young_hist(self, ages: List[float]) -> Dict[str, int]:
@@ -6105,6 +6188,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
     gc_probe()
+
+    def _term(signum, frame):  # (the job's end: the last line, its full-table audit, still goes out)
+        raise KeyboardInterrupt
+
+    import signal
+    signal.signal(signal.SIGTERM, _term)
     server.log(f"[kv-pool directory] serving at {server.address} (address file {args.address_file})")
     try:
         server.serve_forever()

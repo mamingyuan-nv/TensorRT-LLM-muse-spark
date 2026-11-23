@@ -94,7 +94,7 @@ def test_the_stats_lines_full_table_audit_runs_every_tenth_line_and_the_last_and
     """Blocker #6: orphan_bytes and reachability walk every row on the one thread; they run on the first line and
     every stats_audit_every-th after it (the lines between repeat their values, audit_age_s old), on every line with
     debug, and on the last one (full); the server times each line it makes and writes (msg_us stats)."""
-    p = Pool(debug=False)
+    p = Pool(debug=False, stats_audit_every=10)
     p.turn("r1", chain("a", 8))
     calls = []
     real = p.d.orphan_bytes
@@ -117,6 +117,30 @@ def test_the_stats_lines_full_table_audit_runs_every_tenth_line_and_the_last_and
                              log=lambda line: seen.append(line) or (len(seen) >= 3 and srv.stop()))
     srv.serve_forever()
     assert len(seen) >= 3 and p.d.msg_stats()["stats"]["max"] > 0 and p.d.cpu["stats"][0] >= 2
+
+
+def test_the_stats_lines_table_walks_run_a_slice_a_tick_and_the_audit_only_on_the_last_line():
+    """Stage 2a (2159715): a stats line took 66 ms on average and 334 ms at most on the directory's one thread. Its
+    table walks (unique_bytes, dup_*_bytes, the ranks' oldest segment not landed) run stats_slice_ms a tick, a pass
+    over several ticks; a line shows the last whole pass (walks_age_s) -- the same values as walked all at once while
+    nothing changes. The full-table audit (orphan_bytes, reachability) is the last line's only by default."""
+    p = Pool(debug=False)
+    for i in range(6):
+        p.turn(f"r{i}", chain(f"c{i}", 12))
+    want = p.d.stats(full=True)
+    assert "orphan_bytes" in want and want["walks_age_s"] == 0.0
+    p.d.stats_slice_ms, p.d._slice_rows, p.d._slice_reqs = 1e-6, 1, 1  # (a row a tick: the pass spans ticks)
+    ticks = 0
+    while p.d._sliced is None and ticks < 1000:
+        p.tick(0.1)
+        ticks += 1
+    assert 1 < ticks < 1000 and p.d._pass is None
+    got = p.d.stats()
+    assert got["unique_bytes"] == want["unique_bytes"]
+    assert got["dup_ctx_inflight_bytes"] == want["dup_ctx_inflight_bytes"]
+    assert got["walks_age_s"] > 0 and got["audit_age_s"] > 0  # (the last line's audit repeated: none ran)
+    assert "orphan_bytes" not in Pool(debug=False).d.stats()  # (no audit before the last line)
+    assert got["precopy"].keys() == want["precopy"].keys()
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
