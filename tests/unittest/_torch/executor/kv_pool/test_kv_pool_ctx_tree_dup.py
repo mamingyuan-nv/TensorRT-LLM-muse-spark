@@ -120,6 +120,29 @@ def test_the_tree_sample_counts_the_tree_blocks_the_host_holds_too():
         w.close()
 
 
+def test_the_real_directory_answers_the_tree_sample_s_question():
+    """End to end, the directory's own host_prefix (no stand-in): the same three hand-offs -- c gone from the tree, a
+    landed (the host owns it), b not landed (its generation rank holds it) -- give the same sample, asked once."""
+    if "host_prefix" not in kp.MESSAGES:
+        pytest.skip("this directory has no host_prefix (the directory helper's fd5b1591c1)")
+    t = [100.0]
+    w = World(clock=lambda: t[0])
+    try:
+        tree = ReuseTree()
+        stored(w, tree)
+        w.pool.note_iteration(tree, tree.LEVEL, 1)
+        t[0] += kc.DUP_EVERY_S
+        for _ in range(3):
+            w.pool.after_launch(tree, tree.LEVEL)
+        w.pump()
+        line = w.pool.stats()
+        assert line["tree_host_dup_sample"] == {"chains": 2, "tree_blocks": 12, "dup_blocks": 6, "age_s": 0.0}
+        assert line["tree_host_dup_bytes"] == 6 * MIB and w.pool.counts["dup_query_failed"] == 0
+        assert (w.d.counts["host_prefix_queries"], w.d.counts["host_prefix_chains"]) == (1, 2)
+    finally:
+        w.close()
+
+
 def test_a_chain_partly_gone_from_the_tree_counts_its_remaining_prefix():
     t = [100.0]
     w = World(clock=lambda: t[0])
