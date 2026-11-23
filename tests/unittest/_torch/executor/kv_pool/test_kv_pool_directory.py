@@ -47,6 +47,28 @@ def grains(runs):
 # hello
 
 
+def test_a_landed_from_another_peer_than_the_tasks_checker_is_ignored():
+    """A check's answer counts only from the task's checker (its mover; a device landing's writer): another peer's
+    `landed` naming the task -- an id that collided -- is ignored, live or retired, and counted."""
+    p = Pool()
+    c = chain("s", 8)
+    p.prefill("r1", c)
+    p.handoff("r1", c, 0)
+    tid = p.plan("r1")["tasks"][0][0]
+    p.copied("r1", [tid])
+    dest, order, _ = p.check_order(tid)
+    wrong = "mv:m0" if dest != "mv:m0" else "mv:m1"
+    answer = {"op": "landed", "task": tid, "rid": "r1", "version": order["version"], "group": FA,
+              "pages": len(order["pages"]), "ok": True, "nonfinite": 0, "bad_pages": 0, "mismatch_pages": 0,
+              "mismatch": []}
+    p.send(dict(answer, peer=wrong))
+    assert p.d.counts["landed_wrong_sender"] == 1 and p.d.tasks[tid].state == "checking"
+    p.land(tid)
+    assert tid not in p.d.tasks and p.seg(c, 0).owner == "host"
+    p.send(dict(answer, peer=wrong))  # retired: still not its business
+    assert p.d.counts["landed_wrong_sender"] == 2
+
+
 def test_hellos_map_each_machine_to_the_nvlink_domain_its_ranks_name():
     """A rank's hello `fabric` (NVML's clusterUuid and cliqueId): its machine's domain; absent, unknown; two ranks of
     one machine naming different ones make it unknown (counted); a malformed one is ignored (counted)."""

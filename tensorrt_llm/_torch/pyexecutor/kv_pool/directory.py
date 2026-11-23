@@ -3094,8 +3094,15 @@ class Directory:
             self._check(t)
 
     def _on_landed(self, msg: dict, payload: bytes) -> None:
+        """A check's answer -- from the task's checker only (its mover, or a device landing's writer, which sends the
+        mover's verdict on its read-back): another peer's `landed` naming the task is ignored (landed_wrong_sender),
+        whatever its id collided with."""
         tid = int(msg.get("task", 0) or 0)
         t = self.tasks.get(tid)
+        owner = t if t is not None else self.retired.get(tid)
+        if owner is not None and owner.checker and msg.get("peer") != owner.checker:
+            self._count("landed_wrong_sender")
+            return
         if t is None:
             rt = self.retired.get(tid)
             self._count("stale_landed")
