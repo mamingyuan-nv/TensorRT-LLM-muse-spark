@@ -231,9 +231,10 @@ FIELDS: Dict[str, Dict[str, str]] = {
                   "host), resume (deepest point to resume at whose prefix and window are registered: an end, or "
                   "min(fa, max_end) inside the rewind tail of a deeper end that shares the chain up to fa; 0: "
                   "none), ready (the same, loadable now: prefix and window host-owned, or FA on a gen rank whose "
-                  "decode ended and whose gen_end named its pages), unit / unit_end and ready_unit / "
-                  "ready_unit_end (only for a point inside a deeper end's tail: that end's id and end block, whose "
-                  "window the bind reads), wait_s (until resume's other parts are due; 0 when ready == resume), "
+                  "decode ended and whose gen_end named its pages), unit / unit_end (only when resume is a point "
+                  "inside a deeper end's tail: that end's id and end block, whose window the bind reads; ready is "
+                  "then that point or an end below it), wait_s (until resume's other parts are due; 0 when ready == "
+                  "resume), "
                   "segs [[first, count, kind host|gen|ctx, machine, version, wait_s], ...] up to resume (kind gen "
                   "with wait_s 0: readable from that rank's HBM)",
     },

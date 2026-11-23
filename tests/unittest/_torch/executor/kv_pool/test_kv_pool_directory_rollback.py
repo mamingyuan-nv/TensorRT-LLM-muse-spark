@@ -52,7 +52,7 @@ def test_a_lookup_resumes_inside_a_deeper_end_s_tail_up_to_its_edge_and_not_one_
         c = rewrite(a, 12 - k, f"k{k}", 16)
         got = lookup(p, f"q{k}", c, tail=TAIL)
         assert (got["fa"], got["resume"], got["ready"]) == (12 - k, 12 - k, 12 - k)
-        assert (got["unit"], got["unit_end"], got["ready_unit"], got["ready_unit_end"]) == (e.uid, 12, e.uid, 12)
+        assert (got["unit"], got["unit_end"]) == (e.uid, 12)
         plain = lookup(p, f"x{k}", c)  # without the tail (TRTLLM_KV_POOL_REWIND_TAIL=0): exact ends only
         assert plain["resume"] == 0 and "unit" not in plain
     past = lookup(p, "past", rewrite(a, 12 - TAIL - 1, "past", 16), tail=TAIL)  # one past the tail's edge
@@ -79,7 +79,6 @@ def test_a_tail_point_whose_parts_still_land_waits_and_is_not_ready():
     p.handoff("ra", a, answer["hit"])  # registered; its segments are the generation rank's, not landed
     q = lookup(p, "q", rewrite(a, 10, "q", 16), tail=TAIL)
     assert (q["resume"], q["unit"], q["ready"]) == (10, p.d.by_end[a[11 * H:12 * H]].uid, 0) and q["wait_s"] > 0
-    assert "ready_unit" not in q
 
 
 def test_a_bind_inside_the_tail_reads_the_chain_up_to_the_point_and_that_end_s_window_and_moves_nothing():

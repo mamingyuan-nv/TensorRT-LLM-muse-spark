@@ -1049,10 +1049,9 @@ class World:
                 u = self.d.by_end.get(chain[(e - 1) * H:e * H])
                 if u is not None and u.live and u.end == e:
                     self.use[u.key] = self.t
-            for key in ("unit", "ready_unit") if op == "lookup" and reply is not None else ():
-                u = self.d.units.get(int(reply[key])) if reply.get(key) is not None else None
-                if u is not None and u.live:
-                    self.use[u.key] = self.t
+            u = self.d.units.get(int(reply["unit"])) if op == "lookup" and reply and "unit" in reply else None
+            if u is not None and u.live:  # the deeper end whose tail the answer resumes in
+                self.use[u.key] = self.t
         elif (op == "bind" and msg.get("unit") is not None) or (op == "load_done" and r.end and r.unit is not None):
             u = self.d.units.get(int(msg["unit"] if op == "bind" else r.unit))
             req = self.d.reqs.get(r.drid)
@@ -1279,13 +1278,11 @@ class World:
         if int(m["fa"]) != fa or int(m["resume"]) != resume:
             self.fail("answer", f"{r.drid}: answered fa {m['fa']} resume {m['resume']}, the tables say {fa} / "
                                 f"{resume}")
-        for key, point in (("unit", int(m["resume"])), ("ready_unit", int(m["ready"]))):
-            if m.get(key) is None:
-                continue
-            u = self.d.units.get(int(m[key]))
+        if m.get("unit") is not None:
+            point, u = int(m["resume"]), self.d.units.get(int(m["unit"]))
             shared = u is not None and b"".join(x.hashes for x in u.path)[:point * H] == b"".join(r.hashes)[:point * H]
             if u is None or not u.live or not u.end - self.tail <= point <= u.end or not shared:
-                self.fail("rollback", f"{r.drid}: answered {point} inside the tail of end {m[key]} "
+                self.fail("rollback", f"{r.drid}: answered {point} inside the tail of end {m['unit']} "
                                       f"({u.end if u is not None else 'gone'}), whose window snapshot does not hold "
                                       "that point's window or whose chain is not this one's up to it")
             self.count("rollback_answers")

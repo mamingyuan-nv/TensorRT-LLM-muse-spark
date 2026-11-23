@@ -2540,7 +2540,7 @@ class Directory:
         all_host = True
         segs, keep = [], 0
         all_ready = True
-        resume_unit = ready_unit = None
+        resume_unit = None
         for s, k in walk:
             owned = s.owner == HOST and s.state == OWNED
             gen = None if owned else self._gen_readable(s)
@@ -2585,7 +2585,7 @@ class Directory:
                 wait_s = max(worst, 0.0 if win_owned else self.win_eta_s)
                 self._count("rollback_lookups")
                 if all_ready and win_owned:
-                    ready, ready_unit = point, u
+                    ready = point
             else:
                 self._union_needed(point, resume, deeper, tail, max(0, int(msg.get("window", 0) or 0)))
         if ready == resume:
@@ -2593,11 +2593,7 @@ class Directory:
         self._count("lookup_resume" if resume else "lookup_miss")
         if resume > ready:
             self._count("lookup_wait")
-        extra = {}
-        if resume_unit is not None:
-            extra.update(unit=resume_unit.uid, unit_end=resume_unit.end)
-        if ready_unit is not None:
-            extra.update(ready_unit=ready_unit.uid, ready_unit_end=ready_unit.end)
+        extra = {} if resume_unit is None else {"unit": resume_unit.uid, "unit_end": resume_unit.end}
         self._reply(msg, OK, rid=rid, blocks=n, fa=fa, host=host, resume=resume, ready=ready, wait_s=round(wait_s, 3),
                     segs=segs[:keep], **extra)
 

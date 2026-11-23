@@ -293,20 +293,16 @@ class LookupAnswer:
     status: str = OK  # ok; gone / refused: the directory's definitive "nothing for this request id"
     at: float = 0.0  # when it arrived (this process's monotonic clock)
     segs: Tuple[Tuple[int, int, str], ...] = ()  # (first, count, kind host | gen | ctx) up to resume
-    #: a resume / ready point inside a deeper end's rewind tail: that end (its id, its end block), whose window
-    #: snapshot holds the point's window (the bind names it); None / 0 at an exact end
+    #: `resume` a point inside a deeper end's rewind tail: that end (its id, its end block), whose window snapshot
+    #: holds the point's window (the bind names it); None / 0 at an exact end
     unit: Optional[int] = None
     unit_end: int = 0
-    ready_unit: Optional[int] = None
-    ready_unit_end: int = 0
 
     def end_unit(self, point: int) -> Tuple[Optional[int], int]:
-        """(the end whose window a resume at `point` reads, its end block): a deeper end's id when `point` is this
-        answer's tail point, else (None, point) -- an exact end."""
+        """(the end whose window a resume at `point` reads, its end block): the deeper end's when `point` is this
+        answer's tail point (`resume`, or `ready` at it), else (None, point) -- an exact end."""
         if self.unit is not None and point == self.resume:
             return self.unit, self.unit_end
-        if self.ready_unit is not None and point == self.ready:
-            return self.ready_unit, self.ready_unit_end
         return None, point
 
     def on_gen(self, lo: int, hi: int) -> int:
@@ -538,12 +534,11 @@ class DirectoryLink:
     @staticmethod
     def parse_lookup(reply: Mapping[str, Any], now: float) -> LookupAnswer:
         segs = tuple((int(x[0]), int(x[1]), str(x[2])) for x in reply.get("segs") or ())
-        unit = lambda k: None if reply.get(k) is None else int(reply[k])  # noqa: E731
+        unit = None if reply.get("unit") is None else int(reply["unit"])
         return LookupAnswer(max(0, int(reply.get("fa") or 0)), max(0, int(reply.get("host") or 0)),
                             max(0, int(reply.get("resume") or 0)), max(0, int(reply.get("ready") or 0)),
-                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs,
-                            unit("unit"), int(reply.get("unit_end") or 0), unit("ready_unit"),
-                            int(reply.get("ready_unit_end") or 0))
+                            max(0.0, float(reply.get("wait_s") or 0.0)), OK, now, segs, unit,
+                            int(reply.get("unit_end") or 0))
 
     @staticmethod
     def parse_bind(reply: Mapping[str, Any], payload: bytes, groups: Tuple[int, int],
