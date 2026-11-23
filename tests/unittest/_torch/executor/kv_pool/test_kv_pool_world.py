@@ -231,7 +231,7 @@ CANCEL_PATHS = ("cancelled", "send_failed", "timeout", "error")
 M4_INVARIANTS = ("I32", "I33")
 #: ... and the directory's gen moves' (a keeper a next turn's load takes along is let go by its old rank): pull_lazy
 #: with M4 -- the stage-2 arm --, where keepers wait on their ranks for the next turn
-KEEPER_INVARIANTS = ("I43", )
+KEEPER_INVARIANTS = ("I43", )  # (ablated in the dep16 topology: g1's seed 2 takes no keeper along since 4cc57a6ed2)
 #: The M4 arm with d2h (`_m4_probe_step`): from this drain step a client of its own -- on context ranks with no request
 #: and a signing ring free for its chain, no fault, no M4 cancel -- turns twice: a short answer whose chain lands on
 #: the host, then, once every block of it is the host's, a long one that continues it. Its bind moves the private
@@ -2518,7 +2518,11 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                          "their GPU's): the directory world's LRU world catches it on every seed",
                   "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed",
                   "I51": "an end and the one it continued seldom complete on one landing here, and this world has no "
-                         "check of its own for it: the directory world's chase world catches it on every seed"}
+                         "check of its own for it: the directory world's chase world catches it on every seed",
+                  "I52": "no prefill here outlasts the write deadline: the directory world's long-prefill world "
+                         "catches it on every seed",
+                  "I54": "no device arena here: the unit test and the device arm's cancel-during-read-back cases "
+                         "catch it"}
 
 
 def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_seed():
@@ -2547,7 +2551,8 @@ def test_with_one_invariant_ablated_the_world_fails_on_every_seed(inv):
         try:
             World(seed, ablate={inv}, **({"gen_writeback": "pull_lazy"} if inv in LAZY_INVARIANTS + ("I31", ) +
                                          KEEPER_INVARIANTS else {}),
-                  **({"load_is_move": True} if inv in M4_INVARIANTS + KEEPER_INVARIANTS else {})).run()
+                  **({"load_is_move": True} if inv in M4_INVARIANTS + KEEPER_INVARIANTS else {}),
+                  **({"topology": "dep16"} if inv in KEEPER_INVARIANTS else {})).run()
             missed.append(seed)
         except Violation:
             pass
