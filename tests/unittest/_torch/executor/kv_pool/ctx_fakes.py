@@ -408,11 +408,12 @@ class World:
     machine m0 (its mover, its export carrying this rank's ring, check area and landing pad; `gen_source`: the
     GenSource that mover pulls generation HBM through) and a generation machine m1 (its mover; imported here), a
     HandGen on m1, a Device, a load and a save copier on stream-ordered fake copies, and the CtxPool on top (threads
-    off: the test pumps), connected with one hello through DirectoryLink.connect."""
+    off: the test pumps), connected with one hello through DirectoryLink.connect. `load_is_move`: the M4 switch of the
+    CtxPool and, unless `dir_load_is_move` sets it apart, of the directory."""
 
     def __init__(self, *, mode="unique", readback=1.0, mover_delay_s=None, tunables=None, slots=64, max_inflight=64,
                  clock=None, threads=False, ring_grains=RING_GRAINS, check_grains=CHECK_GRAINS, segments=4,
-                 pad_grains=0, gen_source=None, **directory_options):
+                 pad_grains=0, gen_source=None, load_is_move=False, dir_load_is_move=None, **directory_options):
         from gen_fakes import Router  # gen_fakes imports this module: taken when a World is made
 
         self.t = 100.0
@@ -423,6 +424,7 @@ class World:
         self.gpp = {g.group_id: kp.grains_for(g.page_bytes) for g in self.layout.groups}
         options = dict(segment_blocks=SB, task_pages=8, plan_eta_s=0.05, gen_eta_s=0.05, win_eta_s=0.05)
         options.update(directory_options)
+        options["load_is_move"] = bool(load_is_move if dir_load_is_move is None else dir_load_is_move)
         self.d = kd.Directory(self.fp, clock=lambda: self.t, debug=True, **options)
         self.router = Router(self.d)
         self.m0 = ka.AnonArena.create(CTX_MACHINE, {0: segments * SEG}, segment_bytes=SEG, lock=False)
@@ -459,7 +461,7 @@ class World:
             local_arena=self.m0, arenas=self.arenas, device_regions=self.device.regions,
             load_copiers=[self.load_copier], save_copier=self.save_copier, ring=self.ring, check=self.check,
             mode=mode, readback=readback, threads=threads, clock=clock or time.monotonic, limits=self.limits,
-            pad=self.pad,
+            pad=self.pad, load_is_move=load_is_move,
             tunables=tunables or kc.CtxTunables(admit_wait_s=0.0, write_wait_s=0.01))
         self.arenas.import_pending()
 

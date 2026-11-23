@@ -45,6 +45,10 @@ PRECOPY_LEAD_S_ENV = "TRTLLM_KV_POOL_PRECOPY_LEAD_S"
 READBACK_ENV = "TRTLLM_KV_POOL_READBACK"  # share of every load read back and checked (1.0)
 REFERENCE_ENV = "TRTLLM_KV_POOL_REFERENCE"  # gates only: also write through the mainline store, compare every load
 ARENA_ENV = "TRTLLM_KV_POOL_ARENA"  # cumem | anon | mooncake: the host arena backend (arena.py)
+#: M4 load-is-move, off unless 1 (the same switch on the directory and every context rank): a continuing request's
+#: private segments leave the host once its pages are the verified one copy and its first pass ran, not at its
+#: hand-off (directory.py's module doc; ctx_side.CtxPool `moved`).
+LOAD_IS_MOVE_ENV = "TRTLLM_KV_POOL_LOAD_IS_MOVE"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")
@@ -67,6 +71,7 @@ class PoolSettings:
     readback: float = 1.0
     reference: bool = False
     arena: str = "cumem"
+    load_is_move: bool = False
 
     @property
     def on(self) -> bool:
@@ -100,6 +105,7 @@ def settings() -> PoolSettings:
         readback=_float(READBACK_ENV, 1.0),
         reference=os.environ.get(REFERENCE_ENV, "0").strip() == "1",
         arena=os.environ.get(ARENA_ENV, "cumem").strip() or "cumem",
+        load_is_move=os.environ.get(LOAD_IS_MOVE_ENV, "0").strip() == "1",
     ).check()
 
 

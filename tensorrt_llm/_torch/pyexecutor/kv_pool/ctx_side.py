@@ -66,6 +66,17 @@ what only the request held -- its unregistered window and writes -- and tombston
 void (I8); a host copy the request resumed from is never freed by it. A failed load's restart sends only
 `load_done`: the request runs again under the same id.
 
+Load-is-move (M4, TRTLLM_KV_POOL_LOAD_IS_MOVE, off by default; spec 2.2 rule 4, I14). In M1 the host copies of the
+private segments a continuing request moves stay pinned until its hand-off. With M4 the rank sends `moved` (its
+grants) once both hold: its load passed a read-back of every page (every `verified` ok; at a read-back share below 1
+nothing moves early, counted load_move_skipped_readback) and a prefill pass of it ran (the scheduler admitted it, or
+a pass saved its pages) -- never at bind, never for a load still waiting to compute (X9). The directory then releases
+those host copies: this rank's pages are the one copy until the hand-off, which hands them to the generation rank as
+usual. From `moved` on, each page-freeing path above loses them: its `lost` voids their units (moved_lost), and a
+restart's `release(keep=True)` sends `lost` with scope `moved` first (moved_lost_restart; the executor restarts only
+requests that ran no forward, so it is a defence). All of it is O(1) per request in the executor thread: what a bind
+moves is counted when its answer comes, on the directory thread.
+
 CUDA is never imported here: the worker passes the stream orderings (`order_after`, `order_before`, `wait_ready`) as
 callables.
 """
@@ -130,7 +141,8 @@ GEN_READ_BPS = 24e9
 REPORT_INTERVAL_S = 60.0
 #: The executor-thread hooks whose time per call the stats line reports (hook_ms); a call over SLOW_HOOK_MS is counted
 #: (slow_hooks) and warned about with its time.
-HOOKS = ("pending", "answer_now", "note_unit", "bind", "snapshot", "verdict", "handoff", "release", "note_iteration")
+HOOKS = ("pending", "answer_now", "note_unit", "bind", "snapshot", "verdict", "handoff", "release", "note_iteration",
+         "note_admission")
 SLOW_HOOK_MS = 50.0
 LOG_FIRST = 20  # rate-limited warnings: the first ones, then every LOG_EVERY-th
 LOG_EVERY = 1000
@@ -819,6 +831,11 @@ class _Req:
     #: found no ring grains this run (never signed): the hand-off's `signed_from` is above both
     signed_low: Optional[int] = None
     unsigned_top: Optional[int] = None
+    #: load-is-move (M4): its bind's blocks the hand-off moves (the bind answer's `move` reads), whether a prefill pass
+    #: of it ran, and whether its `moved` went (its pages are the one copy of those blocks from then on)
+    move_blocks: int = 0
+    computed: bool = False
+    moved_sent: bool = False
 
     @property
     def blocks(self) -> int:
@@ -882,7 +899,7 @@ class CtxPool:
                  check: Sequence[Sequence[int]] = (), mode: str = "unique", readback: float = 1.0,
                  tunables: Optional[CtxTunables] = None, threads: bool = True,
                  clock: Callable[[], float] = time.monotonic, limits: Optional[ReaderLimits] = None,
-                 pad: Sequence[Sequence[int]] = ()):
+                 pad: Sequence[Sequence[int]] = (), load_is_move: bool = False):
         from .remote import RegionPool
 
         if mode not in ("copy", "unique"):
@@ -904,6 +921,7 @@ class CtxPool:
         self.save_copier = save_copier
         self.mode = mode
         self.readback = float(readback)
+        self.load_is_move = bool(load_is_move) and mode == "unique"  # M4 (LOAD_IS_MOVE_ENV): `moved`, see the doc
         self.tun = tunables or CtxTunables()
         self._clock = clock
         self.tokens_per_block = int(layout.tokens_per_block)
@@ -982,7 +1000,8 @@ class CtxPool:
             "gen_read_bad", "gen_read_errors", "gen_reads_unreadable", "pad_retired", "reference_compared",
             "reference_bad",
             "reference_missing", "lookup_errors", "directory_errors", "save_errors", "kv_readout_errors",
-            "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes"), 0)
+            "admission_stall_fa_full", "admission_stall_dropped", "slow_hooks", "save_bytes", "moved_sent",
+            "moved_blocks", "load_move_skipped_readback", "moved_lost", "moved_lost_restart"), 0)
         self.wait_s = {"gate": 0.0, "bind": 0.0, "arena": 0.0, "write": 0.0, "gen_read": 0.0, "gen_pull": 0.0,
                        "admission_stall_fa_full": 0.0, "save": 0.0}
         #: G1 readouts: latencies (ms) and why blocks the pool owned were recomputed anyway.
@@ -1360,6 +1379,7 @@ class CtxPool:
                     self._finish_bind_locked(st, OK)
                     return
                 st.fa_pages.update(got.fa)
+                st.move_blocks += sum(1 for p in got.fa.values() if p.move)
                 st.gen_reads.extend(got.gen)
                 if got.win:
                     st.win_pages = got.win
@@ -1845,6 +1865,7 @@ class CtxPool:
             _log("info", f"rank {self.rank}: kv_pools {line}")
         self._maybe_report()  # the stats line on every executor's schedule, whether the rank loads or not
 
+    @_hook("note_admission")
     def note_admission(self, held: Sequence[int], admitted: Sequence[int]) -> None:
         """The V2 scheduler's pass (`_schedule_loop`): `held`, the first chunks it held because the GPU pool of
         prompt-length KV -- the full-attention pool -- had no room for them ("page_refused"); `admitted`, the context
@@ -1859,6 +1880,12 @@ class CtxPool:
                         self._stalled.popitem(last=False)
                         self.counts["admission_stall_dropped"] += 1
             for rid in admitted:
+                if self.load_is_move:  # scheduled to compute: its first prefill pass (I14)
+                    st = self._state(rid)
+                    if st is not None and not st.computed:
+                        st.computed = True
+                        if st.move_blocks and not st.moved_sent:
+                            self._maybe_moved_locked(st)
                 since = self._stalled.pop(int(rid), None)
                 if since is not None:
                     self.counts["admission_stall_fa_full"] += 1
@@ -2046,7 +2073,28 @@ class CtxPool:
         if st.verdict is not None and st.readback_at:
             self.ms["load_verdict"].add((time.perf_counter() - st.readback_at) * 1e3)
             st.readback_at = 0.0
+        if st.move_blocks and not st.moved_sent:
+            self._maybe_moved_locked(st)
         self._lock.notify_all()
+
+    def _maybe_moved_locked(self, st: _Req) -> None:
+        """Load-is-move (M4, spec 2.2 rule 4, I14): once the request's load passed a read-back of every page (every
+        `verified` ok) and a prefill pass of it ran -- never at bind: a load still waiting to compute keeps its host
+        copy (X9) -- `moved` names its grants, and the directory may release the host copies of the private segments
+        they move: from then on this rank's pages are their one copy until the hand-off, and every page-freeing path
+        before it reports `lost` (`release`). O(1): what the bind moves was counted when its answer came."""
+        if not self.load_is_move or st.moved_sent or st.lost_sent or st.handed or not st.move_blocks:
+            return
+        if st.verdict is None or not st.verdict.ok or not st.computed:
+            return
+        if self.readback < 1.0 or st.verdict.reason != "read back":
+            st.move_blocks = 0  # decided: nothing of it moves early, its host copy stays to the hand-off (M1)
+            self.counts["load_move_skipped_readback"] += 1  # the switch is on, inert at this share
+            return
+        st.moved_sent = True
+        self.counts["moved_sent"] += 1
+        self.counts["moved_blocks"] += st.move_blocks
+        self._send_locked(st.rid, "moved", rid=st.drid, grants=list(st.grants))
 
     # ---- the send gate's question ----
 
@@ -2144,6 +2192,10 @@ class CtxPool:
                 return
             st.writes_inflight += 1  # nothing of this pass may land unseen past a `lost` (drained)
             step.holders.append(st)
+            if not st.computed:
+                st.computed = True  # a prefill pass of it ran (load-is-move's second condition, I14)
+                if st.move_blocks and not st.moved_sent:
+                    self._maybe_moved_locked(st)
         ring: List[Tuple[int, Tuple[Grains, ...]]] = []
         dropped: List[int] = []
         win_pages: Set[int] = set()
@@ -2450,6 +2502,11 @@ class CtxPool:
                 return True
             self.counts["kept"] += 1
             self._return_grants_locked(st)
+            if st.moved_sent:  # its pages were the one copy of what it moved: gone with them, the run again recomputes
+                self.counts["moved_lost_restart"] += 1
+                self._send_locked(st.rid, "lost", rid=st.drid, why=str(reason or "restart"), side="ctx",
+                                  drained=st.writes_inflight <= 0 and st.signs_inflight <= 0, scope="moved")
+            st.move_blocks, st.computed, st.moved_sent = 0, False, False
             st.bind_id, st.bind_job, st.bind_answer, st.bind_load = 0, None, None, False
             st.fa_pages, st.win_pages, st.snapshot, st.snapshot_slot, st.gen_reads = {}, (), (), {}, []
             st.grants, st.grants_done = [], set()
@@ -2488,6 +2545,8 @@ class CtxPool:
             return
         st.lost_sent = True
         self.counts["lost"] += 1
+        if st.moved_sent:  # the one copy of what it moved goes with it (the directory voids those units)
+            self.counts["moved_lost"] += 1
         drained = st.writes_inflight <= 0 and st.signs_inflight <= 0
         self._send_locked(st.rid, "lost", rid=st.drid, why=str(why), side="ctx", drained=drained)
         if not drained:
@@ -2697,8 +2756,9 @@ def start_ctx_pool(*, kv_layout, device_regions: Callable[[int, int], Sequence[T
     pool = CtxPool(directory=directory, mover=mover, layout=layout, machine=machine, rank=rank, local_arena=local,
                    arenas=arenas, device_regions=device_regions, load_copiers=load_copiers, save_copier=save_copier,
                    ring=ring, check=check, mode=s.mode, readback=s.readback, tunables=tun, limits=limits,
-                   pad=pad)
+                   pad=pad, load_is_move=s.load_is_move)
     _log("info", f"rank {rank} (slot {slot}) on {machine}: mode {s.mode}, read-back {s.readback:g}, fingerprint "
          f"{fingerprint}, ring {pool.ring.free_grains()} grains / check {len(pool._check_rows)} slices, "
-         f"{len(load_copiers)} loaders")
+         f"{len(load_copiers)} loaders, load-is-move {'on' if pool.load_is_move else 'off'}"
+         + (" (inert: a read-back share below 1 moves nothing)" if pool.load_is_move and s.readback < 1.0 else ""))
     return pool.register()

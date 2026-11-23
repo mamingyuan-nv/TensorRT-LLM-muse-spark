@@ -116,6 +116,19 @@ pull with no room waits for host eviction. A held request asks for a plan every 
 way). The stats line: lazy_held_bytes (now and a series), held_finished, lazy_pull_binding (fa / win / both per
 chain selected), lazy_pulls, lazy_pull_bytes, lazy_pull_latency_s (shortness began -> the chain landed), lazy_reads.
 
+Load-is-move (M4, `load_is_move`, the env's TRTLLM_KV_POOL_LOAD_IS_MOVE; spec 2.2 rule 4, I14). A request that
+continues an end unit moves that unit's private segments at its hand-off; in M1 their host copies stay pinned until
+then. With M4 they go as soon as the context rank's pages are the verified one copy: once its loads passed a
+read-back of every page and its first prefill pass ran (never at bind -- a bind-time prefetch still waiting keeps the
+host copy, X9), the rank says `moved` and every segment of those grants that is still private, host-owned and bound
+to it becomes the request's (owner CTX, landing, no task): its host copy is released (I3: once no reader holds it).
+At the hand-off each such segment becomes the generation rank's whatever selective exclusivity decided (there is no
+host copy to keep), then it is written back as any; one the hand-off's `loaded` does not cover is lost. A `lost`
+from the context rank -- its send failed, it was cancelled, it failed, it timed out (2.7) -- loses them with the
+request; one with scope `moved` (a failed load's restart, the request runs again) loses only them. Lost ones are
+recomputed, counted (load_move_lost_blocks by cause); load_move_extents / _blocks count the segments moved this way,
+load_move_bytes the host bytes they freed (now, peak).
+
 Room. Allocation never waits on its own: no room in the writer's arena -> evict whole leaf units that have grains
 there, oldest by last real use first (one age heap per arena). When every grain there belongs to units that are still
 landing, nothing is evictable and their last parts cannot land; a pre-copy then gives up the oldest such leaf unit
@@ -161,6 +174,10 @@ must hold) -> tombstone (I8). When the new end has landed whole, the end it cont
       predates its release: every tick takes one more chain per landing
   I31 pulls placed segment by segment: a chain's pulls begin without room for all of it, and a full arena leaves it
       half landed (its landed parts and its held rest wait for each other)
+  I32 load-is-move releases a moving segment's host copy at its bind, before the context rank's load of it was
+      verified and its first prefill pass ran
+  I33 load-is-move: a context rank's `lost` (whole or scope moved) leaves the segments its `moved` made the
+      request's standing, owned by pages the rank freed
   I37 a revoked device arena is answered `revoked` at once, as it was: its rows still read, its writes running, new
       ones still placed there -- in memory its owner then unmaps
 """
@@ -199,8 +216,8 @@ from .protocol import (CTX, FRAME, GEN, GONE, GRAIN_BYTES, G_FREE, G_OWNED, G_QU
 
 __all__ = ["DEFAULTS", "Directory", "DirectoryServer", "GenEgress", "GrainArena", "INVARIANTS", "main"]
 
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 37))  # (I27-I29: pool-infra's C; I32-I33: M4's;
-#                                                                     I34-I36: M3's; I37-I39: lever D's)
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37))  # (I27-I29: pool-infra's C; I32-I33: M4's;
+#                                                                             I34-I36: M3's; I37-I39: lever D's)
 #: A generation instance's decode step while none of its ranks reported one in the last STEP_FRESH_S
 #: (`precopy_plan.step_s`); the gen side's TRTLLM_KV_POOL_PRECOPY_STEP_MS default.
 PRECOPY_STEP_S = 0.05
@@ -296,6 +313,8 @@ DEFAULTS = {
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
     "device_fa": False,  # lever D: a context rank's FA writes (fa_write) may go to its machine's device arenas, its
     #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
+    "load_is_move": False,  # M4: a moving segment's host copy goes once its load is verified and its request's first
+    #                         pass ran (`moved`), not at the hand-off (the env's TRTLLM_KV_POOL_LOAD_IS_MOVE=1)
     "debug": False,  # check_invariants() after every message and tick
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
@@ -536,7 +555,7 @@ class _Req:
 
 
 class _Grant:
-    __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer", "gen_reads")
+    __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer", "gen_reads", "ctx")
 
 
 class _GenCopy:
@@ -640,6 +659,8 @@ class Directory:
         self._lazy_lat: deque = deque(maxlen=4096)  # shortness began -> its selected chain's last block landed, s
         self._lazy_series: deque = deque(maxlen=60)  # (wall time, held bytes): lazy_held_bytes over time
         self._lazy_series_at = -math.inf
+        self._move_bytes = 0  # load-is-move: host bytes released for segments their context request owns now
+        self._move_peak = 0
         self._rates_at: Tuple[float, Dict[str, int]] = (self.clock(), {})
         self.fa_page_bytes = self.fa_grains * GRAIN_BYTES
         self._handlers = {op: getattr(self, f"_on_{op}") for op in MESSAGES if hasattr(self, f"_on_{op}")}
@@ -1521,6 +1542,8 @@ class Directory:
                 #                                                                       checks why
         if s.owner == GEN and s.state != LEAVING:
             self._backlog_add(s, -s.n)
+        if s.owner == CTX and s.task is None and s.move_by is not None and s.state != LEAVING:
+            self._move_bytes -= s.n * self.fa_page_bytes  # a load-is-move segment's one copy is given up
         if self.segs.get(s.key) is s:
             del self.segs[s.key]
             if why:
@@ -1781,7 +1804,8 @@ class Directory:
 
     def _to_gen(self, s: _Seg, req: _Req) -> None:
         """The moved segment's owner is the generation rank now; its host copy is released (I2: after the new owner
-        is registered; I3: back to the free list once its readers left)."""
+        is registered; I3: back to the free list once its readers left). A load-is-move segment (the request's
+        already, `_to_ctx`) has none left."""
         if self.record_events:
             src = req.resume.uid if req.resume is not None else None
             self._event("move", key=s.key, rid=req.rid, private=s.units == {src}, start=s.start, n=s.n)
@@ -1792,8 +1816,48 @@ class Directory:
         self._bump(s)
         self._set_landing(s)
         self._let_go(h)
-        req.owned.append(s)
+        if s not in req.owned:
+            req.owned.append(s)
         self._count("moved_segments")
+
+    def _load_moved(self, s: _Seg, req: _Req) -> bool:
+        """`s` is one of the request's load-is-move segments: its context pages are the one copy (`_to_ctx`)."""
+        return s.owner == CTX and s.rid == req.rid and s.move_by == req.rid and s.task is None
+
+    def _to_ctx(self, s: _Seg, req: _Req, g: _Grant, h: _Host) -> None:
+        """Load-is-move (M4): the context request's verified pages are the one copy of the private segment `s` it
+        moves, from now to its hand-off. Its host copy `h` is released and the bind's pin of it dropped (I3: free
+        once no other reader holds it); the segment lands again only through the generation rank (landing, no
+        task, still the request's move)."""
+        s.owner, s.rid, s.host, s.task, s.since = CTX, req.rid, None, None, self.clock()
+        self._bump(s)
+        self._set_landing(s)
+        g.ctx.add(id(h))
+        self._let_go(h)
+        self._unread(h)  # the move's pin
+        if s not in req.owned:
+            req.owned.append(s)
+        self._move_bytes += s.n * self.fa_page_bytes
+        self._move_peak = max(self._move_peak, self._move_bytes)
+        self._count("load_move_extents")
+        self._count("load_move_blocks", s.n)
+        self._event("load_move", key=s.key, rid=req.rid, start=s.start, n=s.n, grant=g.gid)
+
+    def _lose_moved(self, req: _Req, cause: str) -> int:
+        """The context request's pages are gone (its `lost`): every segment its `moved` made its own goes with them,
+        its units void -- the next turn recomputes them (counted). Returns the blocks lost."""
+        lost = [s for s in req.owned if self._load_moved(s, req) and self.segs.get(s.key) is s]
+        if "I33" in self.ablate:
+            return 0
+        n = 0
+        for s in lost:
+            n += s.n
+            self._lose(s, f"load_move_{cause}")
+        if n:
+            self._count("load_move_lost_extents", len(lost))
+            self._count("load_move_lost_blocks", n)
+            self._count(f"load_move_lost_blocks_{cause}", n)
+        return n
 
     # ---- requests ----
 
@@ -1857,6 +1921,8 @@ class Directory:
                 if g.loaded:
                     self._unpin(g)
             return
+        if self.load_is_move and not req.handed:
+            self._lose_moved(req, why)  # (before the grants forget whose moves they were)
         for g in list(req.grants.values()):
             g.dead = True
             for s, _ in g.moves:
@@ -1876,6 +1942,8 @@ class Directory:
             self._settle(t, drained, writer)
         req.tasks = {}
         for s in self._gen_owned(req, (GEN, CTX)):
+            if "I33" in self.ablate and s.owner == CTX and s.task is None:
+                continue  # (ablated: the load-is-move segments stay, owned by pages the rank freed)
             self._lose(s, "lost")
         if req.unit is not None and req.unit.live and req.unit.pending:
             self._void(req.unit, "tail_lost")  # its parts still landing went with the request
@@ -2083,8 +2151,9 @@ class Directory:
     def _unpin(self, g: _Grant) -> None:
         if g.pinned:
             g.pinned = False
-            for _, h in g.moves:
-                self._unread(h)
+            for s, h in g.moves:
+                if id(h) not in g.ctx:  # (a load-is-move's pin went with its host copy)
+                    self._unread(h)
         self._close_grant(g)
 
     def _close_grant(self, g: _Grant) -> None:
@@ -2356,7 +2425,7 @@ class Directory:
         g = _Grant()
         g.gid, g.rid, g.reads, g.moves, g.pinned, g.loaded, g.handed, g.dead, g.peer = (
             next(self._ids), rid, [], [], True, False, False, False, peer)
-        g.gen_reads = []
+        g.gen_reads, g.ctx = [], set()
         reads, sigs, pages = [], [], []
         greads, gsigs, gpages = [], [], []  # gen_reads: from a gen rank's HBM, after the host reads and the window
         wait = None
@@ -2409,6 +2478,8 @@ class Directory:
                 if move:
                     s.move_by = rid
                     g.moves.append((s, h))
+                    if self.load_is_move and "I32" in self.ablate:  # released at its bind, before any check
+                        self._to_ctx(s, req, g, h)
                 else:
                     g.reads.append(h)
                 reads.append([s.start, s.n, h.machine, h.arena.numa, int(move), h.wire()])
@@ -2672,6 +2743,31 @@ class Directory:
             elif self.segs.get(o.key) is o:
                 self._lose(o, "verify")
 
+    def _on_moved(self, msg: dict, payload: bytes) -> None:
+        """Load-is-move (M4): the context rank's loads of these grants passed their whole read-back and the request's
+        first prefill pass ran (protocol.FIELDS moved). Every private segment they move that is still host-owned and
+        bound to this request becomes the request's (`_to_ctx`); one that is shared now (a fork registered on it) or
+        no longer the bound copy stays the host's until the hand-off, as in M1."""
+        rid = str(msg.get("rid"))
+        req = self.reqs.get(rid)
+        if not self.load_is_move or req is None or req.handed or req.dead or req.verify_bad or self._tombstoned(rid):
+            self._count("moved_ignored")
+            return
+        src = req.resume.uid if req.resume is not None else None
+        for gid in msg.get("grants") or ():
+            g = req.grants.get(int(gid))
+            if g is None or not g.loaded or g.dead or g.handed or not g.pinned:
+                self._count("moved_grant_ignored")
+                continue
+            for s, h in list(g.moves):
+                if id(h) in g.ctx:
+                    continue
+                if (s.move_by == rid and s.owner == HOST and s.host is h and self.segs.get(s.key) is s
+                        and s.units == {src}):
+                    self._to_ctx(s, req, g, h)
+                else:
+                    self._count("moved_kept_host")  # shared or rebound since its bind: the host keeps it
+
     def _sigs_in(self, req: _Req, first: int, sigs: List[int]) -> bool:
         """Writer signatures of blocks [first, first + len) of the request; False if one differs from a signature
         another writer registered for the same block (I12: refused, never re-signed)."""
@@ -2832,6 +2928,8 @@ class Directory:
         moving = {s for g in req.grants.values() for s, h in g.moves
                   if s.move_by == rid and s.owner == HOST and s.host is h and s.start + s.n <= loaded
                   and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate)}
+        # load-is-move: what the request's `moved` made its own has no host copy left -- the generation rank's now
+        moved = [s for s in req.owned if self._load_moved(s, req) and self.segs.get(s.key) is s]
         walk = self._walk(req.chain, n) if req.mode != "copy" else []
         start = walk[-1][0].start + walk[-1][1] if walk else 0
         news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
@@ -2843,9 +2941,19 @@ class Directory:
             self._count("handoff_unsigned_prefix")
             self._count("handoff_unsigned_prefix_blocks", signed_from - start)
             news = False
-        exclusive = self._selective(req, list(moving), (n - start) * self.fa_page_bytes if news else 0, expected,
-                                    copy_mode, now)
+        exclusive = self._selective(req, list(moving) + moved, (n - start) * self.fa_page_bytes if news else 0,
+                                    expected, copy_mode, now)
         req.inclusive = not exclusive
+        for s in moved:  # whatever the decision: there is no host copy to keep
+            if s.start + s.n <= loaded:
+                self._move_bytes -= s.n * self.fa_page_bytes
+                s.move_by = None
+                self._to_gen(s, req)
+                self._count("load_move_handed_blocks", s.n)
+            else:  # the context rank did not use (and so may have computed again) what it loaded there
+                self._count("load_move_lost_blocks", s.n)
+                self._count("load_move_lost_blocks_unloaded", s.n)
+                self._lose(s, "load_move_unloaded")
         for g in list(req.grants.values()):
             g.handed = True
             for s, h in g.moves:
@@ -3687,6 +3795,12 @@ class Directory:
 
     def _on_lost(self, msg: dict, payload: bytes) -> None:
         rid, peer = str(msg.get("rid")), msg.get("peer")
+        if msg.get("scope") == "moved":  # the request runs again: only the segments its `moved` made its own go
+            req = self.reqs.get(rid)
+            if req is not None and not req.handed and self.load_is_move:
+                self._lose_moved(req, "restart")
+            self._count("lost_moved_scope")
+            return
         if msg.get("drained") and "I20" not in self.ablate:
             # nothing of the sender's writes for it runs any more: what it quarantined for the request's tasks that
             # timed out or failed before -- before the tombstone too -- is free (I20)
@@ -3861,6 +3975,20 @@ class Directory:
 
     # ---- reports ----
 
+    def load_move_stats(self) -> dict:
+        """Load-is-move (M4) on the stats line: segments and blocks whose host copy went once their context request's
+        pages were the verified one copy, the host bytes that freed (now, the most at once), what was lost after (by
+        cause: the request's `lost` reason, restart, unloaded at the hand-off) and handed to generation ranks."""
+        c = self.counts
+        lost = {k[len("load_move_lost_blocks_"):]: v for k, v in sorted(c.items())
+                if k.startswith("load_move_lost_blocks_")}
+        return {"load_move": {"extents": c.get("load_move_extents", 0), "blocks": c.get("load_move_blocks", 0),
+                              "bytes_now": self._move_bytes, "bytes_peak": self._move_peak,
+                              "lost_extents": c.get("load_move_lost_extents", 0),
+                              "lost_blocks": c.get("load_move_lost_blocks", 0), "lost_blocks_by_cause": lost,
+                              "handed_blocks": c.get("load_move_handed_blocks", 0),
+                              "kept_host": c.get("moved_kept_host", 0)}}
+
     def stats(self) -> dict:
         free = sum(a.free for a in self.arenas.values())
         total = sum(a.total for a in self.arenas.values())
@@ -3898,6 +4026,7 @@ class Directory:
                 "pull_landed_by": {m: {"tasks": n, "bytes": b} for m, (n, b) in sorted(self._pull_landed_by.items())},
                 "pull_reserved_pages": sum(h.pages for h in self._resv.values()),
                 **(self.lazy_stats() if self.gen_writeback == "pull_lazy" else {}),
+                **(self.load_move_stats() if self.load_is_move else {}),
                 "version": self._v, "precopy": self.precopy_stats(), "us_per_msg": per_msg,
                 "counts": dict(sorted(counts.items()))}
 
@@ -3987,6 +4116,15 @@ class Directory:
         for rid, h in self._resv.items():
             assert h.state == G_WRITING and h.pages > 0 and rid in self.reqs, f"pull reservation of {rid}"
             mark(h, f"pull reservation of {rid}")
+        if not self.ablate:  # load-is-move: a context request's own segments are its moves, counted once
+            moved = 0
+            for x in self.segs.values():
+                if x.owner == CTX and x.task is None:
+                    q = self.reqs.get(x.rid)
+                    assert x.move_by == x.rid and q is not None and not q.handed and not q.dead, \
+                        f"segment {x.key.hex()}: a context request's own copy with no live request moving it"
+                    moved += x.n
+            assert moved * self.fa_page_bytes == self._move_bytes, f"load-is-move bytes {self._move_bytes}"
         if not self.ablate:  # the generation ranks' backlog is their registered pages that did not land
             want: Dict[Tuple[str, int], int] = {}
             for x in self.segs.values():
@@ -4194,6 +4332,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     writeback = os.environ.get("TRTLLM_KV_POOL_GEN_WRITEBACK", "").strip()  # mover.GEN_WRITEBACK_ENV, the same
     if writeback and "gen_writeback" not in options:  # switch on every machine
         options["gen_writeback"] = writeback  # d2h | pull (M1b) | pull_lazy, read once at the start
+    if "load_is_move" not in options:  # M4: kv_pool.LOAD_IS_MOVE_ENV, the same switch on the context ranks
+        options["load_is_move"] = os.environ.get("TRTLLM_KV_POOL_LOAD_IS_MOVE", "0").strip() == "1"
     arenas = None
     if args.arenas:
         with open(args.arenas) as f:

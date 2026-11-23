@@ -1961,7 +1961,14 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-@pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY and i not in ("I31", "I37")])
+#: Not in this generic ablation: I31 and I37 have worlds of their own here; load-is-move's I32 and I33 (M4: the context
+#: side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with the real context side --
+#: this world plays no context rank's read-back or passes.
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33")
+
+
+@pytest.mark.parametrize("invariant", [i for i in kd.INVARIANTS if i not in LAZY_CAUGHT_BY and
+                                       i not in CAUGHT_ELSEWHERE])
 def test_randomized_world_fails_with_each_invariant_ablated(invariant):
     _caught(invariant)
 
