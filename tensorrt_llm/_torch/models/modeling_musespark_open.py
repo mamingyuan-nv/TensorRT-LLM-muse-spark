@@ -74,7 +74,7 @@ Default-on switches read as disabled for the values ``0``/``false``/``no``/
 import contextlib
 import copy
 import os
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional, Tuple
 
 import torch
 import triton
@@ -2084,6 +2084,35 @@ def _reserve_mnnvl_all_reduce_workspace(layers: nn.ModuleList, max_num_tokens: i
         get_or_scale_allreduce_mnnvl_workspace(mapping, dtype, buffer_size_bytes=size)
 
 
+#: TLLM_MUSESPARK_ROUTER_WARMUP=1 (default off; serving_jit.WARMUP_ENV): before serving, call the router once for every
+#: row count a forward of this rank can route, so no specialization of its kernels is compiled or loaded while serving.
+#: They are keyed by the row count: the tensor-core router takes it as a constexpr (TOKENS, SIZE = TOKENS x 256, every
+#: count in [16, 128] its own kernel; GL16-11 (2116487) compiled TOKENS 49 twelve minutes into its scored window), the
+#: dep8 flat chain's BF16x3 routers by their tile and split-K buckets (Dep8MoE._d8_warm_router_once walks those), and
+#: a cached specialization still loads a module at its first use in each process. (The only other shape-keyed kernel
+#: in the shared Triton cache, _multi_request_prep_append_kernel, belongs to the sm_103 TEP model, which the DEP
+#: configurations do not run.) Kept below every @triton.jit of this file: a kernel's starting line is part of its
+#: Triton cache key, so moving one line would miss every cached specialization of it.
+ROUTER_WARMUP_ENV = "TLLM_MUSESPARK_ROUTER_WARMUP"
+_ROUTER_WARMED: set = set()
+
+
+def router_warmup_from_env() -> bool:
+    return os.environ.get(ROUTER_WARMUP_ENV, "0") == "1"
+
+
+def warm_router_rows(router: Callable[[torch.Tensor], torch.Tensor], device: torch.device, rows: int) -> float:
+    """Call ``router`` once for every row count 1..rows on one zeroed BF16 ``[rows, 8192]`` scratch input (its
+    contiguous leading rows), the way a forward of that many tokens calls it; returns the host seconds taken."""
+    import time
+
+    hidden = torch.zeros((rows, 8192), device=device, dtype=torch.bfloat16)
+    start = time.monotonic()
+    for n in range(1, rows + 1):
+        router(hidden[:n])
+    return time.monotonic() - start
+
+
 class MuseSparkOpenMoE(nn.Module):
     """Router + pooled experts + per-expert post-norm combine + unpooler.
 
@@ -2128,6 +2157,9 @@ class MuseSparkOpenMoE(nn.Module):
             and torch.cuda.is_available()
             and fused_kernels_supported(torch.cuda.get_device_capability())
         )
+        self._router_warmup = router_warmup_from_env()
+        #: ROUTER_WARMUP_ENV: the warm-up walks every row count 1..this (the most a forward of this rank routes).
+        self._router_warmup_rows = int(getattr(model_config, "max_num_tokens", 0) or 8192)
         # EP reduces normalized local experts; pure TP must instead reduce
         # each expert's FC2 partials before its nonlinear normalization.
         pure_ep = self.mapping.moe_tp_size == 1 and (
@@ -2310,9 +2342,36 @@ class MuseSparkOpenMoE(nn.Module):
             projected = torch.nn.functional.linear(hidden_states, weight)
         return workspace.gather(projected)
 
+    def _warm_router_once(self, weight: torch.Tensor) -> None:
+        """ROUTER_WARMUP_ENV: the first eager router call of this process on this device (the executor's start-up
+        warm-up) calls ``router_logits`` once for every row count it serves with Triton kernels, on a scratch input, so
+        every specialization its paths take (the projection kernel's row / warp variants, the tensor-core router's
+        token counts, the CuTe BF16x3 router's split-K buckets when it is on) is compiled or loaded before serving:
+        1..128, or 1.._router_warmup_rows with the CuTe BF16x3 router (above 128 rows the FP32 fallback,
+        ``self.router``, is cuBLAS: nothing to warm). Never inside a CUDA graph capture or torch.compile, never twice
+        per device. Outputs are discarded; no model state changes."""
+        if (
+            not weight.is_cuda
+            or weight.device.index in _ROUTER_WARMED
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        _ROUTER_WARMED.add(weight.device.index)
+        rows = self._router_warmup_rows
+        if not getattr(self, "_bf16x3_router_enabled", False):
+            rows = min(rows, 128)
+        seconds = warm_router_rows(self.router_logits, weight.device, rows)
+        logger.info(
+            f"[musespark_open] {ROUTER_WARMUP_ENV}=1: the router warmed for every row count 1..{rows} in "
+            f"{seconds:.2f} s on cuda:{weight.device.index}"
+        )
+
     def router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """FP32 router logits, scaled by the metap multiplier before routing."""
         weight = getattr(self.router, "weight", None)
+        if getattr(self, "_router_warmup", False) and weight is not None:
+            self._warm_router_once(weight)
         if (
             getattr(self, "_bf16x3_router_enabled", False)
             and weight is not None

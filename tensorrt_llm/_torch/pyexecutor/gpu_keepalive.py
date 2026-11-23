@@ -251,6 +251,21 @@ class GpuKeepalive:
         )
         return True
 
+    def warm(self) -> None:
+        """TLLM_MUSESPARK_ROUTER_WARMUP=1 (the serving-kernel warm-up, serving_jit.py; PyExecutor at ready): one launch
+        of the spin kernel on a private stream, so its module is loaded now and not at the first idle chunk while
+        serving (RW 2146340: every rank loaded it about a minute after ready). Never raises."""
+        if not _HAVE_TRITON or self._disabled:
+            return
+        try:
+            stream = torch.cuda.Stream(device=self.device)
+            with torch.cuda.stream(stream):
+                sink = torch.zeros(32, dtype=torch.float32, device=self.device)
+                _spin_kernel[(1,)](1, sink, num_warps=1)
+            stream.synchronize()
+        except Exception as exc:  # noqa: BLE001 - best-effort: never fail the executor
+            _log().warning(f"[gpu-keepalive] warm-up launch failed: {exc!r}")
+
     def _poll_selftest(self, device_index: int) -> bool | None:
         """Drive the subprocess compile check without blocking; None while pending."""
         if not _HAVE_TRITON:

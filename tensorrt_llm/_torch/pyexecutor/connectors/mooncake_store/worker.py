@@ -1772,6 +1772,36 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             "kv_cache_config.use_kv_cache_manager_v2=True."
         )
 
+    def _warm_scan_kernels(self) -> None:
+        """TLLM_MUSESPARK_ROUTER_WARMUP=1 (the serving-kernel warm-up, serving_jit.py): the store's scan kernel
+        (`scan_nonfinite`) in every variant this worker launches -- per-region counts with and without the checksum
+        (the copy-on-save pass and the post-load scan) and the save's checksum-only pass -- compiled or loaded now,
+        not at the first save or load while serving (RW 2146340: the copy-on-save variant was first used 40 minutes
+        in). On a scratch region of its own stream; nothing of the pool is read or written.
+
+        Each variant goes out twice, over one region and over two: `scan_nonfinite` hands the kernel the columns of its
+        region table, and a one-row table's columns are views at 8-byte offsets (`.contiguous()` keeps a one-element
+        slice as it is) where a longer table's are fresh aligned copies, so Triton specializes the two differently
+        (RW3 2153145: the one-region warm-up left all three variants to load again for a two-region pass)."""
+        if self._device_index is None or not torch.cuda.is_available() or not (self._nonfinite_scan or self._checksum):
+            return
+        device = torch.device("cuda", self._device_index)
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            scratch = torch.zeros(8192, dtype=torch.uint8, device=device)
+            counts = torch.zeros(2, dtype=torch.int64, device=device)
+            per = torch.zeros(2, dtype=torch.int32, device=device)
+            sums = torch.zeros(max(2, self._trailer_regions), dtype=torch.int64, device=device)
+            one = [(scratch.data_ptr(), 4096, self._kv_element_size, 0, 0)]
+            two = one + [(scratch.data_ptr() + 4096, 4096, self._kv_element_size, 1, 0)]
+            for regions in (one, two):
+                for with_sums in (True, False) if self._checksum else (False,):
+                    scan_nonfinite(regions, counts, self._kv_element_size, stream, per,
+                                   sums=sums if with_sums else None, scan=self._nonfinite_scan)
+                if self._checksum:
+                    scan_nonfinite(regions, sums, 0, stream, sums=sums, scan=False)
+        stream.synchronize()
+
     def register_kv_cache_layout(self, layout: KvCacheLayout) -> None:
         """Register the KV pools with Mooncake and start the save thread."""
         if self._addressing is not None:
@@ -1839,6 +1869,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 f"mooncake-store rank {self._rank} non-finite scan: the layout reports no region element types, so "
                 "nothing is scanned"
             )
+        from ...serving_jit import warmup_enabled
+
+        if warmup_enabled():
+            self._warm_scan_kernels()
         for layer_group_id in addressing.layer_group_ids:
             # With the trailer the object is the page plus its trailer: keys say so, so objects with and without a
             # trailer never share a key (with receipts `_trailer_bytes` is 0 and RECEIPT_KEY_MARK tells them apart).
