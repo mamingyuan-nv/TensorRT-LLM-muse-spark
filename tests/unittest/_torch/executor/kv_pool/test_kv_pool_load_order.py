@@ -65,6 +65,8 @@ class World:
         self.steps_done = []
         self.rid = itertools.count(1)
         self.reservation = itertools.count(100)
+        self.by_reservation = {}  # reservation -> (request, its pages)
+        self.taken_up_early = []  # reported finished while one of its pages did not hold its bytes yet
         r.worker.set_page_ready_source(self.source)
 
     def source(self, request_id, groups):
@@ -108,6 +110,7 @@ class World:
         taken, self.free = self.free[-num_pages:], self.free[:-num_pages]
         self.pages[rid] = taken
         reservation = next(self.reservation)
+        self.by_reservation[reservation] = (rid, list(taken))
         queue_load(self.r, rid, taken, reservation)
         return rid, reservation
 
@@ -115,7 +118,14 @@ class World:
         deadline = time.monotonic() + timeout
         want, got = set(reservations), set()
         while got != want and time.monotonic() < deadline:
-            got.update(self.r.worker.get_finished_prefix_loads())
+            # The executor's completion step (with TRTLLM_KV_CONNECTOR_PREFIX_LANDING_POLL also right before every
+            # scheduling): what it takes up may compute in the coming pass, so each page must hold its bytes already.
+            for reservation in self.r.worker.get_finished_prefix_loads():
+                rid, pages = self.by_reservation[reservation]
+                seen = self.r.device.read(pages)
+                if any(tag != ("loaded", rid) for tag in seen.values()):
+                    self.taken_up_early.append((reservation, seen))
+                got.add(reservation)
             assert not self.r.worker.get_failed_prefix_loads()
             time.sleep(0.002)
         assert got == want, f"loads {sorted(want - got)} never landed"
@@ -195,3 +205,35 @@ def test_a_load_waits_for_unrelated_work_only_without_page_waits(tmp_path, monke
         r.executor.drain()
         assert (waited < 0.4) if wait_pages else (waited >= 0.55), waited
         assert w.violations == []
+
+
+@pytest.mark.parametrize("landed_after_h2d", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_load_is_taken_up_only_once_its_pages_hold_its_bytes(tmp_path, monkeypatch, seed, landed_after_h2d):
+    """TRTLLM_KV_CONNECTOR_PREFIX_LANDING_POLL takes landed loads up right before scheduling: whatever the worker
+    reports finished -- when the pool's load returns, or at its `landed` (landed-after-H2D: H2D done, read-back still
+    running) -- has every page written, so the extra poll never schedules a request over pages not landed yet."""
+    with rank(tmp_path, monkeypatch, copy_s=0.004) as r:
+        r.pool.landed_after_h2d = landed_after_h2d
+        world = World(r, random.Random(seed))
+        assert world.run() == [] and world.taken_up_early == []
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_ablation_a_load_reported_landed_before_its_copies_ran_is_caught(tmp_path, monkeypatch, seed):
+    import stream_fakes
+
+    original = stream_fakes.FakePool.load
+
+    def early(self, rid, pages, copier, **kw):
+        landed = kw.pop("landed", None)
+        if landed is not None:
+            landed()  # before a single copy is queued
+        return original(self, rid, pages, copier, **kw)
+
+    monkeypatch.setattr(stream_fakes.FakePool, "load", early)
+    with rank(tmp_path, monkeypatch, copy_s=0.004) as r:
+        r.pool.landed_after_h2d = True
+        world = World(r, random.Random(seed))
+        world.run()
+        assert world.taken_up_early != []
