@@ -76,6 +76,7 @@ Run by path, without importing tensorrt_llm (the package is loaded from this dir
 """
 
 import argparse
+import bisect
 import contextlib
 import ctypes
 import functools
@@ -154,6 +155,10 @@ TASK_KINDS = ("sign", "land", "readback", "pull")
 RESULT_OPS = ("sig", "win_landed", "landed", "verified")
 CHUNK_BYTES = GRAIN_BYTES  # hashed, then scanned while still in cache
 LIST_CAP = 64  # page indices listed per result field; the counts are always complete
+#: A pull's latency on the stats line (pulls / pulls.land `latency_ms`), from its arrival to its answer -- queued for
+#: a pull thread, read, checked: a cumulative histogram on these edges (ms; the last bucket is everything above the
+#: last edge), so a readout takes any window's p50 / p99 from two lines' counts, beside the run's own p50 / p99 / max.
+LATENCY_EDGES_MS = tuple(round(0.25 * 1.25 ** i, 3) for i in range(60))  # 0.25 ms .. about 130 s
 #: A pull's answer says how its read went: "read" (then checked: ok / mismatch as any check), "refused" (the task
 #: was not attempted), "failed" (the read ended without every byte; nothing writes the pad any more), "unsafe" (it
 #: may still write the pad: that slice is never reused), "void" (victim pages: a lent slot's generation word was not
@@ -539,7 +544,7 @@ class NixlPullSource(GenSource):
         self._word_cv = threading.Condition()
         self.peers: Dict[str, _Peer] = {}
         self.counts = {"connected": 0, "connect_errors": 0, "reads": 0, "read_errors": 0, "timeouts": 0, "unsafe": 0,
-                       "endpoint_resets": 0}
+                       "endpoint_resets": 0, "lock_wait_s": 0.0, "lock_wait_max_ms": 0.0, "lock_held_s": 0.0}
 
     def connect(self, sources: Mapping[str, Mapping[str, Any]]) -> None:
         for key, src in sources.items():
@@ -649,13 +654,21 @@ class NixlPullSource(GenSource):
         """One READ of `remote` (`remote_mem`) of source `key` into `local` (DRAM), waited for until `deadline`; a
         timed-out one is never cancelled under the NIC's feet -- polled until it ended (`hard_s`) --, and one that may
         still write (PROC, ERR) is PadUnsafe: its peer's endpoints are closed before its destination is free again."""
-        with self._lock:
-            handle = self.agent.initialize_xfer("READ", self.agent.get_xfer_descs(local, "DRAM"),
-                                                self.agent.get_xfer_descs(remote, remote_mem), peer.name)
+        asked = time.perf_counter()
+        with self._lock:  # the agent's calls are serialized: lock_wait_s / lock_held_s say what that costs a read
+            got = time.perf_counter()
             try:
-                state = self.agent.transfer(handle)
-            except Exception:  # noqa: BLE001 - posted in part or not at all: as an error, which may still write
-                state = "ERR"
+                handle = self.agent.initialize_xfer("READ", self.agent.get_xfer_descs(local, "DRAM"),
+                                                    self.agent.get_xfer_descs(remote, remote_mem), peer.name)
+                try:
+                    state = self.agent.transfer(handle)
+                except Exception:  # noqa: BLE001 - posted in part or not at all: as an error, which may still write
+                    state = "ERR"
+            finally:
+                c = self.counts
+                c["lock_wait_s"] += got - asked
+                c["lock_wait_max_ms"] = max(c["lock_wait_max_ms"], round((got - asked) * 1e3, 3))
+                c["lock_held_s"] += time.perf_counter() - got
         self.counts["reads"] += 1
         started = time.monotonic()
         state = self._poll(handle, state, deadline)
@@ -765,6 +778,35 @@ class NixlPullSource(GenSource):
 Reply = Callable[[str, dict, bytes], None]
 
 
+class Latency:
+    """A cumulative latency histogram on LATENCY_EDGES_MS (not thread-safe: the Mover's lock) and its run quantiles."""
+
+    def __init__(self):
+        self.buckets = [0] * (len(LATENCY_EDGES_MS) + 1)
+        self.n, self.sum_ms, self.max_ms = 0, 0.0, 0.0
+
+    def add(self, ms: float) -> None:
+        self.buckets[bisect.bisect_left(LATENCY_EDGES_MS, ms)] += 1
+        self.n += 1
+        self.sum_ms += ms
+        self.max_ms = max(self.max_ms, ms)
+
+    def quantile(self, q: float) -> Optional[float]:
+        """The upper edge of the bucket holding the q-th quantile (ms), never above the max; None if empty."""
+        if not self.n:
+            return None
+        rank, seen, top = q * self.n, 0, round(self.max_ms, 3)
+        for i, c in enumerate(self.buckets):
+            seen += c
+            if seen >= rank and c:
+                return min(LATENCY_EDGES_MS[i], top) if i < len(LATENCY_EDGES_MS) else top
+        return top
+
+    def stats(self) -> dict:
+        return {"n": self.n, "sum": round(self.sum_ms, 3), "max": round(self.max_ms, 3), "p50": self.quantile(0.5),
+                "p99": self.quantile(0.99), "buckets": list(self.buckets)}
+
+
 @dataclass(eq=False)
 class _Task:
     kind: str
@@ -834,8 +876,10 @@ class Mover:
         self.reserved = [tuple(int(x) for x in run) for run in reserved]
         self._pulls = ThreadPoolExecutor(max_workers=max(1, int(pull_threads)), thread_name_prefix="kvpool-mover-pull")
         self._connects = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kvpool-mover-connect")
-        self._pull_stats = {"read": 0, "failed": 0, "unsafe": 0, "refused": 0, "bytes": 0, "read_s": 0.0}
+        self._pull_stats = {"read": 0, "failed": 0, "unsafe": 0, "refused": 0, "bytes": 0, "read_s": 0.0,
+                            "queue_s": 0.0}  # queue_s: waited for a pull thread, summed
         self._land_stats = dict(self._pull_stats, ended=0)  # the land pulls (write-back), apart from the pads'
+        self._latency = {False: Latency(), True: Latency()}  # by land: arrival to answer (LATENCY_EDGES_MS)
 
     def _pull_counts(self, task: "_Task") -> dict:
         return self._land_stats if task.header.get("land") else self._pull_stats
@@ -900,6 +944,7 @@ class Mover:
         self._dequeue("pull", key)
         timeout = float(task.header.get("timeout_s") or PULL_TIMEOUT_S)
         started = time.perf_counter()
+        queued_s = started - task.started
         ended: Optional[threading.Event] = None
         try:
             if task.source[0] == "victim":
@@ -929,6 +974,7 @@ class Mover:
             counts = self._pull_counts(task)
             counts[task.pull] = counts.get(task.pull, 0) + 1  # "void" only once a victim pull was void
             counts["read_s"] += task.read_s
+            counts["queue_s"] += queued_s
             if task.pull == "read":
                 counts["bytes"] += len(task.pieces) * task.plan.page_bytes
         if task.pull != "read":
@@ -1109,8 +1155,11 @@ class Mover:
                               first=[[i, f"{task.want[i]:016x}", f"{sigs[i]:016x}"] for i in mismatch[:4]])
                 ok = ok and not mismatch
             fields["ok"] = ok
-        fields.update(busy_s=round(task.busy_s, 6), elapsed_s=round(time.perf_counter() - task.started, 6))
+        elapsed = time.perf_counter() - task.started
+        fields.update(busy_s=round(task.busy_s, 6), elapsed_s=round(elapsed, 6))
         with self._lock:
+            if task.kind == "pull":
+                self._latency[bool(h.get("land"))].add(elapsed * 1e3)
             k = self._kind_stats.get(task.kind)
             if k is not None:
                 k["tasks"] += 1
@@ -1136,7 +1185,9 @@ class Mover:
                      for k, q in self._queued.items()}
             out = {"t": round(time.time(), 3), "nodes": nodes, "queue": queue,
                    "kinds": {k: dict(v) for k, v in self._kind_stats.items()},
-                   "pulls": dict(self._pull_stats, land=dict(self._land_stats)), "pass": self.pass_info["impl"]}
+                   "pulls": dict(self._pull_stats, latency_ms=self._latency[False].stats(),
+                                 land=dict(self._land_stats, latency_ms=self._latency[True].stats())),
+                   "pass": self.pass_info["impl"]}
         if self.gen_source is not None:
             out["gen_source"] = dict(getattr(self.gen_source, "counts", {}) or {})
         return out
