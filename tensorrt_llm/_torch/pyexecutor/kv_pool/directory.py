@@ -5962,6 +5962,118 @@ class Directory:
 # the server
 
 
+class _Recorder:
+    """Every input of the directory -- frames (header and payload), ticks, departures -- with the server's clocks, to
+    a gzip file from a writer thread of its own (blocker #2 on Grace: the replay tool, `replay`, drives a recording
+    through a fresh directory on any CPU node, timed and profiled). The serving thread only queues: a full queue or a
+    file past `max_bytes` drops the input (counted: the stats line's record), never waits."""
+
+    def __init__(self, path: str, header: dict, max_bytes: int = 4 << 30, queue_len: int = 1 << 16):
+        import gzip
+        import queue
+        import threading
+        self.path, self.max_bytes = path, int(max_bytes)
+        self.q: "queue.Queue" = queue.Queue(maxsize=queue_len)
+        self.counts = {"records": 0, "dropped_full": 0, "dropped_size": 0, "bytes": 0}
+        self._f = gzip.open(path, "wb", compresslevel=1)
+        self._write({"k": "header", **header}, b"")
+        self._t = threading.Thread(target=self._run, name="kv-pool-dir-record", daemon=True)
+        self._t.start()
+
+    def put(self, rec: dict, payload: bytes = b"") -> None:
+        if self.counts["bytes"] >= self.max_bytes:
+            self.counts["dropped_size"] += 1
+            return
+        try:
+            self.q.put_nowait((rec, payload))
+        except Exception:  # queue.Full
+            self.counts["dropped_full"] += 1
+
+    def _write(self, rec: dict, payload: bytes) -> None:
+        line = json.dumps(dict(rec, plen=len(payload)), separators=(",", ":")).encode() + b"\n"
+        self._f.write(line)
+        if payload:
+            self._f.write(payload)
+        self.counts["records"] += 1
+        self.counts["bytes"] += len(line) + len(payload)
+
+    def _run(self) -> None:
+        while True:
+            item = self.q.get()
+            if item is None:
+                break
+            self._write(*item)
+        self._f.close()
+
+    def close(self) -> None:
+        self.q.put(None)
+        self._t.join(30)
+
+
+def read_recording(path: str):
+    """The records of a `_Recorder` file: (record dict, payload bytes), header first."""
+    import gzip
+    with gzip.open(path, "rb") as f:
+        while True:
+            line = f.readline()
+            if not line:
+                return
+            rec = json.loads(line)
+            n = int(rec.pop("plen", 0))
+            yield rec, (f.read(n) if n else b"")
+
+
+def replay(path: str, profile: Optional[str] = None, top: int = 40) -> dict:
+    """Drive a recording through a fresh directory, its clocks the recorded ones: per input kind, how many and the
+    time in `handle` / `tick` (us: mean, p99, max) on this CPU; with `profile` (a path) cProfile's statistics there
+    and the `top` functions by own time printed."""
+    import cProfile
+    import pstats
+    clock = [0.0, 0.0]
+    d = None
+    times: Dict[str, List[float]] = {}
+    pr = cProfile.Profile() if profile else None
+    for rec, payload in read_recording(path):
+        kind = rec.get("k")
+        if kind == "header":
+            d = Directory(rec.get("fingerprint"), clock=lambda: clock[0], wall=lambda: clock[1],
+                          arenas=rec.get("arenas"), **dict(rec.get("options") or {}))
+            continue
+        clock[0], clock[1] = float(rec["t"]), float(rec.get("w", rec["t"]))
+        if pr is not None:
+            pr.enable()
+        t0 = time.perf_counter()
+        if kind == "msg":
+            msg = rec["msg"]
+            d.handle(msg, payload)
+            key = str(msg.get("op"))
+        elif kind == "tick":
+            d.tick()
+            key = "tick"
+        elif kind == "gone":
+            d.peer_gone(rec["peer"])
+            key = "peer_gone"
+        else:
+            continue
+        dt = time.perf_counter() - t0
+        if pr is not None:
+            pr.disable()
+        times.setdefault(key, []).append(dt)
+    out = {}
+    for key, v in sorted(times.items()):
+        v.sort()
+        out[key] = {"n": len(v), "mean_us": round(sum(v) / len(v) * 1e6, 1),
+                    "p99_us": round(v[int(0.99 * (len(v) - 1))] * 1e6, 1), "max_us": round(v[-1] * 1e6, 1),
+                    "total_s": round(sum(v), 3)}
+    if d is not None:
+        out["_handoffs"] = d.counts.get("in_handoff", 0)
+        out["_ms_per_handoff"] = round(sum(sum(v) for v in times.values()) * 1e3 / max(1, out["_handoffs"]), 3)
+    if pr is not None:
+        pr.dump_stats(profile)
+        pstats.Stats(pr).sort_stats("tottime").print_stats(top)
+    return out
+
+
 class _Conn:
     __slots__ = ("sock", "peer", "inbuf", "out", "closed")
 
@@ -5975,8 +6087,9 @@ class DirectoryServer:
 
     def __init__(self, directory: Directory, host: str = "0.0.0.0", port: int = 0, address_file: str = "",
                  tick_s: float = 0.1, stats_s: Optional[float] = None, log: Callable[[str], None] = None,
-                 freeze_s: float = 2.0):
+                 freeze_s: float = 2.0, record: Optional["_Recorder"] = None):
         self.directory = directory
+        self.record = record  # every input to a file (`_Recorder`), off unless given
         self.tick_s = float(tick_s)
         self.stats_s = float(directory.stats_every_s if stats_s is None else stats_s)
         self.freeze_s = float(freeze_s)  # every this often, what survived is frozen out of the collector's passes
@@ -6021,6 +6134,8 @@ class DirectoryServer:
             now = time.monotonic()
             if now >= next_tick:
                 next_tick = now + self.tick_s
+                if self.record is not None:
+                    self.record.put({"k": "tick", "t": time.monotonic(), "w": time.time()})
                 self._route(self.directory.tick())
             if now >= next_stats:
                 next_stats = now + self.stats_s
@@ -6073,6 +6188,8 @@ class DirectoryServer:
             del c.inbuf[:end]
             self.counts["frames_in"] += 1
             msg["peer"] = c.peer
+            if self.record is not None:
+                self.record.put({"k": "msg", "t": time.monotonic(), "w": time.time(), "msg": msg}, payload)
             try:
                 out = self.directory.handle(msg, payload)
             except Exception as exc:  # a bug of the directory: stop loudly (spec 2.3: its death voids the run)
@@ -6120,6 +6237,8 @@ class DirectoryServer:
             pass
         c.sock.close()
         self.counts["closed"] += 1
+        if self.record is not None:
+            self.record.put({"k": "gone", "t": time.monotonic(), "w": time.time(), "peer": c.peer})
         self._route(self.directory.peer_gone(c.peer))
 
     def close(self) -> None:
@@ -6137,14 +6256,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description="kv-pool directory: owners, read counts, versions, ages")
-    parser.add_argument("--address-file", required=True, help="where the directory's host:port is written")
+    parser.add_argument("--address-file", default="", help="where the directory's host:port is written")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--fingerprint", default=None, help="the pool's layout fingerprint (default: the first)")
     parser.add_argument("--arenas", default=None, help="JSON {machine: export} known before their movers start")
     parser.add_argument("--options", default=None, help="JSON of directory options (DEFAULTS)")
     parser.add_argument("--debug", action="store_true", help="check the tables after every message")
+    parser.add_argument("--record", default=os.environ.get("TRTLLM_KV_POOL_DIR_RECORD", ""),
+                        help="write every input (frames, ticks, departures) to this gzip file (env "
+                             "TRTLLM_KV_POOL_DIR_RECORD; off by default) for --replay")
+    parser.add_argument("--record-gib", type=float,
+                        default=float(os.environ.get("TRTLLM_KV_POOL_DIR_RECORD_GIB", "4") or 4),
+                        help="stop recording past this many GiB written (uncompressed)")
+    parser.add_argument("--replay", default="", help="replay a --record file through a fresh directory and print "
+                        "its time per input kind (no server); --profile PATH adds cProfile")
+    parser.add_argument("--profile", default="", help="with --replay: cProfile statistics to this path")
     args = parser.parse_args(argv)
+    if args.replay:
+        print(json.dumps(replay(args.replay, args.profile or None), indent=1))
+        return 0
+    if not args.address_file:
+        parser.error("--address-file is required (but with --replay)")
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True
@@ -6184,7 +6317,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with open(args.arenas) as f:
             arenas = json.load(f)
     directory = Directory(args.fingerprint, arenas=arenas, **options)
-    server = DirectoryServer(directory, args.host, args.port, args.address_file)
+    record = _Recorder(args.record, {"fingerprint": args.fingerprint, "arenas": arenas, "options": options},
+                       int(args.record_gib * (1 << 30))) if args.record else None
+    server = DirectoryServer(directory, args.host, args.port, args.address_file, record=record)
     # The collector's policy: rare young passes (a full pass over the tables cost 4-6 ms at a 130-segment request
     # load, one message in ten), what exists by now frozen out of every pass, every pause timed (the stats line's gc).
     gc_probe()
@@ -6201,6 +6336,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pass
     finally:
         server.log(directory.stats_line(full=True))
+        if record is not None:
+            record.close()
+            server.log(f"[kv-pool directory] recorded {record.counts} to {args.record}")
     return 0
 
 

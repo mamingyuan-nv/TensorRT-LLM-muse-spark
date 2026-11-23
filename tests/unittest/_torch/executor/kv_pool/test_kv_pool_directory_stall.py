@@ -23,7 +23,7 @@ __extra_import_path__ = ["."]
 import gc
 
 import pytest
-from directory_fakes import Pool, chain, kd, kp
+from directory_fakes import Pool, chain, export, kd, kp
 
 pytestmark = pytest.mark.cpu_only
 
@@ -141,6 +141,40 @@ def test_the_stats_lines_table_walks_run_a_slice_a_tick_and_the_audit_only_on_th
     assert got["walks_age_s"] > 0 and got["audit_age_s"] > 0  # (the last line's audit repeated: none ran)
     assert "orphan_bytes" not in Pool(debug=False).d.stats()  # (no audit before the last line)
     assert got["precopy"].keys() == want["precopy"].keys()
+
+
+def test_a_recording_replays_through_a_fresh_directory(tmp_path):
+    """The recorder (--record, TRTLLM_KV_POOL_DIR_RECORD; off by default) queues every input -- frames, ticks,
+    departures -- for its writer thread; `replay` drives the file through a fresh directory, its clocks the recorded
+    ones, and reports the time per input kind: here the turn's messages and the tick, the same tables as live."""
+    p = Pool(debug=False)
+    path = str(tmp_path / "dir.rec.gz")
+    rec = kd._Recorder(path, {"fingerprint": p.d.fingerprint, "arenas": None,
+                              "options": {"segment_blocks": 4, "pull_plan_gap_s": 0.0}})
+    handle, tick = p.d.handle, p.d.tick
+
+    def recorded(msg, payload=b""):
+        rec.put({"k": "msg", "t": p.t, "w": p.t, "msg": dict(msg)}, bytes(payload))
+        return handle(msg, payload)
+
+    p.d.handle = recorded
+    p.d.tick = lambda now=None: rec.put({"k": "tick", "t": p.t, "w": p.t}) or tick(now)
+    # (the Pool's hellos went out before the recorder: say them again, as the live movers and ranks did)
+    for m in ("m0", "m1"):
+        p.ask({"op": "hello", "peer": f"mv:{m}", "role": "mover", "machine": m, "fingerprint": p.d.fingerprint,
+               "export": export(m, 2, 64)})
+    p.ask({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": p.d.fingerprint})
+    for r in (0, 1):
+        p.ask({"op": "hello", "peer": f"gen{r}", "role": "gen", "machine": "m1", "instance": "g", "rank": r,
+               "numa": 0, "fingerprint": p.d.fingerprint})
+    p.turn("r1", chain("a", 8))
+    p.tick(0.1)
+    rec.close()
+    assert rec.counts["records"] > 10 and not rec.counts["dropped_full"]
+    got = kd.replay(path)
+    assert got["handoff"]["n"] == 1 and got["tick"]["n"] == 1 and got["_handoffs"] == 1
+    assert set(got) >= {"hello", "lookup", "bind", "sig", "win_landed", "handoff", "precopy_plan", "copied", "landed",
+                        "gen_end"}
 
 
 def test_gc_probe_freezes_what_exists_and_times_every_pause():
