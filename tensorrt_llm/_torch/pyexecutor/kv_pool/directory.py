@@ -291,6 +291,8 @@ DEFAULTS = {
     "lazy_release_s": 0.25,  # pull_lazy: a chain that left its rank counts as selected until a room this much later
     #                          (its rank releases a landed chain a step or two after the rows, then reports)
     "lazy_series_s": 10.0,  # pull_lazy: the stats line's lazy_held_bytes series, one sample this often
+    "device_fa": False,  # lever D: a context rank's FA writes (fa_write) may go to its machine's device arenas, its
+    #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
     "debug": False,  # check_invariants() after every message and tick
     "record_events": False,  # keep evictions / supersedes / voids in `events` (tests)
     "stats_every_s": 60.0,
@@ -911,17 +913,21 @@ class Directory:
         self._count("alloc_no_room")
         return None
 
-    def _writer_arenas(self, peer: Optional[str], numa_only: bool = False) -> List[Tuple[GrainArena, float]]:
-        """Where a writer's objects may go (I15: never another machine): its own machine's arenas, the NUMA node of
-        its GPU first; with `numa_only` (a pre-copy) that node's arena alone when it has one."""
+    def _writer_arenas(self, peer: Optional[str], numa_only: bool = False,
+                       device: bool = False) -> List[Tuple[GrainArena, float]]:
+        """Where a writer's objects may go (I15: never another machine): its own machine's host arenas, the NUMA node
+        of its GPU first; with `numa_only` (a pre-copy) that node's arena alone when it has one. With `device` (lever
+        D, `device_fa`: a context rank's FA writes) its machine's device arenas too: free grains weighted 3 for its
+        own GPU's (D2D), 2 for its node's host arena, 1 for the rest (another GPU's over NVLink, another node's)."""
         info = self.peers.get(peer, {})
         if "I15" in self.ablate:  # global placement by free grains: every machine with an arena
-            return [(a, 1.0) for a in self.arenas.values()]
-        mine = self._arenas_of(info.get("machine", ""))
+            return [(a, 1.0) for a in self.arenas.values() if device or a.owner is None]
+        mine = [a for a in self._arenas_of(info.get("machine", "")) if device or a.owner is None]
         numa = int(info.get("numa", 0))
         if numa_only and any(a.numa == numa for a in mine):
             return [(a, 1.0) for a in mine if a.numa == numa]
-        return [(a, 2.0 if a.numa == numa else 1.0) for a in mine]
+        own = info.get("arena")
+        return [(a, 3.0 if own is not None and a.arena_id == own else 2.0 if a.numa == numa else 1.0) for a in mine]
 
     # ---- the generation instances: step, quota, budget, quiet schedule, threshold ----
 
@@ -2536,7 +2542,7 @@ class Directory:
         if walk and walk[-1][1] < walk[-1][0].n:
             self._split(walk[-1][0], walk[-1][1])
         start = walk[-1][0].start + walk[-1][1] if walk else 0
-        cands = self._writer_arenas(peer)
+        cands = self._writer_arenas(peer, device=self.device_fa)  # lever D: device arenas too
         out = []
         fresh = self._new_run(req, start, CTX, now)
         for i, s in enumerate(fresh):
@@ -4092,6 +4098,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     options = json.loads(args.options) if args.options else {}
     if args.debug:
         options["debug"] = True
+    if os.environ.get("TRTLLM_KV_POOL_DEVICE_FA", "").strip() == "1" and "device_fa" not in options:
+        options["device_fa"] = True  # lever D, read once at the start
     writeback = os.environ.get("TRTLLM_KV_POOL_GEN_WRITEBACK", "").strip()  # mover.GEN_WRITEBACK_ENV, the same
     if writeback and "gen_writeback" not in options:  # switch on every machine
         options["gen_writeback"] = writeback  # d2h | pull (M1b) | pull_lazy, read once at the start

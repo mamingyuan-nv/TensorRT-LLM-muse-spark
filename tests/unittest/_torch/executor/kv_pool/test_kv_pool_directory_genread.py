@@ -247,8 +247,37 @@ def device_export(machine: str, device: int, segments: int = 1, gps: int = 64) -
                                                    for s in range(segments)]}}
 
 
+def test_without_device_fa_no_write_goes_to_a_device_arena():
+    """Lever D off (the default): a context rank's FA writes stay in its machine's host arenas, though a device arena
+    of that machine has room -- of copy mode's 8 blocks only what fits m0's host arena (16 grains, the window's 7 in
+    it) is written."""
+    p = Pool(gps=8)
+    p.ask({"op": "hello", "peer": "ctx1", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP,
+           "export": device_export("m0", 3)})
+    c = chain("w", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0, win_pages=1, mode="copy")
+    assert [x[2:4] for x in b["fa_write"]] == [[0, 4]] and {x[5] for x in b["fa_write"]} == {0}
+    assert p.d.arenas[("m0", 65539)].free == 64
+
+
+def test_a_device_fa_write_takes_the_writers_own_gpu_first():
+    """Lever D on: two GPUs of m0 lend device arenas, ctx0's own (gpu1) and another rank's (gpu3), 64 grains each,
+    beside m0's host arena (32, the window's 7 in it). Free grains weighted 3 for its own GPU's, 2 for its node's
+    host arena, 1 for the rest: ctx0's copy-mode write goes to its own GPU's."""
+    p = Pool(gps=16, device_fa=True)
+    p.ask({"op": "hello", "peer": "ctx1", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP,
+           "export": device_export("m0", 3)})
+    p.ask({"op": "hello", "peer": "ctx0", "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP,
+           "export": device_export("m0", 1)})
+    c = chain("w", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0, win_pages=1, mode="copy")
+    assert {x[5] for x in b["fa_write"]} == {65537} and b["write"]["numa"] == 0  # (the window: the host arena)
+
+
 def test_a_device_arena_lives_and_goes_with_its_owner():
-    p = Pool(gps=8)  # m0's host arena: 8 grains -- a copy-mode write of 8 blocks needs the device arena
+    p = Pool(gps=8, device_fa=True)  # m0's host arena: 8 grains -- a copy-mode write of 8 blocks needs the device one
     a, _ = p.ask({"op": "hello", "peer": "ctx1", "role": "ctx", "machine": "m1", "numa": 0, "fingerprint": FP,
                   "export": device_export("m0", 3)})
     assert a["status"] == "refused" and p.d.counts["refused_device_export"] == 1  # another machine's
