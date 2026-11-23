@@ -675,6 +675,16 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             )
         return pool
 
+    def note_prefix_load_applied(self, request: LlmRequest) -> None:
+        """The connector resumed `request` after its prefix load (KvCacheConnectorManager.finish_prefix_loads): with
+        the pool's request timeline on (TRTLLM_KV_POOL_REQ_TIMELINE), its `schedulable` time
+        (kv_pool/ctx_side.CtxPool.note_schedulable). Nothing otherwise."""
+        if getattr(self, "_kv_pool", None) is None:
+            return
+        pool = getattr(getattr(self, "_worker", None), "kv_pool", None)
+        if pool is not None and getattr(pool, "timeline", False):
+            pool.note_schedulable(request.request_id)
+
     def _pool_to_release(self):
         """This rank's pool for `request_reset`, or None while there is nothing of it to give back: a request freed
         before the worker registered its layout -- the engine's warmup and CUDA-graph dummy requests, which the

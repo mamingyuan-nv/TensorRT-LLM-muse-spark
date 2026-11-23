@@ -1117,6 +1117,32 @@ def _live_blocks(sinks: int, stale_end: int, lo: int, hi: int) -> List[int]:
     return [*range(lo, min(sinks, hi)), *range(max(lo, sinks, stale_end), hi)]
 
 
+class _LoadStamps:
+    """TRTLLM_KV_POOL_REQ_TIMELINE: a pool loader thread's GPU timing marks on its stream (CtxPool.load's `stamps`):
+    three timing events (no BlockingSync) made once, at the loader's start, and re-recorded for every load -- a
+    loader runs one load at a time. `read` (once the copies ran): gpu_wait_ms, from "issue" to "start" (the stream's
+    wait for the pages' previous owner), and gpu_copy_ms, from "start" to "end" (the copies)."""
+
+    NAMES = ("issue", "start", "end")
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.events = {name: torch.cuda.Event(enable_timing=True) for name in self.NAMES}
+        self.marked: set = set()
+
+    def mark(self, name: str) -> None:
+        self.events[name].record(self.stream)
+        self.marked.add(name)
+
+    def read(self) -> Dict[str, float]:
+        if self.marked != set(self.NAMES):
+            return {}
+        self.marked = set()
+        self.events["end"].synchronize()  # right behind the copies the loader already waited for
+        return {"gpu_wait_ms": self.events["issue"].elapsed_time(self.events["start"]),
+                "gpu_copy_ms": self.events["start"].elapsed_time(self.events["end"])}
+
+
 class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     """Moves KV pages between this rank's GPU cache and the Mooncake pool."""
 
@@ -1852,6 +1878,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 torch.cuda.set_device(self._device_index)
             stream = self._pool_streams[index]
             copier = self.kv_pool.load_copiers[index]
+            # The request timeline's GPU marks (TRTLLM_KV_POOL_REQ_TIMELINE): made here, before serving, reused.
+            stamps = _LoadStamps(stream) if getattr(self.kv_pool, "timeline", False) else None
         except Exception as exc:
             with self._load_lock:
                 if self._load_startup_error is None:
@@ -1863,7 +1891,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             item = self._load_queue.get()
             if item is None:
                 return
-            reservation_id, transfers, ready, _queued_at = item
+            reservation_id, transfers, ready, queued_at = item
 
             def wait_ready(ready=ready, stream=stream):
                 # The pages were just allocated: their previous owner's last forward may still be queued on the
@@ -1872,7 +1900,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     stream.wait_event(ready)
 
             pages = [(page.layer_group_id, page.block_hash, page.page_index) for page in transfers.pages]
-            result = self.kv_pool.load(transfers.request_id, pages, copier, wait_ready=wait_ready)
+            result = self.kv_pool.load(transfers.request_id, pages, copier, wait_ready=wait_ready, stamps=stamps,
+                                       queued_at=queued_at)
             if result.ok and getattr(self, "_reference_arm", False):
                 try:
                     self._reference_compare(transfers, index)
