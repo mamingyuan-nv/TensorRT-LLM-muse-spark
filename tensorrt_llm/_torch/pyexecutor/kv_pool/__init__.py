@@ -57,6 +57,13 @@ TIMELINE_ENV = "TRTLLM_KV_POOL_REQ_TIMELINE"
 #: that far deeper holds that point's window in its snapshot (directory._on_lookup `tail`), as mainline's lookup does;
 #: 0 is the ablation -- exact ends only.
 REWIND_TAIL_ENV = "TRTLLM_KV_POOL_REWIND_TAIL"
+#: Landed after the H2D (the coordinator's (c)), off unless 1: a load is reported landed -- its request may compute
+#: -- once its host-to-device copies ran; its read-back goes on behind them on the loader's stream. Five guards hold
+#: until the verdict: the hand-off waits for it (the send gate), the request's saves are published only after it
+#: (CtxPool.snapshot), the reuse tree commits nothing of it before it (the executor's commit hold), load-is-move frees
+#: host copies only after it, and a bad one restarts the request (take_bad_verdicts, SendGate's restart) -- its
+#: grants given up, counted; a page the read-back reads is reused only once it ran (the worker's after_readback).
+LANDED_AFTER_H2D_ENV = "TRTLLM_KV_POOL_LANDED_AFTER_H2D"
 
 MODES = ("off", "copy", "unique")
 ARENAS = ("cumem", "anon", "mooncake")
