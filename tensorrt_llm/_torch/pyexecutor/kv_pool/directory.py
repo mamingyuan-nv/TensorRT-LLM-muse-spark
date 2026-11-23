@@ -982,6 +982,7 @@ class Directory:
         self._rest: Optional[Dict[str, Tuple[int, int]]] = {} if self.pull_plan_cache else None
         self._rest_key = None
         self._line, self._line_t0 = None, 0.0  # a stats line on its way (stats_sliced: `stats_begin`, `stats_step`)
+        self._frozen: Optional[int] = None  # the last line's count of frozen objects (`_frozen_count`)
         self._landing: Dict[int, _Unit] = {}  # every unit with a part still landing (and some that landed since: the
         #                                       room valve's pass drops them -- `_void_for_room`)
         self._pullers_c: Tuple = (None, {})  # (the tables' versions, `_pullers`)
@@ -6167,7 +6168,8 @@ class Directory:
           one's and earlier), us (the stall bounds: p99 <= 2 ms, max <= 50 ms); gc {count, total_ms, max_ms,
           by_generation}: the cyclic collector's pauses in this process (the server's gc_probe; zeros elsewhere);
           retired (the retired-task table: flat once clean tasks go after retired_clean_s) and gc_frozen
-          (gc.get_freeze_count(): what the server froze out of the collector's passes), beside the table sizes.
+          (gc.get_freeze_count(): what the server froze out of the collector's passes -- a walk of them all: counted
+          on the last line and with debug, repeated between), beside the table sizes.
         - What the pool holds twice (each a "duplicate": bytes held in two places at once, one of them the pool's):
           - dup_gen_inclusive_bytes / dup_gen_exclusive_bytes {gen rank}: host-owned blocks a decoding rank holds too
             (from its hand-off to its gen_end it holds its whole chain), of inclusive / exclusive chains;
@@ -6246,7 +6248,7 @@ class Directory:
         return {"t": round(time.time(), 3), "segments": len(self.segs), "units": len(self.units),
                 "requests": len(self.reqs),
                 "grants": len(self.grants), "tasks": len(self.tasks), "tombstones": len(self.tombs),
-                "retired": len(self.retired), "gc_frozen": gc.get_freeze_count(),
+                "retired": len(self.retired), "gc_frozen": self._frozen_count(full),
                 "quarantined": sum(len(v) for v in self.quarantine.values()), "grains_free": free,
                 "quarantined_now": self._quarantined_now(),
                 "grains_total": total, "host_used": round(1 - free / total, 4) if total else 0.0, "arenas": fill,
@@ -6331,6 +6333,14 @@ class Directory:
             out[f"{lo:g}-{hi:g}"] = sum(1 for a in ages if lo <= a < hi)
             lo = hi
         return out
+
+    def _frozen_count(self, full: bool) -> Optional[int]:
+        """gc.get_freeze_count() -- a walk of every frozen object (51 ms of a 61 ms stats line at the synthetic M1x3
+        shape on x86; 2175988's line: 27.5 ms on average, 99 ms p99, on Grace) -- on the last line and with debug
+        only; the lines between repeat the last count (None before one)."""
+        if full or self.debug:
+            self._frozen = gc.get_freeze_count()
+        return self._frozen
 
     def stats_line(self, full: bool = False) -> str:
         return "[kv-pool directory] " + json.dumps(self.stats(full), separators=(",", ":"), default=str)
