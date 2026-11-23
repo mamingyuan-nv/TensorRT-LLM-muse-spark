@@ -246,3 +246,57 @@ def test_from_env(monkeypatch):
     assert "tp_allgather" in vars(dist)
     with pytest.raises(ValueError):
         hpt.from_env(0, environ={hpt.ENV_WINDOW: "x"})
+
+
+def test_sub_timers_are_summed_per_window_and_only_inside_an_iteration():
+    """``sub(name)``: the executor's hooks inside the phases (the KV connector's, the unified pool's), each one's mean
+    and max ms per step and calls per step on the summary line, before the phase part (the readouts parse that one to
+    the end of the line); a hook timed outside an iteration (warm-up, between end and begin) counts nowhere."""
+    timer, clock, lines = _timer(window=2)
+    timer.note_sub("outside", 0.5)
+    for it in range(2):
+        timer.begin(it)
+        with timer.sub("start_batch"):
+            clock.advance(3.0 if it == 0 else 1.0)
+        with timer.sub("layer_hooks"):
+            clock.advance(0.5)
+        with timer.sub("layer_hooks"):
+            clock.advance(0.5)
+        timer.mark("head")
+        timer.end()
+    summary, = [s for s in lines if s.startswith("host-phase rank=3")]
+    subs = summary[summary.index("subs ms/step"):summary.index("phase mean/p90/max ms:")]
+    assert "layer_hooks 1.00/0.5 (2.0)" in subs and "start_batch 2.00/3.0 (1.0)" in subs
+    assert "outside" not in summary
+    assert timer._subs == {}  # the next window starts empty
+
+
+def test_thread_cpu_is_reported_by_kind_of_thread_from_the_second_window(monkeypatch):
+    timer, clock, lines = _timer(window=1)
+    snaps = iter([
+        {1: ("kvpool-ctx-save-0", 1.0), 2: ("MainThread", 5.0), 4: ("mooncake-store-loader-1", 2.0)},
+        {1: ("kvpool-ctx-save-0", 1.5), 2: ("MainThread", 5.2), 3: ("mooncake-store-loader-0", 0.3),
+         4: ("mooncake-store-loader-1", 2.1)},
+    ])
+    monkeypatch.setattr(hpt, "_thread_cpu", lambda: next(snaps))
+    for it in range(2):
+        timer.begin(it)
+        clock.advance(1000.0)
+        timer.mark("head")
+        timer.end()
+    first, second = [s for s in lines if s.startswith("host-phase rank=3")]
+    assert "threads cpu" not in first  # no window to difference against yet
+    cpu = second[second.index("threads cpu ms/s: "):second.index("; phase mean/p90/max ms:")]
+    assert cpu == "threads cpu ms/s: kvpool-ctx-save 500, mooncake-store-loader 400, MainThread 200"
+
+
+def test_thread_groups_and_the_real_proc_read():
+    assert hpt._thread_group("kvpool-ctx-save-3") == "kvpool-ctx-save"
+    assert hpt._thread_group("mooncake-store-loader-12") == "mooncake-store-loader"
+    assert hpt._thread_group("MainThread") == "MainThread" and hpt._thread_group("1234") == "1234"
+    import threading
+
+    snap = hpt._thread_cpu()
+    if os.path.isdir("/proc/self/task"):
+        name, cpu = snap[threading.get_native_id()]
+        assert name == threading.current_thread().name and cpu >= 0.0

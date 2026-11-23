@@ -923,6 +923,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._landing_dropped: Dict[int, Tuple[LlmRequest, object, int]] = {}
         self._landing_restarts: List[LlmRequest] = []
         self._in_pass_trace = os.environ.get(IN_PASS_TRACE_ENV, "0") == "1"
+        #: TLLM_HOST_PHASE_TIMING (the executor sets it, diagnostic): the host phase timer the per-layer hooks are
+        #: timed in, as its "layer_hooks" sub-timer; None (untimed) otherwise.
+        self.host_timer = None
 
     @staticmethod
     def validate_attention_dp(worker_cls: type, scheduler_cls: type) -> None:
@@ -2346,6 +2349,14 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._scheduler_output = scheduler_output
 
     def layer_pre_hook(self, module, *args):
+        timer = self.host_timer
+        if timer is not None:
+            with timer.sub("layer_hooks"):
+                self._layer_pre_hook(module)
+        else:
+            self._layer_pre_hook(module)
+
+    def _layer_pre_hook(self, module):
         if self._landing_open is not None:
             # In-pass loads: the first decoder layer of the forward waits for the pass's loads (layer 0 is a
             # sliding-window layer that reads the loaded window pages: the wait cannot move to a later layer).
@@ -2353,7 +2364,12 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.worker.wait_for_layer_load(module.layer_idx, torch.cuda.current_stream())
 
     def layer_post_hook(self, module, *args):
-        self.worker.save_kv_layer(module.layer_idx, torch.cuda.current_stream())
+        timer = self.host_timer
+        if timer is not None:
+            with timer.sub("layer_hooks"):
+                self.worker.save_kv_layer(module.layer_idx, torch.cuda.current_stream())
+        else:
+            self.worker.save_kv_layer(module.layer_idx, torch.cuda.current_stream())
 
     def wait_for_initialization(self):
         if self.scheduler is not None:

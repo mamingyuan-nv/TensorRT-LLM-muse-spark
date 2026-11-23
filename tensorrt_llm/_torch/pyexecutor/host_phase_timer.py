@@ -30,6 +30,12 @@ Environment (read once at executor construction):
   says how many it logged and dropped, and the worst critical window among the dropped.
 * ``TLLM_HOST_PHASE_GPU_GAP=0``: skip the CUDA events (default on when the timer is on).
 
+Sub-timers and thread CPU (also only with the timer on): the loop wraps named pieces of its phases in ``sub(name)``
+(one executor hook each: the KV connector's and the unified KV pool's per-step work), and the summary line adds each
+one's mean / max ms per step and calls per step; and, read once per summary window from ``/proc/self/task``, the CPU
+this process's threads used over the window by thread name (trailing numbers dropped: one group per kind of thread),
+in ms per wall second -- the threads that compete with the executor's thread for the GIL show up there.
+
 No numeric or scheduling change: the loop's statements and their order are unchanged; the timer only reads clocks,
 records two CUDA events per iteration on the current stream (outside graph capture) and, before ``_update_requests``,
 waits on the previous step's sampler event that ``_update_requests`` waits on anyway.
@@ -211,6 +217,26 @@ class HostPhaseTimer:
         self._slow_dropped = 0
         self._slow_dropped_max = 0.0
         self._late_gaps: List[float] = []
+        #: ``sub`` timings of the current window: name -> [seconds, calls, max seconds of one call].
+        self._subs: Dict[str, List[float]] = {}
+        #: Thread CPU at the start of the window (``_thread_cpu_line``): (wall time, {tid: (name, CPU seconds)}).
+        self._cpu0: Optional[Tuple[float, Dict[int, Tuple[str, float]]]] = None
+
+    def sub(self, name: str) -> "_SubTimer":
+        """Time a named piece of a phase: ``with timer.sub("start_batch"): ...``; summed per summary window."""
+        return _SubTimer(self, name)
+
+    def note_sub(self, name: str, seconds: float) -> None:
+        if self._cur is None:
+            return  # outside an iteration (warm-up forwards, between end and the next begin): not a phase's
+        entry = self._subs.get(name)
+        if entry is None:
+            self._subs[name] = [seconds, 1, seconds]
+        else:
+            entry[0] += seconds
+            entry[1] += 1
+            if seconds > entry[2]:
+                entry[2] = seconds
 
     # ------------------------------------------------------------------ loop hooks
     def begin(self, it: int) -> None:
@@ -347,8 +373,80 @@ class HostPhaseTimer:
             if calls:
                 s += f" coll {calls / n:.1f}x {ctime / n * 1e3:.2f}"
             phase_parts.append(s)
+        # Sub-timers and thread CPU go before the phase part too (readouts take that one to the end of the line).
+        if self._subs:
+            subs, self._subs = self._subs, {}
+            parts.append("subs ms/step mean/max (calls/step): " + ", ".join(
+                f"{name} {v[0] / n * 1e3:.2f}/{v[2] * 1e3:.1f} ({v[1] / n:.1f})" for name, v in sorted(subs.items())))
+        cpu = self._thread_cpu_line()
+        if cpu:
+            parts.append(cpu)
         parts.append("phase mean/p90/max ms: " + ", ".join(phase_parts))
         return "; ".join(parts)
+
+    def _thread_cpu_line(self) -> str:
+        """CPU ms per wall second of this process's threads over the window, by thread name with its trailing numbers
+        dropped, busiest first ("" on the first window, or without /proc)."""
+        now, snap = self._clock(), _thread_cpu()
+        if not snap:
+            return ""
+        prev, self._cpu0 = self._cpu0, (now, snap)
+        if prev is None or now <= prev[0]:
+            return ""
+        wall = now - prev[0]
+        groups: Dict[str, float] = {}
+        for tid, (name, cpu) in snap.items():
+            before = prev[1].get(tid)
+            used = cpu - (before[1] if before is not None else 0.0)
+            if used > 0:
+                key = _thread_group(name)
+                groups[key] = groups.get(key, 0.0) + used
+        top = sorted(groups.items(), key=lambda kv: -kv[1])[:10]
+        return "threads cpu ms/s: " + ", ".join(f"{k} {v / wall * 1e3:.0f}" for k, v in top)
+
+
+class _SubTimer:
+    __slots__ = ("_timer", "_name", "_t0")
+
+    def __init__(self, timer: HostPhaseTimer, name: str) -> None:
+        self._timer, self._name, self._t0 = timer, name, 0.0
+
+    def __enter__(self) -> "_SubTimer":
+        self._t0 = self._timer._clock()
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self._timer.note_sub(self._name, self._timer._clock() - self._t0)
+        return False
+
+
+def _thread_group(name: str) -> str:
+    """A thread's kind: its name without trailing numbers and separators ("kvpool-ctx-save-3" -> "kvpool-ctx-save")."""
+    stripped = name.rstrip("0123456789-_ ")
+    return stripped or name
+
+
+def _thread_cpu() -> Dict[int, Tuple[str, float]]:
+    """{native thread id: (Python thread name or the kernel's comm, CPU seconds)} of this process, from /proc."""
+    import threading
+
+    try:
+        tick = os.sysconf("SC_CLK_TCK")
+        names = {t.native_id: t.name for t in threading.enumerate() if t.native_id is not None}
+        out = {}
+        for entry in os.listdir("/proc/self/task"):
+            try:
+                with open(f"/proc/self/task/{entry}/stat") as f:
+                    stat = f.read()
+            except OSError:
+                continue
+            tid = int(entry)
+            comm = stat[stat.index("(") + 1:stat.rindex(")")]
+            fields = stat[stat.rindex(")") + 2:].split()
+            out[tid] = (names.get(tid, comm), (int(fields[11]) + int(fields[12])) / tick)
+        return out
+    except (OSError, ValueError):
+        return {}
 
 
 def _default_log(msg: str) -> None:
