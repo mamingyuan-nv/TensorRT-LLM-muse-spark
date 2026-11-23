@@ -365,8 +365,10 @@ RELEASE_CAUSES = {"pull": "pull", "moved": "moved", "lost": "lost"}
 PARTIAL_MIN_BLOCKS = 64
 #: Tests only (GenPool's `ablate`): the close budget's admission side switched off -- admission_override_off: a
 #: deferral never yields to a refused admission or to the recent need; room_deferred_held: the room reports count the
-#: requests whose holds ended and whose closes wait as held finished chains, their pages as not free.
-GEN_ABLATIONS = ("admission_override_off", "room_deferred_held")
+#: requests whose holds ended and whose closes wait as held finished chains, their pages as not free;
+#: gen_break_frees_named: the copy-path breaker frees a held request's pages at once though its first gen_end named
+#: them readable (a gen read may still read them).
+GEN_ABLATIONS = ("admission_override_off", "room_deferred_held", "gen_break_frees_named")
 #: pull_lazy's `room` reports, as the colleague's keep.py (ref_colleague/tekit-kvpool-2ce7a62/kv_pool/rank/keep.py):
 #: a refused admission's need halves every NEED_HALF_LIFE_S; a report goes out when a group's free share or need moved
 #: by ROOM_STEP of its total (or its shortness flipped), at the latest after ROOM_EVERY_S, never two within ROOM_GAP_S.
@@ -1406,6 +1408,9 @@ class _Req:
     extra: Optional[Dict[int, int]] = None
     windows: Optional[List[Tuple[int, int, int]]] = None  # pull_lazy: its window groups to give back (post hold)
     budget_deferred: bool = False  # its hold ended and the close budget left it for a later step at least once
+    #: the copy path broke while it was held with named (readable) pages: given up (`lost` sent) but kept until the
+    #: directory's release rows come (they wait for its gen readers, I16) -- when, by this rank's clock
+    break_kept_at: Optional[float] = None
 
     def pending(self) -> int:
         """Blocks the pool may still need from this rank."""
@@ -2768,8 +2773,9 @@ class GenPool:
 
     def _break_copy_path_locked(self, why: str) -> None:
         """The copy path cannot copy any more: no batch is issued again; every request this rank pre-copies is given
-        up -- `lost`, so the directory voids its unit; a held one goes back to the executor at once, a live one is
-        freed at its end as usual -- and none is pooled from now on (`on_received`)."""
+        up -- `lost`, so the directory voids its unit; a held one goes back to the executor at once (but one whose
+        first gen_end named its pages readable only once the directory's release rows came: a gen read may hold
+        them, I16), a live one is freed at its end as usual -- and none is pooled from now on (`on_received`)."""
         if self._copy_broken is not None:
             return
         self._copy_broken = why
@@ -2779,7 +2785,17 @@ class GenPool:
         for st in list(self._reqs.values()):
             if st.state not in ("live", "held"):
                 continue
-            self._lose_locked(st, "copy_path_broken")
+            if st.state == "held" and st.named_pages > 0 and "gen_break_frees_named" not in self.ablate:
+                # Its first gen_end named its pages readable: a gen read may hold them. Given up like any (`lost`:
+                # the directory voids its unit), but its pages stay until the directory's release rows, which wait
+                # for its readers (I16); never freed by this rank's own loss (the directory worker's audit, 11-23).
+                for t in st.tasks.values():
+                    if t.state not in ("done", "dead"):
+                        t.state = "dead"
+                st.break_kept_at = self._clock()
+                self._count("break_kept_named")
+            else:
+                self._lose_locked(st, "copy_path_broken")
             self._count("lost_copy_path_broken")
             if not st.lost_sent:
                 st.lost_sent = True
@@ -2823,6 +2839,14 @@ class GenPool:
                         self._count(f"released_blocks_{RELEASE_CAUSES.get(str(row[5]), 'other')}", max(0, hi - lo))
                     continue
                 t = st.tasks.get(tid)
+                if t is not None and t.state == "dead" and st.break_kept_at is not None and not retry:
+                    # A task the copy path's break ended, on a request kept for these rows: its landing (ok) or its
+                    # giving up frees its blocks all the same -- the directory sends either only once no gen read
+                    # holds them (I16). Taken as stale, the request would wait for the hold alarm.
+                    lo, hi = max(lo, t.first), min(hi, t.first + t.count)
+                    st.blocks_state[lo:hi] = DONE
+                    self._count("break_kept_row_blocks", max(0, hi - lo))
+                    continue
                 if t is None or t.state == "dead":
                     self._count("landed_stale")
                     continue
@@ -3032,7 +3056,7 @@ class GenPool:
             elif status == "gone":  # the directory has nothing of it: release everything, drain every task
                 self._count("gen_end_gone")
                 self._drain_unretired_locked(st)
-                if st.state == "held":
+                if st.state == "held" and st.break_kept_at is None:  # (a break-kept one waits for its rows)
                     self._lose_locked(st, "gone")
                     self._settle_locked(st)
             else:  # unknown or refused: asked again, never read as "absent"
@@ -3080,7 +3104,9 @@ class GenPool:
                 self._ask_locked(st, now + float(reply.get("wait_s") or self.tun.plan_wait_s))
             elif status == "gone":  # the directory has nothing of it: nothing to keep, every task owed its drain
                 self._drain_unretired_locked(st)
-                if st.state == "held":
+                if st.break_kept_at is not None:
+                    pass  # given up after the copy path broke: its pages wait for the directory's release rows
+                elif st.state == "held":
                     self._lose_locked(st, "gone")
                 else:
                     st.blocks_state[:] = DONE
@@ -3202,6 +3228,13 @@ class GenPool:
                 self._violation(f"the KV pool's pieces changed since the NIC registration ({len(self.source.spans)} "
                                 f"spans then, {len(spans)} now): this rank's pages are not readable any more")
         with self._lock:
+            # break-kept requests whose release rows never came (the directory gone, a row lost): given up after the
+            # hold alarm's time, counted -- the only case a named page goes without a row
+            for st in [x for x in self._held.values() if x.break_kept_at is not None and x.state == "held"
+                       and now - x.break_kept_at > self.tun.hold_alarm_s]:
+                self._count("break_kept_timeout")
+                self._lose_locked(st, "break_kept_timeout")
+                self._settle_locked(st)
             live = [st for st in self._reqs.values() if st.state == "live" and not st.taken]
         for st in live:
             if self._kv_cache(st.kvm, st.rid) is st.cache:
