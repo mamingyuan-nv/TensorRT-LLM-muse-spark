@@ -319,6 +319,104 @@ def test_only_the_private_segments_of_the_continued_end_move():
     assert [r[4] for r in bd["reads"]] == [0, 0, 0]
 
 
+def continuing(p: Pool, **bind):
+    """r0's end at 8 (two segments [0, 4), [4, 8), private to it, landed); r1 continues it at 12 and binds at 8: both
+    segments marked to move. Returns r1's chain and bind answer."""
+    base = chain("s", 8)
+    p.turn("r0", base)
+    c = chain("s1", 12, base)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 8, max_new=1, **bind)
+    assert [r[4] for r in b["reads"]] == [1, 1], b["reads"]
+    return c, b
+
+
+@pytest.mark.parametrize("ablate", [(), ("I60", )])
+def test_m4_moves_only_the_segments_the_load_wrote_from_the_pool(ablate):
+    """I60 (GL 2175988): r1 served [0, 4) from its own GPU tree and loaded only [4, 8) from the pool (used). `moved`
+    makes [4, 8) its own; [0, 4) keeps its host copy -- r1's copy is other bytes than the pool's signatures -- and
+    the hand-off gives the generation rank only [4, 8) and the new blocks. Ablated: the whole grant moves."""
+    p = Pool(ablate=ablate, load_is_move=True)
+    c, b = continuing(p)
+    p.send({"op": "load_done", "peer": "ctx0", "rid": "r1", "grant": b["grant"], "used": [[4, 4]]})
+    p.send({"op": "moved", "peer": "ctx0", "rid": "r1", "grants": [b["grant"]], "used": [[4, 4]]})
+    assert p.seg(c, 4).owner == "ctx"
+    assert p.seg(c, 0).owner == ("ctx" if ablate else "host")
+    p.sign("r1", c, 8, 4)
+    p.win("r1", b["write"])
+    p.handoff("r1", c, 8, used=[[4, 4]])
+    assert p.seg(c, 0).owner == ("gen" if ablate else "host") and p.seg(c, 4).owner == "gen"
+    kept = p.d.counts.get("move_unloaded_kept_blocks", 0)
+    assert kept == (0 if ablate else 4) and p.d.stats()["move_used"]["kept_blocks"] == kept
+    assert not p.d.counts.get("moved_without_used") and not p.d.counts.get("load_done_without_used")
+
+
+@pytest.mark.parametrize("ablate", [(), ("I60", )])
+def test_an_exclusive_hand_off_moves_only_the_segments_the_load_wrote(ablate):
+    """Without M4: the exclusive hand-off moves [4, 8), which r1's load wrote, and leaves [0, 4) -- served from its
+    tree -- the host's (move_kept_as_copy). Ablated: both move."""
+    p = Pool(ablate=ablate)
+    c, b = continuing(p)
+    p.send({"op": "load_done", "peer": "ctx0", "rid": "r1", "grant": b["grant"], "used": [[4, 4]]})
+    p.sign("r1", c, 8, 4)
+    p.win("r1", b["write"])
+    p.handoff("r1", c, 8, used=[[4, 4]])
+    assert p.seg(c, 4).owner == "gen" and p.seg(c, 0).owner == ("gen" if ablate else "host")
+    assert p.d.counts.get("move_unloaded_kept_blocks", 0) == (0 if ablate else 4)
+
+
+@pytest.mark.parametrize("ablate", [(), ("I60", )])
+def test_a_load_done_lets_go_of_the_pins_of_what_it_did_not_load(ablate):
+    """The bind pinned both segments to move; r1's load wrote only [4, 8): at its load_done [0, 4) is unmarked and
+    unpinned -- the LRU's again, not held to the hand-off for a move that will not come (move_marks_released_blocks);
+    [4, 8) stays pinned. Ablated: both stay pinned to the hand-off."""
+    p = Pool(ablate=ablate)
+    c, b = continuing(p)
+    a, k = p.seg(c, 0), p.seg(c, 4)
+    assert a.host.readers == 1 and k.host.readers == 1
+    p.send({"op": "load_done", "peer": "ctx0", "rid": "r1", "grant": b["grant"], "used": [[4, 4]]})
+    assert k.move_by == "r1" and k.host.readers == 1
+    if ablate:
+        assert a.move_by == "r1" and a.host.readers == 1 and not p.d.counts.get("move_marks_released_blocks")
+        return
+    assert a.move_by is None and a.host.readers == 0 and p.d.counts.get("move_marks_released_blocks") == 4
+    assert p.d.stats()["move_used"]["marks_released_blocks"] == 4
+    p.sign("r1", c, 8, 4)
+    p.win("r1", b["write"])
+    p.handoff("r1", c, 8, used=[[4, 4]])
+    assert a.owner == "host" and k.owner == "gen" and a.host.readers == 0
+    assert p.d.counts.get("move_unloaded_kept_blocks") == 4  # (counted once, at the load_done)
+
+
+def test_without_used_a_move_falls_back_to_the_binds_range_and_is_counted():
+    """An old context side (no `used`): the grant's [from, hit) decides, as before -- counted on the stats line, a
+    gated run's must be 0."""
+    p = Pool(load_is_move=True)
+    c, b = continuing(p)
+    p.load_done("r1", b["grant"])
+    p.send({"op": "moved", "peer": "ctx0", "rid": "r1", "grants": [b["grant"]]})
+    assert p.seg(c, 0).owner == p.seg(c, 4).owner == "ctx"
+    st = p.d.stats()["move_used"]
+    assert st["moved_without_used"] == 1 and st["load_done_without_used"] == 1 and st["kept_blocks"] == 0
+
+
+def test_a_segment_only_partly_written_from_the_pool_keeps_its_host_copy():
+    """`used` covers [2, 8): segment [0, 4) was only half loaded -- it never moves half a row: kept whole."""
+    p = Pool(load_is_move=True)
+    c, b = continuing(p)
+    p.send({"op": "load_done", "peer": "ctx0", "rid": "r1", "grant": b["grant"], "used": [[2, 6]]})
+    p.send({"op": "moved", "peer": "ctx0", "rid": "r1", "grants": [b["grant"]], "used": [[2, 6]]})
+    assert p.seg(c, 0).owner == "host" and p.seg(c, 4).owner == "ctx"
+
+
+def test_the_kill_switch_restores_the_whole_grant_move():
+    p = Pool(load_is_move=True, move_used_only=False)
+    c, b = continuing(p)
+    p.send({"op": "load_done", "peer": "ctx0", "rid": "r1", "grant": b["grant"], "used": [[4, 4]]})
+    p.send({"op": "moved", "peer": "ctx0", "rid": "r1", "grants": [b["grant"]], "used": [[4, 4]]})
+    assert p.seg(c, 0).owner == p.seg(c, 4).owner == "ctx"
+
+
 @pytest.mark.parametrize("ablate", [(), ("I14", )])
 def test_a_moved_segment_stays_pinned_from_bind_to_hand_off(ablate):
     p = Pool(ablate)

@@ -117,6 +117,11 @@ Checked at the moment it happens:
   ctxroom   a context rank's window or FA write that finds no room on its machine finds no unit still landing there
             that it could give up -- one with landed grains there, a leaf nobody reads, nothing of it moving or held
             for pull_lazy, no end of the writer's own chain (I56: the valve gave every such unit up first)
+  pins      after a load_done with `used`, its grant marks and pins nothing to move that its loads did not write (I60:
+            a pin would hold that host copy to the hand-off for a move that never comes)
+  sigcopy   a copy the directory hands over (a move: the request's copy the one copy) holds the bytes its stored
+            signatures describe -- never a block the request served from its own tree instead of loading it (I61;
+            I60: moves take only what the loads wrote, the `used` the context rank reports)
   drop      M3: every hand-off asks to drop its chain (want_drop); drop_ok goes out only when that hand-off registered
             the request's end, live -- never for one that registered none (a refused or conflicting signature, its
             window gone, an unsigned prefix, a duplicate), whose context rank's copy may be the only one
@@ -268,6 +273,23 @@ def true_win(key: bytes, page: int) -> bytes:
     return _finite(raw[:WIN_E4M3]) + bytes(bf16)
 
 
+def block_ranges(blocks) -> list:
+    """A set of blocks as `used` ([[first_block, count], ...], sorted, disjoint)."""
+    out = []
+    for b in sorted(blocks):
+        if out and out[-1][0] + out[-1][1] == b:
+            out[-1][1] += 1
+        else:
+            out.append([b, 1])
+    return out
+
+
+def local_fa(h: bytes) -> bytes:
+    """A block as a rank's own GPU tree holds it: another writer's compute of the same tokens -- valid, bitwise
+    other than the pool's copy (2175988: a recompute in another chunking)."""
+    return _finite(hashlib.blake2b(h + b"fa-local", digest_size=FA_W).digest())
+
+
 def sig(b: bytes) -> int:
     return int.from_bytes(hashlib.blake2b(bytes(b), digest_size=8).digest(), "little")
 
@@ -322,6 +344,9 @@ class Req:
         self.loaded = {}  # block -> bytes / ("win", page) -> bytes: what the loads brought
         self.signed = set()  # blocks its writer gave its mover to sign (not a dropped save's)
         self.fa = {}
+        self.local_k = 0  # blocks [0, local_k) served from its rank's own tree, not loaded (`local_reuse`)
+        self.local_rolled = False
+        self.used = set()  # blocks its loads wrote from the pool (the `used` it reports)
         self.write = None
         self.d2h_pending = 0
         self.win_sign_pending = 0
@@ -360,13 +385,17 @@ class World:
     def __init__(self, seed: int, ablate=(), steps: int = 2000, drain: int = 700, sessions: int = 12,
                  options=None, predict: bool = True, roomy: bool = False, lazy: bool = False,
                  pullers: str = "all", segments=None, every_source: bool = False, device: bool = False,
-                 pull=None, numas=None, chase: int = 0, long_prefill=()):
+                 pull=None, numas=None, chase: int = 0, long_prefill=(), local_reuse: float = 0.0):
         """`pull`: M1b on every seed (True) or none (False), not on odd seeds only; `numas`: NUMA nodes per machine
         (NUMAS by default); `chase`: sessions of their own whose next turn starts at its last one's decode end, on
         the other generation rank (`Session.probe` "chase"); `long_prefill`: per value a session of its own whose
         turns prefill that many steps more -- their windows written that late, their hand-offs too (probe "long":
-        no fault of the context side hits them, so each such turn must register its end)."""
+        no fault of the context side hits them, so each such turn must register its end); `local_reuse`: the share
+        of bound turns that serve a prefix of their grant from their rank's own GPU tree -- bytes of another writer
+        (`local_fa`) -- and load only the rest from the pool, the `used` they report (I60's case, GL 2175988)."""
         self.rng = random.Random(seed)
+        self.local_reuse = float(local_reuse)
+        self.local_rng = random.Random(seed * 7 + 1)  # (its own dice: the other faults fall as without it)
         self.numas = dict(NUMAS, **(numas or {}))
         self.device = device  # lever D: each context rank lends its GPU's spare HBM (device_fa), and gives it back
         self.seed, self.ablate, self.steps, self.drain = seed, frozenset(ablate), steps, drain
@@ -530,6 +559,8 @@ class World:
         owners = [self.d.units[uid].key for o, _ in parts if isinstance(o, kd._Seg) for uid in o.units
                   if uid in self.d.units] + [o.unit.key for o, _ in parts if isinstance(o, kd._Win) and o.unit]
         out = self.d.handle(msg, payload)
+        if op == "load_done" and isinstance(msg.get("used"), list):
+            self._pins_after_load(msg)
         if before is not None:
             self._check_exclusive(rid, before)
         now = self.t
@@ -806,6 +837,40 @@ class World:
                 self.fail("ctxroom", f"{e['rid']}'s {e['what']} write found no room on {sorted(keys)} while the end "
                                      f"at {u.end} (still landing, read by nobody) held landed grains there")
 
+    def _pins_after_load(self, msg: dict) -> None:
+        """(I60) After a load_done that says what its loads wrote: nothing of its grant stays marked or pinned to move
+        that the loads did not write -- the pin would hold a host copy to the hand-off for a move that never comes."""
+        g = self.d.grants.get(int(msg.get("grant") or 0))
+        used = [(a, a + n) for a, n in msg["used"]]
+        rows = self.pinned.get(msg.get("rid"))
+        if rows and self.d.move_used_only and "I60" not in self.ablate:  # (what will not move is no pin: `pin`)
+            self.pinned[msg["rid"]] = [x for x in rows if x.move_by == msg["rid"]]
+        if g is None or not self.d.move_used_only or "I14" in self.ablate or "I60" in self.ablate:
+            return
+        for s, _ in g.moves:
+            if s.move_by == g.rid and not any(lo <= s.start and s.start + s.n <= hi for lo, hi in used):
+                self.fail("pins", f"{g.rid}'s grant {g.gid} still pins [{s.start}, {s.start + s.n}) to move after a "
+                                  f"load_done that did not write it (used {msg['used'][:3]})")
+        self.count("pins_checked")
+
+    def _sigcopy(self, e: dict) -> None:
+        """(I61) A copy the directory hands over -- a move makes the request's copy the one copy -- holds the bytes
+        its stored signatures describe: block by block, the request's bytes hash to the segment's signature (I60:
+        never a block the request served from its own tree)."""
+        r = self.reqs.get(e["rid"])
+        s = self.d.segs.get(e["key"])
+        if r is None or s is None:
+            return
+        for i in range(e["n"]):
+            b = e["start"] + i
+            if not (s.known >> i) & 1 or b not in r.fa:
+                continue
+            if sig(r.fa[b]) != int.from_bytes(s.sigs[i * kp.SIG_BYTES:(i + 1) * kp.SIG_BYTES], "little"):
+                self.fail("sigcopy", f"{e['rid']} took block {b} along ({'gen move' if e.get('gen_move') else 'move'}"
+                                     f"), its copy other bytes than the pool's signature: it served the block from "
+                                     f"its own tree (local_k {r.local_k}, used {block_ranges(r.used)[:3]})")
+        self.count("sigcopy_checked")
+
     def _event(self, kind: str, e: dict) -> None:
         if kind == "lazy_select":
             return self._lazy_selected(e)
@@ -897,6 +962,7 @@ class World:
                 self.fail("move", f"{e['rid']} moved a segment another end uses too")
             self.moved.setdefault(e["rid"], set()).update(range(e["start"], e["start"] + e["n"]))
             self.count("moves")
+            self._sigcopy(e)
 
     def _lazy_selected(self, e: dict) -> None:
         """pull_lazy: a chain is selected only while its rank is short in a pool group, as the room the directory
@@ -1030,7 +1096,7 @@ class World:
         r = self.reqs.get(m.get("rid"))
         if r is None or r.done_ctx:
             if m["op"] == "bind" and m.get("grant"):  # an answer nobody waits for: give the grant back
-                self.send(peer, "dir", {"op": "load_done", "rid": m["rid"], "grant": m["grant"]})
+                self.send(peer, "dir", {"op": "load_done", "rid": m["rid"], "grant": m["grant"], "used": []})
             return
         op = m["op"]
         if op == "lookup":
@@ -1072,6 +1138,12 @@ class World:
                     self._return_target(r, t[0])  # targets go back, failed and drained -- ctx_side's
                     #                               targets_returned)
         sigs = kp.unpack_u64(p)
+        if self.local_reuse and not r.local_rolled and m.get("grant"):  # (once, before its first load)
+            r.local_rolled = True
+            top = int(m.get("hit") or 0) // SB
+            if top and self.local_rng.random() < self.local_reuse:  # its rank's tree holds a prefix: served there --
+                r.local_k = SB * (top if self.local_rng.random() < 0.5 else self.local_rng.randint(1, top))  # often
+                self.count("local_reuse_turns")  # all it resumes (2175988: 3062 of 3250)
         if m.get("grant"):
             self._load(r, m, sigs)
         if m["hit"] < r.want:
@@ -1145,7 +1217,10 @@ class World:
             r.loaded[what] = bytes(data)
             self._hold(machine, gr, -1, f"load {r.rid}")
         r.loads_pending -= 1
-        self.send(r.ctx, "dir", {"op": "load_done", "rid": r.rid, "grant": gid})
+        used = set() if r.fallback else {what[1] for what, _, _ in g["pages"] if what[0] == "fa"
+                                         and what[1] >= r.local_k}  # (what it served itself it did not load)
+        r.used |= used
+        self.send(r.ctx, "dir", {"op": "load_done", "rid": r.rid, "grant": gid, "used": block_ranges(used)})
         # the read-back: the loaded pages copied back to the check area, checked by this machine's mover
         datas = [r.loaded[what] for what, _, _ in g["pages"]]
         self.later(self.rng.randint(1, 3), self._mover_readback, r, gid, datas)
@@ -1188,7 +1263,9 @@ class World:
         r.hit = hit
         nan = self._roll(r) < FAULTS["nan"] and hit < r.n
         for b in range(r.n):
-            if b < hit:
+            if b < hit and b < r.local_k:  # served from its rank's own tree: its bytes, not the pool's
+                r.fa[b] = local_fa(r.chain[b * H:(b + 1) * H])
+            elif b < hit:
                 r.fa[b] = r.loaded[("fa", b)]
             else:
                 data = bytearray(true_fa(r.chain[b * H:(b + 1) * H]))
@@ -1328,6 +1405,7 @@ class World:
         signed_from = next(b for b in range(r.n, -1, -1) if b == 0 or b - 1 < r.hit or b - 1 not in r.signed)
         msg = {"op": "handoff", "rid": r.rid, "gen": [GEN_INSTANCE, rank, f"u-{r.rid}"], "blocks": r.n,
                "loaded": r.hit, "signed_from": max(r.hit, signed_from), "max_new": r.max_new,
+               "used": block_ranges(set() if r.fallback else r.used),  # (I60: what its loads wrote)
                "want_drop": True}  # (M3: it would drop its chain once the pool registered it -- `drop`)
         if self._roll(r) < FAULTS["tx_fail"]:
             # the generation rank never got the KV: it says so at once, the context rank's hand-off is late
@@ -2177,12 +2255,14 @@ def _caught(invariant: str, **world) -> dict:
     return seen
 
 
-#: Not in this generic ablation: I31, I37, I40, I41, I51, I52 and I56 have worlds of their own here; load-is-move's
-#: I32 and I33 (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move arm, the world with
-#: the real context side -- this world plays no context rank's read-back or passes; I54 (a writer that checks its own
-#: device arena write, cancelled meanwhile) by test_kv_pool_directory_genread.py and the device arm's cancel cases.
-CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I52", "I54", "I56")  # (I43: gen moves of
-#                                         keepers, pull_lazy with M4 -- test_kv_pool_world.py's load-is-move arm)
+#: Not in this generic ablation: I31, I37, I40, I41, I51, I52, I56 and I60 have worlds of their own here;
+#: load-is-move's I32 and I33 (M4: the context side's `moved`) are caught by test_kv_pool_world.py's load-is-move
+#: arm, the world with the real context side -- this world plays no context rank's read-back or passes; I54 (a writer
+#: that checks its own device arena write, cancelled meanwhile) by test_kv_pool_directory_genread.py and the device
+#: arm's cancel cases.
+CAUGHT_ELSEWHERE = ("I31", "I37", "I32", "I33", "I40", "I41", "I43", "I51", "I52", "I54", "I56",
+                    "I60")  # (I43: gen moves of keepers, pull_lazy with M4 -- test_kv_pool_world.py's load-is-move
+#                             arm)
 #: ... and the generation ranks' own pre-copies' (their plans, checks and drains): pull modes have none (no rank
 #: writes there), so these worlds are d2h on every seed
 D2H_ONLY = ("I2", "I12", "I20", "I21", "I22")
@@ -2258,6 +2338,30 @@ def test_without_the_ctx_write_valve_a_context_rank_loses_new_ends_it_had_room_f
     a still-landing unit it could have given up held landed grains on its machine, on every seed (ctxroom)."""
     kw = dict(options=CTX_VALVE) if world == "generic" else LONG_DEFER
     assert set(_caught("I56", **kw).values()) == {"ctxroom"}
+
+
+#: The local-reuse world (I60, I61; GL 2175988): most bound turns serve a prefix of their grant -- half of them all of
+#: it -- from their rank's own GPU tree (another writer's bytes) and report only the rest as `used`
+LOCAL = dict(local_reuse=0.8)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_local_reuse_world_moves_only_what_the_loads_wrote(seed):
+    """LOCAL: every check holds -- among them sigcopy, no copy handed over under signatures of other bytes --, turns
+    served prefixes locally, and moves left those segments the host's (move_unloaded_kept_blocks); no message without
+    `used`."""
+    w = World(seed, **LOCAL).run()
+    c = w.d.counts
+    assert w.stats.get("local_reuse_turns") and c.get("move_unloaded_kept_blocks") and w.stats.get("sigcopy_checked")
+    assert c.get("move_marks_released_blocks") and w.stats.get("pins_checked"), c  # (their pins let go early)
+    assert not c.get("moved_without_used") and not c.get("handoff_moves_without_used")
+    assert not c.get("load_done_without_used"), c
+
+
+def test_without_moves_of_only_what_was_loaded_a_local_reuse_world_hands_over_other_bytes():
+    """I60 ablated -- a move takes the whole grant --: a turn's locally served blocks become the one copy under the
+    pool's signatures, on every seed (sigcopy)."""
+    assert set(_caught("I60", **LOCAL).values()) == {"sigcopy"}
 
 
 def test_with_the_old_deadlines_a_long_prefill_registers_no_end():

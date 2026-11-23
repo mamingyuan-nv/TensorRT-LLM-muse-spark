@@ -264,6 +264,10 @@ their units (a pool eviction); a victim row that leaves the tables otherwise is 
   I56 (`ctx_write_valve`, off by default) a context rank's window and FA writes are allocated without the room
       valve: when its machine's arenas hold only units still landing (nothing free, nothing evictable), the new
       end's window or rows are not written and the hand-off registers no end
+  I60 a move -- M4's at `moved`, an exclusive hand-off's, a gen move -- takes every segment its grant marked, also
+      those the context rank served from its own GPU tree (or recomputed) instead of loading them from the pool: the
+      host copy goes, and the request's copy -- other bytes -- becomes the one copy under the pool's signatures
+      (GL 2175988: 869 pages that matched no signature)
 """
 
 import atexit
@@ -313,9 +317,10 @@ PULL_BAD_RECENT_S = 60.0
 PULL_BAD_MOVES = 65536
 #: Hand-offs without a new end (Directory._no_end): the ends of the last NO_END_KEEP of them, for the repeats.
 NO_END_KEEP = 65536
-INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 54, 56))  # (I27-I29:
+INVARIANTS = tuple(f"I{i}" for i in (*range(1, 27), 30, 31, 32, 33, 37, 40, 41, 43, 51, 52, 54, 56, 60))  # (I27-I29:
 #             pool-infra's C; I32-I33: M4's; I34-I36: M3's; I37-I39: lever D's; I40-I41: the pool's one LRU; I43: gen
-#             moves; I51: supersede; I52: long prefills; I54: a check's quarantine; I55: C's; I56: ctx writes' valve)
+#             moves; I51: supersede; I52: long prefills; I54: a check's quarantine; I55: C's; I56: ctx writes' valve;
+#             I60: moves only of what a load wrote)
 #: The units of one segment a lookup looks at for an end whose rewind tail holds its point (`_tail_end`): a segment
 #: on the path of more ends than this (a prefix every session shares) answers from the first TAIL_SCAN of them
 #: (counted: rollback_scan_capped).
@@ -503,6 +508,10 @@ DEFAULTS = {
     #                      own GPU's first (TRTLLM_KV_POOL_DEVICE_FA=1 at the start); off: no write goes to one
     "load_is_move": False,  # M4: a moving segment's host copy goes once its load is verified and its request's first
     #                         pass ran (`moved`), not at the hand-off (the env's TRTLLM_KV_POOL_LOAD_IS_MOVE=1)
+    "move_used_only": True,  # a move (M4's, an exclusive hand-off's, a gen move) takes only segments wholly inside
+    #                          the blocks the request's loads wrote from the pool (`used` on load_done / moved /
+    #                          handoff; without it [from, hit) of the bind, counted *_without_used); the rest keeps its
+    #                          host copy (move_unloaded_kept_blocks). I60; TRTLLM_KV_POOL_MOVE_USED_ONLY=0: an A/B only
     "gen_move": True,  # pull mode: a next turn that reads its resumed end's private segments from the rank still
     #                    holding them (not landed) takes them along -- never pulled from there; at its exclusive
     #                    hand-off they are its rank's, the old rank releases them (TRTLLM_KV_POOL_GEN_MOVE=0: off)
@@ -920,7 +929,8 @@ class _Req:
 
 class _Grant:
     __slots__ = ("gid", "rid", "reads", "moves", "pinned", "loaded", "handed", "dead", "peer", "gen_reads", "ctx",
-                 "victim_rows")
+                 "victim_rows", "used", "span")  # used: [(lo, hi)] its loads wrote (load_done's `used`), None until
+#                                                  then; span: (from, served) of its bind (the fallback)
 
 
 class _GenCopy:
@@ -3764,7 +3774,7 @@ class Directory:
         g = _Grant()
         g.gid, g.rid, g.reads, g.moves, g.pinned, g.loaded, g.handed, g.dead, g.peer = (
             next(self._ids), rid, [], [], True, False, False, False, peer)
-        g.gen_reads, g.ctx, g.victim_rows = [], set(), []
+        g.gen_reads, g.ctx, g.victim_rows, g.used, g.span = [], set(), [], None, (frm, frm)
         reads, sigs, pages = [], [], []
         greads, gsigs, gpages = [], [], []  # gen_reads: from a gen rank's HBM, after the host reads and the window
         vreads, vsigs, vpages, vwin = [], [], [], None  # victim pages: from a lender's lent pages, after the gen reads
@@ -3883,6 +3893,7 @@ class Directory:
             # grains wait for the rank's copied, which finds nothing to check, I3).
             old = [t for t in req.tasks.values() if t.kind == "fa"]
             fa_write = [self._fa_info(t) for t in old if t.parts] if old else self._fa_writes(req, peer, now)
+        g.span = (frm, served)
         if g.reads or g.moves or g.gen_reads or vpages:
             self.grants[g.gid] = g
             req.grants[g.gid] = g
@@ -4096,6 +4107,12 @@ class Directory:
             self._count("late_load_done")
             return
         g.loaded = True
+        used = self._ranges(msg.get("used"))
+        if used is None:
+            self._count("load_done_without_used")  # (its moves fall back to [from, hit) of its bind)
+        else:
+            g.used = used
+            self._unmark_unloaded(g)
         for h in g.reads:
             self._unread(h)
         g.reads = []
@@ -4187,6 +4204,66 @@ class Directory:
             elif self.segs.get(o.key) is o:
                 self._lose(o, "verify")
 
+    @staticmethod
+    def _ranges(v) -> Optional[List[Tuple[int, int]]]:
+        """`used` ([[first_block, count], ...]) as sorted [lo, hi) ranges; None if absent or malformed."""
+        if not isinstance(v, list):
+            return None
+        try:
+            out = sorted((int(a), int(a) + int(b)) for a, b in v if int(b) > 0)
+        except (TypeError, ValueError):
+            return None
+        return out
+
+    @staticmethod
+    def _inside(ranges: Sequence[Tuple[int, int]], s: "_Seg") -> bool:
+        return any(lo <= s.start and s.start + s.n <= hi for lo, hi in ranges)
+
+    def _move_ok(self, g: Optional["_Grant"], s: "_Seg", used: Optional[List[Tuple[int, int]]]) -> bool:
+        """I60: `s` moves only if the request's loads wrote all of it from the pool -- inside its grant's load_done
+        `used` (else the grant's [from, hit)) and inside the message's `used` (moved / handoff) when it has one."""
+        if not self.move_used_only or "I60" in self.ablate:
+            return True
+        if g is None:
+            return False
+        if not self._inside(g.used if g.used is not None else [g.span], s):
+            return False
+        return used is None or self._inside(used, s)
+
+    def _unmark_unloaded(self, g: "_Grant") -> None:
+        """At its load_done: what the grant marked to move that its loads did not write (`used`) will never move
+        (I60), so its mark and its pin go now, not at the hand-off -- its host copy is the LRU's again (counted
+        move_marks_released_blocks)."""
+        if not self.move_used_only or "I60" in self.ablate or "I14" in self.ablate:
+            return
+        keep = []
+        for s, h in g.moves:
+            if id(h) in g.ctx or s.move_by != g.rid or self._move_ok(g, s, None):
+                keep.append((s, h))
+                continue
+            s.move_by = None
+            if g.pinned:
+                self._unread(h)
+            self._count("move_marks_released_blocks", s.n)
+            self._kept_unloaded(s)
+        g.moves = keep
+        req = self.reqs.get(g.rid)
+        if req is not None:
+            loaded = {id(o) for o, _ in req.loads.get(g.gid, [])}
+            for s in [x for x in req.gen_moves if id(x) in loaded and x.move_by == g.rid]:
+                if self._move_ok(g, s, None):
+                    continue
+                s.move_by = None
+                req.gen_moves.remove(s)
+                self._count("move_marks_released_blocks", s.n)
+                self._kept_unloaded(s)
+                self._pull_again(s)  # (it stays on its rank: pulled from there as any other)
+
+    def _kept_unloaded(self, s: "_Seg") -> None:
+        """A segment its request marked to move but did not load from the pool: it stays the host's (I60)."""
+        self._count("move_unloaded_kept_blocks", s.n)
+        self._count("move_unloaded_kept_segments")
+
     def _on_moved(self, msg: dict, payload: bytes) -> None:
         """Load-is-move (M4): the context rank's loads of these grants passed their whole read-back and the request's
         first prefill pass ran (protocol.FIELDS moved). Every private segment they move that is still host-owned and
@@ -4198,6 +4275,9 @@ class Directory:
             self._count("moved_ignored")
             return
         src = req.resume.uid if req.resume is not None else None
+        used = self._ranges(msg.get("used"))
+        if used is None:
+            self._count("moved_without_used")  # (each grant's load_done `used`, else its [from, hit), decides)
         for gid in msg.get("grants") or ():
             g = req.grants.get(int(gid))
             if g is None or not g.loaded or g.dead or g.handed or not g.pinned:
@@ -4208,13 +4288,22 @@ class Directory:
                     continue
                 if (s.move_by == rid and s.owner == HOST and s.host is h and self.segs.get(s.key) is s
                         and s.units == {src}):
-                    self._to_ctx(s, req, g, h)
+                    if self._move_ok(g, s, used):
+                        self._to_ctx(s, req, g, h)
+                    else:  # not loaded from the pool: its host copy stays, nothing moves it at the hand-off
+                        s.move_by = None
+                        self._kept_unloaded(s)
                 else:
                     self._count("moved_kept_host")  # shared or rebound since its bind: the host keeps it
             loaded = {id(o) for o, _ in req.loads.get(g.gid, [])}
             for s in [x for x in req.gen_moves if x.move_by == rid and x.owner == GEN and id(x) in loaded]:
                 if s.task is None and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate):
-                    self._gen_to_ctx(s, req)  # (a keeper this load took along: its old rank lets it go now)
+                    if self._move_ok(g, s, used):
+                        self._gen_to_ctx(s, req)  # (a keeper this load took along: its old rank lets it go now)
+                    else:  # not loaded: it stays on its rank, pulled from there as any other
+                        s.move_by = None
+                        self._kept_unloaded(s)
+                        self._pull_again(s)
                 else:
                     self._count("moved_kept_gen")
 
@@ -4390,16 +4479,32 @@ class Directory:
             expected = max_new / self._inst_tok(req.gen[0]) * self._inst_step(req.gen[0])
             req.expected_end = now + expected
         # what would move (a private segment of the unit the request continues, loaded, still the bound copy) and
-        # the delta the generation rank owns either way (the new blocks)
-        moving = {s for g in req.grants.values() for s, h in g.moves
-                  if s.move_by == rid and s.owner == HOST and s.host is h and s.start + s.n <= loaded
-                  and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate)}
+        # the delta the generation rank owns either way (the new blocks) -- only what its loads wrote (I60)
+        used = self._ranges(msg.get("used"))
+        cand = [(g, s) for g in req.grants.values() for s, h in g.moves
+                if s.move_by == rid and s.owner == HOST and s.host is h and s.start + s.n <= loaded
+                and self.segs.get(s.key) is s and (s.units == {src} or "I14" in self.ablate)]
+        by_seg = {id(o): g for g in req.grants.values() for o, _ in req.loads.get(g.gid, [])}
+        gen_cand = [s for s in req.gen_moves if s.move_by == rid and s.owner == GEN and s.task is None
+                    and s.rid != rid and s.start + s.n <= loaded and self.segs.get(s.key) is s
+                    and (s.units == {src} or "I14" in self.ablate)]
+        if used is None and (cand or gen_cand):
+            self._count("handoff_moves_without_used")
+        moving = set()
+        for g, s in cand:
+            if self._move_ok(g, s, used):
+                moving.add(s)
+            else:
+                self._kept_unloaded(s)
         # load-is-move: what the request's `moved` made its own has no host copy left -- the generation rank's now
         moved = [s for s in req.owned if self._load_moved(s, req) and self.segs.get(s.key) is s]
         # gen moves: what its bind took along from the rank that decoded the end it continues, still private there
-        gen_moving = [s for s in req.gen_moves if s.move_by == rid and s.owner == GEN and s.task is None
-                      and s.rid != rid and s.start + s.n <= loaded and self.segs.get(s.key) is s
-                      and (s.units == {src} or "I14" in self.ablate)]
+        gen_moving = []
+        for s in gen_cand:
+            if self._move_ok(by_seg.get(id(s)), s, used):
+                gen_moving.append(s)
+            else:
+                self._kept_unloaded(s)
         walk = self._walk(req.chain, n) if req.mode != "copy" else []
         start = walk[-1][0].start + walk[-1][1] if walk else 0
         news = req.mode != "copy" and req.win is not None and not req.sig_bad and req.predicted != "inclusive"
@@ -6115,6 +6220,10 @@ class Directory:
         - handoff_no_end {reason: [hand-offs, blocks]}: hand-offs that registered no new end, by why
           (`_no_end_reason`, and the early ones: after_tomb_<why>, unknown, unverified, refused), with total and
           repeat (a chain through an earlier such hand-off's end: a conversation that keeps missing the pool);
+          move_used {kept_blocks (segments a move would have taken that the request's loads did not write: their
+          host copy stays, I60), marks_released_blocks (... their mark and pin let go at the load_done, not at the
+          hand-off), moved_without_used / handoff_moves_without_used / load_done_without_used (messages
+          without `used`: their moves fell back to [from, hit) of the bind -- 0 in a gated run)};
           ctx_write_room {voids (still-landing units a context rank's write gave up for room, I56), win_no_room,
           fa_no_room, fa_no_room_blocks}.
         - quarantined_now {grains, bytes, by_cause}: grains quarantined now (neither KV nor free), by why -- the
@@ -6240,6 +6349,11 @@ class Directory:
                 "handoff_unsigned_prefix": {"requests": counts.get("handoff_unsigned_prefix", 0),
                                             "blocks": counts.get("handoff_unsigned_prefix_blocks", 0)},
                 "handoff_no_end": {k: list(v) for k, v in sorted(self._no_end_by.items())},
+                "move_used": {"kept_blocks": counts.get("move_unloaded_kept_blocks", 0),
+                              "marks_released_blocks": counts.get("move_marks_released_blocks", 0),
+                              "moved_without_used": counts.get("moved_without_used", 0),
+                              "handoff_moves_without_used": counts.get("handoff_moves_without_used", 0),
+                              "load_done_without_used": counts.get("load_done_without_used", 0)},
                 "ctx_write_room": {"voids": counts.get("ctx_write_room_voids", 0),
                                    "win_no_room": counts.get("win_no_room", 0),
                                    "fa_no_room": counts.get("fa_no_room", 0),
@@ -6919,6 +7033,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if rule and "pull_source_rule" not in options:
         options["pull_source_rule"] = rule  # room (default) | evict (the old rule: an ablation arm) | never (no
         #                                     NIC loopback pull), read once
+    if os.environ.get("TRTLLM_KV_POOL_MOVE_USED_ONLY", "").strip() == "0" and "move_used_only" not in options:
+        options["move_used_only"] = False  # A/B only: moves take the whole grant again (I60's hole)
     if os.environ.get("TRTLLM_KV_POOL_CTX_WRITE_VALVE", "").strip() == "1" and "ctx_write_valve" not in options:
         options["ctx_write_valve"] = True  # a context rank's writes give up still-landing units for room (I56)
     if os.environ.get("TRTLLM_KV_POOL_EVICT_STRANDED", "").strip() == "0" and "evict_stranded" not in options:
