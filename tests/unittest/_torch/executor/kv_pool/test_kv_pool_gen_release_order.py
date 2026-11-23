@@ -185,6 +185,7 @@ def batch(*reqs):
 
 def test_a_held_request_gives_its_pages_back_only_after_its_cache_s_last_resize():
     pool, manager, now = rig()
+    pool.kv_cache_manager = manager  # (as create_for_executor sets it: its skips on the stats line)
     try:
         r = finished(manager, 7)
         pool.on_received(r, manager)
@@ -206,6 +207,7 @@ def test_a_held_request_gives_its_pages_back_only_after_its_cache_s_last_resize(
         assert calls.index("release:window") > calls.index("resize") + 1
         assert pool.counts["window_release_pages"] == 4 and manager.slots == [7]
         assert getattr(manager, "_pool_released_resize_skips", 0) == 0  # the order itself, not the guard
+        assert pool.stats()["resizes_skipped_after_release"] == 0  # what the smoke's readout must show
     finally:
         pool.close(timeout_s=1.0)
 
@@ -229,12 +231,15 @@ def test_the_release_waits_its_ticks_even_when_nothing_resizes_and_then_goes():
 
 
 def test_a_resize_that_meets_a_released_cache_is_a_counted_skip_never_a_crash():
-    manager = Manager()
+    pool, manager, _now = rig()
+    pool.kv_cache_manager = manager
     r = finished(manager, 9)
     cache = manager.kv_cache_map[9]
     cache.release_block_pages(WIN, 0, 10)
     manager.update_resources(batch(r))  # the guard: no raise
     assert manager._pool_released_resize_skips == 1 and cache.calls[-1] == "resize"
+    assert pool.stats()["resizes_skipped_after_release"] == 1  # on the gen stats line: the lag was not enough
+    pool.close(timeout_s=1.0)
     other = finished(manager, 10)
     manager.kv_cache_map[10].resize = lambda capacity, history: (_ for _ in ()).throw(LogicError("another error"))
     with pytest.raises(LogicError, match="another error"):  # anything else still raises
