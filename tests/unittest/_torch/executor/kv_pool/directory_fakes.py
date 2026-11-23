@@ -48,6 +48,15 @@ def sig_of(block_hash: bytes) -> int:
     return int.from_bytes(hashlib.blake2b(block_hash + b"kv", digest_size=8).digest(), "little")
 
 
+def device_export(machine: str, device: int, segments: int = 1, gps: int = 64) -> dict:
+    """A rank's device arena (arena.CuMemDeviceArena's export, kind cumem_device): grains at location 65536 + device."""
+    loc = 65536 + device
+    return {"kind": "cumem_device", "machine": machine, "device": device, "location": loc, "owner": "lender",
+            "pid": 7, "segment_bytes": gps * kp.GRAIN_BYTES, "grain_bytes": kp.GRAIN_BYTES, "align": 2 << 20,
+            "posix_fd": False, "numa": {str(loc): [{"seg": s, "fabric": "", "fd": None, "forward": device}
+                                                   for s in range(segments)]}}
+
+
 def export(machine: str, segments: int, gps: int, numas: int = 1, pid: int = 1) -> dict:
     return {"kind": "anon", "machine": machine, "pid": pid, "segment_bytes": gps * kp.GRAIN_BYTES,
             "grain_bytes": kp.GRAIN_BYTES, "numa": {str(n): [[0, 0]] * segments for n in range(numas)}}

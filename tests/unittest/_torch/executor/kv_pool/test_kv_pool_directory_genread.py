@@ -33,7 +33,7 @@ recomputed is counted under one reason (G1b).
 __extra_import_path__ = ["."]
 
 import pytest
-from directory_fakes import FP, GEN_SOURCE, Pool, chain, kd, kp, sig_of
+from directory_fakes import FP, GEN_SOURCE, Pool, chain, device_export, kd, kp, sig_of
 
 pytestmark = pytest.mark.cpu_only
 
@@ -239,14 +239,6 @@ def test_a_write_given_up_and_drained_in_one_message_is_free_at_once():
 # 4. device arenas
 
 
-def device_export(machine: str, device: int, segments: int = 1, gps: int = 64) -> dict:
-    loc = 65536 + device
-    return {"kind": "cumem_device", "machine": machine, "device": device, "location": loc, "owner": "lender",
-            "pid": 7, "segment_bytes": gps * kp.GRAIN_BYTES, "grain_bytes": kp.GRAIN_BYTES, "align": 2 << 20,
-            "posix_fd": False, "numa": {str(loc): [{"seg": s, "fabric": "", "fd": None, "forward": device}
-                                                   for s in range(segments)]}}
-
-
 def test_without_device_fa_no_write_goes_to_a_device_arena():
     """Lever D off (the default): a context rank's FA writes stay in its machine's host arenas, though a device arena
     of that machine has room -- of copy mode's 8 blocks only what fits m0's host arena (16 grains, the window's 7 in
@@ -297,6 +289,69 @@ def test_a_device_arena_lives_and_goes_with_its_owner():
     gone = [m for _, m, _ in p.d.peer_gone("ctx1") if m["op"] == "hello"]
     assert ("m0", 65539) not in p.d.arenas and all(m["exports"] == {"m0/gpu3": None} for m in gone)
     assert p.d.counts["arena_gone"] == 1 and p.seg(c, 0) is None and p.d.orphan_bytes() == 0
+
+
+def lent(p: Pool, owner: str = "ctx1", device: int = 3) -> str:
+    p.ask({"op": "hello", "peer": owner, "role": "ctx", "machine": "m0", "numa": 0, "fingerprint": FP,
+           "export": device_export("m0", device)})
+    return f"m0/gpu{device}"
+
+
+def device_row(p: Pool, rid: str = "r1"):
+    """A copy-mode chain of 8 blocks whose FA rows landed in m0's device arena (m0's host arena too small)."""
+    c = chain(rid, 8)
+    p.lookup(rid, c)
+    b, _ = p.bind(rid, 0, win_pages=1, mode="copy")
+    p.sign(rid, c, 0, 8)
+    if b.get("write"):
+        p.win(rid, b["write"])
+    for t in b["fa_write"]:
+        p.copied(rid, [t[0]], gen=0)
+        p.land(t[0])
+    p.handoff(rid, c, 0)  # its end registers (copy mode: whole on the host)
+    return c
+
+
+@pytest.mark.parametrize("ablate", [(), ("I37", )])
+def test_a_revoked_device_arena_takes_nothing_new_and_is_answered_once_nothing_reads_it(ablate):
+    """Its owner gives it back (lever D, a clean shutdown): no write goes there any more, its rows go -- ones a bound
+    request still reads (here: moves to its generation rank) once its load is done and its hand-off decided -- and
+    only then does the owner hear `revoked`. I37 ablated: `revoked` at once, the rows still registered there."""
+    p = Pool(ablate, gps=8, device_fa=True)
+    aid = lent(p)
+    c = device_row(p)
+    assert p.seg(c, 0).owner == "host" and p.seg(c, 0).host.arena.arena_id == aid
+    c2 = chain("r2", 12, c)
+    p.lookup("r2", c2)
+    b, _ = p.bind("r2", 8, win_pages=1)  # reads the device rows
+    assert b["grant"] and any(x[3] == 65539 for x in b["reads"])
+    p.box.clear()
+    a, _ = p.ask({"op": "arena_revoke", "peer": "ctx1", "arena_id": aid})
+    revoked = [m for d, m, _ in p.box if d == "ctx1" and m["op"] == "revoked"]
+    assert a["status"] == "ok" and a["arena_id"] == aid
+    if ablate:
+        assert revoked and p.seg(c, 0) is not None  # at once: the rows still there, read
+        return
+    assert not revoked and p.seg(c, 0) is None and ("m0", 65539) in p.d.arenas  # its rows gone, one still read
+    p.load_done("r2", b["grant"])
+    assert not [m for d, m, _ in p.box if d == "ctx1" and m["op"] == "revoked"]  # its move waits for the hand-off
+    p.handoff("r2", c2, 8)
+    revoked = [m for d, m, _ in p.box if d == "ctx1" and m["op"] == "revoked"]
+    assert revoked == [{"op": "revoked", "arena_id": aid}] and ("m0", 65539) not in p.d.arenas
+    assert p.d.counts["arena_revoked"] == 1 and p.d.orphan_bytes() == 0
+
+
+def test_a_revoke_by_another_rank_is_refused_and_a_revoked_arena_takes_no_write():
+    p = Pool(gps=8, device_fa=True)
+    aid = lent(p)
+    a, _ = p.ask({"op": "arena_revoke", "peer": "ctx0", "arena_id": aid})
+    assert a["status"] == "refused" and p.d.counts["refused_revoke"] == 1
+    p.ask({"op": "arena_revoke", "peer": "ctx1", "arena_id": aid})  # nothing in it: revoked at once
+    assert ("m0", 65539) not in p.d.arenas and p.d.counts["arena_revoked"] == 1
+    c = chain("w", 8)
+    p.lookup("r1", c)
+    b, _ = p.bind("r1", 0, win_pages=1, mode="copy")
+    assert all(x[5] != 65539 for x in b["fa_write"])  # only what fits m0's host arena
 
 
 # ---------------------------------------------------------------------------------------------------------------
