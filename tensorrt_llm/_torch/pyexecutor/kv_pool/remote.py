@@ -511,17 +511,48 @@ class SourceLimits:
 # batched copies
 
 
-class CudaEvents:
-    """Events on raw stream handles through the CUDA runtime (staging.mark_stream / wait_mark's calls). Blocking-sync
-    events by default: a wait sleeps instead of spinning a core."""
+#: CudaEvents.wait without BlockingSync: polls cudaEventQuery, sleeping POLL_FIRST_S, then twice as long each poll up
+#: to POLL_MAX_S.
+POLL_FIRST_S = 50e-6
+POLL_MAX_S = 1e-3
+#: Free events CudaEvents keeps for reuse; one released past that is destroyed.
+KEEP_EVENTS = 256
 
-    def __init__(self, blocking: bool = True):
-        try:
-            from cuda.bindings import runtime as cudart
-        except ImportError:
-            from cuda import cudart
-        self._rt = cudart
-        self._flags = int(cudart.cudaEventDisableTiming) | (int(cudart.cudaEventBlockingSync) if blocking else 0)
+
+class CudaEvents:
+    """Events on raw stream handles through the CUDA runtime (staging.mark_stream / wait_mark's calls), recycled.
+
+    Flags, one set an instance (its free list holds only those): cudaEventDisableTiming always, cudaEventBlockingSync
+    only with `blocking`, for a host thread that really sleeps in cudaEventSynchronize. Without it (the default) `wait`
+    polls cudaEventQuery and sleeps between polls (POLL_FIRST_S doubling to POLL_MAX_S): no core spins, and no event
+    starts the driver's per-event BlockingSync handler machinery.
+
+    Never an event per mark (11-22, 2141328: a context engine's save completer spent 99.9 % of its samples in
+    cudaEventDestroy of per-batch BlockingSync events -- seconds a call, deep in the kernel driver -- while the
+    executor's CUDA calls waited behind it): `record` re-records an event `release` gave back and creates one only when
+    none is free; `release` keeps up to `keep` and destroys only past that; `close` destroys the rest. Reuse is safe
+    because BatchCopier never touches a mark after `_complete_through` released it: a released batch is complete, so no
+    wait, query or guard reads its mark again, and an event is re-recorded only once nothing waits on its last record.
+
+    `flags` names the set; `counts`: created / reused / destroyed events, waits and their polls. `runtime`, `sleep`:
+    stand-ins (tests)."""
+
+    def __init__(self, blocking: bool = False, keep: int = KEEP_EVENTS, runtime=None,
+                 sleep: Callable[[float], None] = time.sleep):
+        if runtime is None:
+            try:
+                from cuda.bindings import runtime as runtime
+            except ImportError:
+                from cuda import cudart as runtime
+        self._rt = runtime
+        self.blocking = bool(blocking)
+        self._flags = int(runtime.cudaEventDisableTiming) | (int(runtime.cudaEventBlockingSync) if self.blocking else 0)
+        self.flags = "disable_timing|blocking_sync" if self.blocking else "disable_timing"
+        self.keep = max(0, int(keep))
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._free: List[Any] = []
+        self.counts = dict.fromkeys(("created", "reused", "destroyed", "waits", "polls"), 0)
 
     def _ck(self, ret, what: str):
         err = ret[0] if isinstance(ret, tuple) else ret
@@ -530,12 +561,28 @@ class CudaEvents:
         return ret[1] if isinstance(ret, tuple) and len(ret) > 1 else None
 
     def record(self, stream: int):
-        event = self._ck(self._rt.cudaEventCreateWithFlags(self._flags), "cudaEventCreateWithFlags")
+        with self._lock:
+            event = self._free.pop() if self._free else None
+            self.counts["created" if event is None else "reused"] += 1
+        if event is None:
+            event = self._ck(self._rt.cudaEventCreateWithFlags(self._flags), "cudaEventCreateWithFlags")
         self._ck(self._rt.cudaEventRecord(event, int(stream)), "cudaEventRecord")
         return event
 
     def wait(self, event) -> None:
-        self._ck(self._rt.cudaEventSynchronize(event), "cudaEventSynchronize")
+        with self._lock:
+            self.counts["waits"] += 1
+        if self.blocking:
+            self._ck(self._rt.cudaEventSynchronize(event), "cudaEventSynchronize")
+            return
+        delay, polls = POLL_FIRST_S, 0
+        while not self.query(event):
+            polls += 1
+            self._sleep(delay)
+            delay = min(POLL_MAX_S, delay * 2)
+        if polls:
+            with self._lock:
+                self.counts["polls"] += polls
 
     def query(self, event) -> bool:
         ret = self._rt.cudaEventQuery(event)
@@ -546,7 +593,26 @@ class CudaEvents:
         return True
 
     def release(self, event) -> None:
+        """`event`'s last record ran and nothing reads it any more: kept for the next `record` (destroyed past
+        `keep`)."""
+        with self._lock:
+            if len(self._free) < self.keep:
+                self._free.append(event)
+                return
+            self.counts["destroyed"] += 1
         self._rt.cudaEventDestroy(event)
+
+    def close(self) -> None:
+        """Destroy the free events (an event still out is its holder's to release first)."""
+        with self._lock:
+            events, self._free = self._free, []
+            self.counts["destroyed"] += len(events)
+        for event in events:
+            self._rt.cudaEventDestroy(event)
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"flags": self.flags, **self.counts, "free": len(self._free)}
 
 
 @dataclass(eq=False)

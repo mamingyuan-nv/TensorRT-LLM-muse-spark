@@ -316,6 +316,71 @@ class StreamOrderedCopies:
                 self.violations.append(("cpu read", "write", address, nbytes, dst, n))
 
 
+class FakeCudart:
+    """The CUDA runtime calls remote.CudaEvents makes, over a stream stand-in with `record(stream) -> mark`,
+    `wait(mark)` and `query(mark)` (StreamOrderedCopies; the hot-path budget's CheapStream): an event is a handle whose
+    last record is a mark of that stream. cudaEventSynchronize runs the stream to the mark; cudaEventQuery answers
+    NotReady `not_ready` times after each record, then runs the stream to the mark and answers success (the GPU got
+    there). `calls` counts every call by name; `created_flags` the flags of every event created; `live` the events
+    created and not destroyed."""
+
+    cudaEventDisableTiming = 0x2
+    cudaEventBlockingSync = 0x1
+
+    class cudaError_t:
+        cudaSuccess = 0
+        cudaErrorNotReady = 600
+
+    def __init__(self, stream=None, not_ready: int = 0):
+        self.stream = stream
+        self.not_ready = int(not_ready)
+        self.calls: Dict[str, int] = {}
+        self.created_flags: Dict[int, int] = {}
+        self.live: set = set()
+        self._marks: Dict[int, Tuple[Optional[int], int]] = {}
+        self._ids = itertools.count(1)
+
+    def _call(self, name: str) -> None:
+        self.calls[name] = self.calls.get(name, 0) + 1
+
+    def cudaEventCreateWithFlags(self, flags):
+        self._call("create")
+        self.created_flags[int(flags)] = self.created_flags.get(int(flags), 0) + 1
+        event = next(self._ids)
+        self.live.add(event)
+        self._marks[event] = (None, 0)
+        return self.cudaError_t.cudaSuccess, event
+
+    def cudaEventRecord(self, event, stream):
+        self._call("record")
+        self._marks[event] = (self.stream.record(stream) if self.stream is not None else None, self.not_ready)
+        return (self.cudaError_t.cudaSuccess, )
+
+    def _run(self, event) -> None:
+        mark, _left = self._marks[event]
+        if self.stream is not None and mark is not None:
+            self.stream.wait(mark)
+
+    def cudaEventSynchronize(self, event):
+        self._call("synchronize")
+        self._run(event)
+        return (self.cudaError_t.cudaSuccess, )
+
+    def cudaEventQuery(self, event):
+        self._call("query")
+        mark, left = self._marks[event]
+        if left > 0:
+            self._marks[event] = (mark, left - 1)
+            return (self.cudaError_t.cudaErrorNotReady, )
+        self._run(event)
+        return (self.cudaError_t.cudaSuccess, )
+
+    def cudaEventDestroy(self, event):
+        self._call("destroy")
+        self.live.discard(event)
+        return (self.cudaError_t.cudaSuccess, )
+
+
 class FakeClock:
     """time.monotonic / time.sleep for token-bucket tests: sleeping advances the clock."""
 

@@ -22,7 +22,7 @@ __extra_import_path__ = ["."]
 import ctypes
 
 import pytest
-from dataplane_fakes import FakeClock, FakeCuMemDriver, StreamOrderedCopies, load_kv_pool
+from dataplane_fakes import FakeClock, FakeCudart, FakeCuMemDriver, StreamOrderedCopies, load_kv_pool
 
 pytestmark = pytest.mark.cpu_only
 
@@ -533,3 +533,89 @@ def test_fabric_of_names_the_nvlink_domain_or_nothing():
     assert nvml.uuids == ["GPU-1234"]
     for bad in (FakeNvml(state=1), FakeNvml(status=3), FakeNvml(cluster=bytes(16)), FakeNvml(fail=True)):
         assert kr.fabric_of("GPU-1234", nvml=bad) is None
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# CUDA events: recycled, polled (2141328: a destroy per batch cost seconds in the kernel driver)
+
+
+def check_event_reuse(events: kr.CudaEvents, rt: FakeCudart, records: int, in_flight: int) -> None:
+    """At most `in_flight` events ever created for `records` records, none destroyed while serving, every one of the
+    instance's flag set."""
+    stats = events.stats()
+    assert rt.calls.get("create", 0) <= in_flight, f"{rt.calls.get('create', 0)} events created for {records} records"
+    assert rt.calls.get("destroy", 0) == 0, f"{rt.calls.get('destroy', 0)} events destroyed while serving"
+    assert stats["created"] + stats["reused"] == records and stats["destroyed"] == 0
+    assert set(rt.created_flags) <= {events._flags}
+
+
+def cycle(events: kr.CudaEvents, records: int, in_flight: int) -> None:
+    """`records` records, at most `in_flight` out at once, each released once it ran (as BatchCopier does)."""
+    out = []
+    for i in range(records):
+        out.append(events.record(7))
+        if len(out) == in_flight:
+            events.wait(out[0])
+            events.release(out.pop(0))
+    for event in out:
+        events.wait(event)
+        events.release(event)
+
+
+def test_cuda_events_are_recycled_never_one_a_record_and_polled_without_blocking_sync():
+    rt, slept = FakeCudart(StreamOrderedCopies(), not_ready=2), []
+    events = kr.CudaEvents(runtime=rt, sleep=slept.append)
+    cycle(events, 1000, in_flight=4)
+    check_event_reuse(events, rt, 1000, in_flight=4)
+    assert events.flags == "disable_timing" and set(rt.created_flags) == {rt.cudaEventDisableTiming}
+    assert rt.calls.get("synchronize", 0) == 0  # a wait polls: no cudaEventSynchronize spins a core
+    assert events.counts["waits"] == 1000 and events.counts["polls"] == 2000 and len(slept) == 2000
+    assert max(slept) <= kr.POLL_MAX_S and min(slept) == kr.POLL_FIRST_S
+    events.close()  # the free list goes at close
+    assert rt.calls["destroy"] == 4 and not rt.live and events.stats()["free"] == 0
+
+
+def test_a_blocking_sync_pool_sleeps_in_synchronize_and_keeps_its_events_apart():
+    rt = FakeCudart(StreamOrderedCopies())
+    blocking = kr.CudaEvents(blocking=True, runtime=rt)
+    polled = kr.CudaEvents(runtime=rt)
+    cycle(blocking, 50, in_flight=2)
+    cycle(polled, 50, in_flight=2)
+    assert blocking.flags == "disable_timing|blocking_sync" and rt.calls["synchronize"] == 50
+    assert rt.created_flags == {rt.cudaEventDisableTiming | rt.cudaEventBlockingSync: 2, rt.cudaEventDisableTiming: 2}
+    assert not set(blocking._free) & set(polled._free)  # never handed across flag sets
+
+
+def test_past_its_cap_a_released_event_is_destroyed():
+    rt = FakeCudart(StreamOrderedCopies())
+    events = kr.CudaEvents(runtime=rt, keep=2)
+    out = [events.record(7) for _ in range(5)]
+    for event in out:
+        events.wait(event)
+        events.release(event)
+    assert rt.calls["destroy"] == 3 and events.counts["destroyed"] == 3 and events.stats()["free"] == 2
+
+
+def test_a_batch_copier_on_cuda_events_creates_no_event_per_batch_and_destroys_none():
+    """BatchCopier's marks through CudaEvents (its default), 200 submits of two batches each: the events of the
+    batches in flight are created once, then only reused."""
+    st = StreamOrderedCopies()
+    rt = FakeCudart(st, not_ready=1)
+    events = kr.CudaEvents(runtime=rt, sleep=lambda s: None)
+    c = kr.BatchCopier(7, engine=st, events=events, batch_pages=BATCH, max_inflight=4)
+    src, dst = Buf(2 * BATCH * PAGE), Buf(2 * BATCH * PAGE)
+    for _ in range(200):
+        d, s_, z = [dst.page(k) for k in range(2 * BATCH)], [src.page(k) for k in range(2 * BATCH)], [PAGE] * 2 * BATCH
+        c.wait(c.submit(d, s_, z))
+    check_event_reuse(events, rt, 400, in_flight=4)
+
+
+@pytest.mark.parametrize("regression", ["create_per_record", "destroy_per_release"])
+def test_with_an_event_made_per_record_put_back_the_reuse_check_fails(monkeypatch, regression):
+    if regression == "create_per_record":  # the 11-22 CudaEvents: every released event destroyed, every record new
+        monkeypatch.setattr(kr.CudaEvents, "release", lambda self, event: self._rt.cudaEventDestroy(event))
+    rt = FakeCudart(StreamOrderedCopies())
+    events = kr.CudaEvents(runtime=rt, keep=0 if regression == "destroy_per_release" else kr.KEEP_EVENTS)
+    cycle(events, 1000, in_flight=4)
+    with pytest.raises(AssertionError):
+        check_event_reuse(events, rt, 1000, in_flight=4)
