@@ -216,7 +216,8 @@ OPTS = dict(segment_blocks=SB, task_pages=8, plan_due_s=0.6, check_timeout_s=0.5
             lookup_ttl_s=8.0, plan_eta_s=0.1, gen_eta_s=0.2, win_eta_s=0.03, plan_wait_s=0.05, max_attempts=3,
             record_events=True, precopy_gibps=0.3, budget_min_gibps=0.02, quota_unit=QUOTA_UNIT,
             precopy_step_s=STEPS_S[0], quiet_period_s=0.3, quiet_s=0.02, tax_every_s=0.3, theta_every_s=0.05,
-            demand_window_s=0.3, theta_min=float(1 << 20), gen_egress_bps=3e8, gen_egress_burst=float(12 << 20))
+            demand_window_s=0.3, theta_min=float(1 << 20), gen_egress_bps=3e8, gen_egress_burst=float(12 << 20),
+            hold_valve=False)  # (the hold valve: its own world below -- these worlds' exposure is tuned without it)
 #: ... and the lazy world's: its marks (the pool's), a held request's plan every 5 steps, the held series each 10
 LAZY_OPTS = dict(lazy_low=0.10, lazy_band=0.10, lazy_recheck_s=0.05, lazy_series_s=0.1)
 FAULTS = dict(cancel_ctx=0.05, cancel_gen=0.06, tx_fail=0.06, corrupt=0.15, copy_fail=0.05, copy_slow=0.05,
@@ -730,6 +731,15 @@ class World:
     def _event(self, kind: str, e: dict) -> None:
         if kind == "lazy_select":
             return self._lazy_selected(e)
+        if kind == "selective" and e["over"] and e["private"]:  # the hold valve: a rank past its hold budget takes
+            if e["exclusive"]:  # no exclusive chain (one with nothing private moves nothing either way)
+                self.fail("hold", f"{e['rid']} went exclusive to gen rank {e['rank']}, which holds past its budget "
+                                  f"({e['private']} B private)")
+            self.count("hold_handoffs")
+        if kind == "predict" and e["held"]:  # ... and while some rank is past it, every bind's chain is inclusive
+            if e["side"] != "inclusive":
+                self.fail("hold", f"{e['rid']} was bound a candidate while a rank held past its hold budget")
+            self.count("hold_binds")
         if kind == "pull_resv_short":  # a failed pre-copy's blocks came back to a chain whose arena had no room
             self.resv_short.add(e["rid"])
         if kind == "pull_no_room" and e["rid"] in self.pulled and e["rid"] not in self.quarantined and \
@@ -2084,3 +2094,15 @@ def test_without_source_last_an_lru_world_lands_chains_on_their_source():
     """I41 ablated -- destinations by free grains alone --: chains land on their source rank's machine though
     another machine could take them, on every seed (source)."""
     assert set(_caught("I41", **LRU).values()) == {"source"}
+
+
+@pytest.mark.parametrize("seed", [s for s in SEEDS if s % 2 == 1])
+def test_a_world_with_the_hold_valve_keeps_every_invariant(seed):
+    """The hold valve on, its budget a few pages (pull seeds: P x 0.05 s): every check holds -- among them `hold`, no
+    chain exclusive to a rank past its budget and no candidate bound while some rank was past it --, and the valve
+    sent chains inclusive at their bind (their context rank wrote them)."""
+    w = World(seed, options={"hold_valve": True, "hold_s": 0.05}).run()
+    c = w.d.counts
+    assert c.get("sel_hold_predicted_chains", 0) > 0 and c.get("sel_release_chains", 0) > 0, c
+    assert w.stats.get("hold_binds", 0) > 0, w.stats  # (the `hold` check saw the valve at work)
+    assert set(w.d.stats()["hold"]) == {f"{GEN_INSTANCE}/{r}" for r in range(len(GEN_PEERS))}, w.d.stats()["hold"]

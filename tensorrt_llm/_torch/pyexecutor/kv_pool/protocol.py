@@ -203,6 +203,8 @@ FIELDS: Dict[str, Dict[str, str]] = {
                  "nixl -- its own NIXL agent over rc, not the cache transceiver's --, name, desc (hex agent "
                  "description), spans [[base, bytes, device], ...], regions {fa group: [[base, stride, size], "
                  "...]} (page p of region r at base + stride x p), page_bytes, register_s; absent: not readable), "
+                 "fa_pool_pages (a generation rank: its full-attention pool group's pages, one per block -- the "
+                 "hold valve's budget, hold_share of it; absent: the rate term alone), "
                  "fabric (a rank's NVLink domain, remote.fabric_of from NVML's nvmlDeviceGetGpuFabricInfo: {cluster: "
                  "its clusterUuid in hex, clique: its cliqueId}, the GPUs of one NVL72 rack sharing both; absent: "
                  "unknown, never guessed -- the directory maps each machine to the domain its ranks name, `domains` "
