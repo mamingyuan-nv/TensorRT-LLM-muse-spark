@@ -1181,6 +1181,7 @@ class _Req:
     partial: bool = False  # some of its pages were released while held
     generation: int = 0  # the unit's number on this rank, from `take` (its pages are immutable from then on)
     named: Optional[dict] = None  # the pages the first gen_end names, until an answer heard them
+    named_pages: int = 0  # how many of them are readable here (counted once, in numpy, at `take`)
     #: pull_lazy, while held: {pool group: pages} its cache keeps besides its prompt blocks (its decode's own
     #: full-attention pages, its window pages unless given back): they all go only when it is released whole
     extra: Optional[Dict[int, int]] = None
@@ -1510,8 +1511,9 @@ class GenPool:
             self._count("held")
             # what the first gen_end names: this rank's page of every block it still holds (-1: not held here);
             # nothing while no reader can read them
-            st.named = ({str(self.fa_group): np.where(st.blocks_state != DONE, st.pages, -1).tolist()}
-                        if self.readable else {})
+            readable = st.blocks_state != DONE
+            st.named = ({str(self.fa_group): np.where(readable, st.pages, -1).tolist()} if self.readable else {})
+            st.named_pages = int(np.count_nonzero(readable)) if self.readable else 0
             self._queue_release_locked(st)  # what landed during the decode goes at once
         if self.lazy:
             self._after_hold(st)
@@ -2340,7 +2342,7 @@ class GenPool:
             named = st.named
         fields = {} if named is None else {"generation": st.generation, "pages": named}  # the first one only
         if named:
-            self._count("gen_end_named_pages", sum(1 for p in named[str(self.fa_group)] if p >= 0))
+            self._count("gen_end_named_pages", st.named_pages)  # (no per-block Python on the pool thread)
         reply = self.directory.request("gen_end", rid=st.urid, gen=list(st.gen), **fields)
         status = reply.get("status")
         with self._lock:
