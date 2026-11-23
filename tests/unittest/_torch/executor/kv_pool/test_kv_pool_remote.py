@@ -14,8 +14,9 @@
 # limitations under the License.
 """kv_pool/remote.py on CPU: the batched copier over a stream that runs its copies only when an event after them is
 waited for (any host write into bytes a queued copy still reads or writes is a violation, I3), with the ablations
-that must fail; the in-flight bound, the drain on an error part way, the token buckets, the background importer of
-other machines' arenas, and the copies of a window page whose regions straddle two grain runs."""
+that must fail; the in-flight bound, the drain on an error part way (one nothing shows done completes nothing, I11),
+the token buckets, the background importer of other machines' arenas, and the copies of a window page whose regions
+straddle two grain runs."""
 
 __extra_import_path__ = ["."]
 
@@ -189,6 +190,93 @@ def test_a_submit_that_fails_part_way_leaves_nothing_queued_and_runs_no_callback
     t = c.submit(*one_batch(dst, src))  # the copier stays usable
     c.wait(t)
     assert t.done and not t.error
+
+
+class NoEventStream(StreamOrderedCopies):
+    """StreamOrderedCopies whose `record` raises while `broken`: a stream that takes no event (a context gone bad, an
+    event that cannot be made). Like StreamOrderedCopies it has no `synchronize` unless a test gives it one."""
+
+    broken = False
+
+    def record(self, stream):
+        if self.broken:
+            raise RuntimeError("cudaEventRecord failed: injected")
+        return super().record(stream)
+
+
+def fail_after_an_open_ticket(st: NoEventStream, c: kr.BatchCopier):
+    """Ticket `a` queued and not run; then the stream takes no event, and a second submit fails once its copies are
+    queued. Returns a, the callbacks run, and the buffers (src, a's destination, the failed submit's)."""
+    src, dst_a, dst_b = Buf(BATCH * PAGE), Buf(BATCH * PAGE), Buf(BATCH * PAGE)
+    ctypes.memmove(src.base, b"\x5a" * (BATCH * PAGE), BATCH * PAGE)
+    called = []
+    a = c.submit(*one_batch(dst_a, src), then=called.append)
+    st.broken = True
+    with pytest.raises(RuntimeError, match="cudaEventRecord failed: injected"):  # its own error, whatever the drain
+        c.submit(*one_batch(dst_b, src), then=called.append)
+    return a, called, (src, dst_a, dst_b)
+
+
+@pytest.mark.parametrize("shown_only", [True, False])
+def test_a_drain_nothing_shows_done_completes_no_open_batch(shown_only, monkeypatch):
+    """A submit fails part way on a stream that takes no event, its engine without `synchronize`: nothing shows the
+    stream drained, so nothing open counts as run (I11) -- the ticket queued before it stays not done, its callback
+    not run, the failed submit's queued copies stay guarded (the CPU may not touch their bytes). Once the stream
+    takes events again, a drain shows them all run, in stream order. Ablated (every drain counts as shown, as the
+    11-22 code had it), the earlier ticket is done and its callback ran before any of its copies did -- a premature
+    "copied" -- and `guard` lets the CPU into bytes a queued copy still writes."""
+    if not shown_only:
+        monkeypatch.setattr(kr.BatchCopier, "_not_drained", lambda self: None)
+    st = NoEventStream()
+    c = copier(st, batch_pages=BATCH, max_inflight=100)
+    assert getattr(st, "synchronize", None) is None
+    a, called, (src, dst_a, dst_b) = fail_after_an_open_ticket(st, c)
+    zeros, copied = bytes(BATCH * PAGE), b"\x5a" * (BATCH * PAGE)
+    if not shown_only:
+        assert a.done and called == [a] and dst_a.read(0, BATCH * PAGE) == zeros
+        assert c.guard(dst_b.base, PAGE) == 0
+        dst_b.write(0, b"\x01" * PAGE, st)
+        assert st.violations
+        return
+    assert not a.done and not c.done(a) and called == [] and dst_a.read(0, BATCH * PAGE) == zeros
+    assert c.pending() == 2 and c.stats["errors"] == c.stats["unconfirmed_drains"] == 1
+    with pytest.raises(RuntimeError, match="cannot be shown run .*the engine has no synchronize"):
+        c.guard(dst_b.base, PAGE)
+    assert not a.done and called == [] and c.pending() == 2
+    st.broken = False  # the stream takes events again
+    assert c.guard(dst_b.base, PAGE) == 1  # an event after every queued copy, waited for
+    assert a.done and called == [a] and c.pending() == 0 and st.pending == []
+    assert dst_a.read(0, BATCH * PAGE) == dst_b.read(0, BATCH * PAGE) == copied
+    dst_b.write(0, b"\x01" * PAGE, st)
+    t = c.submit(*one_batch(dst_a, src))  # the copier stays usable
+    c.wait(t)
+    assert t.done and not t.error and st.violations == []
+
+
+@pytest.mark.parametrize("sync", ["runs", "fails"])
+def test_a_stream_that_takes_no_event_is_drained_through_the_engines_synchronize(sync):
+    """The same failure with an engine that has `synchronize` (l1_peer CopyEngine, gen_side.DriverBatchCopy): one
+    that runs the stream shows the drain -- the earlier ticket done, every byte copied, nothing open; one that fails
+    shows nothing -- everything stays open, and the submit still raises its own error, not the synchronize's."""
+    st = NoEventStream()
+
+    def synchronize(stream):
+        if sync == "fails":
+            raise RuntimeError("cudaStreamSynchronize failed: injected 719")
+        st.wait(len(st.issued))
+
+    st.synchronize = synchronize
+    c = copier(st, batch_pages=BATCH, max_inflight=100)
+    a, called, (_src, dst_a, dst_b) = fail_after_an_open_ticket(st, c)
+    if sync == "runs":
+        assert a.done and called == [a] and c.pending() == 0 and st.pending == []
+        assert dst_a.read(0, BATCH * PAGE) == dst_b.read(0, BATCH * PAGE) == b"\x5a" * (BATCH * PAGE)
+        assert c.stats["unconfirmed_drains"] == 0
+        return
+    assert not a.done and called == [] and c.pending() == 2 and c.stats["unconfirmed_drains"] == 1
+    with pytest.raises(RuntimeError, match="synchronize: RuntimeError: cudaStreamSynchronize failed"):
+        c.drain()
+    assert not a.done and c.pending() == 2
 
 
 def test_token_buckets_per_source_card_and_per_source_machine():

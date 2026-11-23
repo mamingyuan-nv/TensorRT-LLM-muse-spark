@@ -32,7 +32,8 @@ copies with an event per batch, and the source token buckets.
   `wait(ticket)` / `then=` gate the messages (`load_done`, `copied`, the mover's tasks), `guard(range)` waits for
   every queued copy reading or writing a range before the CPU touches it, `RegionPool` frees a reusable host region
   only through `guard`, and an error part way through a submit drains the stream before it raises (phase 1's staging
-  reuse, 2113356, and 024ff7715a).
+  reuse, 2113356, and 024ff7715a) -- a drain nothing shows done (the stream takes no event and the engine cannot
+  synchronize it) completes nothing: every open batch, the failed one too, stays open (I11).
 - `SourceLimits`: one token bucket per source forwarding card (`CARD_BPS`, 25 GB/s) and one per source machine
   (`MACHINE_BPS`, 60 GB/s), each times `share`, this process's part of a source's budget; copies of this machine's
   own host arena are not limited (I9: a load is paced by its sources only, never per step). A device arena's reads
@@ -790,7 +791,8 @@ class CudaEvents:
 @dataclass(eq=False)
 class Ticket:
     """What one `BatchCopier.submit` issued. Done once its last batch's event completed (and so every copy of it, the
-    stream being in order). `error`: the submit failed part way (the stream was drained before it raised)."""
+    stream being in order). `error`: the submit failed part way (it raised after draining the stream; a drain nothing
+    could show done leaves the ticket open until a later event or drain shows its copies ran)."""
 
     id: int
     pages: int
@@ -808,7 +810,7 @@ class Ticket:
 
 @dataclass(eq=False)
 class _Batch:
-    mark: object
+    mark: object  # None: the batch a submit failed in, no event of its own (a later batch or a drain completes it)
     ticket: Ticket
     lo: np.ndarray  # byte ranges the batch reads or writes: [lo, hi)
     hi: np.ndarray
@@ -853,7 +855,7 @@ class BatchCopier:
         self._open: Deque[_Batch] = deque()
         self._ids = 0
         self.stats = {"submits": 0, "batches": 0, "copies": 0, "bytes": 0, "inflight_waits": 0, "guard_waits": 0,
-                      "rate_wait_s": 0.0, "errors": 0, "paths": {}}
+                      "rate_wait_s": 0.0, "errors": 0, "unconfirmed_drains": 0, "paths": {}}
 
     # ---- issue ----
 
@@ -864,7 +866,8 @@ class BatchCopier:
         one copy per page); batches are cut at page ends every `batch_pages` pages. `source`: the token-bucket key
         of the host memory on another machine the copies read or write. `then(ticket)` runs once every copy ran,
         on whichever thread observes it (`wait`, `done`, `guard`, `drain`, a later submit). Raises after draining
-        the stream if issuing fails part way; the ticket then carries `error`."""
+        the stream if issuing fails part way; the ticket then carries `error` (`_drain_after_error`: a drain
+        nothing shows done leaves every open batch open)."""
         d = np.asarray(dsts, dtype=np.int64).ravel()
         s = np.asarray(srcs, dtype=np.int64).ravel()
         z = np.asarray(sizes, dtype=np.int64).ravel()
@@ -895,7 +898,7 @@ class BatchCopier:
                 with self._lock:
                     ticket._callbacks = []  # they mean "every copy ran": not so for this one
                 self.stats["errors"] += 1
-                self._drain_after_error()
+                self._drain_after_error(ticket, d[start:stop], s[start:stop], z[start:stop])
                 raise
             finally:
                 self._seal(ticket)
@@ -960,7 +963,8 @@ class BatchCopier:
                 b = self._open.popleft()
                 b.complete = True
                 b.ticket._open -= 1
-                released.append(b.mark)
+                if b.mark is not None:
+                    released.append(b.mark)
                 callbacks += self._finish_if_done(b.ticket)
                 if b is batch:
                     break
@@ -972,7 +976,13 @@ class BatchCopier:
         callbacks = []
         with self._event_lock:
             if not batch.complete:
-                self._events.wait(batch.mark)
+                if batch.mark is not None:
+                    self._events.wait(batch.mark)
+                else:  # the batch a submit failed in: only a drain of the stream shows it ran
+                    why = self._not_drained()
+                    if why is not None:
+                        raise RuntimeError(f"copy ticket {batch.ticket.id}: the copies its failed submit may have "
+                                           f"queued cannot be shown run ({why})")
                 callbacks = self._complete_through(batch)
         self._run(callbacks)
 
@@ -1004,7 +1014,8 @@ class BatchCopier:
         if last is None:
             return False
         with self._event_lock:
-            callbacks = self._complete_through(last) if not last.complete and self._events.query(last.mark) else []
+            ran = not last.complete and last.mark is not None and self._events.query(last.mark)
+            callbacks = self._complete_through(last) if ran else []
         self._run(callbacks)
         with self._lock:
             return ticket.done
@@ -1028,21 +1039,47 @@ class BatchCopier:
         if last is not None:
             self._wait_batch(last)
 
-    def _drain_after_error(self) -> None:
-        """An issue failed part way: whatever reached the stream must have run before anyone reuses a buffer."""
+    def _drain_after_error(self, ticket: Ticket, d: np.ndarray, s: np.ndarray, z: np.ndarray) -> None:
+        """An issue failed part way: whatever reached the stream must have run before anyone reuses a buffer. The
+        batch it failed in (`d`, `s`, `z`: some of its copies may be queued) is open from here on, with no event of
+        its own. Once the stream is shown drained (`_not_drained`), every open batch is complete. If nothing shows
+        it, none is (I11): all stay open -- their tickets not done, their `then` callbacks not run, `guard` still
+        waiting on their bytes -- until a later event or drain shows them run (counted unconfirmed_drains)."""
+        failed = _Batch(None, ticket, np.concatenate([s, d]), np.concatenate([s + z, d + z]))
+        with self._lock:
+            self._open.append(failed)
+            ticket._open += 1
+            ticket._last = failed
         with self._event_lock:
-            try:
-                mark = self._events.record(self.stream)
-                self._events.wait(mark)
-                self._events.release(mark)
-            except Exception:  # noqa: BLE001 - the stream itself is broken: synchronize it as a last resort
-                sync = getattr(self._engine, "synchronize", None)
-                if sync is not None:
-                    sync(self.stream)
-            with self._lock:
-                last = self._open[-1] if self._open else None
-            callbacks = self._complete_through(last) if last is not None else []
+            why = self._not_drained()
+            callbacks = self._complete_through(failed) if why is None else []
+        if why is not None:
+            self.stats["unconfirmed_drains"] += 1
+            if self.stats["unconfirmed_drains"] == 1:
+                _log("error", f"stream {self.stream}: copy ticket {ticket.id} failed part way ({ticket.error}) and "
+                     f"nothing shows the stream drained after it ({why}): its copies and those of every open ticket "
+                     "stay open until an event shows them run (counted unconfirmed_drains, logged once)")
         self._run(callbacks)
+
+    def _not_drained(self) -> Optional[str]:
+        """Under self._event_lock: None once every copy queued on the stream so far is shown run -- an event of the
+        copier's own recorded after them and waited for or, if the stream takes none, the engine's `synchronize`
+        --, else why not (no `synchronize`, or it failed too)."""
+        try:
+            mark = self._events.record(self.stream)
+            self._events.wait(mark)
+            self._events.release(mark)
+            return None
+        except Exception as exc:  # noqa: BLE001 - the stream itself is broken: synchronize it as a last resort
+            why = f"{type(exc).__name__}: {exc}"
+        sync = getattr(self._engine, "synchronize", None)
+        if sync is None:
+            return f"{why}; the engine has no synchronize"
+        try:
+            sync(self.stream)
+        except Exception as exc:  # noqa: BLE001 - nothing shows the stream drained: what is open stays open
+            return f"{why}; synchronize: {type(exc).__name__}: {exc}"
+        return None
 
     def pending(self) -> int:
         with self._lock:
