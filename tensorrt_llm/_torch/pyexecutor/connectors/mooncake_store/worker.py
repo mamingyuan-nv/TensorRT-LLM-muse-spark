@@ -598,8 +598,14 @@ def scan_nonfinite(
 #: run on), and the loader queues those events on its own stream before it writes. The snapshots are taken on the
 #: executor thread; the waits are issued on the loader thread. A load falls back to the stream event when the source
 #: is missing, the request is unknown, or a page it writes is not in its snapshot (counted, by reason, in the
-#: loader's report). Store loads with host staging only; peer loads keep the stream event.
+#: loader's report). Store loads with host staging only; peer loads keep the stream event. In the unified KV pool's
+#: mode (KV_POOL_ENV) the same switch covers the pool's loads: its loader threads queue the same waits on their own
+#: streams before the pool's copies (the fallback counts go on the pool's stats line, page_wait_*), except while
+#: victim pages are on (VICTIM_PAGES_ENV): a revoked lent page's last users are not yet known to be in its ready
+#: event, so those loads keep the stream event (counted, lent_pages_unaudited).
 LOAD_WAIT_PAGES_ENV = "TRTLLM_MOONCAKE_STORE_LOAD_WAIT_PAGES"
+#: The unified pool's victim pages (kv_pool/victim.py VICTIM_ENV, "1" = on): see LOAD_WAIT_PAGES_ENV.
+VICTIM_PAGES_ENV = "TRTLLM_KV_POOL_VICTIM"
 
 #: (Placed after the non-finite scan kernel on purpose: Triton's cache key holds each kernel's starting line, so the
 #: kernel keeps gen16-main's line and a gen16-main TRITON_CACHE_DIR stays warm for it -- triton_line_check.py.)
@@ -1068,6 +1074,17 @@ class _PageWaits:
         event = torch.cuda.Event()
         event.record(stream)
         return event
+
+
+def _snapshots_cover(snapshots: Dict[int, object], targets: Dict[int, Set[int]]) -> bool:
+    """Whether every page a load writes ({layer group: page indices}) is in its request's page-storage snapshot of
+    that group: the condition for a load to wait for the snapshots' ready events instead of the executor stream
+    (LOAD_WAIT_PAGES_ENV), so that no page it writes is left out of the waits."""
+    for group, pages in targets.items():
+        snapshot = snapshots.get(group)
+        if snapshot is None or not pages.issubset(snapshot.base_page_indices):
+            return False
+    return True
 
 
 def _batched(items: Sequence, size: int):
@@ -2095,8 +2112,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
 
             def wait_ready(ready=ready, stream=stream):
                 # The pages were just allocated: their previous owner's last forward may still be queued on the
-                # executor's stream, so the copies go after the event recorded there.
-                if ready is not None:
+                # executor's stream, so the copies go after the event recorded there -- or, under
+                # LOAD_WAIT_PAGES_ENV, after each page's own ready event (its previous users), queued on this stream.
+                if isinstance(ready, _PageWaits):
+                    ready.queue_on(int(stream.cuda_stream))
+                elif ready is not None:
                     stream.wait_event(ready)
 
             pages = [(page.layer_group_id, page.block_hash, page.page_index) for page in transfers.pages]
@@ -3016,9 +3036,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         self._page_ready_source = source
         if self._load_wait_pages and source is not None and self._rank == 0:
             logger.info(
-                f"{LOAD_WAIT_PAGES_ENV}=1: an asynchronous store load waits for its pages' previous users "
-                "(KVCacheManagerV2 page ready events), not the executor stream; fallbacks are counted in the "
-                "loader report"
+                f"{LOAD_WAIT_PAGES_ENV}=1: an asynchronous {'pool' if self._kv_pool_mode else 'store'} load waits "
+                "for its pages' previous users (KVCacheManagerV2 page ready events), not the executor stream; "
+                f"fallbacks are counted in the {'pool stats line' if self._kv_pool_mode else 'loader report'}"
             )
 
     def _page_waits(self, transfers: RequestTransfers) -> Optional[_PageWaits]:
@@ -3030,11 +3050,16 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         reason = None
         snapshots = None
         targets: Dict[int, Set[int]] = defaultdict(set)
-        if not self._async_load_stagings:
+        if self._kv_pool_mode is not None:  # the pool's loader threads copy on streams of their own, no staging
+            if not getattr(self, "_pool_streams", None):
+                reason = "no_loader_stream"
+            elif os.environ.get(VICTIM_PAGES_ENV, "").strip() == "1":
+                reason = "lent_pages_unaudited"
+        elif not self._async_load_stagings:
             reason = "no_staging"
-        elif self._page_ready_source is None:
+        if reason is None and self._page_ready_source is None:
             reason = "no_source"
-        else:
+        if reason is None:
             for page in transfers.pages:
                 targets[page.layer_group_id].add(page.page_index)
             try:
@@ -3048,16 +3073,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 )
             if reason is None and snapshots is None:
                 reason = "unknown_request"
-            if reason is None:
-                for group, pages in targets.items():
-                    snapshot = snapshots.get(group)
-                    if snapshot is None or not pages.issubset(snapshot.base_page_indices):
-                        reason = "page_not_in_snapshot"
-                        break
+            if reason is None and not _snapshots_cover(snapshots, targets):
+                reason = "page_not_in_snapshot"
+        pool = self.kv_pool if self._kv_pool_mode is not None else None
         if reason is not None:
             with self._load_lock:
                 self._page_wait_fallbacks[reason] += 1
+            if pool is not None:  # on the pool's stats line; the executor thread is the only writer of these keys
+                key = f"page_wait_fallback_{reason}"
+                pool.counts[key] = pool.counts.get(key, 0) + 1
             return None
+        if pool is not None:
+            pool.counts["page_wait_loads"] = pool.counts.get("page_wait_loads", 0) + 1
         return _PageWaits(snapshots[group] for group in sorted(targets))
 
     def _page_wait_fallback_report(self) -> str:
