@@ -260,6 +260,7 @@ __all__ = [
     "Room",
     "active",
     "create_for_executor",
+    "fit_need_on",
     "free_reason",
     "is_dummy",
     "lazy_refusal",
@@ -342,6 +343,12 @@ RELEASE_WINDOW_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_WINDOW"
 #: whose holds ended (their KVCacheManagerV2 closes) and for partial releases. Off unless set (0: every such request
 #: goes in its step, as before).
 RELEASE_BUDGET_ENV = "TRTLLM_KV_POOL_GEN_RELEASE_BUDGET_MS"
+#: pull_lazy only, off unless 1 (M1 lead 11-23): a request fit-aware late binding (TLLM_ADP_GEN_FIT_BIND) leaves
+#: unbound -- it fits on no rank -- never reaches the gen-init gate, so it reports no need, and pull_lazy's watermark
+#: (10 % free) never pulls the keepers it waits behind. With this, the rank GenFitRound.reserve's rule picks runs its
+#: gate's refusal for the oldest unbound request each round (py_executor `_kv_pool_fit_need`): its missing pages go to
+#: `report_deficit` as a refused admission's (counted fit_need_reports).
+FIT_NEED_ENV = "TRTLLM_KV_POOL_GEN_FIT_NEED"
 #: A close's time a block the budget predicts with at least: the integrator's plateau on gen (clean control 2150059,
 #: 21:51-22:52: ~0.65 us a block at the start, ~0.85 after 20-30 min; 3.5 ms for a 4,100-block request). A rank's
 #: cheaper early closes do not loosen the budget; its measured median above it tightens it.
@@ -465,6 +472,11 @@ def release_window_on(writeback: str) -> bool:
     (which never releases a window at a hold anyway)."""
     default = "1" if writeback in HOLDING_WRITEBACKS else "0"
     return os.environ.get(RELEASE_WINDOW_ENV, default).strip() == "1"
+
+
+def fit_need_on(writeback: str) -> bool:
+    """FIT_NEED_ENV for `writeback`: on iff 1, and only in pull_lazy (pull pulls every keeper anyway)."""
+    return writeback == "pull_lazy" and os.environ.get(FIT_NEED_ENV, "0").strip() == "1"
 
 
 def release_budget_s() -> float:
@@ -1412,7 +1424,7 @@ class GenPool:
     calls; `gen`: (instance name, instance rank) as the context side's hand-off names this rank; `copy_thread_init`
     (the copy thread's first call: its CUDA device) and `copy_sync` (waits for the copy stream: a failed batch's
     drain) go to D2HPush; `release_budget_s`: RELEASE_BUDGET_ENV (0: off), `close_s_per_block` its prediction until
-    measured; `ablate` (tests only): GEN_ABLATIONS switched off."""
+    measured; `ablate` (tests only): GEN_ABLATIONS switched off; `fit_need`: FIT_NEED_ENV (pull_lazy only)."""
 
     def __init__(self, *, directory, layout: PoolLayout, fa_regions: Sequence[Tuple[int, int, int]], machine: str,
                  gen: Tuple[str, int], arenas, copier: BatchCopier, quota_gibps: float = 2.5, lead_s: float = 1.5,
@@ -1425,7 +1437,7 @@ class GenPool:
                  writeback: str = "d2h", groups: Optional[PoolGroups] = None, release_window: bool = False,
                  in_flight: Optional[Callable[[], Any]] = None, copy_thread_init: Optional[Callable[[], None]] = None,
                  copy_sync: Optional[Callable[[], None]] = None, release_budget_s: float = 0.0,
-                 close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = ()):
+                 close_s_per_block: float = CLOSE_S_PER_BLOCK, ablate: Sequence[str] = (), fit_need: bool = False):
         self.directory = directory
         self.layout = layout
         self.machine = str(machine)
@@ -1525,6 +1537,7 @@ class GenPool:
         self._partial_pages_step_max = 0
         self._deferred_step_max = 0
         self.ablate = frozenset(ablate)
+        self.fit_need = bool(fit_need) and writeback == "pull_lazy"  # FIT_NEED_ENV: py_executor's `_kv_pool_fit_need`
         unknown = self.ablate - set(GEN_ABLATIONS)
         if unknown:
             raise ValueError(f"unknown gen ablations {sorted(unknown)}: {GEN_ABLATIONS}")
@@ -1797,6 +1810,11 @@ class GenPool:
         if self._post_hold_on:
             self._after_hold(st)
         return True
+
+    def note_fit_need(self) -> None:
+        """py_executor's `_kv_pool_fit_need` (FIT_NEED_ENV): this rank reported the missing pages of a request
+        fit-aware late binding left unbound (its gate's refusal went to `report_deficit`)."""
+        self._count("fit_need_reports")
 
     def note_gen_init_hold(self, why: str) -> None:
         """The V2 scheduler's gen-init headroom gate held a request (executor thread; `why`: its refusal, which names
@@ -3523,6 +3541,7 @@ def create_for_executor(executor) -> Optional[GenPool]:
     groups = pool_groups(kv_cache_manager, layout.fa_groups[0]) if writeback in HOLDING_WRITEBACKS else None
     release_window = release_window_on(writeback)
     budget_s = release_budget_s()
+    fit_need = fit_need_on(writeback)
     if release_window and groups is None:
         _log("info", f"rank {rank}: {RELEASE_WINDOW_ENV}=1 is pull and pull_lazy's only; ignored with write-back "
              f"{writeback}")
@@ -3606,13 +3625,15 @@ def create_for_executor(executor) -> Optional[GenPool]:
                    spans_now=lambda: pool_spans(kv_cache_manager, device_index), step_log=step_log,
                    step_times=step_times, writeback=writeback, groups=groups, release_window=release_window,
                    in_flight=in_flight, copy_thread_init=lambda: bind_thread_device(device_index),
-                   copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s)
+                   copy_sync=lambda: engine.synchronize(copy_stream), release_budget_s=budget_s,
+                   fit_need=fit_need)
     directory.on_landed = pool.on_directory_message
     budget = f"{budget_s * 1e3:g} ms a step" if budget_s else "off"
     _log("info", f"rank {rank} on {machine} ({instance}): pre-copy quota {s.precopy_gibps:g} GiB/s = "
          f"{pool.step_pages_now} pages per {tun.step_s * 1e3:.0f} ms step, lead {s.precopy_lead_s:g} s, "
          f"{pool.template.copies_per_page} copies per page, fingerprint {layout.fingerprint()}, gen source "
-         f"{described['kind'] if described else 'none'}, write-back {writeback}, close budget {budget}"
+         f"{described['kind'] if described else 'none'}, write-back {writeback}, close budget {budget}, fit need "
+         f"{'on' if fit_need else 'off'}"
          + ("" if groups is None else f" (pool groups: full attention {groups.fa}, window {list(groups.win)}; window "
                                       f"layer groups {list(groups.window_layers)} released at holds: "
                                       f"{'on' if release_window else 'off'})"))

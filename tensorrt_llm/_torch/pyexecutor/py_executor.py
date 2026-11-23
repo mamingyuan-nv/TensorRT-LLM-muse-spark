@@ -7218,6 +7218,63 @@ class PyExecutor:
         draft = max(int(getattr(self, "max_draft_len", 0) or 0), 0)
         return gen_fit_room_of_gate(gate, gate.cap + draft)
 
+    def _kv_pool_fit_need(self, unplaced, all_rank_states,
+                          active_requests) -> None:
+        """TRTLLM_KV_POOL_GEN_FIT_NEED=1 (the unified KV pool's pull_lazy only,
+        default off): fit-aware late binding left ``unplaced`` unbound -- they
+        fit on no rank's KV room. Such a request never reaches the gen-init
+        gate, so it reports no need, and pull_lazy's watermark (10 % free)
+        never pulls the keepers it waits behind (every rank between 10 % free
+        and its size: it waits forever). The rank ``GenFitRound.reserve``'s rule
+        picks (the most room, then the fewest requests, then the lowest rank,
+        from the allgathered states: the same on every rank) runs its gen-init
+        gate's refusal for the oldest unbound request; the gate's ``on_deficit``
+        hands its missing pages and free pages to the pool's
+        ``report_deficit``, as a refused admission's. The other ranks do
+        nothing; no collective."""
+        pool = getattr(self, "_kv_pool_gen", None)
+        if pool is None or not getattr(pool, "fit_need", False) or not unplaced:
+            return
+        from types import SimpleNamespace
+        known = [s for s in all_rank_states if s.kv_room_pages >= 0]
+        if not known:
+            return
+        pick = min(known,
+                   key=lambda s: (-s.kv_room_pages, s.num_active_requests,
+                                  s.rank))
+        if pick.rank != self.dist.tp_rank:
+            return
+        build = getattr(self.scheduler, "_gen_init_headroom", None)
+        if build is None:
+            return
+        try:
+            gate = build(active_requests)
+        except Exception:  # a hint for the pool, never a new failure
+            return
+        if gate is None:
+            return
+        mgr = self.kv_cache_manager
+        extra = int(
+            getattr(mgr, "_kv_alloc_extra_tokens",
+                    getattr(mgr, "num_extra_kv_tokens", 0)) or 0)
+        for req in active_requests:
+            if req.state == LlmRequestState.DISAGG_GENERATION_INIT:
+                d = get_draft_token_length(req)
+                gate.commit(req, req.prompt_len + d + extra, d)
+        draft = max(int(getattr(self, "max_draft_len", 0) or 0), 0)
+        item = unplaced[0]
+        request = getattr(item, "request", None)
+        prompt = int(getattr(request, "num_input_tokens", 0) or 0) or len(
+            getattr(request, "input_token_ids", None) or ())
+        max_new = getattr(request, "max_tokens", None)
+        waiting = SimpleNamespace(
+            py_request_id=int(getattr(item, "id", -1)),
+            py_max_new_tokens=max_new if isinstance(max_new, int) else None,
+            prompt_len=prompt, get_num_tokens=lambda beam=0: prompt)
+        gate.on_deficit = pool.report_deficit
+        if gate.refusal(waiting, prompt + draft + extra, draft) is not None:
+            pool.note_fit_need()
+
     def _note_gen_fit(self, num_unplaced: int, room: List[int]) -> None:
         """Fit-aware late binding engagement: first hold (INFO), then a
         summary every 2,000 rounds that held requests back."""
@@ -7392,6 +7449,8 @@ class PyExecutor:
                     if unplaced:
                         waiting_queue.prepend_requests(unplaced)
                         self.num_fetch_requests -= len(unplaced)
+                        self._kv_pool_fit_need(unplaced, all_rank_states,
+                                               active_requests)
                     self._note_gen_fit(
                         len(unplaced),
                         [s.kv_room_pages for s in all_rank_states])
