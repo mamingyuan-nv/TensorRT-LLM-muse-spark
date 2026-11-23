@@ -322,9 +322,13 @@ def test_the_stats_line_shows_the_time_and_every_arenas_fill():
     st = p.d.stats()
     assert abs(st["t"] - time.time()) < 60 and set(st["arenas"]) == {"m0/0", "m1/0"}
     assert st["arenas"]["m0/0"] == {"free": 128, "total": 128, "reserved": 0, "fill": 0.0, "inflow_Bps": 0,
-                                    "evict_p10_s": None, "evict_p50_s": None}
+                                    "inflow_bytes": 0, "evict_p10_s": None, "evict_p50_s": None}
+    assert st["machines"]["m0"] == {"fill": 0.0, "inflow_bytes": 0, "pull_bytes": 0, "loopback_bytes": 0,
+                                    "loopback_share": None} and st["pull_loopback_share"] is None
     handed(p)
-    assert p.d.stats()["arenas"]["m0/0"]["free"] < 128  # the window
+    st = p.d.stats()
+    assert st["arenas"]["m0/0"]["free"] < 128 and st["arenas"]["m0/0"]["inflow_bytes"] == 14 * kp.GRAIN_BYTES
+    assert st["machines"]["m0"]["fill"] == st["arenas"]["m0/0"]["fill"] > 0  # the window
 
 
 def reserved(p: Pool) -> int:
