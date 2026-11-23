@@ -90,6 +90,7 @@ from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
 from .gpu_keepalive import GpuKeepalive
+from . import serving_jit as _serving_jit
 from .guided_decoder import GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
 from .handle_logits import HandleLogits
@@ -1974,8 +1975,14 @@ class PyExecutor:
                 # Worker ready (warm-up done): the idle GPU keepalive starts on every role (TRTLLM_GPU_KEEPALIVE=1;
                 # gpu_keepalive.py). Rank-local, no collective.
                 keepalive = getattr(self, "_gpu_keepalive", None)
+                if keepalive is not None and not self.is_warmup and _serving_jit.warmup_enabled():
+                    keepalive.warm()  # TLLM_MUSESPARK_ROUTER_WARMUP: its spin kernel loaded before serving
                 if keepalive is not None and not self.is_warmup:
                     keepalive.start_idle(os.environ.get(DEPLOYMENT_ROLE_ENV, ""))
+                # TLLM_SERVING_JIT_DETECT=1 (serving_jit.py, default off): from here on every Triton specialization
+                # first used in this process is logged and counted (run criterion: 0).
+                if not self.is_warmup:
+                    _serving_jit.arm_from_env(self.global_rank)
                 try:
                     self.event_loop()
                 finally:

@@ -315,6 +315,8 @@ class Dep8MoE(MuseSparkOpenMoE):
         ``_d8_router_large_above``), decided from the rows
         of the call (the bucket's under a prefill graph); every other row count, and a call
         the ops do not take, the built-in ``router_logits``."""
+        if getattr(self, "_router_warmup", False) and ops_warm_pending(self, hidden_states):
+            self._d8_warm_router_once(hidden_states.device)
         ops = self._d8_router_ops
         rows = hidden_states.shape[0]
         if (
@@ -328,6 +330,24 @@ class Dep8MoE(MuseSparkOpenMoE):
                 return small(hidden_states, self.router.weight, self.metap_multiplier, self._d8_pdl)
             return large(hidden_states, self.router.weight, self.metap_multiplier)
         return self.router_logits(hidden_states)
+
+    def _d8_warm_router_once(self, device: torch.device) -> None:
+        """TLLM_MUSESPARK_ROUTER_WARMUP=1: the first eager ``_d8_router`` call of this process on this device (the
+        executor's start-up warm-up) calls it once for every row count 1.._router_warmup_rows on a scratch input, so
+        every specialization of the paths it picks (``router_bf16x3`` at 3..32 rows, ``router_bf16x3_large`` -- the
+        CuTe BF16x3 GEMM's tile buckets and its split-K reduce's block sizes -- above the band, the built-in router
+        elsewhere) is compiled or loaded before serving (RW 2146340: they were still first used 40 minutes in). Never
+        inside a CUDA graph capture or torch.compile, never twice per device; outputs are discarded."""
+        from tensorrt_llm._torch.models.modeling_musespark_open import warm_router_rows
+
+        _D8_ROUTER_WARMED.add(device.index)
+        self._d8_router_warming = True
+        try:
+            seconds = warm_router_rows(self._d8_router, device, self._router_warmup_rows)
+        finally:
+            self._d8_router_warming = False
+        logger.info(f"{TAG} dep8 router warm-up: every row count 1..{self._router_warmup_rows} through the flat "
+                    f"chain's router in {seconds:.2f} s on cuda:{device.index}")
 
     def _d8_routing(self, logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-8 ids (int32) and their renormalized weights in the leaf's routing-scale dtype:
@@ -596,6 +616,20 @@ FAST_ROUTE_MAX_ROWS = 128
 
 #: ``router_bf16x3``'s two bands: the 3..32-row op and the op above 128 rows.
 ROUTER_SMALL_ROWS = (3, 32)
+#: Devices whose ``_d8_router`` paths this process warmed (``Dep8MoE._d8_warm_router_once``).
+_D8_ROUTER_WARMED: set = set()
+
+
+def ops_warm_pending(moe, hidden_states: torch.Tensor) -> bool:
+    """Whether ``moe._d8_router`` should warm its paths now: on CUDA, not warming already, not under a CUDA graph
+    capture or torch.compile, and not done on this device."""
+    return (
+        hidden_states.is_cuda
+        and not getattr(moe, "_d8_router_warming", False)
+        and hidden_states.device.index not in _D8_ROUTER_WARMED
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    )
 ROUTER_LARGE_ABOVE = 128
 
 
