@@ -63,6 +63,9 @@ Checked at the moment it happens:
   unsigned  a generation rank pre-copies as its request's own no block its writer did not give its mover to sign
             -- one it loaded, its save dedupe left out or found no ring grains for -- unless it moved there with
             its signatures; every block from a hand-off's signed_from on is one its writer signs (I22)
+  drain     a generation rank says a task drained (`copied` drained, `lost` drained) only once nothing it queued for
+            it can still write its grains -- else the directory frees grains a late D2H copy lands in (I11; smoke
+            2143404). Every seed has one failure that leaves a piece queued (GEN_UNDRAINED_STEP).
 At the end (a drain without new turns): no request is stuck on either side, no generation rank holds pages,
 nothing is quarantined, every landing pad slice is back, no grain is orphaned, nothing the host holds is unreachable
 or stranded (Directory.orphan_bytes, reachability).
@@ -223,6 +226,15 @@ PLANNED_EACH = 2
 #: planned (I20), a load behind its landing (I3).
 PLANNED_EXTRA = ("late_handoff", "late_handoff", "slow_load", "nan", "nan")
 FORCED_STEPS = {"land_flip": (60, 140, 220), "gen_copy_fail": (80, 160, 240)}
+#: A drain step from which a client of its own turns once (a short decode on a chain nobody else writes, on a context
+#: rank free for it); once its pre-copy is planned, its generation rank's next batch fails after its first piece reached
+#: the stream, and the drain's own event cannot be made (2143404's copy thread could make none), so the piece stays
+#: queued (`FlakyRecord`) -- the rank may say drained only once its copy_sync ran it (the drain check). On every seed,
+#: by construction (`_undrained_step`); in the drain, so no live trajectory moves for it.
+GEN_UNDRAINED_STEP = 10
+#: The world's own ablations, beside the directory's invariants: `gen_unconfirmed_drain` -- the generation ranks'
+#: pools have no copy_sync and report a failed batch drained without its stream drained (as before 6df373caee).
+WORLD_ABLATIONS = ("gen_unconfirmed_drain", )
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
 #: Steps a returning session starts: an earlier session's whole chain again, looked up long after its ends were made
@@ -529,7 +541,7 @@ class MoverSim:
 
 class Session:
     __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe",
-                 "m4_cancel", "lazy_burst")
+                 "m4_cancel", "lazy_burst", "undrained")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -540,6 +552,7 @@ class Session:
         self.m4_probe: Optional[List[bytes]] = None  # M4_PROBE_STEP's client: the chain its first turn computed
         self.m4_cancel = False  # ... the one whose continuing turn is cancelled at its verdict (I33)
         self.lazy_burst = False  # LAZY_BURST_STEP's clients: handed off to generation rank 0
+        self.undrained = False  # GEN_UNDRAINED_STEP's client: its rank's batch after its plan fails, undrainable
 
 
 class Turn:
@@ -684,7 +697,8 @@ class GenRank:
         world.gen_source.hbm[("g", rank)] = self.device  # what the context machines' movers pull
         link = gs.GenDirectory(self.client, timeout_s=0.05)
         self.client.on_message = link.pushed
-        copier = kr.BatchCopier(300 + rank, engine=self.stream, events=self.stream, batch_pages=64, max_inflight=4)
+        self.events = FlakyRecord(self.stream)
+        copier = kr.BatchCopier(300 + rank, engine=self.stream, events=self.events, batch_pages=64, max_inflight=4)
         arenas = kr.RemoteArenas(machine, device=None, start=False)
         arenas.set_local(world.arenas[machine])
         self.kvm = FakeKvManager(world, rank, self.device, **({"win_slots": LAZY_WIN_SLOTS} if world.lazy else {}))
@@ -697,11 +711,41 @@ class GenRank:
                                                        retry_s=STEP,
                                                        retry_max_s=4 * STEP),
                                threads=False, clock=lambda: world.t, wall=lambda: world.t, strict=False,
-                               pool_pages=GEN_SLOTS, source=Readable(), **(lazy if world.lazy else {}))
+                               pool_pages=GEN_SLOTS, source=Readable(), **(lazy if world.lazy else {}),
+                               copy_sync=None if "gen_unconfirmed_drain" in world.ablate else self.drain_stream)
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
         self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
         self.frozen_until = 0.0  # no step of this rank before then (`World._nan_plan_pause`)
+        self.undrained_armed = False  # its next batch fails undrainable (`World._undrained_plan`)
+
+    def drain_stream(self) -> None:
+        """The pool's copy_sync: every copy queued on this rank's stream runs (cuStreamSynchronize)."""
+        self.stream.wait(len(self.stream.issued))
+
+
+class FlakyRecord:
+    """A generation rank's copy stream as its copier's events (StreamOrderedCopies), whose `record` raises while `fail`
+    is set -- the event of BatchCopier's drain after a failed issue, as 2143404's copy thread could make none: the
+    copier cannot drain, and what reached the stream stays queued until the stream next runs."""
+
+    def __init__(self, stream: StreamOrderedCopies):
+        self.stream, self.fail = stream, 0
+
+    def record(self, stream):
+        if self.fail:
+            self.fail -= 1
+            raise RuntimeError("cudaEventCreateWithFlags failed: 2")
+        return self.stream.record(stream)
+
+    def wait(self, mark):
+        return self.stream.wait(mark)
+
+    def query(self, mark):
+        return self.stream.query(mark)
+
+    def release(self, mark):
+        return self.stream.release(mark)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -735,7 +779,8 @@ class World:
         self.peers: Dict[str, object] = {}
         self.links = Links(self)
         self.gibps = gibps_for(4, STEP)
-        self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t, ablate=self.ablate,
+        self.d = kd.Directory(self.fp, clock=lambda: self.t, wall=lambda: self.t,
+                              ablate=self.ablate - frozenset(WORLD_ABLATIONS),
                               precopy_gibps=self.gibps, load_is_move=self.m4, **OPTS,
                               **(LAZY_OPTS if self.lazy else {}))
         self.readbacks: Dict[str, List[bool]] = {}  # rid -> its read-backs' verdicts, as the movers answered them
@@ -753,6 +798,8 @@ class World:
         self.hold_nan: set = set()  # requests whose NaN refusal waits for their pre-copy to be planned (I20)
         self.nan_paused: Dict[str, "GenRank"] = {}  # ... whose rank pauses until the refusal's answer reached it
         self.nan_waiting: Optional[Session] = None  # NAN_AFTER_PLAN_STEP's client, until a context rank is free
+        self.undrained: Optional[Session] = None  # GEN_UNDRAINED_STEP's client, until it started
+        self.undrained_rid: Optional[str] = None  # ... its request, once it started
         self.m4_probes: List[Session] = []  # M4_PROBE_STEP's clients (the M4 arm with d2h)
         self.nan_heard: set = set()  # ... whose refusal reached the directory
         #: (rid, grant) -> the host grains a bind gave a context rank to read, until its load_done (or its lost)
@@ -911,6 +958,25 @@ class World:
         if peer is not None:
             peer.pushed(msg, payload)
 
+    def _undrained_step(self) -> None:
+        """GEN_UNDRAINED_STEP's client: made at that drain step, started at the first step a context rank is free for
+        its chain (`_free_ctx`: none of its blocks unsigned, so its hand-off gives its rank a pre-copy)."""
+        if self.step_no == self.steps + GEN_UNDRAINED_STEP:
+            self.undrained = self._new_session([], self.t, extra=SB)  # a chain nobody else writes
+            self.undrained.turns, self.undrained.undrained = 1, True
+        if self.undrained is not None:
+            c = self._free_ctx(SB)
+            if c is not None:
+                s, self.undrained = self.undrained, None
+                self._start(s, ctx=c)
+
+    def _undrained_plan(self, rid: str, out) -> None:
+        """... and the plan answer that gives its request tasks arms its rank: the next batch it issues fails, with its
+        first piece queued and no event for the drain."""
+        r = self.turns.get(int(rid)) if rid == self.undrained_rid else None
+        if r is not None and r.gen is not None and any(m.get("tasks") for dest, m, _ in out if dest == r.gen.peer):
+            r.gen.undrained_armed, self.undrained_rid = True, None
+
     def _nan_plan_pause(self, rid: str, out) -> None:
         """NAN_AFTER_PLAN_STEP's request (I20, by construction): the plan answer that gives it tasks pauses its rank --
         none of them can be issued -- until the directory's answer to its NaN refusal reached it (NAN_PAUSE_S at
@@ -941,6 +1007,8 @@ class World:
         tomb = rid in self.d.tombs
         e = {"t": self.t, "kind": "msg", "msg": json.dumps(msg, default=str), "payload": bytes(payload).hex()}
         landing = self._landing_parts(msg)  # a landing's objects, before the report changes them
+        if src.startswith("gen:") and op in ("copied", "lost") and msg.get("drained"):
+            self._check_drained(src, msg)
         out = self.d.handle(msg, payload)
         e["out"] = out_digest(out)
         self.trace.append(e)
@@ -970,10 +1038,32 @@ class World:
             self.lazy_ended.setdefault(rid, self.t)
         if op == "precopy_plan":
             self._nan_plan_pause(rid, out)
+            self._undrained_plan(rid, out)
         self._after(out)
         if self.lazy:
             self._check_pulls(out)
         return out
+
+    def _check_drained(self, src: str, msg: dict) -> None:
+        """drain (I11): a generation rank says tasks drained -- `copied` drained, `lost` drained -- only once nothing
+        it queued for them can still write their grains (the directory frees them now)."""
+        g = self.gen_by_peer.get(src)
+        if g is None or not g.stream.pending:
+            return
+        if msg["op"] == "copied":
+            tasks = [self.d.tasks.get(int(x)) or self.d.retired.get(int(x)) for x in msg.get("drained") or ()]
+        else:
+            rid = str(msg.get("rid"))
+            tasks = [t for t in list(self.d.tasks.values()) + list(self.d.retired.values()) if t.rid == rid]
+        ranges = [(self.arenas[h.machine].address(Grains(h.machine, h.arena.numa, seg, off, n)), n * GRAIN_BYTES, t.tid)
+                  for t in tasks if t is not None and t.writer == src
+                  for h in [h for _, h in t.parts] + list(t.dropped) if h.state != kp.G_FREE  # (freed: not its now)
+                  for seg, off, n in h.runs]
+        for dst, _src, n in g.stream.pending:
+            for a, m, tid in ranges:
+                if dst < a + m and a < dst + n:
+                    self.fail("drain", f"{src} said task {tid} drained ({msg['op']}) while its copy into {dst:#x} is "
+                                       "still queued on its stream: the directory frees grains a late write lands in")
 
     def _landing_parts(self, msg: dict) -> list:
         """A mover's landing report (`landed` of a pre-copy, `win_landed` of a window write): the objects its task
@@ -1286,6 +1376,9 @@ class World:
             t.max_new = 2 if s.turns > 1 else 60  # a short answer first; then a long decode: its chain exclusive
         elif s.lazy_burst:
             t.max_new = LAZY_BURST_DECODE
+        elif s.undrained:
+            t.max_new = 2  # its decode ends at once: its pre-copy is planned right after its hand-off
+            self.undrained_rid = t.drid
         elif len(self.turns) % 3 == 0 and self.fault_plan:
             t.fault = self.fault_plan.pop()
         else:
@@ -1613,11 +1706,20 @@ class World:
         if self.rng.random() < FAULTS["gen_copy_fail"] / 4 or (
                 self.step_no in FORCED_STEPS["gen_copy_fail"] and g is self.gen[self.step_no % len(self.gen)]):
             g.stream.fail_on_call = g.stream.calls + 1
+        armed = g.undrained_armed
+        calls = g.stream.calls
+        if armed:  # the next copy fails with its first piece queued, and the drain's event cannot be made
+            g.stream.fail_on_call, g.events.fail = calls + 1, 1
         g.pool.pump_copies(wait=False)
         g.pool.pump()
         g.pool.pump_copies(wait=True)
         g.pool.pump()
         g.stream.fail_on_call = None
+        if armed:
+            g.events.fail = 0
+            if g.stream.calls > calls:  # a batch of this rank took it
+                g.undrained_armed = False
+                self.count("gen_undrained_faults")
 
     def _gen_free(self, g: GenRank, rid: int) -> None:
         """The generation rank frees the request's pages (the next owner writes over them at once)."""
@@ -1751,6 +1853,7 @@ class World:
             self.nan_waiting = nan
         if self.nan_waiting is not None:
             self._nan_after_plan_start()
+        self._undrained_step()
         if self.m4 and not self.lazy:
             self._m4_probe_step()
         if self.lazy and self.step_no == self.steps + LAZY_BURST_STEP:
@@ -1799,7 +1902,8 @@ class World:
         path = os.path.join(os.environ.get(TRACE_DIR_ENV) or tempfile.gettempdir(), name)
         with open(path, "w") as f:
             f.write(json.dumps({"kind": "world", "seed": self.seed, "topology": self.topology,
-                                "ablate": sorted(self.ablate), "fingerprint": self.fp, "gibps": self.gibps,
+                                "ablate": sorted(self.ablate - frozenset(WORLD_ABLATIONS)), "fingerprint": self.fp,
+                                "gibps": self.gibps,
                                 "opts": OPTS, "why": why}) + "\n")
             for e in self.trace:
                 f.write(json.dumps(e, default=str) + "\n")
@@ -1914,8 +2018,10 @@ EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes
 
 
 def nan_after_plan_hit(w: "World") -> bool:
-    """NAN_AFTER_PLAN_STEP's construction held: its rank paused at its plan, its refusal came while it was planned."""
-    return w.stats.get("nan_plan_paused") == 1 and w.stats.get("nan_refused_planned") == 1
+    """NAN_AFTER_PLAN_STEP's construction held: its rank paused at its plan, its refusal came while it was planned;
+    and GEN_UNDRAINED_STEP's undrainable failure was taken."""
+    return (w.stats.get("nan_plan_paused") == 1 and w.stats.get("nan_refused_planned") == 1
+            and w.stats.get("gen_undrained_faults") == 1)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -2169,6 +2275,20 @@ NOT_EVERY_SEED = {"I31": "the pull_lazy arm's destinations are roomy (every move
                   "I40": "few allocations here choose among arenas (a context machine's one NUMA node, pre-copies on "
                          "their GPU's): the directory world's LRU world catches it on every seed",
                   "I41": "the d2h arms pull nothing: the directory world's LRU world catches it on every seed"}
+
+
+def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_seed():
+    """The failure path before 6df373caee (`gen_unconfirmed_drain`: no copy_sync): GEN_UNDRAINED_STEP's failed batch,
+    whose drain could make no event, is reported drained while its piece is still queued on the rank's stream -- the
+    drain check catches it on all eight seeds (with copy_sync the world is clean: the g1 / dep16 tests)."""
+    missed = []
+    for seed in SEEDS:
+        try:
+            World(seed, ablate={"gen_unconfirmed_drain"}).run()
+            missed.append(seed)
+        except Violation as v:
+            assert v.check == "drain", v
+    assert not missed, f"a drain reported unconfirmed went uncaught on seeds {missed}"
 
 
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
