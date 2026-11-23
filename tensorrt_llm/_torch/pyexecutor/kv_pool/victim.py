@@ -90,10 +90,11 @@ class VictimRow:
     window's its own unit (`VictimBook.units_of`). `readers`: the open grants that read it (a bind answered its
     slots, its load_done not in yet): while there are any, neither an eviction nor a replacement voids it, and a row
     that leaves the tables otherwise (`dropped`) keeps its pages lent until the last of them is done."""
-    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens", "readers", "dropped")
+    __slots__ = ("key", "kind", "peer", "group", "slots", "first_gens", "readers", "dropped", "obj")
 
-    def __init__(self, key: bytes, kind: str, peer: str, group: int, slots: List[Tuple[int, int, int]]):
+    def __init__(self, key: bytes, kind: str, peer: str, group: int, slots: List[Tuple[int, int, int]], obj=None):
         self.key, self.kind, self.peer, self.group, self.slots = key, kind, peer, group, slots
+        self.obj = obj  # the segment or window it holds: a drop of another object with the same key is not its
         self.first_gens = None  # for the I28 ablation: the generations of the slots' first landing
         self.readers = 0
         self.dropped = False
@@ -347,7 +348,7 @@ class VictimBook:
         for kind, key, row, o, _ in current:
             slots = [(int(t[0]), int(t[1]), int(t[2])) for t in o["slots"]]
             group = d.fa_group if kind == "seg" else d.win_group
-            vr = VictimRow(key, kind, peer, group, slots)
+            vr = VictimRow(key, kind, peer, group, slots, row)
             vr.first_gens = [self.seen_gens.setdefault((peer, group, sl), gen) for sl, gen, _ in slots]
             self.rows[key] = vr
             lender = self.lenders.get(peer)
@@ -397,13 +398,16 @@ class VictimBook:
     def held(self, key: bytes) -> Optional[VictimRow]:
         return self.rows.get(key)
 
-    def drop(self, key: bytes) -> None:
-        """`key`'s row leaves the directory's tables (`_drop_seg` / `_drop_win`: superseded, voided, lost with its
-        request...): its pages go back to the lender -- once no open grant reads them (as a host copy's grains wait for
-        their readers, `_let_go`); until then they stay lent, counted in the lender's room and cap."""
-        row = self.rows.pop(key, None)
-        if row is None:
+    def drop(self, obj) -> None:
+        """`obj` (a segment or window) leaves the directory's tables (`_drop_seg` / `_drop_win`: superseded, voided,
+        lost with its request...): the row holding it -- that object, not another with its key (a duplicate request's
+        own window) -- gives its pages back to the lender, once no open grant reads them (as a host copy's grains wait
+        for their readers, `_let_go`); until then they stay lent, counted in the lender's room and cap."""
+        key = obj.key
+        row = self.rows.get(key)
+        if row is None or row.obj is not obj:
             return
+        del self.rows[key]
         lender = self.lenders.get(row.peer)
         if lender is not None:
             lender["keys"].discard(key)
@@ -433,7 +437,7 @@ class VictimBook:
         row = self.rows.get(s.key)
         if row is None:
             return
-        tail = VictimRow(t.key, "seg", row.peer, row.group, row.slots[k:])
+        tail = VictimRow(t.key, "seg", row.peer, row.group, row.slots[k:], t)
         tail.first_gens = row.first_gens[k:] if row.first_gens is not None else None
         tail.readers = row.readers  # every grant reading the row reads both halves (Directory._split lists them)
         row.slots = row.slots[:k]

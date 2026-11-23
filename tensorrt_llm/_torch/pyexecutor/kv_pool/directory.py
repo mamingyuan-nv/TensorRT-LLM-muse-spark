@@ -1984,7 +1984,7 @@ class Directory:
             return
         w.state = LEAVING
         if self.victims is not None:
-            self.victims.drop(w.key)  # a lent window goes back to its lender
+            self.victims.drop(w)  # a lent window goes back to its lender (this window: not another of its key)
         if w.task is not None:
             self._drop_part(w.task, w)
         self._let_go(w.host)
@@ -2014,7 +2014,7 @@ class Directory:
                 tid = self._unplan(t)
             self._release(s, tid, False)  # the pool gave these blocks up: release them (once nobody reads them)
         if s.owner == VICTIM and self.victims is not None:
-            self.victims.drop(s.key)  # its lent pages go back to the lender
+            self.victims.drop(s)  # its lent pages go back to the lender
         self._let_go(s.host)
         s.host = None
 

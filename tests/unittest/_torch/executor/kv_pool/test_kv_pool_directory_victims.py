@@ -429,6 +429,42 @@ def test_a_victim_row_dropped_under_an_open_read_keeps_its_pages_until_the_read_
     assert all(lend.gen.get((WIN, sl), 0) == g0 + 1 for sl, g0 in win_slots)  # given back now
 
 
+def test_a_duplicate_requests_window_drop_leaves_the_live_units_lent_window_alone():
+    """(review repro G) r1 and r2 prefill the same chain and both bind before either hands off; r1's end registers
+    (unit u) and u is lent whole; r2's hand-off finds the end registered and drops r2's own window, keyed like u's
+    lent window: only that window object goes -- u keeps its lent window, and the next turn reads it from there."""
+    p = pool()
+    lend = Lender(p, fa=64, win=32)
+    c = chain("a", 8)
+    p.lookup("r1", c)
+    b1, _ = p.bind("r1", 0, mode="copy")
+    p.lookup("r2", c)
+    b2, _ = p.bind("r2", 0, mode="copy")
+    p.sign("r1", c, 0, 8)
+    p.win("r1", b1["write"])
+    for t in b1["fa_write"]:
+        p.copied("r1", [t[0]], gen=0)
+        p.land(t[0])
+    p.handoff("r1", c, 0)
+    p.gen_end("r1")
+    u = p.unit(c, 8)
+    p.tick(0.1)
+    lend.serve()
+    assert u is not None and u.win.host is None and p.d.victims.held(u.win.key) is not None
+    p.sign("r2", c, 0, 8)
+    if b2.get("write"):
+        p.win("r2", b2["write"])
+    for t in b2.get("fa_write") or []:
+        p.copied("r2", [t[0]], gen=0)
+        p.land(t[0])
+    p.handoff("r2", c, 0)
+    lend.serve()
+    assert p.d.counts.get("unit_duplicate") and p.unit(c, 8) is u and p.d.victims.held(u.win.key) is not None
+    p.lookup("r3", chain("a", 12, c))
+    b3, _ = p.bind("r3", 8, mode="copy")
+    assert b3["status"] == "ok" and b3["victim_win"] is not None and not b3.get("wait")
+
+
 def test_a_victim_move_leaves_a_chains_reservation_alone():
     """(review repro D) A victim moves out of the arena that holds a pulled chain's reservation: the reservation is
     the same, the chain lands whole into it, nothing reserved or orphaned after."""
