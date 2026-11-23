@@ -19,8 +19,9 @@ reservation, each pass's metadata and copy-on-save (the full-attention pages int
 snapshot), the hand-off, or the release before one.
 
 The budget, per request, counted rather than only timed (deterministic: one thread, the world's clock):
-  ops         every bytecode the executor-thread hooks run (sys.settrace opcode events) and every C function they call
-              (sys.setprofile): at most OPS_PER_BLOCK per block; a 4k-block request at most LINEAR_SLACK x 4 times a
+  ops         every bytecode the executor-thread hooks run and every C function they call (sys.monitoring's
+              INSTRUCTION and CALL events, on the hooks' thread): at most OPS_PER_BLOCK per block, every block's
+              hash in the gate seen by the count; a 4k-block request at most LINEAR_SLACK x 4 times a
               1k-block one, and its costliest pass at most LINEAR_SLACK times the 1k one's (a pass is CHUNK_BLOCKS
               blocks either way: O(blocks) a request, never O(blocks) a pass)
   messages    what the rank sends the directory for the request: at most MESSAGES_PER_REQUEST, whatever its length
@@ -54,6 +55,7 @@ import io
 import math
 import pstats
 import sys
+import threading
 import time
 from collections import defaultdict
 from types import SimpleNamespace
@@ -81,6 +83,13 @@ BAD = -1
 CHUNK_BLOCKS = 256  # one 8192-token chunk of the production layout (32 tokens a block)
 BIG_SEG = 160 << 20  # arena segments of 320 grains: a pass's ring and check area fit one, as on a production arena
 OPS_PER_BLOCK = 1200  # bytecodes and C calls a block, every hook of the request together (measured 11-22: see the test)
+#: The gate hashes the chain (BlockHashChain.extend: keys._digest once a block, on the executor thread); the count
+#: must have seen every one of those calls, or it missed the chain's hashing. sys.settrace's opcode events, this
+#: test's counter before, were not exact -- a loop's bytecodes were reported only some time into it, differently on
+#: 3.12 and 3.14 (job 2155687, Python 3.12: the first 1k gate of the process counted 4,514 ops, every later one
+#: 63,312; a standalone loop of 100 hashes counted 201 ops on 3.14, 2,124 under sys.monitoring on both)
+#: sys.monitoring's tool id for the count (not the debugger's, coverage's, profiler's -- cProfile's -- or optimizer's)
+OPS_TOOL = 4
 LINEAR_SLACK = 1.25
 MESSAGES_PER_REQUEST = 4  # lookup, bind, hand-off (or lost): measured 3
 MOVER_POSTS_PER_PASS = 2  # the pass's full-attention range, the window snapshot in the last
@@ -97,18 +106,22 @@ TIMELINE_PASS_EXTRA = 150
 #: Increment 2's tree sample (ctx_side.CtxPool.after_launch): operations a gap after a launch costs the executor thread
 #: at most -- outside a window (one clock read) and inside one (one chain's walk, the C++ call stood in for, and the
 #: window's last queueing its question for the directory thread), whatever the chains' lengths (measured 11-22)
-DUP_IDLE_OPS = 40
+DUP_IDLE_OPS = 80  # (exact counts, 11-23: 54; settrace had counted under 40)
 DUP_GAP_OPS = 400
 
 
 class Ops:
     """The executor-thread hooks of one request, by name: their operations (`count`: every bytecode they run and every
-    C function they call) or their wall time; `active` while one runs (the copier's waits count only then)."""
+    C function they call, on the calling thread -- sys.monitoring's INSTRUCTION events and its CALL events of
+    callables without bytecode, exact from the first instruction on every Python version that has it; sys.settrace
+    / sys.setprofile before 3.12) or their wall time; `active` while one runs (the copier's waits count only then)."""
 
     def __init__(self, count: bool = False):
         self.count = bool(count)
         self.ops = defaultdict(int)
         self.wall = defaultdict(float)
+        self.calls = defaultdict(list)  # name -> each call's wall time (s)
+        self.hashed = 0  # keys._digest calls counted (the chain's hashing: one a block)
         self.passes = 0
         self.pass_ops = []  # each pass's operations
         self.pass_wall_max = 0.0
@@ -129,20 +142,58 @@ class Ops:
         if event == "c_call":
             self._n += 1
 
+    def _start(self) -> None:
+        mon = getattr(sys, "monitoring", None)
+        if mon is None:
+            sys.settrace(self._frame)
+            sys.setprofile(self._c_call)
+            return
+        me = threading.get_ident()
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.keys import _digest
+
+        def instruction(code, offset):
+            if threading.get_ident() == me:
+                self._n += 1
+
+        def call(code, offset, callable_, arg0):
+            if threading.get_ident() != me:
+                return
+            if callable_ is _digest:
+                self.hashed += 1
+            if not hasattr(callable_, "__code__"):
+                self._n += 1  # a C function (a Python one's bytecodes count as instructions)
+
+        if mon.get_tool(OPS_TOOL) is None:
+            mon.use_tool_id(OPS_TOOL, "kv_pool hot-path ops")
+        mon.register_callback(OPS_TOOL, mon.events.INSTRUCTION, instruction)
+        mon.register_callback(OPS_TOOL, mon.events.CALL, call)
+        mon.set_events(OPS_TOOL, mon.events.INSTRUCTION | mon.events.CALL)
+
+    @staticmethod
+    def _stop() -> None:
+        mon = getattr(sys, "monitoring", None)
+        if mon is None:
+            sys.setprofile(None)
+            sys.settrace(None)
+            return
+        mon.set_events(OPS_TOOL, 0)
+        mon.register_callback(OPS_TOOL, mon.events.INSTRUCTION, None)
+        mon.register_callback(OPS_TOOL, mon.events.CALL, None)
+
     def run(self, name, fn, *args, **kwargs):
         self._n = 0
         self.active = True
         started = time.perf_counter()
         if self.count:
-            sys.settrace(self._frame)
-            sys.setprofile(self._c_call)
+            self._start()
         try:
             return fn(*args, **kwargs)
         finally:
             if self.count:
-                sys.setprofile(None)
-                sys.settrace(None)
-            self.wall[name] += time.perf_counter() - started
+                self._stop()
+            took = time.perf_counter() - started
+            self.wall[name] += took
+            self.calls[name].append(took)
             self.active = False
             self.ops[name] += self._n
 
@@ -362,6 +413,7 @@ def measure(blocks: int, hand_off: bool = True, load_is_move: bool = False) -> S
     counted = _request(blocks, hand_off, True, load_is_move)
     timed = _request(blocks, hand_off, False, load_is_move)
     timed.blocks, timed.ops_by_hook, timed.pass_ops = blocks, dict(counted.ops.ops), list(counted.ops.pass_ops)
+    timed.hashed = counted.ops.hashed
     timed.copy_waits = counted.ops.copy_waits + timed.ops.copy_waits
     return timed
 
@@ -387,6 +439,9 @@ def check(small, large) -> None:
     for m in (small, large):
         ops = sum(m.ops_by_hook.get(name, 0) for name in EXECUTOR_HOOKS)
         need(ops <= OPS_PER_BLOCK * m.blocks, f"{ops} ops for a request of {m.blocks} blocks")
+        if getattr(sys, "monitoring", None) is not None:
+            need(m.hashed >= m.blocks, f"gate: {m.hashed} block hashes counted for {m.blocks} blocks: the counter "
+                 "missed the chain's hashing")
         need(m.messages <= MESSAGES_PER_REQUEST, f"{m.messages} directory messages for a request of {m.blocks} blocks")
         need(m.mover_posts <= MOVER_POSTS_PER_PASS * m.ops.passes, f"{m.mover_posts} mover posts in {m.ops.passes} "
              "passes")
@@ -448,6 +503,38 @@ def test_every_executor_thread_hook_stays_inside_its_budget_at_1k_and_4k_blocks(
           f"{large.messages}; mover posts {small.mover_posts} / {large.mover_posts}; submits {small.submits} / "
           f"{large.submits}; batches {small.batches} / {large.batches}")
     check(small, large)
+
+
+#: The constant-size hooks' wall time per call, untraced (reported; the M1 lead's line for a real executor-thread cost)
+HOOK_CALL_FLAG_US = 50.0
+HOOK_CALL_REQUESTS = 40
+
+
+def test_constant_size_hooks_wall_time_per_call(store_config):
+    """The executor thread's constant-size hooks -- the gate's second call (the answer in), the reservation, the
+    hand-off (CtxPool.handoff, the leader's request_finished), the release and a gap after a launch outside the tree
+    sample's window -- timed untraced over HOOK_CALL_REQUESTS requests of 64 blocks in one world, half handed off,
+    half released: p50 / p99 / max in us, printed (HOOK CALLS) and flagged above HOOK_CALL_FLAG_US; the budget is
+    HOOK_BUDGET_MS a call."""
+    w = world_for(64, segments=8)
+    try:
+        scheduler, ops = leader(w), Ops()
+        for i in range(HOOK_CALL_REQUESTS):
+            drive(w, scheduler, ops, 64, rid=100 + i, hand_off=i % 2 == 0)
+        kvm = SimpleNamespace(drop_committed_blocks=lambda scope, tokens, ranges: {"matched_blocks": 0})
+        for _ in range(200):
+            ops.run("gap_idle", w.pool.after_launch, kvm, None)
+    finally:
+        w.close()
+    out = {}
+    for name in ("gate", "reserve", "handoff", "release", "gap_idle"):
+        calls = sorted(ops.calls[name][1::2] if name == "gate" else ops.calls[name])
+        us = [t * 1e6 for t in calls]
+        out[name] = {"n": len(us), "p50": round(us[len(us) // 2], 1), "p99": round(us[min(len(us) - 1,
+                     int(0.99 * len(us)))], 1), "max": round(us[-1], 1)}
+    flagged = sorted(k for k, q in out.items() if q["p50"] > HOOK_CALL_FLAG_US)
+    print(f"\nHOOK CALLS us {out}; over {HOOK_CALL_FLAG_US:g} us at p50: {flagged or 'none'}")
+    assert all(q["p50"] <= HOOK_BUDGET_MS * 1e3 for q in out.values()), out
 
 
 def _message_per_block(monkeypatch):
@@ -517,6 +604,25 @@ def _busy_poll_per_page(monkeypatch):
     monkeypatch.setattr(kc.CtxPool, "_snapshot_entry", polling)
 
 
+def _untraced_hashing(monkeypatch):
+    """A counter's blind spot (job 2155687: sys.settrace on Python 3.12 counted the first 1k gate's hashing as almost
+    nothing): the chain's hashing runs outside the count."""
+    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import keys
+
+    extend = keys.BlockHashChain.extend
+    mon = sys.monitoring
+
+    def untraced(self, tokens):
+        events = mon.get_events(OPS_TOOL)
+        mon.set_events(OPS_TOOL, 0)
+        try:
+            return extend(self, tokens)
+        finally:
+            mon.set_events(OPS_TOOL, events)
+
+    monkeypatch.setattr(keys.BlockHashChain, "extend", untraced)
+
+
 @pytest.mark.parametrize("regression, broken", [
     (_message_per_block, "directory messages for a request"),
     (_copy_sync_per_page, "copier submits in"),
@@ -527,10 +633,11 @@ def _busy_poll_per_page(monkeypatch):
     (_index_per_block, "a pass grows with the chain"),
     (_index_per_block, "more than linear in the chain"),
     (_busy_poll_per_page, "ops for a request of"),
+    (_untraced_hashing, "the counter missed the chain's hashing"),
 ], ids=["message_per_block", "copy_sync_per_page-submits", "copy_sync_per_page-waits", "staged_through_host",
         "event_per_batch-destroys", "event_per_batch-creates",
         "index_per_block-pass",
-        "index_per_block-request", "busy_poll_per_page"])
+        "index_per_block-request", "busy_poll_per_page", "untraced_hashing"])
 def test_each_regression_the_stall_was_suspected_of_breaks_its_part_of_the_budget(store_config, monkeypatch,
                                                                                   regression, broken):
     regression(monkeypatch)
