@@ -266,10 +266,19 @@ FORCED_STEPS = {"land_flip": (60, 140, 220), "gen_copy_fail": (80, 160, 240)}
 #: queued (`FlakyRecord`) -- the rank may say drained only once its copy_sync ran it (the drain check). On every seed,
 #: by construction (`_undrained_step`); in the drain, so no live trajectory moves for it.
 GEN_UNDRAINED_STEP = 10
+#: The copy-path breaker and gen reads (`_break_probe_step`; the directory worker's release audit, 11-23; d2h arms):
+#: from this drain step a client of its own -- a short first turn, its chain exclusive (the instance's threshold held
+#: at 0 meanwhile) and its landing checks held so it stays on its generation rank, readable there; its next turn
+#: binding a read of it from that rank (gen_reads, its load_done late) -- and, with that read open, that rank's copy
+#: path breaks. The check `gen_read`: no generation rank frees a page an open gen read still reads
+#: (`gen_break_frees_named`, the breaker freeing such a held request at once, is caught on every seed).
+BREAK_PROBE_STEP = 120
+BREAK_PROBE_BLOCKS = 2 * SB
+BREAK_PROBE_LOAD_DONE_STEPS = 25
 #: The world's own ablations, beside the directory's invariants: `gen_unconfirmed_drain` -- the generation ranks'
 #: pools' copy_sync claims the drain without running the stream, so a failed batch is reported drained with its piece
 #: still queued (as every failed batch was before 6df373caee).
-WORLD_ABLATIONS = ("gen_unconfirmed_drain", )
+WORLD_ABLATIONS = ("gen_unconfirmed_drain", "gen_break_frees_named")
 #: Steps a session with a long prompt starts: the arenas overflow and evict in every seed (I6, I7, I17, I18).
 LONG_PROMPTS = (100, 150, 200, 250)
 #: Steps a returning session starts: an earlier session's whole chain again, looked up long after its ends were made
@@ -503,6 +512,9 @@ class MoverSim:
         later = []
         while self.q and self.q[0][0] <= self.w.t + 1e-12:
             t, s, header, payload, on_result = heapq.heappop(self.q)
+            if header.get("kind") == "land" and str(header.get("rid")) in self.w.break_hold:
+                later.append((t + STEP, s, header, payload, on_result))  # the break probe: its chain stays on its rank
+                continue
             until = header.get("_nan_until")
             if until is not None:
                 if self.w.t < until and not self._planned(header["rid"]):
@@ -603,7 +615,7 @@ class MoverSim:
 
 class Session:
     __slots__ = ("sid", "hashes", "turns", "next_at", "busy", "burst", "after", "peek", "nan_planned", "m4_probe",
-                 "m4_cancel", "lazy_burst", "undrained", "short_left")
+                 "m4_cancel", "lazy_burst", "undrained", "short_left", "break_probe")
 
     def __init__(self, sid: int, hashes: List[bytes], turns: int, at: float):
         self.sid, self.hashes, self.turns, self.next_at, self.busy = sid, hashes, turns, at, False
@@ -616,6 +628,7 @@ class Session:
         self.short_left = 0  # the rollback arm: answered turns still to add fewer blocks than the tail (in a row)
         self.lazy_burst = False  # LAZY_BURST_STEP's clients: handed off to generation rank 0
         self.undrained = False  # GEN_UNDRAINED_STEP's client: its rank's batch after its plan fails, undrainable
+        self.break_probe = False  # BREAK_PROBE_STEP's client: its chain read from its rank as its copy path breaks
 
 
 class Turn:
@@ -803,7 +816,7 @@ class GenRank:
                                threads=False, clock=lambda: world.t, wall=lambda: world.t, strict=False,
                                pool_pages=GEN_SLOTS, source=Readable(), **(lazy if world.lazy else {}),
                                copy_sync=self.claim_drain if "gen_unconfirmed_drain" in world.ablate
-                               else self.drain_stream)
+                               else self.drain_stream, ablate=world.ablate & {"gen_break_frees_named"})
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
         self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
@@ -905,6 +918,12 @@ class World:
         self.nan_waiting: Optional[Session] = None  # NAN_AFTER_PLAN_STEP's client, until a context rank is free
         self.undrained: Optional[Session] = None  # GEN_UNDRAINED_STEP's client, until it started
         self.undrained_rid: Optional[str] = None  # ... its request, once it started
+        #: (rid, grant) -> the generation pages (rank, page slot) a bind gave a context rank to read where they are
+        #: (gen_reads), until its load_done or its lost reached the directory: the `gen_read` check
+        self.gen_reading: Dict[Tuple[str, int], set] = {}
+        self.break_probe: Optional[Session] = None  # BREAK_PROBE_STEP's client
+        self.break_hold: set = set()  # its first turn's rid while its landing checks wait (its chain stays on its rank)
+        self.break_rank: Optional["GenRank"] = None  # its first turn's generation rank, once that turn was taken
         self.m4_probes: List[Session] = []  # M4_PROBE_STEP's clients (the M4 arm with d2h)
         self.nan_heard: set = set()  # ... whose refusal reached the directory
         #: (rid, grant) -> the host grains a bind gave a context rank to read, until its load_done (or its lost)
@@ -1171,8 +1190,11 @@ class World:
             self.lost_seen.add(rid)
             for key in [k for k in self.reading if k[0] == rid]:
                 del self.reading[key]
+            for key in [k for k in self.gen_reading if k[0] == rid]:
+                del self.gen_reading[key]
         if op == "load_done":
             self.reading.pop((rid, int(msg.get("grant") or 0)), None)
+            self.gen_reading.pop((rid, int(msg.get("grant") or 0)), None)
         if self.lazy and op == "gen_end":
             self.lazy_ended.setdefault(rid, self.t)
         if op == "precopy_plan":
@@ -1276,6 +1298,11 @@ class World:
                     self.pinned.setdefault(str(m["rid"]), set()).update(keys)
                 if m.get("gen_reads") and self.rng.random() < 0.5:  # read where it is; its load_done late (I16)
                     self.slow[("load_done", str(m["rid"]))] = self.rng.randint(4, 10)
+                if m.get("gen_reads") and m.get("grant"):
+                    self.gen_reading[(str(m["rid"]), int(m["grant"]))] = {
+                        (int(row[3]), int(slot)) for row in m["gen_reads"] for pages in row[5].values()
+                        for slot in pages}
+                    self._break_probe_read(r, m)
                 if m.get("write"):
                     self._check_handout(m["write"]["machine"], m["write"]["runs"], "a window write", busy)
                 for row in m.get("fa_write") or ():
@@ -1570,6 +1597,10 @@ class World:
         elif s.undrained:
             t.max_new = 2  # its decode ends at once: its pre-copy is planned right after its hand-off
             self.undrained_rid = t.drid
+        elif s.break_probe:
+            t.max_new = 2  # its decode ends at once
+            if s.turns == 2:
+                self.break_hold.add(t.drid)  # its landing checks wait: its chain stays its rank's, readable there
         elif len(self.turns) % 3 == 0 and self.fault_plan:
             t.fault = self.fault_plan.pop()
         else:
@@ -1612,6 +1643,46 @@ class World:
             if not c.turns and c.pool.ring.free_grains() >= blocks * c.pool._gpp[c.pool.fa_group]:
                 return c
         return None
+
+    def _break_probe_step(self) -> None:
+        """BREAK_PROBE_STEP's client: its first turn at that drain step (once a context rank is free; the instance's
+        threshold held at 0 until its hand-off, so its chain is exclusive -- its rank's -- and its landing checks
+        held, `break_hold`), its second once the first one is held on its generation rank."""
+        if self.step_no == self.steps + BREAK_PROBE_STEP:
+            s = self._new_session([], self.t, extra=BREAK_PROBE_BLOCKS)  # a chain nobody else writes
+            s.turns, s.break_probe = 2, True
+            self.break_probe = s
+        s = self.break_probe
+        if s is None:
+            return
+        if self.break_hold and self.break_rank is None:
+            self.d._state("g")["theta"] = 0.0  # (its bind and hand-off: exclusive, whatever the load so far)
+        if s.busy or s.turns <= 0 or (s.turns == 1 and self.break_rank is None):
+            return
+        c = self._free_ctx(len(s.hashes))
+        if c is None:
+            return
+        if s.turns == 2:
+            self.d._state("g")["theta"] = 0.0
+        self._start(s, ctx=c)
+        self.count(f"break_probe_turn{3 - s.turns}")
+
+    def _break_probe_read(self, r: Optional["Turn"], m: dict) -> None:
+        """A bind answer with gen_reads: the probe's second turn reading its first turn's chain from that turn's
+        rank -- its load_done made late, and that rank's copy path breaks now, with the read open."""
+        g = self.break_rank
+        if r is None or not r.sess.break_probe or r.drid in self.break_hold or g is None:
+            return
+        if not any(int(row[3]) == g.rank for row in m["gen_reads"]):
+            self.count("break_probe_misses")
+            return
+        self.slow[("load_done", str(m["rid"]))] = BREAK_PROBE_LOAD_DONE_STEPS
+        with g.pool._lock:
+            g.pool._break_copy_path_locked("the world's break probe")
+            g.pool._cv.notify_all()
+        self.break_hold.clear()  # (its checks may run now: stale, its unit void)
+        self.break_rank = None
+        self.count("break_probe_breaks")
 
     def _m4_probe_step(self) -> None:
         """M4_PROBE_STEP's clients (the second one `m4_cancel`): each one's first turn at that drain step (once a
@@ -1928,6 +1999,8 @@ class World:
                 self.count("gen_done")
                 if not g.pool.take(t.greq, g.kvm):
                     self._gen_free(g, rid)
+                elif t.drid in self.break_hold and self.break_rank is None:
+                    self.break_rank = g  # the probe's first turn is held there, readable: its next turn reads it
         if self.rng.random() < FAULTS["gen_copy_fail"] / 4 or (
                 self.step_no in FORCED_STEPS["gen_copy_fail"] and g is self.gen[self.step_no % len(self.gen)]):
             g.stream.fail_on_call = g.stream.calls + 1
@@ -1949,6 +2022,13 @@ class World:
     def _gen_free(self, g: GenRank, rid: int) -> None:
         """The generation rank frees the request's pages (the next owner writes over them at once)."""
         g.reqs.pop(rid, None)
+        cache = g.kvm.kv_cache_map.get(rid)
+        if cache is not None and self.gen_reading:
+            read = {slot for reads in self.gen_reading.values() for rank, slot in reads if rank == g.rank}
+            hit = sorted(read & {slot for slot in cache.pages[FA] if slot >= 0})
+            if hit:
+                self.fail("gen_read", f"generation rank {g.rank} frees request {rid}'s pages {hit[:4]} while a gen "
+                                      "read of them is open (its load_done has not reached the directory)")
         if rid in g.kvm.kv_cache_map:
             g.kvm.free(rid, str(rid))
             self.count("gen_freed")
@@ -2081,6 +2161,8 @@ class World:
         if self.nan_waiting is not None:
             self._nan_after_plan_start()
         self._undrained_step()
+        if not self.lazy:
+            self._break_probe_step()
         if self.m4 and not self.lazy:
             self._m4_probe_step()
         if self.lazy and self.step_no == self.steps + LAZY_BURST_STEP:
@@ -2624,6 +2706,22 @@ def test_a_gen_rank_that_reports_a_drain_it_did_not_confirm_is_caught_on_every_s
         except Violation as v:
             assert v.check == "drain", v
     assert not missed, f"a drain reported unconfirmed went uncaught on seeds {missed}"
+
+
+def test_a_gen_rank_whose_copy_path_breaks_frees_no_page_an_open_gen_read_still_reads_on_every_seed():
+    """The directory worker's release audit (11-23): `gen_break_frees_named` -- the copy-path breaker freeing a held
+    request whose pages its first gen_end named, at once -- is caught by the `gen_read` check on all eight seeds
+    (BREAK_PROBE_STEP's client reads such a chain from its rank as that rank breaks); with the fix the request waits
+    for the directory's release rows (the g1 / dep16 tests run it clean)."""
+    missed = []
+    for seed in SEEDS:
+        try:
+            w = World(seed, ablate={"gen_break_frees_named"})
+            w.run()
+            missed.append((seed, w.stats.get("break_probe_breaks", 0)))
+        except Violation as v:
+            assert v.check == "gen_read", v
+    assert not missed, f"a breaker freeing named pages went uncaught on seeds {missed}"
 
 
 @pytest.mark.parametrize("inv", [pytest.param(i, marks=() if i in CAUGHT_EVERY_SEED else pytest.mark.xfail(
