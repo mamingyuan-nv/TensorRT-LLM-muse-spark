@@ -34,7 +34,8 @@ hand-off, a load copy that fails (the request runs again), a host page one bit o
 generation request cancelled or never receiving its KV while the context's hand-off is late, a pre-copy that fails
 and still writes later, a landing check that finds a bit off or answers after the directory gave it up, lookups the
 directory does not answer for a while, slow movers; the generation ranks' steps differ a little. In the drain one
-more client's NaN is refused only once its long pre-copy is planned, its rank paused meanwhile (NAN_AFTER_PLAN_STEP).
+more client's NaN is refused only once its long pre-copy is planned, its rank paused from that plan until the
+directory's answer to the refusal reached it (NAN_AFTER_PLAN_STEP).
 
 Checked every few steps, from the bytes and the tables, independently of the components' own reasoning:
   bytes     every host-owned page is the truth of its block (I1, I3, I11, I12)
@@ -213,14 +214,17 @@ PEEKS = (130, 210, 300)
 #: Steps sub-agents fork off a session whose turn is in flight, three at once at its whole chain: they read the end
 #: its turn resumed from while that turn's new end lands and supersedes it (I3).
 FORK_BURSTS = (110, 190, 270)
-#: A drain step at which a client turns once more, on a chain of its own long enough that its pre-copy takes its rank
-#: several steps of quota, with a NaN in its last block: the refusal reaches the directory only once that pre-copy is
-#: planned (NAN_WAIT_S at most, below the directory's signature wait) while that rank pauses, so on every seed it drops
-#: segments of planned tasks the rank has not copied yet -- the rank drains them once told which (I20).
+#: A drain step from which a client turns once more, on a chain of its own with a NaN in its last block, on a context
+#: rank with no request and a signing ring free for the whole chain (every block signed: its hand-off has its pre-copy
+#: planned; `_nan_after_plan_start`): the refusal reaches the directory only once that pre-copy is planned (NAN_WAIT_S
+#: at most, below the directory's signature wait), and the rank takes no step from the plan answer that gave the
+#: request tasks until the directory's answer to the refusal reached it (`_nan_plan_pause`; NAN_PAUSE_S at most) -- so
+#: on every seed, by construction, it drops segments of planned tasks the rank never issued, and the rank drains them
+#: once told which (I20).
 NAN_AFTER_PLAN_STEP = 40
-NAN_AFTER_PLAN_BLOCKS = 6 * SB
+NAN_AFTER_PLAN_BLOCKS = 2 * SB
 NAN_WAIT_S = 0.6
-NAN_FREEZE_S = 0.1  # the rank pauses its steps as the refusal goes: what it has not copied stays so meanwhile
+NAN_PAUSE_S = 0.5  # below the directory's plan_due_s: the pause never times the planned copies out
 #: How long a sub-agent bound at its parent's end waits for that parent: past it, it loads all the same (its parent
 #: may wait for the device pages its sub-agents hold on its context rank, in its gate or after a restart).
 FORK_WAIT_S = 1.5
@@ -423,9 +427,6 @@ class MoverSim:
                     later.append((t + STEP, s, header, payload, on_result))  # until its pre-copy is planned
                     continue
                 header = {k: v for k, v in header.items() if k != "_nan_until"}
-                turn = self.w.turns.get(int(header["rid"]))
-                if turn is not None and turn.gen is not None:  # its rank pauses: its other tasks stay uncopied
-                    turn.gen.frozen_until = max(turn.gen.frozen_until, self.w.t + NAN_FREEZE_S)
                 self.w.count("nan_refused_planned" if self._planned(header["rid"]) else "nan_refused_unplanned")
             self._run(header, payload, on_result)
         for item in later:
@@ -666,7 +667,7 @@ class GenRank:
         link.on_landed = self.pool.on_directory_message
         self.reqs: Dict[int, Turn] = {}
         self.every = 2 if rank % 3 == 2 else 1  # a slower rank steps every other world step: the ranks' steps differ
-        self.frozen_until = 0.0  # no step of this rank before then (NAN_FREEZE_S)
+        self.frozen_until = 0.0  # no step of this rank before then (`World._nan_plan_pause`)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -716,6 +717,9 @@ class World:
         self.pinned: Dict[str, set] = {}
         self.lost_seen: set = set()
         self.hold_nan: set = set()  # requests whose NaN refusal waits for their pre-copy to be planned (I20)
+        self.nan_paused: Dict[str, "GenRank"] = {}  # ... whose rank pauses until the refusal's answer reached it
+        self.nan_waiting: Optional[Session] = None  # NAN_AFTER_PLAN_STEP's client, until a context rank is free
+        self.nan_heard: set = set()  # ... whose refusal reached the directory
         #: (rid, grant) -> the host grains a bind gave a context rank to read, until its load_done (or its lost)
         self.reading: Dict[Tuple[str, int], set] = {}
         self.handed: set = set()  # requests whose hand-off the directory took
@@ -865,10 +869,34 @@ class World:
         if dst == "dir":
             for dest, m, p in self._dir(src, msg, payload):
                 self.links.send("dir", dest, m, p)
+            self._nan_refusal_heard(msg)
             return
         peer = self.peers.get(dst)
         if peer is not None:
             peer.pushed(msg, payload)
+
+    def _nan_plan_pause(self, rid: str, out) -> None:
+        """NAN_AFTER_PLAN_STEP's request (I20, by construction): the plan answer that gives it tasks pauses its rank --
+        none of them can be issued -- until the directory's answer to its NaN refusal reached it (NAN_PAUSE_S at
+        most)."""
+        r = self.turns.get(int(rid)) if rid.isdigit() else None
+        if rid not in self.hold_nan or rid in self.nan_heard or rid in self.nan_paused or r is None or r.gen is None:
+            return
+        if any(m.get("tasks") for dest, m, _ in out if dest == r.gen.peer):
+            self.nan_paused[rid] = r.gen
+            r.gen.frozen_until = max(r.gen.frozen_until, self.t + NAN_PAUSE_S)
+            self.count("nan_plan_paused")
+
+    def _nan_refusal_heard(self, msg: dict) -> None:
+        """... and once the directory took the refusal, that rank steps again a step after the last message the
+        directory queued for it by then (what it did about the refusal is there first)."""
+        rid = str(msg.get("rid"))
+        if msg.get("op") != "sig" or msg.get("ok", True) or rid not in self.hold_nan:
+            return
+        self.nan_heard.add(rid)
+        g = self.nan_paused.pop(rid, None)
+        if g is not None and g.frozen_until > self.t:
+            g.frozen_until = min(g.frozen_until, max(self.t, self.links.last.get(("dir", g.peer), self.t)) + STEP)
 
     def _dir(self, src: str, msg: dict, payload: bytes):
         msg = dict(msg, peer=src)
@@ -904,6 +932,8 @@ class World:
             self.reading.pop((rid, int(msg.get("grant") or 0)), None)
         if self.lazy and op == "gen_end":
             self.lazy_ended.setdefault(rid, self.t)
+        if op == "precopy_plan":
+            self._nan_plan_pause(rid, out)
         self._after(out)
         if self.lazy:
             self._check_pulls(out)
@@ -1170,7 +1200,7 @@ class World:
 
     # ---- the context side ----
 
-    def _start(self, s: Session) -> None:
+    def _start(self, s: Session, ctx: Optional["CtxRank"] = None) -> None:
         if self.rng.random() < FAULTS["fork"] and len(s.hashes) > SYS_BLOCKS + 1:
             cut = self.rng.randint(SYS_BLOCKS, len(s.hashes) - 1)
             fork = self._new_session(s.hashes[:cut], self.t)
@@ -1178,7 +1208,7 @@ class World:
             self.count("forks")
         s.busy = True
         rid = next(self._rids)
-        ctx = self.rng.choice(self.ctx)
+        ctx = self.rng.choice(self.ctx) if ctx is None else ctx
         max_new = self.rng.choice((2, 4, 8, 30, 60))
         t = Turn(rid, s, list(s.hashes), ctx, max_new)
         self.turns[rid] = t
@@ -1208,6 +1238,16 @@ class World:
         if t.fault == "nan" and t.n > s.turns:
             t.nan.add(t.n - 1)  # its last block: new in this turn
         ctx.pool.lookup_ahead(rid, rid, [bytes(h) for h in t.hashes], t.n)
+
+    def _nan_after_plan_start(self) -> None:
+        """NAN_AFTER_PLAN_STEP's client starts at the first step a context rank has no request and a signing ring free
+        for its whole chain: no block of it goes unsigned, so its hand-off makes its rows the generation rank's."""
+        for c in self.ctx:
+            if not c.turns and c.pool.ring.free_grains() >= NAN_AFTER_PLAN_BLOCKS * c.pool._gpp[c.pool.fa_group]:
+                s, self.nan_waiting = self.nan_waiting, None
+                self._start(s, ctx=c)
+                self.count("nan_after_plan")
+                return
 
     def _peek(self) -> None:
         """A lookup alone of the leaf end used longest ago (its age refreshed by it), then a long prompt."""
@@ -1432,7 +1472,7 @@ class World:
 
     def _gen_step(self, g: GenRank) -> None:
         if self.step_no % g.every or self.t < g.frozen_until:
-            return  # between this slower rank's steps, or while it pauses (NAN_FREEZE_S)
+            return  # between this slower rank's steps, or while it pauses (`_nan_plan_pause`)
         for req in g.pool.release_ready():
             self._gen_free(g, int(req.py_request_id))
         for rid, t in list(g.reqs.items()):
@@ -1589,8 +1629,9 @@ class World:
         if self.step_no == self.steps + NAN_AFTER_PLAN_STEP:
             nan = self._new_session([], self.t, extra=NAN_AFTER_PLAN_BLOCKS)  # a chain nobody else writes
             nan.turns, nan.nan_planned = 1, True
-            self._start(nan)
-            self.count("nan_after_plan")
+            self.nan_waiting = nan
+        if self.nan_waiting is not None:
+            self._nan_after_plan_start()
         if self.step_no in REVISITS:
             old = self.rng.choice(self.sessions[:max(1, len(self.sessions) // 2)])
             back = self._new_session(list(old.hashes), self.t, extra=self.rng.randint(1, 3))
@@ -1749,11 +1790,17 @@ EXERCISED = ("loads", "handoffs", "gen_done", "pulls_read", "moves", "supersedes
              "ctx_cancel_error")  # the last five: every path a context request's pages are freed by
 
 
+def nan_after_plan_hit(w: "World") -> bool:
+    """NAN_AFTER_PLAN_STEP's construction held: its rank paused at its plan, its refusal came while it was planned."""
+    return w.stats.get("nan_plan_paused") == 1 and w.stats.get("nan_refused_planned") == 1
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_the_g1_world_keeps_every_invariant(seed):
     w = World(seed).run()
     print(f"\n[world g1 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
+    assert nan_after_plan_hit(w), w.stats
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -1761,6 +1808,7 @@ def test_the_dep16_world_keeps_every_invariant(seed):
     w = World(seed, topology="dep16").run()
     print(f"\n[world dep16 {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     assert all(w.stats.get(k) for k in ("loads", "handoffs", "gen_done", "pulls_read")), w.stats
+    assert nan_after_plan_hit(w), w.stats
 
 
 def test_the_clean_world_exercises_every_rule():
