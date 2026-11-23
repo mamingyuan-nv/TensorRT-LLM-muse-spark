@@ -2704,7 +2704,10 @@ def test_the_pull_lazy_world_keeps_every_invariant(seed, topology):
     """pull_lazy on both topologies: every check holds -- no pull or pre-copy of a chain never selected, a chain
     selected only while its rank is short and oldest first, never more than the room asks for, never released before
     its pull landed nor dropped while held --, chains are held, read there by next turns, selected in shortness
-    episodes of either pool group and pulled through faulty NIC reads, and nothing is held after the drain."""
+    episodes of either pool group and pulled through faulty NIC reads, and nothing is held after the drain. Its
+    exposure counters (LAZY_EXERCISED and the stats below) were tuned with the generation ranks' lost ack off (the
+    pull_lazy default of World's gen_lost_ack): on, the answers' extra link traffic moves the trajectories ([6-dep16]
+    no longer exercised lazy_pull_binding_win, 11-23) -- the lost-ack arm above runs it on."""
     w = World(seed, topology=topology, gen_writeback="pull_lazy").run()
     print(f"\n[world {topology} pull_lazy {seed}] {w.stats}\n[directory] {dict(sorted(w.d.counts.items()))}")
     missing = [k for k in LAZY_EXERCISED if not w.d.counts.get(k)]
@@ -2778,7 +2781,9 @@ def test_a_mismatch_evidence_read_into_the_tasks_own_pages_is_caught_on_every_se
     again into the task's own pages, a NIC read the unsafe-read protocol does not track -- an error with a request of
     it in flight, or one that cannot be stopped, still writes them later): the task's answer gives those grains back
     -- `freed` while the read is in flight, `late_landing` once its late bytes land -- caught on all eight seeds (the
-    first pull_lazy arm of the seed that draws it; 11-23 on main: dep16, then M4 on dep16, then g1)."""
+    first pull_lazy arm of the seed that draws it; 11-23 on main: dep16, then M4 on dep16, then g1). Its exposure was
+    tuned with the generation ranks' lost ack off (the pull_lazy default of World's gen_lost_ack): on, seed 5 went
+    uncaught, 11-23 (the answers' extra link traffic moves the trajectory)."""
     real = km.Mover.mismatch_evidence
 
     def reread_in_place(self, task, sigs, mismatch):
