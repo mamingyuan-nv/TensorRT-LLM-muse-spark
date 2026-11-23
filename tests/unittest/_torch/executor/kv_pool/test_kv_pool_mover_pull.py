@@ -37,6 +37,7 @@ import numpy as np
 import pytest
 from ctx_fakes import FA, SEG, Device, FakeGenSource, mover_config, page_data, small_layout, xxh3
 from dataplane_fakes import load_kv_pool
+from child_reaper import no_child_outlives_its_test  # noqa: F401, E402
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402

@@ -66,6 +66,7 @@ except ImportError:
 
 import kv_pool_gpu_smoke_peer as peer  # noqa: E402
 from dataplane_fakes import load_kv_pool  # noqa: E402
+from child_reaper import no_child_outlives_its_test  # noqa: F401, E402
 
 load_kv_pool()
 from tensorrt_llm._torch.pyexecutor.kv_pool import arena as ka  # noqa: E402

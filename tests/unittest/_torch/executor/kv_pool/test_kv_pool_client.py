@@ -31,6 +31,7 @@ import time
 
 import pytest
 from directory_fakes import FA, FP, WIN, chain, export, kd, kp, sig_of
+from child_reaper import no_child_outlives_its_test  # noqa: F401, E402
 
 pytestmark = pytest.mark.cpu_only
 
