@@ -478,6 +478,7 @@ class MoverSim:
         self.follow_ups: Dict[int, list] = {}  # land pull -> the mover's later `landed`s (an unsafe one that ended;
         #                                         a multi-part pull's, one naming each unsafe part or several)
         self.unsafe_parts: Dict[int, set] = {}  # a multi-part land pull -> the first blocks of its unsafe parts
+        self.unsafe_events: Dict[int, list] = {}  # a land pull -> its reads' `ended` events (early_follow_up)
         self.q: List[tuple] = []
         self._ids = itertools.count(1)
         self._seq = itertools.count()
@@ -604,9 +605,14 @@ class MoverSim:
                     reads = []  # multi-part pull's every part's read that may still write, together)
                     while self.w.unsafe_reads:
                         reads.append(self.w.unsafe_reads.pop())
-                    self.w.unsafe_ends.append((self.w.t + self.w.rng.randint(2, 12) * STEP, [e for e, _ in reads],
+                    events = [e for e, _ in reads]
+                    self.w.unsafe_ends.append((self.w.t + self.w.rng.randint(2, 12) * STEP, events,
                                                [d for _, ds in reads for d in ds], self, int(header["task"]),
                                                fields.get("pull") == "unsafe"))
+                    with self.lock:  # (a follow-up that came already, before its reads ended: early_follow_up)
+                        self.unsafe_events[int(header["task"])] = events
+                        if self.follow_ups.get(int(header["task"])) and not all(e.is_set() for e in events):
+                            self._early(int(header["task"]))
             else:
                 op, fields, out = self.mover.run(header, payload, timeout=30, replies=[self.w.pad_follow_up])
                 if pad and self.w.unsafe_reads:  # the pad pull's unstoppable read: its late bytes land later
@@ -636,8 +642,18 @@ class MoverSim:
         with self.lock:
             if tid in self.answered:
                 self.follow_ups.setdefault(tid, []).append((op, dict(fields), payload))
+                events = self.unsafe_events.get(tid)
+                if events is not None and not all(e.is_set() for e in events):
+                    self._early(tid)
             else:
                 self.answered.add(tid)
+
+    def _early(self, tid: int) -> None:
+        """The mover's follow-up of unsafe land pull `tid` came while a read of it may still write: failed at the
+        world's next step (the directory would free grains a read still writes)."""
+        if self.w.pad_violation is None:
+            self.w.pad_violation = ("early_follow_up", f"t={self.w.t:.2f}: {self.peer} sent the follow-up of unsafe "
+                                    f"land pull {tid} before its reads ended")
 
     def follow_up(self, tid: int) -> None:
         """The mover's follow-up of unsafe land pull `tid`, whose read the world just let end: to the directory."""
@@ -652,6 +668,7 @@ class MoverSim:
                 if got and named >= want:  # (every unsafe part's follow-up is in: a multi-part pull's may be several)
                     self.follow_ups.pop(tid, None)
                     self.unsafe_parts.pop(tid, None)
+                    self.unsafe_events.pop(tid, None)
                     break
             time.sleep(0.001)
         else:
@@ -2587,6 +2604,29 @@ def test_the_pull_lazy_world_with_multi_part_pulls_keeps_every_invariant(seed, t
     assert w.d.counts.get("pull_parts_tasks", 0) > 0, w.d.counts
     unsafe = w.stats.get("mover_unsafe_land", 0)
     assert unsafe == w.stats.get("nic_unsafe", 0) + w.stats.get("nic_err_in_flight", 0), w.stats
+
+
+@pytest.mark.parametrize("parts", [True, False])
+def test_with_a_follow_up_before_its_reads_ended_the_world_fails_on_every_seed(monkeypatch, parts):
+    """The mover's follow-up of an unsafe land pull frees its quarantined grains: it must wait until every read of the
+    pull that may still write has ended. Ablated -- `_after_unsafe` given an `ended` already set, so the follow-up goes
+    straight after the answer --, the world sees it come early on every seed (early_follow_up), with and without
+    multi-part pulls."""
+    real = km.Mover._after_unsafe
+
+    def early(self, task, ended, *args, **kwargs):
+        done = threading.Event()
+        done.set()
+        return real(self, task, done, *args, **kwargs)
+
+    monkeypatch.setattr(km.Mover, "_after_unsafe", early)
+    seen = {}
+    for seed in SEEDS:
+        try:
+            World(seed, gen_writeback="pull_lazy", pull_parts=parts).run()
+        except Violation as exc:
+            seen[seed] = exc.check
+    assert set(seen) == set(SEEDS) and set(seen.values()) == {"early_follow_up"}, seen
 
 
 def test_with_an_errored_pull_answered_drained_while_its_read_is_in_flight_the_world_fails_on_every_seed(monkeypatch):
